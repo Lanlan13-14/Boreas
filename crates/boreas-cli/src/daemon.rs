@@ -46,8 +46,8 @@ pub fn run_daemon_command(args: &[String]) -> Result<(), String> {
 pub fn daemon_usage() -> &'static str {
     "Usage:
   Outer transport: --transport <wss|direct> (default: wss on both ends). WSS uses OpenSSL default roots plus optional outer-ca.pem; direct has no outer TLS/WebSocket. No automatic downgrade.
-  boreas daemon serve --config <FILE> --material-dir <DIR> --listen <IP:PORT> --status-state-file <ABS> --status-state-owner-uid <UID> --network-policy-tbs <FILE> --network-policy-ed25519-signature <FILE> --network-policy-mldsa65-signature <FILE> --network-root-ed25519-der <FILE> --network-root-mldsa65-der <FILE> --network-policy-state-file <ABS> --network-policy-state-owner-uid <UID> [--ws-path </tunnel>] [--tun-name <NAME>] [--mtu <1280..1400>] [--max-packets <N>] [--max-seconds <N>] [--tun-tcpv4-gso | --virtual-tun]
-  boreas daemon connect --config <FILE> --material-dir <DIR> --status-state-file <ABS> --status-state-owner-uid <UID> --network-policy-tbs <FILE> --network-policy-ed25519-signature <FILE> --network-policy-mldsa65-signature <FILE> --network-root-ed25519-der <FILE> --network-root-mldsa65-der <FILE> --network-policy-state-file <ABS> --network-policy-state-owner-uid <UID> [--connect <IP:PORT>] [--tls-name <DNS>] [--ws-host <HOST:PORT>] [--ws-path </tunnel>] [--tun-name <NAME>] [--mtu <1280..1400>] [--max-packets <N>] [--max-seconds <N>] [--tun-tcpv4-gso | --virtual-tun]
+  boreas daemon serve --config <FILE> --material-dir <DIR> --listen <IP:PORT> --status-state-file <ABS> --status-state-owner-uid <UID> --network-policy-tbs <FILE> --network-policy-ed25519-signature <FILE> --network-policy-mldsa65-signature <FILE> --network-root-ed25519-der <FILE> --network-root-mldsa65-der <FILE> --network-policy-state-file <ABS> --network-policy-state-owner-uid <UID> [--ws-path </tunnel>] [--ws-keepalive-seconds <1..86400>]  [--tun-name <NAME>] [--mtu <1280..1400>] [--max-packets <N>] [--max-seconds <N>] [--tun-tcpv4-gso | --virtual-tun]
+  boreas daemon connect --config <FILE> --material-dir <DIR> --status-state-file <ABS> --status-state-owner-uid <UID> --network-policy-tbs <FILE> --network-policy-ed25519-signature <FILE> --network-policy-mldsa65-signature <FILE> --network-root-ed25519-der <FILE> --network-root-mldsa65-der <FILE> --network-policy-state-file <ABS> --network-policy-state-owner-uid <UID> [--connect <IP:PORT>] [--tls-name <DNS>] [--ws-host <HOST:PORT>] [--ws-path </tunnel>] [--ws-keepalive-seconds <1..86400>]  [--tun-name <NAME>] [--mtu <1280..1400>] [--max-packets <N>] [--max-seconds <N>] [--tun-tcpv4-gso | --virtual-tun]
   Direct IPv4 pool cutover (both roles): --pool-cutover <APPROVAL> --pool-cutover-action <check|commit|resume>.
   See docs/engineering/signed-ipv4-pool-staging.md; check and commit are offline.
   Direct multi-active IPv4/TCP (either role, real TUN only): add --e2e-active-lanes <2|3|4>
@@ -313,6 +313,7 @@ mod linux_daemon {
 
     use boreas_crypto::{Policy, pq_wg::PqWgIdentity};
     use crate::node::OuterTransport;
+    use boreas_tunnel::ws::WsKeepaliveInterval;
     use boreas_pki::{
         Authority,
         authority_revocation::AuthorityRevocationTrust,
@@ -350,6 +351,7 @@ mod linux_daemon {
 
     use private_dns::{Interrupt as DnsInterrupt, PinnedDns, PublicUpstream};
 
+    mod ingress;
     mod multi_active;
     mod pool_cutover;
     mod private_dns;
@@ -1179,6 +1181,7 @@ mod linux_daemon {
         target: ClientTarget,
         mat_dir: PathBuf,
         transport: OuterTransport,
+        ws_keepalive: WsKeepaliveInterval,
         pq_identity: PqWgIdentity,
         policy: SessionPolicy,
         expected_peer: PeerIdentity,
@@ -1374,7 +1377,8 @@ mod linux_daemon {
             StandbyDialFailure::Protocol("standby: pq-wg inner connector setup failed".to_string())
         })?;
         let link = config.transport.link_client(&config.mat_dir, Box::new(inner))
-            .map_err(StandbyDialFailure::Protocol)?;
+            .map_err(StandbyDialFailure::Protocol)?
+            .with_ws_keepalive(config.ws_keepalive);
         let tcp = link
             .connect_tcp(&config.target, HANDSHAKE_TIMEOUT)
             .map_err(|_| StandbyDialFailure::Transport)?;
@@ -1686,7 +1690,15 @@ mod linux_daemon {
                 .counters
                 .standby_polls
                 .store(polls, Ordering::SeqCst);
-            Some(socket_health(fd))
+            let mut slot=lock_mutex(&self.shared.slot);
+            if let Some(link)=slot.as_mut() {
+                match link.session.maintain_idle_transport() {
+                    Ok(())=>Some(SocketHealth::Alive),
+                    Err(TunnelError::Closed | TunnelError::Io(std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe)) => Some(SocketHealth::PeerClosed),
+                    Err(_) => Some(SocketHealth::Unread),
+                }
+            } else {Some(socket_health(fd))}
         }
 
         /// Bounded wait for a standby session before a failover verdict.
@@ -1944,6 +1956,8 @@ mod linux_daemon {
         let mut tls_name: Option<String> = None;
         let mut ws_host: Option<String> = None;
         let mut ws_path: String = "/tunnel".to_string();
+        let mut ws_path_set = false;
+        let mut ws_keepalive = None;
         let mut tun_name: Option<String> = None;
         let mut mtu: usize = 1360;
         let mut max_packets: Option<u64> = None;
@@ -2052,7 +2066,17 @@ mod linux_daemon {
                         "--connect" => connect_spec = Some(val.clone()),
                         "--tls-name" => tls_name = Some(val.clone()),
                         "--ws-host" => ws_host = Some(val.clone()),
-                        "--ws-path" => ws_path = val.clone(),
+                        "--ws-path" if !ws_path_set => {
+                            boreas_tunnel::ws::validate_path(val).map_err(|_|"daemon: invalid --ws-path")?;
+                            ws_path = val.clone(); ws_path_set=true;
+                        }
+                        "--ws-path" => return Err("daemon: duplicate --ws-path".into()),
+                        "--ws-keepalive-seconds" if ws_keepalive.is_none() => {
+                            ws_keepalive=Some(WsKeepaliveInterval::new(val.parse::<u64>()
+                                .map_err(|_|"daemon: invalid --ws-keepalive-seconds")?)
+                                .map_err(|e|format!("daemon: {e}"))?);
+                        }
+                        "--ws-keepalive-seconds" => return Err("daemon: duplicate --ws-keepalive-seconds".into()),
                         "--tun-name" => tun_name = Some(val.clone()),
                         "--e2e-active-lanes" if multi_active_profile.is_none() => {
                             multi_active_profile = val
@@ -2091,6 +2115,7 @@ mod linux_daemon {
         }
 
         let transport = transport.unwrap_or(OuterTransport::Wss);
+        let ws_keepalive=ws_keepalive.unwrap_or_default();
         let plan = match (pool_approval, pool_action) {
             (None, None) => None,
             (Some(text), Some(action)) => Some(pool_cutover::Plan::parse(text, action)?),
@@ -2617,7 +2642,9 @@ mod linux_daemon {
                         pq_identity.clone(),
                         tls_policy,
                         extractor,
-                    ).map_err(|_| "daemon serve: pq-wg inner acceptor setup failed")?));
+                    ).map_err(|_| "daemon serve: pq-wg inner acceptor setup failed")?))
+                        .with_ws_keepalive(ws_keepalive).with_ws_path(&ws_path)
+                        .map_err(|_|"daemon serve: invalid WS path")?;
                     multi_active::Endpoint::Core(listener, server, outer)
                 }
                 Mode::Connect => {
@@ -2644,7 +2671,8 @@ mod linux_daemon {
                         extractor,
                     )
                     .map_err(|_| "daemon connect: pq-wg inner connector setup failed")?;
-                    let client = transport.link_client(&mat_dir, Box::new(inner))?;
+                    let client = transport.link_client(&mat_dir, Box::new(inner))?
+                        .with_ws_keepalive(ws_keepalive);
                     multi_active::Endpoint::Edge(client, target)
                 }
             };
@@ -2687,6 +2715,8 @@ mod linux_daemon {
                 listen_spec.ok_or_else(|| "daemon serve: `--listen` is required".to_string())?,
                 &mat_dir,
                 transport,
+                ws_keepalive,
+                &ws_path,
                 &status_path,
                 policy_window,
                 status_store,
@@ -2721,6 +2751,7 @@ mod linux_daemon {
                     &ws_path,
                     &mat_dir,
                     transport,
+                    ws_keepalive,
                     extractor,
                     &status_path,
                     policy_window,
@@ -3118,6 +3149,8 @@ mod linux_daemon {
         listen_spec: String,
         mat_dir: &Path,
         transport: OuterTransport,
+        ws_keepalive: WsKeepaliveInterval,
+        ws_path: &str,
         status_path: &Path,
         policy_window: PolicyWindow,
         status_store: Arc<Mutex<StatusStore>>,
@@ -3169,41 +3202,6 @@ mod linux_daemon {
             .or_else(|| (!supervised).then_some(ACCEPT_WAIT))
             .map(|wait| Instant::now().checked_add(wait).ok_or("daemon: accept deadline overflow"))
             .transpose()?;
-        let mut next_status_check = Instant::now() + STATUS_RECHECK_INTERVAL;
-        let tcp = loop {
-            match listener.accept() {
-                Ok((s, _)) => {
-                    s.set_nonblocking(false)
-                        .map_err(|_| "daemon serve: tcp blocking mode failed".to_string())?;
-                    break s;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    policy_window.check().map_err(|e| {
-                        format!("daemon serve: policy window failed while waiting for peer: {e}")
-                    })?;
-                    if supervised && Instant::now() >= next_status_check {
-                        lock_revocation_gate(&status_store, status_path, slots).map_err(|e| {
-                            format!(
-                                "daemon serve: durable status gate failed waiting for peer: {e}"
-                            )
-                        })?;
-                        next_status_check = Instant::now() + STATUS_RECHECK_INTERVAL;
-                    }
-                    if accept_deadline.is_some_and(|until| Instant::now() >= until) {
-                        return Err(
-                            "daemon serve: timed out waiting for peer connection".to_string()
-                        );
-                    }
-                    thread::sleep(Duration::from_millis(25));
-                }
-                Err(_) => return Err("daemon serve: listener accept failed".to_string()),
-            }
-        };
-        let sock_fd = tcp.as_raw_fd();
-        policy_window
-            .check()
-            .map_err(|e| format!("daemon serve: policy window failed after accept: {e}"))?;
-
         let replica_admission = if dns_only {
             let dns = private_dns.ok_or("daemon: missing pinned DNS")?;
             dns.check_source(session_policy.local)?;
@@ -3231,26 +3229,27 @@ mod linux_daemon {
             let handshake = Instant::now() + HANDSHAKE_TIMEOUT;
             replica_admission.map_or(handshake, |(_, until, _)| handshake.min(until))
         };
-        let admission = Admission::new(Limits {
+        let admission = Arc::new(Admission::new(Limits {
             handshakes_global: 8,
             authenticated_global: 8,
             authenticated_per_peer: 2,
             bytes_global: 16 * 1024 * 1024,
-        });
-        let link_server = LinkServer::new(Box::new(
+        }));
+        let link_server = Arc::new(LinkServer::new(Box::new(
             PqWgInnerAcceptor::new(pq_identity, tls_policy, extractor)
                 .map_err(|_| "daemon serve: pq-wg inner acceptor setup failed".to_string())?,
-        ));
-        // The transport's hop deadline is disarmed before the E2E phase.
-        let mut accepted = link_server
-            .accept_stream_until(
-                tcp,
-                outer_acc.as_ref().map(|outer| outer as &dyn boreas_tunnel::OuterTlsAcceptor),
-                session_policy,
-                phase_deadline(),
-                &admission,
-            )
-            .map_err(|e| format!("daemon serve: hop session rejected: {e}"))?;
+        )).with_ws_keepalive(ws_keepalive).with_ws_path(ws_path)
+            .map_err(|_|"daemon serve: invalid WS path")?);
+        let outer_acc=outer_acc.map(|outer|Arc::new(outer) as Arc<dyn boreas_tunnel::OuterTlsAcceptor>);
+        let (mut accepted, sock_fd) = ingress::accept_peer(
+            &listener, link_server, outer_acc, session_policy, Arc::clone(&admission),
+            accept_deadline, || {
+                policy_window.check()?;
+                lock_revocation_gate(&status_store,status_path,slots)?;
+                replica_gate()?;
+                Ok(replica_admission.map_or(policy_window.deadline(),|(_,until,_)|until))
+            },
+        )?;
 
         // The peer authenticated, but status or the signed policy may have
         // expired during the blocking handshake. Recheck before running the E2E
@@ -3377,6 +3376,7 @@ mod linux_daemon {
         ws_path: &str,
         mat_dir: &Path,
         transport: OuterTransport,
+        ws_keepalive: WsKeepaliveInterval,
         extractor: Arc<PkiIdentityExtractor>,
         status_path: &Path,
         policy_window: PolicyWindow,
@@ -3407,7 +3407,8 @@ mod linux_daemon {
             Arc::clone(&extractor) as Arc<dyn PeerIdentityExtractor>,
         )
         .map_err(|_| "daemon connect: pq-wg inner connector setup failed".to_string())?;
-        let link_client = transport.link_client(mat_dir, Box::new(inner_connector))?;
+        let link_client = transport.link_client(mat_dir, Box::new(inner_connector))?
+            .with_ws_keepalive(ws_keepalive);
         let endpoints = connect_endpoints(primary_spec, backup_spec);
         let mut link: Option<(usize, HopLink)> = None;
         for (index, endpoint) in endpoints.iter().enumerate() {
@@ -3500,6 +3501,7 @@ mod linux_daemon {
                     target,
                     mat_dir: mat_dir.to_path_buf(),
                     transport,
+                    ws_keepalive,
                     pq_identity: pq_identity.clone(),
                     policy: session_policy.clone(),
                     expected_peer: remote_peer,

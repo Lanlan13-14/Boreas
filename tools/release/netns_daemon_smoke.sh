@@ -1086,7 +1086,7 @@ start_underlay_telemetry_samplers
 # Start Core daemon inside CORE_NS (creates real /dev/net/tun `btun0`).
 mono_ms CORE_LAUNCH_MS || CORE_LAUNCH_MS=''
 run_node "$CORE_NS" "$BIN" daemon serve \
-  --transport "$TRANSPORT" \
+  --transport "$TRANSPORT" --ws-path "${BOREAS_TEST_WS_PATH:-/tunnel}" --ws-keepalive-seconds "${BOREAS_TEST_WS_KEEPALIVE_SECONDS:-125}" \
   --config "$WORK/core.toml" \
   --material-dir "$CORE_MAT" \
   --status-state-file "$CORE_STATE/status.state" \
@@ -1138,7 +1138,7 @@ ip netns exec "$CORE_NS" ip route add 10.20.1.2/32 dev btun0
 # Start Edge daemon inside EDGE_NS (creates real /dev/net/tun `btun0` and dials 192.0.2.1:8443).
 mono_ms EDGE_LAUNCH_MS || EDGE_LAUNCH_MS=''
 run_node "$EDGE_NS" "$BIN" daemon connect \
-  --transport "$TRANSPORT" \
+  --transport "$TRANSPORT" --ws-path "${BOREAS_TEST_WS_PATH:-/tunnel}" --ws-keepalive-seconds "${BOREAS_TEST_WS_KEEPALIVE_SECONDS:-125}" \
   --config "$WORK/edge.toml" \
   --material-dir "$EDGE_MAT" \
   --status-state-file "$EDGE_STATE/status.state" \
@@ -1460,6 +1460,11 @@ fi
 # Exercise sparse ICMP traffic and reject the former fixed 25 ms polling delay.
 # A packet-loss or latency failure is recorded but does not prevent the
 # full-duplex probe from running; the final exit remains nonzero.
+if [[ "${BOREAS_TEST_WS_IDLE_SECONDS:-0}" != 0 ]]; then
+  echo "=== idle WSS keepalive then resume (${BOREAS_TEST_WS_IDLE_SECONDS}s) ==="
+  sleep "$BOREAS_TEST_WS_IDLE_SECONDS"
+  kill -0 "$(<"$WORK/core.pid")" "$(<"$WORK/edge.pid")"
+fi
 PING_FAILED=0
 if ! ip netns exec "$EDGE_NS" ping -c 10 -i 0.1 -W 2 -I 10.20.1.2 10.20.1.1 | tee "$WORK/ping.log"; then
   PING_FAILED=1
