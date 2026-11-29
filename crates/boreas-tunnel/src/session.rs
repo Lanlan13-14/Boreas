@@ -207,6 +207,7 @@ struct FrameIo {
     write_buf: Vec<u8>,
     write_cursor: Option<usize>,
     progress_enabled: bool,
+    circuit_handshake: bool,
     partial_deadline: Option<Instant>,
     // Store each decoded batch in reverse so pop() delivers it in wire order.
     pending: Vec<Frame>,
@@ -220,7 +221,7 @@ impl FrameIo {
             decoder: FrameDecoder::new(FRAME_BUFFER_LIMIT),
             buffer: vec![0u8; READ_CHUNK],
             write_buf: Vec::new(),
-            write_cursor:None, progress_enabled:false, partial_deadline:None,
+            write_cursor:None, progress_enabled:false, circuit_handshake:false, partial_deadline:None,
             pending: Vec::new(),
             failed: false,
         }
@@ -309,12 +310,22 @@ impl FrameIo {
                 match self.stream.write(&self.write_buf[cursor..]) {
                     Ok(0)=>break Err(io::ErrorKind::WriteZero.into()),
                     Ok(n)=>{cursor+=n;self.write_cursor=Some(cursor);},
+                    Err(e) if self.circuit_handshake && e.kind()==io::ErrorKind::WouldBlock => {
+                        self.stream.progress_io()?;
+                        self.stream.wait_progress(Duration::from_millis(10),self.stream.has_pending_output())?;
+                    }
                     Err(e)=>{self.write_cursor=Some(cursor);break Err(e);},
                 }
             }
         } else { self.stream.write_all(&self.write_buf).and_then(|()|self.stream.flush()) };
         if result.as_ref().is_err_and(|e|e.kind()!=io::ErrorKind::WouldBlock || !self.progress_enabled) {
             self.poison();
+        }
+        if result.is_ok() && self.circuit_handshake {
+            while self.stream.has_pending_output() {
+                self.stream.progress_io()?;
+                self.stream.wait_progress(Duration::from_millis(10),true)?;
+            }
         }
         #[cfg(any(test, feature = "record-diagnostics"))]
         if result.is_ok() {
@@ -345,6 +356,11 @@ impl FrameIo {
             let read = match self.stream.read(&mut self.buffer) {
                 Ok(read) => read,
                 Err(error) if self.progress_enabled && error.kind()==io::ErrorKind::WouldBlock => {
+                    if self.circuit_handshake {
+                        self.stream.progress_io()?;
+                        self.stream.wait_progress(Duration::from_millis(10),self.stream.has_pending_output())?;
+                        continue;
+                    }
                     return Err(TunnelError::Io(io::ErrorKind::WouldBlock));
                 }
                 Err(error) => {
@@ -393,7 +409,15 @@ pub struct EstablishedSession {
 }
 
 impl EstablishedSession {
+    pub(crate) fn begin_circuit_handshake(&mut self) {
+        // A warm standby has already switched every transport layer to queued
+        // I/O. Retain those buffers, but present bounded blocking semantics to
+        // the existing synchronous authenticated circuit handshake.
+        self.io.circuit_handshake=self.io.progress_enabled;
+    }
+
     pub(crate) fn enable_progress(&mut self) -> io::Result<bool> {
+        self.io.circuit_handshake=false;
         self.io.progress_enabled=self.io.stream.enable_progress()?;
         Ok(self.io.progress_enabled)
     }
@@ -406,6 +430,20 @@ impl EstablishedSession {
     pub(crate) fn progress_io(&mut self) -> io::Result<crate::stream::ProgressIo> {
         self.io.check_partial_deadline()?;
         self.io.stream.progress_io()
+    }
+
+    /// Progress transport-native keepalive on an idle authenticated hop. Any
+    /// application frame is unexpected here; WS controls stay below this seam.
+    pub fn maintain_idle_transport(&mut self) -> Result<(), TunnelError> {
+        if !self.io.progress_enabled && !self.enable_progress()? {
+            return Err(TunnelError::Unsupported("idle transport progress"));
+        }
+        self.progress_io()?;
+        match self.recv_frame() {
+            Err(TunnelError::Io(io::ErrorKind::WouldBlock)) => Ok(()),
+            Err(error) => Err(error),
+            Ok(_) => Err(TunnelError::Session(SessionReject::FirstFrameNotHello)),
+        }
     }
 
     pub fn peer(&self) -> PeerIdentity {

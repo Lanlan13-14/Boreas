@@ -41,15 +41,29 @@ run() {
     BOREAS_PEER_VIP=10.20.1.2 "$@" sh "$T/run"
 }
 run BOREAS_ROLE=core BOREAS_LISTEN=0.0.0.0:8443
-[ "$(tail -n 2 "$T/daemonlog")" = "$(printf '%s\n' --transport wss)" ]
+[ "$(tail -n 6 "$T/daemonlog" | head -n 2)" = "$(printf '%s\n' --transport wss)" ]
 run BOREAS_ROLE=core BOREAS_LISTEN=0.0.0.0:8443 BOREAS_TRANSPORT=direct
-[ "$(tail -n 2 "$T/daemonlog")" = "$(printf '%s\n' --transport direct)" ]
+[ "$(tail -n 6 "$T/daemonlog" | head -n 2)" = "$(printf '%s\n' --transport direct)" ]
 run BOREAS_ROLE=edge BOREAS_CONNECT=192.0.2.1:8443 BOREAS_TLS_NAME=example.test BOREAS_WS_HOST=example.test:8443 BOREAS_TRANSPORT=wss
-[ "$(tail -n 2 "$T/daemonlog")" = "$(printf '%s\n' --transport wss)" ]
+[ "$(tail -n 6 "$T/daemonlog" | head -n 2)" = "$(printf '%s\n' --transport wss)" ]
 run BOREAS_ROLE=edge BOREAS_CONNECT=192.0.2.1:8443 BOREAS_TLS_NAME=example.test BOREAS_TRANSPORT=direct
-[ "$(tail -n 2 "$T/daemonlog")" = "$(printf '%s\n' --transport direct)" ]
+[ "$(tail -n 6 "$T/daemonlog" | head -n 2)" = "$(printf '%s\n' --transport direct)" ]
 if run BOREAS_ROLE=core BOREAS_LISTEN=0.0.0.0:8443 BOREAS_TRANSPORT=auto; then
   echo 'invalid mode accepted' >&2; exit 1
 fi
 [ ! -e "$T/daemonlog" ] && [ ! -e "$T/iplog" ]
+run BOREAS_ROLE=core BOREAS_LISTEN=0.0.0.0:8443 BOREAS_WS_PATH='/custom/ws?x=1' BOREAS_WS_KEEPALIVE_SECONDS=30
+[ "$(tail -n 4 "$T/daemonlog")" = "$(printf '%s\n' --ws-path '/custom/ws?x=1' --ws-keepalive-seconds 30)" ]
+for value in 0 86401 abc; do
+  if run BOREAS_ROLE=core BOREAS_LISTEN=0.0.0.0:8443 BOREAS_WS_KEEPALIVE_SECONDS="$value"; then
+    echo 'invalid interval accepted' >&2; exit 1
+  fi
+  [ ! -e "$T/daemonlog" ] && [ ! -e "$T/iplog" ]
+done
+for value in 'not/a/path' '/bad path' '/#fragment' '/back\slash'; do
+  if run BOREAS_ROLE=core BOREAS_LISTEN=0.0.0.0:8443 BOREAS_WS_PATH="$value"; then
+    echo 'invalid path accepted' >&2; exit 1
+  fi
+  [ ! -e "$T/daemonlog" ] && [ ! -e "$T/iplog" ]
+done
 printf '%s\n' 'wrapper transport routing tests passed (fake daemon and ip only)'

@@ -72,10 +72,10 @@ fn ws_receive_deadline_and_control_budget_survive_pending_calls() {
     let io=Paused{input:io::Cursor::new(wire.clone()),split:wire.len(),resume:resume.clone(),output:vec![]};
     let mut ws=WsStream::new(io,WsRole::Server,WsLimits::default());
     assert_eq!(ws.read(&mut out).unwrap_err().kind(),io::ErrorKind::WouldBlock);
-    assert_eq!(ws.receive_turn.as_ref().unwrap().controls,1);
+    assert!(ws.receive_turn.is_none());
     for _ in 0..3 {
         assert_eq!(ws.read(&mut out).unwrap_err().kind(),io::ErrorKind::WouldBlock);
-        assert_eq!(ws.receive_turn.as_ref().unwrap().controls,1);
+        assert!(ws.receive_turn.is_none());
     }
 }
 
@@ -147,4 +147,69 @@ fn pending_ws_write_keeps_original_absolute_deadline() {
     assert_eq!(ws.write(b"pending").unwrap_err().kind(),io::ErrorKind::WouldBlock);
     ws.write_deadline=Some(Instant::now());
     assert!(ws.write(b"pending").is_err());assert!(ws.failed);
+}
+
+#[test]
+fn keepalive_defaults_validation_and_idle_ping_masking() {
+    assert_eq!(WsKeepaliveInterval::default().seconds(),125);
+    for value in [0,86401,u64::MAX] {assert!(WsKeepaliveInterval::new(value).is_err());}
+    for role in [WsRole::Client,WsRole::Server] {
+        let mut ws=WsStream::new(OutputPaused{input:io::Cursor::new(vec![]),output:vec![],remaining:usize::MAX},role,WsLimits::default());
+        ws.enable_transport_progress().unwrap();
+        ws.last_wire_write=Instant::now()-Duration::from_secs(125);
+        ws.progress_transport_io().unwrap();
+        let mut wire=io::Cursor::new(ws.io.output.clone());
+        let frame=read_frame(&mut wire,if role==WsRole::Client {WsRole::Server}else{WsRole::Client},&WsLimits::default(),Instant::now()+Duration::from_secs(1)).unwrap();
+        assert_eq!(frame.opcode,OpCode::Ping);
+        assert!(frame.payload.is_empty());
+        let length=ws.io.output.len();
+        ws.progress_transport_io().unwrap();
+        assert_eq!(ws.io.output.len(),length,"no busy-loop ping flood");
+    }
+}
+
+#[test]
+fn active_ping_is_resumed_before_binary_or_pong_without_interleaving() {
+    let mut input=vec![];
+    encode_frame_into(false,true,OpCode::Ping,b"peer",&mut input).unwrap();
+    let mut ws=WsStream::new(OutputPaused{input:io::Cursor::new(input),output:vec![],remaining:1},WsRole::Client,WsLimits::default());
+    ws.enable_transport_progress().unwrap();
+    ws.last_wire_write=Instant::now()-Duration::from_secs(126);
+    ws.progress_transport_io().unwrap();
+    assert!(ws.write_active);
+    assert_eq!(ws.write_opcode,OpCode::Ping);
+    assert_eq!(ws.read(&mut [0;1]).unwrap_err().kind(),io::ErrorKind::WouldBlock);
+    ws.io.remaining=usize::MAX;
+    assert_eq!(ws.read(&mut [0;1]).unwrap_err().kind(),io::ErrorKind::WouldBlock);
+    assert!(ws.receive_turn.is_none(),"control-only idle must release read deadline");
+    assert_eq!(ws.write(b"data").unwrap(),4);
+    let mut wire=io::Cursor::new(ws.io.output.clone());
+    for (opcode,body) in [(OpCode::Ping,&b""[..]),(OpCode::Pong,&b"peer"[..]),(OpCode::Binary,&b"data"[..])] {
+        let frame=read_frame(&mut wire,WsRole::Server,&WsLimits::default(),Instant::now()+Duration::from_secs(1)).unwrap();
+        assert_eq!(frame.opcode,opcode);
+        assert_eq!(frame.payload,body);
+    }
+    assert_eq!(wire.position() as usize,ws.io.output.len());
+}
+
+#[test]
+fn partial_control_frame_keeps_original_absolute_deadline() {
+    let mut input=vec![];
+    encode_frame_into(false,true,OpCode::Pong,b"one",&mut input).unwrap();
+    let resume=Arc::new(AtomicBool::new(false));
+    let io=Paused{input:io::Cursor::new(input),split:1,resume:resume.clone(),output:vec![]};
+    let mut ws=WsStream::new(io,WsRole::Client,WsLimits::default());
+    assert_eq!(ws.read(&mut [0;1]).unwrap_err().kind(),io::ErrorKind::WouldBlock);
+    ws.receive_turn.as_mut().unwrap().deadline=Instant::now()-Duration::from_millis(1);
+    resume.store(true,Ordering::SeqCst);
+    assert!(ws.read(&mut [0;1]).is_err());
+    assert!(ws.failed);
+}
+
+#[test]
+fn invalid_request_targets_are_rejected_before_http_formatting() {
+    for path in ["", "tunnel", "/evil\r\nX: y", "/has space", "/#fragment", "/bad\\path", "/中文"] {
+        assert!(validate_path(path).is_err(),"{path:?}");
+    }
+    for path in ["/tunnel","/custom/ws","/ws?token=a%20b"] {assert!(validate_path(path).is_ok());}
 }

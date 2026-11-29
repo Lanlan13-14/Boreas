@@ -132,12 +132,23 @@ BOREAS_MTU=1360
 | `BOREAS_CONNECT` | Edge | Core 的真实底层 IPv4 + 端口，不是隧道 IP |
 | `BOREAS_TLS_NAME` | Edge | 与 Core 的 `outer.pem` 中 DNS SAN 匹配；不带端口 |
 | `BOREAS_WS_HOST` | Edge | WebSocket HTTP Host；省略时使用 `BOREAS_TLS_NAME` |
+| `BOREAS_WS_PATH` | 两端可选 | WSS 路径，默认 `/tunnel`；两端须完全一致（含查询串），CDN 必须原样转发；不接受空格、片段或反斜杠 |
+| `BOREAS_WS_KEEPALIVE_SECONDS` | 两端可选 | 空闲发送 WS Ping 的间隔，默认 `125` 秒；整数 `1..86400`；`direct` 不发送 WS 帧 |
 | `BOREAS_TUN_NAME` | 可选 | 默认 `btun0`；不要提前手工创建同名接口 |
 | `BOREAS_MTU` | 可选 | 默认 `1360`；启动脚本接受 `1280..1400` |
 
 `wss` 要求 Core 的材料目录含 `outer.pem` 和对应 `outer.key`。私有 CA 时，Edge 材料中含 `outer-ca.pem`；公共 CA 时使用系统 OpenSSL 信任根。`direct` 不使用外层 TLS/WebSocket，但仍有 Boreas 自身的认证和加密，不能经过 CDN。
 
-当前启动脚本固定使用 WebSocket 路径 `/tunnel`，没有单独的 `BOREAS_WS_PATH` 配置。CDN 或反向代理必须放行该路径。
+WSS 路径和保活同时支持 `daemon serve` / `daemon connect` 的 `--ws-path`、`--ws-keepalive-seconds`。例如两端在 `boreas.env` 写入：
+
+```ini
+BOREAS_WS_PATH=/my-service/ws
+BOREAS_WS_KEEPALIVE_SECONDS=125
+```
+
+Core 按完整请求路径精确匹配；旧版忽略路径的行为不再保留。路径不是凭证，不替代节点认证、证书校验或防火墙。WS Ping/Pong 只保活外层，不改端到端数据，也不跳过状态/策略过期与吊销检查。网络代理的空闲限制若小于或接近 125 秒，应配置更短周期（例如 30 秒）；本默认值不保证适配所有 CDN 超时。
+
+未认证 TLS、WS 或 hop 握手失败只丢弃该连接；单路 Core 最多并发处理 4 条有截止时间的握手，拒绝日志限速，已有资源上限继续生效。本地故障和认证后的协议/策略错误仍 fail-closed；这不是无限连接洪泛防护。
 
 静态构建若找不到系统 CA，且 `/etc/ssl/certs/ca-certificates.crt` 确实存在，可在 `boreas.env` 加：
 
