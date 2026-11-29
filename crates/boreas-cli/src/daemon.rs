@@ -2695,6 +2695,7 @@ mod linux_daemon {
                 sources,
                 mat_dir: &mat_dir,
                 transport,
+                ws_keepalive,
                 status_path: &status_path,
                 policy_window,
                 store: status_store,
