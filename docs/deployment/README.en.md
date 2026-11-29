@@ -4,7 +4,7 @@
 
 This guide has one goal: **let Core and Edge reach each other using `10.20.1.1` and `10.20.1.2`.** You do not need to understand TLS, PKI, TUN, or Rust up front; each term is explained briefly where you first use it.
 
-- Version: **`v0.1.0-pre.8` on x86-64 Linux**, using the same binary on both hosts.
+- Version: **`v0.1.0-pre.9` on x86-64 Linux**, using the same binary on both hosts.
 - Main path: private certificate + WSS, no CDN, no domain purchase required.
 - Service manager: systemd. Do not mix this with manual commands from older `pre.3`.
 - Boreas is a development preview. Use rebuildable test hosts and keep out-of-band console access, not a production machine.
@@ -67,14 +67,14 @@ umask 077
 mkdir -p /root/boreas-download
 cd /root/boreas-download
 
-BASE=https://github.com/Lanlan13-14/Boreas/releases/download/v0.1.0-pre.8
+BASE=https://github.com/Lanlan13-14/Boreas/releases/download/v0.1.0-pre.9
 BIN=boreas-linux-x86_64-musl-pq768
 curl -fLO "$BASE/$BIN"
-curl -fLO "$BASE/SHA256SUMS-0.1.0-pre.8"
-curl -fLO "$BASE/boreas-0.1.0-pre.8-source.tar.gz"
+curl -fLO "$BASE/SHA256SUMS-0.1.0-pre.9"
+curl -fLO "$BASE/boreas-0.1.0-pre.9-source.tar.gz"
 # Verify only the two downloaded files so missing unrelated assets do not fail the check
 grep -E '  (boreas-linux-x86_64-musl-pq768|boreas-0\.1\.0-pre\.8-source\.tar\.gz)$' \
-  SHA256SUMS-0.1.0-pre.8 | sha256sum -c -
+  SHA256SUMS-0.1.0-pre.9 | sha256sum -c -
 install -m 0755 "$BIN" /usr/local/bin/boreas
 boreas doctor
 ```
@@ -286,13 +286,13 @@ Passing `config-check` only checks syntax and required fields; actual identity m
 
 ## 4. Unpack the Install Scripts (Run on Both Core and Edge)
 
-The install scripts must match the `pre.8` release. Do not mix scripts from older tags or other branches.
+The install scripts must match the `pre.9` release. Do not mix scripts from older tags or other branches.
 
 ```sh
 cd /root
-cp /root/boreas-download/boreas-0.1.0-pre.8-source.tar.gz ./
-tar -xzf boreas-0.1.0-pre.8-source.tar.gz
-cd boreas-0.1.0-pre.8
+cp /root/boreas-download/boreas-0.1.0-pre.9-source.tar.gz ./
+tar -xzf boreas-0.1.0-pre.9-source.tar.gz
+cd boreas-0.1.0-pre.9
 ```
 
 Run the installation commands below from this directory.
@@ -307,7 +307,7 @@ NET_ID=REPLACE_WITH_YOUR_NET_ID
 
 STAGE=/root/boreas-stage
 DIGEST=$(sha256sum "$STAGE/boreas" | cut -d' ' -f1)
-RELEASE_ID=pre8-first-install
+RELEASE_ID=pre9-first-install
 
 install_boreas() {
   sh tools/deploy/one-click.sh \
@@ -326,7 +326,7 @@ cat /opt/boreas/active
 boreas doctor
 ```
 
-`/opt/boreas/active` should print `pre8-first-install`. This installs the development root systemd unit without starting it yet.
+`/opt/boreas/active` should print `pre9-first-install`. This installs the development root systemd unit without starting it yet.
 
 ## 6. Configure Role and Connection Settings (`boreas.env`)
 
@@ -501,7 +501,7 @@ For long-term operation, keep `ca/` offline rather than letting automated cron j
 
 The guide issues 365-day node identities and a 365-day CA. Read [Policy and State](POLICY-STATE.md) before changing root keys, network policy, or downgrading versions.
 
-Reusing the same `RELEASE_ID` only works if every input byte is identical. When changing binaries, config, policy, or materials, pick a new ID such as `pre8-second-install`, re-run `--dry-run`, `--apply`, restart, and re-verify.
+Reusing the same `RELEASE_ID` only works if every input byte is identical. When changing binaries, config, policy, or materials, pick a new ID such as `pre9-second-install`, re-run `--dry-run`, `--apply`, restart, and re-verify.
 
 ### Restarting, stopping, and cleanup
 

@@ -15,7 +15,7 @@ Your computer / server (Edge)                    Public server (Core)
 10.20.1.2 ───── encrypted tunnel ─────> public IP:8443 ───── 10.20.1.1
 ```
 
-**New to Boreas? Start with [Connect two Linux hosts](docs/deployment/README.en.md).** The guide uses `v0.1.0-pre.8` and goes from downloading the program to a successful two-way `ping`.
+**New to Boreas? Start with [Connect two Linux hosts](docs/deployment/README.en.md).** The guide uses `v0.1.0-pre.9` and goes from downloading the program to a successful two-way `ping`.
 
 ## What you need
 
@@ -47,25 +47,26 @@ By default, only the two hosts' tunnel IPs are connected. Boreas **does not take
 
 Both modes use Boreas's own authentication and encryption. **It is not WireGuard, does not interoperate with WireGuard clients, and has not had an independent security audit.** This is a development preview. Test on rebuildable hosts while keeping out-of-band console access.
 
-## Measured performance (`v0.1.0-pre.8`)
+## Measured performance (`v0.1.0-pre.9`)
 
-Below are real-world numbers measured on 2026-11-28 across two **1 vCPU** Linode instances running `v0.1.0-pre.8` (`e3404e4`):
+Below are real-world numbers measured on 2026-11-29 across two fresh **1 vCPU** Linode instances running `v0.1.0-pre.9` (`99e23b1`):
 
-- **Testbed**: Core in Tokyo, Edge in Singapore; AMD EPYC 7713 (1 vCPU / 967 MiB RAM), Debian 13 (kernel 6.12), MTU `1360`, `pq768` + `e2e-required`, with BBR + `fq` and 32 MiB TCP buffer tuning.
+- **Testbed**: Core in Tokyo, Edge in Singapore; AMD EPYC 7713 (1 vCPU / 967 MiB RAM), Debian 13 (kernel `6.12.118+deb13-amd64`), MTU `1360`, `pq768` + `e2e-required`, with BBR + `fq` and 32 MiB TCP buffer tuning.
 - **Method**: 4-packet `ping` in each direction; single-stream 5-second `iperf3` per direction (throughput below is receiver-side); CPU is average single-core utilization across the bidirectional test window.
 
 | Path | Mean RTT (Core→Edge / Edge→Core) | Edge → Core throughput | Core → Edge throughput | Avg Boreas CPU (Core / Edge) |
 | --- | --- | ---: | ---: | ---: |
-| Public internet baseline (no tunnel) | 67.9 / 67.8 ms | 1068.8 Mbps | 1086.1 Mbps | — |
-| **Direct WSS (`wss`)** | 67.6 / 67.6 ms | **370.5 Mbps** | **424.2 Mbps** | 52.3% / 66.5% |
-| **Cloudflare CDN/WSS (`wss`)** | 78.5 / 77.3 ms | **402.0 Mbps** | **405.9 Mbps** | 42.6% / 65.0% |
-| **Direct TCP (`direct`)** | 67.1 / 67.3 ms | **515.1 Mbps** | **164.2 Mbps** | 49.9% / 38.0% |
+| Public internet baseline (no tunnel) | 67.0 / 66.6 ms | 1060.8 Mbps | 1081.4 Mbps | — |
+| **Direct WSS (`wss`)** | 67.8 / 67.8 ms | **178.3 Mbps** | **143.4 Mbps** | 21.8% / 38.1% |
+| **Cloudflare CDN/WSS (`wss`)** | 77.9 / 78.5 ms | **296.9 Mbps** | **309.3 Mbps** | 27.8% / 68.0% |
+| **Direct TCP (`direct`)** | 68.2 / 67.9 ms | **518.8 Mbps** | **486.0 Mbps** | 37.7% / 57.8% |
 
 **What these numbers mean:**
 
-- **Minimal latency overhead**: Direct WSS and `direct` add virtually no latency over the public path; routing through Cloudflare CDN adds ~`9–11 ms` of relay RTT.
-- **~400 Mbps on a 1 vCPU VM**: Even with `pq768` post-quantum end-to-end encryption and WSS enabled, a 1 vCPU node sustains `370–424 Mbps` directly and `402–406 Mbps` via Cloudflare CDN.
-- **Bottlenecks and caveats**: Encryption plus userspace TUN forwarding is CPU-bound—at 400+ Mbps, the Boreas process averages `43%–67%` of a single vCPU (peaking near saturation). In this 5-second run, `direct` showed asymmetric `Core → Edge` throughput (`164.2 Mbps`, with 16,499 TCP retransmits). Results depend on CPU speed, core count, network paths, and stream concurrency, and are not a bandwidth guarantee.
+- **Minimal latency overhead**: Direct WSS and `direct` add only ~1 ms over the public path; routing through Cloudflare CDN adds ~`11–12 ms` of relay RTT.
+- **Most balanced throughput in `direct` mode**: `direct` (TCP without an outer TLS/WebSocket layer) reaches `518.8 / 486.0 Mbps` on one vCPU (about 45%–49% of the public baseline). The CDN/WSS path also sustains ~`297–309 Mbps` in both directions.
+- **Idle CDN/WSS disconnects fixed**: `pre9` adds `--ws-keepalive-seconds` (default `BOREAS_WS_KEEPALIVE_SECONDS=125`). After an idle window of **175 seconds** on CDN/WSS (past the previous ~127 s proxy idle cutoff), both ends still reported `daemon_connected=true` with no `UnexpectedEof` in the logs, and bidirectional `ping` remained healthy.
+- **Bottlenecks and caveats**: Encryption plus userspace TUN forwarding is CPU-bound; on one vCPU the Boreas process peaks near saturation under high throughput. In this 5-second window, direct WSS was slower than both `direct` and CDN/WSS, with a brief system-CPU spike on the Core (consistent with GSO path differences). Results depend on CPU speed, core count, network paths, CDN routing, and stream concurrency, and are not a bandwidth guarantee.
 
 ## Everyday commands
 

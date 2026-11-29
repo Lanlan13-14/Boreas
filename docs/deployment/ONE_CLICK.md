@@ -15,7 +15,7 @@
 
 它**不会**下载二进制、编译、签发证书、开放防火墙或自动启动服务。名字里的“一键”不代表“一台机器跑完就能组网”。它也不是 `curl | sh` 安装器。
 
-本页适用于与脚本同一源码修订的开发构建。主教程使用 `v0.1.0-pre.8`；不要混用 `pre.3` 的旧命令。需要签名发布清单、非特权运行和就绪失败回退时，使用[离线双签服务](VERIFIED-SERVICE.md)，不要在同一主机混装两套服务。
+本页适用于与脚本同一源码修订的开发构建。主教程使用 `v0.1.0-pre.9`；不要混用 `pre.3` 的旧命令。需要签名发布清单、非特权运行和就绪失败回退时，使用[离线双签服务](VERIFIED-SERVICE.md)，不要在同一主机混装两套服务。
 
 ## 输入文件
 
@@ -53,7 +53,7 @@ boreas config-check /root/boreas-stage/node.toml
 STAGE=/root/boreas-stage
 NET_ID=你的32位网络ID
 DIGEST=$(sha256sum "$STAGE/boreas" | cut -d' ' -f1)
-RELEASE_ID=pre8-first-install
+RELEASE_ID=pre9-first-install
 
 install_boreas() {
   sudo sh tools/deploy/one-click.sh \
