@@ -4,7 +4,7 @@
 
 這份教學只做一件事：**讓 Core 和 Edge 能透過 `10.20.1.1`、`10.20.1.2` 互相存取。** 你不需要先懂 TLS、PKI、TUN 或 Rust；遇到這些名詞時，會說明它在這裡是做什麼的。
 
-- 適用版本：**`v0.1.0-pre.8` x86-64 Linux**，兩台機器使用同一個二進位檔。
+- 適用版本：**`v0.1.0-pre.9` x86-64 Linux**，兩台機器使用同一個二進位檔。
 - 主流程：私有憑證 + WSS，不經過 CDN，不需要購買網域名稱。
 - 管理方式：systemd。不要和舊版 `pre.3` 的手動命令混用。
 - 專案仍是開發預覽。請用可重裝的測試機，保留雲端主控台等帶外管理入口；不要先拿正式伺服器試驗。
@@ -67,14 +67,14 @@ umask 077
 mkdir -p /root/boreas-download
 cd /root/boreas-download
 
-BASE=https://github.com/Lanlan13-14/Boreas/releases/download/v0.1.0-pre.8
+BASE=https://github.com/Lanlan13-14/Boreas/releases/download/v0.1.0-pre.9
 BIN=boreas-linux-x86_64-musl-pq768
 curl -fLO "$BASE/$BIN"
-curl -fLO "$BASE/SHA256SUMS-0.1.0-pre.8"
-curl -fLO "$BASE/boreas-0.1.0-pre.8-source.tar.gz"
+curl -fLO "$BASE/SHA256SUMS-0.1.0-pre.9"
+curl -fLO "$BASE/boreas-0.1.0-pre.9-source.tar.gz"
 # 只校驗本教學下載的兩個檔案，不因清單裡其他未下載檔案而報錯
 grep -E '  (boreas-linux-x86_64-musl-pq768|boreas-0\.1\.0-pre\.8-source\.tar\.gz)$' \
-  SHA256SUMS-0.1.0-pre.8 | sha256sum -c -
+  SHA256SUMS-0.1.0-pre.9 | sha256sum -c -
 install -m 0755 "$BIN" /usr/local/bin/boreas
 boreas doctor
 ```
@@ -286,19 +286,19 @@ find /root/boreas-stage -type f -exec chmod 0600 {} \;
 
 ## 4. 取得安裝腳本（Core 和 Edge 都執行）
 
-安裝腳本必須和二進位檔來自同一個 `pre.8` 提交。不要從其他分支或舊標籤拿腳本混用。
+安裝腳本必須和二進位檔來自同一個 `pre.9` 提交。不要從其他分支或舊標籤拿腳本混用。
 
 ```sh
 cd /root
-cp /root/boreas-download/boreas-0.1.0-pre.8-source.tar.gz ./
+cp /root/boreas-download/boreas-0.1.0-pre.9-source.tar.gz ./
 ```
 
 第 1 步已校驗過二進位檔和原始碼封存檔；如果檔案沒有變化，可以直接解壓：
 
 ```sh
 cd /root
-tar -xzf boreas-0.1.0-pre.8-source.tar.gz
-cd boreas-0.1.0-pre.8
+tar -xzf boreas-0.1.0-pre.9-source.tar.gz
+cd boreas-0.1.0-pre.9
 ```
 
 後續安裝命令都在這個原始碼目錄執行。
@@ -315,7 +315,7 @@ NET_ID=你的網路ID
 
 STAGE=/root/boreas-stage
 DIGEST=$(sha256sum "$STAGE/boreas" | cut -d' ' -f1)
-RELEASE_ID=pre8-first-install
+RELEASE_ID=pre9-first-install
 
 install_boreas() {
   sh tools/deploy/one-click.sh \
@@ -334,7 +334,7 @@ cat /opt/boreas/active
 boreas doctor
 ```
 
-`/opt/boreas/active` 應輸出 `pre8-first-install`。此命令會安裝 systemd 服務，但暫不啟動。它使用的是倉庫現有的 root 開發服務範本，只適合預覽測試。
+`/opt/boreas/active` 應輸出 `pre9-first-install`。此命令會安裝 systemd 服務，但暫不啟動。它使用的是倉庫現有的 root 開發服務範本，只適合預覽測試。
 
 ## 6. 告訴程式本機是 Core 還是 Edge
 
@@ -458,7 +458,7 @@ boreas ctl status --socket /opt/boreas/state/control.sock
 | 你看到的情況 | 先做什麼 |
 | --- | --- |
 | `config-check` 報錯 | 檢查 `net_id` 是否為同一個 32 位十六進位值；Core/Edge 的 `role`、`vip_octet`、`node_id` 是否與上表一致 |
-| 安裝器說摘要不符 | 重新下載 pre.8 二進位檔；確認 `boreas` 來自 `boreas-linux-x86_64-musl-pq768`，不是基礎 CLI 壓縮檔 |
+| 安裝器說摘要不符 | 重新下載 pre.9 二進位檔；確認 `boreas` 來自 `boreas-linux-x86_64-musl-pq768`，不是基礎 CLI 壓縮檔 |
 | 安裝器說路徑或權限不安全 | 不要 `chmod -R 777`。確認 `/root/boreas-stage` 為 root 所有、目錄 `0700`、檔案 `0600`，且沒有軟連結 |
 | Core 沒監聽 8443 | 看 Core 日誌；檢查 `BOREAS_LISTEN=0.0.0.0:8443`，並確認連接埠沒有被其他程式佔用 |
 | Edge 連線逾時 | 查 Core 雲端安全群組和防火牆是否允許 TCP 8443；檢查 Edge 的 `BOREAS_CONNECT` 是否填了 Core 的真實公網 IP |
@@ -509,7 +509,7 @@ boreas ctl status --socket /opt/boreas/state/control.sock
 
 本教學簽發的節點身分效期是 365 天，CA 也是 365 天。到期前需要按變更流程續簽；涉及根金鑰、網路策略或版本切換時，先讀[策略與狀態說明](POLICY-STATE.md)，不要直接覆蓋舊材料。
 
-同一個安裝 `RELEASE_ID` 只接受完全相同的輸入。修改二進位檔、設定、策略或材料後重新安裝時，使用新的 ID，例如 `pre8-second-install`，並重做預演和雙向驗收。
+同一個安裝 `RELEASE_ID` 只接受完全相同的輸入。修改二進位檔、設定、策略或材料後重新安裝時，使用新的 ID，例如 `pre9-second-install`，並重做預演和雙向驗收。
 
 ### 重啟、停止、解除安裝前該知道的事
 

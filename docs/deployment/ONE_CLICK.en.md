@@ -15,7 +15,7 @@
 
 It **does not** download binaries, compile code, issue certificates, open firewall ports, or start the service. It is not a `curl | sh` installer and does not set up two hosts from a single command.
 
-This page matches the source revision of the scripts. The main guide uses `v0.1.0-pre.8`; do not mix old `pre.3` commands. When you need signed release manifests, unprivileged execution, and readiness rollback, use the [offline dual-signed service](VERIFIED-SERVICE.md) instead, and do not mix both service types on one host.
+This page matches the source revision of the scripts. The main guide uses `v0.1.0-pre.9`; do not mix old `pre.3` commands. When you need signed release manifests, unprivileged execution, and readiness rollback, use the [offline dual-signed service](VERIFIED-SERVICE.md) instead, and do not mix both service types on one host.
 
 ## Input files
 
@@ -53,7 +53,7 @@ Run from the source directory of the **exact matching release**. Replace `NET_ID
 STAGE=/root/boreas-stage
 NET_ID=REPLACE_WITH_YOUR_32_HEX_NET_ID
 DIGEST=$(sha256sum "$STAGE/boreas" | cut -d' ' -f1)
-RELEASE_ID=pre8-first-install
+RELEASE_ID=pre9-first-install
 
 install_boreas() {
   sudo sh tools/deploy/one-click.sh \
