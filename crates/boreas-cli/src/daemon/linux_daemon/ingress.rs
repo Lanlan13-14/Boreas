@@ -31,6 +31,10 @@ fn peer_rejection(error: &TunnelError) -> bool {
             | std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::BrokenPipe
             | std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
             | std::io::ErrorKind::InvalidData | std::io::ErrorKind::NotConnected),
+        TunnelError::Ws(boreas_tunnel::ws::WsError::Entropy | boreas_tunnel::ws::WsError::Poisoned) => false,
+        TunnelError::InnerTls(reason) => matches!(*reason,
+            "outer accept" | "outer accept reset" | "outer tls timeout" | "pq-wg handshake"),
+        TunnelError::Policy(_) => false,
         _ => true,
     }
 }
@@ -45,12 +49,19 @@ pub(super) fn accept_peer(
     until: Option<Instant>,
     mut gate: impl FnMut() -> Result<Instant, String>,
 ) -> Result<(AcceptedSession, i32), String> {
+    policy.validate().map_err(|e|format!("daemon serve: invalid local session policy: {e}"))?;
     let mut pending: Vec<Pending> = Vec::new();
     let mut last_log = Instant::now();
+    let mut next_gate=Instant::now();
+    let mut policy_deadline=Instant::now();
     let mut rejected = 0u64;
     loop {
-        // Recheck signed authority even under a continuous connection flood.
-        let policy_deadline = gate()?;
+        // Keep the existing bounded status cadence under a continuous flood;
+        // never re-read/verify signed authority 100 times per idle second.
+        if Instant::now()>=next_gate {
+            policy_deadline=gate()?;
+            next_gate=Instant::now()+STATUS_RECHECK_INTERVAL;
+        }
         if until.is_some_and(|deadline| Instant::now() >= deadline) {
             return Err("daemon serve: timed out waiting for peer connection".into());
         }

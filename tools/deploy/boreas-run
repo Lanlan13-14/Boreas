@@ -56,12 +56,12 @@ esac
 LC_ALL=C
 export LC_ALL
 case "$BOREAS_WS_PATH" in
-  *[!\!-~]*|*'#'*|*'\'*) die 'invalid BOREAS_WS_PATH' ;;
+  *[!\!-~]*|*'#'*|*\\*) die 'invalid BOREAS_WS_PATH' ;;
 esac
 case "$BOREAS_WS_KEEPALIVE_SECONDS" in
   ''|0*|*[!0-9]*) die 'BOREAS_WS_KEEPALIVE_SECONDS must be 1..86400' ;;
 esac
-[ "${#BOREAS_WS_KEEPALIVE_SECONDS}" -le 5 ] &&
+[ "${#BOREAS_WS_KEEPALIVE_SECONDS}" -le 5 ] || die 'BOREAS_WS_KEEPALIVE_SECONDS must be 1..86400'
 [ "$BOREAS_WS_KEEPALIVE_SECONDS" -le 86400 ] || die 'BOREAS_WS_KEEPALIVE_SECONDS must be 1..86400'
 BOREAS_TRANSPORT=${BOREAS_TRANSPORT:-wss}
 case "$BOREAS_TRANSPORT" in
