@@ -105,6 +105,7 @@ pub(super) struct Run<'a> {
     pub(super) sources: &'a Sources,
     pub(super) mat_dir: &'a Path,
     pub(super) transport: crate::node::OuterTransport,
+    pub(super) ws_keepalive: boreas_tunnel::ws::WsKeepaliveInterval,
     pub(super) status_path: &'a Path,
     pub(super) policy_window: PolicyWindow,
     pub(super) store: Arc<Mutex<StatusStore>>,
@@ -169,10 +170,12 @@ pub(super) fn run(run: Run<'_>) -> Result<(), String> {
         run.extractor.clone(),
     )
     .map_err(|_| "daemon: private DNS pq-wg inner connector setup failed".to_string())?;
-    let client = run.transport.link_client(run.mat_dir, Box::new(inner))?;
-    // Replica paths retain their separate admission and fail-closed checks.
+    let client = run.transport.link_client(run.mat_dir, Box::new(inner))?
+        .with_ws_keepalive(run.ws_keepalive);
+    // One active replica at a time; account for read-ahead and all nested
+    // transport queues. Credits are released before selecting the next source.
     let buffer_admission = boreas_tunnel::resource::Admission::new(boreas_tunnel::resource::Limits {
-        handshakes_global: 0, authenticated_global: 0, authenticated_per_peer: 0, bytes_global: 0,
+        handshakes_global: 0, authenticated_global: 0, authenticated_per_peer: 0, bytes_global: 256 * 1024,
     });
     let mut ordinal = 0;
     let mut packets_before = 0u64;

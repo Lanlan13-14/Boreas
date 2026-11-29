@@ -605,6 +605,199 @@ fn wss_without_imported_ca_uses_default_roots_and_rejects_bad_names() {
     }
 }
 
+/// Real outer TLS/RFC6455 scanners must not kill or monopolize the listener.
+/// The virtual TUN then stays empty through several one-second keepalives.
+#[test]
+fn real_wss_scanners_custom_path_and_idle_keepalive() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode, SslVersion};
+
+    // Unlike a bare Child, this also reaps both daemons if an assertion fails.
+    struct ChildGuard(Option<std::process::Child>);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(child) = &mut self.0 {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    for (path, wrong_path) in [
+        ("/tunnel", "/custom/ws?x=1"),
+        ("/custom/ws?x=1", "/tunnel"),
+    ] {
+        let pair = Pair::provision("wss-scanners-idle");
+        let core_state = pair.new_state("core");
+        let edge_state = pair.new_state("edge");
+        pair.long_lived_status(&pair.core_mat);
+        pair.long_lived_status(&pair.edge_mat);
+        let listen = format!("127.0.0.1:{}", free_port());
+        let address = listen.parse().unwrap();
+        let core_cfg = pair.root.0.join("core.toml");
+        let edge_cfg = pair.root.0.join("edge.toml");
+        write_config(&core_cfg, "core", 1, 1, &pair.core_mat, &core_state, &listen);
+        write_config(&edge_cfg, "edge", 2, 2, &pair.edge_mat, &edge_state, &listen);
+        let core_socket = core_state.join("control.sock");
+        let edge_socket = edge_state.join("control.sock");
+
+        // Keep these options on both roles: the existing spawn helpers do not
+        // expose WS path/keepalive overrides. The signed policy gates are real.
+        let spawn = |mode: &str, config: &Path, material: &Path, state: &Path, seconds: &str| {
+            let mut command = Command::new(bin());
+            command.args([
+                "daemon", mode,
+                "--transport", "wss",
+                "--config", config.to_str().unwrap(),
+                "--material-dir", material.to_str().unwrap(),
+                "--status-state-file", state.join("status.state").to_str().unwrap(),
+                "--status-state-owner-uid", &owner_uid(state),
+                "--ws-path", path,
+                "--ws-keepalive-seconds", "1",
+                "--virtual-tun",
+                "--max-seconds", seconds,
+            ]);
+            if mode == "serve" {
+                command.args(["--listen", &listen]);
+            } else {
+                command.args(["--tls-name", "wss.boreas.test"]);
+            }
+            ChildGuard(Some(command.args(policy_args(state))
+                .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()))
+        };
+        let mut core = spawn("serve", &core_cfg, &pair.core_mat, &core_state, "18");
+        let core_pid = core.0.as_ref().unwrap().id();
+        assert!(wait_for_status(&core_socket, "\"status_fresh\":true", Duration::from_secs(10)));
+
+        // control.sock is published before TCP bind. Retry only the first
+        // scanner's connection, without creating extra silent readiness peers.
+        let ready_until = Instant::now() + Duration::from_secs(10);
+        let mut junk = loop {
+            match TcpStream::connect_timeout(&address, Duration::from_millis(200)) {
+                Ok(tcp) => break tcp,
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+                    assert!(Instant::now() < ready_until, "WSS listener never bound: {path}");
+                    assert!(core.0.as_mut().unwrap().try_wait().unwrap().is_none());
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(error) => panic!("scanner TCP connect failed: {error}"),
+            }
+        };
+        junk.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+        junk.write_all(b"GET / HTTP/1.1\r\nHost: plaintext-scanner\r\n\r\n").unwrap();
+        drop(junk);
+
+        // Verify the issued outer certificate AND its SAN. Do not disable
+        // verification or use the overlay identity roots as web-PKI roots.
+        let mut builder = SslConnector::builder(SslMethod::tls_client()).unwrap();
+        builder.set_min_proto_version(Some(SslVersion::TLS1_3)).unwrap();
+        builder.set_max_proto_version(Some(SslVersion::TLS1_3)).unwrap();
+        builder.set_verify(SslVerifyMode::PEER);
+        builder.set_ca_file(pair.ca_dir.join("outer-ca.pem")).unwrap();
+        let connector = builder.build();
+        let tcp = || {
+            let stream = TcpStream::connect_timeout(&address, Duration::from_secs(3)).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            stream.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+            stream
+        };
+        for (target, version) in [
+            (path, "12"),             // Correct path, malformed WS version.
+            (wrong_path, "13"),       // Default/custom path crossed both ways.
+            ("/custom/ws?x=2", "13"), // Query bytes are part of the exact path.
+        ] {
+            let mut tls = connector.connect("wss.boreas.test", tcp()).unwrap();
+            let request = format!(
+                "GET {target} HTTP/1.1\r\nHost: wss.boreas.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: {version}\r\n\r\n"
+            );
+            tls.write_all(request.as_bytes()).unwrap();
+            // A rejected upgrade closes/resets, never 101 or a stalled read.
+            // OpenSSL may report a missing close_notify as ErrorKind::Other.
+            let mut response = [0; 1];
+            match tls.read(&mut response) {
+                Ok(0) => {}
+                Err(error) => assert!(matches!(error.kind(),
+                    std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::Other), "scanner rejection stalled: {error}"),
+                Ok(_) => panic!("invalid upgrade was not closed: path={path}, target={target}, version={version}"),
+            }
+            assert_eq!(core.0.as_ref().unwrap().id(), core_pid);
+            assert!(core.0.as_mut().unwrap().try_wait().unwrap().is_none(), "scanner killed Core");
+            let status = ctl_status(&core_socket).expect("Core status after scanner");
+            assert!(status.contains("\"daemon_connected\":false"), "scanner authenticated: {status}");
+            assert!(status.contains("\"status_fresh\":true"), "scanner changed authority: {status}");
+        }
+
+        // Hold a TCP peer with no TLS bytes open while the genuine Edge dials.
+        // Allow it to enter the accept queue first, then require both business
+        // endpoints before the daemon's 15-second ingress handshake deadline.
+        let silent = tcp();
+        let silent_started = Instant::now();
+        thread::sleep(Duration::from_millis(100));
+        let mut edge = spawn("connect", &edge_cfg, &pair.edge_mat, &edge_state, "12");
+        let edge_pid = edge.0.as_ref().unwrap().id();
+        let connected_until = silent_started + Duration::from_secs(10);
+        for socket in [&edge_socket, &core_socket] {
+            assert!(wait_for_status(socket, "\"daemon_connected\":true",
+                connected_until.saturating_duration_since(Instant::now())),
+                "silent TLS peer blocked legitimate Edge: {path}");
+        }
+        assert!(silent_started.elapsed() < Duration::from_secs(15),
+            "Edge only connected after silent ingress could time out");
+
+        // Eight seconds exercises multiple keepalives, not the default 30s WS
+        // message deadline; longer idle/deadline semantics have mock coverage.
+        // Poll throughout, rather than sleeping once and accepting a reconnect.
+        let idle_until = Instant::now() + Duration::from_secs(8);
+        loop {
+            for (role, child, pid, socket) in [
+                ("Core", &mut core, core_pid, &core_socket),
+                ("Edge", &mut edge, edge_pid, &edge_socket),
+            ] {
+                let process = child.0.as_mut().unwrap();
+                assert_eq!(process.id(), pid);
+                assert!(process.try_wait().unwrap().is_none(), "{role} exited during idle: {path}");
+                let live = ctl_status(socket).expect("live status throughout WSS idle");
+                assert!(live.contains("\"daemon_connected\":true"), "{role} lost idle circuit: {live}");
+                assert!(live.contains("\"status_fresh\":true"), "{role} lost authority: {live}");
+                assert_eq!(u64_field(&live, "path_epoch"), Some(1), "idle circuit replaced: {live}");
+                assert_eq!(u64_field(&live, "failover_events"), Some(0), "idle failover: {live}");
+                for counter in ["tx_packets", "rx_packets", "tx_bytes", "rx_bytes"] {
+                    assert_eq!(u64_field(&live, counter), Some(0), "virtual TUN not idle: {live}");
+                }
+            }
+            if Instant::now() >= idle_until {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        drop(silent);
+
+        // Normal teardown must be the configured business budget and an
+        // authenticated graceful close, never a kill or a handshake timeout.
+        let stop_until = Instant::now() + Duration::from_secs(12);
+        for (role, child) in [("Edge", &mut edge), ("Core", &mut core)] {
+            while child.0.as_mut().unwrap().try_wait().unwrap().is_none() {
+                assert!(Instant::now() < stop_until, "{role} missed graceful budget stop: {path}");
+                thread::sleep(Duration::from_millis(25));
+            }
+            let output = child.0.take().unwrap().wait_with_output().unwrap();
+            assert!(output.status.success(), "{role} failed: {}", String::from_utf8_lossy(&output.stderr));
+            let summary = String::from_utf8_lossy(&output.stdout);
+            let budget_stop = summary.contains("\"stop_reason\":\"max_seconds_reached\"");
+            assert!(budget_stop || (role == "Core"
+                && summary.contains("\"stop_reason\":\"peer_closed_cleanly\"")),
+                "unexpected {role} stop: {summary}");
+            for counter in ["tx_packets", "rx_packets", "tx_bytes", "rx_bytes"] {
+                assert_eq!(u64_field(&summary, counter), Some(0), "business traffic during idle: {summary}");
+            }
+        }
+    }
+}
+
 #[test]
 fn same_core_standby_path_takes_over_after_the_primary_ingress_dies() {
     exercise_standby("direct");
