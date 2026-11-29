@@ -667,7 +667,7 @@ fn real_wss_scanners_custom_path_and_idle_keepalive() {
             ChildGuard(Some(command.args(policy_args(state))
                 .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()))
         };
-        let mut core = spawn("serve", &core_cfg, &pair.core_mat, &core_state, "14");
+        let mut core = spawn("serve", &core_cfg, &pair.core_mat, &core_state, "18");
         let core_pid = core.0.as_ref().unwrap().id();
         assert!(wait_for_status(&core_socket, "\"status_fresh\":true", Duration::from_secs(10)));
 

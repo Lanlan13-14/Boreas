@@ -409,6 +409,7 @@ pub struct EstablishedSession {
 }
 
 impl EstablishedSession {
+    #[cfg(feature = "openssl-inner-tls")]
     pub(crate) fn begin_circuit_handshake(&mut self) {
         // A warm standby has already switched every transport layer to queued
         // I/O. Retain those buffers, but present bounded blocking semantics to
