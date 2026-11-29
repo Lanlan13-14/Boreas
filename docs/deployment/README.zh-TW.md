@@ -1,69 +1,130 @@
-# Boreas 部署指南：從材料準備到雙機互通
+# 兩台 Linux 主機互連：從零開始
 
-[简体中文](README.zh-TW.md) · 繁體中文 · [English](README.en.md)
+[简体中文](README.md) · 繁體中文 · [English](README.en.md)
 
-本指南協助你建立一條僅連接兩個 IPv4 VIP 的 Linux 通道。建議在兩台可隨時重建的主機上演練，並全程保留 SSH 與雲端主控台等旁路管理入口。驗收成功的標準不是「服務顯示執行中」，而是**兩端的通道路由正確、雙向 `ping` 成功，且收發封包計數持續增長**。
+這份教學只做一件事：**讓 Core 和 Edge 能透過 `10.20.1.1`、`10.20.1.2` 互相存取。** 你不需要先懂 TLS、PKI、TUN 或 Rust；遇到這些名詞時，會說明它在這裡是做什麼的。
 
-| 你手中的製品 | 應遵循的章節與路徑 |
-| --- | --- |
-| 可信的當前開發建置（Linux、`openssl-inner-tls`） | 依本頁順序完成 [準備 → 簽發 → 設定 → 安裝 → 互通](#workflow)。開發版 `daemon` 強制要求明確策略、網路根 pin 與持久水位，不可直接套用公開版的指令。 |
-| 公開發布的 `v0.1.0-pre.3` x86-64 pq768 二進位檔 | 請直接跳至 [公開預發布版本雙機演練](#public-pre3)。請勿使用當前 `install.sh` 的服務包裝器或離線雙簽服務。 |
-| 已獨立預先佈建軟體發布根與雙簽候選製品 | 共用下方的簽發與設定流程，安裝階段則改接 [離線簽章 systemd 服務](VERIFIED-SERVICE.md)，並與舊版 root 範本二選一。 |
-| 需要連通多個 Core 節點 | 請改用 [四 Core 拓撲教學](linux-core-mesh-topology.zh-TW.md)；該路徑具備獨立的 CLI、清單格式、材料命名與 TUN 所有權規則。 |
+- 適用版本：**`v0.1.0-pre.8` x86-64 Linux**，兩台機器使用同一個二進位檔。
+- 主流程：私有憑證 + WSS，不經過 CDN，不需要購買網域名稱。
+- 管理方式：systemd。不要和舊版 `pre.3` 的手動命令混用。
+- 專案仍是開發預覽。請用可重裝的測試機，保留雲端主控台等帶外管理入口；不要先拿正式伺服器試驗。
+
+> **完成標誌**：兩端狀態裡 `daemon_connected` 和 `status_fresh` 都為 `true`，而且雙向 `ping` 都成功。只看 `systemctl` 顯示 `active` 不算完成。
 
 <a id="workflow"></a>
 
-## 1. 準備環境與位址
+## 0. 先分清兩台機器和三個位址
 
-開始操作前，請先確認以下四項前置條件皆已滿足：
-
-- **離線簽發機**：準備一台經過預先驗證且可信、支援 pq768 PKI 的 Boreas 環境；維持工作目錄私有，並確保系統時間準確。製品下載或傳輸應與託管私鑰分離，切勿在離線簽發機上連網拉取未知程式。
-- **兩台 Linux 節點**：兩端必須採用同一來源修訂的製品並核對 CPU 架構。開發製品需與所使用的 `tools/deploy/` 來自相容修訂；可從 [建置工作流程](../../.github/workflows/rust-tls.yml) 對應的執行結果取得候選製品，切勿假設會有新的公開版本。若自行替換 OpenSSL 或 provider，原先的驗收結論將不再適用。
-- **底層網路**：Core 需接受來自 Edge 的 TCP `8443` 連線（請同步檢查雲端安全群組與主機防火牆）；Edge 僅需能主動外撥即可，本範例無須開放 UDP。本指南採用直連 WSS，不經過 CDN 或反向代理。請選用未被佔用的連接埠與 TUN 名稱，避開主機現有路由、管理網路與業務網路。
-- **系統工具**：兩端需具備完整的 `iproute2`、`ss`、`ping`；若使用安裝程式，還需具備 `readelf` 與 SHA-256 等工具。僅在選用對應服務路徑的主機上需要 systemd。預設部署不會修改主機全域 IPv6、DNS 或預設路由。
-
-| 項目 | Core | Edge |
+| 名稱 | 它是什麼 | 本教學的值 |
 | --- | --- | --- |
-| 底層位址 | 監聽 `0.0.0.0:8443`；範例可達位址 `203.0.113.10:8443` | 撥號至 Core 的真實可達位址，允許位於 NAT 後方 |
-| 外層 TLS 名稱 | `wss.example.net`（憑證 DNS SAN） | 驗證 `wss.example.net`；HTTP Host 可附帶 `:8443` |
-| `[node]` 槽位 | `home_core_id=1`、`vip_octet=1`、`node_id=1` | `home_core_id=1`、`vip_octet=2`、`node_id=2` |
-| 通道參數 | `btun0`、MTU 1360、`10.20.1.1/32` | `btun0`、MTU 1360、`10.20.1.2/32` |
+| Core | 有公網 IP、等待 Edge 接入的機器 | 隧道 IP：`10.20.1.1` |
+| Edge | 主動連接 Core 的機器，可以在 NAT 後面 | 隧道 IP：`10.20.1.2` |
+| Core 公網 IP | Edge 建立連線時存取的真實位址 | 範例：`203.0.113.10`，**必須替換** |
+| 隧道 IP | 連線建立後，兩台機器互訪使用的位址 | 就是上面的 `10.20.1.x` |
+| 憑證名稱 | Edge 用來核對 Core 憑證的名字 | 範例：`boreas.internal`，依教學簽發即可 |
 
-`203.0.113.10` 為文件保留位址，操作時必須替換為真實位址；使用裸 IP 撥號時，範例 DNS 名稱僅用於憑證驗證與 HTTP Host，無須設定公開 DNS 解析。永久 VIP 格式為 `10.20.<home_core_id>.<vip_octet>`，節點 ID 計算公式為 `((home_core_id - 1) << 8) | vip_octet`；撰寫設定檔時應以簽發材料為準，切勿自行挑選 VIP。
+本教學最終得到：
 
-在兩台節點上先執行唯讀環境檢查：
+```text
+Edge                                              Core
+10.20.1.2  ── 加密隧道 ──> 203.0.113.10:8443 ──> 10.20.1.1
+```
+
+一般上網流量不走這條隧道。Boreas 只添加到對端隧道 IP 的一條路由，不改預設路由或系統 DNS。
+
+### 開始前檢查
+
+**Core：**
+
+1. 在雲端平台安全群組和本機防火牆中，允許 Edge 存取 **TCP 8443**。不需要開放 UDP。
+2. 確認 SSH 不依賴 `10.20.1.0/24` 網段，避免和範例隧道位址衝突。
+
+**Core 和 Edge 都執行：**
 
 ```sh
 uname -m
 ls -l /dev/net/tun
-ip -4 addr show
-ip -4 route show
-ip -4 route get 203.0.113.10
-ss -ltn
+date -u
+systemctl --version | head -n 1
 ```
 
-最後兩項指令分別用於核實底層路由與監聽連接埠（在 Edge 上請將目標替換為 Core 的實際位址；Core 上也應確認自身的管理路由）。若系統缺少 `/dev/net/tun`，請先由管理員確認核心支援、裝置透傳與權限；支援模組載入的 Linux 可執行 `sudo modprobe tun`。請注意，容器擁有 UID 0 並不代表具備 TUN 或網路管理權限。使用 systemd 的主機可透過 `timedatectl status` 檢查時間同步狀態；離線簽發機也務必核對 UTC 時間。
+`uname -m` 應輸出 `x86_64`。如果 `/dev/net/tun` 不存在，可嘗試 `sudo modprobe tun`；容器/VPS 若仍沒有這個裝置，需要服務商開啟 TUN，繼續複製命令也解決不了。
+
+程式還需要 `curl`、`ip`、`ping`、`readelf`、`sha256sum`。Debian/Ubuntu 可安裝：
+
+```sh
+sudo apt-get update
+sudo apt-get install -y curl iproute2 iputils-ping binutils coreutils ca-certificates
+```
+
+## 1. 下載程式（Core 和 Edge 都執行）
+
+發布頁依 CPU 架構命名的 `tar.gz` 是基礎 CLI 套件，**不是本教學需要的帶網路功能的二進位檔**。請下載名稱帶 `pq768` 的獨立二進位檔；教學另下載同版本原始碼封存檔，只是為了使用其中的安裝腳本。
+
+```sh
+sudo -i
+umask 077
+mkdir -p /root/boreas-download
+cd /root/boreas-download
+
+BASE=https://github.com/Lanlan13-14/Boreas/releases/download/v0.1.0-pre.8
+BIN=boreas-linux-x86_64-musl-pq768
+curl -fLO "$BASE/$BIN"
+curl -fLO "$BASE/SHA256SUMS-0.1.0-pre.8"
+curl -fLO "$BASE/boreas-0.1.0-pre.8-source.tar.gz"
+# 只校驗本教學下載的兩個檔案，不因清單裡其他未下載檔案而報錯
+grep -E '  (boreas-linux-x86_64-musl-pq768|boreas-0\.1\.0-pre\.8-source\.tar\.gz)$' \
+  SHA256SUMS-0.1.0-pre.8 | sha256sum -c -
+install -m 0755 "$BIN" /usr/local/bin/boreas
+boreas doctor
+```
+
+校驗結果中，二進位檔和原始碼封存檔都應顯示 `OK`；`doctor` 應包含 `"daemon":true`、`"tls_backend":true` 和 `"networking":true`。
+
+> SHA-256 檢查只能發現下載損壞或與發布清單不一致，不能替代軟體來源審核。不要執行來源不明的二進位檔，也不要使用 `curl ... | sh`。
 
 <a id="offline-issuance"></a>
 
-## 2. 離線簽發（僅在簽發機執行）
+## 2. 簽發連線所需的材料（只在 Core 或一台獨立簽發機執行）
 
-請在新建的私有工作目錄中操作。先執行 `boreas doctor` 確認實際建置能力，再進行簽發；基礎 CLI 封存檔無法取代已啟用 OpenSSL 後端的二進位檔。下方產生的 `NET_ID` 後續需寫入兩台節點的設定與安裝參數，可記錄該值，但私鑰絕對不得隨之傳輸。
+可以把 Core 當作測試用簽發機，使用剛安裝的同一個 `boreas`。`ca/` 是整個網路的管理鑰匙：**不要複製到 Edge，不要提交到 Git，也不要上傳到雲端硬碟。**
+
+先在 Core 上建立私有工作目錄，並產生一個網路 ID：
 
 ```sh
+sudo -i
 umask 077
-mkdir -m 0700 "$HOME/boreas-pki"
-cd "$HOME/boreas-pki"
+mkdir -p /root/boreas-pki
+cd /root/boreas-pki
 NET_ID=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')
+printf '%s\n' "$NET_ID" > ./net-id
 printf 'NET_ID=%s\n' "$NET_ID"
+```
 
-boreas pki init-ca --ca-dir ./ca --net-id "$NET_ID" --validity-days 30
+記下輸出的 32 位十六進位 `NET_ID`（不要包含前面的 `NET_ID=`），後面兩台機器都要用。然後執行：
+
+<a id="network-policy"></a>
+
+```sh
+boreas pki init-ca --ca-dir ./ca --net-id "$NET_ID" --validity-days 365
+
+# Core：身分效期 365 天；憑證名稱與後面的 boreas.internal 對應
 boreas pki issue-node --ca-dir ./ca --out-dir ./core --role core \
-  --home-core 1 --vip-octet 1 --generation 1 --validity-hours 168 --outer-san wss.example.net
-boreas pki issue-node --ca-dir ./ca --out-dir ./edge --role edge \
-  --home-core 1 --vip-octet 2 --generation 1 --validity-hours 168
+  --home-core 1 --vip-octet 1 --generation 1 --validity-hours 8760 \
+  --outer-san boreas.internal
 
-boreas pki sign-status --ca-dir ./ca --out ./status.signed --sequence 1 --ttl-seconds 86400
+# Edge：不需要 WSS 伺服器端憑證
+boreas pki issue-node --ca-dir ./ca --out-dir ./edge --role edge \
+  --home-core 1 --vip-octet 2 --generation 1 --validity-hours 8760
+
+# 網路授權狀態每天需要更新一次；見「日常維護」
+boreas pki sign-status --ca-dir ./ca --out ./status.signed \
+  --sequence 1 --ttl-seconds 86400
+
+# 簽章網路策略：規定本網路使用 10.20.0.0/16
+boreas pki sign-policy --ca-dir ./ca --out-dir ./policy-issued \
+  --sequence 1 --ttl-seconds 31536000
+
 cp ./status.signed ./core/status.signed
 cp ./status.signed ./edge/status.signed
 cp ./core/local.signed ./edge/peer.signed
@@ -73,47 +134,46 @@ boreas pki verify-bundle --material-dir ./core --require-peer
 boreas pki verify-bundle --material-dir ./edge --require-peer
 ```
 
-驗包結果應回報 `status: ok`；Core 的本機／對端 ID 應為 `1/2`，Edge 則應為 `2/1`。`issue-node` 內附的初始快照效期僅約一小時，另行簽發的範例快照效期為 24 小時。`peer.signed` 屬於**公開簽章身分**，並非對端的憑證私鑰。每台主機僅能接收屬於自己的節點包，`identity.key` 與 `outer.key` 不可互換。**整個 `ca/` 目錄必須留在離線保管區**，其中包含 NetworkRoot、IdentityAuthority、StatusSigner 與外層 TLS CA 私鑰。
+兩次驗包都應顯示 `"status":"ok"`。Core 的本機／對端節點 ID 是 `1/2`，Edge 是 `2/1`。
 
-<a id="network-policy"></a>
+### 這些檔案是什麼？
 
-### 開發建置：額外簽發網路策略
+- `identity.key`：本機私鑰。Core 和 Edge 各有一份，**絕不能互相複製**。
+- `local.signed`：本機已簽章的身分。
+- `peer.signed`：允許連線的對端身分，不是對端私鑰。
+- `outer.pem` / `outer.key`：Core 的 WSS 憑證和私鑰。
+- `outer-ca.pem`：Edge 用來信任 Core 私有憑證的 CA 公鑰憑證。
+- `status.signed`：網路授權狀態，範例效期為 24 小時。
+- `policy/`：本網路允許使用哪個網段的簽章規則。
 
-**進行公開 `v0.1.0-pre.3` 演練時請跳過此小節**，其餘簽發步驟維持不變。針對開發建置，策略與節點必須使用相同的 `net_id`。請執行以下指令簽發當前 CLI 提供的 `10.20.0.0` 基址策略，接著將三個簽章輸入檔與兩個公鑰 pin 分開存放：
+如果你使用獨立簽發機，只需把下面的 `core/`、`edge/` 等輸出安全地傳到對應機器；不要把整個工作目錄發給兩端。
+
+## 3. 準備兩台機器的設定
+
+下面分 Core 和 Edge 操作。路徑、檔名、權限不要隨意省略：安裝器會拒絕不安全的材料目錄。
+
+### 3.1 Core
+
+在 Core 的 `/root/boreas-pki` 中執行：
 
 ```sh
-boreas pki sign-policy --ca-dir ./ca --out-dir ./policy-issued \
-  --sequence 1 --ttl-seconds 604800
-mkdir -m 0700 ./policy ./pins
-install -m 0600 ./policy-issued/tbs.cbor ./policy/policy.tbs
-install -m 0600 ./policy-issued/ed25519.sig ./policy/policy.ed25519.sig
-install -m 0600 ./policy-issued/mldsa65.sig ./policy/policy.mldsa65.sig
-install -m 0600 ./policy-issued/root-ed25519.der ./pins/root.ed25519.der
-install -m 0600 ./policy-issued/root-mldsa65.der ./pins/root.mldsa65.der
+install -d -m 0700 /root/boreas-stage/material /root/boreas-stage/policy /root/boreas-stage/pins
+cp ./core/* /root/boreas-stage/material/
+cp /root/boreas-download/boreas-linux-x86_64-musl-pq768 /root/boreas-stage/boreas
+install -m 0600 ./policy-issued/tbs.cbor /root/boreas-stage/policy/policy.tbs
+install -m 0600 ./policy-issued/ed25519.sig /root/boreas-stage/policy/policy.ed25519.sig
+install -m 0600 ./policy-issued/mldsa65.sig /root/boreas-stage/policy/policy.mldsa65.sig
+install -m 0600 ./policy-issued/root-ed25519.der /root/boreas-stage/pins/root.ed25519.der
+install -m 0600 ./policy-issued/root-mldsa65.der /root/boreas-stage/pins/root.mldsa65.der
 ```
 
-掌管 NetworkRoot 的人員必須透過獨立可信的管道預先佈建這兩個公開 pin；絕對不可使用待驗證製品自身附帶的根憑證作為信任錨。以下預檢必須使用**已受信任**的 verifier CLI 與已核對的 pin 執行，此步驟僅驗證物件完整性，不會寫入水位狀態：
-
-```sh
-boreas pki verify-policy --net-id "$NET_ID" \
-  --tbs-file ./policy/policy.tbs \
-  --ed25519-signature-file ./policy/policy.ed25519.sig \
-  --mldsa65-signature-file ./policy/policy.mldsa65.sig \
-  --root-ed25519-der ./pins/root.ed25519.der \
-  --root-mldsa65-der ./pins/root.mldsa65.der
-```
-
-將各自的節點材料包、策略三個檔案與已預先佈建的 pin 分發至目標主機的私有 staging 目錄；傳輸時請核對 SSH 主機金鑰或使用經核准的安全傳輸通道。切勿上傳 CA 目錄，也不可混入備份檔或暫存檔。請為兩份節點包各保留一份受保護的離線副本，並記錄初次簽發的序號與失效時間。
-
-## 3. 設定兩個節點
-
-以下為**完整的 Core TOML 設定範本**。請在每台主機建立各自的 `node.toml`（權限設為 `0600`），並將 `REPLACE_WITH_NET_ID` 替換為同一個實際數值。範本中的 `[paths]` 適用於下文 `v0.1.0-pre.3` 的手動路徑；開發版安裝程式在安裝時會重新定位這三項路徑，建議來源設定檔仍指向私有 staging 中真實存在的檔案與目錄。若採用離線雙簽 systemd 路徑，則須遵循其 [固定目錄配置](VERIFIED-SERVICE.md#首次安装管理员)，不經由舊版安裝程式重新定位。
+在 Core 建立 `/root/boreas-stage/node.toml`，先把 `net_id` 那一行換成你實際的 32 位值：
 
 ```toml
 version = 2
 
 [node]
-net_id = "REPLACE_WITH_NET_ID"
+net_id = "把這裡替換成你的網路ID"
 role = "core"
 home_core_id = 1
 vip_octet = 1
@@ -123,14 +183,14 @@ security_mode = "e2e-required"
 suite = "pq768"
 
 [paths]
-identity_key = "/etc/boreas/material/identity.key"
-roots = ["/etc/boreas/material/roots.cbor"]
-state_dir = "/var/lib/boreas"
+identity_key = "/root/boreas-stage/material/identity.key"
+roots = ["/root/boreas-stage/material/roots.cbor"]
+state_dir = "/opt/boreas/state"
 
 [uplink]
-primary = "wss.example.net:8443"
-paths = 4
-probe_paths = 1
+primary = "boreas.internal:8443"
+paths = 1
+probe_paths = 0
 
 [limits]
 ipv6 = false
@@ -141,142 +201,358 @@ allow_edges = true
 default_route = false
 ```
 
-**Edge 設定可直接複製此檔案修改**：將 `role` 改為 `"edge"`，`vip_octet` 與 `node_id` 改為 `2`，`allow_edges` 改為 `false`；其餘欄位維持不變（若兩端實際檔案路徑不同，請各自填寫本機路徑）。`identity_generation` 必須與 `issue-node --generation` 相符。請勿將 `paths = 4` 誤解為會開啟四條使用中連線：該欄位代表 `[uplink]` 設定中的路徑上限，並非本範例實際建立的通道電路數量。
+### 3.2 Edge
 
-- `[node]` 對應已簽發的身分；單純修改 TOML 並不會改變節點身分。Core 的 `allow_edges` 僅允許該節點擔任接入端，無法取代 `peer.signed` 的點對點授權。
-- `[paths]` 必須使用絕對路徑。私鑰僅授權給執行該服務的 UID 讀取，且狀態目錄必須具備持久性並允許該 UID 寫入。切勿讓兩台節點或兩個程序共用同一個執行狀態目錄。
-- `[uplink]` 為必填區段。本指南透過 `--listen` / `BOREAS_LISTEN` 指定監聽位址，透過 `--connect` / `BOREAS_CONNECT` 明確撥號底層 IP；`--tls-name` / `BOREAS_TLS_NAME` 用於比對憑證 SAN，而 `--ws-host` / `BOREAS_WS_HOST` 則設定 WebSocket 請求的 Host 標頭。切勿將這三者都填入通道 VIP。
-
-設定完成後，請使用已受信任的對應建置執行 `boreas config-check /实际路径/node.toml`。此指令通過僅代表靜態語法與基本欄位檢查成功；實際材料、策略、監聽埠、對端驗證與 TUN 建立仍須於執行階段驗證。
-
-## 4. 安裝並啟動開發建置
-
-請遵循 [一鍵安裝操作單](ONE_CLICK.zh-TW.md) 的步驟：在兩台主機準備相同結構的私有 staging 目錄，逐台比對可信 SHA-256 摘要，先執行 `--dry-run` 確認無誤，再使用 `--service systemd --accept-legacy-service` 進行安裝。分別寫入 Core 與 Edge 的 `boreas.env` 後，**先啟動 Core，待確認 TCP 監聽埠開啟後立刻啟動 Edge**。舊版範本採用 root 權限執行，僅適用於隔離環境評估；切勿與離線雙簽服務單元混裝。請注意，安裝成功且 `active` 符號連結已切換，並不代表本機程序已經開始執行或通道已經連通。若使用 `--service none`，則僅完成檔案安裝，不會啟動 daemon。
-
-每台主機各自讀取自己的 `<prefix>/releases/<id>/config.toml` 與 `materials/`；兩端可使用相同的 release id，但絕對不可混用節點材料。一鍵部署的啟動腳本會讓兩端各自將本機組網 VIP 設定到 `btun0`，並僅新增一條指向已授權對端 IPv4 VIP 的 `/32` 路由（不會設定任何 `/24` 網段路由、路由匯出或封包轉發）。該腳本不會替換主機既有的位址或路由，並在結束時僅清理自己新增的項目。預設部署既不會修改系統預設路由，也不會更動 Core 或 Edge 的主機 DNS。一般上網流量與外層通道連線仍由主機原有的路由表處理；若組網位址與本機現有網段衝突，請先排除衝突再啟動。**採用此路徑時切勿預先建立 `btun0`**；反之，離線雙簽服務則要求管理員預先建立持久性 TUN 裝置與對端路由。
-
-<a id="verify-and-maintain"></a>
-
-## 5. 驗收與日常維護
-
-驗收時應依序從網路底層檢查至應用層。Core 出現監聽埠不代表握手成功；`ss` 輸出中出現 TCP 連線也不代表已建立經過驗證的加密電路。
+**在簽發機（本教學中的 Core）打包只給 Edge 的檔案：**
 
 ```sh
-# Core
-sudo ss -ltnp 'sport = :8443'
-ip -4 addr show dev btun0
-ip -4 route get 10.20.1.2 from 10.20.1.1
-
-# Edge
-ip -4 addr show dev btun0
-ip -4 route get 10.20.1.1 from 10.20.1.2
-# 替换为真实底层 IP；此路由绝不能指向 btun0
-ip -4 route get 203.0.113.10
+cd /root/boreas-pki
+install -d -m 0700 /root/boreas-edge-export/material /root/boreas-edge-export/policy-issued
+cp -a ./edge/. /root/boreas-edge-export/material/
+cp -a ./policy-issued/. /root/boreas-edge-export/policy-issued/
+tar -C /root -czf /root/boreas-edge-export.tar.gz boreas-edge-export
 ```
 
-在舊版安裝程式的預設前綴下，請使用與執行 daemon 相同的 UID（此處為 root）查詢狀態。若採用離線雙簽服務，請改用 `sudo -u boreas` 並指定 `/var/lib/boreas/state/control.sock`；若是 `v0.1.0-pre.3`，則改為 `/var/lib/boreas/control.sock`。若當下找不到 socket 檔案，應先查閱服務日誌排除異常，切勿放寬檔案或目錄權限。檢視舊版範本的狀態主控台時，請明確將服務名稱設為 `boreas`。
+把這個壓縮檔安全地傳到 Edge 的 `/root/`。可以用 `scp`、雲端主控台檔案傳輸等你已有的安全工具；**壓縮檔不能包含 `ca/` 或 `core/`**。
+
+例如你已在自己的電腦上設定好 SSH，可執行（替換兩個公網位址）：
 
 ```sh
-sudo boreas ctl status --socket /opt/boreas/state/control.sock
-sudo boreas console --json --socket /opt/boreas/state/control.sock \
-  --service boreas
-
-# Edge：发送前后各看一次状态
-ping -c 4 -I 10.20.1.2 10.20.1.1
-# Core：反向验证
-ping -c 4 -I 10.20.1.1 10.20.1.2
+# 僅範例，在自己的電腦執行；也可直接用 scp 從 Core 傳到 Edge
+scp root@Core公網IP:/root/boreas-edge-export.tar.gz ./
+scp ./boreas-edge-export.tar.gz root@Edge公網IP:/root/
 ```
 
-預期結果：前往對端 `/32` 的路由確實選擇 `btun0`；狀態輸出顯示 `daemon_connected:true`、`security_mode:"e2e-required"`、`status_fresh:true`；雙向 `ping` 成功，且兩端的 `tx_packets` 與 `rx_packets` 持續增長。若需進一步驗證 TCP 傳輸效能，可在 Core 執行 `iperf3 -s -B 10.20.1.1`，並於 Edge 執行 `iperf3 -c 10.20.1.1 -B 10.20.1.2 -t 10`；建議於基礎連通故障排除後再進行壓力測試，且隔離環境的測試數據不代表公網 SLA。
-
-### 選用：讓兩台節點使用私有網域名稱
-
-請先確認上述雙向 `ping` 驗收已經通過，再依 [私有 DNS 部署說明](../engineering/dns-daemon-deployment.md) 簽發私有區域、在兩端安裝固定版本的組態檔，並直接向私有 DNS 位址發起查詢。私有 DNS 為選用功能：若僅由支援指定伺服器的專用應用程式直接查詢，無須修改主機的系統解析器，安裝程式亦不會自動佈建系統解析器規則。若需讓一般應用程式自動解析私有網域，應由管理員手動設定嚴格的依網域分流 DNS（Split DNS）：僅將私有網域後綴導向組網 DNS，其餘網域名稱仍維持由主機原有解析器處理；切勿替換全域 DNS，且私有後綴在通道斷線時亦不得回退至公網解析。若需啟用 TCP 查詢，兩端都必須明確設定 `[dns].tcp = true`。此選項僅啟用通道內的私有 DNS 服務，不會代為安裝作業系統解析規則，也不會將查詢轉發至公網。
-
-### 續簽、重啟與停用
-
-- **狀態快照**：於過期前在離線簽發機製作新版本，例如執行 `boreas pki sign-status --ca-dir ./ca --out ./status-2.signed --sequence 2 --ttl-seconds 86400`（僅在目前序號確定為 `1` 時才遞增為 `2`）。將同一份新快照分發至兩端主機，於實際 daemon 材料目錄內先複製為暫存檔，設定正確擁有者與 `0600` 權限後，再於同一檔案系統內進行原子性重新命名覆蓋 `status.signed`。daemon 會自動覆核新快照；若先前已因過期而停機，必須先更新材料再重新啟動服務。完成後再次檢查 `status_sequence`、`status_fresh` 與雙向流量是否正常。相同序號但內容不同、或低於目前序號的快照均無法作為續簽使用。
-- **舊版開發安裝的發布目錄**：線上更新 `status.signed` 屬於執行期材料更新，不等於原始安裝套件的位元組未曾變動；切勿繼續使用相同的 release id 重新發布已更動過的輸入檔。新的安裝世代請一律使用新的 release id。若涉及策略或根憑證變更，應獨立評估效期、根指紋與水位影響，並依 [策略及狀態規則](POLICY-STATE.md) 規劃遷移，切勿直接覆蓋歷史檔案。軟體降版無法讓舊有、已過期或已撤銷的授權重新生效。
-- **停用**：舊版 systemd 路徑請執行 `sudo systemctl stop boreas.service`，若不再需要開機自啟，再執行 `sudo systemctl disable boreas.service`；停用後請確認包裝腳本所新增的 `/32` 路由與 TUN 裝置已清理完畢。手動前景執行路徑請在**對應終端機**中停止程序，切勿使用全域 `pkill`。離線雙簽服務或 mesh 拓撲的持久性 TUN 裝置由管理員負責維護，停止服務不等於移除裝置。請保留狀態目錄與必要日誌以便後續稽核，切勿將清空水位當作重試手段。
-
-<a id="public-pre3"></a>
-
-## 6. 公開預發布版本雙機演練（僅限 `v0.1.0-pre.3`）
-
-此為獨立的 **x86-64 Linux** 手動部署路徑。若目標主機已存在 Boreas 服務、TUN 裝置、相關路由或設定檔，請另行準備一台隔離主機進行演練，避免覆蓋既有環境。請注意，`.tar.gz` 基礎封存檔與下方的 pq768 二進位檔並非同一製品。
-
-在**下載端**建立空白目錄並取得官方固定標籤的兩個檔案，請使用 `&&` 串接指令，確保任一下載或驗證失敗時立即中止該組操作：
+然後在 Edge 解包並準備目錄：
 
 ```sh
-BASE=https://github.com/Lanlan13-14/Boreas/releases/download/v0.1.0-pre.3
-BIN=boreas-linux-x86_64-musl-pq768
-curl -fLO "$BASE/$BIN" &&
-  curl -fLO "$BASE/SHA256SUMS-PRE3" &&
-  grep '  boreas-linux-x86_64-musl-pq768$' SHA256SUMS-PRE3 | sha256sum -c -
+sudo -i
+umask 077
+install -d -m 0700 /root/boreas-stage/material /root/boreas-stage/policy /root/boreas-stage/pins
+tar -C /root -xzf /root/boreas-edge-export.tar.gz
+cp /root/boreas-edge-export/material/* /root/boreas-stage/material/
+cp /root/boreas-download/boreas-linux-x86_64-musl-pq768 /root/boreas-stage/boreas
+install -m 0600 /root/boreas-edge-export/policy-issued/tbs.cbor /root/boreas-stage/policy/policy.tbs
+install -m 0600 /root/boreas-edge-export/policy-issued/ed25519.sig /root/boreas-stage/policy/policy.ed25519.sig
+install -m 0600 /root/boreas-edge-export/policy-issued/mldsa65.sig /root/boreas-stage/policy/policy.mldsa65.sig
+install -m 0600 /root/boreas-edge-export/policy-issued/root-ed25519.der /root/boreas-stage/pins/root.ed25519.der
+install -m 0600 /root/boreas-edge-export/policy-issued/root-mldsa65.der /root/boreas-stage/pins/root.mldsa65.der
 ```
 
-確認輸出顯示該二進位檔為 `OK` 且結束代碼為 `0` 後，請再透過獨立管道核對來源與 SHA-256 摘要。由於這兩個檔案來自同一來源，此步驟僅能驗證下載完整性，並非正式的雙簽軟體發布驗證；若無法建立信任鏈，切勿以 root 權限執行。確認兩台主機無命名衝突後，於兩節點安裝經過驗證的同一製品，離線簽發機則透過可信傳輸管道取得相同的簽發工具：
+在 Edge 建立 `/root/boreas-stage/node.toml`，同樣替換 `net_id`：
+
+```toml
+version = 2
+
+[node]
+net_id = "把這裡替換成你的網路ID"
+role = "edge"
+home_core_id = 1
+vip_octet = 2
+node_id = 2
+identity_generation = 1
+security_mode = "e2e-required"
+suite = "pq768"
+
+[paths]
+identity_key = "/root/boreas-stage/material/identity.key"
+roots = ["/root/boreas-stage/material/roots.cbor"]
+state_dir = "/opt/boreas/state"
+
+[uplink]
+primary = "boreas.internal:8443"
+paths = 1
+probe_paths = 0
+
+[limits]
+ipv6 = false
+advertise_routes = false
+accept_routes = false
+edge_direct = false
+allow_edges = false
+default_route = false
+```
+
+最後在兩台機器執行：
 
 ```sh
-sudo install -m 0755 "$BIN" /usr/local/bin/boreas
+chown -R root:root /root/boreas-stage
+find /root/boreas-stage -type d -exec chmod 0700 {} \;
+find /root/boreas-stage -type f -exec chmod 0600 {} \;
+/usr/local/bin/boreas config-check /root/boreas-stage/node.toml
+```
+
+設定檢查通過只說明檔案格式正確；身分是否相符、連接埠是否能連、隧道是否可用，要到啟動後驗證。
+
+## 4. 取得安裝腳本（Core 和 Edge 都執行）
+
+安裝腳本必須和二進位檔來自同一個 `pre.8` 提交。不要從其他分支或舊標籤拿腳本混用。
+
+```sh
+cd /root
+cp /root/boreas-download/boreas-0.1.0-pre.8-source.tar.gz ./
+```
+
+第 1 步已校驗過二進位檔和原始碼封存檔；如果檔案沒有變化，可以直接解壓：
+
+```sh
+cd /root
+tar -xzf boreas-0.1.0-pre.8-source.tar.gz
+cd boreas-0.1.0-pre.8
+```
+
+後續安裝命令都在這個原始碼目錄執行。
+
+## 5. 安裝（Core 和 Edge 都執行）
+
+這裡的「一鍵安裝」只是把已經準備好的檔案安裝到 `/opt/boreas`，**不會下載、簽發材料或啟動服務**。先預演，確認通過後再正式安裝。
+
+在目前原始碼目錄執行：
+
+```sh
+# 兩台機器都填入同一個 32 位網路 ID（不要加引號以外內容）
+NET_ID=你的網路ID
+
+STAGE=/root/boreas-stage
+DIGEST=$(sha256sum "$STAGE/boreas" | cut -d' ' -f1)
+RELEASE_ID=pre8-first-install
+
+install_boreas() {
+  sh tools/deploy/one-click.sh \
+    --stage "$STAGE" --network-id "$NET_ID" --sha256 "$DIGEST" \
+    --release "$RELEASE_ID" --service systemd --accept-legacy-service "$@"
+}
+
+install_boreas --dry-run
+```
+
+沒有報錯後再執行：
+
+```sh
+install_boreas --apply
+cat /opt/boreas/active
 boreas doctor
 ```
 
-預期此版本的 `boreas doctor` 輸出應包含 `daemon: true` 與 `tls_backend: true`。接著依第 2 節步驟完成簽發並驗包，**並跳過網路策略小節**。透過安全通道將各自的節點包傳送至對應主機的 `/etc/boreas/material`，並依第 3 節範本撰寫 `/etc/boreas/node.toml`；此路徑下的 `[paths]` 維持範本預設配置即可。請建立由 root 擁有的 `/etc/boreas`、`/etc/boreas/material` 與 `/var/lib/boreas` 私有目錄（權限設為 `0700`），設定檔與私鑰權限皆設為 `0600`，確認檔案歸屬無誤後執行 `sudo boreas config-check /etc/boreas/node.toml`。
+`/opt/boreas/active` 應輸出 `pre8-first-install`。此命令會安裝 systemd 服務，但暫不啟動。它使用的是倉庫現有的 root 開發服務範本，只適合預覽測試。
 
-操作前請先備妥雙方終端機。於 Core 執行前景啟動指令，看到開始監聽後請務必在首次連線等待視窗（30 秒）內啟動 Edge；若超過等待視窗，請先檢視錯誤訊息並重新啟動 Core。
+## 6. 告訴程式本機是 Core 還是 Edge
 
-```sh
-# Core，终端 1
-sudo boreas daemon serve --config /etc/boreas/node.toml \
-  --material-dir /etc/boreas/material --listen 0.0.0.0:8443 \
-  --tun-name btun0 --mtu 1360
-```
+`boreas.env` 寫本機的連線參數，不要填 `/32`，也不要把 Core 和 Edge 兩份內容合併。
+
+先建立檔案（Core 和 Edge 都執行）：
 
 ```sh
-# Edge，终端 1：换成实际底层 IP，不要用 Core VIP
-sudo boreas daemon connect --config /etc/boreas/node.toml \
-  --material-dir /etc/boreas/material --connect 203.0.113.10:8443 \
-  --tls-name wss.example.net --ws-host wss.example.net:8443 \
-  --tun-name btun0 --mtu 1360
+install -d -m 0700 -o root -g root /etc/boreas
+install -m 0600 -o root -g root /dev/null /etc/boreas/boreas.env
 ```
 
-在各自的第二個終端機中使用 `ip link show dev btun0` 等待 daemon 建立 TUN 裝置，確認裝置出現後，僅在對應主機上執行各自的三行指令。若執行 `add` 時發生衝突，應立即停止並檢查原因，切勿改用 `replace` 強行覆蓋。
+**Core** 的 `/etc/boreas/boreas.env`：
+
+```ini
+BOREAS_TRANSPORT=wss
+BOREAS_ROLE=core
+BOREAS_VIP=10.20.1.1
+BOREAS_PEER_VIP=10.20.1.2
+BOREAS_LISTEN=0.0.0.0:8443
+BOREAS_TUN_NAME=btun0
+BOREAS_MTU=1360
+```
+
+**Edge** 的 `/etc/boreas/boreas.env`，把第一處位址換成 Core 的真實公網 IP：
+
+```ini
+BOREAS_TRANSPORT=wss
+BOREAS_ROLE=edge
+BOREAS_VIP=10.20.1.2
+BOREAS_PEER_VIP=10.20.1.1
+BOREAS_CONNECT=203.0.113.10:8443
+BOREAS_TLS_NAME=boreas.internal
+BOREAS_WS_HOST=boreas.internal:8443
+BOREAS_TUN_NAME=btun0
+BOREAS_MTU=1360
+```
+
+最容易填錯的三項：
+
+- `BOREAS_CONNECT` 是 **Core 公網 IP + 連接埠**，不是 `10.20.1.1`。
+- `BOREAS_TLS_NAME` 必須和簽發 Core 時 `--outer-san` 的名稱一致，不能帶連接埠。
+- `BOREAS_WS_HOST` 可以帶連接埠；本教學不需要公網 DNS 解析 `boreas.internal`。
+
+啟動腳本會自行建立 `btun0` 和隧道位址。**不要提前手動建立 `btun0`。**
+
+<a id="verify-and-maintain"></a>
+
+## 7. 啟動並驗證
+
+### 先啟動 Core
 
 ```sh
-# Core，终端 2
-sudo ip link set dev btun0 up
-sudo ip addr add 10.20.1.1/32 dev btun0
-sudo ip route add 10.20.1.2/32 dev btun0
+systemctl daemon-reload
+systemctl start boreas.service
+systemctl status boreas.service --no-pager
+ss -ltnp 'sport = :8443'
+journalctl -u boreas.service -n 50 --no-pager
 ```
+
+確認 `8443` 正在監聽、日誌沒有錯誤後，再啟動 Edge。
+
+### 再啟動 Edge
 
 ```sh
-# Edge，终端 2
-sudo ip link set dev btun0 up
-sudo ip addr add 10.20.1.2/32 dev btun0
-sudo ip route add 10.20.1.1/32 dev btun0
+systemctl daemon-reload
+systemctl start boreas.service
+systemctl status boreas.service --no-pager
+journalctl -u boreas.service -n 50 --no-pager
 ```
 
-依第 5 節步驟執行雙向驗證，查詢狀態指令請改用 `sudo boreas ctl status --socket /var/lib/boreas/control.sock`。演練結束需要停止時，請關閉兩端的前景程序並確認本次建立的 TUN、IP 位址與路由皆已消失。本節不將舊版手動指令寫入現行的服務範本；若有常駐需求，請依據目標開發建置選擇對應的服務部署路徑。
+### 兩端分別檢查狀態
 
-<a id="troubleshooting"></a>
+```sh
+boreas ctl status --socket /opt/boreas/state/control.sock
+ip -4 addr show dev btun0
+ip -4 route show
+```
 
-## 7. 按層排查：先找到第一處異常
+正常狀態應包含：
 
-| 現象 | 先檢查 | 修復或下一步 |
-| --- | --- | --- |
-| `doctor` 沒有 TLS/daemon，或缺少引數 | 實際呼叫的是哪個二進位制；`uname -m`；公開 pre.3 與開發 CLI 是否混用 | 換成同架構、同修訂的可信 pq768 構建。不要補造 release 標籤、檔名或盲抄開發引數。 |
-| 安裝器拒絕摘要、ELF、路徑或材料 | 摘要是否獨立核對；靜態 ELF/架構；輸入和父目錄屬主、符號連結/硬連結、許可權 | 在私有 staging 重新準備檔案，勿繞過校驗。相同 release id 下輸入變動用新 id。 |
-| `config-check` 拒絕、wrapper 退出 `78` | TOML 是否 `0600`、`version = 2`、絕對路徑；`boreas.env` 是否正確；同名 TUN/VIP/對端 `/32` 是否已經存在 | 修正欄位、路徑或本機衝突；先看 `sudo journalctl -u boreas.service -n 100 --no-pager`，不要迴圈重啟。 |
-| Core 沒監聽，或 TCP 超時 | `sudo ss -ltnp 'sport = :8443'`；Core 繫結地址；雲安全組和主機防火牆；Edge `ip -4 route get` 指向實際底層地址 | 修復監聽或底層路由；從控制檯恢復管理。不要把預設路由或公用網路底層地址指進 TUN。 |
-| `outer handshake` / 外層證書錯誤 | `--tls-name`/SAN、證書鏈、有效期、Edge 的外層 CA；隨後檢查 `--ws-host` | 使用正確證書和信任鏈。SAN 不能用身份檔案或任意 HTTP Host 代替；不要關閉校驗。 |
-| 內層認證或 PKI 失敗 | `local.signed` 與配置的槽位/代次、`peer.signed` 是否真為對端、roots 與證書是否屬同一網路 | 用離線可信 CLI 重跑 `pki verify-bundle --require-peer`，核對報告的本地/對端 ID。節點私密金鑰不能從另一端複製。 |
-| 狀態過期、策略簽名/回滾錯誤 | 兩端 UTC 時間、簽發序號、有效期、策略檔名、獨立 pin 及實際 `state_dir` | 修復時鐘或準備新簽名輸入；保留持久防回退狀態。根指紋不匹配按稽核過的遷移流程處理。 |
-| socket 不存在或許可權不符 | 程序是否已啟動、執行 UID、`state_dir` 和實際 socket 名 | 以同 UID 查正確路徑；不要 chmod 放開訪問。mesh-run 沒有此 socket。 |
-| 已連線但 VIP 不通，或只通一邊 | 兩端 `ip -4 route get`、選定源 VIP、`btun0` 地址/MTU、宿主 ICMP 過濾，比較左右收發計數 | 只修授權對端 `/32`；源地址用 `ping -I <本端VIP>` 固定。底層可通不代表簽名電路承載的 VIP 對正確。 |
+```text
+"daemon_connected":true
+"security_mode":"e2e-required"
+"status_fresh":true
+```
 
-求助時給出建置產物來源和準確提交/標籤、架構、錯誤階段、脫敏後的 `ctl status` 和短日誌。不要分享私密金鑰、TLS 金鑰日誌、SSH 憑據或整套配置環境。倉庫另有[脫敏診斷採集器](../../tools/diagnostics/README.md)，它不讀取 daemon 配置、金鑰或日誌。
+### 最後做雙向測試
 
-## 8. 無公用網路機器時如何驗證
+Edge 執行：
 
-倉庫的 [TLS 工作流](../../.github/workflows/rust-tls.yml) 用 `tools/release/netns_daemon_smoke.sh` 在隔離 Linux runner 中驗證開發構建的真實 TUN/資料面；這不是拿 pre.3 二進位制執行的指令碼。只在具備 `/dev/net/tun`、網路和掛載名稱空間許可權的可銷燬 runner 上，按工作流同一提交、二進位制和引數執行。舊安裝器、離線雙籤服務與多 Core 有各自測試入口，分別見對應文件。記錄準確的原始碼修訂版本 和實際透過的步驟，不能用普通 Rust 測試或被跳過的裝置步驟代替真實包 I/O。
+```sh
+ping -c 4 -I 10.20.1.2 10.20.1.1
+```
+
+Core 執行：
+
+```sh
+ping -c 4 -I 10.20.1.1 10.20.1.2
+```
+
+兩邊都收到回覆，才算部署成功。再查看一次 `boreas ctl status`，`tx_packets`、`rx_packets` 應比剛才增加。
+
+現在可以在 Edge 上嘗試 `ssh 使用者@10.20.1.1`。前提是 Core 的 SSH 服務確實在執行、監聽該位址，且主機防火牆允許隧道介面上的連線。
+
+全部通過後，若需要開機啟動，再在兩台機器執行：
+
+```sh
+systemctl enable boreas.service
+```
+
+## 8. 連不上時，按這個順序查
+
+先在出問題的機器看日誌，不要連續重啟碰運氣：
+
+```sh
+journalctl -u boreas.service -n 100 --no-pager
+boreas ctl status --socket /opt/boreas/state/control.sock
+```
+
+| 你看到的情況 | 先做什麼 |
+| --- | --- |
+| `config-check` 報錯 | 檢查 `net_id` 是否為同一個 32 位十六進位值；Core/Edge 的 `role`、`vip_octet`、`node_id` 是否與上表一致 |
+| 安裝器說摘要不符 | 重新下載 pre.8 二進位檔；確認 `boreas` 來自 `boreas-linux-x86_64-musl-pq768`，不是基礎 CLI 壓縮檔 |
+| 安裝器說路徑或權限不安全 | 不要 `chmod -R 777`。確認 `/root/boreas-stage` 為 root 所有、目錄 `0700`、檔案 `0600`，且沒有軟連結 |
+| Core 沒監聽 8443 | 看 Core 日誌；檢查 `BOREAS_LISTEN=0.0.0.0:8443`，並確認連接埠沒有被其他程式佔用 |
+| Edge 連線逾時 | 查 Core 雲端安全群組和防火牆是否允許 TCP 8443；檢查 Edge 的 `BOREAS_CONNECT` 是否填了 Core 的真實公網 IP |
+| 出現 `outer handshake`、憑證或 SAN 錯誤 | 檢查 Core 的 `outer.pem`/`outer.key`、Edge 的 `outer-ca.pem` 是否都在各自的 `material/`；`BOREAS_TLS_NAME` 必須是 `boreas.internal`，不能帶連接埠 |
+| `daemon_connected:false` | 檢查兩端網路 ID、材料交換是否正確：Core 的 `peer.signed` 來自 Edge，Edge 的來自 Core；兩端時間是否準確 |
+| `status_fresh:false` | 狀態快照已過期。按下一節簽發新序號並更新兩端的 `status.signed` |
+| 提示 `btun0`、位址或路由已存在 | 先 `systemctl stop boreas.service`，查明是誰建立的；不要強行覆蓋既有網路設定 |
+| 已連線但只有一個方向能 `ping` | 兩端都執行 `ip -4 addr show dev btun0` 和 `ip -4 route get 對端隧道IP`；檢查主機防火牆是否攔截 ICMP |
+
+靜態 OpenSSL 在某些主機上找不到系統 CA 路徑時，可在 `boreas.env` 增加：
+
+```ini
+SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+```
+
+僅當該檔案確實存在時使用，例如先執行 `ls -l /etc/ssl/certs/ca-certificates.crt`。私有 CA 已隨材料提供，但仍不能靠刪除 CA 檔案或關閉憑證驗證來解決錯誤。
+
+## 9. 日常維護：憑證、授權狀態、重啟和停用
+
+### 每天更新授權狀態
+
+本教學把 `status.signed` 的效期設為 24 小時。**這是目前協定的限制，不是可以省略的建議。** 過期後隧道會停止承載業務流量。
+
+在簽發機上、舊狀態過期前執行（序號必須遞增）：
+
+```sh
+cd /root/boreas-pki
+boreas pki sign-status --ca-dir ./ca --out ./status-2.signed \
+  --sequence 2 --ttl-seconds 86400
+```
+
+把同一個新檔案分發到兩台機器。假設已把 `status-2.signed` 放在目標機的 `/root/`，執行：
+
+```sh
+RELEASE_ID=$(cat /opt/boreas/active)
+install -m 0600 -o root -g root /root/status-2.signed \
+  "/opt/boreas/releases/$RELEASE_ID/materials/status.signed.new"
+mv "/opt/boreas/releases/$RELEASE_ID/materials/status.signed.new" \
+  "/opt/boreas/releases/$RELEASE_ID/materials/status.signed"
+boreas ctl status --socket /opt/boreas/state/control.sock
+```
+
+確認 `status_sequence` 已更新、`status_fresh:true`。下次使用序號 `3`，不要重複使用 `2`，也不要降低序號。**不要刪除 `/opt/boreas/state` 裡的狀態檔案來繞過檢查。**
+
+如果準備長期使用，應把簽發、審核和安全分發安排成受控的維運流程；私鑰所在的 `ca/` 不應放在排程任務都能直接讀取的連網伺服器上。
+
+### 身分到期或重新安裝
+
+本教學簽發的節點身分效期是 365 天，CA 也是 365 天。到期前需要按變更流程續簽；涉及根金鑰、網路策略或版本切換時，先讀[策略與狀態說明](POLICY-STATE.md)，不要直接覆蓋舊材料。
+
+同一個安裝 `RELEASE_ID` 只接受完全相同的輸入。修改二進位檔、設定、策略或材料後重新安裝時，使用新的 ID，例如 `pre8-second-install`，並重做預演和雙向驗收。
+
+### 重啟、停止、解除安裝前該知道的事
+
+```sh
+systemctl restart boreas.service   # 修改 boreas.env 後重啟
+systemctl stop boreas.service      # 停止隧道
+systemctl disable boreas.service   # 取消開機啟動
+```
+
+正常停止後，啟動腳本會清理自己添加的隧道位址和路由。保留 `/opt/boreas/state`，不要把它當快取刪除。倉庫的安裝器沒有提供通用一鍵解除安裝命令；清理現有部署前先備份並核對實際檔案。
+
+## 10. 選用：其他連線方式和進階部署
+
+### 不用 WSS，改用 TCP 直連
+
+兩端同時把 `BOREAS_TRANSPORT=wss` 改為 `BOREAS_TRANSPORT=direct`，再重啟並重新驗收。Core 仍需放行 TCP 8443。
+
+`direct` 沒有外層 TLS 和 WebSocket，不能經過 CDN；Boreas 自己的認證與加密仍然啟用。不要為了「能連上」而在一端 WSS、另一端 direct——兩端必須一致。
+
+### 使用公共 CA 或 CDN
+
+Core 材料目錄中的 `outer.pem` 和 `outer.key` 必須是實際公網服務使用的完整憑證鏈與私鑰；Edge 的 `BOREAS_TLS_NAME` 填憑證 DNS SAN 中的網域名稱。公共 CA 場景通常不需要分發 `outer-ca.pem`，使用系統信任根即可。
+
+CDN／反向代理必須支援 WebSocket、正確的 Host/SNI 和路徑 `/tunnel`，並設定合適的連線逾時。安裝器不會替你申請網域憑證、設定 DNS 或 CDN。更換這些元件後，要重新驗證，而不是只檢查連接埠是否開放。
+
+### 多 Core、私有 DNS、非特權執行
+
+這些不是雙機教學裡的開關：
+
+- [多 Core 拓撲](linux-core-mesh-topology.zh-TW.md)：使用獨立的 `boreas node mesh-run`、拓撲檔案和材料配置。
+- [私有 DNS](../engineering/dns-daemon-deployment.md)：需要另外簽發和安裝區資料；雙機互連不要求它。
+- [離線雙簽 systemd 服務](VERIFIED-SERVICE.md)：適用於需要發布簽章、非特權執行和就緒失敗回退的部署；不要與本教學的 root 開發服務混裝。
+
+## 術語速查
+
+| 名詞 | 在本教學裡的意思 |
+| --- | --- |
+| Core / Edge | 等待接入的一端 / 主動連線的一端 |
+| VIP、隧道 IP | Boreas 分配給節點的內網位址，不是公網 IP |
+| WSS | TLS 加 WebSocket；用來承載加密連線，不是另一種組網協定 |
+| CA、憑證 | 給節點身分或 WSS 服務簽章、供對端核驗身分的材料 |
+| `peer.signed` | 對端被允許接入的公開身分，不包含對端私鑰 |
+| TUN、`btun0` | Linux 用來把隧道 IP 封包交給 Boreas 的虛擬網卡 |
+| 狀態快照 | 帶效期和序號的授權資訊，防止舊授權無限期使用 |
+| 網路策略 | 本網路允許使用哪些位址的簽章規則 |
+| pin | 提前儲存的根公鑰，用於核對網路策略的簽章者 |

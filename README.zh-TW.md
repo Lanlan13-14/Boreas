@@ -2,50 +2,67 @@
 
 [简体中文](README.md) · [繁體中文](README.zh-TW.md) · [English](README.en.md)
 
-## Boreas 是什麼？
+Boreas 透過加密隧道連接兩台 Linux 主機，讓它們取得一對內網 IP。連線後，可以直接使用這些 IP 存取對端的 SSH、Web 管理頁或其他服務，不必將這些服務個別暴露在公網。
 
-Boreas 可以把分散在不同網路的主機連成私人 IP 網路。最簡單的用法是讓一台 Linux 主機當 Core、另一台當 Edge：由 Edge 主動連上 Core，之後兩端都可以用隧道 IP 存取對方。例如，你可以從家中透過隧道連線到伺服器上的 SSH 或管理頁面，不必把這些服務的連接埠直接開放到網際網路。Edge 仍需能連上 Core 的隧道連接埠。
+```text
+你的電腦 / 伺服器（Edge）                 有公網位址的伺服器（Core）
+10.20.1.2 ───── 加密隧道 ─────> 公網 IP:8443 ───── 10.20.1.1
+```
 
-## 可以做什麼？
+**第一次使用，直接看：[兩台 Linux 主機互連教學](docs/deployment/README.zh-TW.md)。** 教學使用目前的 `v0.1.0-pre.8`，從下載程式一直寫到雙向 `ping` 驗證。
 
-| 用途 | 怎麼用 |
-| --- | --- |
-| 雙機互通 | 一台 Core、一台 Edge。先用雙向 `ping` 確認隧道，再用隧道 IP 存取 SSH 或私人服務。 |
-| 並行傳輸 | Linux 開發版可明確啟用 2–4 條獨立加密電路。不同連線分配到不同電路，不會把同一條 TCP 串流拆開傳送。 |
-| 多 Core 互連 | 用獨立的 `boreas node mesh-run` 根據簽章拓撲選路並驗證備援路徑，不是一般雙機模式的設定開關。 |
-| 私有網域名稱 | 可為組網內部服務另外設定私有 DNS。只用 IP 存取時，不必啟用。 |
+## 你需要準備什麼
 
-## TCP 直連和 WebSocket 有什麼關係？
+- 兩台 **x86-64 Linux** 主機，可以使用 `sudo` 或 root；
+- Core 有一個 Edge 能存取的公網 IP，並能開放一個 TCP 連接埠（範例使用 `8443`）；
+- 兩台機器有 `/dev/net/tun`，系統時間正確；
+- 安裝時使用 **systemd**；不需要購買網域名稱，也不需要自行編譯 Rust。
 
-**實驗分支的直連設計**：TCP 直接承載自訂、無 TLS 的加密通道，握手使用 X25519 + ML-KEM-768 和 ML-DSA-65，資料使用 AES-256-GCM。此協定借鑑 WireGuard 的設計思路，但不是 WireGuard 協定，也不與其相容；實作和安全性仍待完整測試及獨立稽核。身分認證依賴預先驗證的簽章身分中的 ML-DSA 公鑰。
+只想讓兩台機器互連的話，使用上述教學即可。多 Core、私有 DNS、離線雙簽發布都是選用功能，不是首次部署的前置步驟。
 
-**WSS 外層憑證的已知限制：** 目前雙機用戶端依 `outer-ca.pem` 是否存在選擇 WSS；沒有此檔案時會選擇直連，即使伺服器使用公共 CA 憑證亦然。因此目前尚未達成「使用公共 CA 時用戶端不需 CA 檔案」的目標。WSS 伺服端使用 `outer.pem`/`outer.key`；憑證驗證和公共 CA 信任路徑仍待修正及測試。
+## 安裝後能做什麼
 
-- `--connect` 指定 Edge 能連上的 Core `IP:連接埠`，不是隧道 IP。
-- WSS 模式下 `--tls-name` 填寫憑證上的名稱；`--ws-host` 和 `--ws-path` 分別指定 WebSocket 請求的 Host 與路徑。直連模式忽略這三項。
-- Boreas 以 Rust 實作，透過 Linux TUN 收送 IP 封包；`pq768` / `e2e-required` 模式另由流量兩端建立端對端加密電路，使用同一套無 TLS 後量子握手。
+```sh
+# 在 Edge 上存取 Core 的 SSH（使用者與連接埠依實際情況替換）
+ssh root@10.20.1.1
 
-## 從這裡開始
+# 在 Core 上反向測試 Edge
+ping 10.20.1.2
+```
 
-- **第一次部署：** [雙機教學](docs/deployment/README.zh-TW.md)從簽發與設定開始。已有節點材料和執行檔，可直接看[一鍵安裝](docs/deployment/ONE_CLICK.zh-TW.md)。
-- **手上是公開預覽版：** 請依照 [`v0.1.0-pre.3` 雙機實作](docs/deployment/README.zh-TW.md#public-pre3)的指令，不要與開發版的安裝步驟混用。
-- **想連通多台 Core：** [四 Core 互連](docs/deployment/linux-core-mesh-topology.zh-TW.md)有拓撲、啟動順序和疑難排解。
+預設只連接兩台機器的隧道 IP，**不會接管整台機器的上網流量**，不會修改預設路由，也不會修改系統 DNS。Core 的公網接入連接埠仍需放行；業務服務可以只監聽隧道 IP。
 
-## 哪些流量預設會走隧道？
+## 兩種連線方式
 
-雙機部署只新增前往對端隧道 IP 的 `/32` 路由。一般上網、預設路由，以及 Core 和 Edge 原本的系統 DNS 都不變。私有 DNS 要另外啟用。目前組網範圍是 `10.20.0.0/16`，節點位址須與簽發的身分一致。
+| 方式 | 什麼時候用 | 需要什麼 |
+| --- | --- | --- |
+| `wss`（預設） | 首次部署；需要經過 CDN 或支援 WebSocket 的反向代理 | Core 設定 TLS 憑證；私有 CA 的 Edge 需要 `outer-ca.pem` |
+| `direct` | 兩端直接 TCP 連線，不需要外層 TLS / WebSocket | Core 放行 TCP 連接埠；不能使用 CDN |
 
-連不上時，先分清 Core 的底層連線位址、憑證上的 TLS 名稱，以及隧道 IP，再依照[疑難排解](docs/deployment/README.zh-TW.md#troubleshooting)檢查。部署後可用 `boreas ctl status --socket <PATH>` 查看連線與收發計數。
+兩種方式都使用 Boreas 自己的認證與加密協定。**它不是 WireGuard，不相容 WireGuard 用戶端，也尚未經過獨立安全稽核。** 專案仍處於開發預覽階段，請先在可重裝、保留雲端主控台入口的機器上測試。
 
-## 常用操作
+## 常用命令
 
-| 指令 | 用途 |
-| --- | --- |
-| `boreas doctor` | 查看目前版本編入哪些功能 |
-| `boreas config-check <FILE>` | 檢查設定檔 |
-| `boreas ctl status --socket <PATH>` | 讀取即時狀態和流量計數 |
-| `boreas console` | 開啟互動式控制台 |
+```sh
+# 查看執行狀態；不是只看 systemd 是否顯示 active
+sudo boreas ctl status --socket /opt/boreas/state/control.sock
 
-[設定參考](docs/config/README.md) · [離線簽章部署](docs/deployment/VERIFIED-SERVICE.md) · [CI 與測試說明](docs/engineering/ci-workflows.md)
+# 查看日誌
+sudo journalctl -u boreas.service -n 100 --no-pager
 
-Boreas 目前是開發預覽，以上教學以 Linux 為主。授權條款：[GPL-3.0-only](LICENSE)。
+# 重新啟動 / 停止
+sudo systemctl restart boreas.service
+sudo systemctl stop boreas.service
+```
+
+`boreas doctor` 查看二進位檔支援的功能，`boreas config-check <設定檔>` 檢查設定格式。檢查通過不代表對端已連線；最終以狀態輸出與雙向 `ping` 為準。
+
+## 繼續閱讀
+
+- [首次部署：兩台 Linux 主機互連](docs/deployment/README.zh-TW.md)
+- [安裝腳本與 `boreas.env` 參數說明](docs/deployment/ONE_CLICK.zh-TW.md)
+- [多 Core 拓撲](docs/deployment/linux-core-mesh-topology.zh-TW.md)
+- [設定欄位參考](docs/config/README.md)
+- [離線雙簽發布與非特權服務](docs/deployment/VERIFIED-SERVICE.md)
+
+授權條款：[GPL-3.0-only](LICENSE)。
