@@ -1,67 +1,130 @@
-# Boreas Deployment Guide: From Material Preparation to Two-Node Connectivity
+# Connect Two Linux Hosts: From Zero
 
-[简体中文](README.en.md) · [繁體中文](README.zh-TW.md) · English
+[简体中文](README.md) · [繁體中文](README.zh-TW.md) · English
 
-This guide walks you through building a Linux tunnel that connects only two IPv4 VIPs. Run this exercise on two disposable hosts while keeping out-of-band management access such as SSH and a cloud console. Success is not "the service shows running"—it is **correct tunnel routes on both ends, bidirectional `ping` succeeding, and increasing TX/RX packet counters**.
+This guide has one goal: **let Core and Edge reach each other using `10.20.1.1` and `10.20.1.2`.** You do not need to understand TLS, PKI, TUN, or Rust up front; each term is explained briefly where you first use it.
 
-| Artifacts you have | Which section to use |
-| --- | --- |
-| Trusted current development build (Linux, `openssl-inner-tls`) | Follow [Prepare -> Issue -> Configure -> Install -> Verify](#workflow) on this page. The development `daemon` requires explicit policy, network root pins, and persistent watermarks; do not reuse commands from the public release package. |
-| Public pre-release `v0.1.0-pre.3` x86-64 pq768 binary | See [Public Pre-Release Two-Node Walkthrough](#public-pre3). Do not use the current `install.sh` service wrapper or the offline dual-signed service. |
-| Pre-provisioned software release root and dual-signed candidate | Share the issuance and configuration workflow below, and switch installation to the [Offline-Signed systemd Service](VERIFIED-SERVICE.md) as an alternative to the legacy root template. |
-| Connecting multiple Cores | Go to the [Four-Core Topology Guide](linux-core-mesh-topology.en.md); it uses separate CLI commands, manifests, material filenames, and TUN ownership. |
+- Version: **`v0.1.0-pre.8` on x86-64 Linux**, using the same binary on both hosts.
+- Main path: private certificate + WSS, no CDN, no domain purchase required.
+- Service manager: systemd. Do not mix this with manual commands from older `pre.3`.
+- Boreas is a development preview. Use rebuildable test hosts and keep out-of-band console access, not a production machine.
+
+> **When you are done**: both hosts report `"daemon_connected":true` and `"status_fresh":true`, and two-way `ping` works. `systemctl` saying `active` alone is not enough.
 
 <a id="workflow"></a>
 
-## 1. Prepare Environments and Addresses
+## 0. Keep the Two Hosts and Three Addresses Straight
 
-- **Offline issuer machine**: Use a pre-verified, trusted Boreas build with pq768 PKI support; keep the working directory private and verify that the system clock is accurate. Separate artifact downloading or transfer from private key custody, and never fetch unknown binaries from the network on the offline issuer.
-- **Two Linux nodes**: Use artifacts from the same source revision and verify the CPU architecture. Development artifacts must come from a compatible revision for the `tools/deploy/` scripts you use; you can obtain candidates from the corresponding run of the [build workflow](../../.github/workflows/rust-tls.yml) without assuming a newer public release exists. If you substitute your own OpenSSL or provider, previous acceptance conclusions no longer apply.
-- **Underlay network**: Core accepts TCP `8443` from Edge (check both cloud security groups and host firewalls); Edge only needs outbound reachability, and UDP is not required for this guide. This guide uses direct WSS without a CDN or reverse proxy. Choose an unused port and TUN name that avoid existing host routes, management networks, and production networks.
-- **System tools**: Full `iproute2`, `ss`, and `ping`; the installer also requires `readelf`, SHA-256 tools, and related utilities. `systemd` is required only on hosts using a `systemd` service path. Default deployment does not modify global IPv6, host DNS, or the default route.
-
-| Item | Core | Edge |
+| Term | What it is | Value in this guide |
 | --- | --- | --- |
-| Underlay address | Listens on `0.0.0.0:8443`; example reachable address `203.0.113.10:8443` | Dials Core's real reachable address; may sit behind NAT |
-| Outer TLS name | `wss.example.net` (certificate DNS SAN) | Verifies `wss.example.net`; HTTP Host may include `:8443` |
-| `[node]` slot | `home_core_id=1`, `vip_octet=1`, `node_id=1` | `home_core_id=1`, `vip_octet=2`, `node_id=2` |
-| Tunnel parameters | `btun0`, MTU 1360, `10.20.1.1/32` | `btun0`, MTU 1360, `10.20.1.2/32` |
+| Core | Public server waiting for Edge to connect | Tunnel IP: `10.20.1.1` |
+| Edge | Machine dialing Core; can be behind NAT | Tunnel IP: `10.20.1.2` |
+| Core public IP | Real address Edge dials to connect | Example: `203.0.113.10`, **must replace** |
+| Tunnel IP | Private IP used to reach the peer after connecting | `10.20.1.x` above |
+| Certificate name | Name Edge checks on Core's certificate | Example: `boreas.internal` (issued below) |
 
-`203.0.113.10` is a documentation-reserved address and must be replaced. When dialing a bare IP, the example DNS name is used only for certificate verification and the HTTP Host header—it does not need public DNS resolution. The permanent VIP is `10.20.<home_core_id>.<vip_octet>`, and the node ID is `((home_core_id - 1) << 8) | vip_octet`. Write your configuration to match the issued materials rather than picking VIPs arbitrarily.
+Target layout:
 
-Run read-only checks on both nodes first:
+```text
+Edge                                              Core
+10.20.1.2  ── encrypted tunnel ──> 203.0.113.10:8443 ──> 10.20.1.1
+```
+
+Regular internet traffic does not go through this tunnel. Boreas adds only one route to the peer's tunnel IP and leaves your default route and system DNS alone.
+
+### Before you start
+
+**On Core:**
+
+1. Allow inbound **TCP 8443** from Edge in both your cloud security group and host firewall. UDP is not needed.
+2. Make sure SSH does not use `10.20.1.0/24`, so the tunnel IP does not conflict.
+
+**On both Core and Edge:**
 
 ```sh
 uname -m
 ls -l /dev/net/tun
-ip -4 addr show
-ip -4 route show
-ip -4 route get 203.0.113.10
-ss -ltn
+date -u
+systemctl --version | head -n 1
 ```
 
-The last two checks verify the underlay route and listening port respectively (on Edge, substitute Core's real address; on Core, check your management route as well). If `/dev/net/tun` is missing, have the host administrator verify kernel support, device passthrough, and permissions; on Linux systems supporting module loading, run `sudo modprobe tun`. Having UID 0 inside a container does not guarantee TUN or network-admin capabilities. On `systemd` hosts, check time synchronization with `timedatectl status`; verify UTC on the offline machine as well.
+`uname -m` should print `x86_64`. If `/dev/net/tun` is missing, try `sudo modprobe tun`. On containers or VPSs that still lack `/dev/net/tun`, your provider must enable TUN before continuing.
+
+You also need `curl`, `ip`, `ping`, `readelf`, and `sha256sum`. On Debian/Ubuntu:
+
+```sh
+sudo apt-get update
+sudo apt-get install -y curl iproute2 iputils-ping binutils coreutils ca-certificates
+```
+
+## 1. Download the Program (Run on Both Core and Edge)
+
+The architecture `.tar.gz` files on the release page are basic CLI packages, **not the full networking binary for this guide**. Download the standalone binary with `pq768` in its name; we also download the matching source archive only for its install scripts.
+
+```sh
+sudo -i
+umask 077
+mkdir -p /root/boreas-download
+cd /root/boreas-download
+
+BASE=https://github.com/Lanlan13-14/Boreas/releases/download/v0.1.0-pre.8
+BIN=boreas-linux-x86_64-musl-pq768
+curl -fLO "$BASE/$BIN"
+curl -fLO "$BASE/SHA256SUMS-0.1.0-pre.8"
+curl -fLO "$BASE/boreas-0.1.0-pre.8-source.tar.gz"
+# Verify only the two downloaded files so missing unrelated assets do not fail the check
+grep -E '  (boreas-linux-x86_64-musl-pq768|boreas-0\.1\.0-pre\.8-source\.tar\.gz)$' \
+  SHA256SUMS-0.1.0-pre.8 | sha256sum -c -
+install -m 0755 "$BIN" /usr/local/bin/boreas
+boreas doctor
+```
+
+Both downloaded files should print `OK`. `boreas doctor` should include `"daemon":true`, `"tls_backend":true`, and `"networking":true`.
+
+> SHA-256 only detects corrupted downloads or mismatches against the checksum file; it does not prove who built an untrusted file. Never run untrusted binaries or pipe remote scripts to a shell.
 
 <a id="offline-issuance"></a>
 
-## 2. Offline Issuance (Run Only on the Issuer Machine)
+## 2. Issue Keys and Certificates (Run Only on Core or a Separate Issuer)
 
-Work in a newly created private working directory. Run `boreas doctor` first to verify the actual build before issuing; a basic CLI archive cannot replace a binary built with the OpenSSL backend enabled. Record the `NET_ID` below because you will write it into both nodes' configurations and installer arguments, but never transfer private keys along with it.
+For testing, you can run this on Core using the `boreas` you just installed. Keep `ca/` private: **do not copy it to Edge, commit it to Git, or upload it anywhere.**
+
+Create a private working directory and generate a network ID:
 
 ```sh
+sudo -i
 umask 077
-mkdir -m 0700 "$HOME/boreas-pki"
-cd "$HOME/boreas-pki"
+mkdir -p /root/boreas-pki
+cd /root/boreas-pki
 NET_ID=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')
+printf '%s\n' "$NET_ID" > ./net-id
 printf 'NET_ID=%s\n' "$NET_ID"
+```
 
-boreas pki init-ca --ca-dir ./ca --net-id "$NET_ID" --validity-days 30
+Save the 32-hex-character `NET_ID` value (without `NET_ID=`); both hosts need the exact same string. Then issue the materials:
+
+<a id="network-policy"></a>
+
+```sh
+boreas pki init-ca --ca-dir ./ca --net-id "$NET_ID" --validity-days 365
+
+# Core: 365-day identity; certificate name matches boreas.internal below
 boreas pki issue-node --ca-dir ./ca --out-dir ./core --role core \
-  --home-core 1 --vip-octet 1 --generation 1 --validity-hours 168 --outer-san wss.example.net
-boreas pki issue-node --ca-dir ./ca --out-dir ./edge --role edge \
-  --home-core 1 --vip-octet 2 --generation 1 --validity-hours 168
+  --home-core 1 --vip-octet 1 --generation 1 --validity-hours 8760 \
+  --outer-san boreas.internal
 
-boreas pki sign-status --ca-dir ./ca --out ./status.signed --sequence 1 --ttl-seconds 86400
+# Edge: does not need a WSS server certificate
+boreas pki issue-node --ca-dir ./ca --out-dir ./edge --role edge \
+  --home-core 1 --vip-octet 2 --generation 1 --validity-hours 8760
+
+# Status snapshots expire after 24 hours; see Routine Maintenance
+boreas pki sign-status --ca-dir ./ca --out ./status.signed \
+  --sequence 1 --ttl-seconds 86400
+
+# Signed network policy: allows the 10.20.0.0/16 overlay prefix
+boreas pki sign-policy --ca-dir ./ca --out-dir ./policy-issued \
+  --sequence 1 --ttl-seconds 31536000
+
 cp ./status.signed ./core/status.signed
 cp ./status.signed ./edge/status.signed
 cp ./core/local.signed ./edge/peer.signed
@@ -71,47 +134,46 @@ boreas pki verify-bundle --material-dir ./core --require-peer
 boreas pki verify-bundle --material-dir ./edge --require-peer
 ```
 
-Bundle verification should report `status: ok`; local/peer IDs should be `1/2` for Core and `2/1` for Edge. The initial status snapshot generated by `issue-node` is valid for only about one hour, whereas the separately signed example snapshot is valid for 24 hours. `peer.signed` is a **public signed identity**, not the peer's certificate private key. Each machine receives only its own node bundle; never swap `identity.key` or `outer.key`. **Keep the entire `ca/` directory in offline custody**—it contains the NetworkRoot, IdentityAuthority, StatusSigner, and outer TLS CA private keys.
+Both `verify-bundle` commands should print `"status":"ok"`. Core's local/peer node IDs are `1/2`, and Edge's are `2/1`.
 
-<a id="network-policy"></a>
+### What are these files?
 
-### Current Development Builds: Issue Network Policy
+- `identity.key`: private identity key for one host. **Never copy it between Core and Edge.**
+- `local.signed`: signed identity of this host.
+- `peer.signed`: signed public identity of the allowed peer (not the peer's private key).
+- `outer.pem` / `outer.key`: Core's WSS certificate and private key.
+- `outer-ca.pem`: CA certificate that Edge uses to verify Core's private certificate.
+- `status.signed`: short-lived authorization snapshot (24 hours in this guide).
+- `policy/`: signed network prefix policy.
 
-**Skip this subsection for the public pre.3 walkthrough**; all other issuance steps remain the same. For development builds, the policy and nodes must use the same `net_id`. The following commands issue the `10.20.0.0`-base policy supported by the current CLI, then separate the three signed inputs from the two public key pins:
+If you use a separate issuer machine, transfer only `core/` or `edge/` to the matching host; never transfer `ca/` to Edge.
+
+## 3. Prepare Files and Config on Both Hosts
+
+Keep directory ownership as `root`, directory permissions as `0700`, and file permissions as `0600`. The installer rejects unsafe permissions or extra files.
+
+### 3.1 Core
+
+Run in `/root/boreas-pki` on Core:
 
 ```sh
-boreas pki sign-policy --ca-dir ./ca --out-dir ./policy-issued \
-  --sequence 1 --ttl-seconds 604800
-mkdir -m 0700 ./policy ./pins
-install -m 0600 ./policy-issued/tbs.cbor ./policy/policy.tbs
-install -m 0600 ./policy-issued/ed25519.sig ./policy/policy.ed25519.sig
-install -m 0600 ./policy-issued/mldsa65.sig ./policy/policy.mldsa65.sig
-install -m 0600 ./policy-issued/root-ed25519.der ./pins/root.ed25519.der
-install -m 0600 ./policy-issued/root-mldsa65.der ./pins/root.mldsa65.der
+install -d -m 0700 /root/boreas-stage/material /root/boreas-stage/policy /root/boreas-stage/pins
+cp ./core/* /root/boreas-stage/material/
+cp /root/boreas-download/boreas-linux-x86_64-musl-pq768 /root/boreas-stage/boreas
+install -m 0600 ./policy-issued/tbs.cbor /root/boreas-stage/policy/policy.tbs
+install -m 0600 ./policy-issued/ed25519.sig /root/boreas-stage/policy/policy.ed25519.sig
+install -m 0600 ./policy-issued/mldsa65.sig /root/boreas-stage/policy/policy.mldsa65.sig
+install -m 0600 ./policy-issued/root-ed25519.der /root/boreas-stage/pins/root.ed25519.der
+install -m 0600 ./policy-issued/root-mldsa65.der /root/boreas-stage/pins/root.mldsa65.der
 ```
 
-Have the NetworkRoot custodian pre-provision these two public pins through an independent trusted channel; never use a root shipped inside an unverified artifact as your trust anchor. The preflight check below uses a **trusted** verifier CLI and the verified pins to validate the objects only without recording watermarks:
-
-```sh
-boreas pki verify-policy --net-id "$NET_ID" \
-  --tbs-file ./policy/policy.tbs \
-  --ed25519-signature-file ./policy/policy.ed25519.sig \
-  --mldsa65-signature-file ./policy/policy.mldsa65.sig \
-  --root-ed25519-der ./pins/root.ed25519.der \
-  --root-mldsa65-der ./pins/root.mldsa65.der
-```
-
-Distribute each node's material bundle, the three policy files, and the pre-provisioned pins to private staging; verify SSH host keys or use an approved secure transfer method. Do not upload the `ca/` directory, and do not mix in backups or temporary files. Keep a protected offline copy of both node bundles and record the initial issuance sequence number and expiration time.
-
-## 3. Configure Both Nodes
-
-Below is the **complete Core TOML**. On each machine, create its own `node.toml` (`0600`) and replace `REPLACE_WITH_NET_ID` with the same actual value. The example `[paths]` match the manual pre.3 paths below; the development installer relocates those three entries during installation, though the source config should still point to existing files and directories in private staging. The offline dual-signed `systemd` path uses its [fixed directory layout](VERIFIED-SERVICE.md#首次安装管理员) without legacy installer relocation.
+Create `/root/boreas-stage/node.toml` on Core and replace `net_id` with your 32-hex value:
 
 ```toml
 version = 2
 
 [node]
-net_id = "REPLACE_WITH_NET_ID"
+net_id = "REPLACE_WITH_YOUR_NET_ID"
 role = "core"
 home_core_id = 1
 vip_octet = 1
@@ -121,14 +183,14 @@ security_mode = "e2e-required"
 suite = "pq768"
 
 [paths]
-identity_key = "/etc/boreas/material/identity.key"
-roots = ["/etc/boreas/material/roots.cbor"]
-state_dir = "/var/lib/boreas"
+identity_key = "/root/boreas-stage/material/identity.key"
+roots = ["/root/boreas-stage/material/roots.cbor"]
+state_dir = "/opt/boreas/state"
 
 [uplink]
-primary = "wss.example.net:8443"
-paths = 4
-probe_paths = 1
+primary = "boreas.internal:8443"
+paths = 1
+probe_paths = 0
 
 [limits]
 ipv6 = false
@@ -139,142 +201,350 @@ allow_edges = true
 default_route = false
 ```
 
-**Copy this file for Edge**: change `role` to `"edge"`, `vip_octet` and `node_id` to `2`, and `allow_edges` to `false`; leave all other fields unchanged (if actual paths differ between machines, fill in each host's local paths). `identity_generation` must match `issue-node --generation`. Do not mistake `paths = 4` for opening four active connections: it is the `[uplink]` path limit, not the active circuit count in this example.
+### 3.2 Edge
 
-- `[node]` corresponds to the issued identity; editing the TOML does not change the identity. On Core, `allow_edges` permits acting as an access endpoint and does not replace point-to-point authorization via `peer.signed`.
-- `[paths]` must use absolute paths. Private keys must be readable only by the runtime UID, and the state directory must be persistent and writable by that UID. Never share a single runtime state directory between two nodes or two processes.
-- `[uplink]` is required. Use `--listen` / `BOREAS_LISTEN` to set the listen address, `--connect` / `BOREAS_CONNECT` to dial the underlay IP explicitly, `--tls-name` / `BOREAS_TLS_NAME` to match the certificate SAN, and `--ws-host` / `BOREAS_WS_HOST` for the WebSocket request Host header. Never set all three to the tunnel VIP.
-
-Run `boreas config-check /actual/path/node.toml` using the trusted matching build. Passing indicates only that static checks succeeded; actual materials, policy, listening, peer authorization, and TUN creation are verified at runtime.
-
-## 4. Install and Start Current Development Builds
-
-Follow the [One-Click Installation Runbook](ONE_CLICK.en.md): prepare identical private staging layouts on both hosts, verify trusted SHA-256 digests on each machine, run `--dry-run` first, and then install with `--service systemd --accept-legacy-service`. Write the respective Core and Edge `boreas.env` files, **start Core first, and start Edge immediately after seeing Core listen on TCP**. The legacy template runs as root and is meant for isolated evaluation; do not mix it with the offline dual-signed unit. Installation succeeding and `active` switching do not mean the local process is already running or the tunnel is up. Using `--service none` installs files only without starting the daemon.
-
-Each machine sees only its own `<prefix>/releases/<id>/config.toml` and `materials/`; both may use the same release ID, but never mix their materials. The one-click startup script configures each side's own mesh VIP on `btun0` and adds only a single `/32` route to the authorized peer IPv4 VIP—never arbitrary `/24` routing, route export, or forwarding. It does not replace existing addresses or routes, and on exit removes only the entries it added. It does not modify the default route or system DNS on either Core or Edge. Normal internet traffic and outer connections still use the host's existing routing; resolve any address conflict with local networks before starting. **Do not pre-create `btun0` on this path**; by contrast, the offline dual-signed service requires the administrator to pre-create a persistent TUN and peer route.
-
-<a id="verify-and-maintain"></a>
-
-## 5. Verification and Routine Maintenance
-
-Inspect from the underlay up to the application layer. Core listening does not mean handshake success, and a TCP connection in `ss` does not mean an authenticated circuit is established.
+**On the issuer host (Core in this guide), package only Edge's files:**
 
 ```sh
-# Core
-sudo ss -ltnp 'sport = :8443'
-ip -4 addr show dev btun0
-ip -4 route get 10.20.1.2 from 10.20.1.1
-
-# Edge
-ip -4 addr show dev btun0
-ip -4 route get 10.20.1.1 from 10.20.1.2
-# 替换为真实底层 IP；此路由绝不能指向 btun0
-ip -4 route get 203.0.113.10
+cd /root/boreas-pki
+install -d -m 0700 /root/boreas-edge-export/material /root/boreas-edge-export/policy-issued
+cp -a ./edge/. /root/boreas-edge-export/material/
+cp -a ./policy-issued/. /root/boreas-edge-export/policy-issued/
+tar -C /root -czf /root/boreas-edge-export.tar.gz boreas-edge-export
 ```
 
-Under the legacy installer's default prefix, query status using the same UID running the daemon (root here). For the offline dual-signed service, use `sudo -u boreas` and `/var/lib/boreas/state/control.sock`; for pre.3, use `/var/lib/boreas/control.sock`. If no socket exists, check logs first instead of relaxing permissions. When checking the legacy template journal, set the service name explicitly to `boreas`.
+Transfer `/root/boreas-edge-export.tar.gz` to Edge's `/root/` using `scp` or another secure file transfer tool. **Never include `ca/` or `core/`.**
+
+Example from your local computer if both servers are reachable over SSH:
 
 ```sh
-sudo boreas ctl status --socket /opt/boreas/state/control.sock
-sudo boreas console --json --socket /opt/boreas/state/control.sock \
-  --service boreas
-
-# Edge：发送前后各看一次状态
-ping -c 4 -I 10.20.1.2 10.20.1.1
-# Core：反向验证
-ping -c 4 -I 10.20.1.1 10.20.1.2
+# Example only; or scp directly from Core to Edge
+scp root@CORE_PUBLIC_IP:/root/boreas-edge-export.tar.gz ./
+scp ./boreas-edge-export.tar.gz root@EDGE_PUBLIC_IP:/root/
 ```
 
-Expected results: the peer `/32` route selects `btun0`; `daemon_connected:true`, `security_mode:"e2e-required"`, and `status_fresh:true`; bidirectional `ping` succeeds, and `tx_packets` and `rx_packets` increase on both sides. To verify TCP throughput afterward, run `iperf3 -s -B 10.20.1.1` on Core and `iperf3 -c 10.20.1.1 -B 10.20.1.2 -t 10` on Edge; run benchmarks only after troubleshooting, and do not treat isolated test results as a public-network SLA.
-
-### Optional: Resolve private domain names
-
-Confirm that the bidirectional `ping` above passes first. Then follow the [Private DNS Deployment Guide](../engineering/dns-daemon-deployment.md) to sign the private zone, install the pinned files on both ends, and query the private address directly. If only dedicated applications query it directly, do not modify the system resolver. To let standard applications resolve private names automatically, have the administrator configure strict split DNS for the private suffix only, routing only that suffix to the mesh DNS while all other domains stay on the host's existing resolver. Do not replace global DNS, and do not allow the private suffix to fall back to public DNS—including when the tunnel is down; neither the daemon nor the installer provisions OS resolver rules automatically. To enable TCP queries, explicitly set `[dns].tcp = true` on both ends. This option enables private DNS inside the tunnel only—it does not install OS resolver rules or forward queries to the public internet.
-
-### Renewal, Restart, and Decommissioning
-
-- **Status snapshot**: Before expiration, generate a new version on the offline issuer—for example, `boreas pki sign-status --ca-dir ./ca --out ./status-2.signed --sequence 2 --ttl-seconds 86400` (use `2` only if the current sequence is indeed `1`). Distribute the same new snapshot to both ends, copy it to a temporary file inside the actual daemon materials directory with the correct ownership and `0600` permissions, and atomically rename it on the same filesystem to `status.signed`. The daemon re-verifies the snapshot; if it has already stopped due to expiration, fix the materials before starting it. Re-check `status_sequence`, `status_fresh`, and bidirectional traffic. Different content with the same sequence number, or a lower sequence number, cannot serve as a renewal.
-- **Legacy development install release directories**: Renewing `status.signed` online is a runtime material update, not an unchanged original installation bundle; do not re-deploy modified inputs under the same release ID. Use a new release ID for a new installation generation. Policy or root changes require separate evaluation of expiration, root fingerprints, and watermarks, planned per [Policy and State Rules](POLICY-STATE.md), rather than overwriting historical files. Rolling back software does not re-enable old, expired, or revoked authorizations.
-- **Decommissioning**: On the legacy `systemd` path, run `sudo systemctl stop boreas.service`, and if disabling autostart, run `sudo systemctl disable boreas.service`; verify that the `/32` route and TUN added by the wrapper are cleaned up. On the manual foreground path, stop the process in its **own terminal** rather than running a global `pkill`. Persistent TUNs for the offline dual-signed or mesh paths are managed by the administrator, so stopping the service does not delete the device. Keep state and necessary logs for inspection—never wipe watermarks as a retry workaround.
-
-<a id="public-pre3"></a>
-
-## 6. Public Pre-Release Two-Node Walkthrough (`v0.1.0-pre.3` Only)
-
-This is an isolated **x86-64 Linux** manual path. If a target machine already has a Boreas service, TUN, routes, or config, use a separate isolated host instead of overwriting the existing installation. The `.tar.gz` base archive is not the same as the pq768 binary below.
-
-On the **download side**, fetch both files for the exact official tag into an empty directory, chaining with `&&` so the group aborts if any download or verification fails:
+On Edge, unpack the files and set up staging:
 
 ```sh
-BASE=https://github.com/Lanlan13-14/Boreas/releases/download/v0.1.0-pre.3
-BIN=boreas-linux-x86_64-musl-pq768
-curl -fLO "$BASE/$BIN" &&
-  curl -fLO "$BASE/SHA256SUMS-PRE3" &&
-  grep '  boreas-linux-x86_64-musl-pq768$' SHA256SUMS-PRE3 | sha256sum -c -
+sudo -i
+umask 077
+install -d -m 0700 /root/boreas-stage/material /root/boreas-stage/policy /root/boreas-stage/pins
+tar -C /root -xzf /root/boreas-edge-export.tar.gz
+cp /root/boreas-edge-export/material/* /root/boreas-stage/material/
+cp /root/boreas-download/boreas-linux-x86_64-musl-pq768 /root/boreas-stage/boreas
+install -m 0600 /root/boreas-edge-export/policy-issued/tbs.cbor /root/boreas-stage/policy/policy.tbs
+install -m 0600 /root/boreas-edge-export/policy-issued/ed25519.sig /root/boreas-stage/policy/policy.ed25519.sig
+install -m 0600 /root/boreas-edge-export/policy-issued/mldsa65.sig /root/boreas-stage/policy/policy.mldsa65.sig
+install -m 0600 /root/boreas-edge-export/policy-issued/root-ed25519.der /root/boreas-stage/pins/root.ed25519.der
+install -m 0600 /root/boreas-edge-export/policy-issued/root-mldsa65.der /root/boreas-stage/pins/root.mldsa65.der
 ```
 
-After seeing `OK` for that binary and exit code `0`, independently verify the provenance and SHA-256 digest. Both files come from the same source, so this step checks download integrity only—not dual-signed release verification; do not execute as root unless trust is established. After confirming there are no naming conflicts, install the same verified artifact on both nodes, and transfer the issuance binary securely to the offline machine:
+Create `/root/boreas-stage/node.toml` on Edge and replace `net_id` with the same 32-hex value:
+
+```toml
+version = 2
+
+[node]
+net_id = "REPLACE_WITH_YOUR_NET_ID"
+role = "edge"
+home_core_id = 1
+vip_octet = 2
+node_id = 2
+identity_generation = 1
+security_mode = "e2e-required"
+suite = "pq768"
+
+[paths]
+identity_key = "/root/boreas-stage/material/identity.key"
+roots = ["/root/boreas-stage/material/roots.cbor"]
+state_dir = "/opt/boreas/state"
+
+[uplink]
+primary = "boreas.internal:8443"
+paths = 1
+probe_paths = 0
+
+[limits]
+ipv6 = false
+advertise_routes = false
+accept_routes = false
+edge_direct = false
+allow_edges = false
+default_route = false
+```
+
+Then run on **both hosts**:
 
 ```sh
-sudo install -m 0755 "$BIN" /usr/local/bin/boreas
+chown -R root:root /root/boreas-stage
+find /root/boreas-stage -type d -exec chmod 0700 {} \;
+find /root/boreas-stage -type f -exec chmod 0600 {} \;
+/usr/local/bin/boreas config-check /root/boreas-stage/node.toml
+```
+
+Passing `config-check` only checks syntax and required fields; actual identity matching and connectivity are checked after starting the service.
+
+## 4. Unpack the Install Scripts (Run on Both Core and Edge)
+
+The install scripts must match the `pre.8` release. Do not mix scripts from older tags or other branches.
+
+```sh
+cd /root
+cp /root/boreas-download/boreas-0.1.0-pre.8-source.tar.gz ./
+tar -xzf boreas-0.1.0-pre.8-source.tar.gz
+cd boreas-0.1.0-pre.8
+```
+
+Run the installation commands below from this directory.
+
+## 5. Install (Run on Both Core and Edge)
+
+"One-click install" only installs the files you already prepared into `/opt/boreas`. **It does not download binaries, issue keys, or start the service.** Run `--dry-run` first, then `--apply`.
+
+```sh
+# Enter the same 32-hex network ID on both hosts
+NET_ID=REPLACE_WITH_YOUR_NET_ID
+
+STAGE=/root/boreas-stage
+DIGEST=$(sha256sum "$STAGE/boreas" | cut -d' ' -f1)
+RELEASE_ID=pre8-first-install
+
+install_boreas() {
+  sh tools/deploy/one-click.sh \
+    --stage "$STAGE" --network-id "$NET_ID" --sha256 "$DIGEST" \
+    --release "$RELEASE_ID" --service systemd --accept-legacy-service "$@"
+}
+
+install_boreas --dry-run
+```
+
+If there are no errors, run:
+
+```sh
+install_boreas --apply
+cat /opt/boreas/active
 boreas doctor
 ```
 
-Confirm that `doctor` on this build reports `daemon: true` and `tls_backend: true`. Follow Section 2 to issue and verify bundles, **skipping the network policy subsection**. Transfer each node's bundle securely to its own `/etc/boreas/material`, and write `/etc/boreas/node.toml` per Section 3, keeping the example `[paths]` layout. Create root-owned private directories (`/etc/boreas`, `/etc/boreas/material`, and `/var/lib/boreas` with `0700`), set `0600` on configs and private keys, verify ownership, and run `sudo boreas config-check /etc/boreas/node.toml`.
+`/opt/boreas/active` should print `pre8-first-install`. This installs the development root systemd unit without starting it yet.
 
-Prepare terminals on both hosts first. Start the foreground command on Core, and once you see it listening, start Edge within the initial connection wait window (30 seconds); if that window expires, inspect the error and restart Core.
+## 6. Configure Role and Connection Settings (`boreas.env`)
 
-```sh
-# Core，终端 1
-sudo boreas daemon serve --config /etc/boreas/node.toml \
-  --material-dir /etc/boreas/material --listen 0.0.0.0:8443 \
-  --tun-name btun0 --mtu 1360
-```
+`boreas.env` configures this host's role and runtime endpoints. Do not add `/32` to the IPs, and do not combine Core and Edge settings into one file.
+
+Create the file on **both hosts**:
 
 ```sh
-# Edge，终端 1：换成实际底层 IP，不要用 Core VIP
-sudo boreas daemon connect --config /etc/boreas/node.toml \
-  --material-dir /etc/boreas/material --connect 203.0.113.10:8443 \
-  --tls-name wss.example.net --ws-host wss.example.net:8443 \
-  --tun-name btun0 --mtu 1360
+install -d -m 0700 -o root -g root /etc/boreas
+install -m 0600 -o root -g root /dev/null /etc/boreas/boreas.env
 ```
 
-In a second terminal on each host, use `ip link show dev btun0` to wait for its daemon to create the TUN. Then run only the three commands for that host. If `add` reports a conflict, stop and investigate rather than using `replace` to overwrite an existing entry.
+**Core** `/etc/boreas/boreas.env`:
+
+```ini
+BOREAS_TRANSPORT=wss
+BOREAS_ROLE=core
+BOREAS_VIP=10.20.1.1
+BOREAS_PEER_VIP=10.20.1.2
+BOREAS_LISTEN=0.0.0.0:8443
+BOREAS_TUN_NAME=btun0
+BOREAS_MTU=1360
+```
+
+**Edge** `/etc/boreas/boreas.env` (replace `203.0.113.10` with Core's real public IP):
+
+```ini
+BOREAS_TRANSPORT=wss
+BOREAS_ROLE=edge
+BOREAS_VIP=10.20.1.2
+BOREAS_PEER_VIP=10.20.1.1
+BOREAS_CONNECT=203.0.113.10:8443
+BOREAS_TLS_NAME=boreas.internal
+BOREAS_WS_HOST=boreas.internal:8443
+BOREAS_TUN_NAME=btun0
+BOREAS_MTU=1360
+```
+
+Three common mistakes to avoid:
+
+- `BOREAS_CONNECT` is **Core's public IP:port**, not `10.20.1.1`.
+- `BOREAS_TLS_NAME` must match Core's `--outer-san` (`boreas.internal`) without a port.
+- `BOREAS_WS_HOST` may include `:8443`; `boreas.internal` does not need public DNS resolution here.
+
+The wrapper script creates `btun0`, assigns your VIP, and adds the `/32` peer route automatically. **Do not create `btun0` manually in advance.**
+
+<a id="verify-and-maintain"></a>
+
+## 7. Start and Verify
+
+### Start Core first
 
 ```sh
-# Core，终端 2
-sudo ip link set dev btun0 up
-sudo ip addr add 10.20.1.1/32 dev btun0
-sudo ip route add 10.20.1.2/32 dev btun0
+systemctl daemon-reload
+systemctl start boreas.service
+systemctl status boreas.service --no-pager
+ss -ltnp 'sport = :8443'
+journalctl -u boreas.service -n 50 --no-pager
 ```
+
+Wait until TCP `8443` is listening and there are no errors in the log, then start Edge.
+
+### Start Edge
 
 ```sh
-# Edge，终端 2
-sudo ip link set dev btun0 up
-sudo ip addr add 10.20.1.2/32 dev btun0
-sudo ip route add 10.20.1.1/32 dev btun0
+systemctl daemon-reload
+systemctl start boreas.service
+systemctl status boreas.service --no-pager
+journalctl -u boreas.service -n 50 --no-pager
 ```
 
-Run the bidirectional checks in [section 5](#verify-and-maintain), using `sudo boreas ctl status --socket /var/lib/boreas/control.sock`. To stop, end both foreground processes and confirm that the TUN, addresses, and routes from this exercise are gone. Do not copy these older manual commands into today's service templates. For a persistent service, choose the service path that matches your development build.
+### Check status and routes on both hosts
 
-<a id="troubleshooting"></a>
+```sh
+boreas ctl status --socket /opt/boreas/state/control.sock
+ip -4 addr show dev btun0
+ip -4 route show
+```
 
-## 7. Troubleshoot from the first failing layer
+Look for these values in the status output:
 
-| Symptom | Check first | Fix or next step |
-| --- | --- | --- |
-| `doctor` lacks TLS or daemon support, or a flag is missing | Which executable ran; `uname -m`; whether pre.3 and development CLI commands were mixed | Use a trusted pq768 build for the correct architecture and source revision. Don't guess at release tags or filenames or copy development flags blindly. |
-| Installer rejects the digest, ELF, path, or material | Independently verified digest; static ELF and architecture; ownership, permissions, symlinks, and hard links of inputs and parent directories | Rebuild the staging directory privately. Don't bypass validation. Changed inputs require a new release ID. |
-| `config-check` fails, or the wrapper exits `78` | TOML mode `0600`, `version = 2`, absolute paths, `boreas.env`, conflicts with the TUN name, VIP, or peer `/32` | Correct the fields, paths, or local conflicts. Read `sudo journalctl -u boreas.service -n 100 --no-pager` before trying again; don't loop on restarts. |
-| Core isn't listening, or TCP times out | `sudo ss -ltnp 'sport = :8443'`; Core's bind address; cloud security group and host firewall; Edge `ip -4 route get` for the actual Core underlay address | Fix the binding or underlay route; use console access to recover management if needed. Never point the default route or public underlay address into the TUN. |
-| `outer handshake` or outer certificate error | `--tls-name` and certificate SAN, chain, validity, Edge's outer CA, then `--ws-host` | Use the correct certificate and trust chain. An identity file or arbitrary HTTP Host cannot replace a SAN. Do not disable verification. |
-| Inner authentication or PKI fails | `local.signed` matches the configured slot and generation; `peer.signed` really identifies the peer; roots and certificates belong to the same network | Re-run `pki verify-bundle --require-peer` with a trusted offline CLI and check both reported IDs. Never copy node private keys from the other host. |
-| Status expired, policy signature rejected, or rollback detected | UTC on both hosts, issuance sequence, expiry, policy filenames, independent pins, and actual `state_dir` | Correct clocks or prepare new signed input. Keep durable anti-rollback state. Follow a reviewed migration if root fingerprints differ. |
-| Socket missing or permission denied | Is a daemon running? Which UID, `state_dir`, and socket name does it use? | Query the correct path as the daemon UID. Don't loosen permissions with `chmod`. `mesh-run` has no such socket. |
-| Connected, but VIP traffic fails in one or both directions | `ip -4 route get` on both hosts, selected source VIP, `btun0` address and MTU, host ICMP filtering, and packet counts at each side | Fix only the authorized peer `/32` and pin the source with `ping -I <local-VIP>`. Working underlay connectivity doesn't prove the authenticated circuit carries the right VIP pair. |
+```text
+"daemon_connected":true
+"security_mode":"e2e-required"
+"status_fresh":true
+```
 
-When reporting a problem, include the artifact source and exact source revision or tag, architecture, failing stage, redacted `ctl status`, and a short log excerpt. Never include private keys, TLS key logs, SSH credentials, or the full configuration environment. The repository's [redacted diagnostics collector](../../tools/diagnostics/README.md) does not read daemon configuration, keys, or logs.
+### Test two-way ping
 
-## 8. Verify without public hosts
+On Edge:
 
-The [TLS workflow](../../.github/workflows/rust-tls.yml) uses `tools/release/netns_daemon_smoke.sh` to exercise a development build's real TUN data plane on an isolated Linux runner. It is not a pre.3 test script. Use a disposable runner with `/dev/net/tun` and permissions for network and mount namespaces. Match the workflow's source revision, binary, and parameters. The legacy installer, offline dual-signed service, and multi-Core runtime have separate test entry points in their guides. Record the exact source revision and the steps that actually passed. Ordinary Rust tests or skipped device checks aren't evidence of real packet I/O.
+```sh
+ping -c 4 -I 10.20.1.2 10.20.1.1
+```
+
+On Core:
+
+```sh
+ping -c 4 -I 10.20.1.1 10.20.1.2
+```
+
+When both directions reply and `tx_packets`/`rx_packets` increase in `boreas ctl status`, the tunnel is working.
+
+You can now try `ssh USER@10.20.1.1` from Edge, provided SSH is running on Core and allowed on `btun0`.
+
+After verification passes, enable start-on-boot if desired:
+
+```sh
+systemctl enable boreas.service
+```
+
+## 8. Troubleshooting Order
+
+Read logs on the failing host first instead of restarting in a loop:
+
+```sh
+journalctl -u boreas.service -n 100 --no-pager
+boreas ctl status --socket /opt/boreas/state/control.sock
+```
+
+| Symptom | Check first |
+| --- | --- |
+| `config-check` fails | Verify `net_id` is the exact same 32-hex string and `role`, `vip_octet`, `node_id` match Core (`1`) and Edge (`2`) |
+| Installer reports SHA-256 mismatch | Re-download and verify `boreas-linux-x86_64-musl-pq768`, not a basic CLI tarball |
+| Installer rejects paths or permissions | Do not run `chmod -R 777`. Ensure `/root/boreas-stage` is owned by root, directories are `0700`, files are `0600`, and no symlinks exist |
+| Core is not listening on 8443 | Check Core logs, `BOREAS_LISTEN=0.0.0.0:8443`, and whether another process already uses port `8443` |
+| Edge connection times out | Check Core cloud security group and host firewall for TCP `8443`, and confirm `BOREAS_CONNECT` uses Core's real public IP |
+| `outer handshake`, cert, or SAN error | Confirm `outer.pem`/`outer.key` are in Core's `material/`, `outer-ca.pem` is in Edge's `material/`, and `BOREAS_TLS_NAME` is `boreas.internal` without a port |
+| `daemon_connected:false` | Check `net_id`, confirm `peer.signed` was swapped (Core has Edge's, Edge has Core's), and check UTC clocks on both hosts |
+| `status_fresh:false` | `status.signed` expired. Issue the next sequence number and update both hosts (see Routine Maintenance) |
+| Error saying `btun0`, address, or route already exists | Run `systemctl stop boreas.service` and find out what created it; do not force-overwrite existing routes |
+| Connected, but `ping` works in only one direction | Check `ip -4 addr show dev btun0` and `ip -4 route get PEER_TUNNEL_IP` on both hosts, and check host firewall ICMP rules |
+
+If a static OpenSSL build cannot locate system CA certificates on a host where `/etc/ssl/certs/ca-certificates.crt` exists, you can add to `boreas.env`:
+
+```ini
+SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+```
+
+Verify that file exists first (`ls -l /etc/ssl/certs/ca-certificates.crt`). Never fix certificate errors by deleting CA files or disabling verification.
+
+## 9. Routine Maintenance: Status Snapshots, Restarts, Stopping
+
+### Renew `status.signed` every 24 hours
+
+This guide sets `status.signed` to a 24-hour lifetime. **That is an enforced protocol limit in this version, not an optional recommendation.** Once expired, Boreas stops forwarding traffic.
+
+Before expiration, run on the issuer machine with an incremented sequence number:
+
+```sh
+cd /root/boreas-pki
+boreas pki sign-status --ca-dir ./ca --out ./status-2.signed \
+  --sequence 2 --ttl-seconds 86400
+```
+
+Copy the exact same `status-2.signed` to `/root/` on both hosts and apply atomically:
+
+```sh
+RELEASE_ID=$(cat /opt/boreas/active)
+install -m 0600 -o root -g root /root/status-2.signed \
+  "/opt/boreas/releases/$RELEASE_ID/materials/status.signed.new"
+mv "/opt/boreas/releases/$RELEASE_ID/materials/status.signed.new" \
+  "/opt/boreas/releases/$RELEASE_ID/materials/status.signed"
+boreas ctl status --socket /opt/boreas/state/control.sock
+```
+
+Verify `status_sequence` incremented and `"status_fresh":true`. Next time use `--sequence 3`; never reuse or lower a sequence number. **Do not delete files under `/opt/boreas/state` to bypass checks.**
+
+For long-term operation, keep `ca/` offline rather than letting automated cron jobs on an internet-facing server read CA private keys.
+
+### Expiring identities or reinstalling
+
+The guide issues 365-day node identities and a 365-day CA. Read [Policy and State](POLICY-STATE.md) before changing root keys, network policy, or downgrading versions.
+
+Reusing the same `RELEASE_ID` only works if every input byte is identical. When changing binaries, config, policy, or materials, pick a new ID such as `pre8-second-install`, re-run `--dry-run`, `--apply`, restart, and re-verify.
+
+### Restarting, stopping, and cleanup
+
+```sh
+systemctl restart boreas.service   # after editing boreas.env
+systemctl stop boreas.service      # stop tunnel
+systemctl disable boreas.service   # disable start on boot
+```
+
+On clean stop, the wrapper removes only the address and `/32` route it added. Keep `/opt/boreas/state`; do not treat it as disposable cache. The repository installer does not ship a generic uninstall script; back up and inspect files before removing a deployment manually.
+
+## 10. Optional: Direct TCP, Public CAs, and Advanced Modes
+
+### Direct TCP without WSS
+
+Set `BOREAS_TRANSPORT=direct` in `/etc/boreas/boreas.env` on **both** hosts, restart, and re-verify. Core still needs TCP `8443` open.
+
+`direct` removes outer TLS and WebSocket, cannot go through a CDN, and still runs Boreas authentication and encryption. Both ends must use the same transport mode.
+
+### Public CA or CDN
+
+Place the full certificate chain (`outer.pem`) and private key (`outer.key`) in Core's `material/`, and set `BOREAS_TLS_NAME` on Edge to a DNS SAN covered by that certificate. Edge normally uses system OpenSSL roots without `outer-ca.pem`.
+
+Any CDN or reverse proxy must support WebSockets, forward the expected Host/SNI and `/tunnel` path, and keep idle timeouts high enough. The installer does not request certificates or configure DNS/CDNs. Re-verify connectivity after changing those components.
+
+### Multiple Cores, Private DNS, Unprivileged Service
+
+These are separate workflows, not switches inside the two-host guide:
+
+- [Multiple-Core Topology](linux-core-mesh-topology.en.md): uses `boreas node mesh-run`, topology files, and its own material layout.
+- [Private DNS](../engineering/dns-daemon-deployment.md): requires issuing and installing signed zone files; unnecessary if tunnel IPs are enough.
+- [Offline Dual-Signed systemd Service](VERIFIED-SERVICE.md): for release-signed, unprivileged execution and readiness rollback; do not mix it with the root development service here.
+
+## Glossary
+
+| Term | Meaning in this guide |
+| --- | --- |
+| Core / Edge | Listener host / dialing host |
+| VIP, Tunnel IP | Private IP assigned to a Boreas node, not its public IP |
+| WSS | TLS plus WebSocket used to carry Boreas traffic |
+| CA, Certificate | Signing and identity files used to authenticate nodes or WSS |
+| `peer.signed` | Signed public identity of the peer, not its private key |
+| TUN, `btun0` | Virtual Linux network interface handing tunnel packets to Boreas |
+| Status snapshot | Short-lived, numbered authorization state (`status.signed`) |
+| Network policy | Signed rules restricting which overlay subnet the network may use |
+| Pin | Pre-provisioned root public key used to verify network policy |

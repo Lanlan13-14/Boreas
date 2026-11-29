@@ -2,50 +2,67 @@
 
 [简体中文](README.md) · [繁體中文](README.zh-TW.md) · [English](README.en.md)
 
-## Boreas 是什么？
+Boreas 用加密隧道连接两台 Linux 主机，让它们获得一对内网 IP。连上以后，可以直接用这些 IP 访问对端的 SSH、Web 管理页或其他服务，而不必把这些服务单独暴露到公网。
 
-Boreas 把分散在不同网络里的主机连成一个私有 IP 网络。最简单的用法是让一台 Linux 主机做 Core，另一台做 Edge：Edge 主动连上 Core，之后两端都可用隧道 IP 访问对方。比如，你可以从家里通过隧道访问服务器上的 SSH 或管理页面，不必把这些业务端口直接暴露在公网。Core 的隧道接入端口仍需让 Edge 能连到。
+```text
+你的电脑 / 服务器（Edge）                 有公网地址的服务器（Core）
+10.20.1.2 ───── 加密隧道 ─────> 公网 IP:8443 ───── 10.20.1.1
+```
 
-## 能做什么？
+**第一次使用，直接看：[两台 Linux 主机互联教程](docs/deployment/README.md)。** 教程使用当前 `v0.1.0-pre.8`，从下载程序一直写到双向 `ping` 验证。
 
-| 用途 | 怎么用 |
-| --- | --- |
-| 双机互通 | 一台 Core、一台 Edge。先用双向 `ping` 确认隧道通了，再用隧道 IP 访问 SSH 或私有服务。 |
-| 并行传输 | Linux 开发构建支持显式启用 2–4 条独立加密电路。不同连接分到不同电路；不是把一条 TCP 流拆成几份并发发送。 |
-| 多 Core 互联 | 可用独立的 `boreas node mesh-run` 按签名拓扑选路和验证备用路径。它不是普通双机模式里勾一个开关。 |
-| 私有域名 | 可为组网内的服务配置私有 DNS。只想按 IP 访问时可以完全不用它。 |
+## 你需要准备什么
 
-## TCP 直连和 WebSocket 是什么关系？
+- 两台 **x86-64 Linux** 主机，可以使用 `sudo` 或 root；
+- Core 有一个 Edge 能访问的公网 IP，并能开放一个 TCP 端口（示例用 `8443`）；
+- 两台机器有 `/dev/net/tun`，系统时间正确；
+- 安装时使用 **systemd**；不需要购买域名，也不需要自己编译 Rust。
 
-**实验分支的直连设计**：TCP 直接承载自定义、无 TLS 的加密通道，握手使用 X25519 + ML-KEM-768 和 ML-DSA-65，数据使用 AES-256-GCM。该协议借鉴 WireGuard 的设计思路，但不是 WireGuard 协议，也不与其兼容；实现和安全性尚待完整测试及独立审计。身份认证依赖预先验证的签名身份中的 ML-DSA 公钥。
+只想让两台机器互通的话，用上面的教程即可。多 Core、私有 DNS、离线双签发布都是可选功能，不是首次部署的前置步骤。
 
-**WSS 外层证书的已知限制：** 当前双机客户端通过 `outer-ca.pem` 是否存在来选择 WSS；没有这个文件时会选择直连，即使服务器使用公共 CA 证书也是如此。因此当前实现尚未满足“使用公共 CA 时客户端无需 CA 文件”的目标。服务端 WSS 使用 `outer.pem`/`outer.key`；证书验证与公开 CA 信任路径需要后续修复和测试。
+## 装好后能做什么
 
-- `--connect` 填 Core 可达的底层 `IP:端口`，不是隧道 IP。
-- WSS 模式下 `--tls-name` 填证书上的名称；`--ws-host` 和 `--ws-path` 分别设定 WebSocket 请求的 Host 和路径。直连模式忽略这三项。
-- 用 Rust 实现，Linux TUN 接收和送回 IP 包；在 `pq768` / `e2e-required` 路径上由业务两端另建端到端加密电路，使用同一套无 TLS 后量子握手。
+```sh
+# 在 Edge 上访问 Core 的 SSH（用户和端口按实际情况替换）
+ssh root@10.20.1.1
 
-## 从这里开始
+# 在 Core 上反向测试 Edge
+ping 10.20.1.2
+```
 
-- **第一次部署：** [双机教程](docs/deployment/README.md)从签发和配置开始。已有材料和二进制的话，直接看[一键安装](docs/deployment/ONE_CLICK.md)。
-- **手上是公开预览版：** 用 [`v0.1.0-pre.3` 双机演练](docs/deployment/README.md#public-pre3)里的命令；不要与开发构建的安装步骤混用。
-- **想连接多台 Core：** [四 Core 互联](docs/deployment/linux-core-mesh-topology.md)有拓扑、启动顺序和排错方法。
+默认只连接两台机器的隧道 IP，**不会接管整台机器的上网流量**，不会修改默认路由，也不会修改系统 DNS。Core 的公网接入端口仍需放行；业务服务可以只监听隧道 IP。
 
-## 默认哪些流量走隧道？
+## 两种连接方式
 
-双机部署只添加指向对端隧道 IP 的 `/32` 路由。普通上网、默认路由和 Core、Edge 的系统 DNS 不变。私有 DNS 需要另行启用。当前组网范围为 `10.20.0.0/16`，节点地址须与签发的身份一致。
+| 方式 | 什么时候用 | 需要什么 |
+| --- | --- | --- |
+| `wss`（默认） | 首次部署；需要经过 CDN 或支持 WebSocket 的反向代理 | Core 配置 TLS 证书；私有 CA 的 Edge 需要 `outer-ca.pem` |
+| `direct` | 两端直接 TCP 连接，不需要外层 TLS / WebSocket | Core 放行 TCP 端口；不能用 CDN |
 
-连不上时，先区分 Core 的底层连接地址、证书上的 TLS 名称和隧道 IP，再按[排错指南](docs/deployment/README.md#troubleshooting)检查。部署后可用 `boreas ctl status --socket <PATH>` 看实际连接和收发计数。
+两种方式都使用 Boreas 自己的认证与加密协议。**它不是 WireGuard，不兼容 WireGuard 客户端，也尚未经过独立安全审计。** 项目仍处于开发预览阶段，先在可重装、保留云控制台入口的机器上测试。
 
-## 常用操作
+## 常用命令
 
-| 命令 | 用途 |
-| --- | --- |
-| `boreas doctor` | 查看当前构建包含哪些功能 |
-| `boreas config-check <FILE>` | 检查配置文件 |
-| `boreas ctl status --socket <PATH>` | 读取实时状态与流量计数 |
-| `boreas console` | 打开交互控制台 |
+```sh
+# 查看运行状态；这不是只看 systemd 是否显示 active
+sudo boreas ctl status --socket /opt/boreas/state/control.sock
 
-[配置参考](docs/config/README.md) · [离线签名部署](docs/deployment/VERIFIED-SERVICE.md) · [CI 与测试说明](docs/engineering/ci-workflows.md)
+# 查看日志
+sudo journalctl -u boreas.service -n 100 --no-pager
 
-Boreas 目前是开发预览，以上教程以 Linux 为主。许可证：[GPL-3.0-only](LICENSE)。
+# 重启 / 停止
+sudo systemctl restart boreas.service
+sudo systemctl stop boreas.service
+```
+
+`boreas doctor` 查看二进制支持的功能，`boreas config-check <配置文件>` 检查配置格式。检查通过不代表对端已经连通；最终以状态输出和双向 `ping` 为准。
+
+## 继续阅读
+
+- [首次部署：两台 Linux 主机互联](docs/deployment/README.md)
+- [安装脚本和 `boreas.env` 参数说明](docs/deployment/ONE_CLICK.md)
+- [多 Core 拓扑](docs/deployment/linux-core-mesh-topology.md)
+- [配置字段参考](docs/config/README.md)
+- [离线双签发布与非特权服务](docs/deployment/VERIFIED-SERVICE.md)
+
+许可证：[GPL-3.0-only](LICENSE)。

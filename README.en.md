@@ -2,50 +2,67 @@
 
 [简体中文](README.md) · [繁體中文](README.zh-TW.md) · [English](README.en.md)
 
-## What is Boreas?
+Boreas connects two Linux hosts through an encrypted tunnel and gives them private IP addresses. Once connected, you can reach SSH, a web dashboard, or another service on the peer through its tunnel IP instead of exposing that service separately to the internet.
 
-Boreas connects hosts on different networks into a private IP network. Start with two Linux hosts: run a Core on one, let an Edge dial it from the other, then use their tunnel IPs to reach either host. For example, you can reach SSH or a private dashboard on your server without opening those application ports to the internet. The Core's tunnel port still needs to be reachable from the Edge.
+```text
+Your computer / server (Edge)                    Public server (Core)
+10.20.1.2 ───── encrypted tunnel ─────> public IP:8443 ───── 10.20.1.1
+```
 
-## What can I use it for?
+**New to Boreas? Start with [Connect two Linux hosts](docs/deployment/README.en.md).** The guide uses `v0.1.0-pre.8` and goes from downloading the program to a successful two-way `ping`.
 
-| Use case | How to get started |
-| --- | --- |
-| Connect two hosts | Set up one Core and one Edge. Check `ping` in both directions, then use the tunnel IP for SSH or your own services. |
-| Run independent connections in parallel | Linux development builds can opt into 2–4 encrypted circuits. Separate flows can use different circuits; a single TCP stream is not striped across them. |
-| Connect several Cores | The separate `boreas node mesh-run` command supports signed-topology routing and alternate-path testing. It is not a toggle in the two-host daemon setup. |
-| Resolve private names | Configure private DNS for services on the overlay, or skip DNS entirely if tunnel IPs are enough. |
+## What you need
 
-## How do direct TCP and WebSocket fit together?
+- Two **x86-64 Linux** hosts with `sudo` or root access;
+- A Core with a public IP reachable by the Edge and one allowed TCP port (`8443` in the example);
+- `/dev/net/tun` and correct system time on both hosts;
+- **systemd** for the installation path; no domain purchase or Rust compilation required.
 
-**Experimental branch, direct mode:** TCP carries a custom TLS-free channel using X25519 + ML-KEM-768 and ML-DSA-65 for the handshake, and AES-256-GCM for data. It draws inspiration from WireGuard but is not the WireGuard protocol and is not interoperable with it. The implementation and its security still require full testing and independent audit. Authentication relies on the ML-DSA public key in a previously verified signed identity.
+If you only want two hosts to communicate, that guide is enough. Multiple Cores, private DNS, and signed offline releases are optional, not prerequisites.
 
-**Known WSS certificate limitation:** the current two-node client selects WSS based on the presence of `outer-ca.pem`; without that file it selects direct mode, even if the server uses a publicly trusted certificate. The goal of public-CA WSS without distributing a client CA file is not yet implemented for this entry point. The WSS server uses `outer.pem`/`outer.key`; trust behavior still requires fixes and tests.
+## After it is connected
 
-- `--connect` takes the Core's reachable `IP:port`, not its tunnel IP.
-- In WSS mode `--tls-name` is the certificate name, and `--ws-host`/`--ws-path` set the WebSocket request's Host and path. Direct mode ignores all three.
-- Boreas is written in Rust. Linux TUN is the IP packet interface. With `pq768` / `e2e-required`, the traffic endpoints also establish a separate end-to-end encrypted circuit using the same TLS-less post-quantum handshake.
+```sh
+# Reach the Core's SSH from the Edge; adjust the user and port as needed
+ssh root@10.20.1.1
 
-## Get started
+# Test the Edge from the Core
+ping 10.20.1.2
+```
 
-- **Setting up Boreas for the first time?** Follow the [two-host guide](docs/deployment/README.en.md) to issue identities and configure both nodes. If you already have the node files and binary, start with [one-click installation](docs/deployment/ONE_CLICK.en.md).
-- **Using the public preview?** Follow the [`v0.1.0-pre.3` walkthrough](docs/deployment/README.en.md#public-pre3), not the installation steps for development builds.
-- **Connecting several Cores?** The [four-Core guide](docs/deployment/linux-core-mesh-topology.en.md) covers topology, startup order, and troubleshooting.
+By default, only the two hosts' tunnel IPs are connected. Boreas **does not take over your internet traffic**, replace the default route, or change system DNS. The Core's public tunnel port must still be reachable. Your application can listen only on the tunnel IP.
 
-## What traffic goes through the tunnel?
+## Two transport choices
 
-The two-host setup adds only a `/32` route to the peer's tunnel IP. It leaves regular internet traffic, the default route, and system DNS on both hosts alone. Private DNS is opt-in. The current overlay uses `10.20.0.0/16`, and each node's IP must match its issued identity.
+| Mode | When to use it | What it needs |
+| --- | --- | --- |
+| `wss` (default) | First deployment, or when using a CDN/reverse proxy that supports WebSocket | A TLS certificate on the Core; `outer-ca.pem` on the Edge for a private CA |
+| `direct` | Direct TCP without an outer TLS/WebSocket layer | An allowed Core TCP port; CDN cannot be used |
 
-If the tunnel doesn't connect, check the Core's network address, certificate name, and tunnel IP separately. See [troubleshooting](docs/deployment/README.en.md#troubleshooting). Run `boreas ctl status --socket <PATH>` after setup to check the connection and packet counters.
+Both modes use Boreas's own authentication and encryption. **It is not WireGuard, does not interoperate with WireGuard clients, and has not had an independent security audit.** This is a development preview. Test on rebuildable hosts while keeping out-of-band console access.
 
-## Common commands
+## Everyday commands
 
-| Command | Purpose |
-| --- | --- |
-| `boreas doctor` | Check the features compiled into your build |
-| `boreas config-check <FILE>` | Check a configuration file |
-| `boreas ctl status --socket <PATH>` | Read live status and packet counters |
-| `boreas console` | Open the interactive console |
+```sh
+# Query actual runtime status; systemd saying active is not enough
+sudo boreas ctl status --socket /opt/boreas/state/control.sock
 
-[Configuration reference](docs/config/README.md) · [Offline signed deployment](docs/deployment/VERIFIED-SERVICE.md) · [CI and testing](docs/engineering/ci-workflows.md)
+# Read the logs
+sudo journalctl -u boreas.service -n 100 --no-pager
 
-Boreas is a development preview. These guides focus on Linux. License: [GPL-3.0-only](LICENSE).
+# Restart / stop
+sudo systemctl restart boreas.service
+sudo systemctl stop boreas.service
+```
+
+`boreas doctor` lists features in the binary. `boreas config-check <file>` checks configuration syntax. Neither proves that the peer is connected; use the runtime status and a two-way `ping` for that.
+
+## Read next
+
+- [First deployment: connect two Linux hosts](docs/deployment/README.en.md)
+- [Installer and `boreas.env` reference](docs/deployment/ONE_CLICK.en.md)
+- [Multiple-Core topology](docs/deployment/linux-core-mesh-topology.en.md)
+- [Configuration reference](docs/config/README.md)
+- [Offline signed releases and an unprivileged service](docs/deployment/VERIFIED-SERVICE.md)
+
+License: [GPL-3.0-only](LICENSE).

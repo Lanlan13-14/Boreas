@@ -1,40 +1,32 @@
-# Boreas 一鍵安裝：先預演，再啟動
+# 安裝腳本與 `boreas.env` 說明
 
 [简体中文](ONE_CLICK.md) · 繁體中文 · [English](ONE_CLICK.en.md)
 
-**本地一鍵入口（實驗分支）：**先依下文準備並獨立驗證二進位、部署工具、網路策略、pin、組態和各節點材料，再於每台 Linux 主機的已審核 checkout 根目錄執行。替換兩個佔位值，先檢查預演，再確認套用。root systemd 範本僅供開發，預設不自動啟動。
+**第一次部署請先讀[雙機教學](README.zh-TW.md)。** 這一頁解釋腳本到底做了什麼，供修改路徑、升級或排錯時查閱。
 
-```sh
-STAGE=/root/boreas-stage
-NET_ID=REPLACE_WITH_NET_ID
-DIGEST=REPLACE_WITH_TRUSTED_SHA256
-one_click() {
-  sudo sh tools/deploy/one-click.sh --stage "$STAGE" --network-id "$NET_ID" \
-    --sha256 "$DIGEST" --release local-eval-1 --service systemd \
-    --accept-legacy-service "$@"
-}
-one_click --dry-run
-# 獨立驗證全部輸入並審閱預演後：
-one_click --apply
-```
+## 「一鍵安裝」到底做什麼
 
-若不安裝服務，將函式中的 `--service systemd --accept-legacy-service` 換成 `--service none`，然後重新預演。依第 3 節設定、啟動和驗收服務。入口呼叫既有 `install.sh`；不下載、不編譯、不簽證、不放行防火牆、不自動啟動或組網。公開 `v0.1.0-pre.3` 不相容。同源摘要不是簽名，不要用 `curl | sh`。目前實驗版 wrapper 會將 `BOREAS_TRANSPORT=wss|direct` 明確傳給相容 daemon，預設 WSS；不支援此參數的舊版二進位不相容。本範例為直接 TCP 上的私有 CA WSS；`direct` 不使用外層 TLS/WebSocket，依賴內層認證加密。公有 CA WSS 需自行安全部署 Core 憑證鏈和私鑰，Edge 可使用 OpenSSL 系統信任庫而不放 `outer-ca.pem`，或獨立配置適用的額外根。憑證申請、續期、CDN 相容性與端到端驗收均未自動化。
+`tools/deploy/one-click.sh` 接收你已經下載、簽發並檢查過的本機檔案，然後呼叫 `install.sh`：
 
+- 核對 SHA-256、靜態 ELF 和 CPU 架構；
+- 檢查設定檔、節點材料、簽章網路策略和根公鑰 pin 的路徑與權限；
+- 把二進位檔、設定和材料安裝到 `/opt/boreas`；
+- 選用安裝舊版 root systemd 服務範本。
 
-執行 `tools/deploy/install.sh` 可將**已經建置並由你核對來源**的靜態 Linux 二進位檔安裝至目標主機。該腳本還會檢查組態、預置材料並切換本機版本，完成這些步驟即算完成「安裝」；它不會編譯程式、簽發憑證、自動探索對端，也不會代你放行防火牆。若需測試雙機連通，請先完成[部署教學第 1–3 節](README.zh-TW.md#workflow)。
+它**不會**下載二進位檔、編譯、簽發憑證、開放防火牆或自動啟動服務。名字裡的「一鍵」不代表「一台機器跑完就能組網」。它也不是 `curl | sh` 安裝器。
 
-本流程採用的 `systemd`/`procd` 屬於明確啟用的舊版開發範本，服務將以 root 身分執行；若你需要經過驗證的發佈清單、非特權執行環境與就緒回退（readiness fallback）機制，請改用[離線雙簽 systemd 路徑](VERIFIED-SERVICE.md)，切勿混裝。本文件適用於**目前的相容開發建置**；公開版本 `v0.1.0-pre.3` 並未提供此處所需的 daemon 策略參數。
+本頁適用於與腳本同一原始碼修訂的開發建置。主教學使用 `v0.1.0-pre.8`；不要混用 `pre.3` 的舊命令。需要簽章發布清單、非特權執行和就緒失敗回退時，使用[離線雙簽服務](VERIFIED-SERVICE.md)，不要在同一主機混裝兩套服務。
 
-## 1. 在 Core、Edge 各準備一份輸入
+## 輸入檔案
 
-開始安裝前，請在目標主機建立 `/root/boreas-stage`（擁有者為 root，權限 `0700`），並將目錄內所有檔案設為 root 所有、權限 `0600`；二進位輸入檔本身不需預先具備可執行權限。你也可以改用自訂的私有絕對路徑作為目錄。另外需備妥一份已審核的原始碼 checkout（內含 `tools/deploy/install.sh` 及其同目錄範本），後續所有指令皆從該 checkout 根目錄執行。
+預設使用 root 私有的 `/root/boreas-stage`：
 
 ```text
 /root/boreas-stage/
-├── boreas                   # 本机架构的静态 Linux 候选
-├── node.toml                # 此主机自己的配置；不是两端通用文件
-├── material/                # 此主机的扁平节点包，含 local.signed / peer.signed
-├── policy/                  # 仅三个文件，连备份或隐藏文件也不要放
+├── boreas                   # 本機架構的靜態 pq768 二進位檔
+├── node.toml                # 本機設定；Core 與 Edge 不完全相同
+├── material/                # 本機簽發的節點材料及 peer.signed
+├── policy/                  # 恰好三個檔案
 │   ├── policy.tbs
 │   ├── policy.ed25519.sig
 │   └── policy.mldsa65.sig
@@ -43,72 +35,69 @@ one_click --apply
     └── root.mldsa65.der
 ```
 
-- **成品（Artifact）**：請從獨立可信管道取得 64 位元十六進位 SHA-256（或先驗證受信任的簽章清單），並核對原始碼修訂版本、架構與靜態連結；`sha256sum` 僅能計算本機檔案的雜湊摘要，無法證明檔案來源。安裝程式通過摘要與 ELF 檢查後，便會**執行**候選二進位檔的 `doctor`、`config-migrate`、`config-check` 與 `pki verify-bundle`。因此，真實性驗證必須在執行安裝程式之前完成，絕不可讓候選檔案替自己作證。
-- **網路信任**：請依[簽發步驟](README.zh-TW.md#offline-issuance)準備材料，並使用可信的 CLI 執行 `pki verify-policy` 預先檢查；兩個網路根 pin 必須獨立預配，不可放入 `material/`。安裝腳本只會校驗路徑與權限，不會驗證策略雙簽；daemon 啟動時仍會依據 pin 驗簽並記錄水位（watermark），若驗證失敗則不會承載業務流量。
-- **檔案與路徑**：材料目錄僅允許放置節點套件檔案與對端身分，嚴禁放入離線 CA 私鑰、未知檔案、符號連結、特殊檔案或子目錄；策略與 pin 必須為非空、單一硬連結的普通檔案，且其父目錄也必須可信。安裝目標 `/opt/boreas` 與預設 `/usr/local/bin` 不可為符號連結，亦不可允許群組或其他使用者寫入；若使用 `--bindir`，指定目錄必須預先存在。切勿將安裝前綴設於 `/tmp` 或重複使用系統目錄。完整規則請參閱[策略與狀態](POLICY-STATE.md)。
-- **工具**：目標主機須備妥完整的 Linux `iproute2`、`readelf`、`sha256sum` 及通用 POSIX shell 工具；腳本不會自動安裝相依套件。若透過遠端連線操作，請先確認管理連線路徑不會經過即將建立的 TUN 介面。
+目錄權限 `0700`，檔案權限 `0600`。不要放軟連結、子目錄、備份檔或 `ca/` 私鑰。`pins/` 是獨立預配的網路根公鑰，不應從未知發布包中直接取得信任。
 
-## 2. 使用同一組參數預演與安裝
+`node.toml` 中的 `[paths]` 使用絕對路徑。安裝器會改寫 `identity_key`、`roots` 和 `state_dir`，讓它們指向安裝後的位置，不修改來源檔案。改設定時仍應先執行：
 
-請先將下方兩個 `REPLACE_…` 預留位置替換為實際值。該函式僅供重複使用安裝指令；若切換終端機需重新定義。執行正式安裝前，請務必先加上 `--dry-run` 進行預演，以檢視預期落盤路徑與服務類型；若輸入檔為 root 所有，預演時也必須使用相同的 UID。
+```sh
+boreas config-check /root/boreas-stage/node.toml
+```
+
+這只檢查設定格式，不證明憑證正確、對端可達或隧道能傳資料。
+
+## 預演和安裝
+
+在**與二進位檔同一版本**的原始碼目錄執行。替換 `NET_ID` 和 `RELEASE_ID`；`DIGEST` 從本機檔案計算，安裝器會用它核對實際輸入。
 
 ```sh
 STAGE=/root/boreas-stage
-NET_ID=REPLACE_WITH_NET_ID
-DIGEST=REPLACE_WITH_TRUSTED_SHA256
-RELEASE_ID=local-eval-1
+NET_ID=你的32位網路ID
+DIGEST=$(sha256sum "$STAGE/boreas" | cut -d' ' -f1)
+RELEASE_ID=pre8-first-install
 
 install_boreas() {
-  sudo sh tools/deploy/install.sh \
-    --binary "$STAGE/boreas" --sha256 "$DIGEST" --release "$RELEASE_ID" \
-    --materials "$STAGE/material" --config "$STAGE/node.toml" \
-    --policy-dir "$STAGE/policy" --network-id "$NET_ID" \
-    --network-root-ed25519-der "$STAGE/pins/root.ed25519.der" \
-    --network-root-mldsa65-der "$STAGE/pins/root.mldsa65.der" \
-    --prefix /opt/boreas "$@"
+  sudo sh tools/deploy/one-click.sh \
+    --stage "$STAGE" --network-id "$NET_ID" --sha256 "$DIGEST" \
+    --release "$RELEASE_ID" --service systemd --accept-legacy-service "$@"
 }
 
-install_boreas --service systemd --accept-legacy-service --dry-run
+install_boreas --dry-run
+install_boreas --apply
 ```
 
-預演模式屬於唯讀操作：不會下載任何檔案、不會寫入目標路徑，也不會執行候選二進位檔或服務管理員。由於它僅檢查摘要、ELF 格式、路徑與檔案來源，預演通過並不代表組態或策略驗簽必然成功。`--url` 並非本教學採用的路線：腳本只接受直接的 HTTPS 二進位檔 URL，且要求加上 `--accept-weak-https`，依然無法驗證發佈簽章。
+- `--dry-run`：唯讀檢查，不寫安裝目錄、不執行候選二進位檔。
+- `--apply`：正式安裝，會執行候選二進位檔做設定與材料檢查，但不會啟動服務。
+- `--service systemd --accept-legacy-service`：明確選擇 root 開發服務範本。測試環境之外的部署請評估離線雙簽路徑。
+- `--service none`：只安裝檔案，不建立服務，也不接受 `--accept-legacy-service`。
 
-僅在預演結果與信任檢查皆確認無誤後，才可執行正式安裝。若只需安裝版本與執行檔入口而不需建立服務，請改用 `--service none`（預演時亦須使用相同模式）。若目標主機已在執行 `boreas.service`，請先規劃停機維護並檢查現有服務與路徑，切勿直接套用首次安裝流程；舊版範本無法替換離線雙簽服務。
+不要用相同的 `RELEASE_ID` 安裝改動後的輸入；使用新的 ID。不要把 `active` 指標變化當作正在執行的程序已更新：升級後要審核變更、重啟服務並重新驗收。
 
-```sh
-install_boreas --service systemd --accept-legacy-service
-sudo cat /opt/boreas/active
-sudo /usr/local/bin/boreas doctor
-```
-
-安裝程式預設**不會啟動**服務。執行後，`active` 應輸出 `local-eval-1`，`doctor` 應顯示該二進位檔具備 daemon 與 TLS 支援。`/opt/boreas` 的權限為 `0700`，本範例中的 dispatcher 與執行狀態皆由 root 存取。安裝後的目錄配置如下：
+安裝後的主要路徑：
 
 ```text
 /opt/boreas/
-├── active                               # 当前 release id
-├── boreas-dispatch / boreas-run          # 固定前缀，非调用者环境变量决定
-├── releases/local-eval-1/
-│   ├── boreas / config.toml / bundle.sha256
-│   └── materials/ / policy-inputs/
+├── active                         # 目前 release id
+├── boreas-run                     # 建立 TUN、位址和路由的啟動腳本
+├── releases/<release-id>/
+│   ├── boreas
+│   ├── config.toml
+│   └── materials/
 └── state/
-    ├── local-eval-1.policy.tbs           # 同代际还有两签名、两 pin
-    └── status.state / policy.state       # 由 daemon 创建；安装器不预建
+    ├── control.sock               # daemon 啟動後建立
+    ├── status.state / policy.state
+    └── <release-id>.*             # 策略輸入與根公鑰 pin
 ```
 
-`config-migrate` 會產生 `version = 2` 組態且不修改來源檔案；安裝程式則會核對 `net_id`，並將 `[paths]` 下的 `identity_key`、`roots` 與 `state_dir` 改寫為作用中版本對應的私鑰、roots 與共用狀態目錄。其餘組態內容仍需由你自行審核。安裝完成後，預設 `/usr/local/bin` 中的 `boreas` 與 `boreas-easy` 入口會指向 dispatcher。
+`/usr/local/bin/boreas` 指向安裝後的命令入口。`boreas-easy` 是主控台入口，不是另一個組網程式。
 
-## 3. 寫入本機角色與啟動參數
+## `boreas.env`：Core 和 Edge 各寫一份
 
-確認 `/etc/boreas` 未被其他服務佔用後，請建立擁有者為 root 的非符號連結目錄（權限 `0700`）與 `/etc/boreas/boreas.env`（普通檔案，權限精確設為 `0600`）。新檔案可使用以下兩條指令建立；**第二條指令會清空現有檔案內容，僅供首次建立時執行**。建立後請以管理員身分編輯該檔案，僅寫入符合本機角色的設定，切勿將兩段組態合併寫入。
+檔案位置固定為 `/etc/boreas/boreas.env`，root 所有、權限 `0600`。不要加引號、行尾註解、空格或 CRLF 換行；這是 `KEY=VALUE` 設定，不是任意 shell 腳本。
 
-```sh
-sudo install -d -m 0700 -o root -g root /etc/boreas
-sudo install -m 0600 -o root -g root /dev/null /etc/boreas/boreas.env
-```
-
-Core（監聽連接埠須由安全群組及防火牆放行）：
+### Core
 
 ```ini
+BOREAS_TRANSPORT=wss
 BOREAS_ROLE=core
 BOREAS_VIP=10.20.1.1
 BOREAS_PEER_VIP=10.20.1.2
@@ -117,51 +106,93 @@ BOREAS_TUN_NAME=btun0
 BOREAS_MTU=1360
 ```
 
-Edge（請替換底層 IP 並核對憑證 SAN，不要填寫通道 VIP）：
+### Edge
 
 ```ini
+BOREAS_TRANSPORT=wss
 BOREAS_ROLE=edge
 BOREAS_VIP=10.20.1.2
 BOREAS_PEER_VIP=10.20.1.1
 BOREAS_CONNECT=203.0.113.10:8443
-BOREAS_TLS_NAME=wss.example.net
-BOREAS_WS_HOST=wss.example.net:8443
+BOREAS_TLS_NAME=boreas.internal
+BOREAS_WS_HOST=boreas.internal:8443
 BOREAS_TUN_NAME=btun0
 BOREAS_MTU=1360
 ```
 
-VIP 必須使用簽章身分中屬於 RFC1918 網段的位址，不可包含 `/32`，且不允許前導零；底層監聽與撥號位址須為數字 IPv4 加上連接埠；TUN 介面名稱不得超過 15 個字元；wrapper 允許的 MTU 範圍為 `1280..1400`。請勿預先建立同名介面或對端 `/32` 路由，wrapper 會自行建立執行期資源，若發生衝突將拒絕啟動且不會覆蓋現有網路設定。服務停止時，wrapper 僅會嘗試撤銷自身新增的位址與路由，不會清空路由表，亦不會變更預設路由、防火牆或主機 DNS。
+把 `203.0.113.10` 換成 Core 的公網 IP。不要把隧道 IP 填進 `BOREAS_CONNECT`。
 
-啟動順序上，請先在 Core 執行 `daemon-reload` 與 `start`，待確認 Core 已開始監聽 TCP 連接埠後，再於 Edge 執行相同的兩條指令。請務必等到[雙向驗收](README.zh-TW.md#verify-and-maintain)通過後，再考慮透過 `enable` 設定開機自動啟動。
+| 參數 | 必填角色 | 含義 |
+| --- | --- | --- |
+| `BOREAS_ROLE` | 兩端 | `core` 監聽；`edge` 主動連線 |
+| `BOREAS_TRANSPORT` | 兩端 | `wss`（預設）或 `direct`；兩端必須相同 |
+| `BOREAS_VIP` | 兩端 | 本機隧道 IPv4，不帶 `/32` |
+| `BOREAS_PEER_VIP` | 兩端 | 對端隧道 IPv4，不帶 `/32` |
+| `BOREAS_LISTEN` | Core | 數字 IPv4 + 監聽連接埠 |
+| `BOREAS_CONNECT` | Edge | Core 的真實底層 IPv4 + 連接埠，不是隧道 IP |
+| `BOREAS_TLS_NAME` | Edge | 與 Core 的 `outer.pem` 中 DNS SAN 相符；不帶連接埠 |
+| `BOREAS_WS_HOST` | Edge | WebSocket HTTP Host；省略時使用 `BOREAS_TLS_NAME` |
+| `BOREAS_TUN_NAME` | 選用 | 預設 `btun0`；不要提前手動建立同名介面 |
+| `BOREAS_MTU` | 選用 | 預設 `1360`；啟動腳本接受 `1280..1400` |
+
+`wss` 要求 Core 的材料目錄含 `outer.pem` 和對應 `outer.key`。私有 CA 時，Edge 材料中含 `outer-ca.pem`；公共 CA 時使用系統 OpenSSL 信任根。`direct` 不使用外層 TLS/WebSocket，但仍有 Boreas 自身的認證和加密，不能經過 CDN。
+
+目前啟動腳本固定使用 WebSocket 路徑 `/tunnel`，沒有單獨的 `BOREAS_WS_PATH` 設定。CDN 或反向代理必須放行該路徑。
+
+靜態建置若找不到系統 CA，且 `/etc/ssl/certs/ca-certificates.crt` 確實存在，可在 `boreas.env` 加：
+
+```ini
+SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+```
+
+這不是關閉憑證驗證，也不是所有發行版通用的固定路徑。
+
+## 啟動和確認
+
+先 Core，後 Edge：
 
 ```sh
 sudo systemctl daemon-reload
 sudo systemctl start boreas.service
-sudo systemctl status boreas.service
 sudo journalctl -u boreas.service -n 100 --no-pager
 ```
 
-`Type=simple` 顯示為 `active` 並不代表交握、路由或流量已正常運作。請直接查詢實際 daemon 的執行狀態：
+然後兩端都查詢真實執行狀態：
 
 ```sh
-sudo /usr/local/bin/boreas ctl status --socket /opt/boreas/state/control.sock
-sudo /usr/local/bin/boreas-easy --socket /opt/boreas/state/control.sock --service boreas
+sudo boreas ctl status --socket /opt/boreas/state/control.sock
 ```
 
-確認需啟用開機自動啟動時，請執行 `sudo systemctl enable boreas.service`。升級版本後，執行中的程序不會隨著 `active` 切換而自動替換；請先審核變更並依排程執行 `sudo systemctl restart boreas.service`，再重新完成雙向驗收。你亦可明確傳入 `--start` 來啟用並（重新）啟動服務，但該選項要求事先備妥合規的 `boreas.env` 且不會驗證資料面連通性，因此本手冊刻意採用分步驟檢查。
+`systemctl` 顯示 `active` 只說明程序未退出。必須繼續確認 `daemon_connected:true`、`status_fresh:true` 和雙向 `ping`。完整命令見[雙機教學驗收部分](README.zh-TW.md#verify-and-maintain)。
 
-### 僅供評估的 procd 範本
+全部通過後才設定開機啟動：
 
-若加上 `--service procd --accept-legacy-service`，舊版範本將會產生 `/etc/init.d/boreas`；環境檔案格式與前述相同。該範本採白名單機制讀取字面 `KEY=VALUE`，內容嚴禁加上引號、行尾註解、空白字元、變數展開或 CRLF 換行字元。目標主機必須具備完整的 `iproute2`、Linux TUN 及其他相依工具；提供此範本並不表示已驗證過 BusyBox `ip` 或實體 OpenWrt 裝置。請先在目標映像檔的不啟動模式下審閱路徑、工具與架構；若缺乏對應的驗證環境，請改走 Linux/systemd 路徑。
+```sh
+sudo systemctl enable boreas.service
+```
 
-## 4. 安裝失敗、停止與回退
+啟動腳本只管理自己建立的 `btun0`、本機 `/32` 位址和對端 `/32` 路由；遇到已有介面、位址或路由會拒絕啟動，不會替換。它不修改預設路由、防火牆、系統 DNS 或全域 IPv6。
 
-- **預演遭到拒絕**：優先檢視第一條錯誤訊息。檢查目標落盤路徑的各級父目錄權限、材料 allowlist、兩個 pin 是否置於材料目錄之外、三份策略檔是否夾帶多餘檔案，以及靜態 ELF 格式與架構是否相符。切勿放寬目錄權限或忽略摘要檢查失敗。
-- **安裝失敗**：安裝鎖 `<prefix>/.install.lock` 用於將安裝作業序列化；若發現遺留的鎖定檔案，請先調查原因，切勿直接搶占。`active` 指標會在最後切換；若切換後安裝步驟明確失敗，安裝程式會嘗試恢復舊指標，但已發佈的檔案仍可能保留於磁碟中。`sync` 並不構成斷電安全性驗收。事後請務必核對 `active`、系統日誌與實際執行中的程序，不可將指標恢復誤判為舊服務已正常運行。
-- **服務啟動失敗或反覆重啟**：請先執行 `sudo systemctl stop boreas.service` 並檢查日誌。退出碼 `78` 代表舊版 wrapper 因組態問題拒絕啟動，範本不會針對此退出碼執行重啟；一般錯誤則設有重啟次數上限。已安裝的服務不會因為執行期故障而自動回退版本。
-- **升級與手動回退**：相同的 release id 僅接受位元組完全一致的輸入，任何修改皆須使用新的 id；歷史代際不會被覆寫。若需回退，請先停止服務，審核舊成品、舊策略及現有持久狀態是否仍相容且有效，再依[策略狀態與回退語意](POLICY-STATE.md#6-升级--start-与回滚)恢復指標、啟動服務並重新驗收。嚴禁透過刪除 `status.state` / `policy.state` 或降低授權水位（watermark）的方式來進行恢復。
+## 常見錯誤
 
-### 如何區分測試證據
+| 報錯／現象 | 處理方式 |
+| --- | --- |
+| `binary architecture ... does not match` | 換目標 CPU 對應的建置。目前發布頁的雙機 pq768 主流程是 x86-64；ARM64 主機不能直接執行它 |
+| `SHA-256 mismatch` | 重新準備二進位檔並核對來源，不要繞過摘要檢查 |
+| 路徑、屬主或權限被拒絕 | 使用 root 私有目錄；移除軟連結和多餘檔案。不要改成 `0777` |
+| `--network-id does not match` | 設定和 `--network-id` 必須是同一個 32 位網路 ID |
+| `WSS requires both outer.pem and outer.key` | 補齊 Core 的 WSS 憑證與對應私鑰，或兩端明確改用 `direct` |
+| `BOREAS_TLS_NAME` / SAN 錯誤 | 只填憑證 DNS 名稱，不帶 `https://`、連接埠或路徑 |
+| 結束碼 `78` | 啟動腳本拒絕了不安全或已存在的設定／網路狀態；看日誌，先解決衝突，不要迴圈重啟 |
+| `active` 指標正確但服務失敗 | 安裝成功不等於執行成功；看 `journalctl`，再查 `ctl status` 與雙向連通性 |
 
-- `tools/deploy/test-install.sh` 為隔離的 shell 迴歸測試（使用模擬系統工具，不以 root 執行，也不會在已有 Boreas 服務的主機上運行）。該測試僅驗證檔案來源、路徑、權限、版本指標與 wrapper 約束，無法證明真實的封包傳輸能力。
-- `tools/deploy/test-real-install.sh` 會在 [deploy 工作流程](../../.github/workflows/deploy.yml)的受控 runner 上以 `--service none` 驗證靜態安裝；該測試不會啟動服務或執行現場 TUN 驗收。如需真實資料面的驗證證據，請參閱 [TLS 工作流程](../../.github/workflows/rust-tls.yml)與[雙機驗收清單](README.zh-TW.md#verify-and-maintain)。
+## 停止與升級
+
+```sh
+sudo systemctl stop boreas.service
+sudo systemctl disable boreas.service   # 不再需要開機啟動時
+```
+
+正常停止時，腳本清理自己添加的位址和路由。狀態目錄不是快取，不要透過刪除 `status.state` 或 `policy.state` 繞過授權、防回退檢查。
+
+升級前備份，使用新 `RELEASE_ID` 完成預演和安裝，審核並重啟服務，然後重做雙機驗收。舊程序不會因 `active` 指標切換而自動更新；如果安裝或啟動失敗，也不要假定舊服務已經恢復。詳細狀態與回退規則見[策略與狀態說明](POLICY-STATE.md)。
