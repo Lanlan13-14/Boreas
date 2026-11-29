@@ -214,6 +214,24 @@ mod incremental;
 mod resume_tests;
 use incremental::{Incoming, ReceiveTurn};
 
+/// Validated WebSocket idle-ping interval in seconds. Zero is not a way to
+/// silently disable keepalive; both command-line and service inputs fail closed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WsKeepaliveInterval(u64);
+
+impl Default for WsKeepaliveInterval {
+    fn default() -> Self { Self(125) }
+}
+impl WsKeepaliveInterval {
+    pub fn new(seconds: u64) -> Result<Self, &'static str> {
+        if !(1..=86400).contains(&seconds) {
+            return Err("WS keepalive must be in 1..=86400 seconds");
+        }
+        Ok(Self(seconds))
+    }
+    pub fn seconds(self) -> u64 { self.0 }
+}
+
 pub struct WsStream<T> {
     io: T,
     role: WsRole,
@@ -235,6 +253,8 @@ pub struct WsStream<T> {
     write_opcode: OpCode,
     progress_enabled: bool,
     control_reply: Option<(OpCode,Vec<u8>)>,
+    keepalive: WsKeepaliveInterval,
+    last_wire_write: Instant,
     message: MessageState,
     close_sent: bool,
     close_received: bool,
@@ -318,11 +338,18 @@ impl<T: Read + Write> WsStream<T> {
             receive_turn: None,
             write_pos:0, write_active:false, write_deadline:None, write_payload_len:0,
             write_opcode:OpCode::Binary, progress_enabled:false, control_reply:None,
+            keepalive: WsKeepaliveInterval::default(),
+            last_wire_write: Instant::now(),
             message: MessageState::default(),
             close_sent: false,
             close_received: false,
             failed: false,
         }
+    }
+
+    pub fn with_keepalive(mut self, interval: WsKeepaliveInterval) -> Self {
+        self.keepalive = interval;
+        self
     }
 
     fn send_frame(&mut self, opcode: OpCode, payload: &[u8]) -> Result<(), WsError> {
@@ -353,6 +380,7 @@ impl<T: Read + Write> WsStream<T> {
         self.write_active=false;
         self.write_pos=0;
         self.write_deadline=None;
+        self.last_wire_write=Instant::now();
         #[cfg(any(test, feature = "record-diagnostics"))]
         if opcode==OpCode::Binary {
             crate::record_diagnostics::observe(crate::record_diagnostics::Layer::WebSocket,payload);
@@ -418,10 +446,24 @@ impl<T: Read + Write> WsStream<T> {
     /// One absolute deadline covers the whole call, and a frame budget bounds
     /// both control floods and empty binary frames. An empty data frame makes no
     /// progress, so it must not restart the deadline or loop forever.
+    fn finish_control(&mut self) -> Result<(), WsError> {
+        if self.write_active && self.write_opcode != OpCode::Binary {
+            let Some((opcode, body)) = self.control_reply.clone() else {
+                return Err(WsError::Poisoned);
+            };
+            self.send_frame(opcode, &body)?;
+            self.control_reply=None;
+            if opcode==OpCode::Close { self.close_sent=true; self.close_received=true; }
+        }
+        Ok(())
+    }
+
     fn next_data_payload(&mut self) -> Result<bool, WsError> {
         self.receive_turn.get_or_insert_with(|| ReceiveTurn::new(self.limits.message_deadline));
         let mut payload = std::mem::take(&mut self.pending);
         loop {
+            self.finish_control()?;
+            if self.close_received {self.receive_turn=None;return Ok(false);}
             if let Some((opcode,body))=&self.control_reply {
                 if self.write_active && self.write_opcode==OpCode::Binary {
                     return Err(WsError::Io(io::ErrorKind::WouldBlock));
@@ -501,6 +543,7 @@ impl<T: crate::stream::Duplex> WsStream<T> {
     /// owner still applies the normal bounded read and protocol checks.
     pub(crate) fn enable_transport_progress(&mut self) -> io::Result<bool> {
         self.progress_enabled=self.io.enable_progress()?;
+        self.last_wire_write=Instant::now();
         Ok(self.progress_enabled)
     }
     pub(crate) fn transport_output_pending(&self)->bool {
@@ -512,6 +555,16 @@ impl<T: crate::stream::Duplex> WsStream<T> {
     pub(crate) fn progress_transport_io(&mut self) -> io::Result<crate::stream::ProgressIo> {
         if self.failed {return Err(poisoned());}
         let mut result=self.io.progress_io()?;
+        // One bounded control slot, sharing the existing frame encoder/cursor.
+        // Never overwrite a partially acknowledged data frame or queue behind
+        // backpressure. No keepalive thread ever writes to this socket.
+        if self.progress_enabled && !self.close_sent && !self.close_received
+            && !self.write_active && self.control_reply.is_none()
+            && !self.io.has_pending_output()
+            && self.last_wire_write.elapsed() >= Duration::from_secs(self.keepalive.seconds())
+        {
+            self.control_reply=Some((OpCode::Ping,Vec::new()));
+        }
         let before=self.write_pos;
         let operation=if self.write_active && self.write_opcode==OpCode::Binary {
             self.pump_wire_frame()
@@ -592,10 +645,11 @@ impl<T: Read + Write> Read for WsStream<T> {
                 Ok(false) => return Ok(0),
                 Err(WsError::Io(io::ErrorKind::WouldBlock)) => {
                     // Starting an empty nonblocking read is not the beginning
-                    // of a peer frame. Do not expire genuinely idle links.
+                    // of a peer frame. A completed Ping/Pong is not a partial
+                    // data frame either: discard its read-turn deadline at
+                    // EAGAIN, while preserving any actually partial frame.
                     let idle=self.receive_turn.as_ref().is_some_and(|turn|
-                        turn.frames==1 && turn.controls==0
-                            && turn.incoming.as_ref().is_some_and(|incoming|!incoming.started()));
+                        turn.incoming.as_ref().is_some_and(|incoming|!incoming.started()));
                     if idle && let Some(turn)=self.receive_turn.take()
                         && let Some(incoming)=turn.incoming {
                         self.pending=incoming.into_storage();
@@ -635,6 +689,14 @@ impl<T: Read + Write> Write for WsStream<T> {
                 "websocket already closed",
             ));
         }
+        if let Err(error)=self.finish_control() {
+            if error==WsError::Io(io::ErrorKind::WouldBlock) {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            self.failed=true;
+            return Err(io::Error::new(io::ErrorKind::InvalidData,error));
+        }
+        if self.close_sent {return Err(io::ErrorKind::BrokenPipe.into());}
         if self.control_reply.is_some() && !(self.write_active && self.write_opcode==OpCode::Binary) {
             return Err(io::ErrorKind::WouldBlock.into());
         }
@@ -1076,11 +1138,11 @@ fn validate_host(host: &str) -> Result<(), WsError> {
     Ok(())
 }
 
-fn validate_path(path: &str) -> Result<(), WsError> {
+pub fn validate_path(path: &str) -> Result<(), WsError> {
     if path.is_empty() || path.len() > 1024 || !path.starts_with('/') {
         return Err(WsError::InvalidTarget);
     }
-    if !path.bytes().all(|byte| (0x21..=0x7e).contains(&byte)) {
+    if path.contains(['#', '\\']) || !path.bytes().all(|byte| (0x21..=0x7e).contains(&byte)) {
         return Err(WsError::InvalidTarget);
     }
     Ok(())
@@ -1294,18 +1356,24 @@ pub fn server_handshake<T: Read + Write>(io: T) -> Result<WsStream<T>, WsError> 
 
 /// Server handshake under a caller-supplied absolute deadline.
 pub(crate) fn server_handshake_until<T: Read + Write>(
-    mut io: T,
+    io: T,
     deadline: Instant,
 ) -> Result<WsStream<T>, WsError> {
+    server_handshake_path_until(io, deadline, None)
+}
+
+pub(crate) fn server_handshake_path_until<T: Read + Write>(
+    mut io: T, deadline: Instant, expected_path: Option<&str>,
+) -> Result<WsStream<T>, WsError> {
+    if let Some(path)=expected_path {validate_path(path)?;}
     let deadline = handshake_deadline(deadline);
     let head = read_http_head(&mut io, deadline)?;
     let (method, target) = parse_request_line(head.start_line())?;
     if method != "GET" {
         return Err(WsError::BadMethod);
     }
-    if !target.starts_with('/') || target.len() > 1024 {
-        return Err(WsError::HeadMalformed);
-    }
+    validate_path(target)?;
+    if expected_path.is_some_and(|path|path!=target) {return Err(WsError::InvalidTarget);}
     match head.field("sec-websocket-version")? {
         Some("13") => {}
         _ => return Err(WsError::BadVersion),

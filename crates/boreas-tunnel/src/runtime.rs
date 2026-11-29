@@ -337,6 +337,7 @@ fn handshake_guard_watch(socket: TcpStream, deadline: Instant, state: std::sync:
 pub struct LinkClient {
     outer: Option<Box<dyn OuterTlsConnector>>,
     inner: Box<dyn InnerTlsConnector>,
+    ws_keepalive: ws::WsKeepaliveInterval,
 }
 
 impl LinkClient {
@@ -346,13 +347,19 @@ impl LinkClient {
         Self {
             outer: Some(outer),
             inner,
+            ws_keepalive: Default::default(),
         }
     }
 
     /// Direct mode without TLS or WebSocket: TCP directly carries the
     /// WireGuard-style TLS-less PQ hop session.
     pub fn new_direct(inner: Box<dyn InnerTlsConnector>) -> Self {
-        Self { outer: None, inner }
+        Self { outer: None, inner, ws_keepalive: Default::default() }
+    }
+
+    pub fn with_ws_keepalive(mut self, interval: ws::WsKeepaliveInterval) -> Self {
+        self.ws_keepalive = interval;
+        self
     }
 
     pub fn mode(&self) -> TransportMode {
@@ -533,6 +540,7 @@ impl LinkClient {
             let websocket = {
                 let _timer = DiagnosticTimer::start("ws_handshake", diagnostics);
                 ws::client_handshake_until(transport, &target.ws_host, &target.path, deadline)?
+                    .with_keepalive(self.ws_keepalive)
             };
             let _timer = DiagnosticTimer::start("inner_tls", diagnostics);
             self.inner.connect(Box::new(websocket))?
@@ -577,6 +585,8 @@ fn remaining_handshake_budget(deadline: Instant) -> Result<Duration, TunnelError
 
 pub struct LinkServer {
     tls: Box<dyn InnerTlsAcceptor>,
+    ws_keepalive: ws::WsKeepaliveInterval,
+    ws_path: String,
 }
 
 /// An accepted hop session plus its admission credits. Dropping the value
@@ -589,7 +599,18 @@ pub struct AcceptedSession {
 
 impl LinkServer {
     pub fn new(tls: Box<dyn InnerTlsAcceptor>) -> Self {
-        Self { tls }
+        Self { tls, ws_keepalive: Default::default(), ws_path: "/tunnel".into() }
+    }
+
+    pub fn with_ws_keepalive(mut self, interval: ws::WsKeepaliveInterval) -> Self {
+        self.ws_keepalive = interval;
+        self
+    }
+
+    pub fn with_ws_path(mut self, path: &str) -> Result<Self, ws::WsError> {
+        ws::validate_path(path)?;
+        self.ws_path = path.into();
+        Ok(self)
     }
 
     /// Production accept path: reserve admission **before** the outer TLS
@@ -809,7 +830,8 @@ impl LinkServer {
         policy: impl FnOnce(crate::tls::PeerIdentity) -> Result<SessionPolicy, TunnelError>,
         deadline: Instant,
     ) -> Result<AcceptedSession, TunnelError> {
-        let websocket = ws::server_handshake_until(transport, deadline)?;
+        let websocket = ws::server_handshake_path_until(transport, deadline, Some(&self.ws_path))?
+            .with_keepalive(self.ws_keepalive);
         self.accept_established_raw(websocket, handshake, buffer_credit, policy)
     }
 

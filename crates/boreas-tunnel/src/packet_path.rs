@@ -1275,10 +1275,6 @@ impl<'a, P: PacketIo + ?Sized> PacketPath<'a, E2eCircuit<'a>, P> {
         -> Result<InboundProgress, PacketPathError>
     {
         self.check_open()?;
-        #[cfg(feature = "openssl-inner-tls")]
-        if self.dns_replica_only {
-            return self.step_inbound().map(|packet| packet.map_or(InboundProgress::Closed, InboundProgress::Packet));
-        }
         let mut interrupts = 0;
         loop {
             let Some(circuit) = self.circuit.as_mut() else { return Err(PacketPathError::Poisoned); };

@@ -4,11 +4,25 @@
 replica_wait() {
   local pid="$1"; shift
   for _ in $(seq 1 150); do
-    kill -0 "$pid" 2>/dev/null || return 1
+    if ! kill -0 "$pid" 2>/dev/null; then
+      replica_failure_logs
+      return 1
+    fi
     if "$@"; then return 0; fi
     sleep 0.05
   done
+  replica_failure_logs
   return 1
+}
+
+replica_failure_logs() {
+  local log
+  for log in "$WORK"/edge-*.err "$WORK"/backup-*.err "$WORK"/core-*.err; do
+    if [[ -f "$log" ]]; then
+      printf '%s\n' "--- ${log##*/} ---" >&2
+      cat "$log" >&2
+    fi
+  done
 }
 
 replica_status() {

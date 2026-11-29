@@ -703,6 +703,17 @@ struct ReadAhead {
     progress_enabled: bool,
 }
 
+struct EofReader<'a> {
+    stream: &'a mut dyn E2eStream,
+    authenticated: bool,
+}
+impl Read for EofReader<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.authenticated {self.stream.read_with_authenticated_eof(out)}
+        else {self.stream.read(out)}
+    }
+}
+
 impl ReadAhead {
     fn new() -> Self {
         Self { bytes: vec![0; READ_AHEAD_BYTES].into_boxed_slice(), start: 0, end: 0, _credit: None, partial_deadline: None,
@@ -1032,12 +1043,13 @@ impl<'a> E2eCircuit<'a> {
             return Ok(PlaintextProgress::Ready);
         }
         let was_partial = buffer.pending();
+        let mut source=EofReader { stream:self.stream.as_mut(), authenticated:self.private_dns_only };
         let read = if was_partial {
-            buffer.extend_once(self.stream.as_mut())?
+            buffer.extend_once(&mut source)?
         } else {
             buffer.start = 0;
             buffer.end = 0;
-            buffer.fill_once(self.stream.as_mut())?;
+            buffer.fill_once(&mut source)?;
             buffer.end
         };
         if buffer.partial_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
@@ -1062,7 +1074,8 @@ impl<'a> E2eCircuit<'a> {
         let Some(buffer) = self.read_ahead.as_mut() else {
             return PrefetchFill::Disabled;
         };
-        match buffer.fill_once(self.stream.as_mut()) {
+        let mut source=EofReader { stream:self.stream.as_mut(), authenticated:self.private_dns_only };
+        match buffer.fill_once(&mut source) {
             Ok(true) => PrefetchFill::HasBytes,
             Ok(false) => PrefetchFill::CleanEof,
             Err(error) => PrefetchFill::Error(error),
@@ -1123,11 +1136,16 @@ impl<'a> E2eCircuit<'a> {
 
     #[cfg(feature = "openssl-inner-tls")]
     pub(crate) fn enable_queued_progress(&mut self, admission:&Admission) -> io::Result<bool> {
-        let Some(buffer)=&mut self.read_ahead else {return Ok(false);};
+        if self.read_ahead.is_none() {
+            let credit=admission.reserve_bytes(READ_AHEAD_BYTES)
+                .map_err(|_|io::Error::other("transport progress buffer admission exhausted"))?;
+            let mut buffer=ReadAhead::new(); buffer._credit=Some(credit);
+            self.read_ahead=Some(buffer);
+        }
+        let buffer=self.read_ahead.as_mut().expect("progress buffer installed");
         if buffer.progress_enabled {return Ok(true);}
-        let Ok(credit)=admission.reserve_bytes(3*crate::stream::queued_tls::TLS_PROGRESS_BYTES) else {
-            return Ok(false);
-        };
+        let credit=admission.reserve_bytes(3*crate::stream::queued_tls::TLS_PROGRESS_BYTES)
+            .map_err(|_|io::Error::other("transport progress credit exhausted"))?;
         if !self.stream.enable_progress()? {return Ok(false);}
         buffer.progress_credit=Some(credit);
         buffer.progress_enabled=true;
@@ -1502,6 +1520,7 @@ pub fn open_e2e_with_l3_profile_until<'a>(
     tcp: &std::net::TcpStream,
     deadline: Instant,
 ) -> Result<E2eCircuit<'a>, TunnelError> {
+    session.begin_circuit_handshake();
     crate::runtime::bounded_link_operation(tcp, deadline, || {
         open_e2e_with_l3_profile(session, backend, expected_peer, path_hops, profile)
     })
@@ -1540,6 +1559,7 @@ pub fn accept_e2e_with_l3_profile_until<'a>(
     tcp: &std::net::TcpStream,
     deadline: Instant,
 ) -> Result<E2eCircuit<'a>, TunnelError> {
+    session.begin_circuit_handshake();
     crate::runtime::bounded_link_operation(tcp, deadline, || {
         accept_e2e_with_l3_profile(session, backend, expected_peer, profile)
     })

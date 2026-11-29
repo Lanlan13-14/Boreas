@@ -45,6 +45,24 @@ BOREAS_CONNECT=${BOREAS_CONNECT:-}
 BOREAS_TLS_NAME=${BOREAS_TLS_NAME:-}
 BOREAS_WS_HOST=${BOREAS_WS_HOST:-}
 # Explicit selection; never infer transport from certificate file presence.
+BOREAS_WS_PATH=${BOREAS_WS_PATH:-/tunnel}
+BOREAS_WS_KEEPALIVE_SECONDS=${BOREAS_WS_KEEPALIVE_SECONDS:-125}
+case "$BOREAS_WS_PATH" in
+  /*) : ;;
+  *) die 'BOREAS_WS_PATH must start with /' ;;
+esac
+[ "${#BOREAS_WS_PATH}" -le 1024 ] || die 'BOREAS_WS_PATH is too long'
+# A request target is printable ASCII without whitespace, fragment or backslash.
+LC_ALL=C
+export LC_ALL
+case "$BOREAS_WS_PATH" in
+  *[!\!-~]*|*'#'*|*\\*) die 'invalid BOREAS_WS_PATH' ;;
+esac
+case "$BOREAS_WS_KEEPALIVE_SECONDS" in
+  ''|0*|*[!0-9]*) die 'BOREAS_WS_KEEPALIVE_SECONDS must be 1..86400' ;;
+esac
+[ "${#BOREAS_WS_KEEPALIVE_SECONDS}" -le 5 ] || die 'BOREAS_WS_KEEPALIVE_SECONDS must be 1..86400'
+[ "$BOREAS_WS_KEEPALIVE_SECONDS" -le 86400 ] || die 'BOREAS_WS_KEEPALIVE_SECONDS must be 1..86400'
 BOREAS_TRANSPORT=${BOREAS_TRANSPORT:-wss}
 case "$BOREAS_TRANSPORT" in
   wss|direct) : ;;
@@ -226,6 +244,7 @@ case "$BOREAS_ROLE" in
       --tun-name "$TUN" --mtu "$MTU" --transport "$BOREAS_TRANSPORT"
     ;;
 esac
+set -- "$@" --ws-path "$BOREAS_WS_PATH" --ws-keepalive-seconds "$BOREAS_WS_KEEPALIVE_SECONDS"
 
 IP=$(command -v ip) || ex_config 'required command not found: ip'
 

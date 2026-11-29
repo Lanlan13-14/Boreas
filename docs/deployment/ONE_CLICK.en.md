@@ -132,12 +132,23 @@ Replace `203.0.113.10` with Core's public IP. Never put a tunnel IP in `BOREAS_C
 | `BOREAS_CONNECT` | Edge | Core's real underlay IPv4 and port, not its tunnel IP |
 | `BOREAS_TLS_NAME` | Edge | DNS SAN matching Core's `outer.pem`; no port |
 | `BOREAS_WS_HOST` | Edge | WebSocket HTTP Host; defaults to `BOREAS_TLS_NAME` |
+| `BOREAS_WS_PATH` | Optional, both | WSS request target; default `/tunnel`; both ends must match exactly, including query string; proxy must preserve it |
+| `BOREAS_WS_KEEPALIVE_SECONDS` | Optional, both | Idle WS Ping interval; default `125` seconds; integer `1..86400`; no WS frames in `direct` |
 | `BOREAS_TUN_NAME` | Optional | Defaults to `btun0`; do not pre-create the interface |
 | `BOREAS_MTU` | Optional | Defaults to `1360`; wrapper accepts `1280..1400` |
 
 `wss` requires `outer.pem` and matching `outer.key` in Core's `material/`. Edge uses `outer-ca.pem` for a private CA, or OpenSSL system trust roots for a public CA. `direct` omits outer TLS/WebSocket while keeping Boreas authentication and encryption, and cannot pass through a CDN.
 
-The wrapper currently fixes the WebSocket path to `/tunnel`; there is no `BOREAS_WS_PATH` setting. Any CDN or reverse proxy must allow that path.
+Both `daemon serve` and `daemon connect` accept `--ws-path` and `--ws-keepalive-seconds`. Set the same path on both ends:
+
+```ini
+BOREAS_WS_PATH=/my-service/ws
+BOREAS_WS_KEEPALIVE_SECONDS=125
+```
+
+Core now matches the complete request target exactly. A path is not a credential. Ping/Pong maintains only the outer transport and does not bypass certificate, identity, signed-status, policy-expiry or revocation checks. Configure a shorter interval (for example 30 seconds) when the proxy idle timeout is close to or below 125 seconds; the default cannot guarantee every CDN timeout.
+
+Unauthenticated TLS, WS and hop handshake rejection drops only that socket. The single-lane Core bounds concurrent deadline-limited handshakes to four, rate-limits rejection logs and retains resource admission. Local failures and authenticated protocol/authority errors remain fail-closed. This is not unlimited flood protection.
 
 If a static OpenSSL build cannot locate system CA roots on a host where `/etc/ssl/certs/ca-certificates.crt` exists, add:
 
