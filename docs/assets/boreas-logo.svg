@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="128" height="128" role="img" aria-label="Boreas Logo">
+  <defs>
+    <linearGradient id="b-bg" x1="10%" y1="0%" x2="90%" y2="100%">
+      <stop offset="0%" stop-color="#071120"/>
+      <stop offset="52%" stop-color="#0a223d"/>
+      <stop offset="100%" stop-color="#083344"/>
+    </linearGradient>
+    <radialGradient id="b-glow" cx="76%" cy="20%" r="68%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.42"/>
+      <stop offset="55%" stop-color="#2dd4bf" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#071120" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="b-ribbon-top" x1="12%" y1="75%" x2="88%" y2="18%">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="55%" stop-color="#e0f2fe"/>
+      <stop offset="100%" stop-color="#ffffff"/>
+    </linearGradient>
+    <linearGradient id="b-ribbon-bot" x1="16%" y1="35%" x2="90%" y2="75%">
+      <stop offset="0%" stop-color="#0284c7" stop-opacity="0.65"/>
+      <stop offset="52%" stop-color="#22d3ee" stop-opacity="0.92"/>
+      <stop offset="100%" stop-color="#a5f3fc" stop-opacity="0.98"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="15" fill="url(#b-bg)"/>
+  <rect width="64" height="64" rx="15" fill="url(#b-glow)"/>
+  <rect x="0.75" y="0.75" width="62.5" height="62.5" rx="14.25" fill="none" stroke="#ffffff" stroke-opacity="0.18" stroke-width="1.2"/>
+  <path d="M 14 48 C 22 49, 43 49, 49 39 C 52 34, 43 31, 23 33 C 34 38, 25 46, 14 48 Z" fill="url(#b-ribbon-bot)"/>
+  <path d="M 15 35 C 21 19, 36 13, 51 15 C 46 25, 36 30, 21 31 C 29 24, 34 20, 41 19 C 31 19, 21 24, 15 35 Z" fill="url(#b-ribbon-top)"/>
+  <path d="M 15 35 C 23 22, 37 16, 51 15 C 45 26, 34 31, 18 35 Z" fill="url(#b-ribbon-top)" fill-opacity="0.92"/>
+</svg>

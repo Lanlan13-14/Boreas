@@ -1,6 +1,12 @@
-# Boreas
+<p align="center">
+  <img src="docs/assets/boreas-logo.svg" alt="Boreas Logo" width="88" height="88">
+</p>
 
-[简体中文](README.md) · [繁體中文](README.zh-TW.md) · [English](README.en.md)
+<h1 align="center">Boreas</h1>
+
+<p align="center">
+  <a href="README.md">简体中文</a> · <a href="README.zh-TW.md">繁體中文</a> · <a href="README.en.md">English</a>
+</p>
 
 Boreas 透過加密隧道連接兩台 Linux 主機，讓它們取得一對內網 IP。連線後，可以直接使用這些 IP 存取對端的 SSH、Web 管理頁或其他服務，不必將這些服務個別暴露在公網。
 
@@ -40,6 +46,26 @@ ping 10.20.1.2
 | `direct` | 兩端直接 TCP 連線，不需要外層 TLS / WebSocket | Core 放行 TCP 連接埠；不能使用 CDN |
 
 兩種方式都使用 Boreas 自己的認證與加密協定。**它不是 WireGuard，不相容 WireGuard 用戶端，也尚未經過獨立安全稽核。** 專案仍處於開發預覽階段，請先在可重裝、保留雲端主控台入口的機器上測試。
+
+## 實測效能表現（v0.1.0-pre.8）
+
+以下是 2026-11-28 在兩台 **1 vCPU** Linode 執行個體上對 `v0.1.0-pre.8`（`e3404e4`）的實測結果，方便你評估實際開銷與頻寬上限：
+
+- **測試環境**：Core 在東京、Edge 在新加坡；AMD EPYC 7713（1 vCPU / 967 MiB 記憶體），Debian 13（核心 6.12），MTU `1360`，`pq768` + `e2e-required`，啟用 BBR + `fq` 與 32 MiB TCP 緩衝區調校。
+- **測試方法**：`ping` 每方向 4 封包；`iperf3` 單一 TCP 流每方向測試 5 秒（下表吞吐皆為接收端數值）；CPU 為整個雙向取樣期間的單核平均佔用率。
+
+| 鏈路模式 | 平均延遲 (Core→Edge / Edge→Core) | Edge → Core 吞吐 | Core → Edge 吞吐 | Boreas 平均 CPU (Core / Edge) |
+| --- | --- | ---: | ---: | ---: |
+| 公網直連基線（不走隧道） | 67.9 / 67.8 ms | 1068.8 Mbps | 1086.1 Mbps | — |
+| **直連 WSS（`wss`）** | 67.6 / 67.6 ms | **370.5 Mbps** | **424.2 Mbps** | 52.3% / 66.5% |
+| **Cloudflare CDN/WSS（`wss`）** | 78.5 / 77.3 ms | **402.0 Mbps** | **405.9 Mbps** | 42.6% / 65.0% |
+| **TCP 直連（`direct`）** | 67.1 / 67.3 ms | **515.1 Mbps** | **164.2 Mbps** | 49.9% / 38.0% |
+
+**這組數據說明什麼：**
+
+- **延遲幾乎不增加**：直連 WSS 和 `direct` 的 RTT 與公網直連基本一致；經過 Cloudflare CDN 回源時，只多出約 `9–11 ms` 中轉延遲。
+- **單核機器可跑 ~400 Mbps 左右**：即使全程開啟 `pq768` 後量子端到端加密與 WSS 封裝，1 vCPU 依然能維持約 `370–424 Mbps` 的雙向吞吐；走 CDN 回源時兩端實測也達到約 `402–406 Mbps`。
+- **已知邊界與瓶頸**：加密加上使用者態 TUN 轉發主要消耗 CPU，跑在 400+ Mbps 時 1 vCPU 的 Boreas 程序平均佔用約 `43%–67%`（峰值接近跑滿單核）。此外，`direct` 模式在該次 5 秒單流測試中 `Core → Edge` 出現單向偏低（`164.2 Mbps`，伴隨 16499 次 TCP 重傳）。實際表現會隨機型、核心數、網路線路與併發流數變化，不作為任何頻寬保證。
 
 ## 常用命令
 
