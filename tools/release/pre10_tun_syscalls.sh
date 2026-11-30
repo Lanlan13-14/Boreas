@@ -5,8 +5,8 @@ set -euo pipefail
 ROOT="$PWD"
 BEFORE=fbfb4c8de979308ec7223b51c1836d1ea459ae87
 git worktree add /tmp/a1-poll-before "$BEFORE"
-CARGO_TARGET_DIR="$ROOT/target" cargo build --manifest-path /tmp/a1-poll-before/Cargo.toml --locked --release -p boreas-cli --features openssl-inner-tls
-cp target/release/boreas evidence/boreas-poll-before
+CARGO_TARGET_DIR="$ROOT/target-a1-poll-before" cargo build --manifest-path /tmp/a1-poll-before/Cargo.toml --locked --release -p boreas-cli --features openssl-inner-tls
+cp target-a1-poll-before/release/boreas evidence/boreas-poll-before
 printf '%s\n' "$BEFORE" > evidence/poll-before-sha.txt
 chmod +x tools/release/pre10_strace_exec.sh
 for variant in poll-before candidate; do

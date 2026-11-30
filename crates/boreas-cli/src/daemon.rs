@@ -3859,28 +3859,11 @@ mod linux_daemon {
         inbound_over_1ms: u64,
         inbound_buffered: InboundStalls,
         inbound_socket: InboundStalls,
-        outbound_calls: u64,
-        outbound_empty: u64,
-        outbound_pending: u64,
-        outbound_packets: u64,
-        outbound_us: u128,
-        inbound_calls: u64,
-        inbound_us: u128,
-        progress_calls: u64,
-        progress_advanced: u64,
-        progress_us: u128,
     }
 
     impl PathIoTiming {
         fn observe(&mut self, outbound: bool, elapsed: Duration) {
             let us = elapsed.as_micros();
-            if outbound {
-                self.outbound_calls += 1;
-                self.outbound_us += us;
-            } else {
-                self.inbound_calls += 1;
-                self.inbound_us += us;
-            }
             let (max, stalls) = if outbound {
                 (&mut self.max_outbound_us, &mut self.outbound_over_1ms)
             } else {
@@ -3923,10 +3906,6 @@ mod linux_daemon {
                 self.outbound_over_1ms,
                 self.inbound_over_1ms,
             );
-            eprintln!("boreas-drain-profile outbound_calls={} outbound_empty={} outbound_pending={} outbound_packets={} outbound_us={} inbound_calls={} inbound_us={} progress_calls={} progress_advanced={} progress_us={}",
-                self.outbound_calls, self.outbound_empty, self.outbound_pending,
-                self.outbound_packets, self.outbound_us, self.inbound_calls, self.inbound_us,
-                self.progress_calls, self.progress_advanced, self.progress_us);
             let mut stderr = std::io::stderr().lock();
             for (source, stalls) in [
                 ("buffered", &self.inbound_buffered),
@@ -4246,15 +4225,9 @@ mod linux_daemon {
                 };
             }
 
-            let progress_started = io_timing.as_ref().map(|_| Instant::now());
             let transport_progress=if queued_progress {
                 path.progress_transport().map_err(|error|format!("daemon: transport progress: {error:?}"))?
             } else {boreas_tunnel::stream::ProgressIo::default()};
-            if let (Some(timing), Some(started)) = (&mut io_timing, progress_started) {
-                timing.progress_calls += 1;
-                timing.progress_advanced += u64::from(transport_progress.advanced);
-                timing.progress_us += started.elapsed().as_micros();
-            }
 
             // Standby maintenance is one non-blocking transport poll plus, at
             // most, one background dial. It never blocks this loop and never
@@ -4366,43 +4339,10 @@ mod linux_daemon {
                 send_deferred_since = None;
             }
             if out_limit > 0 && host_ready && !send_deferred {
-                // A 16 KiB application batch can span multiple 8 KiB queued
-                // TLS progress buffers. Complete bounded crypto continuations
-                // and drain several host bursts before admitting another
-                // inbound quantum; never allocate a second packet queue.
-                let outbound_turns = if queued_progress && private_dns.is_none() {
-                    MAX_INBOUND_BATCH_PACKETS / TUN_FAIR_INBOUND_QUANTUM
-                } else { 1 };
-                let mut turn_budget = if max_packets.is_some() {
-                    remaining_budget.saturating_sub(dns_sent)
-                } else { usize::MAX };
-                for turn in 0..outbound_turns {
-                    if turn > 0 {
-                        policy_window.check()?;
-                        if let Some(reason) = watchdog.fault() { path.close(); return Err(reason); }
-                        if deadline.is_some_and(|cutoff| Instant::now() >= cutoff) { break; }
-                        let progress_started = io_timing.as_ref().map(|_| Instant::now());
-                        let progress = path.progress_transport()
-                            .map_err(|error| format!("daemon: transport progress: {error:?}"))?;
-                        if let (Some(timing), Some(started)) = (&mut io_timing, progress_started) {
-                            timing.progress_calls += 1;
-                            timing.progress_advanced += u64::from(progress.advanced);
-                            timing.progress_us += started.elapsed().as_micros();
-                        }
-                        made_progress |= progress.advanced;
-                    }
-                    let limit = turn_budget.min(MAX_OUTBOUND_BATCH_PACKETS);
-                    if limit == 0 { break; }
                 let started = io_timing.as_ref().map(|_| Instant::now());
-                let result = path.step_outbound_batch(limit, batch_read_threshold);
-                let drained_in_step = result.as_ref().copied().unwrap_or(0);
+                let result = path.step_outbound_batch(out_limit, batch_read_threshold);
                 if let (Some(timing), Some(started)) = (&mut io_timing, started) {
                     timing.observe(true, started.elapsed());
-                    if let Ok(drained) = &result {
-                        timing.outbound_packets += *drained as u64;
-                        timing.outbound_empty += u64::from(*drained == 0);
-                        timing.outbound_pending += u64::from(path.has_pending_output());
-                    }
                 }
                 match result {
                     Ok(drained) if drained > 0 => {
@@ -4445,9 +4385,6 @@ mod linux_daemon {
                             reason: format!("outbound circuit error: {error:?}"),
                         };
                     }
-                }
-                    turn_budget = turn_budget.saturating_sub(drained_in_step);
-                    if drained_in_step == 0 && !path.has_pending_output() { break; }
                 }
             }
 
