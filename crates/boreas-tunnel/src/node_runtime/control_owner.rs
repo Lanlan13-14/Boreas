@@ -22,6 +22,7 @@ pub struct ControlOwner {
     pub ingress: IngressOwner,
     pub sync: DirectorySync,
     recovery: Option<RecoveryOwner>,
+    recovery_sync: Option<super::recovery::sync::RecoverySync>,
     public: Vec<RawObject>,
     refresh: Instant,
 }
@@ -54,10 +55,12 @@ impl ControlOwner {
             ingress,
             sync,
             recovery,
+            recovery_sync: None,
             public,
             refresh: Instant::now(),
         })
     }
+    pub fn with_recovery_sync(mut self, sync: super::recovery::sync::RecoverySync) -> Self { self.recovery_sync = Some(sync); self }
     pub fn tick(&mut self) -> io::Result<bool> {
         let mut progress = false;
         if Instant::now() >= self.refresh {
@@ -89,6 +92,7 @@ impl ControlOwner {
         }
         progress |= self.ingress.tick()?;
         progress |= self.sync.tick()?;
+        if let Some(sync) = &mut self.recovery_sync { progress |= sync.tick()?; }
         if let Some(recovery) = &mut self.recovery {
             progress |= recovery.tick()?;
         }
@@ -100,11 +104,13 @@ impl ControlOwner {
         }
         self.ingress.cancel_all();
         self.sync.cancel_all();
+        if let Some(sync) = &self.recovery_sync { sync.cancel_all(); }
         if let Some(recovery) = &self.recovery {
             recovery.cancel_all();
         }
         let mut failed = self.ingress.shutdown().is_err();
         failed |= self.sync.shutdown().is_err();
+        if let Some(sync) = &mut self.recovery_sync { failed |= sync.shutdown().is_err(); }
         if let Some(recovery) = &mut self.recovery {
             failed |= recovery.shutdown().is_err();
         }
