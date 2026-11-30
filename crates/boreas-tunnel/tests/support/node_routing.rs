@@ -41,6 +41,6 @@ fn signed_dynamic_graph_stale_status_closes_business_without_erasing_directory()
     let permit=graph.plan(&mut directory,&mut status,members[0].node_id(),members[1].node_id(),now,mono).unwrap();
     let later=now+121_000_000;let later_mono=mono+Duration::from_secs(121);
     assert!(permit.revalidate(&graph,&mut directory,&mut status,later,later_mono).is_err());
-    assert!(!directory.snapshot().records.is_empty());
+    assert!(!directory.snapshot().active.is_empty());
     assert!(CurrentGraph::load(&mut directory,&mut status,f.policy,&members,later,later_mono).is_err());
 }
