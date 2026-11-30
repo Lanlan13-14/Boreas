@@ -3,6 +3,7 @@
 use std::{
     collections::BTreeMap,
     net::Ipv4Addr,
+    os::fd::AsRawFd,
     sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError}},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -184,6 +185,7 @@ impl RuntimeOwner {
     /// A TUN EAGAIN retains the same whole datagram and rechecks its epoch on
     /// the next turn before attempting delivery.
     pub fn tick(&mut self) -> Result<bool, OwnerError> {
+        self.dispatcher.drain_wake();
         self.reap()?;
         self.admit();
         let mut advanced = false;
@@ -214,6 +216,23 @@ impl RuntimeOwner {
             }
         }
         Ok(advanced)
+    }
+
+    /// Wait only after `tick` returned false. Incoming authenticated packets
+    /// wake the owner immediately; the cap bounds authority/control polling.
+    pub fn wait(&self, maximum: Duration) -> Result<(), OwnerError> {
+        let mut fds = [
+            libc::pollfd { fd: self.tun.as_raw_fd(), events: libc::POLLIN | if self.pending.is_some() { libc::POLLOUT } else { 0 }, revents: 0 },
+            libc::pollfd { fd: self.dispatcher.wake_fd(), events: libc::POLLIN, revents: 0 },
+        ];
+        // SAFETY: both initialized descriptors are borrowed from owned fields.
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, maximum.min(Duration::from_millis(10)).as_millis() as i32) };
+        if rc < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted { return Err(OwnerError::Tun(LinuxTunError::Io(error))); }
+        }
+        if fds.iter().any(|fd| fd.revents & libc::POLLNVAL != 0) { return Err(OwnerError::Closed); }
+        Ok(())
     }
 
     pub fn counters(&self) -> OwnerCounters { self.counters }

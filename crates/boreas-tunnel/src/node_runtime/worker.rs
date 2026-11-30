@@ -14,7 +14,7 @@ use std::{
 };
 
 const IO_BUDGET: Duration = Duration::from_secs(5);
-const IDLE_WAIT: Duration = Duration::from_millis(1);
+const IDLE_WAIT: Duration = Duration::from_millis(10);
 const RECORD_LIMIT: usize = 16_288;
 
 #[derive(Debug)]
@@ -72,6 +72,7 @@ pub fn run_circuit(
             .ok_or(WorkerError::ProgressUnavailable)?;
         let mut output_deadline = None;
         loop {
+            packets.drain_wake();
             if packets.is_closed() {
                 return Err(WorkerError::EpochClosed);
             }
@@ -104,21 +105,21 @@ pub fn run_circuit(
                 }
             }
             if sent == 0 && incoming == 0 && !progress.advanced && !path.has_progress_input() {
-                let mut fd = libc::pollfd {
+                let mut fds = [libc::pollfd {
                     fd: socket.as_raw_fd(),
                     events: libc::POLLIN | if progress.write { libc::POLLOUT } else { 0 },
                     revents: 0,
-                };
-                // SAFETY: one initialized pollfd remains live throughout poll;
-                // its owned TcpStream is borrowed for this whole worker run.
-                let rc = unsafe { libc::poll(&mut fd, 1, IDLE_WAIT.as_millis() as i32) };
+                }, libc::pollfd { fd: packets.wake_fd(), events: libc::POLLIN, revents: 0 }];
+                // SAFETY: initialized descriptors borrow the live socket and
+                // packet channel wake for this entire poll.
+                let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, IDLE_WAIT.as_millis() as i32) };
                 if rc < 0 {
                     let error = std::io::Error::last_os_error();
                     if error.kind() != std::io::ErrorKind::Interrupted {
                         return Err(WorkerError::Io(error.kind()));
                     }
                 }
-                if fd.revents & libc::POLLNVAL != 0 {
+                if fds.iter().any(|fd| fd.revents & libc::POLLNVAL != 0) {
                     return Err(WorkerError::Io(std::io::ErrorKind::InvalidInput));
                 }
             }

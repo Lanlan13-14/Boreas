@@ -1,5 +1,6 @@
 //! Bounded channels between the sole TUN owner and dedicated E2E workers.
 
+use super::wake::Wake;
 use crate::{
     packet_path::PointToPoint,
     resource::{Admission, ByteCredit},
@@ -74,10 +75,14 @@ struct Fence {
     closed: AtomicBool,
     cancellation: Arc<SocketCancellation>,
     _memory: ByteCredit,
+    owner_wake: Wake,
+    worker_wake: Wake,
 }
 impl Fence {
     fn close(&self) {
         self.closed.store(true, Ordering::Release);
+        self.owner_wake.notify();
+        self.worker_wake.notify();
         self.cancellation.cancel();
     }
     fn check(&self) -> Result<(), TunError> {
@@ -103,6 +108,8 @@ impl WorkerPackets {
         self.circuit_id == Some(circuit.circuit_id())
             && PointToPoint::from_mesh_circuit(circuit, self.pair.mtu()).ok() == Some(self.pair)
     }
+    pub(crate) fn wake_fd(&self) -> std::os::fd::RawFd { self.fence.worker_wake.fd() }
+    pub(crate) fn drain_wake(&self) { self.fence.worker_wake.drain(); }
     pub fn is_closed(&self) -> bool {
         self.fence.closed.load(Ordering::Acquire)
     }
@@ -128,7 +135,7 @@ impl PacketIo for WorkerPackets {
             .authorize_inbound(packet)
             .map_err(|_| TunError::InvalidConfiguration)?;
         match self.output.try_send(packet.to_vec()) {
-            Ok(()) => Ok(()),
+            Ok(()) => { self.fence.owner_wake.notify(); Ok(()) },
             Err(TrySendError::Full(_)) => Err(TunError::QueueFull),
             Err(TrySendError::Disconnected(_)) => Err(TunError::QueueClosed),
         }
@@ -162,6 +169,7 @@ pub struct Dispatcher {
     next_generation: u64,
     lanes: BTreeMap<Ipv4Addr, Lane>,
     cursor: Option<Ipv4Addr>,
+    wake: Wake,
 }
 impl Dispatcher {
     pub fn new(local: Ipv4Addr, mtu: usize) -> Result<Self, DispatchError> {
@@ -174,8 +182,12 @@ impl Dispatcher {
             next_generation: 0,
             lanes: BTreeMap::new(),
             cursor: None,
+            wake: Wake::new().map_err(|_| DispatchError::Resource)?,
         })
     }
+
+    pub(crate) fn wake_fd(&self) -> std::os::fd::RawFd { self.wake.fd() }
+    pub(crate) fn drain_wake(&self) { self.wake.drain(); }
 
     /// Caller supplies the pair derived from its completed authenticated circuit,
     /// never a TOML destination or a peer-provided source address.
@@ -208,6 +220,8 @@ impl Dispatcher {
             closed: AtomicBool::new(false),
             cancellation,
             _memory: memory,
+            owner_wake: self.wake.clone(),
+            worker_wake: Wake::new().map_err(|_| DispatchError::Resource)?,
         });
         let (input, worker_input) = mpsc::sync_channel(PACKETS_PER_DIRECTION);
         let (worker_output, output) = mpsc::sync_channel(PACKETS_PER_DIRECTION);
@@ -319,7 +333,7 @@ impl Dispatcher {
             .authorize_outbound(&packet)
             .map_err(|_| DispatchError::InvalidPacket)?;
         match lane.input.try_send(packet) {
-            Ok(()) => Ok(()),
+            Ok(()) => { lane.fence.worker_wake.notify(); Ok(()) },
             Err(TrySendError::Full(_)) => Err(DispatchError::QueueFull),
             Err(TrySendError::Disconnected(_)) => Err(DispatchError::Closed),
         }
