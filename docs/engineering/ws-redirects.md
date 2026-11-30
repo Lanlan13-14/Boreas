@@ -114,9 +114,24 @@ let ws = LinkClient::new_ws(Some(verified_outer_tls), authenticated_inner);
 * `runtime.rs`: all five legacy connection entry points plus new URL entry
   points converge on the guarded redirect loop; direct path remains separate.
 * `mesh_probe.rs`: initial `connect_tcp` plus `connect_preconnected_until`
-  automatically follows redirects under its existing absolute budget.
+  automatically follows redirects under its existing absolute budget. Its
+  `Adjacency.socket` must be obtained **after** the handshake from
+  `session.transport_socket()`, not from the preconnected TCP clone.
 * `mesh_route.rs`, `mesh_packet.rs` and mesh probe submodules delegate their
   transport to the above LinkClient seam; no mesh wire/config edits are needed.
+* **Socket-handle migration is an integration requirement:** `mesh_probe.rs`
+  around its outbound `let socket = tcp.try_clone()`, CLI `daemon.rs` around
+  `let fd = tcp.as_raw_fd()`, `private_dns_replica.rs` around its pre-handshake
+  clone, and multi-active/standby cancellation registries capture the initial
+  connection. Redirects create a different socket. After successful handshake
+  use `session.transport_socket()` for polling/guards/fd and refresh cancellation
+  registrations. Cancellation during the redirect handshake additionally uses
+  `LinkClient::with_socket_observer`, called before TLS for the initial and every
+  redirected socket. Install/replace an owned clone and reject already-cancelled
+  attempts in this nonblocking callback; a pre-dial clone alone cannot cancel a
+  later redirected socket. These mesh/CLI files are integration-owned
+  and intentionally not edited in the A2 worktree. Do not claim redirected mesh
+  event-loop readiness or prompt external cancellation until migrated.
 * CLI `node.rs`, `daemon.rs` (including Linux daemon multi-active/private DNS),
   `mesh_probe.rs` and `mesh_runtime.rs` build ClientTarget / LinkClient and inherit
   WSS redirect support. They do not yet expose a node-v3 URL configuration field
