@@ -12,5 +12,6 @@ pub mod owner;
 pub mod receive_lanes;
 pub mod recovery;
 pub mod relay;
+pub mod routing;
 pub mod worker;
 mod wake;
