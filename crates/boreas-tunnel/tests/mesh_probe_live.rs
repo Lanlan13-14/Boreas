@@ -47,6 +47,8 @@ const NAME: &str = "adhoc.boreas.test";
 
 #[path = "support/mesh_redirect_callers.rs"]
 mod redirect_callers;
+#[path = "support/node_routing.rs"]
+mod node_routing;
 
 struct Temp(PathBuf);
 impl Drop for Temp {
