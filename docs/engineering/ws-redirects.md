@@ -115,33 +115,49 @@ let ws = LinkClient::new_ws(Some(verified_outer_tls), authenticated_inner);
 
 ## Caller audit / integration ownership
 
-* `runtime.rs`: all five legacy connection entry points plus new URL entry
-  points converge on the guarded redirect loop; direct path remains separate.
-* `mesh_probe.rs`: initial `connect_tcp` plus `connect_preconnected_until`
-  automatically follows redirects under its existing absolute budget. Its
-  `Adjacency.socket` must be obtained **after** the handshake from
-  `session.transport_socket()`, not from the preconnected TCP clone.
-* `mesh_route.rs`, `mesh_packet.rs` and mesh probe submodules delegate their
-  transport to the above LinkClient seam; no mesh wire/config edits are needed.
-* **Socket-handle migration is an integration requirement:** `mesh_probe.rs`
-  around its outbound `let socket = tcp.try_clone()`, CLI `daemon.rs` around
-  `let fd = tcp.as_raw_fd()`, `private_dns_replica.rs` around its pre-handshake
-  clone, and multi-active/standby cancellation registries capture the initial
-  connection. Redirects create a different socket. After successful handshake
-  use `session.transport_socket()` for polling/guards/fd and refresh cancellation
-  registrations. Cancellation during the redirect handshake additionally uses
-  `LinkClient::with_socket_observer`, called before TLS for the initial and every
-  redirected socket. Install/replace an owned clone and reject already-cancelled
-  attempts in this nonblocking callback; a pre-dial clone alone cannot cancel a
-  later redirected socket. These mesh/CLI files are integration-owned
-  and intentionally not edited in the A2 worktree. Do not claim redirected mesh
-  event-loop readiness or prompt external cancellation until migrated.
-* CLI `node.rs`, `daemon.rs` (including Linux daemon multi-active/private DNS),
-  `mesh_probe.rs` and `mesh_runtime.rs` build ClientTarget / LinkClient and inherit
-  WSS redirect support. They do not yet expose a node-v3 URL configuration field
-  or an explicit WS CLI switch. Those deployment/schema concerns stay with the
-  transport/primary integration slice; this change does not silently reinterpret
-  existing CLI endpoint strings as URLs or change direct/CDN policy.
+Audit commands (run over production sources and then the whole tree):
+`rg -n 'connect_tcp|connect_preconnected|capturefd|capture_fd' crates` and
+`rg -n 'transport_socket|with_socket_observer|try_clone|as_raw_fd' crates/boreas-cli/src crates/boreas-tunnel/src`.
+There are no `capturefd`/`capture_fd` matches. All five production split-dial
+call sites are migrated; remaining connection matches in `runtime.rs`, `e2e.rs`
+and integration tests are the implementation or test fixtures, not additional
+production owners.
+
+| Production owner | Readiness / deadline / fd ownership after handshake | Cancellation during redirects |
+| --- | --- | --- |
+| `daemon.rs::run_connect_loop` (Direct and CDN WSS, including initial backup) | `session.transport_socket()` is retained in `HopLink::_socket`; `fd` names that owned clone through E2E and business polling, never the consumed initial TCP fd | `with_socket_observer` refreshes `SocketCancellation`; a joined status/policy/identity watcher latches cancellation, and its original authority fault wins over induced I/O failure |
+| `daemon.rs::dial_standby_link` | The same final-session `HopLink` ownership, including standby health and later promotion | Every attempt registers its own owned, replaceable cancellation registry before dialing; `StandbyManager::close` latches cancellation and joins, including a stop between redirect sockets. The registry is retired before publication; a stopped attempt cannot publish or count as a protocol rejection |
+| `linux_daemon/multi_active.rs::Endpoint::connect_hop` | Outbound `Hop::Edge` obtains the final session socket and re-registers it before E2E/readiness use; inbound Core keeps its accepted socket | One immutable client is shared, but its observer resolves the exact registered attempt by worker `ThreadId`, never a global latest socket. `Cohort::register` replaces owned clones under the attempt lock and rejects a cancelled cohort/lost lane; sibling lanes remain independent |
+| `linux_daemon/private_dns_replica.rs::run` | `hop.transport_socket()` supplies the retained socket/fd for E2E, DNS confirmation, business and deadline guards | The observer refreshes the owned cancellation registry for each redirect. A joined scoped `Gate::handshake` watcher checks **both** source generations, pinned status sequence, signed policy and DNS pin; local denial cannot turn into primary-to-backup path loss |
+| `mesh_probe.rs::dial_for` (business/routed and directory profiles) | `session.transport_socket()` becomes `Adjacency.socket` before probe/LSA/revocation exchange, directory sync or downstream route polling | The observer refreshes `SocketCancellation` while scoped `with_live_dial` monitors status, policy and local/remote identity/scoped-revocation mailboxes. A local authority failure wins over transport shutdown and never permits route fallback |
+
+`mesh_route.rs`, `mesh_packet.rs`, mesh relay/probe submodules and CLI
+`mesh_runtime.rs` delegate outbound transport ownership to `dial_for`; none has
+an independent split-dial capture left. Their pre-handshake `try_clone` sites in
+`accept_for`, `accept_directory_member` and `accept_routed_business` are
+**server-side accepted connections**: HTTP redirects are client-only, and those
+server APIs never switch the accepted socket. Likewise daemon ingress retains
+its accepted socket, not a redirectable client socket.
+
+CLI `node.rs::connect_backend` uses the high-level `LinkClient::connect` and
+retains only the resulting session; it has no independent raw fd, poller or
+external cancellation registry to migrate. Direct mode uses the same final
+session/observer APIs, with no TLS, WebSocket or redirect interpretation.
+
+Admission credit ownership and pre-authentication fallback classification are
+unchanged. Only the initial raw TCP dial may advance a configured primary to a
+backup; a redirect dial fails inside the handshake and cannot enter that
+classifier. Cancellation registries retain owned `TcpStream`s, not borrowed raw
+fd numbers. Synchronous owners clear their registration after joining the
+handshake watcher; final poll/guard owners keep the final session clone alive.
+A cancelled registration cannot be resurrected by a later observer callback.
+Pending DNS/TCP dial work has no connected socket to shut down and is bounded
+by the existing original absolute transport deadline; no prompt cancellation
+claim is made for libc DNS itself.
+
+No transport/wire algorithm, endpoint classification, node-v3 URL schema or
+explicit WS CLI switch is changed by this migration. Production CDN routing and
+the independent >=500 Mbps performance/release gate remain outside this audit.
 
 ## Regression evidence
 

@@ -1106,7 +1106,7 @@ run_node "$CORE_NS" "$BIN" daemon serve \
   --status-state-file "$CORE_STATE/status.state" \
   --status-state-owner-uid "$STATE_OWNER_UID" \
   "${CORE_POLICY_ARGS[@]}" "${CORE_DNS_ARGS[@]}" \
-  --listen "192.0.2.1:$CORE_LISTEN_PORT" \
+  --listen "192.0.2.1:${CORE_LISTEN_PORT:-8443}" \
   --tun-name "btun0" "${TUN_GSO_ARGS[@]}" "${ACTIVE_LANE_ARGS[@]}" \
   --mtu "$TUN_MTU" \
   --max-seconds "$CORE_LIFETIME_SECONDS" \
