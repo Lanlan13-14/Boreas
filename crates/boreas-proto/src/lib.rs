@@ -9,6 +9,7 @@ pub mod h1h2;
 pub mod messages;
 pub mod network_policy;
 pub mod node_control;
+pub mod node_directory;
 pub mod objects;
 pub mod revocation;
 pub mod session_auth;
