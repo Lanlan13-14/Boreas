@@ -8,6 +8,7 @@ use crate::{
 };
 use boreas_tun::{Error as TunError, PacketIo, inspect_packet};
 use std::{
+    cell::RefCell,
     collections::BTreeMap,
     net::Ipv4Addr,
     sync::{
@@ -101,6 +102,7 @@ pub struct WorkerPackets {
     output: SyncSender<Vec<u8>>,
     pair: PointToPoint,
     circuit_id: Option<[u8; 16]>,
+    pending: RefCell<Option<Vec<u8>>>,
     fence: Arc<Fence>,
 }
 impl WorkerPackets {
@@ -108,6 +110,17 @@ impl WorkerPackets {
         self.circuit_id == Some(circuit.circuit_id())
             && PointToPoint::from_mesh_circuit(circuit, self.pair.mtu()).ok() == Some(self.pair)
     }
+    pub(crate) fn flush_inbound(&self) -> Result<bool, TunError> {
+        self.fence.check()?;
+        let mut pending = self.pending.try_borrow_mut().map_err(|_|TunError::QueueClosed)?;
+        let Some(packet) = pending.take() else {return Ok(false)};
+        match self.output.try_send(packet) {
+            Ok(()) => {self.fence.owner_wake.notify();Ok(true)},
+            Err(TrySendError::Full(packet)) => {*pending=Some(packet);Ok(false)},
+            Err(TrySendError::Disconnected(_)) => Err(TunError::QueueClosed),
+        }
+    }
+    pub(crate) fn inbound_blocked(&self)->bool{self.pending.borrow().is_some()}
     pub(crate) fn wake_fd(&self) -> std::os::fd::RawFd { self.fence.worker_wake.fd() }
     pub(crate) fn drain_wake(&self) { self.fence.worker_wake.drain(); }
     pub fn is_closed(&self) -> bool {
@@ -134,9 +147,11 @@ impl PacketIo for WorkerPackets {
         self.pair
             .authorize_inbound(packet)
             .map_err(|_| TunError::InvalidConfiguration)?;
+        let mut pending=self.pending.try_borrow_mut().map_err(|_|TunError::QueueClosed)?;
+        if pending.is_some(){return Err(TunError::QueueFull);}
         match self.output.try_send(packet.to_vec()) {
             Ok(()) => { self.fence.owner_wake.notify(); Ok(()) },
-            Err(TrySendError::Full(_)) => Err(TunError::QueueFull),
+            Err(TrySendError::Full(packet)) => { *pending=Some(packet); self.fence.owner_wake.notify(); Ok(()) },
             Err(TrySendError::Disconnected(_)) => Err(TunError::QueueClosed),
         }
     }
@@ -211,6 +226,7 @@ impl Dispatcher {
         );
         let bytes = PACKETS_PER_DIRECTION
             .checked_mul(2)
+            .and_then(|n| n.checked_add(1))
             .and_then(|n| n.checked_mul(self.mtu + std::mem::size_of::<Vec<u8>>()))
             .ok_or(DispatchError::Limit)?;
         let memory = admission
@@ -230,6 +246,7 @@ impl Dispatcher {
             output: worker_output,
             pair,
             circuit_id: None,
+            pending: RefCell::new(None),
             fence: Arc::clone(&fence),
         };
         // Fencing is sequenced before publication, even when an old worker is
@@ -356,6 +373,7 @@ impl Dispatcher {
             }
             match lane.output.try_recv() {
                 Ok(packet) => {
+                    lane.fence.worker_wake.notify();
                     if lane.fence.closed.load(Ordering::Acquire) {
                         continue;
                     }

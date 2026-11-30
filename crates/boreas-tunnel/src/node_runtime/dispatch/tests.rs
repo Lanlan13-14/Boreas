@@ -129,10 +129,15 @@ fn bounded_queues_report_saturation_without_cross_peer_fallback() {
     for _ in 0..PACKETS_PER_DIRECTION {
         first.write_packet(&packet(ip(2), ip(1), 0)).unwrap();
     }
-    assert_eq!(
-        first.write_packet(&packet(ip(2), ip(1), 0)),
-        Err(TunError::QueueFull)
-    );
+    first.write_packet(&packet(ip(2),ip(1),77)).unwrap();
+    assert!(first.inbound_blocked());
+    assert_eq!(first.write_packet(&packet(ip(2), ip(1), 78)),Err(TunError::QueueFull));
+    assert!(!first.flush_inbound().unwrap());
+    for _ in 0..PACKETS_PER_DIRECTION {assert_eq!(d.receive().unwrap().unwrap().bytes[20],0);}
+    assert!(first.flush_inbound().unwrap());
+    assert!(!first.inbound_blocked());
+    assert_eq!(d.receive().unwrap().unwrap().bytes[20],77);
+    assert!(d.receive().unwrap().is_none());
 }
 
 #[test]
