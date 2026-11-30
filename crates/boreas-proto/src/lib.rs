@@ -8,6 +8,7 @@ pub mod dns_service_policy;
 pub mod h1h2;
 pub mod messages;
 pub mod network_policy;
+pub mod node_control;
 pub mod objects;
 pub mod revocation;
 pub mod session_auth;
@@ -315,6 +316,7 @@ pub enum ControlType {
     CircuitClose = 19,
     IdentityRevocation = 20,
     MeshPath = 21,
+    NodeControl = 22,
 }
 impl TryFrom<u8> for ControlType {
     type Error = Error;
@@ -336,6 +338,7 @@ impl TryFrom<u8> for ControlType {
             19 => Ok(Self::CircuitClose),
             20 => Ok(Self::IdentityRevocation),
             21 => Ok(Self::MeshPath),
+            22 => Ok(Self::NodeControl),
             _ => Err(Error::UnknownControl(v)),
         }
     }
@@ -352,7 +355,7 @@ impl ControlType {
             // ML-DSA-87 signatures plus TBS, so the plan's 4 KiB row is not
             // implementable; 16 KiB is the candidate replacement pending plan
             // review.
-            Self::Enrollment | Self::DirectoryPage | Self::Lease | Self::Revoke => 16384,
+            Self::Enrollment | Self::DirectoryPage | Self::Lease | Self::Revoke | Self::NodeControl => 16384,
             Self::Lsa | Self::Grant => 8192,
             Self::IdentityRevocation => 2 + authority_revocation::MAX_IDENTITY_REVOCATION_BYTES,
             Self::MeshPath => 2 + messages::MAX_MESH_PATH_CORES,
@@ -408,6 +411,12 @@ pub fn validate_frame_policy_parts(
                 | ControlType::Probe
                 | ControlType::Drain
                     if ctx.accepted => {}
+                ControlType::NodeControl
+                    if ctx.accepted
+                        && ctx.identity_registered
+                        && ctx.mode == SecurityMode::E2eRequired
+                        && !ctx.circuit_opening
+                        && !ctx.circuit_established => {}
                 ControlType::Lease if ctx.accepted && ctx.identity_registered => (),
                 ControlType::Lsa if ctx.accepted && ctx.peer_role == PeerRole::Core => (),
                 ControlType::IdentityRevocation | ControlType::MeshPath
@@ -925,8 +934,8 @@ mod tests {
 
     #[test]
     fn control_subtype_classifies_all_256() {
-        // Candidate registry including the mesh extensions: 16 subtypes. Reserved
-        // ranges 0x00, 0x0B..=0x0F and 0x16..=0xFF -> UnknownControl(v).
+        // Candidate registry including mesh and node-v3: 17 subtypes. Reserved
+        // ranges 0x00, 0x0B..=0x0F and 0x17..=0xFF -> UnknownControl(v).
         for (v, expected) in [
             (1u8, Ok(ControlType::SessionHello)),
             (2, Ok(ControlType::SessionAccept)),
@@ -944,12 +953,13 @@ mod tests {
             (19, Ok(ControlType::CircuitClose)),
             (20, Ok(ControlType::IdentityRevocation)),
             (21, Ok(ControlType::MeshPath)),
+            (22, Ok(ControlType::NodeControl)),
         ] {
             assert_eq!(ControlType::try_from(v), expected);
         }
         for v in 0u16..=255 {
             let v = v as u8;
-            if matches!(v, 1..=10 | 16..=21) {
+            if matches!(v, 1..=10 | 16..=22) {
                 continue;
             }
             assert_eq!(
@@ -958,15 +968,15 @@ mod tests {
                 "control byte {v:#04x} must reject deterministically"
             );
         }
-        // Discrimination: 0x0B and 0x16 are the first reserved bytes after
+        // Discrimination: 0x0B and 0x17 are the first reserved bytes after
         // the two allocated runs; 0x00 is never allocated.
         assert_eq!(
             ControlType::try_from(0x0B),
             Err(Error::UnknownControl(0x0B))
         );
         assert_eq!(
-            ControlType::try_from(0x16),
-            Err(Error::UnknownControl(0x16))
+            ControlType::try_from(0x17),
+            Err(Error::UnknownControl(0x17))
         );
         assert_eq!(
             ControlType::try_from(0x00),
@@ -2128,12 +2138,13 @@ mod tests {
             (ControlType::Drain, 256),
             (ControlType::IdentityRevocation, 19767),
             (ControlType::MeshPath, 6),
+            (ControlType::NodeControl, 16384),
             (ControlType::CircuitOpen, 4096),
             (ControlType::CircuitAccept, 4096),
             (ControlType::CircuitReset, 256),
             (ControlType::CircuitClose, 256),
         ];
-        assert_eq!(table.len(), 16);
+        assert_eq!(table.len(), 17);
         for (t, cap) in table {
             assert_eq!(t.body_cap(), cap, "{t:?}");
         }
@@ -2151,7 +2162,7 @@ mod tests {
                 ctx.peer_role = PeerRole::EnrollmentService;
             }
             4 | 7 | 8 | 9 | 10 => ctx.accepted = true,
-            5 => {
+            5 | 22 => {
                 ctx.accepted = true;
                 ctx.identity_registered = true;
             }
@@ -2242,7 +2253,7 @@ mod tests {
 
     #[test]
     fn policy_control_cap_boundary_exact_and_one_over() {
-        let caps: [(u8, usize); 16] = [
+        let caps: [(u8, usize); 17] = [
             (1, 4096),
             (2, 4096),
             (3, 16384),
@@ -2259,6 +2270,7 @@ mod tests {
             (19, 256),
             (20, 19767),
             (21, 6),
+            (22, 16384),
         ];
         for (subtype, cap) in caps {
             // Minimal legal body (subtype byte only).
