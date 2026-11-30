@@ -18,7 +18,8 @@ def summarize(root):
     groups = {}
     for path in sorted(Path(root).glob('*/*-telemetry.json')):
         meta = json.loads(path.read_text())
-        trial, transport, gso = path.parent.name.split('-')
+        trial, mode = path.parent.name.split('-', 1)
+        transport, gso = mode.rsplit('-', 1)
         for direction, ns_index, process in [('e2c', 1, 'edge'), ('c2e', 0, 'core')]:
             report = json.loads(path.with_name(path.stem.removesuffix('-telemetry')+'-'+direction+'.json').read_text())
             if 'error' in report:

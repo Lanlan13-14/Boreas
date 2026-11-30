@@ -49,7 +49,7 @@ jobs:
           mkdir -p evidence
           for gso in 0 1 0 1 0 1; do
             round=$(( ${round:-0} + 1 ))
-            for transport in direct wss; do
+            for transport in direct cdn-wss; do
               out="$PWD/evidence/${round}-${transport}-gso${gso}"
               mkdir -p "$out"
               sudo -E env BOREAS_RETRANSMIT_EVIDENCE="$out" \
