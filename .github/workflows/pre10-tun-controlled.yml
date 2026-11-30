@@ -24,16 +24,16 @@ jobs:
       BOREAS_OPENSSL_BIN: ${{ github.workspace }}/.a1-openssl/bin/openssl
       BASELINE: c4282e2233c54e059c2443338a6c37b4fccb65d2
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable snapshot
       - name: Install tools
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y build-essential perl pkg-config binutils iproute2 iputils-ping iperf3 nginx ripgrep
           sudo modprobe tun
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: openssl
         with:
           path: |
@@ -45,7 +45,7 @@ jobs:
           test '${{ steps.openssl.outputs.cache-hit }}' = true
           mkdir -p controlled
           bash tools/dependencies/verify-openssl-build.sh .a1-openssl-src "$OPENSSL_PREFIX" controlled/openssl-runtime.txt controlled/openssl-build.txt
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -81,7 +81,7 @@ jobs:
               done
             done
           done
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
           name: pre10-tun-controlled-${{ github.run_id }}
