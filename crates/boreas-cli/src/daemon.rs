@@ -4225,9 +4225,25 @@ mod linux_daemon {
                 };
             }
 
-            let transport_progress=if queued_progress {
-                path.progress_transport().map_err(|error|format!("daemon: transport progress: {error:?}"))?
-            } else {boreas_tunnel::stream::ProgressIo::default()};
+            let transport_progress = if queued_progress {
+                match path.progress_transport() {
+                    Ok(progress) => progress,
+                    Err(error) => {
+                        // The TLS/WS pump observes transport loss before a
+                        // packet read can. Report it through the same typed
+                        // stop as packet I/O so only transport failures reach
+                        // the gated standby promotion path. Protocol errors
+                        // remain terminal; never return early and bypass the
+                        // path report (and the watchdog's final check).
+                        break 'outer PathStop::Failed {
+                            kind: path_failure_kind(&error),
+                            reason: format!("transport progress error: {error:?}"),
+                        };
+                    }
+                }
+            } else {
+                boreas_tunnel::stream::ProgressIo::default()
+            };
 
             // Standby maintenance is one non-blocking transport poll plus, at
             // most, one background dial. It never blocks this loop and never
