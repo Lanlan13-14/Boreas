@@ -202,7 +202,7 @@ fn validate_reference(value: &str) -> Result<(), EndpointError> {
     if value.is_empty()
         || value.len() > MAX_URL_BYTES
         || value.contains(['#', '\\'])
-        || !value.bytes().all(|b| (0x21..=0x7e).contains(&b))
+        || !value.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~:/?[]@!$&'()*+,;=%".contains(&b))
     {
         return Err(EndpointError::InvalidUrl);
     }
@@ -422,7 +422,7 @@ impl Drop for DnsWorker {
 }
 impl EndpointResolver for SystemEndpointResolver {
     fn resolve(&self, host: &str, port: u16, deadline: Instant) -> io::Result<Vec<SocketAddr>> {
-        let budget = deadline
+        deadline
             .checked_duration_since(Instant::now())
             .filter(|d| !d.is_zero())
             .ok_or_else(|| {
@@ -449,6 +449,8 @@ impl EndpointResolver for SystemEndpointResolver {
                     .map(|a| a.take(16).collect());
                 let _ = sender.send(result);
             })?;
+        let budget = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "endpoint resolution deadline"))?;
         receiver
             .recv_timeout(budget)
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "endpoint resolution deadline"))?

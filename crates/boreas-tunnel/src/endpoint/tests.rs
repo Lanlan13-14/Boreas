@@ -75,6 +75,9 @@ fn rejects_bad_urls_credentials_fragments_and_downgrades() {
         "wss://host/ümlaut",
         "wss://-host/",
         "wss://a..b/",
+        "wss://host/\"quoted\"",
+        "wss://host/<tag>",
+        "wss://host/{bad}|value^",
     ] {
         assert!(WsUrl::parse(value).is_err(), "accepted {value:?}");
     }
