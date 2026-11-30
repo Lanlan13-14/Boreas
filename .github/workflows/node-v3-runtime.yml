@@ -71,7 +71,8 @@ jobs:
           cargo fmt --all
           git diff --binary > v3-format.patch
       - name: Focused v3 runtime tests
-        run: cargo test --locked -p boreas-tunnel --features openssl-inner-tls node_runtime:: -- --nocapture
+        run: |
+          cargo test --locked -p boreas-tunnel --features openssl-inner-tls node_runtime:: -- --nocapture
       - name: Feature lint
         run: cargo clippy --locked -p boreas-tunnel --features openssl-inner-tls --all-targets -- -D warnings
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
