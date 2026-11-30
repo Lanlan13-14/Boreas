@@ -1,0 +1,75 @@
+name: 'A2 / WS redirect URL and TLS security regressions'
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['fix/pre10-ws']
+    paths:
+      - 'crates/boreas-tunnel/**'
+      - '.github/workflows/ws-redirect.yml'
+
+permissions:
+  contents: read
+
+# Intentionally no concurrency group: other integration branches must not
+# cancel this focused security evidence. No release/deploy/artifact publication.
+jobs:
+  ws-security:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      OPENSSL_COMMIT: a7e57082ccb27330a42f5f116a4e125b13bdcfef
+      OPENSSL_SHA256: 21a34f1e90d7accefefb9ad23b0e15a83a7d5504ffb53142f9193ecb44364340
+      OPENSSL_VERSION_TRIPLE: 4.1.1
+      OPENSSL_PRERELEASE: dev
+      OPENSSL_VERSION: 4.1.1-dev
+      OPENSSL_PREFIX: ${{ github.workspace }}/.ws-redirect-openssl
+      OPENSSL_DIR: ${{ github.workspace }}/.ws-redirect-openssl
+      OPENSSL_CONF: ${{ github.workspace }}/.ws-redirect-openssl/ssl/openssl.cnf
+      OPENSSL_STATIC: '1'
+      OPENSSL_NO_VENDOR: '1'
+      BOREAS_OPENSSL_BIN: ${{ github.workspace }}/.ws-redirect-openssl/bin/openssl
+      BOREAS_REQUIRE_TLS_TESTS: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          components: rustfmt, clippy
+      - name: Install reviewed OpenSSL build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y build-essential perl curl ca-certificates pkg-config binutils
+      - name: Build and verify pinned OpenSSL security snapshot
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash tools/dependencies/fetch-openssl.sh openssl-src
+          cd openssl-src
+          ./Configure linux-x86_64 no-quic no-cms no-siv no-shared no-tests \
+            --prefix="${OPENSSL_PREFIX}" --openssldir="${OPENSSL_PREFIX}/ssl"
+          make -j"$(nproc)"
+          make install_sw
+          mkdir -p "${OPENSSL_PREFIX}/ssl"
+          printf '%s\n' 'openssl_conf = openssl_init' '' '[openssl_init]' \
+            'providers = provider_sect' '' '[provider_sect]' 'default = default_sect' \
+            '' '[default_sect]' 'activate = 1' > "${OPENSSL_CONF}"
+          cd "${GITHUB_WORKSPACE}"
+          bash tools/dependencies/verify-openssl-build.sh openssl-src "${OPENSSL_PREFIX}" \
+            "${GITHUB_WORKSPACE}/ws-openssl-runtime.txt" "${GITHUB_WORKSPACE}/ws-openssl-build.txt"
+      - name: Apply CI rustfmt without local compilation
+        run: cargo fmt -p boreas-tunnel
+      - name: Default-feature URL and runtime unit regressions
+        run: cargo test --locked -p boreas-tunnel --lib -- --test-threads=4
+      - name: Clippy all tunnel targets with real TLS enabled
+        run: cargo clippy --locked -p boreas-tunnel --all-targets --features openssl-inner-tls -- -D warnings
+      - name: Backend-feature runtime unit regressions
+        run: cargo test --locked -p boreas-tunnel --lib --features openssl-inner-tls -- --test-threads=4
+      - name: Real TLS SNI hostname Host redirect and no-replay integration
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p boreas-tunnel --features openssl-inner-tls \
+            --test wss_e2e_openssl ws_redirect:: -- --test-threads=4 --show-output 2>&1 | tee ws-redirect-tests.log
+          test "$(grep -c '^test ws_redirect::.* \.\.\. ok$' ws-redirect-tests.log)" -eq 12
+          printf '### A2 WS redirect security\n\nValidated commit: `%s`\n\n12 real TLS/WS integration regressions passed; URL/runtime unit suites and all-target clippy passed.\n' \
+            "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"

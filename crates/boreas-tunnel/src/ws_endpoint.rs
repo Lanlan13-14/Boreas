@@ -34,19 +34,19 @@ impl WsScheme {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum EndpointError {
+pub enum WsEndpointError {
     InvalidUrl,
     UnsupportedScheme,
     InsecureRedirect,
     RedirectLoop,
     TooManyRedirects,
 }
-impl fmt::Display for EndpointError {
+impl fmt::Display for WsEndpointError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{self:?}")
     }
 }
-impl std::error::Error for EndpointError {}
+impl std::error::Error for WsEndpointError {}
 
 /// Canonical ASCII URL. HTTP(S) Location schemes are aliases for WS(S).
 /// Userinfo, fragments, invalid escapes and ambiguous authorities are rejected.
@@ -60,7 +60,7 @@ pub struct WsUrl {
 }
 
 impl WsUrl {
-    pub fn parse(input: &str) -> Result<Self, EndpointError> {
+    pub fn parse(input: &str) -> Result<Self, WsEndpointError> {
         let (scheme, rest) = absolute_parts(input)?;
         Self::absolute(scheme, rest, "/", None)
     }
@@ -104,7 +104,7 @@ impl WsUrl {
     /// RFC 3986 relative references, with an intentional endpoint convention:
     /// an authority-only redirect inherits the current path (and absent query).
     /// An explicit `/` replaces it. Fragments are not valid WebSocket targets.
-    pub fn redirect(&self, location: &str) -> Result<Self, EndpointError> {
+    pub fn redirect(&self, location: &str) -> Result<Self, WsEndpointError> {
         validate_reference(location)?;
         let next = if let Some(rest) = location.strip_prefix("//") {
             Self::absolute(self.scheme, rest, &self.path, self.query.as_deref())?
@@ -133,7 +133,7 @@ impl WsUrl {
             Self::checked(self.scheme, self.host.clone(), self.port, new_path, query)?
         };
         if self.scheme == WsScheme::Wss && next.scheme != WsScheme::Wss {
-            return Err(EndpointError::InsecureRedirect);
+            return Err(WsEndpointError::InsecureRedirect);
         }
         Ok(next)
     }
@@ -142,7 +142,7 @@ impl WsUrl {
         rest: &str,
         inherited_path: &str,
         inherited_query: Option<&str>,
-    ) -> Result<Self, EndpointError> {
+    ) -> Result<Self, WsEndpointError> {
         validate_reference(rest)?;
         let boundary = rest.find(['/', '?']).unwrap_or(rest.len());
         let (host, port) = parse_authority(&rest[..boundary], scheme.default_port())?;
@@ -164,7 +164,7 @@ impl WsUrl {
         port: u16,
         path: String,
         query: Option<String>,
-    ) -> Result<Self, EndpointError> {
+    ) -> Result<Self, WsEndpointError> {
         let url = Self {
             scheme,
             host,
@@ -172,7 +172,7 @@ impl WsUrl {
             path,
             query,
         };
-        crate::ws::validate_path(&url.request_target()).map_err(|_| EndpointError::InvalidUrl)?;
+        crate::ws::validate_path(&url.request_target()).map_err(|_| WsEndpointError::InvalidUrl)?;
         Ok(url)
     }
 }
@@ -188,23 +188,23 @@ impl fmt::Display for WsUrl {
     }
 }
 
-fn absolute_parts(input: &str) -> Result<(WsScheme, &str), EndpointError> {
+fn absolute_parts(input: &str) -> Result<(WsScheme, &str), WsEndpointError> {
     validate_reference(input)?;
-    let (scheme, rest) = input.split_once("://").ok_or(EndpointError::InvalidUrl)?;
+    let (scheme, rest) = input.split_once("://").ok_or(WsEndpointError::InvalidUrl)?;
     let scheme = match scheme.to_ascii_lowercase().as_str() {
         "ws" | "http" => WsScheme::Ws,
         "wss" | "https" => WsScheme::Wss,
-        _ => return Err(EndpointError::UnsupportedScheme),
+        _ => return Err(WsEndpointError::UnsupportedScheme),
     };
     Ok((scheme, rest))
 }
-fn validate_reference(value: &str) -> Result<(), EndpointError> {
+fn validate_reference(value: &str) -> Result<(), WsEndpointError> {
     if value.is_empty()
         || value.len() > MAX_URL_BYTES
         || value.contains(['#', '\\'])
         || !value.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~:/?[]@!$&'()*+,;=%".contains(&b))
     {
-        return Err(EndpointError::InvalidUrl);
+        return Err(WsEndpointError::InvalidUrl);
     }
     let bytes = value.as_bytes();
     for (i, &b) in bytes.iter().enumerate() {
@@ -213,22 +213,22 @@ fn validate_reference(value: &str) -> Result<(), EndpointError> {
                 || !bytes[i + 1].is_ascii_hexdigit()
                 || !bytes[i + 2].is_ascii_hexdigit())
         {
-            return Err(EndpointError::InvalidUrl);
+            return Err(WsEndpointError::InvalidUrl);
         }
     }
     Ok(())
 }
-fn parse_authority(authority: &str, default: u16) -> Result<(String, u16), EndpointError> {
+fn parse_authority(authority: &str, default: u16) -> Result<(String, u16), WsEndpointError> {
     if authority.is_empty() || authority.len() > 255 || authority.contains('@') {
-        return Err(EndpointError::InvalidUrl);
+        return Err(WsEndpointError::InvalidUrl);
     }
     let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
-        let (host, tail) = rest.split_once(']').ok_or(EndpointError::InvalidUrl)?;
-        let ip: Ipv6Addr = host.parse().map_err(|_| EndpointError::InvalidUrl)?;
+        let (host, tail) = rest.split_once(']').ok_or(WsEndpointError::InvalidUrl)?;
+        let ip: Ipv6Addr = host.parse().map_err(|_| WsEndpointError::InvalidUrl)?;
         let port = if tail.is_empty() {
             default
         } else {
-            parse_port(tail.strip_prefix(':').ok_or(EndpointError::InvalidUrl)?)?
+            parse_port(tail.strip_prefix(':').ok_or(WsEndpointError::InvalidUrl)?)?
         };
         return Ok((ip.to_string(), port));
     } else if let Some((host, port)) = authority.split_once(':') {
@@ -239,21 +239,21 @@ fn parse_authority(authority: &str, default: u16) -> Result<(String, u16), Endpo
     let host = canonical_host(host)?;
     Ok((host, port))
 }
-fn parse_port(port: &str) -> Result<u16, EndpointError> {
+fn parse_port(port: &str) -> Result<u16, WsEndpointError> {
     if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(EndpointError::InvalidUrl);
+        return Err(WsEndpointError::InvalidUrl);
     }
     port.parse::<u16>()
         .ok()
         .filter(|p| *p != 0)
-        .ok_or(EndpointError::InvalidUrl)
+        .ok_or(WsEndpointError::InvalidUrl)
 }
-fn canonical_host(host: &str) -> Result<String, EndpointError> {
+fn canonical_host(host: &str) -> Result<String, WsEndpointError> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(ip.to_string());
     }
     if host.is_empty() || host.len() > 253 {
-        return Err(EndpointError::InvalidUrl);
+        return Err(WsEndpointError::InvalidUrl);
     }
     let host = host.strip_suffix('.').unwrap_or(host);
     if host.split('.').any(|part| {
@@ -263,7 +263,7 @@ fn canonical_host(host: &str) -> Result<String, EndpointError> {
             || part.ends_with('-')
             || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
     }) {
-        return Err(EndpointError::InvalidUrl);
+        return Err(WsEndpointError::InvalidUrl);
     }
     Ok(host.to_ascii_lowercase())
 }
@@ -312,13 +312,13 @@ fn normalize_path(path: &str) -> String {
 /// URL plus optional *initial-origin* overrides. These never cross an origin
 /// boundary, even if a later redirect returns to the first origin.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Endpoint {
+pub struct WsEndpoint {
     url: WsUrl,
     dial_address: Option<SocketAddr>,
     ws_host: Option<String>,
     tls_name: Option<String>,
 }
-impl Endpoint {
+impl WsEndpoint {
     pub fn new(url: WsUrl) -> Self {
         Self {
             url,
@@ -327,7 +327,7 @@ impl Endpoint {
             tls_name: None,
         }
     }
-    pub fn parse(url: &str) -> Result<Self, EndpointError> {
+    pub fn parse(url: &str) -> Result<Self, WsEndpointError> {
         Ok(Self::new(WsUrl::parse(url)?))
     }
     /// Configure an initial dial route and independent HTTP/TLS names. An IP
@@ -337,7 +337,7 @@ impl Endpoint {
         address: Option<SocketAddr>,
         ws_host: Option<&str>,
         tls_name: Option<&str>,
-    ) -> Result<Self, EndpointError> {
+    ) -> Result<Self, WsEndpointError> {
         if let Some(host) = ws_host {
             parse_authority(host, self.url.scheme.default_port())?;
         }
@@ -361,7 +361,7 @@ impl Endpoint {
     pub fn tls_name(&self) -> &str {
         self.tls_name.as_deref().unwrap_or(self.url.host())
     }
-    pub fn redirected(&self, location: &str) -> Result<Self, EndpointError> {
+    pub fn redirected(&self, location: &str) -> Result<Self, WsEndpointError> {
         let url = self.url.redirect(location)?;
         if self.url.same_origin(&url) {
             Ok(Self {
@@ -381,22 +381,22 @@ pub struct RedirectChain {
     visited: Vec<WsUrl>,
 }
 impl RedirectChain {
-    pub fn new(initial: &Endpoint) -> Self {
+    pub fn new(initial: &WsEndpoint) -> Self {
         Self {
             visited: vec![initial.url.clone()],
         }
     }
     pub fn follow(
         &mut self,
-        current: &Endpoint,
+        current: &WsEndpoint,
         location: &str,
-    ) -> Result<Endpoint, EndpointError> {
+    ) -> Result<WsEndpoint, WsEndpointError> {
         let next = current.redirected(location)?;
         if self.visited.contains(&next.url) {
-            return Err(EndpointError::RedirectLoop);
+            return Err(WsEndpointError::RedirectLoop);
         }
         if self.visited.len() > MAX_WS_REDIRECTS {
-            return Err(EndpointError::TooManyRedirects);
+            return Err(WsEndpointError::TooManyRedirects);
         }
         self.visited.push(next.url.clone());
         Ok(next)
@@ -405,14 +405,14 @@ impl RedirectChain {
 
 /// Resolvers must respect the supplied absolute deadline. A resolver only
 /// supplies dial addresses: it cannot change URL, Host or certificate identity.
-pub trait EndpointResolver: Send + Sync {
+pub trait WsEndpointResolver: Send + Sync {
     fn resolve(&self, host: &str, port: u16, deadline: Instant) -> io::Result<Vec<SocketAddr>>;
 }
 
 /// System DNS behind a deadline-aware bounded worker pool. libc resolution
 /// cannot be cancelled portably: at most eight unfinished workers may exist;
 /// the ninth lookup fails closed rather than spawning unbounded threads.
-pub struct SystemEndpointResolver;
+pub struct SystemWsEndpointResolver;
 static DNS_WORKERS: AtomicUsize = AtomicUsize::new(0);
 struct DnsWorker;
 impl Drop for DnsWorker {
@@ -420,7 +420,7 @@ impl Drop for DnsWorker {
         DNS_WORKERS.fetch_sub(1, Ordering::AcqRel);
     }
 }
-impl EndpointResolver for SystemEndpointResolver {
+impl WsEndpointResolver for SystemWsEndpointResolver {
     fn resolve(&self, host: &str, port: u16, deadline: Instant) -> io::Result<Vec<SocketAddr>> {
         deadline
             .checked_duration_since(Instant::now())
