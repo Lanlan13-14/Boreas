@@ -70,6 +70,7 @@ impl NodeConfig {
             for value in &listener.advertise{validate_locator(value)?;let cdn=value.starts_with("wss://");if cdn!=(listener.transport==Transport::CdnWss){return Err("advertised transport differs from listener".into());}}
         }
         let mut peers=BTreeSet::new();for peer in &self.neighbors{if !path_valid(&peer.identity)||!peers.insert(&peer.identity)||peer.endpoints.is_empty()||peer.endpoints.len()>8{return Err("invalid neighbor references".into());}for value in &peer.endpoints{validate_locator(value)?;}}
+        if self.listen.is_empty() { self.validate_role(NodeRole::Edge)?; }
         Ok(())
     }
     /// Role is the verified signed identity role, not a TOML self-assertion.
