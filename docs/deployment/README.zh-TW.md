@@ -1,11 +1,13 @@
 # 兩台 Linux 主機互連：從零開始
 
+> **pre10 源码契约：** 非 CDN 一律使用默认 `direct`，绝不使用外层 TLS/WSS。下方示例选择 Direct，不需要 `BOREAS_TLS_NAME`、`BOREAS_WS_HOST`、`outer.pem`、`outer.key` 或 `outer-ca.pem`。仅真实 CDN 入口/回源链路可显式设置 `BOREAS_TRANSPORT=cdn-wss`，此时客户端须设置 TLS 名、回源端须安装外层服务端材料。裸 `wss` 被拒绝；历史 pre.9 二进制不实现该新契约，两端必须使用配套源码构建。
+
 [简体中文](README.md) · 繁體中文 · [English](README.en.md)
 
 這份教學只做一件事：**讓 Core 和 Edge 能透過 `10.20.1.1`、`10.20.1.2` 互相存取。** 你不需要先懂 TLS、PKI、TUN 或 Rust；遇到這些名詞時，會說明它在這裡是做什麼的。
 
 - 適用版本：**`v0.1.0-pre.9` x86-64 Linux**，兩台機器使用同一個二進位檔。
-- 主流程：私有憑證 + WSS，不經過 CDN，不需要購買網域名稱。
+- 主流程：Direct TCP + 已認證加密的非 TLS PQ hop/E2E，不經過 CDN，不需要購買網域名稱。
 - 管理方式：systemd。不要和舊版 `pre.3` 的手動命令混用。
 - 專案仍是開發預覽。請用可重裝的測試機，保留雲端主控台等帶外管理入口；不要先拿正式伺服器試驗。
 
@@ -367,7 +369,6 @@ BOREAS_ROLE=edge
 BOREAS_VIP=10.20.1.2
 BOREAS_PEER_VIP=10.20.1.1
 BOREAS_CONNECT=203.0.113.10:8443
-BOREAS_TLS_NAME=boreas.internal
 BOREAS_WS_HOST=boreas.internal:8443
 BOREAS_TUN_NAME=btun0
 BOREAS_MTU=1360

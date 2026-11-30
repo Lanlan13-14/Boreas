@@ -1,11 +1,13 @@
 # Connect Two Linux Hosts: From Zero
 
+> **pre10 source contract:** Non-CDN connections use `direct` (the default), never outer TLS/WSS. The snippets below use Direct, so `BOREAS_TLS_NAME`, `BOREAS_WS_HOST`, `outer.pem`, `outer.key` and `outer-ca.pem` are not needed. Only an actual CDN ingress/origin leg may explicitly use `BOREAS_TRANSPORT=cdn-wss`, with a client TLS name and origin credentials. Bare `wss` is rejected. Older pre.9 binaries do not implement this new contract; use matching source/builds on both hosts.
+
 [简体中文](README.md) · [繁體中文](README.zh-TW.md) · English
 
 This guide has one goal: **let Core and Edge reach each other using `10.20.1.1` and `10.20.1.2`.** You do not need to understand TLS, PKI, TUN, or Rust up front; each term is explained briefly where you first use it.
 
 - Version: **`v0.1.0-pre.9` on x86-64 Linux**, using the same binary on both hosts.
-- Main path: private certificate + WSS, no CDN, no domain purchase required.
+- Main path: Direct TCP plus authenticated/encrypted TLS-less PQ hop and E2E, no CDN, no domain purchase required.
 - Service manager: systemd. Do not mix this with manual commands from older `pre.3`.
 - Boreas is a development preview. Use rebuildable test hosts and keep out-of-band console access, not a production machine.
 
@@ -359,7 +361,6 @@ BOREAS_ROLE=edge
 BOREAS_VIP=10.20.1.2
 BOREAS_PEER_VIP=10.20.1.1
 BOREAS_CONNECT=203.0.113.10:8443
-BOREAS_TLS_NAME=boreas.internal
 BOREAS_WS_HOST=boreas.internal:8443
 BOREAS_TUN_NAME=btun0
 BOREAS_MTU=1360
@@ -368,7 +369,7 @@ BOREAS_MTU=1360
 Three common mistakes to avoid:
 
 - `BOREAS_CONNECT` is **Core's public IP:port**, not `10.20.1.1`.
-- `BOREAS_TLS_NAME` must match Core's `--outer-san` (`boreas.internal`) without a port.
+- For explicit CDN WSS only, `BOREAS_TLS_NAME` must match Core's `--outer-san` (`boreas.internal`) without a port.
 - `BOREAS_WS_HOST` may include `:8443`; `boreas.internal` does not need public DNS resolution here.
 
 The wrapper script creates `btun0`, assigns your VIP, and adds the `/32` peer route automatically. **Do not create `btun0` manually in advance.**
@@ -515,7 +516,7 @@ On clean stop, the wrapper removes only the address and `/32` route it added. Ke
 
 ## 10. Optional: Direct TCP, Public CAs, and Advanced Modes
 
-### Direct TCP without WSS
+### Direct TCP (default, non-CDN)
 
 Set `BOREAS_TRANSPORT=direct` in `/etc/boreas/boreas.env` on **both** hosts, restart, and re-verify. Core still needs TCP `8443` open.
 

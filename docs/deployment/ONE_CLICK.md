@@ -1,5 +1,7 @@
 # 安装脚本与 `boreas.env` 说明
 
+> **pre10 源码契约：** 非 CDN 一律使用默认 `direct`，绝不使用外层 TLS/WSS。下方示例选择 Direct，不需要 `BOREAS_TLS_NAME`、`BOREAS_WS_HOST`、`outer.pem`、`outer.key` 或 `outer-ca.pem`。仅真实 CDN 入口/回源链路可显式设置 `BOREAS_TRANSPORT=cdn-wss`，此时客户端须设置 TLS 名、回源端须安装外层服务端材料。裸 `wss` 被拒绝；历史 pre.9 二进制不实现该新契约，两端必须使用配套源码构建。
+
 简体中文 · [繁體中文](ONE_CLICK.zh-TW.md) · [English](ONE_CLICK.en.md)
 
 **第一次部署请先读[双机教程](README.md)。** 这一页解释脚本到底做了什么，供修改路径、升级或排错时查阅。
@@ -114,7 +116,6 @@ BOREAS_ROLE=edge
 BOREAS_VIP=10.20.1.2
 BOREAS_PEER_VIP=10.20.1.1
 BOREAS_CONNECT=203.0.113.10:8443
-BOREAS_TLS_NAME=boreas.internal
 BOREAS_WS_HOST=boreas.internal:8443
 BOREAS_TUN_NAME=btun0
 BOREAS_MTU=1360
@@ -130,7 +131,7 @@ BOREAS_MTU=1360
 | `BOREAS_PEER_VIP` | 两端 | 对端隧道 IPv4，不带 `/32` |
 | `BOREAS_LISTEN` | Core | 数字 IPv4 + 监听端口 |
 | `BOREAS_CONNECT` | Edge | Core 的真实底层 IPv4 + 端口，不是隧道 IP |
-| `BOREAS_TLS_NAME` | Edge | 与 Core 的 `outer.pem` 中 DNS SAN 匹配；不带端口 |
+| `BOREAS_TLS_NAME` | Edge，仅 CDN | 与 Core 的 `outer.pem` 中 DNS SAN 匹配；不带端口 |
 | `BOREAS_WS_HOST` | Edge | WebSocket HTTP Host；省略时使用 `BOREAS_TLS_NAME` |
 | `BOREAS_WS_PATH` | 两端可选 | WSS 路径，默认 `/tunnel`；两端须完全一致（含查询串），CDN 必须原样转发；不接受空格、片段或反斜杠 |
 | `BOREAS_WS_KEEPALIVE_SECONDS` | 两端可选 | 空闲发送 WS Ping 的间隔，默认 `125` 秒；整数 `1..86400`；`direct` 不发送 WS 帧 |
