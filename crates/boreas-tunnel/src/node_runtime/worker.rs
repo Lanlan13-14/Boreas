@@ -83,6 +83,7 @@ pub fn run_circuit(
             if output_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 return Err(WorkerError::Io(std::io::ErrorKind::TimedOut));
             }
+            let delivered=packets.flush_inbound().map_err(|_|WorkerError::EpochClosed)?;
             let progress = path.progress_transport()?;
             let sent = path.step_outbound_batch(DISPATCH_QUANTUM, threshold)?;
             if path.has_pending_output() {
@@ -91,7 +92,7 @@ pub fn run_circuit(
                 output_deadline = None;
             }
             let mut incoming = 0;
-            while incoming < DISPATCH_QUANTUM {
+            while incoming < DISPATCH_QUANTUM && !packets.inbound_blocked() {
                 if packets.is_closed() {
                     return Err(WorkerError::EpochClosed);
                 }
@@ -104,10 +105,11 @@ pub fn run_circuit(
                     InboundProgress::Closed => return Ok(path.stats()),
                 }
             }
-            if sent == 0 && incoming == 0 && !progress.advanced && !path.has_progress_input() {
+            let blocked=packets.inbound_blocked();
+            if sent == 0 && incoming == 0 && !delivered && !progress.advanced && (blocked || !path.has_progress_input()) {
                 let mut fds = [libc::pollfd {
                     fd: socket.as_raw_fd(),
-                    events: libc::POLLIN | if progress.write { libc::POLLOUT } else { 0 },
+                    events: (if blocked { 0 } else { libc::POLLIN }) | if progress.write { libc::POLLOUT } else { 0 },
                     revents: 0,
                 }, libc::pollfd { fd: packets.wake_fd(), events: libc::POLLIN, revents: 0 }];
                 // SAFETY: initialized descriptors borrow the live socket and
