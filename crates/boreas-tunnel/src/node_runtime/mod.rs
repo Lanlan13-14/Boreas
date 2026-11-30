@@ -9,4 +9,5 @@ pub mod control;
 pub mod control_wire;
 pub mod dispatch;
 pub mod owner;
+pub mod receive_lanes;
 pub mod worker;
