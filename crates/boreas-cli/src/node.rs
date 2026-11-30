@@ -637,6 +637,7 @@ mod tests {
     fn transport_is_explicit_or_secure_by_default() {
         use super::{node_transport, OuterTransport};
         assert_eq!(node_transport(&[]).unwrap(), OuterTransport::Direct);
+        assert!(node_transport(&["--transport".into(), "wss".into()]).is_err());
         assert_eq!(node_transport(&["--transport".into(), "direct".into()]).unwrap(), OuterTransport::Direct);
         assert_eq!(node_transport(&["--transport".into(), "cdn-wss".into()]).unwrap(), OuterTransport::Wss);
         assert!(node_transport(&["--transport".into(), "auto".into()]).is_err());

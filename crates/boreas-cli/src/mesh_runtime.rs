@@ -1060,6 +1060,20 @@ mod linux {
 
     #[cfg(test)]
     mod tests {
+        #[test]
+        fn endpoint_transport_is_explicit_and_direct_needs_no_tls_name() {
+            use super::{OuterTransport, valid_transport_name};
+            assert!(valid_transport_name(OuterTransport::Direct, None, true));
+            assert!(!valid_transport_name(OuterTransport::Wss, None, true));
+            assert!(valid_transport_name(OuterTransport::Wss, Some("cdn.example"), true));
+            assert!(!valid_transport_name(OuterTransport::Wss, Some("cdn.example"), false));
+            assert!(toml::from_str::<Spec>(&SOURCE.replace("next =", "transport = \"wss\"\nnext =")).is_err());
+            let direct = SOURCE.lines().filter(|line| !line.starts_with("tls_name")).collect::<Vec<_>>().join("\n");
+            assert!(toml::from_str::<Spec>(&direct).unwrap().validate(1).is_ok());
+            let cdn = direct.replace("next =", "transport = \"cdn-wss\"\nnext =");
+            assert!(toml::from_str::<Spec>(&cdn).unwrap().validate(1).is_err());
+        }
+
         use super::Spec;
 
         const SOURCE: &str = r#"

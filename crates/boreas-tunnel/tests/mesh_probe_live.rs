@@ -1112,14 +1112,21 @@ fn original_identity_revocation_is_relayed_between_distinct_cores_and_invalidate
 }
 
 #[test]
-fn live_relay_denial_interrupts_idle_e2e_and_releases_both_hops() {
+fn live_relay_denial_interrupts_idle_e2e_and_releases_both_hops() { live_relay_denial_interrupts_idle_e2e_and_releases_both_hops_transport(false); }
+
+#[test]
+fn direct_live_relay_denial_interrupts_idle_e2e_and_releases_both_hops() { live_relay_denial_interrupts_idle_e2e_and_releases_both_hops_transport(true); }
+
+fn live_relay_denial_interrupts_idle_e2e_and_releases_both_hops_transport(direct: bool) {
     use boreas_tunnel::mesh_route::RouteLocator;
     use std::{io::Read, sync::mpsc};
 
     let f = &Fixture::new();
     let (relay_listener, relay_target) = listener();
+    let relay_target = if direct { Endpoint::direct(relay_target.address) } else { relay_target };
     let (destination_listener, destination_target) = listener();
-    let outer = &|| OpenSslOuterTlsConnector::with_root_certificates(&f.outer_ca);
+    let destination_target = if direct { Endpoint::direct(destination_target.address) } else { destination_target };
+    let outer = &|| { assert!(!direct, "Direct must not construct an outer TLS connector"); OpenSslOuterTlsConnector::with_root_certificates(&f.outer_ca) };
     let path = &[1, 2, 4];
     let mailbox = f.node(2).path.join("identity-revocation.signed");
     let subject = AuthenticatedPeer::new(NET, 0x0301, 1).unwrap();
@@ -1131,6 +1138,7 @@ fn live_relay_denial_interrupts_idle_e2e_and_releases_both_hops() {
     let (dst_ready, dst_confirmed) = mpsc::channel();
     thread::scope(|scope| {
         let relay = scope.spawn(|| {
+            let cdn_origin = outer_for(f, 2);
             let mut store = f.status(2);
             let mut probe = f.probe(2, &mut store);
             probe.set_identity_revocation_mailbox(|| match fs::read(&mailbox) {
@@ -1144,11 +1152,12 @@ fn live_relay_denial_interrupts_idle_e2e_and_releases_both_hops() {
                 path,
                 accept_socket(relay_listener),
                 &destination_target,
-                (Ingress::CdnOrigin(&outer_for(f, 2)), outer),
+                (if direct { Ingress::Direct } else { Ingress::CdnOrigin(&cdn_origin) }, outer),
                 &relay_credits,
             )
         });
         let destination = scope.spawn(|| {
+            let cdn_origin = outer_for(f, 4);
             let mut store = f.status(4);
             let mut probe = f.probe(4, &mut store);
             let graph = probe.verify_route_graph(&f.node(4).identity, &graph_inputs(f, 4))?;
@@ -1156,7 +1165,7 @@ fn live_relay_denial_interrupts_idle_e2e_and_releases_both_hops() {
                 &mut probe,
                 path,
                 accept_socket(destination_listener),
-                Ingress::CdnOrigin(&outer_for(f, 4)),
+                if direct { Ingress::Direct } else { Ingress::CdnOrigin(&cdn_origin) },
                 &route_admission(),
                 |c| {
                     dst_ready.send(c.circuit_id()).unwrap();
@@ -1602,7 +1611,12 @@ fn directory_converges_over_two_authenticated_hops_and_gates_business() {
 }
 
 #[test]
-fn shared_directory_listener_discovers_provisioned_spkis_and_rejects_unlisted_core() {
+fn shared_directory_listener_discovers_provisioned_spkis_and_rejects_unlisted_core() { shared_directory_listener_discovers_provisioned_spkis_and_rejects_unlisted_core_transport(false); }
+
+#[test]
+fn direct_shared_directory_listener_discovers_provisioned_spkis_and_rejects_unlisted_core() { shared_directory_listener_discovers_provisioned_spkis_and_rejects_unlisted_core_transport(true); }
+
+fn shared_directory_listener_discovers_provisioned_spkis_and_rejects_unlisted_core_transport(direct: bool) {
     use boreas_tunnel::mesh_route::DirectoryCore;
 
     let f = &Fixture::new();
@@ -1617,7 +1631,8 @@ fn shared_directory_listener_discovers_provisioned_spkis_and_rejects_unlisted_co
     let b_members = [a_raw, c_raw];
     let c_members = [a_raw, b_raw];
     let (listen, target) = listener();
-    let outer = || OpenSslOuterTlsConnector::with_root_certificates(&f.outer_ca);
+    let target = if direct { Endpoint::direct(target.address) } else { target };
+    let outer = || { assert!(!direct, "Direct must not construct an outer TLS connector"); OpenSslOuterTlsConnector::with_root_certificates(&f.outer_ca) };
     let acceptor = outer_for(f, 2);
     let admission = route_admission();
     let stranger_members = [b_raw];
@@ -1631,7 +1646,7 @@ fn shared_directory_listener_discovers_provisioned_spkis_and_rejects_unlisted_co
         let socket = listen.try_clone().unwrap();
         thread::scope(|scope| {
             let incoming = scope.spawn(|| {
-                b.accept_directory_member(accept_socket(socket), &b_members, Ingress::CdnOrigin(&acceptor), &admission)
+                b.accept_directory_member(accept_socket(socket), &b_members, if direct { Ingress::Direct } else { Ingress::CdnOrigin(&acceptor) }, &admission)
             });
             let outgoing = client.sync_directory(
                 Candidate {
