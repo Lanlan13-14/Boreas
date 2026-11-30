@@ -1,0 +1,66 @@
+name: 'Pre10 / TUN retransmit diagnosis'
+on:
+  push:
+    branches: ['fix/pre10-data-plane']
+    paths: ['.github/workflows/pre10-retransmit.yml', 'tools/release/netns_retransmit*']
+  workflow_dispatch:
+    inputs:
+      candidate_ref:
+        description: 'Exact ref to diagnose; empty uses this workflow commit'
+        default: ''
+        type: string
+permissions:
+  contents: read
+jobs:
+  diagnose:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+      - name: Install measurement tools
+        run: sudo apt-get update && sudo apt-get install -y iproute2 iputils-ping iperf3 strace tcpdump build-essential perl pkg-config
+      - name: Select candidate
+        env:
+          REF: ${{ inputs.candidate_ref }}
+        run: |
+          cp tools/release/netns_retransmit_probe.py /tmp/
+          cp tools/release/netns_retransmit_hook.sh /tmp/
+          if [ -n "$REF" ]; then git fetch origin "$REF"; git checkout --detach FETCH_HEAD; fi
+          git rev-parse HEAD | tee candidate-sha.txt
+      - name: Build exact candidate with PQ backend
+        run: |
+          bash tools/dependencies/fetch-openssl.sh openssl-src
+          cd openssl-src
+          ./Configure linux-x86_64 no-quic no-cms no-siv no-shared no-tests --prefix="$GITHUB_WORKSPACE/diagnostic-openssl"
+          make -j2
+          make install_sw
+          cd ..
+          OPENSSL_DIR="$GITHUB_WORKSPACE/diagnostic-openssl" OPENSSL_STATIC=1 OPENSSL_NO_VENDOR=1 cargo build --locked --release -p boreas-cli --features openssl-inner-tls
+      - name: Alternate GSO off and on without changing queue defaults
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          for gso in 0 1 0 1 0 1; do
+            round=$(( ${round:-0} + 1 ))
+            for transport in direct wss; do
+              out="$PWD/evidence/${round}-${transport}-gso${gso}"
+              mkdir -p "$out"
+              sudo -E env BOREAS_RETRANSMIT_EVIDENCE="$out" \
+                BOREAS_NETNS_HOOK=/tmp/netns_retransmit_hook.sh BOREAS_NETNS_HOOK_VERSION=1 \
+                BOREAS_NETNS_EDGE_LIFETIME_SECONDS=120 BOREAS_DIAGNOSTIC_TIMING=1 \
+                BOREAS_NETNS_TRANSPORT="$transport" BOREAS_NETNS_TCPV4_GSO="$gso" \
+                BOREAS_NETEM_RTT_MS=35 BOREAS_MAX_PING_MS=200 BOREAS_PERF_BYTES=33554432 \
+                BOREAS_OPENSSL_BIN="$PWD/diagnostic-openssl/bin/openssl" \
+                bash tools/release/netns_daemon_smoke.sh "$PWD/target/release/boreas" 2>&1 | tee "$out/fixture.log"
+            done
+          done
+      - name: Upload raw evidence even on failure
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: pre10-retransmit-${{ github.run_id }}
+          path: |
+            evidence/
+            candidate-sha.txt
