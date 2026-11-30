@@ -37,7 +37,7 @@ jobs:
       - name: Install isolated measurement tools
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y build-essential perl pkg-config binutils iproute2 iputils-ping iperf3 nginx ripgrep
+          sudo apt-get install --no-install-recommends -y build-essential perl pkg-config binutils iproute2 iputils-ping iperf3 nginx ripgrep strace
           sudo modprobe tun
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: openssl
@@ -75,6 +75,7 @@ jobs:
         run: |
           cargo fmt --all
           git diff --binary > evidence/format.patch
+          git restore --worktree --source=HEAD -- crates
           cargo test --locked -p boreas-cli --features openssl-inner-tls --bin boreas daemon::linux_daemon::watchdog_tests -- --test-threads=4
       - name: Prove old complete-frame scheduler fails unchanged assertion
         run: python3 tools/release/pre10_tun_negative_control.py
@@ -90,6 +91,8 @@ jobs:
           sha256sum evidence/boreas-* > evidence/business-binaries.sha256
       - name: Alternate paired delayed stress with unchanged queues
         run: bash tools/release/pre10_tun_compare.sh
+      - name: Compare polling syscalls against fairness-only parent
+        run: bash tools/release/pre10_tun_syscalls.sh
       - name: Summarize paired windows (not a 500 Mbps acceptance test)
         if: always()
         run: |
