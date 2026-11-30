@@ -181,6 +181,8 @@ fn dynamic_identity_view_rotates_without_a_new_listener_and_fences_old_guards() 
     let epoch = live.capture(peer).unwrap();
     assert_eq!(epoch.identity(), &verified[0]);
     assert!(epoch.is_current());
+    live.publish(&mut directory, &mut status, f.policy, now, Instant::now()).unwrap();
+    assert!(epoch.is_current(), "healthy renewal must retain this exact guard");
     let (trust, _) = mesh_trust(&f.roots, &f.policy, now).unwrap();
     let mut subset = DirectoryIngest::new(PkiObjectVerifier::new(trust));
     for node in &f.nodes[1..] {
@@ -195,6 +197,13 @@ fn dynamic_identity_view_rotates_without_a_new_listener_and_fences_old_guards() 
     assert!(live.extract(&der).is_none());
     assert!(live.resolve_spki_hash(&digest).is_none());
     assert!(live.capture(peer).is_none());
+    live.publish(&mut directory, &mut status, f.policy, now, Instant::now()).unwrap();
+    assert!(!epoch.is_current(), "removed identity must not resurrect an old connection");
+    let replacement = live.capture(peer).unwrap(); assert!(replacement.is_current());
+    live.clear();
+    // No old-reader observation is required to latch withdrawal.
+    live.publish(&mut directory, &mut status, f.policy, now, Instant::now()).unwrap();
+    assert!(!replacement.is_current()); assert!(live.capture(peer).unwrap().is_current());
 }
 
 #[test]
