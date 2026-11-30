@@ -356,6 +356,8 @@ mod linux_daemon {
     mod pool_cutover;
     mod private_dns;
     mod private_dns_replica;
+    #[cfg(test)]
+    mod redirect_tests;
 
     const IDLE_POLL_TIMEOUT: Duration = Duration::from_millis(10);
     const VIRTUAL_IDLE_WAIT: Duration = Duration::from_millis(1);
@@ -4626,7 +4628,7 @@ mod linux_daemon {
             PolicyWindow::new(now_utc_us().unwrap() + 3_600_000_000).expect("future policy window")
         }
 
-        fn counters() -> Arc<LiveCounters> {
+        pub(super) fn counters() -> Arc<LiveCounters> {
             Arc::new(LiveCounters {
                 node_label: "test".to_string(),
                 security_mode: "e2e-required",
