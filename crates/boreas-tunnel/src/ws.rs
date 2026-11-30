@@ -91,8 +91,10 @@ pub enum WsError {
     HeadMalformed,
     /// A required header appeared more than once.
     DuplicateHeader,
-    /// Status line was not `HTTP/1.1 101`.
+    /// Status line was not `HTTP/1.1 101` or a supported upgrade redirect.
     BadStatus,
+    /// A supported redirect did not provide a nonempty Location field.
+    MissingLocation,
     /// `Upgrade` header missing or not `websocket`.
     BadUpgrade,
     /// `Connection` header missing the `Upgrade` token.
@@ -1295,11 +1297,31 @@ pub fn client_handshake<T: Read + Write>(
 /// upgrade cannot silently receive a fresh ten-second allowance after outer TLS
 /// has already consumed most of the caller's budget.
 pub(crate) fn client_handshake_until<T: Read + Write>(
-    mut io: T,
+    io: T,
     host: &str,
     path: &str,
     deadline: Instant,
 ) -> Result<WsStream<T>, WsError> {
+    match client_upgrade_until(io, host, path, deadline)? {
+        ClientUpgrade::Established(stream) => Ok(*stream),
+        // This low-level API owns no dialer; it never follows redirects itself.
+        ClientUpgrade::Redirect(_) => Err(WsError::BadStatus),
+    }
+}
+
+/// A redirect consumes/drops the old transport. Its body is never read or
+/// treated as WebSocket bytes; every follow-up requires a fresh connection.
+pub(crate) enum ClientUpgrade<T> {
+    Established(Box<WsStream<T>>),
+    Redirect(String),
+}
+
+pub(crate) fn client_upgrade_until<T: Read + Write>(
+    mut io: T,
+    host: &str,
+    path: &str,
+    deadline: Instant,
+) -> Result<ClientUpgrade<T>, WsError> {
     let deadline = handshake_deadline(deadline);
     validate_host(host)?;
     validate_path(path)?;
@@ -1317,8 +1339,14 @@ pub(crate) fn client_handshake_until<T: Read + Write>(
     write_all_until(&mut io, request.as_bytes(), deadline)?;
 
     let head = read_http_head(&mut io, deadline)?;
-    if parse_status_line(head.start_line())? != 101 {
-        return Err(WsError::BadStatus);
+    match parse_status_line(head.start_line())? {
+        301 | 302 | 307 | 308 => {
+            let location = head.field("location")?.filter(|v| !v.is_empty())
+                .ok_or(WsError::MissingLocation)?;
+            return Ok(ClientUpgrade::Redirect(location.to_owned()));
+        }
+        101 => {}
+        _ => return Err(WsError::BadStatus),
     }
     let upgrade = head.field("upgrade")?.ok_or(WsError::BadUpgrade)?;
     if !upgrade.eq_ignore_ascii_case("websocket") {
@@ -1345,7 +1373,7 @@ pub(crate) fn client_handshake_until<T: Read + Write>(
         return Err(WsError::BadAcceptKey);
     }
 
-    Ok(WsStream::new(io, WsRole::Client, WsLimits::default()))
+    Ok(ClientUpgrade::Established(Box::new(WsStream::new(io, WsRole::Client, WsLimits::default()))))
 }
 
 /// Perform the server side of the RFC 6455 handshake over an accepted

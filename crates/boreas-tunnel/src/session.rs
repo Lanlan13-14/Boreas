@@ -406,9 +406,24 @@ pub struct EstablishedSession {
     ctx: SessionContext,
     policy: SessionPolicy,
     authorized: AuthorizedSession,
+    // Set only by the socket-owning runtime, never by a peer or URL parser.
+    transport_socket: Option<std::net::TcpStream>,
 }
 
 impl EstablishedSession {
+    /// Clone the final TCP transport for polling, cancellation or hard-deadline
+    /// guards. After an HTTP redirect, a clone/fd captured before the handshake
+    /// refers to a discarded connection and MUST NOT be used for this session.
+    /// Low-level sessions not created by LinkClient may have no socket handle.
+    pub fn transport_socket(&self) -> io::Result<std::net::TcpStream> {
+        self.transport_socket.as_ref().ok_or_else(|| io::Error::new(
+            io::ErrorKind::Unsupported, "session was not established by a TCP runtime"))?.try_clone()
+    }
+
+    pub(crate) fn set_transport_socket(&mut self, socket: std::net::TcpStream) {
+        self.transport_socket = Some(socket);
+    }
+
     #[cfg(feature = "openssl-inner-tls")]
     pub(crate) fn begin_circuit_handshake(&mut self) {
         // A warm standby has already switched every transport layer to queued
@@ -726,6 +741,7 @@ pub fn client_handshake(
         ctx,
         policy,
         authorized,
+        transport_socket: None,
     })
 }
 
@@ -766,6 +782,7 @@ pub fn server_handshake(
         ctx,
         policy,
         authorized,
+        transport_socket: None,
     })
 }
 
@@ -852,6 +869,7 @@ mod tests {
                 ctx,
                 policy,
                 authorized,
+                transport_socket: None,
             },
             record,
         )
