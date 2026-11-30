@@ -244,7 +244,7 @@ mod tests {
         // A valid Ed25519 half plus an invalid ML-DSA-65 half must fail.
         assert!(verify_dual(message, &ed_der, &mldsa_der, &ed_sig, &vec![0u8; 3309]).is_err());
         // A valid ML-DSA-65 half plus an invalid Ed25519 half must also fail.
-        assert!(verify_dual(message, &ed_der, &mldsa_der, &vec![0u8; 64], &mldsa_sig).is_err());
+        assert!(verify_dual(message, &ed_der, &mldsa_der, &[0u8; 64], &mldsa_sig).is_err());
         // A correct-length ML-DSA-65 signature from a different key must fail
         // against the configured root key (not merely fail a length check).
         let other_mldsa = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[9u8; 32])
@@ -362,7 +362,7 @@ mod tests {
         assert!(check_key_types(&[0u8; 44], &mldsa_der).is_err());
         assert!(check_key_types(&ed_der, &[0u8; 44]).is_err());
         assert!(
-            check_key_types(&vec![0u8; MAX_ED25519_PUBLIC_KEY_DER_BYTES + 1], &mldsa_der).is_err()
+            check_key_types(&[0u8; MAX_ED25519_PUBLIC_KEY_DER_BYTES + 1], &mldsa_der).is_err()
         );
         assert!(
             check_key_types(&ed_der, &vec![0u8; MAX_ML_DSA_65_PUBLIC_KEY_DER_BYTES + 1]).is_err()
