@@ -136,7 +136,7 @@ impl Gate<'_> {
     ) -> Result<T, String> {
         self.check()?;
         std::thread::scope(|scope| {
-            let (stop, stopped) = std::sync::mpsc::channel();
+            let (stop, stopped) = std::sync::mpsc::channel::<()>();
             let worker = scope.spawn(move || {
                 while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
                     stopped.recv_timeout(Duration::from_millis(100)) {
