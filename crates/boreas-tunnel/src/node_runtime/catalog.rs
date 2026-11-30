@@ -73,6 +73,9 @@ impl Catalog {
     /// Must be called only AFTER signature verification, BEFORE publishing the
     /// corresponding live capability. An interrupted append blocks restart;
     /// a failed append permanently poisons this process instead of rolling back.
+    pub fn block(&mut self)->io::Result<()> {
+        self.poisoned=true;self._lock.write_all_at(b"2",0)?;self._lock.sync_all()
+    }
     pub fn record_verified(&mut self,object:&RawObject,utc:u64)->io::Result<()> {
         if self.poisoned{return Err(invalid());}
         if !matches!(object.kind,ObjectKind::Identity|ObjectKind::Lsa|ObjectKind::Attachment)
