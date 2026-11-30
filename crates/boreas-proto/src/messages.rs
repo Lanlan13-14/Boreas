@@ -2500,7 +2500,7 @@ mod tests {
 
     #[test]
     fn registry_caps_and_all_subtype_bytes() {
-        let caps: [(ControlType, usize); 16] = [
+        let caps: [(ControlType, usize); 17] = [
             (ControlType::SessionHello, 4096),
             (ControlType::SessionAccept, 4096),
             (ControlType::Enrollment, 16384),
