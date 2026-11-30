@@ -30,6 +30,14 @@ Every window with inner retransmits also recorded local TUN TX drops. All 72 win
 
 The full-duplex stress also provoked TX drops with GSO on. It is therefore incorrect to claim GSO-on universally fixes the loss. The observed failure is local host→TUN-read queue overflow; scheduling/burst pacing interventions still require controlled A/B validation. General network head-of-line RTOs remain a separate possible condition, not the demonstrated cause of these windows. These delayed stress throughput figures are not the no-delay >=500 Mbps merge gate.
 
+## Completed baseline performance and syscall measurements
+
+The strict gate [baseline run](https://github.com/Lanlan13-14/Boreas/actions/runs/46448324557) passed all 16 independent cells at production source `489e040` (before the pending A1 fairness fix), AMD EPYC 9V74 80-Core Processor, four logical CPUs on the shared runner. Three interleaved GSO off/on repetitions, full duplex, no netem, single/four flows, payload verification. Independent median ranges: Direct 1138–1266 Mbps, isolated nginx CDN-facing WSS 690–806 Mbps. These are baseline measurements, **not final-candidate performance** and not public-CDN throughput. Machine, binary/source digests and all samples: [pre10-performance-baseline.json](pre10-performance-baseline.json).
+
+[Real-daemon syscall profile](https://github.com/Lanlan13-14/Boreas/actions/runs/46450823667) (instrumented, not a speed gate): Direct endpoints each made about 15.8k `poll` calls, roughly 15% of measured syscall time; isolated WSS about 15.3k, roughly 13%. Keep handshake/deadline/idle and fault waits unless a measured production-state-machine change proves them redundant. Paired `fq` pacing reduced many drops but did not eliminate the loss or identify a universal fix; do not install it as a disguised queue workaround.
+
+All locally executable release-tool tests currently pass: 131 tests, one documented platform-specific skip. Feature-gated Rust tests and true kernel TUN tests are run on Actions, not on this Android host.
+
 ## Correctness invariants
 
 Keep hop/E2E PQ authentication, authorization, replay protection, nonce reservation, update, short-write continuation and authenticated close fail-closed. Do not repair arbitrary inbound transport checksums, enlarge default queues, swallow TUN writes, remove a crypto layer or enable experimental jumbo/GRO/LTO globally.
