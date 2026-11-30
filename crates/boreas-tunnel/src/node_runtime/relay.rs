@@ -116,7 +116,7 @@ fn forward_frame(mut frame: Frame, id: [u8; 16], route: RelayBinding, side: usiz
 mod tests {
     use super::*;
     fn route() -> RelayBinding {
-        RelayBinding { destination: crate::PeerIdentity { net_id: [1;16], node_id: 0x0202, role: boreas_crypto::NodeRole::Edge, identity_generation: 1 }, hops: 3, position: 1 }
+        RelayBinding { destination: crate::PeerIdentity::legacy_default([1;16], 0x0202, boreas_crypto::NodeRole::Edge, 1), hops: 3, position: 1 }
     }
     fn fragment(side: u8, remaining: u8, offset: u64) -> Frame {
         let body = RelayFragment { circuit_id: [7;16], direction: side, hops_remaining: remaining, byte_offset: offset, payload: vec![9;32] }.encode().unwrap();
