@@ -33,7 +33,7 @@ use boreas_proto::{
     },
 };
 use boreas_tunnel::{
-    ClientTarget, OpenSslOuterTlsAcceptor, OpenSslOuterTlsConnector, TunnelError,
+    ClientTarget, Endpoint, Ingress, OpenSslOuterTlsAcceptor, OpenSslOuterTlsConnector, TunnelError,
     mesh_probe::{Candidate, Error, MeshProbe, Selected, mesh_trust, utc_now},
     resource::{Admission, Limits},
 };
@@ -44,6 +44,9 @@ use openssl::{
 
 const NET: [u8; 16] = [70; 16];
 const NAME: &str = "adhoc.boreas.test";
+
+#[path = "support/mesh_redirect_callers.rs"]
+mod redirect_callers;
 
 struct Temp(PathBuf);
 impl Drop for Temp {
@@ -313,11 +316,11 @@ impl Fixture {
             }
         };
         socket.set_nonblocking(false).unwrap();
-        probe.respond(socket, &self.node(1).identity, &outer, &admission)
+        probe.respond(socket, &self.node(1).identity, Ingress::CdnOrigin(&outer), &admission)
     }
 }
 
-fn listener() -> (TcpListener, ClientTarget) {
+fn listener() -> (TcpListener, Endpoint) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let target = ClientTarget {
         address: listener.local_addr().unwrap(),
@@ -325,7 +328,7 @@ fn listener() -> (TcpListener, ClientTarget) {
         tls_server_name: NAME.into(),
         path: "/tunnel".into(),
     };
-    (listener, target)
+    (listener, Endpoint::cdn_wss(target).unwrap())
 }
 
 #[test]
@@ -414,6 +417,10 @@ fn accept_socket(listener: TcpListener) -> std::net::TcpStream {
 }
 
 fn fixed_exchange(f: &Fixture, ids: &[usize], cut_path: bool) -> Result<[u8; 16], Error> {
+    fixed_exchange_redirect(f, ids, cut_path, false)
+}
+
+fn fixed_exchange_redirect(f: &Fixture, ids: &[usize], cut_path: bool, redirects: bool) -> Result<[u8; 16], Error> {
     use boreas_tunnel::mesh_relay::{forward_fixed, with_fixed_endpoint};
     use std::io::{Read, Write};
     let envelopes: Vec<&[u8]> = ids
@@ -421,7 +428,13 @@ fn fixed_exchange(f: &Fixture, ids: &[usize], cut_path: bool) -> Result<[u8; 16]
         .map(|id| f.node(*id).identity.as_slice())
         .collect();
     let mut sockets: Vec<_> = (1..ids.len()).map(|_| listener()).collect();
-    let destinations: Vec<_> = sockets.iter().map(|(_, target)| target.clone()).collect();
+    let destinations: Vec<_> = sockets.iter().map(|(_, target)| {
+        if redirects {
+            let mut target = target.target().clone();
+            target.path = "/redirect".into();
+            Endpoint::cdn_wss(target).unwrap()
+        } else { target.clone() }
+    }).collect();
     let marker = if cut_path { 0x55 } else { ids.len() as u8 };
     let payload = (0..100_000u32)
         .map(|i| ((i.wrapping_mul(43) >> 7) as u8) ^ marker)
@@ -447,7 +460,8 @@ fn fixed_exchange(f: &Fixture, ids: &[usize], cut_path: bool) -> Result<[u8; 16]
                     path.join("outer.pem"),
                     path.join("outer.key"),
                 )?;
-                let accepted = accept_socket(socket);
+                let accepted = if redirects { redirect_callers::redirect_once(f, socket) }
+                    else { accept_socket(socket) };
                 let fault = accepted.try_clone().map_err(TunnelError::from)?;
                 let admission = Admission::new(Limits {
                     handshakes_global: 1,
@@ -456,7 +470,7 @@ fn fixed_exchange(f: &Fixture, ids: &[usize], cut_path: bool) -> Result<[u8; 16]
                     bytes_global: 1024 * 1024,
                 });
                 let left =
-                    probe.accept(accepted, &f.node(ids[pos - 1]).identity, &outer, &admission)?;
+                    probe.accept(accepted, &f.node(ids[pos - 1]).identity, Ingress::CdnOrigin(&outer), &admission)?;
                 if pos + 1 == ids.len() {
                     let mut seen = None;
                     let result = with_fixed_endpoint(&mut probe, &route, left, |c| {
@@ -614,7 +628,7 @@ fn verified_graph_automatically_rebuilds_confirmed_circuit_after_link_cut() {
     let (ids_tx, ids_rx) = mpsc::channel();
     thread::scope(|scope| {
         let spawn_relay =
-            |listener, id, path: &'static [u8], target: ClientTarget, state: &'static str| {
+            |listener, id, path: &'static [u8], target: Endpoint, state: &'static str| {
                 scope.spawn(move || {
                     let mut status = f.named_status(id, state);
                     let mut probe = f.probe(id, &mut status);
@@ -625,7 +639,7 @@ fn verified_graph_automatically_rebuilds_confirmed_circuit_after_link_cut() {
                         path,
                         accept_socket(listener),
                         &target,
-                        (&outer_for(f, id), outer),
+                        (Ingress::CdnOrigin(&outer_for(f, id)), outer),
                         &route_admission(),
                     )
                 })
@@ -648,7 +662,7 @@ fn verified_graph_automatically_rebuilds_confirmed_circuit_after_link_cut() {
                     &mut probe,
                     path,
                     accepted,
-                    &outer_for(f, 4),
+                    Ingress::CdnOrigin(&outer_for(f, 4)),
                     &route_admission(),
                     |c| {
                         let mut observed = vec![0; payload.len()];
@@ -850,7 +864,7 @@ fn authenticated_hop_refreshes_directory_without_using_the_old_graph() {
             probe.respond(
                 accept_socket(server),
                 local,
-                &outer_for(&f, 2),
+                Ingress::CdnOrigin(&outer_for(&f, 2)),
                 &route_admission(),
             )
         });
@@ -1051,7 +1065,7 @@ fn original_identity_revocation_is_relayed_between_distinct_cores_and_invalidate
             probe2.respond(
                 accept_socket(listener32),
                 &f.node(3).identity,
-                &outer,
+                Ingress::CdnOrigin(&outer),
                 &Admission::new(Limits {
                     handshakes_global: 1,
                     authenticated_global: 1,
@@ -1112,14 +1126,32 @@ fn original_identity_revocation_is_relayed_between_distinct_cores_and_invalidate
 }
 
 #[test]
-fn live_relay_denial_interrupts_idle_e2e_and_releases_both_hops() {
+fn live_relay_denial_interrupts_idle_e2e_and_releases_both_hops() { live_relay_denial_interrupts_idle_e2e_and_releases_both_hops_transport(false, false); }
+
+#[test]
+fn direct_live_relay_denial_interrupts_idle_e2e_and_releases_both_hops() { live_relay_denial_interrupts_idle_e2e_and_releases_both_hops_transport(true, true); }
+
+#[test]
+fn mixed_direct_to_cdn_relay_retains_e2e_and_revocation() {
+    live_relay_denial_interrupts_idle_e2e_and_releases_both_hops_transport(true, false);
+}
+
+#[test]
+fn mixed_cdn_to_direct_relay_retains_e2e_and_revocation() {
+    live_relay_denial_interrupts_idle_e2e_and_releases_both_hops_transport(false, true);
+}
+
+fn live_relay_denial_interrupts_idle_e2e_and_releases_both_hops_transport(direct_ingress: bool, direct_egress: bool) {
     use boreas_tunnel::mesh_route::RouteLocator;
     use std::{io::Read, sync::mpsc};
 
     let f = &Fixture::new();
     let (relay_listener, relay_target) = listener();
+    let relay_target = if direct_ingress { Endpoint::direct(relay_target.address) } else { relay_target };
     let (destination_listener, destination_target) = listener();
-    let outer = &|| OpenSslOuterTlsConnector::with_root_certificates(&f.outer_ca);
+    let destination_target = if direct_egress { Endpoint::direct(destination_target.address) } else { destination_target };
+    let source_outer = &|| { assert!(!direct_ingress, "Direct must not construct outer TLS"); OpenSslOuterTlsConnector::with_root_certificates(&f.outer_ca) };
+    let relay_outer = &|| { assert!(!direct_egress, "Direct must not construct outer TLS"); OpenSslOuterTlsConnector::with_root_certificates(&f.outer_ca) };
     let path = &[1, 2, 4];
     let mailbox = f.node(2).path.join("identity-revocation.signed");
     let subject = AuthenticatedPeer::new(NET, 0x0301, 1).unwrap();
@@ -1131,6 +1163,7 @@ fn live_relay_denial_interrupts_idle_e2e_and_releases_both_hops() {
     let (dst_ready, dst_confirmed) = mpsc::channel();
     thread::scope(|scope| {
         let relay = scope.spawn(|| {
+            let cdn_origin = (!direct_ingress).then(|| outer_for(f, 2));
             let mut store = f.status(2);
             let mut probe = f.probe(2, &mut store);
             probe.set_identity_revocation_mailbox(|| match fs::read(&mailbox) {
@@ -1144,11 +1177,12 @@ fn live_relay_denial_interrupts_idle_e2e_and_releases_both_hops() {
                 path,
                 accept_socket(relay_listener),
                 &destination_target,
-                (&outer_for(f, 2), outer),
+                (cdn_origin.as_ref().map_or(Ingress::Direct, |origin| Ingress::CdnOrigin(origin)), relay_outer),
                 &relay_credits,
             )
         });
         let destination = scope.spawn(|| {
+            let cdn_origin = (!direct_egress).then(|| outer_for(f, 4));
             let mut store = f.status(4);
             let mut probe = f.probe(4, &mut store);
             let graph = probe.verify_route_graph(&f.node(4).identity, &graph_inputs(f, 4))?;
@@ -1156,7 +1190,7 @@ fn live_relay_denial_interrupts_idle_e2e_and_releases_both_hops() {
                 &mut probe,
                 path,
                 accept_socket(destination_listener),
-                &outer_for(f, 4),
+                cdn_origin.as_ref().map_or(Ingress::Direct, |origin| Ingress::CdnOrigin(origin)),
                 &route_admission(),
                 |c| {
                     dst_ready.send(c.circuit_id()).unwrap();
@@ -1174,7 +1208,7 @@ fn live_relay_denial_interrupts_idle_e2e_and_releases_both_hops() {
                     path,
                     target: &relay_target,
                 }],
-                outer,
+                source_outer,
                 &route_admission(),
                 |_, c| {
                     src_ready.send(c.circuit_id()).unwrap();
@@ -1277,7 +1311,7 @@ fn live_directory_propagates_remote_denial_after_graph_isolation() {
                 to.accept_directory_member(
                     accept_socket(socket),
                     &members(dst),
-                    &outer_for(f, dst),
+                    Ingress::CdnOrigin(&outer_for(f, dst)),
                     &listen_credits,
                 )
             });
@@ -1385,7 +1419,7 @@ fn directory_converges_over_two_authenticated_hops_and_gates_business() {
                     accept_socket(listener),
                     identities[first - 1],
                     to_members,
-                    &outer_for(f, second),
+                    Ingress::CdnOrigin(&outer_for(f, second)),
                     &to_admission,
                 )
             });
@@ -1447,7 +1481,7 @@ fn directory_converges_over_two_authenticated_hops_and_gates_business() {
                 path,
                 accept_socket(b_listener),
                 &c_target,
-                (&outer_for(f, 2), outer),
+                (Ingress::CdnOrigin(&outer_for(f, 2)), outer),
                 &route_admission(),
             )
         });
@@ -1456,7 +1490,7 @@ fn directory_converges_over_two_authenticated_hops_and_gates_business() {
                 c,
                 path,
                 accept_socket(c_listener),
-                &outer_for(f, 3),
+                Ingress::CdnOrigin(&outer_for(f, 3)),
                 &route_admission(),
                 |circuit| {
                     let mut req = [0; 4];
@@ -1576,7 +1610,7 @@ fn directory_converges_over_two_authenticated_hops_and_gates_business() {
                 accept_socket(socket),
                 identities[1],
                 &a_members,
-                &outer_for(f, 1),
+                Ingress::CdnOrigin(&outer_for(f, 1)),
                 &route_admission(),
             )
         });
@@ -1602,7 +1636,12 @@ fn directory_converges_over_two_authenticated_hops_and_gates_business() {
 }
 
 #[test]
-fn shared_directory_listener_discovers_provisioned_spkis_and_rejects_unlisted_core() {
+fn shared_directory_listener_discovers_provisioned_spkis_and_rejects_unlisted_core() { shared_directory_listener_discovers_provisioned_spkis_and_rejects_unlisted_core_transport(false); }
+
+#[test]
+fn direct_shared_directory_listener_discovers_provisioned_spkis_and_rejects_unlisted_core() { shared_directory_listener_discovers_provisioned_spkis_and_rejects_unlisted_core_transport(true); }
+
+fn shared_directory_listener_discovers_provisioned_spkis_and_rejects_unlisted_core_transport(direct: bool) {
     use boreas_tunnel::mesh_route::DirectoryCore;
 
     let f = &Fixture::new();
@@ -1617,8 +1656,9 @@ fn shared_directory_listener_discovers_provisioned_spkis_and_rejects_unlisted_co
     let b_members = [a_raw, c_raw];
     let c_members = [a_raw, b_raw];
     let (listen, target) = listener();
-    let outer = || OpenSslOuterTlsConnector::with_root_certificates(&f.outer_ca);
-    let acceptor = outer_for(f, 2);
+    let target = if direct { Endpoint::direct(target.address) } else { target };
+    let outer = || { assert!(!direct, "Direct must not construct an outer TLS connector"); OpenSslOuterTlsConnector::with_root_certificates(&f.outer_ca) };
+    let acceptor = (!direct).then(|| outer_for(f, 2));
     let admission = route_admission();
     let stranger_members = [b_raw];
     for client_id in [4, 3, 1, 3] {
@@ -1631,7 +1671,7 @@ fn shared_directory_listener_discovers_provisioned_spkis_and_rejects_unlisted_co
         let socket = listen.try_clone().unwrap();
         thread::scope(|scope| {
             let incoming = scope.spawn(|| {
-                b.accept_directory_member(accept_socket(socket), &b_members, &acceptor, &admission)
+                b.accept_directory_member(accept_socket(socket), &b_members, acceptor.as_ref().map_or(Ingress::Direct, |origin| Ingress::CdnOrigin(origin)), &admission)
             });
             let outgoing = client.sync_directory(
                 Candidate {
@@ -1785,7 +1825,7 @@ fn authenticated_forwarded_core_lsa_fork_preserves_both_envelopes_and_blocks_res
             probe.accept_directory_member(
                 accept_socket(listen),
                 &a_members,
-                &outer_for(f, 1),
+                Ingress::CdnOrigin(&outer_for(f, 1)),
                 &route_admission(),
             )
         });

@@ -42,8 +42,10 @@ By default, only the two hosts' tunnel IPs are connected. Boreas **does not take
 
 | Mode | When to use it | What it needs |
 | --- | --- | --- |
-| `wss` (default) | First deployment, or when using a CDN/reverse proxy that supports WebSocket | A TLS certificate on the Core; `outer-ca.pem` on the Edge for a private CA |
-| `direct` | Direct TCP without an outer TLS/WebSocket layer | An allowed Core TCP port; CDN cannot be used |
+| `direct` (pre10 source default) | Non-CDN direct TCP | An allowed Core TCP port; never outer TLS/WebSocket |
+| `cdn-wss` (explicit) | CDN ingress/origin endpoints only | Origin TLS credentials; Edge hostname verification and optional private roots |
+
+The pre10 source rejects ambiguous legacy `wss`. The pre9 performance table below is historical: its non-CDN “direct WSS” mode is no longer an allowed pre10 deployment. Do not apply new-source arguments to an old binary. See the [WS redirect and endpoint identity contract](docs/engineering/ws-redirects.md).
 
 Both modes use Boreas's own authentication and encryption. **It is not WireGuard, does not interoperate with WireGuard clients, and has not had an independent security audit.** This is a development preview. Test on rebuildable hosts while keeping out-of-band console access.
 

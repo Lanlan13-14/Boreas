@@ -1,5 +1,7 @@
 # 安裝腳本與 `boreas.env` 說明
 
+> **pre10 源码契约：** 非 CDN 一律使用默认 `direct`，绝不使用外层 TLS/WSS。下方示例选择 Direct，不需要 `BOREAS_TLS_NAME`、`BOREAS_WS_HOST`、`outer.pem`、`outer.key` 或 `outer-ca.pem`。仅真实 CDN 入口/回源链路可显式设置 `BOREAS_TRANSPORT=cdn-wss`，此时客户端须设置 TLS 名、回源端须安装外层服务端材料。裸 `wss` 被拒绝；历史 pre.9 二进制不实现该新契约，两端必须使用配套源码构建。
+
 [简体中文](ONE_CLICK.md) · 繁體中文 · [English](ONE_CLICK.en.md)
 
 **第一次部署請先讀[雙機教學](README.zh-TW.md)。** 這一頁解釋腳本到底做了什麼，供修改路徑、升級或排錯時查閱。
@@ -97,7 +99,7 @@ install_boreas --apply
 ### Core
 
 ```ini
-BOREAS_TRANSPORT=wss
+BOREAS_TRANSPORT=direct
 BOREAS_ROLE=core
 BOREAS_VIP=10.20.1.1
 BOREAS_PEER_VIP=10.20.1.2
@@ -109,12 +111,11 @@ BOREAS_MTU=1360
 ### Edge
 
 ```ini
-BOREAS_TRANSPORT=wss
+BOREAS_TRANSPORT=direct
 BOREAS_ROLE=edge
 BOREAS_VIP=10.20.1.2
 BOREAS_PEER_VIP=10.20.1.1
 BOREAS_CONNECT=203.0.113.10:8443
-BOREAS_TLS_NAME=boreas.internal
 BOREAS_WS_HOST=boreas.internal:8443
 BOREAS_TUN_NAME=btun0
 BOREAS_MTU=1360
@@ -125,19 +126,19 @@ BOREAS_MTU=1360
 | 參數 | 必填角色 | 含義 |
 | --- | --- | --- |
 | `BOREAS_ROLE` | 兩端 | `core` 監聽；`edge` 主動連線 |
-| `BOREAS_TRANSPORT` | 兩端 | `wss`（預設）或 `direct`；兩端必須相同 |
+| `BOREAS_TRANSPORT` | 兩端 | `direct`（預設）或顯式 CDN 的 `cdn-wss`；兩端必須相同 |
 | `BOREAS_VIP` | 兩端 | 本機隧道 IPv4，不帶 `/32` |
 | `BOREAS_PEER_VIP` | 兩端 | 對端隧道 IPv4，不帶 `/32` |
 | `BOREAS_LISTEN` | Core | 數字 IPv4 + 監聽連接埠 |
 | `BOREAS_CONNECT` | Edge | Core 的真實底層 IPv4 + 連接埠，不是隧道 IP |
-| `BOREAS_TLS_NAME` | Edge | 與 Core 的 `outer.pem` 中 DNS SAN 相符；不帶連接埠 |
+| `BOREAS_TLS_NAME` | Edge，仅 CDN | 與 Core 的 `outer.pem` 中 DNS SAN 相符；不帶連接埠 |
 | `BOREAS_WS_HOST` | Edge | WebSocket HTTP Host；省略時使用 `BOREAS_TLS_NAME` |
 | `BOREAS_WS_PATH` | 兩端可選 | WSS 路徑；預設 `/tunnel`；兩端須完全相同（含查詢字串），代理須原樣轉發 |
 | `BOREAS_WS_KEEPALIVE_SECONDS` | 兩端可選 | 閒置 WS Ping 間隔，預設 `125` 秒；整數 `1..86400`；`direct` 不傳 WS 幀 |
 | `BOREAS_TUN_NAME` | 選用 | 預設 `btun0`；不要提前手動建立同名介面 |
 | `BOREAS_MTU` | 選用 | 預設 `1360`；啟動腳本接受 `1280..1400` |
 
-`wss` 要求 Core 的材料目錄含 `outer.pem` 和對應 `outer.key`。私有 CA 時，Edge 材料中含 `outer-ca.pem`；公共 CA 時使用系統 OpenSSL 信任根。`direct` 不使用外層 TLS/WebSocket，但仍有 Boreas 自身的認證和加密，不能經過 CDN。
+`cdn-wss` 要求 Core 的材料目錄含 `outer.pem` 和對應 `outer.key`。私有 CA 時，Edge 材料中含 `outer-ca.pem`；公共 CA 時使用系統 OpenSSL 信任根。`direct` 不使用外層 TLS/WebSocket，但仍有 Boreas 自身的認證和加密，不能經過 CDN。
 
 兩端 `daemon serve` / `daemon connect` 支援 `--ws-path` 與 `--ws-keepalive-seconds`：
 

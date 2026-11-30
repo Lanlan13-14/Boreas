@@ -71,9 +71,6 @@ fn target(
     spec: &str, tls_name: &str, ws_host: Option<&str>, path: &str,
 ) -> Result<ClientTarget, String> {
     let address = numeric_endpoint(spec)?;
-    if tls_name.is_empty() {
-        return Err("daemon: private DNS replica TLS name must not be empty".into());
-    }
     Ok(ClientTarget {
         address,
         ws_host: ws_host.unwrap_or(spec).to_string(),
@@ -132,6 +129,33 @@ struct Gate<'a> {
 }
 
 impl Gate<'_> {
+    fn handshake<T>(
+        &self,
+        cancellation: &boreas_tunnel::socket_cancellation::SocketCancellation,
+        operation: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.check()?;
+        std::thread::scope(|scope| {
+            let (stop, stopped) = std::sync::mpsc::channel::<()>();
+            let worker = scope.spawn(move || {
+                while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                    stopped.recv_timeout(Duration::from_millis(100)) {
+                    if let Err(reason) = self.check() {
+                        cancellation.cancel();
+                        return Err(reason);
+                    }
+                }
+                Ok(())
+            });
+            let result = operation();
+            drop(stop);
+            worker.join().map_err(|_| "daemon: DNS replica authority worker panicked".to_string())??;
+            cancellation.clear();
+            self.check()?;
+            result
+        })
+    }
+
     // Check both provisioned generations: an authorization failure of the old
     // source must not be mistaken for permission to select another source.
     fn check(&self) -> Result<Instant, String> {
@@ -170,8 +194,11 @@ pub(super) fn run(run: Run<'_>) -> Result<(), String> {
         run.extractor.clone(),
     )
     .map_err(|_| "daemon: private DNS pq-wg inner connector setup failed".to_string())?;
+    let cancellation = Arc::new(boreas_tunnel::socket_cancellation::SocketCancellation::default());
+    let observer = Arc::clone(&cancellation);
     let client = run.transport.link_client(run.mat_dir, Box::new(inner))?
-        .with_ws_keepalive(run.ws_keepalive);
+        .with_ws_keepalive(run.ws_keepalive)
+        .with_socket_observer(move |tcp| observer.observe(tcp));
     // One active replica at a time; account for read-ahead and all nested
     // transport queues. Credits are released before selecting the next source.
     let buffer_admission = boreas_tunnel::resource::Admission::new(boreas_tunnel::resource::Limits {
@@ -204,13 +231,16 @@ pub(super) fn run(run: Run<'_>) -> Result<(), String> {
             }
             Err(error) => return Err(format!("daemon: private DNS replica TCP connect failed: {error}")),
         };
-        let socket = tcp.try_clone().map_err(|e| format!("daemon: DNS replica socket clone failed: {e}"))?;
-        let fd = socket.as_raw_fd();
         gate.check()?;
         let mut policy = run.policy.clone();
         policy.expected_peer = peer;
-        let mut hop = client.connect_preconnected_until(tcp, target, policy, connect_until)
-            .map_err(|e| format!("daemon: private DNS replica WSS/hop rejected: {e}"))?;
+        let mut hop = gate.handshake(&cancellation, || {
+            client.connect_preconnected_until(tcp, target, policy, connect_until)
+                .map_err(|e| format!("daemon: private DNS replica WSS/hop rejected: {e}"))
+        })?;
+        let socket = hop.transport_socket()
+            .map_err(|e| format!("daemon: DNS replica final socket: {e}"))?;
+        let fd = socket.as_raw_fd();
         let valid_until = gate.check()?;
         let handshake_until = (Instant::now() + HANDSHAKE_TIMEOUT)
             .min(deadline.unwrap_or(valid_until))

@@ -477,10 +477,12 @@ fn spawn_connect_with_roots(
     if let Some(roots) = roots {
         command.env("SSL_CERT_FILE", roots).env("SSL_CERT_DIR", state_dir.join("empty-ca-dir"));
     }
+    command.args(["daemon", "connect"]);
+    if transport == "cdn-wss" {
+        command.args(["--tls-name", tls_name]);
+    }
     command
         .args([
-            "daemon",
-            "connect",
             "--transport",
             transport,
             "--config",
@@ -491,8 +493,6 @@ fn spawn_connect_with_roots(
             state_dir.join("status.state").to_str().unwrap(),
             "--status-state-owner-uid",
             &owner,
-            "--tls-name",
-            tls_name,
             "--virtual-tun",
             "--max-seconds",
             max_seconds,
@@ -589,10 +589,10 @@ fn wss_without_imported_ca_uses_default_roots_and_rejects_bad_names() {
         let edge_cfg = pair.root.0.join("edge.toml");
         write_config(&core_cfg, "core", 1, 1, &pair.core_mat, &core_state, &listen);
         write_config(&edge_cfg, "edge", 2, 2, &pair.edge_mat, &edge_state, &listen);
-        let mut core = spawn_serve_with_transport(&core_cfg, &pair.core_mat, &core_state, &listen, "4", "wss");
+        let mut core = spawn_serve_with_transport(&core_cfg, &pair.core_mat, &core_state, &listen, "4", "cdn-wss");
         assert!(wait_for_status(&core_state.join("control.sock"), "\"status_fresh\":true", Duration::from_secs(10)));
         thread::sleep(Duration::from_millis(200));
-        let edge = spawn_connect_with_roots(&edge_cfg, &pair.edge_mat, &edge_state, name, "2", "wss", Some(&roots));
+        let edge = spawn_connect_with_roots(&edge_cfg, &pair.edge_mat, &edge_state, name, "2", "cdn-wss", Some(&roots));
         let connected = wait_for_status(&edge_state.join("control.sock"), "\"daemon_connected\":true", Duration::from_secs(5));
         assert_eq!(connected, expected, "trusted={trusted}, name={name}");
         let output = edge.wait_with_output().unwrap();
@@ -649,7 +649,7 @@ fn real_wss_scanners_custom_path_and_idle_keepalive() {
             let mut command = Command::new(bin());
             command.args([
                 "daemon", mode,
-                "--transport", "wss",
+                "--transport", "cdn-wss",
                 "--config", config.to_str().unwrap(),
                 "--material-dir", material.to_str().unwrap(),
                 "--status-state-file", state.join("status.state").to_str().unwrap(),
@@ -805,7 +805,7 @@ fn same_core_standby_path_takes_over_after_the_primary_ingress_dies() {
 
 #[test]
 fn private_ca_wss_standby_path_takes_over_after_primary_dies() {
-    exercise_standby("wss");
+    exercise_standby("cdn-wss");
 }
 
 fn exercise_standby(transport: &str) {
@@ -855,7 +855,7 @@ fn exercise_standby(transport: &str) {
     );
 
     let mut serve_a = spawn_serve_with_transport(&core_cfg_a, &pair.core_mat, &core_state_a, &listen_a, "30", transport);
-    let serve_b = spawn_serve_with_transport(&core_cfg_b, &pair.core_mat, &core_state_b, &listen_b, "20", transport);
+    let mut serve_b = spawn_serve_with_transport(&core_cfg_b, &pair.core_mat, &core_state_b, &listen_b, "20", transport);
     let sock_a = core_state_a.join("control.sock");
     let sock_b = core_state_b.join("control.sock");
     let bind_deadline = Instant::now() + Duration::from_secs(10);
@@ -871,7 +871,7 @@ fn exercise_standby(transport: &str) {
     thread::sleep(Duration::from_millis(200));
 
     let edge_sock = edge_state.join("control.sock");
-    let edge = spawn_connect_with_transport(
+    let mut edge = spawn_connect_with_transport(
         &edge_cfg,
         &pair.edge_mat,
         &edge_state,
@@ -908,10 +908,28 @@ fn exercise_standby(transport: &str) {
     serve_a.kill().unwrap();
     let _ = serve_a.wait();
 
-    assert!(
-        wait_for_status(&edge_sock, "\"failover_events\":1", Duration::from_secs(10)),
-        "edge did not complete a failover to the backup ingress"
-    );
+    if !wait_for_status(&edge_sock, "\"failover_events\":1", Duration::from_secs(10)) {
+        // Inspect only the daemon's public JSON summary and coarse errors, never
+        // provisioning material or TLS/key state. Reap both children on failure.
+        let edge_status = ctl_status(&edge_sock);
+        let backup_status = ctl_status(&sock_b);
+        let _ = edge.kill();
+        let _ = serve_b.kill();
+        let edge_out = edge.wait_with_output().unwrap();
+        let backup_out = serve_b.wait_with_output().unwrap();
+        panic!(
+            "edge did not complete a failover to the backup ingress ({transport}); \
+             edge status: {edge_status:?}; backup status: {backup_status:?}; \
+             edge exit: {}; edge stdout: {}; edge stderr: {}; \
+             backup exit: {}; backup stdout: {}; backup stderr: {}",
+            edge_out.status,
+            String::from_utf8_lossy(&edge_out.stdout),
+            String::from_utf8_lossy(&edge_out.stderr),
+            backup_out.status,
+            String::from_utf8_lossy(&backup_out.stdout),
+            String::from_utf8_lossy(&backup_out.stderr),
+        );
+    }
     assert!(
         wait_for_status(&edge_sock, "\"path_epoch\":2", Duration::from_secs(10)),
         "the backup epoch never started"
@@ -1728,7 +1746,8 @@ fn cli_offline_pki_to_live_pq768_e2e_daemon_and_status_expiry_fail_closed() {
     assert!(
         err_txt.contains("StatusSnapshot")
             || err_txt.contains("status.signed")
-            || err_txt.contains("expired"),
+            || err_txt.contains("expired")
+            || err_txt.contains("SnapshotExpired"),
         "unexpected stderr on status expiry: {err_txt}"
     );
 }

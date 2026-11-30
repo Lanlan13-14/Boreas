@@ -14,17 +14,20 @@ state=/var/lib/boreas/state
 release_store=/var/lib/boreas/releases
 min=${BOREAS_MIN_RUN_SEQUENCE:-1}
 case "$min" in ''|0*|*[!0-9]*) fail 'invalid BOREAS_MIN_RUN_SEQUENCE' ;; esac
+transport=${BOREAS_TRANSPORT:-direct}
+case "$transport" in direct|cdn-wss) ;; *) fail 'BOREAS_TRANSPORT must be direct or cdn-wss' ;; esac
 case "${BOREAS_ROLE:-}" in
   core)
     [ -n "${BOREAS_LISTEN:-}" ] || fail 'BOREAS_LISTEN required (numeric IPv4:port)'
     set -- serve --listen "$BOREAS_LISTEN"
     ;;
   edge)
-    if [ -z "${BOREAS_CONNECT:-}" ] || [ -z "${BOREAS_TLS_NAME:-}" ]; then
-      fail 'BOREAS_CONNECT and BOREAS_TLS_NAME required'
+    [ -n "${BOREAS_CONNECT:-}" ] || fail 'BOREAS_CONNECT required'
+    set -- connect --connect "$BOREAS_CONNECT"
+    if [ "$transport" = cdn-wss ]; then
+      [ -n "${BOREAS_TLS_NAME:-}" ] || fail 'CDN WSS requires BOREAS_TLS_NAME'
+      set -- "$@" --tls-name "$BOREAS_TLS_NAME" --ws-host "${BOREAS_WS_HOST:-$BOREAS_TLS_NAME}"
     fi
-    set -- connect --connect "$BOREAS_CONNECT" --tls-name "$BOREAS_TLS_NAME" \
-      --ws-host "${BOREAS_WS_HOST:-$BOREAS_TLS_NAME}"
     ;;
   *) fail 'BOREAS_ROLE must be core or edge' ;;
 esac
@@ -32,7 +35,7 @@ esac
 exec /usr/local/libexec/boreas/boreas-supervisor supervise \
   --store "$release_store" --writable-state "$state" --require-verified --min-run-sequence "$min" \
   --ready-expected-schema boreas-node-state-v1 --ready-require-tun yes -- \
-  '{version}/boreas' daemon "$@" \
+  '{version}/boreas' daemon "$@" --transport "$transport" \
   --config /etc/boreas/node.toml --material-dir /etc/boreas/materials \
   --status-state-file "$state/status.state" --status-state-owner-uid "$uid" \
   --network-policy-tbs "$state/policy.tbs" \

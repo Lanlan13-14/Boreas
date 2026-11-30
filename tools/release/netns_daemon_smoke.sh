@@ -4,8 +4,8 @@
 #   2. Two isolated Linux network namespaces (`boreas-core-ns`, `boreas-edge-ns`)
 #      connected by a veth pair (`192.0.2.1/24` <-> `192.0.2.2/24`)
 #   3. Real `/dev/net/tun` interfaces (`btun0`, `10.20.1.1/32` <-> `10.20.1.2/32`)
-#   4. Real `boreas daemon serve` + `boreas daemon connect`: outer TLS 1.3 +
-#      WSS by default, or direct TCP when BOREAS_NETNS_TRANSPORT=direct, then
+#   4. Real `boreas daemon serve` + `boreas daemon connect`: Direct TCP by
+#      default, or explicitly classified CDN WSS with BOREAS_NETNS_TRANSPORT=cdn-wss, then
 #      authenticated PQ-WG hop and E2E circuits + `PacketPath`
 #      (the candidate's PQ-WG protocol is not inner TLS/mTLS).
 #   5. Real kernel ICMP latency and an 8 MiB integrity/throughput probe across
@@ -29,10 +29,10 @@ BIN="${1:?usage: netns_daemon_smoke.sh <path-to-boreas-binary>}"
 BIN="$(realpath "$BIN")"
 PERF_SCRIPT="$(realpath "$(dirname "${BASH_SOURCE[0]}")/netns_overlay_perf.py")"
 # Transport is explicit on both daemons; credential presence never selects it.
-TRANSPORT="${BOREAS_NETNS_TRANSPORT:-wss}"
+TRANSPORT="${BOREAS_NETNS_TRANSPORT:-direct}"
 case "$TRANSPORT" in
-  wss|direct) ;;
-  *) echo 'ERROR: BOREAS_NETNS_TRANSPORT must be wss or direct' >&2; exit 1 ;;
+  cdn-wss|direct) ;;
+  *) echo 'ERROR: BOREAS_NETNS_TRANSPORT must be cdn-wss or direct' >&2; exit 1 ;;
 esac
 TUN_MTU="${BOREAS_TUN_MTU:-1360}"
 TUN_GSO_ARGS=()
@@ -83,7 +83,7 @@ esac
 if [[ "$PUBLIC_DNS" != 0 && "$DNS_REPLICAS" != 0 ]]; then
   echo "ERROR: public forwarding and DNS replicas are separate fixtures" >&2; exit 1
 fi
-if [[ "$DNS_REPLICAS" != 0 && "$TRANSPORT" != wss ]]; then
+if [[ "$DNS_REPLICAS" != 0 && "$TRANSPORT" != cdn-wss ]]; then
   echo 'ERROR: DNS replica security cases require WSS and its outer TLS credentials' >&2; exit 1
 fi
 if [[ "$ACTIVE_LANES" != 0 && ( "$PRIVATE_DNS" != 0 || ${#TUN_GSO_ARGS[@]} != 0 ||
@@ -234,6 +234,7 @@ DIAGNOSTIC_IO_PATTERN='^boreas-io-timing max_outbound_us=[0-9]{1,20} max_inbound
 DIAGNOSTIC_TUN_PATTERN='^boreas-tun-forwarding checked_reads=[0-9]{1,20} empty_reads=[0-9]{1,20} read_errors=[0-9]{1,20} reused_writes=[0-9]{1,20} write_errors=[0-9]{1,20}$'
 DIAGNOSTIC_STALL_PATTERN='^boreas-inbound-stalls source=(buffered|socket) steps_ge_1ms=[0-9]{1,20} outer_read_us=[0-9]{1,20} outer_write_or_flush_us=[0-9]{1,20} outside_outer_us=[0-9]{1,20} tun_ready_after=[0-9]{1,20} tun_unknown_after=[0-9]{1,20}$'
 DIAGNOSTIC_GSO_PATTERN='^boreas-tun-gso read_syscalls=[0-9]{1,20} aggregate_reads=[0-9]{1,20} delivered_segments=[0-9]{1,20}$'
+DIAGNOSTIC_TUN_ERROR_PATTERN='^boreas-tun-write-errors would_block=[0-9]{1,20} partial=[0-9]{1,20} interrupted=[0-9]{1,20}$'
 DIAGNOSTIC_TIMING_REPORTED=0
 
 report_diagnostic_timing() {
@@ -248,7 +249,7 @@ report_diagnostic_timing() {
     while IFS= read -r line || [[ -n "$line" ]]; do
       if [[ "$line" =~ $DIAGNOSTIC_TIMING_PATTERN || "$line" =~ $DIAGNOSTIC_IO_PATTERN ||
             "$line" =~ $DIAGNOSTIC_TUN_PATTERN || "$line" =~ $DIAGNOSTIC_STALL_PATTERN ||
-            "$line" =~ $DIAGNOSTIC_GSO_PATTERN ]]; then
+            "$line" =~ $DIAGNOSTIC_GSO_PATTERN || "$line" =~ $DIAGNOSTIC_TUN_ERROR_PATTERN ]]; then
         printf '%s %s\n' "$node" "$line"
       fi
     done < "$log"
@@ -1083,6 +1084,19 @@ fi
 # connects still leaves underlay transport evidence; it gates nothing.
 start_underlay_telemetry_samplers
 
+# Opt-in caller regression: real 307 followed by a fresh WSS connection.
+# Preserve the logical Host/SNI and bridge /tunnel to the real PQ/E2E daemon.
+CORE_LISTEN_PORT=8443
+if [[ "${BOREAS_NETNS_WS_REDIRECT:-0}" == 1 ]]; then
+  [[ "$TRANSPORT" == cdn-wss ]] || { echo 'redirect fixture requires cdn-wss' >&2; exit 1; }
+  CORE_LISTEN_PORT=9443
+  ip netns exec "$CORE_NS" python3 "$(dirname "$PERF_SCRIPT")/netns_ws_redirect_fixture.py" \
+    --address 192.0.2.1 --material "$CORE_MAT" --ready "$WORK/redirect.ready" \
+    --log "$WORK/redirect.log" >"$WORK/redirect.out" 2>"$WORK/redirect.err" &
+  for _ in $(seq 1 80); do [[ -f "$WORK/redirect.ready" ]] && break; sleep 0.05; done
+  test -f "$WORK/redirect.ready"
+fi
+
 # Start Core daemon inside CORE_NS (creates real /dev/net/tun `btun0`).
 mono_ms CORE_LAUNCH_MS || CORE_LAUNCH_MS=''
 run_node "$CORE_NS" "$BIN" daemon serve \
@@ -1092,7 +1106,7 @@ run_node "$CORE_NS" "$BIN" daemon serve \
   --status-state-file "$CORE_STATE/status.state" \
   --status-state-owner-uid "$STATE_OWNER_UID" \
   "${CORE_POLICY_ARGS[@]}" "${CORE_DNS_ARGS[@]}" \
-  --listen "192.0.2.1:8443" \
+  --listen "192.0.2.1:${CORE_LISTEN_PORT:-8443}" \
   --tun-name "btun0" "${TUN_GSO_ARGS[@]}" "${ACTIVE_LANE_ARGS[@]}" \
   --mtu "$TUN_MTU" \
   --max-seconds "$CORE_LIFETIME_SECONDS" \
@@ -1138,7 +1152,7 @@ ip netns exec "$CORE_NS" ip route add 10.20.1.2/32 dev btun0
 # Start Edge daemon inside EDGE_NS (creates real /dev/net/tun `btun0` and dials 192.0.2.1:8443).
 mono_ms EDGE_LAUNCH_MS || EDGE_LAUNCH_MS=''
 run_node "$EDGE_NS" "$BIN" daemon connect \
-  --transport "$TRANSPORT" --ws-path "${BOREAS_TEST_WS_PATH:-/tunnel}" --ws-keepalive-seconds "${BOREAS_TEST_WS_KEEPALIVE_SECONDS:-125}" \
+  --transport "$TRANSPORT" --ws-path "${BOREAS_TEST_EDGE_WS_PATH:-${BOREAS_TEST_WS_PATH:-/tunnel}}" --ws-keepalive-seconds "${BOREAS_TEST_WS_KEEPALIVE_SECONDS:-125}" \
   --config "$WORK/edge.toml" \
   --material-dir "$EDGE_MAT" \
   --status-state-file "$EDGE_STATE/status.state" \
@@ -1454,6 +1468,9 @@ PYNETNS
   snapshot_lanes fresh
   python_status_check fresh >/dev/null
   echo 'multi_active_lane_replacement=fresh_authenticated_circuit'
+  if [[ "${BOREAS_NETNS_WS_REDIRECT:-0}" == 1 ]]; then
+    python3 -c 'import pathlib,sys; rows=pathlib.Path(sys.argv[1]).read_text().splitlines(); expected=int(sys.argv[2])+1; assert rows.count("redirect") >= expected; assert rows.count("forward") >= expected; print("redirect_multi_active=all-initial-and-replacement-lanes-used-fresh-wss-sockets")' "$WORK/redirect.log" "$ACTIVE_LANES"
+  fi
   exit 0
 fi
 
@@ -1795,6 +1812,9 @@ if (( ${#FAILURES[@]} > 0 )); then
   exit 1
 fi
 report_diagnostic_timing
+if [[ "${BOREAS_NETNS_WS_REDIRECT:-0}" == 1 ]]; then
+  python3 -c 'import pathlib,sys; rows=pathlib.Path(sys.argv[1]).read_text().splitlines(); assert rows.count("redirect") >= int(sys.argv[2]); assert rows.count("forward") >= int(sys.argv[2]); print("redirect_callers=real-wss-pq-e2e-final-socket-business-passed")' "$WORK/redirect.log" "$(( ACTIVE_LANES == 0 ? 1 : ACTIVE_LANES ))"
+fi
 run_hook verify
 if [[ "${BOREAS_NETNS_MULTISTREAM:-0}" == 1 ]]; then
   echo 'REAL NETNS PQ768 E2E OVERLAY PING + SAME-CANDIDATE APPLICATION STREAM PROBE SUCCEEDED'

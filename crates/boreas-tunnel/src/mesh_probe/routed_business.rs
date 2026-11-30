@@ -8,7 +8,7 @@ impl MeshProbe<'_> {
         &mut self,
         tcp: TcpStream,
         neighbors: &[(Core, [u8; 32])],
-        outer: &OpenSslOuterTlsAcceptor,
+        outer: Ingress<'_>,
         admission: &Admission,
         until: Instant,
     ) -> Result<Adjacency, Error> {
@@ -32,9 +32,9 @@ impl MeshProbe<'_> {
         ));
         let control_socket = tcp.try_clone().map_err(TunnelError::from)?;
         let mut selected = None;
-        let accepted = server.accept_tls_stream_with_policy(
+        let accepted = outer.accept_with_policy(
+            &server,
             tcp,
-            outer,
             deadline,
             admission,
             |authenticated| {

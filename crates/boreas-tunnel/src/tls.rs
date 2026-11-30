@@ -37,6 +37,9 @@ use crate::stream::Duplex;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TransportMode {
     Direct,
+    /// Explicit HTTP/1.1 WebSocket transport without outer TLS. No automatic
+    /// WSS downgrade selects this mode; the inner authenticated channel remains.
+    Ws,
     Wss,
 }
 

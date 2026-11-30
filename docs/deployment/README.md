@@ -1,11 +1,13 @@
 # 两台 Linux 主机互联：从零开始
 
+> **pre10 源码契约：** 非 CDN 一律使用默认 `direct`，绝不使用外层 TLS/WSS。下方示例选择 Direct，不需要 `BOREAS_TLS_NAME`、`BOREAS_WS_HOST`、`outer.pem`、`outer.key` 或 `outer-ca.pem`。仅真实 CDN 入口/回源链路可显式设置 `BOREAS_TRANSPORT=cdn-wss`，此时客户端须设置 TLS 名、回源端须安装外层服务端材料。裸 `wss` 被拒绝；历史 pre.9 二进制不实现该新契约，两端必须使用配套源码构建。
+
 简体中文 · [繁體中文](README.zh-TW.md) · [English](README.en.md)
 
 这份教程只做一件事：**让 Core 和 Edge 能通过 `10.20.1.1`、`10.20.1.2` 互相访问。** 你不需要先懂 TLS、PKI、TUN 或 Rust；遇到这些名词时，会说明它在这里是干什么的。
 
 - 适用版本：**`v0.1.0-pre.9` x86-64 Linux**，两台机器使用同一个二进制。
-- 主流程：私有证书 + WSS，不经过 CDN，不需要购买域名。
+- 主流程：Direct TCP + 已认证加密的非 TLS PQ hop/E2E，不经过 CDN，不需要购买域名。
 - 管理方式：systemd。不要和旧版 `pre.3` 的手工命令混用。
 - 项目仍是开发预览。请用可重装的测试机，保留云控制台等带外管理入口；不要先拿生产服务器试验。
 
@@ -350,7 +352,7 @@ install -m 0600 -o root -g root /dev/null /etc/boreas/boreas.env
 **Core** 的 `/etc/boreas/boreas.env`：
 
 ```ini
-BOREAS_TRANSPORT=wss
+BOREAS_TRANSPORT=direct
 BOREAS_ROLE=core
 BOREAS_VIP=10.20.1.1
 BOREAS_PEER_VIP=10.20.1.2
@@ -362,12 +364,11 @@ BOREAS_MTU=1360
 **Edge** 的 `/etc/boreas/boreas.env`，把第一处地址换成 Core 的真实公网 IP：
 
 ```ini
-BOREAS_TRANSPORT=wss
+BOREAS_TRANSPORT=direct
 BOREAS_ROLE=edge
 BOREAS_VIP=10.20.1.2
 BOREAS_PEER_VIP=10.20.1.1
 BOREAS_CONNECT=203.0.113.10:8443
-BOREAS_TLS_NAME=boreas.internal
 BOREAS_WS_HOST=boreas.internal:8443
 BOREAS_TUN_NAME=btun0
 BOREAS_MTU=1360
@@ -525,7 +526,7 @@ systemctl disable boreas.service   # 取消开机启动
 
 ### 不用 WSS，改用 TCP 直连
 
-两端同时把 `BOREAS_TRANSPORT=wss` 改为 `BOREAS_TRANSPORT=direct`，再重启并重新验收。Core 仍需放行 TCP 8443。
+两端同时把 `BOREAS_TRANSPORT=cdn-wss` 改为 `BOREAS_TRANSPORT=direct`，再重启并重新验收。Core 仍需放行 TCP 8443。
 
 `direct` 没有外层 TLS 和 WebSocket，不能经过 CDN；Boreas 自己的认证与加密仍然启用。不要为了“能连上”而在一端 WSS、另一端 direct——两端必须一致。
 

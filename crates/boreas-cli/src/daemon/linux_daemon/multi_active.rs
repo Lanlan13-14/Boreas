@@ -191,6 +191,7 @@ struct Cohort {
 
 #[derive(Default)]
 struct Attempt {
+    owner: OnceLock<thread::ThreadId>,
     socket: Mutex<Option<TcpStream>>,
     ready: AtomicBool,
     lost: AtomicBool,
@@ -730,7 +731,17 @@ impl Endpoint {
                     .map(Hop::Core),
             };
             match result {
-                Ok(hop) => return Ok((hop, interrupt)),
+                Ok(hop) => {
+                    // Edge redirects replace the preconnected transport. Never
+                    // return its initial clone to E2E guards or readiness poll.
+                    let socket = match &hop {
+                        Hop::Edge(session) => session.transport_socket()
+                            .map_err(|e| tunnel_failure("final lane socket", e.into()))?,
+                        Hop::Core(_) => interrupt,
+                    };
+                    let socket = ctx.cohort.register(attempt, &socket)?;
+                    return Ok((hop, socket));
+                }
                 Err(error) => {
                     let retry = !self.is_edge() && accepted_hop_rejection(&error);
                     attempt.discard_socket();
@@ -987,6 +998,7 @@ impl<'scope> Task<'scope> {
             .name("boreas-lane".into())
             .spawn_scoped(scope, move || {
                 let _guard = WorkerGuard(ctx.cohort);
+                let _ = control.owner.set(thread::current().id());
                 let result = run_lane(ctx, &control, opening, until, &io, ready_tx);
                 if let Err(Failure::Terminal(reason)) = &result
                     && !ctx.cohort.stopped.load(Ordering::Acquire)
@@ -1476,6 +1488,22 @@ pub(super) fn run(endpoint: Endpoint, run: Run<'_>) -> Result<(), String> {
         bytes_global: 16 * 1024 * 1024,
     });
     let cohort = Arc::new(Cohort::default());
+    let endpoint = match endpoint {
+        Endpoint::Edge(client, target) => {
+            let observer = Arc::clone(&cohort);
+            Endpoint::Edge(client.with_socket_observer(move |tcp| {
+                // One immutable LinkClient serves concurrent lanes. Bind each
+                // callback to its worker, never to a shared "latest" attempt.
+                let attempts = lock_mutex(&observer.attempts);
+                let owner = thread::current().id();
+                let attempt = attempts.iter().find(|attempt| attempt.owner.get() == Some(&owner))
+                    .ok_or_else(|| std::io::Error::other("unregistered lane worker"))?;
+                observer.register(attempt, tcp).map(drop)
+                    .map_err(|_| std::io::Error::new(ErrorKind::ConnectionAborted, "lane cancelled"))
+            }), target)
+        }
+        core => core,
+    };
     let lane_policy = LanePolicy {
         profile: run.profile,
         policy: &run.policy,

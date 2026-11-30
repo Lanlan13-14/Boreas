@@ -1,5 +1,7 @@
 # Installer and `boreas.env` Reference
 
+> **pre10 source contract:** Non-CDN connections use `direct` (the default), never outer TLS/WSS. The snippets below use Direct, so `BOREAS_TLS_NAME`, `BOREAS_WS_HOST`, `outer.pem`, `outer.key` and `outer-ca.pem` are not needed. Only an actual CDN ingress/origin leg may explicitly use `BOREAS_TRANSPORT=cdn-wss`, with a client TLS name and origin credentials. Bare `wss` is rejected. Older pre.9 binaries do not implement this new contract; use matching source/builds on both hosts.
+
 [简体中文](ONE_CLICK.md) · [繁體中文](ONE_CLICK.zh-TW.md) · English
 
 **For first-time setup, follow the [two-host guide](README.en.md) first.** This page explains what the installer script actually does when you want to adjust paths, upgrade, or troubleshoot.
@@ -97,7 +99,7 @@ The file path is `/etc/boreas/boreas.env`, owned by root with mode `0600`. Do no
 ### Core
 
 ```ini
-BOREAS_TRANSPORT=wss
+BOREAS_TRANSPORT=direct
 BOREAS_ROLE=core
 BOREAS_VIP=10.20.1.1
 BOREAS_PEER_VIP=10.20.1.2
@@ -109,12 +111,11 @@ BOREAS_MTU=1360
 ### Edge
 
 ```ini
-BOREAS_TRANSPORT=wss
+BOREAS_TRANSPORT=direct
 BOREAS_ROLE=edge
 BOREAS_VIP=10.20.1.2
 BOREAS_PEER_VIP=10.20.1.1
 BOREAS_CONNECT=203.0.113.10:8443
-BOREAS_TLS_NAME=boreas.internal
 BOREAS_WS_HOST=boreas.internal:8443
 BOREAS_TUN_NAME=btun0
 BOREAS_MTU=1360
@@ -125,19 +126,19 @@ Replace `203.0.113.10` with Core's public IP. Never put a tunnel IP in `BOREAS_C
 | Variable | Required on | Meaning |
 | --- | --- | --- |
 | `BOREAS_ROLE` | Both | `core` listens; `edge` dials |
-| `BOREAS_TRANSPORT` | Both | `wss` (default) or `direct`; both sides must match |
+| `BOREAS_TRANSPORT` | Both | `direct` (default) or explicit CDN `cdn-wss`; both sides must match |
 | `BOREAS_VIP` | Both | Local tunnel IPv4 without `/32` |
 | `BOREAS_PEER_VIP` | Both | Peer tunnel IPv4 without `/32` |
 | `BOREAS_LISTEN` | Core | Numeric IPv4 and listen port |
 | `BOREAS_CONNECT` | Edge | Core's real underlay IPv4 and port, not its tunnel IP |
-| `BOREAS_TLS_NAME` | Edge | DNS SAN matching Core's `outer.pem`; no port |
+| `BOREAS_TLS_NAME` | Edge, CDN only | DNS SAN matching Core's `outer.pem`; no port |
 | `BOREAS_WS_HOST` | Edge | WebSocket HTTP Host; defaults to `BOREAS_TLS_NAME` |
 | `BOREAS_WS_PATH` | Optional, both | WSS request target; default `/tunnel`; both ends must match exactly, including query string; proxy must preserve it |
 | `BOREAS_WS_KEEPALIVE_SECONDS` | Optional, both | Idle WS Ping interval; default `125` seconds; integer `1..86400`; no WS frames in `direct` |
 | `BOREAS_TUN_NAME` | Optional | Defaults to `btun0`; do not pre-create the interface |
 | `BOREAS_MTU` | Optional | Defaults to `1360`; wrapper accepts `1280..1400` |
 
-`wss` requires `outer.pem` and matching `outer.key` in Core's `material/`. Edge uses `outer-ca.pem` for a private CA, or OpenSSL system trust roots for a public CA. `direct` omits outer TLS/WebSocket while keeping Boreas authentication and encryption, and cannot pass through a CDN.
+`cdn-wss` requires `outer.pem` and matching `outer.key` in Core's `material/`. Edge uses `outer-ca.pem` for a private CA, or OpenSSL system trust roots for a public CA. `direct` omits outer TLS/WebSocket while keeping Boreas authentication and encryption, and cannot pass through a CDN.
 
 Both `daemon serve` and `daemon connect` accept `--ws-path` and `--ws-keepalive-seconds`. Set the same path on both ends:
 
