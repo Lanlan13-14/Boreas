@@ -12,7 +12,10 @@ use boreas_pki::{
 };
 use std::{
     collections::BTreeMap,
-    sync::{Arc, RwLock, atomic::{AtomicBool, Ordering}},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -36,7 +39,9 @@ struct View {
 }
 impl Drop for View {
     fn drop(&mut self) {
-        for entry in self.entries.values() { entry.alive.store(false, Ordering::Release); }
+        for entry in self.entries.values() {
+            entry.alive.store(false, Ordering::Release);
+        }
     }
 }
 /// Empty/stale/poisoned views resolve no keys. It is legal to start a control
@@ -58,18 +63,23 @@ impl IdentityEpoch {
         &self.identity
     }
     pub fn is_current(&self) -> bool {
-        if !self.alive.load(Ordering::Acquire) { return false; }
+        if !self.alive.load(Ordering::Acquire) {
+            return false;
+        }
         let current = self.owner.view.read().ok().is_some_and(|view| {
             view.as_ref().is_some_and(|view| {
                 view.entries
                     .get(&self.identity.node_id())
                     .is_some_and(|entry| {
-                        entry.identity == self.identity && Arc::ptr_eq(&entry.alive, &self.alive)
+                        entry.identity == self.identity
+                            && Arc::ptr_eq(&entry.alive, &self.alive)
                             && Instant::now() < entry.deadline
                     })
             })
         });
-        if !current { self.alive.store(false, Ordering::Release); }
+        if !current {
+            self.alive.store(false, Ordering::Release);
+        }
         current
     }
 }
@@ -83,7 +93,10 @@ impl LiveIdentities {
     pub fn capture(&self, peer: PeerIdentity) -> Option<IdentityEpoch> {
         let view = self.view.read().ok()?;
         let entry = view.as_ref()?.entries.get(&peer.node_id)?;
-        if entry.identity.peer_identity() != peer || !entry.alive.load(Ordering::Acquire) || Instant::now() >= entry.deadline {
+        if entry.identity.peer_identity() != peer
+            || !entry.alive.load(Ordering::Acquire)
+            || Instant::now() >= entry.deadline
+        {
             return None;
         }
         Some(IdentityEpoch {
@@ -113,8 +126,11 @@ impl LiveIdentities {
                 if let (Some(old), Some(next)) = (target.as_mut(), view.as_mut()) {
                     let now = Instant::now();
                     for (node, entry) in &mut next.entries {
-                        if old.entries.get(node).is_some_and(|prior| prior.identity == entry.identity
-                            && now < prior.deadline && prior.alive.load(Ordering::Acquire)) {
+                        if old.entries.get(node).is_some_and(|prior| {
+                            prior.identity == entry.identity
+                                && now < prior.deadline
+                                && prior.alive.load(Ordering::Acquire)
+                        }) {
                             let prior = old.entries.remove(node).expect("checked identity epoch");
                             entry.alive = prior.alive;
                         }
@@ -214,7 +230,14 @@ impl LiveIdentities {
                 continue;
             }
             if entries
-                .insert(identity.node_id(), Entry { identity, deadline, alive: Arc::new(AtomicBool::new(true)) })
+                .insert(
+                    identity.node_id(),
+                    Entry {
+                        identity,
+                        deadline,
+                        alive: Arc::new(AtomicBool::new(true)),
+                    },
+                )
                 .is_some()
             {
                 return Err(IdentityError::Conflict);
@@ -235,14 +258,19 @@ impl PeerIdentityExtractor for LiveIdentities {
         let view = locked.as_ref()?;
         let peer = view.extractor.extract(certificate_der)?;
         let entry = view.entries.get(&peer.node_id)?;
-        (entry.alive.load(Ordering::Acquire) && Instant::now() < entry.deadline && entry.identity.peer_identity() == peer).then_some(peer)
+        (entry.alive.load(Ordering::Acquire)
+            && Instant::now() < entry.deadline
+            && entry.identity.peer_identity() == peer)
+            .then_some(peer)
     }
     fn resolve_spki_hash(&self, hash: &[u8; 32]) -> Option<(Vec<u8>, PeerIdentity)> {
         let locked = self.view.read().ok()?;
         let view = locked.as_ref()?;
         let (key, peer) = view.extractor.resolve_spki_hash(hash)?;
         let entry = view.entries.get(&peer.node_id)?;
-        (entry.alive.load(Ordering::Acquire) && Instant::now() < entry.deadline && entry.identity.peer_identity() == peer)
+        (entry.alive.load(Ordering::Acquire)
+            && Instant::now() < entry.deadline
+            && entry.identity.peer_identity() == peer)
             .then_some((key, peer))
     }
 }

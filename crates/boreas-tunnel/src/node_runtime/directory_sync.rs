@@ -1,83 +1,281 @@
 //! Bounded periodic one-shot anti-entropy workers. The main/TUN owner only
 //! ticks/reaps; network handshakes and durable authority writes stay elsewhere.
-use std::{io,net::TcpStream,sync::{Arc,Mutex},thread::{self,JoinHandle},time::{Duration,Instant,SystemTime,UNIX_EPOCH}};
-use crate::{Endpoint,InnerTlsConnector,OuterTlsConnector,PeerIdentity,SessionPolicy,TunnelError,resource::{Admission,ByteCredit,HandshakeCredit},socket_cancellation::SocketCancellation};
-use boreas_proto::{SecurityMode,messages::{PathRole,Suite}};
-use super::{authority::AuthorityService,control,control_wire::{Operation,MAX_EXCHANGE_BYTES},identity::{LiveIdentities,IdentityEpoch}};
-const MAX_TARGETS:usize=16;
-const MAX_ACTIVE:usize=4;
-const PERIOD:Duration=Duration::from_secs(5);
-const DEADLINE:Duration=Duration::from_secs(5);
-pub type InnerFactory=dyn Fn()->Result<Box<dyn InnerTlsConnector>,TunnelError>+Send+Sync;
-pub type OuterFactory=dyn Fn()->Result<Box<dyn OuterTlsConnector>,TunnelError>+Send+Sync;
-pub struct SyncTarget {pub peer:PeerIdentity,pub endpoint:Endpoint}
-struct Target {spec:SyncTarget,next:Instant,active:bool}
-struct Task {slot:usize,cancel:Arc<SocketCancellation>,local:IdentityEpoch,peer:IdentityEpoch,join:JoinHandle<bool>}
-#[derive(Default,Clone,Copy,Debug)]
-pub struct SyncCounters{pub succeeded:u64,pub failed:u64,pub deferred:u64}
+use super::{
+    authority::AuthorityService,
+    control,
+    control_wire::{MAX_EXCHANGE_BYTES, Operation},
+    identity::{IdentityEpoch, LiveIdentities},
+};
+use crate::{
+    Endpoint, InnerTlsConnector, OuterTlsConnector, PeerIdentity, SessionPolicy, TunnelError,
+    resource::{Admission, ByteCredit, HandshakeCredit},
+    socket_cancellation::SocketCancellation,
+};
+use boreas_proto::{
+    SecurityMode,
+    messages::{PathRole, Suite},
+};
+use std::{
+    io,
+    net::TcpStream,
+    sync::{Arc, Mutex},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+const MAX_TARGETS: usize = 16;
+const MAX_ACTIVE: usize = 4;
+const PERIOD: Duration = Duration::from_secs(5);
+const DEADLINE: Duration = Duration::from_secs(5);
+pub type InnerFactory = dyn Fn() -> Result<Box<dyn InnerTlsConnector>, TunnelError> + Send + Sync;
+pub type OuterFactory = dyn Fn() -> Result<Box<dyn OuterTlsConnector>, TunnelError> + Send + Sync;
+pub struct SyncTarget {
+    pub peer: PeerIdentity,
+    pub endpoint: Endpoint,
+}
+struct Target {
+    spec: SyncTarget,
+    next: Instant,
+    active: bool,
+}
+struct Task {
+    slot: usize,
+    cancel: Arc<SocketCancellation>,
+    local: IdentityEpoch,
+    peer: IdentityEpoch,
+    join: JoinHandle<bool>,
+}
+#[derive(Default, Clone, Copy, Debug)]
+pub struct SyncCounters {
+    pub succeeded: u64,
+    pub failed: u64,
+    pub deferred: u64,
+}
 pub struct DirectorySync {
-    targets:Vec<Target>,tasks:Vec<Task>,authority:Arc<Mutex<AuthorityService>>,identities:LiveIdentities,
-    local:PeerIdentity,admission:Admission,inner:Arc<InnerFactory>,outer:Arc<OuterFactory>,counters:SyncCounters,
+    targets: Vec<Target>,
+    tasks: Vec<Task>,
+    authority: Arc<Mutex<AuthorityService>>,
+    identities: LiveIdentities,
+    local: PeerIdentity,
+    admission: Admission,
+    inner: Arc<InnerFactory>,
+    outer: Arc<OuterFactory>,
+    counters: SyncCounters,
 }
 impl DirectorySync {
-    pub fn new(authority:Arc<Mutex<AuthorityService>>,local:PeerIdentity,admission:Admission,inner:Arc<InnerFactory>,outer:Arc<OuterFactory>)->io::Result<Self>{
-        let identities=authority.lock().map_err(|_|io::Error::other("authority poisoned"))?.identities();
-        Ok(Self{targets:Vec::new(),tasks:Vec::new(),authority,identities,local,admission,inner,outer,counters:SyncCounters::default()})
+    pub fn new(
+        authority: Arc<Mutex<AuthorityService>>,
+        local: PeerIdentity,
+        admission: Admission,
+        inner: Arc<InnerFactory>,
+        outer: Arc<OuterFactory>,
+    ) -> io::Result<Self> {
+        let identities = authority
+            .lock()
+            .map_err(|_| io::Error::other("authority poisoned"))?
+            .identities();
+        Ok(Self {
+            targets: Vec::new(),
+            tasks: Vec::new(),
+            authority,
+            identities,
+            local,
+            admission,
+            inner,
+            outer,
+            counters: SyncCounters::default(),
+        })
     }
     /// Locator is not membership or route authority. Its exact expected peer
     /// must also be in the currently verified live identity view before dial.
-    pub fn add(&mut self,spec:SyncTarget)->io::Result<()> {
-        if self.targets.len()>=MAX_TARGETS || spec.peer.net_id!=self.local.net_id || spec.peer.node_id==self.local.node_id
-            || self.targets.iter().any(|t|t.spec.peer.node_id==spec.peer.node_id){return Err(io::Error::new(io::ErrorKind::InvalidInput,"directory target rejected"));}
-        self.targets.push(Target{spec,next:Instant::now(),active:false});Ok(())
-    }
-    pub fn active(&self)->usize{self.tasks.len()}
-    pub fn counters(&self)->SyncCounters{self.counters}
-    pub fn tick(&mut self)->io::Result<bool>{
-        for task in &self.tasks {if !task.local.is_current()||!task.peer.is_current(){task.cancel.cancel();}}
-        let mut i=0;
-        while i<self.tasks.len(){
-            if self.tasks[i].join.is_finished(){let task=self.tasks.swap_remove(i);task.cancel.cancel();self.targets[task.slot].active=false;
-                match task.join.join(){Ok(true)=>self.counters.succeeded=self.counters.succeeded.saturating_add(1),Ok(false)=>self.counters.failed=self.counters.failed.saturating_add(1),Err(_)=>return Err(io::Error::other("directory worker panic")),}
-            }else{i+=1;}
+    pub fn add(&mut self, spec: SyncTarget) -> io::Result<()> {
+        if self.targets.len() >= MAX_TARGETS
+            || spec.peer.net_id != self.local.net_id
+            || spec.peer.node_id == self.local.node_id
+            || self
+                .targets
+                .iter()
+                .any(|t| t.spec.peer.node_id == spec.peer.node_id)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "directory target rejected",
+            ));
         }
-        let mut progress=false;
-        for slot in 0..self.targets.len(){
-            if self.tasks.len()>=MAX_ACTIVE{break;}
-            let target=&mut self.targets[slot];if target.active || Instant::now()<target.next{continue;}
-            target.next=Instant::now()+PERIOD;
-            let (Some(local),Some(peer))=(self.identities.capture(self.local),self.identities.capture(target.spec.peer)) else{self.counters.deferred=self.counters.deferred.saturating_add(1);continue;};
-            let (Ok(handshake),Ok(bytes))=(self.admission.reserve_handshake(),self.admission.reserve_bytes(MAX_EXCHANGE_BYTES*4))else{self.counters.deferred=self.counters.deferred.saturating_add(1);continue;};
-            let endpoint=target.spec.endpoint.clone();let cancel=Arc::new(SocketCancellation::default());
-            let task_cancel=cancel.clone();let authority=self.authority.clone();let inner=self.inner.clone();let outer=self.outer.clone();
-            let (owned_local,owned_peer)=(local.clone(),peer.clone());
-            let join=thread::Builder::new().name("boreas-directory-sync".into()).spawn(move||{
-                let _credits:(HandshakeCredit,ByteCredit)=(handshake,bytes);
-                let current=||owned_local.is_current()&&owned_peer.is_current();
-                let result=(||{
-                    if !current(){return Err(TunnelError::Poisoned);}
-                    let until=Instant::now()+DEADLINE;
-                    let mut client=match endpoint.transport(){crate::EndpointTransport::Direct=>crate::LinkClient::new_direct(inner()?),crate::EndpointTransport::CdnWss=>crate::LinkClient::new(outer()?,inner()?),};
-                    let observer=task_cancel.clone();client=client.with_socket_observer(move|tcp|observer.observe(tcp));
-                    let policy=SessionPolicy{local:owned_local.identity().peer_identity(),expected_peer:owned_peer.identity().peer_identity(),path_role:PathRole::Dir,security_mode:SecurityMode::E2eRequired,suite:Suite::Pq768,mtu_cap:1360,identity_registered:true,allow_pq1024:false,allow_hop_only:false,allowed_peer_roles:vec![owned_peer.identity().role()]};
-                    let mut session=client.connect_until(endpoint.target(),policy,until)?;
-                    let socket:TcpStream=task_cancel.latest().map_err(TunnelError::from)?.ok_or(TunnelError::Poisoned)?;
-                    if !current(){return Err(TunnelError::Poisoned);}
-                    let offered={let mut service=authority.lock().map_err(|_|TunnelError::Poisoned)?;service.next_page(utc()?)?};
-                    let originals=control::exchange(&mut session,&socket,until,Operation::Directory,&offered,current)?;
-                    let mut service=authority.lock().map_err(|_|TunnelError::Poisoned)?;service.ingest(&originals,utc()?,Instant::now())?;Ok::<(),TunnelError>(())
-                })();task_cancel.cancel();result.is_ok()
-            });
-            match join{Ok(join)=>{target.active=true;self.tasks.push(Task{slot,cancel,local,peer,join});progress=true;},Err(e)=>{cancel.cancel();return Err(e);}}
+        self.targets.push(Target {
+            spec,
+            next: Instant::now(),
+            active: false,
+        });
+        Ok(())
+    }
+    pub fn active(&self) -> usize {
+        self.tasks.len()
+    }
+    pub fn counters(&self) -> SyncCounters {
+        self.counters
+    }
+    pub fn tick(&mut self) -> io::Result<bool> {
+        for task in &self.tasks {
+            if !task.local.is_current() || !task.peer.is_current() {
+                task.cancel.cancel();
+            }
+        }
+        let mut i = 0;
+        while i < self.tasks.len() {
+            if self.tasks[i].join.is_finished() {
+                let task = self.tasks.swap_remove(i);
+                task.cancel.cancel();
+                self.targets[task.slot].active = false;
+                match task.join.join() {
+                    Ok(true) => self.counters.succeeded = self.counters.succeeded.saturating_add(1),
+                    Ok(false) => self.counters.failed = self.counters.failed.saturating_add(1),
+                    Err(_) => return Err(io::Error::other("directory worker panic")),
+                }
+            } else {
+                i += 1;
+            }
+        }
+        let mut progress = false;
+        for slot in 0..self.targets.len() {
+            if self.tasks.len() >= MAX_ACTIVE {
+                break;
+            }
+            let target = &mut self.targets[slot];
+            if target.active || Instant::now() < target.next {
+                continue;
+            }
+            target.next = Instant::now() + PERIOD;
+            let (Some(local), Some(peer)) = (
+                self.identities.capture(self.local),
+                self.identities.capture(target.spec.peer),
+            ) else {
+                self.counters.deferred = self.counters.deferred.saturating_add(1);
+                continue;
+            };
+            let (Ok(handshake), Ok(bytes)) = (
+                self.admission.reserve_handshake(),
+                self.admission.reserve_bytes(MAX_EXCHANGE_BYTES * 4),
+            ) else {
+                self.counters.deferred = self.counters.deferred.saturating_add(1);
+                continue;
+            };
+            let endpoint = target.spec.endpoint.clone();
+            let cancel = Arc::new(SocketCancellation::default());
+            let task_cancel = cancel.clone();
+            let authority = self.authority.clone();
+            let inner = self.inner.clone();
+            let outer = self.outer.clone();
+            let (owned_local, owned_peer) = (local.clone(), peer.clone());
+            let join = thread::Builder::new()
+                .name("boreas-directory-sync".into())
+                .spawn(move || {
+                    let _credits: (HandshakeCredit, ByteCredit) = (handshake, bytes);
+                    let current = || owned_local.is_current() && owned_peer.is_current();
+                    let result = (|| {
+                        if !current() {
+                            return Err(TunnelError::Poisoned);
+                        }
+                        let until = Instant::now() + DEADLINE;
+                        let mut client = match endpoint.transport() {
+                            crate::EndpointTransport::Direct => {
+                                crate::LinkClient::new_direct(inner()?)
+                            }
+                            crate::EndpointTransport::CdnWss => {
+                                crate::LinkClient::new(outer()?, inner()?)
+                            }
+                        };
+                        let observer = task_cancel.clone();
+                        client = client.with_socket_observer(move |tcp| observer.observe(tcp));
+                        let policy = SessionPolicy {
+                            local: owned_local.identity().peer_identity(),
+                            expected_peer: owned_peer.identity().peer_identity(),
+                            path_role: PathRole::Dir,
+                            security_mode: SecurityMode::E2eRequired,
+                            suite: Suite::Pq768,
+                            mtu_cap: 1360,
+                            identity_registered: true,
+                            allow_pq1024: false,
+                            allow_hop_only: false,
+                            allowed_peer_roles: vec![owned_peer.identity().role()],
+                        };
+                        let mut session = client.connect_until(endpoint.target(), policy, until)?;
+                        let socket: TcpStream = task_cancel
+                            .latest()
+                            .map_err(TunnelError::from)?
+                            .ok_or(TunnelError::Poisoned)?;
+                        if !current() {
+                            return Err(TunnelError::Poisoned);
+                        }
+                        let offered = {
+                            let mut service =
+                                authority.lock().map_err(|_| TunnelError::Poisoned)?;
+                            service.next_page(utc()?)?
+                        };
+                        let originals = control::exchange(
+                            &mut session,
+                            &socket,
+                            until,
+                            Operation::Directory,
+                            &offered,
+                            current,
+                        )?;
+                        let mut service = authority.lock().map_err(|_| TunnelError::Poisoned)?;
+                        service.ingest(&originals, utc()?, Instant::now())?;
+                        Ok::<(), TunnelError>(())
+                    })();
+                    task_cancel.cancel();
+                    result.is_ok()
+                });
+            match join {
+                Ok(join) => {
+                    target.active = true;
+                    self.tasks.push(Task {
+                        slot,
+                        cancel,
+                        local,
+                        peer,
+                        join,
+                    });
+                    progress = true;
+                }
+                Err(e) => {
+                    cancel.cancel();
+                    return Err(e);
+                }
+            }
         }
         Ok(progress)
     }
-    pub fn cancel_all(&self) {for task in &self.tasks{task.cancel.cancel();}}
-    pub fn shutdown(&mut self)->io::Result<()> {
+    pub fn cancel_all(&self) {
+        for task in &self.tasks {
+            task.cancel.cancel();
+        }
+    }
+    pub fn shutdown(&mut self) -> io::Result<()> {
         self.cancel_all();
-        let mut panic=false;for task in self.tasks.drain(..){self.targets[task.slot].active=false;if task.join.join().is_err(){panic=true;}}
-        if panic{Err(io::Error::other("directory worker panic"))}else{Ok(())}
+        let mut panic = false;
+        for task in self.tasks.drain(..) {
+            self.targets[task.slot].active = false;
+            if task.join.join().is_err() {
+                panic = true;
+            }
+        }
+        if panic {
+            Err(io::Error::other("directory worker panic"))
+        } else {
+            Ok(())
+        }
     }
 }
-impl Drop for DirectorySync{fn drop(&mut self){let _=self.shutdown();}}
-fn utc()->Result<u64,TunnelError>{SystemTime::now().duration_since(UNIX_EPOCH).ok().and_then(|d|d.as_micros().try_into().ok()).ok_or(TunnelError::Poisoned)}
+impl Drop for DirectorySync {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
+    }
+}
+fn utc() -> Result<u64, TunnelError> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| d.as_micros().try_into().ok())
+        .ok_or(TunnelError::Poisoned)
+}

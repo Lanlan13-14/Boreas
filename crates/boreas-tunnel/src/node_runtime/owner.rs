@@ -103,17 +103,34 @@ struct SpawnRequest {
 /// A control worker can submit a bounded owned task; it never receives a TUN
 /// descriptor or reads packets. Queueing is not a route authorization.
 #[derive(Clone)]
-pub struct RuntimeHandle { sender: SyncSender<SpawnRequest> }
+pub struct RuntimeHandle {
+    sender: SyncSender<SpawnRequest>,
+}
 impl RuntimeHandle {
-    pub fn submit(&self, run: impl FnOnce(WorkerRegistration) + Send + 'static, deadline: Instant) -> Result<u64, OwnerError> {
+    pub fn submit(
+        &self,
+        run: impl FnOnce(WorkerRegistration) + Send + 'static,
+        deadline: Instant,
+    ) -> Result<u64, OwnerError> {
         let (reply, response) = mpsc::sync_channel(1);
         let cancelled = Arc::new(AtomicBool::new(false));
-        self.sender.try_send(SpawnRequest { run: Box::new(run), cancelled: cancelled.clone(), deadline, reply }).map_err(|_| OwnerError::Limit)?;
+        self.sender
+            .try_send(SpawnRequest {
+                run: Box::new(run),
+                cancelled: cancelled.clone(),
+                deadline,
+                reply,
+            })
+            .map_err(|_| OwnerError::Limit)?;
         let result = match deadline.checked_duration_since(Instant::now()) {
-            Some(remaining) => response.recv_timeout(remaining).unwrap_or(Err(OwnerError::Closed)),
+            Some(remaining) => response
+                .recv_timeout(remaining)
+                .unwrap_or(Err(OwnerError::Closed)),
             None => Err(OwnerError::Closed),
         };
-        if result.is_err() { cancelled.store(true, Ordering::Release); }
+        if result.is_err() {
+            cancelled.store(true, Ordering::Release);
+        }
         result
     }
 }
@@ -168,7 +185,9 @@ impl RuntimeOwner {
             admission,
             announcements,
             sender,
-            spawn_sender, spawn_receiver, closed: false,
+            spawn_sender,
+            spawn_receiver,
+            closed: false,
             tasks: BTreeMap::new(),
             next_worker: 0,
             pending: None,
@@ -176,7 +195,11 @@ impl RuntimeOwner {
         })
     }
 
-    pub fn handle(&self) -> RuntimeHandle { RuntimeHandle { sender: self.spawn_sender.clone() } }
+    pub fn handle(&self) -> RuntimeHandle {
+        RuntimeHandle {
+            sender: self.spawn_sender.clone(),
+        }
+    }
 
     /// The supplied task must use the shared cancellation observer on every
     /// redirect socket and bounded handshake. Thread count is charged before
@@ -185,7 +208,9 @@ impl RuntimeOwner {
         &mut self,
         run: impl FnOnce(WorkerRegistration) + Send + 'static,
     ) -> Result<u64, OwnerError> {
-        if self.closed { return Err(OwnerError::Closed); }
+        if self.closed {
+            return Err(OwnerError::Closed);
+        }
         self.reap()?;
         if self.tasks.len() >= MAX_DESTINATIONS {
             return Err(OwnerError::Limit);
@@ -251,14 +276,21 @@ impl RuntimeOwner {
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
             };
             if request.cancelled.load(Ordering::Acquire) || Instant::now() >= request.deadline {
-                let _ = request.reply.try_send(Err(OwnerError::Closed)); continue;
+                let _ = request.reply.try_send(Err(OwnerError::Closed));
+                continue;
             }
             match self.spawn(request.run) {
                 Ok(worker) => {
-                    if request.cancelled.load(Ordering::Acquire) || Instant::now() >= request.deadline
-                        || request.reply.try_send(Ok(worker)).is_err() { self.cancel(worker)?; }
+                    if request.cancelled.load(Ordering::Acquire)
+                        || Instant::now() >= request.deadline
+                        || request.reply.try_send(Ok(worker)).is_err()
+                    {
+                        self.cancel(worker)?;
+                    }
                 }
-                Err(error) => { let _ = request.reply.try_send(Err(error)); }
+                Err(error) => {
+                    let _ = request.reply.try_send(Err(error));
+                }
             }
         }
         Ok(())
@@ -311,7 +343,9 @@ impl RuntimeOwner {
     /// A TUN EAGAIN retains the same whole datagram and rechecks its epoch on
     /// the next turn before attempting delivery.
     pub fn tick(&mut self) -> Result<bool, OwnerError> {
-        if self.closed { return Err(OwnerError::Closed); }
+        if self.closed {
+            return Err(OwnerError::Closed);
+        }
         self.dispatcher.drain_wake();
         self.reap()?;
         self.accept_tasks()?;
@@ -457,11 +491,32 @@ impl Drop for RuntimeOwner {
 mod handle_tests {
     use super::*;
     #[test]
-    fn task_handle_expired_request_is_bounded_and_carries_no_tun(){
-        let(sender,receiver)=mpsc::sync_channel(1);let handle=RuntimeHandle{sender};
-        assert!(handle.submit(|_|panic!("expired task ran"),Instant::now()).is_err());
-        assert!(handle.submit(|_|panic!("full queue ran"),Instant::now()+Duration::from_secs(1)).is_err());
-        let request=receiver.try_recv().unwrap();assert!(request.cancelled.load(Ordering::Acquire));
-        drop(receiver);assert!(handle.submit(|_|panic!("closed queue ran"),Instant::now()+Duration::from_secs(1)).is_err());
+    fn task_handle_expired_request_is_bounded_and_carries_no_tun() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let handle = RuntimeHandle { sender };
+        assert!(
+            handle
+                .submit(|_| panic!("expired task ran"), Instant::now())
+                .is_err()
+        );
+        assert!(
+            handle
+                .submit(
+                    |_| panic!("full queue ran"),
+                    Instant::now() + Duration::from_secs(1)
+                )
+                .is_err()
+        );
+        let request = receiver.try_recv().unwrap();
+        assert!(request.cancelled.load(Ordering::Acquire));
+        drop(receiver);
+        assert!(
+            handle
+                .submit(
+                    |_| panic!("closed queue ran"),
+                    Instant::now() + Duration::from_secs(1)
+                )
+                .is_err()
+        );
     }
 }
