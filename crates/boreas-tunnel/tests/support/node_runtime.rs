@@ -284,7 +284,7 @@ fn authenticated_control_transfers_exact_fragmented_originals_and_rejects_disord
 #[test]
 fn node_runtime_edge_initiated_hops_support_blind_core_relay_without_core_e2e_keys() {
     use boreas_tunnel::{endpoint::Ingress, node_runtime::relay::{self, RelayBinding}};
-    let t = fixtures();
+    let t = Temp::new(); setup(&t);
     let a_obj = verified_identity(&t, "edge", 2, 4, ObjectRole::Edge);
     let c_obj = verified_identity(&t, "core", 1, 9, ObjectRole::Core);
     let b_obj = verified_identity(&t, "unknown", 3, 6, ObjectRole::Edge);
@@ -293,37 +293,49 @@ fn node_runtime_edge_initiated_hops_support_blind_core_relay_without_core_e2e_ke
     let (la,ra) = (left.local_addr().unwrap(), right.local_addr().unwrap());
     thread::scope(|scope| {
         let relay = scope.spawn(|| {
-            let extractor = Arc::new(PkiIdentityExtractor::new(verified(vec![a_obj.clone(),b_obj.clone()])).unwrap());
-            let acceptor = PqWgInnerAcceptor::new(identity(&t,"core"), Policy::production_default(), extractor).unwrap();
+            let extractor = Arc::new(PkiIdentityExtractor::new(node_verified(vec![a_obj.clone(),b_obj.clone()])).unwrap());
+            let acceptor = PqWgInnerAcceptor::new(node_identity(&t,"core"), Policy::production_default(), extractor).unwrap();
             let l = bounded_accept(&left).unwrap(); let ls=l.try_clone().unwrap();
             let mut left = Ingress::Direct.accept_with_policy(l,&acceptor,|actual| {
-                if actual == a { Ok(link_policy(c,a)) } else { Err(boreas_tunnel::TunnelError::Poisoned) }
-            },Instant::now()+TEST_TIMEOUT).unwrap();
+                if actual == a { Ok(policy(c,a)) } else { Err(boreas_tunnel::TunnelError::Poisoned) }
+            },Instant::now()+IO_TIMEOUT).unwrap();
             let r=bounded_accept(&right).unwrap(); let rs=r.try_clone().unwrap();
             let mut right=Ingress::Direct.accept_with_policy(r,&acceptor,|actual| {
-                if actual == b { Ok(link_policy(c,b)) } else { Err(boreas_tunnel::TunnelError::Poisoned) }
-            },Instant::now()+TEST_TIMEOUT).unwrap();
+                if actual == b { Ok(policy(c,b)) } else { Err(boreas_tunnel::TunnelError::Poisoned) }
+            },Instant::now()+IO_TIMEOUT).unwrap();
             // There is deliberately no PqWgE2eBackend in this forwarding task.
-            relay::forward([&mut left,&mut right],[&ls,&rs],RelayBinding{destination:b,hops:2,position:1},&admission(),Instant::now()+TEST_TIMEOUT,||true)
+            relay::forward([&mut left.session,&mut right.session],[&ls,&rs],RelayBinding{destination:b,hops:2,position:1},&admission(),Instant::now()+IO_TIMEOUT,||true)
         });
         let receiver=scope.spawn(|| {
-            let (hop,e2e)=backends(&t,"unknown",verified(vec![c_obj.clone(),a_obj.clone()]));
+            let (hop,e2e)=node_backends(&t,"unknown",node_verified(vec![c_obj.clone(),a_obj.clone()]));
             // Edge B initiates toward Core, so no Core-to-Edge dial is needed.
-            let mut session=LinkClient::new_direct(Box::new(hop)).connect(&ClientTarget{address:ra,ws_host:String::new(),tls_server_name:String::new(),path:String::new()},link_policy(b,c),TEST_TIMEOUT).unwrap();
+            let mut session=LinkClient::new_direct(Box::new(hop)).connect(&ClientTarget{address:ra,ws_host:String::new(),tls_server_name:String::new(),path:String::new()},policy(b,c),IO_TIMEOUT).unwrap();
             let socket=session.transport_socket().unwrap();
-            let mut circuit=accept_e2e_bound_to_socket(&mut session,&e2e,a,&socket,Instant::now()+TEST_TIMEOUT).unwrap();
+            let mut circuit=boreas_tunnel::e2e::accept_e2e_until(&mut session,&e2e,a,&socket,Instant::now()+IO_TIMEOUT).unwrap();
             let mut bytes=vec![0u8;131_072]; circuit.read_exact(&mut bytes).unwrap(); assert_eq!(bytes,vec![0xa7;131_072]);
             circuit.write_all(&vec![0x3c;131_072]).unwrap(); circuit.flush().unwrap();
             circuit.wait_dedicated_close().unwrap();
         });
-        let (hop,e2e)=backends(&t,"edge",verified(vec![c_obj.clone(),b_obj.clone()]));
-        let mut session=LinkClient::new_direct(Box::new(hop)).connect(&ClientTarget{address:la,ws_host:String::new(),tls_server_name:String::new(),path:String::new()},link_policy(a,c),TEST_TIMEOUT).unwrap();
+        let (hop,e2e)=node_backends(&t,"edge",node_verified(vec![c_obj.clone(),b_obj.clone()]));
+        let mut session=LinkClient::new_direct(Box::new(hop)).connect(&ClientTarget{address:la,ws_host:String::new(),tls_server_name:String::new(),path:String::new()},policy(a,c),IO_TIMEOUT).unwrap();
         let socket=session.transport_socket().unwrap();
-        let mut circuit=open_e2e_bound_to_socket(&mut session,&e2e,b,2,&socket,Instant::now()+TEST_TIMEOUT).unwrap();
+        let mut circuit=boreas_tunnel::e2e::open_e2e_until(&mut session,&e2e,b,2,&socket,Instant::now()+IO_TIMEOUT).unwrap();
         circuit.write_all(&vec![0xa7;131_072]).unwrap(); circuit.flush().unwrap();
         let mut bytes=vec![0u8;131_072]; circuit.read_exact(&mut bytes).unwrap(); assert_eq!(bytes,vec![0x3c;131_072]);
         circuit.finish_dedicated().unwrap();
         receiver.join().unwrap();
         let observation=relay.join().unwrap().unwrap(); assert!(observation.bytes.into_iter().all(|n|n>131_072));
     });
+}
+
+fn node_verified(objects: Vec<VerifiedObject>) -> Vec<VerifiedNodeIdentity> {
+    objects.iter().map(|object| VerifiedNodeIdentity::from_verified_object(object, &verified_default_policy()).unwrap()).collect()
+}
+fn node_identity(t: &Temp, leaf: &str) -> PqWgIdentity {
+    PqWgIdentity::from_private_key_pem(&read(t, &format!("{leaf}.key"))).unwrap()
+}
+fn node_backends(t: &Temp, leaf: &str, peers: Vec<VerifiedNodeIdentity>) -> (PqWgInnerConnector, PqWgE2eBackend) {
+    let ext = Arc::new(PkiIdentityExtractor::new(peers).unwrap());
+    (PqWgInnerConnector::new(node_identity(t,leaf),Policy::production_default(),ext.clone()).unwrap(),
+     PqWgE2eBackend::new(node_identity(t,leaf),Policy::production_default(),ext).unwrap())
 }
