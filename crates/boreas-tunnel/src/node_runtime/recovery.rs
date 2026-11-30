@@ -6,6 +6,7 @@
 use super::control_wire::{self, Operation, RawObject};
 use crate::{TunnelError, runtime::bounded_link_operation};
 use std::{net::TcpStream, time::Instant};
+pub mod server;
 
 pub fn fetch(socket: &TcpStream, deadline: Instant) -> Result<Vec<RawObject>, TunnelError> {
     bounded_link_operation(socket, deadline, || {
