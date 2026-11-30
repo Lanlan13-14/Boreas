@@ -58,10 +58,10 @@ jobs:
           git rev-parse HEAD > controlled/candidate-sha.txt
           printf '%s\n' "$BASELINE" > controlled/baseline-sha.txt
           git worktree add /tmp/a1-baseline "$BASELINE"
-          CARGO_TARGET_DIR="$PWD/target" cargo build --manifest-path /tmp/a1-baseline/Cargo.toml --locked --release -p boreas-cli --features openssl-inner-tls
-          cp target/release/boreas controlled/boreas-baseline
-          cargo build --locked --release -p boreas-cli --features openssl-inner-tls
-          cp target/release/boreas controlled/boreas-candidate
+          CARGO_TARGET_DIR="$PWD/target-a1-baseline" cargo build --manifest-path /tmp/a1-baseline/Cargo.toml --locked --release -p boreas-cli --features openssl-inner-tls
+          cp target-a1-baseline/release/boreas controlled/boreas-baseline
+          CARGO_TARGET_DIR="$PWD/target-a1-candidate" cargo build --locked --release -p boreas-cli --features openssl-inner-tls
+          cp target-a1-candidate/release/boreas controlled/boreas-candidate
           sha256sum controlled/boreas-* > controlled/binary-sha256.txt
       - name: Paired fixed 100 200 400 Mbps sweep, no queue changes
         run: |
