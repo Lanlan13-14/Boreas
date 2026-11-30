@@ -1448,8 +1448,9 @@ fn run_config_check(args: &[String]) -> (u8, String, String) {
             "error: config-check requires exactly one config path".into(),
         );
     };
-    match config::Config::read_file(std::path::Path::new(path), runtime_capabilities()) {
-        Ok(config) => (0, config.redacted_json(), String::new()),
+    match config::v3::load_runtime_config(std::path::Path::new(path), runtime_capabilities()) {
+        Ok(config::v3::NodeDocument::Legacy(config)) => (0, config.redacted_json(), String::new()),
+        Ok(config::v3::NodeDocument::V3(config)) => (0, config.redacted_json(), String::new()),
         Err(error) => (
             2,
             String::new(),
