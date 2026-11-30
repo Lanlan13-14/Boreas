@@ -136,6 +136,7 @@ impl RuntimeHandle {
 }
 
 struct Task {
+    submit_cancelled: Option<Arc<AtomicBool>>,
     cancellation: Arc<SocketCancellation>,
     stopped: Arc<AtomicBool>,
     join: JoinHandle<()>,
@@ -231,6 +232,7 @@ impl RuntimeOwner {
         self.tasks.insert(
             worker,
             Task {
+                submit_cancelled: None,
                 cancellation,
                 stopped,
                 join,
@@ -259,7 +261,7 @@ impl RuntimeOwner {
             .tasks
             .iter()
             .filter_map(|(id, task)| {
-                (task.join.is_finished() || task.current.as_ref().is_some_and(|current| !current()))
+                (task.join.is_finished() || task.submit_cancelled.as_ref().is_some_and(|cancel| cancel.load(Ordering::Acquire)) || task.current.as_ref().is_some_and(|current| !current()))
                     .then_some(*id)
             })
             .collect();
@@ -281,6 +283,7 @@ impl RuntimeOwner {
             }
             match self.spawn(request.run) {
                 Ok(worker) => {
+                    if let Some(task) = self.tasks.get_mut(&worker) { task.submit_cancelled = Some(request.cancelled.clone()); }
                     if request.cancelled.load(Ordering::Acquire)
                         || Instant::now() >= request.deadline
                         || request.reply.try_send(Ok(worker)).is_err()
@@ -518,5 +521,19 @@ mod handle_tests {
                 )
                 .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod submit_race_tests {
+    use super::*;
+    #[test]
+    fn caller_timeout_remains_latched_after_owner_reply_race(){
+        let(sender,receiver)=mpsc::sync_channel(1);let handle=RuntimeHandle{sender};
+        let caller=thread::spawn(move||handle.submit(|_|{},Instant::now()+Duration::from_millis(10)));
+        let request=receiver.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(caller.join().unwrap().is_err());
+        let _=request.reply.try_send(Ok(1));
+        assert!(request.cancelled.load(Ordering::Acquire));
     }
 }
