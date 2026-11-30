@@ -239,7 +239,6 @@ fn epoch(
                 packet,
                 || tun.write_packet(packet),
                 || {
-                    (io.check)()?;
                     if Instant::now() >= io.deadline { return Err(TunnelError::Timeout); }
                     let mut fd = libc::pollfd { fd: tun.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
                     let timeout = io.deadline.saturating_duration_since(Instant::now())
@@ -252,7 +251,7 @@ fn epoch(
                     if fd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
                         return Err(TunnelError::Unsupported("mesh TUN write unavailable"));
                     }
-                    (io.check)()
+                    Ok(())
                 },
                 || (io.check)(),
             )?;
