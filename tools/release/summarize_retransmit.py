@@ -39,9 +39,9 @@ def summarize(root):
                     drops[name] = {d: delta(links_before[name][d], links_after[name][d], 'dropped') for d in ('rx', 'tx')}
             qdiscs_before = {(q['dev'],q['handle']): q for q in json.loads(before['qdisc'])}
             qdiscs_after = {(q['dev'],q['handle']): q for q in json.loads(after['qdisc'])}
-            row = {'trial': trial, 'transport': transport, 'gso': gso, 'direction': direction, 'flows': meta['flows'], 'length': meta['send_length'], 'mbps': received['bits_per_second']/1e6, 'inner_retransmits': sent['retransmits'], 'inner_retransmit_scope': 'iperf-sender', 'system_retransmits_all_tcp': delta(snmp_before, snmp_after, 'RetransSegs'), 'tcp_timeouts_all_tcp': delta(net_before,net_after,'TCPTimeouts'), 'tcp_input_checksum_errors_all_tcp': delta(snmp_before,snmp_after,'InCsumErrors'), 'interface_drops': drops, 'qdisc_drops': {str(k): delta(qdiscs_before[k],v,'drops') for k,v in qdiscs_after.items() if k in qdiscs_before}, 'process_one_cpu_percent': (meta['cpu_after'][process]['ticks']-meta['cpu_before'][process]['ticks'])/meta['clock_ticks']/meta['window_seconds']*100}
+            row = {'pacing_profile': meta.get('pacing_profile', 'unchanged'), 'trial': trial, 'transport': transport, 'gso': gso, 'direction': direction, 'flows': meta['flows'], 'length': meta['send_length'], 'mbps': received['bits_per_second']/1e6, 'inner_retransmits': sent['retransmits'], 'inner_retransmit_scope': 'iperf-sender', 'system_retransmits_all_tcp': delta(snmp_before, snmp_after, 'RetransSegs'), 'tcp_timeouts_all_tcp': delta(net_before,net_after,'TCPTimeouts'), 'tcp_input_checksum_errors_all_tcp': delta(snmp_before,snmp_after,'InCsumErrors'), 'interface_drops': drops, 'qdisc_drops': {str(k): delta(qdiscs_before[k],v,'drops') for k,v in qdiscs_after.items() if k in qdiscs_before}, 'process_one_cpu_percent': (meta['cpu_after'][process]['ticks']-meta['cpu_before'][process]['ticks'])/meta['clock_ticks']/meta['window_seconds']*100}
             print(json.dumps(row))
-            key=(transport,gso,direction,meta['flows'],meta['send_length'])
+            key=(transport,gso,direction,meta['flows'],meta['send_length'],row['pacing_profile'])
             groups.setdefault(key,[]).append(row)
     for key, rows in groups.items():
         speeds=[r['mbps'] for r in rows]
