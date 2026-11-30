@@ -59,7 +59,7 @@ impl LiveIdentities {
         let fresh = status.current_fresh(utc, mono).map_err(|_| IdentityError::Status)?;
         fresh.check(utc, mono).map_err(|_| IdentityError::Status)?;
         let raw: Vec<_> = directory.snapshot().active.into_iter()
-            .filter(|r| r.key.kind == DirectoryObjectKind::NodeIdentity).collect();
+            .filter(|r| r.key().kind == DirectoryObjectKind::NodeIdentity).collect();
         if raw.len() > MAX_IDENTITIES { return Err(IdentityError::Limit); }
         let mut entries = BTreeMap::new();
         for record in raw {
@@ -68,7 +68,7 @@ impl LiveIdentities {
             };
             if object.object_id() != record.content_hash { return Err(IdentityError::Conflict); }
             let identity = VerifiedNodeIdentity::from_verified_object(&object, &policy).map_err(|_| IdentityError::Policy)?;
-            if record.key.subject != identity.node_id() || utc < identity.not_before() { return Err(IdentityError::Conflict); }
+            if record.key().subject != identity.node_id() || utc < identity.not_before() { return Err(IdentityError::Conflict); }
             let slot = AuthenticatedPeer::new(identity.net_id(), identity.node_id(), identity.identity_generation()).ok_or(IdentityError::Policy)?;
             if fresh.identity_revoked(&slot).map_err(|_| IdentityError::Status)?
                 || fresh.core_revoked(&slot).map_err(|_| IdentityError::Status)? { continue; }
