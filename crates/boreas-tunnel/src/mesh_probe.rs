@@ -540,6 +540,8 @@ impl<'a> MeshProbe<'a> {
                 .map_err(TunnelError::from)?;
             let pq_identity = PqWgIdentity::from_private_key_pem(&self.pem.private_key_pem)
                 .map_err(|_| Error::Identity)?;
+            let cancellation = std::sync::Arc::new(crate::socket_cancellation::SocketCancellation::default());
+            let observer = std::sync::Arc::clone(&cancellation);
             let client = target.link_client(
                 Box::new(
                     PqWgInnerConnector::new(
@@ -550,7 +552,7 @@ impl<'a> MeshProbe<'a> {
                     .map_err(|_| Error::Identity)?,
                 ),
                 outer,
-            )?;
+            )?.with_socket_observer(move |tcp| observer.observe(tcp));
             let tcp = match client
                 .connect_tcp(target, deadline.saturating_duration_since(Instant::now()))
             {
@@ -563,13 +565,12 @@ impl<'a> MeshProbe<'a> {
                 }
                 Err(error) => return Err(Error::Transport(error.into())),
             };
-            let socket = tcp.try_clone().map_err(TunnelError::from)?;
-            let mut session = client.connect_preconnected_until(
-                tcp,
-                target,
-                SessionPolicy::default_pq768(self.local(), peer.peer()),
-                deadline,
-            )?;
+            let mut session = self.with_live_dial(&peer, &cancellation, || {
+                client.connect_preconnected_until(
+                    tcp, target, SessionPolicy::default_pq768(self.local(), peer.peer()), deadline,
+                ).map_err(Error::from)
+            })?;
+            let socket = session.transport_socket().map_err(TunnelError::from)?;
             let peer_credit =
                 crate::resource::AuthenticatedPeer::from_verified_identity(session.peer());
             let credit = handshake
