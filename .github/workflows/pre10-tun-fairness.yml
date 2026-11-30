@@ -7,7 +7,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: a1-tun-fairness-${{ github.ref }}
+  group: a1-tun-fairness-${{ github.sha }}
   cancel-in-progress: true
 jobs:
   compare:
@@ -76,6 +76,10 @@ jobs:
           cargo fmt --all
           git diff --binary > evidence/format.patch
           cargo test --locked -p boreas-cli --features openssl-inner-tls --bin boreas daemon::linux_daemon::watchdog_tests -- --test-threads=4
+      - name: Prove old complete-frame scheduler fails unchanged assertion
+        run: python3 tools/release/pre10_tun_negative_control.py
+      - name: Real default 500-entry TUN ring old-drop new-no-drop regression
+        run: bash tools/release/pre10_tun_real_regression.sh
       - name: Build exact baseline and candidate, no connection or queue changes
         run: |
           git worktree add /tmp/a1-baseline "$BASELINE"

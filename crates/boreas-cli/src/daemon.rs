@@ -5023,6 +5023,75 @@ mod linux_daemon {
             assert!(yield_buffered_inbound(fd, tfd, false, Some(true), 32).is_err());
         }
 
+        #[test]
+        #[ignore = "requires CI root in an isolated network namespace"]
+        fn tun_fairness_real_default_ring_old_fails_new_passes() {
+            use std::net::UdpSocket;
+            use std::os::unix::net::UnixStream;
+            use std::process::Command;
+            assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+            assert_eq!(unsafe { libc::geteuid() }, 0);
+            let (device, queue) = LinuxTunDevice::create(TunConfig::default()).unwrap();
+            let name = device.name();
+            let ip = |args: &[&str]| {
+                assert!(Command::new("ip").args(args).status().unwrap().success());
+            };
+            ip(&["addr", "add", "198.18.0.1/30", "dev", name]);
+            ip(&["link", "set", name, "up"]);
+            queue.set_nonblocking(true).unwrap();
+            let capacity: usize = fs::read_to_string(format!("/sys/class/net/{name}/tx_queue_len"))
+                .unwrap().trim().parse().unwrap();
+            assert_eq!(capacity, 500, "test must keep the kernel default TUN ring");
+            let drops = || -> u64 {
+                fs::read_to_string(format!("/sys/class/net/{name}/statistics/tx_dropped"))
+                    .unwrap().trim().parse().unwrap()
+            };
+            let sender = UdpSocket::bind("198.18.0.1:0").unwrap();
+            sender.connect("198.18.0.2:18085").unwrap();
+            let (socket, _peer) = UnixStream::pair().unwrap();
+            let mut scratch = [0; 1501];
+            let drain = |count: usize, scratch: &mut [u8]| {
+                let mut drained = 0;
+                while drained < count && queue.try_read_inspected_into(scratch).unwrap().is_some() {
+                    drained += 1;
+                }
+                drained
+            };
+            // Each complete inbound step can synchronously wake host traffic.
+            // A fixed two-packet arrival per step matches the existing 16:8
+            // service ratio. There are no sleeps, queue changes or fake drops.
+            let mut observed = Vec::new();
+            for old in [true, false] {
+                drain(usize::MAX, &mut scratch);
+                for _ in 0..capacity - 2 * MAX_OUTBOUND_BATCH_PACKETS {
+                    sender.send(&[0; 64]).unwrap();
+                }
+                let before = drops();
+                let mut completed = 0;
+                for _ in 0..32 {
+                    sender.send(&[0; 64]).unwrap();
+                    sender.send(&[0; 64]).unwrap();
+                    completed += 1;
+                    let yield_now = if old {
+                        // Exact original predicate: complete prefetched frames
+                        // bypassed the TUN readiness check for all 32 steps.
+                        false
+                    } else {
+                        yield_buffered_inbound(socket.as_raw_fd(), Some(queue.as_raw_fd()),
+                            false, Some(true), completed).unwrap()
+                    };
+                    if yield_now {
+                        assert_eq!(drain(MAX_OUTBOUND_BATCH_PACKETS, &mut scratch), MAX_OUTBOUND_BATCH_PACKETS);
+                        completed = 0;
+                    }
+                }
+                observed.push(drops() - before);
+            }
+            eprintln!("TUN_DEFAULT_RING old_tx_drops={} new_tx_drops={} txqueuelen={capacity}", observed[0], observed[1]);
+            assert!(observed[0] > 0, "old scheduler must really overflow the kernel ring");
+            assert_eq!(observed[1], 0, "fair scheduler must drain before kernel overflow");
+        }
+
         /// Local discards keep the loop hot but never count as delivery.
         #[test]
         fn local_discards_count_as_progress_without_faking_delivery() {
