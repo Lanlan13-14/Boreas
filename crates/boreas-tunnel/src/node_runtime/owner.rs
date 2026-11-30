@@ -93,6 +93,31 @@ impl Drop for WorkerRegistration {
     }
 }
 
+type WorkerTask = Box<dyn FnOnce(WorkerRegistration) + Send>;
+struct SpawnRequest {
+    run: WorkerTask,
+    cancelled: Arc<AtomicBool>,
+    deadline: Instant,
+    reply: SyncSender<Result<u64, OwnerError>>,
+}
+/// A control worker can submit a bounded owned task; it never receives a TUN
+/// descriptor or reads packets. Queueing is not a route authorization.
+#[derive(Clone)]
+pub struct RuntimeHandle { sender: SyncSender<SpawnRequest> }
+impl RuntimeHandle {
+    pub fn submit(&self, run: impl FnOnce(WorkerRegistration) + Send + 'static, deadline: Instant) -> Result<u64, OwnerError> {
+        let (reply, response) = mpsc::sync_channel(1);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.sender.try_send(SpawnRequest { run: Box::new(run), cancelled: cancelled.clone(), deadline, reply }).map_err(|_| OwnerError::Limit)?;
+        let result = match deadline.checked_duration_since(Instant::now()) {
+            Some(remaining) => response.recv_timeout(remaining).unwrap_or(Err(OwnerError::Closed)),
+            None => Err(OwnerError::Closed),
+        };
+        if result.is_err() { cancelled.store(true, Ordering::Release); }
+        result
+    }
+}
+
 struct Task {
     cancellation: Arc<SocketCancellation>,
     stopped: Arc<AtomicBool>,
@@ -119,6 +144,9 @@ pub struct RuntimeOwner {
     admission: Admission,
     announcements: Receiver<Announcement>,
     sender: SyncSender<Announcement>,
+    spawn_receiver: Receiver<SpawnRequest>,
+    spawn_sender: SyncSender<SpawnRequest>,
+    closed: bool,
     tasks: BTreeMap<u64, Task>,
     next_worker: u64,
     pending: Option<PendingPacket>,
@@ -133,18 +161,22 @@ impl RuntimeOwner {
         tun.set_nonblocking(true).map_err(OwnerError::Tun)?;
         let dispatcher = Dispatcher::new(local, tun.mtu())?;
         let (sender, announcements) = mpsc::sync_channel(MAX_DESTINATIONS);
+        let (spawn_sender, spawn_receiver) = mpsc::sync_channel(MAX_DESTINATIONS);
         Ok(Self {
             tun,
             dispatcher,
             admission,
             announcements,
             sender,
+            spawn_sender, spawn_receiver, closed: false,
             tasks: BTreeMap::new(),
             next_worker: 0,
             pending: None,
             counters: OwnerCounters::default(),
         })
     }
+
+    pub fn handle(&self) -> RuntimeHandle { RuntimeHandle { sender: self.spawn_sender.clone() } }
 
     /// The supplied task must use the shared cancellation observer on every
     /// redirect socket and bounded handshake. Thread count is charged before
@@ -153,6 +185,7 @@ impl RuntimeOwner {
         &mut self,
         run: impl FnOnce(WorkerRegistration) + Send + 'static,
     ) -> Result<u64, OwnerError> {
+        if self.closed { return Err(OwnerError::Closed); }
         self.reap()?;
         if self.tasks.len() >= MAX_DESTINATIONS {
             return Err(OwnerError::Limit);
@@ -211,6 +244,26 @@ impl RuntimeOwner {
         Ok(())
     }
 
+    fn accept_tasks(&mut self) -> Result<(), OwnerError> {
+        for _ in 0..DISPATCH_QUANTUM {
+            let request = match self.spawn_receiver.try_recv() {
+                Ok(request) => request,
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+            };
+            if request.cancelled.load(Ordering::Acquire) || Instant::now() >= request.deadline {
+                let _ = request.reply.try_send(Err(OwnerError::Closed)); continue;
+            }
+            match self.spawn(request.run) {
+                Ok(worker) => {
+                    if request.cancelled.load(Ordering::Acquire) || Instant::now() >= request.deadline
+                        || request.reply.try_send(Ok(worker)).is_err() { self.cancel(worker)?; }
+                }
+                Err(error) => { let _ = request.reply.try_send(Err(error)); }
+            }
+        }
+        Ok(())
+    }
+
     fn admit(&mut self) {
         // Bounded independently from the queue capacity: constantly arriving
         // confirmations do not starve TUN traffic or authority polling.
@@ -258,8 +311,10 @@ impl RuntimeOwner {
     /// A TUN EAGAIN retains the same whole datagram and rechecks its epoch on
     /// the next turn before attempting delivery.
     pub fn tick(&mut self) -> Result<bool, OwnerError> {
+        if self.closed { return Err(OwnerError::Closed); }
         self.dispatcher.drain_wake();
         self.reap()?;
+        self.accept_tasks()?;
         self.admit();
         let mut advanced = false;
         for _ in 0..DISPATCH_QUANTUM {
@@ -365,6 +420,11 @@ impl RuntimeOwner {
     }
 
     pub fn shutdown(&mut self) -> Result<(), OwnerError> {
+        self.closed = true;
+        while let Ok(request) = self.spawn_receiver.try_recv() {
+            request.cancelled.store(true, Ordering::Release);
+            let _ = request.reply.try_send(Err(OwnerError::Closed));
+        }
         // Cancel all first; joining sequentially must not leave other worker
         // sockets live while authority/state resources are being torn down.
         for task in self.tasks.values() {
@@ -390,5 +450,18 @@ impl RuntimeOwner {
 impl Drop for RuntimeOwner {
     fn drop(&mut self) {
         let _ = self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod handle_tests {
+    use super::*;
+    #[test]
+    fn task_handle_expired_request_is_bounded_and_carries_no_tun(){
+        let(sender,receiver)=mpsc::sync_channel(1);let handle=RuntimeHandle{sender};
+        assert!(handle.submit(|_|panic!("expired task ran"),Instant::now()).is_err());
+        assert!(handle.submit(|_|panic!("full queue ran"),Instant::now()+Duration::from_secs(1)).is_err());
+        let request=receiver.try_recv().unwrap();assert!(request.cancelled.load(Ordering::Acquire));
+        drop(receiver);assert!(handle.submit(|_|panic!("closed queue ran"),Instant::now()+Duration::from_secs(1)).is_err());
     }
 }
