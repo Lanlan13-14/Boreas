@@ -6,3 +6,4 @@
 //! on every worker turn. Epoch changes fence and discard, never migrate queues.
 
 pub mod dispatch;
+pub mod worker;
