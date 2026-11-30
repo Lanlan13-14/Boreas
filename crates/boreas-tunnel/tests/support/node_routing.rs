@@ -505,3 +505,39 @@ fn durable_control_catalogue_restores_fork_as_fail_closed_instead_of_old_head() 
     let trust=mesh_trust(&f.roots,&f.policy,now).unwrap().0;
     assert!(AuthorityService::open(f.policy,trust,f.status(1),&path,uid,now,Instant::now()).is_err());
 }
+
+#[test]
+fn authenticated_control_service_commits_remote_originals_before_reply_and_reloads_them() {
+    use boreas_crypto::{Policy,pq_wg::PqWgIdentity};
+    use boreas_proto::{SecurityMode,messages::{PathRole,Suite}};
+    use boreas_tunnel::{Endpoint,LinkClient,LinkServer,PqWgInnerAcceptor,PqWgInnerConnector,
+        resource::{Admission,Limits},session::SessionPolicy,node_runtime::{authority::AuthorityService,
+        control,control_service,control_wire::{Operation,ObjectKind,RawObject},ingress::{IngressOwner,ListenerConfig}}};
+    use std::{os::unix::fs::MetadataExt,sync::{Arc,Mutex}};
+    let f=Fixture::new();let now=utc_now().unwrap();let uid=std::fs::metadata(&f._temp.0).unwrap().uid();
+    let path=f._temp.0.join("directory-network");let trust=mesh_trust(&f.roots,&f.policy,now).unwrap().0;
+    let mut service=AuthorityService::open(f.policy,trust,f.status(1),&path,uid,now,Instant::now()).unwrap();
+    let seeds:Vec<_>=f.nodes[..2].iter().map(|node|RawObject{kind:ObjectKind::Identity,bytes:node.identity.clone()}).collect();
+    service.ingest(&seeds,now,Instant::now()).unwrap();let live=service.identities();
+    let mut d=directory(&f,now);let peers=members(&f,&mut d,now);let local=peers[0].peer_identity();let remote=peers[1].peer_identity();
+    let shared=Arc::new(Mutex::new(service));
+    let server=Arc::new(LinkServer::new(Box::new(PqWgInnerAcceptor::new(PqWgIdentity::from_private_key_pem(&f.node(1).pem.private_key_pem).unwrap(),Policy::production_default(),Arc::new(live.clone())).unwrap())));
+    let admission=Admission::new(Limits{handshakes_global:4,authenticated_global:4,authenticated_per_peer:4,bytes_global:2*1024*1024});
+    let mut owner=IngressOwner::new(live.clone(),admission,4).unwrap();let listener=TcpListener::bind("127.0.0.1:0").unwrap();let address=listener.local_addr().unwrap();
+    owner.add(listener,ListenerConfig{server,outer:None,local,path_role:PathRole::Dir,mtu:1360,handle:control_service::directory_handler(shared.clone())}).unwrap();
+    let key=f.node(2).pem.private_key_pem.clone();let extractor=live.clone();let identity3=f.node(3).identity.clone();
+    let client=thread::spawn(move||{
+        let connector=PqWgInnerConnector::new(PqWgIdentity::from_private_key_pem(&key).unwrap(),Policy::production_default(),Arc::new(extractor)).unwrap();
+        let client=LinkClient::new_direct(Box::new(connector));let socket=TcpStream::connect(address).unwrap();let watch=socket.try_clone().unwrap();
+        let policy=SessionPolicy{local:remote,expected_peer:local,path_role:PathRole::Dir,security_mode:SecurityMode::E2eRequired,suite:Suite::Pq768,mtu_cap:1360,identity_registered:true,allow_pq1024:false,allow_hop_only:false,allowed_peer_roles:vec![local.role]};
+        let mut session=client.connect_preconnected(socket,Endpoint::direct(address).target(),policy,Duration::from_secs(5)).unwrap();
+        control::exchange(&mut session,&watch,Instant::now()+Duration::from_secs(5),Operation::Directory,&[RawObject{kind:ObjectKind::Identity,bytes:identity3}],||true).unwrap()
+    });
+    let deadline=Instant::now()+Duration::from_secs(7);
+    while !client.is_finished(){owner.tick().unwrap();assert!(Instant::now()<deadline);thread::yield_now();}
+    let reply=client.join().unwrap();assert!(reply.iter().any(|o|o.kind==ObjectKind::Identity && o.bytes==f.node(3).identity));
+    assert!(live.capture(peers[2].peer_identity()).is_some());owner.shutdown().unwrap();drop(owner);drop(shared);
+    let trust=mesh_trust(&f.roots,&f.policy,now).unwrap().0;
+    let reloaded=AuthorityService::open(f.policy,trust,f.status(1),&path,uid,utc_now().unwrap(),Instant::now()).unwrap();
+    assert!(reloaded.identities().capture(peers[2].peer_identity()).is_some());
+}

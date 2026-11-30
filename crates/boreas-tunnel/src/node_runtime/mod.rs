@@ -9,6 +9,7 @@ pub mod authority;
 mod catalog;
 pub mod control;
 pub mod control_wire;
+pub mod control_service;
 pub mod dispatch;
 pub mod identity;
 pub mod ingress;
