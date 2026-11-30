@@ -150,6 +150,7 @@ impl Gate<'_> {
             let result = operation();
             drop(stop);
             worker.join().map_err(|_| "daemon: DNS replica authority worker panicked".to_string())??;
+            cancellation.clear();
             self.check()?;
             result
         })

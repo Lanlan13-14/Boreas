@@ -3494,6 +3494,7 @@ mod linux_daemon {
                         .connect_preconnected(tcp, &target, session_policy.clone());
                     let fault = watcher.fault_handle();
                     drop(watcher);
+                    cancellation.clear();
                     if let Some(reason) = fault.get() { return Err(reason.clone()); }
                     let session = result.map_err(|e| {
                             format!("daemon connect: WSS + pq768 hop session rejected: {e}")

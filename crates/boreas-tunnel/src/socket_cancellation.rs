@@ -27,6 +27,13 @@ impl SocketCancellation {
         Ok(())
     }
 
+    /// Retire the handle after the joined handshake watcher has stopped.
+    /// This does not reset a latched cancellation.
+    pub fn clear(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        drop(state.socket.take());
+    }
+
     /// Latch cancellation, including between redirect sockets or during a dial.
     pub fn cancel(&self) {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());

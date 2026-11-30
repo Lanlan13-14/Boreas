@@ -4,7 +4,7 @@ use super::*;
 use boreas_pki::{NetworkRootPin, NodeRole as PkiRole, verify_network_policy,
     provisioning::{CaInitParams, NodeIssueParams, init_ca_dir, issue_node_dir, sign_network_policy_dir}};
 use boreas_proto::objects::MldsaParameterSet;
-use boreas_tunnel::OuterTlsAcceptor;
+use boreas_tunnel::{OpenSslOuterTlsAcceptor, OuterTlsAcceptor};
 use std::{io::{Read, Write}, sync::mpsc};
 
 const NET: [u8; 16] = [91; 16];

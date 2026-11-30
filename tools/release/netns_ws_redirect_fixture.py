@@ -17,6 +17,7 @@ p.add_argument("--backend-port", type=int, default=9443)
 p.add_argument("--material", type=pathlib.Path, required=True)
 p.add_argument("--ready", type=pathlib.Path, required=True)
 p.add_argument("--log", type=pathlib.Path, required=True)
+p.add_argument("--stall-second-tls", action="store_true")
 a = p.parse_args()
 server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 server.minimum_version = ssl.TLSVersion.TLSv1_3
@@ -35,6 +36,15 @@ def record(event):
 def handle(raw):
     try:
         raw.settimeout(15)
+        if a.stall_second_tls and "redirect" in a.log.read_text().splitlines():
+            # Read an actual ClientHello, then wait for caller-owned shutdown.
+            if raw.recv(1):
+                record("second-tls-started")
+                while raw.recv(65536):
+                    pass
+                record("second-tls-cancelled")
+            raw.close()
+            return
         with server.wrap_socket(raw, server_side=True) as front:
             head = bytearray()
             while not head.endswith(b"\r\n\r\n"):
@@ -85,6 +95,7 @@ with socket.socket() as listener:
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     listener.bind((a.address, 8443))
     listener.listen(16)
+    a.log.touch()
     a.ready.touch()
     while True:
         raw, _ = listener.accept()
