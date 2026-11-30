@@ -40,7 +40,7 @@ def conditions(names):
 
 
 def setup(names, work, output):
-    if os.environ["BOREAS_NETNS_TRANSPORT"] != "wss":
+    if os.environ["BOREAS_NETNS_TRANSPORT"] != "cdn-wss":
         return
     core, _ = names
     # Both endpoints have no default route. The front end has a distinct

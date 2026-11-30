@@ -6,6 +6,11 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      candidate_sha:
+        description: 'Optional exact 40-hex integrated candidate (manual validation only; PR/push always test their own SHA)'
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -38,7 +43,23 @@ jobs:
       CARGO_TERM_COLOR: never
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # repository stable snapshot
+      - name: Validate optional exact candidate
+        id: candidate
+        env:
+          REQUESTED_SHA: ${{ inputs.candidate_sha }}
+        run: |
+          python3 -c 'import os,re; s=os.environ["REQUESTED_SHA"]; assert not s or re.fullmatch("[0-9a-f]{40}",s), "candidate_sha must be exact 40-hex"'
+          if test -n "$REQUESTED_SHA"; then
+            echo "sha=$REQUESTED_SHA" >> "$GITHUB_OUTPUT"
+          else
+            echo "sha=${{ github.sha }}" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ steps.candidate.outputs.sha }}
+          path: candidate
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable snapshot
       - name: Install focused build and isolated fixture tools
         run: |
           sudo apt-get update
@@ -46,6 +67,8 @@ jobs:
             ca-certificates pkg-config binutils iproute2 iputils-ping nginx ethtool ripgrep
           sudo modprobe tun
       - name: Build exact candidate with reviewed static OpenSSL (once)
+        env:
+          BOREAS_PERFGATE_SOURCE_ROOT: ${{ github.workspace }}/candidate
         run: bash tools/release/pre10_perf_build.sh "$RUNNER_TEMP/pre10-build"
       - name: Run alternating three-repetition full-duplex business matrix
         env:
@@ -53,9 +76,10 @@ jobs:
           OPENSSL_CONF: ${{ runner.temp }}/pre10-build/openssl/ssl/openssl.cnf
         run: |
           set -euo pipefail
-          SHA="$(git rev-parse HEAD)"
+          SHA="$(git -C candidate rev-parse HEAD)"
           BINARY_SHA="$(python3 -c 'import json,os; print(json.load(open(os.environ["RUNNER_TEMP"]+"/pre10-build/manifest.json"))["binary_sha256"])')"
           sudo --preserve-env=BOREAS_OPENSSL_BIN,OPENSSL_CONF python3 tools/release/pre10_perf_gate.py \
+            --source-root "$PWD/candidate" \
             --binary "$RUNNER_TEMP/pre10-build/boreas" --binary-sha256 "$BINARY_SHA" \
             --expected-sha "$SHA" --build-manifest "$RUNNER_TEMP/pre10-build/manifest.json" \
             --output "$RUNNER_TEMP/pre10-results"
