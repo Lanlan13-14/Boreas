@@ -1,7 +1,7 @@
 //! Private append-only catalogue of verified directory originals. It is a
 //! replay/evidence input, never authorization: restore re-verifies every entry
 //! and current consumers still enforce present-time identity/status bounds.
-use std::{collections::BTreeSet, fs::{self, File, OpenOptions}, io::{self, Read, Write},
+use std::{collections::BTreeSet, fs::{self, File, OpenOptions}, io::{self, Read, Write, Seek, SeekFrom},
     os::unix::fs::{MetadataExt, OpenOptionsExt, FileExt}, path::{Component, Path, PathBuf}};
 use super::control_wire::{ObjectKind, RawObject, MAX_OBJECT_BYTES};
 
@@ -53,6 +53,7 @@ impl Catalog {
         let mut header=MAGIC.to_vec();header.extend_from_slice(&net);header.extend_from_slice(&root);
         if !existed{file.write_all(&header)?;file.sync_all()?;File::open(path.parent().ok_or_else(invalid)?)?.sync_all()?;}
         if marker==0{let mut marker_file=&lock;marker_file.write_all(b"1")?;lock.sync_all()?;File::open(path.parent().ok_or_else(invalid)?)?.sync_all()?;}
+        file.seek(SeekFrom::Start(0))?;
         let mut raw=Vec::new();(&file).take((MAX_BYTES+1)as u64).read_to_end(&mut raw)?;
         if raw.len()>MAX_BYTES || !raw.starts_with(&header){return Err(invalid());}
         let mut cursor=&raw[HEADER..];let mut known=BTreeSet::new();let mut records=Vec::new();
