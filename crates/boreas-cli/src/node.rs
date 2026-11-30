@@ -7,7 +7,8 @@
 //! The default binary reports that it has no TLS backend and exits without
 //! opening a socket. The `openssl-inner-tls` feature links the reviewed
 //! OpenSSL pq768 backend, verifies dual-signed NodeIdentity objects, and
-//! runs exactly one outer TLS 1.3 session plus one hop inner TLS session.
+//! runs one authenticated TLS-less PQ hop channel over Direct TCP by default.
+//! Outer TLS 1.3/WebSocket is restricted to explicit `cdn-wss` ingress/origin.
 //! That is not multi-core topology, not E2E relay, not a production daemon,
 //! and not a passed gate.
 
@@ -106,6 +107,10 @@ pub(crate) fn outer_acceptor(
     dir: &Path,
     transport: OuterTransport,
 ) -> Result<Option<boreas_tunnel::OpenSslOuterTlsAcceptor>, String> {
+    if transport == OuterTransport::Direct {
+        // Unrelated TLS files cannot select, initialize or gate Direct TCP.
+        return Ok(None);
+    }
     let cert = dir.join("outer.pem");
     let key = dir.join("outer.key");
     let present = (material_present(&cert)?, material_present(&key)?);
@@ -656,13 +661,13 @@ mod tests {
         assert!(outer_acceptor(&dir, OuterTransport::Direct).unwrap().is_none());
         fs::write(dir.join("outer.pem"), b"invalid").unwrap();
         assert!(outer_acceptor(&dir, OuterTransport::Wss).is_err());
-        assert!(outer_acceptor(&dir, OuterTransport::Direct).is_err());
+        assert!(outer_acceptor(&dir, OuterTransport::Direct).unwrap().is_none());
         fs::write(dir.join("outer.key"), b"invalid").unwrap();
         assert!(outer_acceptor(&dir, OuterTransport::Wss).is_err());
         assert!(outer_acceptor(&dir, OuterTransport::Direct).unwrap().is_none());
         fs::remove_file(dir.join("outer.pem")).unwrap();
         assert!(outer_acceptor(&dir, OuterTransport::Wss).is_err());
-        assert!(outer_acceptor(&dir, OuterTransport::Direct).is_err());
+        assert!(outer_acceptor(&dir, OuterTransport::Direct).unwrap().is_none());
         fs::write(dir.join("outer-ca.pem"), b"invalid").unwrap();
         assert!(outer_connector(&dir).is_err());
         fs::remove_file(dir.join("outer-ca.pem")).unwrap();
