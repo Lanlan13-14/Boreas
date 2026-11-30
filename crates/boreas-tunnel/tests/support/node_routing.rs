@@ -541,3 +541,37 @@ fn authenticated_control_service_commits_remote_originals_before_reply_and_reloa
     let reloaded=AuthorityService::open(f.policy,trust,f.status(1),&path,uid,utc_now().unwrap(),Instant::now()).unwrap();
     assert!(reloaded.identities().capture(peers[2].peer_identity()).is_some());
 }
+
+#[test]
+fn periodic_directory_owner_exchanges_originals_without_blocking_packet_owner() {
+    use boreas_crypto::{Policy,pq_wg::PqWgIdentity};
+    use boreas_proto::messages::PathRole;
+    use boreas_tunnel::{Endpoint,LinkServer,PqWgInnerAcceptor,PqWgInnerConnector,node_runtime::{authority::AuthorityService,control_service,
+        control_wire::{ObjectKind,RawObject},directory_sync::{DirectorySync,SyncTarget},ingress::{IngressOwner,ListenerConfig}},resource::{Admission,Limits}};
+    use std::{os::unix::fs::MetadataExt,sync::{Arc,Mutex}};
+    let f=Fixture::new();let now=utc_now().unwrap();let uid=std::fs::metadata(&f._temp.0).unwrap().uid();
+    let mut d=directory(&f,now);let peers=members(&f,&mut d,now);
+    let mut services=Vec::new();let mut lives=Vec::new();
+    for core in 1..=2 {
+        let trust=mesh_trust(&f.roots,&f.policy,now).unwrap().0;
+        let mut service=AuthorityService::open(f.policy,trust,f.status(core),&f._temp.0.join(format!("sync-dir-{core}")),uid,now,Instant::now()).unwrap();
+        let range=if core==1{vec![1,2,3]}else{vec![1,2,4]};
+        let raw:Vec<_>=range.into_iter().map(|id|RawObject{kind:ObjectKind::Identity,bytes:f.node(id).identity.clone()}).collect();
+        service.ingest(&raw,now,Instant::now()).unwrap();lives.push(service.identities());services.push(Arc::new(Mutex::new(service)));
+    }
+    let admission=Admission::new(Limits{handshakes_global:8,authenticated_global:8,authenticated_per_peer:4,bytes_global:8*1024*1024});
+    let server=Arc::new(LinkServer::new(Box::new(PqWgInnerAcceptor::new(PqWgIdentity::from_private_key_pem(&f.node(2).pem.private_key_pem).unwrap(),Policy::production_default(),Arc::new(lives[1].clone())).unwrap())));
+    let listener=TcpListener::bind("127.0.0.1:0").unwrap();let address=listener.local_addr().unwrap();
+    let mut ingress=IngressOwner::new(lives[1].clone(),admission.clone(),4).unwrap();
+    ingress.add(listener,ListenerConfig{server,outer:None,local:peers[1].peer_identity(),path_role:PathRole::Dir,mtu:1360,handle:control_service::directory_handler(services[1].clone())}).unwrap();
+    let key=f.node(1).pem.private_key_pem.clone();let identities=lives[0].clone();
+    let inner=Arc::new(move||Ok(Box::new(PqWgInnerConnector::new(PqWgIdentity::from_private_key_pem(&key).unwrap(),Policy::production_default(),Arc::new(identities.clone()))?)as Box<dyn boreas_tunnel::InnerTlsConnector>));
+    let outer=Arc::new(||->Result<Box<dyn boreas_tunnel::OuterTlsConnector>,TunnelError>{panic!("Direct periodic sync must not create outer TLS")});
+    let mut sync=DirectorySync::new(services[0].clone(),peers[0].peer_identity(),admission.clone(),inner,outer).unwrap();
+    sync.add(SyncTarget{peer:peers[1].peer_identity(),endpoint:Endpoint::direct(address)}).unwrap();
+    let deadline=Instant::now()+Duration::from_secs(7);
+    while sync.counters().succeeded==0 {let turn=Instant::now();sync.tick().unwrap();ingress.tick().unwrap();assert!(turn.elapsed()<Duration::from_millis(500));assert!(Instant::now()<deadline);thread::yield_now();}
+    assert!(lives[0].capture(peers[3].peer_identity()).is_some());assert!(lives[1].capture(peers[2].peer_identity()).is_some());
+    sync.shutdown().unwrap();ingress.shutdown().unwrap();
+    let counts=admission.snapshot().unwrap();assert_eq!(counts.handshakes,0);assert_eq!(counts.authenticated,0);assert_eq!(counts.bytes,0);
+}

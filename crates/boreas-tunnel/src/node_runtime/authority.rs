@@ -95,16 +95,17 @@ impl AuthorityService {
                     let outcome=self.directory.verify_and_apply(&object.bytes,utc);
                     match outcome {
                         IngestOutcome::Verified(ApplyOutcome::Applied|ApplyOutcome::Duplicate|ApplyOutcome::Stale)=>{
-                            if let Err(error)=self.catalog.record_verified(object,utc){self.failed=true;self.identities.clear();return Err(AuthorityError::Io(error));}
+                            if let Err(error)=self.catalog.record_verified(object,utc){self.failed=true;self.identities.clear();let _=self.catalog.block();return Err(AuthorityError::Io(error));}
                             accepted+=1;
                         }
                         IngestOutcome::Equivocated|IngestOutcome::Verified(ApplyOutcome::Equivocated|ApplyOutcome::Poisoned)=>{
                             self.failed=true;self.identities.clear();
                             // Preserve conflicting authenticated originals;
                             // restart sees the same fork and remains closed.
-                            self.catalog.record_verified(object,utc)?;
+                            if let Err(error)=self.catalog.record_verified(object,utc){let _=self.catalog.block();return Err(AuthorityError::Io(error));}
                             return Err(AuthorityError::Conflict);
                         }
+                        IngestOutcome::Refused(_)=>{self.failed=true;self.identities.clear();self.catalog.block()?;return Err(AuthorityError::Capacity);}
                         _=>return Err(AuthorityError::Object),
                     }
                 }

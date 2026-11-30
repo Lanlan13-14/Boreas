@@ -37,6 +37,14 @@ impl SocketCancellation {
         Ok(())
     }
 
+    /// Borrow an owned clone of the actual latest transport after all redirects.
+    /// A latched cancellation cannot hand a new caller a usable socket.
+    pub fn latest(&self) -> io::Result<Option<TcpStream>> {
+        let state = self.state.lock().map_err(|_| io::Error::other("socket cancellation poisoned"))?;
+        if state.cancelled { return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "connection attempt cancelled")); }
+        state.socket.as_ref().map(TcpStream::try_clone).transpose()
+    }
+
     /// Retire the handle after the joined handshake watcher has stopped.
     /// This does not reset a latched cancellation.
     pub fn clear(&self) {
