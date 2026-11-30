@@ -1,0 +1,350 @@
+{
+  "run": "https://github.com/Lanlan13-14/Boreas/actions/runs/46448324557",
+  "scope": "Pre-A1-fairness baseline, same runner full duplex, isolated nginx CDN-facing WSS, NOT public CDN",
+  "manifest": {
+    "binary_sha256": "990d276ae44fbdd3f6f291ee04b0ffc8166f0c69f652f4a69f56449eda1a13c5",
+    "cargo_locked": true,
+    "crypto_features": "openssl-inner-tls",
+    "evidence_sha256": {
+      "openssl-build.txt": "fa47966a2f53e821dd041543d058343145e33d4b5a2bb3c520ced9742c8a730a",
+      "openssl-runtime.txt": "b0d4396a284a5de3df4bb91d8b09bb5d74687f10dad4953972dd13855d80f1c8"
+    },
+    "openssl_archive_sha256": "21a34f1e90d7accefefb9ad23b0e15a83a7d5504ffb53142f9193ecb44364340",
+    "openssl_commit": "a7e57082ccb27330a42f5f116a4e125b13bdcfef",
+    "openssl_options": [
+      "no-quic",
+      "no-cms",
+      "no-siv",
+      "no-shared",
+      "no-tests"
+    ],
+    "openssl_verified": true,
+    "openssl_version": "4.1.1-dev",
+    "source_sha": "489e0407c5501a649945906a28c5aaac6a36b030"
+  },
+  "host": {
+    "affinity": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "application_write_bytes": 65536,
+    "artificial_delay_ms": 0,
+    "bidirectional_rates_are_never_summed": true,
+    "cgroup": {
+      "cpu.stat": "usage_usec 364623000\nuser_usec 304334000\nsystem_usec 60289000\nnice_usec 2596000\ncore_sched.force_idle_usec 0\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\nnr_bursts 0\nburst_usec 0",
+      "cpuset.cpus.effective": "0-3"
+    },
+    "cpu_models": [
+      "AMD EPYC 9V74 80-Core Processor"
+    ],
+    "crypto_disabled": false,
+    "kernel": "Linux runnervm0j63q 7.0.0-1020-azure #21~24.04.2-Ubuntu SMP PREEMPT Tue Nov 10 01:36:36 UTC 2026 x86_64 x86_64 x86_64 GNU/Linux",
+    "logical_cpus": 4,
+    "lscpu": "{\n   \"lscpu\": [\n      {\n         \"field\": \"Architecture:\",\n         \"data\": \"x86_64\"\n      },{\n         \"field\": \"CPU op-mode(s):\",\n         \"data\": \"32-bit, 64-bit\"\n      },{\n         \"field\": \"Address sizes:\",\n         \"data\": \"48 bits physical, 48 bits virtual\"\n      },{\n         \"field\": \"Byte Order:\",\n         \"data\": \"Little Endian\"\n      },{\n         \"field\": \"CPU(s):\",\n         \"data\": \"4\"\n      },{\n         \"field\": \"On-line CPU(s) list:\",\n         \"data\": \"0-3\"\n      },{\n         \"field\": \"Vendor ID:\",\n         \"data\": \"AuthenticAMD\"\n      },{\n         \"field\": \"BIOS Vendor ID:\",\n         \"data\": \"Advanced Micro Devices, Inc.\"\n      },{\n         \"field\": \"Model name:\",\n         \"data\": \"AMD EPYC 9V74 80-Core Processor\"\n      },{\n         \"field\": \"BIOS Model name:\",\n         \"data\": \"AMD EPYC 9V74 80-Core Processor                 None CPU @ 2.6GHz\"\n      },{\n         \"field\": \"BIOS CPU family:\",\n         \"data\": \"107\"\n      },{\n         \"field\": \"CPU family:\",\n         \"data\": \"25\"\n      },{\n         \"field\": \"Model:\",\n         \"data\": \"17\"\n      },{\n         \"field\": \"Thread(s) per core:\",\n         \"data\": \"2\"\n      },{\n         \"field\": \"Core(s) per socket:\",\n         \"data\": \"2\"\n      },{\n         \"field\": \"Socket(s):\",\n         \"data\": \"1\"\n      },{\n         \"field\": \"Stepping:\",\n         \"data\": \"1\"\n      },{\n         \"field\": \"BogoMIPS:\",\n         \"data\": \"5192.28\"\n      },{\n         \"field\": \"Flags:\",\n         \"data\": \"fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ht syscall nx mmxext fxsr_opt pdpe1gb rdtscp lm constant_tsc rep_good nopl xtopology tsc_reliable nonstop_tsc cpuid extd_apicid aperfmperf tsc_known_freq pni pclmulqdq ssse3 fma cx16 pcid sse4_1 sse4_2 movbe popcnt aes xsave avx f16c rdrand hypervisor lahf_lm cmp_legacy svm cr8_legacy abm sse4a misalignsse 3dnowprefetch osvw topoext vmmcall fsgsbase bmi1 avx2 smep bmi2 erms invpcid avx512f avx512dq rdseed adx smap avx512ifma clflushopt clwb avx512cd sha_ni avx512bw avx512vl xsaveopt xsavec xgetbv1 xsaves user_shstk avx512_bf16 clzero xsaveerptr rdpru arat npt nrip_save tsc_scale vmcb_clean flushbyasid decodeassists pausefilter pfthreshold v_vmsave_vmload avx512vbmi umip avx512_vbmi2 gfni vaes vpclmulqdq avx512_vnni avx512_bitalg avx512_vpopcntdq rdpid fsrm\"\n      },{\n         \"field\": \"Virtualization:\",\n         \"data\": \"AMD-V\"\n      },{\n         \"field\": \"Hypervisor vendor:\",\n         \"data\": \"Microsoft\"\n      },{\n         \"field\": \"Virtualization type:\",\n         \"data\": \"full\"\n      },{\n         \"field\": \"L1d cache:\",\n         \"data\": \"64 KiB (2 instances)\"\n      },{\n         \"field\": \"L1i cache:\",\n         \"data\": \"64 KiB (2 instances)\"\n      },{\n         \"field\": \"L2 cache:\",\n         \"data\": \"2 MiB (2 instances)\"\n      },{\n         \"field\": \"L3 cache:\",\n         \"data\": \"32 MiB (1 instance)\"\n      },{\n         \"field\": \"NUMA node(s):\",\n         \"data\": \"1\"\n      },{\n         \"field\": \"NUMA node0 CPU(s):\",\n         \"data\": \"0-3\"\n      },{\n         \"field\": \"Vulnerability Gather data sampling:\",\n         \"data\": \"Not affected\"\n      },{\n         \"field\": \"Vulnerability Ghostwrite:\",\n         \"data\": \"Not affected\"\n      },{\n         \"field\": \"Vulnerability Indirect target selection:\",\n         \"data\": \"Not affected\"\n      },{\n         \"field\": \"Vulnerability Itlb multihit:\",\n         \"data\": \"Not affected\"\n      },{\n         \"field\": \"Vulnerability L1tf:\",\n         \"data\": \"Not affected\"\n      },{\n         \"field\": \"Vulnerability Mds:\",\n         \"data\": \"Not affected\"\n      },{\n         \"field\": \"Vulnerability Meltdown:\",\n         \"data\": \"Not affected\"\n      },{\n         \"field\": \"Vulnerability Mmio stale data:\",\n         \"data\": \"Not affected\"\n      },{\n         \"field\": \"Vulnerability Old microcode:\",\n         \"data\": \"Not affected\"\n      },{\n         \"field\": \"Vulnerability Reg file data sampling:\",\n         \"data\": \"Not affected\"\n      },{\n         \"field\": \"Vulnerability Retbleed:\",\n         \"data\": \"Not affected\"\n      },{\n         \"field\": \"Vulnerability Spec rstack overflow:\",\n         \"data\": \"Vulnerable: Safe RET, no microcode\"\n      },{\n         \"field\": \"Vulnerability Spec store bypass:\",\n         \"data\": \"Vulnerable\"\n      },{\n         \"field\": \"Vulnerability Spectre v1:\",\n         \"data\": \"Mitigation; usercopy/swapgs barriers and __user pointer sanitization\"\n      },{\n         \"field\": \"Vulnerability Spectre v2:\",\n         \"data\": \"Mitigation; Retpolines; STIBP disabled; RSB filling; PBRSB-eIBRS Not affected; BHI Not affected\"\n      },{\n         \"field\": \"Vulnerability Srbds:\",\n         \"data\": \"Not affected\"\n      },{\n         \"field\": \"Vulnerability Tsa:\",\n         \"data\": \"Vulnerable: No microcode\"\n      },{\n         \"field\": \"Vulnerability Tsx async abort:\",\n         \"data\": \"Not affected\"\n      },{\n         \"field\": \"Vulnerability Vmscape:\",\n         \"data\": \"Not affected\"\n      }\n   ]\n}",
+    "nginx_version": "nginx version: nginx/1.24.0 (Ubuntu)\nbuilt with OpenSSL 3.0.13 30 Jan 2024\nTLS SNI support enabled\nconfigure arguments: --with-cc-opt='-g -O2 -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer -ffile-prefix-map=/build/nginx-Yge79N/nginx-1.24.0=. -flto=auto -ffat-lto-objects -fstack-protector-strong -fstack-clash-protection -Wformat -Werror=format-security -fcf-protection -fdebug-prefix-map=/build/nginx-Yge79N/nginx-1.24.0=/usr/src/nginx-1.24.0-2ubuntu7.21 -fPIC -Wdate-time -D_FORTIFY_SOURCE=3' --with-ld-opt='-Wl,-Bsymbolic-functions -flto=auto -ffat-lto-objects -Wl,-z,relro -Wl,-z,now -fPIC' --prefix=/usr/share/nginx --conf-path=/etc/nginx/nginx.conf --http-log-path=/var/log/nginx/access.log --error-log-path=stderr --lock-path=/var/lock/nginx.lock --pid-path=/run/nginx.pid --modules-path=/usr/lib/nginx/modules --http-client-body-temp-path=/var/lib/nginx/body --http-fastcgi-temp-path=/var/lib/nginx/fastcgi --http-proxy-temp-path=/var/lib/nginx/proxy --http-scgi-temp-path=/var/lib/nginx/scgi --http-uwsgi-temp-path=/var/lib/nginx/uwsgi --with-compat --with-debug --with-pcre-jit --with-http_ssl_module --with-http_stub_status_module --with-http_realip_module --with-http_auth_request_module --with-http_v2_module --with-http_dav_module --with-http_slice_module --with-threads --with-http_addition_module --with-http_flv_module --with-http_gunzip_module --with-http_gzip_static_module --with-http_mp4_module --with-http_random_index_module --with-http_secure_link_module --with-http_sub_module --with-mail_ssl_module --with-stream_ssl_module --with-stream_ssl_preread_module --with-stream_realip_module --with-http_geoip_module=dynamic --with-http_image_filter_module=dynamic --with-http_perl_module=dynamic --with-http_xslt_module=dynamic --with-mail=dynamic --with-stream=dynamic --with-stream_geoip_module=dynamic\n",
+    "physical_link_measurement": false,
+    "queue_changes": false,
+    "topology": "same-kernel-two-daemons-full-duplex-veth-not-physical-link"
+  },
+  "summary": {
+    "binary_sha256": "990d276ae44fbdd3f6f291ee04b0ffc8166f0c69f652f4a69f56449eda1a13c5",
+    "cells": [
+      {
+        "application_streams": 1,
+        "direction": "core-to-edge",
+        "gso": 0,
+        "iqr": 33.046485128397535,
+        "maximum": 1160.3105989434298,
+        "median": 1139.592309693318,
+        "minimum": 1094.2176286866347,
+        "passed": true,
+        "q1": 1116.9049691899763,
+        "q3": 1149.9514543183739,
+        "samples": [
+          1160.3105989434298,
+          1094.2176286866347,
+          1139.592309693318
+        ],
+        "transport": "direct"
+      },
+      {
+        "application_streams": 1,
+        "direction": "edge-to-core",
+        "gso": 0,
+        "iqr": 17.940222868632645,
+        "maximum": 1173.5699187618666,
+        "median": 1138.1924431096973,
+        "minimum": 1137.6894730246013,
+        "passed": true,
+        "q1": 1137.9409580671493,
+        "q3": 1155.881180935782,
+        "samples": [
+          1138.1924431096973,
+          1173.5699187618666,
+          1137.6894730246013
+        ],
+        "transport": "direct"
+      },
+      {
+        "application_streams": 4,
+        "direction": "core-to-edge",
+        "gso": 0,
+        "iqr": 27.68884363482539,
+        "maximum": 1157.399549140917,
+        "median": 1138.2748654896257,
+        "minimum": 1102.0218618712665,
+        "passed": true,
+        "q1": 1120.148363680446,
+        "q3": 1147.8372073152714,
+        "samples": [
+          1102.0218618712665,
+          1138.2748654896257,
+          1157.399549140917
+        ],
+        "transport": "direct"
+      },
+      {
+        "application_streams": 4,
+        "direction": "edge-to-core",
+        "gso": 0,
+        "iqr": 13.62149507551203,
+        "maximum": 1168.6707194125145,
+        "median": 1165.2895395450341,
+        "minimum": 1141.4277292614904,
+        "passed": true,
+        "q1": 1153.3586344032624,
+        "q3": 1166.9801294787744,
+        "samples": [
+          1168.6707194125145,
+          1141.4277292614904,
+          1165.2895395450341
+        ],
+        "transport": "direct"
+      },
+      {
+        "application_streams": 1,
+        "direction": "core-to-edge",
+        "gso": 1,
+        "iqr": 23.43206990228282,
+        "maximum": 1284.427974288178,
+        "median": 1266.4988008019066,
+        "minimum": 1237.563834483612,
+        "passed": true,
+        "q1": 1252.0313176427594,
+        "q3": 1275.4633875450422,
+        "samples": [
+          1284.427974288178,
+          1237.563834483612,
+          1266.4988008019066
+        ],
+        "transport": "direct"
+      },
+      {
+        "application_streams": 1,
+        "direction": "edge-to-core",
+        "gso": 1,
+        "iqr": 36.891687918840944,
+        "maximum": 1269.688671684793,
+        "median": 1211.888225482038,
+        "minimum": 1195.9052958471116,
+        "passed": true,
+        "q1": 1203.8967606645747,
+        "q3": 1240.7884485834156,
+        "samples": [
+          1195.9052958471116,
+          1211.888225482038,
+          1269.688671684793
+        ],
+        "transport": "direct"
+      },
+      {
+        "application_streams": 4,
+        "direction": "core-to-edge",
+        "gso": 1,
+        "iqr": 104.49906310796996,
+        "maximum": 1295.4478736654207,
+        "median": 1157.8304222912896,
+        "minimum": 1086.4497474494806,
+        "passed": true,
+        "q1": 1122.1400848703852,
+        "q3": 1226.6391479783551,
+        "samples": [
+          1157.8304222912896,
+          1295.4478736654207,
+          1086.4497474494806
+        ],
+        "transport": "direct"
+      },
+      {
+        "application_streams": 4,
+        "direction": "edge-to-core",
+        "gso": 1,
+        "iqr": 9.978856280893751,
+        "maximum": 1269.621918030059,
+        "median": 1256.9727558429465,
+        "minimum": 1249.6642054682713,
+        "passed": true,
+        "q1": 1253.318480655609,
+        "q3": 1263.2973369365027,
+        "samples": [
+          1256.9727558429465,
+          1249.6642054682713,
+          1269.621918030059
+        ],
+        "transport": "direct"
+      },
+      {
+        "application_streams": 1,
+        "direction": "core-to-edge",
+        "gso": 0,
+        "iqr": 71.09098502974393,
+        "maximum": 807.6120694366329,
+        "median": 690.7416387338715,
+        "minimum": 665.4300993771451,
+        "passed": true,
+        "q1": 678.0858690555083,
+        "q3": 749.1768540852522,
+        "samples": [
+          690.7416387338715,
+          665.4300993771451,
+          807.6120694366329
+        ],
+        "transport": "wss-cdn-facing-isolated"
+      },
+      {
+        "application_streams": 1,
+        "direction": "edge-to-core",
+        "gso": 0,
+        "iqr": 82.27371540022216,
+        "maximum": 806.9552711072879,
+        "median": 797.5504570573341,
+        "minimum": 642.4078403068435,
+        "passed": true,
+        "q1": 719.9791486820889,
+        "q3": 802.252864082311,
+        "samples": [
+          806.9552711072879,
+          797.5504570573341,
+          642.4078403068435
+        ],
+        "transport": "wss-cdn-facing-isolated"
+      },
+      {
+        "application_streams": 4,
+        "direction": "core-to-edge",
+        "gso": 0,
+        "iqr": 51.18243161720227,
+        "maximum": 770.5010511056814,
+        "median": 751.4224192824307,
+        "minimum": 668.1361878712768,
+        "passed": true,
+        "q1": 709.7793035768537,
+        "q3": 760.961735194056,
+        "samples": [
+          751.4224192824307,
+          770.5010511056814,
+          668.1361878712768
+        ],
+        "transport": "wss-cdn-facing-isolated"
+      },
+      {
+        "application_streams": 4,
+        "direction": "edge-to-core",
+        "gso": 0,
+        "iqr": 22.61858716879715,
+        "maximum": 787.425892392881,
+        "median": 744.2322282080098,
+        "minimum": 742.1887180552869,
+        "passed": true,
+        "q1": 743.2104731316483,
+        "q3": 765.8290603004455,
+        "samples": [
+          744.2322282080098,
+          742.1887180552869,
+          787.425892392881
+        ],
+        "transport": "wss-cdn-facing-isolated"
+      },
+      {
+        "application_streams": 1,
+        "direction": "core-to-edge",
+        "gso": 1,
+        "iqr": 15.309226635601476,
+        "maximum": 814.6805126322885,
+        "median": 806.2460535500314,
+        "minimum": 784.0620593610856,
+        "passed": true,
+        "q1": 795.1540564555585,
+        "q3": 810.46328309116,
+        "samples": [
+          814.6805126322885,
+          806.2460535500314,
+          784.0620593610856
+        ],
+        "transport": "wss-cdn-facing-isolated"
+      },
+      {
+        "application_streams": 1,
+        "direction": "edge-to-core",
+        "gso": 1,
+        "iqr": 39.081281132593176,
+        "maximum": 827.913085903511,
+        "median": 771.2919664122084,
+        "minimum": 749.7505236383247,
+        "passed": true,
+        "q1": 760.5212450252666,
+        "q3": 799.6025261578598,
+        "samples": [
+          749.7505236383247,
+          771.2919664122084,
+          827.913085903511
+        ],
+        "transport": "wss-cdn-facing-isolated"
+      },
+      {
+        "application_streams": 4,
+        "direction": "core-to-edge",
+        "gso": 1,
+        "iqr": 28.934772249362254,
+        "maximum": 856.0730559492607,
+        "median": 800.4014004419696,
+        "minimum": 798.2035114505363,
+        "passed": true,
+        "q1": 799.302455946253,
+        "q3": 828.2372281956152,
+        "samples": [
+          800.4014004419696,
+          856.0730559492607,
+          798.2035114505363
+        ],
+        "transport": "wss-cdn-facing-isolated"
+      },
+      {
+        "application_streams": 4,
+        "direction": "edge-to-core",
+        "gso": 1,
+        "iqr": 66.74684865984614,
+        "maximum": 817.3420794903035,
+        "median": 789.6903377183189,
+        "minimum": 683.8483821706112,
+        "passed": true,
+        "q1": 736.7693599444651,
+        "q3": 803.5162086043113,
+        "samples": [
+          789.6903377183189,
+          683.8483821706112,
+          817.3420794903035
+        ],
+        "transport": "wss-cdn-facing-isolated"
+      }
+    ],
+    "floor_mbps": 500,
+    "passed": true,
+    "quantiles": "statistics.quantiles(n=4,method=inclusive)",
+    "repetitions": 3,
+    "schema": 1,
+    "source_sha": "489e0407c5501a649945906a28c5aaac6a36b030"
+  }
+}

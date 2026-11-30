@@ -11,7 +11,7 @@ use std::{
 use boreas_tun::linux::{LinuxTunError, LinuxTunQueue};
 
 use crate::{
-    OpenSslOuterTlsAcceptor, OpenSslOuterTlsConnector, TunnelError,
+    Ingress, OpenSslOuterTlsConnector, TunnelError,
     e2e::E2eCircuit,
     mesh_probe::{Error, MeshProbe},
     mesh_relay::EndpointIo,
@@ -105,7 +105,7 @@ impl VerifiedGraph<'_> {
         probe: &mut MeshProbe<'_>,
         path: &[u8],
         incoming: TcpStream,
-        outer: &OpenSslOuterTlsAcceptor,
+        outer: Ingress<'_>,
         endpoint: (&Admission, &LinuxTunQueue),
         confirmed: impl FnOnce([u8; 16]),
     ) -> Result<PacketEpoch, Error> {
@@ -143,7 +143,7 @@ impl VerifiedGraph<'_> {
         probe: &mut MeshProbe<'_>,
         pair: &RoutedPair<'_>,
         incoming: TcpStream,
-        outer: &OpenSslOuterTlsAcceptor,
+        outer: Ingress<'_>,
         endpoint: (&Admission, &LinuxTunQueue),
         confirmed: impl FnOnce(&[u8], [u8; 16]),
     ) -> Result<PacketEpoch, Error> {
@@ -235,11 +235,27 @@ fn epoch(
                 .authorize_inbound(packet)
                 .map_err(|_| TunnelError::Unsupported("mesh inbound VIP or IP rejected"))?;
             (io.check)()?;
-            match tun.write_packet(packet) {
-                Ok(()) => stats.rx = stats.rx.saturating_add(1),
-                Err(LinuxTunError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => (),
-                Err(_) => return Err(TunnelError::Unsupported("mesh TUN write failed")),
-            }
+            deliver_authorized_packet(
+                packet,
+                || tun.write_packet(packet),
+                || {
+                    if Instant::now() >= io.deadline { return Err(TunnelError::Timeout); }
+                    let mut fd = libc::pollfd { fd: tun.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
+                    let timeout = io.deadline.saturating_duration_since(Instant::now())
+                        .min(POLL_INTERVAL).as_millis() as i32;
+                    // SAFETY: the borrowed TUN queue owns fd for this entire call.
+                    let result = unsafe { libc::poll(&mut fd, 1, timeout) };
+                    if result < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                        return Err(TunnelError::Unsupported("mesh TUN write poll failed"));
+                    }
+                    if fd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                        return Err(TunnelError::Unsupported("mesh TUN write unavailable"));
+                    }
+                    Ok(())
+                },
+                || (io.check)(),
+            )?;
+            stats.rx = stats.rx.saturating_add(1);
         }
         if tun_ready && (!initiator || Instant::now() < rotate) {
             let packet = match tun.try_read_packet_into(&mut outgoing) {
@@ -256,6 +272,35 @@ fn epoch(
         }
     }
     Err(TunnelError::Timeout)
+}
+
+/// Retain the exact already-authorized datagram across EAGAIN. Never resume a
+/// short datagram write at a byte offset: TUN writes are packet-atomic.
+fn deliver_authorized_packet(
+    packet: &[u8],
+    mut write: impl FnMut() -> Result<(), LinuxTunError>,
+    mut wait: impl FnMut() -> Result<(), TunnelError>,
+    mut check: impl FnMut() -> Result<(), TunnelError>,
+) -> Result<(), TunnelError> {
+    if packet.is_empty() { return Err(TunnelError::Unsupported("empty mesh TUN packet")); }
+    let mut interrupts = 0;
+    loop {
+        check()?;
+        match write() {
+            Ok(()) => return Ok(()),
+            Err(LinuxTunError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => {
+                interrupts = 0;
+                wait()?;
+            }
+            Err(LinuxTunError::Io(e)) if e.kind() == io::ErrorKind::Interrupted => {
+                interrupts += 1;
+                if interrupts >= MAX_WRITE_INTERRUPTS {
+                    return Err(TunnelError::Unsupported("mesh TUN write interrupted"));
+                }
+            }
+            Err(_) => return Err(TunnelError::Unsupported("mesh TUN write failed")),
+        }
+    }
 }
 
 fn ready(
@@ -305,6 +350,37 @@ fn ready(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tun_eagain_retries_same_packet_only_after_live_wait() {
+        use std::cell::Cell;
+        let writes = Cell::new(0);
+        let waits = Cell::new(0);
+        let checks = Cell::new(0);
+        deliver_authorized_packet(b"authorized datagram", || {
+            writes.set(writes.get() + 1);
+            if writes.get() < 3 { Err(LinuxTunError::Io(io::ErrorKind::WouldBlock.into())) } else { Ok(()) }
+        }, || { waits.set(waits.get() + 1); Ok(()) }, || { checks.set(checks.get() + 1); Ok(()) }).unwrap();
+        assert_eq!(writes.get(), 3);
+        assert_eq!(waits.get(), 2);
+        assert_eq!(checks.get(), 3);
+    }
+
+    #[test]
+    fn tun_backpressure_cannot_outlive_authorization_or_count_short_write() {
+        use std::cell::Cell;
+        let writes = Cell::new(0);
+        let result = deliver_authorized_packet(b"authorized", || {
+            writes.set(writes.get() + 1);
+            Err(LinuxTunError::Io(io::ErrorKind::WouldBlock.into()))
+        }, || Err(TunnelError::Timeout), || Ok(()));
+        assert!(matches!(result, Err(TunnelError::Timeout)));
+        assert_eq!(writes.get(), 1);
+        let waits = Cell::new(0);
+        assert!(deliver_authorized_packet(b"authorized", || Err(LinuxTunError::PartialWrite),
+            || { waits.set(waits.get() + 1); Ok(()) }, || Ok(())).is_err());
+        assert_eq!(waits.get(), 0);
+    }
 
     #[derive(Default)]
     struct BufferedShortWriter {

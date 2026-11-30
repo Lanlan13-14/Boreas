@@ -30,7 +30,7 @@ use boreas_proto::{
 };
 
 use crate::{
-    ClientTarget, EstablishedSession, LinkClient, LinkServer, OpenSslOuterTlsAcceptor,
+    Endpoint, EstablishedSession, LinkServer, Ingress,
     OpenSslOuterTlsConnector, PeerIdentity, PqWgInnerAcceptor, PqWgInnerConnector,
     PeerIdentityExtractor, PkiIdentityExtractor, SessionPolicy, TunnelError, VerifiedNodeIdentity,
     resource::Admission, runtime::bounded_link_operation,
@@ -232,7 +232,7 @@ impl Core {
 /// Locators are untrusted until the exact corresponding root-authorized
 /// NodeIdentity is verified and the hop TLS certificate matches its SPKI.
 pub struct Candidate<'a> {
-    pub target: &'a ClientTarget,
+    pub target: &'a Endpoint,
     pub signed_identity: &'a [u8],
 }
 
@@ -512,7 +512,7 @@ impl<'a> MeshProbe<'a> {
             if peer.id == self.local.id
                 || ordered
                     .iter()
-                    .any(|entry: &(u16, u32, u8, Core, &ClientTarget)| entry.2 == peer.id)
+                    .any(|entry: &(u16, u32, u8, Core, &Endpoint)| entry.2 == peer.id)
             {
                 return Err(Error::Identity);
             }
@@ -540,8 +540,9 @@ impl<'a> MeshProbe<'a> {
                 .map_err(TunnelError::from)?;
             let pq_identity = PqWgIdentity::from_private_key_pem(&self.pem.private_key_pem)
                 .map_err(|_| Error::Identity)?;
-            let client = LinkClient::new(
-                Box::new(outer()?),
+            let cancellation = std::sync::Arc::new(crate::socket_cancellation::SocketCancellation::default());
+            let observer = std::sync::Arc::clone(&cancellation);
+            let client = target.link_client(
                 Box::new(
                     PqWgInnerConnector::new(
                         pq_identity,
@@ -550,7 +551,8 @@ impl<'a> MeshProbe<'a> {
                     )
                     .map_err(|_| Error::Identity)?,
                 ),
-            );
+                outer,
+            )?.with_socket_observer(move |tcp| observer.observe(tcp));
             let tcp = match client
                 .connect_tcp(target, deadline.saturating_duration_since(Instant::now()))
             {
@@ -563,13 +565,12 @@ impl<'a> MeshProbe<'a> {
                 }
                 Err(error) => return Err(Error::Transport(error.into())),
             };
-            let socket = tcp.try_clone().map_err(TunnelError::from)?;
-            let mut session = client.connect_preconnected_until(
-                tcp,
-                target,
-                SessionPolicy::default_pq768(self.local(), peer.peer()),
-                deadline,
-            )?;
+            let mut session = self.with_live_dial(&peer, &cancellation, || {
+                client.connect_preconnected_until(
+                    tcp, target, SessionPolicy::default_pq768(self.local(), peer.peer()), deadline,
+                ).map_err(Error::from)
+            })?;
+            let socket = session.transport_socket().map_err(TunnelError::from)?;
             let peer_credit =
                 crate::resource::AuthenticatedPeer::from_verified_identity(session.peer());
             let credit = handshake
@@ -639,7 +640,7 @@ impl<'a> MeshProbe<'a> {
         &mut self,
         tcp: TcpStream,
         signed_peer_identity: &[u8],
-        outer: &OpenSslOuterTlsAcceptor,
+        outer: Ingress<'_>,
         admission: &Admission,
     ) -> Result<Selected, Error> {
         Ok(self
@@ -652,7 +653,7 @@ impl<'a> MeshProbe<'a> {
         &mut self,
         tcp: TcpStream,
         signed_peer_identity: &[u8],
-        outer: &OpenSslOuterTlsAcceptor,
+        outer: Ingress<'_>,
         admission: &Admission,
     ) -> Result<Adjacency, Error> {
         self.accept_until(tcp, signed_peer_identity, outer, admission, None)
@@ -662,7 +663,7 @@ impl<'a> MeshProbe<'a> {
         &mut self,
         tcp: TcpStream,
         signed_peer_identity: &[u8],
-        outer: &OpenSslOuterTlsAcceptor,
+        outer: Ingress<'_>,
         admission: &Admission,
         route: Option<(Instant, [u8; 32])>,
     ) -> Result<Adjacency, Error> {
@@ -679,7 +680,7 @@ impl<'a> MeshProbe<'a> {
         &mut self,
         tcp: TcpStream,
         signed_peer_identity: &[u8],
-        outer: &OpenSslOuterTlsAcceptor,
+        outer: Ingress<'_>,
         admission: &Admission,
         purpose: HopPurpose,
     ) -> Result<Adjacency, Error> {
@@ -713,9 +714,9 @@ impl<'a> MeshProbe<'a> {
             PqWgInnerAcceptor::new(pq_identity, Policy::production_default(), extractor(&peer)?)
                 .map_err(|_| Error::Identity)?,
         ));
-        let accepted = server.accept_tls_stream_until(
+        let accepted = outer.accept_until(
+            &server,
             tcp,
-            outer,
             SessionPolicy::default_pq768(self.local(), peer.peer()),
             deadline,
             admission,

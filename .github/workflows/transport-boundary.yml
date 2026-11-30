@@ -1,0 +1,104 @@
+name: 'A3 / Explicit CDN transport boundary'
+on:
+  push:
+    branches: ['fix/pre10-transport']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: a3-transport-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  transport:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      OPENSSL_COMMIT: a7e57082ccb27330a42f5f116a4e125b13bdcfef
+      OPENSSL_SHA256: 21a34f1e90d7accefefb9ad23b0e15a83a7d5504ffb53142f9193ecb44364340
+      OPENSSL_VERSION_TRIPLE: 4.1.1
+      OPENSSL_PRERELEASE: dev
+      OPENSSL_VERSION: 4.1.1-dev
+      OPENSSL_PREFIX: ${{ github.workspace }}/.rust-tls-openssl
+      OPENSSL_DIR: ${{ github.workspace }}/.rust-tls-openssl
+      OPENSSL_CONF: ${{ github.workspace }}/.rust-tls-openssl/ssl/openssl.cnf
+      OPENSSL_STATIC: '1'
+      OPENSSL_NO_VENDOR: '1'
+      BOREAS_OPENSSL_BIN: ${{ github.workspace }}/.rust-tls-openssl/bin/openssl
+      BOREAS_REQUIRE_TLS_TESTS: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable snapshot
+        with:
+          components: rustfmt, clippy
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: openssl
+        with:
+          path: .rust-tls-openssl
+          key: a3-openssl-a7e57082-no-quic-cms-siv-v1
+      - name: Install namespace and regression dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y build-essential perl pkg-config iproute2 iputils-ping ripgrep
+      - name: Build reviewed static OpenSSL
+        if: steps.openssl.outputs.cache-hit != 'true'
+        run: |
+          bash tools/dependencies/fetch-openssl.sh openssl-src
+          cd openssl-src
+          ./Configure linux-x86_64 no-quic no-cms no-siv no-shared no-tests --prefix="$OPENSSL_PREFIX" --openssldir="$OPENSSL_PREFIX/ssl"
+          make -j"$(nproc)"
+          make install_sw
+          mkdir -p "$OPENSSL_PREFIX/ssl"
+          printf '%s\n' 'openssl_conf = openssl_init' '[openssl_init]' 'providers = provider_sect' '[provider_sect]' 'default = default_sect' '[default_sect]' 'activate = 1' > "$OPENSSL_CONF"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: a3-cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: a3-cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-
+      - name: Format and archive patch
+        run: |
+          cargo fmt --all
+          git diff --binary > a3-format.patch
+      - name: Default workspace checks
+        run: |
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked
+      - name: Real PQ and CLI checks
+        run: |
+          cargo clippy --locked -p boreas-tunnel -p boreas-cli --features boreas-cli/openssl-inner-tls --all-targets -- -D warnings
+          cargo test --locked -p boreas-tunnel --features openssl-inner-tls -- --test-threads=4
+          cargo test --locked -p boreas-cli --features openssl-inner-tls -- --test-threads=4
+      - name: Shell argument boundary checks
+        run: |
+          bash tools/release/test_netns_transport.sh
+          sh tools/deploy/test-transport-wrapper.sh
+      - name: Real Direct and CDN classified namespace transports
+        run: |
+          cargo build --locked -p boreas-cli --features openssl-inner-tls
+          sudo modprobe tun || true
+          for transport in direct cdn-wss; do
+            sudo --preserve-env=BOREAS_OPENSSL_BIN,OPENSSL_CONF,OPENSSL_DIR,OPENSSL_STATIC,BOREAS_REQUIRE_TLS_TESTS env BOREAS_NETNS_TRANSPORT="$transport" bash tools/release/netns_daemon_smoke.sh target/debug/boreas
+          done
+      - name: Real redirected daemon and multi-active final-socket business
+        run: |
+          for lanes in 0 2; do
+            sudo --preserve-env=BOREAS_OPENSSL_BIN,OPENSSL_CONF,OPENSSL_DIR,OPENSSL_STATIC,BOREAS_REQUIRE_TLS_TESTS env BOREAS_NETNS_TRANSPORT=cdn-wss BOREAS_NETNS_WS_REDIRECT=1 BOREAS_TEST_EDGE_WS_PATH=/redirect BOREAS_NETNS_E2E_ACTIVE_LANES="$lanes" bash tools/release/netns_daemon_smoke.sh target/debug/boreas
+          done
+      - name: Real redirected private DNS replica data and handshake cancellation
+        run: |
+          sudo --preserve-env=BOREAS_OPENSSL_BIN,OPENSSL_CONF,OPENSSL_DIR,OPENSSL_STATIC,BOREAS_REQUIRE_TLS_TESTS env BOREAS_NETNS_TRANSPORT=cdn-wss BOREAS_NETNS_PRIVATE_DNS=1 BOREAS_NETNS_DNS_REPLICAS=1 BOREAS_NETNS_DNS_REDIRECT=1 bash tools/release/netns_daemon_smoke.sh target/debug/boreas
+      - name: Real Direct multi-Core mesh with no outer TLS materials
+        run: |
+          cargo test --locked -p boreas-cli --features openssl-inner-tls --test mesh_run_netns --no-run --message-format=json > a3-mesh-build.jsonl
+          test_binary=$(python3 -c 'import json; print(next(x["executable"] for x in map(json.loads, open("a3-mesh-build.jsonl")) if x.get("reason")=="compiler-artifact" and x["target"]["name"]=="mesh_run_netns" and x.get("executable")))')
+          sudo -E env BOREAS_MESH_TEST_BIN="$PWD/target/debug/boreas" "$test_binary" --ignored --nocapture --test-threads=1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: a3-transport-evidence
+          path: |
+            a3-format.patch
+            **/core.err
+            **/edge.err

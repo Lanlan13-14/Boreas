@@ -45,7 +45,7 @@ pub fn run_daemon_command(args: &[String]) -> Result<(), String> {
 
 pub fn daemon_usage() -> &'static str {
     "Usage:
-  Outer transport: --transport <wss|direct> (default: wss on both ends). WSS uses OpenSSL default roots plus optional outer-ca.pem; direct has no outer TLS/WebSocket. No automatic downgrade.
+  Outer transport: --transport <direct|cdn-wss> (default: direct; cdn-wss explicitly provisions CDN ingress/origin). CDN WSS uses OpenSSL default roots plus optional outer-ca.pem; direct has no outer TLS/WebSocket. No automatic downgrade.
   boreas daemon serve --config <FILE> --material-dir <DIR> --listen <IP:PORT> --status-state-file <ABS> --status-state-owner-uid <UID> --network-policy-tbs <FILE> --network-policy-ed25519-signature <FILE> --network-policy-mldsa65-signature <FILE> --network-root-ed25519-der <FILE> --network-root-mldsa65-der <FILE> --network-policy-state-file <ABS> --network-policy-state-owner-uid <UID> [--ws-path </tunnel>] [--ws-keepalive-seconds <1..86400>]  [--tun-name <NAME>] [--mtu <1280..1400>] [--max-packets <N>] [--max-seconds <N>] [--tun-tcpv4-gso | --virtual-tun]
   boreas daemon connect --config <FILE> --material-dir <DIR> --status-state-file <ABS> --status-state-owner-uid <UID> --network-policy-tbs <FILE> --network-policy-ed25519-signature <FILE> --network-policy-mldsa65-signature <FILE> --network-root-ed25519-der <FILE> --network-root-mldsa65-der <FILE> --network-policy-state-file <ABS> --network-policy-state-owner-uid <UID> [--connect <IP:PORT>] [--tls-name <DNS>] [--ws-host <HOST:PORT>] [--ws-path </tunnel>] [--ws-keepalive-seconds <1..86400>]  [--tun-name <NAME>] [--mtu <1280..1400>] [--max-packets <N>] [--max-seconds <N>] [--tun-tcpv4-gso | --virtual-tun]
   Direct IPv4 pool cutover (both roles): --pool-cutover <APPROVAL> --pool-cutover-action <check|commit|resume>.
@@ -356,6 +356,8 @@ mod linux_daemon {
     mod pool_cutover;
     mod private_dns;
     mod private_dns_replica;
+    #[cfg(test)]
+    mod redirect_tests;
 
     const IDLE_POLL_TIMEOUT: Duration = Duration::from_millis(10);
     const VIRTUAL_IDLE_WAIT: Duration = Duration::from_millis(1);
@@ -500,9 +502,31 @@ mod linux_daemon {
         read_errors: Cell<u64>,
         reused_writes: Cell<u64>,
         write_errors: Cell<u64>,
+        write_would_block: Cell<u64>,
+        write_partial: Cell<u64>,
+        write_interrupted: Cell<u64>,
     }
 
     impl TunForwardingMetrics {
+        fn observe_write(&self, result: &Result<(), LinuxTunError>) {
+            match result {
+                Ok(()) => Self::increment(&self.reused_writes),
+                Err(error) => {
+                    Self::increment(&self.write_errors);
+                    match error {
+                        LinuxTunError::PartialWrite => Self::increment(&self.write_partial),
+                        LinuxTunError::Io(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            Self::increment(&self.write_would_block);
+                        }
+                        LinuxTunError::Io(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                            Self::increment(&self.write_interrupted);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
         fn increment(counter: &Cell<u64>) {
             counter.set(counter.get().saturating_add(1));
         }
@@ -517,6 +541,10 @@ mod linux_daemon {
                 self.read_errors.get(),
                 self.reused_writes.get(),
                 self.write_errors.get(),
+            );
+            eprintln!(
+                "boreas-tun-write-errors would_block={} partial={} interrupted={}",
+                self.write_would_block.get(), self.write_partial.get(), self.write_interrupted.get(),
             );
         }
     }
@@ -579,11 +607,7 @@ mod linux_daemon {
         fn write_inspected_packet(&self, packet: InspectedPacket<'_>) -> Result<(), TunError> {
             let result = self.queue.write_inspected_packet(packet);
             if let Some(metrics) = &self.metrics {
-                TunForwardingMetrics::increment(if result.is_ok() {
-                    &metrics.reused_writes
-                } else {
-                    &metrics.write_errors
-                });
+                metrics.observe_write(&result);
             }
             result.map_err(tun_write_error)
         }
@@ -949,6 +973,8 @@ mod linux_daemon {
     struct HopLink {
         session: EstablishedSession,
         fd: i32,
+        // Own the descriptor used by poll/guards, including after WS redirects.
+        _socket: TcpStream,
         _permit: ConnectionPermit,
     }
 
@@ -1211,7 +1237,7 @@ mod linux_daemon {
         /// long as the handle is held. The dial thread retires the handle before
         /// a session can be published, so a published standby is never
         /// interrupted by cleanup.
-        interrupt: Arc<Mutex<Option<std::net::TcpStream>>>,
+        interrupt: Arc<Mutex<Option<Arc<boreas_tunnel::socket_cancellation::SocketCancellation>>>>,
         /// Monotonic attempt sequence; never rewinds.
         attempts: Arc<AtomicU64>,
         /// Consecutive failures (transport dial failures plus lost sessions).
@@ -1294,10 +1320,8 @@ mod linux_daemon {
 
     /// Retires the in-flight interrupt handle on every exit path of a dial.
     ///
-    /// Declared after the socket handle so the guard runs *before* the socket it
-    /// duplicates is dropped: cleanup can therefore never shut down a raw fd that
-    /// has already been closed, and the duplicate descriptor keeps the fd number
-    /// reserved until this guard releases it.
+    /// The registry owns each duplicated socket, replacing it before each
+    /// redirected handshake. Cleanup never operates on a borrowed/raw fd.
     struct InterruptGuard<'a> {
         shared: &'a StandbyShared,
     }
@@ -1343,8 +1367,8 @@ mod linux_daemon {
     /// same Core over the alternate ingress.
     ///
     /// Every dial is gated through the process-wide durable status store before
-    /// the TCP connect and again after the handshake. The target is already
-    /// resolved, so neither this worker nor `close()`'s join can wait on DNS.
+    /// the TCP connect and again after the handshake. Redirect resolution uses
+    /// the transport's bounded resolver and the original handshake deadline.
     fn dial_standby_link(
         shared: &StandbyShared,
         permit: ConnectionPermit,
@@ -1376,9 +1400,18 @@ mod linux_daemon {
         .map_err(|_| {
             StandbyDialFailure::Protocol("standby: pq-wg inner connector setup failed".to_string())
         })?;
+        let cancellation = Arc::new(boreas_tunnel::socket_cancellation::SocketCancellation::default());
+        *lock_mutex(&shared.interrupt) = Some(Arc::clone(&cancellation));
+        let _interrupt = InterruptGuard { shared };
+        if shared.stop.load(Ordering::SeqCst) {
+            cancellation.cancel();
+            return Err(StandbyDialFailure::Stopped);
+        }
+        let observer = Arc::clone(&cancellation);
         let link = config.transport.link_client(&config.mat_dir, Box::new(inner))
             .map_err(StandbyDialFailure::Protocol)?
-            .with_ws_keepalive(config.ws_keepalive);
+            .with_ws_keepalive(config.ws_keepalive)
+            .with_socket_observer(move |tcp| observer.observe(tcp));
         let tcp = link
             .connect_tcp(&config.target, HANDSHAKE_TIMEOUT)
             .map_err(|_| StandbyDialFailure::Transport)?;
@@ -1388,24 +1421,25 @@ mod linux_daemon {
                 config.endpoint
             ))
         })?;
-        let fd = tcp.as_raw_fd();
-        // The handshake budget is the crate's single deadline. This handle exists
-        // only so `close()` can interrupt it; it is not a second deadline. It is a
-        // duplicated descriptor, so shutdown can never name the dial's reused fd.
-        let interrupt = tcp.try_clone().map_err(|_| StandbyDialFailure::Transport)?;
-        *lock_mutex(&shared.interrupt) = Some(interrupt);
-        let _interrupt = InterruptGuard { shared };
-        if shared.stop.load(Ordering::SeqCst) {
-            // `close()` may have raced this install: interrupt our own dial here
-            // so the join it is already waiting on returns promptly.
-            if let Some(stream) = lock_mutex(&shared.interrupt).take() {
-                let _ = stream.shutdown(std::net::Shutdown::Both);
-            }
-            return Err(StandbyDialFailure::Stopped);
+        let interrupt = Arc::clone(&cancellation);
+        let watcher = StatusWatchdog::start_with_interrupt(
+            Arc::clone(&config.status_store), config.status_path.clone(), config.policy_window,
+            move || interrupt.cancel(), |_, _| {}, Arc::clone(&shared.counters),
+            STATUS_RECHECK_INTERVAL, Some(slots),
+        );
+        let result = link
+            .connect_preconnected(tcp, &config.target, config.policy.clone());
+        let fault = watcher.fault_handle();
+        drop(watcher);
+        if let Some(reason) = fault.get() {
+            return Err(StandbyDialFailure::Protocol(reason.clone()));
         }
-        let session = link
-            .connect_preconnected(tcp, &config.target, config.policy.clone())
-            .map_err(classify_tunnel_failure)?;
+        let session = result
+            .map_err(|error| if shared.stop.load(Ordering::SeqCst) {
+                StandbyDialFailure::Stopped
+            } else { classify_tunnel_failure(error) })?;
+        let socket = session.transport_socket().map_err(|_| StandbyDialFailure::Transport)?;
+        let fd = socket.as_raw_fd();
         config.policy_window.check().map_err(|e| {
             StandbyDialFailure::Protocol(format!(
                 "standby {}: policy window failed after hop handshake: {e}",
@@ -1434,6 +1468,7 @@ mod linux_daemon {
         Ok(HopLink {
             session,
             fd,
+            _socket: socket,
             _permit: permit,
         })
     }
@@ -1569,16 +1604,15 @@ mod linux_daemon {
         /// Idempotent. After it returns, no thread of this manager can still run,
         /// so no socket or descriptor is created or held on its behalf. The wait
         /// is bounded by the dial's own single budget (`HANDSHAKE_TIMEOUT`): the
-        /// duplicated descriptor covers the whole handshake, and the only step
-        /// with no interruptible descriptor yet is the TCP connect itself. DNS
-        /// resolution happened before this manager was created, so the join never
-        /// sits in a resolver.
+        /// observer refreshes the owned cancellation handle on every redirect.
+        /// TCP connects and redirect DNS have no shutdown handle while pending,
+        /// but remain bounded by the transport's original handshake deadline.
         fn close(&mut self) {
             self.shared.stop.store(true, Ordering::SeqCst);
             // The duplicate descriptor keeps the dial socket alive, so this
             // shutdown can never name a closed or recycled raw fd.
-            if let Some(stream) = lock_mutex(&self.shared.interrupt).take() {
-                let _ = stream.shutdown(std::net::Shutdown::Both);
+            if let Some(cancellation) = lock_mutex(&self.shared.interrupt).take() {
+                cancellation.cancel();
             }
             if let Some(worker) = self.worker.take() {
                 let _ = worker.join();
@@ -1759,7 +1793,7 @@ mod linux_daemon {
             ws_host: ws_override.unwrap_or(endpoint).to_string(),
             tls_server_name: tls_override
                 .map(str::to_string)
-                .unwrap_or(endpoint_tls_name(endpoint)?.to_string()),
+                .unwrap_or_default(),
             path: path.to_string(),
         })
     }
@@ -2114,7 +2148,11 @@ mod linux_daemon {
             }
         }
 
-        let transport = transport.unwrap_or(OuterTransport::Wss);
+        let transport = transport.unwrap_or(OuterTransport::Direct);
+        if mode == Mode::Connect && transport == OuterTransport::Wss
+            && !tls_name.as_deref().is_some_and(crate::node::valid_tls_name) {
+            return Err("daemon: CDN WSS requires an explicit --tls-name".into());
+        }
         let ws_keepalive=ws_keepalive.unwrap_or_default();
         let plan = match (pool_approval, pool_action) {
             (None, None) => None,
@@ -2131,8 +2169,8 @@ mod linux_daemon {
             }
             let endpoint = match (mode, listen_spec.as_deref(), connect_spec.as_deref()) {
                 (Mode::Serve, Some(addr), None) => addr,
-                (Mode::Connect, None, Some(addr)) if tls_name.as_deref().is_some_and(|s| !s.is_empty()) => addr,
-                _ => return Err("daemon: pool cutover requires explicit Core --listen or Edge --connect and --tls-name".into()),
+                (Mode::Connect, None, Some(addr)) => addr,
+                _ => return Err("daemon: pool cutover requires explicit Core --listen or Edge --connect".into()),
             };
             let addr = endpoint.parse::<std::net::SocketAddrV4>()
                 .map_err(|_| "daemon: pool cutover endpoint must be a literal IPv4 address and port")?;
@@ -2166,7 +2204,7 @@ mod linux_daemon {
             return Err("daemon: --private-dns-only requires pinned DNS and a standalone real TUN without GSO or multi-active lanes".into());
         }
         if dns_only && mode == Mode::Connect
-            && (connect_spec.is_none() || tls_name.is_none() || dns_backup.is_none()
+            && (connect_spec.is_none() || (transport == OuterTransport::Wss && tls_name.is_none()) || dns_backup.is_none()
                 || dns_backup_identity.is_none())
         {
             return Err("daemon: DNS replica selection requires explicit primary, TLS name, backup endpoint and signed backup identity".into());
@@ -2369,7 +2407,7 @@ mod linux_daemon {
                 connect_spec.as_deref().ok_or("daemon: missing DNS primary")?,
                 backup,
                 backup_identity,
-                tls_name.as_deref().ok_or("daemon: missing DNS TLS name")?,
+                tls_name.as_deref().unwrap_or_default(),
                 ws_host.as_deref(),
                 &ws_path,
                 &mut status_trust,
@@ -2908,6 +2946,29 @@ mod linux_daemon {
         Ok(unsent < TCP_SEND_HIGH_WATER)
     }
 
+    // A host-to-daemon TUN ring is bounded and drops locally when it is not
+    // drained. Give it a turn after at most half an outbound packet quantum,
+    // including when complete inbound frames are already prefetched. Do not
+    // interrupt a packet/crypto operation or yield to a send under backpressure.
+    const MAX_OUTBOUND_BATCH_PACKETS: usize = 16;
+    const TUN_FAIR_INBOUND_QUANTUM: usize = MAX_OUTBOUND_BATCH_PACKETS / 2;
+
+    fn yield_buffered_inbound(
+        sock_fd: i32,
+        tun_fd: Option<i32>,
+        send_deferred: bool,
+        prefetched_frame_ready: Option<bool>,
+        completed: usize,
+    ) -> Result<bool, String> {
+        if !send_deferred && tun_fd.is_some()
+            && (completed >= TUN_FAIR_INBOUND_QUANTUM || prefetched_frame_ready == Some(false))
+        {
+            let ready = poll_io(sock_fd, tun_fd, PathPoll::Read, Duration::ZERO)?;
+            return Ok(ready.tun_readable && !ready.socket_terminal);
+        }
+        Ok(false)
+    }
+
     /// Whether one loop iteration did work.
     ///
     /// A packet the host emitted for another address is consumed and dropped by
@@ -3408,8 +3469,11 @@ mod linux_daemon {
             Arc::clone(&extractor) as Arc<dyn PeerIdentityExtractor>,
         )
         .map_err(|_| "daemon connect: pq-wg inner connector setup failed".to_string())?;
+        let cancellation = Arc::new(boreas_tunnel::socket_cancellation::SocketCancellation::default());
+        let observer = Arc::clone(&cancellation);
         let link_client = transport.link_client(mat_dir, Box::new(inner_connector))?
-            .with_ws_keepalive(ws_keepalive);
+            .with_ws_keepalive(ws_keepalive)
+            .with_socket_observer(move |tcp| observer.observe(tcp));
         let endpoints = connect_endpoints(primary_spec, backup_spec);
         let mut link: Option<(usize, HopLink)> = None;
         for (index, endpoint) in endpoints.iter().enumerate() {
@@ -3441,13 +3505,26 @@ mod linux_daemon {
                     lock_revocation_gate(&status_store, status_path, slots).map_err(|e| {
                         format!("daemon connect: durable status gate failed after TCP connect: {e}")
                     })?;
-                    let fd = tcp.as_raw_fd();
+                    // Watch status/identity while a redirected handshake blocks.
+                    let interrupt = Arc::clone(&cancellation);
+                    let watcher = StatusWatchdog::start_with_interrupt(
+                        Arc::clone(&status_store), status_path.to_path_buf(), policy_window,
+                        move || interrupt.cancel(), |_, _| {}, Arc::clone(counters),
+                        STATUS_RECHECK_INTERVAL, Some(slots),
+                    );
                     // The transport crate owns the hop handshake deadline.
-                    let session = link_client
-                        .connect_preconnected(tcp, &target, session_policy.clone())
-                        .map_err(|e| {
+                    let result = link_client
+                        .connect_preconnected(tcp, &target, session_policy.clone());
+                    let fault = watcher.fault_handle();
+                    drop(watcher);
+                    cancellation.clear();
+                    if let Some(reason) = fault.get() { return Err(reason.clone()); }
+                    let session = result.map_err(|e| {
                             format!("daemon connect: WSS + pq768 hop session rejected: {e}")
                         })?;
+                    let socket = session.transport_socket()
+                        .map_err(|e| format!("daemon connect: final transport socket: {e}"))?;
+                    let fd = socket.as_raw_fd();
                     // Status or policy may have expired during the blocking
                     // handshake.
                     policy_window.check().map_err(|e| {
@@ -3471,6 +3548,7 @@ mod linux_daemon {
                         HopLink {
                             session,
                             fd,
+                            _socket: socket,
                             _permit: permit,
                         },
                     ));
@@ -4147,9 +4225,25 @@ mod linux_daemon {
                 };
             }
 
-            let transport_progress=if queued_progress {
-                path.progress_transport().map_err(|error|format!("daemon: transport progress: {error:?}"))?
-            } else {boreas_tunnel::stream::ProgressIo::default()};
+            let transport_progress = if queued_progress {
+                match path.progress_transport() {
+                    Ok(progress) => progress,
+                    Err(error) => {
+                        // The TLS/WS pump observes transport loss before a
+                        // packet read can. Report it through the same typed
+                        // stop as packet I/O so only transport failures reach
+                        // the gated standby promotion path. Protocol errors
+                        // remain terminal; never return early and bypass the
+                        // path report (and the watchdog's final check).
+                        break 'outer PathStop::Failed {
+                            kind: path_failure_kind(&error),
+                            reason: format!("transport progress error: {error:?}"),
+                        };
+                    }
+                }
+            } else {
+                boreas_tunnel::stream::ProgressIo::default()
+            };
 
             // Standby maintenance is one non-blocking transport poll plus, at
             // most, one background dial. It never blocks this loop and never
@@ -4166,7 +4260,7 @@ mod linux_daemon {
             // 1613 B single-packet records into 1448 + 165 B tail segments.
             // Keep each blocking write and inbound drain small so the opposite
             // direction and the next policy check can run between bursts.
-            const MAX_OUTBOUND_BATCH_PACKETS: usize = 16;
+            // MAX_OUTBOUND_BATCH_PACKETS also defines the fair inbound quantum.
             // Leave space in a 16 KiB TLS plaintext record for both nested
             // TLS record overheads, the relay header and the masked WS header.
             // PacketPath checks the threshold before appending one last packet.
@@ -4316,6 +4410,13 @@ mod linux_daemon {
             let mut buffered = path.has_progress_input();
             let mut socket_ready = if buffered {
                 false
+            } else if queued_progress {
+                // Enabled queued TLS/WS progress is nonblocking and returns
+                // Pending on WANT_READ/WANT_WRITE. Try one complete progress
+                // step directly instead of polling before the same syscall.
+                // Additional inbound steps still observe TUN fairness below;
+                // no-progress turns retain the existing combined idle wait.
+                true
             } else if let Some(ready) = &preflight
                 && (!host_ready || send_deferred)
             {
@@ -4350,19 +4451,14 @@ mod linux_daemon {
                 if step > 0 {
                     buffered = path.has_progress_input();
                     socket_ready = if buffered {
-                        // Lower TLS layers can have bytes without a complete
-                        // packet above them. On the direct prefetch path, let
-                        // an already-ready send run before a speculative refill.
-                        // The first inbound attempt bypasses this rule; packets
-                        // already complete in plaintext never require a poll.
-                        if path.prefetched_frame_ready() == Some(false)
-                            && !send_deferred
-                            && tun_fd.is_some()
-                        {
-                            let ready = poll_io(sock_fd, tun_fd, PathPoll::Read, Duration::ZERO)?;
-                            if ready.tun_readable && !ready.socket_terminal {
-                                break;
-                            }
+                        // Complete prefetched packets must not bypass TUN
+                        // fairness. Yield only between whole packet/crypto
+                        // steps; the first inbound attempt always runs.
+                        if yield_buffered_inbound(
+                            sock_fd, tun_fd, send_deferred,
+                            path.prefetched_frame_ready(), step,
+                        )? {
+                            break;
                         }
                         false
                     } else {
@@ -4476,6 +4572,23 @@ mod linux_daemon {
         use boreas_pki::{management::ManagementTrust, status_store::StatusStore};
         use std::os::unix::fs::PermissionsExt;
 
+        #[test]
+        fn tun_write_failures_are_never_counted_as_success() {
+            let metrics = TunForwardingMetrics::default();
+            metrics.observe_write(&Ok(()));
+            metrics.observe_write(&Err(LinuxTunError::PartialWrite));
+            metrics.observe_write(&Err(LinuxTunError::Io(std::io::ErrorKind::WouldBlock.into())));
+            metrics.observe_write(&Err(LinuxTunError::Io(std::io::ErrorKind::Interrupted.into())));
+            metrics.observe_write(&Err(LinuxTunError::WrongFlags));
+            assert_eq!(metrics.reused_writes.get(), 1);
+            assert_eq!(metrics.write_errors.get(), 4);
+            assert_eq!(metrics.write_partial.get(), 1);
+            assert_eq!(metrics.write_would_block.get(), 1);
+            assert_eq!(metrics.write_interrupted.get(), 1);
+            assert_eq!(tun_write_error(LinuxTunError::PartialWrite), TunError::QueueClosed);
+            assert_eq!(tun_write_error(LinuxTunError::Io(std::io::ErrorKind::WouldBlock.into())), TunError::QueueFull);
+        }
+
         /// Real Linux durable-store fixture for watchdog tests. The caller owns
         /// the returned directory and removes it after dropping the watchdog.
         fn store_fixture(label: &str) -> (PathBuf, StatusStore) {
@@ -4557,7 +4670,7 @@ mod linux_daemon {
             PolicyWindow::new(now_utc_us().unwrap() + 3_600_000_000).expect("future policy window")
         }
 
-        fn counters() -> Arc<LiveCounters> {
+        pub(super) fn counters() -> Arc<LiveCounters> {
             Arc::new(LiveCounters {
                 node_label: "test".to_string(),
                 security_mode: "e2e-required",
@@ -4903,6 +5016,103 @@ mod linux_daemon {
             assert_eq!(&byte, b"s");
             drop(host);
             assert!(poll_additional_inbound(socket_fd, tun_fd, false).is_err());
+        }
+
+        #[test]
+        fn tun_fairness_complete_prefetch_yields_after_bounded_quantum() {
+            use std::os::unix::net::UnixStream;
+            let (socket, _peer) = UnixStream::pair().unwrap();
+            let (mut tun, mut host) = UnixStream::pair().unwrap();
+            let fd = socket.as_raw_fd();
+            let tfd = Some(tun.as_raw_fd());
+            host.write_all(b"t").unwrap();
+            // Reproduce the missed case: input is already a complete plaintext
+            // frame, and the host queue stays ready throughout the drain.
+            for completed in 1..TUN_FAIR_INBOUND_QUANTUM {
+                assert!(!yield_buffered_inbound(fd, tfd, false, Some(true), completed).unwrap());
+            }
+            assert!(yield_buffered_inbound(fd, tfd, false, Some(true), TUN_FAIR_INBOUND_QUANTUM).unwrap());
+            assert!(yield_buffered_inbound(fd, tfd, false, None, TUN_FAIR_INBOUND_QUANTUM).unwrap());
+            assert!(!yield_buffered_inbound(fd, tfd, true, Some(true), 32).unwrap());
+            assert!(!yield_buffered_inbound(fd, None, false, Some(true), 32).unwrap());
+            // Readiness is a non-consuming hint, never a packet copy or queue.
+            let mut byte = [0];
+            tun.read_exact(&mut byte).unwrap();
+            assert_eq!(&byte, b"t");
+            assert!(!yield_buffered_inbound(fd, tfd, false, Some(true), 32).unwrap());
+            host.write_all(b"t").unwrap();
+            assert!(yield_buffered_inbound(fd, tfd, false, Some(false), 1).unwrap());
+            drop(host);
+            assert!(yield_buffered_inbound(fd, tfd, false, Some(true), 32).is_err());
+        }
+
+        #[test]
+        #[ignore = "requires CI root in an isolated network namespace"]
+        fn tun_fairness_real_default_ring_old_fails_new_passes() {
+            use std::net::UdpSocket;
+            use std::os::unix::net::UnixStream;
+            use std::process::Command;
+            assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+            assert_eq!(unsafe { libc::geteuid() }, 0);
+            let (device, queue) = LinuxTunDevice::create(TunConfig::default()).unwrap();
+            let name = device.name();
+            let ip = |args: &[&str]| {
+                assert!(Command::new("ip").args(args).status().unwrap().success());
+            };
+            ip(&["addr", "add", "198.18.0.1/30", "dev", name]);
+            ip(&["link", "set", name, "up"]);
+            queue.set_nonblocking(true).unwrap();
+            let capacity: usize = fs::read_to_string(format!("/sys/class/net/{name}/tx_queue_len"))
+                .unwrap().trim().parse().unwrap();
+            assert_eq!(capacity, 500, "test must keep the kernel default TUN ring");
+            let drops = || -> u64 {
+                fs::read_to_string(format!("/sys/class/net/{name}/statistics/tx_dropped"))
+                    .unwrap().trim().parse().unwrap()
+            };
+            let sender = UdpSocket::bind("198.18.0.1:0").unwrap();
+            sender.connect("198.18.0.2:18085").unwrap();
+            let (socket, _peer) = UnixStream::pair().unwrap();
+            let mut scratch = [0; 1501];
+            let drain = |count: usize, scratch: &mut [u8]| {
+                let mut drained = 0;
+                while drained < count && queue.try_read_inspected_into(scratch).unwrap().is_some() {
+                    drained += 1;
+                }
+                drained
+            };
+            // Each complete inbound step can synchronously wake host traffic.
+            // A fixed two-packet arrival per step matches the existing 16:8
+            // service ratio. There are no sleeps, queue changes or fake drops.
+            let mut observed = Vec::new();
+            for old in [true, false] {
+                drain(usize::MAX, &mut scratch);
+                for _ in 0..capacity - 2 * MAX_OUTBOUND_BATCH_PACKETS {
+                    sender.send(&[0; 64]).unwrap();
+                }
+                let before = drops();
+                let mut completed = 0;
+                for _ in 0..32 {
+                    sender.send(&[0; 64]).unwrap();
+                    sender.send(&[0; 64]).unwrap();
+                    completed += 1;
+                    let yield_now = if old {
+                        // Exact original predicate: complete prefetched frames
+                        // bypassed the TUN readiness check for all 32 steps.
+                        false
+                    } else {
+                        yield_buffered_inbound(socket.as_raw_fd(), Some(queue.as_raw_fd()),
+                            false, Some(true), completed).unwrap()
+                    };
+                    if yield_now {
+                        assert_eq!(drain(MAX_OUTBOUND_BATCH_PACKETS, &mut scratch), MAX_OUTBOUND_BATCH_PACKETS);
+                        completed = 0;
+                    }
+                }
+                observed.push(drops() - before);
+            }
+            eprintln!("TUN_DEFAULT_RING old_tx_drops={} new_tx_drops={} txqueuelen={capacity}", observed[0], observed[1]);
+            assert!(observed[0] > 0, "old scheduler must really overflow the kernel ring");
+            assert_eq!(observed[1], 0, "fair scheduler must drain before kernel overflow");
         }
 
         /// Local discards keep the loop hot but never count as delivery.

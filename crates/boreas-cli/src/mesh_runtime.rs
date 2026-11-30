@@ -38,7 +38,7 @@ mod linux {
     };
     use boreas_tun::linux::{LinuxTunDevice, LinuxTunQueue};
     use boreas_tunnel::{
-        ClientTarget, OpenSslOuterTlsAcceptor, OpenSslOuterTlsConnector,
+        ClientTarget, Endpoint, Ingress, OpenSslOuterTlsAcceptor, OpenSslOuterTlsConnector,
         mesh_probe::{Candidate, Error, MeshProbe, mesh_trust, utc_now},
         mesh_route::{DirectoryCore, RouteLocator, RoutedPair},
         packet_path::{MAX_MTU, MIN_MTU},
@@ -46,7 +46,7 @@ mod linux {
     };
     use serde::Deserialize;
 
-    use super::super::{mesh_probe::linux::read_material, valid_tls_name};
+    use super::super::{mesh_probe::linux::read_material, valid_tls_name, OuterTransport};
     use crate::{
         config::{Config, CryptoSuite, LimitsConfig, NodeRole, RuntimeCapabilities, SecurityMode},
         network_policy_runtime::{PolicyInputPaths, verify_and_record_default_policy},
@@ -91,6 +91,10 @@ mod linux {
         listen: Option<SocketAddr>,
         next: Option<SocketAddr>,
         tls_name: Option<String>,
+        #[serde(default)]
+        transport: OuterTransport,
+        #[serde(default)]
+        listen_transport: OuterTransport,
     }
 
     // A provisioned coordinator is a locator/polling hub, never a new issuer.
@@ -102,6 +106,10 @@ mod linux {
         listen: Option<SocketAddr>,
         next: Option<SocketAddr>,
         tls_name: Option<String>,
+        #[serde(default)]
+        transport: OuterTransport,
+        #[serde(default)]
+        listen_transport: OuterTransport,
     }
 
     const DISCOVERED: usize = usize::MAX; // sentinel; real indices are <16
@@ -113,6 +121,10 @@ mod linux {
         listen: Option<SocketAddr>,
         next: Option<SocketAddr>,
         tls_name: Option<String>,
+        #[serde(default)]
+        transport: OuterTransport,
+        #[serde(default)]
+        listen_transport: OuterTransport,
     }
 
     #[derive(Deserialize)]
@@ -121,6 +133,8 @@ mod linux {
         source: u8,
         destination: u8,
         listen: Option<SocketAddr>,
+        #[serde(default)]
+        listen_transport: OuterTransport,
         #[serde(default)]
         incoming: Vec<u8>,
         #[serde(default)]
@@ -132,7 +146,9 @@ mod linux {
     struct NeighborTarget {
         peer: u8,
         next: SocketAddr,
-        tls_name: String,
+        tls_name: Option<String>,
+        #[serde(default)]
+        transport: OuterTransport,
     }
 
     impl Routing {
@@ -189,7 +205,7 @@ mod linux {
                     || hop.next.port() == 0
                     || hop.next.ip().is_unspecified()
                     || !targets.insert(hop.next)
-                    || !valid_tls_name(&hop.tls_name)
+                    || !valid_transport_name(hop.transport, hop.tls_name.as_deref(), true)
                 {
                     return Err("invalid or duplicate routed mesh egress peer/locator".into());
                 }
@@ -263,7 +279,8 @@ mod linux {
                 };
                 if route.listen.is_some() != listen
                     || route.next.is_some() != next
-                    || route.tls_name.is_some() != next
+                    || !valid_transport_name(route.transport, route.tls_name.as_deref(), next)
+                    || (!listen && route.listen_transport != OuterTransport::Direct)
                     || route
                         .listen
                         .is_some_and(|a| a.port() == 0 || !listens.insert(a))
@@ -284,7 +301,8 @@ mod linux {
                     || !peers.contains(&d.coordinator)
                     || d.listen.is_some() == outgoing
                     || d.next.is_some() != outgoing
-                    || d.tls_name.is_some() != outgoing
+                    || !valid_transport_name(d.transport, d.tls_name.as_deref(), outgoing)
+                    || (outgoing && d.listen_transport != OuterTransport::Direct)
                     || d.listen.is_some_and(|a| {
                         a.port() == 0
                             || listens.iter().any(|b| {
@@ -313,7 +331,8 @@ mod linux {
                     || !adjacent.insert(d.peer)
                     || d.listen.is_some() == outgoing
                     || d.next.is_some() != outgoing
-                    || d.tls_name.is_some() != outgoing
+                    || !valid_transport_name(d.transport, d.tls_name.as_deref(), outgoing)
+                    || (outgoing && d.listen_transport != OuterTransport::Direct)
                     || d.listen.is_some_and(|a| {
                         a.port() == 0
                             || self
@@ -384,16 +403,32 @@ mod linux {
         protected_dir(path.parent().ok_or("mesh file has no parent")?)
     }
 
-    fn target(route: &Route) -> Option<ClientTarget> {
-        Some(client_target(route.next?, route.tls_name.as_deref()?))
+    fn valid_transport_name(transport: OuterTransport, name: Option<&str>, outgoing: bool) -> bool {
+        name.is_none_or(valid_tls_name)
+            && (outgoing || (name.is_none() && transport == OuterTransport::Direct))
+            && (transport == OuterTransport::Direct || name.is_some())
     }
 
-    fn client_target(address: SocketAddr, name: &str) -> ClientTarget {
-        ClientTarget {
-            address,
-            ws_host: name.into(),
-            tls_server_name: name.into(),
-            path: "/tunnel".into(),
+    fn target(route: &Route) -> Option<Endpoint> {
+        Some(client_target(route.next?, route.tls_name.as_deref(), route.transport))
+    }
+
+    fn client_target(address: SocketAddr, name: Option<&str>, transport: OuterTransport) -> Endpoint {
+        match transport {
+            OuterTransport::Direct => Endpoint::direct(address),
+            OuterTransport::Wss => Endpoint::cdn_wss(ClientTarget {
+                address,
+                ws_host: name.unwrap_or_default().into(),
+                tls_server_name: name.unwrap_or_default().into(),
+                path: "/tunnel".into(),
+            }).expect("validated CDN endpoint"),
+        }
+    }
+
+    fn ingress(transport: OuterTransport, outer: Option<&OpenSslOuterTlsAcceptor>) -> Ingress<'_> {
+        match transport {
+            OuterTransport::Direct => Ingress::Direct,
+            OuterTransport::Wss => Ingress::CdnOrigin(outer.expect("validated CDN origin credential")),
         }
     }
 
@@ -601,10 +636,13 @@ mod linux {
         probe.set_scoped_revocation_mailboxes(move |name| {
             optional(&dir.join(name), MAX_SCOPED_REVOCATION_BYTES).map_err(std::io::Error::other)
         });
-        let outer_roots = optional(&dir.join("outer-ca.pem"), MAX_PEM)?;
-        let outer = || match &outer_roots {
-            Some(pem) => OpenSslOuterTlsConnector::with_web_pki_and_roots(pem),
-            None => OpenSslOuterTlsConnector::web_pki(),
+        let outer = || {
+            let roots = optional(&dir.join("outer-ca.pem"), MAX_PEM)
+                .map_err(|_| boreas_tunnel::TunnelError::Unsupported("invalid CDN outer CA"))?;
+            match roots {
+                Some(pem) => OpenSslOuterTlsConnector::with_web_pki_and_roots(&pem),
+                None => OpenSslOuterTlsConnector::web_pki(),
+            }
         };
         let mut directory_listeners = Vec::new();
         let mut directory_targets = Vec::new();
@@ -621,7 +659,7 @@ mod linux {
                     i,
                     client_target(
                         d.next.ok_or("missing directory target")?,
-                        d.tls_name.as_deref().ok_or("missing directory TLS name")?,
+                        d.tls_name.as_deref(), d.transport,
                     ),
                 ));
             }
@@ -639,17 +677,16 @@ mod linux {
                     i,
                     client_target(
                         d.next.ok_or("missing coordinator target")?,
-                        d.tls_name
-                            .as_deref()
-                            .ok_or("missing coordinator TLS name")?,
+                        d.tls_name.as_deref(), d.transport,
                     ),
                 ));
             }
         }
-        if !matches!(spec.mode, Mode::Destination) || !directory_targets.is_empty() {
-            outer().map_err(|e| format!("mesh outer client credential: {e}"))?;
-        }
-        let acceptor = if !matches!(spec.mode, Mode::Source) || !directory_listeners.is_empty() {
+        let cdn_listener = spec.routes.iter().any(|r| r.listen.is_some() && r.listen_transport == OuterTransport::Wss)
+            || spec.routing.as_ref().is_some_and(|r| r.listen.is_some() && r.listen_transport == OuterTransport::Wss)
+            || spec.directory.iter().any(|d| d.listen.is_some() && d.listen_transport == OuterTransport::Wss)
+            || spec.directory_discovery.as_ref().is_some_and(|d| d.listen.is_some() && d.listen_transport == OuterTransport::Wss);
+        let acceptor = if cdn_listener {
             Some(
                 OpenSslOuterTlsAcceptor::from_pem(
                     &read(&dir.join("outer.pem"), MAX_PEM)?,
@@ -676,7 +713,7 @@ mod linux {
         let routed_targets = spec.routing.as_ref().map(|r| {
             r.outgoing
                 .iter()
-                .map(|hop| (hop.peer, client_target(hop.next, &hop.tls_name)))
+                .map(|hop| (hop.peer, client_target(hop.next, hop.tls_name.as_deref(), hop.transport)))
                 .collect::<BTreeMap<_, _>>()
         });
         let routed = spec
@@ -766,9 +803,12 @@ mod linux {
             let mut synced = false;
             if let Some((i, socket)) = dir_incoming {
                 prefer_directory_dial = true;
-                let outer = acceptor
-                    .as_ref()
-                    .ok_or("directory listener credential missing")?;
+                let transport = if i == DISCOVERED {
+                    spec.directory_discovery.as_ref().ok_or("directory discovery missing")?.listen_transport
+                } else {
+                    spec.directory.iter().find(|d| d.peer == spec.peers[i]).ok_or("directory listener missing")?.listen_transport
+                };
+                let outer = ingress(transport, acceptor.as_ref());
                 let result = if i == DISCOVERED {
                     probe
                         .accept_directory_member(socket, &members, outer, &admission)
@@ -938,9 +978,9 @@ mod linux {
                     let Some((i, socket)) = incoming else {
                         continue;
                     };
-                    let acceptor = acceptor
-                        .as_ref()
-                        .ok_or("mesh listener credential missing")?;
+                    let transport = spec.routing.as_ref().map_or_else(
+                        || spec.routes[i].listen_transport, |r| r.listen_transport);
+                    let acceptor = ingress(transport, acceptor.as_ref());
                     let result = match spec.mode {
                         Mode::Relay => {
                             let outer = (acceptor, &outer as &dyn Fn() -> _);
@@ -1020,6 +1060,20 @@ mod linux {
 
     #[cfg(test)]
     mod tests {
+        #[test]
+        fn endpoint_transport_is_explicit_and_direct_needs_no_tls_name() {
+            use super::{OuterTransport, valid_transport_name};
+            assert!(valid_transport_name(OuterTransport::Direct, None, true));
+            assert!(!valid_transport_name(OuterTransport::Wss, None, true));
+            assert!(valid_transport_name(OuterTransport::Wss, Some("cdn.example"), true));
+            assert!(!valid_transport_name(OuterTransport::Wss, Some("cdn.example"), false));
+            assert!(toml::from_str::<Spec>(&SOURCE.replace("next =", "transport = \"wss\"\nnext =")).is_err());
+            let direct = SOURCE.lines().filter(|line| !line.starts_with("tls_name")).collect::<Vec<_>>().join("\n");
+            assert!(toml::from_str::<Spec>(&direct).unwrap().validate(1).is_ok());
+            let cdn = direct.replace("next =", "transport = \"cdn-wss\"\nnext =");
+            assert!(toml::from_str::<Spec>(&cdn).unwrap().validate(1).is_err());
+        }
+
         use super::Spec;
 
         const SOURCE: &str = r#"

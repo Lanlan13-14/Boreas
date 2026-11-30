@@ -6,8 +6,11 @@
 //! `BCryptGenRandom` with the system-preferred RNG. Other targets report
 //! [`EntropyError::Unavailable`] instead of falling back to a weaker source.
 //!
-//! This module contains the crate's only `unsafe` code (the Windows FFI
-//! declaration). The rest of the runtime is safe Rust.
+//! Production entropy FFI is confined to the Windows declaration below. Linux
+//! fork-safety tests also use test-only process-control FFI; production mask
+//! caching and the rest of this module use safe Rust.
+
+use std::cell::RefCell;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EntropyError {
@@ -20,7 +23,16 @@ pub fn fill(dst: &mut [u8]) -> Result<(), EntropyError> {
     if dst.is_empty() {
         return Ok(());
     }
+    #[cfg(test)]
+    if FORCE_ENTROPY_FAILURE.with(|fail| fail.get()) {
+        return Err(EntropyError::Unavailable);
+    }
     fill_os(dst)
+}
+
+#[cfg(test)]
+thread_local! {
+    static FORCE_ENTROPY_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Return a fresh random array. Used for WebSocket masking keys (4 bytes),
@@ -29,6 +41,96 @@ pub fn random_array<const N: usize>() -> Result<[u8; N], EntropyError> {
     let mut out = [0u8; N];
     fill(&mut out)?;
     Ok(out)
+}
+
+// A bounded cache dedicated to public WebSocket masks, never keys, circuit IDs,
+// handshake randomness or the generic CSPRNG API. No deterministic PRNG is used.
+const MASK_BATCH_BYTES: usize = 1024;
+
+struct MaskBatch {
+    bytes: [u8; MASK_BATCH_BYTES],
+    next: usize,
+    pid: u32,
+}
+
+impl MaskBatch {
+    const fn new() -> Self {
+        Self { bytes: [0; MASK_BATCH_BYTES], next: MASK_BATCH_BYTES, pid: 0 }
+    }
+
+    fn discard(&mut self) {
+        self.bytes.fill(0);
+        self.next = MASK_BATCH_BYTES;
+    }
+
+    fn take_with(
+        &mut self,
+        pid: u32,
+        refill: impl FnOnce(&mut [u8]) -> Result<(), EntropyError>,
+    ) -> Result<[u8; 4], EntropyError> {
+        // thread_local state is copied by fork. Never expose any inherited
+        // unused masks in the child, even if the parent is still consuming them.
+        if self.pid != pid {
+            self.discard();
+            self.pid = pid;
+        }
+        if self.next == MASK_BATCH_BYTES {
+            if refill(&mut self.bytes).is_err() {
+                // A failed read may have partially overwritten the destination.
+                // Neither partial new bytes nor leftover old bytes are usable.
+                self.discard();
+                return Err(EntropyError::Unavailable);
+            }
+            self.next = 0;
+        }
+        let mut mask = [0; 4];
+        mask.copy_from_slice(&self.bytes[self.next..self.next + 4]);
+        self.bytes[self.next..self.next + 4].fill(0);
+        self.next += 4;
+        Ok(mask)
+    }
+}
+
+impl Drop for MaskBatch {
+    fn drop(&mut self) {
+        self.discard();
+    }
+}
+
+thread_local! {
+    // No shared mutex: concurrent frame encoders consume independent OS batches,
+    // and a fork child cannot inherit a lock held by a vanished parent thread.
+    static MASKS: RefCell<MaskBatch> = const { RefCell::new(MaskBatch::new()) };
+}
+
+/// Return four fresh OS-random bytes for exactly one WebSocket frame.
+///
+/// Samples are taken without replacement from a thread-local OS-random batch.
+/// A numerical 32-bit collision remains legal; bytes are never deliberately
+/// reused. Entropy, reentrancy and TLS-access failures are hard errors. A PID
+/// change discards every inherited byte before returning a mask. This cache is
+/// deliberately NOT used by [`fill`] or [`random_array`].
+pub fn random_mask32() -> Result<[u8; 4], EntropyError> {
+    MASKS.try_with(|cache| {
+        let mut cache = cache.try_borrow_mut().map_err(|_| EntropyError::Unavailable)?;
+        cache.take_with(std::process::id(), fill_mask_batch)
+    }).map_err(|_| EntropyError::Unavailable)?
+}
+
+#[cfg(unix)]
+fn fill_mask_batch(dst: &mut [u8]) -> Result<(), EntropyError> {
+    use std::io::Read as _;
+    // Do not use fill_os's process-global File mutex here: a child of a
+    // multithreaded fork may inherit it locked. One open/read per batch is
+    // amortized across 256 masks and requires no inherited userspace lock.
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut source| source.read_exact(dst))
+        .map_err(|_| EntropyError::Unavailable)
+}
+
+#[cfg(not(unix))]
+fn fill_mask_batch(dst: &mut [u8]) -> Result<(), EntropyError> {
+    fill_os(dst)
 }
 
 #[cfg(windows)]
@@ -92,6 +194,8 @@ fn fill_os(_dst: &mut [u8]) -> Result<(), EntropyError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    include!("csprng_mask_tests.rs");
 
     #[test]
     fn os_entropy_is_available_and_varies() {

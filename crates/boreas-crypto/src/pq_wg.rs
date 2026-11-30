@@ -16,6 +16,8 @@ use std::sync::Arc;
 use std::sync::atomic::{Ordering, compiler_fence};
 
 use foreign_types_shared::ForeignTypeRef;
+use openssl::cipher::Cipher as EvpCipher;
+use openssl::cipher_ctx::CipherCtx;
 use openssl::derive::Deriver;
 use openssl::kdf::{HkdfMode, hkdf};
 use openssl::md::Md;
@@ -608,6 +610,125 @@ fn aead_open_into(
         }
     }
     Ok(n)
+}
+
+// A stream owns one context per direction. The cipher/key are installed only
+// on first use or an authenticated epoch change; every record still starts a
+// fresh GCM operation with its already-reserved counter nonce and fresh AAD/tag.
+fn begin_record<'a>(
+    slot: &'a mut Option<CipherCtx>,
+    key: &[u8; AEAD_KEY_LEN],
+    counter: u64,
+    encrypt: bool,
+) -> Result<&'a mut CipherCtx, PqWgError> {
+    if slot.is_none() {
+        let mut ctx = CipherCtx::new().map_err(|_| PqWgError::OpenSslError)?;
+        if encrypt {
+            ctx.encrypt_init(Some(EvpCipher::aes_256_gcm()), Some(key), None)
+        } else {
+            ctx.decrypt_init(Some(EvpCipher::aes_256_gcm()), Some(key), None)
+        }
+        .map_err(|_| PqWgError::OpenSslError)?;
+        *slot = Some(ctx);
+    }
+    let ctx = slot.as_mut().ok_or(PqWgError::OpenSslError)?;
+    let nonce = make_nonce(counter);
+    // None for both cipher and key retains the key schedule, not message state.
+    // An explicit IV resets GCM's per-message state, including the old tag.
+    if encrypt {
+        ctx.encrypt_init(None, None, Some(&nonce))
+    } else {
+        ctx.decrypt_init(None, None, Some(&nonce))
+    }
+    .map_err(|_| PqWgError::OpenSslError)?;
+    Ok(ctx)
+}
+
+fn rekey_record_context(
+    slot: &mut Option<CipherCtx>,
+    key: &[u8; AEAD_KEY_LEN],
+    encrypt: bool,
+) -> io::Result<()> {
+    if let Some(ctx) = slot.as_mut() {
+        // Retain the allocation/algorithm, replace the key schedule. No record
+        // can run until begin_record supplies that epoch's reserved nonce.
+        let result = if encrypt {
+            ctx.encrypt_init(None, Some(key), None)
+        } else {
+            ctx.decrypt_init(None, Some(key), None)
+        };
+        if result.is_err() {
+            *slot = None;
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "pq-wg context rekey failed"));
+        }
+    }
+    Ok(())
+}
+
+fn seal_record_into(
+    slot: &mut Option<CipherCtx>,
+    key: &[u8; AEAD_KEY_LEN],
+    counter: u64,
+    aad: &[u8],
+    plaintext: &[u8],
+    out: &mut [u8],
+) -> Result<usize, PqWgError> {
+    let result = (|| {
+        if out.len() < plaintext.len() + AEAD_TAG_LEN {
+            return Err(PqWgError::OpenSslError);
+        }
+        let ctx = begin_record(slot, key, counter, true)?;
+        ctx.cipher_update(aad, None).map_err(|_| PqWgError::OpenSslError)?;
+        let mut n = ctx.cipher_update(plaintext, Some(out)).map_err(|_| PqWgError::OpenSslError)?;
+        n += ctx.cipher_final(&mut out[n..]).map_err(|_| PqWgError::OpenSslError)?;
+        if n != plaintext.len() {
+            return Err(PqWgError::OpenSslError);
+        }
+        ctx.tag(&mut out[n..n + AEAD_TAG_LEN]).map_err(|_| PqWgError::OpenSslError)?;
+        Ok(n + AEAD_TAG_LEN)
+    })();
+    if result.is_err() {
+        *slot = None;
+        zeroize(out);
+    }
+    result
+}
+
+fn open_record_into(
+    slot: &mut Option<CipherCtx>,
+    key: &[u8; AEAD_KEY_LEN],
+    counter: u64,
+    aad: &[u8],
+    ct_and_tag: &[u8],
+    out: &mut [u8],
+) -> Result<usize, PqWgError> {
+    let result = (|| {
+        if ct_and_tag.len() < AEAD_TAG_LEN {
+            return Err(PqWgError::KeyConfirmation);
+        }
+        let ct_len = ct_and_tag.len() - AEAD_TAG_LEN;
+        if out.len() < ct_len + 1 {
+            return Err(PqWgError::OpenSslError);
+        }
+        let (ct, tag) = ct_and_tag.split_at(ct_len);
+        let ctx = begin_record(slot, key, counter, false)?;
+        ctx.cipher_update(aad, None).map_err(|_| PqWgError::KeyConfirmation)?;
+        let mut n = ctx.cipher_update(ct, Some(out)).map_err(|_| PqWgError::KeyConfirmation)?;
+        // Always supply this record's tag, never a retained predecessor's tag.
+        ctx.set_tag(tag).map_err(|_| PqWgError::KeyConfirmation)?;
+        n += ctx.cipher_final(&mut out[n..]).map_err(|_| PqWgError::KeyConfirmation)?;
+        if n != ct_len {
+            return Err(PqWgError::KeyConfirmation);
+        }
+        Ok(n)
+    })();
+    if result.is_err() {
+        // update may have already emitted unauthenticated plaintext. Erase the
+        // entire destination on *every* error and destroy the failed context.
+        zeroize(out);
+        *slot = None;
+    }
+    result
 }
 
 fn sign_mldsa65(key: &PKey<Private>, domain: &[u8], transcript: &[u8; 32]) -> Result<Vec<u8>, PqWgError> {
@@ -1218,6 +1339,8 @@ pub struct PqWgStream<S> {
     inner: S,
     send_key: [u8; AEAD_KEY_LEN],
     recv_key: [u8; AEAD_KEY_LEN],
+    send_ctx: Option<CipherCtx>,
+    recv_ctx: Option<CipherCtx>,
     send_usage: KeyUsage,
     recv_usage: KeyUsage,
     limits: KeyLimits,
@@ -1244,13 +1367,27 @@ pub struct PqWgStream<S> {
 
 impl<S> Drop for PqWgStream<S> {
     fn drop(&mut self) {
-        zeroize(&mut self.send_key);
-        zeroize(&mut self.recv_key);
-        zeroize(&mut self.rx_plain);
+        self.destroy_traffic_secrets();
     }
 }
 
 impl<S> PqWgStream<S> {
+    fn destroy_traffic_secrets(&mut self) {
+        // Drop OpenSSL-owned key schedules as well as wiping Rust key copies.
+        self.send_ctx = None;
+        self.recv_ctx = None;
+        zeroize(&mut self.send_key);
+        zeroize(&mut self.recv_key);
+        zeroize(&mut self.rx_plain);
+        self.rx_plain_pos = 0;
+        self.rx_plain_len = 0;
+    }
+
+    fn poison(&mut self) {
+        self.failed = true;
+        self.destroy_traffic_secrets();
+    }
+
     fn new(
         inner: S,
         send_key: [u8; AEAD_KEY_LEN],
@@ -1263,6 +1400,8 @@ impl<S> PqWgStream<S> {
             inner,
             send_key,
             recv_key,
+            send_ctx: None,
+            recv_ctx: None,
             send_usage: KeyUsage::default(),
             recv_usage: KeyUsage::default(),
             limits: KeyLimits::default(),
@@ -1327,7 +1466,7 @@ impl<S: Read + Write> PqWgStream<S> {
         while self.tx_pos < self.tx_len {
             match self.inner.write(&self.tx_buf[self.tx_pos..self.tx_len]) {
                 Ok(0) => {
-                    self.failed = true;
+                    self.poison();
                     return Err(io::Error::new(io::ErrorKind::WriteZero, "pq-wg transport write zero"));
                 }
                 Ok(n) => self.tx_pos += n,
@@ -1338,7 +1477,7 @@ impl<S: Read + Write> PqWgStream<S> {
                             | io::ErrorKind::TimedOut
                             | io::ErrorKind::Interrupted
                     ) {
-                        self.failed = true;
+                        self.poison();
                     }
                     return Err(err);
                 }
@@ -1367,8 +1506,8 @@ impl<S: Read + Write> PqWgStream<S> {
         self.tx_buf[1..RECORD_HEADER_LEN].copy_from_slice(&payload_len.to_be_bytes());
         let (aad, rest) = self.tx_buf.split_at_mut(RECORD_HEADER_LEN);
         let written =
-            aead_seal_into(&self.send_key, counter, aad, payload, rest).map_err(|_| {
-                self.failed = true;
+            seal_record_into(&mut self.send_ctx, &self.send_key, counter, aad, payload, rest).map_err(|_| {
+                self.poison();
                 io::Error::new(io::ErrorKind::InvalidData, "pq-wg encrypt failed")
             })?;
         self.tx_len = RECORD_HEADER_LEN + written;
@@ -1396,8 +1535,8 @@ impl<S: Read + Write> PqWgStream<S> {
             &mut self.send_key,
             self.send_direction,
             &mut self.send_epoch,
-        ) {
-            self.failed = true;
+        ).and_then(|()| rekey_record_context(&mut self.send_ctx, &self.send_key, true)) {
+            self.poison();
             return Err(err);
         }
         self.send_usage = KeyUsage::default();
@@ -1467,7 +1606,7 @@ impl<S: Read + Write> PqWgStream<S> {
         while self.rx_raw_len < RECORD_HEADER_LEN {
             match self.inner.read(&mut self.rx_raw[self.rx_raw_len..RECORD_HEADER_LEN]) {
                 Ok(0) => {
-                    self.failed = true;
+                    self.poison();
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "transport closed without authenticated close",
@@ -1481,7 +1620,7 @@ impl<S: Read + Write> PqWgStream<S> {
                             | io::ErrorKind::TimedOut
                             | io::ErrorKind::Interrupted
                     ) {
-                        self.failed = true;
+                        self.poison();
                     }
                     return Err(err);
                 }
@@ -1500,7 +1639,7 @@ impl<S: Read + Write> PqWgStream<S> {
             _ => false,
         };
         if !valid_header {
-            self.failed = true;
+            self.poison();
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid pq-wg record header",
@@ -1512,7 +1651,7 @@ impl<S: Read + Write> PqWgStream<S> {
         while self.rx_raw_len < total_len {
             match self.inner.read(&mut self.rx_raw[self.rx_raw_len..total_len]) {
                 Ok(0) => {
-                    self.failed = true;
+                    self.poison();
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "truncated pq-wg record",
@@ -1526,7 +1665,7 @@ impl<S: Read + Write> PqWgStream<S> {
                             | io::ErrorKind::TimedOut
                             | io::ErrorKind::Interrupted
                     ) {
-                        self.failed = true;
+                        self.poison();
                     }
                     return Err(err);
                 }
@@ -1536,7 +1675,7 @@ impl<S: Read + Write> PqWgStream<S> {
         // Empty epochs carry no data and can never be generated by an honest
         // sender. Reject them to prevent cheap authenticated update floods.
         if record_type == RECORD_UPDATE && self.recv_usage.records == 0 {
-            self.failed = true;
+            self.poison();
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "empty pq-wg epoch",
@@ -1546,10 +1685,11 @@ impl<S: Read + Write> PqWgStream<S> {
             .recv_usage
             .charge(payload_len, record_type == RECORD_DATA, self.limits)
             .inspect_err(|_| {
-                self.failed = true;
+                self.poison();
             })?;
         let (aad, ct_and_tag) = self.rx_raw[..total_len].split_at(RECORD_HEADER_LEN);
-        let plain_len = aead_open_into(
+        let plain_len = open_record_into(
+            &mut self.recv_ctx,
             &self.recv_key,
             counter,
             aad,
@@ -1557,13 +1697,13 @@ impl<S: Read + Write> PqWgStream<S> {
             &mut self.rx_plain,
         )
         .map_err(|_| {
-            self.failed = true;
+            self.poison();
             io::Error::new(io::ErrorKind::InvalidData, "pq-wg record authentication failed")
         })?;
         self.rx_raw_len = 0;
 
         if plain_len != payload_len {
-            self.failed = true;
+            self.poison();
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "pq-wg plaintext length mismatch",
@@ -1578,8 +1718,8 @@ impl<S: Read + Write> PqWgStream<S> {
                 &mut self.recv_key,
                 self.recv_direction,
                 &mut self.recv_epoch,
-            ) {
-                self.failed = true;
+            ).and_then(|()| rekey_record_context(&mut self.recv_ctx, &self.recv_key, false)) {
+                self.poison();
                 return Err(err);
             }
             self.recv_usage = KeyUsage::default();
@@ -1627,7 +1767,7 @@ impl<S: Read + Write> Write for PqWgStream<S> {
         self.drain_tx()?;
         match self.inner.flush() {
             Err(err) if !matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted) => {
-                self.failed = true;
+                self.poison();
                 Err(err)
             }
             result => result,
@@ -1647,6 +1787,8 @@ mod tests {
         let pem = key.private_key_to_pem_pkcs8().expect("pem");
         PqWgIdentity::from_private_key_pem(&pem).expect("identity")
     }
+
+    include!("pq_wg_reuse_tests.rs");
 
     #[test]
     fn aes_256_gcm_known_answer_and_negative_authentication() {

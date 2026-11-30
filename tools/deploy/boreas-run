@@ -63,10 +63,10 @@ case "$BOREAS_WS_KEEPALIVE_SECONDS" in
 esac
 [ "${#BOREAS_WS_KEEPALIVE_SECONDS}" -le 5 ] || die 'BOREAS_WS_KEEPALIVE_SECONDS must be 1..86400'
 [ "$BOREAS_WS_KEEPALIVE_SECONDS" -le 86400 ] || die 'BOREAS_WS_KEEPALIVE_SECONDS must be 1..86400'
-BOREAS_TRANSPORT=${BOREAS_TRANSPORT:-wss}
+BOREAS_TRANSPORT=${BOREAS_TRANSPORT:-direct}
 case "$BOREAS_TRANSPORT" in
-  wss|direct) : ;;
-  *) die "BOREAS_TRANSPORT must be wss or direct: $BOREAS_TRANSPORT" ;;
+  cdn-wss|direct) : ;;
+  *) die "BOREAS_TRANSPORT must be cdn-wss or direct: $BOREAS_TRANSPORT" ;;
 esac
 
 # Canonical dotted-quad only: no leading zeros (inet_pton would read 010 as
@@ -222,10 +222,12 @@ case "$BOREAS_ROLE" in
   edge)
     [ -n "$BOREAS_CONNECT" ] || die 'set BOREAS_CONNECT=IPv4:port for the edge role'
     valid_hostport "$BOREAS_CONNECT" || die "BOREAS_CONNECT must be IPv4:port with port 1..65535: $BOREAS_CONNECT"
-    [ -n "$BOREAS_TLS_NAME" ] || die 'set BOREAS_TLS_NAME to the server certificate SAN'
-    valid_hostname "$BOREAS_TLS_NAME" || die "BOREAS_TLS_NAME is not a DNS name: $BOREAS_TLS_NAME"
-    WS_HOST=${BOREAS_WS_HOST:-$BOREAS_TLS_NAME}
-    valid_ws_host "$WS_HOST" || die "BOREAS_WS_HOST must be host or host:port: $WS_HOST"
+    if [ "$BOREAS_TRANSPORT" = cdn-wss ]; then
+      [ -n "$BOREAS_TLS_NAME" ] || die 'CDN WSS requires BOREAS_TLS_NAME'
+      valid_hostname "$BOREAS_TLS_NAME" || die "invalid CDN TLS name"
+      WS_HOST=${BOREAS_WS_HOST:-$BOREAS_TLS_NAME}
+      valid_ws_host "$WS_HOST" || die "invalid CDN WebSocket Host"
+    fi
     # A peer VIP that is also the transport endpoint would route the encrypted
     # transport itself into the tunnel.
     _connect_host=${BOREAS_CONNECT%:*}
@@ -233,7 +235,7 @@ case "$BOREAS_ROLE" in
     [ "$BOREAS_VIP" != "$_connect_host" ] || die 'BOREAS_VIP must not be the BOREAS_CONNECT host'
     set -- "$BIN" daemon connect \
       --config "$CONFIG" --material-dir "$MATERIAL" \
-      --connect "$BOREAS_CONNECT" --tls-name "$BOREAS_TLS_NAME" --ws-host "$WS_HOST" \
+      --connect "$BOREAS_CONNECT" \
       --status-state-file "$STATE/status.state" --status-state-owner-uid 0 \
       --network-policy-tbs "$POLICY_TBS" \
       --network-policy-ed25519-signature "$POLICY_ED_SIG" \
@@ -244,6 +246,9 @@ case "$BOREAS_ROLE" in
       --tun-name "$TUN" --mtu "$MTU" --transport "$BOREAS_TRANSPORT"
     ;;
 esac
+if [ "$BOREAS_ROLE" = edge ] && [ "$BOREAS_TRANSPORT" = cdn-wss ]; then
+  set -- "$@" --tls-name "$BOREAS_TLS_NAME" --ws-host "$WS_HOST"
+fi
 set -- "$@" --ws-path "$BOREAS_WS_PATH" --ws-keepalive-seconds "$BOREAS_WS_KEEPALIVE_SECONDS"
 
 IP=$(command -v ip) || ex_config 'required command not found: ip'

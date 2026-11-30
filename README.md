@@ -42,8 +42,10 @@ ping 10.20.1.2
 
 | 方式 | 什么时候用 | 需要什么 |
 | --- | --- | --- |
-| `wss`（默认） | 首次部署；需要经过 CDN 或支持 WebSocket 的反向代理 | Core 配置 TLS 证书；私有 CA 的 Edge 需要 `outer-ca.pem` |
-| `direct` | 两端直接 TCP 连接，不需要外层 TLS / WebSocket | Core 放行 TCP 端口；不能用 CDN |
+| `direct`（pre10 源码默认） | 不经过 CDN 的直接 TCP 连接 | Core 放行 TCP 端口；绝不使用外层 TLS / WebSocket |
+| `cdn-wss`（显式选择） | 仅 CDN 接入/回源 Endpoint | Core 源站 TLS 证书；Edge 校验证书域名，私有 CA 须加 `outer-ca.pem` |
+
+pre10 源码会拒绝含义不明的旧 `wss` 参数。下方 pre9 表格是历史数据：其中“直连 WSS”不属于 pre10 允许的部署方式；原 pre9 二进制仍须按对应版本的契约使用，不要将新源码参数直接套入旧程序。WS 重定向的 URL、SNI、Host 与最终 socket 行为见[明确契约](docs/engineering/ws-redirects.md)。
 
 两种方式都使用 Boreas 自己的认证与加密协议。**它不是 WireGuard，不兼容 WireGuard 客户端，也尚未经过独立安全审计。** 项目仍处于开发预览阶段，先在可重装、保留云控制台入口的机器上测试。
 

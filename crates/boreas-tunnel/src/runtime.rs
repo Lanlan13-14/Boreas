@@ -23,6 +23,7 @@ use std::io::{self, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
+use crate::ws_endpoint::{WsEndpoint, WsEndpointError, WsEndpointResolver, RedirectChain, SystemWsEndpointResolver, WsScheme};
 use crate::error::TunnelError;
 use crate::resource::{
     Admission, AuthenticatedPeer, ByteCredit, ConnectionCredit, HandshakeCredit,
@@ -148,6 +149,16 @@ pub struct ClientTarget {
     /// port, no brackets around a bare host name).
     pub tls_server_name: String,
     pub path: String,
+}
+
+impl ClientTarget {
+    /// Compatibility adapter: ws_host supplies the logical URL origin, while
+    /// address and tls_server_name remain independent initial-origin overrides.
+    pub fn endpoint(&self, scheme: WsScheme) -> Result<WsEndpoint, WsEndpointError> {
+        ws::validate_path(&self.path).map_err(|_| WsEndpointError::InvalidUrl)?;
+        WsEndpoint::parse(&format!("{}://{}{}", scheme.as_str(), self.ws_host, self.path))?
+            .with_overrides(Some(self.address), Some(&self.ws_host), Some(&self.tls_server_name))
+    }
 }
 
 /// Absolute cutoff for one handshake where a duplicated socket handle can
@@ -334,10 +345,21 @@ fn handshake_guard_watch(socket: TcpStream, deadline: Instant, state: std::sync:
     let _ = socket.shutdown(std::net::Shutdown::Both);
 }
 
+enum ClientHop {
+    Established(Box<EstablishedSession>),
+    Redirect(String),
+}
+
+type SocketObserver = dyn Fn(&TcpStream) -> io::Result<()> + Send + Sync;
+
 pub struct LinkClient {
     outer: Option<Box<dyn OuterTlsConnector>>,
     inner: Box<dyn InnerTlsConnector>,
     ws_keepalive: ws::WsKeepaliveInterval,
+    websocket: bool,
+    ws_scheme: WsScheme,
+    resolver: Box<dyn WsEndpointResolver>,
+    socket_observer: Option<Box<SocketObserver>>,
 }
 
 impl LinkClient {
@@ -348,13 +370,40 @@ impl LinkClient {
             outer: Some(outer),
             inner,
             ws_keepalive: Default::default(),
+            websocket: true,
+            ws_scheme: WsScheme::Wss,
+            resolver: Box::new(SystemWsEndpointResolver),
+            socket_observer: None,
         }
+    }
+
+    /// Explicit WS mode (no outer TLS). An optional verified connector permits
+    /// HTTP-to-HTTPS upgrades; it is never used as a plaintext fallback for WSS.
+    pub fn new_ws(outer_for_upgrade: Option<Box<dyn OuterTlsConnector>>, inner: Box<dyn InnerTlsConnector>) -> Self {
+        Self { outer: outer_for_upgrade, inner, ws_keepalive: Default::default(),
+            websocket: true, ws_scheme: WsScheme::Ws, resolver: Box::new(SystemWsEndpointResolver), socket_observer: None }
     }
 
     /// Direct mode without TLS or WebSocket: TCP directly carries the
     /// WireGuard-style TLS-less PQ hop session.
     pub fn new_direct(inner: Box<dyn InnerTlsConnector>) -> Self {
-        Self { outer: None, inner, ws_keepalive: Default::default() }
+        Self { outer: None, inner, ws_keepalive: Default::default(),
+            websocket: false, ws_scheme: WsScheme::Ws, resolver: Box::new(SystemWsEndpointResolver), socket_observer: None }
+    }
+
+    /// Replace only address resolution, not URL/TLS/HTTP identity or redirect policy.
+    pub fn with_endpoint_resolver(mut self, resolver: Box<dyn WsEndpointResolver>) -> Self {
+        self.resolver = resolver;
+        self
+    }
+
+    /// Called for the initial and every redirected socket before outer TLS.
+    /// A cancellation registry can replace its owned clone here and reject an
+    /// already-cancelled attempt. The callback must not block past the caller's
+    /// budget; socket shutdown cannot interrupt arbitrary callback code.
+    pub fn with_socket_observer(mut self, observer: impl Fn(&TcpStream) -> io::Result<()> + Send + Sync + 'static) -> Self {
+        self.socket_observer = Some(Box::new(observer));
+        self
     }
 
     pub fn with_ws_keepalive(mut self, interval: ws::WsKeepaliveInterval) -> Self {
@@ -363,11 +412,9 @@ impl LinkClient {
     }
 
     pub fn mode(&self) -> TransportMode {
-        if self.outer.is_some() {
-            TransportMode::Wss
-        } else {
-            TransportMode::Direct
-        }
+        if !self.websocket { TransportMode::Direct }
+        else if self.ws_scheme == WsScheme::Wss { TransportMode::Wss }
+        else { TransportMode::Ws }
     }
 
     /// Connect, run outer TLS, upgrade to WebSocket inside it, run the hop inner
@@ -512,47 +559,124 @@ impl LinkClient {
             )
             .into());
         }
+        if self.websocket {
+            let endpoint = target.endpoint(self.ws_scheme)?;
+            return self.connect_endpoint_preconnected_until(tcp, endpoint, policy, deadline);
+        }
         let diagnostics = diagnostic_timing_enabled();
         configure(&tcp, Some(remaining_handshake_budget(deadline)?))?;
         let mut guard = arm_handshake_guard(&tcp, deadline)?;
-        let result = self.finish_client_handshake(tcp, target, policy, deadline, diagnostics);
+        let result = self.finish_client_handshake(tcp, policy, deadline, diagnostics);
         guard.finish(result, deadline)
     }
 
-    fn finish_client_handshake(
-        &self,
-        tcp: TcpStream,
-        target: &ClientTarget,
-        policy: SessionPolicy,
-        deadline: Instant,
-        diagnostics: bool,
-    ) -> Result<EstablishedSession, TunnelError> {
-        let inner = if let Some(outer_tls) = &self.outer {
-            let outer = {
-                let _timer = DiagnosticTimer::start("outer_tls", diagnostics);
-                outer_tls.connect(tcp, &target.tls_server_name)?
-            };
-            // The guard is the absolute bound; this check keeps an overrun from
-            // being mistaken for a fresh allowance if the backend returns just
-            // before the shutdown lands.
-            remaining_handshake_budget(deadline)?;
-            let transport = DeadlineIo::new(outer, deadline, diagnostics);
-            let websocket = {
-                let _timer = DiagnosticTimer::start("ws_handshake", diagnostics);
-                ws::client_handshake_until(transport, &target.ws_host, &target.path, deadline)?
-                    .with_keepalive(self.ws_keepalive)
-            };
-            let _timer = DiagnosticTimer::start("inner_tls", diagnostics);
-            self.inner.connect(Box::new(websocket))?
-        } else {
-            remaining_handshake_budget(deadline)?;
-            let transport = DeadlineIo::new(tcp, deadline, diagnostics);
+    /// URL-oriented entry point for future configuration schemas. DNS, TCP,
+    /// every redirect, outer TLS and authorization share one absolute budget.
+    pub fn connect_endpoint(&self, endpoint: &WsEndpoint, policy: SessionPolicy, io_timeout: Duration) -> Result<EstablishedSession, TunnelError> {
+        let deadline = Instant::now().checked_add(io_timeout).ok_or_else(handshake_budget_overflow)?;
+        self.connect_endpoint_until(endpoint, policy, deadline)
+    }
+
+    pub fn connect_endpoint_until(&self, endpoint: &WsEndpoint, policy: SessionPolicy, deadline: Instant) -> Result<EstablishedSession, TunnelError> {
+        if !self.websocket { return Err(TunnelError::Unsupported("direct transport has no WebSocket URL")); }
+        self.check_endpoint_transport(endpoint)?;
+        let tcp = self.dial_endpoint(endpoint, deadline)?;
+        self.connect_endpoint_preconnected_until(tcp, endpoint.clone(), policy, deadline)
+    }
+
+    fn check_endpoint_transport(&self, endpoint: &WsEndpoint) -> Result<(), TunnelError> {
+        if endpoint.url().scheme() == WsScheme::Wss && self.outer.is_none() {
+            return Err(TunnelError::Unsupported("WSS requires a verified outer TLS connector"));
+        }
+        Ok(())
+    }
+
+    fn dial_endpoint(&self, endpoint: &WsEndpoint, deadline: Instant) -> Result<TcpStream, TunnelError> {
+        self.check_endpoint_transport(endpoint)?;
+        let addresses = if let Some(address) = endpoint.dial_address() { vec![address] }
+            else { self.resolver.resolve(endpoint.url().host(), endpoint.url().port(), deadline)? };
+        remaining_handshake_budget(deadline)?;
+        let mut last = io::Error::new(io::ErrorKind::NotFound, "endpoint resolved no addresses");
+        for address in addresses.into_iter().take(16) {
+            match TcpStream::connect_timeout(&address, remaining_handshake_budget(deadline)?) {
+                Ok(tcp) => { configure(&tcp, Some(remaining_handshake_budget(deadline)?))?; return Ok(tcp); }
+                Err(error) => last = error,
+            }
+        }
+        Err(last.into())
+    }
+
+    fn connect_endpoint_preconnected_until(&self, mut tcp: TcpStream, mut endpoint: WsEndpoint, policy: SessionPolicy, deadline: Instant) -> Result<EstablishedSession, TunnelError> {
+        let diagnostics = diagnostic_timing_enabled();
+        let mut redirects = RedirectChain::new(&endpoint);
+        loop {
+            self.check_endpoint_transport(&endpoint)?;
+            configure(&tcp, Some(remaining_handshake_budget(deadline)?))?;
+            let mut guard = arm_handshake_guard(&tcp, deadline)?;
+            let socket = tcp.try_clone()?;
+            let result = (|| -> Result<ClientHop, TunnelError> {
+                if let Some(observer) = &self.socket_observer { observer(&tcp)?; }
+                remaining_handshake_budget(deadline)?;
+                let transport: Box<dyn Duplex> = match endpoint.url().scheme() {
+                    WsScheme::Wss => {
+                        let _timer = DiagnosticTimer::start("outer_tls", diagnostics);
+                        self.outer.as_ref().ok_or(TunnelError::Unsupported("outer TLS missing"))?
+                            .connect(tcp, endpoint.tls_name())?
+                    }
+                    WsScheme::Ws => Box::new(tcp),
+                };
+                remaining_handshake_budget(deadline)?;
+                let transport = DeadlineIo::new(transport, deadline, diagnostics);
+                let upgrade = {
+                    let _timer = DiagnosticTimer::start("ws_handshake", diagnostics);
+                    ws::client_upgrade_until(transport, &endpoint.ws_host(), &endpoint.url().request_target(), deadline)?
+                };
+                let websocket = match upgrade {
+                    ws::ClientUpgrade::Redirect(location) => return Ok(ClientHop::Redirect(location)),
+                    ws::ClientUpgrade::Established(stream) => (*stream).with_keepalive(self.ws_keepalive),
+                };
+                // No inner handshake, authorization or business bytes are sent
+                // until a valid 101. Nothing below this point can be replayed.
+                let inner = {
+                    let _timer = DiagnosticTimer::start("inner_tls", diagnostics);
+                    self.inner.connect(Box::new(websocket))?
+                };
+                let (stream, tls) = inner.into_parts();
+                let _timer = DiagnosticTimer::start("session_handshake", diagnostics);
+                Ok(ClientHop::Established(Box::new(session::client_handshake(stream, &tls, policy.clone())?)))
+            })();
+            match guard.finish(result, deadline)? {
+                ClientHop::Established(mut session) => {
+                    session.set_transport_socket(socket);
+                    return Ok(*session);
+                }
+                ClientHop::Redirect(location) => {
+                    let _ = socket.shutdown(std::net::Shutdown::Both);
+                    drop(socket);
+                    endpoint = redirects.follow(&endpoint, &location)?;
+                    // Old TLS/socket and its joined watchdog are gone before
+                    // resolving/dialing. Never reuse response bodies or routes.
+                    tcp = self.dial_endpoint(&endpoint, deadline)?;
+                }
+            }
+        }
+    }
+
+    fn finish_client_handshake(&self, tcp: TcpStream, policy: SessionPolicy, deadline: Instant, diagnostics: bool) -> Result<EstablishedSession, TunnelError> {
+        remaining_handshake_budget(deadline)?;
+        let socket = tcp.try_clone()?;
+        if let Some(observer) = &self.socket_observer { observer(&tcp)?; }
+        remaining_handshake_budget(deadline)?;
+        let transport = DeadlineIo::new(tcp, deadline, diagnostics);
+        let inner = {
             let _timer = DiagnosticTimer::start("inner_tls", diagnostics);
             self.inner.connect(Box::new(transport))?
         };
         let (stream, tls) = inner.into_parts();
         let _timer = DiagnosticTimer::start("session_handshake", diagnostics);
-        session::client_handshake(stream, &tls, policy)
+        let mut session = session::client_handshake(stream, &tls, policy)?;
+        session.set_transport_socket(socket);
+        Ok(session)
     }
 }
 

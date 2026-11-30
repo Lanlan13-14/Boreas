@@ -1,0 +1,88 @@
+name: 'A1 / controlled production load'
+on:
+  push:
+    branches: ['fix/pre10-tun-fairness']
+    paths: ['.github/workflows/pre10-tun-controlled.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  controlled:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      OPENSSL_COMMIT: a7e57082ccb27330a42f5f116a4e125b13bdcfef
+      OPENSSL_SHA256: 21a34f1e90d7accefefb9ad23b0e15a83a7d5504ffb53142f9193ecb44364340
+      OPENSSL_VERSION_TRIPLE: 4.1.1
+      OPENSSL_PRERELEASE: dev
+      OPENSSL_VERSION: 4.1.1-dev
+      OPENSSL_PREFIX: ${{ github.workspace }}/.a1-openssl
+      OPENSSL_DIR: ${{ github.workspace }}/.a1-openssl
+      OPENSSL_CONF: ${{ github.workspace }}/.a1-openssl/ssl/openssl.cnf
+      OPENSSL_STATIC: '1'
+      OPENSSL_NO_VENDOR: '1'
+      BOREAS_OPENSSL_BIN: ${{ github.workspace }}/.a1-openssl/bin/openssl
+      BASELINE: c4282e2233c54e059c2443338a6c37b4fccb65d2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable snapshot
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y build-essential perl pkg-config binutils iproute2 iputils-ping iperf3 nginx ripgrep
+          sudo modprobe tun
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: openssl
+        with:
+          path: |
+            .a1-openssl
+            .a1-openssl-src
+          key: a1-verified-openssl-a7e57082-no-quic-cms-siv-v1
+      - name: Require and revalidate reviewed cached OpenSSL
+        run: |
+          test '${{ steps.openssl.outputs.cache-hit }}' = true
+          mkdir -p controlled
+          bash tools/dependencies/verify-openssl-build.sh .a1-openssl-src "$OPENSSL_PREFIX" controlled/openssl-runtime.txt controlled/openssl-build.txt
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: a1-controlled-${{ github.sha }}
+          restore-keys: a1-cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-
+      - name: Build exact baseline and candidate
+        run: |
+          git rev-parse HEAD > controlled/candidate-sha.txt
+          printf '%s\n' "$BASELINE" > controlled/baseline-sha.txt
+          git worktree add /tmp/a1-baseline "$BASELINE"
+          CARGO_TARGET_DIR="$PWD/target-a1-baseline" cargo build --manifest-path /tmp/a1-baseline/Cargo.toml --locked --release -p boreas-cli --features openssl-inner-tls
+          cp target-a1-baseline/release/boreas controlled/boreas-baseline
+          CARGO_TARGET_DIR="$PWD/target-a1-candidate" cargo build --locked --release -p boreas-cli --features openssl-inner-tls
+          cp target-a1-candidate/release/boreas controlled/boreas-candidate
+          sha256sum controlled/boreas-* > controlled/binary-sha256.txt
+      - name: Paired fixed 100 200 400 Mbps sweep, no queue changes
+        run: |
+          set -euo pipefail
+          for rep in 1 2; do
+            if test "$rep" = 1; then order='baseline candidate'; else order='candidate baseline'; fi
+            for variant in $order; do
+              for mode in direct cdn-wss; do
+                out="$PWD/controlled/$variant/$rep-$mode-gso0"
+                mkdir -p "$out"
+                sudo --preserve-env=BOREAS_OPENSSL_BIN,OPENSSL_CONF env BOREAS_RETRANSMIT_EVIDENCE="$out" \
+                  BOREAS_NETNS_HOOK="$PWD/tools/release/pre10_tun_controlled_hook.sh" BOREAS_NETNS_HOOK_VERSION=1 \
+                  BOREAS_NETNS_EDGE_LIFETIME_SECONDS=45 BOREAS_DIAGNOSTIC_TIMING=1 \
+                  BOREAS_NETNS_TRANSPORT="$mode" BOREAS_NETNS_TCPV4_GSO=0 BOREAS_NETEM_RTT_MS=35 \
+                  BOREAS_MAX_PING_MS=200 BOREAS_PERF_BYTES=16777216 \
+                  bash tools/release/netns_daemon_smoke.sh "$PWD/controlled/boreas-$variant" 2>&1 | tee "$out/fixture.log"
+              done
+            done
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: pre10-tun-controlled-${{ github.run_id }}
+          path: controlled/

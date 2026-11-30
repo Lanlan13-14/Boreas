@@ -46,7 +46,6 @@ struct Fixture {
     nodes: Vec<Node>,
     roots: RootsBundle,
     status: Vec<u8>,
-    outer_ca: Vec<u8>,
 }
 
 fn read(dir: &Path, name: &str) -> Vec<u8> {
@@ -168,7 +167,6 @@ impl Fixture {
             roots,
             nodes,
             status: fs::read(snapshot_path).unwrap(),
-            outer_ca: read(&ca, "outer-ca.pem"),
         }
     }
 
@@ -293,7 +291,7 @@ fn route(path: &str, listen: Option<(usize, u16)>, next: Option<(usize, u16)>) -
     }
     if let Some((i, port)) = next {
         out += &format!(
-            "next = \"{}:{port}\"\ntls_name = \"{NAME}\"\n",
+            "next = \"{}:{port}\"\n",
             SERVICE_IP[i]
         );
     }
@@ -341,7 +339,15 @@ fn install(f: &Fixture, routed: bool) -> [PathBuf; 4] {
         );
         private(&dir.join("roots.cbor"), &root_bytes);
         private(&dir.join("status.signed"), &f.status);
-        private(&dir.join("outer-ca.pem"), &f.outer_ca);
+        // Installed outer credentials must not be required by Direct ingress,
+        // directory discovery or routed business sessions.
+        for name in ["outer.pem", "outer.key", "outer-ca.pem"] {
+            match fs::remove_file(dir.join(name)) {
+                Ok(()) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => panic!("remove unused outer credential: {e}"),
+            }
+        }
         private(&dir.join("local-lsa.signed"), &node.lsa);
         let mut peers = Vec::new();
         for j in 1..=4 {
@@ -383,7 +389,7 @@ fn install(f: &Fixture, routed: bool) -> [PathBuf; 4] {
             }
             for &peer in outgoing {
                 runtime += &format!(
-                    "[[routing.outgoing]]\npeer = {peer}\nnext = \"{}:18082\"\ntls_name = \"{NAME}\"\n",
+                    "[[routing.outgoing]]\npeer = {peer}\nnext = \"{}:18082\"\n",
                     SERVICE_IP[peer - 1]
                 );
             }
@@ -405,7 +411,7 @@ fn install(f: &Fixture, routed: bool) -> [PathBuf; 4] {
                 runtime += &format!("listen = \"{}:18183\"\n", SERVICE_IP[2]);
             } else {
                 runtime += &format!(
-                    "next = \"{}:18183\"\ntls_name = \"{NAME}\"\n",
+                    "next = \"{}:18183\"\n",
                     SERVICE_IP[2]
                 );
             }
