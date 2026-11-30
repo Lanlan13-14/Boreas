@@ -1,59 +1,175 @@
 use super::*;
-use boreas_tunnel::{VerifiedNodeIdentity, directory::{DirectoryIngest, pki_verifier::PkiObjectVerifier}, node_runtime::routing::{CurrentGraph,RouteError}};
-fn directory(f:&Fixture, now:u64)->DirectoryIngest<PkiObjectVerifier>{
-    let (trust,_)=mesh_trust(&f.roots,&f.policy,now).unwrap();
-    let mut directory=DirectoryIngest::new(PkiObjectVerifier::new(trust));
-    for n in &f.nodes { directory.verify_and_apply(&n.identity,now); }
-    for n in &f.nodes { directory.verify_and_apply(&n.lsa,now); }
+use boreas_tunnel::{
+    VerifiedNodeIdentity,
+    directory::{DirectoryIngest, pki_verifier::PkiObjectVerifier},
+    node_runtime::routing::{CurrentGraph, RouteError},
+};
+fn directory(f: &Fixture, now: u64) -> DirectoryIngest<PkiObjectVerifier> {
+    let (trust, _) = mesh_trust(&f.roots, &f.policy, now).unwrap();
+    let mut directory = DirectoryIngest::new(PkiObjectVerifier::new(trust));
+    for n in &f.nodes {
+        directory.verify_and_apply(&n.identity, now);
+    }
+    for n in &f.nodes {
+        directory.verify_and_apply(&n.lsa, now);
+    }
     directory
 }
-fn members(f:&Fixture, directory:&mut DirectoryIngest<PkiObjectVerifier>, now:u64)->Vec<VerifiedNodeIdentity>{
-    f.nodes.iter().map(|node|{
-        let object=directory.verifier_mut().trust_mut().verify_and_authorize(&node.identity,now).unwrap();
-        VerifiedNodeIdentity::from_verified_object(&object,&f.policy).unwrap()
-    }).collect()
+fn members(
+    f: &Fixture,
+    directory: &mut DirectoryIngest<PkiObjectVerifier>,
+    now: u64,
+) -> Vec<VerifiedNodeIdentity> {
+    f.nodes
+        .iter()
+        .map(|node| {
+            let object = directory
+                .verifier_mut()
+                .trust_mut()
+                .verify_and_authorize(&node.identity, now)
+                .unwrap();
+            VerifiedNodeIdentity::from_verified_object(&object, &f.policy).unwrap()
+        })
+        .collect()
 }
 #[test]
-fn signed_dynamic_graph_derives_best_path_without_manual_source_destination_mode(){
-    let f=Fixture::new(); let now=utc_now().unwrap(); let mono=Instant::now();
-    let mut directory=directory(&f,now);let members=members(&f,&mut directory,now);let mut status=f.status(1);
-    let graph=CurrentGraph::load(&mut directory,&mut status,f.policy,&members,now,mono).unwrap();
-    let permit=graph.plan(&mut directory,&mut status,members[0].node_id(),members[2].node_id(),now,mono).unwrap();
+fn signed_dynamic_graph_derives_best_path_without_manual_source_destination_mode() {
+    let f = Fixture::new();
+    let now = utc_now().unwrap();
+    let mono = Instant::now();
+    let mut directory = directory(&f, now);
+    let members = members(&f, &mut directory, now);
+    let mut status = f.status(1);
+    let graph =
+        CurrentGraph::load(&mut directory, &mut status, f.policy, &members, now, mono).unwrap();
+    let permit = graph
+        .plan(
+            &mut directory,
+            &mut status,
+            members[0].node_id(),
+            members[2].node_id(),
+            now,
+            mono,
+        )
+        .unwrap();
     // Signed RTT 1->2->3 is 2+3 versus the signed direct 1->3 cost 20.
-    assert_eq!(permit.cores().collect::<Vec<_>>(),[1,2,3]);
-    assert_eq!(permit.hops(),2);
-    assert_eq!(permit.source(),&members[0]);assert_eq!(permit.destination(),&members[2]);
-    permit.revalidate(&graph,&mut directory,&mut status,now,mono).unwrap();
-    let reverse=graph.plan(&mut directory,&mut status,members[2].node_id(),members[0].node_id(),now,mono).unwrap();
-    assert_eq!(reverse.cores().collect::<Vec<_>>(),[3,2,1]);
+    assert_eq!(permit.cores().collect::<Vec<_>>(), [1, 2, 3]);
+    assert_eq!(permit.hops(), 2);
+    assert_eq!(permit.source(), &members[0]);
+    assert_eq!(permit.destination(), &members[2]);
+    permit
+        .revalidate(&graph, &mut directory, &mut status, now, mono)
+        .unwrap();
+    let reverse = graph
+        .plan(
+            &mut directory,
+            &mut status,
+            members[2].node_id(),
+            members[0].node_id(),
+            now,
+            mono,
+        )
+        .unwrap();
+    assert_eq!(reverse.cores().collect::<Vec<_>>(), [3, 2, 1]);
     // Wrong configured identity isn't a Core membership token.
-    assert!(matches!(graph.plan(&mut directory,&mut status,members[0].node_id(),0x0204,now,mono),Err(RouteError::Pending)));
+    assert!(matches!(
+        graph.plan(
+            &mut directory,
+            &mut status,
+            members[0].node_id(),
+            0x0204,
+            now,
+            mono
+        ),
+        Err(RouteError::Pending)
+    ));
     // Omit intermediate authorization: no route may silently retain it.
-    let limited=CurrentGraph::load(&mut directory,&mut status,f.policy,&[members[0].clone(),members[2].clone()],now,mono).unwrap();
-    assert_eq!(limited.plan(&mut directory,&mut status,members[0].node_id(),members[2].node_id(),now,mono).unwrap().cores().collect::<Vec<_>>(),[1,3]);
-    assert!(permit.revalidate(&limited,&mut directory,&mut status,now,mono).is_err());
+    let limited = CurrentGraph::load(
+        &mut directory,
+        &mut status,
+        f.policy,
+        &[members[0].clone(), members[2].clone()],
+        now,
+        mono,
+    )
+    .unwrap();
+    assert_eq!(
+        limited
+            .plan(
+                &mut directory,
+                &mut status,
+                members[0].node_id(),
+                members[2].node_id(),
+                now,
+                mono
+            )
+            .unwrap()
+            .cores()
+            .collect::<Vec<_>>(),
+        [1, 3]
+    );
+    assert!(
+        permit
+            .revalidate(&limited, &mut directory, &mut status, now, mono)
+            .is_err()
+    );
 }
 #[test]
-fn signed_dynamic_graph_stale_status_closes_business_without_erasing_directory(){
-    let f=Fixture::new();let now=utc_now().unwrap();let mono=Instant::now();
-    let mut directory=directory(&f,now);let members=members(&f,&mut directory,now);let mut status=f.status(1);
-    let graph=CurrentGraph::load(&mut directory,&mut status,f.policy,&members,now,mono).unwrap();
-    let permit=graph.plan(&mut directory,&mut status,members[0].node_id(),members[1].node_id(),now,mono).unwrap();
-    let later=now+121_000_000;let later_mono=mono+Duration::from_secs(121);
-    assert!(permit.revalidate(&graph,&mut directory,&mut status,later,later_mono).is_err());
+fn signed_dynamic_graph_stale_status_closes_business_without_erasing_directory() {
+    let f = Fixture::new();
+    let now = utc_now().unwrap();
+    let mono = Instant::now();
+    let mut directory = directory(&f, now);
+    let members = members(&f, &mut directory, now);
+    let mut status = f.status(1);
+    let graph =
+        CurrentGraph::load(&mut directory, &mut status, f.policy, &members, now, mono).unwrap();
+    let permit = graph
+        .plan(
+            &mut directory,
+            &mut status,
+            members[0].node_id(),
+            members[1].node_id(),
+            now,
+            mono,
+        )
+        .unwrap();
+    let later = now + 121_000_000;
+    let later_mono = mono + Duration::from_secs(121);
+    assert!(
+        permit
+            .revalidate(&graph, &mut directory, &mut status, later, later_mono)
+            .is_err()
+    );
     assert!(!directory.snapshot().active.is_empty());
-    assert!(CurrentGraph::load(&mut directory,&mut status,f.policy,&members,later,later_mono).is_err());
+    assert!(
+        CurrentGraph::load(
+            &mut directory,
+            &mut status,
+            f.policy,
+            &members,
+            later,
+            later_mono
+        )
+        .is_err()
+    );
 }
 
 #[test]
 fn dynamic_identity_view_rotates_without_a_new_listener_and_fences_old_guards() {
     use boreas_tunnel::{PeerIdentityExtractor, node_runtime::identity::LiveIdentities};
-    let f = Fixture::new(); let now = utc_now().unwrap();
-    let mut directory = directory(&f, now); let mut status = f.status(1);
+    let f = Fixture::new();
+    let now = utc_now().unwrap();
+    let mut directory = directory(&f, now);
+    let mut status = f.status(1);
     let live = LiveIdentities::default();
     assert!(live.extract(&[]).is_none());
-    assert!(live.resolve_spki_hash(&[0;32]).is_none());
-    assert_eq!(live.publish(&mut directory, &mut status, f.policy, now, Instant::now()).unwrap(), 4);
+    assert!(live.resolve_spki_hash(&[0; 32]).is_none());
+    assert_eq!(
+        live.publish(&mut directory, &mut status, f.policy, now, Instant::now())
+            .unwrap(),
+        4
+    );
     let verified = members(&f, &mut directory, now);
     let cert = openssl::x509::X509::from_pem(&f.nodes[0].pem.certificate_pem).unwrap();
     let der = cert.to_der().unwrap();
@@ -63,12 +179,20 @@ fn dynamic_identity_view_rotates_without_a_new_listener_and_fences_old_guards() 
     assert_eq!(live.extract(&der), Some(peer));
     assert_eq!(live.resolve_spki_hash(&digest), Some((spki, peer)));
     let epoch = live.capture(peer).unwrap();
-    assert_eq!(epoch.identity(), &verified[0]); assert!(epoch.is_current());
+    assert_eq!(epoch.identity(), &verified[0]);
+    assert!(epoch.is_current());
     let (trust, _) = mesh_trust(&f.roots, &f.policy, now).unwrap();
     let mut subset = DirectoryIngest::new(PkiObjectVerifier::new(trust));
-    for node in &f.nodes[1..] { assert!(subset.verify_and_apply(&node.identity, now).is_applied()); }
-    assert_eq!(live.publish(&mut subset, &mut status, f.policy, now, Instant::now()).unwrap(), 3);
-    assert!(!epoch.is_current()); assert!(live.extract(&der).is_none());
+    for node in &f.nodes[1..] {
+        assert!(subset.verify_and_apply(&node.identity, now).is_applied());
+    }
+    assert_eq!(
+        live.publish(&mut subset, &mut status, f.policy, now, Instant::now())
+            .unwrap(),
+        3
+    );
+    assert!(!epoch.is_current());
+    assert!(live.extract(&der).is_none());
     assert!(live.resolve_spki_hash(&digest).is_none());
     assert!(live.capture(peer).is_none());
 }
@@ -76,102 +200,247 @@ fn dynamic_identity_view_rotates_without_a_new_listener_and_fences_old_guards() 
 #[test]
 fn identity_view_withdraws_on_stale_status_and_cannot_extend_deadlines_by_republication() {
     use boreas_tunnel::{PeerIdentityExtractor, node_runtime::identity::LiveIdentities};
-    let f = Fixture::new(); let now = utc_now().unwrap();
-    let mut directory = directory(&f, now); let mut status = f.status(1);
+    let f = Fixture::new();
+    let now = utc_now().unwrap();
+    let mut directory = directory(&f, now);
+    let mut status = f.status(1);
     let live = LiveIdentities::default();
     let identity = members(&f, &mut directory, now)[0].clone();
     let peer = identity.peer_identity();
-    live.publish(&mut directory, &mut status, f.policy, now, Instant::now()).unwrap();
-    let epoch = live.capture(peer).unwrap(); assert!(epoch.is_current());
+    live.publish(&mut directory, &mut status, f.policy, now, Instant::now())
+        .unwrap();
+    let epoch = live.capture(peer).unwrap();
+    assert!(epoch.is_current());
     // Failed publication must withdraw the still-reachable prior map; callers
     // need not know why durable status refused authorization.
-    assert!(live.publish(&mut directory, &mut status, f.policy, now + 121_000_000, Instant::now() + Duration::from_secs(121)).is_err());
-    assert!(!epoch.is_current()); assert!(live.capture(peer).is_none());
-    assert!(live.resolve_spki_hash(&[0;32]).is_none());
+    assert!(
+        live.publish(
+            &mut directory,
+            &mut status,
+            f.policy,
+            now + 121_000_000,
+            Instant::now() + Duration::from_secs(121)
+        )
+        .is_err()
+    );
+    assert!(!epoch.is_current());
+    assert!(live.capture(peer).is_none());
+    assert!(live.resolve_spki_hash(&[0; 32]).is_none());
     assert!(!directory.snapshot().active.is_empty());
     // No owner tick is needed for expiry: readers check the monotonic clock.
-    let f2 = Fixture::new(); let now2 = utc_now().unwrap();
-    let mut dir2 = self::directory(&f2, now2); let mut status2 = f2.status(1);
-    let past = Instant::now().checked_sub(Duration::from_secs(121)).unwrap();
-    assert_eq!(live.publish(&mut dir2, &mut status2, f2.policy, now2, past).unwrap(), 0);
+    let f2 = Fixture::new();
+    let now2 = utc_now().unwrap();
+    let mut dir2 = self::directory(&f2, now2);
+    let mut status2 = f2.status(1);
+    let past = Instant::now()
+        .checked_sub(Duration::from_secs(121))
+        .unwrap();
+    assert_eq!(
+        live.publish(&mut dir2, &mut status2, f2.policy, now2, past)
+            .unwrap(),
+        0
+    );
     assert!(live.capture(peer).is_none());
 }
 
 #[test]
 fn independent_authenticated_ingress_exchanges_originals_then_owner_cancels_revoked_session() {
     use boreas_crypto::{Policy, pq_wg::PqWgIdentity};
-    use boreas_tunnel::{LinkClient, LinkServer, PqWgInnerAcceptor, PqWgInnerConnector, SessionPolicy,
-        node_runtime::{control, control_wire::{Operation, ObjectKind, RawObject}, identity::LiveIdentities, ingress::{IngressOwner, ListenerConfig}}};
+    use boreas_tunnel::{
+        LinkClient, LinkServer, PqWgInnerAcceptor, PqWgInnerConnector, SessionPolicy,
+        node_runtime::{
+            control,
+            control_wire::{ObjectKind, Operation, RawObject},
+            identity::LiveIdentities,
+            ingress::{IngressOwner, ListenerConfig},
+        },
+    };
     use std::sync::{Arc, mpsc};
-    let f = Fixture::new(); let now = utc_now().unwrap();
-    let mut directory = directory(&f, now); let mut status = f.status(1);
+    let f = Fixture::new();
+    let now = utc_now().unwrap();
+    let mut directory = directory(&f, now);
+    let mut status = f.status(1);
     let peers = members(&f, &mut directory, now);
     let live = LiveIdentities::default();
-    live.publish(&mut directory, &mut status, f.policy, now, Instant::now()).unwrap();
-    let admission = Admission::new(Limits { handshakes_global: 4, authenticated_global: 4, authenticated_per_peer: 4, bytes_global: 4*1024*1024 });
-    let local = peers[0].peer_identity(); let remote = peers[1].peer_identity();
+    live.publish(&mut directory, &mut status, f.policy, now, Instant::now())
+        .unwrap();
+    let admission = Admission::new(Limits {
+        handshakes_global: 4,
+        authenticated_global: 4,
+        authenticated_per_peer: 4,
+        bytes_global: 4 * 1024 * 1024,
+    });
+    let local = peers[0].peer_identity();
+    let remote = peers[1].peer_identity();
     let key = PqWgIdentity::from_private_key_pem(&f.nodes[0].pem.private_key_pem).unwrap();
-    let server = Arc::new(LinkServer::new(Box::new(PqWgInnerAcceptor::new(key, Policy::production_default(), Arc::new(live.clone())).unwrap())));
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap(); let address = listener.local_addr().unwrap();
+    let server = Arc::new(LinkServer::new(Box::new(
+        PqWgInnerAcceptor::new(key, Policy::production_default(), Arc::new(live.clone())).unwrap(),
+    )));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
     let mut ingress = IngressOwner::new(live.clone(), admission.clone(), 4).unwrap();
-    ingress.add(listener, ListenerConfig { server, outer: None, local, path_role: PathRole::Dir, mtu: 1360, handle: Arc::new(move |accepted, socket, guard| {
-        control::serve_once(&mut accepted.session, socket, Instant::now()+Duration::from_secs(5), || guard.is_current(), |op, originals| {
-            assert_eq!(op, Operation::Directory); assert!(originals.is_empty());
-            Ok(vec![RawObject { kind: ObjectKind::Identity, bytes: vec![7;8192] }])
-        })?;
-        // Deliberately block in real authenticated I/O. Owner-side revocation
-        // must actively shutdown the socket, not merely flip a local boolean.
-        let _ = accepted.session.recv_frame()?;
-        Ok(())
-    }) }).unwrap();
+    ingress
+        .add(
+            listener,
+            ListenerConfig {
+                server,
+                outer: None,
+                local,
+                path_role: PathRole::Dir,
+                mtu: 1360,
+                handle: Arc::new(move |accepted, socket, guard| {
+                    control::serve_once(
+                        &mut accepted.session,
+                        socket,
+                        Instant::now() + Duration::from_secs(5),
+                        || guard.is_current(),
+                        |op, originals| {
+                            assert_eq!(op, Operation::Directory);
+                            assert!(originals.is_empty());
+                            Ok(vec![RawObject {
+                                kind: ObjectKind::Identity,
+                                bytes: vec![7; 8192],
+                            }])
+                        },
+                    )?;
+                    // Deliberately block in real authenticated I/O. Owner-side revocation
+                    // must actively shutdown the socket, not merely flip a local boolean.
+                    let _ = accepted.session.recv_frame()?;
+                    Ok(())
+                }),
+            },
+        )
+        .unwrap();
     let client_key = PqWgIdentity::from_private_key_pem(&f.nodes[1].pem.private_key_pem).unwrap();
-    let client_live = live.clone(); let (done_tx, done) = mpsc::channel();
+    let client_live = live.clone();
+    let (done_tx, done) = mpsc::channel();
     let client = thread::spawn(move || {
-        let inner = PqWgInnerConnector::new(client_key, Policy::production_default(), Arc::new(client_live)).unwrap();
-        let mut session = LinkClient::new_direct(Box::new(inner)).connect_until(&Endpoint::direct(address), SessionPolicy {
-            local: remote, expected_peer: local, path_role: PathRole::Dir, security_mode: boreas_proto::SecurityMode::E2eRequired,
-            suite: boreas_proto::messages::Suite::Pq768, mtu_cap:1360, identity_registered:true,
-            allow_pq1024:false, allow_hop_only:false, allowed_peer_roles:vec![local.role]
-        }, Instant::now()+Duration::from_secs(5)).unwrap();
+        let inner = PqWgInnerConnector::new(
+            client_key,
+            Policy::production_default(),
+            Arc::new(client_live),
+        )
+        .unwrap();
+        let mut session = LinkClient::new_direct(Box::new(inner))
+            .connect_until(
+                &Endpoint::direct(address),
+                SessionPolicy {
+                    local: remote,
+                    expected_peer: local,
+                    path_role: PathRole::Dir,
+                    security_mode: boreas_proto::SecurityMode::E2eRequired,
+                    suite: boreas_proto::messages::Suite::Pq768,
+                    mtu_cap: 1360,
+                    identity_registered: true,
+                    allow_pq1024: false,
+                    allow_hop_only: false,
+                    allowed_peer_roles: vec![local.role],
+                },
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap();
         let socket = session.transport_socket().unwrap();
-        let response = control::exchange(&mut session, &socket, Instant::now()+Duration::from_secs(5), Operation::Directory, &[], || true).unwrap();
-        assert_eq!(response, vec![RawObject { kind:ObjectKind::Identity, bytes:vec![7;8192] }]);
+        let response = control::exchange(
+            &mut session,
+            &socket,
+            Instant::now() + Duration::from_secs(5),
+            Operation::Directory,
+            &[],
+            || true,
+        )
+        .unwrap();
+        assert_eq!(
+            response,
+            vec![RawObject {
+                kind: ObjectKind::Identity,
+                bytes: vec![7; 8192]
+            }]
+        );
         done_tx.send(()).unwrap();
         assert!(session.recv_frame().is_err());
     });
-    let deadline = Instant::now()+Duration::from_secs(8);
+    let deadline = Instant::now() + Duration::from_secs(8);
     loop {
         ingress.tick().unwrap();
-        if done.try_recv().is_ok() { break; }
-        assert!(Instant::now()<deadline); thread::sleep(Duration::from_millis(1));
+        if done.try_recv().is_ok() {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(1));
     }
     live.clear();
-    while ingress.active()!=0 {
-        ingress.tick().unwrap(); assert!(Instant::now()<deadline); thread::sleep(Duration::from_millis(1));
+    while ingress.active() != 0 {
+        ingress.tick().unwrap();
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(1));
     }
-    ingress.shutdown().unwrap(); client.join().unwrap();
-    let credits = admission.snapshot().unwrap(); assert_eq!(credits.authenticated,0); assert_eq!(credits.handshakes,0); assert_eq!(credits.bytes,0);
-    assert_eq!(ingress.counters().accepted,1); assert_eq!(ingress.counters().failed,1);
+    ingress.shutdown().unwrap();
+    client.join().unwrap();
+    let credits = admission.snapshot().unwrap();
+    assert_eq!(credits.authenticated, 0);
+    assert_eq!(credits.handshakes, 0);
+    assert_eq!(credits.bytes, 0);
+    assert_eq!(ingress.counters().accepted, 1);
+    assert_eq!(ingress.counters().failed, 1);
 }
 
 #[test]
 fn unauthenticated_ingress_is_bounded_and_shutdown_joins_blocked_handshakes() {
     use boreas_crypto::{Policy, pq_wg::PqWgIdentity};
-    use boreas_tunnel::{LinkServer, PqWgInnerAcceptor, node_runtime::{identity::LiveIdentities, ingress::{IngressOwner, ListenerConfig}}};
+    use boreas_tunnel::{
+        LinkServer, PqWgInnerAcceptor,
+        node_runtime::{
+            identity::LiveIdentities,
+            ingress::{IngressOwner, ListenerConfig},
+        },
+    };
     use std::sync::Arc;
-    let f=Fixture::new();let now=utc_now().unwrap(); let mut directory=directory(&f,now);let mut status=f.status(1);
-    let local=members(&f,&mut directory,now)[0].peer_identity(); let live=LiveIdentities::default();
-    live.publish(&mut directory,&mut status,f.policy,now,Instant::now()).unwrap();
-    let admission=Admission::new(Limits { handshakes_global:1, authenticated_global:1, authenticated_per_peer:1, bytes_global:1024*1024 });
-    let key=PqWgIdentity::from_private_key_pem(&f.nodes[0].pem.private_key_pem).unwrap();
-    let server=Arc::new(LinkServer::new(Box::new(PqWgInnerAcceptor::new(key,Policy::production_default(),Arc::new(live.clone())).unwrap())));
-    let listener=TcpListener::bind("127.0.0.1:0").unwrap();let address=listener.local_addr().unwrap();
-    let mut ingress=IngressOwner::new(live,admission.clone(),1).unwrap();
-    ingress.add(listener, ListenerConfig { server, outer:None, local, path_role:PathRole::Dir, mtu:1360, handle:Arc::new(|_,_,_|panic!("unauthenticated client reached handler")) }).unwrap();
-    let _slow=std::net::TcpStream::connect(address).unwrap();
-    let _excess=std::net::TcpStream::connect(address).unwrap();
-    let start=Instant::now(); ingress.tick().unwrap();
-    assert!(start.elapsed()<Duration::from_secs(1)); assert_eq!(ingress.active(),1); assert_eq!(ingress.counters().saturated,1);
-    ingress.shutdown().unwrap(); assert!(start.elapsed()<Duration::from_secs(2)); assert_eq!(ingress.active(),0);
-    let credits=admission.snapshot().unwrap();assert_eq!(credits.handshakes,0);assert_eq!(credits.authenticated,0);assert_eq!(credits.bytes,0);
+    let f = Fixture::new();
+    let now = utc_now().unwrap();
+    let mut directory = directory(&f, now);
+    let mut status = f.status(1);
+    let local = members(&f, &mut directory, now)[0].peer_identity();
+    let live = LiveIdentities::default();
+    live.publish(&mut directory, &mut status, f.policy, now, Instant::now())
+        .unwrap();
+    let admission = Admission::new(Limits {
+        handshakes_global: 1,
+        authenticated_global: 1,
+        authenticated_per_peer: 1,
+        bytes_global: 1024 * 1024,
+    });
+    let key = PqWgIdentity::from_private_key_pem(&f.nodes[0].pem.private_key_pem).unwrap();
+    let server = Arc::new(LinkServer::new(Box::new(
+        PqWgInnerAcceptor::new(key, Policy::production_default(), Arc::new(live.clone())).unwrap(),
+    )));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut ingress = IngressOwner::new(live, admission.clone(), 1).unwrap();
+    ingress
+        .add(
+            listener,
+            ListenerConfig {
+                server,
+                outer: None,
+                local,
+                path_role: PathRole::Dir,
+                mtu: 1360,
+                handle: Arc::new(|_, _, _| panic!("unauthenticated client reached handler")),
+            },
+        )
+        .unwrap();
+    let _slow = std::net::TcpStream::connect(address).unwrap();
+    let _excess = std::net::TcpStream::connect(address).unwrap();
+    let start = Instant::now();
+    ingress.tick().unwrap();
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert_eq!(ingress.active(), 1);
+    assert_eq!(ingress.counters().saturated, 1);
+    ingress.shutdown().unwrap();
+    assert!(start.elapsed() < Duration::from_secs(2));
+    assert_eq!(ingress.active(), 0);
+    let credits = admission.snapshot().unwrap();
+    assert_eq!(credits.handshakes, 0);
+    assert_eq!(credits.authenticated, 0);
+    assert_eq!(credits.bytes, 0);
 }

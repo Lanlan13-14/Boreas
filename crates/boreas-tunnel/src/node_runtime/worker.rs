@@ -83,7 +83,9 @@ pub fn run_circuit(
             if output_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 return Err(WorkerError::Io(std::io::ErrorKind::TimedOut));
             }
-            let delivered=packets.flush_inbound().map_err(|_|WorkerError::EpochClosed)?;
+            let delivered = packets
+                .flush_inbound()
+                .map_err(|_| WorkerError::EpochClosed)?;
             let progress = path.progress_transport()?;
             let sent = path.step_outbound_batch(DISPATCH_QUANTUM, threshold)?;
             if path.has_pending_output() {
@@ -105,13 +107,26 @@ pub fn run_circuit(
                     InboundProgress::Closed => return Ok(path.stats()),
                 }
             }
-            let blocked=packets.inbound_blocked();
-            if sent == 0 && incoming == 0 && !delivered && !progress.advanced && (blocked || !path.has_progress_input()) {
-                let mut fds = [libc::pollfd {
-                    fd: socket.as_raw_fd(),
-                    events: (if blocked { 0 } else { libc::POLLIN }) | if progress.write { libc::POLLOUT } else { 0 },
-                    revents: 0,
-                }, libc::pollfd { fd: packets.wake_fd(), events: libc::POLLIN, revents: 0 }];
+            let blocked = packets.inbound_blocked();
+            if sent == 0
+                && incoming == 0
+                && !delivered
+                && !progress.advanced
+                && (blocked || !path.has_progress_input())
+            {
+                let mut fds = [
+                    libc::pollfd {
+                        fd: socket.as_raw_fd(),
+                        events: (if blocked { 0 } else { libc::POLLIN })
+                            | if progress.write { libc::POLLOUT } else { 0 },
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: packets.wake_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
                 // SAFETY: initialized descriptors borrow the live socket and
                 // packet channel wake for this entire poll.
                 let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, IDLE_WAIT.as_millis() as i32) };

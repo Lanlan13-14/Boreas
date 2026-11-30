@@ -112,17 +112,34 @@ impl WorkerPackets {
     }
     pub(crate) fn flush_inbound(&self) -> Result<bool, TunError> {
         self.fence.check()?;
-        let mut pending = self.pending.try_borrow_mut().map_err(|_|TunError::QueueClosed)?;
-        let Some(packet) = pending.take() else {return Ok(false)};
+        let mut pending = self
+            .pending
+            .try_borrow_mut()
+            .map_err(|_| TunError::QueueClosed)?;
+        let Some(packet) = pending.take() else {
+            return Ok(false);
+        };
         match self.output.try_send(packet) {
-            Ok(()) => {self.fence.owner_wake.notify();Ok(true)},
-            Err(TrySendError::Full(packet)) => {*pending=Some(packet);Ok(false)},
+            Ok(()) => {
+                self.fence.owner_wake.notify();
+                Ok(true)
+            }
+            Err(TrySendError::Full(packet)) => {
+                *pending = Some(packet);
+                Ok(false)
+            }
             Err(TrySendError::Disconnected(_)) => Err(TunError::QueueClosed),
         }
     }
-    pub(crate) fn inbound_blocked(&self)->bool{self.pending.borrow().is_some()}
-    pub(crate) fn wake_fd(&self) -> std::os::fd::RawFd { self.fence.worker_wake.fd() }
-    pub(crate) fn drain_wake(&self) { self.fence.worker_wake.drain(); }
+    pub(crate) fn inbound_blocked(&self) -> bool {
+        self.pending.borrow().is_some()
+    }
+    pub(crate) fn wake_fd(&self) -> std::os::fd::RawFd {
+        self.fence.worker_wake.fd()
+    }
+    pub(crate) fn drain_wake(&self) {
+        self.fence.worker_wake.drain();
+    }
     pub fn is_closed(&self) -> bool {
         self.fence.closed.load(Ordering::Acquire)
     }
@@ -147,11 +164,23 @@ impl PacketIo for WorkerPackets {
         self.pair
             .authorize_inbound(packet)
             .map_err(|_| TunError::InvalidConfiguration)?;
-        let mut pending=self.pending.try_borrow_mut().map_err(|_|TunError::QueueClosed)?;
-        if pending.is_some(){return Err(TunError::QueueFull);}
+        let mut pending = self
+            .pending
+            .try_borrow_mut()
+            .map_err(|_| TunError::QueueClosed)?;
+        if pending.is_some() {
+            return Err(TunError::QueueFull);
+        }
         match self.output.try_send(packet.to_vec()) {
-            Ok(()) => { self.fence.owner_wake.notify(); Ok(()) },
-            Err(TrySendError::Full(packet)) => { *pending=Some(packet); self.fence.owner_wake.notify(); Ok(()) },
+            Ok(()) => {
+                self.fence.owner_wake.notify();
+                Ok(())
+            }
+            Err(TrySendError::Full(packet)) => {
+                *pending = Some(packet);
+                self.fence.owner_wake.notify();
+                Ok(())
+            }
             Err(TrySendError::Disconnected(_)) => Err(TunError::QueueClosed),
         }
     }
@@ -201,8 +230,12 @@ impl Dispatcher {
         })
     }
 
-    pub(crate) fn wake_fd(&self) -> std::os::fd::RawFd { self.wake.fd() }
-    pub(crate) fn drain_wake(&self) { self.wake.drain(); }
+    pub(crate) fn wake_fd(&self) -> std::os::fd::RawFd {
+        self.wake.fd()
+    }
+    pub(crate) fn drain_wake(&self) {
+        self.wake.drain();
+    }
 
     /// Caller supplies the pair derived from its completed authenticated circuit,
     /// never a TOML destination or a peer-provided source address.
@@ -350,7 +383,10 @@ impl Dispatcher {
             .authorize_outbound(&packet)
             .map_err(|_| DispatchError::InvalidPacket)?;
         match lane.input.try_send(packet) {
-            Ok(()) => { lane.fence.worker_wake.notify(); Ok(()) },
+            Ok(()) => {
+                lane.fence.worker_wake.notify();
+                Ok(())
+            }
             Err(TrySendError::Full(_)) => Err(DispatchError::QueueFull),
             Err(TrySendError::Disconnected(_)) => Err(DispatchError::Closed),
         }
