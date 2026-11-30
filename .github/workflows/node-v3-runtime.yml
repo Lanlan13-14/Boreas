@@ -77,7 +77,7 @@ jobs:
         run: |
           sudo modprobe tun
           TEST_BIN="$(cargo test --locked -p boreas-tunnel --features openssl-inner-tls --test wss_e2e_openssl --no-run --message-format=json | python3 -c 'import sys,json; a=[x.get("executable") for l in sys.stdin if (x:=json.loads(l)).get("reason")=="compiler-artifact" and x.get("executable")]; assert len(a)==1; print(a[0])')"
-          sudo --preserve-env=GITHUB_ACTIONS,BOREAS_OPENSSL_BIN,OPENSSL_CONF unshare --net --mount --mount-proc sh -c 'ip link set lo up; exec "$1" --ignored --exact node_runtime::real_single_tun_owner_serves_multiple_confirmed_destinations_and_fences_live_epoch --nocapture' sh "$TEST_BIN"
+          sudo --preserve-env=GITHUB_ACTIONS,BOREAS_OPENSSL_BIN,OPENSSL_CONF unshare --net --mount --fork sh -c 'mount --make-rprivate / && mount -t sysfs sysfs /sys && ip link set lo up && exec "$1" --ignored --exact node_runtime::real_single_tun_owner_serves_multiple_confirmed_destinations_and_fences_live_epoch --nocapture' sh "$TEST_BIN"
       - name: Feature lint
         run: cargo clippy --locked -p boreas-tunnel --features openssl-inner-tls --all-targets -- -D warnings
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
