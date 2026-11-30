@@ -2,7 +2,11 @@
 //!
 //! Cancellation and replacement share one lock: once cancelled, a later redirect
 //! cannot install a new live socket. No raw descriptor is ever retained here.
-use std::{io, net::{Shutdown, TcpStream}, sync::Mutex};
+use std::{
+    io,
+    net::{Shutdown, TcpStream},
+    sync::Mutex,
+};
 
 #[derive(Default)]
 pub struct SocketCancellation {
@@ -18,10 +22,16 @@ struct State {
 impl SocketCancellation {
     /// Install before each TLS/WS/hop handshake via `with_socket_observer`.
     pub fn observe(&self, socket: &TcpStream) -> io::Result<()> {
-        let mut state = self.state.lock().map_err(|_| io::Error::other("socket cancellation poisoned"))?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("socket cancellation poisoned"))?;
         if state.cancelled {
             let _ = socket.shutdown(Shutdown::Both);
-            return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "connection attempt cancelled"));
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "connection attempt cancelled",
+            ));
         }
         state.socket = Some(socket.try_clone()?);
         Ok(())
@@ -53,7 +63,9 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let local = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (remote, _) = listener.accept().unwrap();
-        remote.set_read_timeout(Some(std::time::Duration::from_secs(1))).unwrap();
+        remote
+            .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+            .unwrap();
         (local, remote)
     }
 
@@ -67,8 +79,14 @@ mod tests {
         registry.cancel();
         assert!(!matches!(new_peer.read(&mut [0]), Ok(n) if n > 0));
         old_peer.set_nonblocking(true).unwrap();
-        assert_eq!(old_peer.read(&mut [0]).unwrap_err().kind(), io::ErrorKind::WouldBlock);
-        assert_eq!(registry.observe(&old).unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+        assert_eq!(
+            old_peer.read(&mut [0]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            registry.observe(&old).unwrap_err().kind(),
+            io::ErrorKind::ConnectionAborted
+        );
     }
 
     #[test]
@@ -76,7 +94,10 @@ mod tests {
         let registry = SocketCancellation::default();
         registry.cancel();
         let (socket, mut peer) = pair();
-        assert_eq!(registry.observe(&socket).unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+        assert_eq!(
+            registry.observe(&socket).unwrap_err().kind(),
+            io::ErrorKind::ConnectionAborted
+        );
         assert!(!matches!(peer.read(&mut [0]), Ok(n) if n > 0));
     }
 }

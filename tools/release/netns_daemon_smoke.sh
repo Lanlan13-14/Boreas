@@ -1468,6 +1468,9 @@ PYNETNS
   snapshot_lanes fresh
   python_status_check fresh >/dev/null
   echo 'multi_active_lane_replacement=fresh_authenticated_circuit'
+  if [[ "${BOREAS_NETNS_WS_REDIRECT:-0}" == 1 ]]; then
+    python3 -c 'import pathlib,sys; rows=pathlib.Path(sys.argv[1]).read_text().splitlines(); expected=int(sys.argv[2])+1; assert rows.count("redirect") >= expected; assert rows.count("forward") >= expected; print("redirect_multi_active=all-initial-and-replacement-lanes-used-fresh-wss-sockets")' "$WORK/redirect.log" "$ACTIVE_LANES"
+  fi
   exit 0
 fi
 
