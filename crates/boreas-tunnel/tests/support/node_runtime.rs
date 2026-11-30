@@ -223,7 +223,20 @@ fn real_single_tun_owner_serves_multiple_confirmed_destinations_and_fences_live_
     owner.tick().unwrap();
     assert_eq!(owner.route_count(), 0);
     assert_eq!(owner.worker_count(), 0);
+    let handle = owner.handle();
+    let ran = Arc::new(AtomicBool::new(false));
+    let ran_task = ran.clone();
+    let submit = thread::spawn(move || handle.submit(move |_| { ran_task.store(true, Ordering::Release); }, Instant::now() + IO_TIMEOUT));
+    let deadline = Instant::now() + IO_TIMEOUT;
+    while !submit.is_finished() { owner.tick().unwrap(); assert!(Instant::now() < deadline); thread::yield_now(); }
+    assert!(submit.join().unwrap().is_ok());
+    while !ran.load(Ordering::Acquire) { owner.tick().unwrap(); assert!(Instant::now() < deadline); thread::yield_now(); }
+    let handle = owner.handle();
+    let late = Arc::new(AtomicBool::new(false)); let late_task = late.clone();
+    assert!(handle.submit(move |_| { late_task.store(true, Ordering::Release); }, Instant::now()).is_err());
+    owner.tick().unwrap(); assert!(!late.load(Ordering::Acquire));
     owner.shutdown().unwrap();
+    assert!(owner.spawn(|_| panic!("closed owner must not spawn")).is_err());
     for remote in remotes {
         remote.join().unwrap();
     }
