@@ -1084,6 +1084,19 @@ fi
 # connects still leaves underlay transport evidence; it gates nothing.
 start_underlay_telemetry_samplers
 
+# Opt-in caller regression: real 307 followed by a fresh WSS connection.
+# Preserve the logical Host/SNI and bridge /tunnel to the real PQ/E2E daemon.
+CORE_LISTEN_PORT=8443
+if [[ "${BOREAS_NETNS_WS_REDIRECT:-0}" == 1 ]]; then
+  [[ "$TRANSPORT" == cdn-wss ]] || { echo 'redirect fixture requires cdn-wss' >&2; exit 1; }
+  CORE_LISTEN_PORT=9443
+  ip netns exec "$CORE_NS" python3 "$(dirname "$PERF_SCRIPT")/netns_ws_redirect_fixture.py" \
+    --address 192.0.2.1 --material "$CORE_MAT" --ready "$WORK/redirect.ready" \
+    --log "$WORK/redirect.log" >"$WORK/redirect.out" 2>"$WORK/redirect.err" &
+  for _ in $(seq 1 80); do [[ -f "$WORK/redirect.ready" ]] && break; sleep 0.05; done
+  test -f "$WORK/redirect.ready"
+fi
+
 # Start Core daemon inside CORE_NS (creates real /dev/net/tun `btun0`).
 mono_ms CORE_LAUNCH_MS || CORE_LAUNCH_MS=''
 run_node "$CORE_NS" "$BIN" daemon serve \
@@ -1093,7 +1106,7 @@ run_node "$CORE_NS" "$BIN" daemon serve \
   --status-state-file "$CORE_STATE/status.state" \
   --status-state-owner-uid "$STATE_OWNER_UID" \
   "${CORE_POLICY_ARGS[@]}" "${CORE_DNS_ARGS[@]}" \
-  --listen "192.0.2.1:8443" \
+  --listen "192.0.2.1:$CORE_LISTEN_PORT" \
   --tun-name "btun0" "${TUN_GSO_ARGS[@]}" "${ACTIVE_LANE_ARGS[@]}" \
   --mtu "$TUN_MTU" \
   --max-seconds "$CORE_LIFETIME_SECONDS" \
@@ -1139,7 +1152,7 @@ ip netns exec "$CORE_NS" ip route add 10.20.1.2/32 dev btun0
 # Start Edge daemon inside EDGE_NS (creates real /dev/net/tun `btun0` and dials 192.0.2.1:8443).
 mono_ms EDGE_LAUNCH_MS || EDGE_LAUNCH_MS=''
 run_node "$EDGE_NS" "$BIN" daemon connect \
-  --transport "$TRANSPORT" --ws-path "${BOREAS_TEST_WS_PATH:-/tunnel}" --ws-keepalive-seconds "${BOREAS_TEST_WS_KEEPALIVE_SECONDS:-125}" \
+  --transport "$TRANSPORT" --ws-path "${BOREAS_TEST_EDGE_WS_PATH:-${BOREAS_TEST_WS_PATH:-/tunnel}}" --ws-keepalive-seconds "${BOREAS_TEST_WS_KEEPALIVE_SECONDS:-125}" \
   --config "$WORK/edge.toml" \
   --material-dir "$EDGE_MAT" \
   --status-state-file "$EDGE_STATE/status.state" \
@@ -1796,6 +1809,9 @@ if (( ${#FAILURES[@]} > 0 )); then
   exit 1
 fi
 report_diagnostic_timing
+if [[ "${BOREAS_NETNS_WS_REDIRECT:-0}" == 1 ]]; then
+  python3 -c 'import pathlib,sys; rows=pathlib.Path(sys.argv[1]).read_text().splitlines(); assert rows.count("redirect") >= int(sys.argv[2]); assert rows.count("forward") >= int(sys.argv[2]); print("redirect_callers=real-wss-pq-e2e-final-socket-business-passed")' "$WORK/redirect.log" "$(( ACTIVE_LANES == 0 ? 1 : ACTIVE_LANES ))"
+fi
 run_hook verify
 if [[ "${BOREAS_NETNS_MULTISTREAM:-0}" == 1 ]]; then
   echo 'REAL NETNS PQ768 E2E OVERLAY PING + SAME-CANDIDATE APPLICATION STREAM PROBE SUCCEEDED'

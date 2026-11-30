@@ -81,6 +81,11 @@ jobs:
           for transport in direct cdn-wss; do
             sudo --preserve-env=BOREAS_OPENSSL_BIN,OPENSSL_CONF,OPENSSL_DIR,OPENSSL_STATIC,BOREAS_REQUIRE_TLS_TESTS env BOREAS_NETNS_TRANSPORT="$transport" bash tools/release/netns_daemon_smoke.sh target/debug/boreas
           done
+      - name: Real redirected daemon and multi-active final-socket business
+        run: |
+          for lanes in 0 2; do
+            sudo --preserve-env=BOREAS_OPENSSL_BIN,OPENSSL_CONF,OPENSSL_DIR,OPENSSL_STATIC,BOREAS_REQUIRE_TLS_TESTS env BOREAS_NETNS_TRANSPORT=cdn-wss BOREAS_NETNS_WS_REDIRECT=1 BOREAS_TEST_EDGE_WS_PATH=/redirect BOREAS_NETNS_E2E_ACTIVE_LANES="$lanes" bash tools/release/netns_daemon_smoke.sh target/debug/boreas
+          done
       - name: Real Direct multi-Core mesh with no outer TLS materials
         run: |
           cargo test --locked -p boreas-cli --features openssl-inner-tls --test mesh_run_netns --no-run --message-format=json > a3-mesh-build.jsonl
