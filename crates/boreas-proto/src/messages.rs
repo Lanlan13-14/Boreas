@@ -268,6 +268,8 @@ pub enum PayloadSchema {
     Drain,
     /// Proposed Core slots on a dedicated routed business hop.
     MeshPath,
+    /// Strict bounded node-v3 transaction fragment.
+    NodeControl,
     /// Typed CircuitOpen.
     CircuitOpen,
     /// Typed CircuitAccept.
@@ -291,7 +293,7 @@ pub struct ControlSchema {
 
 /// Candidate control registry in the order documented in
 /// `docs/protocol/control-messages-v1.md`.
-pub const CONTROL_SCHEMAS: [ControlSchema; 16] = [
+pub const CONTROL_SCHEMAS: [ControlSchema; 17] = [
     ControlSchema {
         subtype: ControlType::SessionHello,
         name: "SessionHello",
@@ -388,6 +390,12 @@ pub const CONTROL_SCHEMAS: [ControlSchema; 16] = [
         body_cap: ControlType::MeshPath.body_cap(),
         payload: PayloadSchema::MeshPath,
     },
+    ControlSchema {
+        subtype: ControlType::NodeControl,
+        name: "NodeControl",
+        body_cap: ControlType::NodeControl.body_cap(),
+        payload: PayloadSchema::NodeControl,
+    },
 ];
 
 const fn schema_index(subtype: ControlType) -> usize {
@@ -408,6 +416,7 @@ const fn schema_index(subtype: ControlType) -> usize {
         ControlType::CircuitReset => 13,
         ControlType::CircuitClose => 14,
         ControlType::MeshPath => 15,
+        ControlType::NodeControl => 16,
     }
 }
 
@@ -1240,6 +1249,7 @@ pub enum ControlBody {
     Drain(Drain),
     IdentityRevocation(Option<Vec<u8>>),
     MeshPath(Vec<u8>),
+    NodeControl(crate::node_control::Fragment),
     CircuitOpen(CircuitOpen),
     CircuitAccept(CircuitAccept),
     CircuitReset(CircuitReset),
@@ -1261,6 +1271,7 @@ impl ControlBody {
             Self::Drain(_) => ControlType::Drain,
             Self::IdentityRevocation(_) => ControlType::IdentityRevocation,
             Self::MeshPath(_) => ControlType::MeshPath,
+            Self::NodeControl(_) => ControlType::NodeControl,
             Self::CircuitOpen(_) => ControlType::CircuitOpen,
             Self::CircuitAccept(_) => ControlType::CircuitAccept,
             Self::CircuitReset(_) => ControlType::CircuitReset,
@@ -1307,6 +1318,7 @@ pub fn parse_control_body(body: &[u8]) -> Result<ControlBody, MessageError> {
             decode_identity_revocation(body)?.map(|raw| raw.to_vec()),
         )),
         ControlType::MeshPath => Ok(ControlBody::MeshPath(decode_mesh_path(body)?.to_vec())),
+        ControlType::NodeControl => Ok(ControlBody::NodeControl(crate::node_control::Fragment::decode(body)?)),
         ControlType::CircuitOpen => Ok(ControlBody::CircuitOpen(CircuitOpen::decode(body)?)),
         ControlType::CircuitAccept => Ok(ControlBody::CircuitAccept(CircuitAccept::decode(body)?)),
         ControlType::CircuitReset => Ok(ControlBody::CircuitReset(CircuitReset::decode(body)?)),
@@ -2505,6 +2517,7 @@ mod tests {
             (ControlType::CircuitReset, 256),
             (ControlType::CircuitClose, 256),
             (ControlType::MeshPath, 6),
+            (ControlType::NodeControl, 16384),
         ];
         assert_eq!(CONTROL_SCHEMAS.len(), caps.len());
         for (schema, (subtype, cap)) in CONTROL_SCHEMAS.iter().zip(caps) {
