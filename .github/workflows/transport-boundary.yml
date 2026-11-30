@@ -35,11 +35,13 @@ jobs:
         with:
           path: .rust-tls-openssl
           key: a3-openssl-a7e57082-no-quic-cms-siv-v1
-      - name: Build reviewed static OpenSSL
-        if: steps.openssl.outputs.cache-hit != 'true'
+      - name: Install namespace and regression dependencies
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y build-essential perl pkg-config iproute2 iputils-ping ripgrep
+      - name: Build reviewed static OpenSSL
+        if: steps.openssl.outputs.cache-hit != 'true'
+        run: |
           bash tools/dependencies/fetch-openssl.sh openssl-src
           cd openssl-src
           ./Configure linux-x86_64 no-quic no-cms no-siv no-shared no-tests --prefix="$OPENSSL_PREFIX" --openssldir="$OPENSSL_PREFIX/ssl"
