@@ -72,8 +72,10 @@ fn real_single_tun_owner_serves_multiple_confirmed_destinations_and_fences_live_
             let hop = PqWgInnerAcceptor::new(identity.clone(), Policy::production_default(), remote_ext.clone()).unwrap();
             let backend = PqWgE2eBackend::new(identity, Policy::production_default(), remote_ext).unwrap();
             let tcp = bounded_accept(&listener).unwrap();
+            // Accepted server sockets never redirect; retain this owned clone
+            // for E2E deadline/cancellation before moving tcp into the runtime.
+            let socket = tcp.try_clone().unwrap();
             let mut accepted = LinkServer::new(Box::new(hop)).accept_direct_stream_until(tcp, policy(remote, edge), Instant::now() + IO_TIMEOUT, &remote_admission).unwrap();
-            let socket = accepted.session.transport_socket().unwrap();
             let mut e2e = boreas_tunnel::e2e::accept_e2e_until(&mut accepted.session, &backend, edge, &socket, Instant::now() + IO_TIMEOUT).unwrap();
             let mut prefix = [0; 2];
             e2e.read_exact(&mut prefix).unwrap();
