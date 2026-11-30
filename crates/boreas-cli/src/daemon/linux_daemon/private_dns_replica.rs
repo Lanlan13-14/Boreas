@@ -167,8 +167,11 @@ pub(super) fn run(run: Run<'_>) -> Result<(), String> {
         run.extractor.clone(),
     )
     .map_err(|_| "daemon: private DNS pq-wg inner connector setup failed".to_string())?;
+    let cancellation = Arc::new(boreas_tunnel::socket_cancellation::SocketCancellation::default());
+    let observer = Arc::clone(&cancellation);
     let client = run.transport.link_client(run.mat_dir, Box::new(inner))?
-        .with_ws_keepalive(run.ws_keepalive);
+        .with_ws_keepalive(run.ws_keepalive)
+        .with_socket_observer(move |tcp| observer.observe(tcp));
     // One active replica at a time; account for read-ahead and all nested
     // transport queues. Credits are released before selecting the next source.
     let buffer_admission = boreas_tunnel::resource::Admission::new(boreas_tunnel::resource::Limits {
@@ -201,13 +204,25 @@ pub(super) fn run(run: Run<'_>) -> Result<(), String> {
             }
             Err(error) => return Err(format!("daemon: private DNS replica TCP connect failed: {error}")),
         };
-        let socket = tcp.try_clone().map_err(|e| format!("daemon: DNS replica socket clone failed: {e}"))?;
-        let fd = socket.as_raw_fd();
         gate.check()?;
         let mut policy = run.policy.clone();
         policy.expected_peer = peer;
-        let mut hop = client.connect_preconnected_until(tcp, target, policy, connect_until)
+        let interrupt = Arc::clone(&cancellation);
+        let watcher = super::StatusWatchdog::start_with_interrupt(
+            Arc::clone(&run.store), run.status_path.to_path_buf(), run.policy_window,
+            move || interrupt.cancel(), |_, _| {}, Arc::clone(run.counters),
+            super::STATUS_RECHECK_INTERVAL, Some(gate.slots[index]),
+        );
+        let result = client.connect_preconnected_until(tcp, target, policy, connect_until);
+        let fault = watcher.fault_handle();
+        drop(watcher);
+        if let Some(reason) = fault.get() { return Err(reason.clone()); }
+        gate.check()?;
+        let mut hop = result
             .map_err(|e| format!("daemon: private DNS replica WSS/hop rejected: {e}"))?;
+        let socket = hop.transport_socket()
+            .map_err(|e| format!("daemon: DNS replica final socket: {e}"))?;
+        let fd = socket.as_raw_fd();
         let valid_until = gate.check()?;
         let handshake_until = (Instant::now() + HANDSHAKE_TIMEOUT)
             .min(deadline.unwrap_or(valid_until))

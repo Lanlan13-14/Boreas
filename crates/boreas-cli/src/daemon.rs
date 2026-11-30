@@ -971,6 +971,8 @@ mod linux_daemon {
     struct HopLink {
         session: EstablishedSession,
         fd: i32,
+        // Own the descriptor used by poll/guards, including after WS redirects.
+        _socket: TcpStream,
         _permit: ConnectionPermit,
     }
 
@@ -1233,7 +1235,7 @@ mod linux_daemon {
         /// long as the handle is held. The dial thread retires the handle before
         /// a session can be published, so a published standby is never
         /// interrupted by cleanup.
-        interrupt: Arc<Mutex<Option<std::net::TcpStream>>>,
+        interrupt: Arc<Mutex<Option<Arc<boreas_tunnel::socket_cancellation::SocketCancellation>>>>,
         /// Monotonic attempt sequence; never rewinds.
         attempts: Arc<AtomicU64>,
         /// Consecutive failures (transport dial failures plus lost sessions).
@@ -1398,9 +1400,18 @@ mod linux_daemon {
         .map_err(|_| {
             StandbyDialFailure::Protocol("standby: pq-wg inner connector setup failed".to_string())
         })?;
+        let cancellation = Arc::new(boreas_tunnel::socket_cancellation::SocketCancellation::default());
+        *lock_mutex(&shared.interrupt) = Some(Arc::clone(&cancellation));
+        let _interrupt = InterruptGuard { shared };
+        if shared.stop.load(Ordering::SeqCst) {
+            cancellation.cancel();
+            return Err(StandbyDialFailure::Stopped);
+        }
+        let observer = Arc::clone(&cancellation);
         let link = config.transport.link_client(&config.mat_dir, Box::new(inner))
             .map_err(StandbyDialFailure::Protocol)?
-            .with_ws_keepalive(config.ws_keepalive);
+            .with_ws_keepalive(config.ws_keepalive)
+            .with_socket_observer(move |tcp| observer.observe(tcp));
         let tcp = link
             .connect_tcp(&config.target, HANDSHAKE_TIMEOUT)
             .map_err(|_| StandbyDialFailure::Transport)?;
@@ -1410,24 +1421,25 @@ mod linux_daemon {
                 config.endpoint
             ))
         })?;
-        let fd = tcp.as_raw_fd();
-        // The handshake budget is the crate's single deadline. This handle exists
-        // only so `close()` can interrupt it; it is not a second deadline. It is a
-        // duplicated descriptor, so shutdown can never name the dial's reused fd.
-        let interrupt = tcp.try_clone().map_err(|_| StandbyDialFailure::Transport)?;
-        *lock_mutex(&shared.interrupt) = Some(interrupt);
-        let _interrupt = InterruptGuard { shared };
-        if shared.stop.load(Ordering::SeqCst) {
-            // `close()` may have raced this install: interrupt our own dial here
-            // so the join it is already waiting on returns promptly.
-            if let Some(stream) = lock_mutex(&shared.interrupt).take() {
-                let _ = stream.shutdown(std::net::Shutdown::Both);
-            }
-            return Err(StandbyDialFailure::Stopped);
+        let interrupt = Arc::clone(&cancellation);
+        let watcher = StatusWatchdog::start_with_interrupt(
+            Arc::clone(&config.status_store), config.status_path.clone(), config.policy_window,
+            move || interrupt.cancel(), |_, _| {}, Arc::clone(&shared.counters),
+            STATUS_RECHECK_INTERVAL, Some(slots),
+        );
+        let result = link
+            .connect_preconnected(tcp, &config.target, config.policy.clone());
+        let fault = watcher.fault_handle();
+        drop(watcher);
+        if let Some(reason) = fault.get() {
+            return Err(StandbyDialFailure::Protocol(reason.clone()));
         }
-        let session = link
-            .connect_preconnected(tcp, &config.target, config.policy.clone())
-            .map_err(classify_tunnel_failure)?;
+        let session = result
+            .map_err(|error| if shared.stop.load(Ordering::SeqCst) {
+                StandbyDialFailure::Stopped
+            } else { classify_tunnel_failure(error) })?;
+        let socket = session.transport_socket().map_err(|_| StandbyDialFailure::Transport)?;
+        let fd = socket.as_raw_fd();
         config.policy_window.check().map_err(|e| {
             StandbyDialFailure::Protocol(format!(
                 "standby {}: policy window failed after hop handshake: {e}",
@@ -1456,6 +1468,7 @@ mod linux_daemon {
         Ok(HopLink {
             session,
             fd,
+            _socket: socket,
             _permit: permit,
         })
     }
@@ -1599,8 +1612,8 @@ mod linux_daemon {
             self.shared.stop.store(true, Ordering::SeqCst);
             // The duplicate descriptor keeps the dial socket alive, so this
             // shutdown can never name a closed or recycled raw fd.
-            if let Some(stream) = lock_mutex(&self.shared.interrupt).take() {
-                let _ = stream.shutdown(std::net::Shutdown::Both);
+            if let Some(cancellation) = lock_mutex(&self.shared.interrupt).take() {
+                cancellation.cancel();
             }
             if let Some(worker) = self.worker.take() {
                 let _ = worker.join();
@@ -3434,8 +3447,11 @@ mod linux_daemon {
             Arc::clone(&extractor) as Arc<dyn PeerIdentityExtractor>,
         )
         .map_err(|_| "daemon connect: pq-wg inner connector setup failed".to_string())?;
+        let cancellation = Arc::new(boreas_tunnel::socket_cancellation::SocketCancellation::default());
+        let observer = Arc::clone(&cancellation);
         let link_client = transport.link_client(mat_dir, Box::new(inner_connector))?
-            .with_ws_keepalive(ws_keepalive);
+            .with_ws_keepalive(ws_keepalive)
+            .with_socket_observer(move |tcp| observer.observe(tcp));
         let endpoints = connect_endpoints(primary_spec, backup_spec);
         let mut link: Option<(usize, HopLink)> = None;
         for (index, endpoint) in endpoints.iter().enumerate() {
@@ -3467,13 +3483,25 @@ mod linux_daemon {
                     lock_revocation_gate(&status_store, status_path, slots).map_err(|e| {
                         format!("daemon connect: durable status gate failed after TCP connect: {e}")
                     })?;
-                    let fd = tcp.as_raw_fd();
+                    // Watch status/identity while a redirected handshake blocks.
+                    let interrupt = Arc::clone(&cancellation);
+                    let watcher = StatusWatchdog::start_with_interrupt(
+                        Arc::clone(&status_store), status_path.to_path_buf(), policy_window,
+                        move || interrupt.cancel(), |_, _| {}, Arc::clone(counters),
+                        STATUS_RECHECK_INTERVAL, Some(slots),
+                    );
                     // The transport crate owns the hop handshake deadline.
-                    let session = link_client
-                        .connect_preconnected(tcp, &target, session_policy.clone())
-                        .map_err(|e| {
+                    let result = link_client
+                        .connect_preconnected(tcp, &target, session_policy.clone());
+                    let fault = watcher.fault_handle();
+                    drop(watcher);
+                    if let Some(reason) = fault.get() { return Err(reason.clone()); }
+                    let session = result.map_err(|e| {
                             format!("daemon connect: WSS + pq768 hop session rejected: {e}")
                         })?;
+                    let socket = session.transport_socket()
+                        .map_err(|e| format!("daemon connect: final transport socket: {e}"))?;
+                    let fd = socket.as_raw_fd();
                     // Status or policy may have expired during the blocking
                     // handshake.
                     policy_window.check().map_err(|e| {
@@ -3497,6 +3525,7 @@ mod linux_daemon {
                         HopLink {
                             session,
                             fd,
+                            _socket: socket,
                             _permit: permit,
                         },
                     ));

@@ -65,6 +65,42 @@ impl<'a> MeshProbe<'a> {
         self.live_identity.poll(&self.status)
     }
 
+    /// The outbound handshake may replace its socket on every redirect.
+    /// Keep cancellation latched across replacements and report local authority
+    /// failures rather than treating the shutdown as permission to try a route.
+    pub(super) fn with_live_dial<T>(
+        &self,
+        peer: &Core,
+        cancellation: &crate::socket_cancellation::SocketCancellation,
+        operation: impl FnOnce() -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let members = std::slice::from_ref(peer);
+        self.poll_identity_mailbox()?;
+        self.check_route_utc(members, u64::MAX)?;
+        let stop = Stop::default();
+        thread::scope(|scope| {
+            let stop = &stop;
+            let worker = thread::Builder::new().name("boreas-mesh-dial-authority".into())
+                .spawn_scoped(scope, move || {
+                    while !stop.wait() {
+                        if let Err(error) = self.poll_identity_mailbox()
+                            .and_then(|()| self.check_route_utc(members, u64::MAX)) {
+                            cancellation.cancel();
+                            return Err(error);
+                        }
+                    }
+                    Ok(())
+                }).map_err(|_| Error::RevocationState)?;
+            let armed = SignalOnDrop(stop);
+            let result = operation();
+            drop(armed);
+            worker.join().map_err(|_| Error::RevocationState)??;
+            self.poll_identity_mailbox()?;
+            self.check_route_utc(members, u64::MAX)?;
+            result
+        })
+    }
+
     /// Poll even if neither peer is sending, or a TLS/frame read/write is
     /// blocked. Report the local cause instead of an induced EOF/reset, so
     /// the source must not misclassify its own cancellation as path loss.

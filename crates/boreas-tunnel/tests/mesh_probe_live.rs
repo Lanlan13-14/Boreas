@@ -45,6 +45,9 @@ use openssl::{
 const NET: [u8; 16] = [70; 16];
 const NAME: &str = "adhoc.boreas.test";
 
+#[path = "support/mesh_redirect_callers.rs"]
+mod redirect_callers;
+
 struct Temp(PathBuf);
 impl Drop for Temp {
     fn drop(&mut self) {
@@ -414,6 +417,10 @@ fn accept_socket(listener: TcpListener) -> std::net::TcpStream {
 }
 
 fn fixed_exchange(f: &Fixture, ids: &[usize], cut_path: bool) -> Result<[u8; 16], Error> {
+    fixed_exchange_redirect(f, ids, cut_path, false)
+}
+
+fn fixed_exchange_redirect(f: &Fixture, ids: &[usize], cut_path: bool, redirects: bool) -> Result<[u8; 16], Error> {
     use boreas_tunnel::mesh_relay::{forward_fixed, with_fixed_endpoint};
     use std::io::{Read, Write};
     let envelopes: Vec<&[u8]> = ids
@@ -421,7 +428,13 @@ fn fixed_exchange(f: &Fixture, ids: &[usize], cut_path: bool) -> Result<[u8; 16]
         .map(|id| f.node(*id).identity.as_slice())
         .collect();
     let mut sockets: Vec<_> = (1..ids.len()).map(|_| listener()).collect();
-    let destinations: Vec<_> = sockets.iter().map(|(_, target)| target.clone()).collect();
+    let destinations: Vec<_> = sockets.iter().map(|(_, target)| {
+        if redirects {
+            let mut target = target.target().clone();
+            target.path = "/redirect".into();
+            Endpoint::cdn_wss(target).unwrap()
+        } else { target.clone() }
+    }).collect();
     let marker = if cut_path { 0x55 } else { ids.len() as u8 };
     let payload = (0..100_000u32)
         .map(|i| ((i.wrapping_mul(43) >> 7) as u8) ^ marker)
@@ -447,7 +460,8 @@ fn fixed_exchange(f: &Fixture, ids: &[usize], cut_path: bool) -> Result<[u8; 16]
                     path.join("outer.pem"),
                     path.join("outer.key"),
                 )?;
-                let accepted = accept_socket(socket);
+                let accepted = if redirects { redirect_callers::redirect_once(f, socket) }
+                    else { accept_socket(socket) };
                 let fault = accepted.try_clone().map_err(TunnelError::from)?;
                 let admission = Admission::new(Limits {
                     handshakes_global: 1,

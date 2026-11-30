@@ -77,6 +77,7 @@ pub mod resource;
 pub mod runtime;
 pub mod scheduler;
 pub mod session;
+pub mod socket_cancellation;
 pub mod sha1;
 pub mod stream;
 pub mod tcp_opts;
