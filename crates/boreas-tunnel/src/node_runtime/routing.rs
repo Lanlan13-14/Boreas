@@ -81,6 +81,7 @@ impl CurrentGraph {
             let verified = match directory.verifier_mut().trust_mut().verify_core_lsa(&raw, id, utc) { Ok(value) => value, Err(_) => continue };
             if verified.object_id() != hash { return Err(RouteError::Conflict); }
             let ObjectBody::CoreLsa(lsa) = &verified.object().body else { return Err(RouteError::Identity); };
+            if lsa.core_generation != identity.identity_generation() { continue; }
             cores.insert(id, Core { identity, identity_hash, lsa_hash: hash, lsa: lsa.clone() });
         }
         Ok(Self { policy, cores })
@@ -135,6 +136,10 @@ impl CurrentGraph {
         { let fresh=status.current_fresh(utc,mono).map_err(|_|RouteError::Status)?; fresh.check(utc,mono).map_err(|_|RouteError::Status)?; }
         let (source,first)=self.endpoint(directory,status,source,utc,mono)?;
         let (destination,last)=self.endpoint(directory,status,destination,utc,mono)?;
+        { let fresh=status.current_fresh(utc,mono).map_err(|_|RouteError::Status)?;
+          check_identity(&source.identity,&self.policy,&fresh,utc)?;
+          check_identity(&destination.identity,&self.policy,&fresh,utc)?;
+        }
         let path=self.paths(first,last).into_iter().next().ok_or(RouteError::NoRoute)?;
         self.permit(source,destination,path)
     }
@@ -159,6 +164,10 @@ impl RoutePermit {
         {let fresh=status.current_fresh(utc,mono).map_err(|_|RouteError::Status)?;fresh.check(utc,mono).map_err(|_|RouteError::Status)?;}
         let (source,first)=graph.endpoint(directory,status,self.source.identity.node_id(),utc,mono)?;
         let (destination,last)=graph.endpoint(directory,status,self.destination.identity.node_id(),utc,mono)?;
+        { let fresh=status.current_fresh(utc,mono).map_err(|_|RouteError::Status)?;
+          check_identity(&source.identity,&graph.policy,&fresh,utc)?;
+          check_identity(&destination.identity,&graph.policy,&fresh,utc)?;
+        }
         let path:Vec<_>=self.cores().collect();
         if path.first()!=Some(&first)||path.last()!=Some(&last)||path.windows(2).any(|pair|graph.edge(pair[0],pair[1]).is_none()){return Err(RouteError::NoRoute);}
         let permit=graph.permit(source,destination,path)?;
