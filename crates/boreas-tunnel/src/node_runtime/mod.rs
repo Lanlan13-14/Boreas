@@ -7,4 +7,5 @@
 
 pub mod control_wire;
 pub mod dispatch;
+pub mod owner;
 pub mod worker;
