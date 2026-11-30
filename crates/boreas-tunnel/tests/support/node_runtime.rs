@@ -103,7 +103,7 @@ fn real_single_tun_owner_serves_multiple_confirmed_destinations_and_fences_live_
             let backend = PqWgE2eBackend::new(identity, Policy::production_default(), ext).unwrap();
             let cancellation = Arc::clone(registration.cancellation());
             let observe = Arc::clone(&cancellation);
-            let client = LinkClient::new_direct(Box::new(hop)).with_socket_observer(move |socket| observe.register(socket));
+            let client = LinkClient::new_direct(Box::new(hop)).with_socket_observer(move |socket| observe.observe(socket));
             let mut session = client.connect_until(&target(address, "unused.invalid"), policy(edge, remote), until).unwrap();
             let socket = session.transport_socket().unwrap();
             let circuit = boreas_tunnel::e2e::open_e2e_until(&mut session, &backend, remote, 1, &socket, until).unwrap();
