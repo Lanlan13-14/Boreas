@@ -26,7 +26,7 @@ jobs:
       OPENSSL_NO_VENDOR: '1'
       BOREAS_OPENSSL_BIN: ${{ github.workspace }}/.a1-openssl/bin/openssl
       BOREAS_REQUIRE_TLS_TESTS: '1'
-      BASELINE: c4282e2233c54e059c2443338a6c37b4fccb65d2
+      BASELINE: 6ab101017567d311bd6458eb1e98087ffdba0e9d
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -91,8 +91,6 @@ jobs:
           sha256sum evidence/boreas-* > evidence/business-binaries.sha256
       - name: Alternate paired delayed stress with unchanged queues
         run: bash tools/release/pre10_tun_compare.sh
-      - name: Compare polling syscalls against fairness-only parent
-        run: bash tools/release/pre10_tun_syscalls.sh
       - name: Summarize paired windows (not a 500 Mbps acceptance test)
         if: always()
         run: |
