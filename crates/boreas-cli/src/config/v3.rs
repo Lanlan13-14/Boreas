@@ -85,7 +85,7 @@ pub fn parse_runtime_config(input:&str,capabilities:RuntimeCapabilities)->Result
     let value:toml::Value=toml::from_str(input).map_err(|_|"invalid document")?;
     match value.get("version").and_then(toml::Value::as_integer){
         Some(3)=>NodeConfig::parse(input).map(NodeDocument::V3),
-        Some(1|2)=>Config::parse_toml(input,capabilities).map(NodeDocument::Legacy).map_err(|e|e.to_string()),
+        Some(1|2)=>Config::parse_toml_inner(input,capabilities,false).map(NodeDocument::Legacy).map_err(|e|e.to_string()),
         _=>Err("explicit configuration version 1, 2 or 3 required".into()),
     }
 }
