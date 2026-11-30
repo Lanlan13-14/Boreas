@@ -1,0 +1,89 @@
+name: 'Pre10 / strict 500 Mbps merge gate'
+
+on:
+  push:
+    branches: [test/pre10-perfgate]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pre10-perfgate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  contract:
+    name: Gate contract / fail-closed tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Python and shell checks only
+        run: |
+          python3 -m unittest discover -s tools/release -p test_pre10_perf_gate.py -v
+          python3 -m compileall -q tools/release/pre10_perf*.py
+          bash -n tools/release/pre10_perf_build.sh tools/release/pre10_perf_hook.sh
+
+  gate:
+    name: Strict 500 Mbps / direct + isolated CDN-facing WSS
+    needs: contract
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      # Native OpenSSL pin/version/options are read from openssl-review.json.
+      # 4.1.1-dev is the reviewed source snapshot, NOT a released 4.1.1.
+      # No queues, socket buffers, congestion algorithms or crypto are changed.
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # repository stable snapshot
+      - name: Install focused build and isolated fixture tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y build-essential perl curl \
+            ca-certificates pkg-config binutils iproute2 iputils-ping nginx ethtool ripgrep
+          sudo modprobe tun
+      - name: Build exact candidate with reviewed static OpenSSL (once)
+        run: bash tools/release/pre10_perf_build.sh "$RUNNER_TEMP/pre10-build"
+      - name: Run alternating three-repetition full-duplex business matrix
+        env:
+          BOREAS_OPENSSL_BIN: ${{ runner.temp }}/pre10-build/openssl/bin/openssl
+          OPENSSL_CONF: ${{ runner.temp }}/pre10-build/openssl/ssl/openssl.cnf
+        run: |
+          set -euo pipefail
+          SHA="$(git rev-parse HEAD)"
+          BINARY_SHA="$(python3 -c 'import json,os; print(json.load(open(os.environ["RUNNER_TEMP"]+"/pre10-build/manifest.json"))["binary_sha256"])')"
+          sudo --preserve-env=BOREAS_OPENSSL_BIN,OPENSSL_CONF python3 tools/release/pre10_perf_gate.py \
+            --binary "$RUNNER_TEMP/pre10-build/boreas" --binary-sha256 "$BINARY_SHA" \
+            --expected-sha "$SHA" --build-manifest "$RUNNER_TEMP/pre10-build/manifest.json" \
+            --output "$RUNNER_TEMP/pre10-results"
+      - name: Report exact result (failure is never waived)
+        if: always()
+        run: |
+          python3 tools/release/pre10_perf_report.py "$RUNNER_TEMP/pre10-results" >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload raw trials, CPU windows and build verification
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: pre10-perfgate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/pre10-results/
+            ${{ runner.temp }}/pre10-build/manifest.json
+            ${{ runner.temp }}/pre10-build/openssl-build.txt
+            ${{ runner.temp }}/pre10-build/openssl-runtime.txt
+          if-no-files-found: error
+          retention-days: 14
+
+  required:
+    name: Pre10 performance merge gate
+    if: always()
+    needs: [contract, gate]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require every stage, never allow skipped or missing evidence
+        env:
+          CONTRACT: ${{ needs.contract.result }}
+          GATE: ${{ needs.gate.result }}
+        run: test "$CONTRACT" = success && test "$GATE" = success
