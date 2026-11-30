@@ -72,8 +72,9 @@ impl DirectorySync {
         }
         Ok(progress)
     }
+    pub fn cancel_all(&self) {for task in &self.tasks{task.cancel.cancel();}}
     pub fn shutdown(&mut self)->io::Result<()> {
-        for task in &self.tasks{task.cancel.cancel();}
+        self.cancel_all();
         let mut panic=false;for task in self.tasks.drain(..){self.targets[task.slot].active=false;if task.join.join().is_err(){panic=true;}}
         if panic{Err(io::Error::other("directory worker panic"))}else{Ok(())}
     }

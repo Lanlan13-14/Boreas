@@ -297,12 +297,15 @@ impl IngressOwner {
     pub fn counters(&self) -> IngressCounters {
         self.counters
     }
-    pub fn shutdown(&mut self) -> io::Result<()> {
-        self.listeners.clear();
+    pub fn cancel_all(&self) {
         for task in &self.tasks {
             task.stopped.store(true, Ordering::Release);
             task.cancel.cancel();
         }
+    }
+    pub fn shutdown(&mut self) -> io::Result<()> {
+        self.listeners.clear();
+        self.cancel_all();
         let mut panic = false;
         for task in self.tasks.drain(..) {
             if task.join.join().is_err() {
