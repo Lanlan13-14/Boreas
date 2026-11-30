@@ -477,10 +477,12 @@ fn spawn_connect_with_roots(
     if let Some(roots) = roots {
         command.env("SSL_CERT_FILE", roots).env("SSL_CERT_DIR", state_dir.join("empty-ca-dir"));
     }
+    command.args(["daemon", "connect"]);
+    if transport == "cdn-wss" {
+        command.args(["--tls-name", tls_name]);
+    }
     command
         .args([
-            "daemon",
-            "connect",
             "--transport",
             transport,
             "--config",
@@ -491,8 +493,6 @@ fn spawn_connect_with_roots(
             state_dir.join("status.state").to_str().unwrap(),
             "--status-state-owner-uid",
             &owner,
-            "--tls-name",
-            tls_name,
             "--virtual-tun",
             "--max-seconds",
             max_seconds,

@@ -1,5 +1,7 @@
 # 四 Core 互通：业务路径、目录发现与故障切换
 
+> **pre10 传输边界：** 下方配置默认使用 **Direct TCP**，不使用外层 TLS/WebSocket，也不要求 TLS 名称或外层证书。旧的可选 `tls_name` 不会启用 TLS。仅真实 CDN 入口拨号可显式设置 `transport = "cdn-wss"`，仅 CDN 回源监听可显式设置 `listen_transport = "cdn-wss"`；参见[端点字段约定](linux-core-mesh-runtime.md#hard-outer-tls-boundary-pre10)。现有 PQ hop/E2E、签名成员、撤销与准入校验保持必需。
+
 简体中文 · [繁體中文](linux-core-mesh-topology.zh-TW.md) · [English](linux-core-mesh-topology.en.md)
 
 这是一条独立的 Linux 实验路线，使用 `boreas node mesh-run <node.toml> <material-dir> <runtime.toml>` 运行，不使用普通 Core/Edge 的 `daemon`、`boreas-run` 或离线签名 daemon 单元。
@@ -89,8 +91,8 @@ boreas pki core-sign-lsa ./operational-4 ./roots-4.cbor ./core-4.lsa-1 1 1 1800 
 | `…/material/status.signed`、`local-lsa.signed` | 当前状态快照、该槽位的 LSA 原始签名文件 |
 | `…/material/core-N.signed` | `peers` 中每个槽位 N 的公开 `local.signed`；本例每台三份 |
 | `…/material/core-N-lsa.signed` | 远端已签名 LSA；是否需要见[目录模式](#directory) |
-| `…/material/outer.pem`、`outer.key` | 本机自己的外层服务端材料；Core 2、3、4 需要。`outer.pem` 叶子证书在前、后跟中间证书（如有） |
-| `…/material/outer-ca.pem` | 本例在拨号者放同一私有外层 CA 的公开证书；指定后取代平台根，不是追加。始终核对 TLS 名称和信任链 |
+| `…/material/outer.pem`、`outer.key` | 本机自己的外层服务端材料；仅显式 CDN 回源监听需要。`outer.pem` 叶子证书在前、后跟中间证书（如有） |
+| `…/material/outer-ca.pem` | 本例在拨号者放同一私有外层 CA 的公开证书；仅 CDN 拨号使用，并追加到平台根。始终核对 TLS 名称和信任链 |
 | `/var/lib/boreas-mesh/network-policy.tbs` | `policy-issued/tbs.cbor` |
 | `…/network-policy.ed25519.sig`、`…/network-policy.mldsa65.sig` | `policy-issued/ed25519.sig`、`policy-issued/mldsa65.sig` |
 | `…/network-root.ed25519.der`、`…/network-root.mldsa65.der` | 独立预配的两个 NetworkRoot pin，对应策略输出 `root-ed25519.der` 与 `root-mldsa65.der` |

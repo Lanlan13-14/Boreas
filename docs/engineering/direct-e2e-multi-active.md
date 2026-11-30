@@ -4,8 +4,10 @@
 `--e2e-active-lanes 2|3|4` flag on Linux/OpenSSL builds. Set the same count
 and `--mtu` on both daemons. Retain all normal material, durable status,
 network-policy and anti-rollback arguments. On Edge, use explicit `--connect`
-with a literal IP:port and normal outer TLS naming/trust (`--tls-name` and
-`--ws-host` where needed). Omitting the flag preserves the legacy
+with a literal IP:port. Direct is the default and never uses outer TLS or
+WebSocket; neither `--tls-name` nor TLS material is required. Only an actual
+CDN leg may opt in to `--transport cdn-wss`, with explicit `--tls-name` and
+`--ws-host` where needed; bare `--transport wss` is rejected. Omitting the flag preserves the legacy
 single-active/optional-standby behavior and its E2E wire format. A mismatch
 fails; there is no downgrade, alternate ingress retry or plaintext fallback.
 

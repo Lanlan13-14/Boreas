@@ -65,5 +65,5 @@ assert 'rm -- "$CORE_MAT/outer.pem"' not in smoke
 assert 'test -s "$CORE_MAT/outer.pem"' in smoke
 assert 'test -s "$CORE_MAT/outer.key"' in smoke
 assert 'test -s "$EDGE_MAT/outer-ca.pem"' in smoke
-print('netns transport argument regression: PASS (wss/direct, both roles, cutover, DNS replicas)')
+print('netns transport argument regression: PASS (cdn-wss/direct, both roles, cutover, DNS replicas)')
 PY
