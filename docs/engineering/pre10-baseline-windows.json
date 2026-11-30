@@ -1,0 +1,2167 @@
+{
+  "run": "https://github.com/Lanlan13-14/Boreas/actions/runs/46440098909",
+  "candidate": "161c12d2a5590581c965ccb411460f144323d477",
+  "scope": "same-kernel netns, netem35ms, 6s full duplex, not throughput acceptance or publicCDN",
+  "windows": [
+    {
+      "trial": "1",
+      "transport": "direct",
+      "gso": "gso0",
+      "direction": "e2c",
+      "flows": 1,
+      "length": 128,
+      "mbps": 166.0560201671683,
+      "inner_retransmits": 518,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 518,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 578
+        },
+        "veth-edge": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-edge', '1:')": 357,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 37.956858577170976
+    },
+    {
+      "trial": "1",
+      "transport": "direct",
+      "gso": "gso0",
+      "direction": "c2e",
+      "flows": 1,
+      "length": 128,
+      "mbps": 162.57154333524582,
+      "inner_retransmits": 285,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 285,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 286
+        },
+        "veth-core": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-core', '1:')": 161,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 38.24771573101903
+    },
+    {
+      "trial": "1",
+      "transport": "direct",
+      "gso": "gso0",
+      "direction": "e2c",
+      "flows": 1,
+      "length": 1310,
+      "mbps": 144.9146660553505,
+      "inner_retransmits": 122,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 122,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 128
+        },
+        "veth-edge": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-edge', '1:')": 0,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 21.622186788909197
+    },
+    {
+      "trial": "1",
+      "transport": "direct",
+      "gso": "gso0",
+      "direction": "c2e",
+      "flows": 1,
+      "length": 1310,
+      "mbps": 152.09983704414094,
+      "inner_retransmits": 369,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 369,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 369
+        },
+        "veth-core": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-core', '1:')": 0,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 19.534527374807624
+    },
+    {
+      "trial": "1",
+      "transport": "direct",
+      "gso": "gso0",
+      "direction": "e2c",
+      "flows": 4,
+      "length": 1310,
+      "mbps": 213.65197120223945,
+      "inner_retransmits": 593,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 593,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 601
+        },
+        "veth-edge": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-edge', '1:')": 0,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 24.02150382373465
+    },
+    {
+      "trial": "1",
+      "transport": "direct",
+      "gso": "gso0",
+      "direction": "c2e",
+      "flows": 4,
+      "length": 1310,
+      "mbps": 98.6009324481582,
+      "inner_retransmits": 925,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 994,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 1013
+        },
+        "veth-core": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-core', '1:')": 0,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 25.30837010000615
+    },
+    {
+      "trial": "1",
+      "transport": "wss",
+      "gso": "gso0",
+      "direction": "e2c",
+      "flows": 1,
+      "length": 128,
+      "mbps": 176.4539472756229,
+      "inner_retransmits": 0,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 0,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 0
+        },
+        "veth-edge": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-edge', '1:')": 303,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 49.19168335306496
+    },
+    {
+      "trial": "1",
+      "transport": "wss",
+      "gso": "gso0",
+      "direction": "c2e",
+      "flows": 1,
+      "length": 128,
+      "mbps": 175.82987690792064,
+      "inner_retransmits": 0,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 0,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 0
+        },
+        "veth-core": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-core', '1:')": 239,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 47.38009161485011
+    },
+    {
+      "trial": "1",
+      "transport": "wss",
+      "gso": "gso0",
+      "direction": "e2c",
+      "flows": 1,
+      "length": 1310,
+      "mbps": 179.87032937458835,
+      "inner_retransmits": 0,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 0,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 0
+        },
+        "veth-edge": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-edge', '1:')": 0,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 32.469622866782096
+    },
+    {
+      "trial": "1",
+      "transport": "wss",
+      "gso": "gso0",
+      "direction": "c2e",
+      "flows": 1,
+      "length": 1310,
+      "mbps": 177.50501478201406,
+      "inner_retransmits": 0,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 0,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 0
+        },
+        "veth-core": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-core', '1:')": 0,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 31.876570394329452
+    },
+    {
+      "trial": "1",
+      "transport": "wss",
+      "gso": "gso0",
+      "direction": "e2c",
+      "flows": 4,
+      "length": 1310,
+      "mbps": 262.8210677212517,
+      "inner_retransmits": 506,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 506,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 808
+        },
+        "veth-edge": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-edge', '1:')": 0,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 60.62244363931376
+    },
+    {
+      "trial": "1",
+      "transport": "wss",
+      "gso": "gso0",
+      "direction": "c2e",
+      "flows": 4,
+      "length": 1310,
+      "mbps": 245.83479886050063,
+      "inner_retransmits": 261,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 261,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 1890
+        },
+        "veth-core": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-core', '1:')": 0,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 57.08244693044872
+    },
+    {
+      "trial": "2",
+      "transport": "direct",
+      "gso": "gso1",
+      "direction": "e2c",
+      "flows": 1,
+      "length": 128,
+      "mbps": 184.7529531142373,
+      "inner_retransmits": 0,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 0,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 0
+        },
+        "veth-edge": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-edge', '1:')": 333,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 45.186831368954294
+    },
+    {
+      "trial": "2",
+      "transport": "direct",
+      "gso": "gso1",
+      "direction": "c2e",
+      "flows": 1,
+      "length": 128,
+      "mbps": 185.128979157714,
+      "inner_retransmits": 87,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 87,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 185
+        },
+        "veth-core": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-core', '1:')": 638,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 46.19418111284818
+    },
+    {
+      "trial": "2",
+      "transport": "direct",
+      "gso": "gso1",
+      "direction": "e2c",
+      "flows": 1,
+      "length": 1310,
+      "mbps": 141.83123281051914,
+      "inner_retransmits": 335,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 335,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 432
+        },
+        "veth-edge": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-edge', '1:')": 0,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 21.957635852189146
+    },
+    {
+      "trial": "2",
+      "transport": "direct",
+      "gso": "gso1",
+      "direction": "c2e",
+      "flows": 1,
+      "length": 1310,
+      "mbps": 181.1504641474415,
+      "inner_retransmits": 180,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 180,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 188
+        },
+        "veth-core": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-core', '1:')": 0,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 21.809273447782463
+    },
+    {
+      "trial": "2",
+      "transport": "direct",
+      "gso": "gso1",
+      "direction": "e2c",
+      "flows": 4,
+      "length": 1310,
+      "mbps": 192.88484389541833,
+      "inner_retransmits": 1537,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 1537,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 7937
+        },
+        "veth-edge": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-edge', '1:')": 0,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 23.537241749975525
+    },
+    {
+      "trial": "2",
+      "transport": "direct",
+      "gso": "gso1",
+      "direction": "c2e",
+      "flows": 4,
+      "length": 1310,
+      "mbps": 172.59976691547644,
+      "inner_retransmits": 2616,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 2616,
+      "tcp_timeouts_all_tcp": 1,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 7382
+        },
+        "veth-core": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-core', '1:')": 0,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 23.39459179997567
+    },
+    {
+      "trial": "2",
+      "transport": "wss",
+      "gso": "gso1",
+      "direction": "e2c",
+      "flows": 1,
+      "length": 128,
+      "mbps": 189.4782970169909,
+      "inner_retransmits": 0,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 0,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 0
+        },
+        "veth-edge": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-edge', '1:')": 38,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 55.124251279133496
+    },
+    {
+      "trial": "2",
+      "transport": "wss",
+      "gso": "gso1",
+      "direction": "c2e",
+      "flows": 1,
+      "length": 128,
+      "mbps": 190.81290677050916,
+      "inner_retransmits": 0,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 0,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 0
+        },
+        "veth-core": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-core', '1:')": 173,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 52.492691544702495
+    },
+    {
+      "trial": "2",
+      "transport": "wss",
+      "gso": "gso1",
+      "direction": "e2c",
+      "flows": 1,
+      "length": 1310,
+      "mbps": 198.97065980883477,
+      "inner_retransmits": 681,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 681,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 679
+        },
+        "veth-edge": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-edge', '1:')": 0,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 50.09040254531237
+    },
+    {
+      "trial": "2",
+      "transport": "wss",
+      "gso": "gso1",
+      "direction": "c2e",
+      "flows": 1,
+      "length": 1310,
+      "mbps": 217.90357283054846,
+      "inner_retransmits": 556,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 556,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 554
+        },
+        "veth-core": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-core', '1:')": 0,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 48.317290950788035
+    },
+    {
+      "trial": "2",
+      "transport": "wss",
+      "gso": "gso1",
+      "direction": "e2c",
+      "flows": 4,
+      "length": 1310,
+      "mbps": 294.147158529024,
+      "inner_retransmits": 2411,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 2411,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 3215
+        },
+        "veth-edge": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-edge', '1:')": 0,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 81.44529161771415
+    },
+    {
+      "trial": "2",
+      "transport": "wss",
+      "gso": "gso1",
+      "direction": "c2e",
+      "flows": 4,
+      "length": 1310,
+      "mbps": 290.62718088739217,
+      "inner_retransmits": 3295,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 3340,
+      "tcp_timeouts_all_tcp": 2,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 15209
+        },
+        "veth-core": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-core', '1:')": 0,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 74.12107474561755
+    },
+    {
+      "trial": "3",
+      "transport": "direct",
+      "gso": "gso0",
+      "direction": "e2c",
+      "flows": 1,
+      "length": 128,
+      "mbps": 153.4622783503016,
+      "inner_retransmits": 226,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 226,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 236
+        },
+        "veth-edge": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-edge', '1:')": 496,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 36.80644086695516
+    },
+    {
+      "trial": "3",
+      "transport": "direct",
+      "gso": "gso0",
+      "direction": "c2e",
+      "flows": 1,
+      "length": 128,
+      "mbps": 156.8762340184096,
+      "inner_retransmits": 0,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 0,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 0
+        },
+        "veth-core": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-core', '1:')": 514,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 36.6598016603139
+    },
+    {
+      "trial": "3",
+      "transport": "direct",
+      "gso": "gso0",
+      "direction": "e2c",
+      "flows": 1,
+      "length": 1310,
+      "mbps": 140.19595575362348,
+      "inner_retransmits": 86,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 86,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 86
+        },
+        "veth-edge": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-edge', '1:')": 0,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 18.038764461328817
+    },
+    {
+      "trial": "3",
+      "transport": "direct",
+      "gso": "gso0",
+      "direction": "c2e",
+      "flows": 1,
+      "length": 1310,
+      "mbps": 93.21190360112263,
+      "inner_retransmits": 202,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 202,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 202
+        },
+        "veth-core": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-core', '1:')": 0,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 18.48600655541135
+    },
+    {
+      "trial": "3",
+      "transport": "direct",
+      "gso": "gso0",
+      "direction": "e2c",
+      "flows": 4,
+      "length": 1310,
+      "mbps": 157.80052896510537,
+      "inner_retransmits": 235,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 235,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 429
+        },
+        "veth-edge": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-edge', '1:')": 0,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 17.183651861453843
+    },
+    {
+      "trial": "3",
+      "transport": "direct",
+      "gso": "gso0",
+      "direction": "c2e",
+      "flows": 4,
+      "length": 1310,
+      "mbps": 68.85585094379094,
+      "inner_retransmits": 636,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 636,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 628
+        },
+        "veth-core": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-core', '1:')": 0,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 17.75644025683564
+    },
+    {
+      "trial": "3",
+      "transport": "wss",
+      "gso": "gso0",
+      "direction": "e2c",
+      "flows": 1,
+      "length": 128,
+      "mbps": 190.36194683625286,
+      "inner_retransmits": 0,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 0,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 0
+        },
+        "veth-edge": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-edge', '1:')": 126,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 53.881550075450555
+    },
+    {
+      "trial": "3",
+      "transport": "wss",
+      "gso": "gso0",
+      "direction": "c2e",
+      "flows": 1,
+      "length": 128,
+      "mbps": 176.72729620355568,
+      "inner_retransmits": 0,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 0,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 0
+        },
+        "veth-core": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-core', '1:')": 1,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 51.43891980536347
+    },
+    {
+      "trial": "3",
+      "transport": "wss",
+      "gso": "gso0",
+      "direction": "e2c",
+      "flows": 1,
+      "length": 1310,
+      "mbps": 179.89328541138627,
+      "inner_retransmits": 19,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 19,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 19
+        },
+        "veth-edge": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-edge', '1:')": 0,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 35.327315862605474
+    },
+    {
+      "trial": "3",
+      "transport": "wss",
+      "gso": "gso0",
+      "direction": "c2e",
+      "flows": 1,
+      "length": 1310,
+      "mbps": 182.8431055719335,
+      "inner_retransmits": 238,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 238,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 238
+        },
+        "veth-core": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-core', '1:')": 0,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 33.546106659448895
+    },
+    {
+      "trial": "3",
+      "transport": "wss",
+      "gso": "gso0",
+      "direction": "e2c",
+      "flows": 4,
+      "length": 1310,
+      "mbps": 292.5882762285395,
+      "inner_retransmits": 1047,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 1047,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 1972
+        },
+        "veth-edge": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-edge', '1:')": 0,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 74.78693649414676
+    },
+    {
+      "trial": "3",
+      "transport": "wss",
+      "gso": "gso0",
+      "direction": "c2e",
+      "flows": 4,
+      "length": 1310,
+      "mbps": 264.5187748082635,
+      "inner_retransmits": 866,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 866,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 6360
+        },
+        "veth-core": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-core', '1:')": 0,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 69.06793546812378
+    },
+    {
+      "trial": "4",
+      "transport": "direct",
+      "gso": "gso1",
+      "direction": "e2c",
+      "flows": 1,
+      "length": 128,
+      "mbps": 166.7351871412955,
+      "inner_retransmits": 0,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 0,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 0
+        },
+        "veth-edge": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-edge', '1:')": 2212,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 33.583891102432844
+    },
+    {
+      "trial": "4",
+      "transport": "direct",
+      "gso": "gso1",
+      "direction": "c2e",
+      "flows": 1,
+      "length": 128,
+      "mbps": 107.2356031566783,
+      "inner_retransmits": 0,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 0,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 0
+        },
+        "veth-core": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-core', '1:')": 80,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 29.93346815651623
+    },
+    {
+      "trial": "4",
+      "transport": "direct",
+      "gso": "gso1",
+      "direction": "e2c",
+      "flows": 1,
+      "length": 1310,
+      "mbps": 137.32288374208832,
+      "inner_retransmits": 114,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 114,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 217
+        },
+        "veth-edge": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-edge', '1:')": 0,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 17.538715444272633
+    },
+    {
+      "trial": "4",
+      "transport": "direct",
+      "gso": "gso1",
+      "direction": "c2e",
+      "flows": 1,
+      "length": 1310,
+      "mbps": 131.75403012254677,
+      "inner_retransmits": 92,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 92,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 90
+        },
+        "veth-core": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-core', '1:')": 0,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 17.835981807734882
+    },
+    {
+      "trial": "4",
+      "transport": "direct",
+      "gso": "gso1",
+      "direction": "e2c",
+      "flows": 4,
+      "length": 1310,
+      "mbps": 160.73824814444387,
+      "inner_retransmits": 2591,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 2591,
+      "tcp_timeouts_all_tcp": 1,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 7076
+        },
+        "veth-edge": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-edge', '1:')": 0,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 22.395377387327795
+    },
+    {
+      "trial": "4",
+      "transport": "direct",
+      "gso": "gso1",
+      "direction": "c2e",
+      "flows": 4,
+      "length": 1310,
+      "mbps": 178.5786031096706,
+      "inner_retransmits": 1348,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 1348,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 9842
+        },
+        "veth-core": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-core', '1:')": 0,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 22.110085955642088
+    },
+    {
+      "trial": "4",
+      "transport": "wss",
+      "gso": "gso1",
+      "direction": "e2c",
+      "flows": 1,
+      "length": 128,
+      "mbps": 192.55080021063634,
+      "inner_retransmits": 0,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 0,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 0
+        },
+        "veth-edge": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-edge', '1:')": 0,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 56.54192852603113
+    },
+    {
+      "trial": "4",
+      "transport": "wss",
+      "gso": "gso1",
+      "direction": "c2e",
+      "flows": 1,
+      "length": 128,
+      "mbps": 191.586942260298,
+      "inner_retransmits": 0,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 0,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 0
+        },
+        "veth-core": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-core', '1:')": 91,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 54.8198393323449
+    },
+    {
+      "trial": "4",
+      "transport": "wss",
+      "gso": "gso1",
+      "direction": "e2c",
+      "flows": 1,
+      "length": 1310,
+      "mbps": 178.3842495529484,
+      "inner_retransmits": 0,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 0,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 0
+        },
+        "veth-edge": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-edge', '1:')": 0,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 35.077058780534685
+    },
+    {
+      "trial": "4",
+      "transport": "wss",
+      "gso": "gso1",
+      "direction": "c2e",
+      "flows": 1,
+      "length": 1310,
+      "mbps": 179.5584906058186,
+      "inner_retransmits": 0,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 0,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 0
+        },
+        "veth-core": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-core', '1:')": 0,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 33.59701410625052
+    },
+    {
+      "trial": "4",
+      "transport": "wss",
+      "gso": "gso1",
+      "direction": "e2c",
+      "flows": 4,
+      "length": 1310,
+      "mbps": 285.32180735192327,
+      "inner_retransmits": 3487,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 3487,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 4959
+        },
+        "veth-edge": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-edge', '1:')": 0,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 79.9911597675094
+    },
+    {
+      "trial": "4",
+      "transport": "wss",
+      "gso": "gso1",
+      "direction": "c2e",
+      "flows": 4,
+      "length": 1310,
+      "mbps": 311.6655432877178,
+      "inner_retransmits": 3524,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 3524,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 12207
+        },
+        "veth-core": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-core', '1:')": 0,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 74.74583781554156
+    },
+    {
+      "trial": "5",
+      "transport": "direct",
+      "gso": "gso0",
+      "direction": "e2c",
+      "flows": 1,
+      "length": 128,
+      "mbps": 192.644975434425,
+      "inner_retransmits": 221,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 221,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 242
+        },
+        "veth-edge": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-edge', '1:')": 0,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 29.623646511314977
+    },
+    {
+      "trial": "5",
+      "transport": "direct",
+      "gso": "gso0",
+      "direction": "c2e",
+      "flows": 1,
+      "length": 128,
+      "mbps": 171.07017928143156,
+      "inner_retransmits": 93,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 93,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 98
+        },
+        "veth-core": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-core', '1:')": 0,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 29.477717218155796
+    },
+    {
+      "trial": "5",
+      "transport": "direct",
+      "gso": "gso0",
+      "direction": "e2c",
+      "flows": 1,
+      "length": 1310,
+      "mbps": 232.88915739964173,
+      "inner_retransmits": 819,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 819,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 819
+        },
+        "veth-edge": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-edge', '1:')": 0,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 40.30014661364078
+    },
+    {
+      "trial": "5",
+      "transport": "direct",
+      "gso": "gso0",
+      "direction": "c2e",
+      "flows": 1,
+      "length": 1310,
+      "mbps": 241.39873827498806,
+      "inner_retransmits": 1046,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 1046,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 1047
+        },
+        "veth-core": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-core', '1:')": 0,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 40.45396396712795
+    },
+    {
+      "trial": "5",
+      "transport": "direct",
+      "gso": "gso0",
+      "direction": "e2c",
+      "flows": 4,
+      "length": 1310,
+      "mbps": 158.4442123650517,
+      "inner_retransmits": 3564,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 3564,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 5397
+        },
+        "veth-edge": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-edge', '1:')": 0,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 42.599486468693094
+    },
+    {
+      "trial": "5",
+      "transport": "direct",
+      "gso": "gso0",
+      "direction": "c2e",
+      "flows": 4,
+      "length": 1310,
+      "mbps": 360.5460425415343,
+      "inner_retransmits": 2740,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 2740,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 3470
+        },
+        "veth-core": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-core', '1:')": 0,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 40.67659298225903
+    },
+    {
+      "trial": "5",
+      "transport": "wss",
+      "gso": "gso0",
+      "direction": "e2c",
+      "flows": 1,
+      "length": 128,
+      "mbps": 177.39195172249973,
+      "inner_retransmits": 0,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 0,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 0
+        },
+        "veth-edge": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-edge', '1:')": 30,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 55.462375875418665
+    },
+    {
+      "trial": "5",
+      "transport": "wss",
+      "gso": "gso0",
+      "direction": "c2e",
+      "flows": 1,
+      "length": 128,
+      "mbps": 178.50137904954153,
+      "inner_retransmits": 0,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 0,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 0
+        },
+        "veth-core": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-core', '1:')": 202,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 53.243880840401914
+    },
+    {
+      "trial": "5",
+      "transport": "wss",
+      "gso": "gso0",
+      "direction": "e2c",
+      "flows": 1,
+      "length": 1310,
+      "mbps": 178.58461319503428,
+      "inner_retransmits": 0,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 0,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 0
+        },
+        "veth-edge": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-edge', '1:')": 0,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 33.067470244827064
+    },
+    {
+      "trial": "5",
+      "transport": "wss",
+      "gso": "gso0",
+      "direction": "c2e",
+      "flows": 1,
+      "length": 1310,
+      "mbps": 178.4858263129136,
+      "inner_retransmits": 0,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 0,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 0
+        },
+        "veth-core": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-core', '1:')": 0,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 31.288054805643544
+    },
+    {
+      "trial": "5",
+      "transport": "wss",
+      "gso": "gso0",
+      "direction": "e2c",
+      "flows": 4,
+      "length": 1310,
+      "mbps": 210.2141973866265,
+      "inner_retransmits": 772,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 772,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 1051
+        },
+        "veth-edge": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-edge', '1:')": 0,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 49.357722460004325
+    },
+    {
+      "trial": "5",
+      "transport": "wss",
+      "gso": "gso0",
+      "direction": "c2e",
+      "flows": 4,
+      "length": 1310,
+      "mbps": 241.94064769704028,
+      "inner_retransmits": 590,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 590,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 2959
+        },
+        "veth-core": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-core', '1:')": 0,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 54.463693748970286
+    },
+    {
+      "trial": "6",
+      "transport": "direct",
+      "gso": "gso1",
+      "direction": "e2c",
+      "flows": 1,
+      "length": 128,
+      "mbps": 173.1979347811346,
+      "inner_retransmits": 0,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 0,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 0
+        },
+        "veth-edge": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-edge', '1:')": 198,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 44.01098329383497
+    },
+    {
+      "trial": "6",
+      "transport": "direct",
+      "gso": "gso1",
+      "direction": "c2e",
+      "flows": 1,
+      "length": 128,
+      "mbps": 174.19137775724792,
+      "inner_retransmits": 0,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 0,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 0
+        },
+        "veth-core": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-core', '1:')": 113,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 43.578088376190685
+    },
+    {
+      "trial": "6",
+      "transport": "direct",
+      "gso": "gso1",
+      "direction": "e2c",
+      "flows": 1,
+      "length": 1310,
+      "mbps": 143.11224198480147,
+      "inner_retransmits": 158,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 158,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 158
+        },
+        "veth-edge": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-edge', '1:')": 0,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 19.91948049483523
+    },
+    {
+      "trial": "6",
+      "transport": "direct",
+      "gso": "gso1",
+      "direction": "c2e",
+      "flows": 1,
+      "length": 1310,
+      "mbps": 158.26318483580656,
+      "inner_retransmits": 256,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 256,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 256
+        },
+        "veth-core": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-core', '1:')": 0,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 19.176216297266752
+    },
+    {
+      "trial": "6",
+      "transport": "direct",
+      "gso": "gso1",
+      "direction": "e2c",
+      "flows": 4,
+      "length": 1310,
+      "mbps": 189.9243896603598,
+      "inner_retransmits": 1843,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 1843,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 8256
+        },
+        "veth-edge": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-edge', '1:')": 0,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 22.53029715151537
+    },
+    {
+      "trial": "6",
+      "transport": "direct",
+      "gso": "gso1",
+      "direction": "c2e",
+      "flows": 4,
+      "length": 1310,
+      "mbps": 175.55382087573147,
+      "inner_retransmits": 2119,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 2657,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 8627
+        },
+        "veth-core": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-core', '1:')": 0,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 23.100684421173987
+    },
+    {
+      "trial": "6",
+      "transport": "wss",
+      "gso": "gso1",
+      "direction": "e2c",
+      "flows": 1,
+      "length": 128,
+      "mbps": 187.21954237030604,
+      "inner_retransmits": 0,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 0,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 0
+        },
+        "veth-edge": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-edge', '1:')": 244,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 53.412835551251526
+    },
+    {
+      "trial": "6",
+      "transport": "wss",
+      "gso": "gso1",
+      "direction": "c2e",
+      "flows": 1,
+      "length": 128,
+      "mbps": 189.2714063844053,
+      "inner_retransmits": 0,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 0,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 0
+        },
+        "veth-core": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-core', '1:')": 50,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 52.305833778168584
+    },
+    {
+      "trial": "6",
+      "transport": "wss",
+      "gso": "gso1",
+      "direction": "e2c",
+      "flows": 1,
+      "length": 1310,
+      "mbps": 209.71200384271611,
+      "inner_retransmits": 208,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 208,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 206
+        },
+        "veth-edge": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-edge', '1:')": 0,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 37.64724232026791
+    },
+    {
+      "trial": "6",
+      "transport": "wss",
+      "gso": "gso1",
+      "direction": "c2e",
+      "flows": 1,
+      "length": 1310,
+      "mbps": 180.05356973180056,
+      "inner_retransmits": 0,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 0,
+      "tcp_timeouts_all_tcp": 0,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 0
+        },
+        "veth-core": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-core', '1:')": 0,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 36.75793738356867
+    },
+    {
+      "trial": "6",
+      "transport": "wss",
+      "gso": "gso1",
+      "direction": "e2c",
+      "flows": 4,
+      "length": 1310,
+      "mbps": 269.13802843957643,
+      "inner_retransmits": 1681,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 1681,
+      "tcp_timeouts_all_tcp": 1,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 3686
+        },
+        "veth-edge": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-edge', '1:')": 0,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 73.70363517732164
+    },
+    {
+      "trial": "6",
+      "transport": "wss",
+      "gso": "gso1",
+      "direction": "c2e",
+      "flows": 4,
+      "length": 1310,
+      "mbps": 289.5053559662782,
+      "inner_retransmits": 2892,
+      "inner_retransmit_scope": "iperf-sender",
+      "system_retransmits_all_tcp": 2892,
+      "tcp_timeouts_all_tcp": 1,
+      "tcp_input_checksum_errors_all_tcp": 0,
+      "interface_drops": {
+        "btun0": {
+          "rx": 0,
+          "tx": 19794
+        },
+        "veth-core": {
+          "rx": 0,
+          "tx": 0
+        }
+      },
+      "qdisc_drops": {
+        "('lo', '0:')": 0,
+        "('veth-core', '1:')": 0,
+        "('btun0', '0:')": 0
+      },
+      "process_one_cpu_percent": 67.53719558081266
+    }
+  ]
+}
