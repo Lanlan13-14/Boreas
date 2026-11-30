@@ -76,7 +76,10 @@ impl Ingress<'_> {
         self.accept_with_policy(server, tcp, deadline, admission, |_| Ok(policy))
     }
 
-    pub(crate) fn accept_with_policy(
+    /// Select policy only from the already-authenticated PQ SPKI identity.
+    /// Unknown, stale or revoked identities must be rejected by the selector;
+    /// no SessionHello claims or remote address reach this authorization seam.
+    pub fn accept_with_policy(
         self, server: &LinkServer, tcp: TcpStream, deadline: Instant,
         admission: &Admission,
         policy: impl FnOnce(PeerIdentity) -> Result<SessionPolicy, TunnelError>,
