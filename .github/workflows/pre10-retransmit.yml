@@ -21,8 +21,8 @@ jobs:
       OPENSSL_VERSION_TRIPLE: 4.1.1
       OPENSSL_PRERELEASE: dev
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable snapshot
       - name: Install measurement tools
         run: sudo apt-get update && sudo apt-get install -y iproute2 iputils-ping iperf3 strace tcpdump build-essential perl pkg-config
       - name: Select candidate
@@ -63,7 +63,7 @@ jobs:
           done
       - name: Upload raw evidence even on failure
         if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: pre10-retransmit-${{ github.run_id }}
           path: |
