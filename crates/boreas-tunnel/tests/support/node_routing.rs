@@ -1006,15 +1006,13 @@ fn independent_control_thread_serves_public_recovery_without_any_business_route(
 
 #[test]
 fn public_recovery_sync_bootstraps_missing_status_without_bypassing_any_identity_gate() {
-    use boreas_pki::status_store::{StatusStore,StatusStorePolicy};
+    use boreas_pki::status_store::StatusStore;
     use boreas_tunnel::node_runtime::{authority::AuthorityService,control_wire::{ObjectKind,RawObject},recovery::{server::RecoveryOwner,sync::RecoverySync}};
     use boreas_tunnel::resource::{Admission,Limits};
     use std::{os::unix::fs::MetadataExt,sync::{Arc,Mutex}};
     let f=Fixture::new();let now=utc_now().unwrap();let uid=std::fs::metadata(&f._temp.0).unwrap().uid();
-    let(mut trust,revocations)=mesh_trust(&f.roots,&f.policy,now).unwrap();
-    let ledger=f._temp.0.join("bootstrap-lsa-ledger");trust.open_core_lsa_ledger(&ledger,uid).unwrap();
-    let status_policy=StatusStorePolicy::from_management_trust_with_explicit_identity_profile(&trust,64).unwrap();
-    let status=StatusStore::open(f._temp.0.join("bootstrap-status"),uid,status_policy).unwrap().with_identity_authorities(f.policy.root_key_fingerprint(),revocations).unwrap();
+    let(trust,revocations)=mesh_trust(&f.roots,&f.policy,now).unwrap();
+    let status=StatusStore::open_with_identity_revocations(f._temp.0.join("bootstrap-status"),NET,uid,trust.clone(),f.policy.root_key_fingerprint(),revocations).unwrap();
     let mut service=AuthorityService::open(f.policy,trust,status,&f._temp.0.join("bootstrap-dir"),uid,now,Instant::now()).unwrap();
     let mut identities=directory(&f,now);let peer=members(&f,&mut identities,now)[0].peer_identity();let live=service.identities();
     service.ingest(&[RawObject{kind:ObjectKind::Identity,bytes:f.node(1).identity.clone()}],now,Instant::now()).unwrap();assert!(live.capture(peer).is_none());
