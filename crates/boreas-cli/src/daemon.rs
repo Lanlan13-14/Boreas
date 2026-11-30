@@ -4394,6 +4394,13 @@ mod linux_daemon {
             let mut buffered = path.has_progress_input();
             let mut socket_ready = if buffered {
                 false
+            } else if queued_progress {
+                // Enabled queued TLS/WS progress is nonblocking and returns
+                // Pending on WANT_READ/WANT_WRITE. Try one complete progress
+                // step directly instead of polling before the same syscall.
+                // Additional inbound steps still observe TUN fairness below;
+                // no-progress turns retain the existing combined idle wait.
+                true
             } else if let Some(ready) = &preflight
                 && (!host_ready || send_deferred)
             {
