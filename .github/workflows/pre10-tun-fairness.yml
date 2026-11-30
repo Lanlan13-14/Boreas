@@ -84,10 +84,10 @@ jobs:
       - name: Build exact baseline and candidate, no connection or queue changes
         run: |
           git worktree add /tmp/a1-baseline "$BASELINE"
-          CARGO_TARGET_DIR="$PWD/target" cargo build --manifest-path /tmp/a1-baseline/Cargo.toml --locked --release -p boreas-cli --features openssl-inner-tls
-          cp target/release/boreas evidence/boreas-baseline
-          cargo build --locked --release -p boreas-cli --features openssl-inner-tls
-          cp target/release/boreas evidence/boreas-candidate
+          CARGO_TARGET_DIR="$PWD/target-a1-baseline" cargo build --manifest-path /tmp/a1-baseline/Cargo.toml --locked --release -p boreas-cli --features openssl-inner-tls
+          cp target-a1-baseline/release/boreas evidence/boreas-baseline
+          CARGO_TARGET_DIR="$PWD/target-a1-candidate" cargo build --locked --release -p boreas-cli --features openssl-inner-tls
+          cp target-a1-candidate/release/boreas evidence/boreas-candidate
           sha256sum evidence/boreas-* > evidence/business-binaries.sha256
       - name: Alternate paired delayed stress with unchanged queues
         run: bash tools/release/pre10_tun_compare.sh
