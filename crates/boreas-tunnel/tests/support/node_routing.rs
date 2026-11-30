@@ -44,3 +44,55 @@ fn signed_dynamic_graph_stale_status_closes_business_without_erasing_directory()
     assert!(!directory.snapshot().active.is_empty());
     assert!(CurrentGraph::load(&mut directory,&mut status,f.policy,&members,later,later_mono).is_err());
 }
+
+#[test]
+fn dynamic_identity_view_rotates_without_a_new_listener_and_fences_old_guards() {
+    use boreas_tunnel::{PeerIdentityExtractor, node_runtime::identity::LiveIdentities};
+    let f = Fixture::new(); let now = utc_now().unwrap();
+    let mut directory = directory(&f, now); let mut status = f.status(1);
+    let live = LiveIdentities::default();
+    assert!(live.extract(&[]).is_none());
+    assert!(live.resolve_spki_hash(&[0;32]).is_none());
+    assert_eq!(live.publish(&mut directory, &mut status, f.policy, now, Instant::now()).unwrap(), 4);
+    let verified = members(&f, &mut directory, now);
+    let cert = openssl::x509::X509::from_pem(&f.nodes[0].pem.certificate_pem).unwrap();
+    let der = cert.to_der().unwrap();
+    let spki = cert.public_key().unwrap().public_key_to_der().unwrap();
+    let digest = openssl::sha::sha256(&spki);
+    let peer = verified[0].peer_identity();
+    assert_eq!(live.extract(&der), Some(peer));
+    assert_eq!(live.resolve_spki_hash(&digest), Some((spki, peer)));
+    let epoch = live.capture(peer).unwrap();
+    assert_eq!(epoch.identity(), &verified[0]); assert!(epoch.is_current());
+    let (trust, _) = mesh_trust(&f.roots, &f.policy, now).unwrap();
+    let mut subset = DirectoryIngest::new(PkiObjectVerifier::new(trust));
+    for node in &f.nodes[1..] { assert!(subset.verify_and_apply(&node.identity, now).is_applied()); }
+    assert_eq!(live.publish(&mut subset, &mut status, f.policy, now, Instant::now()).unwrap(), 3);
+    assert!(!epoch.is_current()); assert!(live.extract(&der).is_none());
+    assert!(live.resolve_spki_hash(&digest).is_none());
+    assert!(live.capture(peer).is_none());
+}
+
+#[test]
+fn identity_view_withdraws_on_stale_status_and_cannot_extend_deadlines_by_republication() {
+    use boreas_tunnel::{PeerIdentityExtractor, node_runtime::identity::LiveIdentities};
+    let f = Fixture::new(); let now = utc_now().unwrap();
+    let mut directory = directory(&f, now); let mut status = f.status(1);
+    let live = LiveIdentities::default();
+    let identity = members(&f, &mut directory, now)[0].clone();
+    let peer = identity.peer_identity();
+    live.publish(&mut directory, &mut status, f.policy, now, Instant::now()).unwrap();
+    let epoch = live.capture(peer).unwrap(); assert!(epoch.is_current());
+    // Failed publication must withdraw the still-reachable prior map; callers
+    // need not know why durable status refused authorization.
+    assert!(live.publish(&mut directory, &mut status, f.policy, now + 121_000_000, Instant::now() + Duration::from_secs(121)).is_err());
+    assert!(!epoch.is_current()); assert!(live.capture(peer).is_none());
+    assert!(live.resolve_spki_hash(&[0;32]).is_none());
+    assert!(!directory.snapshot().active.is_empty());
+    // No owner tick is needed for expiry: readers check the monotonic clock.
+    let f2 = Fixture::new(); let now2 = utc_now().unwrap();
+    let mut dir2 = self::directory(&f2, now2); let mut status2 = f2.status(1);
+    let past = Instant::now().checked_sub(Duration::from_secs(121)).unwrap();
+    assert_eq!(live.publish(&mut dir2, &mut status2, f2.policy, now2, past).unwrap(), 0);
+    assert!(live.capture(peer).is_none());
+}
