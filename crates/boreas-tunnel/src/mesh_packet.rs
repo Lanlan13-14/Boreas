@@ -11,7 +11,7 @@ use std::{
 use boreas_tun::linux::{LinuxTunError, LinuxTunQueue};
 
 use crate::{
-    OpenSslOuterTlsAcceptor, OpenSslOuterTlsConnector, TunnelError,
+    Ingress, OpenSslOuterTlsConnector, TunnelError,
     e2e::E2eCircuit,
     mesh_probe::{Error, MeshProbe},
     mesh_relay::EndpointIo,
@@ -105,7 +105,7 @@ impl VerifiedGraph<'_> {
         probe: &mut MeshProbe<'_>,
         path: &[u8],
         incoming: TcpStream,
-        outer: &OpenSslOuterTlsAcceptor,
+        outer: Ingress<'_>,
         endpoint: (&Admission, &LinuxTunQueue),
         confirmed: impl FnOnce([u8; 16]),
     ) -> Result<PacketEpoch, Error> {
@@ -143,7 +143,7 @@ impl VerifiedGraph<'_> {
         probe: &mut MeshProbe<'_>,
         pair: &RoutedPair<'_>,
         incoming: TcpStream,
-        outer: &OpenSslOuterTlsAcceptor,
+        outer: Ingress<'_>,
         endpoint: (&Admission, &LinuxTunQueue),
         confirmed: impl FnOnce(&[u8], [u8; 16]),
     ) -> Result<PacketEpoch, Error> {

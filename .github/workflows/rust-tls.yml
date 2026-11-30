@@ -326,7 +326,7 @@ jobs:
         env:
           OPENSSL_DIR: ${{ github.workspace }}/.rust-tls-openssl
           OPENSSL_STATIC: '1'
-          BOREAS_NETNS_TRANSPORT: wss
+          BOREAS_NETNS_TRANSPORT: cdn-wss
         run: |
           set -euo pipefail
           cargo build --locked --release -p boreas-cli --features openssl-inner-tls
@@ -389,7 +389,7 @@ jobs:
         if: ${{ !cancelled() && steps.daemon_build.outcome == 'success' }}
         timeout-minutes: 8
         env:
-          BOREAS_NETNS_TRANSPORT: wss
+          BOREAS_NETNS_TRANSPORT: cdn-wss
           BOREAS_TEST_WS_PATH: /ci/keepalive?version=1
           BOREAS_TEST_WS_IDLE_SECONDS: '260'
           BOREAS_NETNS_EDGE_LIFETIME_SECONDS: '310'
@@ -418,7 +418,7 @@ jobs:
         timeout-minutes: 15
         shell: bash
         env:
-          BOREAS_NETNS_TRANSPORT: wss
+          BOREAS_NETNS_TRANSPORT: cdn-wss
         run: |
           set -euo pipefail
           variant_dir="$(mktemp -d "$RUNNER_TEMP/initial-backup-smoke.XXXXXX")"
@@ -1014,7 +1014,7 @@ jobs:
       OPENSSL_CONF: ${{ github.workspace }}/.rust-tls-openssl/ssl/openssl.cnf
       BOREAS_OPENSSL_BIN: ${{ github.workspace }}/.rust-tls-openssl/bin/openssl
       BOREAS_REQUIRE_TLS_TESTS: '1'
-      BOREAS_NETNS_TRANSPORT: wss
+      BOREAS_NETNS_TRANSPORT: cdn-wss
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -1202,7 +1202,7 @@ jobs:
       BOREAS_REQUIRE_TLS_TESTS: '1'
       BOREAS_NETNS_WAN_TUNED: '1'
       # Existing gates measure WSS explicitly; direct is a separate profile below.
-      BOREAS_NETNS_TRANSPORT: wss
+      BOREAS_NETNS_TRANSPORT: cdn-wss
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:

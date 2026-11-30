@@ -1,6 +1,6 @@
 //! Explicit one-shot signed Core control exchange, separate from the TUN daemon.
 
-pub const SYNTAX: &str = "boreas node mesh-probe <config> <material-dir> dial (<peer.signed> <IP:PORT> <tls-name>)+ | listen <peer.signed> <IP:PORT>";
+pub const SYNTAX: &str = "boreas node mesh-probe <config> <material-dir> dial (<peer.signed> <IP:PORT>)+ | listen <peer.signed> <IP:PORT> [--transport cdn-wss --tls-name <DNS>]";
 
 pub fn run(args: &[String]) -> (u8, String, String) {
     #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
@@ -36,7 +36,7 @@ pub(super) mod linux {
     };
     use boreas_proto::authority_revocation::SCOPED_REVOCATION_MAILBOXES;
     use boreas_tunnel::{
-        ClientTarget, OpenSslOuterTlsAcceptor, OpenSslOuterTlsConnector,
+        ClientTarget, Endpoint, Ingress, OpenSslOuterTlsAcceptor, OpenSslOuterTlsConnector,
         mesh_probe::{Candidate, MeshProbe, mesh_trust, utc_now},
         resource::{Admission, Limits},
     };
@@ -114,8 +114,23 @@ pub(super) mod linux {
         let [config, materials, mode, rest @ ..] = args else {
             return Err("missing mesh probe arguments".into());
         };
+        let (rest, transport, tls_name) = match rest.iter().position(|arg| arg == "--transport") {
+            None => (rest, super::super::OuterTransport::Direct, None),
+            Some(i) => {
+                let transport = super::super::OuterTransport::parse(rest.get(i + 1).ok_or("missing transport")?)?;
+                let name = match &rest[i + 2..] {
+                    [] => None,
+                    [flag, name] if flag == "--tls-name" && super::super::valid_tls_name(name) => Some(name.as_str()),
+                    _ => return Err("invalid CDN TLS name arguments".into()),
+                };
+                (&rest[..i], transport, name)
+            }
+        };
+        if mode == "dial" && transport == super::super::OuterTransport::Wss && tls_name.is_none() {
+            return Err("CDN WSS dial requires --tls-name".into());
+        }
         let dial = match mode.as_str() {
-            "dial" if matches!(rest.len(), 3 | 6 | 9) => true,
+            "dial" if matches!(rest.len(), 2 | 4 | 6) => true,
             "listen" if rest.len() == 2 => false,
             _ => return Err("invalid mesh probe arguments".into()),
         };
@@ -225,28 +240,20 @@ pub(super) mod linux {
         }
         let selected = if dial {
             let mut peers = Vec::new();
-            let (groups, remainder) = rest.as_chunks::<3>();
+            let (groups, remainder) = rest.as_chunks::<2>();
             if !remainder.is_empty() {
-                return Err("expected complete Core candidate triples".into());
+                return Err("expected complete Core candidate pairs".into());
             }
             for group in groups {
                 let address = group[1]
                     .parse()
                     .map_err(|_| "invalid numeric Core endpoint")?;
-                let name = &group[2];
-                if name.is_empty()
-                    || name.len() > 253
-                    || !name
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
-                {
-                    return Err("invalid Core TLS server name".into());
-                }
-                let target = ClientTarget {
-                    address,
-                    ws_host: name.clone(),
-                    tls_server_name: name.clone(),
-                    path: "/tunnel".into(),
+                let target = match transport {
+                    super::super::OuterTransport::Direct => Endpoint::direct(address),
+                    super::super::OuterTransport::Wss => Endpoint::cdn_wss(ClientTarget {
+                        address, ws_host: tls_name.unwrap_or_default().into(),
+                        tls_server_name: tls_name.unwrap_or_default().into(), path: "/tunnel".into(),
+                    }).map_err(|_| "invalid CDN endpoint")?,
                 };
                 peers.push((target, read(Path::new(&group[0]), MAX_SIGNED_OBJECT_BYTES)?));
             }
@@ -257,26 +264,28 @@ pub(super) mod linux {
                     signed_identity,
                 })
                 .collect();
-            let ca_path = mat.join("outer-ca.pem");
-            let roots = match std::fs::symlink_metadata(&ca_path) {
-                Ok(_) => Some(read(&ca_path, 64 * 1024)?),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-                Err(_) => return Err("mesh outer CA cannot be inspected".into()),
-            };
-            probe.select(&candidates, &|| match &roots {
-                Some(pem) => OpenSslOuterTlsConnector::with_web_pki_and_roots(pem),
-                None => OpenSslOuterTlsConnector::web_pki(),
+            probe.select(&candidates, &|| {
+                let ca_path = mat.join("outer-ca.pem");
+                match std::fs::symlink_metadata(&ca_path) {
+                    Ok(_) => OpenSslOuterTlsConnector::with_web_pki_and_roots(
+                        &read(&ca_path, 64 * 1024).map_err(|_| boreas_tunnel::TunnelError::Unsupported("invalid CDN CA"))?),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => OpenSslOuterTlsConnector::web_pki(),
+                    Err(_) => Err(boreas_tunnel::TunnelError::Unsupported("cannot inspect CDN CA")),
+                }
             })
         } else {
             let peer = read(Path::new(&rest[0]), MAX_SIGNED_OBJECT_BYTES)?;
             let address = rest[1]
                 .parse::<std::net::SocketAddr>()
                 .map_err(|_| "invalid Core listen endpoint")?;
-            let outer = OpenSslOuterTlsAcceptor::from_pem_files(
-                mat.join("outer.pem"),
-                mat.join("outer.key"),
-            )
-            .map_err(|_| "invalid outer TLS credential")?;
+            let outer = if transport == super::super::OuterTransport::Wss {
+                Some(OpenSslOuterTlsAcceptor::from_pem_files(mat.join("outer.pem"), mat.join("outer.key"))
+                    .map_err(|_| "invalid CDN origin TLS credential")?)
+            } else { None };
+            let ingress = match outer.as_ref() {
+                Some(outer) => Ingress::CdnOrigin(outer),
+                None => Ingress::Direct,
+            };
             let listener = TcpListener::bind(address)
                 .map_err(|e| format!("mesh bind failed: {}", e.kind()))?;
             let tcp =
@@ -284,7 +293,7 @@ pub(super) mod linux {
             probe.respond(
                 tcp,
                 &peer,
-                &outer,
+                ingress,
                 &Admission::new(Limits {
                     handshakes_global: 1,
                     authenticated_global: 1,

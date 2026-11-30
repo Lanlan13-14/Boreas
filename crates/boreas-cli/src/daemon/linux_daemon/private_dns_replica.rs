@@ -71,9 +71,6 @@ fn target(
     spec: &str, tls_name: &str, ws_host: Option<&str>, path: &str,
 ) -> Result<ClientTarget, String> {
     let address = numeric_endpoint(spec)?;
-    if tls_name.is_empty() {
-        return Err("daemon: private DNS replica TLS name must not be empty".into());
-    }
     Ok(ClientTarget {
         address,
         ws_host: ws_host.unwrap_or(spec).to_string(),

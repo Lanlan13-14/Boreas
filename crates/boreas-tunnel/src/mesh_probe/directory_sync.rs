@@ -32,7 +32,7 @@ impl MeshProbe<'_> {
         socket: TcpStream,
         signed_peer_identity: &[u8],
         members: &[&[u8]],
-        outer: &OpenSslOuterTlsAcceptor,
+        outer: Ingress<'_>,
         admission: &Admission,
     ) -> Result<(), Error> {
         let members = self.directory_members(members)?;
@@ -56,7 +56,7 @@ impl MeshProbe<'_> {
         &mut self,
         socket: TcpStream,
         members: &[&[u8]],
-        outer: &OpenSslOuterTlsAcceptor,
+        outer: Ingress<'_>,
         admission: &Admission,
     ) -> Result<u8, Error> {
         self.poll_identity_mailbox()?;
@@ -73,9 +73,9 @@ impl MeshProbe<'_> {
         ));
         let control_socket = socket.try_clone().map_err(TunnelError::from)?;
         let mut selected = None;
-        let accepted = server.accept_tls_stream_with_policy(
+        let accepted = outer.accept_with_policy(
+            &server,
             socket,
-            outer,
             deadline,
             admission,
             |authenticated| {

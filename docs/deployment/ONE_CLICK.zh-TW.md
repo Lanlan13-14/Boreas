@@ -97,7 +97,7 @@ install_boreas --apply
 ### Core
 
 ```ini
-BOREAS_TRANSPORT=wss
+BOREAS_TRANSPORT=cdn-wss
 BOREAS_ROLE=core
 BOREAS_VIP=10.20.1.1
 BOREAS_PEER_VIP=10.20.1.2
@@ -109,7 +109,7 @@ BOREAS_MTU=1360
 ### Edge
 
 ```ini
-BOREAS_TRANSPORT=wss
+BOREAS_TRANSPORT=cdn-wss
 BOREAS_ROLE=edge
 BOREAS_VIP=10.20.1.2
 BOREAS_PEER_VIP=10.20.1.1
@@ -125,7 +125,7 @@ BOREAS_MTU=1360
 | 參數 | 必填角色 | 含義 |
 | --- | --- | --- |
 | `BOREAS_ROLE` | 兩端 | `core` 監聽；`edge` 主動連線 |
-| `BOREAS_TRANSPORT` | 兩端 | `wss`（預設）或 `direct`；兩端必須相同 |
+| `BOREAS_TRANSPORT` | 兩端 | `direct`（預設）或顯式 CDN 的 `cdn-wss`；兩端必須相同 |
 | `BOREAS_VIP` | 兩端 | 本機隧道 IPv4，不帶 `/32` |
 | `BOREAS_PEER_VIP` | 兩端 | 對端隧道 IPv4，不帶 `/32` |
 | `BOREAS_LISTEN` | Core | 數字 IPv4 + 監聽連接埠 |
@@ -137,7 +137,7 @@ BOREAS_MTU=1360
 | `BOREAS_TUN_NAME` | 選用 | 預設 `btun0`；不要提前手動建立同名介面 |
 | `BOREAS_MTU` | 選用 | 預設 `1360`；啟動腳本接受 `1280..1400` |
 
-`wss` 要求 Core 的材料目錄含 `outer.pem` 和對應 `outer.key`。私有 CA 時，Edge 材料中含 `outer-ca.pem`；公共 CA 時使用系統 OpenSSL 信任根。`direct` 不使用外層 TLS/WebSocket，但仍有 Boreas 自身的認證和加密，不能經過 CDN。
+`cdn-wss` 要求 Core 的材料目錄含 `outer.pem` 和對應 `outer.key`。私有 CA 時，Edge 材料中含 `outer-ca.pem`；公共 CA 時使用系統 OpenSSL 信任根。`direct` 不使用外層 TLS/WebSocket，但仍有 Boreas 自身的認證和加密，不能經過 CDN。
 
 兩端 `daemon serve` / `daemon connect` 支援 `--ws-path` 與 `--ws-keepalive-seconds`：
 

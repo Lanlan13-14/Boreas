@@ -18,7 +18,7 @@ use boreas_proto::{
 };
 
 use crate::{
-    ClientTarget, OpenSslOuterTlsAcceptor, OpenSslOuterTlsConnector, TunnelError,
+    Endpoint, Ingress, OpenSslOuterTlsConnector, TunnelError,
     e2e::E2eCircuit,
     mesh_probe::{ATTEMPT_LIMIT, Adjacency, Candidate, Core, Error, MeshProbe},
     mesh_relay::{EndpointIo, FixedRoute, Forwarded, forward_fixed, with_fixed_endpoint_io},
@@ -287,7 +287,7 @@ impl VerifiedGraph<'_> {
 /// connection cannot fill the budget with routes that use the same link.
 pub struct RouteLocator<'a> {
     pub path: &'a [u8],
-    pub target: &'a ClientTarget,
+    pub target: &'a Endpoint,
 }
 
 const MAX_ROUTE_ATTEMPTS: usize = 3;
@@ -389,7 +389,7 @@ impl VerifiedGraph<'_> {
     fn try_routes<'a, T>(
         &self,
         probe: &mut MeshProbe<'_>,
-        locators: impl IntoIterator<Item = (&'a [u8], &'a ClientTarget)>,
+        locators: impl IntoIterator<Item = (&'a [u8], &'a Endpoint)>,
         outer: &dyn Fn() -> Result<OpenSslOuterTlsConnector, TunnelError>,
         admission: &Admission,
         routed: bool,
@@ -454,9 +454,9 @@ impl VerifiedGraph<'_> {
         probe: &mut MeshProbe<'_>,
         path: &[u8],
         incoming: TcpStream,
-        outgoing: &ClientTarget,
+        outgoing: &Endpoint,
         outer: (
-            &OpenSslOuterTlsAcceptor,
+            Ingress<'_>,
             &dyn Fn() -> Result<OpenSslOuterTlsConnector, TunnelError>,
         ),
         admission: &Admission,
@@ -496,7 +496,7 @@ impl VerifiedGraph<'_> {
         probe: &mut MeshProbe<'_>,
         path: &[u8],
         incoming: TcpStream,
-        outer: &OpenSslOuterTlsAcceptor,
+        outer: Ingress<'_>,
         admission: &Admission,
         exchange: impl FnOnce(&mut E2eCircuit<'_>) -> Result<T, TunnelError>,
     ) -> Result<T, Error> {
@@ -508,7 +508,7 @@ impl VerifiedGraph<'_> {
         probe: &mut MeshProbe<'_>,
         path: &[u8],
         incoming: TcpStream,
-        outer: &OpenSslOuterTlsAcceptor,
+        outer: Ingress<'_>,
         admission: &Admission,
         exchange: impl FnOnce(&mut E2eCircuit<'_>, EndpointIo<'_>) -> Result<T, TunnelError>,
     ) -> Result<T, Error> {
@@ -534,7 +534,7 @@ impl VerifiedGraph<'_> {
 pub struct RoutedPair<'a> {
     pub endpoints: (u8, u8),
     pub incoming: &'a [u8],
-    pub outgoing: &'a BTreeMap<u8, ClientTarget>,
+    pub outgoing: &'a BTreeMap<u8, Endpoint>,
 }
 
 impl VerifiedGraph<'_> {
@@ -666,7 +666,7 @@ impl VerifiedGraph<'_> {
         probe: &mut MeshProbe<'_>,
         pair: &RoutedPair<'_>,
         incoming: TcpStream,
-        outer: &OpenSslOuterTlsAcceptor,
+        outer: Ingress<'_>,
         admission: &Admission,
     ) -> Result<(Vec<u8>, FixedRoute, Adjacency), Error> {
         let until = Instant::now() + ATTEMPT_LIMIT;
@@ -725,7 +725,7 @@ impl VerifiedGraph<'_> {
         pair: &RoutedPair<'_>,
         incoming: TcpStream,
         outer: (
-            &OpenSslOuterTlsAcceptor,
+            Ingress<'_>,
             &dyn Fn() -> Result<OpenSslOuterTlsConnector, TunnelError>,
         ),
         admission: &Admission,
@@ -753,7 +753,7 @@ impl VerifiedGraph<'_> {
         probe: &mut MeshProbe<'_>,
         pair: &RoutedPair<'_>,
         incoming: TcpStream,
-        outer: &OpenSslOuterTlsAcceptor,
+        outer: Ingress<'_>,
         admission: &Admission,
         exchange: impl FnOnce(&[u8], &mut E2eCircuit<'_>, EndpointIo<'_>) -> Result<T, TunnelError>,
     ) -> Result<T, Error> {

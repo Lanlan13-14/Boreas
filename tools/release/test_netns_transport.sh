@@ -23,7 +23,7 @@ def check_args(rows, mode, label):
 
 # Execute the exact shell command arguments from each main-daemon launch using
 # a recording run_node, not a text-only search for a nearby --transport token.
-for mode in ('wss', 'direct'):
+for mode in ('cdn-wss', 'direct'):
     for role in ('CORE', 'EDGE'):
         command = one(r'(run_node "\$' + role + r'_NS" "\$BIN" daemon (?:serve|connect) \\\n(?:.*\\\n)*?)  > "\$WORK/(?:core|edge)\.out"[^\n]*&', smoke)
         setup = '''TRANSPORT=$1 CORE_NS=c EDGE_NS=e BIN=b WORK=/tmp CORE_MAT=c EDGE_MAT=e
@@ -45,7 +45,7 @@ legacy_edge = one(r'  (legacy_edge=\(daemon connect [\s\S]*?\))\n  run_node', cu
 target = one(r'    (args=\(--transport [\s\S]*?\))\n    if \[\[ "\$role"', cutover)
 core = one(r'      (core_args=\(daemon serve [^\n]*\))', cutover)
 edge = one(r'      (edge_args=\(daemon connect [^\n]*\))', cutover)
-for mode in ('wss', 'direct'):
+for mode in ('cdn-wss', 'direct'):
     setup = '''TRANSPORT=$1 WORK=/tmp CORE_MAT=c EDGE_MAT=e CORE_STATE=c EDGE_STATE=e STATE_OWNER_UID=0
 legacy_core_policy=() legacy_edge_policy=() role=core state=/tmp
 '''
@@ -59,8 +59,8 @@ legacy_core_policy=() legacy_edge_policy=() role=core state=/tmp
 # DNS replica negative TLS tests require WSS even when CLI defaults change.
 for role in ('serve', 'connect'):
     command = one(r'(run_node [^\n]* daemon ' + role + r' [^\n]*\\\n(?:.*\\\n)*?)    >?[^\n]*&', replica) if role == 'serve' else one(r'(run_node [^\n]* daemon connect [^\n]*\\\n(?:.*\\\n)*?)    --tun-name[^\n]*&', replica)
-    assert '--transport wss' in command, role
-assert '"$DNS_REPLICAS" != 0 && "$TRANSPORT" != wss' in smoke
+    assert '--transport cdn-wss' in command, role
+assert '"$DNS_REPLICAS" != 0 && "$TRANSPORT" != cdn-wss' in smoke
 assert 'rm -- "$CORE_MAT/outer.pem"' not in smoke
 assert 'test -s "$CORE_MAT/outer.pem"' in smoke
 assert 'test -s "$CORE_MAT/outer.key"' in smoke

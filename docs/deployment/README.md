@@ -350,7 +350,7 @@ install -m 0600 -o root -g root /dev/null /etc/boreas/boreas.env
 **Core** 的 `/etc/boreas/boreas.env`：
 
 ```ini
-BOREAS_TRANSPORT=wss
+BOREAS_TRANSPORT=cdn-wss
 BOREAS_ROLE=core
 BOREAS_VIP=10.20.1.1
 BOREAS_PEER_VIP=10.20.1.2
@@ -362,7 +362,7 @@ BOREAS_MTU=1360
 **Edge** 的 `/etc/boreas/boreas.env`，把第一处地址换成 Core 的真实公网 IP：
 
 ```ini
-BOREAS_TRANSPORT=wss
+BOREAS_TRANSPORT=cdn-wss
 BOREAS_ROLE=edge
 BOREAS_VIP=10.20.1.2
 BOREAS_PEER_VIP=10.20.1.1
@@ -525,7 +525,7 @@ systemctl disable boreas.service   # 取消开机启动
 
 ### 不用 WSS，改用 TCP 直连
 
-两端同时把 `BOREAS_TRANSPORT=wss` 改为 `BOREAS_TRANSPORT=direct`，再重启并重新验收。Core 仍需放行 TCP 8443。
+两端同时把 `BOREAS_TRANSPORT=cdn-wss` 改为 `BOREAS_TRANSPORT=direct`，再重启并重新验收。Core 仍需放行 TCP 8443。
 
 `direct` 没有外层 TLS 和 WebSocket，不能经过 CDN；Boreas 自己的认证与加密仍然启用。不要为了“能连上”而在一端 WSS、另一端 direct——两端必须一致。
 
