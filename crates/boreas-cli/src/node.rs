@@ -203,7 +203,7 @@ fn connect(
 }
 
 #[cfg(any(test, feature = "openssl-inner-tls"))]
-fn valid_tls_name(name: &str) -> bool {
+pub(crate) fn valid_tls_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 253
         && !name.contains(':')

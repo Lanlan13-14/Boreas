@@ -342,7 +342,7 @@ install -m 0600 -o root -g root /dev/null /etc/boreas/boreas.env
 **Core** `/etc/boreas/boreas.env`:
 
 ```ini
-BOREAS_TRANSPORT=cdn-wss
+BOREAS_TRANSPORT=direct
 BOREAS_ROLE=core
 BOREAS_VIP=10.20.1.1
 BOREAS_PEER_VIP=10.20.1.2
@@ -354,7 +354,7 @@ BOREAS_MTU=1360
 **Edge** `/etc/boreas/boreas.env` (replace `203.0.113.10` with Core's real public IP):
 
 ```ini
-BOREAS_TRANSPORT=cdn-wss
+BOREAS_TRANSPORT=direct
 BOREAS_ROLE=edge
 BOREAS_VIP=10.20.1.2
 BOREAS_PEER_VIP=10.20.1.1

@@ -97,7 +97,7 @@ The file path is `/etc/boreas/boreas.env`, owned by root with mode `0600`. Do no
 ### Core
 
 ```ini
-BOREAS_TRANSPORT=cdn-wss
+BOREAS_TRANSPORT=direct
 BOREAS_ROLE=core
 BOREAS_VIP=10.20.1.1
 BOREAS_PEER_VIP=10.20.1.2
@@ -109,7 +109,7 @@ BOREAS_MTU=1360
 ### Edge
 
 ```ini
-BOREAS_TRANSPORT=cdn-wss
+BOREAS_TRANSPORT=direct
 BOREAS_ROLE=edge
 BOREAS_VIP=10.20.1.2
 BOREAS_PEER_VIP=10.20.1.1
