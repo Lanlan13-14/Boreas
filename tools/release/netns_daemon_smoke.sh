@@ -234,6 +234,7 @@ DIAGNOSTIC_IO_PATTERN='^boreas-io-timing max_outbound_us=[0-9]{1,20} max_inbound
 DIAGNOSTIC_TUN_PATTERN='^boreas-tun-forwarding checked_reads=[0-9]{1,20} empty_reads=[0-9]{1,20} read_errors=[0-9]{1,20} reused_writes=[0-9]{1,20} write_errors=[0-9]{1,20}$'
 DIAGNOSTIC_STALL_PATTERN='^boreas-inbound-stalls source=(buffered|socket) steps_ge_1ms=[0-9]{1,20} outer_read_us=[0-9]{1,20} outer_write_or_flush_us=[0-9]{1,20} outside_outer_us=[0-9]{1,20} tun_ready_after=[0-9]{1,20} tun_unknown_after=[0-9]{1,20}$'
 DIAGNOSTIC_GSO_PATTERN='^boreas-tun-gso read_syscalls=[0-9]{1,20} aggregate_reads=[0-9]{1,20} delivered_segments=[0-9]{1,20}$'
+DIAGNOSTIC_TUN_ERROR_PATTERN='^boreas-tun-write-errors would_block=[0-9]{1,20} partial=[0-9]{1,20} interrupted=[0-9]{1,20}$'
 DIAGNOSTIC_TIMING_REPORTED=0
 
 report_diagnostic_timing() {
@@ -248,7 +249,7 @@ report_diagnostic_timing() {
     while IFS= read -r line || [[ -n "$line" ]]; do
       if [[ "$line" =~ $DIAGNOSTIC_TIMING_PATTERN || "$line" =~ $DIAGNOSTIC_IO_PATTERN ||
             "$line" =~ $DIAGNOSTIC_TUN_PATTERN || "$line" =~ $DIAGNOSTIC_STALL_PATTERN ||
-            "$line" =~ $DIAGNOSTIC_GSO_PATTERN ]]; then
+            "$line" =~ $DIAGNOSTIC_GSO_PATTERN || "$line" =~ $DIAGNOSTIC_TUN_ERROR_PATTERN ]]; then
         printf '%s %s\n' "$node" "$line"
       fi
     done < "$log"

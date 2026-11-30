@@ -663,6 +663,48 @@ mod tests {
     use std::os::unix::net::UnixDatagram;
 
     #[test]
+    fn ordinary_packet_bytes_and_checksums_are_identical_with_vnet_on_or_off() {
+        // Deliberately preserve an invalid transport checksum: ordinary
+        // peer packets must reach the host unchanged, never be repaired.
+        let mut packet = vec![0u8; 68];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&68u16.to_be_bytes());
+        packet[8] = 64;
+        packet[9] = 6;
+        packet[12..20].copy_from_slice(&[192, 0, 2, 1, 192, 0, 2, 2]);
+        packet[32] = 0x50;
+        packet[36..38].copy_from_slice(&0x1234u16.to_be_bytes());
+        let checksum = crate::checksum(&packet[..20]);
+        packet[10..12].copy_from_slice(&checksum.to_be_bytes());
+        for vnet in [false, true] {
+            let (tx, rx) = UnixDatagram::pair().unwrap();
+            tx.set_nonblocking(true).unwrap();
+            let queue = LinuxTunQueue {
+                device: Arc::new(LinuxTunDevice {
+                    name: String::new(), flags: IFF_TUN | IFF_NO_PI,
+                    mtu: 68, management: Mutex::new(rx.try_clone().unwrap().into()),
+                }),
+                state: Mutex::new(QueueState {
+                    fd: rx.into(), vnet: vnet.then(|| vnet::Reader::new(68)),
+                }),
+            };
+            queue.set_nonblocking(true).unwrap();
+            let frame = if vnet {
+                [&[0; VIRTIO_HDR_LEN][..], &packet].concat()
+            } else { packet.clone() };
+            tx.send(&frame).unwrap();
+            let mut scratch = [0; 69];
+            let proof = queue.try_read_inspected_into(&mut scratch).unwrap().unwrap();
+            assert_eq!(proof.bytes(), packet);
+            queue.write_inspected_packet(proof).unwrap();
+            let mut received = [0; 100];
+            let n = tx.recv(&mut received).unwrap();
+            assert_eq!(&received[..n], frame);
+            assert!(queue.try_read_packet_into(&mut scratch).unwrap().is_none());
+        }
+    }
+
+    #[test]
     fn nonblocking_read_reuses_storage_at_device_mtu() {
         const MTU: usize = 68;
         // A datagram socket preserves packet boundaries and exercises the real
