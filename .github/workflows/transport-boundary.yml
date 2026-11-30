@@ -38,13 +38,15 @@ jobs:
       - name: Build reviewed static OpenSSL
         if: steps.openssl.outputs.cache-hit != 'true'
         run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y build-essential perl pkg-config iproute2 iputils-ping ripgrep
           bash tools/dependencies/fetch-openssl.sh openssl-src
           cd openssl-src
           ./Configure linux-x86_64 no-quic no-cms no-siv no-shared no-tests --prefix="$OPENSSL_PREFIX" --openssldir="$OPENSSL_PREFIX/ssl"
           make -j"$(nproc)"
           make install_sw
           mkdir -p "$OPENSSL_PREFIX/ssl"
-          printf '%s\n' 'openssl_conf = openssl_init' '[openssl_init]' 'providers = providers' '[providers]' 'default = default' '[default]' 'activate = 1' > "$OPENSSL_CONF"
+          printf '%s\n' 'openssl_conf = openssl_init' '[openssl_init]' 'providers = provider_sect' '[provider_sect]' 'default = default_sect' '[default_sect]' 'activate = 1' > "$OPENSSL_CONF"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |

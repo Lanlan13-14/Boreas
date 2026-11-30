@@ -1781,7 +1781,7 @@ mod linux_daemon {
             ws_host: ws_override.unwrap_or(endpoint).to_string(),
             tls_server_name: tls_override
                 .map(str::to_string)
-                .unwrap_or(endpoint_tls_name(endpoint)?.to_string()),
+                .unwrap_or_default(),
             path: path.to_string(),
         })
     }
