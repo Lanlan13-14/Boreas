@@ -102,20 +102,29 @@ run the new workflow on the resulting exact candidate. Workflow push trigger
 is isolated to `test/pre10-perfgate`; manual and main-target PR runs are also
 supported. No existing primary worktree, PR or release is modified.
 
-The exec-only adapter forwards the existing smoke arguments verbatim except
-for WSS Edge `--connect 192.0.2.3:8443` and **required** explicit
-`--cdn-endpoint 192.0.2.3:8443`. If the boundary CLI expects a different
-endpoint value spelling, set `BOREAS_PERFGATE_CDN_ENDPOINT` to that value.
-There is deliberately **no fallback** to ordinary WSS if the boundary flag
-is absent: the pre-boundary `778eb02` binary is expected to reject it and the
-gate must remain blocked until that interface is integrated. The hook waits
-for actual daemon connection and checks a real proxy/origin HTTP 101 record.
+The exec-only adapter uses the final **`direct` / `cdn-wss`** transport contract
+and forwards existing smoke arguments verbatim except for CDN Edge
+`--connect 192.0.2.3:8443`. This is an explicit real isolated proxy endpoint,
+not a relabelled origin. The final boundary uses `cdn-wss`; plain `wss` is
+never used. If an integrated boundary additionally requires the original
+planned flag, set `BOREAS_PERFGATE_CDN_FLAG=--cdn-endpoint`; there is no retry
+or fallback. The hook waits for actual connection and checks the proxy/origin
+HTTP 101 record. The pre-boundary baseline is not a valid CDN-facing candidate.
+
+Manual dispatch optionally accepts an exact `candidate_sha`. It checks out
+that candidate separately, builds its own source and canonical dependencies,
+and invokes its own smoke script via `--source-root`. This allows validating
+the main engineer's final integrated candidate without cherry-picking any
+production commits into this exclusive tool branch. Empty input, push and PR
+runs always use their own event SHA, never a moving branch name. Manual
+results for a different candidate are not a PR's merge attestation.
 
 CI command (after its focused build):
 
 ```sh
 sudo --preserve-env=BOREAS_OPENSSL_BIN,OPENSSL_CONF \
   python3 tools/release/pre10_perf_gate.py \
+    --source-root /absolute/path/exact-candidate-checkout \
     --binary /absolute/path/boreas \
     --binary-sha256 EXACT_64_HEX_BINARY_SHA \
     --expected-sha EXACT_40_HEX_CHECKOUT_SHA \

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # CI-only focused build. No local Rust invocation and no production edits.
 set -euo pipefail
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+SCRIPTS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="${BOREAS_PERFGATE_SOURCE_ROOT:-$(realpath "$SCRIPTS/../..")}"
 cd "$ROOT"
 OUT="${1:?usage: pre10_perf_build.sh OUTPUT_DIR}"
 mkdir -p "$OUT"
@@ -32,4 +33,4 @@ if readelf -d "$OUT/boreas" | rg 'Shared library: \[lib(ssl|crypto)\.so'; then
   echo 'ERROR: application links unreviewed dynamic libssl/libcrypto' >&2
   exit 1
 fi
-python3 tools/release/pre10_perf_manifest.py "$OUT"
+python3 "$SCRIPTS/pre10_perf_manifest.py" "$OUT"

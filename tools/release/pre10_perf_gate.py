@@ -26,9 +26,10 @@ def execute(args):
                  not name.startswith("BOREAS_PERFGATE_") and name != "BOREAS_OPENSSL_BIN"]
     require(not forbidden, "ambient fixture overrides forbidden: " + ", ".join(forbidden))
     require(re.fullmatch("[0-9a-f]{40}", args.expected_sha), "bad source SHA")
-    sha = run("git", "-c", "safe.directory=" + str(ROOT), "-C", str(ROOT), "rev-parse", "HEAD")
+    root = Path(args.source_root).resolve(strict=True)
+    sha = run("git", "-c", "safe.directory=" + str(root), "-C", str(root), "rev-parse", "HEAD")
     require(sha == args.expected_sha, "checkout differs from candidate SHA")
-    require(not run("git", "-c", "safe.directory=" + str(ROOT), "-C", str(ROOT), "status",
+    require(not run("git", "-c", "safe.directory=" + str(root), "-C", str(root), "status",
                     "--porcelain", "--untracked-files=no"),
             "tracked candidate files are dirty")
     binary = Path(args.binary).resolve(strict=True)
@@ -36,7 +37,7 @@ def execute(args):
     build = json.loads(Path(args.build_manifest).read_text())
     require(build["source_sha"] == args.expected_sha and
             build["binary_sha256"] == args.binary_sha256, "binary is not exact candidate")
-    review = json.loads((ROOT / "tools/dependencies/openssl-review.json").read_text())
+    review = json.loads((root / "tools/dependencies/openssl-review.json").read_text())
     require(build["openssl_commit"] == review["fixed_commit"]["sha"] and
             build["openssl_archive_sha256"] == review["fixed_commit"]["archive_sha256"] and
             build["openssl_verified"] is True and
@@ -66,7 +67,7 @@ def execute(args):
                 directory = output / f"{transport}-r{repetition}-gso{gso}"
                 directory.mkdir()
                 env = os.environ.copy()
-                env.update(BOREAS_NETNS_TRANSPORT="direct" if transport == "direct" else "wss",
+                env.update(BOREAS_NETNS_TRANSPORT="direct" if transport == "direct" else "cdn-wss",
                            BOREAS_NETNS_TCPV4_GSO=str(gso), BOREAS_NETNS_WAN_TUNED="0",
                            BOREAS_NETNS_EDGE_LIFETIME_SECONDS="75",
                            BOREAS_MIN_THROUGHPUT_MBPS="0.001",  # legacy connectivity only, NOT the gate
@@ -78,7 +79,7 @@ def execute(args):
                 try:
                     with log.open("w") as handle:
                         result = subprocess.run(["timeout", "--kill-after=5s", "150s", "bash",
-                            str(HERE / "netns_daemon_smoke.sh"), str(HERE / "pre10_perf_exec.py")],
+                            str(root / "tools/release/netns_daemon_smoke.sh"), str(HERE / "pre10_perf_exec.py")],
                             env=env, stdout=handle, stderr=subprocess.STDOUT, timeout=160)
                     require(result.returncode == 0, "smoke failed; see raw log")
                     trial = json.loads((directory / "business.json").read_text())
@@ -110,6 +111,7 @@ def execute(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source-root", default=str(ROOT))
     parser.add_argument("--binary", required=True)
     parser.add_argument("--binary-sha256", required=True)
     parser.add_argument("--expected-sha", required=True)
