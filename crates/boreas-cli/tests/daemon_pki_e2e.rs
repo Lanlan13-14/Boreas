@@ -855,7 +855,7 @@ fn exercise_standby(transport: &str) {
     );
 
     let mut serve_a = spawn_serve_with_transport(&core_cfg_a, &pair.core_mat, &core_state_a, &listen_a, "30", transport);
-    let serve_b = spawn_serve_with_transport(&core_cfg_b, &pair.core_mat, &core_state_b, &listen_b, "20", transport);
+    let mut serve_b = spawn_serve_with_transport(&core_cfg_b, &pair.core_mat, &core_state_b, &listen_b, "20", transport);
     let sock_a = core_state_a.join("control.sock");
     let sock_b = core_state_b.join("control.sock");
     let bind_deadline = Instant::now() + Duration::from_secs(10);
@@ -871,7 +871,7 @@ fn exercise_standby(transport: &str) {
     thread::sleep(Duration::from_millis(200));
 
     let edge_sock = edge_state.join("control.sock");
-    let edge = spawn_connect_with_transport(
+    let mut edge = spawn_connect_with_transport(
         &edge_cfg,
         &pair.edge_mat,
         &edge_state,
@@ -908,10 +908,28 @@ fn exercise_standby(transport: &str) {
     serve_a.kill().unwrap();
     let _ = serve_a.wait();
 
-    assert!(
-        wait_for_status(&edge_sock, "\"failover_events\":1", Duration::from_secs(10)),
-        "edge did not complete a failover to the backup ingress"
-    );
+    if !wait_for_status(&edge_sock, "\"failover_events\":1", Duration::from_secs(10)) {
+        // Inspect only the daemon's public JSON summary and coarse errors, never
+        // provisioning material or TLS/key state. Reap both children on failure.
+        let edge_status = ctl_status(&edge_sock);
+        let backup_status = ctl_status(&sock_b);
+        let _ = edge.kill();
+        let _ = serve_b.kill();
+        let edge_out = edge.wait_with_output().unwrap();
+        let backup_out = serve_b.wait_with_output().unwrap();
+        panic!(
+            "edge did not complete a failover to the backup ingress ({transport}); \
+             edge status: {edge_status:?}; backup status: {backup_status:?}; \
+             edge exit: {}; edge stdout: {}; edge stderr: {}; \
+             backup exit: {}; backup stdout: {}; backup stderr: {}",
+            edge_out.status,
+            String::from_utf8_lossy(&edge_out.stdout),
+            String::from_utf8_lossy(&edge_out.stderr),
+            backup_out.status,
+            String::from_utf8_lossy(&backup_out.stdout),
+            String::from_utf8_lossy(&backup_out.stderr),
+        );
+    }
     assert!(
         wait_for_status(&edge_sock, "\"path_epoch\":2", Duration::from_secs(10)),
         "the backup epoch never started"
