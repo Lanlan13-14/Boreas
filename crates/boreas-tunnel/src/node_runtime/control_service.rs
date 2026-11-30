@@ -17,7 +17,7 @@ pub fn directory_handler(authority:Arc<Mutex<AuthorityService>>)->Arc<IngressHan
             let mut service=authority.lock().map_err(|_|TunnelError::Poisoned)?;
             let now=utc()?;
             service.ingest(&objects,now,Instant::now())?;
-            service.next_page().map_err(Into::into)
+            service.next_page(now).map_err(Into::into)
         })?;
         Ok(())
     })

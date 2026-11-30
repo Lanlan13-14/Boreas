@@ -172,6 +172,19 @@ impl StatusStore {
             .collect())
     }
 
+    /// Public committed scoped originals for anti-entropy. Historical admission
+    /// UTC is deliberately not sent; each recipient verifies at its own clock.
+    pub fn relayable_scoped_revocations(&mut self, class: RevocationClass, utc_us: u64) -> Result<Vec<&[u8]>, Error> {
+        if class == RevocationClass::Identity || self.is_frozen() || self.is_poisoned() {
+            return Err(Error::RevocationPermission);
+        }
+        let now = self.observe_trusted_utc(utc_us)?;
+        let (_, trust) = self.identity_trust.as_ref().ok_or(Error::RevocationPermission)?;
+        Ok(self.state.scoped.iter().flat_map(|decisions| &decisions.evidence)
+            .filter(|record| record.object.class == class && trust.can_relay(&record.object, now))
+            .map(|record| record.raw.as_slice()).collect())
+    }
+
     /// Verify a fresh, independent IdentityAuthority decision and commit it before
     /// exposing the denial. The caller uses the same trusted UTC source as status.
     /// A signed object is terminal for its exact identity generation once accepted;
