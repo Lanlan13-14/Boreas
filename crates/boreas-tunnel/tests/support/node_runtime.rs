@@ -229,3 +229,54 @@ fn real_single_tun_owner_serves_multiple_confirmed_destinations_and_fences_live_
     }
     assert_eq!(workers.len(), 2);
 }
+
+#[test]
+fn authenticated_control_transfers_exact_fragmented_originals_and_rejects_disorder() {
+    use boreas_tunnel::node_runtime::{control, control_wire::{Operation, ObjectKind, RawObject}};
+    let t = Temp::new(); setup(&t);
+    let edge_object = verified_identity(&t, "edge", 2, 4, ObjectRole::Edge);
+    let core_object = verified_identity(&t, "core", 1, 9, ObjectRole::Core);
+    let edge = peer(&edge_object); let core = peer(&core_object);
+    let ext = extractor(&edge_object, &core_object);
+    let request: Vec<_> = (0..16).map(|index| RawObject { kind: ObjectKind::Endpoint, bytes: vec![index; 16384] }).collect();
+    for scenario in 0..3 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let ext_server = ext.clone();
+        let server_identity = PqWgIdentity::from_private_key_pem(&read(&t, "core.key")).unwrap();
+        let expected = request.clone();
+        let server = thread::spawn(move || {
+            let tcp = bounded_accept(&listener).unwrap(); let socket = tcp.try_clone().unwrap();
+            let acceptor = PqWgInnerAcceptor::new(server_identity, Policy::production_default(), ext_server).unwrap();
+            let mut accepted = LinkServer::new(Box::new(acceptor)).accept_direct_stream_until(tcp, policy(core, edge), Instant::now() + IO_TIMEOUT, &admission()).unwrap();
+            let mut called = false;
+            let until = Instant::now() + if scenario == 2 { Duration::from_millis(100) } else { IO_TIMEOUT };
+            let result = control::serve_once(&mut accepted.session, &socket, until, || true, |operation, objects| {
+                called = true;
+                assert_eq!(operation, Operation::Directory);
+                assert_eq!(objects, expected);
+                Ok(objects)
+            });
+            match scenario {
+                0 => { assert!(called); assert_eq!(result.unwrap(), Operation::Directory); }
+                1 => { assert!(!called); assert!(result.is_err()); }
+                2 => { assert!(!called); assert_eq!(result, Err(boreas_tunnel::TunnelError::Timeout)); }
+                _ => unreachable!(),
+            }
+        });
+        let client_identity = PqWgIdentity::from_private_key_pem(&read(&t, "edge.key")).unwrap();
+        let connector = PqWgInnerConnector::new(client_identity, Policy::production_default(), ext.clone()).unwrap();
+        let mut session = LinkClient::new_direct(Box::new(connector)).connect(&target(address, "unused.invalid"), policy(edge, core), IO_TIMEOUT).unwrap();
+        let socket = session.transport_socket().unwrap();
+        match scenario {
+            0 => assert_eq!(control::exchange(&mut session, &socket, Instant::now() + IO_TIMEOUT, Operation::Directory, &request, || true).unwrap(), request),
+            1 => {
+                let bad = boreas_proto::node_control::Fragment { operation: 2, phase: boreas_proto::node_control::Phase::Request, index: 1, last: true, payload: vec![0; 14] };
+                session.send_control(boreas_proto::ControlType::NodeControl, &bad.encode().unwrap()).unwrap();
+            }
+            2 => { /* A silent authenticated peer must still hit one absolute deadline. */ }
+            _ => unreachable!(),
+        }
+        server.join().unwrap();
+    }
+}
