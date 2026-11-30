@@ -1,63 +1,174 @@
 //! Long-lived control owner, separate from the sole TUN packet owner. No route
 //! is an ordinary recovery-only state. Failure withdraws all identity guards;
 //! stopping cancels all ingress/sync/recovery work before joining any of it.
-use std::{io,sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}},thread::{self,JoinHandle},time::{Duration,Instant,SystemTime,UNIX_EPOCH}};
-use super::{authority::AuthorityService,control_wire::{RawObject,ObjectKind},directory_sync::DirectorySync,ingress::IngressOwner,recovery::server::RecoveryOwner};
+use super::{
+    authority::AuthorityService,
+    control_wire::{ObjectKind, RawObject},
+    directory_sync::DirectorySync,
+    ingress::IngressOwner,
+    recovery::server::RecoveryOwner,
+};
+use std::{
+    io,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 pub struct ControlOwner {
-    authority:Arc<Mutex<AuthorityService>>,pub ingress:IngressOwner,pub sync:DirectorySync,
-    recovery:Option<RecoveryOwner>,public:Vec<RawObject>,refresh:Instant,
+    authority: Arc<Mutex<AuthorityService>>,
+    pub ingress: IngressOwner,
+    pub sync: DirectorySync,
+    recovery: Option<RecoveryOwner>,
+    public: Vec<RawObject>,
+    refresh: Instant,
 }
 impl ControlOwner {
-    pub fn new(authority:Arc<Mutex<AuthorityService>>,ingress:IngressOwner,sync:DirectorySync,recovery:Option<RecoveryOwner>,public:Vec<RawObject>)->io::Result<Self>{
+    pub fn new(
+        authority: Arc<Mutex<AuthorityService>>,
+        ingress: IngressOwner,
+        sync: DirectorySync,
+        recovery: Option<RecoveryOwner>,
+        public: Vec<RawObject>,
+    ) -> io::Result<Self> {
         // These are pinned, PUBLIC roots/policy inputs; status always comes
         // from the durable store, never from an unrelated publisher cache.
-        if public.iter().any(|o|!matches!(o.kind,ObjectKind::Roots|ObjectKind::Policy)){return Err(io::Error::new(io::ErrorKind::InvalidInput,"invalid public recovery source"));}
-        super::control_wire::write_objects(&mut io::sink(),super::control_wire::Operation::Recovery,&public)?;
-        Ok(Self{authority,ingress,sync,recovery,public,refresh:Instant::now()})
+        if public
+            .iter()
+            .any(|o| !matches!(o.kind, ObjectKind::Roots | ObjectKind::Policy))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid public recovery source",
+            ));
+        }
+        super::control_wire::write_objects(
+            &mut io::sink(),
+            super::control_wire::Operation::Recovery,
+            &public,
+        )?;
+        Ok(Self {
+            authority,
+            ingress,
+            sync,
+            recovery,
+            public,
+            refresh: Instant::now(),
+        })
     }
-    pub fn tick(&mut self)->io::Result<bool>{
-        let mut progress=false;
-        if Instant::now()>=self.refresh {
-            let utc=SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_|io::Error::other("clock unavailable"))?.as_micros().try_into().map_err(|_|io::Error::other("clock overflow"))?;
+    pub fn tick(&mut self) -> io::Result<bool> {
+        let mut progress = false;
+        if Instant::now() >= self.refresh {
+            let utc = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| io::Error::other("clock unavailable"))?
+                .as_micros()
+                .try_into()
+                .map_err(|_| io::Error::other("clock overflow"))?;
             // Disk work stays on THIS owner thread; a data worker only sees
             // the already-published immutable time-bounded identity epochs.
-            let mut authority=self.authority.lock().map_err(|_|io::Error::other("authority poisoned"))?;
-            let _=authority.current_count(utc,Instant::now());
-            if let Some(recovery)=&self.recovery {
-                let mut public=self.public.clone();
-                if let Some(raw)=authority.status().relayable_snapshot_original(){public.push(RawObject{kind:ObjectKind::Status,bytes:raw.to_vec()});}
+            let mut authority = self
+                .authority
+                .lock()
+                .map_err(|_| io::Error::other("authority poisoned"))?;
+            let _ = authority.current_count(utc, Instant::now());
+            if let Some(recovery) = &self.recovery {
+                let mut public = self.public.clone();
+                if let Some(raw) = authority.status().relayable_snapshot_original() {
+                    public.push(RawObject {
+                        kind: ObjectKind::Status,
+                        bytes: raw.to_vec(),
+                    });
+                }
                 recovery.publish(public)?;
             }
-            self.refresh=Instant::now()+Duration::from_millis(50);progress=true;
+            self.refresh = Instant::now() + Duration::from_millis(50);
+            progress = true;
         }
-        progress|=self.ingress.tick()?;progress|=self.sync.tick()?;
-        if let Some(recovery)=&mut self.recovery{progress|=recovery.tick()?;}
+        progress |= self.ingress.tick()?;
+        progress |= self.sync.tick()?;
+        if let Some(recovery) = &mut self.recovery {
+            progress |= recovery.tick()?;
+        }
         Ok(progress)
     }
-    pub fn shutdown(&mut self)->io::Result<()> {
-        if let Ok(authority)=self.authority.lock(){authority.identities().clear();}
-        self.ingress.cancel_all();self.sync.cancel_all();if let Some(recovery)=&self.recovery{recovery.cancel_all();}
-        let mut failed=self.ingress.shutdown().is_err();failed|=self.sync.shutdown().is_err();
-        if let Some(recovery)=&mut self.recovery{failed|=recovery.shutdown().is_err();}
-        if failed{Err(io::Error::other("control worker teardown failed"))}else{Ok(())}
+    pub fn shutdown(&mut self) -> io::Result<()> {
+        if let Ok(authority) = self.authority.lock() {
+            authority.identities().clear();
+        }
+        self.ingress.cancel_all();
+        self.sync.cancel_all();
+        if let Some(recovery) = &self.recovery {
+            recovery.cancel_all();
+        }
+        let mut failed = self.ingress.shutdown().is_err();
+        failed |= self.sync.shutdown().is_err();
+        if let Some(recovery) = &mut self.recovery {
+            failed |= recovery.shutdown().is_err();
+        }
+        if failed {
+            Err(io::Error::other("control worker teardown failed"))
+        } else {
+            Ok(())
+        }
     }
-    pub fn spawn(self)->io::Result<ControlThread>{
-        let stopped=Arc::new(AtomicBool::new(false));let healthy=Arc::new(AtomicBool::new(true));let stop=stopped.clone();let health=healthy.clone();
-        let join=thread::Builder::new().name("boreas-control-owner".into()).spawn(move||{
-            let mut owner=self;
-            let outcome=(||{while !stop.load(Ordering::Acquire){if !owner.tick()?{thread::park_timeout(Duration::from_millis(2));}}Ok::<(),io::Error>(())})();
-            health.store(false,Ordering::Release);let teardown=owner.shutdown();outcome.and(teardown)
-        })?;
-        Ok(ControlThread{stopped,healthy,join:Some(join)})
+    pub fn spawn(self) -> io::Result<ControlThread> {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let healthy = Arc::new(AtomicBool::new(true));
+        let stop = stopped.clone();
+        let health = healthy.clone();
+        let join = thread::Builder::new()
+            .name("boreas-control-owner".into())
+            .spawn(move || {
+                let mut owner = self;
+                let outcome = (|| {
+                    while !stop.load(Ordering::Acquire) {
+                        if !owner.tick()? {
+                            thread::park_timeout(Duration::from_millis(2));
+                        }
+                    }
+                    Ok::<(), io::Error>(())
+                })();
+                health.store(false, Ordering::Release);
+                let teardown = owner.shutdown();
+                outcome.and(teardown)
+            })?;
+        Ok(ControlThread {
+            stopped,
+            healthy,
+            join: Some(join),
+        })
     }
 }
-impl Drop for ControlOwner{fn drop(&mut self){let _=self.shutdown();}}
-pub struct ControlThread{stopped:Arc<AtomicBool>,healthy:Arc<AtomicBool>,join:Option<JoinHandle<io::Result<()>>>}
+impl Drop for ControlOwner {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
+    }
+}
+pub struct ControlThread {
+    stopped: Arc<AtomicBool>,
+    healthy: Arc<AtomicBool>,
+    join: Option<JoinHandle<io::Result<()>>>,
+}
 impl ControlThread {
-    pub fn is_running(&self)->bool{self.healthy.load(Ordering::Acquire)&&self.join.as_ref().is_some_and(|j|!j.is_finished())}
-    pub fn shutdown(&mut self)->io::Result<()> {
-        self.stopped.store(true,Ordering::Release);
-        if let Some(join)=self.join.take(){join.thread().unpark();join.join().map_err(|_|io::Error::other("control owner panic"))?}else{Ok(())}
+    pub fn is_running(&self) -> bool {
+        self.healthy.load(Ordering::Acquire) && self.join.as_ref().is_some_and(|j| !j.is_finished())
+    }
+    pub fn shutdown(&mut self) -> io::Result<()> {
+        self.stopped.store(true, Ordering::Release);
+        if let Some(join) = self.join.take() {
+            join.thread().unpark();
+            join.join()
+                .map_err(|_| io::Error::other("control owner panic"))?
+        } else {
+            Ok(())
+        }
     }
 }
-impl Drop for ControlThread{fn drop(&mut self){let _=self.shutdown();}}
+impl Drop for ControlThread {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
+    }
+}
