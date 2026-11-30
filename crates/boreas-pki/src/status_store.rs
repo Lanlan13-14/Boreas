@@ -817,6 +817,14 @@ impl StatusStore {
         Ok(())
     }
 
+    /// Exact public envelope already committed by this store. This is evidence
+    /// for recovery/anti-entropy, NOT proof of present freshness or permission.
+    /// A poisoned, clock-latched or equivocated store exposes no ordinary head.
+    pub fn relayable_snapshot_original(&self) -> Option<&[u8]> {
+        if self.is_poisoned() || self.is_frozen() || self.is_clock_latched() { return None; }
+        self.state.snapshot.as_ref().map(|snapshot| snapshot.raw.as_slice())
+    }
+
     pub fn sequence(&self) -> Option<u64> {
         self.state.snapshot.as_ref().map(|snapshot| snapshot.seq)
     }

@@ -5,6 +5,8 @@
 //! epoch validation remains the caller's responsibility before installation and
 //! on every worker turn. Epoch changes fence and discard, never migrate queues.
 
+pub mod authority;
+mod catalog;
 pub mod control;
 pub mod control_wire;
 pub mod dispatch;

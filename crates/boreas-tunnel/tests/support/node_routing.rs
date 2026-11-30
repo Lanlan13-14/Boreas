@@ -453,3 +453,55 @@ fn unauthenticated_ingress_is_bounded_and_shutdown_joins_blocked_handshakes() {
     assert_eq!(credits.authenticated, 0);
     assert_eq!(credits.bytes, 0);
 }
+
+#[test]
+fn durable_control_authority_reverifies_originals_on_restart_and_applies_denial_before_publication() {
+    use boreas_tunnel::node_runtime::{authority::AuthorityService,control_wire::{ObjectKind,RawObject}};
+    use std::os::unix::fs::MetadataExt;
+    let f=Fixture::new();let now=utc_now().unwrap();let path=f._temp.0.join("directory-authority");
+    let uid=std::fs::metadata(&f._temp.0).unwrap().uid();
+    let trust=mesh_trust(&f.roots,&f.policy,now).unwrap().0;
+    let mut service=AuthorityService::open(f.policy,trust,f.status(1),&path,uid,now,Instant::now()).unwrap();
+    let live=service.identities();assert_eq!(service.current_count(now,Instant::now()).unwrap(),0);
+    let mut originals=Vec::new();
+    for node in &f.nodes {originals.push(RawObject{kind:ObjectKind::Lsa,bytes:node.lsa.clone()});}
+    for node in &f.nodes {originals.push(RawObject{kind:ObjectKind::Identity,bytes:node.identity.clone()});}
+    assert_eq!(service.ingest(&originals,now,Instant::now()).unwrap(),8);
+    assert_eq!(service.current_count(now,Instant::now()).unwrap(),4);
+    let mut d=directory(&f,now);let peer=members(&f,&mut d,now)[1].peer_identity();
+    assert!(live.capture(peer).is_some());
+    let wrong=RawObject{kind:ObjectKind::Identity,bytes:f.node(2).lsa.clone()};
+    assert!(service.ingest(&[wrong],now,Instant::now()).is_err());
+    assert!(live.capture(peer).is_some(),"bad type cannot alter the existing signed slot");
+    let before=service.directory().snapshot();let exported=service.next_page().unwrap();
+    assert!(exported.iter().any(|o|o.kind==ObjectKind::Status));assert_eq!(exported.len(),9);
+    drop(service);
+    let trust=mesh_trust(&f.roots,&f.policy,now).unwrap().0;
+    let mut restarted=AuthorityService::open(f.policy,trust,f.status(1),&path,uid,now,Instant::now()).unwrap();
+    assert_eq!(restarted.directory().snapshot(),before);assert_eq!(restarted.current_count(now,Instant::now()).unwrap(),4);
+    let live=restarted.identities();let guard=live.capture(peer).unwrap();
+    let subject=AuthenticatedPeer::new(peer.net_id,peer.node_id,peer.identity_generation).unwrap();
+    let denial=identity_evidence(&f,subject,true);
+    restarted.ingest(&[RawObject{kind:ObjectKind::IdentityRevocation,bytes:denial}],utc_now().unwrap(),Instant::now()).unwrap();
+    assert!(!guard.is_current());assert!(live.capture(peer).is_none());drop(restarted);
+    let now=utc_now().unwrap();let trust=mesh_trust(&f.roots,&f.policy,now).unwrap().0;
+    let mut final_restart=AuthorityService::open(f.policy,trust,f.status(1),&path,uid,now,Instant::now()).unwrap();
+    assert_eq!(final_restart.current_count(now,Instant::now()).unwrap(),3);
+    assert!(final_restart.identities().capture(peer).is_none());
+}
+
+#[test]
+fn durable_control_catalogue_restores_fork_as_fail_closed_instead_of_old_head() {
+    use boreas_tunnel::node_runtime::{authority::AuthorityService,control_wire::{ObjectKind,RawObject}};
+    use std::os::unix::fs::MetadataExt;
+    let f=Fixture::new();let now=utc_now().unwrap();let path=f._temp.0.join("directory-fork");let uid=std::fs::metadata(&f._temp.0).unwrap().uid();
+    let trust=mesh_trust(&f.roots,&f.policy,now).unwrap().0;
+    let mut service=AuthorityService::open(f.policy,trust,f.status(1),&path,uid,now,Instant::now()).unwrap();
+    let raw=[RawObject{kind:ObjectKind::Identity,bytes:f.node(2).identity.clone()},RawObject{kind:ObjectKind::Lsa,bytes:f.node(2).lsa.clone()}];
+    service.ingest(&raw,now,Instant::now()).unwrap();
+    let fork=change_lsa(f.node(2),|obj|{let ObjectBody::CoreLsa(lsa)=&mut obj.body else{unreachable!()};lsa.neighbors[0].rtt_p50_ms+=1;});
+    assert!(service.ingest(&[RawObject{kind:ObjectKind::Lsa,bytes:fork}],now,Instant::now()).is_err());
+    assert!(service.current_count(now,Instant::now()).is_err());drop(service);
+    let trust=mesh_trust(&f.roots,&f.policy,now).unwrap().0;
+    assert!(AuthorityService::open(f.policy,trust,f.status(1),&path,uid,now,Instant::now()).is_err());
+}
