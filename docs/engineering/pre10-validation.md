@@ -22,6 +22,14 @@ Work in progress: do not merge or release until all tests and mandatory evidence
 - Original public dual-host fixture currently times out during SSH banner exchange. This is not repository permission failure, and public CDN validation remains outstanding rather than silently simulated.
 - No local Boreas binary execution or local Rust compilation. Python measurement tooling and shell syntax checks run locally; Rust/real-kernel checks run on Actions.
 
+## Measured baseline loss (not a repaired candidate)
+
+[Raw diagnostic run](https://github.com/Lanlan13-14/Boreas/actions/runs/46440098909), exact source `161c12d2a5590581c965ccb411460f144323d477` (see artifact `candidate-sha.txt` for the authoritative full SHA), 72 six-second full-duplex windows on netns with netem 35 ms. No queue capacities were changed. Compact window records are in [pre10-baseline-windows.json](pre10-baseline-windows.json).
+
+Every window with inner retransmits also recorded local TUN TX drops. All 72 windows recorded zero TCP input checksum errors, and daemon TUN read/write errors were zero. For example Direct/GSO-off round 3, Core→Edge near-MTU single flow recorded 202 inner retransmits and 202 local `btun0.tx_dropped`, with zero outer qdisc drops and zero TCP timeout increments. The known Linux TUN `ptr_ring_produce()` full path frees the outbound skb and increments TX drops even though userspace never had an opportunity to read it. A successful host-injection write therefore does not measure this opposite-direction loss.
+
+The full-duplex stress also provoked TX drops with GSO on. It is therefore incorrect to claim GSO-on universally fixes the loss. The observed failure is local host→TUN-read queue overflow; scheduling/burst pacing interventions still require controlled A/B validation. General network head-of-line RTOs remain a separate possible condition, not the demonstrated cause of these windows. These delayed stress throughput figures are not the no-delay >=500 Mbps merge gate.
+
 ## Correctness invariants
 
 Keep hop/E2E PQ authentication, authorization, replay protection, nonce reservation, update, short-write continuation and authenticated close fail-closed. Do not repair arbitrary inbound transport checksums, enlarge default queues, swallow TUN writes, remove a crypto layer or enable experimental jumbo/GRO/LTO globally.
