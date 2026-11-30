@@ -133,7 +133,9 @@ mod tests {
         }
         assert!(forward_frame(fragment(0,3,32), [8;16], route(), 0, &mut offsets).is_err());
         let before = offsets;
-        assert!(forward_frame(fragment(0,3,u64::MAX), [7;16], route(), 0, &mut offsets).is_err());
+        let mut overflow = fragment(0,3,32);
+        overflow.body[17..25].copy_from_slice(&u64::MAX.to_be_bytes());
+        assert!(forward_frame(overflow, [7;16], route(), 0, &mut offsets).is_err());
         assert_eq!(offsets, before);
     }
     #[test]
