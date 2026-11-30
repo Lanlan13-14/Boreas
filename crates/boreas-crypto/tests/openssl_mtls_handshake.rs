@@ -1063,8 +1063,7 @@ fn payload_queue_carries_fragmented_mtls_without_websocket_framing() {
 
     let mut client_done = false;
     let mut server_done = false;
-    let mut tick = 0usize;
-    for _ in 0..100_000 {
+    for tick in 0..100_000usize {
         if !client_done {
             client_done = client
                 .drive_handshake()
@@ -1081,7 +1080,6 @@ fn payload_queue_carries_fragmented_mtls_without_websocket_framing() {
             break;
         }
         let chunk = STREAM_CHUNKS[tick % STREAM_CHUNKS.len()];
-        tick += 1;
         let client_to_server = pump_stream(client.transport_mut(), server.transport_mut(), chunk);
         let server_to_client = pump_stream(server.transport_mut(), client.transport_mut(), chunk);
         assert!(
