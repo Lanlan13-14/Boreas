@@ -575,3 +575,28 @@ fn periodic_directory_owner_exchanges_originals_without_blocking_packet_owner() 
     sync.shutdown().unwrap();ingress.shutdown().unwrap();
     let counts=admission.snapshot().unwrap();assert_eq!(counts.handshakes,0);assert_eq!(counts.authenticated,0);assert_eq!(counts.bytes,0);
 }
+
+#[test]
+fn independent_control_thread_serves_public_recovery_without_any_business_route() {
+    use boreas_tunnel::{TunnelError,node_runtime::{authority::AuthorityService,control_owner::ControlOwner,
+        directory_sync::DirectorySync,ingress::IngressOwner,recovery::{self,server::RecoveryOwner}},resource::{Admission,Limits}};
+    use std::{os::unix::fs::MetadataExt,sync::{Arc,Mutex}};
+    let f=Fixture::new();let now=utc_now().unwrap();let uid=std::fs::metadata(&f._temp.0).unwrap().uid();
+    let trust=mesh_trust(&f.roots,&f.policy,now).unwrap().0;
+    let authority=AuthorityService::open(f.policy,trust,f.status(1),&f._temp.0.join("owner-dir"),uid,now,Instant::now()).unwrap();
+    let live=authority.identities();let shared=Arc::new(Mutex::new(authority));
+    let mut dir=directory(&f,now);let peer=members(&f,&mut dir,now)[0].peer_identity();
+    let admission=Admission::new(Limits{handshakes_global:8,authenticated_global:8,authenticated_per_peer:4,bytes_global:8*1024*1024});
+    let ingress=IngressOwner::new(live.clone(),admission.clone(),4).unwrap();
+    let inner=Arc::new(||->Result<Box<dyn boreas_tunnel::InnerTlsConnector>,TunnelError>{panic!("no route means no business connector")});
+    let outer=Arc::new(||->Result<Box<dyn boreas_tunnel::OuterTlsConnector>,TunnelError>{panic!("no CDN configured")});
+    let sync=DirectorySync::new(shared.clone(),peer,admission.clone(),inner,outer).unwrap();
+    let listener=TcpListener::bind("127.0.0.1:0").unwrap();let address=listener.local_addr().unwrap();
+    let recovery=RecoveryOwner::new(listener,admission.clone(),4).unwrap();
+    let owner=ControlOwner::new(shared,ingress,sync,Some(recovery),Vec::new()).unwrap();
+    let mut control=owner.spawn().unwrap();assert!(control.is_running());assert!(live.capture(peer).is_none());
+    let tcp=std::net::TcpStream::connect(address).unwrap();let public=recovery::fetch(&tcp,Instant::now()+Duration::from_secs(2)).unwrap();
+    assert_eq!(public.len(),1);assert_eq!(public[0].bytes,f.status);assert!(control.is_running());
+    let stop=Instant::now();control.shutdown().unwrap();assert!(stop.elapsed()<Duration::from_secs(1));assert!(!control.is_running());
+    let counts=admission.snapshot().unwrap();assert_eq!(counts.handshakes,0);assert_eq!(counts.bytes,0);
+}

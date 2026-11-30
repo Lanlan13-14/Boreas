@@ -109,3 +109,18 @@ mod tests {
         assert!(!matches!(peer.read(&mut [0]), Ok(n) if n > 0));
     }
 }
+
+#[cfg(test)]
+mod latest_tests {
+    use super::*;
+    #[test]
+    fn latest_clone_tracks_redirect_and_is_denied_after_cancellation(){
+        let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let registry=SocketCancellation::default();assert!(registry.latest().unwrap().is_none());
+        let first=TcpStream::connect(listener.local_addr().unwrap()).unwrap();let(_a,_)=listener.accept().unwrap();
+        registry.observe(&first).unwrap();assert_eq!(registry.latest().unwrap().unwrap().local_addr().unwrap(),first.local_addr().unwrap());
+        let last=TcpStream::connect(listener.local_addr().unwrap()).unwrap();let(_b,_)=listener.accept().unwrap();
+        registry.observe(&last).unwrap();assert_eq!(registry.latest().unwrap().unwrap().local_addr().unwrap(),last.local_addr().unwrap());
+        registry.cancel();assert!(registry.latest().is_err());
+    }
+}
