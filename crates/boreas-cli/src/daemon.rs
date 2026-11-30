@@ -2946,6 +2946,29 @@ mod linux_daemon {
         Ok(unsent < TCP_SEND_HIGH_WATER)
     }
 
+    // A host-to-daemon TUN ring is bounded and drops locally when it is not
+    // drained. Give it a turn after at most half an outbound packet quantum,
+    // including when complete inbound frames are already prefetched. Do not
+    // interrupt a packet/crypto operation or yield to a send under backpressure.
+    const MAX_OUTBOUND_BATCH_PACKETS: usize = 16;
+    const TUN_FAIR_INBOUND_QUANTUM: usize = MAX_OUTBOUND_BATCH_PACKETS / 2;
+
+    fn yield_buffered_inbound(
+        sock_fd: i32,
+        tun_fd: Option<i32>,
+        send_deferred: bool,
+        prefetched_frame_ready: Option<bool>,
+        completed: usize,
+    ) -> Result<bool, String> {
+        if !send_deferred && tun_fd.is_some()
+            && (completed >= TUN_FAIR_INBOUND_QUANTUM || prefetched_frame_ready == Some(false))
+        {
+            let ready = poll_io(sock_fd, tun_fd, PathPoll::Read, Duration::ZERO)?;
+            return Ok(ready.tun_readable && !ready.socket_terminal);
+        }
+        Ok(false)
+    }
+
     /// Whether one loop iteration did work.
     ///
     /// A packet the host emitted for another address is consumed and dropped by
@@ -4221,7 +4244,7 @@ mod linux_daemon {
             // 1613 B single-packet records into 1448 + 165 B tail segments.
             // Keep each blocking write and inbound drain small so the opposite
             // direction and the next policy check can run between bursts.
-            const MAX_OUTBOUND_BATCH_PACKETS: usize = 16;
+            // MAX_OUTBOUND_BATCH_PACKETS also defines the fair inbound quantum.
             // Leave space in a 16 KiB TLS plaintext record for both nested
             // TLS record overheads, the relay header and the masked WS header.
             // PacketPath checks the threshold before appending one last packet.
@@ -4405,19 +4428,14 @@ mod linux_daemon {
                 if step > 0 {
                     buffered = path.has_progress_input();
                     socket_ready = if buffered {
-                        // Lower TLS layers can have bytes without a complete
-                        // packet above them. On the direct prefetch path, let
-                        // an already-ready send run before a speculative refill.
-                        // The first inbound attempt bypasses this rule; packets
-                        // already complete in plaintext never require a poll.
-                        if path.prefetched_frame_ready() == Some(false)
-                            && !send_deferred
-                            && tun_fd.is_some()
-                        {
-                            let ready = poll_io(sock_fd, tun_fd, PathPoll::Read, Duration::ZERO)?;
-                            if ready.tun_readable && !ready.socket_terminal {
-                                break;
-                            }
+                        // Complete prefetched packets must not bypass TUN
+                        // fairness. Yield only between whole packet/crypto
+                        // steps; the first inbound attempt always runs.
+                        if yield_buffered_inbound(
+                            sock_fd, tun_fd, send_deferred,
+                            path.prefetched_frame_ready(), step,
+                        )? {
+                            break;
                         }
                         false
                     } else {
@@ -4975,6 +4993,34 @@ mod linux_daemon {
             assert_eq!(&byte, b"s");
             drop(host);
             assert!(poll_additional_inbound(socket_fd, tun_fd, false).is_err());
+        }
+
+        #[test]
+        fn tun_fairness_complete_prefetch_yields_after_bounded_quantum() {
+            use std::os::unix::net::UnixStream;
+            let (socket, _peer) = UnixStream::pair().unwrap();
+            let (mut tun, mut host) = UnixStream::pair().unwrap();
+            let fd = socket.as_raw_fd();
+            let tfd = Some(tun.as_raw_fd());
+            host.write_all(b"t").unwrap();
+            // Reproduce the missed case: input is already a complete plaintext
+            // frame, and the host queue stays ready throughout the drain.
+            for completed in 1..TUN_FAIR_INBOUND_QUANTUM {
+                assert!(!yield_buffered_inbound(fd, tfd, false, Some(true), completed).unwrap());
+            }
+            assert!(yield_buffered_inbound(fd, tfd, false, Some(true), TUN_FAIR_INBOUND_QUANTUM).unwrap());
+            assert!(yield_buffered_inbound(fd, tfd, false, None, TUN_FAIR_INBOUND_QUANTUM).unwrap());
+            assert!(!yield_buffered_inbound(fd, tfd, true, Some(true), 32).unwrap());
+            assert!(!yield_buffered_inbound(fd, None, false, Some(true), 32).unwrap());
+            // Readiness is a non-consuming hint, never a packet copy or queue.
+            let mut byte = [0];
+            tun.read_exact(&mut byte).unwrap();
+            assert_eq!(&byte, b"t");
+            assert!(!yield_buffered_inbound(fd, tfd, false, Some(true), 32).unwrap());
+            host.write_all(b"t").unwrap();
+            assert!(yield_buffered_inbound(fd, tfd, false, Some(false), 1).unwrap());
+            drop(host);
+            assert!(yield_buffered_inbound(fd, tfd, false, Some(true), 32).is_err());
         }
 
         /// Local discards keep the loop hot but never count as delivery.
