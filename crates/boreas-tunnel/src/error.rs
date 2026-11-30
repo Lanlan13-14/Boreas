@@ -102,7 +102,7 @@ pub enum TunnelError {
     /// WebSocket handshake or framing violation.
     Ws(WsError),
     /// URL, redirect policy or endpoint identity was invalid.
-    Endpoint(crate::endpoint::EndpointError),
+    WsEndpoint(crate::ws_endpoint::WsEndpointError),
     /// Bounded HTTP request/response head was malformed.
     Http(&'static str),
     /// Application framing header/body violation.
@@ -183,8 +183,8 @@ pub(crate) fn tls_transport_eof(error: &io::Error) -> bool {
         })
 }
 
-impl From<crate::endpoint::EndpointError> for TunnelError {
-    fn from(error: crate::endpoint::EndpointError) -> Self { Self::Endpoint(error) }
+impl From<crate::ws_endpoint::WsEndpointError> for TunnelError {
+    fn from(error: crate::ws_endpoint::WsEndpointError) -> Self { Self::WsEndpoint(error) }
 }
 
 impl From<WsError> for TunnelError {

@@ -91,17 +91,21 @@ reference by 2048 bytes, and HTTP heads/field counts by existing parser limits.
 ## Reusable API / future node v3
 
 `WsUrl` owns validated canonical URL identity and resolution of relative
-references. `Endpoint` adds optional dial, Host and TLS overrides without
+references. `WsEndpoint` adds optional dial, Host and TLS overrides without
 coupling parsing to DNS/TLS/config schemas. `RedirectChain` owns per-attempt
-loop/limit state. `EndpointResolver` resolves only host/port under a deadline;
+loop/limit state. `WsEndpointResolver` resolves only host/port under a deadline;
 it cannot rewrite HTTP/TLS identities. The default system resolver bounds
 unfinished libc DNS workers at eight and dial candidates at sixteen; a timed
 out libc resolver cannot be cancelled portably, but cannot spawn unbounded
 threads. Node v3 can feed a real URL into `connect_endpoint[_until]` without
-changing ClientTarget or existing wire formats.
+changing ClientTarget or existing wire formats. These URL types live in
+`ws_endpoint.rs` and use the `WsEndpoint` / `WsEndpointError` /
+`WsEndpointResolver` names. They do not classify Direct versus provisioned CDN:
+that independent transport metadata belongs to `endpoint::Endpoint` and
+`EndpointTransport` in the transport-boundary integration slice.
 
 ```rust,ignore
-let endpoint = Endpoint::parse("wss://cdn.example:8443/custom/tunnel?q=1")?
+let endpoint = WsEndpoint::parse("wss://cdn.example:8443/custom/tunnel?q=1")?
     .with_overrides(Some(origin_ip), Some("cdn.example:8443"), Some("cdn.example"))?;
 let client = LinkClient::new(verified_outer_tls, authenticated_inner);
 let session = client.connect_endpoint(&endpoint, policy, timeout)?;

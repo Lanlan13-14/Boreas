@@ -83,7 +83,7 @@ fn rejects_bad_urls_credentials_fragments_and_downgrades() {
     }
     let base = WsUrl::parse("wss://host/tunnel").unwrap();
     for value in ["http://host/", "ws://other/"] {
-        assert_eq!(base.redirect(value), Err(EndpointError::InsecureRedirect));
+        assert_eq!(base.redirect(value), Err(WsEndpointError::InsecureRedirect));
     }
     for value in ["ftp://host/x", "file:///x", "javascript:alert(1)"] {
         assert!(base.redirect(value).is_err());
@@ -101,7 +101,7 @@ fn rejects_bad_urls_credentials_fragments_and_downgrades() {
 #[test]
 fn origin_changes_clear_all_overrides_and_never_restore_them() {
     let address = "127.0.0.1:1234".parse().unwrap();
-    let endpoint = Endpoint::parse("wss://first.test:443/private?q=1")
+    let endpoint = WsEndpoint::parse("wss://first.test:443/private?q=1")
         .unwrap()
         .with_overrides(Some(address), Some("front.test:443"), Some("tls.test"))
         .unwrap();
@@ -125,11 +125,11 @@ fn origin_changes_clear_all_overrides_and_never_restore_them() {
 
 #[test]
 fn detects_canonical_cycles_and_bounds_unique_redirects() {
-    let endpoint = Endpoint::parse("wss://host/tunnel").unwrap();
+    let endpoint = WsEndpoint::parse("wss://host/tunnel").unwrap();
     let mut chain = RedirectChain::new(&endpoint);
     assert_eq!(
         chain.follow(&endpoint, "https://HOST:443/a/../tunnel"),
-        Err(EndpointError::RedirectLoop)
+        Err(WsEndpointError::RedirectLoop)
     );
     let mut current = endpoint;
     for n in 0..MAX_WS_REDIRECTS {
@@ -137,21 +137,21 @@ fn detects_canonical_cycles_and_bounds_unique_redirects() {
     }
     assert_eq!(
         chain.follow(&current, "/one-too-many"),
-        Err(EndpointError::TooManyRedirects)
+        Err(WsEndpointError::TooManyRedirects)
     );
 }
 
 #[test]
 fn expired_resolution_never_starts_or_returns_an_address() {
     assert_eq!(
-        SystemEndpointResolver
+        SystemWsEndpointResolver
             .resolve("127.0.0.1", 443, Instant::now())
             .unwrap_err()
             .kind(),
         io::ErrorKind::TimedOut
     );
     assert_eq!(
-        SystemEndpointResolver
+        SystemWsEndpointResolver
             .resolve(
                 "::1",
                 443,

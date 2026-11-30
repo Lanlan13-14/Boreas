@@ -4,7 +4,7 @@
 //! authentication. No business payload can be replayed by this fixture.
 use boreas_tunnel::session::SessionPolicy;
 use boreas_tunnel::{
-    ClientTarget, Endpoint, EndpointError, EndpointResolver, EstablishedInner, InnerTlsConnector,
+    ClientTarget, WsEndpoint, WsEndpointError, WsEndpointResolver, EstablishedInner, InnerTlsConnector,
     LinkClient, OpenSslOuterTlsConnector, TunnelError,
 };
 use openssl::{
@@ -162,7 +162,7 @@ struct Resolver {
     routes: Vec<(String, SocketAddr)>,
     calls: Arc<Mutex<Vec<(String, u16, Instant)>>>,
 }
-impl EndpointResolver for Resolver {
+impl WsEndpointResolver for Resolver {
     fn resolve(&self, host: &str, port: u16, deadline: Instant) -> io::Result<Vec<SocketAddr>> {
         self.calls
             .lock()
@@ -227,7 +227,7 @@ fn cross_origin_redirect_reconnects_and_updates_sni_certificate_host_port_and_pa
         )
         .with_endpoint_resolver(Box::new(resolver))
         .with_socket_observer(move |tcp| { observer.lock().unwrap().push(tcp.peer_addr()?); Ok(()) });
-        let endpoint = Endpoint::parse("wss://origin.test/explicit/path?old=1")
+        let endpoint = WsEndpoint::parse("wss://origin.test/explicit/path?old=1")
             .unwrap()
             .with_overrides(
                 Some(first_addr),
@@ -402,27 +402,27 @@ fn invalid_redirects_fail_closed_before_dns_or_inner_authentication() {
         ),
         (
             "HTTP/1.1 302 Redirect\r\nLocation: ws://other/tunnel\r\n\r\n",
-            TunnelError::Endpoint(EndpointError::InsecureRedirect),
+            TunnelError::WsEndpoint(WsEndpointError::InsecureRedirect),
         ),
         (
             "HTTP/1.1 307 Redirect\r\nLocation: http://other/tunnel\r\n\r\n",
-            TunnelError::Endpoint(EndpointError::InsecureRedirect),
+            TunnelError::WsEndpoint(WsEndpointError::InsecureRedirect),
         ),
         (
             "HTTP/1.1 302 Redirect\r\nLocation: ftp://other/tunnel\r\n\r\n",
-            TunnelError::Endpoint(EndpointError::UnsupportedScheme),
+            TunnelError::WsEndpoint(WsEndpointError::UnsupportedScheme),
         ),
         (
             "HTTP/1.1 302 Redirect\r\nLocation: https://user@other/tunnel\r\n\r\n",
-            TunnelError::Endpoint(EndpointError::InvalidUrl),
+            TunnelError::WsEndpoint(WsEndpointError::InvalidUrl),
         ),
         (
             "HTTP/1.1 302 Redirect\r\nLocation: /bad%xx\r\n\r\n",
-            TunnelError::Endpoint(EndpointError::InvalidUrl),
+            TunnelError::WsEndpoint(WsEndpointError::InvalidUrl),
         ),
         (
             "HTTP/1.1 302 Redirect\r\nLocation: /tunnel\r\n\r\n",
-            TunnelError::Endpoint(EndpointError::RedirectLoop),
+            TunnelError::WsEndpoint(WsEndpointError::RedirectLoop),
         ),
     ] {
         let (listener, address) = listener();
@@ -494,7 +494,7 @@ fn bounded_chain_uses_one_absolute_deadline_and_never_enters_inner() {
     };
     assert_eq!(
         fail(client.connect(&target, policy(), BUDGET)),
-        TunnelError::Endpoint(EndpointError::TooManyRedirects)
+        TunnelError::WsEndpoint(WsEndpointError::TooManyRedirects)
     );
     server.join().unwrap();
     assert_eq!(reached.load(Ordering::SeqCst), 0);
@@ -671,7 +671,7 @@ fn redirects_share_deadline_and_final_silent_upgrade_is_interrupted() {
     let calls = Arc::new(Mutex::new(Vec::new())); let reached = Arc::new(AtomicUsize::new(0));
     let client = LinkClient::new_ws(None, Box::new(Sentinel(reached.clone())))
         .with_endpoint_resolver(Box::new(Resolver { routes: vec![("second.test".into(), second_addr)], calls: calls.clone() }));
-    let endpoint = Endpoint::parse("ws://first.test/tunnel").unwrap().with_overrides(Some(first_addr), None, None).unwrap();
+    let endpoint = WsEndpoint::parse("ws://first.test/tunnel").unwrap().with_overrides(Some(first_addr), None, None).unwrap();
     let policy = policy(); let started = Instant::now(); let deadline = started + Duration::from_millis(600);
     let error = fail(client.connect_endpoint_until(&endpoint, policy, deadline));
     assert!(matches!(error, TunnelError::Timeout | TunnelError::Ws(boreas_tunnel::ws::WsError::Timeout)), "{error:?}");
@@ -728,7 +728,7 @@ fn socket_observer_can_reject_cancelled_redirect_before_second_tls_or_http() {
     let client = LinkClient::new_ws(None, Box::new(Sentinel(reached.clone())))
         .with_endpoint_resolver(Box::new(Resolver { routes: vec![("second.test".into(), second_addr)], calls: Arc::default() }))
         .with_socket_observer(move |_| if count.fetch_add(1, Ordering::SeqCst) > 0 { Err(io::Error::new(io::ErrorKind::ConnectionAborted, "cancelled attempt")) } else { Ok(()) });
-    let endpoint = Endpoint::parse("ws://first.test/tunnel").unwrap().with_overrides(Some(first_addr), None, None).unwrap();
+    let endpoint = WsEndpoint::parse("ws://first.test/tunnel").unwrap().with_overrides(Some(first_addr), None, None).unwrap();
     assert_eq!(fail(client.connect_endpoint(&endpoint, policy(), BUDGET)), TunnelError::Io(io::ErrorKind::ConnectionAborted));
     assert_eq!(observed.load(Ordering::SeqCst), 2); assert_eq!(reached.load(Ordering::SeqCst), 0);
     one.join().unwrap(); two.join().unwrap();

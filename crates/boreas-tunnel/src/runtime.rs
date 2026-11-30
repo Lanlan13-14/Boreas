@@ -23,7 +23,7 @@ use std::io::{self, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
-use crate::endpoint::{Endpoint, EndpointError, EndpointResolver, RedirectChain, SystemEndpointResolver, WsScheme};
+use crate::ws_endpoint::{WsEndpoint, WsEndpointError, WsEndpointResolver, RedirectChain, SystemWsEndpointResolver, WsScheme};
 use crate::error::TunnelError;
 use crate::resource::{
     Admission, AuthenticatedPeer, ByteCredit, ConnectionCredit, HandshakeCredit,
@@ -154,9 +154,9 @@ pub struct ClientTarget {
 impl ClientTarget {
     /// Compatibility adapter: ws_host supplies the logical URL origin, while
     /// address and tls_server_name remain independent initial-origin overrides.
-    pub fn endpoint(&self, scheme: WsScheme) -> Result<Endpoint, EndpointError> {
-        ws::validate_path(&self.path).map_err(|_| EndpointError::InvalidUrl)?;
-        Endpoint::parse(&format!("{}://{}{}", scheme.as_str(), self.ws_host, self.path))?
+    pub fn endpoint(&self, scheme: WsScheme) -> Result<WsEndpoint, WsEndpointError> {
+        ws::validate_path(&self.path).map_err(|_| WsEndpointError::InvalidUrl)?;
+        WsEndpoint::parse(&format!("{}://{}{}", scheme.as_str(), self.ws_host, self.path))?
             .with_overrides(Some(self.address), Some(&self.ws_host), Some(&self.tls_server_name))
     }
 }
@@ -358,7 +358,7 @@ pub struct LinkClient {
     ws_keepalive: ws::WsKeepaliveInterval,
     websocket: bool,
     ws_scheme: WsScheme,
-    resolver: Box<dyn EndpointResolver>,
+    resolver: Box<dyn WsEndpointResolver>,
     socket_observer: Option<Box<SocketObserver>>,
 }
 
@@ -372,7 +372,7 @@ impl LinkClient {
             ws_keepalive: Default::default(),
             websocket: true,
             ws_scheme: WsScheme::Wss,
-            resolver: Box::new(SystemEndpointResolver),
+            resolver: Box::new(SystemWsEndpointResolver),
             socket_observer: None,
         }
     }
@@ -381,18 +381,18 @@ impl LinkClient {
     /// HTTP-to-HTTPS upgrades; it is never used as a plaintext fallback for WSS.
     pub fn new_ws(outer_for_upgrade: Option<Box<dyn OuterTlsConnector>>, inner: Box<dyn InnerTlsConnector>) -> Self {
         Self { outer: outer_for_upgrade, inner, ws_keepalive: Default::default(),
-            websocket: true, ws_scheme: WsScheme::Ws, resolver: Box::new(SystemEndpointResolver), socket_observer: None }
+            websocket: true, ws_scheme: WsScheme::Ws, resolver: Box::new(SystemWsEndpointResolver), socket_observer: None }
     }
 
     /// Direct mode without TLS or WebSocket: TCP directly carries the
     /// WireGuard-style TLS-less PQ hop session.
     pub fn new_direct(inner: Box<dyn InnerTlsConnector>) -> Self {
         Self { outer: None, inner, ws_keepalive: Default::default(),
-            websocket: false, ws_scheme: WsScheme::Ws, resolver: Box::new(SystemEndpointResolver), socket_observer: None }
+            websocket: false, ws_scheme: WsScheme::Ws, resolver: Box::new(SystemWsEndpointResolver), socket_observer: None }
     }
 
     /// Replace only address resolution, not URL/TLS/HTTP identity or redirect policy.
-    pub fn with_endpoint_resolver(mut self, resolver: Box<dyn EndpointResolver>) -> Self {
+    pub fn with_endpoint_resolver(mut self, resolver: Box<dyn WsEndpointResolver>) -> Self {
         self.resolver = resolver;
         self
     }
@@ -572,26 +572,26 @@ impl LinkClient {
 
     /// URL-oriented entry point for future configuration schemas. DNS, TCP,
     /// every redirect, outer TLS and authorization share one absolute budget.
-    pub fn connect_endpoint(&self, endpoint: &Endpoint, policy: SessionPolicy, io_timeout: Duration) -> Result<EstablishedSession, TunnelError> {
+    pub fn connect_endpoint(&self, endpoint: &WsEndpoint, policy: SessionPolicy, io_timeout: Duration) -> Result<EstablishedSession, TunnelError> {
         let deadline = Instant::now().checked_add(io_timeout).ok_or_else(handshake_budget_overflow)?;
         self.connect_endpoint_until(endpoint, policy, deadline)
     }
 
-    pub fn connect_endpoint_until(&self, endpoint: &Endpoint, policy: SessionPolicy, deadline: Instant) -> Result<EstablishedSession, TunnelError> {
+    pub fn connect_endpoint_until(&self, endpoint: &WsEndpoint, policy: SessionPolicy, deadline: Instant) -> Result<EstablishedSession, TunnelError> {
         if !self.websocket { return Err(TunnelError::Unsupported("direct transport has no WebSocket URL")); }
         self.check_endpoint_transport(endpoint)?;
         let tcp = self.dial_endpoint(endpoint, deadline)?;
         self.connect_endpoint_preconnected_until(tcp, endpoint.clone(), policy, deadline)
     }
 
-    fn check_endpoint_transport(&self, endpoint: &Endpoint) -> Result<(), TunnelError> {
+    fn check_endpoint_transport(&self, endpoint: &WsEndpoint) -> Result<(), TunnelError> {
         if endpoint.url().scheme() == WsScheme::Wss && self.outer.is_none() {
             return Err(TunnelError::Unsupported("WSS requires a verified outer TLS connector"));
         }
         Ok(())
     }
 
-    fn dial_endpoint(&self, endpoint: &Endpoint, deadline: Instant) -> Result<TcpStream, TunnelError> {
+    fn dial_endpoint(&self, endpoint: &WsEndpoint, deadline: Instant) -> Result<TcpStream, TunnelError> {
         self.check_endpoint_transport(endpoint)?;
         let addresses = if let Some(address) = endpoint.dial_address() { vec![address] }
             else { self.resolver.resolve(endpoint.url().host(), endpoint.url().port(), deadline)? };
@@ -606,7 +606,7 @@ impl LinkClient {
         Err(last.into())
     }
 
-    fn connect_endpoint_preconnected_until(&self, mut tcp: TcpStream, mut endpoint: Endpoint, policy: SessionPolicy, deadline: Instant) -> Result<EstablishedSession, TunnelError> {
+    fn connect_endpoint_preconnected_until(&self, mut tcp: TcpStream, mut endpoint: WsEndpoint, policy: SessionPolicy, deadline: Instant) -> Result<EstablishedSession, TunnelError> {
         let diagnostics = diagnostic_timing_enabled();
         let mut redirects = RedirectChain::new(&endpoint);
         loop {
