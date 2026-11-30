@@ -3,7 +3,6 @@
 use std::{
     collections::BTreeMap,
     net::Ipv4Addr,
-    os::fd::AsRawFd,
     sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError}},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
