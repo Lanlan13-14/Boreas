@@ -96,3 +96,82 @@ fn identity_view_withdraws_on_stale_status_and_cannot_extend_deadlines_by_republ
     assert_eq!(live.publish(&mut dir2, &mut status2, f2.policy, now2, past).unwrap(), 0);
     assert!(live.capture(peer).is_none());
 }
+
+#[test]
+fn independent_authenticated_ingress_exchanges_originals_then_owner_cancels_revoked_session() {
+    use boreas_crypto::{Policy, pq_wg::PqWgIdentity};
+    use boreas_tunnel::{LinkClient, LinkServer, PqWgInnerAcceptor, PqWgInnerConnector, SessionPolicy,
+        node_runtime::{control, control_wire::{Operation, ObjectKind, RawObject}, identity::LiveIdentities, ingress::{IngressOwner, ListenerConfig}}};
+    use std::sync::{Arc, mpsc};
+    let f = Fixture::new(); let now = utc_now().unwrap();
+    let mut directory = directory(&f, now); let mut status = f.status(1);
+    let peers = members(&f, &mut directory, now);
+    let live = LiveIdentities::default();
+    live.publish(&mut directory, &mut status, f.policy, now, Instant::now()).unwrap();
+    let admission = Admission::new(Limits { handshakes_global: 4, authenticated_global: 4, authenticated_per_peer: 4, bytes_global: 4*1024*1024 });
+    let local = peers[0].peer_identity(); let remote = peers[1].peer_identity();
+    let key = PqWgIdentity::from_private_key_pem(&f.nodes[0].pem.private_key_pem).unwrap();
+    let server = Arc::new(LinkServer::new(Box::new(PqWgInnerAcceptor::new(key, Policy::production_default(), Arc::new(live.clone())).unwrap())));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap(); let address = listener.local_addr().unwrap();
+    let mut ingress = IngressOwner::new(live.clone(), admission.clone(), 4).unwrap();
+    ingress.add(listener, ListenerConfig { server, outer: None, local, path_role: PathRole::Dir, mtu: 1360, handle: Arc::new(move |accepted, socket, guard| {
+        control::serve_once(&mut accepted.session, socket, Instant::now()+Duration::from_secs(5), || guard.is_current(), |op, originals| {
+            assert_eq!(op, Operation::Directory); assert!(originals.is_empty());
+            Ok(vec![RawObject { kind: ObjectKind::Identity, bytes: vec![7;8192] }])
+        })?;
+        // Deliberately block in real authenticated I/O. Owner-side revocation
+        // must actively shutdown the socket, not merely flip a local boolean.
+        let _ = accepted.session.recv_frame()?;
+        Ok(())
+    }) }).unwrap();
+    let client_key = PqWgIdentity::from_private_key_pem(&f.nodes[1].pem.private_key_pem).unwrap();
+    let client_live = live.clone(); let (done_tx, done) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let inner = PqWgInnerConnector::new(client_key, Policy::production_default(), Arc::new(client_live)).unwrap();
+        let mut session = LinkClient::new_direct(Box::new(inner)).connect_until(&Endpoint::direct(address), SessionPolicy {
+            local: remote, expected_peer: local, path_role: PathRole::Dir, security_mode: boreas_proto::SecurityMode::E2eRequired,
+            suite: boreas_proto::messages::Suite::Pq768, mtu_cap:1360, identity_registered:true,
+            allow_pq1024:false, allow_hop_only:false, allowed_peer_roles:vec![local.role]
+        }, Instant::now()+Duration::from_secs(5)).unwrap();
+        let socket = session.transport_socket().unwrap();
+        let response = control::exchange(&mut session, &socket, Instant::now()+Duration::from_secs(5), Operation::Directory, &[], || true).unwrap();
+        assert_eq!(response, vec![RawObject { kind:ObjectKind::Identity, bytes:vec![7;8192] }]);
+        done_tx.send(()).unwrap();
+        assert!(session.recv_frame().is_err());
+    });
+    let deadline = Instant::now()+Duration::from_secs(8);
+    loop {
+        ingress.tick().unwrap();
+        if done.try_recv().is_ok() { break; }
+        assert!(Instant::now()<deadline); thread::sleep(Duration::from_millis(1));
+    }
+    live.clear();
+    while ingress.active()!=0 {
+        ingress.tick().unwrap(); assert!(Instant::now()<deadline); thread::sleep(Duration::from_millis(1));
+    }
+    ingress.shutdown().unwrap(); client.join().unwrap();
+    let credits = admission.snapshot().unwrap(); assert_eq!(credits.authenticated,0); assert_eq!(credits.handshakes,0); assert_eq!(credits.bytes,0);
+    assert_eq!(ingress.counters().accepted,1); assert_eq!(ingress.counters().failed,1);
+}
+
+#[test]
+fn unauthenticated_ingress_is_bounded_and_shutdown_joins_blocked_handshakes() {
+    use boreas_crypto::{Policy, pq_wg::PqWgIdentity};
+    use boreas_tunnel::{LinkServer, PqWgInnerAcceptor, node_runtime::{identity::LiveIdentities, ingress::{IngressOwner, ListenerConfig}}};
+    use std::sync::Arc;
+    let f=Fixture::new();let now=utc_now().unwrap(); let mut directory=directory(&f,now);let mut status=f.status(1);
+    let local=members(&f,&mut directory,now)[0].peer_identity(); let live=LiveIdentities::default();
+    live.publish(&mut directory,&mut status,f.policy,now,Instant::now()).unwrap();
+    let admission=Admission::new(Limits { handshakes_global:1, authenticated_global:1, authenticated_per_peer:1, bytes_global:1024*1024 });
+    let key=PqWgIdentity::from_private_key_pem(&f.nodes[0].pem.private_key_pem).unwrap();
+    let server=Arc::new(LinkServer::new(Box::new(PqWgInnerAcceptor::new(key,Policy::production_default(),Arc::new(live.clone())).unwrap())));
+    let listener=TcpListener::bind("127.0.0.1:0").unwrap();let address=listener.local_addr().unwrap();
+    let mut ingress=IngressOwner::new(live,admission.clone(),1).unwrap();
+    ingress.add(listener, ListenerConfig { server, outer:None, local, path_role:PathRole::Dir, mtu:1360, handle:Arc::new(|_,_,_|panic!("unauthenticated client reached handler")) }).unwrap();
+    let _slow=std::net::TcpStream::connect(address).unwrap();
+    let _excess=std::net::TcpStream::connect(address).unwrap();
+    let start=Instant::now(); ingress.tick().unwrap();
+    assert!(start.elapsed()<Duration::from_secs(1)); assert_eq!(ingress.active(),1); assert_eq!(ingress.counters().saturated,1);
+    ingress.shutdown().unwrap(); assert!(start.elapsed()<Duration::from_secs(2)); assert_eq!(ingress.active(),0);
+    let credits=admission.snapshot().unwrap();assert_eq!(credits.handshakes,0);assert_eq!(credits.authenticated,0);assert_eq!(credits.bytes,0);
+}
