@@ -37,13 +37,14 @@ fn redirect_directory_uses_final_socket_and_releases_admission() {
     let mut status = f.status(1);
     let mut probe = f.probe(1, &mut status);
     let admission = route_admission();
-    let members: Vec<_> = (1..=4).map(|id| f.node(id).identity.as_slice()).collect();
+    let members: Vec<_> = (2..=4).map(|id| f.node(id).identity.as_slice()).collect();
+    let server_members: Vec<_> = [1, 3, 4].into_iter().map(|id| f.node(id).identity.as_slice()).collect();
     thread::scope(|scope| {
         let server = scope.spawn(|| {
             let socket = redirect_once(&f, listener);
             let mut status = f.status(2);
             let mut probe = f.probe(2, &mut status);
-            probe.accept_directory(socket, &f.node(1).identity, &members,
+            probe.accept_directory(socket, &f.node(1).identity, &server_members,
                 Ingress::CdnOrigin(&outer_for(&f, 2)), &route_admission())
         });
         probe.sync_directory(Candidate { target: &target, signed_identity: &f.node(2).identity },
@@ -61,7 +62,7 @@ fn redirect_live_identity_revocation_interrupts_second_tls_without_fallback() {
     let target = target(&listener);
     let (unused, unused_target) = super::listener();
     unused.set_nonblocking(true).unwrap();
-    let evidence = identity_evidence(&f, AuthenticatedPeer::new(NET, 0x0201, 1).unwrap(), true);
+    let evidence = identity_evidence(&f, AuthenticatedPeer::new(NET, 0x0101, 1).unwrap(), true);
     let mailbox = Arc::new(Mutex::new(None::<Vec<u8>>));
     let mut status = f.status(1);
     let mut probe = f.probe(1, &mut status);

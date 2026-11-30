@@ -129,6 +129,32 @@ struct Gate<'a> {
 }
 
 impl Gate<'_> {
+    fn handshake<T>(
+        &self,
+        cancellation: &boreas_tunnel::socket_cancellation::SocketCancellation,
+        operation: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.check()?;
+        std::thread::scope(|scope| {
+            let (stop, stopped) = std::sync::mpsc::channel();
+            let worker = scope.spawn(move || {
+                while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                    stopped.recv_timeout(Duration::from_millis(100)) {
+                    if let Err(reason) = self.check() {
+                        cancellation.cancel();
+                        return Err(reason);
+                    }
+                }
+                Ok(())
+            });
+            let result = operation();
+            drop(stop);
+            worker.join().map_err(|_| "daemon: DNS replica authority worker panicked".to_string())??;
+            self.check()?;
+            result
+        })
+    }
+
     // Check both provisioned generations: an authorization failure of the old
     // source must not be mistaken for permission to select another source.
     fn check(&self) -> Result<Instant, String> {
@@ -207,19 +233,10 @@ pub(super) fn run(run: Run<'_>) -> Result<(), String> {
         gate.check()?;
         let mut policy = run.policy.clone();
         policy.expected_peer = peer;
-        let interrupt = Arc::clone(&cancellation);
-        let watcher = super::StatusWatchdog::start_with_interrupt(
-            Arc::clone(&run.store), run.status_path.to_path_buf(), run.policy_window,
-            move || interrupt.cancel(), |_, _| {}, Arc::clone(run.counters),
-            super::STATUS_RECHECK_INTERVAL, Some(gate.slots[index]),
-        );
-        let result = client.connect_preconnected_until(tcp, target, policy, connect_until);
-        let fault = watcher.fault_handle();
-        drop(watcher);
-        if let Some(reason) = fault.get() { return Err(reason.clone()); }
-        gate.check()?;
-        let mut hop = result
-            .map_err(|e| format!("daemon: private DNS replica WSS/hop rejected: {e}"))?;
+        let mut hop = gate.handshake(&cancellation, || {
+            client.connect_preconnected_until(tcp, target, policy, connect_until)
+                .map_err(|e| format!("daemon: private DNS replica WSS/hop rejected: {e}"))
+        })?;
         let socket = hop.transport_socket()
             .map_err(|e| format!("daemon: DNS replica final socket: {e}"))?;
         let fd = socket.as_raw_fd();

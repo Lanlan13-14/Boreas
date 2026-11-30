@@ -1318,10 +1318,8 @@ mod linux_daemon {
 
     /// Retires the in-flight interrupt handle on every exit path of a dial.
     ///
-    /// Declared after the socket handle so the guard runs *before* the socket it
-    /// duplicates is dropped: cleanup can therefore never shut down a raw fd that
-    /// has already been closed, and the duplicate descriptor keeps the fd number
-    /// reserved until this guard releases it.
+    /// The registry owns each duplicated socket, replacing it before each
+    /// redirected handshake. Cleanup never operates on a borrowed/raw fd.
     struct InterruptGuard<'a> {
         shared: &'a StandbyShared,
     }
@@ -1367,8 +1365,8 @@ mod linux_daemon {
     /// same Core over the alternate ingress.
     ///
     /// Every dial is gated through the process-wide durable status store before
-    /// the TCP connect and again after the handshake. The target is already
-    /// resolved, so neither this worker nor `close()`'s join can wait on DNS.
+    /// the TCP connect and again after the handshake. Redirect resolution uses
+    /// the transport's bounded resolver and the original handshake deadline.
     fn dial_standby_link(
         shared: &StandbyShared,
         permit: ConnectionPermit,
@@ -1604,10 +1602,9 @@ mod linux_daemon {
         /// Idempotent. After it returns, no thread of this manager can still run,
         /// so no socket or descriptor is created or held on its behalf. The wait
         /// is bounded by the dial's own single budget (`HANDSHAKE_TIMEOUT`): the
-        /// duplicated descriptor covers the whole handshake, and the only step
-        /// with no interruptible descriptor yet is the TCP connect itself. DNS
-        /// resolution happened before this manager was created, so the join never
-        /// sits in a resolver.
+        /// observer refreshes the owned cancellation handle on every redirect.
+        /// TCP connects and redirect DNS have no shutdown handle while pending,
+        /// but remain bounded by the transport's original handshake deadline.
         fn close(&mut self) {
             self.shared.stop.store(true, Ordering::SeqCst);
             // The duplicate descriptor keeps the dial socket alive, so this
