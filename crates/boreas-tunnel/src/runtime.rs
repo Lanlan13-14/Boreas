@@ -350,6 +350,8 @@ enum ClientHop {
     Redirect(String),
 }
 
+type SocketObserver = dyn Fn(&TcpStream) -> io::Result<()> + Send + Sync;
+
 pub struct LinkClient {
     outer: Option<Box<dyn OuterTlsConnector>>,
     inner: Box<dyn InnerTlsConnector>,
@@ -357,6 +359,7 @@ pub struct LinkClient {
     websocket: bool,
     ws_scheme: WsScheme,
     resolver: Box<dyn EndpointResolver>,
+    socket_observer: Option<Box<SocketObserver>>,
 }
 
 impl LinkClient {
@@ -370,6 +373,7 @@ impl LinkClient {
             websocket: true,
             ws_scheme: WsScheme::Wss,
             resolver: Box::new(SystemEndpointResolver),
+            socket_observer: None,
         }
     }
 
@@ -377,19 +381,28 @@ impl LinkClient {
     /// HTTP-to-HTTPS upgrades; it is never used as a plaintext fallback for WSS.
     pub fn new_ws(outer_for_upgrade: Option<Box<dyn OuterTlsConnector>>, inner: Box<dyn InnerTlsConnector>) -> Self {
         Self { outer: outer_for_upgrade, inner, ws_keepalive: Default::default(),
-            websocket: true, ws_scheme: WsScheme::Ws, resolver: Box::new(SystemEndpointResolver) }
+            websocket: true, ws_scheme: WsScheme::Ws, resolver: Box::new(SystemEndpointResolver), socket_observer: None }
     }
 
     /// Direct mode without TLS or WebSocket: TCP directly carries the
     /// WireGuard-style TLS-less PQ hop session.
     pub fn new_direct(inner: Box<dyn InnerTlsConnector>) -> Self {
         Self { outer: None, inner, ws_keepalive: Default::default(),
-            websocket: false, ws_scheme: WsScheme::Ws, resolver: Box::new(SystemEndpointResolver) }
+            websocket: false, ws_scheme: WsScheme::Ws, resolver: Box::new(SystemEndpointResolver), socket_observer: None }
     }
 
     /// Replace only address resolution, not URL/TLS/HTTP identity or redirect policy.
     pub fn with_endpoint_resolver(mut self, resolver: Box<dyn EndpointResolver>) -> Self {
         self.resolver = resolver;
+        self
+    }
+
+    /// Called for the initial and every redirected socket before outer TLS.
+    /// A cancellation registry can replace its owned clone here and reject an
+    /// already-cancelled attempt. The callback must not block past the caller's
+    /// budget; socket shutdown cannot interrupt arbitrary callback code.
+    pub fn with_socket_observer(mut self, observer: impl Fn(&TcpStream) -> io::Result<()> + Send + Sync + 'static) -> Self {
+        self.socket_observer = Some(Box::new(observer));
         self
     }
 
@@ -600,7 +613,10 @@ impl LinkClient {
             self.check_endpoint_transport(&endpoint)?;
             configure(&tcp, Some(remaining_handshake_budget(deadline)?))?;
             let mut guard = arm_handshake_guard(&tcp, deadline)?;
+            let socket = tcp.try_clone()?;
             let result = (|| -> Result<ClientHop, TunnelError> {
+                if let Some(observer) = &self.socket_observer { observer(&tcp)?; }
+                remaining_handshake_budget(deadline)?;
                 let transport: Box<dyn Duplex> = match endpoint.url().scheme() {
                     WsScheme::Wss => {
                         let _timer = DiagnosticTimer::start("outer_tls", diagnostics);
@@ -630,8 +646,13 @@ impl LinkClient {
                 Ok(ClientHop::Established(Box::new(session::client_handshake(stream, &tls, policy.clone())?)))
             })();
             match guard.finish(result, deadline)? {
-                ClientHop::Established(session) => return Ok(*session),
+                ClientHop::Established(mut session) => {
+                    session.set_transport_socket(socket);
+                    return Ok(*session);
+                }
                 ClientHop::Redirect(location) => {
+                    let _ = socket.shutdown(std::net::Shutdown::Both);
+                    drop(socket);
                     endpoint = redirects.follow(&endpoint, &location)?;
                     // Old TLS/socket and its joined watchdog are gone before
                     // resolving/dialing. Never reuse response bodies or routes.
@@ -643,6 +664,9 @@ impl LinkClient {
 
     fn finish_client_handshake(&self, tcp: TcpStream, policy: SessionPolicy, deadline: Instant, diagnostics: bool) -> Result<EstablishedSession, TunnelError> {
         remaining_handshake_budget(deadline)?;
+        let socket = tcp.try_clone()?;
+        if let Some(observer) = &self.socket_observer { observer(&tcp)?; }
+        remaining_handshake_budget(deadline)?;
         let transport = DeadlineIo::new(tcp, deadline, diagnostics);
         let inner = {
             let _timer = DiagnosticTimer::start("inner_tls", diagnostics);
@@ -650,7 +674,9 @@ impl LinkClient {
         };
         let (stream, tls) = inner.into_parts();
         let _timer = DiagnosticTimer::start("session_handshake", diagnostics);
-        session::client_handshake(stream, &tls, policy)
+        let mut session = session::client_handshake(stream, &tls, policy)?;
+        session.set_transport_socket(socket);
+        Ok(session)
     }
 }
 
