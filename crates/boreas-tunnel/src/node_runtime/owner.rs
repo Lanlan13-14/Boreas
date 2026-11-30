@@ -5,7 +5,7 @@ use std::{
     net::Ipv4Addr,
     sync::{Arc, mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError}},
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::Instant,
 };
 use boreas_tun::linux::{LinuxTunError, LinuxTunQueue};
 use crate::{resource::Admission, socket_cancellation::SocketCancellation};

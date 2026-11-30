@@ -52,6 +52,9 @@ mod optimization_differential;
 #[cfg(not(windows))]
 #[path = "support/ws_redirect.rs"]
 mod ws_redirect;
+#[cfg(target_os = "linux")]
+#[path = "support/node_runtime.rs"]
+mod node_runtime;
 #[cfg(all(target_os = "linux", feature = "record-diagnostics"))]
 #[path = "support/single_core_diagnostics.rs"]
 mod single_core_diagnostics;
