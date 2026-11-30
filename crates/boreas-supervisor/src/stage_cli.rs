@@ -49,7 +49,7 @@ fn admission(args: &[OsString], verify_only: bool) -> Result<String, Box<dyn std
         return Err(io::Error::other("expected all stage options exactly once (see --help)").into());
     }
     let mut values = BTreeMap::new();
-    for pair in args.chunks_exact(2) {
+    for pair in args.as_chunks::<2>().0 {
         let key = pair[0]
             .to_str()
             .ok_or_else(|| io::Error::other("invalid stage flag"))?;
