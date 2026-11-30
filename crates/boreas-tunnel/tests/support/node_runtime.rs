@@ -1,12 +1,13 @@
 //! Real kernel TUN + real signed-identity PQ hop/E2E worker regression.
 use super::*;
-use boreas_tunnel::node_runtime::{
-    dispatch::ConfirmedPacketPair,
-    owner::RuntimeOwner,
-    worker::run_circuit,
-};
 use boreas_tun::linux::{LinuxTunDevice, TunConfig};
-use std::{net::{Ipv4Addr, UdpSocket}, sync::atomic::AtomicBool};
+use boreas_tunnel::node_runtime::{
+    dispatch::ConfirmedPacketPair, owner::RuntimeOwner, worker::run_circuit,
+};
+use std::{
+    net::{Ipv4Addr, UdpSocket},
+    sync::atomic::AtomicBool,
+};
 
 fn make_packet(source: [u8; 4], destination: [u8; 4], mark: u8) -> Vec<u8> {
     let mut packet = vec![0u8; 21];
@@ -17,8 +18,15 @@ fn make_packet(source: [u8; 4], destination: [u8; 4], mark: u8) -> Vec<u8> {
     packet[12..16].copy_from_slice(&source);
     packet[16..20].copy_from_slice(&destination);
     packet[20] = mark;
-    let mut sum: u32 = packet[..20].as_chunks::<2>().0.iter().map(|v| u32::from(u16::from_be_bytes(*v))).sum();
-    while sum >> 16 != 0 { sum = (sum & 65535) + (sum >> 16); }
+    let mut sum: u32 = packet[..20]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|v| u32::from(u16::from_be_bytes(*v)))
+        .sum();
+    while sum >> 16 != 0 {
+        sum = (sum & 65535) + (sum >> 16);
+    }
     packet[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
     packet
 }
@@ -32,7 +40,10 @@ fn real_single_tun_owner_serves_multiple_confirmed_destinations_and_fences_live_
     setup(&t);
     let edge_obj = verified_identity(&t, "edge", 2, 4, ObjectRole::Edge);
     let edge = peer(&edge_obj);
-    let edge_vip = VerifiedNodeIdentity::from_verified_object(&edge_obj, &verified_default_policy()).unwrap().vip();
+    let edge_vip =
+        VerifiedNodeIdentity::from_verified_object(&edge_obj, &verified_default_policy())
+            .unwrap()
+            .vip();
     let ia = || PqWgIdentity::from_private_key_pem(&read(&t, "edge.key")).unwrap();
     let server_key = || PqWgIdentity::from_private_key_pem(&read(&t, "core.key")).unwrap();
     let second_key = || PqWgIdentity::from_private_key_pem(&read(&t, "unknown.key")).unwrap();
@@ -40,12 +51,22 @@ fn real_single_tun_owner_serves_multiple_confirmed_destinations_and_fences_live_
     let other_obj = verified_identity(&t, "unknown", 3, 1, ObjectRole::Edge);
     let other = peer(&other_obj);
     let core = peer(&core_obj);
-    let ext = Arc::new(PkiIdentityExtractor::new(vec![
-        VerifiedNodeIdentity::from_verified_object(&edge_obj, &verified_default_policy()).unwrap(),
-        VerifiedNodeIdentity::from_verified_object(&core_obj, &verified_default_policy()).unwrap(),
-        VerifiedNodeIdentity::from_verified_object(&other_obj, &verified_default_policy()).unwrap(),
-    ]).unwrap());
-    let (device, queue) = LinuxTunDevice::create(TunConfig { mtu: 1360, ..Default::default() }).unwrap();
+    let ext = Arc::new(
+        PkiIdentityExtractor::new(vec![
+            VerifiedNodeIdentity::from_verified_object(&edge_obj, &verified_default_policy())
+                .unwrap(),
+            VerifiedNodeIdentity::from_verified_object(&core_obj, &verified_default_policy())
+                .unwrap(),
+            VerifiedNodeIdentity::from_verified_object(&other_obj, &verified_default_policy())
+                .unwrap(),
+        ])
+        .unwrap(),
+    );
+    let (device, queue) = LinuxTunDevice::create(TunConfig {
+        mtu: 1360,
+        ..Default::default()
+    })
+    .unwrap();
     let ip = |args: &[&str]| assert!(Command::new("ip").args(args).status().unwrap().success());
     ip(&["addr", "add", "10.20.1.2/32", "dev", device.name()]);
     ip(&["link", "set", device.name(), "up"]);
@@ -61,22 +82,46 @@ fn real_single_tun_owner_serves_multiple_confirmed_destinations_and_fences_live_
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let remote_vip = if remote == core {
-            VerifiedNodeIdentity::from_verified_object(&core_obj, &verified_default_policy()).unwrap().vip()
+            VerifiedNodeIdentity::from_verified_object(&core_obj, &verified_default_policy())
+                .unwrap()
+                .vip()
         } else {
-            VerifiedNodeIdentity::from_verified_object(&other_obj, &verified_default_policy()).unwrap().vip()
+            VerifiedNodeIdentity::from_verified_object(&other_obj, &verified_default_policy())
+                .unwrap()
+                .vip()
         };
         let remote_ext = ext.clone();
         let done_tx = done_tx.clone();
         let remote_admission = admission.clone();
         remotes.push(thread::spawn(move || {
-            let hop = PqWgInnerAcceptor::new(identity.clone(), Policy::production_default(), remote_ext.clone()).unwrap();
-            let backend = PqWgE2eBackend::new(identity, Policy::production_default(), remote_ext).unwrap();
+            let hop = PqWgInnerAcceptor::new(
+                identity.clone(),
+                Policy::production_default(),
+                remote_ext.clone(),
+            )
+            .unwrap();
+            let backend =
+                PqWgE2eBackend::new(identity, Policy::production_default(), remote_ext).unwrap();
             let tcp = bounded_accept(&listener).unwrap();
             // Accepted server sockets never redirect; retain this owned clone
             // for E2E deadline/cancellation before moving tcp into the runtime.
             let socket = tcp.try_clone().unwrap();
-            let mut accepted = LinkServer::new(Box::new(hop)).accept_direct_stream_until(tcp, policy(remote, edge), Instant::now() + IO_TIMEOUT, &remote_admission).unwrap();
-            let mut e2e = boreas_tunnel::e2e::accept_e2e_until(&mut accepted.session, &backend, edge, &socket, Instant::now() + IO_TIMEOUT).unwrap();
+            let mut accepted = LinkServer::new(Box::new(hop))
+                .accept_direct_stream_until(
+                    tcp,
+                    policy(remote, edge),
+                    Instant::now() + IO_TIMEOUT,
+                    &remote_admission,
+                )
+                .unwrap();
+            let mut e2e = boreas_tunnel::e2e::accept_e2e_until(
+                &mut accepted.session,
+                &backend,
+                edge,
+                &socket,
+                Instant::now() + IO_TIMEOUT,
+            )
+            .unwrap();
             let mut prefix = [0; 2];
             e2e.read_exact(&mut prefix).unwrap();
             let length = usize::from(u16::from_be_bytes(prefix));
@@ -99,21 +144,56 @@ fn real_single_tun_owner_serves_multiple_confirmed_destinations_and_fences_live_
         let identity = ia();
         let admission = admission.clone();
         let current = current.clone();
-        workers.push(owner.spawn(move |registration| {
-            let until = Instant::now() + IO_TIMEOUT;
-            let hop = PqWgInnerConnector::new(identity.clone(), Policy::production_default(), ext.clone()).unwrap();
-            let backend = PqWgE2eBackend::new(identity, Policy::production_default(), ext).unwrap();
-            let cancellation = Arc::clone(registration.cancellation());
-            let observe = Arc::clone(&cancellation);
-            let client = LinkClient::new_direct(Box::new(hop)).with_socket_observer(move |socket| observe.observe(socket));
-            let mut session = client.connect_until(&target(address, "unused.invalid"), policy(edge, remote), until).unwrap();
-            let socket = session.transport_socket().unwrap();
-            let circuit = boreas_tunnel::e2e::open_e2e_until(&mut session, &backend, remote, 1, &socket, until).unwrap();
-            let pair = ConfirmedPacketPair::from_circuit(&circuit, 1360).unwrap();
-            let authority = current.clone();
-            let packets = registration.confirmed(pair, move || authority.load(Ordering::Acquire), until).unwrap();
-            let _ = run_circuit(circuit, &packets, &socket, &cancellation, &admission, 1360, || current.load(Ordering::Acquire));
-        }).unwrap());
+        workers.push(
+            owner
+                .spawn(move |registration| {
+                    let until = Instant::now() + IO_TIMEOUT;
+                    let hop = PqWgInnerConnector::new(
+                        identity.clone(),
+                        Policy::production_default(),
+                        ext.clone(),
+                    )
+                    .unwrap();
+                    let backend =
+                        PqWgE2eBackend::new(identity, Policy::production_default(), ext).unwrap();
+                    let cancellation = Arc::clone(registration.cancellation());
+                    let observe = Arc::clone(&cancellation);
+                    let client = LinkClient::new_direct(Box::new(hop))
+                        .with_socket_observer(move |socket| observe.observe(socket));
+                    let mut session = client
+                        .connect_until(
+                            &target(address, "unused.invalid"),
+                            policy(edge, remote),
+                            until,
+                        )
+                        .unwrap();
+                    let socket = session.transport_socket().unwrap();
+                    let circuit = boreas_tunnel::e2e::open_e2e_until(
+                        &mut session,
+                        &backend,
+                        remote,
+                        1,
+                        &socket,
+                        until,
+                    )
+                    .unwrap();
+                    let pair = ConfirmedPacketPair::from_circuit(&circuit, 1360).unwrap();
+                    let authority = current.clone();
+                    let packets = registration
+                        .confirmed(pair, move || authority.load(Ordering::Acquire), until)
+                        .unwrap();
+                    let _ = run_circuit(
+                        circuit,
+                        &packets,
+                        &socket,
+                        &cancellation,
+                        &admission,
+                        1360,
+                        || current.load(Ordering::Acquire),
+                    );
+                })
+                .unwrap(),
+        );
     }
     let until = Instant::now() + IO_TIMEOUT;
     while owner.route_count() != 2 {
@@ -127,8 +207,13 @@ fn real_single_tun_owner_serves_multiple_confirmed_destinations_and_fences_live_
     let mut marks = Vec::new();
     while marks.len() < 2 || owner.counters().tun_written < 2 {
         owner.tick().unwrap();
-        while let Ok(mark) = done.try_recv() { marks.push(mark); }
-        assert!(Instant::now() < until, "real host traffic must traverse both E2E circuits");
+        while let Ok(mark) = done.try_recv() {
+            marks.push(mark);
+        }
+        assert!(
+            Instant::now() < until,
+            "real host traffic must traverse both E2E circuits"
+        );
         thread::sleep(Duration::from_millis(1));
     }
     marks.sort();
@@ -139,6 +224,8 @@ fn real_single_tun_owner_serves_multiple_confirmed_destinations_and_fences_live_
     assert_eq!(owner.route_count(), 0);
     assert_eq!(owner.worker_count(), 0);
     owner.shutdown().unwrap();
-    for remote in remotes { remote.join().unwrap(); }
+    for remote in remotes {
+        remote.join().unwrap();
+    }
     assert_eq!(workers.len(), 2);
 }

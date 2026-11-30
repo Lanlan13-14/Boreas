@@ -3,9 +3,9 @@
 use std::{
     collections::BTreeMap,
     net::Ipv4Addr,
-    sync::{Arc, mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError}},
+    sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError}},
     thread::{self, JoinHandle},
-    time::Instant,
+    time::{Duration, Instant},
 };
 use boreas_tun::linux::{LinuxTunError, LinuxTunQueue};
 use crate::{resource::Admission, socket_cancellation::SocketCancellation};
@@ -37,6 +37,7 @@ pub struct WorkerRegistration {
     worker: u64,
     announcements: SyncSender<Announcement>,
     cancellation: Arc<SocketCancellation>,
+    stopped: Arc<AtomicBool>,
 }
 impl WorkerRegistration {
     pub fn cancellation(&self) -> &Arc<SocketCancellation> { &self.cancellation }
@@ -49,11 +50,23 @@ impl WorkerRegistration {
         let (reply, receive) = mpsc::sync_channel(1);
         self.announcements.try_send(Announcement { worker: self.worker, pair, current: Box::new(current), reply })
             .map_err(|_| OwnerError::Limit)?;
-        let remaining = deadline.checked_duration_since(Instant::now()).ok_or(OwnerError::Closed)?;
-        match receive.recv_timeout(remaining) {
-            Ok(Ok(packets)) => Ok(packets),
-            Ok(Err(error)) => Err(error.into()),
-            Err(_) => { self.cancellation.cancel(); Err(OwnerError::Closed) }
+        loop {
+            if self.stopped.load(Ordering::Acquire) {
+                return Err(OwnerError::Closed);
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                self.cancellation.cancel();
+                return Err(OwnerError::Closed);
+            };
+            match receive.recv_timeout(remaining.min(Duration::from_millis(10))) {
+                Ok(Ok(packets)) => return Ok(packets),
+                Ok(Err(error)) => return Err(error.into()),
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    self.cancellation.cancel();
+                    return Err(OwnerError::Closed);
+                }
+            }
         }
     }
 }
@@ -63,6 +76,7 @@ impl Drop for WorkerRegistration {
 
 struct Task {
     cancellation: Arc<SocketCancellation>,
+    stopped: Arc<AtomicBool>,
     join: JoinHandle<()>,
     route: Option<RouteHandle>,
     current: Option<Box<dyn Fn() -> bool + Send>>,
@@ -107,16 +121,18 @@ impl RuntimeOwner {
         if self.tasks.len() >= MAX_DESTINATIONS { return Err(OwnerError::Limit); }
         let worker = self.next_worker.checked_add(1).ok_or(OwnerError::Limit)?;
         let cancellation = Arc::new(SocketCancellation::default());
-        let registration = WorkerRegistration { worker, announcements: self.sender.clone(), cancellation: Arc::clone(&cancellation) };
+        let stopped = Arc::new(AtomicBool::new(false));
+        let registration = WorkerRegistration { worker, announcements: self.sender.clone(), cancellation: Arc::clone(&cancellation), stopped: Arc::clone(&stopped) };
         let join = thread::Builder::new().name(format!("boreas-v3-{worker}")).spawn(move || run(registration))
             .map_err(|_| OwnerError::Limit)?;
-        self.tasks.insert(worker, Task { cancellation, join, route: None, current: None });
+        self.tasks.insert(worker, Task { cancellation, stopped, join, route: None, current: None });
         self.next_worker = worker;
         Ok(worker)
     }
 
     pub fn cancel(&mut self, worker: u64) -> Result<(), OwnerError> {
         if let Some(task) = self.tasks.remove(&worker) {
+            task.stopped.store(true, Ordering::Release);
             task.cancellation.cancel();
             if let Some(route) = task.route { self.dispatcher.retire(route); }
             task.join.join().map_err(|_| OwnerError::WorkerPanic)?;
@@ -207,7 +223,10 @@ impl RuntimeOwner {
     pub fn shutdown(&mut self) -> Result<(), OwnerError> {
         // Cancel all first; joining sequentially must not leave other worker
         // sockets live while authority/state resources are being torn down.
-        for task in self.tasks.values() { task.cancellation.cancel(); }
+        for task in self.tasks.values() {
+            task.stopped.store(true, Ordering::Release);
+            task.cancellation.cancel();
+        }
         self.dispatcher.remove_all();
         self.pending = None;
         let ids: Vec<_> = self.tasks.keys().copied().collect();
