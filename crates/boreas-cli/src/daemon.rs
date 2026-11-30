@@ -500,9 +500,31 @@ mod linux_daemon {
         read_errors: Cell<u64>,
         reused_writes: Cell<u64>,
         write_errors: Cell<u64>,
+        write_would_block: Cell<u64>,
+        write_partial: Cell<u64>,
+        write_interrupted: Cell<u64>,
     }
 
     impl TunForwardingMetrics {
+        fn observe_write(&self, result: &Result<(), LinuxTunError>) {
+            match result {
+                Ok(()) => Self::increment(&self.reused_writes),
+                Err(error) => {
+                    Self::increment(&self.write_errors);
+                    match error {
+                        LinuxTunError::PartialWrite => Self::increment(&self.write_partial),
+                        LinuxTunError::Io(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            Self::increment(&self.write_would_block);
+                        }
+                        LinuxTunError::Io(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                            Self::increment(&self.write_interrupted);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
         fn increment(counter: &Cell<u64>) {
             counter.set(counter.get().saturating_add(1));
         }
@@ -517,6 +539,10 @@ mod linux_daemon {
                 self.read_errors.get(),
                 self.reused_writes.get(),
                 self.write_errors.get(),
+            );
+            eprintln!(
+                "boreas-tun-write-errors would_block={} partial={} interrupted={}",
+                self.write_would_block.get(), self.write_partial.get(), self.write_interrupted.get(),
             );
         }
     }
@@ -579,11 +605,7 @@ mod linux_daemon {
         fn write_inspected_packet(&self, packet: InspectedPacket<'_>) -> Result<(), TunError> {
             let result = self.queue.write_inspected_packet(packet);
             if let Some(metrics) = &self.metrics {
-                TunForwardingMetrics::increment(if result.is_ok() {
-                    &metrics.reused_writes
-                } else {
-                    &metrics.write_errors
-                });
+                metrics.observe_write(&result);
             }
             result.map_err(tun_write_error)
         }
@@ -4475,6 +4497,23 @@ mod linux_daemon {
         use super::*;
         use boreas_pki::{management::ManagementTrust, status_store::StatusStore};
         use std::os::unix::fs::PermissionsExt;
+
+        #[test]
+        fn tun_write_failures_are_never_counted_as_success() {
+            let metrics = TunForwardingMetrics::default();
+            metrics.observe_write(&Ok(()));
+            metrics.observe_write(&Err(LinuxTunError::PartialWrite));
+            metrics.observe_write(&Err(LinuxTunError::Io(std::io::ErrorKind::WouldBlock.into())));
+            metrics.observe_write(&Err(LinuxTunError::Io(std::io::ErrorKind::Interrupted.into())));
+            metrics.observe_write(&Err(LinuxTunError::WrongFlags));
+            assert_eq!(metrics.reused_writes.get(), 1);
+            assert_eq!(metrics.write_errors.get(), 4);
+            assert_eq!(metrics.write_partial.get(), 1);
+            assert_eq!(metrics.write_would_block.get(), 1);
+            assert_eq!(metrics.write_interrupted.get(), 1);
+            assert_eq!(tun_write_error(LinuxTunError::PartialWrite), TunError::QueueClosed);
+            assert_eq!(tun_write_error(LinuxTunError::Io(std::io::ErrorKind::WouldBlock.into())), TunError::QueueFull);
+        }
 
         /// Real Linux durable-store fixture for watchdog tests. The caller owns
         /// the returned directory and removes it after dropping the watchdog.
