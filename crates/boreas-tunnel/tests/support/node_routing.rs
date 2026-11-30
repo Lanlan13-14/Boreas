@@ -1012,7 +1012,8 @@ fn public_recovery_sync_bootstraps_missing_status_without_bypassing_any_identity
     use std::{os::unix::fs::MetadataExt,sync::{Arc,Mutex}};
     let f=Fixture::new();let now=utc_now().unwrap();let uid=std::fs::metadata(&f._temp.0).unwrap().uid();
     let(trust,revocations)=mesh_trust(&f.roots,&f.policy,now).unwrap();
-    let status=StatusStore::open_with_identity_revocations(f._temp.0.join("bootstrap-status"),NET,uid,trust.clone(),f.policy.root_key_fingerprint(),revocations).unwrap();
+    let status=StatusStore::open_with_identity_revocations(f._temp.0.join("bootstrap-status"),NET,uid,trust,f.policy.root_key_fingerprint(),revocations).unwrap();
+    let trust=mesh_trust(&f.roots,&f.policy,now).unwrap().0;
     let mut service=AuthorityService::open(f.policy,trust,status,&f._temp.0.join("bootstrap-dir"),uid,now,Instant::now()).unwrap();
     let mut identities=directory(&f,now);let peer=members(&f,&mut identities,now)[0].peer_identity();let live=service.identities();
     service.ingest(&[RawObject{kind:ObjectKind::Identity,bytes:f.node(1).identity.clone()}],now,Instant::now()).unwrap();assert!(live.capture(peer).is_none());
