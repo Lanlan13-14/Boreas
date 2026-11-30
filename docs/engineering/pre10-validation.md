@@ -38,6 +38,16 @@ The strict gate [baseline run](https://github.com/Lanlan13-14/Boreas/actions/run
 
 All locally executable release-tool tests currently pass: 131 tests, one documented platform-specific skip. Feature-gated Rust tests and true kernel TUN tests are run on Actions, not on this Android host.
 
+## Minimal repair, regression and negative experiments
+
+The daemon's buffered-inbound branch previously checked TUN readiness only when a prefetched frame was **incomplete**. Thirty-two already-complete inbound steps could therefore bypass an already-ready host ring. Yield between complete packet/crypto operations after eight completed inbound packets when the TUN is ready and output is not blocked. Do not grow the ring, queue bytes, or ignore output backpressure. [True kernel regression](https://github.com/Lanlan13-14/Boreas/actions/runs/46455358607): default `txqueuelen=500`, identical burst arrivals, old predicate causes **33 TX drops**, new predicate **0**; an automated old-predicate negative control must fail.
+
+Queued transport progress is already nonblocking. Remove its redundant pre-step zero-time readiness poll, keep a bounded first progress attempt, retain additional-step fairness and the no-progress combined idle wait. Paired strace in the same run: Direct total endpoint poll calls **28179→21447** (-23.9%), isolated WSS **23193→19593** (-15.5%). This is a syscall count result, not an uninstrumented speed claim.
+
+Keep negative findings: fairness-only stress [46452376267](https://github.com/Lanlan13-14/Boreas/actions/runs/46452376267) did **not** improve total overload loss (baseline 19980 inner retransmits / 56680 TX drops; candidate 26148 / 67796). With the separately committed poll reduction, [46455358607](https://github.com/Lanlan13-14/Boreas/actions/runs/46455358607) recorded 23296 / 65300 versus 17165 / 51582 in 48 matched delayed full-duplex windows. These finite stress samples do not establish zero retransmissions at arbitrary offered load, and residual burst/rate overload must not be relabelled as fully eliminated. The deterministic regression proves the identified scheduling bug, not an infinite-rate service guarantee.
+
+Separately fix a confirmed mesh defect: an inbound authenticated datagram was silently discarded on TUN `EAGAIN`. Retain and retry the same packet after writability, recheck live authorization each attempt, keep the original deadline, and fail closed on a short packet write. This branch does not claim that defect caused the ordinary daemon benchmark.
+
 ## Correctness invariants
 
 Keep hop/E2E PQ authentication, authorization, replay protection, nonce reservation, update, short-write continuation and authenticated close fail-closed. Do not repair arbitrary inbound transport checksums, enlarge default queues, swallow TUN writes, remove a crypto layer or enable experimental jumbo/GRO/LTO globally.
