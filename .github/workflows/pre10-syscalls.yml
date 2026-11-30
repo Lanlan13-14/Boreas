@@ -48,7 +48,7 @@ jobs:
           set -euo pipefail
           mkdir -p evidence
           chmod +x tools/release/pre10_strace_exec.sh
-          { uname -a; lscpu; cat /sys/fs/cgroup/cpu.max; } > evidence/environment.txt
+          { uname -a; lscpu; if [ -r /sys/fs/cgroup/cpu.max ]; then cat /sys/fs/cgroup/cpu.max; else printf '%s\n' cgroup_v2_cpu_max_unavailable; fi; } > evidence/environment.txt
           for transport in direct cdn-wss; do
             out="$PWD/evidence/$transport"
             mkdir -p "$out"
