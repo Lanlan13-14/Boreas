@@ -15,6 +15,7 @@ pub mod directory_sync;
 pub mod dispatch;
 pub mod identity;
 pub mod ingress;
+pub mod node;
 pub mod owner;
 pub mod receive_lanes;
 pub mod recovery;

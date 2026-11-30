@@ -1025,3 +1025,31 @@ fn public_recovery_sync_bootstraps_missing_status_without_bypassing_any_identity
     assert!(live.capture(peer).unwrap().is_current());sync.shutdown().unwrap();server.shutdown().unwrap();
     let counts=admission.snapshot().unwrap();assert_eq!(counts.bytes,0);assert_eq!(counts.handshakes,0);assert_eq!(counts.authenticated,0);
 }
+
+#[test]
+#[ignore="requires Actions root in isolated network namespace"]
+fn real_single_tun_unified_node_keeps_independent_recovery_alive_without_routes() {
+    use boreas_tun::linux::{LinuxTunDevice,TunConfig};
+    use boreas_tunnel::{TunnelError,node_runtime::{authority::AuthorityService,control_owner::ControlOwner,directory_sync::DirectorySync,
+        ingress::IngressOwner,node::NodeOwner,owner::RuntimeOwner,recovery::{self,server::RecoveryOwner}},resource::{Admission,Limits}};
+    use std::{os::unix::fs::MetadataExt,sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}}};
+    assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(),Ok("true"));assert_eq!(unsafe{libc::geteuid()},0);
+    let f=Fixture::new();let now=utc_now().unwrap();let uid=std::fs::metadata(&f._temp.0).unwrap().uid();let trust=mesh_trust(&f.roots,&f.policy,now).unwrap().0;
+    let authority=AuthorityService::open(f.policy,trust,f.status(1),&f._temp.0.join("unified-dir"),uid,now,Instant::now()).unwrap();
+    let live=authority.identities();let shared=Arc::new(Mutex::new(authority));let mut dir=directory(&f,now);let identity=members(&f,&mut dir,now)[0].clone();
+    let admission=Admission::new(Limits{handshakes_global:8,authenticated_global:8,authenticated_per_peer:4,bytes_global:8*1024*1024});
+    let ingress=IngressOwner::new(live,admission.clone(),4).unwrap();
+    let inner=Arc::new(||->Result<Box<dyn boreas_tunnel::InnerTlsConnector>,TunnelError>{panic!("must stay route-free")});
+    let outer=Arc::new(||->Result<Box<dyn boreas_tunnel::OuterTlsConnector>,TunnelError>{panic!("no CDN")});
+    let sync=DirectorySync::new(shared.clone(),identity.peer_identity(),admission.clone(),inner,outer).unwrap();
+    let listener=TcpListener::bind("127.0.0.1:0").unwrap();let address=listener.local_addr().unwrap();let recovery=RecoveryOwner::new(listener,admission.clone(),4).unwrap();
+    let control=ControlOwner::new(shared,ingress,sync,Some(recovery),Vec::new()).unwrap().spawn().unwrap();
+    let(_device,queue)=LinuxTunDevice::create(TunConfig{mtu:1360,..Default::default()}).unwrap();
+    let packets=RuntimeOwner::new(queue,identity.vip().into(),admission.clone()).unwrap();let mut node=NodeOwner::new(packets,control).unwrap();
+    assert_eq!(node.route_count(),0);let handle=node.handle();let ran=Arc::new(AtomicBool::new(false));let executed=ran.clone();
+    let worker=thread::spawn(move||handle.submit(move |_|{executed.store(true,Ordering::Release);},Instant::now()+Duration::from_secs(3)).unwrap());
+    let until=Instant::now()+Duration::from_secs(3);while !worker.is_finished(){node.tick().unwrap();assert!(Instant::now()<until);thread::yield_now();}worker.join().unwrap();
+    while !ran.load(Ordering::Acquire){node.tick().unwrap();assert!(Instant::now()<until);thread::yield_now();}
+    let socket=std::net::TcpStream::connect(address).unwrap();let public=recovery::fetch(&socket,Instant::now()+Duration::from_secs(2)).unwrap();assert_eq!(public[0].bytes,f.status);
+    let stop=AtomicBool::new(true);node.run_until(&stop).unwrap();assert!(node.tick().is_err());let counts=admission.snapshot().unwrap();assert_eq!(counts.bytes,0);assert_eq!(counts.handshakes,0);
+}
