@@ -294,15 +294,16 @@ fn node_runtime_edge_initiated_hops_support_blind_core_relay_without_core_e2e_ke
     thread::scope(|scope| {
         let relay = scope.spawn(|| {
             let extractor = Arc::new(PkiIdentityExtractor::new(node_verified(vec![a_obj.clone(),b_obj.clone()])).unwrap());
-            let acceptor = PqWgInnerAcceptor::new(node_identity(&t,"core"), Policy::production_default(), extractor).unwrap();
+            let acceptor = LinkServer::new(Box::new(PqWgInnerAcceptor::new(node_identity(&t,"core"), Policy::production_default(), extractor).unwrap()));
+            let quota = admission();
             let l = bounded_accept(&left).unwrap(); let ls=l.try_clone().unwrap();
-            let mut left = Ingress::Direct.accept_with_policy(l,&acceptor,|actual| {
+            let mut left = Ingress::Direct.accept_with_policy(&acceptor,l,Instant::now()+IO_TIMEOUT,&quota,|actual| {
                 if actual == a { Ok(policy(c,a)) } else { Err(boreas_tunnel::TunnelError::Poisoned) }
-            },Instant::now()+IO_TIMEOUT).unwrap();
+            }).unwrap();
             let r=bounded_accept(&right).unwrap(); let rs=r.try_clone().unwrap();
-            let mut right=Ingress::Direct.accept_with_policy(r,&acceptor,|actual| {
+            let mut right=Ingress::Direct.accept_with_policy(&acceptor,r,Instant::now()+IO_TIMEOUT,&quota,|actual| {
                 if actual == b { Ok(policy(c,b)) } else { Err(boreas_tunnel::TunnelError::Poisoned) }
-            },Instant::now()+IO_TIMEOUT).unwrap();
+            }).unwrap();
             // There is deliberately no PqWgE2eBackend in this forwarding task.
             relay::forward([&mut left.session,&mut right.session],[&ls,&rs],RelayBinding{destination:b,hops:2,position:1},&admission(),Instant::now()+IO_TIMEOUT,||true)
         });
