@@ -2103,7 +2103,7 @@ mod tests {
         ctx.peer_role = PeerRole::Core;
         // Reserved bytes must reject with UnknownControl, not IllegalState:
         // they are not "a known message at the wrong time".
-        for subtype in [0x00u8, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x16, 0x7F, 0x80, 0xFF] {
+        for subtype in [0x00u8, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x17, 0x7F, 0x80, 0xFF] {
             assert_eq!(
                 validate_frame_policy(&frame(Kind::Control, control_body(subtype, 1)), &mut ctx),
                 Err(Error::UnknownControl(subtype)),
@@ -2249,6 +2249,27 @@ mod tests {
             validate_frame_policy(&proposal, &mut ctx),
             Err(Error::IllegalState)
         );
+    }
+
+    #[test]
+    fn node_control_requires_current_registered_control_phase() {
+        let proposal = frame(Kind::Control, vec![ControlType::NodeControl as u8, 2, 1, 1, 0, 0, 0, 0, 0]);
+        let mut ctx = test_ctx();
+        assert_eq!(validate_frame_policy(&proposal, &mut ctx), Err(Error::IllegalState));
+        ctx.accepted = true;
+        assert_eq!(validate_frame_policy(&proposal, &mut ctx), Err(Error::IllegalState));
+        ctx.identity_registered = true;
+        let before = ctx;
+        assert_eq!(validate_frame_policy(&proposal, &mut ctx), Ok(()));
+        assert_eq!(ctx, before);
+        ctx.circuit_opening = true;
+        assert_eq!(validate_frame_policy(&proposal, &mut ctx), Err(Error::IllegalState));
+        ctx.circuit_opening = false;
+        ctx.circuit_established = true;
+        assert_eq!(validate_frame_policy(&proposal, &mut ctx), Err(Error::IllegalState));
+        ctx.circuit_established = false;
+        ctx.mode = SecurityMode::HopOnly;
+        assert_eq!(validate_frame_policy(&proposal, &mut ctx), Err(Error::IllegalState));
     }
 
     #[test]
