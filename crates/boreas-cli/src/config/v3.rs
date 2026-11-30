@@ -56,6 +56,7 @@ impl NodeConfig {
         let config:Self=toml::from_str(input).map_err(|_|"invalid strict v3 document")?;config.validate()?;Ok(config)
     }
     pub fn validate(&self)->Result<(),String>{
+        match self.selection { Selection::NearestHealthy => {} }
         if self.version!=3||!path_valid(&self.materials)||!path_valid(&self.state_dir)||self.materials==self.state_dir{return Err("v3 requires separate absolute materials/state directories".into());}
         if self.security.mode!=SecurityMode::E2eRequired||self.security.suite!=CryptoSuite::Pq768{return Err("v3 requires pq768 e2e-required".into());}
         if self.bootstrap.is_empty()||self.bootstrap.len()>16||self.recovery.len()>16||self.listen.len()>8||self.neighbors.len()>16{return Err("v3 bounded bootstrap/listener/neighbor limit".into());}
@@ -64,6 +65,7 @@ impl NodeConfig {
         let mut locators=BTreeSet::new();for value in &self.bootstrap{validate_locator(value)?;if !locators.insert(value){return Err("duplicate bootstrap".into());}}
         let mut recovery=BTreeSet::new();for value in &self.recovery{validate_locator(value)?;if !value.starts_with("direct://")||!recovery.insert(value){return Err("public recovery requires distinct Direct locators".into());}}
         let mut listeners=BTreeSet::new();for listener in &self.listen{
+            match listener.kind { ListenerKind::Control|ListenerKind::Business => {} }
             if listener.address.port()==0||listener.address.ip().is_multicast()||!listeners.insert(listener.address)||listener.advertise.len()>8{return Err("invalid or duplicate listener".into());}
             for value in &listener.advertise{validate_locator(value)?;let cdn=value.starts_with("wss://");if cdn!=(listener.transport==Transport::CdnWss){return Err("advertised transport differs from listener".into());}}
         }
@@ -90,9 +92,9 @@ pub fn parse_runtime_config(input:&str,capabilities:RuntimeCapabilities)->Result
 pub fn load_runtime_config(path:&Path,capabilities:RuntimeCapabilities)->Result<NodeDocument,String>{
     let mut options=std::fs::OpenOptions::new();options.read(true);
     #[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;options.custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK|libc::O_CLOEXEC);}
-    let file=options.open(path).map_err(|_|"cannot open configuration")?;let metadata=file.metadata().map_err(|_|"cannot stat configuration")?;
+    let file=options.open(path).map_err(|_|"configuration could not be read")?;let metadata=file.metadata().map_err(|_|"configuration could not be read")?;
     if !metadata.is_file()||metadata.len()==0||metadata.len()>MAX_CONFIG_BYTES as u64{return Err("invalid configuration file".into());}
-    #[cfg(unix)]{use std::os::unix::fs::MetadataExt;let uid=unsafe{libc::geteuid()};if(metadata.uid()!=uid&&metadata.uid()!=0)||metadata.mode()&0o022!=0||metadata.nlink()!=1{return Err("unsafe configuration file".into());}}
+    #[cfg(unix)]{use std::os::unix::fs::MetadataExt;let uid=unsafe{libc::geteuid()};if metadata.mode()&0o077!=0{return Err("configuration is group- or world-accessible; use 0600".into());}if(metadata.uid()!=uid&&metadata.uid()!=0)||metadata.nlink()!=1{return Err("unsafe configuration file owner or link count".into());}}
     let mut bytes=Vec::new();file.take(MAX_CONFIG_BYTES as u64+1).read_to_end(&mut bytes).map_err(|_|"cannot read configuration")?;
     let text=std::str::from_utf8(&bytes).map_err(|_|"configuration must be UTF-8")?;parse_runtime_config(text,capabilities)
 }
@@ -105,4 +107,16 @@ mod tests{
     #[test]fn v3_numeric_direct_and_explicit_cdn_only(){for value in ["direct://127.0.0.1:443","direct://[::1]:7443","wss://cdn.test/path?x=1"]{validate_locator(value).unwrap();}for value in ["tls://host:443","https://cdn.test/","ws://host/","direct://host:443","direct://127.0.0.1:0","wss://user:pass@host/","wss://host/#fragment","direct://0.0.0.0:4"]{assert!(validate_locator(value).is_err(),"accepted {value}");}}
     #[test]fn v3_core_explicit_listener_and_transport_binding(){let core=format!("{}\n[[listen]]\naddress='0.0.0.0:7443'\nadvertise=['direct://127.0.0.1:7443']\n",edge());let config=NodeConfig::parse(&core).unwrap();config.validate_role(NodeRole::Core).unwrap();assert!(config.validate_role(NodeRole::Edge).is_err());assert!(NodeConfig::parse(&core.replace("direct://127.0.0.1:7443']","wss://cdn.test/']")).is_err());}
     #[test]fn v3_public_recovery_is_distinct_direct_protocol(){let source=edge().replace("[tun]","recovery=['direct://127.0.0.1:7444']\n[tun]");NodeConfig::parse(&source).unwrap();assert!(NodeConfig::parse(&source.replace("direct://127.0.0.1:7444","wss://cdn.test/")).is_err());}
+}
+
+#[cfg(all(test,unix))]
+mod file_tests {
+    use super::*;use std::os::unix::fs::PermissionsExt;
+    #[test]fn v3_loader_refuses_world_readable_and_symlink_without_reading_secrets(){
+        let base=std::env::temp_dir().join(format!("v3-config-safe-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));std::fs::create_dir(&base).unwrap();
+        let path=base.join("node.toml");std::fs::write(&path,"version=3\nmaterials='/etc/boreas/materials'\nstate-dir='/var/lib/boreas'\nbootstrap=['direct://127.0.0.1:9']\n[tun]\nname='bor0'\n").unwrap();
+        std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o600)).unwrap();load_runtime_config(&path,RuntimeCapabilities::NO_RUNTIME).unwrap();
+        std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o644)).unwrap();assert!(load_runtime_config(&path,RuntimeCapabilities::NO_RUNTIME).unwrap_err().contains("group- or world-accessible"));
+        std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o600)).unwrap();let alias=base.join("alias");std::os::unix::fs::symlink(&path,&alias).unwrap();assert!(load_runtime_config(&alias,RuntimeCapabilities::NO_RUNTIME).is_err());std::fs::remove_dir_all(base).unwrap();
+    }
 }
