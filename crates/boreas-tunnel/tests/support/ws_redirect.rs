@@ -651,3 +651,85 @@ fn redirected_wss_completes_real_pq_hop_e2e_and_exact_business_payload_once() {
     assert_eq!(receiver.join().unwrap(), expected);
     redirector.join().unwrap();
 }
+
+#[test]
+fn redirects_share_deadline_and_final_silent_upgrade_is_interrupted() {
+    let (first, first_addr) = listener();
+    let (second, second_addr) = listener();
+    let first_server = thread::spawn(move || {
+        let (mut tcp, _) = first.accept().unwrap(); tcp.set_read_timeout(Some(BUDGET)).unwrap();
+        head(&mut tcp);
+        thread::sleep(Duration::from_millis(180));
+        write!(tcp, "HTTP/1.1 302 Redirect\r\nLocation: http://second.test:{}/next\r\n\r\n", second_addr.port()).unwrap();
+    });
+    let second_server = thread::spawn(move || {
+        let (mut tcp, _) = second.accept().unwrap(); tcp.set_read_timeout(Some(BUDGET)).unwrap();
+        head(&mut tcp);
+        // No response: the SAME absolute watchdog must interrupt this socket.
+        let mut byte = [0]; assert!(!matches!(tcp.read(&mut byte), Ok(n) if n > 0));
+    });
+    let calls = Arc::new(Mutex::new(Vec::new())); let reached = Arc::new(AtomicUsize::new(0));
+    let client = LinkClient::new_ws(None, Box::new(Sentinel(reached.clone())))
+        .with_endpoint_resolver(Box::new(Resolver { routes: vec![("second.test".into(), second_addr)], calls: calls.clone() }));
+    let endpoint = Endpoint::parse("ws://first.test/tunnel").unwrap().with_overrides(Some(first_addr), None, None).unwrap();
+    let policy = policy(); let started = Instant::now(); let deadline = started + Duration::from_millis(600);
+    let error = fail(client.connect_endpoint_until(&endpoint, policy, deadline));
+    assert!(matches!(error, TunnelError::Timeout | TunnelError::Ws(boreas_tunnel::ws::WsError::Timeout)), "{error:?}");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(calls.lock().unwrap()[0].2, deadline);
+    assert_eq!(reached.load(Ordering::SeqCst), 0);
+    first_server.join().unwrap(); second_server.join().unwrap();
+}
+
+#[test]
+fn after_valid_101_http_looking_bytes_never_trigger_a_redirect_or_replay() {
+    let (listener, address) = listener();
+    let server = thread::spawn(move || {
+        let (mut tcp, _) = listener.accept().unwrap(); tcp.set_read_timeout(Some(BUDGET)).unwrap();
+        let request = head(&mut tcp); respond_101(&mut tcp, &request);
+        // A valid upgrade ends HTTP redirect interpretation permanently.
+        let _ = tcp.write_all(b"HTTP/1.1 302 Redirect\r\nLocation: http://attacker.test/\r\n\r\n");
+    });
+    let calls = Arc::new(Mutex::new(Vec::new())); let reached = Arc::new(AtomicUsize::new(0));
+    let client = LinkClient::new_ws(None, Box::new(Sentinel(reached.clone())))
+        .with_endpoint_resolver(Box::new(Resolver { routes: vec![], calls: calls.clone() }));
+    let target = ClientTarget { address, ws_host: "initial.test".into(), tls_server_name: "unused.test".into(), path: "/tunnel".into() };
+    assert_eq!(fail(client.connect(&target, policy(), BUDGET)), TunnelError::Unsupported(REACHED_INNER));
+    assert_eq!(reached.load(Ordering::SeqCst), 1); assert!(calls.lock().unwrap().is_empty()); server.join().unwrap();
+}
+
+#[test]
+fn ws_https_upgrade_without_tls_connector_is_rejected_before_redial() {
+    let (listener, address) = listener();
+    let server = thread::spawn(move || {
+        let (mut tcp, _) = listener.accept().unwrap(); tcp.set_read_timeout(Some(BUDGET)).unwrap(); head(&mut tcp);
+        tcp.write_all(b"HTTP/1.1 302 Redirect\r\nLocation: https://new.test/next\r\n\r\n").unwrap();
+    });
+    let calls = Arc::new(Mutex::new(Vec::new())); let reached = Arc::new(AtomicUsize::new(0));
+    let client = LinkClient::new_ws(None, Box::new(Sentinel(reached.clone())))
+        .with_endpoint_resolver(Box::new(Resolver { routes: vec![], calls: calls.clone() }));
+    let target = ClientTarget { address, ws_host: "initial.test".into(), tls_server_name: "unused.test".into(), path: "/tunnel".into() };
+    assert!(matches!(fail(client.connect(&target, policy(), BUDGET)), TunnelError::Unsupported(_)));
+    assert_eq!(reached.load(Ordering::SeqCst), 0); assert!(calls.lock().unwrap().is_empty()); server.join().unwrap();
+}
+
+#[test]
+fn socket_observer_can_reject_cancelled_redirect_before_second_tls_or_http() {
+    let (first, first_addr) = listener(); let (second, second_addr) = listener();
+    let one = thread::spawn(move || {
+        let (mut tcp, _) = first.accept().unwrap(); tcp.set_read_timeout(Some(BUDGET)).unwrap(); head(&mut tcp);
+        write!(tcp, "HTTP/1.1 307 Redirect\r\nLocation: http://second.test:{}/next\r\n\r\n", second_addr.port()).unwrap();
+    });
+    let two = thread::spawn(move || {
+        let (mut tcp, _) = second.accept().unwrap(); tcp.set_read_timeout(Some(BUDGET)).unwrap();
+        let mut byte = [0]; assert!(!matches!(tcp.read(&mut byte), Ok(n) if n > 0));
+    });
+    let observed = Arc::new(AtomicUsize::new(0)); let count = observed.clone(); let reached = Arc::new(AtomicUsize::new(0));
+    let client = LinkClient::new_ws(None, Box::new(Sentinel(reached.clone())))
+        .with_endpoint_resolver(Box::new(Resolver { routes: vec![("second.test".into(), second_addr)], calls: Arc::default() }))
+        .with_socket_observer(move |_| if count.fetch_add(1, Ordering::SeqCst) > 0 { Err(io::Error::new(io::ErrorKind::ConnectionAborted, "cancelled attempt")) } else { Ok(()) });
+    let endpoint = Endpoint::parse("ws://first.test/tunnel").unwrap().with_overrides(Some(first_addr), None, None).unwrap();
+    assert_eq!(fail(client.connect_endpoint(&endpoint, policy(), BUDGET)), TunnelError::Io(io::ErrorKind::ConnectionAborted));
+    assert_eq!(observed.load(Ordering::SeqCst), 2); assert_eq!(reached.load(Ordering::SeqCst), 0);
+    one.join().unwrap(); two.join().unwrap();
+}
