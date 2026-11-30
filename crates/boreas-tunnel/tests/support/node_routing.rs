@@ -1062,14 +1062,14 @@ fn root_membership_and_scoped_endpoints_require_real_dual_signatures_and_exact_i
     let root_ed=PKey::private_key_from_der(&read(&ca,"root.ed25519.key")).unwrap();let root_ml=PKey::private_key_from_der(&read(&ca,"root.mldsa65.key")).unwrap();
     let pin=NetworkRootPin::provisioned(NET,f.roots.root_ed25519_pub_der.clone(),MldsaParameterSet::Mldsa65,f.roots.root_mldsa65_pub_der.clone()).unwrap();
     let mut directory=directory(&f,now);let identities=members(&f,&mut directory,now);let id=&identities[0];
-    let membership=Membership{net:NET,root:f.policy.root_key_fingerprint(),policy:f.policy.policy_digest(),generation:1,issued:now,expires:now+60_000_000,members:vec![Member{core:1,identity_generation:id.identity_generation(),identity_hash:id.object_hash()}]};
+    let membership=Membership{net:NET,root:f.policy.root_key_fingerprint(),policy:f.policy.policy_digest(),seq:1,issued:now,expires:now+60_000_000,members:vec![Member{core:1,identity_generation:id.identity_generation(),identity_hash:id.object_hash()}]};
     let raw=membership.encode().unwrap();let msg=wire::signature_input(MEMBERSHIP_TYPE,&raw).unwrap();
     let signed=Envelope{kind:MEMBERSHIP_TYPE,tbs:raw.clone(),ed:sign(&root_ed,&msg),pq:sign(&root_ml,&msg)}.encode().unwrap();
     let verified=verify_membership(&signed,&pin,&f.policy,now).unwrap();assert!(verified.permits(1,id.identity_generation(),id.object_hash()));
     let core=f.node(1);let forged=Envelope{kind:MEMBERSHIP_TYPE,tbs:raw,ed:sign(&core.lsa_ed,&msg),pq:sign(&core.lsa_ml,&msg)}.encode().unwrap();assert!(verify_membership(&forged,&pin,&f.policy,now).is_err());
     let authorization=f.roots.authorizations.iter().find(|a|RootAuthorizationCandidate::decode_candidate(&a.raw_candidate).unwrap().purpose==Purpose::CoreOperational&&RootAuthorizationCandidate::decode_candidate(&a.raw_candidate).unwrap().issuer_key_id==b"test-core-1").unwrap();
     let grant=verify_raw(&authorization.raw_candidate,&authorization.ed25519_signature,&authorization.mldsa_signature,&pin,NET,now).unwrap();
-    let endpoints=Endpoints{net:NET,policy:f.policy.policy_digest(),core:1,identity_generation:id.identity_generation(),identity_hash:id.object_hash(),issuer:b"test-core-1".to_vec(),issuer_generation:1,sequence:1,issued:now,expires:now+30_000_000,locators:vec!["direct://127.0.0.1:7443".into()]};
+    let endpoints=Endpoints{net:NET,policy:f.policy.policy_digest(),core:1,identity_generation:id.identity_generation(),identity_hash:id.object_hash(),issuer:b"test-core-1".to_vec(),issuer_generation:1,seq:1,issued:now,expires:now+30_000_000,locators:vec![wire::Locator{url:"direct://127.0.0.1:7443".into(),region:"ap".into(),weight:1,capacity:1000}]};
     let pack=|body:&Endpoints|{let raw=body.encode().unwrap();let msg=wire::signature_input(ENDPOINT_TYPE,&raw).unwrap();Envelope{kind:ENDPOINT_TYPE,tbs:raw,ed:sign(&core.lsa_ed,&msg),pq:sign(&core.lsa_ml,&msg)}.encode().unwrap()};
     let signed=pack(&endpoints);verify_endpoints(&signed,&grant,&verified,&f.policy,now).unwrap();
     let mut wrong=endpoints.clone();wrong.core=2;assert!(verify_endpoints(&pack(&wrong),&grant,&verified,&f.policy,now).is_err());
