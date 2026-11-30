@@ -926,7 +926,7 @@ fn encode_frame_into<'a>(
         return Ok(out);
     }
 
-    let mask: [u8; 4] = csprng::random_array().map_err(|_| WsError::Entropy)?;
+    let mask: [u8; 4] = csprng::random_mask32().map_err(|_| WsError::Entropy)?;
     let masked_header_len = header_len + mask.len();
     header[header_len..masked_header_len].copy_from_slice(&mask);
     let frame_len = masked_header_len + payload.len();
