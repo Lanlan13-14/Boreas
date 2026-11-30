@@ -1568,8 +1568,8 @@ fn help_text() -> String {
      \x20                          start/stop require typing START / STOP exactly\n\
      \x20 boreas confirm hop-only|revoke:<id>|uninstall <phrase>\n\
      \x20                          records the phrase only; never applies it\n\
-     \x20 boreas node serve <config> <listen> <material-dir>\n\
-     \x20 boreas node connect <config> <host:port> <tls-name> <material-dir>\n\
+     \x20 boreas node serve <config> <listen> <material-dir> [--transport direct|cdn-wss]\n\
+     \x20 boreas node connect <config> <host:port> [<cdn-tls-name>] <material-dir> [--transport direct|cdn-wss]\n\
      \x20                          hop process; TLS backend is feature-gated\n\
      \x20 boreas pki init-ca|issue-node|sign-status|verify-bundle ...\n\
      \x20                          offline ML-DSA-65 PKI management (openssl-inner-tls)\n\

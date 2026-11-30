@@ -1,5 +1,7 @@
 # Four-Core Mesh: Traffic Paths, Directory Discovery, and Failover
 
+> **pre10 transport boundary:** The configurations below use **Direct TCP by default**, without outer TLS/WebSocket or required TLS names/credentials. Existing optional `tls_name` values do not enable TLS. Only actual CDN ingress locators may set `transport = "cdn-wss"`; only CDN origin listeners may set `listen_transport = "cdn-wss"`. See [the endpoint field contract](linux-core-mesh-runtime.md#hard-outer-tls-boundary-pre10). PQ hop/E2E authentication, signed membership, revocation and admission remain mandatory.
+
 [简体中文](linux-core-mesh-topology.en.md) · [繁體中文](linux-core-mesh-topology.zh-TW.md) · English
 
 Use this standalone Linux experimental entrypoint when you need an isolated four-Core mesh circuit: `boreas node mesh-run <node.toml> <material-dir> <runtime.toml>`. Do not use the standard Core/Edge `daemon`, `boreas-run`, or offline-signed daemon units. This mode serves only **one pair of permanent Core IPv4 VIP `/32` endpoints**; Source initiates the circuit, and once confirmed both endpoints can send and receive. The `[[routes]]` recipe below supports up to three explicit paths per instance, each traversing three or four distinct Cores. Alternatively, follow the [signed-topology `[routing]` recipe](linux-core-mesh-runtime.md#configure-signed-topology-routing-and-tun) to configure only endpoint pairs and neighbor transports without listing end-to-end paths, supporting direct links or up to two relays; both recipes require the Source slot to be lower than the Destination slot. Default deployment does not modify host DNS or default routing—it performs no arbitrary subnet (such as `/24`) routing, route export or forwarding, Edge, default routing, IPv6, or DNS forwarding.
@@ -73,8 +75,8 @@ Install the required files on **each** host according to this table:
 | `…/material/status.signed`, `local-lsa.signed` | Current status snapshot and that slot's raw signed LSA file |
 | `…/material/core-N.signed` | Public `local.signed` for each slot N in `peers`; three files per host in this example |
 | `…/material/core-N-lsa.signed` | Remote signed LSAs; check [Section 4](#directory) to see whether required |
-| `…/material/outer.pem`, `outer.key` | Local outer server material; required on Core 2, 3, and 4. Place the leaf certificate first in `outer.pem`, followed by intermediate certificates (if any) |
-| `…/material/outer-ca.pem` | On dialers in this example, place the public certificate of the same private outer CA; specifying this replaces platform roots rather than appending. Always verify TLS names and trust chains |
+| `…/material/outer.pem`, `outer.key` | Local outer server material; required only on explicitly configured CDN origin listeners. Place the leaf certificate first in `outer.pem`, followed by intermediate certificates (if any) |
+| `…/material/outer-ca.pem` | On dialers in this example, place the public certificate of the same private outer CA; this appends explicit roots to platform roots, on CDN dials only. Always verify TLS names and trust chains |
 | `/var/lib/boreas-mesh/network-policy.tbs` | `policy-issued/tbs.cbor` |
 | `…/network-policy.ed25519.sig`, `…/network-policy.mldsa65.sig` | `policy-issued/ed25519.sig`, `policy-issued/mldsa65.sig` |
 | `…/network-root.ed25519.der`, `…/network-root.mldsa65.der` | Independently provisioned NetworkRoot pins matching policy outputs `root-ed25519.der` and `root-mldsa65.der` |
@@ -208,7 +210,7 @@ next = "192.0.2.3:18183"
 tls_name = "core3.example.com"
 ```
 
-The directory doesn't discover arbitrary new members. Pre-provision the other three `core-N.signed` identities and the same final roots on every host. TLS clients verify the coordinator's outer name and certificate chain and its signed identity. The coordinator matches the exact inner TLS SPKI to provisioned members; it never learns members or keys from TCP source addresses, DNS, SessionHello, or LSAs. It exchanges validated original signed advertisements, never signs on behalf of a Core or authorizes a business link, and does not elect a replacement coordinator.
+The directory doesn't discover arbitrary new members. Pre-provision the other three `core-N.signed` identities and the same final roots on every host. All clients verify the coordinator's signed identity; explicit CDN clients additionally verify its outer name and certificate chain. The coordinator matches the exact inner TLS SPKI to provisioned members; it never learns members or keys from TCP source addresses, DNS, SessionHello, or LSAs. It exchanges validated original signed advertisements, never signs on behalf of a Core or authorizes a business link, and does not elect a replacement coordinator.
 
 **Cold start: seed a current Core 1 advertisement only on Core 3** as `material/core-1-lsa.signed`, so Core 2, 3, and 4 can learn it before Source starts. Learn the remaining remote LSAs through the directory; no per-peer copying is needed in this recipe. Directory exchange can start before all advertisements arrive, but business listeners and TUN attachment wait until the graph has a usable path. Disk seeds remain verification inputs. On renewal, replace them atomically, or remove an unneeded **seed file** once its replacement head has been persisted. Don't leave expired seeds in place or delete durable state.
 
@@ -229,7 +231,7 @@ peer = 1
 listen = "192.0.2.2:18182"
 ```
 
-Configure both ends and a separate port for each additional link, for example `1→2→3→4`. Give each directory listener its own outer TLS server certificate and configure the dialer with its trust chain. To start downstream first, you can seed all current LSAs. A remote head learned by static synchronization doesn't also need a seed file. Don't depend on a Source process that hasn't started to supply the first signed LSA.
+Configure both ends and a separate port for each additional link, for example `1→2→3→4`. Direct directory links need no TLS material. Only explicitly provisioned CDN origin listeners need outer credentials and CDN dials need their trust chain. To start downstream first, you can seed all current LSAs. A remote head learned by static synchronization doesn't also need a seed file. Don't depend on a Source process that hasn't started to supply the first signed LSA.
 
 **C. Manual seeds only (no directory section).** For initial deployment install the `core-N-lsa.signed` files for all peers on each node, then start in order. There's no cross-hop synchronization, but an authenticated direct business neighbor can still send a newer advertisement. Builds with durable CoreLSA support can reuse valid persisted heads after restart; do not assume that on older builds without this feature.
 

@@ -4,8 +4,8 @@
 #   2. Two isolated Linux network namespaces (`boreas-core-ns`, `boreas-edge-ns`)
 #      connected by a veth pair (`192.0.2.1/24` <-> `192.0.2.2/24`)
 #   3. Real `/dev/net/tun` interfaces (`btun0`, `10.20.1.1/32` <-> `10.20.1.2/32`)
-#   4. Real `boreas daemon serve` + `boreas daemon connect`: outer TLS 1.3 +
-#      WSS by default, or direct TCP when BOREAS_NETNS_TRANSPORT=direct, then
+#   4. Real `boreas daemon serve` + `boreas daemon connect`: Direct TCP by
+#      default, or explicitly classified CDN WSS with BOREAS_NETNS_TRANSPORT=cdn-wss, then
 #      authenticated PQ-WG hop and E2E circuits + `PacketPath`
 #      (the candidate's PQ-WG protocol is not inner TLS/mTLS).
 #   5. Real kernel ICMP latency and an 8 MiB integrity/throughput probe across
