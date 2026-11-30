@@ -172,8 +172,27 @@ WS-to-WSS upgrade. A full redirected WSS -> PQ hop -> E2E confirmation test
 transfers an exact multi-frame business payload once; redirectors receive no
 inner or business bytes.
 
+Production-caller evidence is in the existing explicitly dispatched
+`transport-boundary.yml` workflow. Run
+[46454381762](https://github.com/Lanlan13-14/Boreas/actions/runs/46454381762)
+on commit `666767c78a8f59757f7d0fcfec62b8327c71e68d` passed workspace/default
+and backend all-target clippy, all unit/integration tests, the three new real
+MeshProbe redirect cases, and the two real standby cases. Privileged namespace
+steps passed ordinary Direct/CDN data, redirected single-lane daemon data,
+redirected two-lane multi-active loss/replacement with surviving business,
+and private-DNS redirected UDP/TCP plus pin-withdrawal interruption during the
+second real ClientHello (no backup selection). These fixtures use actual signed
+PKI, PQ hop and E2E authorization; the Python fixture is only a TLS redirect
+front door/byte bridge, not a substitute for those protocols.
+
+The existing `ws-redirect.yml` security run
+[46451612314](https://github.com/Lanlan13-14/Boreas/actions/runs/46451612314)
+on `63f066f83b6a72fd87827ca6c048d0334a1ceb26` passed its 12 real TLS/WS
+security integrations and default/backend runtime suites. This is protocol,
+owned-socket cancellation and namespace integrity evidence, **not** passage of
+the separate >=500 Mbps production performance gate.
+
 Local Boreas compilation/execution is intentionally prohibited for this work;
-run Rust tests and clippy only in GitHub Actions. Commands in the existing
-`ci.yml` and `rust-tls.yml` cover these additions without new dependencies or a
-Cargo.lock change. This is loopback protocol/security evidence, not a claim of
-production CDN availability or completion of later milestones.
+Rust tests, clippy and formatting run only in GitHub Actions. No dependency or
+Cargo.lock change is needed. This is not a claim of production CDN availability
+or completion of later milestones.
