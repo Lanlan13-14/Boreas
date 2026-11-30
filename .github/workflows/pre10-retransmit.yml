@@ -1,7 +1,7 @@
 name: 'Pre10 / TUN retransmit diagnosis'
 on:
   push:
-    branches: ['fix/pre10-data-plane']
+    branches: ['fix/pre10-emergency']
     paths: ['.github/workflows/pre10-retransmit.yml', 'tools/release/netns_retransmit*']
   workflow_dispatch:
     inputs:
