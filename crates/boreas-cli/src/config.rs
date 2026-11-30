@@ -23,6 +23,7 @@
 //! supplied by the caller — never by a schema-level ban — so the check follows
 //! the actual integration state of the runtime.
 
+pub mod v3;
 use boreas_pki::OverlayPrefix;
 use serde::Deserialize;
 use std::fmt;
