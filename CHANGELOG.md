@@ -7,13 +7,13 @@
 * Default to explicit Direct TCP without outer TLS. CDN origin ingress and CDN-facing WSS egress are classified explicitly as endpoints; mesh probes, signed-topology synchronization and routed business use the same boundary. Hop and E2E continue using the existing authenticated TLS-less PQ-WG protocol.
 * Follow only handshake-time HTTP 301/302/307/308 WS redirects with bounded hops/loop detection, relative and absolute Location handling, new TCP/SNI/certificate/Host identities, and no WSS downgrade or business replay. Production readiness and live cancellation follow the final owned socket, not an earlier descriptor.
 * Do not discard an authenticated mesh packet when the TUN write returns EAGAIN. Retain the exact packet, recheck live authority before each retry, wait for writability under the original deadline, and reject short packet writes.
-* Add TUN failure classification and checksum/offload invariants. Reproduce local host→TUN ring overflow separately from network RTOs; track paired scheduling experiments in `docs/engineering/pre10-validation.md`. This candidate is not a claim that all loss has already been repaired.
+* Drain the host TUN fairly even when inbound plaintext frames are already complete. The real default-ring regression records old-predicate 33 drops versus repaired-predicate zero without changing `txqueuelen`. Delayed overload stress still has residual loss; do not interpret this local fix as a zero-retransmission guarantee. Detailed positive and negative experiments are retained in `docs/engineering/pre10-validation.md`.
 
 ### Steady-state implementation
 
 * Reuse independent AES-256-GCM contexts per stream direction, including authenticated update records, retaining nonce reservation, short-write ciphertext continuation and bad-tag failure semantics.
 * Fetch WS masking entropy in dedicated thread-local batches, invalidate after fork, fail closed on entropy failure, and leave unrelated random callers unbuffered.
-* Add real-daemon syscall profiling before changing poll scheduling. Jumbo MTU, receiver GRO and toolchain experiments remain opt-in research, not defaults.
+* Attempt one already-nonblocking queued inbound progress step without a duplicate readiness poll; preserve bounded fairness and idle/deadline waits. Paired syscall profiles show fewer polls, not a claimed speedup. Jumbo MTU, receiver GRO and toolchain experiments remain research, not defaults.
 
 ### Validation and compatibility
 
