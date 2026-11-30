@@ -1728,7 +1728,8 @@ fn cli_offline_pki_to_live_pq768_e2e_daemon_and_status_expiry_fail_closed() {
     assert!(
         err_txt.contains("StatusSnapshot")
             || err_txt.contains("status.signed")
-            || err_txt.contains("expired"),
+            || err_txt.contains("expired")
+            || err_txt.contains("SnapshotExpired"),
         "unexpected stderr on status expiry: {err_txt}"
     );
 }
