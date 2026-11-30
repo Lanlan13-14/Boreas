@@ -31,8 +31,8 @@ jobs:
       BOREAS_OPENSSL_BIN: ${{ github.workspace }}/.ws-redirect-openssl/bin/openssl
       BOREAS_REQUIRE_TLS_TESTS: '1'
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable snapshot
         with:
           components: rustfmt, clippy
       - name: Install reviewed OpenSSL build prerequisites
