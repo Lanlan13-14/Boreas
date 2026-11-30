@@ -53,6 +53,7 @@ pub mod dns_replica;
 pub mod dns_runtime;
 pub mod e2e;
 pub mod error;
+pub mod endpoint;
 pub mod failover;
 pub mod h2credit;
 pub mod hedge;
@@ -84,6 +85,7 @@ pub mod ws;
 #[cfg(feature = "openssl-inner-tls")]
 pub mod openssl_inner_tls;
 
+pub use endpoint::{Endpoint, EndpointTransport, Ingress};
 pub use error::{CircuitReject, SessionReject, TunnelError};
 #[cfg(feature = "openssl-inner-tls")]
 pub use openssl_inner_tls::{

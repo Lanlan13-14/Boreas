@@ -45,7 +45,7 @@ pub fn run_daemon_command(args: &[String]) -> Result<(), String> {
 
 pub fn daemon_usage() -> &'static str {
     "Usage:
-  Outer transport: --transport <wss|direct> (default: wss on both ends). WSS uses OpenSSL default roots plus optional outer-ca.pem; direct has no outer TLS/WebSocket. No automatic downgrade.
+  Outer transport: --transport <direct|cdn-wss> (default: direct; cdn-wss explicitly provisions CDN ingress/origin). CDN WSS uses OpenSSL default roots plus optional outer-ca.pem; direct has no outer TLS/WebSocket. No automatic downgrade.
   boreas daemon serve --config <FILE> --material-dir <DIR> --listen <IP:PORT> --status-state-file <ABS> --status-state-owner-uid <UID> --network-policy-tbs <FILE> --network-policy-ed25519-signature <FILE> --network-policy-mldsa65-signature <FILE> --network-root-ed25519-der <FILE> --network-root-mldsa65-der <FILE> --network-policy-state-file <ABS> --network-policy-state-owner-uid <UID> [--ws-path </tunnel>] [--ws-keepalive-seconds <1..86400>]  [--tun-name <NAME>] [--mtu <1280..1400>] [--max-packets <N>] [--max-seconds <N>] [--tun-tcpv4-gso | --virtual-tun]
   boreas daemon connect --config <FILE> --material-dir <DIR> --status-state-file <ABS> --status-state-owner-uid <UID> --network-policy-tbs <FILE> --network-policy-ed25519-signature <FILE> --network-policy-mldsa65-signature <FILE> --network-root-ed25519-der <FILE> --network-root-mldsa65-der <FILE> --network-policy-state-file <ABS> --network-policy-state-owner-uid <UID> [--connect <IP:PORT>] [--tls-name <DNS>] [--ws-host <HOST:PORT>] [--ws-path </tunnel>] [--ws-keepalive-seconds <1..86400>]  [--tun-name <NAME>] [--mtu <1280..1400>] [--max-packets <N>] [--max-seconds <N>] [--tun-tcpv4-gso | --virtual-tun]
   Direct IPv4 pool cutover (both roles): --pool-cutover <APPROVAL> --pool-cutover-action <check|commit|resume>.
@@ -2136,7 +2136,11 @@ mod linux_daemon {
             }
         }
 
-        let transport = transport.unwrap_or(OuterTransport::Wss);
+        let transport = transport.unwrap_or(OuterTransport::Direct);
+        if mode == Mode::Connect && transport == OuterTransport::Wss
+            && !tls_name.as_deref().is_some_and(crate::node::valid_tls_name) {
+            return Err("daemon: CDN WSS requires an explicit --tls-name".into());
+        }
         let ws_keepalive=ws_keepalive.unwrap_or_default();
         let plan = match (pool_approval, pool_action) {
             (None, None) => None,
@@ -2153,8 +2157,8 @@ mod linux_daemon {
             }
             let endpoint = match (mode, listen_spec.as_deref(), connect_spec.as_deref()) {
                 (Mode::Serve, Some(addr), None) => addr,
-                (Mode::Connect, None, Some(addr)) if tls_name.as_deref().is_some_and(|s| !s.is_empty()) => addr,
-                _ => return Err("daemon: pool cutover requires explicit Core --listen or Edge --connect and --tls-name".into()),
+                (Mode::Connect, None, Some(addr)) => addr,
+                _ => return Err("daemon: pool cutover requires explicit Core --listen or Edge --connect".into()),
             };
             let addr = endpoint.parse::<std::net::SocketAddrV4>()
                 .map_err(|_| "daemon: pool cutover endpoint must be a literal IPv4 address and port")?;
@@ -2188,7 +2192,7 @@ mod linux_daemon {
             return Err("daemon: --private-dns-only requires pinned DNS and a standalone real TUN without GSO or multi-active lanes".into());
         }
         if dns_only && mode == Mode::Connect
-            && (connect_spec.is_none() || tls_name.is_none() || dns_backup.is_none()
+            && (connect_spec.is_none() || (transport == OuterTransport::Wss && tls_name.is_none()) || dns_backup.is_none()
                 || dns_backup_identity.is_none())
         {
             return Err("daemon: DNS replica selection requires explicit primary, TLS name, backup endpoint and signed backup identity".into());
@@ -2391,7 +2395,7 @@ mod linux_daemon {
                 connect_spec.as_deref().ok_or("daemon: missing DNS primary")?,
                 backup,
                 backup_identity,
-                tls_name.as_deref().ok_or("daemon: missing DNS TLS name")?,
+                tls_name.as_deref().unwrap_or_default(),
                 ws_host.as_deref(),
                 &ws_path,
                 &mut status_trust,

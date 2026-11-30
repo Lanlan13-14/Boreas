@@ -589,10 +589,10 @@ fn wss_without_imported_ca_uses_default_roots_and_rejects_bad_names() {
         let edge_cfg = pair.root.0.join("edge.toml");
         write_config(&core_cfg, "core", 1, 1, &pair.core_mat, &core_state, &listen);
         write_config(&edge_cfg, "edge", 2, 2, &pair.edge_mat, &edge_state, &listen);
-        let mut core = spawn_serve_with_transport(&core_cfg, &pair.core_mat, &core_state, &listen, "4", "wss");
+        let mut core = spawn_serve_with_transport(&core_cfg, &pair.core_mat, &core_state, &listen, "4", "cdn-wss");
         assert!(wait_for_status(&core_state.join("control.sock"), "\"status_fresh\":true", Duration::from_secs(10)));
         thread::sleep(Duration::from_millis(200));
-        let edge = spawn_connect_with_roots(&edge_cfg, &pair.edge_mat, &edge_state, name, "2", "wss", Some(&roots));
+        let edge = spawn_connect_with_roots(&edge_cfg, &pair.edge_mat, &edge_state, name, "2", "cdn-wss", Some(&roots));
         let connected = wait_for_status(&edge_state.join("control.sock"), "\"daemon_connected\":true", Duration::from_secs(5));
         assert_eq!(connected, expected, "trusted={trusted}, name={name}");
         let output = edge.wait_with_output().unwrap();
@@ -649,7 +649,7 @@ fn real_wss_scanners_custom_path_and_idle_keepalive() {
             let mut command = Command::new(bin());
             command.args([
                 "daemon", mode,
-                "--transport", "wss",
+                "--transport", "cdn-wss",
                 "--config", config.to_str().unwrap(),
                 "--material-dir", material.to_str().unwrap(),
                 "--status-state-file", state.join("status.state").to_str().unwrap(),
@@ -805,7 +805,7 @@ fn same_core_standby_path_takes_over_after_the_primary_ingress_dies() {
 
 #[test]
 fn private_ca_wss_standby_path_takes_over_after_primary_dies() {
-    exercise_standby("wss");
+    exercise_standby("cdn-wss");
 }
 
 fn exercise_standby(transport: &str) {

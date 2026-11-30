@@ -26,9 +26,12 @@ pub use mesh_probe::SYNTAX as MESH_PROBE_SYNTAX;
 mod mesh_runtime;
 pub use mesh_runtime::SYNTAX as MESH_RUNTIME_SYNTAX;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize)]
 pub(crate) enum OuterTransport {
+    #[serde(rename = "cdn-wss")]
     Wss,
+    #[default]
+    #[serde(rename = "direct")]
     Direct,
 }
 
@@ -47,9 +50,10 @@ impl OuterTransport {
 
     pub(crate) fn parse(value: &str) -> Result<Self, String> {
         match value {
-            "wss" => Ok(Self::Wss),
+            "cdn-wss" => Ok(Self::Wss),
+            "wss" => Err("bare wss is not a transport class; explicitly provision CDN ingress/origin with --transport cdn-wss".into()),
             "direct" => Ok(Self::Direct),
-            _ => Err("--transport must be `wss` or `direct`".into()),
+            _ => Err("--transport must be `cdn-wss` or `direct`".into()),
         }
     }
 }
@@ -127,6 +131,13 @@ pub fn run(args: &[String]) -> (u8, String, String) {
                 Err(message) => (2, String::new(), message),
             }
         }
+        Some("connect") if args.len() == 4 || (args.len() == 6 && args[4] == "--transport") => {
+            match node_transport(&args[4..]) {
+                Ok(OuterTransport::Direct) => connect(&args[1], &args[2], "", &args[3], OuterTransport::Direct),
+                Ok(OuterTransport::Wss) => (2, String::new(), "CDN WSS requires an explicit TLS name".into()),
+                Err(message) => (2, String::new(), message),
+            }
+        }
         Some("connect") if args.len() == 5 || args.len() == 7 => {
             match node_transport(&args[5..]) {
                 Ok(mode) => connect(&args[1], &args[2], &args[3], &args[4], mode),
@@ -136,12 +147,12 @@ pub fn run(args: &[String]) -> (u8, String, String) {
         Some("serve") => (
             2,
             String::new(),
-            "error: node serve <config> <listen> <material-dir> [--transport wss|direct]".into(),
+            "error: node serve <config> <listen> <material-dir> [--transport cdn-wss|direct]".into(),
         ),
         Some("connect") => (
             2,
             String::new(),
-            "error: node connect <config> <host:port> <tls-name> <material-dir> [--transport wss|direct]".into(),
+            "error: node connect <config> <host:port> [<cdn-tls-name>] <material-dir> [--transport cdn-wss|direct]".into(),
         ),
         Some(command) => (
             2,
@@ -158,9 +169,9 @@ pub fn run(args: &[String]) -> (u8, String, String) {
 
 fn node_transport(args: &[String]) -> Result<OuterTransport, String> {
     match args {
-        [] => Ok(OuterTransport::Wss),
+        [] => Ok(OuterTransport::Direct),
         [flag, value] if flag == "--transport" => OuterTransport::parse(value),
-        _ => Err("error: expected --transport wss|direct".into()),
+        _ => Err("error: expected --transport cdn-wss|direct".into()),
     }
 }
 
@@ -296,7 +307,7 @@ fn connect(
     material_dir: &str,
     transport: OuterTransport,
 ) -> (u8, String, String) {
-    if !valid_tls_name(tls_name) {
+    if transport == OuterTransport::Wss && !valid_tls_name(tls_name) {
         return (
             2,
             String::new(),
@@ -625,9 +636,9 @@ mod tests {
     #[test]
     fn transport_is_explicit_or_secure_by_default() {
         use super::{node_transport, OuterTransport};
-        assert_eq!(node_transport(&[]).unwrap(), OuterTransport::Wss);
+        assert_eq!(node_transport(&[]).unwrap(), OuterTransport::Direct);
         assert_eq!(node_transport(&["--transport".into(), "direct".into()]).unwrap(), OuterTransport::Direct);
-        assert_eq!(node_transport(&["--transport".into(), "wss".into()]).unwrap(), OuterTransport::Wss);
+        assert_eq!(node_transport(&["--transport".into(), "cdn-wss".into()]).unwrap(), OuterTransport::Wss);
         assert!(node_transport(&["--transport".into(), "auto".into()]).is_err());
         assert!(node_transport(&["--transport".into()]).is_err());
     }

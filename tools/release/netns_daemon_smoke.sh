@@ -29,10 +29,10 @@ BIN="${1:?usage: netns_daemon_smoke.sh <path-to-boreas-binary>}"
 BIN="$(realpath "$BIN")"
 PERF_SCRIPT="$(realpath "$(dirname "${BASH_SOURCE[0]}")/netns_overlay_perf.py")"
 # Transport is explicit on both daemons; credential presence never selects it.
-TRANSPORT="${BOREAS_NETNS_TRANSPORT:-wss}"
+TRANSPORT="${BOREAS_NETNS_TRANSPORT:-direct}"
 case "$TRANSPORT" in
-  wss|direct) ;;
-  *) echo 'ERROR: BOREAS_NETNS_TRANSPORT must be wss or direct' >&2; exit 1 ;;
+  cdn-wss|direct) ;;
+  *) echo 'ERROR: BOREAS_NETNS_TRANSPORT must be cdn-wss or direct' >&2; exit 1 ;;
 esac
 TUN_MTU="${BOREAS_TUN_MTU:-1360}"
 TUN_GSO_ARGS=()
@@ -83,7 +83,7 @@ esac
 if [[ "$PUBLIC_DNS" != 0 && "$DNS_REPLICAS" != 0 ]]; then
   echo "ERROR: public forwarding and DNS replicas are separate fixtures" >&2; exit 1
 fi
-if [[ "$DNS_REPLICAS" != 0 && "$TRANSPORT" != wss ]]; then
+if [[ "$DNS_REPLICAS" != 0 && "$TRANSPORT" != cdn-wss ]]; then
   echo 'ERROR: DNS replica security cases require WSS and its outer TLS credentials' >&2; exit 1
 fi
 if [[ "$ACTIVE_LANES" != 0 && ( "$PRIVATE_DNS" != 0 || ${#TUN_GSO_ARGS[@]} != 0 ||

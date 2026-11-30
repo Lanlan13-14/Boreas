@@ -41,13 +41,13 @@ run() {
     BOREAS_PEER_VIP=10.20.1.2 "$@" sh "$T/run"
 }
 run BOREAS_ROLE=core BOREAS_LISTEN=0.0.0.0:8443
-[ "$(tail -n 6 "$T/daemonlog" | head -n 2)" = "$(printf '%s\n' --transport wss)" ]
+[ "$(rg -A1 -- "^--transport$" "$T/daemonlog")" = "$(printf '%s\n' --transport direct)" ]
 run BOREAS_ROLE=core BOREAS_LISTEN=0.0.0.0:8443 BOREAS_TRANSPORT=direct
-[ "$(tail -n 6 "$T/daemonlog" | head -n 2)" = "$(printf '%s\n' --transport direct)" ]
-run BOREAS_ROLE=edge BOREAS_CONNECT=192.0.2.1:8443 BOREAS_TLS_NAME=example.test BOREAS_WS_HOST=example.test:8443 BOREAS_TRANSPORT=wss
-[ "$(tail -n 6 "$T/daemonlog" | head -n 2)" = "$(printf '%s\n' --transport wss)" ]
-run BOREAS_ROLE=edge BOREAS_CONNECT=192.0.2.1:8443 BOREAS_TLS_NAME=example.test BOREAS_TRANSPORT=direct
-[ "$(tail -n 6 "$T/daemonlog" | head -n 2)" = "$(printf '%s\n' --transport direct)" ]
+[ "$(rg -A1 -- "^--transport$" "$T/daemonlog")" = "$(printf '%s\n' --transport direct)" ]
+run BOREAS_ROLE=edge BOREAS_CONNECT=192.0.2.1:8443 BOREAS_TLS_NAME=example.test BOREAS_WS_HOST=example.test:8443 BOREAS_TRANSPORT=cdn-wss
+[ "$(rg -A1 -- "^--transport$" "$T/daemonlog")" = "$(printf '%s\n' --transport cdn-wss)" ]
+run BOREAS_ROLE=edge BOREAS_CONNECT=192.0.2.1:8443 BOREAS_TRANSPORT=direct
+[ "$(rg -A1 -- "^--transport$" "$T/daemonlog")" = "$(printf '%s\n' --transport direct)" ]
 if run BOREAS_ROLE=core BOREAS_LISTEN=0.0.0.0:8443 BOREAS_TRANSPORT=auto; then
   echo 'invalid mode accepted' >&2; exit 1
 fi
@@ -66,4 +66,10 @@ for value in 'not/a/path' '/bad path' '/#fragment' '/back\slash'; do
   fi
   [ ! -e "$T/daemonlog" ] && [ ! -e "$T/iplog" ]
 done
+if run BOREAS_ROLE=edge BOREAS_CONNECT=192.0.2.1:8443 BOREAS_TRANSPORT=cdn-wss; then
+  echo 'CDN without TLS name accepted' >&2; exit 1
+fi
+if run BOREAS_ROLE=core BOREAS_LISTEN=0.0.0.0:8443 BOREAS_TRANSPORT=wss; then
+  echo 'unclassified WSS accepted' >&2; exit 1
+fi
 printf '%s\n' 'wrapper transport routing tests passed (fake daemon and ip only)'
