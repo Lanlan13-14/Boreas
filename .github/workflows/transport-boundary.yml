@@ -75,9 +75,15 @@ jobs:
       - name: Real Direct and CDN classified namespace transports
         run: |
           cargo build --locked -p boreas-cli --features openssl-inner-tls
+          sudo modprobe tun || true
           for transport in direct cdn-wss; do
             sudo --preserve-env=BOREAS_OPENSSL_BIN,OPENSSL_CONF,OPENSSL_DIR,OPENSSL_STATIC,BOREAS_REQUIRE_TLS_TESTS env BOREAS_NETNS_TRANSPORT="$transport" bash tools/release/netns_daemon_smoke.sh target/debug/boreas
           done
+      - name: Real Direct multi-Core mesh with no outer TLS materials
+        run: |
+          cargo test --locked -p boreas-cli --features openssl-inner-tls --test mesh_run_netns --no-run --message-format=json > a3-mesh-build.jsonl
+          test_binary=$(python3 -c 'import json; print(next(x["executable"] for x in map(json.loads, open("a3-mesh-build.jsonl")) if x.get("reason")=="compiler-artifact" and x["target"]["name"]=="mesh_run_netns" and x.get("executable")))')
+          sudo -E env BOREAS_MESH_TEST_BIN="$PWD/target/debug/boreas" "$test_binary" --ignored --nocapture --test-threads=1
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
