@@ -33,7 +33,7 @@ replica_status() {
 }
 
 replica_listener() {
-  [[ -n "$(ip netns exec "$1" ss -Hln 'sport = :8443')" ]]
+  [[ -n "$(ip netns exec "$1" ss -Hln "sport = :${REPLICA_LISTEN_PORT:-8443}")" ]]
 }
 
 replica_start_core() {
@@ -45,7 +45,7 @@ replica_start_core() {
     --network-policy-mldsa65-signature "$state/mldsa65.sig" --network-root-ed25519-der "$state/root-ed25519.der" \
     --network-root-mldsa65-der "$state/root-mldsa65.der" --network-policy-state-file "$state/network-policy.state" \
     --network-policy-state-owner-uid "$STATE_OWNER_UID" --private-dns-only --private-dns-dir "$objects" \
-    --private-dns-pin "$pin" --listen "$address:8443" --tun-name btun0 --mtu 1280 --max-seconds "$budget" \
+    --private-dns-pin "$pin" --listen "$address:${REPLICA_LISTEN_PORT:-8443}" --tun-name btun0 --mtu 1280 --max-seconds "$budget" \
     >"$WORK/$tag.out" 2>"$WORK/$tag.err" &
   NODE_PID=$!
   replica_wait "$NODE_PID" replica_listener "$ns"
@@ -59,7 +59,7 @@ replica_start_edge() {
   run_node "$EDGE_NS" "$BIN" daemon connect --transport cdn-wss --config "$WORK/edge.toml" --material-dir "$EDGE_MAT" \
     --status-state-file "$EDGE_STATE/status.state" --status-state-owner-uid "$STATE_OWNER_UID" \
     "${EDGE_POLICY_ARGS[@]}" --private-dns-only --private-dns-dir "$objects" --private-dns-pin "$pin" \
-    --connect 192.0.2.1:8443 --tls-name "$tls" --ws-host wss.boreas.test:8443 \
+    --connect 192.0.2.1:8443 --ws-path "${REPLICA_WS_PATH:-/tunnel}" --tls-name "$tls" --ws-host wss.boreas.test:8443 \
     --private-dns-backup 198.51.100.1:8443 --private-dns-backup-identity "$BACKUP_MAT/local.signed" \
     --tun-name btun0 --mtu 1280 --max-seconds 40 >"$WORK/$tag.out" 2>"$WORK/$tag.err" &
   EDGE_PID=$!
@@ -169,6 +169,46 @@ EOF
   ip -n "$replica_ns" link set "$core_veth" up
   ip -n "$EDGE_NS" addr add 198.51.100.2/24 dev "$edge_veth"
   ip -n "$EDGE_NS" link set "$edge_veth" up
+
+  if [[ "${BOREAS_NETNS_DNS_REDIRECT:-0}" == 1 ]]; then
+    local redirect_pid
+    REPLICA_LISTEN_PORT=9443
+    REPLICA_WS_PATH=/redirect
+    replica_start_core "$CORE_NS" core-redirect core 192.0.2.1 10.20.1.1 65 \
+      "$REPLICA_OBJECTS" "$WORK/replica-core.pin"
+    primary_pid=$NODE_PID
+    ip netns exec "$CORE_NS" python3 "$(dirname "$PERF_SCRIPT")/netns_ws_redirect_fixture.py" \
+      --address 192.0.2.1 --material "$CORE_MAT" --ready "$WORK/dns-redirect.ready" \
+      --log "$WORK/dns-redirect.log" &
+    redirect_pid=$!
+    replica_wait "$redirect_pid" test -f "$WORK/dns-redirect.ready"
+    replica_start_edge edge-redirect wss.boreas.test "$REPLICA_OBJECTS" "$WORK/replica-edge.pin"
+    replica_wait "$EDGE_PID" replica_status "$EDGE_STATE" primary 1 0
+    replica_edge_routes
+    replica_query replica-udp
+    replica_query replica-tcp
+    replica_kill "$EDGE_PID"
+    wait "$primary_pid" 2>/dev/null || true
+    replica_kill "$redirect_pid"
+    python3 -c 'import pathlib,sys; x=pathlib.Path(sys.argv[1]).read_text().splitlines(); assert x.count("redirect")==1 and x.count("forward")==1' "$WORK/dns-redirect.log"
+    echo 'dns_replica_redirect=real-pq-e2e-final-socket-udp-tcp-passed'
+
+    # No backend/stub: after a real 307 the second ClientHello blocks. Removing
+    # the actual authorization pin must promptly shut down that new socket.
+    ip netns exec "$CORE_NS" python3 "$(dirname "$PERF_SCRIPT")/netns_ws_redirect_fixture.py" \
+      --address 192.0.2.1 --material "$CORE_MAT" --ready "$WORK/dns-cancel.ready" \
+      --log "$WORK/dns-cancel.log" --stall-second-tls &
+    redirect_pid=$!
+    replica_wait "$redirect_pid" test -f "$WORK/dns-cancel.ready"
+    replica_start_edge edge-cancel wss.boreas.test "$REPLICA_OBJECTS" "$WORK/replica-edge.pin"
+    replica_wait "$EDGE_PID" rg -q '^second-tls-started$' "$WORK/dns-cancel.log"
+    mv -- "$WORK/replica-edge.pin" "$WORK/removed-edge.pin"
+    replica_expect_failure "$EDGE_PID" edge-cancel 'private DNS'
+    replica_wait "$redirect_pid" rg -q '^second-tls-cancelled$' "$WORK/dns-cancel.log"
+    replica_kill "$redirect_pid"
+    echo 'dns_replica_redirect_cancel=live-pin-withdrawal-stopped-second-tls-no-backup'
+    return 0
+  fi
 
   # Cold failover: no listener on primary, a distinct signed Core on backup.
   # Reject the same backup under a valid object set which grants only primary.
