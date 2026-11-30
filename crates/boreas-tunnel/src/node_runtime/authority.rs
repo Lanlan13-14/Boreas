@@ -73,7 +73,9 @@ impl AuthorityService {
         if self.failed{return Err(AuthorityError::State);}
         control_wire::write_objects(&mut io::sink(),Operation::Directory,objects)?;
         for object in objects {typed(object)?;}
-        let utc=self.status.observe_trusted_utc(utc).map_err(|_|AuthorityError::Status)?;
+        let utc=match self.status.observe_trusted_utc(utc) {
+            Ok(utc)=>utc,Err(_)=>{self.identities.clear();return Err(AuthorityError::Status);}
+        };
         let mut accepted=0;
         let result=(||{
             // Independently signed denials/status are committed before any
@@ -117,21 +119,28 @@ impl AuthorityService {
     /// Bounded anti-entropy rotation, not a whole-directory dump. A peer needs
     /// multiple independent transactions for a large directory. Every original
     /// is rechecked by the recipient; this is only an evidence export.
-    pub fn next_page(&mut self)->Result<Vec<RawObject>,AuthorityError>{
+    pub fn next_page(&mut self,utc:u64)->Result<Vec<RawObject>,AuthorityError>{
         if self.failed{return Err(AuthorityError::State);}
-        let snapshot=self.directory.snapshot();
-        let mut out=self.status.relayable_snapshot_original().map(|raw|vec![RawObject{kind:ObjectKind::Status,bytes:raw.to_vec()}]).unwrap_or_default();
-        let mut total=out.iter().map(|o|o.bytes.len()).sum::<usize>();
-        if snapshot.active.is_empty(){self.cursor=0;return Ok(out);}
-        self.cursor%=snapshot.active.len();let mut exported=0;
-        for index in 0..snapshot.active.len().min(control_wire::MAX_OBJECTS_PER_EXCHANGE-out.len()){
-            let record=&snapshot.active[(self.cursor+index)%snapshot.active.len()];
-            if total+record.payload.len()>control_wire::MAX_EXCHANGE_BYTES{break;}
-            total+=record.payload.len();let kind=match record.kind{
-                DirectoryObjectKind::NodeIdentity=>ObjectKind::Identity,DirectoryObjectKind::CoreLsa=>ObjectKind::Lsa,DirectoryObjectKind::AttachmentLease=>ObjectKind::Attachment,
-            };out.push(RawObject{kind,bytes:record.payload.clone()});exported+=1;
+        let mut candidates=self.status.relayable_snapshot_original().map(|raw|vec![RawObject{kind:ObjectKind::Status,bytes:raw.to_vec()}]).unwrap_or_default();
+        for (kind,class) in [(ObjectKind::IdentityRevocation,RevocationClass::Identity),(ObjectKind::CoreRevocation,RevocationClass::Core)] {
+            let records=if class==RevocationClass::Identity {self.status.relayable_identity_revocations(utc)}else{self.status.relayable_scoped_revocations(class,utc)};
+            let records=records.map_err(|_|{self.identities.clear();AuthorityError::Status})?;
+            candidates.extend(records.into_iter().map(|raw|RawObject{kind,bytes:raw.to_vec()}));
         }
-        if exported==0{return Err(AuthorityError::Capacity);}
-        self.cursor=(self.cursor+exported)%snapshot.active.len();Ok(out)
+        for record in self.directory.snapshot().active {
+            let kind=match record.kind {DirectoryObjectKind::NodeIdentity=>ObjectKind::Identity,DirectoryObjectKind::CoreLsa=>ObjectKind::Lsa,DirectoryObjectKind::AttachmentLease=>ObjectKind::Attachment};
+            candidates.push(RawObject{kind,bytes:record.payload});
+        }
+        if candidates.is_empty(){self.cursor=0;return Ok(Vec::new());}
+        self.cursor%=candidates.len();let mut out=Vec::new();let mut total=0;
+        for index in 0..candidates.len().min(control_wire::MAX_OBJECTS_PER_EXCHANGE){
+            let object=&candidates[(self.cursor+index)%candidates.len()];
+            if total+object.bytes.len()>control_wire::MAX_EXCHANGE_BYTES{break;}
+            total+=object.bytes.len();out.push(object.clone());
+        }
+        if out.is_empty(){return Err(AuthorityError::Capacity);}
+        self.cursor=(self.cursor+out.len())%candidates.len();Ok(out)
     }
 }
+
+impl Drop for AuthorityService {fn drop(&mut self){self.identities.clear();}}

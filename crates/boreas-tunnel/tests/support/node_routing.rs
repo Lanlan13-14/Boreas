@@ -473,7 +473,7 @@ fn durable_control_authority_reverifies_originals_on_restart_and_applies_denial_
     let wrong=RawObject{kind:ObjectKind::Identity,bytes:f.node(2).lsa.clone()};
     assert!(service.ingest(&[wrong],now,Instant::now()).is_err());
     assert!(live.capture(peer).is_some(),"bad type cannot alter the existing signed slot");
-    let before=service.directory().snapshot();let exported=service.next_page().unwrap();
+    let before=service.directory().snapshot();let exported=service.next_page(now).unwrap();
     assert!(exported.iter().any(|o|o.kind==ObjectKind::Status));assert_eq!(exported.len(),9);
     drop(service);
     let trust=mesh_trust(&f.roots,&f.policy,now).unwrap().0;
@@ -513,7 +513,7 @@ fn authenticated_control_service_commits_remote_originals_before_reply_and_reloa
     use boreas_tunnel::{Endpoint,LinkClient,LinkServer,PqWgInnerAcceptor,PqWgInnerConnector,
         resource::{Admission,Limits},session::SessionPolicy,node_runtime::{authority::AuthorityService,
         control,control_service,control_wire::{Operation,ObjectKind,RawObject},ingress::{IngressOwner,ListenerConfig}}};
-    use std::{os::unix::fs::MetadataExt,sync::{Arc,Mutex}};
+    use std::{net::TcpStream,os::unix::fs::MetadataExt,sync::{Arc,Mutex}};
     let f=Fixture::new();let now=utc_now().unwrap();let uid=std::fs::metadata(&f._temp.0).unwrap().uid();
     let path=f._temp.0.join("directory-network");let trust=mesh_trust(&f.roots,&f.policy,now).unwrap().0;
     let mut service=AuthorityService::open(f.policy,trust,f.status(1),&path,uid,now,Instant::now()).unwrap();
@@ -530,7 +530,7 @@ fn authenticated_control_service_commits_remote_originals_before_reply_and_reloa
         let connector=PqWgInnerConnector::new(PqWgIdentity::from_private_key_pem(&key).unwrap(),Policy::production_default(),Arc::new(extractor)).unwrap();
         let client=LinkClient::new_direct(Box::new(connector));let socket=TcpStream::connect(address).unwrap();let watch=socket.try_clone().unwrap();
         let policy=SessionPolicy{local:remote,expected_peer:local,path_role:PathRole::Dir,security_mode:SecurityMode::E2eRequired,suite:Suite::Pq768,mtu_cap:1360,identity_registered:true,allow_pq1024:false,allow_hop_only:false,allowed_peer_roles:vec![local.role]};
-        let mut session=client.connect_preconnected(socket,Endpoint::direct(address).target(),policy,Duration::from_secs(5)).unwrap();
+        let mut session=client.connect_preconnected_until(socket,Endpoint::direct(address).target(),policy,Instant::now()+Duration::from_secs(5)).unwrap();
         control::exchange(&mut session,&watch,Instant::now()+Duration::from_secs(5),Operation::Directory,&[RawObject{kind:ObjectKind::Identity,bytes:identity3}],||true).unwrap()
     });
     let deadline=Instant::now()+Duration::from_secs(7);
