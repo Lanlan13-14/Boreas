@@ -3,7 +3,8 @@
 //! attachment change closes old idle lanes instead of migrating their state.
 use std::{collections::{BTreeMap, VecDeque}, net::{Shutdown, TcpStream}, time::{Duration, Instant}};
 use boreas_pki::status_store::{AuthenticatedPeer, StatusStore};
-use crate::{directory::{DirectoryIngest, VersionKey, pki_verifier::PkiObjectVerifier}, session::EstablishedSession, NodeRole};
+use boreas_crypto::NodeRole;
+use crate::{directory::{DirectoryIngest, VersionKey, pki_verifier::PkiObjectVerifier}, session::EstablishedSession};
 
 pub const MAX_RECEIVE_LANES: usize = 64;
 pub const MAX_RECEIVE_LANES_PER_EDGE: usize = 2;
@@ -34,7 +35,7 @@ impl AttachmentEpoch {
         let target = AuthenticatedPeer::new(core.net_id, core.node_id, core.identity_generation).ok_or(LaneError::Authorization)?;
         let lease = directory.usable_attachment_lease(status, &subject, &target, utc, mono)
             .map_err(|_| LaneError::Authorization)?.ok_or(LaneError::Authorization)?;
-        if lease.target_core_id.map(u16::from) != Some(((core.node_id >> 8) + 1)) {
+        if lease.target_core_id.map(u16::from) != Some((core.node_id >> 8) + 1) {
             return Err(LaneError::Authorization);
         }
         let VersionKey::AttachmentLease { identity_generation, attach_generation } = lease.version else {
