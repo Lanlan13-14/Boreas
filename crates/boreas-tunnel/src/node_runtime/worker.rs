@@ -44,7 +44,10 @@ pub fn run_circuit(
     mtu: usize,
     mut current: impl FnMut() -> bool,
 ) -> Result<PacketStats, WorkerError> {
-    if !current() { cancellation.cancel(); return Err(WorkerError::Authorization); }
+    if !current() || !packets.matches_circuit(&circuit) {
+        cancellation.cancel();
+        return Err(WorkerError::Authorization);
+    }
     let mut path = match PacketPath::try_new_over_e2e(packets, circuit, mtu) {
         Ok(path) => path,
         Err(error) => { cancellation.cancel(); return Err(error.into()); }

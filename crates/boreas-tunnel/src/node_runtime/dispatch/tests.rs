@@ -12,7 +12,7 @@ fn packet(source: Ipv4Addr, destination: Ipv4Addr, mark: u8) -> Vec<u8> {
     p[12..16].copy_from_slice(&source.octets());
     p[16..20].copy_from_slice(&destination.octets());
     p[20] = mark;
-    let mut sum: u32 = p[..20].chunks_exact(2).map(|n| u32::from(u16::from_be_bytes([n[0], n[1]]))).sum();
+    let mut sum: u32 = p[..20].as_chunks::<2>().0.iter().map(|n| u32::from(u16::from_be_bytes([n[0], n[1]]))).sum();
     while sum >> 16 != 0 { sum = (sum & 65535) + (sum >> 16); }
     p[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
     p

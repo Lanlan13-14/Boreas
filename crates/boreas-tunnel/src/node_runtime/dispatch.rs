@@ -44,6 +44,17 @@ pub struct PendingPacket {
     bytes: Vec<u8>,
 }
 
+pub struct ConfirmedPacketPair {
+    pair: PointToPoint,
+    circuit_id: [u8; 16],
+}
+impl ConfirmedPacketPair {
+    pub fn from_circuit(circuit: &crate::e2e::E2eCircuit<'_>, mtu: usize) -> Result<Self, DispatchError> {
+        let pair = PointToPoint::from_mesh_circuit(circuit, mtu).map_err(|_| DispatchError::EpochMismatch)?;
+        Ok(Self { pair, circuit_id: circuit.circuit_id() })
+    }
+}
+
 struct Fence {
     closed: AtomicBool,
     cancellation: Arc<SocketCancellation>,
@@ -65,9 +76,14 @@ pub struct WorkerPackets {
     input: Receiver<Vec<u8>>,
     output: SyncSender<Vec<u8>>,
     pair: PointToPoint,
+    circuit_id: Option<[u8; 16]>,
     fence: Arc<Fence>,
 }
 impl WorkerPackets {
+    pub fn matches_circuit(&self, circuit: &crate::e2e::E2eCircuit<'_>) -> bool {
+        self.circuit_id == Some(circuit.circuit_id())
+            && PointToPoint::from_mesh_circuit(circuit, self.pair.mtu()).ok() == Some(self.pair)
+    }
     pub fn is_closed(&self) -> bool { self.fence.closed.load(Ordering::Acquire) }
 }
 impl PacketIo for WorkerPackets {
@@ -141,7 +157,7 @@ impl Dispatcher {
         let fence = Arc::new(Fence { closed: AtomicBool::new(false), cancellation, _memory: memory });
         let (input, worker_input) = mpsc::sync_channel(PACKETS_PER_DIRECTION);
         let (worker_output, output) = mpsc::sync_channel(PACKETS_PER_DIRECTION);
-        let worker = WorkerPackets { input: worker_input, output: worker_output, pair, fence: Arc::clone(&fence) };
+        let worker = WorkerPackets { input: worker_input, output: worker_output, pair, circuit_id: None, fence: Arc::clone(&fence) };
         // Fencing is sequenced before publication, even when an old worker is
         // concurrently completing an authenticated read/write. Its late output
         // remains in the old channel and can never enter the new generation.
@@ -164,9 +180,16 @@ impl Dispatcher {
         &mut self, circuit: &crate::e2e::E2eCircuit<'_>, admission: &Admission,
         cancellation: Arc<SocketCancellation>,
     ) -> Result<(RouteHandle, WorkerPackets), DispatchError> {
-        let pair = PointToPoint::from_mesh_circuit(circuit, self.mtu).map_err(|_| DispatchError::EpochMismatch)?;
-        let (generation, worker) = self.install(pair, admission, cancellation)?;
-        Ok((RouteHandle { peer: pair.peer_vip(), generation }, worker))
+        self.install_confirmed(ConfirmedPacketPair::from_circuit(circuit, self.mtu)?, admission, cancellation)
+    }
+
+    pub fn install_confirmed(
+        &mut self, confirmed: ConfirmedPacketPair, admission: &Admission,
+        cancellation: Arc<SocketCancellation>,
+    ) -> Result<(RouteHandle, WorkerPackets), DispatchError> {
+        let (generation, mut worker) = self.install(confirmed.pair, admission, cancellation)?;
+        worker.circuit_id = Some(confirmed.circuit_id);
+        Ok((RouteHandle { peer: confirmed.pair.peer_vip(), generation }, worker))
     }
 
     pub fn retire(&mut self, route: RouteHandle) -> bool {
