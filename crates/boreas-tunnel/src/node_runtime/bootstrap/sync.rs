@@ -75,7 +75,7 @@ impl BootstrapSync {
                     let proof=boreas_pki::node_directory::verify_core_peer(&identity.bytes,owner.directory().verifier().trust(),membership,endpoint,&owner.policy(),owner.status(),utc,mono).map_err(|_|TunnelError::Poisoned)?;
                     proof.check_current(utc,mono).map_err(|_|TunnelError::Poisoned)?;
                     let verified=VerifiedNodeIdentity::from_verified_object(proof.identity(),&owner.policy())?;
-                    let locators=proof.endpoints().body().locators.clone();let endpoint_hash=proof.endpoints().hash();let peer=verified.peer_identity();let original_identity=identity.bytes.clone();drop(owner);
+                    let locators=proof.endpoints().body().locators.iter().filter(|locator|locator.service==boreas_proto::node_directory::Service::Directory).cloned().collect::<Vec<_>>();let endpoint_hash=proof.endpoints().hash();let peer=verified.peer_identity();let original_identity=identity.bytes.clone();drop(owner);
                     let mut selected=None;
                     for locator in locators {
                         if let Some(address)=locator.url.strip_prefix("direct://") {

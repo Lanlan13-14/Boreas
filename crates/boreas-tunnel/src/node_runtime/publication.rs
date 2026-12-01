@@ -17,7 +17,7 @@ impl PublicationOwner {
  pub fn with_core(mut self,signer:OnlineCore,mut locators:Vec<Locator>)->io::Result<Self>{
   locators.sort_by(|a,b|a.url.cmp(&b.url));
   if locators.is_empty()||locators.len()>8||locators.windows(2).any(|w|w[0].url==w[1].url){return Err(io::Error::other("invalid online endpoint publication"));}
-  for locator in &locators{boreas_proto::node_directory::validate_url(&locator.url).map_err(|_|io::Error::other("invalid endpoint locator"))?;}
+  for locator in &locators{if locator.service!=boreas_proto::node_directory::Service::Directory{continue;}boreas_proto::node_directory::validate_url(&locator.url).map_err(|_|io::Error::other("invalid endpoint locator"))?;}
   self.core=Some(CorePublication{signer,locators,next:Instant::now()});Ok(self)
  }
  pub fn with_status(mut self,signer:OnlineStatus)->Self{self.status=Some(StatusPublication{signer,next:Instant::now()});self}

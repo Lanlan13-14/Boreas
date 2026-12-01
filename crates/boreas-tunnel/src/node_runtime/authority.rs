@@ -172,7 +172,7 @@ impl AuthorityService {
     pub fn sync_target_current(&self,peer:crate::PeerIdentity,endpoint:&crate::Endpoint,utc:u64,mono:Instant)->bool{
         let Some(epoch)=self.identities.capture(peer) else{return false;};
         let Ok(signed)=self.current_endpoints(&epoch,utc,mono) else{return false;};
-        signed.body().locators.iter().any(|locator|{
+        signed.body().locators.iter().filter(|locator|locator.service==boreas_proto::node_directory::Service::Directory).any(|locator|{
             match endpoint.transport(){
                 crate::EndpointTransport::Direct=>locator.url==format!("direct://{}",endpoint.target().address),
                 crate::EndpointTransport::CdnWss=>crate::ws_endpoint::WsUrl::parse(&locator.url).is_ok_and(|url|
