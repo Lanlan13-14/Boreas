@@ -2,8 +2,8 @@
 use super::*;
 use boreas_proto::node_directory::{Member,Membership};
 use std::{process::{Child,Command,Stdio},os::unix::fs::{DirBuilderExt,PermissionsExt}};
-struct Processes{children:Vec<Child>,names:Vec<String>,bridge:String}
-impl Drop for Processes{fn drop(&mut self){for c in &mut self.children{let _=Command::new("kill").args(["-TERM",&c.id().to_string()]).status();}for c in &mut self.children{let _=c.wait();}for n in &self.names{let _=Command::new("ip").args(["netns","del",n]).status();}let _=Command::new("ip").args(["link","del",&self.bridge]).status();}}
+struct Processes{children:Vec<Child>,names:Vec<String>,bridge:String,logs:Vec<PathBuf>}
+impl Drop for Processes{fn drop(&mut self){if std::thread::panicking(){for path in &self.logs{let text=fs::read_to_string(path).unwrap_or_default();let lines=text.lines().collect::<Vec<_>>();eprintln!("{}: {}",path.display(),lines[lines.len().saturating_sub(100)..].join("\n"));}}for c in &mut self.children{let _=Command::new("kill").args(["-TERM",&c.id().to_string()]).status();}for c in &mut self.children{let _=c.wait();}for n in &self.names{let _=Command::new("ip").args(["netns","del",n]).status();}let _=Command::new("ip").args(["link","del",&self.bridge]).status();}}
 fn ip(args:&[&str]){assert!(Command::new("ip").args(args).status().unwrap().success(),"ip {args:?}");}
 fn put(dir:&Path,name:&str,bytes:&[u8]){fs::write(dir.join(name),bytes).unwrap();fs::set_permissions(dir.join(name),fs::Permissions::from_mode(0o600)).unwrap();}
 #[test]
@@ -16,7 +16,7 @@ fn node_v3_process_thin_edge_lifecycle_and_perf_gate(){
  let member=Membership{net:NET,root:f.policy.root_key_fingerprint(),policy:f.policy.policy_digest(),seq:1,issued:now,expires:now+300_000_000,members:core_ids.iter().enumerate().map(|(i,n)|Member{core:i as u8+1,identity_generation:n.identity_generation(),identity_hash:n.object_hash()}).collect()};
  let signed=boreas_pki::node_directory::signing::sign_membership_offline(&member,&f.roots.network_root_pin().unwrap(),&f.policy,&read(&ca,"root.ed25519.key"),&read(&ca,"root.mldsa65.key"),now).unwrap();
  let edge=f._temp.0.join("thin-edge");issue_node_dir(&ca,&edge,&NodeIssueParams{role:NodeRole::Edge,home_core_id:1,vip_octet:2,identity_generation:1,now_us:now,validity_hours:1,outer_san_dns:None,outer_ca_issued:true}).unwrap();
- let suffix=std::process::id()%10000;let bridge=format!("bv{suffix}");let mut running=Processes{children:Vec::new(),names:Vec::new(),bridge:bridge.clone()};ip(&["link","add",&bridge,"type","bridge"]);ip(&["link","set",&bridge,"up"]);
+ let suffix=std::process::id()%10000;let bridge=format!("bv{suffix}");let mut running=Processes{children:Vec::new(),names:Vec::new(),bridge:bridge.clone(),logs:Vec::new()};ip(&["link","add",&bridge,"type","bridge"]);ip(&["link","set",&bridge,"up"]);
  let mut configs=Vec::new();let mut logs=Vec::new();
  for index in 0..4{
   let ns=format!("bv{suffix}-{index}");let host=format!("bh{suffix}-{index}");running.names.push(ns.clone());ip(&["netns","add",&ns]);ip(&["link","add",&host,"type","veth","peer","name","eth0","netns",&ns]);ip(&["link","set",&host,"master",&bridge]);ip(&["link","set",&host,"up"]);ip(&["-n",&ns,"link","set","lo","up"]);ip(&["-n",&ns,"link","set","eth0","up"]);ip(&["-n",&ns,"addr","add",&format!("192.0.2.{}/24",index+1),"dev","eth0"]);
@@ -33,6 +33,7 @@ fn node_v3_process_thin_edge_lifecycle_and_perf_gate(){
   if index<3{for(kind,port)in [("bootstrap",7400),("control",7401),("business",7402),("attachment",7403),("identity-prelude",7404)]{config.push_str(&format!("\n[[listen]]\nkind = '{kind}'\naddress = '0.0.0.0:{port}'\ntransport = 'direct'\nadvertise = ['direct://192.0.2.{}:{port}']\n",index+1));}}
   let config_path=dir.join("node.toml");put(&dir,"node.toml",config.as_bytes());assert!(Command::new("chown").args(["-R",&format!("{uid}:{gid}")]).arg(&dir).status().unwrap().success());configs.push(config_path);logs.push(dir.join("node.log"));
  }
+ running.logs=logs.clone();
  for index in 0..4{let log=fs::File::create(&logs[index]).unwrap();let child=Command::new("ip").env("BOREAS_RUNTIME_DIAGNOSTICS","1").args(["netns","exec",&running.names[index],"setpriv","--reuid",uid,"--regid",gid,"--clear-groups","--bounding-set=-all","--no-new-privs"]).arg(&deployed_binary).args(["node","run","--config"]).arg(&configs[index]).stdout(Stdio::from(log.try_clone().unwrap())).stderr(log).spawn().unwrap();running.children.push(child);}
  let deadline=Instant::now()+Duration::from_secs(65);
  loop{let mut ready=true;for(i,child)in running.children.iter_mut().enumerate(){if let Some(exit)=child.try_wait().unwrap(){panic!("node {i} {exit}: {}",fs::read_to_string(&logs[i]).unwrap());}let socket=configs[i].parent().unwrap().join("state/node.sock");let out=Command::new("setpriv").args(["--reuid",uid,"--regid",gid,"--clear-groups","--bounding-set=-all","--no-new-privs"]).arg(&deployed_binary).args(["node","state","--socket"]).arg(socket).output().unwrap();ready&=out.status.success()&&String::from_utf8_lossy(&out.stdout).contains("\"phase\":\"running\"");}
