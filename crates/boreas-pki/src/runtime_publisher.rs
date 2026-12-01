@@ -16,6 +16,12 @@ impl SigningKey{
   let mut binding=policy.net_id().to_vec();binding.extend_from_slice(&policy.root_key_fingerprint());binding.extend_from_slice(&policy.policy_digest());binding.extend_from_slice(&record.issuer_generation.to_be_bytes());binding.extend_from_slice(&record.issuer_key_id);binding.extend_from_slice(&record.ed25519_public_key_der);binding.extend_from_slice(&record.mldsa_public_key_der);
   let journal=Journal::open(path,owner,&binding).map_err(io)?;Ok(Self{grant,ed,pq,journal})
  }
+ fn verified_seed(&self,raw:&[u8],policy:&VerifiedNetworkContext,now:u64)->Result<crate::management::VerifiedObject,Error>{
+  let signed=SignedObject::decode(raw).map_err(|_|err())?;let object=objects::decode_tbs(&signed.raw_tbs).map_err(|_|err())?;
+  if object.issued_at>now||object.issued_at<policy.validity().0||object.expires>policy.validity().1{return Err(Error::Time);}
+  let mut trust=ManagementTrust::new(policy.net_id());trust.add_verified_issuer(&self.grant).map_err(|_|err())?;
+  trust.verify_with_issuer_time(raw,object.issued_at,object.issued_at).map_err(|_|Error::Signature)
+ }
  fn window(&mut self,utc:u64,ttl:u64,max:u64)->Result<(u64,u64),Error>{
   let(not_before,grant_expires)=self.grant.validity();let expires=utc.checked_add(ttl).ok_or(Error::Time)?;
   if utc<self.journal.utc{self.journal.block().map_err(io)?;return Err(Error::Time);}
@@ -34,6 +40,20 @@ impl OnlineCore{
  pub fn open(grant:VerifiedIssuerAuthorization,ed:PKey<Private>,pq:PKey<Private>,path:&Path,owner:u32,policy:VerifiedNetworkContext,generation:u64)->Result<Self,Error>{
   let Authority::CoreOperationalKey{core_id:core}=grant.authority()else{return Err(err());};if generation==0{return Err(err());}
   Ok(Self{key:SigningKey::open(grant,ed,pq,path,owner,&policy)?,core,generation,policy})
+ }
+ pub fn import_lsa(&mut self,raw:&[u8],now:u64)->Result<(),Error>{
+  let verified=self.key.verified_seed(raw,&self.policy,now)?;let object=verified.object();
+  let ObjectBody::CoreLsa(body)=&object.body else{return Err(err());};
+  if body.core_id!=self.core||body.core_generation!=self.generation{return Err(Error::Identity);}
+  self.key.journal.import(object.seq,object.issued_at,raw).map_err(io)
+ }
+ pub fn import_endpoints(&mut self,raw:&[u8],membership:&VerifiedMembership,now:u64)->Result<(),Error>{
+  let envelope=boreas_proto::node_directory::Envelope::decode(raw).map_err(|_|err())?;
+  let body=Endpoints::decode(&envelope.tbs).map_err(|_|err())?;
+  if body.issued>now{return Err(Error::Time);}
+  let verified=crate::node_directory::verify_endpoints(raw,&self.key.grant,membership,&self.policy,body.issued)?;
+  if verified.body().core!=self.core||verified.body().identity_generation!=self.generation{return Err(Error::Identity);}
+  self.key.journal.import(body.seq,body.issued,raw).map_err(io)
  }
  pub fn renew_lsa(&mut self,neighbors:Vec<Neighbor>,utc:u64,ttl:u64)->Result<Vec<u8>,Error>{
   if neighbors.len()>15||neighbors.iter().any(|n|n.peer_core_id==self.core)||neighbors.windows(2).any(|w|w[0].peer_core_id>=w[1].peer_core_id){return Err(err());}
@@ -69,6 +89,14 @@ impl OnlineStatus{
   let(seq,expires)=self.key.window(utc,ttl,86_400_000_000)?;let issuer=self.key.grant.issuer_record();
   let raw=self.key.management(ManagementObject{net_id:self.policy.net_id(),issuer_key_id:issuer.issuer_key_id,issuer_generation:issuer.issuer_generation,subject_identity:SubjectIdentity::Network,seq,issued_at:utc,expires,extensions:Vec::new(),body:ObjectBody::StatusSnapshot(StatusSnapshot{issued_at:utc,next_update:expires,sequence:seq,revocations:payload})})?;
   self.revocations=revocations;Ok(raw)
+ }
+ pub fn import_snapshot(&mut self,raw:&[u8],now:u64)->Result<(),Error>{
+  let verified=self.key.verified_seed(raw,&self.policy,now)?;let object=verified.object();
+  let ObjectBody::StatusSnapshot(body)=&object.body else{return Err(err());};
+  let revoked=RevocationPayload::decode(&body.revocations).map_err(|_|err())?.entries().to_vec();
+  if object.seq<self.key.journal.seq{return Ok(());}
+  if self.revocations.iter().any(|old|!revoked.contains(old)){return Err(err());}
+  self.key.journal.import(object.seq,object.issued_at,raw).map_err(io)?;self.revocations=revoked;Ok(())
  }
  pub fn current_revocations(&self)->&[RevocationEntry]{&self.revocations}
 }
