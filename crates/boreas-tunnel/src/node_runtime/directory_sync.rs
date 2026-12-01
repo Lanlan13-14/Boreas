@@ -40,6 +40,7 @@ struct Target {
     healthy: Option<Instant>,
     outcomes: std::collections::VecDeque<bool>,
     signed: bool,
+    version: Option<(u64,u64)>,
 }
 struct Task {
     slot: usize,
@@ -47,6 +48,7 @@ struct Task {
     local: IdentityEpoch,
     peer: IdentityEpoch,
     join: JoinHandle<Option<u16>>,
+    version: Option<(u64,u64)>,
 }
 #[derive(Default, Clone, Copy, Debug)]
 pub struct SyncCounters {
@@ -97,7 +99,19 @@ impl DirectorySync {
         self.add_target(spec,false)
     }
     pub fn add_signed(&mut self,spec:SyncTarget)->io::Result<()> {
-        self.add_target(spec,true)
+  let now=utc().map_err(|_|io::Error::other("clock unavailable"))?;
+  let authority=self.authority.lock().map_err(|_|io::Error::other("authority poisoned"))?;
+  let Some(epoch)=authority.identities().capture(spec.peer) else{return Err(io::Error::other("directory peer is not current"));};
+  let verified=authority.current_endpoints(&epoch,now,Instant::now()).map_err(|_|io::Error::other("directory peer lacks current signed endpoints"))?;
+  let version=(verified.body().identity_generation,verified.body().seq);
+  if !authority.sync_target_current(spec.peer,&spec.endpoint,now,Instant::now()){return Err(io::Error::other("directory locator is not signed"));}
+  drop(authority);
+  if let Some(slot)=self.targets.iter().position(|t|t.spec.peer.node_id==spec.peer.node_id){
+   if self.targets[slot].version.is_some_and(|old|version<=old){return Ok(());}
+   for task in self.tasks.iter().filter(|task|task.slot==slot){task.cancel.cancel();}
+   let target=&mut self.targets[slot];target.spec=spec;target.signed=true;target.version=Some(version);target.next=Instant::now();target.healthy=None;target.samples.clear();target.outcomes.clear();return Ok(());
+  }
+  self.add_target(spec,true)?;self.targets.last_mut().expect("added target").version=Some(version);Ok(())
     }
     fn add_target(&mut self, spec:SyncTarget,signed:bool)->io::Result<()> {
         if self.targets.len() >= MAX_TARGETS
@@ -121,6 +135,7 @@ impl DirectorySync {
             healthy: None,
             outcomes: std::collections::VecDeque::new(),
             signed,
+            version: None,
         });
         Ok(())
     }
@@ -163,6 +178,7 @@ impl DirectorySync {
                 task.cancel.cancel();
                 self.targets[task.slot].active = false;
                 match task.join.join() {
+                    Ok(Some(_)) if task.version!=self.targets[task.slot].version => {},
                     Ok(Some(elapsed)) => {
                         let target=&mut self.targets[task.slot];
                         if target.outcomes.len()==20 { target.outcomes.pop_front(); }
@@ -290,6 +306,7 @@ impl DirectorySync {
                         local,
                         peer,
                         join,
+                        version:target.version,
                     });
                     progress = true;
                 }
