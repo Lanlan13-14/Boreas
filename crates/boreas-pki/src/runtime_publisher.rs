@@ -56,7 +56,7 @@ impl OnlineStatus{
   let revocations=if let Some(raw)=&key.journal.last{
    let signed=SignedObject::decode(raw).map_err(|_|err())?;if signed.object_type!=ObjectType::StatusSnapshot{return Err(err());}
    let object=objects::decode_tbs(&signed.raw_tbs).map_err(|_|err())?;
-   let mut trust=ManagementTrust::new(policy.net_id());trust.add_verified_issuer(key.grant.clone()).map_err(|_|err())?;
+   let mut trust=ManagementTrust::new(policy.net_id());trust.add_verified_issuer(&key.grant).map_err(|_|err())?;
    trust.verify_with_issuer_time(raw,object.issued_at,object.issued_at).map_err(|_|Error::Signature)?;
    if object.seq>key.journal.seq||object.issued_at>key.journal.utc{return Err(Error::Time);}
    let ObjectBody::StatusSnapshot(body)=object.body else{return Err(err());};RevocationPayload::decode(&body.revocations).map_err(|_|err())?.entries().to_vec()
