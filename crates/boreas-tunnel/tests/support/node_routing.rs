@@ -1100,3 +1100,32 @@ fn root_membership_and_scoped_endpoints_require_real_dual_signatures_and_exact_i
     let managed_epoch=authority.identities().capture(id.peer_identity()).unwrap();assert_eq!(authority.current_endpoints(&managed_epoch,now,Instant::now()).unwrap().body(),&endpoints);
     let exported=authority.next_page(now).unwrap();assert!(exported.contains(&RawObject{kind:ObjectKind::Membership,bytes:root_signed}));assert!(exported.contains(&RawObject{kind:ObjectKind::Endpoint,bytes:signed}));
 }
+
+#[test]
+fn node_v3_online_publishers_renew_with_durable_single_writer_and_no_root_keys() {
+    use boreas_pki::{runtime_publisher::{OnlineCore,OnlineStatus},node_directory::{verify_membership,verify_endpoints},node_directory::signing::sign_membership_offline};
+    use boreas_proto::node_directory::{Membership,Member,Locator};
+    use std::os::unix::fs::MetadataExt;
+    let f=Fixture::new();let now=utc_now().unwrap();let uid=fs::metadata(&f._temp.0).unwrap().uid();
+    let mut directory=directory(&f,now);let identities=members(&f,&mut directory,now);let id=&identities[0];
+    let pin=NetworkRootPin::provisioned(NET,f.roots.root_ed25519_pub_der.clone(),MldsaParameterSet::Mldsa65,f.roots.root_mldsa65_pub_der.clone()).unwrap();
+    let(_,grants)=f.roots.verify_all(NET,now).unwrap();let core_grant=grants.iter().find(|a|a.issuer_record().issuer_key_id==b"test-core-1").unwrap().clone();
+    let status_grant=grants.iter().find(|a|a.issuer_record().authority==boreas_pki::Authority::StatusSigner).unwrap().clone();
+    let core=f.node(1);let core_path=f._temp.0.join("online-core");let ca=f._temp.0.join("ca");
+    let membership=Membership{net:NET,root:f.policy.root_key_fingerprint(),policy:f.policy.policy_digest(),seq:1,issued:now,expires:now+1_000_000_000,members:vec![Member{core:1,identity_generation:id.identity_generation(),identity_hash:id.object_hash()}]};
+    let signed=sign_membership_offline(&membership,&pin,&f.policy,&read(&ca,"root.ed25519.key"),&read(&ca,"root.mldsa65.key"),now).unwrap();
+    let membership=verify_membership(&signed,&pin,&f.policy,now).unwrap();
+    let mut publisher=OnlineCore::open(core_grant.clone(),core.lsa_ed.clone(),core.lsa_ml.clone(),&core_path,uid,f.policy,id.identity_generation()).unwrap();
+    assert!(OnlineCore::open(core_grant.clone(),core.lsa_ed.clone(),core.lsa_ml.clone(),&core_path,uid,f.policy,id.identity_generation()).is_err());
+    let lsa=publisher.renew_lsa(vec![],now,30_000_000).unwrap();let mut verifier=mesh_trust(&f.roots,&f.policy,now).unwrap().0;
+    let original=verifier.verify_and_authorize(&lsa,now).unwrap();assert_eq!(original.object().seq,1);
+    let endpoints=publisher.renew_endpoints(&membership,vec![Locator{url:"direct://127.0.0.1:8443".into(),region:"ap".into(),weight:1,capacity:1000}],now,30_000_000).unwrap();
+    assert_eq!(verify_endpoints(&endpoints,&core_grant,&membership,&f.policy,now).unwrap().body().seq,2);drop(publisher);
+    let mut publisher=OnlineCore::open(core_grant,core.lsa_ed.clone(),core.lsa_ml.clone(),&core_path,uid,f.policy,id.identity_generation()).unwrap();
+    assert_eq!(verifier.verify_and_authorize(&publisher.renew_lsa(vec![],now,30_000_000).unwrap(),now).unwrap().object().seq,3);
+    assert!(publisher.renew_lsa(vec![],now-1,30_000_000).is_err());drop(publisher);
+    let status_ed=PKey::private_key_from_der(&read(&ca,"status.ed25519.key")).unwrap();let status_ml=PKey::private_key_from_der(&read(&ca,"status.mldsa65.key")).unwrap();
+    let path=f._temp.0.join("online-status");let mut publisher=OnlineStatus::open(status_grant.clone(),status_ed.clone(),status_ml.clone(),&path,uid,f.policy).unwrap();
+    let raw=publisher.renew(vec![],now,30_000_000).unwrap();let status=verifier.verify_and_authorize(&raw,now).unwrap();assert_eq!(status.object().seq,1);drop(publisher);
+    let mut publisher=OnlineStatus::open(status_grant,status_ed,status_ml,&path,uid,f.policy).unwrap();let raw=publisher.renew(vec![],now,30_000_000).unwrap();assert_eq!(verifier.verify_and_authorize(&raw,now).unwrap().object().seq,2);
+}
