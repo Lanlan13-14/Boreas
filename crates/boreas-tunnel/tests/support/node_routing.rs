@@ -922,6 +922,9 @@ fn periodic_directory_owner_exchanges_originals_without_blocking_packet_owner() 
     }
     assert!(lives[0].capture(peers[3].peer_identity()).is_some());
     assert!(lives[1].capture(peers[2].peer_identity()).is_some());
+    let health=sync.healthy_neighbors(Instant::now());assert_eq!(health.len(),1);assert_eq!(health[0].peer_core_id,2);assert_eq!(health[0].loss_ppm,0);
+    assert!(sync.healthy_neighbors(Instant::now()+Duration::from_secs(16)).is_empty());
+    lives[0].clear();assert!(sync.healthy_neighbors(Instant::now()).is_empty());
     sync.shutdown().unwrap();
     ingress.shutdown().unwrap();
     let counts = admission.snapshot().unwrap();
@@ -1161,7 +1164,7 @@ fn node_v3_periodic_control_publication_outlives_seed_status_and_survives_restar
  let f=Fixture::new();let now=utc_now().unwrap();let mono=Instant::now();let uid=fs::metadata(&f._temp.0).unwrap().uid();
  let mut dir=directory(&f,now);let ids=members(&f,&mut dir,now);let local=&ids[0];let core=f.node(1);let ca=f._temp.0.join("ca");
  let pin=NetworkRootPin::provisioned(NET,f.roots.root_ed25519_pub_der.clone(),MldsaParameterSet::Mldsa65,f.roots.root_mldsa65_pub_der.clone()).unwrap();
- let(_,grants)=f.roots.verify_all(NET,now).unwrap();let core_grant=grants.iter().find(|g|g.issuer_record().issuer_key_id==b"test-core-1").unwrap().clone();let status_grant=grants.iter().find(|g|g.authority()==boreas_pki::Authority::StatusSigner).unwrap().clone();
+ let(_,grants)=f.roots.verify_all(NET,now).unwrap();let core_grant=grants.iter().find(|g|g.issuer_record().issuer_key_id==b"test-core-1").unwrap().clone();let status_grant=grants.iter().find(|g|g.issuer_record().authority==boreas_pki::Authority::StatusSigner).unwrap().clone();
  let membership=Membership{net:NET,root:f.policy.root_key_fingerprint(),policy:f.policy.policy_digest(),seq:1,issued:now,expires:now+180_000_000,members:vec![Member{core:1,identity_generation:local.identity_generation(),identity_hash:local.object_hash()}]};
  let signed=sign_membership_offline(&membership,&pin,&f.policy,&read(&ca,"root.ed25519.key"),&read(&ca,"root.mldsa65.key"),now).unwrap();
  let mut authority=AuthorityService::open(f.policy,mesh_trust(&f.roots,&f.policy,now).unwrap().0,f.named_status(1,"renewal-status"),&f._temp.0.join("renewal-catalog"),uid,now,mono).unwrap().with_signed_directory(DirectoryTrust{pin,grants},&f._temp.0.join("renewal-membership"),uid,now).unwrap();
