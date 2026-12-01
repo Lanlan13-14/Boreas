@@ -1172,7 +1172,7 @@ fn node_v3_periodic_control_publication_outlives_seed_status_and_survives_restar
  let core_path=f._temp.0.join("renewal-core");let mut signer=OnlineCore::open(core_grant.clone(),core.lsa_ed.clone(),core.lsa_ml.clone(),&core_path,uid,f.policy,local.identity_generation()).unwrap();signer.import_lsa(&core.lsa,now).unwrap();
  let status_path=f._temp.0.join("renewal-signer");let ed=PKey::private_key_from_der(&read(&ca,"status.ed25519.key")).unwrap();let pq=PKey::private_key_from_der(&read(&ca,"status.mldsa65.key")).unwrap();
  let mut status=OnlineStatus::open(status_grant.clone(),ed.clone(),pq.clone(),&status_path,uid,f.policy).unwrap();status.import_snapshot(&f.status,now).unwrap();
- let mut publication=PublicationOwner::new(shared.clone()).with_status(status).with_core(signer,vec![Locator{service:boreas_proto::node_directory::Service::Directory,url:url.clone(),region:String::new(),weight:1,capacity:10}]).unwrap();
+ let mut publication=PublicationOwner::new(shared.clone()).with_status(status).with_core(signer,vec![Locator{service:boreas_proto::node_directory::Service::Directory,url:"direct://127.0.0.1:7443".into(),region:String::new(),weight:1,capacity:10}]).unwrap();
  let clock=Instant::now();
  for seconds in (0..=140).step_by(20){let utc=now+seconds*1_000_000;let at=clock+Duration::from_secs(seconds);assert!(publication.tick(utc,at,Vec::new()).unwrap());let owner=shared.lock().unwrap();owner.status().check_active_snapshot(utc,at).unwrap();let epoch=owner.identities().snapshot().into_iter().find(|e|e.identity().node_id()==local.node_id()).unwrap();assert!(owner.current_endpoints(&epoch,utc,at).is_ok());}
  assert_eq!(shared.lock().unwrap().status().sequence(),Some(9));drop(publication);
