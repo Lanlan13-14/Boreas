@@ -37,6 +37,14 @@ pub struct Claim {
     pub circuit_id: [u8; 16],
     pub attachment: u64,
 }
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RelayForward {
+    pub circuit_id: [u8; 16],
+    pub direction: u8,
+    pub hops_remaining: u8,
+    pub byte_offset: u64,
+    pub payload: Vec<u8>,
+}
 
 fn header(kind: u8, len: usize) -> Result<Vec<u8>, io::Error> {
     if len > MAX_FRAME { return Err(io::Error::new(io::ErrorKind::InvalidInput, "business frame limit")); }
@@ -69,6 +77,18 @@ impl Claim {
     pub const LEN: usize = 16 + 8;
     pub fn encode(self)->Result<Vec<u8>,io::Error>{let mut out=header(b'C',Self::LEN)?;out.extend_from_slice(&self.circuit_id);put_u64(&mut out,self.attachment);Ok(out)}
     pub fn decode(bytes:&[u8])->Result<Self,io::Error>{let mut at=read_header(bytes,b'C',Self::LEN)?;Ok(Self{circuit_id:take_id(bytes,&mut at)?,attachment:take_u64(bytes,&mut at)?})}
+}
+impl RelayForward {
+    pub fn encode(&self)->Result<Vec<u8>,io::Error>{
+        if self.payload.is_empty() || self.payload.len() > 1360 || self.direction > 1 || self.hops_remaining == 0 { return Err(io::Error::new(io::ErrorKind::InvalidInput,"business relay")); }
+        let len=16+1+1+8+2+self.payload.len(); let mut out=header(b'F',len)?; out.extend_from_slice(&self.circuit_id); out.push(self.direction); out.push(self.hops_remaining); put_u64(&mut out,self.byte_offset); let n=u16::try_from(self.payload.len()).map_err(|_|io::ErrorKind::InvalidInput)?; put_u16(&mut out,n); out.extend_from_slice(&self.payload); Ok(out)
+    }
+    pub fn decode(bytes:&[u8])->Result<Self,io::Error>{
+        if bytes.len()<5+28 { return Err(io::Error::new(io::ErrorKind::InvalidData,"business relay")); }
+        if bytes[..4] != [b'B',b'R',VERSION,b'F'] { return Err(io::Error::new(io::ErrorKind::InvalidData,"business relay")); }
+        let len=usize::from(bytes[4]); if len>MAX_FRAME || bytes.len()!=5+len { return Err(io::Error::new(io::ErrorKind::InvalidData,"business relay")); }
+        let mut at=5; let circuit_id=take_id(bytes,&mut at)?; let direction=*bytes.get(at).ok_or_else(||io::Error::new(io::ErrorKind::InvalidData,"business relay"))?; at+=1; let hops_remaining=*bytes.get(at).ok_or_else(||io::Error::new(io::ErrorKind::InvalidData,"business relay"))?;at+=1; let byte_offset=take_u64(bytes,&mut at)?; let n=usize::from(take_u16(bytes,&mut at)?); let payload=bytes.get(at..).ok_or_else(||io::Error::new(io::ErrorKind::InvalidData,"business relay"))?; if payload.len()!=n || payload.is_empty() || payload.len()>1360 || direction>1 || hops_remaining==0 { return Err(io::Error::new(io::ErrorKind::InvalidData,"business relay")); } Ok(Self{circuit_id,direction,hops_remaining,byte_offset,payload:payload.to_vec()})
+    }
 }
 #[cfg(test)]
 mod tests { use super::*; #[test] fn bounded_business_wire_roundtrip_and_rejects_mutation(){let x=Open{circuit_id:[7;16],source:1,source_generation:2,destination:3,destination_generation:4,source_attachment:5,destination_attachment:6,route_digest:[8;32],hops:2};let mut raw=x.encode().unwrap();assert_eq!(Open::decode(&raw).unwrap(),x);raw[4]=0;assert!(Open::decode(&raw).is_err());raw[raw.len()-1]=0;assert!(Open::decode(&raw).is_err());}}
