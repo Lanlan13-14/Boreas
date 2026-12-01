@@ -50,7 +50,7 @@ fn bootstrap_sync_durably_learns_unknown_core_and_returns_only_root_joined_direc
  let mut sync=BootstrapSync::new(authority.clone(),admission.clone(),outer);sync.add(&format!("direct://{}",owner.local_addr().unwrap())).unwrap();
  let until=Instant::now()+Duration::from_secs(8);let ready=loop{sync.tick().unwrap();owner.tick().unwrap();let ready=sync.take_ready();if !ready.is_empty(){break ready;}assert!(Instant::now()<until,"bootstrap failed: {:?}",sync.counters());thread::yield_now();};
  assert_eq!(ready.len(),1);assert_eq!(ready[0].peer.node_id,1);assert_eq!(ready[0].endpoint.transport(),boreas_tunnel::EndpointTransport::Direct);assert_eq!(ready[0].endpoint.target().address,"127.0.0.1:7443".parse::<SocketAddr>().unwrap());
- let authority=authority.lock().unwrap();assert_eq!(authority.identities().snapshot().len(),1);let epoch=authority.identities().capture(ready[0].peer).unwrap();assert!(epoch.is_current());assert!(authority.current_endpoints(&epoch,utc_now().unwrap(),Instant::now()).is_ok());drop(authority);
+ let authority=authority.lock().unwrap();assert_eq!(authority.identities().snapshot().len(),1);let epoch=authority.identities().capture(ready[0].peer).unwrap();assert!(epoch.is_current());let now=utc_now().unwrap();let reproduced=BootstrapBundle::from_authority(&authority,1,now,Instant::now()).unwrap();assert_eq!(reproduced.core_id(),1);assert!(BootstrapBundle::from_authority(&authority,4,now,Instant::now()).is_err());assert!(authority.current_endpoints(&epoch,now,Instant::now()).is_ok());drop(authority);
  sync.shutdown().unwrap();owner.shutdown().unwrap();assert_eq!(admission.snapshot().unwrap().bytes,0);assert_eq!(admission.snapshot().unwrap().authenticated,0);
 }
 #[test]
@@ -58,4 +58,18 @@ fn public_bootstrap_slow_client_worker_limit_deadline_and_shutdown_are_hard_boun
  let f=Fixture::new();let(bundle,_)=self_bundle(&f,"direct://127.0.0.1:7443");let admission=admission();let mut owner=BootstrapOwner::new(TcpListener::bind("127.0.0.1:0").unwrap(),BootstrapTransport::Direct,admission.clone(),2).unwrap();owner.publish(bundle).unwrap();let address=owner.local_addr().unwrap();let clients:Vec<_>=(0..3).map(|_|TcpStream::connect(address).unwrap()).collect();owner.tick().unwrap();assert_eq!(owner.active(),2);assert_eq!(admission.snapshot().unwrap().handshakes,2);let start=Instant::now();owner.shutdown().unwrap();assert!(start.elapsed()<Duration::from_secs(1));assert_eq!(admission.snapshot().unwrap().bytes,0);drop(clients);
  let listener=TcpListener::bind("127.0.0.1:0").unwrap();let address=listener.local_addr().unwrap();let cancel=Arc::new(boreas_tunnel::socket_cancellation::SocketCancellation::default());let registry=cancel.clone();let server=thread::spawn(move||{let(mut tcp,_)=listener.accept().unwrap();registry.observe(&tcp).unwrap();let mut header=[0;16];tcp.read_exact(&mut header).unwrap();let mut byte=[0;1];let _=tcp.read(&mut byte);});
  let start=Instant::now();let result=BootstrapClient::direct().fetch(&format!("direct://{address}"),start+Duration::from_millis(100),&admission);assert!(result.is_err());assert!(start.elapsed()<Duration::from_secs(1));cancel.cancel();server.join().unwrap();assert_eq!(admission.snapshot().unwrap().bytes,0);
+}
+
+#[test]
+fn structurally_self_consistent_public_bundle_cannot_mint_trust_from_a_forged_endpoint(){
+ use boreas_proto::node_directory::Envelope;
+ let f=Fixture::new();let now=utc_now().unwrap();let(bundle,trust)=self_bundle(&f,"direct://127.0.0.1:7443");let mut originals=bundle.objects().to_vec();
+ let endpoint=originals.iter_mut().find(|o|o.kind==ObjectKind::Endpoint).unwrap();let mut envelope=Envelope::decode(&endpoint.bytes).unwrap();envelope.pq[0]^=1;endpoint.bytes=envelope.encode().unwrap();
+ // Public transport/structural checks intentionally do not pretend to be PKI.
+ let bundle=BootstrapBundle::new(originals).unwrap();let admission=admission();let uid=fs::metadata(&f._temp.0).unwrap().uid();
+ let authority=AuthorityService::open(f.policy,mesh_trust(&f.roots,&f.policy,now).unwrap().0,f.named_status(4,"forged-status"),&f._temp.0.join("forged-objects"),uid,now,Instant::now()).unwrap().with_signed_directory(trust,&f._temp.0.join("forged-signed"),uid,now).unwrap();let authority=Arc::new(Mutex::new(authority));
+ let mut owner=BootstrapOwner::new(TcpListener::bind("127.0.0.1:0").unwrap(),BootstrapTransport::Direct,admission.clone(),2).unwrap();owner.publish(bundle).unwrap();
+ let outer=Arc::new(||->Result<Box<dyn boreas_tunnel::OuterTlsConnector>,TunnelError>{panic!("Direct outer")});let mut sync=BootstrapSync::new(authority.clone(),admission.clone(),outer);sync.add(&format!("direct://{}",owner.local_addr().unwrap())).unwrap();
+ let until=Instant::now()+Duration::from_secs(8);while sync.counters().failed==0{sync.tick().unwrap();owner.tick().unwrap();assert!(sync.take_ready().is_empty());assert!(Instant::now()<until);thread::yield_now();}
+ assert!(sync.take_ready().is_empty());let authority=authority.lock().unwrap();assert!(BootstrapBundle::from_authority(&authority,1,utc_now().unwrap(),Instant::now()).is_err());drop(authority);sync.shutdown().unwrap();owner.shutdown().unwrap();assert_eq!(admission.snapshot().unwrap().bytes,0);
 }
