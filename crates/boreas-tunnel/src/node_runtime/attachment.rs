@@ -41,9 +41,9 @@ impl PendingAttachment{
 }
 /// Caller owns dial scheduling, socket cancellation and bounded worker count.
 /// This owner never blocks a TUN tick or silently signs a remote neighbor claim.
-pub struct AttachmentOwner{authority:Arc<Mutex<AuthorityService>>,signer:EdgeAttachmentSigner,local:PeerIdentity,next:Option<Instant>,active:Option<CompletedAttachment>}
+pub struct AttachmentOwner{authority:Arc<Mutex<AuthorityService>>,signer:EdgeAttachmentSigner,local:PeerIdentity,next:Option<Instant>,active:Option<CompletedAttachment>,active_epochs:Option<(IdentityEpoch,IdentityEpoch,Instant)>}
 impl AttachmentOwner{
- pub fn new(authority:Arc<Mutex<AuthorityService>>,signer:EdgeAttachmentSigner,local:PeerIdentity)->Self{Self{authority,signer,local,next:None,active:None}}
+ pub fn new(authority:Arc<Mutex<AuthorityService>>,signer:EdgeAttachmentSigner,local:PeerIdentity)->Self{Self{authority,signer,local,next:None,active:None,active_epochs:None}}
  pub fn next_due(&self)->Option<Instant>{self.next}
  pub fn active(&self)->Option<&CompletedAttachment>{self.active.as_ref()}
  pub fn due(&self,mono:Instant)->bool{self.next.is_none_or(|due|mono>=due)}
@@ -72,15 +72,20 @@ impl AttachmentOwner{
   let completed=CompletedAttachment{node_id:lease.node_id,identity_generation:lease.identity_generation,attach_generation:lease.attach_generation,target_core_id:lease.target_core_id,valid_until:verified.valid_until().min(auth.check(now,mono).map_err(|_|invalid())?),raw:raw.to_vec()};
   authority.ingest(&[RawObject{kind:ObjectKind::Attachment,bytes:raw.to_vec()}],now,mono).map_err(|_|invalid())?;
   let remaining=completed.valid_until.checked_sub(now).ok_or_else(invalid)?;
-  self.next=Some(mono+Duration::from_micros((remaining/3).max(1)));self.active=Some(completed.clone());Ok(completed)
+  self.next=Some(mono+Duration::from_micros((remaining/3).max(1)));self.active_epochs=Some((pending.local,pending.target,mono+Duration::from_micros(remaining)));self.active=Some(completed.clone());Ok(completed)
  }
  /// Withdraw local completion at exact TTL/current authorization loss. Existing
  /// circuits/receive lanes are fenced by ordinary route revalidation; never
  /// continue on this cached completion after tick reports false.
  pub fn tick(&mut self,now:u64,mono:Instant)->bool{
   let Some(active)=self.active.as_ref()else{return false;};
-  let valid=now<active.valid_until&&self.authority.lock().is_ok_and(|mut a|a.current_count(now,mono).is_ok()&&a.business_route(active.node_id,u16::from(active.target_core_id-1)*256+1,now,mono).is_ok());
-  if !valid{self.active=None;self.next=None;}valid
+  let epochs=self.active_epochs.as_ref().is_some_and(|(local,core,until)|mono<*until&&local.is_current()&&core.is_current());
+  let valid=now<active.valid_until&&epochs&&self.authority.lock().is_ok_and(|mut a|{
+   if a.current_count(now,mono).is_err()||a.membership(now).is_err(){return false;}
+   let Some(record)=a.directory().directory().get(DirectoryKey{kind:DirectoryObjectKind::AttachmentLease,subject:active.node_id})else{return false;};
+   record.payload==active.raw
+  });
+  if !valid{self.active=None;self.active_epochs=None;self.next=None;}valid
  }
 }
 /// Dedicated Core attachment service, fed only established authenticated ingress.

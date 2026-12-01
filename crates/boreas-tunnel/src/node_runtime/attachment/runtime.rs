@@ -24,9 +24,11 @@ impl AttachmentRuntime{
   if let Some(slot)=self.targets.iter().position(|t|t.peer.node_id==target.peer.node_id){self.targets[slot]=target;return Ok(());}
   if self.targets.len()>=16{return Err(io::Error::other("attachment target bound"));}self.targets.push(target);Ok(())
  }
- pub fn active(&self)->Option<CompletedAttachment>{self.owner.lock().ok()?.active().cloned()}
+ pub fn active(&self)->Option<CompletedAttachment>{let mut owner=self.owner.lock().ok()?;owner.tick(utc().ok()?,Instant::now());owner.active().cloned()}
  pub fn tick(&mut self)->io::Result<bool>{
   if self.stopped{return Err(io::Error::other("attachment runtime stopped"));}
+  let observed=utc().map_err(|_|io::Error::other("attachment clock"))?;
+  self.owner.lock().map_err(|_|io::Error::other("attachment owner poisoned"))?.tick(observed,Instant::now());
   if let Some(worker)=&self.worker{
    let target=&self.targets[worker.slot];let current=self.authority.lock().ok().is_some_and(|a|utc().is_ok_and(|now|a.sync_target_current(target.peer,&target.endpoint,now,Instant::now())));if !current{worker.cancel.cancel();}
    if !worker.join.is_finished(){return Ok(false);}
@@ -48,7 +50,7 @@ impl AttachmentRuntime{
     let current=||pending.local.is_current()&&pending.target.is_current()&&authority.lock().ok().is_some_and(|a|utc().is_ok_and(|now|a.sync_target_current(target.peer,&target.endpoint,now,Instant::now())));
     if !current(){return Err(TunnelError::Poisoned);}
     let mut client=match target.endpoint.transport(){EndpointTransport::Direct=>crate::LinkClient::new_direct(inner()?),EndpointTransport::CdnWss=>crate::LinkClient::new(outer()?,inner()?)};let observed=registry.clone();client=client.with_socket_observer(move|tcp|observed.observe(tcp));
-    let policy=SessionPolicy{local:pending.local.identity().peer_identity(),expected_peer:target.peer,path_role:PathRole::Dir,security_mode:SecurityMode::E2eRequired,suite:Suite::Pq768,mtu_cap:1360,identity_registered:true,allow_pq1024:false,allow_hop_only:false,allowed_peer_roles:vec![boreas_crypto::NodeRole::Core]};
+    let policy=SessionPolicy{local:pending.local.identity().peer_identity(),expected_peer:target.peer,path_role:PathRole::Cdn,security_mode:SecurityMode::E2eRequired,suite:Suite::Pq768,mtu_cap:1360,identity_registered:true,allow_pq1024:false,allow_hop_only:false,allowed_peer_roles:vec![boreas_crypto::NodeRole::Core]};
     let mut session=client.connect_until(target.endpoint.target(),policy,deadline)?;let socket=registry.latest()?.ok_or(TunnelError::Poisoned)?;if !current(){return Err(TunnelError::Poisoned);}let raw=pending.exchange(&mut session,&socket)?;
     owner.lock().map_err(|_|TunnelError::Poisoned)?.complete(pending,&raw,utc()?,Instant::now())?;Ok::<(),TunnelError>(())
    })();registry.cancel();result.is_ok()
