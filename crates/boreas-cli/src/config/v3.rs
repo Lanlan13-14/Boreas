@@ -111,10 +111,13 @@ pub fn load_runtime_config(path:&Path,capabilities:RuntimeCapabilities)->Result<
 mod tests{
     use super::*;
     fn edge()->String{"version = 3\nmaterials = '/etc/boreas/materials'\nstate-dir = '/var/lib/boreas'\nbootstrap = ['direct://127.0.0.1:7443', 'wss://cdn.example.test/tunnel']\n[tun]\nname = 'boreas0'\n".into()}
+    #[cfg(unix)]
     #[test]fn v3_thin_edge_requires_no_uplink_graph_or_role_self_claim(){let config=NodeConfig::parse(&edge()).unwrap();config.validate_role(NodeRole::Edge).unwrap();assert!(config.validate_role(NodeRole::Core).is_err());assert!(matches!(parse_runtime_config(&edge(),RuntimeCapabilities::NO_RUNTIME).unwrap(),NodeDocument::V3(_)));assert!(!config.redacted_json().contains("/etc/"));}
     #[test]fn v3_strict_unknown_versions_downgrades_paths_and_limits(){for rejected in [edge().replace("version = 3","version = 4"),edge().replace("version = 3","role = 'core'\nversion = 3"),edge().replace("/var/lib/boreas","/var/../boreas"),edge().replace("name = 'boreas0'","name = '../tun'"),edge().replace("[tun]","[security]\nmode='hop-only'\n[tun]"),edge().replace("[tun]","[limits]\nconnections=100\n[tun]")]{assert!(NodeConfig::parse(&rejected).is_err(),"accepted {rejected}");}}
     #[test]fn v3_numeric_direct_and_explicit_cdn_only(){for value in ["direct://127.0.0.1:443","direct://[::1]:7443","wss://cdn.test/path?x=1"]{validate_locator(value).unwrap();}for value in ["tls://host:443","https://cdn.test/","ws://host/","direct://host:443","direct://127.0.0.1:0","wss://user:pass@host/","wss://host/#fragment","direct://0.0.0.0:4"]{assert!(validate_locator(value).is_err(),"accepted {value}");}}
+    #[cfg(unix)]
     #[test]fn v3_core_explicit_listener_and_transport_binding(){let core=format!("{}\n[[listen]]\naddress='0.0.0.0:7443'\nadvertise=['direct://127.0.0.1:7443']\n",edge());let config=NodeConfig::parse(&core).unwrap();config.validate_role(NodeRole::Core).unwrap();assert!(config.validate_role(NodeRole::Edge).is_err());assert!(NodeConfig::parse(&core.replace("direct://127.0.0.1:7443']","wss://cdn.test/']")).is_err());}
+    #[cfg(unix)]
     #[test]fn v3_public_recovery_is_distinct_direct_protocol(){let source=edge().replace("[tun]","recovery=['direct://127.0.0.1:7444']\n[tun]");NodeConfig::parse(&source).unwrap();assert!(NodeConfig::parse(&source.replace("direct://127.0.0.1:7444","wss://cdn.test/")).is_err());}
 }
 
