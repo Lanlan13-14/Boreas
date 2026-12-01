@@ -11,7 +11,22 @@ pub const SYNTAX:&str="node run --config <node-v3.toml>";
 static STOP:AtomicBool=AtomicBool::new(false);
 extern "C" fn stop(_:libc::c_int){STOP.store(true,Ordering::Release);}
 fn utc()->Result<u64,String>{SystemTime::now().duration_since(UNIX_EPOCH).ok().and_then(|d|d.as_micros().try_into().ok()).ok_or("trusted UTC unavailable".into())}
-fn read(dir:&Path,name:&str,max:usize)->Result<Vec<u8>,String>{super::read_bounded(dir,name,max)}
+fn read(dir:&Path,name:&str,max:usize)->Result<Vec<u8>,String>{
+ use std::{io::Read,os::unix::fs::{OpenOptionsExt,MetadataExt},path::Component};
+ let uid=unsafe{libc::geteuid()};let mut current=std::path::PathBuf::new();
+ if !dir.is_absolute()||name.contains('/')||matches!(name,"."|".."){return Err("unsafe material path".into());}
+ for component in dir.components(){
+  if !matches!(component,Component::RootDir|Component::Normal(_)){return Err("unsafe material path".into());}
+  current.push(component);let meta=fs::symlink_metadata(&current).map_err(fail)?;
+  let sticky_temp=matches!(current.to_str(),Some("/tmp"|"/var/tmp"))&&meta.uid()==0&&meta.mode()&libc::S_ISVTX!=0;
+  if !meta.is_dir()||meta.file_type().is_symlink()||(!sticky_temp&&((meta.uid()!=0&&meta.uid()!=uid)||meta.mode()&0o022!=0)){return Err("unsafe material parent".into());}
+ }
+ let file=fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK|libc::O_CLOEXEC).open(dir.join(name)).map_err(fail)?;
+ let meta=file.metadata().map_err(fail)?;let secret=name.ends_with(".key");
+ if !meta.is_file()||meta.nlink()!=1||(meta.uid()!=0&&meta.uid()!=uid)||meta.mode()&0o022!=0||(secret&&meta.mode()&0o077!=0)||meta.len()==0||meta.len()>max as u64{return Err("unsafe or unbounded node material".into());}
+ let mut bytes=Vec::new();file.take(max as u64+1).read_to_end(&mut bytes).map_err(fail)?;
+ if bytes.is_empty()||bytes.len()>max{return Err("unbounded node material".into());}Ok(bytes)
+}
 fn fail<T:std::fmt::Debug>(e:T)->String{format!("node v3 rejected: {e:?}")}
 pub fn run(args:&[String])->(u8,String,String){
  if args.len()!=2||args[0]!="--config"{return(2,String::new(),SYNTAX.into());}
@@ -38,7 +53,7 @@ fn trust(roots:&RootsBundle,config:&NodeConfig,policy:&VerifiedNetworkContext,ow
 fn start(config:NodeConfig)->Result<(),String>{
  use std::os::unix::fs::MetadataExt;
  let state=fs::symlink_metadata(&config.state_dir).map_err(fail)?;
- if state.file_type().is_symlink()||!state.is_dir()||state.mode()&0o077!=0{return Err("state directory must be private and not symlinked".into());}
+ if state.file_type().is_symlink()||!state.is_dir()||state.mode()&0o077!=0||state.uid()!=unsafe{libc::geteuid()}{return Err("state directory must be private, owner-bound and not symlinked".into());}
  let owner=state.uid();let now=utc()?;
  let local_raw=read(&config.materials,"local.signed",16384)?;let envelope=SignedObject::decode(&local_raw).map_err(fail)?;let candidate=objects::decode_tbs(&envelope.raw_tbs).map_err(fail)?;
  let ObjectBody::NodeIdentity(node)=candidate.body else{return Err("local.signed must be a NodeIdentity".into());};
