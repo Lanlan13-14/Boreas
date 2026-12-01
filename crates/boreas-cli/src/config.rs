@@ -23,11 +23,17 @@
 //! supplied by the caller — never by a schema-level ban — so the check follows
 //! the actual integration state of the runtime.
 
-pub mod v3;
-#[allow(dead_code, reason = "public migration and node-state adapters are integrated by the unified node CLI")]
+#[allow(
+    dead_code,
+    reason = "public migration and node-state adapters are integrated by the unified node CLI"
+)]
 pub mod migration;
-#[allow(dead_code, reason = "lifecycle state is published by the unified node owner")]
+#[allow(
+    dead_code,
+    reason = "lifecycle state is published by the unified node owner"
+)]
 pub mod state;
+pub mod v3;
 use boreas_pki::OverlayPrefix;
 use serde::Deserialize;
 use std::fmt;
