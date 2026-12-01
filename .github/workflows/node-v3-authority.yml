@@ -1,0 +1,94 @@
+name: 'B / Authority and self bootstrap'
+on:
+  push:
+    branches: ['feat/node-v3-authority']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: v3-authority-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  authority:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      OPENSSL_COMMIT: a7e57082ccb27330a42f5f116a4e125b13bdcfef
+      OPENSSL_SHA256: 21a34f1e90d7accefefb9ad23b0e15a83a7d5504ffb53142f9193ecb44364340
+      OPENSSL_VERSION_TRIPLE: 4.1.1
+      OPENSSL_PRERELEASE: dev
+      OPENSSL_VERSION: 4.1.1-dev
+      OPENSSL_PREFIX: ${{ github.workspace }}/.rust-tls-openssl
+      OPENSSL_DIR: ${{ github.workspace }}/.rust-tls-openssl
+      OPENSSL_CONF: ${{ github.workspace }}/.rust-tls-openssl/ssl/openssl.cnf
+      OPENSSL_STATIC: '1'
+      OPENSSL_NO_VENDOR: '1'
+      BOREAS_OPENSSL_BIN: ${{ github.workspace }}/.rust-tls-openssl/bin/openssl
+      BOREAS_REQUIRE_TLS_TESTS: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7 #pin
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable snapshot #pin
+        with:
+          components: rustfmt, clippy
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 #pin
+        id: openssl
+        with:
+          path: |
+            .rust-tls-openssl
+            openssl-src
+          key: v3-verified-openssl-a7e57082-no-quic-cms-siv-v1
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y build-essential perl pkg-config ripgrep
+      - name: Build reviewed static OpenSSL
+        if: steps.openssl.outputs.cache-hit != 'true'
+        run: |
+          bash tools/dependencies/fetch-openssl.sh openssl-src
+          cd openssl-src
+          ./Configure linux-x86_64 no-quic no-cms no-siv no-shared no-tests --prefix="$OPENSSL_PREFIX" --openssldir="$OPENSSL_PREFIX/ssl"
+          make -j"$(nproc)"
+          make install_sw
+          mkdir -p "$OPENSSL_PREFIX/ssl"
+          printf '%s\n' 'openssl_conf = openssl_init' '[openssl_init]' 'providers = provider_sect' '[provider_sect]' 'default = default_sect' '[default_sect]' 'activate = 1' > "$OPENSSL_CONF"
+      - name: Verify pinned OpenSSL source and runtime
+        run: |
+          mkdir -p evidence
+          bash tools/dependencies/verify-openssl-build.sh openssl-src "$OPENSSL_PREFIX" evidence/openssl-runtime.txt evidence/openssl-build.txt
+          git rev-parse HEAD > evidence/candidate-sha.txt
+          python3 tools/dependencies/check-action-pins.py
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 #pin
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: v3-authority-cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: a3-cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-
+      - name: Format and archive patch
+        run: |
+          cargo fmt --all
+          git diff --binary > authority-format.patch
+      - name: Backend free protocol and workspace lint
+        run: |
+          cargo test --locked -p boreas-proto -p boreas-pki -p boreas-tunnel
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Full PKI scoped authority and lease regression
+        if: always()
+        run: cargo test --locked -p boreas-pki --features openssl-backend
+      - name: Public Direct WSS bootstrap and durable unknown Core consumption
+        if: always()
+        run: |
+          cargo test --locked -p boreas-tunnel --features openssl-inner-tls --lib node_runtime::bootstrap -- --nocapture
+          cargo test --locked -p boreas-tunnel --features openssl-inner-tls --test mesh_probe_live authority_bootstrap:: -- --nocapture
+          cargo test --locked -p boreas-tunnel --features openssl-inner-tls --test mesh_probe_live node_routing::root_membership -- --nocapture
+      - name: Backend lint of all edited consumers
+        if: always()
+        run: cargo clippy --locked -p boreas-pki -p boreas-tunnel -p boreas-cli --features boreas-tunnel/openssl-inner-tls,boreas-cli/openssl-inner-tls --all-targets -- -D warnings
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7 #pin
+        if: always()
+        with:
+          name: v3-authority-evidence
+          path: |
+            authority-format.patch
+            evidence

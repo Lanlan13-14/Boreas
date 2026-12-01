@@ -6,6 +6,7 @@
 //! on every worker turn. Epoch changes fence and discard, never migrate queues.
 
 pub mod authority;
+pub mod bootstrap;
 mod catalog;
 pub mod control;
 pub mod control_owner;
