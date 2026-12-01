@@ -42,7 +42,7 @@ jobs:
       - name: Install namespace dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y build-essential perl pkg-config iproute2 iputils-ping ripgrep iperf3
+          sudo apt-get install --no-install-recommends -y build-essential perl pkg-config iproute2 iputils-ping ripgrep iperf3 nginx
       - name: Build reviewed static OpenSSL
         if: steps.openssl.outputs.cache-hit != 'true'
         run: |
@@ -94,6 +94,10 @@ jobs:
           cargo build --release --locked -p boreas-cli --features openssl-inner-tls --bin boreas
           TEST_BIN="$(cargo test --locked -p boreas-tunnel --features openssl-inner-tls --test mesh_probe_live --no-run --message-format=json | python3 -c 'import sys,json; a=[x.get("executable") for l in sys.stdin if (x:=json.loads(l)).get("reason")=="compiler-artifact" and x.get("executable")]; assert len(a)==1; print(a[0])')"
           sudo --preserve-env=GITHUB_ACTIONS,BOREAS_OPENSSL_BIN,OPENSSL_CONF env BOREAS_NODE_PERFGATE=1 BOREAS_NODE_BINARY="$PWD/target/release/boreas" "$TEST_BIN" --ignored --exact node_process::node_v3_process_thin_edge_lifecycle_and_perf_gate --nocapture
+      - name: Real node run isolated CDN ingress acceptance
+        run: |
+          TEST_BIN=$(cargo test --locked -p boreas-tunnel --features openssl-inner-tls --test mesh_probe_live --no-run --message-format=json 2>/dev/null | python3 -c 'import json,sys; print(next(j["executable"] for line in sys.stdin if (j:=json.loads(line)).get("reason")=="compiler-artifact" and j.get("executable")))')
+          sudo --preserve-env=GITHUB_ACTIONS,BOREAS_OPENSSL_BIN,OPENSSL_CONF env BOREAS_NODE_CDN=1 BOREAS_NODE_PERFGATE=1 BOREAS_NODE_BINARY="$PWD/target/release/boreas" "$TEST_BIN" --ignored --exact node_process::node_v3_process_thin_edge_lifecycle_and_perf_gate --nocapture
       - name: Supervisor bounded readiness and release regressions
         run: cargo test --locked -p boreas-supervisor --features openssl-backend
       - name: CLI v3 and legacy configuration regression
