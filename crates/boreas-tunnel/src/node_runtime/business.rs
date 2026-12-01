@@ -60,6 +60,7 @@ struct Shared {
     outer: Arc<OuterFactory>,
     e2e: Arc<E2eFactory>,
     mtu: u16,
+    revision: Arc<std::sync::atomic::AtomicU64>,
     receive_lanes: Arc<Mutex<super::receive_lanes::ReceiveLanes>>,
 }
 struct Listener {
@@ -80,6 +81,7 @@ struct Guard {
     identities: Mutex<Vec<super::identity::IdentityEpoch>>,
     sockets: Mutex<Vec<Arc<SocketCancellation>>>,
     route: Mutex<Option<RoutePermit>>,
+    cached: Mutex<Option<(u64,Instant)>>,
 }
 impl Guard {
     fn new(cancel: Arc<SocketCancellation>) -> Arc<Self> {
@@ -89,20 +91,27 @@ impl Guard {
             identities: Mutex::new(Vec::new()),
             sockets: Mutex::new(vec![cancel]),
             route: Mutex::new(None),
+            cached:Mutex::new(None),
         })
     }
     fn bind_route(&self, permit: RoutePermit) -> Result<(), TunnelError> {
         *self.route.lock().map_err(|_| TunnelError::Poisoned)? = Some(permit);
+        *self.cached.lock().map_err(|_|TunnelError::Poisoned)?=None;
         Ok(())
     }
-    fn revalidate_route(&self, shared: &Shared, _now: u64) {
-        let valid = self.route.lock().ok().and_then(|route| route.clone()).is_none_or(|permit| {
-            shared.authority.lock().is_ok_and(|mut authority| {
-                utc().is_ok_and(|now|authority.business_revalidate(&permit, now, Instant::now()).is_ok())
-            })
-        });
-        self.route_valid.store(valid, Ordering::Release);
-        if !valid { self.cancel(); }
+    fn revalidate_route(&self,shared:&Shared,_now:u64){
+        let revision=shared.revision.load(Ordering::Acquire);
+        if self.cached.lock().ok().is_some_and(|cached|cached.is_some_and(|(v,end)|v==revision&&Instant::now()<end)){return;}
+        let result=(||{
+            let route=self.route.lock().map_err(|_|())?.clone();
+            let Some(permit)=route else{return Ok(None);};
+            let mut authority=shared.authority.lock().map_err(|_|())?;
+            let now=utc().map_err(|_|())?;let mono=Instant::now();
+            authority.business_revalidate(&permit,now,mono).map_err(|_|())?;
+            let end=authority.business_deadline(&permit,now,mono).map_err(|_|())?;
+            Ok::<_,()>(Some((shared.revision.load(Ordering::Acquire),end)))
+        })();
+        match result{Ok(cached)=>{if let Ok(mut slot)=self.cached.lock(){*slot=cached;}else{self.cancel();}},Err(())=>{self.route_valid.store(false,Ordering::Release);self.cancel();}}
     }
     fn bind(&self, peers: &[PeerIdentity], shared: &Shared) -> Result<(), TunnelError> {
         let epochs = peers.iter().map(|peer| shared.identities.capture(*peer).ok_or(TunnelError::Poisoned)).collect::<Result<Vec<_>, _>>()?;
@@ -170,8 +179,10 @@ impl BusinessOwner {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "business limits"));
         }
         let identities = config.authority.lock().map_err(|_| io::Error::other("authority poisoned"))?.identities();
+        let revision=config.authority.lock().map_err(|_|io::Error::other("authority poisoned"))?.revision();
         Ok(Self {
             shared: Shared {
+                revision,
                 authority: config.authority, runtime: config.runtime, identities,
                 local: config.local, admission: config.admission, inner: config.inner,
                 outer: config.outer, e2e: config.e2e, mtu: config.mtu,

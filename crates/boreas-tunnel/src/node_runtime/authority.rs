@@ -53,6 +53,7 @@ pub struct AuthorityService {
     failed: bool,
     cursor: usize,
     signed: Option<super::signed_directory::SignedDirectory>,
+    revision: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 fn typed(object: &RawObject) -> Result<(), AuthorityError> {
     match object.kind {
@@ -130,6 +131,7 @@ impl AuthorityService {
             failed: false,
             cursor: 0,
             signed: None,
+            revision:std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
         })
     }
     pub fn with_signed_directory(mut self, trust: super::signed_directory::DirectoryTrust, path: &Path, owner: u32, utc: u64) -> Result<Self, AuthorityError> {
@@ -169,6 +171,23 @@ impl AuthorityService {
         let graph=super::routing::CurrentGraph::load(&mut self.directory,&mut self.status,self.policy,&allowed,utc,mono).map_err(AuthorityError::Route)?;
         permit.revalidate(&graph,&mut self.directory,&mut self.status,utc,mono).map_err(AuthorityError::Route)
     }
+    pub fn business_deadline(&mut self,p:&super::routing::RoutePermit,utc:u64,mono:Instant)->Result<Instant,AuthorityError>{
+        let mut until=self.policy.validity().1.min(self.membership(utc)?.body().expires);
+        for node in p.path_nodes(){
+            let key=crate::directory::DirectoryKey{kind:DirectoryObjectKind::NodeIdentity,subject:node};
+            let raw=self.directory.directory().get(key).ok_or(AuthorityError::Object)?.payload.clone();
+            until=until.min(self.directory.verifier().trust().revalidate_node_identity(&raw,&self.policy,utc).map_err(|_|AuthorityError::Object)?.valid_until());
+            if node&255==1{
+                let core=((node>>8)+1)as u8;
+                let raw=self.directory.directory().get(crate::directory::DirectoryKey{kind:DirectoryObjectKind::CoreLsa,subject:u16::from(core)}).ok_or(AuthorityError::Object)?.payload.clone();
+                until=until.min(self.directory.verifier_mut().trust_mut().verify_core_lsa(&raw,core,utc).map_err(|_|AuthorityError::Object)?.valid_until());
+            }else{
+                let lease=self.directory.directory().get(crate::directory::DirectoryKey{kind:DirectoryObjectKind::AttachmentLease,subject:node}).ok_or(AuthorityError::Object)?.payload.clone();
+                until=until.min(self.directory.verifier().trust().revalidate_attachment_lease(&lease,&raw,utc).map_err(|_|AuthorityError::Object)?.valid_until());
+            }
+        }
+        self.status.chain_deadline(until,utc,mono).map_err(|_|AuthorityError::Status)
+    }
     pub fn sync_target_current(&self,peer:crate::PeerIdentity,endpoint:&crate::Endpoint,utc:u64,mono:Instant)->bool{
         let Some(epoch)=self.identities.capture(peer) else{return false;};
         let Ok(signed)=self.current_endpoints(&epoch,utc,mono) else{return false;};
@@ -181,6 +200,8 @@ impl AuthorityService {
             }
         })
     }
+    pub fn revision(&self)->std::sync::Arc<std::sync::atomic::AtomicU64>{self.revision.clone()}
+    fn changed(&self){self.revision.fetch_add(1,std::sync::atomic::Ordering::AcqRel);}
     pub fn identities(&self) -> LiveIdentities {
         self.identities.clone()
     }
@@ -216,6 +237,7 @@ impl AuthorityService {
         utc: u64,
         mono: Instant,
     ) -> Result<usize, AuthorityError> {
+        self.changed();
         if self.failed {
             return Err(AuthorityError::State);
         }
@@ -392,6 +414,7 @@ impl AuthorityService {
 
 impl Drop for AuthorityService {
     fn drop(&mut self) {
+        self.changed();
         self.identities.clear();
     }
 }
