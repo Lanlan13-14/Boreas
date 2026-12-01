@@ -3,12 +3,13 @@
 //! locks, disk reads or handshakes are performed in a packet turn.
 use std::{io,sync::atomic::{AtomicBool,Ordering},thread,time::Duration};
 use super::{control_owner::ControlThread,owner::{RuntimeOwner,RuntimeHandle,OwnerCounters}};
-pub struct NodeOwner{packets:RuntimeOwner,control:ControlThread,closed:bool}
+pub struct NodeOwner{packets:RuntimeOwner,control:ControlThread,business:Option<super::business::BusinessThread>,closed:bool}
 impl NodeOwner{
     pub fn new(packets:RuntimeOwner,control:ControlThread)->io::Result<Self>{
         if !control.is_running(){return Err(io::Error::other("node control owner unavailable"));}
-        Ok(Self{packets,control,closed:false})
+        Ok(Self{packets,control,business:None,closed:false})
     }
+    pub fn with_business(mut self,business:super::business::BusinessThread)->io::Result<Self>{if !business.is_running(){return Err(io::Error::other("node business owner unavailable"));}self.business=Some(business);Ok(self)}
     /// Independent services can request bounded worker installation, never
     /// access the TUN descriptor or use this queue as route authorization.
     pub fn verify_tun(&self)->io::Result<()>{self.packets.verify_tun().map_err(|_|io::Error::other("real TUN verification failed"))}
@@ -18,6 +19,7 @@ impl NodeOwner{
     pub fn route_count(&self)->usize{self.packets.route_count()}
     pub fn tick(&mut self)->io::Result<bool>{
         if self.closed{return Err(io::Error::other("node owner closed"));}
+        if self.business.as_ref().is_some_and(|b|!b.is_running()){let _=self.shutdown();return Err(io::Error::other("node business owner stopped"));}
         if !self.control.is_running(){let _=self.shutdown();return Err(io::Error::other("node control owner stopped"));}
         match self.packets.tick(){Ok(progress)=>Ok(progress),Err(_)=>{let _=self.shutdown();Err(io::Error::other("node packet owner failed"))}}
     }
@@ -29,8 +31,8 @@ impl NodeOwner{
     /// the control authority mutex; this order cannot wait on network work.
     pub fn shutdown(&mut self)->io::Result<()>{
         self.closed=true;
-        let packets=self.packets.shutdown().is_err();let control=self.control.shutdown().is_err();
-        if packets||control{Err(io::Error::other("node worker teardown failed"))}else{Ok(())}
+        let packets=self.packets.shutdown().is_err();let business=self.business.as_mut().is_some_and(|b|b.shutdown().is_err());let control=self.control.shutdown().is_err();
+        if packets||business||control{Err(io::Error::other("node worker teardown failed"))}else{Ok(())}
     }
 }
 impl Drop for NodeOwner{fn drop(&mut self){let _=self.shutdown();}}
