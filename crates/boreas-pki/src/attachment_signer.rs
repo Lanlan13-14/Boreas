@@ -104,6 +104,7 @@ impl EdgeAttachmentSigner{
  pub fn last_epoch(&self)->u64{self.journal.seq}
  pub fn last_proposal(&self)->Result<Option<AttachmentProposal>>{self.journal.last.as_deref().map(AttachmentProposal::decode).transpose()}
  pub fn propose(&mut self,auth:&AttachmentAuthorization<'_>,utc:u64,ttl_us:u64)->Result<AttachmentProposal>{
+  if utc<self.journal.utc{self.journal.block()?;return Err(Error::Expired);}
   let until=auth.check(utc,Instant::now())?;let(edge,core)=auth.nodes()?;
   if edge.node_id!=self.node||auth.policy!=self.policy||self.ed.raw_public_key().map_err(|_|Error::Signature)?.as_slice()!=edge.identity_pub_ed25519||self.pq.raw_public_key().map_err(|_|Error::Signature)?!=edge.identity_pub_mldsa{return Err(Error::Authorization);}
   if ttl_us==0||ttl_us>MAX_TTL{return Err(Error::Expired);}

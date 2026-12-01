@@ -22,7 +22,7 @@ impl Fixture{
    let raw=candidate.encode_candidate().unwrap();let mut msg=b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE\0".to_vec();msg.extend_from_slice(&raw);let(a,b)=dual(&root_ed,&root_pq,&msg);roots.authorizations.push(SignedRootAuthorization{raw_candidate:raw,ed25519_signature:a,mldsa_signature:b});core_keys.push((ed,pq));
   }
   let dir=path.join("edge");provisioning::issue_node_dir(&ca,&dir,&NodeIssueParams{role:NodeRole::Edge,home_core_id:1,vip_octet:2,identity_generation:1,now_us:NOW,validity_hours:1,outer_san_dns:None,outer_ca_issued:true}).unwrap();
-  let ed=PKey::private_key_from_der(&bytes(&dir,"identity.ed25519.key")).unwrap();let pq=PKey::private_key_from_pem(&bytes(&dir,"identity.key")).unwrap();
+  let ed=PKey::private_key_from_pem(&bytes(&dir,"identity.ed25519.key")).unwrap();let pq=PKey::private_key_from_pem(&bytes(&dir,"identity.key")).unwrap();
   let(_,all)=roots.verify_all(NET,NOW).unwrap();let grants:Vec<_>=all.iter().filter(|g|matches!(g.issuer_record().authority,Authority::CoreOperationalKey{..})).cloned().collect();
   let mut trust=ManagementTrust::new(NET);for grant in &all{trust.add_verified_issuer(grant).unwrap();}
   let edge=trust.verify_and_authorize(&bytes(&dir,"local.signed"),NOW).unwrap();let cores:Vec<_>=core_raw.iter().map(|raw|trust.verify_and_authorize(raw,NOW).unwrap()).collect();
