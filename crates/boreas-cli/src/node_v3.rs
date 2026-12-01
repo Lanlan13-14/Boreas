@@ -4,9 +4,9 @@
 use std::{fs,path::Path,sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}},time::{Instant,SystemTime,UNIX_EPOCH},net::TcpListener};
 use crate::config::{self,v3::{NodeConfig,NodeDocument,ListenerKind,Transport}};
 use boreas_crypto::pq_wg::PqWgIdentity;
-use boreas_pki::{network_policy::{self,VerifiedNetworkContext},network_policy_store::NetworkPolicyStore,management::ManagementTrust,provisioning::RootsBundle,status_store::StatusStore};
+use boreas_pki::{verify_network_policy,VerifiedNetworkContext,network_policy_store::NetworkPolicyStore,management::ManagementTrust,provisioning::RootsBundle,status_store::StatusStore};
 use boreas_proto::{objects::{self,ObjectBody},messages::{SignedObject,PathRole}};
-use boreas_tunnel::{node_runtime::{authority::AuthorityService,control_wire::{RawObject,ObjectKind},control_owner::{ControlOwner,ControlThread},control_service,directory_sync::{DirectorySync,InnerFactory,OuterFactory},ingress::{IngressOwner,ListenerConfig},owner::RuntimeOwner,node::NodeOwner,recovery::sync::RecoverySync},resource::{Admission,ResourceLimits},LinkServer,PqWgInnerAcceptor,PqWgInnerConnector};
+use boreas_tunnel::{node_runtime::{authority::AuthorityService,control_wire::{RawObject,ObjectKind},control_owner::ControlOwner,control_service,directory_sync::{DirectorySync,InnerFactory,OuterFactory},ingress::{IngressOwner,ListenerConfig},owner::RuntimeOwner,node::NodeOwner,recovery::sync::RecoverySync},resource::{Admission,Limits},LinkServer,PqWgInnerAcceptor,PqWgInnerConnector};
 pub const SYNTAX:&str="node run --config <node-v3.toml>";
 static STOP:AtomicBool=AtomicBool::new(false);
 extern "C" fn stop(_:libc::c_int){STOP.store(true,Ordering::Release);}
@@ -26,12 +26,12 @@ fn policy(config:&NodeConfig,roots:&RootsBundle,net:[u8;16],owner:u32,now:u64)->
  if roots.root_ed25519_pub_der!=root_ed||roots.root_mldsa65_pub_der!=root_pq{return Err("roots.cbor differs from independently installed root pin".into());}
  let pin=boreas_pki::NetworkRootPin::provisioned(net,root_ed,boreas_proto::objects::MldsaParameterSet::Mldsa65,root_pq).map_err(fail)?;
  let raw=read(&config.materials,"network-policy.tbs",16384)?;let ed=read(&config.materials,"network-policy.ed25519.sig",128)?;let pq=read(&config.materials,"network-policy.mldsa65.sig",8192)?;
- let token=network_policy::verify_network_policy(&raw,&ed,&pq,&pin,now).map_err(fail)?;
- let mut store=NetworkPolicyStore::open(config.state_dir.join("policy.state"),net,pin.root_key_fingerprint(),owner).map_err(fail)?;
+ let token=verify_network_policy(&raw,&ed,&pq,&pin,now).map_err(fail)?;
+ let mut store=NetworkPolicyStore::open(config.state_dir.join("policy.state"),net,pin.fingerprint().map_err(fail)?,owner).map_err(fail)?;
  store.commit(&token,&raw).map_err(fail)?;token.require_default_runtime().map_err(fail)
 }
 fn trust(roots:&RootsBundle,config:&NodeConfig,policy:&VerifiedNetworkContext,owner:u32,now:u64)->Result<ManagementTrust,String>{
- let(mut trust,_) = roots.verify_all(policy.net_id(),now).map_err(fail)?;
+ let(mut trust,_) = boreas_tunnel::mesh_probe::mesh_trust(roots,policy,now).map_err(fail)?;
  trust.open_core_lsa_ledger(config.state_dir.join("lsa.state"),policy.net_id(),policy.root_key_fingerprint(),policy.policy_digest(),owner).map_err(fail)?;
  Ok(trust)
 }
@@ -44,7 +44,7 @@ fn start(config:NodeConfig)->Result<(),String>{
  let ObjectBody::NodeIdentity(node)=candidate.body else{return Err("local.signed must be a NodeIdentity".into());};
  let roots=RootsBundle::decode(&read(&config.materials,"roots.cbor",1024*1024)?).map_err(fail)?;
  let context=policy(&config,&roots,candidate.net_id,owner,now)?;
- let(status_trust,revocations)=roots.verify_all(context.net_id(),now).map_err(fail)?;
+ let(status_trust,revocations)=boreas_tunnel::mesh_probe::mesh_trust(&roots,&context,now).map_err(fail)?;
  // The independent status verifier never opens or modifies the LSA ledger.
  let mut status=StatusStore::open_with_identity_revocations(config.state_dir.join("status.state"),context.net_id(),owner,status_trust,context.root_key_fingerprint(),revocations).map_err(fail)?;
  status.observe_trusted_utc(now).map_err(fail)?;
@@ -55,15 +55,17 @@ fn start(config:NodeConfig)->Result<(),String>{
  if super::material_present(&config.materials.join("status.signed"))?{authority.ingest(&[RawObject{kind:ObjectKind::Status,bytes:read(&config.materials,"status.signed",16384)?}],now,Instant::now()).map_err(fail)?;}
  authority.ingest(&[RawObject{kind:ObjectKind::Identity,bytes:local_raw}],now,Instant::now()).map_err(fail)?;
  for peer in &config.neighbors{let parent=peer.identity.parent().ok_or("invalid peer path")?;let name=peer.identity.file_name().and_then(|s|s.to_str()).ok_or("invalid peer path")?;authority.ingest(&[RawObject{kind:ObjectKind::Identity,bytes:read(parent,name,16384)?}],now,Instant::now()).map_err(fail)?;}
- let local=authority.identities().identity(node.node_id).ok_or("local identity is not current and fresh")?;
+ let peer=boreas_tunnel::PeerIdentity::policy_bound(context.net_id(),node.node_id,node.identity_generation,node.role,context).map_err(fail)?;
+ let local_epoch=authority.identities().capture(peer).ok_or("local identity is not current and fresh")?;
+ let local=local_epoch.identity();
  config.validate_role(match local.role(){boreas_crypto::NodeRole::Core=>config::NodeRole::Core,boreas_crypto::NodeRole::Edge=>config::NodeRole::Edge,_=>return Err("unsupported signed node role".into())})?;
  let key=read(&config.materials,"identity.key",32768)?;let identity=PqWgIdentity::from_private_key_pem(&key).map_err(fail)?;
  if identity.public_spki()!=local.public_key_spki_der(){return Err("identity.key differs from the verified NodeIdentity".into());}
  let identities=authority.identities();let authority=Arc::new(Mutex::new(authority));
- let limits=ResourceLimits{global_handshakes:config.limits.connections,per_peer_connections:8,per_circuit_bytes:1024*1024,global_buffer_bytes:config.limits.buffer_bytes};
+ let limits=Limits{handshakes_global:config.limits.connections,authenticated_global:config.limits.connections,authenticated_per_peer:8,bytes_global:config.limits.buffer_bytes};
  let admission=Admission::new(limits);
  let inner_id=identity.clone();let inner_live=identities.clone();let inner:Arc<InnerFactory>=Arc::new(move||Ok(Box::new(PqWgInnerConnector::new(inner_id.clone(),boreas_crypto::Policy::production_default(),Arc::new(inner_live.clone()))?)));
- let outer_dir=config.materials.clone();let outer:Arc<OuterFactory>=Arc::new(move||super::outer_connector(&outer_dir,super::OuterTransport::Wss).map(|c|Box::new(c)as Box<dyn boreas_tunnel::OuterTlsConnector>).map_err(|_|boreas_tunnel::TunnelError::Poisoned));
+ let outer_dir=config.materials.clone();let outer:Arc<OuterFactory>=Arc::new(move||super::outer_connector(&outer_dir).map(|c|Box::new(c)as Box<dyn boreas_tunnel::OuterTlsConnector>).map_err(|_|boreas_tunnel::TunnelError::Poisoned));
  let sync=DirectorySync::new(authority.clone(),local.peer_identity(),admission.clone(),inner,outer).map_err(fail)?;
  let mut ingress=IngressOwner::new(identities,admission.clone(),config.limits.connections).map_err(fail)?;
  let server=Arc::new(LinkServer::new(Box::new(PqWgInnerAcceptor::new(identity,boreas_crypto::Policy::production_default(),Arc::new(authority.lock().map_err(fail)?.identities())).map_err(fail)?)));
@@ -76,10 +78,10 @@ fn start(config:NodeConfig)->Result<(),String>{
  let mut recovery=RecoverySync::new(authority.clone(),admission.clone());
  for locator in &config.recovery{let address=locator.strip_prefix("direct://").ok_or("invalid recovery locator")?.parse().map_err(fail)?;recovery.add(address).map_err(fail)?;}
  let public=vec![];
- let mut control=ControlOwner::new(authority.clone(),ingress,sync,None,public).map_err(fail)?;control.set_recovery_sync(recovery);
- let tun=boreas_tun::linux::LinuxTun::open(&config.tun.name).map_err(fail)?;
- let data=RuntimeOwner::new(tun,local.peer_identity(),config.tun.mtu as usize,admission).map_err(fail)?;
- let mut node=NodeOwner::new(data,ControlThread::spawn(control).map_err(fail)?).map_err(fail)?;
+ let control=ControlOwner::new(authority.clone(),ingress,sync,None,public).map_err(fail)?.with_recovery_sync(recovery);
+ let (_device,tun)=boreas_tun::linux::LinuxTunDevice::open_provisioned(&config.tun.name,config.tun.mtu as usize).map_err(fail)?;
+ let data=RuntimeOwner::new(tun,local.vip().into(),admission).map_err(fail)?;
+ let mut node=NodeOwner::new(data,control.spawn().map_err(fail)?).map_err(fail)?;
  STOP.store(false,Ordering::Release);
  let previous_int=unsafe{libc::signal(libc::SIGINT,stop as libc::sighandler_t)};let previous_term=unsafe{libc::signal(libc::SIGTERM,stop as libc::sighandler_t)};
  let result=node.run_until(&STOP);
