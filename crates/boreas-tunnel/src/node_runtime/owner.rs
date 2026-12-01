@@ -167,7 +167,7 @@ pub struct RuntimeOwner {
     closed: bool,
     tasks: BTreeMap<u64, Task>,
     next_worker: u64,
-    _outbound_memory:crate::resource::ByteCredit,
+    outbound_memory:Option<crate::resource::ByteCredit>,
     outbound_pending:Option<(RouteHandle,Vec<u8>)>,
     pending: Option<PendingPacket>,
     counters: OwnerCounters,
@@ -184,7 +184,7 @@ impl RuntimeOwner {
         let (spawn_sender, spawn_receiver) = mpsc::sync_channel(MAX_DESTINATIONS);
         let outbound_memory=admission.reserve_bytes(tun.mtu()+std::mem::size_of::<Vec<u8>>()).map_err(|_|OwnerError::Limit)?;
         Ok(Self {
-            _outbound_memory:outbound_memory,
+            outbound_memory:Some(outbound_memory),
             tun,
             dispatcher,
             admission,
@@ -473,6 +473,7 @@ impl RuntimeOwner {
         self.dispatcher.remove_all();
         self.pending = None;
         self.outbound_pending=None;
+        self.outbound_memory.take();
         let ids: Vec<_> = self.tasks.keys().copied().collect();
         let mut panic = false;
         for id in ids {
