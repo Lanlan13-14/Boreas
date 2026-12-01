@@ -89,6 +89,8 @@ jobs:
         run: |
           TEST_BIN="$(cargo test --locked -p boreas-tunnel --features openssl-inner-tls --test mesh_probe_live --no-run --message-format=json | python3 -c 'import sys,json; a=[x.get("executable") for l in sys.stdin if (x:=json.loads(l)).get("reason")=="compiler-artifact" and x.get("executable")]; assert len(a)==1; print(a[0])')"
           sudo --preserve-env=GITHUB_ACTIONS,BOREAS_OPENSSL_BIN,OPENSSL_CONF unshare --net --mount --fork sh -c 'mount --make-rprivate / && mount -t sysfs sysfs /sys && ip link set lo up && exec "$1" --ignored --exact node_routing::real_single_tun_unified_node_keeps_independent_recovery_alive_without_routes --nocapture' sh "$TEST_BIN"
+      - name: Supervisor bounded readiness and release regressions
+        run: cargo test --locked -p boreas-supervisor --features openssl-backend
       - name: CLI v3 and legacy configuration regression
         run: cargo test --locked -p boreas-cli --features openssl-inner-tls --bin boreas
       - name: Feature lint
