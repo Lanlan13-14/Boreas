@@ -116,16 +116,35 @@ fn start(config:NodeConfig)->Result<(),String>{
  let mut node=NodeOwner::new(data,control.spawn().map_err(fail)?).map_err(fail)?;
  STOP.store(false,Ordering::Release);
  let previous_int=unsafe{libc::signal(libc::SIGINT,stop as *const () as libc::sighandler_t)};let previous_term=unsafe{libc::signal(libc::SIGTERM,stop as *const () as libc::sighandler_t)};
- let result=node.run_until(&STOP);
+ use crate::config::state::{NodeState,Phase,Role,StateServer};
+ let mut state_server=StateServer::start(&config.state_dir,NodeState::default())?;
+ let local_role=match local.peer_identity().role{boreas_crypto::NodeRole::Core=>Role::Core,boreas_crypto::NodeRole::Edge=>Role::Edge,_=>return Err("unsupported node role".into())};
+ let listeners=config.listen.len() as u32;
+ let result=(||->Result<(),String>{
+  let mut next_state=Instant::now();
+  while !STOP.load(Ordering::Acquire){
+   let progress=node.tick().map_err(fail)?;
+   if Instant::now()>=next_state{
+    let fresh=authority.lock().map_err(|_|"authority poisoned")?.identities().capture(local.peer_identity()).is_some();
+    let workers=node.worker_count() as u32;let circuits=node.route_count() as u32;
+    let phase=if !fresh{Phase::Recovering}else if workers!=0&&circuits!=0{Phase::Running}else{Phase::WaitingRoute};
+    state_server.publish(NodeState{role:local_role,phase,workers,listeners,circuits,tun_real:true})?;next_state=Instant::now()+Duration::from_millis(200);
+   }
+   if !progress{std::thread::park_timeout(Duration::from_millis(1));}
+  }Ok(())
+ })();
+ let stopping=state_server.publish(NodeState{role:local_role,phase:Phase::Stopping,workers:node.worker_count() as u32,listeners,circuits:node.route_count() as u32,tun_real:true});
+ let shutdown=node.shutdown().map_err(fail);let state_stop=state_server.shutdown();
  unsafe{libc::signal(libc::SIGINT,previous_int);libc::signal(libc::SIGTERM,previous_term);}
- result.map(|_|()).map_err(fail)
+ result?;stopping?;shutdown?;state_stop
 }
 
+type SigningKeyPair=(openssl::pkey::PKey<openssl::pkey::Private>,openssl::pkey::PKey<openssl::pkey::Private>);
 fn publication(config:&NodeConfig,roots:&RootsBundle,policy:VerifiedNetworkContext,local:&boreas_tunnel::VerifiedNodeIdentity,owner:u32,authority:Arc<Mutex<AuthorityService>>,now:u64)->Result<boreas_tunnel::node_runtime::publication::PublicationOwner,String>{
  use boreas_pki::{Authority,runtime_publisher::{OnlineCore,OnlineStatus}};
  let (_,grants)=roots.verify_all(policy.net_id(),now).map_err(fail)?;
  let mut output=boreas_tunnel::node_runtime::publication::PublicationOwner::new(authority);
- let pair=|prefix:&str|->Result<Option<(openssl::pkey::PKey<openssl::pkey::Private>,openssl::pkey::PKey<openssl::pkey::Private>)>,String>{
+ let pair=|prefix:&str|->Result<Option<SigningKeyPair>,String>{
   let ed=format!("{prefix}.ed25519.key");let pq=format!("{prefix}.mldsa65.key");
   let a=super::material_present(&config.materials.join(&ed))?;let b=super::material_present(&config.materials.join(&pq))?;
   if !a&&!b{return Ok(None);}if a!=b{return Err("incomplete restricted online signing pair".into());}
