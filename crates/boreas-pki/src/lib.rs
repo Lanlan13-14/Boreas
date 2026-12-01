@@ -21,6 +21,8 @@ pub mod enrollment;
 pub mod management;
 #[cfg(feature = "openssl-backend")]
 pub mod node_directory;
+#[cfg(all(feature = "openssl-backend", target_os = "linux"))]
+pub mod runtime_publisher;
 /// Dual-signature verification of isolated NetworkPolicy candidates (not runtime enablement).
 #[cfg(feature = "openssl-backend")]
 mod network_policy;
