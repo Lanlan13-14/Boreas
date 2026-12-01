@@ -55,7 +55,14 @@ fn start(config:NodeConfig)->Result<(),String>{
  let pin=boreas_pki::NetworkRootPin::provisioned(context.net_id(),roots.root_ed25519_pub_der.clone(),boreas_proto::objects::MldsaParameterSet::Mldsa65,roots.root_mldsa65_pub_der.clone()).map_err(fail)?;
  let(_,grants)=roots.verify_all(context.net_id(),now).map_err(fail)?;
  authority=authority.with_signed_directory(boreas_tunnel::node_runtime::signed_directory::DirectoryTrust{pin,grants},&config.state_dir.join("signed-directory.state"),owner,now).map_err(fail)?;
- if super::material_present(&config.materials.join("status.signed"))?{authority.ingest(&[RawObject{kind:ObjectKind::Status,bytes:read(&config.materials,"status.signed",16384)?}],now,Instant::now()).map_err(fail)?;}
+ if super::material_present(&config.materials.join("status.signed"))?{
+  let raw=read(&config.materials,"status.signed",16384)?;let mut verifier=boreas_tunnel::mesh_probe::mesh_trust(&roots,&context,now).map_err(fail)?.0;
+  let candidate=SignedObject::decode(&raw).map_err(fail)?;let decoded=objects::decode_tbs(&candidate.raw_tbs).map_err(fail)?;
+  if decoded.expires>now {verifier.verify_and_authorize(&raw,now).map_err(fail)?;if authority.status().sequence().is_none_or(|seq|decoded.seq>=seq){authority.ingest(&[RawObject{kind:ObjectKind::Status,bytes:raw}],now,Instant::now()).map_err(fail)?;}}
+  // An expired local seed conveys no authority. Durable status remains in
+  // force and public recovery/its exclusive signer may install a newer head.
+ }
+ if super::material_present(&config.materials.join("membership.signed"))?{authority.ingest(&[RawObject{kind:ObjectKind::Membership,bytes:read(&config.materials,"membership.signed",16384)?}],now,Instant::now()).map_err(fail)?;}
  authority.ingest(&[RawObject{kind:ObjectKind::Identity,bytes:local_raw}],now,Instant::now()).map_err(fail)?;
  for peer in &config.neighbors{let parent=peer.identity.parent().ok_or("invalid peer path")?;let name=peer.identity.file_name().and_then(|s|s.to_str()).ok_or("invalid peer path")?;authority.ingest(&[RawObject{kind:ObjectKind::Identity,bytes:read(parent,name,16384)?}],now,Instant::now()).map_err(fail)?;}
  // Local key/role binding is independently verified above. Missing fresh
