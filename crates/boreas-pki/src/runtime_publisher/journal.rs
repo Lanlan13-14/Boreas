@@ -25,13 +25,32 @@ impl Journal{
   if self.blocked||payload.len()>16*1024||self.bytes+53+payload.len()>MAX{return Err(invalid());}let mut raw=vec![tag];raw.extend_from_slice(&seq.to_be_bytes());raw.extend_from_slice(&utc.to_be_bytes());raw.extend_from_slice(&(payload.len()as u32).to_be_bytes());raw.extend_from_slice(payload);let hash=openssl::sha::sha256(&raw);raw.extend_from_slice(&hash);
   self.blocked=true;self.lock.write_all_at(b"2",0)?;self.lock.sync_all()?;self.file.write_all(&raw)?;self.file.sync_all()?;self.lock.write_all_at(b"1",0)?;self.lock.sync_all()?;self.bytes+=raw.len();self.blocked=false;Ok(())
  }
+ pub fn import(&mut self,seq:u64,utc:u64,raw:&[u8])->io::Result<()>{
+  if seq<self.seq{return Ok(());}
+  if seq==self.seq{
+   if !self.pending&&self.last.as_deref()==Some(raw){return Ok(());}
+   self.block()?;return Err(invalid());
+  }
+  if utc<self.utc{self.block()?;return Err(invalid());}
+  self.append(1,seq,utc,&[])?;self.seq=seq;self.utc=utc;self.pending=true;self.publish(raw)
+ }
  pub fn reserve(&mut self,utc:u64)->io::Result<u64>{if utc<self.utc{self.block()?;return Err(invalid());}let seq=self.seq.checked_add(1).ok_or_else(invalid)?;self.append(1,seq,utc,&[])?;self.seq=seq;self.utc=utc;self.pending=true;Ok(seq)}
  pub fn publish(&mut self,raw:&[u8])->io::Result<()>{if !self.pending{return Err(invalid());}self.append(2,self.seq,self.utc,raw)?;self.pending=false;self.last=Some(raw.to_vec());Ok(())}
 }
 
 #[cfg(test)]mod tests{
  use super::*;use std::os::unix::fs::{PermissionsExt,MetadataExt};
- fn setup(tag:&str)->(std::path::PathBuf,u32){let p=std::env::temp_dir().join(format!("boreas-publisher-{tag}-{}",std::process::id()));fs::create_dir(&p).unwrap();fs::set_permissions(&p,fs::Permissions::from_mode(0o700)).unwrap();let uid=fs::metadata(&p).unwrap().uid();(p,uid)}
+ pub(super) fn setup(tag:&str)->(std::path::PathBuf,u32){let p=std::env::temp_dir().join(format!("boreas-publisher-{tag}-{}",std::process::id()));fs::create_dir(&p).unwrap();fs::set_permissions(&p,fs::Permissions::from_mode(0o700)).unwrap();let uid=fs::metadata(&p).unwrap().uid();(p,uid)}
  #[test]fn reservation_survives_crash_and_only_one_writer(){let(p,uid)=setup("reserve");let path=p.join("seq");let mut j=Journal::open(&path,uid,b"bound").unwrap();assert_eq!(j.reserve(100).unwrap(),1);assert!(Journal::open(&path,uid,b"bound").is_err());drop(j);let mut j=Journal::open(&path,uid,b"bound").unwrap();assert_eq!(j.reserve(100).unwrap(),2);j.publish(b"signed-original").unwrap();assert!(j.publish(b"different-same-sequence").is_err());drop(j);let j=Journal::open(&path,uid,b"bound").unwrap();assert_eq!(j.seq,2);assert_eq!(j.last.unwrap(),b"signed-original");assert!(Journal::open(&path,uid,b"other-network").is_err());fs::remove_dir_all(p).unwrap();}
  #[test]fn rollback_and_partial_append_block_reopen(){let(p,uid)=setup("rollback");let path=p.join("seq");let mut j=Journal::open(&path,uid,b"bound").unwrap();j.reserve(100).unwrap();assert!(j.reserve(99).is_err());drop(j);assert!(Journal::open(&path,uid,b"bound").is_err());fs::remove_dir_all(p).unwrap();}
+}
+
+#[cfg(test)]mod seed_tests{
+ use super::*;
+ #[test]fn import_reserves_verified_seed_and_rejects_forks_after_restart(){
+  let(p,uid)=tests::setup("seed");let path=p.join("journal");let mut j=Journal::open(&path,uid,b"seed-bound").unwrap();
+  j.import(50,100,b"verified-seed").unwrap();assert_eq!(j.reserve(101).unwrap(),51);j.publish(b"new-original").unwrap();drop(j);
+  let mut j=Journal::open(&path,uid,b"seed-bound").unwrap();j.import(50,100,b"verified-seed").unwrap();assert_eq!(j.reserve(102).unwrap(),52);j.publish(b"next-original").unwrap();
+  assert!(j.import(52,102,b"different-same-sequence").is_err());drop(j);assert!(Journal::open(&path,uid,b"seed-bound").is_err());fs::remove_dir_all(p).unwrap();
+ }
 }
