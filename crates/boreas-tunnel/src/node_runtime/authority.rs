@@ -314,6 +314,7 @@ impl AuthorityService {
                 mono,
             );
         }
+        if result.is_err() && std::env::var_os("BOREAS_RUNTIME_DIAGNOSTICS").is_some(){eprintln!("authority ingest kinds={:?} result={result:?}",objects.iter().map(|o|o.kind).collect::<Vec<_>>());}
         result
     }
     /// Bounded anti-entropy rotation, not a whole-directory dump. A peer needs

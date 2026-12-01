@@ -32,7 +32,7 @@ pub fn directory_handler(authority: Arc<Mutex<AuthorityService>>) -> Arc<Ingress
                 }
                 let mut service = authority.lock().map_err(|_| TunnelError::Poisoned)?;
                 let now = utc()?;
-                service.ingest(&objects, now, Instant::now())?;
+                service.ingest(&objects, now, Instant::now()).map_err(|error|{if std::env::var_os("BOREAS_RUNTIME_DIAGNOSTICS").is_some(){eprintln!("directory ingest error={error:?}");}TunnelError::from(error)})?;
                 service.next_page(now).map_err(Into::into)
             },
         )?;

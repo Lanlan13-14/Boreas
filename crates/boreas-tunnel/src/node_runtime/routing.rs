@@ -409,7 +409,7 @@ impl RoutePermit {
                 _ => bytes.push(0),
             }
         }
-        for (core, identity, lsa) in &self.cores { bytes.push(*core); bytes.extend_from_slice(identity); bytes.extend_from_slice(lsa); }
+        for (core, identity, _) in &self.cores { bytes.push(*core); bytes.extend_from_slice(identity); }
         openssl::sha::sha256(&bytes)
     }
     pub fn path_nodes(&self) -> Vec<u16> {
@@ -467,7 +467,7 @@ impl RoutePermit {
             return Err(RouteError::NoRoute);
         }
         let permit = graph.permit(source, destination, path)?;
-        if permit != *self {
+        if permit.business_digest() != self.business_digest() {
             return Err(RouteError::Conflict);
         }
         Ok(())
