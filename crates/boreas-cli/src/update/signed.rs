@@ -16,7 +16,8 @@ use boreas_supervisor::manifest::{
     ReleasePolicy, ReleaseRoot, SignatureEnvelope, VerifiedCandidate, validate_https_url, verify_release,
 };
 use boreas_supervisor::preflight::MAX_ELF_BYTES;
-use boreas_supervisor::verified_stage::{DAEMON_STATE_SCHEMA, native_asset};
+use boreas_supervisor::ready_client::supported_state_schema;
+use boreas_supervisor::verified_stage::native_asset;
 
 use super::{Issue, TOTAL, transport::fetch_https};
 use crate::i18n::Lang;
@@ -239,7 +240,7 @@ fn authenticate_metadata(
     let candidate = verified.into_candidate(&policy, arch, now).map_err(|_| Error::Policy)?;
     let manifest = candidate.manifest();
     let asset = candidate.asset().map_err(|_| Error::Policy)?;
-    if manifest.manifest().min_compatible_state() != DAEMON_STATE_SCHEMA || asset.size() > MAX_ELF_BYTES {
+    if !supported_state_schema(manifest.manifest().min_compatible_state()) || asset.size() > MAX_ELF_BYTES {
         return Err(Error::Policy);
     }
     if Instant::now() >= deadline {

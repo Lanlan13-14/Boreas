@@ -1448,8 +1448,9 @@ fn run_config_check(args: &[String]) -> (u8, String, String) {
             "error: config-check requires exactly one config path".into(),
         );
     };
-    match config::Config::read_file(std::path::Path::new(path), runtime_capabilities()) {
-        Ok(config) => (0, config.redacted_json(), String::new()),
+    match config::v3::load_runtime_config(std::path::Path::new(path), runtime_capabilities()) {
+        Ok(config::v3::NodeDocument::Legacy(config)) => (0, config.redacted_json(), String::new()),
+        Ok(config::v3::NodeDocument::V3(config)) => (0, config.redacted_json(), String::new()),
         Err(error) => (
             2,
             String::new(),
@@ -1462,21 +1463,7 @@ fn run_config_check(args: &[String]) -> (u8, String, String) {
 /// canonical `version = 2` equivalent on stdout. The file on disk is never
 /// modified, so migration is explicit: the operator reviews and installs it.
 fn run_config_migrate(args: &[String]) -> (u8, String, String) {
-    let [path] = args else {
-        return (
-            2,
-            String::new(),
-            "error: config-migrate requires exactly one config path".into(),
-        );
-    };
-    match config::Config::read_file(std::path::Path::new(path), runtime_capabilities()) {
-        Ok(config) => (0, config.to_v2_toml(), String::new()),
-        Err(error) => (
-            2,
-            String::new(),
-            format!("error: configuration rejected: {error}"),
-        ),
-    }
+    config::migration::run_cli(args, runtime_capabilities())
 }
 
 fn run_config_save_candidate(args: &[String]) -> (u8, String, String) {

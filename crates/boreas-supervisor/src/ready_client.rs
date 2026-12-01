@@ -10,6 +10,13 @@ pub const SOCKET_ENV: &str = "BOREAS_READY_SOCKET";
 pub const PROVISIONED_TUN_ENV: &str = "BOREAS_PROVISIONED_TUN";
 /// Durable policy and status schema supported by the Linux daemon.
 pub const DAEMON_STATE_SCHEMA: &str = "boreas-node-state-v1";
+/// Unified node v3 durable authority/attachment state. Not interchangeable with
+/// the legacy daemon schema or a v3 config document's syntactic version.
+pub const NODE_STATE_SCHEMA: &str = "boreas-node-state-v3";
+
+pub fn supported_state_schema(schema: &str) -> bool {
+    matches!(schema, DAEMON_STATE_SCHEMA | NODE_STATE_SCHEMA)
+}
 
 use std::fmt;
 use std::io;
@@ -89,10 +96,11 @@ pub fn report_ready(
     }
 
     let deadline = Instant::now() + IO_TIMEOUT;
-    // std UnixStream::connect is blocking and has no portable timeout knob.
-    // Once connected, all exchange I/O is bounded by this shared deadline and
-    // per-operation socket timeouts; connect itself is not claimed to be bounded.
-    let mut stream = UnixStream::connect(socket_path)?;
+    // Establish the AF_UNIX connection with a nonblocking descriptor and poll
+    // against the same deadline as the challenge exchange. A saturated
+    // readiness backlog must fail closed, not strand the node process in a
+    // blocking connect while shutdown is waiting.
+    let mut stream = connect_deadline(socket_path, deadline)?;
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
     let mut cred = libc::ucred {
@@ -154,6 +162,60 @@ pub fn report_ready(
 }
 
 #[cfg(target_os = "linux")]
+fn connect_deadline(path: &Path, deadline: Instant) -> io::Result<UnixStream> {
+    use std::os::{fd::{AsRawFd, FromRawFd}, unix::ffi::OsStrExt};
+    let name = path.as_os_str().as_bytes();
+    let mut address = libc::sockaddr_un {
+        sun_family: libc::AF_UNIX as libc::sa_family_t,
+        sun_path: [0; 108],
+    };
+    if name.is_empty() || name.len() >= address.sun_path.len() || name.contains(&0) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid readiness socket path"));
+    }
+    for (output, input) in address.sun_path.iter_mut().zip(name) {
+        *output = *input as libc::c_char;
+    }
+    // SAFETY: a fresh descriptor is wrapped immediately and is never aliased.
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 { return Err(io::Error::last_os_error()); }
+    let stream = unsafe { UnixStream::from_raw_fd(fd) };
+    let length = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + name.len() + 1) as libc::socklen_t;
+    // SAFETY: address is initialized and length includes its terminating NUL.
+    if unsafe { libc::connect(fd, (&address as *const libc::sockaddr_un).cast(), length) } != 0 {
+        let error = io::Error::last_os_error();
+        // Linux AF_UNIX backlog pressure is EAGAIN, not an asynchronous dial.
+        // Fail immediately rather than poll an unconnected socket as writable.
+        if error.raw_os_error() != Some(libc::EINPROGRESS) { return Err(error); }
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() { return Err(io::Error::new(io::ErrorKind::TimedOut, "readiness connect timed out")); }
+            let mut poll = libc::pollfd { fd: stream.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
+            let millis = remaining.as_millis().max(1).min(i32::MAX as u128) as i32;
+            // SAFETY: poll points to one live initialized pollfd.
+            let result = unsafe { libc::poll(&mut poll, 1, millis) };
+            if result < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted { continue; }
+                return Err(error);
+            }
+            if result == 0 { continue; }
+            let mut error: libc::c_int = 0;
+            let mut length = std::mem::size_of_val(&error) as libc::socklen_t;
+            // SAFETY: output pointers describe the live integer value.
+            if unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_ERROR, (&mut error as *mut libc::c_int).cast(), &mut length) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if error != 0 { return Err(io::Error::from_raw_os_error(error)); }
+            break;
+        }
+    }
+    if Instant::now() >= deadline { return Err(io::Error::new(io::ErrorKind::TimedOut, "readiness connect timed out")); }
+    // Exchange operations use remaining-deadline SO_RCVTIMEO/SO_SNDTIMEO.
+    stream.set_nonblocking(false)?;
+    Ok(stream)
+}
+
+#[cfg(target_os = "linux")]
 fn validate_report(schema: &str, workers: u32) -> Result<(), ReadyClientError> {
     if schema.is_empty()
         || schema.len() > MAX_SCHEMA_BYTES
@@ -207,6 +269,7 @@ fn read_bounded_line(
             {
                 return Err(ReadyClientError::Protocol("readiness challenge timed out"));
             }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e.into()),
         }
     }
@@ -235,10 +298,64 @@ fn write_deadline(
             {
                 return Err(ReadyClientError::Protocol("readiness response timed out"));
             }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e.into()),
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::os::{fd::AsRawFd, unix::{fs::PermissionsExt, net::UnixListener}};
+
+    #[test]
+    fn only_explicit_durable_schema_contracts_are_supported() {
+        assert!(supported_state_schema(DAEMON_STATE_SCHEMA));
+        assert!(supported_state_schema(NODE_STATE_SCHEMA));
+        for schema in ["3", "boreas-node-state-v2", "boreas-node-state-v4", ""] {
+            assert!(!supported_state_schema(schema));
+        }
+    }
+
+    #[test]
+    fn missing_and_oversized_socket_paths_fail_without_waiting() {
+        let missing = std::env::temp_dir().join(format!("boreas-ready-missing-{}", std::process::id())).join("socket");
+        let start = Instant::now();
+        assert!(connect_deadline(&missing, start + IO_TIMEOUT).is_err());
+        let long = std::path::PathBuf::from(format!("/{}", "x".repeat(108)));
+        assert_eq!(connect_deadline(&long, start + IO_TIMEOUT).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn saturated_backlog_does_not_block_readiness_connect() {
+        let root = std::env::temp_dir().join(format!("boreas-ready-backlog-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&root).unwrap();
+        let socket = root.join("ready.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // The std default backlog can exceed 256; explicitly clamp it so this
+        // proves connection pressure rather than only a challenge timeout.
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 1) }, 0);
+        let mut filled = Vec::new();
+        let mut saturated = false;
+        for _ in 0..16 {
+            match connect_deadline(&socket, Instant::now() + Duration::from_millis(100)) {
+                Ok(stream) => filled.push(stream),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => { saturated = true; break; },
+                Err(error) => panic!("unexpected backlog fill error: {error}"),
+            }
+        }
+        assert!(saturated && !filled.is_empty(), "kernel backlog must actually be full");
+        let start = Instant::now();
+        assert!(report_ready(&socket, NODE_STATE_SCHEMA, 1, TunStatus::Ready).is_err());
+        assert!(start.elapsed() < Duration::from_millis(500), "full backlog blocked readiness connect");
+        drop(filled);
+        drop(listener);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
 
 #[cfg(target_os = "linux")]

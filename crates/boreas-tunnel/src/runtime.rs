@@ -1005,6 +1005,119 @@ fn configure(tcp: &TcpStream, timeout: Option<Duration>) -> io::Result<()> {
     tcp.set_write_timeout(timeout)
 }
 
+// Public-object transport is deliberately distinct from LinkClient/LinkServer:
+// no inner handshake, PeerIdentity, SessionPolicy or EstablishedSession exists.
+#[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
+pub(crate) struct PublicTransportClient {
+    outer: Option<Box<dyn OuterTlsConnector>>,
+    resolver: Box<dyn WsEndpointResolver>,
+    observer: Option<Box<SocketObserver>>,
+}
+#[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
+impl PublicTransportClient {
+    pub(crate) fn new(outer: Option<Box<dyn OuterTlsConnector>>) -> Self {
+        Self { outer, resolver: Box::new(SystemWsEndpointResolver), observer: None }
+    }
+    pub(crate) fn resolver(&mut self, resolver: Box<dyn WsEndpointResolver>) { self.resolver = resolver; }
+    pub(crate) fn observer(&mut self, observer: impl Fn(&TcpStream) -> io::Result<()> + Send + Sync + 'static) { self.observer = Some(Box::new(observer)); }
+    /// A callback cannot escape the hard guard. Redirects precede the callback;
+    /// public request bytes are sent exactly once and are never replayed.
+    pub(crate) fn transaction<T>(
+        &self, url: &str, deadline: Instant,
+        operation: impl FnOnce(&mut dyn Duplex) -> Result<T, TunnelError>,
+    ) -> Result<T, TunnelError> {
+        boreas_proto::node_directory::validate_url(url)
+            .map_err(|_| TunnelError::Unsupported("invalid bootstrap URL"))?;
+        if let Some(address) = url.strip_prefix("direct://") {
+            let address: SocketAddr = address.parse().map_err(|_| TunnelError::Unsupported("bootstrap address"))?;
+            let tcp = TcpStream::connect_timeout(&address, remaining_handshake_budget(deadline)?)?;
+            configure(&tcp, Some(remaining_handshake_budget(deadline)?))?;
+            let mut guard = HandshakeGuard::arm(&tcp, deadline)?;
+            let result = (|| {
+                if let Some(observer) = &self.observer { observer(&tcp)?; }
+                let mut io = DeadlineIo::new(tcp, deadline, false);
+                operation(&mut io)
+            })();
+            return guard.finish(result, deadline);
+        }
+        let mut endpoint = WsEndpoint::parse(url)?;
+        if endpoint.url().scheme() != WsScheme::Wss || self.outer.is_none() {
+            return Err(TunnelError::Unsupported("bootstrap WSS requires verified outer TLS"));
+        }
+        enum Hop<T> { Done(T), Redirect(String) }
+        let mut operation = Some(operation);
+        let mut redirects = RedirectChain::new(&endpoint);
+        loop {
+            let addresses = if let Some(address) = endpoint.dial_address() { vec![address] }
+                else { self.resolver.resolve(endpoint.url().host(), endpoint.url().port(), deadline)? };
+            let mut connected = None;
+            let mut last = io::Error::new(io::ErrorKind::NotFound, "bootstrap endpoint unresolved");
+            for address in addresses.into_iter().take(16) {
+                match TcpStream::connect_timeout(&address, remaining_handshake_budget(deadline)?) {
+                    Ok(tcp) => { connected = Some(tcp); break; },
+                    Err(error) => last = error,
+                }
+            }
+            let tcp = connected.ok_or(last)?;
+            configure(&tcp, Some(remaining_handshake_budget(deadline)?))?;
+            let socket = tcp.try_clone()?;
+            let mut guard = HandshakeGuard::arm(&tcp, deadline)?;
+            let result = (|| {
+                if let Some(observer) = &self.observer { observer(&tcp)?; }
+                remaining_handshake_budget(deadline)?;
+                let outer = self.outer.as_ref().ok_or(TunnelError::Unsupported("outer TLS missing"))?
+                    .connect(tcp, endpoint.tls_name())?;
+                remaining_handshake_budget(deadline)?;
+                match ws::client_upgrade_until(DeadlineIo::new(outer, deadline, false),
+                    &endpoint.ws_host(), &endpoint.url().request_target(), deadline)? {
+                    ws::ClientUpgrade::Redirect(location) => Ok(Hop::Redirect(location)),
+                    ws::ClientUpgrade::Established(mut stream) => {
+                        let operation = operation.take().ok_or(TunnelError::Poisoned)?;
+                        operation(&mut *stream).map(Hop::Done)
+                    },
+                }
+            })();
+            let result = guard.finish(result, deadline);
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+            match result? {
+                Hop::Done(value) => return Ok(value),
+                Hop::Redirect(location) => {
+                    endpoint = redirects.follow(&endpoint, &location)?;
+                    if endpoint.url().scheme() != WsScheme::Wss {
+                        return Err(TunnelError::Unsupported("bootstrap WSS downgrade"));
+                    }
+                },
+            }
+        }
+    }
+}
+/// Public prelude only. Caller owns admission and cancellation before invoking
+/// this seam. Both transport upgrade and callback run inside the same guard.
+#[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
+pub(crate) fn public_server_operation<T>(
+    tcp: TcpStream, outer: Option<&dyn crate::tls::OuterTlsAcceptor>, path: &str,
+    deadline: Instant, operation: impl FnOnce(&mut dyn Duplex) -> Result<T, TunnelError>,
+) -> Result<T, TunnelError> {
+    configure(&tcp, Some(remaining_handshake_budget(deadline)?))?;
+    let socket = tcp.try_clone()?;
+    let mut guard = HandshakeGuard::arm(&tcp, deadline)?;
+    let result = (|| {
+        if let Some(outer) = outer {
+            let outer = outer.accept(tcp)?;
+            remaining_handshake_budget(deadline)?;
+            let mut stream = ws::server_handshake_path_until(
+                DeadlineIo::new(outer, deadline, false), deadline, Some(path))?;
+            operation(&mut stream)
+        } else {
+            let mut stream = DeadlineIo::new(tcp, deadline, false);
+            operation(&mut stream)
+        }
+    })();
+    let result = guard.finish(result, deadline);
+    let _ = socket.shutdown(std::net::Shutdown::Both);
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -13,11 +13,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
-      OPENSSL_COMMIT: a7e57082ccb27330a42f5f116a4e125b13bdcfef
-      OPENSSL_SHA256: 21a34f1e90d7accefefb9ad23b0e15a83a7d5504ffb53142f9193ecb44364340
+
+      OPENSSL_SHA256: cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62
       OPENSSL_VERSION_TRIPLE: 4.1.1
-      OPENSSL_PRERELEASE: dev
-      OPENSSL_VERSION: 4.1.1-dev
+      OPENSSL_PRERELEASE: ''
+      OPENSSL_VERSION: 4.1.1
       OPENSSL_PREFIX: ${{ github.workspace }}/.rust-tls-openssl
       OPENSSL_DIR: ${{ github.workspace }}/.rust-tls-openssl
       OPENSSL_CONF: ${{ github.workspace }}/.rust-tls-openssl/ssl/openssl.cnf
@@ -34,7 +34,7 @@ jobs:
         id: openssl
         with:
           path: .rust-tls-openssl
-          key: a3-openssl-a7e57082-no-quic-cms-siv-v1
+          key: a3-openssl-411-cb6a1080-no-quic-cms-siv-v1
       - name: Install namespace and regression dependencies
         run: |
           sudo apt-get update

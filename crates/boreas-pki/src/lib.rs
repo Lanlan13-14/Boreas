@@ -3,6 +3,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(all(feature = "openssl-backend", target_os = "linux"))]
+pub mod attachment_signer;
 #[cfg(feature = "openssl-backend")]
 pub mod authority_revocation;
 #[cfg(all(feature = "openssl-backend", target_os = "linux"))]
@@ -19,6 +21,10 @@ pub mod enrollment;
 /// It requires OpenSSL 3.5+ for the ML-DSA provider and is therefore feature-gated.
 #[cfg(feature = "openssl-backend")]
 pub mod management;
+#[cfg(feature = "openssl-backend")]
+pub mod node_directory;
+#[cfg(all(feature = "openssl-backend", target_os = "linux"))]
+pub mod runtime_publisher;
 /// Dual-signature verification of isolated NetworkPolicy candidates (not runtime enablement).
 #[cfg(feature = "openssl-backend")]
 mod network_policy;

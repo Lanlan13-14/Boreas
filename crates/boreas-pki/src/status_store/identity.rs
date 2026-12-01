@@ -157,6 +157,31 @@ impl StatusStore {
         })
     }
 
+    /// Whether both delegated management and independent revocation verifiers
+    /// are explicitly bound to this NetworkRoot. A rootless/OOB status store is
+    /// not a v3 admission authority, even when its network id happens to match.
+    pub fn is_bound_to_network_root(&self, root: [u8; 32]) -> bool {
+        self.trust.is_bound_to_network_root(root)
+            && self.identity_trust.as_ref().is_some_and(|(pinned, trust)| {
+                *pinned == root && trust.has_network_root(root)
+            })
+    }
+
+    /// Project an independently verified chain cutoff onto the active snapshot's
+    /// already-captured monotonic anchor. Rebuilding a borrowed peer proof while
+    /// UTC is stalled must not grant that chain a new duration from `mono_now`.
+    pub fn chain_deadline(&self, valid_until: u64, utc: u64, mono: std::time::Instant) -> Result<std::time::Instant, Error> {
+        self.check_active_snapshot(utc, mono)?;
+        let status_until = self.snapshot_valid_until.ok_or(Error::NotFresh)?;
+        let deadline = self.runtime_deadline.ok_or(Error::NotFresh)?;
+        let projected = if valid_until < status_until {
+            deadline.checked_sub(std::time::Duration::from_micros(status_until - valid_until))
+                .ok_or(Error::NotFresh)?
+        } else { deadline };
+        if mono >= projected { return Err(Error::NotFresh); }
+        Ok(projected)
+    }
+
     /// Export original signed carriers only from committed evidence and only
     /// while still admissible on a new recipient. Never send acceptance UTC.
     pub fn relayable_identity_revocations(&mut self, utc_us: u64) -> Result<Vec<&[u8]>, Error> {
@@ -170,6 +195,19 @@ impl StatusStore {
             .filter(|record| trust.can_relay(&record.object, now))
             .map(|record| record.raw.as_slice())
             .collect())
+    }
+
+    /// Public committed scoped originals for anti-entropy. Historical admission
+    /// UTC is deliberately not sent; each recipient verifies at its own clock.
+    pub fn relayable_scoped_revocations(&mut self, class: RevocationClass, utc_us: u64) -> Result<Vec<&[u8]>, Error> {
+        if class == RevocationClass::Identity || self.is_frozen() || self.is_poisoned() {
+            return Err(Error::RevocationPermission);
+        }
+        let now = self.observe_trusted_utc(utc_us)?;
+        let (_, trust) = self.identity_trust.as_ref().ok_or(Error::RevocationPermission)?;
+        Ok(self.state.scoped.iter().flat_map(|decisions| &decisions.evidence)
+            .filter(|record| record.object.class == class && trust.can_relay(&record.object, now))
+            .map(|record| record.raw.as_slice()).collect())
     }
 
     /// Verify a fresh, independent IdentityAuthority decision and commit it before

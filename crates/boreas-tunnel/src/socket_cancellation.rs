@@ -37,6 +37,14 @@ impl SocketCancellation {
         Ok(())
     }
 
+    /// Borrow an owned clone of the actual latest transport after all redirects.
+    /// A latched cancellation cannot hand a new caller a usable socket.
+    pub fn latest(&self) -> io::Result<Option<TcpStream>> {
+        let state = self.state.lock().map_err(|_| io::Error::other("socket cancellation poisoned"))?;
+        if state.cancelled { return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "connection attempt cancelled")); }
+        state.socket.as_ref().map(TcpStream::try_clone).transpose()
+    }
+
     /// Retire the handle after the joined handshake watcher has stopped.
     /// This does not reset a latched cancellation.
     pub fn clear(&self) {
@@ -99,5 +107,20 @@ mod tests {
             io::ErrorKind::ConnectionAborted
         );
         assert!(!matches!(peer.read(&mut [0]), Ok(n) if n > 0));
+    }
+}
+
+#[cfg(test)]
+mod latest_tests {
+    use super::*;
+    #[test]
+    fn latest_clone_tracks_redirect_and_is_denied_after_cancellation(){
+        let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let registry=SocketCancellation::default();assert!(registry.latest().unwrap().is_none());
+        let first=TcpStream::connect(listener.local_addr().unwrap()).unwrap();let(_a,_)=listener.accept().unwrap();
+        registry.observe(&first).unwrap();assert_eq!(registry.latest().unwrap().unwrap().local_addr().unwrap(),first.local_addr().unwrap());
+        let last=TcpStream::connect(listener.local_addr().unwrap()).unwrap();let(_b,_)=listener.accept().unwrap();
+        registry.observe(&last).unwrap();assert_eq!(registry.latest().unwrap().unwrap().local_addr().unwrap(),last.local_addr().unwrap());
+        registry.cancel();assert!(registry.latest().is_err());
     }
 }

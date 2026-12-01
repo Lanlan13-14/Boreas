@@ -38,8 +38,8 @@ def execute(args):
     require(build["source_sha"] == args.expected_sha and
             build["binary_sha256"] == args.binary_sha256, "binary is not exact candidate")
     review = json.loads((root / "tools/dependencies/openssl-review.json").read_text())
-    require(build["openssl_commit"] == review["fixed_commit"]["sha"] and
-            build["openssl_archive_sha256"] == review["fixed_commit"]["archive_sha256"] and
+    require(build["openssl_commit"] == review.get("fixed_commit", {}).get("sha", "openssl-" + review["version"]) and
+            build["openssl_archive_sha256"] == review.get("fixed_commit", {}).get("archive_sha256", review["configuration_review"]["release_sha256"]) and
             build["openssl_verified"] is True and
             build["crypto_features"] == "openssl-inner-tls" and
             build["cargo_locked"] is True, "missing reviewed OpenSSL/locked crypto build")
