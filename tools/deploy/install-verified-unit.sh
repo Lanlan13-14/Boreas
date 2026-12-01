@@ -8,7 +8,12 @@ export PATH
 
 fail() { printf 'install-verified-unit: %s\n' "$*" >&2; exit 1; }
 [ "$(id -u)" = 0 ] || fail 'administrator required to install the unit (the service never runs as root)'
-[ "$#" -eq 1 ] || fail 'usage: install-verified-unit.sh <independently-trusted-installed-supervisor>'
+profile=legacy
+if [ "${1-}" = --node-v3 ]; then profile=v3; shift; fi
+[ "$#" -eq 1 ] || fail 'usage: install-verified-unit.sh [--node-v3] <independently-trusted-installed-supervisor>'
+launcher=boreas-service
+template=boreas.verified.service
+if [ "$profile" = v3 ]; then launcher=boreas-node-v3-service; template=boreas-node-v3.service; fi
 case "$1" in /*) ;; *) fail 'trusted supervisor path must be absolute' ;; esac
 if [ ! -f "$1" ] || [ -L "$1" ] || [ ! -x "$1" ]; then
   fail 'trusted supervisor must be a regular executable'
@@ -41,14 +46,14 @@ fi
 useradd --system --user-group --home-dir /var/lib/boreas --shell /usr/sbin/nologin boreas
 install -d -m 0755 -o root -g root "$libexec"
 install -m 0755 -o root -g root "$1" "$libexec/boreas-supervisor"
-install -m 0755 -o root -g root "$src/boreas-service" "$libexec/boreas-service"
+install -m 0755 -o root -g root "$src/$launcher" "$libexec/boreas-service"
 install -m 0755 -o root -g root "$src/stage-verified-release.sh" "$libexec/stage-verified-release"
 install -d -m 0750 -o root -g boreas /var/lib/boreas /etc/boreas /etc/boreas/materials
 install -d -m 0700 -o root -g root /etc/boreas/release-trust
 install -d -m 0700 -o boreas -g boreas /var/lib/boreas/releases /var/lib/boreas/state
 tmp=$(mktemp -d /etc/systemd/system/.boreas-install.XXXXXX)
 trap 'rm -rf -- "$tmp"' EXIT
-install -m 0644 -o root -g root "$src/boreas.verified.service" "$tmp/boreas.service"
+install -m 0644 -o root -g root "$src/$template" "$tmp/boreas.service"
 systemd-analyze verify "$tmp/boreas.service"
 ln -- "$tmp/boreas.service" "$unit"
 systemctl daemon-reload

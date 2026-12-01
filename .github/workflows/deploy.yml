@@ -46,7 +46,7 @@ jobs:
       - name: Check every deployment shell entry point
         run: |
           set -euo pipefail
-          scripts=(tools/deploy/install.sh tools/deploy/boreas-run tools/deploy/boreas.openwrt tools/deploy/test-install.sh tools/deploy/boreas-service tools/deploy/install-verified-unit.sh tools/deploy/stage-verified-release.sh)
+          scripts=(tools/deploy/install-v3.sh tools/deploy/boreas-node-v3-service tools/deploy/install.sh tools/deploy/boreas-run tools/deploy/boreas.openwrt tools/deploy/test-install.sh tools/deploy/boreas-service tools/deploy/install-verified-unit.sh tools/deploy/stage-verified-release.sh)
           for script in "${scripts[@]}"; do
             sh -n "$script"
             dash -n "$script"
