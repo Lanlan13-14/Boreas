@@ -10,6 +10,13 @@ pub const SOCKET_ENV: &str = "BOREAS_READY_SOCKET";
 pub const PROVISIONED_TUN_ENV: &str = "BOREAS_PROVISIONED_TUN";
 /// Durable policy and status schema supported by the Linux daemon.
 pub const DAEMON_STATE_SCHEMA: &str = "boreas-node-state-v1";
+/// Unified node v3 durable authority/attachment state. Not interchangeable with
+/// the legacy daemon schema or a v3 config document's syntactic version.
+pub const NODE_STATE_SCHEMA: &str = "boreas-node-state-v3";
+
+pub fn supported_state_schema(schema: &str) -> bool {
+    matches!(schema, DAEMON_STATE_SCHEMA | NODE_STATE_SCHEMA)
+}
 
 use std::fmt;
 use std::io;
