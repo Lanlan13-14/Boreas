@@ -277,14 +277,12 @@ mod node_launch_tests {
     }
     #[test]
     fn v3_exact_entry_and_schema_keeps_legacy_compatibility() {
-        let config_path = if cfg!(windows) { "C:/boreas/node.toml" } else { "/etc/boreas/node.toml" };
-        let node = args(&[
-            "{version}/boreas",
-            "node",
-            "run",
-            "--config",
-            config_path,
-        ]);
+        let config_path = if cfg!(windows) {
+            "C:/boreas/node.toml"
+        } else {
+            "/etc/boreas/node.toml"
+        };
+        let node = args(&["{version}/boreas", "node", "run", "--config", config_path]);
         validate_arguments(&node, verified_stage::NODE_STATE_SCHEMA).unwrap();
         assert!(validate_arguments(&node, verified_stage::DAEMON_STATE_SCHEMA).is_err());
         for command in ["serve", "connect"] {
