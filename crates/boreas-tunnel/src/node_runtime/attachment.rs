@@ -41,9 +41,10 @@ impl PendingAttachment{
 }
 /// Caller owns dial scheduling, socket cancellation and bounded worker count.
 /// This owner never blocks a TUN tick or silently signs a remote neighbor claim.
-pub struct AttachmentOwner{authority:Arc<Mutex<AuthorityService>>,signer:EdgeAttachmentSigner,local:PeerIdentity,next:Option<Instant>,active:Option<CompletedAttachment>,active_epochs:Option<(IdentityEpoch,IdentityEpoch,Instant)>}
+pub struct AttachmentOwner{authority:Arc<Mutex<AuthorityService>>,signer:EdgeAttachmentSigner,local:PeerIdentity,ttl:u64,next:Option<Instant>,active:Option<CompletedAttachment>,active_epochs:Option<(IdentityEpoch,IdentityEpoch,Instant)>}
 impl AttachmentOwner{
- pub fn new(authority:Arc<Mutex<AuthorityService>>,signer:EdgeAttachmentSigner,local:PeerIdentity)->Self{Self{authority,signer,local,next:None,active:None,active_epochs:None}}
+ pub fn new(authority:Arc<Mutex<AuthorityService>>,signer:EdgeAttachmentSigner,local:PeerIdentity)->Self{Self{authority,signer,local,ttl:TTL,next:None,active:None,active_epochs:None}}
+ pub fn with_ttl(mut self,ttl_us:u64)->Result<Self,TunnelError>{if ttl_us==0||ttl_us>TTL{return Err(invalid());}self.ttl=ttl_us;Ok(self)}
  pub fn next_due(&self)->Option<Instant>{self.next}
  pub fn active(&self)->Option<&CompletedAttachment>{self.active.as_ref()}
  pub fn due(&self,mono:Instant)->bool{self.next.is_none_or(|due|mono>=due)}
@@ -57,7 +58,7 @@ impl AttachmentOwner{
   authority.current_endpoints(&target,now,mono).map_err(|_|invalid())?;
   let edge_raw=identity(&authority,self.local.node_id)?;let core_raw=identity(&authority,target.identity().node_id())?;
   let auth=authorize(&authority,&edge_raw,&core_raw,&grant,now,mono)?;
-  let proposal=self.signer.propose(&auth,now,TTL).map_err(|_|invalid())?;
+  let proposal=self.signer.propose(&auth,now,self.ttl).map_err(|_|invalid())?;
   Ok(PendingAttachment{proposal,local,target,grant,deadline:mono+EXCHANGE})
  }
  /// Atomic permission transition at the Edge: recheck exact current bindings,
