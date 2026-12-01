@@ -6,7 +6,7 @@ use crate::{Duplex,OuterTlsAcceptor,OuterTlsConnector,TunnelError,resource::Admi
 use crate::node_runtime::{authority::AuthorityService,control_wire::{RawObject,ObjectKind,MAX_OBJECT_BYTES}};
 use boreas_proto::{messages::SignedObject,objects::{self,ObjectBody,NodeRole}};
 use std::{io,net::{TcpListener,SocketAddr,TcpStream},sync::{Arc,Mutex},thread::{self,JoinHandle},time::{Duration,Instant}};
-const MAGIC:&[u8;12]=b"BR-EDGE-ID\0\x01\0";
+const MAGIC:&[u8;13]=b"BR-EDGE-ID\0\x01\0";
 const BUDGET:usize=2*MAX_OBJECT_BYTES;
 fn structural(raw:&[u8])->Result<u16,TunnelError>{
  if raw.is_empty()||raw.len()>MAX_OBJECT_BYTES{return Err(invalid());}let signed=SignedObject::decode(raw).map_err(|_|invalid())?;let object=objects::decode_tbs(&signed.raw_tbs).map_err(|_|invalid())?;
@@ -30,7 +30,7 @@ pub enum PreludeTransport{Direct,Wss{outer:Arc<dyn OuterTlsAcceptor>,path:String
 struct Task{cancel:Arc<SocketCancellation>,join:JoinHandle<()>}
 pub struct IdentityPreludeOwner{listener:TcpListener,transport:PreludeTransport,authority:Arc<Mutex<AuthorityService>>,admission:Admission,tasks:Vec<Task>,maximum:usize,stopped:bool}
 fn serve(io:&mut dyn Duplex,authority:&Arc<Mutex<AuthorityService>>)->Result<(),TunnelError>{
- let mut magic=[0;12];io.read_exact(&mut magic)?;if &magic!=MAGIC{return Err(invalid());}let mut length=[0;4];io.read_exact(&mut length)?;let length=u32::from_be_bytes(length)as usize;if length==0||length>MAX_OBJECT_BYTES{return Err(invalid());}let mut raw=vec![0;length];io.read_exact(&mut raw)?;let node=structural(&raw)?;
+ let mut magic=[0;MAGIC.len()];io.read_exact(&mut magic)?;if &magic!=MAGIC{return Err(invalid());}let mut length=[0;4];io.read_exact(&mut length)?;let length=u32::from_be_bytes(length)as usize;if length==0||length>MAX_OBJECT_BYTES{return Err(invalid());}let mut raw=vec![0;length];io.read_exact(&mut raw)?;let node=structural(&raw)?;
  let now=utc()?;let mono=Instant::now();let mut owner=authority.lock().map_err(|_|invalid())?;
  // Status, policy and offline membership MUST be current before even this
  // self-only public admission. Signature checks use existing pinned IA trust.
