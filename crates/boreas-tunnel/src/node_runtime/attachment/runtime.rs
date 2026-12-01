@@ -12,10 +12,10 @@ use std::{io,sync::{Arc,Mutex},thread::{self,JoinHandle},time::{Duration,Instant
 #[derive(Clone)]
 pub struct AttachmentTarget{pub peer:PeerIdentity,pub endpoint:Endpoint,pub grant:VerifiedIssuerAuthorization,pub prelude_url:Option<String>}
 struct Worker{cancel:Arc<SocketCancellation>,join:JoinHandle<bool>,slot:usize}
-pub struct AttachmentRuntime{owner:Arc<Mutex<AttachmentOwner>>,authority:Arc<Mutex<AuthorityService>>,admission:Admission,inner:Arc<InnerFactory>,outer:Arc<OuterFactory>,targets:Vec<AttachmentTarget>,discovery:Option<Vec<VerifiedIssuerAuthorization>>,neighbors:Vec<boreas_proto::objects::Neighbor>,cursor:usize,worker:Option<Worker>,next:Instant,stopped:bool}
+pub struct AttachmentRuntime{owner:Arc<Mutex<AttachmentOwner>>,authority:Arc<Mutex<AuthorityService>>,admission:Admission,inner:Arc<InnerFactory>,outer:Arc<OuterFactory>,targets:Vec<AttachmentTarget>,discovery:Option<Vec<VerifiedIssuerAuthorization>>,neighbors:Vec<boreas_proto::objects::Neighbor>,failed_target:Option<u16>,cursor:usize,worker:Option<Worker>,next:Instant,stopped:bool}
 impl AttachmentRuntime{
  pub fn new(authority:Arc<Mutex<AuthorityService>>,signer:EdgeAttachmentSigner,local:PeerIdentity,admission:Admission,inner:Arc<InnerFactory>,outer:Arc<OuterFactory>)->Self{
-  Self{owner:Arc::new(Mutex::new(AttachmentOwner::new(authority.clone(),signer,local).with_system_clock())),authority,admission,inner,outer,targets:Vec::new(),discovery:None,neighbors:Vec::new(),cursor:0,worker:None,next:Instant::now(),stopped:false}
+  Self{owner:Arc::new(Mutex::new(AttachmentOwner::new(authority.clone(),signer,local).with_system_clock())),authority,admission,inner,outer,targets:Vec::new(),discovery:None,neighbors:Vec::new(),failed_target:None,cursor:0,worker:None,next:Instant::now(),stopped:false}
  }
  pub fn with_discovery(mut self,grants:Vec<VerifiedIssuerAuthorization>)->Self{self.discovery=Some(grants);self}
  pub fn set_neighbors(&mut self,neighbors:Vec<boreas_proto::objects::Neighbor>){self.neighbors=neighbors;}
@@ -44,7 +44,10 @@ impl AttachmentRuntime{
    };
    let unchanged=self.targets.iter().any(|t|t.peer==peer&&super::endpoint_matches(&t.endpoint,&url)&&t.prelude_url.as_ref()==Some(&prelude)&&t.grant.issuer_record()==grant.issuer_record());
    if !unchanged{let _=self.add(AttachmentTarget{peer,endpoint,grant,prelude_url:Some(prelude)});}
-  }Ok(())
+  }
+  let active=self.owner.lock().map_err(|_|io::Error::other("attachment owner"))?.active().map(|a|u16::from(a.target_core_id.saturating_sub(1))*256+1);
+  self.targets.sort_by_key(|t|{let core=((t.peer.node_id>>8)+1)as u8;let metric=self.neighbors.iter().find(|n|n.peer_core_id==core);(self.failed_target==Some(t.peer.node_id),active!=Some(t.peer.node_id),metric.map_or(u16::MAX,|n|n.rtt_p50_ms),t.peer.node_id)});self.cursor=0;
+  Ok(())
  }
  pub fn with_ttl(self,ttl_us:u64)->io::Result<Self>{
   if ttl_us==0||ttl_us>60_000_000{return Err(io::Error::other("attachment TTL bound"));}
@@ -67,7 +70,7 @@ impl AttachmentRuntime{
    if !worker.join.is_finished(){return Ok(false);}
   }
   let mut progress=false;
-  if let Some(worker)=self.worker.take(){worker.cancel.cancel();let success=worker.join.join().map_err(|_|io::Error::other("attachment worker panic"))?;if !success{self.cursor=(worker.slot+1)%self.targets.len().max(1);self.next=Instant::now()+Duration::from_secs(1);}else{self.next=self.owner.lock().map_err(|_|io::Error::other("attachment owner poisoned"))?.next_due().unwrap_or_else(Instant::now);}progress=true;}
+  if let Some(worker)=self.worker.take(){worker.cancel.cancel();let success=worker.join.join().map_err(|_|io::Error::other("attachment worker panic"))?;if !success{self.failed_target=Some(self.targets[worker.slot].peer.node_id);self.cursor=(worker.slot+1)%self.targets.len().max(1);self.next=Instant::now()+Duration::from_secs(1);}else{self.failed_target=None;self.next=self.owner.lock().map_err(|_|io::Error::other("attachment owner poisoned"))?.next_due().unwrap_or_else(Instant::now);}progress=true;}
   let mono=Instant::now();if mono>=self.next{self.discover()?;}if self.targets.is_empty()||mono<self.next{return Ok(progress);}
   let target=self.targets[self.cursor].clone();let owner=self.owner.clone();let authority=self.authority.clone();let inner=self.inner.clone();let outer=self.outer.clone();let admission=self.admission.clone();
   let Ok(handshake)=admission.reserve_handshake()else{self.next=mono+Duration::from_millis(100);return Ok(progress);};let Ok(bytes)=admission.reserve_bytes(128*1024)else{self.next=mono+Duration::from_millis(100);return Ok(progress);};

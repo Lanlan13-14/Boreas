@@ -149,6 +149,7 @@ impl PacketIo for WorkerPackets {
         self.fence.check()?;
         match self.input.try_recv() {
             Ok(packet) => {
+                self.fence.owner_wake.notify();
                 self.fence.check()?;
                 self.pair
                     .authorize_outbound(&packet)
@@ -367,6 +368,17 @@ impl Dispatcher {
         self.lanes.len()
     }
 
+    pub fn route_for_packet(&self,packet:&[u8])->Result<RouteHandle,DispatchError>{let info=inspect_packet(packet).map_err(|_|DispatchError::InvalidPacket)?;let std::net::IpAddr::V4(peer)=info.destination else{return Err(DispatchError::NoRoute);};let lane=self.lanes.get(&peer).ok_or(DispatchError::NoRoute)?;if lane.fence.closed.load(Ordering::Acquire){return Err(DispatchError::Closed);}Ok(RouteHandle{peer,generation:lane.generation})}
+    pub fn route_current(&self,route:RouteHandle)->bool{self.lanes.get(&route.peer).is_some_and(|lane|lane.generation==route.generation&&!lane.fence.closed.load(Ordering::Acquire))}
+    pub fn dispatch_retained(&self,packet:Vec<u8>)->Result<(),(DispatchError,Vec<u8>)>{
+        let info=inspect_packet(&packet).map_err(|_|(DispatchError::InvalidPacket,packet.clone()))?;
+        if info.source!=std::net::IpAddr::V4(self.local){return Err((DispatchError::SourceMismatch,packet));}
+        let std::net::IpAddr::V4(destination)=info.destination else{return Err((DispatchError::NoRoute,packet));};
+        let Some(lane)=self.lanes.get(&destination)else{return Err((DispatchError::NoRoute,packet));};
+        if lane.fence.closed.load(Ordering::Acquire){return Err((DispatchError::Closed,packet));}
+        if lane.pair.authorize_outbound(&packet).is_err(){return Err((DispatchError::InvalidPacket,packet));}
+        match lane.input.try_send(packet){Ok(())=>{lane.fence.worker_wake.notify();Ok(())},Err(TrySendError::Full(packet))=>Err((DispatchError::QueueFull,packet)),Err(TrySendError::Disconnected(packet))=>Err((DispatchError::Closed,packet))}
+    }
     pub fn dispatch(&self, packet: Vec<u8>) -> Result<(), DispatchError> {
         let info = inspect_packet(&packet).map_err(|_| DispatchError::InvalidPacket)?;
         if info.source != std::net::IpAddr::V4(self.local) {

@@ -167,6 +167,7 @@ pub struct RuntimeOwner {
     closed: bool,
     tasks: BTreeMap<u64, Task>,
     next_worker: u64,
+    outbound_pending:Option<(RouteHandle,Vec<u8>)>,
     pending: Option<PendingPacket>,
     counters: OwnerCounters,
 }
@@ -192,6 +193,7 @@ impl RuntimeOwner {
             tasks: BTreeMap::new(),
             next_worker: 0,
             pending: None,
+            outbound_pending:None,
             counters: OwnerCounters::default(),
         })
     }
@@ -355,20 +357,16 @@ impl RuntimeOwner {
         self.admit();
         let mut advanced = false;
         for _ in 0..DISPATCH_QUANTUM {
-            let Some(packet) = self.tun.try_read_packet().map_err(OwnerError::Tun)? else {
-                break;
+            let packet=if let Some((route,packet))=self.outbound_pending.take(){if !self.dispatcher.route_current(route){self.counters.retired_pending=self.counters.retired_pending.saturating_add(1);continue;}packet}else{
+                let Some(packet)=self.tun.try_read_packet().map_err(OwnerError::Tun)? else{break;};
+                self.counters.tun_read=self.counters.tun_read.saturating_add(1);packet
             };
-            advanced = true;
-            self.counters.tun_read = self.counters.tun_read.saturating_add(1);
-            match self.dispatcher.dispatch(packet) {
-                Ok(()) => (),
-                Err(DispatchError::NoRoute | DispatchError::Closed) => {
-                    self.counters.no_route = self.counters.no_route.saturating_add(1)
-                }
-                Err(DispatchError::QueueFull) => {
-                    self.counters.queue_full = self.counters.queue_full.saturating_add(1)
-                }
-                Err(_) => self.counters.denied = self.counters.denied.saturating_add(1),
+            advanced=true;
+            match self.dispatcher.dispatch_retained(packet){
+                Ok(())=>(),
+                Err((DispatchError::QueueFull,packet))=>{if let Ok(route)=self.dispatcher.route_for_packet(&packet){self.outbound_pending=Some((route,packet));}self.counters.queue_full=self.counters.queue_full.saturating_add(1);break;}
+                Err((DispatchError::NoRoute|DispatchError::Closed,_))=>self.counters.no_route=self.counters.no_route.saturating_add(1),
+                Err(_)=>self.counters.denied=self.counters.denied.saturating_add(1),
             }
         }
         for _ in 0..DISPATCH_QUANTUM {
@@ -471,6 +469,7 @@ impl RuntimeOwner {
         }
         self.dispatcher.remove_all();
         self.pending = None;
+        self.outbound_pending=None;
         let ids: Vec<_> = self.tasks.keys().copied().collect();
         let mut panic = false;
         for id in ids {
