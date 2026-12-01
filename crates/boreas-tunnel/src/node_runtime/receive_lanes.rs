@@ -93,10 +93,17 @@ pub struct ReceiveLane {
     socket: TcpStream,
     epoch: AttachmentEpoch,
     expires: Instant,
+    credits: Option<(crate::resource::ConnectionCredit, crate::resource::ByteCredit)>,
 }
 impl ReceiveLane {
     pub fn epoch(&self) -> AttachmentEpoch {
         self.epoch
+    }
+    pub fn into_accepted(mut self) -> Result<(crate::AcceptedSession, TcpStream), LaneError> {
+        let socket = self.socket.try_clone().map_err(|_| LaneError::Io)?;
+        let (credit, buffer_credit) = self.credits.take().ok_or(LaneError::Authorization)?;
+        let session = self.session.take().ok_or(LaneError::Expired)?;
+        Ok((crate::AcceptedSession { session, credit, buffer_credit }, socket))
     }
     pub fn into_parts(mut self) -> Result<(EstablishedSession, TcpStream), LaneError> {
         // Clone before transferring session ownership: descriptor exhaustion
@@ -161,7 +168,15 @@ impl ReceiveLanes {
                 socket,
                 epoch,
                 expires: now + RECEIVE_LANE_LIFETIME,
+                credits: None,
             });
+        Ok(epoch)
+    }
+    /// Production admission retains both quotas through idle and claimed life.
+    pub fn register_accepted(&mut self, accepted: crate::AcceptedSession, socket: TcpStream, directory: &DirectoryIngest<PkiObjectVerifier>, status: &StatusStore, utc: u64, now: Instant) -> Result<AttachmentEpoch, LaneError> {
+        let crate::AcceptedSession { session, credit, buffer_credit } = accepted;
+        let epoch = self.register(session, socket, directory, status, utc, now)?;
+        self.lanes.get_mut(&epoch.node).and_then(|lanes| lanes.back_mut()).ok_or(LaneError::Expired)?.credits = Some((credit, buffer_credit));
         Ok(epoch)
     }
     /// Full revalidation on every owner turn and immediately before claim.
