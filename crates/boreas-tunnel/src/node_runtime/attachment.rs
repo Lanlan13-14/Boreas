@@ -67,7 +67,8 @@ impl AttachmentOwner{
   authority.current_endpoints(&target,now,mono).map_err(|_|invalid())?;
   let edge_raw=identity(&authority,self.local.node_id)?;let core_raw=identity(&authority,target.identity().node_id())?;
   let auth=authorize(&authority,&edge_raw,&core_raw,&grant,now,mono)?;
-  let proposal=self.signer.propose(&auth,now,self.ttl).map_err(|_|invalid())?;
+  let renewing=self.active.as_ref().is_some_and(|a|a.target_core_id==((target.identity().node_id()>>8)+1)as u8&&a.valid_until>now)&&self.active_epochs.as_ref().is_some_and(|(a,b,end)|a.is_current()&&b.is_current()&&mono<*end);
+  let proposal=self.signer.propose_renewing(&auth,now,self.ttl,renewing).map_err(|_|invalid())?;
   Ok(PendingAttachment{proposal,local,target,grant,deadline:mono+EXCHANGE})
  }
  /// Atomic permission transition at the Edge: recheck exact current bindings,
