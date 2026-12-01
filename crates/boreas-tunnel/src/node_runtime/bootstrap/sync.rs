@@ -88,7 +88,7 @@ impl BootstrapSync {
                     if !epoch.is_current()||Instant::now()>=deadline{return Err(TunnelError::Timeout);}
                     let endpoint=selected.ok_or(TunnelError::Poisoned)?;
                     Ok(Ready{target:SyncTarget{peer,endpoint},epoch,identity:original_identity,endpoint_hash,_credit:bytes})
-                })();registry.cancel();result
+                })();if let Err(error)=&result && std::env::var_os("BOREAS_RUNTIME_DIAGNOSTICS").is_some(){eprintln!("bootstrap url={url} failed={error:?}");}registry.cancel();result
             }){Ok(join)=>{target.active=true;self.tasks.push(Task{slot,cancel,join});progress=true;},Err(error)=>{cancel.cancel();return Err(error);}}
         }Ok(progress)
     }

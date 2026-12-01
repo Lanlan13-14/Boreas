@@ -282,7 +282,7 @@ impl BusinessOwner {
                 let task = self.tasks.swap_remove(i);
                 match task.join.join() {
                     Ok(Ok(())) => self.counters.completed = self.counters.completed.saturating_add(1),
-                    Ok(Err(_)) => { task.guard.cancel(); self.counters.failed = self.counters.failed.saturating_add(1); },
+                    Ok(Err(error)) => { if std::env::var_os("BOREAS_RUNTIME_DIAGNOSTICS").is_some(){eprintln!("business local={} destination={:?} failed={error:?}",self.shared.local.node_id,task.destination);}task.guard.cancel(); self.counters.failed = self.counters.failed.saturating_add(1); },
                     Err(_) => return Err(io::Error::other("business worker panic")),
                 }
                 progress = true;
