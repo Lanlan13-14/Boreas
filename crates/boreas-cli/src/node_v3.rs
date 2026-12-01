@@ -100,7 +100,7 @@ fn start(config:NodeConfig)->Result<(),String>{
   let ed_name="core.ed25519.key";let pq_name="core.mldsa65.key";
   if super::material_present(&config.materials.join(ed_name))?&&super::material_present(&config.materials.join(pq_name))?{
    let ed=openssl::pkey::PKey::private_key_from_der(&read(&config.materials,ed_name,8192)?).map_err(fail)?;let pq=openssl::pkey::PKey::private_key_from_der(&read(&config.materials,pq_name,32768)?).map_err(fail)?;
-   let grant=grants.iter().find(|g|g.authority()==(boreas_pki::Authority::CoreOperationalKey{core_id:((local.node_id()>>8)+1)as u8})&&ed.public_key_to_der().is_ok_and(|k|k==g.issuer_record().ed25519_public_key_der)&&pq.public_key_to_der().is_ok_and(|k|k==g.issuer_record().mldsa_public_key_der)).ok_or("attachment signer lacks exact scoped root grant")?.clone();
+   let grant=grants.iter().find(|g|g.issuer_record().authority==(boreas_pki::Authority::CoreOperationalKey{core_id:((local.node_id()>>8)+1)as u8})&&ed.public_key_to_der().is_ok_and(|k|k==g.issuer_record().ed25519_public_key_der)&&pq.public_key_to_der().is_ok_and(|k|k==g.issuer_record().mldsa_public_key_der)).ok_or("attachment signer lacks exact scoped root grant")?.clone();
    Some(Arc::new(Mutex::new(boreas_pki::attachment_signer::CoreAttachmentSigner::open(grant,ed,pq,&config.state_dir,owner,context).map_err(fail)?)))
   }else{None}
  }else{None};
