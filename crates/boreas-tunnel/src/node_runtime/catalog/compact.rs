@@ -4,7 +4,8 @@
 use super::{Catalog,HistoricalObject,HEADER,FLAGS,MAX_BYTES,MAX_RECORDS,invalid,digest,checked};
 use super::super::control_wire::{ObjectKind,RawObject};
 use std::{collections::{BTreeMap,BTreeSet},fs::{self,File,OpenOptions},io::{self,Read,Write,Seek,SeekFrom},os::unix::fs::OpenOptionsExt};
-fn slot(object:&RawObject)->io::Result<((u8,u16),(u64,u64))>{
+type SlotVersion=((u8,u16),(u64,u64));
+fn slot(object:&RawObject)->io::Result<SlotVersion>{
  use boreas_proto::{messages::SignedObject,objects::{self,ObjectBody},node_directory::{Envelope,Membership,Endpoints}};
  let kind=object.kind as u8;
  match object.kind{
