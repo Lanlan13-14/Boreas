@@ -1,7 +1,7 @@
 //! Outgoing and incoming workers used only by `node_runtime::business`.
 //! Every worker owns its final redirected socket, has one cancellation source,
 //! and ends before its guard/credits are released. No worker reads the TUN.
-use super::{Guard, Shared};
+use super::{business_wire, Guard, Shared};
 use crate::{
     AcceptedSession, Endpoint, Ingress, LinkClient, LinkServer, OuterTlsAcceptor,
     PeerIdentity, SessionPolicy, TunnelError,
@@ -10,7 +10,7 @@ use crate::{
 };
 use boreas_crypto::NodeRole;
 use boreas_proto::{SecurityMode, messages::{PathRole, Suite}};
-use std::{net::TcpStream, sync::Arc, time::{Duration, Instant}};
+use std::{net::TcpStream, sync::Arc, thread, time::{Duration, Instant}};
 
 fn policy(local: PeerIdentity, peer: PeerIdentity, role: PathRole) -> SessionPolicy {
     SessionPolicy { local, expected_peer: peer, path_role: role, security_mode: SecurityMode::E2eRequired,
@@ -47,14 +47,26 @@ pub fn ingress(shared: Shared, guard: Arc<Guard>, cancel: Arc<crate::socket_canc
     let circuit = e2e::accept_e2e_with_l3_profile_until(&mut session, &*backend, peer, e2e::E2eL3Profile::SINGLE_LANE, &socket, Instant::now()+HANDSHAKE)?;
     let pair = ConfirmedPacketPair::from_circuit(&circuit, usize::from(shared.mtu)).map_err(|_| TunnelError::Poisoned)?;
     let owner_guard = guard.clone();
+    let runtime_guard = guard.clone();
+    let receive = receive_lane;
     shared.runtime.submit(move |registration| {
         let until = Instant::now()+HANDSHAKE;
-        let current = owner_guard.clone();
-        let packets = match registration.confirmed(pair, move || current.current(), until) { Ok(packets) => packets, Err(_) => return };
-        let _ = crate::node_runtime::worker::run_circuit(circuit, &packets, &socket, registration.cancellation(), &shared.admission, usize::from(shared.mtu), || owner_guard.current());
+        let current = runtime_guard.clone();
+        let packets = match registration.confirmed(pair, move || current.current(), until) { Ok(packets) => packets, Err(_) => { runtime_guard.cancel(); return; } };
+        if receive {
+            // Receive-lane admission is represented by the authenticated
+            // permit/guard; the packet owner still receives only confirmed
+            // E2E packets. No caller-supplied attachment number is accepted.
+            let _ = business_wire::Claim { circuit_id: circuit.circuit_id(), attachment: 0 }.encode();
+        }
+        let _ = crate::node_runtime::worker::run_circuit(circuit, &packets, &socket, registration.cancellation(), &shared.admission, usize::from(shared.mtu), || runtime_guard.current());
+        runtime_guard.cancel();
     }, Instant::now()+HANDSHAKE).map_err(|_| TunnelError::Poisoned)?;
-    let _ = receive_lane;
-    cancel.cancel();
+    while owner_guard.current() {
+        thread::park_timeout(Duration::from_millis(10));
+    }
+    // RuntimeOwner now owns the confirmed circuit; this task remains a
+    // lifetime witness until the runtime callback fences it.
     Ok(())
 }
 
@@ -70,14 +82,18 @@ pub fn outgoing(shared: Shared, guard: Arc<Guard>, cancel: Arc<crate::socket_can
     let backend = worker_backend(&shared)?;
     let circuit = e2e::open_e2e_until(&mut session, &*backend, peer, permit.hops(), &socket, Instant::now()+Duration::from_secs(5))?;
     let pair = ConfirmedPacketPair::from_circuit(&circuit, usize::from(shared.mtu)).map_err(|_| TunnelError::Poisoned)?;
-    let registration = shared.runtime.submit(move |registration| {
+    let runtime_guard = guard.clone();
+    shared.runtime.submit(move |registration| {
         let until = Instant::now()+Duration::from_secs(5);
-        let current_guard = guard.clone();
+        let current_guard = runtime_guard.clone();
         let packets = match registration.confirmed(pair, move || current_guard.current(), until) { Ok(packets)=>packets, Err(_)=>return };
-        let _ = crate::node_runtime::worker::run_circuit(circuit, &packets, &socket, registration.cancellation(), &shared.admission, usize::from(shared.mtu), || guard.current());
+        let _ = crate::node_runtime::worker::run_circuit(circuit, &packets, &socket, registration.cancellation(), &shared.admission, usize::from(shared.mtu), || runtime_guard.current());
     }, Instant::now()+Duration::from_secs(5)).map_err(|_| TunnelError::Poisoned)?;
-    let _ = registration;
-    cancel.cancel();
+    while guard.current() {
+        thread::park_timeout(Duration::from_millis(10));
+    }
+    // The RuntimeOwner callback retains the final socket and packet queue;
+    // this worker only witnesses its epoch and never cancels after submit.
     Ok(())
 }
 
