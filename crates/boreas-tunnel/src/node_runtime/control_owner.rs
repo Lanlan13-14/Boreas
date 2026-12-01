@@ -94,7 +94,7 @@ impl ControlOwner {
                 .authority
                 .lock()
                 .map_err(|_| io::Error::other("authority poisoned"))?;
-            let _ = authority.current_count(utc, Instant::now());
+            let _ = authority.current_count(SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?.as_micros().try_into().map_err(io::Error::other)?, Instant::now());
             if let Some(recovery) = &self.recovery {
                 let mut public = self.public.clone();
                 if let Some(raw) = authority.status().relayable_snapshot_original() {

@@ -59,8 +59,8 @@ impl AttachmentOwner{
  /// Begin against an exact currently admitted Core identity and root grant.
  /// The caller must dial only its currently signed endpoints. Re-check their
  /// locator binding at actual dial, as DirectorySync::add_signed does.
- pub fn begin(&mut self,target:PeerIdentity,grant:VerifiedIssuerAuthorization,now:u64,mono:Instant)->Result<PendingAttachment,TunnelError>{
-  let mut authority=self.authority.lock().map_err(|_|invalid())?;authority.current_count(now,mono).map_err(|_|invalid())?;
+ pub fn begin(&mut self,target:PeerIdentity,grant:VerifiedIssuerAuthorization,_now:u64,_mono:Instant)->Result<PendingAttachment,TunnelError>{
+  let mut authority=self.authority.lock().map_err(|_|invalid())?;let now=utc()?;let mono=Instant::now();authority.current_count(now,mono).map_err(|_|invalid())?;
   let views=authority.identities();let local=views.capture(self.local).ok_or_else(invalid)?;let target=views.capture(target).ok_or_else(invalid)?;
   if local.identity().role()!=boreas_crypto::NodeRole::Edge||target.identity().role()!=boreas_crypto::NodeRole::Core{return Err(invalid());}
   authority.current_endpoints(&target,now,mono).map_err(|_|invalid())?;
@@ -71,9 +71,9 @@ impl AttachmentOwner{
  }
  /// Atomic permission transition at the Edge: recheck exact current bindings,
  /// verify both signatures, commit original, THEN expose completion/new epoch.
- pub fn complete(&mut self,pending:PendingAttachment,raw:&[u8],now:u64,mono:Instant)->Result<CompletedAttachment,TunnelError>{
+ pub fn complete(&mut self,pending:PendingAttachment,raw:&[u8],_now:u64,mono:Instant)->Result<CompletedAttachment,TunnelError>{
   if mono>=pending.deadline||!pending.local.is_current()||!pending.target.is_current(){return Err(invalid());}
-  let mut authority=self.authority.lock().map_err(|_|invalid())?;authority.current_count(now,mono).map_err(|_|invalid())?;
+  let mut authority=self.authority.lock().map_err(|_|invalid())?;let now=utc()?;let mono=Instant::now();authority.current_count(now,mono).map_err(|_|invalid())?;
   let edge_raw=identity(&authority,self.local.node_id)?;let core_raw=identity(&authority,pending.target.identity().node_id())?;
   let auth=authorize(&authority,&edge_raw,&core_raw,&pending.grant,now,mono)?;
   let verified=self.signer.verify_response(&pending.proposal,raw,&auth,now).map_err(|_|invalid())?;
@@ -90,6 +90,7 @@ impl AttachmentOwner{
   let Some(active)=self.active.as_ref()else{return false;};
   let epochs=self.active_epochs.as_ref().is_some_and(|(local,core,until)|mono<*until&&local.is_current()&&core.is_current());
   let valid=now<active.valid_until&&epochs&&self.authority.lock().is_ok_and(|mut a|{
+   let Ok(now)=utc()else{return false;};let mono=Instant::now();
    if a.current_count(now,mono).is_err()||a.membership(now).is_err(){return false;}
    let Some(record)=a.directory().directory().get(DirectoryKey{kind:DirectoryObjectKind::AttachmentLease,subject:active.node_id})else{return false;};
    record.payload==active.raw
@@ -109,7 +110,7 @@ pub fn core_handler(authority:Arc<Mutex<AuthorityService>>,signer:Arc<Mutex<Core
    let proposal=AttachmentProposal::decode(&objects[0].bytes).map_err(|_|invalid())?;
    let object=proposal.object().map_err(|_|invalid())?;let ObjectBody::AttachmentLease(lease)=&object.body else{return Err(invalid());};
    if lease.node_id!=peer.node_id||u16::from(lease.target_core_id.saturating_sub(1))*256+1!=local.node_id{return Err(invalid());}
-   let now=utc()?;let mono=Instant::now();let mut authority=authority.lock().map_err(|_|invalid())?;authority.current_count(now,mono).map_err(|_|invalid())?;
+   let mut authority=authority.lock().map_err(|_|invalid())?;let now=utc()?;let mono=Instant::now();authority.current_count(now,mono).map_err(|_|invalid())?;
    let local_epoch=authority.identities().capture(local).ok_or_else(invalid)?;authority.current_endpoints(&local_epoch,now,mono).map_err(|_|invalid())?;
    let edge=identity(&authority,peer.node_id)?;let core=identity(&authority,local.node_id)?;
    let mut signer=signer.lock().map_err(|_|invalid())?;let grant=signer.grant().clone();let auth=authorize(&authority,&edge,&core,&grant,now,mono)?;
