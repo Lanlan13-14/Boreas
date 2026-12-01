@@ -171,6 +171,7 @@ fn start(config:NodeConfig)->Result<(),String>{
      use boreas_supervisor::ready_client::{SOCKET_ENV,NODE_STATE_SCHEMA,TunStatus,report_ready};
      if let Some(socket)=std::env::var_os(SOCKET_ENV){node.verify_tun().map_err(fail)?;report_ready(Path::new(&socket),NODE_STATE_SCHEMA,workers,TunStatus::Ready).map_err(fail)?;}ready_reported=true;
     }
+if std::env::var_os("BOREAS_RUNTIME_DIAGNOSTICS").is_some(){eprintln!("node-state {}",NodeState{role:local_role,phase,workers,listeners,circuits,tun_real:true}.to_json()?);}
     state_server.publish(NodeState{role:local_role,phase,workers,listeners,circuits,tun_real:true})?;next_state=Instant::now()+Duration::from_millis(200);
    }
    if !progress{std::thread::park_timeout(Duration::from_millis(1));}

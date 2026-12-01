@@ -294,6 +294,7 @@ impl DirectorySync {
                         service.ingest(&originals, utc()?, Instant::now())?;
                         Ok::<(), TunnelError>(())
                     })();
+                    if let Err(error)=&result && std::env::var_os("BOREAS_RUNTIME_DIAGNOSTICS").is_some(){eprintln!("directory local={} peer={} failed={error:?}",owned_local.identity().node_id(),owned_peer.identity().node_id());}
                     task_cancel.cancel();
                     result.ok().map(|_|started.elapsed().as_millis().min(u128::from(u16::MAX)) as u16)
                 });
