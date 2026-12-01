@@ -73,3 +73,26 @@ fn structurally_self_consistent_public_bundle_cannot_mint_trust_from_a_forged_en
  let until=Instant::now()+Duration::from_secs(8);while sync.counters().failed==0{sync.tick().unwrap();owner.tick().unwrap();assert!(sync.take_ready().is_empty());assert!(Instant::now()<until);thread::yield_now();}
  assert!(sync.take_ready().is_empty());let authority=authority.lock().unwrap();assert!(BootstrapBundle::from_authority(&authority,1,utc_now().unwrap(),Instant::now()).is_err());drop(authority);sync.shutdown().unwrap();owner.shutdown().unwrap();assert_eq!(admission.snapshot().unwrap().bytes,0);
 }
+
+#[test]
+fn real_control_owner_consumes_thin_bootstrap_into_signed_authenticated_directory_target(){
+ use boreas_tunnel::{node_runtime::{control_owner::ControlOwner,ingress::{IngressOwner,ListenerConfig},directory_sync::{DirectorySync,InnerFactory,OuterFactory},control_service},resource::Limits};
+ use boreas_proto::{messages::PathRole,objects::NodeRole};
+ let f=Fixture::new();let now=utc_now().unwrap();let uid=fs::metadata(&f._temp.0).unwrap().uid();let mono=Instant::now();
+ let listener=TcpListener::bind("127.0.0.1:0").unwrap();let address=listener.local_addr().unwrap();let(bundle,trust)=self_bundle(&f,&format!("direct://{address}"));let originals=bundle.objects().to_vec();
+ let(_,client_trust)=self_bundle(&f,&format!("direct://{address}"));
+ let mut server_auth=AuthorityService::open(f.policy,mesh_trust(&f.roots,&f.policy,now).unwrap().0,f.named_status(1,"owner-server-status"),&f._temp.0.join("owner-server-catalog"),uid,now,mono).unwrap().with_signed_directory(trust,&f._temp.0.join("owner-server-members"),uid,now).unwrap();
+ server_auth.ingest(&originals,now,mono).unwrap();
+ server_auth.ingest(&[RawObject{kind:ObjectKind::Identity,bytes:f.node(4).identity.clone()}],now,mono).unwrap();let server_live=server_auth.identities();let server_auth=Arc::new(Mutex::new(server_auth));
+ let mut client_auth=AuthorityService::open(f.policy,mesh_trust(&f.roots,&f.policy,now).unwrap().0,f.named_status(4,"owner-client-status"),&f._temp.0.join("owner-client-catalog"),uid,now,mono).unwrap().with_signed_directory(client_trust,&f._temp.0.join("owner-client-members"),uid,now).unwrap();
+ client_auth.ingest(&[RawObject{kind:ObjectKind::Identity,bytes:f.node(4).identity.clone()}],now,mono).unwrap();let local=client_auth.identities().snapshot()[0].identity().peer_identity();assert_eq!(local.role,NodeRole::Core);let client_live=client_auth.identities();let client_auth=Arc::new(Mutex::new(client_auth));
+ let limits=Admission::new(Limits{handshakes_global:16,authenticated_global:16,authenticated_per_peer:8,bytes_global:16*1024*1024});
+ let server_identity=server_live.snapshot().into_iter().find(|e|e.identity().node_id()==1).unwrap().identity().peer_identity();
+ let node=f.node(1);let hop=PqWgIdentity::from_private_key_pem(&node.key_pem).unwrap();let server=Arc::new(LinkServer::new(Box::new(PqWgInnerAcceptor::new(hop,Policy::production_default(),Arc::new(server_live.clone())).unwrap())));
+ let mut ingress=IngressOwner::new(server_live,limits.clone(),4).unwrap();ingress.add(listener,ListenerConfig{server,outer:None,local:server_identity,path_role:PathRole::Dir,mtu:1360,handle:control_service::directory_handler(server_auth.clone())}).unwrap();
+ let node=f.node(4);let hop=PqWgIdentity::from_private_key_pem(&node.key_pem).unwrap();let captured=client_live.clone();let inner:Arc<InnerFactory>=Arc::new(move||Ok(Box::new(PqWgInnerConnector::new(hop.clone(),Policy::production_default(),Arc::new(captured.clone()))?)));let outer:Arc<OuterFactory>=Arc::new(||panic!("Direct must not construct TLS"));
+ let sync=DirectorySync::new(client_auth.clone(),local,limits.clone(),inner,outer.clone()).unwrap();let mut fetch=BootstrapSync::new(client_auth.clone(),limits.clone(),outer);let mut public=BootstrapOwner::new(TcpListener::bind("127.0.0.1:0").unwrap(),BootstrapTransport::Direct,limits.clone(),2).unwrap();public.publish(bundle).unwrap();fetch.add(&format!("direct://{}",public.local_addr().unwrap())).unwrap();
+ let ingress_client=IngressOwner::new(client_live,limits.clone(),2).unwrap();let mut owner=ControlOwner::new(client_auth,ingress_client,sync,None,vec![]).unwrap().with_bootstrap(local.node_id,vec![],fetch).unwrap();let until=Instant::now()+Duration::from_secs(8);
+ while owner.sync.counters().succeeded==0{owner.tick().unwrap();public.tick().unwrap();ingress.tick().unwrap();assert!(Instant::now()<until,"actual control bootstrap did not reach authenticated directory: {:?}",owner.sync.counters());thread::yield_now();}
+ assert_eq!(owner.sync.healthy_neighbors(Instant::now()).len(),1);owner.shutdown().unwrap();public.shutdown().unwrap();ingress.shutdown().unwrap();let counts=limits.snapshot().unwrap();assert_eq!((counts.handshakes,counts.authenticated,counts.bytes),(0,0,0));
+}
