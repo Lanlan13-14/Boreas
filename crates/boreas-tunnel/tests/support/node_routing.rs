@@ -1112,7 +1112,7 @@ fn node_v3_online_publishers_renew_with_durable_single_writer_and_no_root_keys()
     let(_,grants)=f.roots.verify_all(NET,now).unwrap();let core_grant=grants.iter().find(|a|a.issuer_record().issuer_key_id==b"test-core-1").unwrap().clone();
     let status_grant=grants.iter().find(|a|a.issuer_record().authority==boreas_pki::Authority::StatusSigner).unwrap().clone();
     let core=f.node(1);let core_path=f._temp.0.join("online-core");let ca=f._temp.0.join("ca");
-    let membership=Membership{net:NET,root:f.policy.root_key_fingerprint(),policy:f.policy.policy_digest(),seq:1,issued:now,expires:now+1_000_000_000,members:vec![Member{core:1,identity_generation:id.identity_generation(),identity_hash:id.object_hash()}]};
+    let membership=Membership{net:NET,root:f.policy.root_key_fingerprint(),policy:f.policy.policy_digest(),seq:1,issued:now,expires:now+60_000_000,members:vec![Member{core:1,identity_generation:id.identity_generation(),identity_hash:id.object_hash()}]};
     let signed=sign_membership_offline(&membership,&pin,&f.policy,&read(&ca,"root.ed25519.key"),&read(&ca,"root.mldsa65.key"),now).unwrap();
     let membership=verify_membership(&signed,&pin,&f.policy,now).unwrap();
     let mut publisher=OnlineCore::open(core_grant.clone(),core.lsa_ed.clone(),core.lsa_ml.clone(),&core_path,uid,f.policy,id.identity_generation()).unwrap();
