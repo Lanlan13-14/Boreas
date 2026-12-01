@@ -49,9 +49,10 @@ impl PendingAttachment{
 }
 /// Caller owns dial scheduling, socket cancellation and bounded worker count.
 /// This owner never blocks a TUN tick or silently signs a remote neighbor claim.
-pub struct AttachmentOwner{authority:Arc<Mutex<AuthorityService>>,signer:EdgeAttachmentSigner,local:PeerIdentity,ttl:u64,next:Option<Instant>,active:Option<CompletedAttachment>,active_epochs:Option<(IdentityEpoch,IdentityEpoch,Instant)>}
+pub struct AttachmentOwner{authority:Arc<Mutex<AuthorityService>>,clock_current:bool,signer:EdgeAttachmentSigner,local:PeerIdentity,ttl:u64,next:Option<Instant>,active:Option<CompletedAttachment>,active_epochs:Option<(IdentityEpoch,IdentityEpoch,Instant)>}
 impl AttachmentOwner{
- pub fn new(authority:Arc<Mutex<AuthorityService>>,signer:EdgeAttachmentSigner,local:PeerIdentity)->Self{Self{authority,signer,local,ttl:TTL,next:None,active:None,active_epochs:None}}
+ pub fn new(authority:Arc<Mutex<AuthorityService>>,signer:EdgeAttachmentSigner,local:PeerIdentity)->Self{Self{authority,clock_current:false,signer,local,ttl:TTL,next:None,active:None,active_epochs:None}}
+ pub(super) fn with_system_clock(mut self)->Self{self.clock_current=true;self}
  pub fn with_ttl(mut self,ttl_us:u64)->Result<Self,TunnelError>{if ttl_us==0||ttl_us>TTL{return Err(invalid());}self.ttl=ttl_us;Ok(self)}
  pub fn next_due(&self)->Option<Instant>{self.next}
  pub fn active(&self)->Option<&CompletedAttachment>{let (local,core,until)=self.active_epochs.as_ref()?;if Instant::now()>=*until||!local.is_current()||!core.is_current(){return None;}self.active.as_ref()}
@@ -59,8 +60,8 @@ impl AttachmentOwner{
  /// Begin against an exact currently admitted Core identity and root grant.
  /// The caller must dial only its currently signed endpoints. Re-check their
  /// locator binding at actual dial, as DirectorySync::add_signed does.
- pub fn begin(&mut self,target:PeerIdentity,grant:VerifiedIssuerAuthorization,_now:u64,_mono:Instant)->Result<PendingAttachment,TunnelError>{
-  let mut authority=self.authority.lock().map_err(|_|invalid())?;let now=utc()?;let mono=Instant::now();authority.current_count(now,mono).map_err(|_|invalid())?;
+ pub fn begin(&mut self,target:PeerIdentity,grant:VerifiedIssuerAuthorization,now:u64,mono:Instant)->Result<PendingAttachment,TunnelError>{
+  let mut authority=self.authority.lock().map_err(|_|invalid())?;let (now,mono)=if self.clock_current{(utc()?,Instant::now())}else{(now,mono)};authority.current_count(now,mono).map_err(|_|invalid())?;
   let views=authority.identities();let local=views.capture(self.local).ok_or_else(invalid)?;let target=views.capture(target).ok_or_else(invalid)?;
   if local.identity().role()!=boreas_crypto::NodeRole::Edge||target.identity().role()!=boreas_crypto::NodeRole::Core{return Err(invalid());}
   authority.current_endpoints(&target,now,mono).map_err(|_|invalid())?;
@@ -71,9 +72,9 @@ impl AttachmentOwner{
  }
  /// Atomic permission transition at the Edge: recheck exact current bindings,
  /// verify both signatures, commit original, THEN expose completion/new epoch.
- pub fn complete(&mut self,pending:PendingAttachment,raw:&[u8],_now:u64,mono:Instant)->Result<CompletedAttachment,TunnelError>{
+ pub fn complete(&mut self,pending:PendingAttachment,raw:&[u8],now:u64,mono:Instant)->Result<CompletedAttachment,TunnelError>{
   if mono>=pending.deadline||!pending.local.is_current()||!pending.target.is_current(){return Err(invalid());}
-  let mut authority=self.authority.lock().map_err(|_|invalid())?;let now=utc()?;let mono=Instant::now();authority.current_count(now,mono).map_err(|_|invalid())?;
+  let mut authority=self.authority.lock().map_err(|_|invalid())?;let (now,mono)=if self.clock_current{(utc()?,Instant::now())}else{(now,mono)};authority.current_count(now,mono).map_err(|_|invalid())?;
   let edge_raw=identity(&authority,self.local.node_id)?;let core_raw=identity(&authority,pending.target.identity().node_id())?;
   let auth=authorize(&authority,&edge_raw,&core_raw,&pending.grant,now,mono)?;
   let verified=self.signer.verify_response(&pending.proposal,raw,&auth,now).map_err(|_|invalid())?;
@@ -90,7 +91,7 @@ impl AttachmentOwner{
   let Some(active)=self.active.as_ref()else{return false;};
   let epochs=self.active_epochs.as_ref().is_some_and(|(local,core,until)|mono<*until&&local.is_current()&&core.is_current());
   let valid=now<active.valid_until&&epochs&&self.authority.lock().is_ok_and(|mut a|{
-   let Ok(now)=utc()else{return false;};let mono=Instant::now();
+   let(now,mono)=if self.clock_current{let Ok(now)=utc()else{return false;};(now,Instant::now())}else{(now,mono)};
    if a.current_count(now,mono).is_err()||a.membership(now).is_err(){return false;}
    let Some(record)=a.directory().directory().get(DirectoryKey{kind:DirectoryObjectKind::AttachmentLease,subject:active.node_id})else{return false;};
    record.payload==active.raw
