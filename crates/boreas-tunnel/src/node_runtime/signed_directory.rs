@@ -46,6 +46,11 @@ impl SignedDirectory{
   let mut out=self.membership.as_ref().map(|m|vec![RawObject{kind:ObjectKind::Membership,bytes:m.raw().to_vec()}]).unwrap_or_default();
   out.extend(self.endpoints.values().map(|e|RawObject{kind:ObjectKind::Endpoint,bytes:e.raw().to_vec()}));out
  }
+ pub fn membership(&self,utc:u64)->Result<&VerifiedMembership,AuthorityError>{
+  if self.failed{return Err(AuthorityError::State);}
+  let membership=self.membership.as_ref().ok_or(AuthorityError::Object)?;
+  membership.check_current(&self.policy,utc).map_err(|_|AuthorityError::Object)?;Ok(membership)
+ }
  pub fn current(&self,epoch:&super::identity::IdentityEpoch,status:&StatusStore,utc:u64,mono:Instant)->Result<&VerifiedEndpoints,AuthorityError>{
   let identity=epoch.identity();
   if self.failed||!epoch.is_current()||identity.role()!=boreas_crypto::NodeRole::Core{return Err(AuthorityError::State);}

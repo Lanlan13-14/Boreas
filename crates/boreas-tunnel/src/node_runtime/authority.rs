@@ -30,6 +30,7 @@ pub enum AuthorityError {
     Capacity,
     Status,
     Identity(IdentityError),
+    Route(super::routing::RouteError),
 }
 impl From<io::Error> for AuthorityError {
     fn from(e: io::Error) -> Self {
@@ -138,6 +139,35 @@ impl AuthorityService {
     }
     pub fn current_endpoints(&self, epoch: &super::identity::IdentityEpoch, utc: u64, mono: Instant) -> Result<&boreas_pki::node_directory::VerifiedEndpoints, AuthorityError> {
         self.signed.as_ref().ok_or(AuthorityError::Object)?.current(epoch, &self.status, utc.max(self.status.last_trusted_utc()), mono)
+    }
+    pub fn membership(&self, utc:u64) -> Result<&boreas_pki::node_directory::VerifiedMembership,AuthorityError> {
+        if self.failed { return Err(AuthorityError::State); }
+        self.signed.as_ref().ok_or(AuthorityError::Object)?.membership(utc.max(self.status.last_trusted_utc()))
+    }
+    /// Current identities joined to offline membership for Core vertices. An
+    /// Edge needs fresh identity/status; its attachment is checked by planning.
+    pub fn business_peers(&self, utc:u64, mono:Instant) -> Vec<crate::VerifiedNodeIdentity> {
+        let utc=utc.max(self.status.last_trusted_utc());
+        if self.failed || self.status.check_active_snapshot(utc,mono).is_err() { return Vec::new(); }
+        self.identities.snapshot().into_iter().filter(|epoch| {
+            let id=epoch.identity();
+            if !epoch.is_current() || utc<id.not_before() || utc>=id.expires() { return false; }
+            if id.role()==boreas_crypto::NodeRole::Edge { return true; }
+            id.role()==boreas_crypto::NodeRole::Core && self.membership(utc).is_ok_and(|m|
+                u8::try_from((id.node_id()>>8)+1).is_ok_and(|core|m.permits(core,id.identity_generation(),id.object_hash())))
+        }).map(|epoch|epoch.identity().clone()).collect()
+    }
+    pub fn business_route(&mut self, source:u16, destination:u16, utc:u64, mono:Instant) -> Result<super::routing::RoutePermit,AuthorityError> {
+        self.current_count(utc,mono)?;
+        let allowed:Vec<_>=self.business_peers(utc,mono).into_iter().filter(|id|id.role()==boreas_crypto::NodeRole::Core).collect();
+        let graph=super::routing::CurrentGraph::load(&mut self.directory,&mut self.status,self.policy,&allowed,utc,mono).map_err(AuthorityError::Route)?;
+        graph.plan(&mut self.directory,&mut self.status,source,destination,utc,mono).map_err(AuthorityError::Route)
+    }
+    pub fn business_revalidate(&mut self, permit:&super::routing::RoutePermit, utc:u64, mono:Instant) -> Result<(),AuthorityError> {
+        self.current_count(utc,mono)?;
+        let allowed:Vec<_>=self.business_peers(utc,mono).into_iter().filter(|id|id.role()==boreas_crypto::NodeRole::Core).collect();
+        let graph=super::routing::CurrentGraph::load(&mut self.directory,&mut self.status,self.policy,&allowed,utc,mono).map_err(AuthorityError::Route)?;
+        permit.revalidate(&graph,&mut self.directory,&mut self.status,utc,mono).map_err(AuthorityError::Route)
     }
     pub fn identities(&self) -> LiveIdentities {
         self.identities.clone()

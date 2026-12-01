@@ -105,6 +105,15 @@ impl LiveIdentities {
             alive: entry.alive.clone(),
         })
     }
+    /// A bounded snapshot of currently live guards. This remains hop identity
+    /// evidence only: callers must join Core membership and route authority.
+    pub fn snapshot(&self) -> Vec<IdentityEpoch> {
+        let Ok(view) = self.view.read() else { return Vec::new(); };
+        let Some(view) = view.as_ref() else { return Vec::new(); };
+        let now = Instant::now();
+        view.entries.values().filter(|entry| entry.alive.load(Ordering::Acquire) && now < entry.deadline)
+            .map(|entry| IdentityEpoch { owner: self.clone(), identity: entry.identity.clone(), alive: entry.alive.clone() }).collect()
+    }
     /// Caller must have durably ingested status/revocations first. This method
     /// re-verifies each cached identity against CURRENT issuer grants; neither
     /// directory evidence nor a config peer list is itself admission authority.
