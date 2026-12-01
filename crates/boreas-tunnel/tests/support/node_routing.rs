@@ -1151,3 +1151,27 @@ fn durable_business_route_requires_current_offline_membership_not_configured_cor
     let permit=authority.business_route(ids[0].node_id(),ids[2].node_id(),now,mono).unwrap();assert_eq!(permit.cores().collect::<Vec<_>>(),[1,2,3]);authority.business_revalidate(&permit,now,mono).unwrap();
     assert!(authority.business_peers(membership.expires,mono).is_empty());assert!(authority.business_revalidate(&permit,membership.expires,mono).is_err());
 }
+
+#[test]
+fn node_v3_periodic_control_publication_outlives_seed_status_and_survives_restarts(){
+ use boreas_pki::{runtime_publisher::{OnlineCore,OnlineStatus},node_directory::signing::sign_membership_offline};
+ use boreas_proto::node_directory::{Membership,Member,Locator};
+ use boreas_tunnel::node_runtime::{authority::AuthorityService,signed_directory::DirectoryTrust,publication::PublicationOwner,control_wire::{RawObject,ObjectKind}};
+ use std::{os::unix::fs::MetadataExt,sync::{Arc,Mutex}};
+ let f=Fixture::new();let now=utc_now().unwrap();let mono=Instant::now();let uid=fs::metadata(&f._temp.0).unwrap().uid();
+ let mut dir=directory(&f,now);let ids=members(&f,&mut dir,now);let local=&ids[0];let core=f.node(1);let ca=f._temp.0.join("ca");
+ let pin=NetworkRootPin::provisioned(NET,f.roots.root_ed25519_pub_der.clone(),MldsaParameterSet::Mldsa65,f.roots.root_mldsa65_pub_der.clone()).unwrap();
+ let(_,grants)=f.roots.verify_all(NET,now).unwrap();let core_grant=grants.iter().find(|g|g.issuer_record().issuer_key_id==b"test-core-1").unwrap().clone();let status_grant=grants.iter().find(|g|g.authority()==boreas_pki::Authority::StatusSigner).unwrap().clone();
+ let membership=Membership{net:NET,root:f.policy.root_key_fingerprint(),policy:f.policy.policy_digest(),seq:1,issued:now,expires:now+180_000_000,members:vec![Member{core:1,identity_generation:local.identity_generation(),identity_hash:local.object_hash()}]};
+ let signed=sign_membership_offline(&membership,&pin,&f.policy,&read(&ca,"root.ed25519.key"),&read(&ca,"root.mldsa65.key"),now).unwrap();
+ let mut authority=AuthorityService::open(f.policy,mesh_trust(&f.roots,&f.policy,now).unwrap().0,f.named_status(1,"renewal-status"),&f._temp.0.join("renewal-catalog"),uid,now,mono).unwrap().with_signed_directory(DirectoryTrust{pin,grants},&f._temp.0.join("renewal-membership"),uid,now).unwrap();
+ authority.ingest(&[RawObject{kind:ObjectKind::Identity,bytes:core.identity.clone()},RawObject{kind:ObjectKind::Membership,bytes:signed}],now,mono).unwrap();let shared=Arc::new(Mutex::new(authority));
+ let core_path=f._temp.0.join("renewal-core");let mut signer=OnlineCore::open(core_grant.clone(),core.lsa_ed.clone(),core.lsa_ml.clone(),&core_path,uid,f.policy,local.identity_generation()).unwrap();signer.import_lsa(&core.lsa,now).unwrap();
+ let status_path=f._temp.0.join("renewal-signer");let ed=PKey::private_key_from_der(&read(&ca,"status.ed25519.key")).unwrap();let pq=PKey::private_key_from_der(&read(&ca,"status.mldsa65.key")).unwrap();
+ let mut status=OnlineStatus::open(status_grant.clone(),ed.clone(),pq.clone(),&status_path,uid,f.policy).unwrap();status.import_snapshot(&f.status,now).unwrap();
+ let mut publication=PublicationOwner::new(shared.clone()).with_status(status).with_core(signer,vec![Locator{url:"direct://127.0.0.1:7443".into(),region:String::new(),weight:1,capacity:10}]).unwrap();
+ for seconds in (0..=140).step_by(20){let utc=now+seconds*1_000_000;let at=mono+Duration::from_secs(seconds);assert!(publication.tick(utc,at,Vec::new()).unwrap());let owner=shared.lock().unwrap();owner.status().check_active_snapshot(utc,at).unwrap();let epoch=owner.identities().snapshot().into_iter().find(|e|e.identity().node_id()==local.node_id()).unwrap();assert!(owner.current_endpoints(&epoch,utc,at).is_ok());}
+ assert_eq!(shared.lock().unwrap().status().sequence(),Some(9));drop(publication);
+ let mut restarted=OnlineStatus::open(status_grant,ed,pq,&status_path,uid,f.policy).unwrap();restarted.import_snapshot(&f.status,now+140_000_000).unwrap();let raw=restarted.renew(restarted.current_revocations().to_vec(),now+141_000_000,60_000_000).unwrap();let decoded=SignedObject::decode(&raw).unwrap();assert_eq!(objects::decode_tbs(&decoded.raw_tbs).unwrap().seq,10);
+ let mut restarted=OnlineCore::open(core_grant,core.lsa_ed.clone(),core.lsa_ml.clone(),&core_path,uid,f.policy,local.identity_generation()).unwrap();restarted.import_lsa(&core.lsa,now+141_000_000).unwrap();let raw=restarted.renew_lsa(Vec::new(),now+141_000_000,30_000_000).unwrap();assert_eq!(objects::decode_tbs(&SignedObject::decode(&raw).unwrap().raw_tbs).unwrap().seq,18);
+}
