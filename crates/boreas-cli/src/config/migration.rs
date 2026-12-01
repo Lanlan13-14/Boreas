@@ -354,42 +354,74 @@ mod api_tests {
             let old = include_str!("../../../../docs/config/config.legacy-v1.example.toml");
             fs::write(&source, old).unwrap();
             fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
-            let target = NodeConfig::parse(include_str!("../../../../docs/config/node-v3.core.example.toml")).unwrap();
-            let options = MigrationOptions { target: target.clone() };
-            assert!(migrate_v2_to_v3(&source, options.clone(), RuntimeCapabilities::NO_RUNTIME).is_err());
-            let v1 = migrate_legacy_to_v3(&source, options.clone(), RuntimeCapabilities::NO_RUNTIME).unwrap();
+            let target = NodeConfig::parse(include_str!(
+                "../../../../docs/config/node-v3.core.example.toml"
+            ))
+            .unwrap();
+            let options = MigrationOptions {
+                target: target.clone(),
+            };
+            assert!(
+                migrate_v2_to_v3(&source, options.clone(), RuntimeCapabilities::NO_RUNTIME)
+                    .is_err()
+            );
+            let v1 =
+                migrate_legacy_to_v3(&source, options.clone(), RuntimeCapabilities::NO_RUNTIME)
+                    .unwrap();
             assert_eq!(fs::read_to_string(&source).unwrap(), old);
             let legacy = Config::read_file(&source, RuntimeCapabilities::NO_RUNTIME).unwrap();
             let v2_text = legacy.to_v2_toml();
             fs::write(&source, &v2_text).unwrap();
-            let v2 = migrate_v2_to_v3(&source, options.clone(), RuntimeCapabilities::NO_RUNTIME).unwrap();
+            let v2 = migrate_v2_to_v3(&source, options.clone(), RuntimeCapabilities::NO_RUNTIME)
+                .unwrap();
             assert_ne!(v1.basename, v2.basename);
             assert_eq!(v2.document.bootstrap, target.bootstrap);
             assert_eq!(fs::read_to_string(&source).unwrap(), v2_text);
             for candidate in [v1, v2] {
                 let saved = root.join("boreas/candidates").join(candidate.basename);
-                let document = super::super::v3::load_runtime_config(&saved, RuntimeCapabilities::NO_RUNTIME).unwrap();
+                let document =
+                    super::super::v3::load_runtime_config(&saved, RuntimeCapabilities::NO_RUNTIME)
+                        .unwrap();
                 assert!(matches!(document, super::super::v3::NodeDocument::V3(_)));
             }
-            let hardlink = root.join("hardlink"); fs::hard_link(&source, &hardlink).unwrap();
-            assert!(migrate_v2_to_v3(&source, options.clone(), RuntimeCapabilities::NO_RUNTIME).is_err());
+            let hardlink = root.join("hardlink");
+            fs::hard_link(&source, &hardlink).unwrap();
+            assert!(
+                migrate_v2_to_v3(&source, options.clone(), RuntimeCapabilities::NO_RUNTIME)
+                    .is_err()
+            );
             fs::remove_file(&hardlink).unwrap();
-            let alias = root.join("alias"); std::os::unix::fs::symlink(&source, &alias).unwrap();
-            assert!(migrate_v2_to_v3(&alias, options.clone(), RuntimeCapabilities::NO_RUNTIME).is_err());
+            let alias = root.join("alias");
+            std::os::unix::fs::symlink(&source, &alias).unwrap();
+            assert!(
+                migrate_v2_to_v3(&alias, options.clone(), RuntimeCapabilities::NO_RUNTIME).is_err()
+            );
             fs::set_permissions(&source, fs::Permissions::from_mode(0o644)).unwrap();
             assert!(migrate_v2_to_v3(&source, options, RuntimeCapabilities::NO_RUNTIME).is_err());
             return;
         }
         // Child-only environment avoids mutating the concurrent test process.
-        let root = std::env::current_dir().unwrap().join(format!(".v3-api-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        fs::create_dir(&root).unwrap();fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let root = std::env::current_dir().unwrap().join(format!(
+            ".v3-api-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
         let status = Command::new(std::env::current_exe().unwrap()).args(["--exact", "config::migration::api_tests::v1_v2_api_creates_candidates_without_activating_or_rewriting", "--nocapture"]).env(CHILD, &root).env("XDG_CONFIG_HOME", &root).status().unwrap();
-        fs::remove_dir_all(root).unwrap();assert!(status.success());
+        fs::remove_dir_all(root).unwrap();
+        assert!(status.success());
     }
 
     #[test]
     fn shipped_thin_edge_and_core_examples_roundtrip_without_uplink() {
-        for source in [include_str!("../../../../docs/config/node-v3.edge.example.toml"), include_str!("../../../../docs/config/node-v3.core.example.toml")] {
+        for source in [
+            include_str!("../../../../docs/config/node-v3.edge.example.toml"),
+            include_str!("../../../../docs/config/node-v3.core.example.toml"),
+        ] {
             let config = NodeConfig::parse(source).unwrap();
             let emitted = to_v3_toml(&config).unwrap();
             let roundtrip = NodeConfig::parse(&emitted).unwrap();
