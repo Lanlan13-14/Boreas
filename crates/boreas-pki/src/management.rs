@@ -284,6 +284,9 @@ struct TrustedIssuer {
     record: IssuerRecord,
     /// `None` is reserved for explicitly provisioned out-of-band anchors.
     validity: Option<(u64, u64)>,
+    /// Present only for a verified root delegation; out-of-band anchors cannot
+    /// be silently upgraded to v3 NetworkRoot-authorized identities.
+    root_fingerprint: Option<[u8; 32]>,
 }
 
 /// Stateful verifier with provisioned issuer records and per-logical-slot replay watermarks.
@@ -323,6 +326,13 @@ impl ManagementTrust {
     pub fn issuer_count(&self) -> usize {
         self.issuers.len()
     }
+    /// Require every installed issuer to originate from this exact verified
+    /// root delegation. Empty/OOB trust cannot satisfy v3 admission.
+    pub fn is_bound_to_network_root(&self, root: [u8; 32]) -> bool {
+        !self.issuers.is_empty()
+            && self.issuers.values().all(|issuer| issuer.root_fingerprint == Some(root))
+    }
+
     pub(crate) fn same_issuers(&self, expected: &Self) -> bool {
         self.net_id == expected.net_id && self.issuers == expected.issuers
     }
@@ -362,7 +372,7 @@ impl ManagementTrust {
     /// Provision an out-of-band trust anchor with no root-delegation window.
     /// Use [`Self::add_verified_issuer`] for root-delegated trust instead.
     pub fn add_issuer(&mut self, issuer: IssuerRecord) -> Result<(), Error> {
-        self.insert_issuer(issuer, None)
+        self.insert_issuer(issuer, None, None)
     }
 
     /// Install a verifier-produced root authorization, retaining its exclusive validity window.
@@ -376,6 +386,7 @@ impl ManagementTrust {
         self.insert_issuer(
             authorization.issuer_record(),
             Some(authorization.validity()),
+            Some(authorization.root_fingerprint()),
         )
     }
 
@@ -383,6 +394,7 @@ impl ManagementTrust {
         &mut self,
         issuer: IssuerRecord,
         validity: Option<(u64, u64)>,
+        root_fingerprint: Option<[u8; 32]>,
     ) -> Result<(), Error> {
         if issuer.issuer_key_id.is_empty()
             || issuer.issuer_key_id.len() > MAX_ISSUER_KEY_ID_LEN
@@ -429,6 +441,7 @@ impl ManagementTrust {
             .insert(issuer.issuer_key_id.clone(), TrustedIssuer {
                 record: issuer,
                 validity,
+                root_fingerprint,
             });
         Ok(())
     }
@@ -443,6 +456,39 @@ impl ManagementTrust {
         now_us: u64,
     ) -> Result<VerifiedObject, Error> {
         self.verify_with_issuer_time(raw_signed_object, now_us, now_us)
+    }
+
+    /// Reauthenticate a current v3 identity under the exact verified policy's
+    /// root delegation, without advancing any replay watermark. This is not a
+    /// status, membership or routing permission. OOB `add_issuer` anchors are
+    /// intentionally insufficient for this API.
+    pub fn revalidate_node_identity(
+        &self,
+        raw: &[u8],
+        policy: &crate::VerifiedNetworkContext,
+        now: u64,
+    ) -> Result<VerifiedObject, Error> {
+        if self.net_id != policy.net_id() {
+            return Err(Error::WrongNetwork);
+        }
+        let (start, end) = policy.validity();
+        if now < start || now >= end {
+            return Err(Error::Expired);
+        }
+        let mut verified = self.authenticate_at(raw, now, now, None)?;
+        let ObjectBody::NodeIdentity(node) = &verified.object.body else {
+            return Err(Error::UnknownNodeIdentity);
+        };
+        let issuer = self.issuers.get(&verified.object.issuer_key_id)
+            .ok_or(Error::UnknownIssuer)?;
+        if issuer.root_fingerprint != Some(policy.root_key_fingerprint()) {
+            return Err(Error::OutOfScope);
+        }
+        if !self.is_current_identity(node.node_id, verified.object_id) {
+            return Err(Error::StaleNodeIdentity);
+        }
+        verified.valid_until = verified.valid_until.min(end);
+        Ok(verified)
     }
 
     /// Revalidate an exact cached attachment lease without changing replay
@@ -654,18 +700,10 @@ impl ManagementTrust {
             .get(&object.issuer_key_id)
             .cloned()
             .ok_or(Error::UnknownIssuer)?;
-        let valid_until = if let Some((not_before, expires)) = issuer.validity {
-            // A historical ledger read must verify under the same grant
-            // that authorized the original acceptance.
-            let not_before_check = if matches!(
-                &object.body,
-                ObjectBody::StatusSnapshot(_) | ObjectBody::CoreLsa(_)
-            ) {
-                object.issued_at
-            } else {
-                object_now_us
-            };
-            if not_before_check < not_before || issuer_now_us.max(object_now_us) >= expires {
+        let mut valid_until = if let Some((not_before, expires)) = issuer.validity {
+            // A grant cannot retroactively authorize an object signed before
+            // its delegation started, even when reception is inside the grant.
+            if object.issued_at < not_before || issuer_now_us.max(object_now_us) >= expires {
                 return Err(Error::IssuerNotValid);
             }
             object.expires.min(expires)
@@ -705,7 +743,9 @@ impl ManagementTrust {
         )
         .map_err(|_| Error::MalformedObject)?;
         if is_lease {
-            self.verify_lease(&object, &issuer, &signed, &message, object_now_us, issuer_now_us)?;
+            valid_until = valid_until.min(self.verify_lease(
+                &object, &issuer, &signed, &message, object_now_us, issuer_now_us,
+            )?);
         } else {
             verify_signer_signatures(&issuer, &message, &signed.signers[0], SignerRole::Primary)?;
         }
@@ -784,7 +824,7 @@ impl ManagementTrust {
         message: &[u8],
         object_now_us: u64,
         issuer_now_us: u64,
-    ) -> Result<(), Error> {
+    ) -> Result<u64, Error> {
         let ObjectBody::AttachmentLease(body) = &object.body else {
             return Err(Error::UnsupportedTwoPartyObject);
         };
@@ -810,7 +850,7 @@ impl ManagementTrust {
         }
         verify_node_signatures(node, message, primary)?;
         verify_signer_signatures(issuer, message, co_sign, SignerRole::CoSign)?;
-        Ok(())
+        Ok(identity.valid_until())
     }
 
     /// Test convenience that binds the separately supplied TBS to the envelope's exact

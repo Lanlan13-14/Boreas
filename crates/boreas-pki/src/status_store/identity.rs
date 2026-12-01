@@ -157,6 +157,16 @@ impl StatusStore {
         })
     }
 
+    /// Whether both delegated management and independent revocation verifiers
+    /// are explicitly bound to this NetworkRoot. A rootless/OOB status store is
+    /// not a v3 admission authority, even when its network id happens to match.
+    pub fn is_bound_to_network_root(&self, root: [u8; 32]) -> bool {
+        self.trust.is_bound_to_network_root(root)
+            && self.identity_trust.as_ref().is_some_and(|(pinned, trust)| {
+                *pinned == root && trust.has_network_root(root)
+            })
+    }
+
     /// Export original signed carriers only from committed evidence and only
     /// while still admissible on a new recipient. Never send acceptance UTC.
     pub fn relayable_identity_revocations(&mut self, utc_us: u64) -> Result<Vec<&[u8]>, Error> {

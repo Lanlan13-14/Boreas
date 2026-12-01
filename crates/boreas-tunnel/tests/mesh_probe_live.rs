@@ -49,6 +49,8 @@ const NAME: &str = "adhoc.boreas.test";
 mod redirect_callers;
 #[path = "support/node_routing.rs"]
 mod node_routing;
+#[path = "support/authority_bootstrap.rs"]
+mod authority_bootstrap;
 
 struct Temp(PathBuf);
 impl Drop for Temp {
