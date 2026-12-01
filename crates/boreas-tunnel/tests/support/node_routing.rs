@@ -1072,8 +1072,25 @@ fn root_membership_and_scoped_endpoints_require_real_dual_signatures_and_exact_i
     let endpoints=Endpoints{net:NET,policy:f.policy.policy_digest(),core:1,identity_generation:id.identity_generation(),identity_hash:id.object_hash(),issuer:b"test-core-1".to_vec(),issuer_generation:1,seq:1,issued:now,expires:now+30_000_000,locators:vec![wire::Locator{url:"direct://127.0.0.1:7443".into(),region:"ap".into(),weight:1,capacity:1000}]};
     let pack=|body:&Endpoints|{let raw=body.encode().unwrap();let msg=wire::signature_input(ENDPOINT_TYPE,&raw).unwrap();Envelope{kind:ENDPOINT_TYPE,tbs:raw,ed:sign(&core.lsa_ed,&msg),pq:sign(&core.lsa_ml,&msg)}.encode().unwrap()};
     let signed=pack(&endpoints);verify_endpoints(&signed,&grant,&verified,&f.policy,now).unwrap();
+    use boreas_pki::node_directory::signing::{sign_membership_offline,EndpointSigner};
+    let root_signed=sign_membership_offline(&membership,&pin,&f.policy,&root_ed.private_key_to_der().unwrap(),&root_ml.private_key_to_der().unwrap(),now).unwrap();
+    verify_membership(&root_signed,&pin,&f.policy,now).unwrap();
+    let endpoint_signer=EndpointSigner::new(grant.clone(),&core.lsa_ed.private_key_to_der().unwrap(),&core.lsa_ml.private_key_to_der().unwrap()).unwrap();
+    let own_signed=endpoint_signer.issue(&endpoints,&verified,&f.policy,now).unwrap();verify_endpoints(&own_signed,&grant,&verified,&f.policy,now).unwrap();
     let mut wrong=endpoints.clone();wrong.core=2;assert!(verify_endpoints(&pack(&wrong),&grant,&verified,&f.policy,now).is_err());
     wrong=endpoints.clone();wrong.identity_hash[0]^=1;assert!(verify_endpoints(&pack(&wrong),&grant,&verified,&f.policy,now).is_err());
     assert!(verify_endpoints(&signed,&grant,&verified,&f.policy,endpoints.expires).is_err());
     let mut damaged=Envelope::decode(&signed).unwrap();damaged.pq[1]^=1;assert!(verify_endpoints(&damaged.encode().unwrap(),&grant,&verified,&f.policy,now).is_err());
+    use boreas_tunnel::node_runtime::{signed_directory::{DirectoryTrust,SignedDirectory},identity::LiveIdentities,control_wire::{ObjectKind,RawObject}};
+    use std::os::unix::fs::MetadataExt;
+    let trust=||DirectoryTrust{pin:pin.clone(),grants:vec![grant.clone()]};let path=f._temp.0.join("signed-core-directory");let uid=fs::metadata(&f._temp.0).unwrap().uid();
+    let mut current=SignedDirectory::open(f.policy,trust(),&path,uid,now).unwrap();
+    current.ingest(&RawObject{kind:ObjectKind::Membership,bytes:root_signed},now).unwrap();
+    current.ingest(&RawObject{kind:ObjectKind::Endpoint,bytes:signed},now).unwrap();
+    let mut status=f.status(1);let live=LiveIdentities::default();live.publish(&mut directory,&mut status,f.policy,now,Instant::now()).unwrap();let epoch=live.capture(id.peer_identity()).unwrap();
+    assert_eq!(current.current(&epoch,&status,now,Instant::now()).unwrap().body(),&endpoints);drop(current);
+    let mut current=SignedDirectory::open(f.policy,trust(),&path,uid,now).unwrap();assert_eq!(current.originals().len(),2);
+    assert!(current.current(&epoch,&status,endpoints.expires,Instant::now()).is_err());
+    let mut fork=endpoints.clone();fork.locators[0].capacity=2000;assert!(current.ingest(&RawObject{kind:ObjectKind::Endpoint,bytes:pack(&fork)},now).is_err());drop(current);
+    assert!(SignedDirectory::open(f.policy,trust(),&path,uid,now).is_err());
 }

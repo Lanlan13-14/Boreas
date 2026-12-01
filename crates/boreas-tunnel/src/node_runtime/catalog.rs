@@ -159,7 +159,7 @@ impl Catalog {
             let tag = ObjectKind::try_from(cursor[0])?;
             if !matches!(
                 tag,
-                ObjectKind::Identity | ObjectKind::Lsa | ObjectKind::Attachment
+                ObjectKind::Identity | ObjectKind::Lsa | ObjectKind::Attachment | ObjectKind::Membership | ObjectKind::Endpoint
             ) {
                 return Err(invalid());
             }
@@ -212,7 +212,7 @@ impl Catalog {
         }
         if !matches!(
             object.kind,
-            ObjectKind::Identity | ObjectKind::Lsa | ObjectKind::Attachment
+            ObjectKind::Identity | ObjectKind::Lsa | ObjectKind::Attachment | ObjectKind::Membership | ObjectKind::Endpoint
         ) || object.bytes.is_empty()
             || object.bytes.len() > MAX_OBJECT_BYTES
         {
