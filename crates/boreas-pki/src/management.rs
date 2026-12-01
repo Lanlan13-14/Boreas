@@ -2057,6 +2057,7 @@ mod tests {
         let signed_identity = identity.sign(&identity_object);
         management.verify_and_authorize(&signed_identity, 200).unwrap();
         let lease = |core: &TestSigner, target_core_id| ManagementObject {
+            seq: if target_core_id == 2 { 1 } else { 2 },
             issuer_key_id: core.key_id.clone(),
             body: ObjectBody::AttachmentLease(AttachmentLease {
                 node_id: 2, identity_generation: 9, attach_generation: if target_core_id == 2 { 1 } else { 2 }, target_core_id,
