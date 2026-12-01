@@ -48,11 +48,11 @@ jobs:
             rootfs_url: https://downloads.openwrt.org/releases/24.10.0/targets/armsr/armv8/openwrt-24.10.0-armsr-armv8-rootfs.tar.gz
             rootfs_sha256: ae9619d2f74d22779655e12764cbfa26625bd81614364197785a1ed3d3bedb36
     env:
-      OPENSSL_COMMIT: a7e57082ccb27330a42f5f116a4e125b13bdcfef
-      OPENSSL_SHA256: 21a34f1e90d7accefefb9ad23b0e15a83a7d5504ffb53142f9193ecb44364340
+
+      OPENSSL_SHA256: cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62
       OPENSSL_VERSION_TRIPLE: 4.1.1
-      OPENSSL_PRERELEASE: dev
-      OPENSSL_VERSION: 4.1.1-dev
+      OPENSSL_PRERELEASE: ''
+      OPENSSL_VERSION: 4.1.1
       OPENSSL_NO_VENDOR: '1'
       BOREAS_REQUIRE_TLS_TESTS: '1'
       BOREAS_OPENSSL_BIN: ${{ github.workspace }}/.openwrt-openssl/bin/openssl
@@ -94,7 +94,7 @@ jobs:
               extra_cflags+=(-mno-outline-atomics)
               ;;
           esac
-          # 4.1.1-dev carries the advisory fixes but is not the 4.1.1 release.
+          # Official fixed 4.1.1 release, verified by the canonical source digest.
           # Removing the advisory surfaces here is not a CVE waiver.
           CC=musl-gcc ./Configure '${{ matrix.openssl_target }}' no-quic no-cms no-siv no-shared no-tests no-async no-legacy \
             "${extra_cflags[@]}" -isystem "$MUSL_UAPI" \

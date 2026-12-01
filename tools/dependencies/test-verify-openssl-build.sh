@@ -46,7 +46,7 @@ fi
 # commit record. The release version stays in the review for the range check.
 expected_version=$(sed -nE 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"([^"]+)".*$/\1/p' "$review_json" | head -n 1)
 fixed_commit_version=$(sed -nE 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"([^"]+)".*$/\1/p' <(sed -n '/"fixed_commit"/,/^  }/p' "$review_json") | head -n 1)
-fixed_commit_sha=$(sed -nE 's/^[[:space:]]*"sha"[[:space:]]*:[[:space:]]*"([0-9a-f]{40})".*$/\1/p' "$review_json" | head -n 1)
+fixed_commit_sha=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("fixed_commit",{}).get("sha",""))' "$review_json")
 if [[ -n $fixed_commit_version ]]; then
     expected_version=$fixed_commit_version
 fi

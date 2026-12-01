@@ -1,6 +1,22 @@
 # Changelog
 
-## v0.1.0-pre.10 (candidate; not released until merged)
+## v0.1.0-pre.11 (candidate; not released until merged)
+
+### Unified node lifecycle
+
+* Add the Linux `node run` owner with one real persistent TUN, bounded per-destination authenticated E2E workers, independent control/recovery work, complete cancellation and current-epoch packet fencing. Core nodes can be both endpoints and blind relays; thin Edges have no inbound listener or configured peer map.
+* Bootstrap from untrusted locators using pinned roots, signed Core membership, scoped signed service endpoints, durable original-object ingestion and current status. Signed directory synchronization distributes identities, topology, attachments and withdrawals without turning a URL into authority.
+* Keep Root/IdentityAuthority private keys offline. Online CoreOperational and the single StatusSigner have separate scoped durable journals, crash-safe high-watermarks and fail-closed replay/fork handling. Signed status, endpoints, LSA and two-party Edge attachments renew at runtime.
+* Maintain Edge-initiated NAT receive lanes and migrate via a new authenticated circuit/attachment epoch after Core loss. Retain independent recovery when business routes are absent; recovery cannot grant data-plane authority.
+
+### Deployment and verification
+
+* Add strict v3 configuration, explicit legacy migration with backup, and same-UID `node state` queries reporting actual owner/TUN/circuit facts. Reuse dual-signed release admission, sealed execution, private durable state and bounded real-node readiness instead of an unsigned deployment path.
+* Coalesce packet wakeups, retain complete epoch-bound datagrams on bounded backpressure, and drive blind relays incrementally without allocating watchdog threads for every data fragment. Authorization, framing, ciphertext offsets and cancellation remain enforced.
+* The candidate acceptance workflow exercises real non-root processes in isolated Linux network namespaces, Direct and TLS-terminating CDN-facing WSS, automatic routing, renewal, Core loss, static sealed-node readiness and signed rollback. Every measured mode/Core/direction requires the median of three single-flow receive samples to reach 500 decimal Mbps. A test definition is not a claim that a pending run passed.
+* Isolated proxy evidence is not public-CDN or independent-machine evidence. See `docs/deployment/NODE_V3.md` for material boundaries, explicit transport selection and operational prerequisites.
+
+## v0.1.0-pre.10
 
 ### Transport and correctness
 
