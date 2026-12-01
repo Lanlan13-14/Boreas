@@ -1,20 +1,60 @@
 {
-  "version": "4.1.0",
+  "version": "4.1.1",
   "configuration_review": {
     "status": "APPROVED_WITH_ACTIONS_EVIDENCE",
     "evidence_runs": "On feat/actions-acceptance-p0 the reviewed commit 941390af2ac3 built with no-quic no-cms no-siv no-shared no-tests passed tools/dependencies/verify-openssl-build.sh three times: the rust-tls workflow (run 44561048743 and the succeeding run on da7aa05), the OpenWrt workflow and the crypto-poc workflow (both on b80c696). That verifier checks the generated and installed configuration.h defines, the structured configdata disabled map, the runtime disabled listing, the negative CMS/QUIC/SIV registration checks, the positive X25519MLKEM768, mldsa65 and AES-256-GCM checks, and static linkage. The same runs executed the real pq768 mTLS tests.",
-    "release_sha256": "50c17baf54cb008f6ce42d50deb4b28050a1aad711636cabd4b241c7e90cc2fd",
-    "required_options": ["no-quic", "no-cms", "no-siv", "no-shared", "no-tests"],
-    "configurations": [
-      {"workflow": ".github/workflows/crypto-poc.yml", "target": "linux-x86_64", "compiler": "default cc / glibc", "extra_options": []},
-      {"workflow": ".github/workflows/rust-tls.yml", "target": "linux-x86_64", "compiler": "default cc / glibc", "extra_options": []},
-      {"workflow": ".github/workflows/rust-tls.yml", "target": "linux-x86_64", "compiler": "musl-gcc", "extra_options": ["no-async"]},
-      {"workflow": ".github/workflows/openwrt.yml", "target": "linux-x86_64", "compiler": "musl-gcc", "extra_options": ["no-async", "no-legacy"]},
-      {"workflow": ".github/workflows/openwrt.yml", "target": "linux-aarch64", "compiler": "musl-gcc", "extra_options": ["no-async", "no-legacy", "-mno-outline-atomics"]}
+    "release_sha256": "cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62",
+    "required_options": [
+      "no-quic",
+      "no-cms",
+      "no-siv",
+      "no-shared",
+      "no-tests"
     ],
-    "evidence": "Historical reduced-build evidence for 941390af2ac3 is recorded above; it does not attest the 2026-11-24 replacement snapshot. The new snapshot must repeat generated and installed headers, configdata, runtime disabled listings, negative registration checks, pq768/AES-GCM capability, static linkage, upstream CVE regressions and real mTLS before publication. Source ancestry alone is not runtime evidence and no affected release is waived."
+    "configurations": [
+      {
+        "workflow": ".github/workflows/crypto-poc.yml",
+        "target": "linux-x86_64",
+        "compiler": "default cc / glibc",
+        "extra_options": []
+      },
+      {
+        "workflow": ".github/workflows/rust-tls.yml",
+        "target": "linux-x86_64",
+        "compiler": "default cc / glibc",
+        "extra_options": []
+      },
+      {
+        "workflow": ".github/workflows/rust-tls.yml",
+        "target": "linux-x86_64",
+        "compiler": "musl-gcc",
+        "extra_options": [
+          "no-async"
+        ]
+      },
+      {
+        "workflow": ".github/workflows/openwrt.yml",
+        "target": "linux-x86_64",
+        "compiler": "musl-gcc",
+        "extra_options": [
+          "no-async",
+          "no-legacy"
+        ]
+      },
+      {
+        "workflow": ".github/workflows/openwrt.yml",
+        "target": "linux-aarch64",
+        "compiler": "musl-gcc",
+        "extra_options": [
+          "no-async",
+          "no-legacy",
+          "-mno-outline-atomics"
+        ]
+      }
+    ],
+    "evidence": "Official 4.1.1 release replaces the old development snapshot. The archive digest was independently computed and matches the official SHA-256 file and GitHub asset digest. Reduced-build configuration, upstream security regressions, real mTLS, musl and aarch64 evidence must be rerun on this exact release before publication. Historical snapshot runs do not attest this release."
   },
-  "reviewed_through_notice": "20261124",
+  "reviewed_through_notice": "20261201",
   "applicability": {
     "CVE-2026-88822": "4.1.0 affected upstream: QUIC automated peer detection leaks stack data. For the five exact configurations above, no-quic is expected to exclude the QUIC implementation (OPENSSL_NO_QUIC), not patch it. Runtime/header/linkage and mTLS evidence pending; CI still blocks. Remaining 3.6.5 is unsupported/unanalysed.",
     "CVE-2026-95691": "4.1.0 affected upstream: retransmitted QUIC CRYPTO client UAF. Same no-quic removal expectation for the five exact configurations; no whole-program or produced-binary proof yet. CI still blocks.",
@@ -27,17 +67,105 @@
     "CVE-2026-84786": "20261124: DANE-enabled non-SMTP clients combining PKIX usages 0/1 with DANE-TA usage 2 can dereference NULL. Do not claim disabled APIs as a waiver: upstream fix a7e57082ccb27330a42f5f116a4e125b13bdcfef handles num_untrusted=0, checks the selected certificate, and adds run_trusted_ee_test. The exact new snapshot includes it; Actions upstream DANE and real mTLS evidence is required.",
     "CVE-2026-107494": "20261124: retransmitted QUIC NEW_CONNECTION_ID frames can cause unbounded RETIRE_CONNECTION_ID allocation. no-quic is retained but not used to waive the patch: upstream dec00b87a89e8f81cef0e50cbbecdfad4d377849 ignores repeated sequence numbers, with regression 55286691decd4e8db6fcc218e1f6e43da4d37a2b. Both are ancestors of the fixed snapshot.",
     "CVE-2026-121482": "20261124: CRL relative-name rebuilding can cause excessive CPU during CMS/PKCS7 verification with CRL checking. no-cms alone does not remove PKCS7/X509. Upstream 14a9f9ad6e8a17437fb75545f33e4fc56e9d41f6 caches full CRLDP names and limits relative names, with c35fc554d4a38c72b9b1a09325d42e81967fa0fc regression. Both are ancestors of the fixed snapshot; upstream verify regressions remain mandatory.",
-    "CVE-2026-84785": "20261124: non-default QUIC incoming streams can retain many tiny out-of-order ranges. Upstream fead004f52d6e5efffa62019ea451218c0aa79e9 caps ranges at 1024 and includes test_rstream_range_limit. The exact new snapshot includes it; production still disables QUIC and separate upstream QUIC regression evidence must not be confused with the reduced build."
+    "CVE-2026-84785": "20261124: non-default QUIC incoming streams can retain many tiny out-of-order ranges. Upstream fead004f52d6e5efffa62019ea451218c0aa79e9 caps ranges at 1024 and includes test_rstream_range_limit. The exact new snapshot includes it; production still disables QUIC and separate upstream QUIC regression evidence must not be confused with the reduced build.",
+    "CVE-2026-120665": "20261201: ECH client hostname verification after HRR can be bypassed; migrate to the official fixed release rather than claim ECH configuration as a waiver. Fixed by d04683cbb0b31c64674921d5eaee83bccd515144; regression 2a033113a55f5fc1406fb9fb004b07479e9ac157.",
+    "CVE-2026-120667": "20261201: Cached ASN.1 encoding length above INT_MAX can truncate the allocation then overflow during copy. Fixed by 8257d58a42033fd7ea4cc439cddcb0c71a879d47 in official 4.1.1. Input size is not used as a waiver.",
+    "CVE-2026-123780": "20261201: Repeated ClientHellos can grow ECH transcript memory even on default servers without ECH configuration. Fixed by e268c987b15c19e01dfb9151fe2083c61be87e40 in official 4.1.1. No-quic does not remove TLS exposure.",
+    "CVE-2026-120666": "20261201: AES-SIV accepted AAD after payload without authenticating it. Fixed by 429ed93eed02e337ac260d45a583353edab40070 in official 4.1.1. Production retains no-siv as defense in depth, not as the patch."
   },
   "affected_ranges": [
-    {"minimum": "4.1.0", "fixed": "4.1.1", "cves": ["CVE-2026-88822", "CVE-2026-88823", "CVE-2026-95691", "CVE-2026-95692", "CVE-2026-107496", "CVE-2026-35190", "CVE-2026-107493", "CVE-2026-124709", "CVE-2026-84786", "CVE-2026-107494", "CVE-2026-121482", "CVE-2026-84785"]},
-    {"minimum": "4.0.0", "fixed": "4.0.4", "cves": ["CVE-2026-88822", "CVE-2026-88823", "CVE-2026-95691", "CVE-2026-95692", "CVE-2026-107496", "CVE-2026-35190", "CVE-2026-107493", "CVE-2026-124709", "CVE-2026-84786", "CVE-2026-107494", "CVE-2026-121482", "CVE-2026-84785"]},
-    {"minimum": "3.5.0", "fixed": "3.5.10", "cves": ["CVE-2026-88822", "CVE-2026-88823", "CVE-2026-95691", "CVE-2026-95692", "CVE-2026-107496", "CVE-2026-35190", "CVE-2026-107493", "CVE-2026-124709", "CVE-2026-84786", "CVE-2026-107494", "CVE-2026-121482", "CVE-2026-84785"]},
-    {"minimum": "3.0.0", "fixed": "3.0.24", "cves": ["CVE-2026-107496", "CVE-2026-107493", "CVE-2026-84786"]},
-    {"minimum": "1.1.1", "fixed": "1.1.1zk", "cves": ["CVE-2026-107496", "CVE-2026-107493", "CVE-2026-84786"]},
-    {"minimum": "1.0.2", "fixed": "1.0.2zt", "cves": ["CVE-2026-107496", "CVE-2026-107493"]}
+    {
+      "minimum": "4.1.0",
+      "fixed": "4.1.1",
+      "cves": [
+        "CVE-2026-88822",
+        "CVE-2026-88823",
+        "CVE-2026-95691",
+        "CVE-2026-95692",
+        "CVE-2026-107496",
+        "CVE-2026-35190",
+        "CVE-2026-107493",
+        "CVE-2026-124709",
+        "CVE-2026-84786",
+        "CVE-2026-107494",
+        "CVE-2026-121482",
+        "CVE-2026-84785",
+        "CVE-2026-120665",
+        "CVE-2026-120667",
+        "CVE-2026-123780",
+        "CVE-2026-120666"
+      ]
+    },
+    {
+      "minimum": "4.0.0",
+      "fixed": "4.0.4",
+      "cves": [
+        "CVE-2026-88822",
+        "CVE-2026-88823",
+        "CVE-2026-95691",
+        "CVE-2026-95692",
+        "CVE-2026-107496",
+        "CVE-2026-35190",
+        "CVE-2026-107493",
+        "CVE-2026-124709",
+        "CVE-2026-84786",
+        "CVE-2026-107494",
+        "CVE-2026-121482",
+        "CVE-2026-84785",
+        "CVE-2026-120665",
+        "CVE-2026-120667",
+        "CVE-2026-123780",
+        "CVE-2026-120666"
+      ]
+    },
+    {
+      "minimum": "3.5.0",
+      "fixed": "3.5.10",
+      "cves": [
+        "CVE-2026-88822",
+        "CVE-2026-88823",
+        "CVE-2026-95691",
+        "CVE-2026-95692",
+        "CVE-2026-107496",
+        "CVE-2026-35190",
+        "CVE-2026-107493",
+        "CVE-2026-124709",
+        "CVE-2026-84786",
+        "CVE-2026-107494",
+        "CVE-2026-121482",
+        "CVE-2026-84785",
+        "CVE-2026-120666"
+      ]
+    },
+    {
+      "minimum": "3.0.0",
+      "fixed": "3.0.24",
+      "cves": [
+        "CVE-2026-107496",
+        "CVE-2026-107493",
+        "CVE-2026-84786",
+        "CVE-2026-120666"
+      ]
+    },
+    {
+      "minimum": "1.1.1",
+      "fixed": "1.1.1zk",
+      "cves": [
+        "CVE-2026-107496",
+        "CVE-2026-107493",
+        "CVE-2026-84786"
+      ]
+    },
+    {
+      "minimum": "1.0.2",
+      "fixed": "1.0.2zt",
+      "cves": [
+        "CVE-2026-107496",
+        "CVE-2026-107493"
+      ]
+    }
   ],
-  "queried_at": "2026-11-24",
+  "queried_at": "2026-12-02",
   "pinned_candidate": {
     "rust_bindings": {
       "openssl": "0.10.82",
@@ -46,13 +174,19 @@
       "note": "Unchanged in this change. foreign-types-shared must stay at the version openssl 0.10.82 links through foreign-types 0.3.2 (^0.1); see tools/dependencies/crates-review.json."
     },
     "native": {
-      "version": "4.1.0",
-      "sha256": "50c17baf54cb008f6ce42d50deb4b28050a1aad711636cabd4b241c7e90cc2fd",
-      "options": ["no-quic", "no-cms", "no-siv", "no-shared", "no-tests"]
+      "version": "4.1.1",
+      "sha256": "cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62",
+      "options": [
+        "no-quic",
+        "no-cms",
+        "no-siv",
+        "no-shared",
+        "no-tests"
+      ]
     },
-    "gate": "RED",
+    "gate": "PENDING_ACTIONS",
     "measured_results": "NONE_RECORDED_IN_THIS_CHANGE",
-    "measured_results_detail": "No Actions run of .github/workflows/rust-tls.yml or crypto-poc.yml was observed while preparing this record, so no build, handshake, capability or CVE-reduction result is claimed for the 0.10.82 + 4.1.0 candidate. The only facts recorded here come from read-only upstream queries (release metadata, tarball digest, advisory notices, crates.io metadata) and from the pinned workflows' declared assertions. A passing reduced build would still not close the gate: the 4.1.0 TLS/PEM findings in affected_ranges have no build-removal argument.",
+    "measured_results_detail": "Source metadata, official advisory and exact archive digest independently verified; new Actions evidence pending.",
     "evidence_required_before_any_status_change": [
       "Actions log of the pinned 4.1.0 x86_64 build with the five reduced options",
       "tools/dependencies/verify-openssl-build.sh PASSED evidence (generated and installed configuration.h, configdata disabled map, list -disabled, static symbol table, static linkage, native pq768 group/signature/AES-GCM capabilities)",
@@ -63,19 +197,42 @@
   },
   "fixed_release_availability": {
     "wanted_fixed_version": "4.1.1",
-    "available": false,
-    "rechecked_at": "2026-11-24",
+    "available": true,
+    "rechecked_at": "2026-12-02",
     "evidence": [
-      "https://api.github.com/repos/openssl/openssl/releases/tags/openssl-4.1.1 returned HTTP 404",
-      "https://api.github.com/repos/openssl/openssl/releases/latest returned openssl-4.1.0 (published 2026-10-23), i.e. 4.1.0 is still the newest release on the 4.1 line",
-      "https://openssl-library.org/news/secadv/20261117.txt schedules the fixed releases, including 4.1.1, for 2026-12-01 and states they were not available when the advisory was published",
-      "the openssl-4.1 branch at a7e57082ccb27330a42f5f116a4e125b13bdcfef includes all fixes through the 20261124 notice, including all eight earlier fixes; VERSION.dat remains 4.1.1-dev"
+      "Official GitHub release published 2026-12-01T14:14:19Z, non-prerelease; tag commit e6d19b7ea82019f3b12f1dc6c291e4d7bda36e39",
+      "Official archive SHA-256 file, API asset digest and independently downloaded archive agree: cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62",
+      "VERSION.dat: 4.1.1, empty PRE_RELEASE_TAG, RELEASE_DATE 1 Dec 2026",
+      "Official CHANGES.md and compare from the previous snapshot include all four 20261201 fixes plus all previous reviewed fixes"
     ],
-    "consequence": "4.1.1 is still unpublished, so no release pin exists for it. The workflows build the reviewed fix commit instead, which is a development snapshot and not the release. The affected_ranges entry stays in force for every release pin; only the reviewed commit is exempt, and only while its sha and archive digest match.",
-    "unblock_condition": "A published, non-prerelease openssl-4.1.1 release with an official digest for the reviewed archive, then a new review of applicability, options and workflow pins."
+    "consequence": "All workflows pin the official release archive; the historical snapshot is no longer an accepted current-source exception. Any later notice blocks again."
   },
-  "status": "Notices 20261110, 20261117 and 20261124 reviewed against official advisory and fix links. All twelve reviewed 4.1.0 findings remain blocking for release pins in affected_ranges. Workflows now select exactly a7e57082ccb27330a42f5f116a4e125b13bdcfef with its checked archive SHA-256; it includes the four new fixes plus all prior fixes. This is 4.1.1-dev, not a published fixed release. No feature-removal waiver or new runtime approval is claimed: new Actions verifier, upstream CVE regressions, real mTLS/netns and platform evidence are still required before pre7 publication. Any later advisory remains blocking.",
-  "fixed_commit": {
+  "status": "Official 4.1.1 selected after 20261201 advisory review. Old snapshot is vulnerable to newly announced issues and is not an approved fallback. Runtime/platform evidence required on the exact official release; no CVE waiver or unearned runtime approval.",
+  "sources": [
+    "https://openssl-library.org/source/",
+    "https://api.github.com/repos/openssl/openssl/releases/tags/openssl-3.6.5",
+    "https://api.github.com/repos/openssl/openssl/releases/tags/openssl-4.1.0",
+    "https://api.github.com/repos/openssl/openssl/releases/tags/openssl-4.1.1",
+    "https://github.com/openssl/openssl/releases/download/openssl-4.1.0/openssl-4.1.0.tar.gz",
+    "https://github.com/openssl/openssl/releases/download/openssl-4.1.0/openssl-4.1.0.tar.gz.sha256",
+    "https://raw.githubusercontent.com/openssl/openssl/openssl-4.1.0/Configure",
+    "https://raw.githubusercontent.com/openssl/openssl/openssl-4.1.0/include/openssl/configuration.h.in",
+    "https://raw.githubusercontent.com/openssl/openssl/openssl-4.1.0/apps/include/configuration.h.in",
+    "https://raw.githubusercontent.com/openssl/openssl/openssl-4.1.0/apps/list.c",
+    "https://raw.githubusercontent.com/openssl/openssl/openssl-4.1.0/providers/implementations/ciphers/build.info",
+    "https://raw.githubusercontent.com/openssl/openssl/openssl-4.1.0/providers/defltprov.c",
+    "https://openssl-library.org/news/vulnerabilities/",
+    "https://openssl-library.org/news/secadv/20261110.txt",
+    "https://openssl-library.org/news/secadv/20261117.txt",
+    "https://openssl-library.org/news/secadv/20261124.txt",
+    "https://github.com/openssl/openssl/commit/a7e57082ccb27330a42f5f116a4e125b13bdcfef",
+    "https://github.com/openssl/openssl/commit/dec00b87a89e8f81cef0e50cbbecdfad4d377849",
+    "https://github.com/openssl/openssl/commit/14a9f9ad6e8a17437fb75545f33e4fc56e9d41f6",
+    "https://github.com/openssl/openssl/commit/fead004f52d6e5efffa62019ea451218c0aa79e9",
+    "https://openssl-library.org/news/secadv/20261201.txt",
+    "https://github.com/openssl/openssl/releases/download/openssl-4.1.1/openssl-4.1.1.tar.gz.sha256"
+  ],
+  "historical_fixed_commit": {
     "sha": "a7e57082ccb27330a42f5f116a4e125b13bdcfef",
     "base": "openssl-4.1.0",
     "branch": "openssl-4.1",
@@ -98,27 +255,5 @@
       "c35fc554d4a38c72b9b1a09325d42e81967fa0fc",
       "55286691decd4e8db6fcc218e1f6e43da4d37a2b"
     ]
-  },
-  "sources": [
-    "https://openssl-library.org/source/",
-    "https://api.github.com/repos/openssl/openssl/releases/tags/openssl-3.6.5",
-    "https://api.github.com/repos/openssl/openssl/releases/tags/openssl-4.1.0",
-    "https://api.github.com/repos/openssl/openssl/releases/tags/openssl-4.1.1",
-    "https://github.com/openssl/openssl/releases/download/openssl-4.1.0/openssl-4.1.0.tar.gz",
-    "https://github.com/openssl/openssl/releases/download/openssl-4.1.0/openssl-4.1.0.tar.gz.sha256",
-    "https://raw.githubusercontent.com/openssl/openssl/openssl-4.1.0/Configure",
-    "https://raw.githubusercontent.com/openssl/openssl/openssl-4.1.0/include/openssl/configuration.h.in",
-    "https://raw.githubusercontent.com/openssl/openssl/openssl-4.1.0/apps/include/configuration.h.in",
-    "https://raw.githubusercontent.com/openssl/openssl/openssl-4.1.0/apps/list.c",
-    "https://raw.githubusercontent.com/openssl/openssl/openssl-4.1.0/providers/implementations/ciphers/build.info",
-    "https://raw.githubusercontent.com/openssl/openssl/openssl-4.1.0/providers/defltprov.c",
-    "https://openssl-library.org/news/vulnerabilities/",
-    "https://openssl-library.org/news/secadv/20261110.txt",
-    "https://openssl-library.org/news/secadv/20261117.txt",
-    "https://openssl-library.org/news/secadv/20261124.txt",
-    "https://github.com/openssl/openssl/commit/a7e57082ccb27330a42f5f116a4e125b13bdcfef",
-    "https://github.com/openssl/openssl/commit/dec00b87a89e8f81cef0e50cbbecdfad4d377849",
-    "https://github.com/openssl/openssl/commit/14a9f9ad6e8a17437fb75545f33e4fc56e9d41f6",
-    "https://github.com/openssl/openssl/commit/fead004f52d6e5efffa62019ea451218c0aa79e9"
-  ]
+  }
 }

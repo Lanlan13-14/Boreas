@@ -68,7 +68,9 @@ def main():
 
     # 4. The pinned release is still inside exactly one reviewed affected range
     #    and the finding names the CVEs -- this is the blocking result, not a pass.
-    pinned = review['version']
+    # Keep the previously vulnerable release as a negative regression even
+    # when production advances to the official fixed release.
+    pinned = '4.1.0'
     findings = report.affected_range_findings(pinned, ranges)
     check('pinned release still produces a blocking finding', len(findings) == 1, str(findings))
     if findings:
@@ -93,7 +95,10 @@ def main():
     # future notices must remain blocking. No network or native build here.
     import runpy
     fixture = runpy.run_path(str(TOOLS / 'snapshot-gate-fixture.py'))
-    fixture['check_snapshot_gate'](report, review, check)
+    snapshot_review = json.loads(json.dumps(review))
+    snapshot_review['fixed_commit'] = snapshot_review['historical_fixed_commit']
+    fixture['check_snapshot_gate'](report, snapshot_review, check)
+    fixture['check_release_gate'](report, review, check)
 
     if FAILURES:
         print('\nFAIL - {} assertion(s) failed'.format(len(FAILURES)))
