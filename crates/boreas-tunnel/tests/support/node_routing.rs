@@ -1129,3 +1129,25 @@ fn node_v3_online_publishers_renew_with_durable_single_writer_and_no_root_keys()
     let raw=publisher.renew(vec![],now,30_000_000).unwrap();let status=verifier.verify_and_authorize(&raw,now).unwrap();assert_eq!(status.object().seq,1);drop(publisher);
     let mut publisher=OnlineStatus::open(status_grant,status_ed,status_ml,&path,uid,f.policy).unwrap();let raw=publisher.renew(vec![],now,30_000_000).unwrap();assert_eq!(verifier.verify_and_authorize(&raw,now).unwrap().object().seq,2);
 }
+
+#[test]
+fn durable_business_route_requires_current_offline_membership_not_configured_core_identity() {
+    use boreas_pki::node_directory::signing::sign_membership_offline;
+    use boreas_proto::node_directory::{Membership,Member};
+    use boreas_tunnel::node_runtime::{authority::AuthorityService,signed_directory::DirectoryTrust,control_wire::{ObjectKind,RawObject}};
+    use std::os::unix::fs::MetadataExt;
+    let f=Fixture::new();let now=utc_now().unwrap();let mono=Instant::now();
+    let uid=fs::metadata(&f._temp.0).unwrap().uid();let mut directory=directory(&f,now);let ids=members(&f,&mut directory,now);
+    let pin=NetworkRootPin::provisioned(NET,f.roots.root_ed25519_pub_der.clone(),MldsaParameterSet::Mldsa65,f.roots.root_mldsa65_pub_der.clone()).unwrap();
+    let (_,grants)=f.roots.verify_all(NET,now).unwrap();
+    let mut authority=AuthorityService::open(f.policy,mesh_trust(&f.roots,&f.policy,now).unwrap().0,f.named_status(1,"business-status"),&f._temp.0.join("business-catalog"),uid,now,mono).unwrap().with_signed_directory(DirectoryTrust{pin:pin.clone(),grants},&f._temp.0.join("business-members"),uid,now).unwrap();
+    let mut originals=Vec::new();for node in &f.nodes{originals.push(RawObject{kind:ObjectKind::Identity,bytes:node.identity.clone()});originals.push(RawObject{kind:ObjectKind::Lsa,bytes:node.lsa.clone()});}
+    authority.ingest(&originals,now,mono).unwrap();
+    assert!(!authority.identities().snapshot().is_empty());assert!(authority.business_peers(now,mono).is_empty());
+    assert!(authority.business_route(ids[0].node_id(),ids[2].node_id(),now,mono).is_err());
+    let membership=Membership{net:NET,root:f.policy.root_key_fingerprint(),policy:f.policy.policy_digest(),seq:1,issued:now,expires:now+60_000_000,members:ids.iter().map(|id|Member{core:((id.node_id()>>8)+1)as u8,identity_generation:id.identity_generation(),identity_hash:id.object_hash()}).collect()};
+    let ca=f._temp.0.join("ca");let signed=sign_membership_offline(&membership,&pin,&f.policy,&read(&ca,"root.ed25519.key"),&read(&ca,"root.mldsa65.key"),now).unwrap();
+    authority.ingest(&[RawObject{kind:ObjectKind::Membership,bytes:signed}],now,mono).unwrap();
+    let permit=authority.business_route(ids[0].node_id(),ids[2].node_id(),now,mono).unwrap();assert_eq!(permit.cores().collect::<Vec<_>>(),[1,2,3]);authority.business_revalidate(&permit,now,mono).unwrap();
+    assert!(authority.business_peers(membership.expires,mono).is_empty());assert!(authority.business_revalidate(&permit,membership.expires,mono).is_err());
+}
