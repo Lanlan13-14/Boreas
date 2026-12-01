@@ -65,8 +65,8 @@ impl BootstrapSync {
                     let bundle=client.transport.transaction(&url,deadline,|io|{
                         io.write_all(super::MAGIC)?;io.flush()?;Ok(BootstrapBundle::read(io)?)
                     })?;
-                    let utc=utc()?;let mono=Instant::now();
                     let mut owner=authority.lock().map_err(|_|TunnelError::Poisoned)?;
+                    let utc=utc()?;let mono=Instant::now();
                     owner.ingest(bundle.objects(),utc,mono)?;
                     let epoch=owner.identities().snapshot().into_iter().find(|epoch|epoch.identity().node_id()==bundle.node_id()).ok_or(TunnelError::Poisoned)?;
                     let endpoint=owner.current_endpoints(&epoch,utc,mono)?;

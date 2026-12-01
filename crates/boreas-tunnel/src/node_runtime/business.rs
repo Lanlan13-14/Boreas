@@ -95,10 +95,10 @@ impl Guard {
         *self.route.lock().map_err(|_| TunnelError::Poisoned)? = Some(permit);
         Ok(())
     }
-    fn revalidate_route(&self, shared: &Shared, now: u64) {
+    fn revalidate_route(&self, shared: &Shared, _now: u64) {
         let valid = self.route.lock().ok().and_then(|route| route.clone()).is_none_or(|permit| {
             shared.authority.lock().is_ok_and(|mut authority| {
-                authority.business_revalidate(&permit, now, Instant::now()).is_ok()
+                utc().is_ok_and(|now|authority.business_revalidate(&permit, now, Instant::now()).is_ok())
             })
         });
         self.route_valid.store(valid, Ordering::Release);
@@ -313,8 +313,9 @@ impl BusinessOwner {
         if self.tasks.len() < self.maximum { progress |= self.schedule(now)?; }
         Ok(progress)
     }
-    fn discover(&mut self,now:u64)->io::Result<()> {
+    fn discover(&mut self,_now:u64)->io::Result<()> {
         let mut authority=self.shared.authority.lock().map_err(|_|io::Error::other("authority poisoned"))?;
+        let now=utc().map_err(io::Error::other)?;
         let peers=authority.business_peers(now,Instant::now());
         self.targets.retain(|node,_|peers.iter().any(|p|p.node_id()==*node));
         self.receive_targets.clear();
@@ -328,7 +329,7 @@ impl BusinessOwner {
         }
         Ok(())
     }
-    fn schedule(&mut self, now: u64) -> io::Result<bool> {
+    fn schedule(&mut self, _now: u64) -> io::Result<bool> {
         let mut progress = false;
         let mut candidates = Vec::new();
         candidates.extend(self.targets.values().cloned().map(|target| (false, target)));
@@ -337,7 +338,7 @@ impl BusinessOwner {
             if self.tasks.len() >= self.maximum || self.tasks.iter().any(|task| task.destination == Some(target.peer.node_id ^ if receive_lane {0x8000}else{0})) { continue; }
             if !receive_lane&&self.shared.local.node_id>target.peer.node_id{continue;}
             if self.retry.get(&(target.peer.node_id ^ if receive_lane{0x8000}else{0})).is_some_and(|until| Instant::now() < *until) { continue; }
-            let permit = match self.shared.authority.lock().map_err(|_| io::Error::other("authority poisoned"))?.business_route(self.shared.local.node_id, target.peer.node_id, now, Instant::now()) {
+            let permit = match self.shared.authority.lock().map_err(|_| io::Error::other("authority poisoned"))?.business_route(self.shared.local.node_id, target.peer.node_id, utc().map_err(io::Error::other)?, Instant::now()) {
                 Ok(permit) => permit,
                 Err(_) => {
                     self.retry.insert(target.peer.node_id, Instant::now() + RETRY);
