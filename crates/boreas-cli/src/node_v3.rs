@@ -92,14 +92,26 @@ fn start(config:NodeConfig)->Result<(),String>{
  let admission=Admission::new(limits);
  let inner_id=identity.clone();let inner_live=identities.clone();let inner:Arc<InnerFactory>=Arc::new(move||Ok(Box::new(PqWgInnerConnector::new(inner_id.clone(),boreas_crypto::Policy::production_default(),Arc::new(inner_live.clone()))?)));
  let outer_dir=config.materials.clone();let outer:Arc<OuterFactory>=Arc::new(move||super::outer_connector(&outer_dir).map(|c|Box::new(c)as Box<dyn boreas_tunnel::OuterTlsConnector>).map_err(|_|boreas_tunnel::TunnelError::Poisoned));
+ let mut bootstrap_sync=boreas_tunnel::node_runtime::bootstrap::BootstrapSync::new(authority.clone(),admission.clone(),outer.clone());
+ for locator in &config.bootstrap{bootstrap_sync.add(locator).map_err(fail)?;}
  let sync=DirectorySync::new(authority.clone(),local.peer_identity(),admission.clone(),inner,outer).map_err(fail)?;
  let mut ingress=IngressOwner::new(identities,admission.clone(),config.limits.connections).map_err(fail)?;
- let mut recovery_server=None;
+ let mut recovery_server=None;let mut bootstrap_servers=Vec::new();
  let server=Arc::new(LinkServer::new(Box::new(PqWgInnerAcceptor::new(identity,boreas_crypto::Policy::production_default(),Arc::new(authority.lock().map_err(fail)?.identities())).map_err(fail)?)));
  for listener in &config.listen{
   if listener.kind==ListenerKind::Recovery{
    if recovery_server.is_some(){return Err("only one public recovery listener per node is supported".into());}
    recovery_server=Some(boreas_tunnel::node_runtime::recovery::server::RecoveryOwner::new(TcpListener::bind(listener.address).map_err(fail)?,admission.clone(),config.limits.connections).map_err(fail)?);continue;
+  }
+  if listener.kind==ListenerKind::Bootstrap{
+   use boreas_tunnel::node_runtime::bootstrap::{BootstrapOwner,BootstrapTransport};
+   let transport=if listener.transport==Transport::Direct{BootstrapTransport::Direct}else{
+    let acceptor=super::outer_acceptor(&config.materials,super::OuterTransport::Wss)?.ok_or("bootstrap CDN TLS acceptor missing")?;
+    let url=listener.advertise.first().ok_or("CDN bootstrap needs explicit advertised URL")?;
+    let parsed=boreas_tunnel::ws_endpoint::WsUrl::parse(url).map_err(fail)?;
+    BootstrapTransport::Wss{outer:Arc::new(acceptor),path:parsed.request_target()}
+   };
+   bootstrap_servers.push(BootstrapOwner::new(TcpListener::bind(listener.address).map_err(fail)?,transport,admission.clone(),config.limits.connections).map_err(fail)?);continue;
   }
   if listener.kind!=ListenerKind::Control{return Err("business ingress requires the owned circuit service".into());}
   let mode=if listener.transport==Transport::Direct{super::OuterTransport::Direct}else{super::OuterTransport::Wss};
@@ -110,7 +122,7 @@ fn start(config:NodeConfig)->Result<(),String>{
  for locator in &config.recovery{let address=locator.strip_prefix("direct://").ok_or("invalid recovery locator")?.parse().map_err(fail)?;recovery.add(address).map_err(fail)?;}
  let public=vec![];
  let publication=publication(&config,&roots,context,&local,owner,authority.clone(),now)?;
- let control=ControlOwner::new(authority.clone(),ingress,sync,recovery_server,public).map_err(fail)?.with_recovery_sync(recovery).with_publication(publication);
+ let control=ControlOwner::new(authority.clone(),ingress,sync,recovery_server,public).map_err(fail)?.with_recovery_sync(recovery).with_publication(publication).with_bootstrap(local.node_id(),bootstrap_servers,bootstrap_sync).map_err(fail)?;
  let (_device,tun)=boreas_tun::linux::LinuxTunDevice::open_provisioned(&config.tun.name,config.tun.mtu as usize).map_err(fail)?;
  let data=RuntimeOwner::new(tun,local.vip().into(),admission).map_err(fail)?;
  let mut node=NodeOwner::new(data,control.spawn().map_err(fail)?).map_err(fail)?;
