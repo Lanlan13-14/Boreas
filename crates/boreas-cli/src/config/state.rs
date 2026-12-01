@@ -193,6 +193,28 @@ mod linux {
         }
         Ok(())
     }
+    // Linux AF_UNIX connect is immediate or reports backlog pressure. Use
+    // SOCK_NONBLOCK from creation so a saturated same-UID endpoint cannot
+    // trap the query or restart probe before its exchange deadline starts.
+    pub(super) fn connect(socket: &Path) -> io::Result<UnixStream> {
+        use std::os::{fd::FromRawFd, unix::ffi::OsStrExt};
+        let name = socket.as_os_str().as_bytes();
+        let mut address = libc::sockaddr_un { sun_family: libc::AF_UNIX as libc::sa_family_t, sun_path: [0; 108] };
+        if name.is_empty() || name.len() >= address.sun_path.len() || name.contains(&0) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid Unix socket path"));
+        }
+        for (output, input) in address.sun_path.iter_mut().zip(name) { *output = *input as libc::c_char; }
+        // SAFETY: socket returns a new owned descriptor, wrapped immediately.
+        let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC, 0) };
+        if fd < 0 { return Err(io::Error::last_os_error()); }
+        let stream = unsafe { UnixStream::from_raw_fd(fd) };
+        let length = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + name.len() + 1) as libc::socklen_t;
+        // SAFETY: address and length describe the initialized sockaddr_un.
+        if unsafe { libc::connect(stream.as_raw_fd(), (&address as *const libc::sockaddr_un).cast(), length) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(stream)
+    }
     fn transfer(
         stream: &mut UnixStream,
         stop: &AtomicBool,
@@ -250,7 +272,7 @@ mod linux {
         }
         // The path is operational data, not authority. Peer credentials are
         // checked after connect; exchange deadline does not attest runtime facts.
-        let mut stream = UnixStream::connect(socket).map_err(error)?;
+        let mut stream = connect(socket).map_err(error)?;
         peer(&stream)?;
         let bytes = transfer(&mut stream, &AtomicBool::new(false), false, b"STATE\n")?;
         NodeState::parse(&bytes)
@@ -306,7 +328,7 @@ mod linux {
                         && m.uid() == meta.uid()
                         && m.mode() & 0o777 == 0o600 =>
                 {
-                    match UnixStream::connect(&socket) {
+                    match connect(&socket) {
                         Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
                             fs::remove_file(&socket).map_err(error)?
                         }
@@ -561,5 +583,29 @@ mod tests {
         std::os::unix::fs::symlink("missing", dir.join("node.sock")).unwrap();
         assert!(StateServer::start(&dir, NodeState::default()).is_err());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod bounded_queries {
+    use super::*;
+    use std::{fs, io::{BufRead, BufReader, Write}, os::unix::{fs::PermissionsExt, net::UnixListener}, thread, time::{Duration, Instant}};
+    fn root() -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("bnq-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&path).unwrap();fs::set_permissions(&path,fs::Permissions::from_mode(0o700)).unwrap();path
+    }
+    #[test]
+    fn query_rejects_incomplete_oversized_and_malformed_responses() {
+        for response in ["{}".to_owned(), format!("{}\n", " ".repeat(1025)), "{}\n".to_owned()] {
+            let directory=root();let path=directory.join("node.sock");let listener=UnixListener::bind(&path).unwrap();fs::set_permissions(&path,fs::Permissions::from_mode(0o600)).unwrap();
+            let server=thread::spawn(move || {let(mut stream,_)=listener.accept().unwrap();stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();let mut request=String::new();BufReader::new(&mut stream).read_line(&mut request).unwrap();assert_eq!(request,"STATE\n");let _=stream.write_all(response.as_bytes());});
+            assert!(query(&path).is_err());server.join().unwrap();fs::remove_dir_all(directory).unwrap();
+        }
+    }
+    #[test]
+    fn query_saturated_backlog_does_not_block_connect() {
+        let directory=root();let path=directory.join("node.sock");let listener=UnixListener::bind(&path).unwrap();fs::set_permissions(&path,fs::Permissions::from_mode(0o600)).unwrap();
+        let mut filled=Vec::new();for _ in 0..256 {match super::linux::connect(&path) {Ok(stream)=>filled.push(stream),Err(_)=>break}}
+        assert!(!filled.is_empty());let start=Instant::now();assert!(query(&path).is_err());assert!(start.elapsed()<Duration::from_secs(1));drop(filled);drop(listener);fs::remove_dir_all(directory).unwrap();
     }
 }
