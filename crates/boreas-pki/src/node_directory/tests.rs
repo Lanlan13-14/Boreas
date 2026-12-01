@@ -20,7 +20,7 @@ impl Fixture{
    let raw=c.encode_candidate().unwrap();let mut msg=b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE\0".to_vec();msg.extend_from_slice(&raw);
    root_authorization::verify_raw(&raw,&sign(&root.0,&msg),&sign(&root.1,&msg),&pin,NET,100).unwrap()
   };
-  let ia_grant=grant(&ia,2,Purpose::Identity,Scope::Identity{roles:vec![crate::NodeRole::Core,crate::NodeRole::Edge],home_cores:vec![1]},500);
+  let ia_grant=grant(&ia,2,Purpose::Identity,Scope::Identity{roles:vec![crate::NodeRole::Edge,crate::NodeRole::Core],home_cores:vec![1]},500);
   let core_grant=grant(&core,3,Purpose::CoreOperational,Scope::CoreOperational{core_id:1},900);
   let status_grant=grant(&status,4,Purpose::Status,Scope::Status,900);
   Self{root,ia,node,core,status,pin,policy,ia_grant,core_grant,status_grant}
