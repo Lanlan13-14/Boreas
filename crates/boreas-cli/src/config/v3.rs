@@ -2,7 +2,7 @@
 //! profiles; v3 never synthesizes an Uplink or trusts a TOML peer as membership.
 use super::{Config,RuntimeCapabilities,NodeRole,SecurityConfig,SecurityMode,CryptoSuite,MAX_CONFIG_BYTES};
 use serde::Deserialize;
-use std::{collections::BTreeSet,path::{Path,PathBuf,Component},net::SocketAddr,io::Read};
+use std::{collections::BTreeSet,path::{Path,PathBuf},net::SocketAddr,io::Read};
 #[derive(Clone,Debug,Deserialize)]
 #[serde(deny_unknown_fields,rename_all="kebab-case")]
 pub struct NodeConfig {
@@ -37,7 +37,14 @@ pub struct Limits{#[serde(default="connections")]pub connections:usize,#[serde(d
 fn connections()->usize{64}fn memory()->usize{32*1024*1024}
 impl Default for Limits{fn default()->Self{Self{connections:connections(),buffer_bytes:memory()}}}
 #[derive(Debug)]pub enum NodeDocument{Legacy(Config),V3(NodeConfig)}
-fn path_valid(path:&Path)->bool{path.is_absolute()&&path.components().all(|c|matches!(c,Component::RootDir|Component::Normal(_)))}
+fn path_valid(path:&Path)->bool{
+    // v3 describes a Linux deployment even when validated by a Windows/macOS
+    // release tool. Validate its target grammar, not the checking host's root.
+    let Some(value)=path.to_str() else{return false;};
+    value.starts_with('/') && value.len()>1 && !value.contains('\\')
+        && !value.chars().any(char::is_control)
+        && value[1..].split('/').all(|part|!part.is_empty()&&!matches!(part,"."|".."))
+}
 /// No DNS/network operation is done by this parser. Direct is numeric TCP;
 /// WSS is explicit CDN ingress. Bare TLS/WS aliases are not silently accepted.
 pub fn validate_locator(value:&str)->Result<(),String>{

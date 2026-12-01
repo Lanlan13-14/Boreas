@@ -36,13 +36,16 @@ struct Target {
     spec: SyncTarget,
     next: Instant,
     active: bool,
+    samples: std::collections::VecDeque<u16>,
+    healthy: Option<Instant>,
+    outcomes: std::collections::VecDeque<bool>,
 }
 struct Task {
     slot: usize,
     cancel: Arc<SocketCancellation>,
     local: IdentityEpoch,
     peer: IdentityEpoch,
-    join: JoinHandle<bool>,
+    join: JoinHandle<Option<u16>>,
 }
 #[derive(Default, Clone, Copy, Debug)]
 pub struct SyncCounters {
@@ -105,8 +108,28 @@ impl DirectorySync {
             spec,
             next: Instant::now(),
             active: false,
+            samples: std::collections::VecDeque::new(),
+            healthy: None,
+            outcomes: std::collections::VecDeque::new(),
         });
         Ok(())
+    }
+    /// Real authenticated directory round-trip median, not transport ping.
+    /// A failed exchange or expired health window withdraws the adjacency.
+    pub fn healthy_neighbors(&self, now:Instant) -> Vec<boreas_proto::objects::Neighbor> {
+        let mut out=Vec::new();
+        for target in &self.targets {
+            if target.healthy.is_none_or(|until|now>=until) || target.samples.is_empty()
+                || target.spec.peer.role!=boreas_crypto::NodeRole::Core
+                || self.identities.capture(target.spec.peer).is_none() { continue; }
+            let mut samples:Vec<_>=target.samples.iter().copied().collect();samples.sort_unstable();
+            let Ok(core)=u8::try_from((target.spec.peer.node_id>>8)+1) else { continue; };
+            // Legacy path_type stays wire-compatible, but is NOT a v3
+            // transport/admission category; Endpoint carries that metadata.
+            out.push(boreas_proto::objects::Neighbor{peer_core_id:core,rtt_p50_ms:samples[samples.len()/2],loss_ppm:(target.outcomes.iter().filter(|success|!**success).count()*1_000_000/target.outcomes.len().max(1)) as u32,
+                path_type:1});
+        }
+        out.sort_by_key(|n|n.peer_core_id);out
     }
     pub fn active(&self) -> usize {
         self.tasks.len()
@@ -127,8 +150,22 @@ impl DirectorySync {
                 task.cancel.cancel();
                 self.targets[task.slot].active = false;
                 match task.join.join() {
-                    Ok(true) => self.counters.succeeded = self.counters.succeeded.saturating_add(1),
-                    Ok(false) => self.counters.failed = self.counters.failed.saturating_add(1),
+                    Ok(Some(elapsed)) => {
+                        let target=&mut self.targets[task.slot];
+                        if target.outcomes.len()==20 { target.outcomes.pop_front(); }
+                        target.outcomes.push_back(true);
+                        if target.samples.len()==9 { target.samples.pop_front(); }
+                        target.samples.push_back(elapsed);
+                        target.healthy=Some(Instant::now()+Duration::from_secs(15));
+                        self.counters.succeeded=self.counters.succeeded.saturating_add(1);
+                    }
+                    Ok(None) => {
+                        let target=&mut self.targets[task.slot];
+                        target.healthy=None;
+                        if target.outcomes.len()==20 { target.outcomes.pop_front(); }
+                        target.outcomes.push_back(false);
+                        self.counters.failed=self.counters.failed.saturating_add(1);
+                    }
                     Err(_) => return Err(io::Error::other("directory worker panic")),
                 }
             } else {
@@ -171,6 +208,7 @@ impl DirectorySync {
                 .spawn(move || {
                     let _credits: (HandshakeCredit, ByteCredit) = (handshake, bytes);
                     let current = || owned_local.is_current() && owned_peer.is_current();
+                    let started=Instant::now();
                     let result = (|| {
                         if !current() {
                             return Err(TunnelError::Poisoned);
@@ -224,7 +262,7 @@ impl DirectorySync {
                         Ok::<(), TunnelError>(())
                     })();
                     task_cancel.cancel();
-                    result.is_ok()
+                    result.ok().map(|_|started.elapsed().as_millis().min(u128::from(u16::MAX)) as u16)
                 });
             match join {
                 Ok(join) => {

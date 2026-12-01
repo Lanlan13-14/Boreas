@@ -25,6 +25,7 @@ pub struct ControlOwner {
     recovery_sync: Option<super::recovery::sync::RecoverySync>,
     public: Vec<RawObject>,
     refresh: Instant,
+    publication: Option<super::publication::PublicationOwner>,
 }
 impl ControlOwner {
     pub fn new(
@@ -58,11 +59,17 @@ impl ControlOwner {
             recovery_sync: None,
             public,
             refresh: Instant::now(),
+            publication: None,
         })
     }
+    pub fn with_publication(mut self,owner:super::publication::PublicationOwner)->Self{self.publication=Some(owner);self}
     pub fn with_recovery_sync(mut self, sync: super::recovery::sync::RecoverySync) -> Self { self.recovery_sync = Some(sync); self }
     pub fn tick(&mut self) -> io::Result<bool> {
         let mut progress = false;
+        if let Some(publication)=&mut self.publication {
+            let utc=SystemTime::now().duration_since(UNIX_EPOCH).ok().and_then(|d|d.as_micros().try_into().ok()).ok_or_else(||io::Error::other("clock unavailable"))?;
+            progress|=publication.tick(utc,Instant::now(),self.sync.healthy_neighbors(Instant::now()))?;
+        }
         if Instant::now() >= self.refresh {
             let utc = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
