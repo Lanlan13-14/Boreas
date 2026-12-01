@@ -393,6 +393,31 @@ impl RoutePermit {
     pub fn hops(&self) -> u8 {
         self.hops
     }
+    /// Exact endpoint/attachment/path binding carried inside authenticated
+    /// business opens. This digest is not authority; every receiver recreates
+    /// and revalidates the permit locally before accepting it.
+    pub fn business_digest(&self) -> [u8; 32] {
+        let mut bytes = b"BOREAS-V3-BUSINESS-PATH\0".to_vec();
+        for epoch in [&self.source, &self.destination] {
+            bytes.extend_from_slice(&epoch.identity.node_id().to_be_bytes());
+            bytes.extend_from_slice(&epoch.identity.identity_generation().to_be_bytes());
+            bytes.extend_from_slice(&epoch.identity_hash);
+            match epoch.attachment {
+                Some(VersionKey::AttachmentLease { identity_generation, attach_generation }) => {
+                    bytes.push(1); bytes.extend_from_slice(&identity_generation.to_be_bytes()); bytes.extend_from_slice(&attach_generation.to_be_bytes());
+                }
+                _ => bytes.push(0),
+            }
+        }
+        for (core, identity, lsa) in &self.cores { bytes.push(*core); bytes.extend_from_slice(identity); bytes.extend_from_slice(lsa); }
+        openssl::sha::sha256(&bytes)
+    }
+    pub fn path_nodes(&self) -> Vec<u16> {
+        let mut nodes = vec![self.source().node_id()];
+        for core in self.cores() { let node = u16::from(core - 1) * 256 + 1; if nodes.last() != Some(&node) { nodes.push(node); } }
+        if nodes.last() != Some(&self.destination().node_id()) { nodes.push(self.destination().node_id()); }
+        nodes
+    }
     pub fn cores(&self) -> impl Iterator<Item = u8> + '_ {
         self.cores.iter().map(|c| c.0)
     }

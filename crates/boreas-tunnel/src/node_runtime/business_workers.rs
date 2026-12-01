@@ -1,107 +1,27 @@
-//! Outgoing and incoming workers used only by `node_runtime::business`.
-//! Every worker owns its final redirected socket, has one cancellation source,
-//! and ends before its guard/credits are released. No worker reads the TUN.
-use super::{business_wire, Guard, Shared};
-use crate::{
-    AcceptedSession, Endpoint, Ingress, LinkClient, LinkServer, OuterTlsAcceptor,
-    PeerIdentity, SessionPolicy, TunnelError,
-    e2e::{self, E2eTlsBackend},
-    node_runtime::{dispatch::ConfirmedPacketPair, relay::{self, RelayBinding}},
-};
+//! Authenticated circuit orchestration. E2E objects borrow their hop session
+//! ONLY inside the runtime's owned closure, never across a thread boundary.
+use super::{business_wire::{self,Open,Request},Guard,Shared,RoutePermit,HANDSHAKE};
+use crate::{AcceptedSession,Endpoint,Ingress,LinkClient,LinkServer,OuterTlsAcceptor,PeerIdentity,SessionPolicy,TunnelError,e2e,resource::AuthenticatedPeer,node_runtime::{dispatch::ConfirmedPacketPair,relay::{self,RelayBinding}},ws_endpoint::{SystemWsEndpointResolver,WsEndpoint,WsEndpointResolver}};
 use boreas_crypto::NodeRole;
-use boreas_proto::{SecurityMode, messages::{PathRole, Suite}};
-use std::{net::TcpStream, sync::Arc, thread, time::{Duration, Instant}};
-
-fn policy(local: PeerIdentity, peer: PeerIdentity, role: PathRole) -> SessionPolicy {
-    SessionPolicy { local, expected_peer: peer, path_role: role, security_mode: SecurityMode::E2eRequired,
-        suite: Suite::Pq768, mtu_cap: 1360, identity_registered: true, allow_pq1024: false,
-        allow_hop_only: false, allowed_peer_roles: vec![peer.role] }
+use boreas_proto::{SecurityMode,messages::{PathRole,Suite},node_directory::Service};
+use std::{net::TcpStream,sync::Arc,thread,time::{Duration,Instant}};
+fn policy(local:PeerIdentity,peer:PeerIdentity,mtu:u16)->SessionPolicy{SessionPolicy{local,expected_peer:peer,path_role:PathRole::Cdn,security_mode:SecurityMode::E2eRequired,suite:Suite::Pq768,mtu_cap:mtu,identity_registered:true,allow_pq1024:false,allow_hop_only:false,allowed_peer_roles:vec![peer.role]}}
+fn permit(shared:&Shared,source:u16,destination:u16)->Result<RoutePermit,TunnelError>{shared.authority.lock().map_err(|_|TunnelError::Poisoned)?.business_route(source,destination,super::utc()?,Instant::now()).map_err(Into::into)}
+fn bind(shared:&Shared,guard:&Guard,p:&RoutePermit)->Result<(),TunnelError>{let nodes=p.path_nodes();let peers=nodes.iter().map(|node|shared.identities.snapshot().into_iter().find(|e|e.identity().node_id()==*node).map(|e|e.identity().peer_identity()).ok_or(TunnelError::Poisoned)).collect::<Result<Vec<_>,_>>()?;guard.bind(&peers,shared)?;guard.bind_route(p.clone())?;guard.revalidate_route(shared,super::utc()?);if !guard.current(){return Err(TunnelError::Poisoned);}Ok(())}
+fn peer(shared:&Shared,node:u16)->Result<PeerIdentity,TunnelError>{shared.identities.snapshot().into_iter().find(|e|e.identity().node_id()==node).map(|e|e.identity().peer_identity()).ok_or(TunnelError::Poisoned)}
+fn endpoint(shared:&Shared,peer:PeerIdentity)->Result<Endpoint,TunnelError>{let now=super::utc()?;let locators={let a=shared.authority.lock().map_err(|_|TunnelError::Poisoned)?;let epoch=a.identities().capture(peer).ok_or(TunnelError::Poisoned)?;a.current_endpoints(&epoch,now,Instant::now())?.body().locators.iter().filter(|l|l.service==Service::Business).cloned().collect::<Vec<_>>()};let url=&locators.first().ok_or(TunnelError::Poisoned)?.url;if let Some(addr)=url.strip_prefix("direct://"){return Ok(Endpoint::direct(addr.parse().map_err(|_|TunnelError::Poisoned)?));}let ws=WsEndpoint::parse(url)?;let addr=SystemWsEndpointResolver.resolve(ws.url().host(),ws.url().port(),Instant::now()+HANDSHAKE)?.into_iter().next().ok_or(TunnelError::Poisoned)?;Endpoint::cdn_wss(crate::ClientTarget{address:addr,ws_host:ws.ws_host(),tls_server_name:ws.tls_name().into(),path:ws.url().request_target()})}
+fn dial(shared:&Shared,guard:&Guard,peer:PeerIdentity)->Result<(AcceptedSession,TcpStream),TunnelError>{let target=endpoint(shared,peer)?;let cancel=Arc::new(crate::socket_cancellation::SocketCancellation::default());guard.observe(cancel.clone())?;let handshake=shared.admission.reserve_handshake()?;let buffer_credit=shared.admission.reserve_bytes(128*1024)?;let mut client=match target.transport(){crate::EndpointTransport::Direct=>LinkClient::new_direct((shared.inner)()?),crate::EndpointTransport::CdnWss=>LinkClient::new((shared.outer)()?,(shared.inner)()?)};let observer=cancel.clone();client=client.with_socket_observer(move|tcp|observer.observe(tcp));let session=client.connect_until(target.target(),policy(shared.local,peer,shared.mtu),Instant::now()+HANDSHAKE)?;if session.peer()!=peer||!guard.current(){return Err(TunnelError::Poisoned);}let socket=session.transport_socket()?;let credit=handshake.authenticate(&AuthenticatedPeer::from_verified_identity(session.peer()))?;Ok((AcceptedSession{session,credit,buffer_credit},socket))}
+fn install(shared:Shared,guard:Arc<Guard>,mut accepted:AcceptedSession,socket:TcpStream,p:RoutePermit,initiator:bool)->Result<(),TunnelError>{let handle=shared.runtime.clone();let witness=guard.clone();handle.submit(move|registration|{let result=(||{guard.observe(registration.cancellation().clone())?;registration.cancellation().observe(&socket)?;if !guard.current(){return Err(TunnelError::Poisoned);}let backend=(shared.e2e)()?;let remote=if initiator{p.destination().peer_identity()}else{p.source().peer_identity()};let circuit=if initiator{e2e::open_e2e_until(&mut accepted.session,&*backend,remote,p.hops(),&socket,Instant::now()+HANDSHAKE)?}else{e2e::accept_e2e_with_l3_profile_until(&mut accepted.session,&*backend,remote,e2e::E2eL3Profile::SINGLE_LANE,&socket,Instant::now()+HANDSHAKE)?};let pair=ConfirmedPacketPair::from_circuit(&circuit,usize::from(shared.mtu)).map_err(|_|TunnelError::Poisoned)?;let current=guard.clone();let packets=registration.confirmed(pair,move||current.current(),Instant::now()+HANDSHAKE).map_err(|_|TunnelError::Poisoned)?;crate::node_runtime::worker::run_circuit(circuit,&packets,&socket,registration.cancellation(),&shared.admission,usize::from(shared.mtu),||guard.current()).map_err(|_|TunnelError::Poisoned)?;Ok::<(),TunnelError>(())})();let _=result;guard.cancel();},Instant::now()+HANDSHAKE).map_err(|_|TunnelError::Poisoned)?;while witness.current(){thread::park_timeout(Duration::from_millis(5));}Ok(())}
+fn checked_open(shared:&Shared,guard:&Guard,o:&Open,actual:PeerIdentity)->Result<(RoutePermit,usize),TunnelError>{let p=permit(shared,o.source,o.destination)?;if Open::from_permit(&p)!=*o{return Err(TunnelError::Poisoned);}let nodes=p.path_nodes();let position=nodes.iter().position(|n|*n==shared.local.node_id).ok_or(TunnelError::Poisoned)?;if position==0||nodes[position-1]!=actual.node_id{return Err(TunnelError::Poisoned);}bind(shared,guard,&p)?;Ok((p,position))}
+pub fn ingress(shared:Shared,guard:Arc<Guard>,cancel:Arc<crate::socket_cancellation::SocketCancellation>,tcp:TcpStream,server:Arc<LinkServer>,outer:Option<Arc<dyn OuterTlsAcceptor>>,local:PeerIdentity,_receive_lane:bool)->Result<(),TunnelError>{cancel.observe(&tcp)?;let mode=outer.as_ref().map_or(Ingress::Direct,|a|Ingress::CdnOrigin(a.as_ref()));let mut accepted=mode.accept_with_policy(&server,tcp,Instant::now()+HANDSHAKE,&shared.admission,|actual|{if actual==local||actual.net_id!=local.net_id||!matches!(actual.role,NodeRole::Edge|NodeRole::Core)||shared.identities.capture(actual).is_none(){return Err(TunnelError::Poisoned);}Ok(policy(local,actual,shared.mtu))})?;let actual=accepted.session.peer();guard.bind(&[local,actual],&shared)?;let socket=accepted.session.transport_socket()?;let request=business_wire::receive(&mut accepted.session,&socket,Instant::now()+HANDSHAKE)?;
+ match &request{
+ Request::ReceiveReady{edge,generation,core,digest}=>{if actual.role!=NodeRole::Edge||local.role!=NodeRole::Core||*edge!=actual.node_id||*generation!=actual.identity_generation||*core!=local.node_id{return Err(TunnelError::Poisoned);}let p=permit(&shared,*edge,*core)?;if *digest!=p.business_digest()||p.path_nodes()!=vec![*edge,*core]{return Err(TunnelError::Poisoned);}bind(&shared,&guard,&p)?;let a=shared.authority.lock().map_err(|_|TunnelError::Poisoned)?;let mut lanes=shared.receive_lanes.lock().map_err(|_|TunnelError::Poisoned)?;let epoch=crate::node_runtime::receive_lanes::AttachmentEpoch::capture(&accepted.session,a.directory(),a.status(),super::utc()?,Instant::now()).map_err(|_|TunnelError::Poisoned)?;if epoch.node_id()!=*edge{return Err(TunnelError::Poisoned);}business_wire::acknowledge(&mut accepted.session,&socket,Instant::now()+HANDSHAKE,&request)?;lanes.register_accepted(accepted,socket,a.directory(),a.status(),super::utc()?,Instant::now()).map_err(|_|TunnelError::Poisoned)?;Ok(())}
+ Request::Open(o)=>{let(p,position)=checked_open(&shared,&guard,o,actual)?;let nodes=p.path_nodes();if position+1==nodes.len(){business_wire::acknowledge(&mut accepted.session,&socket,Instant::now()+HANDSHAKE,&request)?;return install(shared,guard,accepted,socket,p,false);}let next=peer(&shared,nodes[position+1])?;let(mut right,right_socket)=next_hop(&shared,&guard,next)?;business_wire::exchange(&mut right.session,&right_socket,Instant::now()+HANDSHAKE,&request)?;business_wire::acknowledge(&mut accepted.session,&socket,Instant::now()+HANDSHAKE,&request)?;let binding=RelayBinding{destination:p.destination().peer_identity(),hops:p.hops(),position:u8::try_from(position).map_err(|_|TunnelError::Poisoned)?};relay::forward([&mut accepted.session,&mut right.session],[&socket,&right_socket],binding,&shared.admission,Instant::now()+Duration::from_secs(86400),||guard.current())?;guard.cancel();Ok(())}
+ }
 }
-fn client(shared: &Shared, endpoint: &Endpoint, peer: PeerIdentity, cancel: Arc<crate::socket_cancellation::SocketCancellation>) -> Result<crate::EstablishedSession, TunnelError> {
-    let inner = (shared.inner)()?;
-    let mut client = endpoint.link_client(inner, &|| (shared.outer)().map_err(|_| TunnelError::Unsupported("outer connector")))?;
-    let observer = cancel.clone();
-    client = client.with_socket_observer(move |socket| observer.observe(socket));
-    client.connect_until(endpoint.target(), policy(shared.local, peer, PathRole::Cdn), Instant::now()+Duration::from_secs(5))
+fn next_hop(shared:&Shared,guard:&Guard,next:PeerIdentity)->Result<(AcceptedSession,TcpStream),TunnelError>{if next.role==NodeRole::Edge{let a=shared.authority.lock().map_err(|_|TunnelError::Poisoned)?;let lane=shared.receive_lanes.lock().map_err(|_|TunnelError::Poisoned)?.take(next.node_id,a.directory(),a.status(),super::utc()?,Instant::now()).ok_or(TunnelError::Poisoned)?;let(accepted,socket)=lane.into_accepted().map_err(|_|TunnelError::Poisoned)?;let cancel=Arc::new(crate::socket_cancellation::SocketCancellation::default());cancel.observe(&socket)?;guard.observe(cancel)?;Ok((accepted,socket))}else{dial(shared,guard,next)}}
+pub fn outgoing(shared:Shared,guard:Arc<Guard>,_cancel:Arc<crate::socket_cancellation::SocketCancellation>,_peer:PeerIdentity,p:RoutePermit,receive_lane:bool)->Result<(),TunnelError>{bind(&shared,&guard,&p)?;let nodes=p.path_nodes();if nodes.first()!=Some(&shared.local.node_id)||nodes.len()<2{return Err(TunnelError::Poisoned);}let next=peer(&shared,nodes[1])?;let(mut accepted,socket)=next_hop(&shared,&guard,next)?;
+ if receive_lane{if shared.local.role!=NodeRole::Edge||next.role!=NodeRole::Core||nodes.len()!=2{return Err(TunnelError::Poisoned);}let request=Request::ReceiveReady{edge:shared.local.node_id,generation:shared.local.identity_generation,core:next.node_id,digest:p.business_digest()};business_wire::exchange(&mut accepted.session,&socket,Instant::now()+HANDSHAKE,&request)?;let request=business_wire::receive(&mut accepted.session,&socket,Instant::now()+crate::node_runtime::receive_lanes::RECEIVE_LANE_LIFETIME)?;let Request::Open(o)=&request else{return Err(TunnelError::Poisoned);};let(p,position)=checked_open(&shared,&guard,o,next)?;if position+1!=p.path_nodes().len(){return Err(TunnelError::Poisoned);}business_wire::acknowledge(&mut accepted.session,&socket,Instant::now()+HANDSHAKE,&request)?;return install(shared,guard,accepted,socket,p,false);}
+ let request=Request::Open(Open::from_permit(&p));business_wire::exchange(&mut accepted.session,&socket,Instant::now()+HANDSHAKE,&request)?;install(shared,guard,accepted,socket,p,true)
 }
-fn worker_backend(shared: &Shared) -> Result<Box<dyn E2eTlsBackend>, TunnelError> { (shared.e2e)() }
-/// Authenticate a listener with the existing ingress policy seam. A listener
-/// does not trust a claimed business operation or destination; role is fixed
-/// by this owner and the authenticated peer identity selected by `LiveIdentities`.
-pub fn ingress(shared: Shared, guard: Arc<Guard>, cancel: Arc<crate::socket_cancellation::SocketCancellation>, tcp: TcpStream, server: Arc<LinkServer>, outer: Option<Arc<dyn OuterTlsAcceptor>>, local: PeerIdentity, receive_lane: bool) -> Result<(), TunnelError> {
-    cancel.observe(&tcp)?;
-    let ingress = outer.as_ref().map_or(Ingress::Direct, |acceptor| Ingress::CdnOrigin(acceptor.as_ref()));
-    let admission = shared.admission.clone();
-    let accepted = ingress.accept_with_policy(&server, tcp, Instant::now()+Duration::from_secs(5), &admission, |peer| {
-        if peer.net_id != local.net_id || peer.node_id == local.node_id || !matches!(peer.role, NodeRole::Core|NodeRole::Edge) || shared.identities.capture(peer).is_none() { return Err(TunnelError::Poisoned); }
-        Ok(policy(local, peer, PathRole::Cdn))
-    })?;
-    let peer = accepted.session.peer();
-    guard.bind(&[local, peer], &shared)?;
-    let socket = accepted.session.transport_socket()?;
-    let backend = worker_backend(&shared)?;
-    let mut session = accepted.session;
-    // The listener is a destination endpoint. Its E2E handshake therefore
-    // authenticates the remote source while binding the circuit destination
-    // to this locally authenticated identity. Core relays never reach here.
-    let circuit = e2e::accept_e2e_with_l3_profile_until(&mut session, &*backend, peer, e2e::E2eL3Profile::SINGLE_LANE, &socket, Instant::now()+HANDSHAKE)?;
-    let pair = ConfirmedPacketPair::from_circuit(&circuit, usize::from(shared.mtu)).map_err(|_| TunnelError::Poisoned)?;
-    if receive_lane && peer.role != NodeRole::Edge { return Err(TunnelError::Poisoned); }
-    let owner_guard = guard.clone();
-    let runtime_guard = guard.clone();
-    let receive = receive_lane;
-    shared.runtime.submit(move |registration| {
-        let until = Instant::now()+HANDSHAKE;
-        let current = runtime_guard.clone();
-        let packets = match registration.confirmed(pair, move || current.current(), until) { Ok(packets) => packets, Err(_) => { runtime_guard.cancel(); return; } };
-        if receive {
-            // Receive-lane admission is represented by the authenticated
-            // permit/guard; the packet owner still receives only confirmed
-            // E2E packets. No caller-supplied attachment number is accepted.
-            let _ = business_wire::Claim { circuit_id: circuit.circuit_id(), attachment: 0 }.encode();
-        }
-        let _ = crate::node_runtime::worker::run_circuit(circuit, &packets, &socket, registration.cancellation(), &shared.admission, usize::from(shared.mtu), || runtime_guard.current());
-        runtime_guard.cancel();
-    }, Instant::now()+HANDSHAKE).map_err(|_| TunnelError::Poisoned)?;
-    while owner_guard.current() {
-        thread::park_timeout(Duration::from_millis(10));
-    }
-    // RuntimeOwner now owns the confirmed circuit; this task remains a
-    // lifetime witness until the runtime callback fences it.
-    Ok(())
-}
-
-/// Establish an authenticated hop, open E2E to the exact signed permit peer,
-/// publish confirmation to the sole TUN owner, then drive the existing packet
-/// worker until withdrawal/cancel. The permit is immutable; failed epochs are
-/// never retried from an old packet queue.
-pub fn outgoing(shared: Shared, guard: Arc<Guard>, cancel: Arc<crate::socket_cancellation::SocketCancellation>, endpoint: Endpoint, peer: PeerIdentity, permit: super::RoutePermit, receive_lane: bool) -> Result<(), TunnelError> {
-    if receive_lane && (shared.local.role != NodeRole::Edge || peer.role != NodeRole::Core) { return Err(TunnelError::Poisoned); }
-    if !guard.current() || permit.destination().peer_identity() != peer { return Err(TunnelError::Poisoned); }
-
-    let mut session = client(&shared, &endpoint, peer, cancel.clone())?;
-    let socket = session.transport_socket()?;
-    if !guard.current() { return Err(TunnelError::Poisoned); }
-    let backend = worker_backend(&shared)?;
-    let circuit = e2e::open_e2e_until(&mut session, &*backend, peer, permit.hops(), &socket, Instant::now()+Duration::from_secs(5))?;
-    let pair = ConfirmedPacketPair::from_circuit(&circuit, usize::from(shared.mtu)).map_err(|_| TunnelError::Poisoned)?;
-    let runtime_guard = guard.clone();
-    shared.runtime.submit(move |registration| {
-        let until = Instant::now()+Duration::from_secs(5);
-        let current_guard = runtime_guard.clone();
-        let packets = match registration.confirmed(pair, move || current_guard.current(), until) { Ok(packets)=>packets, Err(_)=>return };
-        let _ = crate::node_runtime::worker::run_circuit(circuit, &packets, &socket, registration.cancellation(), &shared.admission, usize::from(shared.mtu), || runtime_guard.current());
-    }, Instant::now()+Duration::from_secs(5)).map_err(|_| TunnelError::Poisoned)?;
-    while guard.current() {
-        thread::park_timeout(Duration::from_millis(10));
-    }
-    // The RuntimeOwner callback retains the final socket and packet queue;
-    // this worker only witnesses its epoch and never cancels after submit.
-    Ok(())
-}
-
-pub fn relay(shared: Shared, guard: Arc<Guard>, cancel: Arc<crate::socket_cancellation::SocketCancellation>, mut left: AcceptedSession, left_socket: TcpStream, mut right: AcceptedSession, right_socket: TcpStream, binding: RelayBinding, current: Arc<dyn Fn() -> bool + Send + Sync>) -> Result<(), TunnelError> {
-    if !guard.current() { return Err(TunnelError::Poisoned); }
-    relay::forward([&mut left.session, &mut right.session], [&left_socket, &right_socket], binding, &shared.admission, Instant::now()+Duration::from_secs(60), || current() && guard.current())?;
-    cancel.cancel(); Ok(())
-}
+pub fn relay(shared:Shared,guard:Arc<Guard>,cancel:Arc<crate::socket_cancellation::SocketCancellation>,mut left:AcceptedSession,left_socket:TcpStream,mut right:AcceptedSession,right_socket:TcpStream,binding:RelayBinding,current:Arc<dyn Fn()->bool+Send+Sync>)->Result<(),TunnelError>{for socket in [&left_socket,&right_socket]{let c=Arc::new(crate::socket_cancellation::SocketCancellation::default());c.observe(socket)?;guard.observe(c)?;}relay::forward([&mut left.session,&mut right.session],[&left_socket,&right_socket],binding,&shared.admission,Instant::now()+Duration::from_secs(86400),||current()&&guard.current())?;cancel.cancel();Ok(())}

@@ -15,11 +15,10 @@ use super::{
     routing::RoutePermit,
 };
 use crate::{
-    AcceptedSession, LinkServer, OuterTlsAcceptor, PeerIdentity, SessionPolicy,
+    AcceptedSession, LinkServer, OuterTlsAcceptor, PeerIdentity,
     TunnelError, e2e::E2eTlsBackend, resource::Admission, socket_cancellation::SocketCancellation,
 };
 use boreas_crypto::NodeRole;
-use boreas_proto::{SecurityMode, messages::{PathRole, Suite}};
 use std::{
     collections::BTreeMap,
     io,
@@ -28,7 +27,9 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+#[path = "business_wire.rs"]
 mod business_wire;
+#[path = "business_workers.rs"]
 mod business_workers;
 
 pub type E2eFactory = dyn Fn() -> Result<Box<dyn E2eTlsBackend>, TunnelError> + Send + Sync;
@@ -145,9 +146,8 @@ pub struct BusinessTarget {
     /// The identity is obtained from the verified live directory. The public
     /// constructor does not turn a numeric/configured peer into authority.
     pub peer: PeerIdentity,
-    /// A locator from the verified endpoint object. Its transport class is
-    /// retained: Direct never creates an outer TLS connector.
-    pub endpoint: crate::Endpoint,
+    // Locators are resolved from current signed service endpoints at dial;
+    // no cached caller-provided address can bypass that check.
 }
 
 pub struct BusinessOwner {
@@ -247,6 +247,11 @@ impl BusinessOwner {
         let now = utc().map_err(|_| io::Error::other("clock unavailable"))?;
         let mut progress = false;
         if Instant::now() >= self.refresh {
+            self.discover(now)?;
+            {
+                let authority=self.shared.authority.lock().map_err(|_|io::Error::other("authority poisoned"))?;
+                self.shared.receive_lanes.lock().map_err(|_|io::Error::other("receive lanes poisoned"))?.refresh(authority.directory(),authority.status(),now,Instant::now());
+            }
             // A status/route withdrawal cancels first; old packet queues are
             // then retired by RuntimeOwner on the next sole-owner turn.
             let mut i = 0;
@@ -308,14 +313,30 @@ impl BusinessOwner {
         if self.tasks.len() < self.maximum { progress |= self.schedule(now)?; }
         Ok(progress)
     }
+    fn discover(&mut self,now:u64)->io::Result<()> {
+        let mut authority=self.shared.authority.lock().map_err(|_|io::Error::other("authority poisoned"))?;
+        let peers=authority.business_peers(now,Instant::now());
+        self.targets.retain(|node,_|peers.iter().any(|p|p.node_id()==*node));
+        self.receive_targets.clear();
+        for id in peers {
+            let peer=id.peer_identity();if peer.node_id==self.shared.local.node_id{continue;}
+            // Endpoints are never consulted for an Edge; Core must consume
+            // an Edge-initiated authenticated lane instead of dialing NAT.
+            let target=BusinessTarget{peer};
+            self.targets.insert(peer.node_id,target.clone());
+            if self.shared.local.role==NodeRole::Edge&&peer.role==NodeRole::Core&&authority.business_route(self.shared.local.node_id,peer.node_id,now,Instant::now()).is_ok_and(|p|p.path_nodes()==vec![self.shared.local.node_id,peer.node_id]) {self.receive_targets.insert(peer.node_id,target);}
+        }
+        Ok(())
+    }
     fn schedule(&mut self, now: u64) -> io::Result<bool> {
         let mut progress = false;
         let mut candidates = Vec::new();
         candidates.extend(self.targets.values().cloned().map(|target| (false, target)));
         candidates.extend(self.receive_targets.values().cloned().map(|target| (true, target)));
         for (receive_lane, target) in candidates {
-            if self.tasks.len() >= self.maximum || self.tasks.iter().any(|task| task.destination == Some(target.peer.node_id)) { continue; }
-            if self.retry.get(&target.peer.node_id).is_some_and(|until| Instant::now() < *until) { continue; }
+            if self.tasks.len() >= self.maximum || self.tasks.iter().any(|task| task.destination == Some(target.peer.node_id ^ if receive_lane {0x8000}else{0})) { continue; }
+            if !receive_lane&&self.shared.local.node_id>target.peer.node_id{continue;}
+            if self.retry.get(&(target.peer.node_id ^ if receive_lane{0x8000}else{0})).is_some_and(|until| Instant::now() < *until) { continue; }
             let permit = match self.shared.authority.lock().map_err(|_| io::Error::other("authority poisoned"))?.business_route(self.shared.local.node_id, target.peer.node_id, now, Instant::now()) {
                 Ok(permit) => permit,
                 Err(_) => {
@@ -324,12 +345,13 @@ impl BusinessOwner {
                     continue;
                 }
             };
-            let endpoint = target.endpoint.clone();
             let peer = target.peer;
-            self.launch(Some(peer.node_id), move |shared, guard, cancel| {
+            let key=peer.node_id ^ if receive_lane{0x8000}else{0};
+            self.retry.insert(key,Instant::now()+RETRY);
+            self.launch(Some(key), move |shared, guard, cancel| {
                 guard.bind(&[shared.local, peer], &shared)?;
                 guard.bind_route(permit.clone())?;
-                business_workers::outgoing(shared, guard, cancel, endpoint, peer, permit, receive_lane)
+                business_workers::outgoing(shared, guard, cancel, peer, permit, receive_lane)
             })?;
             progress = true;
         }
@@ -346,6 +368,7 @@ impl BusinessOwner {
         if self.closed { return Ok(()); }
         self.closed = true;
         self.cancel_all();
+        self.shared.receive_lanes.lock().map_err(|_|io::Error::other("receive lanes poisoned"))?.clear();
         let mut failed = false;
         for task in self.tasks.drain(..) { if task.join.join().is_err() { failed = true; } }
         if failed { Err(io::Error::other("business worker teardown failed")) } else { Ok(()) }
