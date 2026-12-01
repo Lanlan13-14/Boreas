@@ -11,6 +11,14 @@ use boreas_proto::objects::ObjectBody;
 use std::{net::TcpStream,sync::{Arc,Mutex},time::{Duration,Instant,SystemTime,UNIX_EPOCH}};
 const EXCHANGE:Duration=Duration::from_secs(5);
 const TTL:u64=60_000_000;
+fn endpoint_matches(endpoint:&crate::Endpoint,url:&str)->bool{
+ match endpoint.transport(){crate::EndpointTransport::Direct=>url==format!("direct://{}",endpoint.target().address),crate::EndpointTransport::CdnWss=>crate::ws_endpoint::WsUrl::parse(url).is_ok_and(|url|url.scheme()==crate::ws_endpoint::WsScheme::Wss&&url.host()==endpoint.target().tls_server_name&&url.authority()==endpoint.target().ws_host&&url.request_target()==endpoint.target().path)}
+}
+fn target_current(authority:&AuthorityService,target:&AttachmentTarget,now:u64,mono:Instant)->bool{
+ let Some(epoch)=authority.identities().capture(target.peer)else{return false;};let Ok(signed)=authority.current_endpoints(&epoch,now,mono)else{return false;};
+ let locators=&signed.body().locators;
+ locators.iter().any(|l|l.service==boreas_proto::node_directory::Service::Attachment&&endpoint_matches(&target.endpoint,&l.url))&&target.prelude_url.as_ref().is_none_or(|url|locators.iter().any(|l|l.service==boreas_proto::node_directory::Service::IdentityPrelude&&l.url==*url))
+}
 fn invalid()->TunnelError{TunnelError::Poisoned}
 fn utc()->Result<u64,TunnelError>{SystemTime::now().duration_since(UNIX_EPOCH).ok().and_then(|d|d.as_micros().try_into().ok()).ok_or_else(invalid)}
 fn identity(authority:&AuthorityService,node:u16)->Result<Vec<u8>,TunnelError>{
