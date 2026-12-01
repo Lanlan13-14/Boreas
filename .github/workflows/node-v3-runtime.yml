@@ -42,7 +42,7 @@ jobs:
       - name: Install namespace dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y build-essential perl pkg-config iproute2 iputils-ping ripgrep iperf3 nginx
+          sudo apt-get install --no-install-recommends -y build-essential perl pkg-config iproute2 iputils-ping ripgrep iperf3 nginx musl-tools linux-libc-dev
       - name: Build reviewed static OpenSSL
         if: steps.openssl.outputs.cache-hit != 'true'
         run: |
@@ -98,6 +98,26 @@ jobs:
         run: |
           TEST_BIN=$(cargo test --locked -p boreas-tunnel --features openssl-inner-tls --test mesh_probe_live --no-run --message-format=json 2>/dev/null | python3 -c 'import json,sys; print(next(j["executable"] for line in sys.stdin if (j:=json.loads(line)).get("reason")=="compiler-artifact" and j.get("executable")))')
           sudo --preserve-env=GITHUB_ACTIONS,BOREAS_OPENSSL_BIN,OPENSSL_CONF env BOREAS_NODE_CDN=1 BOREAS_NODE_PERFGATE=1 BOREAS_NODE_BINARY="$PWD/target/release/boreas" "$TEST_BIN" --ignored --exact node_process::node_v3_process_thin_edge_lifecycle_and_perf_gate --nocapture
+      - name: Static sealed node readiness and signed rollback acceptance
+        run: |
+          rustup target add x86_64-unknown-linux-musl
+          MUSL_UAPI="$PWD/.musl-kernel-headers"
+          mkdir -p "$MUSL_UAPI"
+          ln -s /usr/include/linux "$MUSL_UAPI/linux"
+          ln -s /usr/include/asm-generic "$MUSL_UAPI/asm-generic"
+          ln -s /usr/include/x86_64-linux-gnu/asm "$MUSL_UAPI/asm"
+          cp -a openssl-src openssl-musl-src
+          OPENSSL_MUSL_PREFIX="$PWD/.rust-tls-openssl-musl"
+          (cd openssl-musl-src && make distclean && CC=musl-gcc ./Configure linux-x86_64 no-quic no-cms no-siv no-shared no-tests no-async -isystem "$MUSL_UAPI" --prefix="$OPENSSL_MUSL_PREFIX" --openssldir="$OPENSSL_MUSL_PREFIX/ssl" && make -j"$(nproc)" && make install_sw)
+          mkdir -p "$OPENSSL_MUSL_PREFIX/ssl"
+          cp "$OPENSSL_CONF" "$OPENSSL_MUSL_PREFIX/ssl/openssl.cnf"
+          bash tools/dependencies/verify-openssl-build.sh openssl-musl-src "$OPENSSL_MUSL_PREFIX" evidence/musl-runtime.txt evidence/musl-build.txt
+          OPENSSL_DIR="$OPENSSL_MUSL_PREFIX" cargo build --release --locked --target x86_64-unknown-linux-musl -p boreas-cli --features openssl-inner-tls
+          python3 tools/release/verify_static_linux.py --binary target/x86_64-unknown-linux-musl/release/boreas --target x86_64-unknown-linux-musl --out evidence/node-static.json
+          cargo build --release --locked -p boreas-supervisor --features openssl-backend
+          musl-gcc -static -Os tools/deploy/ci-release-failure.c -o "$RUNNER_TEMP/release-failure-ci"
+          TEST_BIN=$(cargo test --locked -p boreas-tunnel --features openssl-inner-tls --test mesh_probe_live --no-run --message-format=json | python3 -c 'import json,sys; print(next(j["executable"] for line in sys.stdin if (j:=json.loads(line)).get("reason")=="compiler-artifact" and j.get("executable")))')
+          sudo --preserve-env=GITHUB_ACTIONS,BOREAS_OPENSSL_BIN,OPENSSL_CONF env BOREAS_NODE_SUPERVISOR="$PWD/target/release/boreas-supervisor" BOREAS_NODE_FAILURE_BINARY="$RUNNER_TEMP/release-failure-ci" BOREAS_NODE_BINARY="$PWD/target/x86_64-unknown-linux-musl/release/boreas" "$TEST_BIN" --ignored --exact node_process::node_v3_process_thin_edge_lifecycle_and_perf_gate --nocapture
       - name: Supervisor bounded readiness and release regressions
         run: cargo test --locked -p boreas-supervisor --features openssl-backend
       - name: CLI v3 and legacy configuration regression
