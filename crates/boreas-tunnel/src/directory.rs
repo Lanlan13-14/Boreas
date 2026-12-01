@@ -1667,6 +1667,13 @@ pub mod pki_verifier {
                 // legitimate re-signing of the same TBS must stay a duplicate.
                 Ok(verified) => facts_from_object(verified.object(), verified.object_id())
                     .ok_or(VerifyReject::Rejected),
+                Err(PkiError::StaleSequence) => match decode_original(raw_signed_object) {
+                    // ManagementTrust returns this ONLY after full signature,
+                    // scope and live-time verification. Convergence may retain
+                    // its newer head; never turn a lagging peer into an outage.
+                    Some((object, hash))=>facts_from_object(&object,hash).ok_or(VerifyReject::Rejected),
+                    None=>Err(VerifyReject::Rejected),
+                },
                 Err(PkiError::Equivocation) => match decode_original(raw_signed_object) {
                     Some((object, content_hash)) => {
                         match facts_from_object(&object, content_hash) {

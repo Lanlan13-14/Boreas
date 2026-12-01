@@ -22,7 +22,7 @@ impl SignedDirectory{
    ObjectKind::Membership=>{
     let candidate=node_directory::verify_membership(&object.bytes,&self.trust.pin,&self.policy,utc).map_err(|_|AuthorityError::Object)?;
     if let Some(old)=&self.membership{
-     if candidate.body().seq<old.body().seq{return Err(AuthorityError::Object);}
+     if candidate.body().seq<old.body().seq{return Ok(());}
      if candidate.body().seq==old.body().seq{if candidate.hash()!=old.hash(){return self.conflict();}return Ok(());}
     }
     if persist{self.commit(object,utc)?;}self.membership=Some(candidate);
@@ -33,7 +33,7 @@ impl SignedDirectory{
     let core=candidate.body().core;
     if let Some(old)=self.endpoints.get(&core){
      let a=(candidate.body().identity_generation,candidate.body().seq);let b=(old.body().identity_generation,old.body().seq);
-     if a<b{return Err(AuthorityError::Object);}if a==b{if candidate.hash()!=old.hash(){return self.conflict();}return Ok(());}
+     if a<b{return Ok(());}if a==b{if candidate.hash()!=old.hash(){return self.conflict();}return Ok(());}
     }
     if persist{self.commit(object,utc)?;}self.endpoints.insert(core,candidate);
    }

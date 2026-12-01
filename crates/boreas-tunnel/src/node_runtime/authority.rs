@@ -245,9 +245,11 @@ impl AuthorityService {
                         .accept_scoped_revocation(RevocationClass::Core, &object.bytes, utc)
                         .map_err(|_| AuthorityError::Status)?,
                     ObjectKind::Status => {
-                        self.status
-                            .accept_signed_snapshot(&object.bytes, utc, mono)
-                            .map_err(|_| AuthorityError::Status)?;
+                        match self.status.accept_signed_snapshot(&object.bytes, utc, mono){
+                            Ok(_)=>{},
+                            Err(boreas_pki::status_store::Error::Policy(boreas_pki::PolicyError::SequenceNotIncreasing))=>{},
+                            Err(_)=>return Err(AuthorityError::Status),
+                        }
                     }
                     _ => continue,
                 }
