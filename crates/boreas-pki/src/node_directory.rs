@@ -4,6 +4,7 @@
 use boreas_proto::node_directory::{self as wire,Envelope,Membership,Endpoints,MEMBERSHIP_TYPE,ENDPOINT_TYPE};
 use crate::{NetworkRootPin,VerifiedNetworkContext,root_authorization::VerifiedIssuerAuthorization,Authority};
 use openssl::{pkey::{PKey,Public,KeyType},sign::Verifier};
+pub mod signing;
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]pub enum Error{Encoding,Pin,Policy,Time,Signature,Scope,Identity,Replay,Conflict}
 #[derive(Clone,Debug)]pub struct VerifiedMembership{body:Membership,raw:Vec<u8>,hash:[u8;32]}
 impl VerifiedMembership{
