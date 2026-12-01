@@ -47,6 +47,8 @@ const NAME: &str = "adhoc.boreas.test";
 
 #[path = "support/mesh_redirect_callers.rs"]
 mod redirect_callers;
+#[path = "support/node_process.rs"]
+mod node_process;
 #[path = "support/node_attachment.rs"]
 mod node_attachment;
 #[path = "support/node_routing.rs"]
