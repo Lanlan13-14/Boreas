@@ -268,7 +268,6 @@ enum ReplayKey {
     },
     Lease {
         node_id: u16,
-        target_core_id: u8,
     },
     StatusSnapshot,
 }
@@ -298,6 +297,7 @@ pub struct ManagementTrust {
     /// Only NodeIdentity records accepted through this verifier; a Lease Primary key is
     /// never taken from an unsigned caller-supplied map.
     node_identities: BTreeMap<u16, NodeIdentity>,
+    node_identity_raw: BTreeMap<u16, Vec<u8>>,
     replay: BTreeMap<ReplayKey, ReplayState>,
     /// Last conflicting envelope bytes for the generic replay API.
     conflict_evidence: Option<Vec<u8>>,
@@ -310,6 +310,7 @@ impl ManagementTrust {
             net_id,
             issuers: BTreeMap::new(),
             node_identities: BTreeMap::new(),
+            node_identity_raw: BTreeMap::new(),
             replay: BTreeMap::new(),
             conflict_evidence: None,
             #[cfg(target_os = "linux")]
@@ -596,6 +597,7 @@ impl ManagementTrust {
         };
         if let ObjectBody::NodeIdentity(node) = &verified.object.body {
             self.node_identities.insert(node.node_id, node.clone());
+            self.node_identity_raw.insert(node.node_id, raw_signed_object.to_vec());
         }
         Ok(verified)
     }
@@ -703,7 +705,7 @@ impl ManagementTrust {
         )
         .map_err(|_| Error::MalformedObject)?;
         if is_lease {
-            self.verify_lease(&object, &issuer, &signed, &message)?;
+            self.verify_lease(&object, &issuer, &signed, &message, object_now_us, issuer_now_us)?;
         } else {
             verify_signer_signatures(&issuer, &message, &signed.signers[0], SignerRole::Primary)?;
         }
@@ -780,6 +782,8 @@ impl ManagementTrust {
         issuer: &IssuerRecord,
         signed: &SignedObject,
         message: &[u8],
+        object_now_us: u64,
+        issuer_now_us: u64,
     ) -> Result<(), Error> {
         let ObjectBody::AttachmentLease(body) = &object.body else {
             return Err(Error::UnsupportedTwoPartyObject);
@@ -797,6 +801,11 @@ impl ManagementTrust {
             .get(&body.node_id)
             .ok_or(Error::UnknownNodeIdentity)?;
         if node.identity_generation != body.identity_generation {
+            return Err(Error::StaleNodeIdentity);
+        }
+        let raw = self.node_identity_raw.get(&body.node_id).ok_or(Error::UnknownNodeIdentity)?;
+        let identity = self.authenticate_at(raw, object_now_us, issuer_now_us, None)?;
+        if !self.is_current_identity(body.node_id, identity.object_id) {
             return Err(Error::StaleNodeIdentity);
         }
         verify_node_signatures(node, message, primary)?;
@@ -871,11 +880,11 @@ impl ManagementTrust {
 }
 
 fn lsa_version(object: &VerifiedObject) -> (u64, u64) {
-    let generation = match &object.object.body {
-        ObjectBody::CoreLsa(lsa) => lsa.core_generation,
-        _ => 0,
-    };
-    (generation, object.object.seq)
+    match &object.object.body {
+        ObjectBody::CoreLsa(lsa) => (lsa.core_generation, object.object.seq),
+        ObjectBody::AttachmentLease(lease) => (lease.identity_generation, lease.attach_generation),
+        _ => (0, object.object.seq),
+    }
 }
 
 /// Verify a persisted proto `SignedObject` against a trust store containing the
@@ -1322,7 +1331,6 @@ fn replay_key(object: &ManagementObject) -> Result<ReplayKey, Error> {
         ObjectBody::StatusSnapshot(_) => ReplayKey::StatusSnapshot,
         ObjectBody::AttachmentLease(body) => ReplayKey::Lease {
             node_id: body.node_id,
-            target_core_id: body.target_core_id,
         },
     })
 }
@@ -2051,7 +2059,7 @@ mod tests {
         let lease = |core: &TestSigner, target_core_id| ManagementObject {
             issuer_key_id: core.key_id.clone(),
             body: ObjectBody::AttachmentLease(AttachmentLease {
-                node_id: 2, identity_generation: 9, attach_generation: 1, target_core_id,
+                node_id: 2, identity_generation: 9, attach_generation: if target_core_id == 2 { 1 } else { 2 }, target_core_id,
                 not_before: 100, expires: 1_000,
             }),
             ..original_route.clone()
@@ -2201,4 +2209,21 @@ mod tests {
         let too_large = vec![0; MAX_SIGNED_OBJECT_BYTES + 1];
         assert!(SignedObject::decode(&too_large).is_err());
     }
+
+    mod attachment_epoch_tests {
+    use super::*;
+    #[test]
+    fn node_level_attachment_epoch_conflicts_across_target_cores_and_does_not_revive(){
+        let ia=TestSigner::new(81,Authority::IdentityAuthority,IssuerScope::for_identity(vec![NodeRole::Edge],vec![1]).unwrap());
+        let c1=TestSigner::new(82,Authority::CoreOperationalKey{core_id:1},IssuerScope::default());let c2=TestSigner::new(83,Authority::CoreOperationalKey{core_id:2},IssuerScope::default());
+        let ed=node_ed_key();let ml=ml_identity_key(84);let identity=node_identity_object(&ia,ObjectNodeRole::Edge,1,2,1,&ml.raw_public_key().unwrap());
+        let make=|core:&TestSigner,target,epoch|ManagementObject{net_id:NET,issuer_key_id:core.key_id.clone(),issuer_generation:1,subject_identity:SubjectIdentity::Node(2),seq:epoch,issued_at:100,expires:900,extensions:Vec::new(),body:ObjectBody::AttachmentLease(AttachmentLease{node_id:2,identity_generation:1,attach_generation:epoch,target_core_id:target,not_before:100,expires:900})};
+        let open=||{let mut trust=trust_with(&[&ia,&c1,&c2]);trust.verify_and_authorize(&ia.sign(&identity),200).unwrap();trust};
+        let a=sign_lease(&make(&c1,1,1),&ed,&ml,&c1);let b=sign_lease(&make(&c2,2,1),&ed,&ml,&c2);
+        let mut trust=open();trust.verify_and_authorize(&a,200).unwrap();assert_eq!(trust.verify_and_authorize(&b,200),Err(Error::Equivocation));assert_eq!(trust.verify_and_authorize(&a,200),Err(Error::Equivocation));
+        let mut trust=open();trust.verify_and_authorize(&a,200).unwrap();trust.verify_and_authorize(&sign_lease(&make(&c2,2,2),&ed,&ml,&c2),200).unwrap();assert_eq!(trust.verify_and_authorize(&a,200),Err(Error::StaleSequence));
+        let mut expired=identity.clone();expired.expires=300;if let ObjectBody::NodeIdentity(body)=&mut expired.body{body.expires=300;}
+        let mut trust=trust_with(&[&ia,&c1]);trust.verify_and_authorize(&ia.sign(&expired),200).unwrap();assert_eq!(trust.verify_and_authorize(&a,400),Err(Error::Expired));
+    }
+}
 }

@@ -72,6 +72,8 @@ jobs:
           git diff --binary > v3-format.patch
       - name: Full protocol registry and state-machine regression
         run: cargo test --locked -p boreas-proto
+      - name: Full PKI management and durable authority regression
+        run: cargo test --locked -p boreas-pki --features openssl-backend
       - name: Focused v3 runtime tests
         run: |
           cargo test --locked -p boreas-tunnel --features openssl-inner-tls node_runtime:: -- --nocapture
