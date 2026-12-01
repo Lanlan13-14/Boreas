@@ -29,7 +29,7 @@ pub struct RelayCounters {
 }
 
 pub fn forward(
-    sessions: [&mut EstablishedSession; 2],
+    mut sessions: [&mut EstablishedSession; 2],
     sockets: [&TcpStream; 2],
     binding: RelayBinding,
     admission: &Admission,
