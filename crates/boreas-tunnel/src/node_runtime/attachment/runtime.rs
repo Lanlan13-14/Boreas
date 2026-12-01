@@ -15,7 +15,7 @@ struct Worker{cancel:Arc<SocketCancellation>,join:JoinHandle<bool>,slot:usize}
 pub struct AttachmentRuntime{owner:Arc<Mutex<AttachmentOwner>>,authority:Arc<Mutex<AuthorityService>>,admission:Admission,inner:Arc<InnerFactory>,outer:Arc<OuterFactory>,targets:Vec<AttachmentTarget>,discovery:Option<Vec<VerifiedIssuerAuthorization>>,neighbors:Vec<boreas_proto::objects::Neighbor>,cursor:usize,worker:Option<Worker>,next:Instant,stopped:bool}
 impl AttachmentRuntime{
  pub fn new(authority:Arc<Mutex<AuthorityService>>,signer:EdgeAttachmentSigner,local:PeerIdentity,admission:Admission,inner:Arc<InnerFactory>,outer:Arc<OuterFactory>)->Self{
-  Self{owner:Arc::new(Mutex::new(AttachmentOwner::new(authority.clone(),signer,local))),authority,admission,inner,outer,targets:Vec::new(),discovery:None,neighbors:Vec::new(),cursor:0,worker:None,next:Instant::now(),stopped:false}
+  Self{owner:Arc::new(Mutex::new(AttachmentOwner::new(authority.clone(),signer,local).with_system_clock())),authority,admission,inner,outer,targets:Vec::new(),discovery:None,neighbors:Vec::new(),cursor:0,worker:None,next:Instant::now(),stopped:false}
  }
  pub fn with_discovery(mut self,grants:Vec<VerifiedIssuerAuthorization>)->Self{self.discovery=Some(grants);self}
  pub fn set_neighbors(&mut self,neighbors:Vec<boreas_proto::objects::Neighbor>){self.neighbors=neighbors;}
