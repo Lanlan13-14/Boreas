@@ -17,6 +17,10 @@ impl AttachmentRuntime{
  pub fn new(authority:Arc<Mutex<AuthorityService>>,signer:EdgeAttachmentSigner,local:PeerIdentity,admission:Admission,inner:Arc<InnerFactory>,outer:Arc<OuterFactory>)->Self{
   Self{owner:Arc::new(Mutex::new(AttachmentOwner::new(authority.clone(),signer,local))),authority,admission,inner,outer,targets:Vec::new(),cursor:0,worker:None,next:Instant::now(),stopped:false}
  }
+ pub fn with_ttl(self,ttl_us:u64)->io::Result<Self>{
+  if ttl_us==0||ttl_us>60_000_000{return Err(io::Error::other("attachment TTL bound"));}
+  self.owner.lock().map_err(|_|io::Error::other("attachment owner poisoned"))?.ttl=ttl_us;Ok(self)
+ }
  pub fn add(&mut self,target:AttachmentTarget)->io::Result<()>{
   let now=utc().map_err(|_|io::Error::other("attachment clock"))?;let a=self.authority.lock().map_err(|_|io::Error::other("attachment authority"))?;
   if !a.sync_target_current(target.peer,&target.endpoint,now,Instant::now())||target.peer.role!=boreas_crypto::NodeRole::Core{return Err(io::Error::other("attachment target not currently root-authorized"));}
