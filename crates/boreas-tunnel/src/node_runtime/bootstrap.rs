@@ -5,12 +5,12 @@
 use super::control_wire::{ObjectKind, RawObject, MAX_OBJECT_BYTES};
 use crate::{TunnelError, resource::{Admission, ByteCredit}, runtime::PublicTransportClient,
     tls::OuterTlsConnector, ws_endpoint::WsEndpointResolver};
-use std::{io::{self, Read, Write}, net::TcpStream, time::Instant};
+use std::{io, net::TcpStream, time::Instant};
 pub mod server;
 pub mod sync;
 pub use sync::{BootstrapSync, BootstrapCounters};
 pub use server::{BootstrapOwner, BootstrapTransport};
-const MAGIC: &[u8; 16] = b"BOREAS-BOOTSTRAP\x01";
+const MAGIC: &[u8; 16] = b"BOREASBOOTSTRAP\x01";
 pub const MAX_RESPONSE_BYTES: usize = 4 * MAX_OBJECT_BYTES + 32;
 pub const BUFFER_BUDGET: usize = 2 * MAX_RESPONSE_BYTES + crate::runtime::CONNECTION_BUFFER_BUDGET;
 const KINDS: [ObjectKind; 4] = [ObjectKind::Identity, ObjectKind::Membership, ObjectKind::Endpoint, ObjectKind::Status];

@@ -1,6 +1,6 @@
 use super::*;
 use boreas_proto::{node_directory::Member, network_policy::NetworkPolicyCandidate,
-    objects::{MldsaParameterSet, NodeIdentity, NodeRole, ManagementObject, ObjectBody, SubjectIdentity, StatusSnapshot},
+    objects::{self, MldsaParameterSet, NodeIdentity, NodeRole, ManagementObject, ObjectBody, SubjectIdentity, StatusSnapshot},
     messages::{SignedObject, SignerSignatures, SignerRole}};
 use openssl::{pkey::{PKey,Private,KeyType},sign::Signer};
 use crate::{root_authorization::{self,RootAuthorizationCandidate,Purpose,Scope},management::{ManagementTrust,MANAGEMENT_SCHEMA_VERSION}};

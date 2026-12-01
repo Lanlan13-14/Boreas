@@ -1,6 +1,6 @@
 use super::*;
 use boreas_tunnel::{node_runtime::{bootstrap::{BootstrapBundle,BootstrapClient,BootstrapOwner,BootstrapTransport,BootstrapSync},control_wire::{ObjectKind,RawObject},authority::AuthorityService,signed_directory::DirectoryTrust},ws_endpoint::WsEndpointResolver};
-use boreas_pki::{management::ManagementTrust,node_directory::{signing::{sign_membership_offline,EndpointSigner},verify_membership}};
+use boreas_pki::node_directory::{signing::{sign_membership_offline,EndpointSigner},verify_membership};
 use boreas_proto::node_directory::{Membership,Member,Endpoints,Locator};
 use std::{io::{self,Read,Write},net::{TcpStream,SocketAddr},sync::{Arc,Mutex}};
 fn self_bundle(f:&Fixture,url:&str)->(BootstrapBundle,DirectoryTrust){
