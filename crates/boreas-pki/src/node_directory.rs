@@ -117,7 +117,8 @@ pub fn verify_core_peer<'a>(
     }
     let valid_until = identity.valid_until().min(endpoints.valid_until(membership, policy));
     let remaining = valid_until.checked_sub(now).filter(|n| *n > 0).ok_or(Error::Time)?;
-    let deadline = mono.checked_add(std::time::Duration::from_micros(remaining)).ok_or(Error::Time)?;
+    let deadline = mono.checked_add(std::time::Duration::from_micros(remaining)).ok_or(Error::Time)?
+        .min(status.chain_deadline(valid_until, utc, mono).map_err(|_| Error::Time)?);
     let peer = CorePeer { identity, trust, membership, endpoints, policy: *policy, status, deadline, valid_until };
     peer.check_current(utc, mono)?;
     Ok(peer)

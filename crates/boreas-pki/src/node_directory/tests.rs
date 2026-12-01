@@ -72,6 +72,7 @@ fn current_core_proof_joins_persisted_status_root_ia_cutoff_and_monotonic_deadli
  // Small UTC rollback is clamped to the durable floor; it cannot extend the
  // retained proof's monotonic cutoff or renew the status-store deadline.
  assert!(verify_core_peer(&raw,&trust,&membership,&endpoint,&f.policy,&status,99,mono).is_ok());
+ assert!(verify_core_peer(&raw,&trust,&membership,&endpoint,&f.policy,&status,100,mono+Duration::from_micros(400)).is_err(), "reacquisition cannot renew earlier IA expiry under frozen UTC");
  let edge=f.identity(1,1000,NodeRole::Edge);trust.verify_and_authorize(&edge,100).unwrap();let(edge_members,edge_endpoint)=f.directory(&edge);assert!(verify_core_peer(&edge,&trust,&edge_members,&edge_endpoint,&f.policy,&status,100,mono).is_err());
  let replacement=f.identity(2,1000,NodeRole::Core);trust.verify_and_authorize(&replacement,100).unwrap();assert!(verify_core_peer(&raw,&trust,&membership,&endpoint,&f.policy,&status,100,mono).is_err());
  drop(status);fs::remove_dir_all(&dir).unwrap();
