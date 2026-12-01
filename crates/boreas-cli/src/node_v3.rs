@@ -26,13 +26,13 @@ fn policy(config:&NodeConfig,roots:&RootsBundle,net:[u8;16],owner:u32,now:u64)->
  if roots.root_ed25519_pub_der!=root_ed||roots.root_mldsa65_pub_der!=root_pq{return Err("roots.cbor differs from independently installed root pin".into());}
  let pin=boreas_pki::NetworkRootPin::provisioned(net,root_ed,boreas_proto::objects::MldsaParameterSet::Mldsa65,root_pq).map_err(fail)?;
  let raw=read(&config.materials,"network-policy.tbs",16384)?;let ed=read(&config.materials,"network-policy.ed25519.sig",128)?;let pq=read(&config.materials,"network-policy.mldsa65.sig",8192)?;
- let token=verify_network_policy(&raw,&ed,&pq,&pin,now).map_err(fail)?;
+ let token=verify_network_policy(&raw,&ed,&pq,&pin,net,now).map_err(fail)?;
  let mut store=NetworkPolicyStore::open(config.state_dir.join("policy.state"),net,pin.fingerprint().map_err(fail)?,owner).map_err(fail)?;
  store.commit(&token,&raw).map_err(fail)?;token.require_default_runtime().map_err(fail)
 }
-fn trust(roots:&RootsBundle,config:&NodeConfig,policy:&VerifiedNetworkContext,owner:u32,now:u64)->Result<ManagementTrust,String>{
+fn trust(roots:&RootsBundle,config:&NodeConfig,policy:&VerifiedNetworkContext,owner:u32,local:u8,now:u64)->Result<ManagementTrust,String>{
  let(mut trust,_) = boreas_tunnel::mesh_probe::mesh_trust(roots,policy,now).map_err(fail)?;
- trust.open_core_lsa_ledger(config.state_dir.join("lsa.state"),policy.net_id(),policy.root_key_fingerprint(),policy.policy_digest(),owner).map_err(fail)?;
+ trust.open_core_lsa_ledger(&config.state_dir.join("lsa.state"),owner,policy.root_key_fingerprint(),local,now).map_err(fail)?;
  Ok(trust)
 }
 fn start(config:NodeConfig)->Result<(),String>{
@@ -48,19 +48,23 @@ fn start(config:NodeConfig)->Result<(),String>{
  // The independent status verifier never opens or modifies the LSA ledger.
  let mut status=StatusStore::open_with_identity_revocations(config.state_dir.join("status.state"),context.net_id(),owner,status_trust,context.root_key_fingerprint(),revocations).map_err(fail)?;
  status.observe_trusted_utc(now).map_err(fail)?;
- let mut authority=AuthorityService::open(context,trust(&roots,&config,&context,owner,now)?,status,&config.state_dir.join("catalog.state"),owner,now,Instant::now()).map_err(fail)?;
+ let mut management=trust(&roots,&config,&context,owner,node.home_core_id,now)?;
+ let verified=management.verify_and_authorize(&local_raw,now).map_err(fail)?;
+ let local=boreas_tunnel::VerifiedNodeIdentity::from_verified_object(&verified,&context).map_err(fail)?;
+ let mut authority=AuthorityService::open(context,management,status,&config.state_dir.join("catalog.state"),owner,now,Instant::now()).map_err(fail)?;
  let pin=boreas_pki::NetworkRootPin::provisioned(context.net_id(),roots.root_ed25519_pub_der.clone(),boreas_proto::objects::MldsaParameterSet::Mldsa65,roots.root_mldsa65_pub_der.clone()).map_err(fail)?;
  let(_,grants)=roots.verify_all(context.net_id(),now).map_err(fail)?;
  authority=authority.with_signed_directory(boreas_tunnel::node_runtime::signed_directory::DirectoryTrust{pin,grants},&config.state_dir.join("signed-directory.state"),owner,now).map_err(fail)?;
  if super::material_present(&config.materials.join("status.signed"))?{authority.ingest(&[RawObject{kind:ObjectKind::Status,bytes:read(&config.materials,"status.signed",16384)?}],now,Instant::now()).map_err(fail)?;}
  authority.ingest(&[RawObject{kind:ObjectKind::Identity,bytes:local_raw}],now,Instant::now()).map_err(fail)?;
  for peer in &config.neighbors{let parent=peer.identity.parent().ok_or("invalid peer path")?;let name=peer.identity.file_name().and_then(|s|s.to_str()).ok_or("invalid peer path")?;authority.ingest(&[RawObject{kind:ObjectKind::Identity,bytes:read(parent,name,16384)?}],now,Instant::now()).map_err(fail)?;}
- let peer=boreas_tunnel::PeerIdentity::policy_bound(context.net_id(),node.node_id,node.identity_generation,node.role,context).map_err(fail)?;
- let local_epoch=authority.identities().capture(peer).ok_or("local identity is not current and fresh")?;
- let local=local_epoch.identity();
+ // Local key/role binding is independently verified above. Missing fresh
+ // status leaves ingress recovery-only; it must not prevent public recovery.
  config.validate_role(match local.role(){boreas_crypto::NodeRole::Core=>config::NodeRole::Core,boreas_crypto::NodeRole::Edge=>config::NodeRole::Edge,_=>return Err("unsupported signed node role".into())})?;
  let key=read(&config.materials,"identity.key",32768)?;let identity=PqWgIdentity::from_private_key_pem(&key).map_err(fail)?;
- if identity.public_spki()!=local.public_key_spki_der(){return Err("identity.key differs from the verified NodeIdentity".into());}
+ let key_spki=identity.public_spki();
+ let public=openssl::pkey::PKey::public_key_from_der(&key_spki).map_err(fail)?.raw_public_key().map_err(fail)?;
+ if public!=node.identity_pub_mldsa{return Err("identity.key differs from the verified NodeIdentity".into());}
  let identities=authority.identities();let authority=Arc::new(Mutex::new(authority));
  let limits=Limits{handshakes_global:config.limits.connections,authenticated_global:config.limits.connections,authenticated_per_peer:8,bytes_global:config.limits.buffer_bytes};
  let admission=Admission::new(limits);
