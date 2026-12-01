@@ -108,7 +108,7 @@ fn publication(config:&NodeConfig,roots:&RootsBundle,policy:VerifiedNetworkConte
  if let Some((ed,pq))=pair("core")?{
   if local.role()!=boreas_crypto::NodeRole::Core{return Err("Edge cannot hold CoreOperational keys".into());}
   let core=((local.node_id()>>8)+1)as u8;
-  let grant=grants.iter().find(|a|a.authority()==(Authority::CoreOperationalKey{core_id:core})&&ed.public_key_to_der().is_ok_and(|k|k==a.issuer_record().ed25519_public_key_der)&&pq.public_key_to_der().is_ok_and(|k|k==a.issuer_record().mldsa_public_key_der)).ok_or("CoreOperational keys lack exact root grant")?.clone();
+  let grant=grants.iter().find(|a|a.issuer_record().authority==(Authority::CoreOperationalKey{core_id:core})&&ed.public_key_to_der().is_ok_and(|k|k==a.issuer_record().ed25519_public_key_der)&&pq.public_key_to_der().is_ok_and(|k|k==a.issuer_record().mldsa_public_key_der)).ok_or("CoreOperational keys lack exact root grant")?.clone();
   let mut signer=OnlineCore::open(grant,ed,pq,&config.state_dir.join("core-publisher.state"),owner,policy,local.identity_generation()).map_err(fail)?;
   if super::material_present(&config.materials.join("lsa.signed"))?{signer.import_lsa(&read(&config.materials,"lsa.signed",16384)?,now).map_err(fail)?;}
   let mut locators:Vec<_>=config.listen.iter().filter(|l|l.kind==ListenerKind::Control).flat_map(|l|l.advertise.iter()).map(|url|boreas_proto::node_directory::Locator{url:url.clone(),region:String::new(),weight:1,capacity:config.limits.connections as u32}).collect();
@@ -117,7 +117,7 @@ fn publication(config:&NodeConfig,roots:&RootsBundle,policy:VerifiedNetworkConte
  }
  if let Some((ed,pq))=pair("status")?{
   if local.role()!=boreas_crypto::NodeRole::Core{return Err("Edge cannot own the network StatusSigner".into());}
-  let grant=grants.iter().find(|a|a.authority()==Authority::StatusSigner&&ed.public_key_to_der().is_ok_and(|k|k==a.issuer_record().ed25519_public_key_der)&&pq.public_key_to_der().is_ok_and(|k|k==a.issuer_record().mldsa_public_key_der)).ok_or("StatusSigner keys lack exact root grant")?.clone();
+  let grant=grants.iter().find(|a|a.issuer_record().authority==Authority::StatusSigner&&ed.public_key_to_der().is_ok_and(|k|k==a.issuer_record().ed25519_public_key_der)&&pq.public_key_to_der().is_ok_and(|k|k==a.issuer_record().mldsa_public_key_der)).ok_or("StatusSigner keys lack exact root grant")?.clone();
   let mut signer=OnlineStatus::open(grant,ed,pq,&config.state_dir.join("status-publisher.state"),owner,policy).map_err(fail)?;
   if super::material_present(&config.materials.join("status.signed"))?{signer.import_snapshot(&read(&config.materials,"status.signed",16384)?,now).map_err(fail)?;}
   output=output.with_status(signer);
