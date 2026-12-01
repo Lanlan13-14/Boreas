@@ -132,6 +132,7 @@ impl DirectorySync {
             if target.healthy.is_none_or(|until|now>=until) || target.samples.is_empty()
                 || target.spec.peer.role!=boreas_crypto::NodeRole::Core
                 || self.identities.capture(target.spec.peer).is_none() { continue; }
+            if target.signed&&!self.authority.lock().ok().is_some_and(|a|utc().is_ok_and(|utc|a.sync_target_current(target.spec.peer,&target.spec.endpoint,utc,now))){continue;}
             let mut samples:Vec<_>=target.samples.iter().copied().collect();samples.sort_unstable();
             let Ok(core)=u8::try_from((target.spec.peer.node_id>>8)+1) else { continue; };
             // Legacy path_type stays wire-compatible, but is NOT a v3

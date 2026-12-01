@@ -33,13 +33,13 @@ impl PublicationOwner {
   // Status first: renewing authorization must be durable before publishing a
   // new live graph. Revocations come from the exclusive signer's persistent
   // monotonic set, not a TOML-provided or unverified remote replacement.
-  if let Some(status)=&mut self.status {if mono>=status.next {
+  if let Some(status)=&mut self.status && mono>=status.next {
    let revocations=status.signer.current_revocations().to_vec();
    let bytes=status.signer.renew(revocations,utc,TTL).map_err(error)?;
    authority.ingest(&[RawObject{kind:ObjectKind::Status,bytes}],utc,mono).map_err(|_|io::Error::other("renewed status durable admission failed"))?;
    status.next=mono+PERIOD;progress=true;
-  }}
-  if let Some(core)=&mut self.core {if mono>=core.next {
+  }
+  if let Some(core)=&mut self.core && mono>=core.next {
    // No membership/status is a recovery-only phase, never permission to sign
    // a guessed identity or a graph derived only from locator configuration.
    let Ok(membership)=authority.membership(utc).cloned() else{return Ok(progress);};
@@ -51,6 +51,6 @@ impl PublicationOwner {
    let endpoints=core.signer.renew_endpoints(&membership,core.locators.clone(),utc,TTL).map_err(error)?;
    authority.ingest(&[RawObject{kind:ObjectKind::Lsa,bytes:lsa},RawObject{kind:ObjectKind::Endpoint,bytes:endpoints}],utc,mono).map_err(|_|io::Error::other("renewed Core durable admission failed"))?;
    core.next=mono+PERIOD;progress=true;
-  }}Ok(progress)
+  }Ok(progress)
  }
 }
