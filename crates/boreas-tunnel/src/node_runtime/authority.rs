@@ -264,8 +264,9 @@ impl AuthorityService {
                 for object in objects.iter().filter(|o| o.kind == kind) {
                     let outcome = self.directory.verify_and_apply(&object.bytes, utc);
                     match outcome {
+                        IngestOutcome::Verified(ApplyOutcome::Stale|ApplyOutcome::Duplicate)=>{accepted+=1;continue;}
                         IngestOutcome::Verified(
-                            ApplyOutcome::Applied | ApplyOutcome::Duplicate | ApplyOutcome::Stale,
+                            ApplyOutcome::Applied,
                         ) => {
                             if let Err(error) = self.catalog.record_verified(object, utc) {
                                 self.failed = true;

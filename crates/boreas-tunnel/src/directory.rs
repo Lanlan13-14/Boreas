@@ -1120,6 +1120,9 @@ pub enum VerifyReject {
     /// Malformed, badly signed, out of scope, stale, expired or otherwise not
     /// authorised. The object is discarded and convergence state is untouched.
     Rejected,
+    /// Complete authentication succeeded but the verifier's durable replay
+    /// head is newer. Never expose or persist the lower-version original.
+    Stale,
     /// The same writer slot and version already carried a different canonical
     /// TBS (not merely a different signature encoding), and the verifier's own
     /// signature, scope and encoding checks had already passed. The carried
@@ -1380,6 +1383,7 @@ impl<V: ObjectVerifier> DirectoryIngest<V> {
                 self.stats.rejected = self.stats.rejected.saturating_add(1);
                 return IngestOutcome::Rejected;
             }
+            Err(VerifyReject::Stale)=>{self.stats.stale=self.stats.stale.saturating_add(1);return IngestOutcome::Verified(ApplyOutcome::Stale);}
             Err(VerifyReject::Equivocation(facts)) => {
                 // The counterpart bytes are whatever this replica already held
                 // at that version; when it held none the evidence says so.
@@ -1619,6 +1623,15 @@ pub fn page_snapshot(snapshot: &DirectorySnapshot) -> PageIter<'_> {
 /// exact canonical TBS bytes, never a hash of the signature envelope.
 /// Re-signing the same TBS therefore remains a duplicate.
 #[cfg(feature = "openssl-inner-tls")]
+#[cfg(test)]
+mod stale_delivery_tests{
+ use super::*;
+ struct DurableNewer;
+ impl ObjectVerifier for DurableNewer{fn verify(&mut self,_:&[u8],_:u64)->Result<VerifiedFacts,VerifyReject>{Err(VerifyReject::Stale)}}
+ #[test]fn authenticated_stale_never_activates_after_restart(){let mut directory=DirectoryIngest::new(DurableNewer);assert_eq!(directory.verify_and_apply(b"signed-old-original",100),IngestOutcome::Verified(ApplyOutcome::Stale));assert!(directory.snapshot().active.is_empty());assert_eq!(directory.stats().stale,1);}
+}
+
+#[cfg(feature = "openssl-inner-tls")]
 pub mod pki_verifier {
     use super::{
         DirectoryObjectKind, ObjectVerifier, VerifiedFacts, VerifyReject, VersionKey, WriterProof,
@@ -1667,13 +1680,7 @@ pub mod pki_verifier {
                 // legitimate re-signing of the same TBS must stay a duplicate.
                 Ok(verified) => facts_from_object(verified.object(), verified.object_id())
                     .ok_or(VerifyReject::Rejected),
-                Err(PkiError::StaleSequence) => match decode_original(raw_signed_object) {
-                    // ManagementTrust returns this ONLY after full signature,
-                    // scope and live-time verification. Convergence may retain
-                    // its newer head; never turn a lagging peer into an outage.
-                    Some((object, hash))=>facts_from_object(&object,hash).ok_or(VerifyReject::Rejected),
-                    None=>Err(VerifyReject::Rejected),
-                },
+                Err(PkiError::StaleSequence) => Err(VerifyReject::Stale),
                 Err(PkiError::Equivocation) => match decode_original(raw_signed_object) {
                     Some((object, content_hash)) => {
                         match facts_from_object(&object, content_hash) {
