@@ -94,9 +94,26 @@ fn start(config:NodeConfig)->Result<(),String>{
  let outer_dir=config.materials.clone();let outer:Arc<OuterFactory>=Arc::new(move||super::outer_connector(&outer_dir).map(|c|Box::new(c)as Box<dyn boreas_tunnel::OuterTlsConnector>).map_err(|_|boreas_tunnel::TunnelError::Poisoned));
  let mut bootstrap_sync=boreas_tunnel::node_runtime::bootstrap::BootstrapSync::new(authority.clone(),admission.clone(),outer.clone());
  for locator in &config.bootstrap{bootstrap_sync.add(locator).map_err(fail)?;}
- let sync=DirectorySync::new(authority.clone(),local.peer_identity(),admission.clone(),inner,outer).map_err(fail)?;
+ let sync=DirectorySync::new(authority.clone(),local.peer_identity(),admission.clone(),inner.clone(),outer.clone()).map_err(fail)?;
+ let (_,grants)=roots.verify_all(context.net_id(),now).map_err(fail)?;
+ let attachment_signer=if local.role()==boreas_crypto::NodeRole::Core{
+  let ed_name="core.ed25519.key";let pq_name="core.mldsa65.key";
+  if super::material_present(&config.materials.join(ed_name))?&&super::material_present(&config.materials.join(pq_name))?{
+   let ed=openssl::pkey::PKey::private_key_from_der(&read(&config.materials,ed_name,8192)?).map_err(fail)?;let pq=openssl::pkey::PKey::private_key_from_der(&read(&config.materials,pq_name,32768)?).map_err(fail)?;
+   let grant=grants.iter().find(|g|g.authority()==(boreas_pki::Authority::CoreOperationalKey{core_id:((local.node_id()>>8)+1)as u8})&&ed.public_key_to_der().is_ok_and(|k|k==g.issuer_record().ed25519_public_key_der)&&pq.public_key_to_der().is_ok_and(|k|k==g.issuer_record().mldsa_public_key_der)).ok_or("attachment signer lacks exact scoped root grant")?.clone();
+   Some(Arc::new(Mutex::new(boreas_pki::attachment_signer::CoreAttachmentSigner::open(grant,ed,pq,&config.state_dir,owner,context).map_err(fail)?)))
+  }else{None}
+ }else{None};
+ let attachment=if local.role()==boreas_crypto::NodeRole::Edge{
+  let original=authority.lock().map_err(fail)?.directory().verifier().trust().revalidate_node_identity(&read(&config.materials,"local.signed",16384)?,&context,now).map_err(fail)?;
+  let ed=openssl::pkey::PKey::private_key_from_pem(&read(&config.materials,"identity.ed25519.key",8192)?).map_err(fail)?;let pq=openssl::pkey::PKey::private_key_from_pem(&key).map_err(fail)?;
+  let signer=boreas_pki::attachment_signer::EdgeAttachmentSigner::open(&original,ed,pq,&config.state_dir.join("edge-attachment"),owner,context).map_err(fail)?;
+  Some(boreas_tunnel::node_runtime::attachment::AttachmentRuntime::new(authority.clone(),signer,local.peer_identity(),admission.clone(),inner.clone(),outer.clone()).with_discovery(grants))
+ }else{None};
+ let mut preludes=Vec::new();let mut business_listeners=Vec::new();
  let mut ingress=IngressOwner::new(identities,admission.clone(),config.limits.connections).map_err(fail)?;
  let mut recovery_server=None;let mut bootstrap_servers=Vec::new();
+ let e2e_identity=identity.clone();let e2e_live=authority.lock().map_err(fail)?.identities();let e2e:Arc<boreas_tunnel::node_runtime::business::E2eFactory>=Arc::new(move||Ok(Box::new(boreas_tunnel::PqWgE2eBackend::new(e2e_identity.clone(),boreas_crypto::Policy::production_default(),Arc::new(e2e_live.clone()))?)));
  let server=Arc::new(LinkServer::new(Box::new(PqWgInnerAcceptor::new(identity,boreas_crypto::Policy::production_default(),Arc::new(authority.lock().map_err(fail)?.identities())).map_err(fail)?)));
  for listener in &config.listen{
   if listener.kind==ListenerKind::Recovery{
@@ -113,19 +130,29 @@ fn start(config:NodeConfig)->Result<(),String>{
    };
    bootstrap_servers.push(BootstrapOwner::new(TcpListener::bind(listener.address).map_err(fail)?,transport,admission.clone(),config.limits.connections).map_err(fail)?);continue;
   }
-  if listener.kind!=ListenerKind::Control{return Err("business ingress requires the owned circuit service".into());}
+  if listener.kind==ListenerKind::IdentityPrelude{
+   use boreas_tunnel::node_runtime::attachment::prelude::{IdentityPreludeOwner,PreludeTransport};
+   if local.role()!=boreas_crypto::NodeRole::Core{return Err("Edge cannot serve public identity prelude".into());}
+   let transport=if listener.transport==Transport::Direct{PreludeTransport::Direct}else{let tls=super::outer_acceptor(&config.materials,super::OuterTransport::Wss)?.ok_or("prelude CDN TLS acceptor missing")?;let url=listener.advertise.first().ok_or("prelude CDN requires advertised URL")?;let parsed=boreas_tunnel::ws_endpoint::WsUrl::parse(url).map_err(fail)?;PreludeTransport::Wss{outer:Arc::new(tls),path:parsed.request_target()}};
+   preludes.push(IdentityPreludeOwner::new(TcpListener::bind(listener.address).map_err(fail)?,transport,authority.clone(),admission.clone(),config.limits.connections.min(16)).map_err(fail)?);continue;
+  }
   let mode=if listener.transport==Transport::Direct{super::OuterTransport::Direct}else{super::OuterTransport::Wss};
   let tls=super::outer_acceptor(&config.materials,mode)?.map(|a|Arc::new(a)as Arc<dyn boreas_tunnel::OuterTlsAcceptor>);
-  ingress.add(TcpListener::bind(listener.address).map_err(fail)?,ListenerConfig{server:server.clone(),outer:tls,local:local.peer_identity(),path_role:PathRole::Dir,mtu:config.tun.mtu,handle:control_service::directory_handler(authority.clone())}).map_err(fail)?;
+  let listener_server=if listener.transport==Transport::CdnWss{let url=listener.advertise.first().ok_or("CDN listener requires advertised URL")?;let parsed=boreas_tunnel::ws_endpoint::WsUrl::parse(url).map_err(fail)?;Arc::new(LinkServer::new(Box::new(PqWgInnerAcceptor::new(PqWgIdentity::from_private_key_pem(&key).map_err(fail)?,boreas_crypto::Policy::production_default(),Arc::new(authority.lock().map_err(fail)?.identities())).map_err(fail)?)).with_ws_path(&parsed.request_target()).map_err(fail)?)}else{server.clone()};
+  if listener.kind==ListenerKind::Business{business_listeners.push((TcpListener::bind(listener.address).map_err(fail)?,listener_server,tls));continue;}
+  let handle=if listener.kind==ListenerKind::Attachment{let signer=attachment_signer.clone().ok_or("attachment ingress requires exact scoped CoreOperational keys")?;boreas_tunnel::node_runtime::attachment::core_handler(authority.clone(),signer,local.peer_identity())}else{control_service::directory_handler(authority.clone())};
+  ingress.add(TcpListener::bind(listener.address).map_err(fail)?,ListenerConfig{server:listener_server,outer:tls,local:local.peer_identity(),path_role:if listener.kind==ListenerKind::Attachment{PathRole::Cdn}else{PathRole::Dir},mtu:config.tun.mtu,handle}).map_err(fail)?;
  }
  let mut recovery=RecoverySync::new(authority.clone(),admission.clone());
  for locator in &config.recovery{let address=locator.strip_prefix("direct://").ok_or("invalid recovery locator")?.parse().map_err(fail)?;recovery.add(address).map_err(fail)?;}
  let public=vec![];
  let publication=publication(&config,&roots,context,&local,owner,authority.clone(),now)?;
- let control=ControlOwner::new(authority.clone(),ingress,sync,recovery_server,public).map_err(fail)?.with_recovery_sync(recovery).with_publication(publication).with_bootstrap(local.node_id(),bootstrap_servers,bootstrap_sync).map_err(fail)?;
+ let control=ControlOwner::new(authority.clone(),ingress,sync,recovery_server,public).map_err(fail)?.with_recovery_sync(recovery).with_publication(publication).with_attachment(attachment,preludes).map_err(fail)?.with_bootstrap(local.node_id(),bootstrap_servers,bootstrap_sync).map_err(fail)?;
  let (_device,tun)=boreas_tun::linux::LinuxTunDevice::open_provisioned(&config.tun.name,config.tun.mtu as usize).map_err(fail)?;
- let data=RuntimeOwner::new(tun,local.vip().into(),admission).map_err(fail)?;
- let mut node=NodeOwner::new(data,control.spawn().map_err(fail)?).map_err(fail)?;
+ let data=RuntimeOwner::new(tun,local.vip().into(),admission.clone()).map_err(fail)?;
+ let mut business=boreas_tunnel::node_runtime::business::BusinessOwner::new(boreas_tunnel::node_runtime::business::BusinessConfig{authority:authority.clone(),runtime:data.handle(),local:local.peer_identity(),admission,inner,outer,e2e,mtu:config.tun.mtu,maximum:config.limits.connections}).map_err(fail)?;
+ for(tcp,server,outer)in business_listeners{business.add_listener(tcp,server,outer).map_err(fail)?;}
+ let mut node=NodeOwner::new(data,control.spawn().map_err(fail)?).map_err(fail)?.with_business(business.spawn().map_err(fail)?).map_err(fail)?;
  STOP.store(false,Ordering::Release);
  let previous_int=unsafe{libc::signal(libc::SIGINT,stop as *const () as libc::sighandler_t)};let previous_term=unsafe{libc::signal(libc::SIGTERM,stop as *const () as libc::sighandler_t)};
  use crate::config::state::{NodeState,Phase,Role,StateServer};
@@ -173,8 +200,8 @@ fn publication(config:&NodeConfig,roots:&RootsBundle,policy:VerifiedNetworkConte
   let grant=grants.iter().find(|a|a.issuer_record().authority==(Authority::CoreOperationalKey{core_id:core})&&ed.public_key_to_der().is_ok_and(|k|k==a.issuer_record().ed25519_public_key_der)&&pq.public_key_to_der().is_ok_and(|k|k==a.issuer_record().mldsa_public_key_der)).ok_or("CoreOperational keys lack exact root grant")?.clone();
   let mut signer=OnlineCore::open(grant,ed,pq,&config.state_dir.join("core-publisher.state"),owner,policy,local.identity_generation()).map_err(fail)?;
   if super::material_present(&config.materials.join("lsa.signed"))?{signer.import_lsa(&read(&config.materials,"lsa.signed",16384)?,now).map_err(fail)?;}
-  let mut locators:Vec<_>=config.listen.iter().filter(|l|l.kind==ListenerKind::Control).flat_map(|l|l.advertise.iter()).map(|url|boreas_proto::node_directory::Locator{service:boreas_proto::node_directory::Service::Directory,url:url.clone(),region:String::new(),weight:1,capacity:config.limits.connections as u32}).collect();
-  locators.sort_by(|a,b|a.url.cmp(&b.url));locators.dedup_by(|a,b|a.url==b.url);
+  let mut locators:Vec<_>=config.listen.iter().filter_map(|l|{let service=match l.kind{ListenerKind::Control=>boreas_proto::node_directory::Service::Directory,ListenerKind::Business=>boreas_proto::node_directory::Service::Business,ListenerKind::Attachment=>boreas_proto::node_directory::Service::Attachment,ListenerKind::IdentityPrelude=>boreas_proto::node_directory::Service::IdentityPrelude,_=>return None};Some((l,service))}).flat_map(|(l,service)|l.advertise.iter().map(move|url|boreas_proto::node_directory::Locator{service,url:url.clone(),region:String::new(),weight:1,capacity:config.limits.connections as u32})).collect();
+  locators.sort_by(|a,b|(a.service,&a.url).cmp(&(b.service,&b.url)));locators.dedup_by(|a,b|a.service==b.service&&a.url==b.url);
   output=output.with_core(signer,locators).map_err(fail)?;
  }
  if let Some((ed,pq))=pair("status")?{

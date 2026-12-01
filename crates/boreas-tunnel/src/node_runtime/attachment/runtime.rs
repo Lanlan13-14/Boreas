@@ -12,10 +12,39 @@ use std::{io,sync::{Arc,Mutex},thread::{self,JoinHandle},time::{Duration,Instant
 #[derive(Clone)]
 pub struct AttachmentTarget{pub peer:PeerIdentity,pub endpoint:Endpoint,pub grant:VerifiedIssuerAuthorization,pub prelude_url:Option<String>}
 struct Worker{cancel:Arc<SocketCancellation>,join:JoinHandle<bool>,slot:usize}
-pub struct AttachmentRuntime{owner:Arc<Mutex<AttachmentOwner>>,authority:Arc<Mutex<AuthorityService>>,admission:Admission,inner:Arc<InnerFactory>,outer:Arc<OuterFactory>,targets:Vec<AttachmentTarget>,cursor:usize,worker:Option<Worker>,next:Instant,stopped:bool}
+pub struct AttachmentRuntime{owner:Arc<Mutex<AttachmentOwner>>,authority:Arc<Mutex<AuthorityService>>,admission:Admission,inner:Arc<InnerFactory>,outer:Arc<OuterFactory>,targets:Vec<AttachmentTarget>,discovery:Option<Vec<VerifiedIssuerAuthorization>>,neighbors:Vec<boreas_proto::objects::Neighbor>,cursor:usize,worker:Option<Worker>,next:Instant,stopped:bool}
 impl AttachmentRuntime{
  pub fn new(authority:Arc<Mutex<AuthorityService>>,signer:EdgeAttachmentSigner,local:PeerIdentity,admission:Admission,inner:Arc<InnerFactory>,outer:Arc<OuterFactory>)->Self{
-  Self{owner:Arc::new(Mutex::new(AttachmentOwner::new(authority.clone(),signer,local))),authority,admission,inner,outer,targets:Vec::new(),cursor:0,worker:None,next:Instant::now(),stopped:false}
+  Self{owner:Arc::new(Mutex::new(AttachmentOwner::new(authority.clone(),signer,local))),authority,admission,inner,outer,targets:Vec::new(),discovery:None,neighbors:Vec::new(),cursor:0,worker:None,next:Instant::now(),stopped:false}
+ }
+ pub fn with_discovery(mut self,grants:Vec<VerifiedIssuerAuthorization>)->Self{self.discovery=Some(grants);self}
+ pub fn set_neighbors(&mut self,neighbors:Vec<boreas_proto::objects::Neighbor>){self.neighbors=neighbors;}
+ fn discover(&mut self)->io::Result<()>{
+  let Some(grants)=&self.discovery else{return Ok(());};
+  let now=utc().map_err(|_|io::Error::other("attachment clock"))?;
+  let a=self.authority.lock().map_err(|_|io::Error::other("attachment authority"))?;
+  let mut candidates=Vec::new();
+  for epoch in a.identities().snapshot(){
+   let peer=epoch.identity().peer_identity();if peer.role!=boreas_crypto::NodeRole::Core{continue;}
+   let Ok(endpoints)=a.current_endpoints(&epoch,now,Instant::now())else{continue;};
+   let Some(grant)=grants.iter().find(|g|g.authority()==(boreas_pki::Authority::CoreOperationalKey{core_id:((peer.node_id>>8)+1)as u8})&&g.issuer_record().issuer_key_id==endpoints.body().issuer&&g.issuer_record().issuer_generation==endpoints.body().issuer_generation)else{continue;};
+   let locators=&endpoints.body().locators;
+   let Some(url)=locators.iter().find(|l|l.service==boreas_proto::node_directory::Service::Attachment).map(|l|l.url.clone())else{continue;};
+   let Some(prelude)=locators.iter().find(|l|l.service==boreas_proto::node_directory::Service::IdentityPrelude).map(|l|l.url.clone())else{continue;};
+   candidates.push((peer,url,prelude,grant.clone()));
+  }
+  drop(a);
+  candidates.sort_by_key(|(peer,..)|{let core=((peer.node_id>>8)+1)as u8;let metric=self.neighbors.iter().find(|n|n.peer_core_id==core);(metric.map_or(u16::MAX,|n|n.rtt_p50_ms),peer.node_id)});
+  for(peer,url,prelude,grant)in candidates{
+   let endpoint=if let Some(addr)=url.strip_prefix("direct://"){Endpoint::direct(addr.parse().map_err(|_|io::Error::other("attachment address"))?)}else{
+    use crate::ws_endpoint::{WsEndpoint,WsEndpointResolver,SystemWsEndpointResolver};
+    let ws=WsEndpoint::parse(&url).map_err(|_|io::Error::other("attachment URL"))?;
+    let Some(address)=SystemWsEndpointResolver.resolve(ws.url().host(),ws.url().port(),Instant::now()+Duration::from_secs(1)).map_err(|_|io::Error::other("attachment DNS"))?.into_iter().next()else{continue;};
+    Endpoint::cdn_wss(crate::ClientTarget{address,ws_host:ws.ws_host(),tls_server_name:ws.tls_name().into(),path:ws.url().request_target()}).map_err(|_|io::Error::other("attachment endpoint"))?
+   };
+   let unchanged=self.targets.iter().any(|t|t.peer==peer&&super::endpoint_matches(&t.endpoint,&url)&&t.prelude_url.as_ref()==Some(&prelude)&&t.grant.issuer_record()==grant.issuer_record());
+   if !unchanged{let _=self.add(AttachmentTarget{peer,endpoint,grant,prelude_url:Some(prelude)});}
+  }Ok(())
  }
  pub fn with_ttl(self,ttl_us:u64)->io::Result<Self>{
   if ttl_us==0||ttl_us>60_000_000{return Err(io::Error::other("attachment TTL bound"));}
@@ -39,7 +68,7 @@ impl AttachmentRuntime{
   }
   let mut progress=false;
   if let Some(worker)=self.worker.take(){worker.cancel.cancel();let success=worker.join.join().map_err(|_|io::Error::other("attachment worker panic"))?;if !success{self.cursor=(worker.slot+1)%self.targets.len().max(1);self.next=Instant::now()+Duration::from_secs(1);}else{self.next=self.owner.lock().map_err(|_|io::Error::other("attachment owner poisoned"))?.next_due().unwrap_or_else(Instant::now);}progress=true;}
-  let mono=Instant::now();if self.targets.is_empty()||mono<self.next{return Ok(progress);}
+  let mono=Instant::now();if mono>=self.next{self.discover()?;}if self.targets.is_empty()||mono<self.next{return Ok(progress);}
   let target=self.targets[self.cursor].clone();let owner=self.owner.clone();let authority=self.authority.clone();let inner=self.inner.clone();let outer=self.outer.clone();let admission=self.admission.clone();
   let Ok(handshake)=admission.reserve_handshake()else{self.next=mono+Duration::from_millis(100);return Ok(progress);};let Ok(bytes)=admission.reserve_bytes(128*1024)else{self.next=mono+Duration::from_millis(100);return Ok(progress);};
   let cancel=Arc::new(SocketCancellation::default());let registry=cancel.clone();let slot=self.cursor;
@@ -61,6 +90,7 @@ impl AttachmentRuntime{
   });
   match join{Ok(join)=>{self.worker=Some(Worker{cancel,join,slot});Ok(true)},Err(e)=>{cancel.cancel();Err(e)}}
  }
+ pub fn cancel_all(&self){if let Some(worker)=&self.worker{worker.cancel.cancel();}}
  pub fn shutdown(&mut self)->io::Result<()>{self.stopped=true;if let Some(worker)=self.worker.take(){worker.cancel.cancel();worker.join.join().map_err(|_|io::Error::other("attachment worker panic"))?;}Ok(())}
 }
 impl Drop for AttachmentRuntime{fn drop(&mut self){let _=self.shutdown();}}

@@ -163,6 +163,8 @@ pub fn to_v3_toml(config: &NodeConfig) -> Result<String, String> {
             ListenerKind::Business => "business",
             ListenerKind::Bootstrap => "bootstrap",
             ListenerKind::Recovery => "recovery",
+            ListenerKind::Attachment => "attachment",
+            ListenerKind::IdentityPrelude => "identity-prelude",
         };
         text.push_str(&format!(
             "\n[[listen]]\naddress = {}\ntransport = {}\nkind = {}\nadvertise = [{}]\n",

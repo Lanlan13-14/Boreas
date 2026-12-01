@@ -20,7 +20,7 @@ pub enum Selection{#[default]NearestHealthy}
 pub enum Transport{#[default]Direct,CdnWss}
 #[derive(Clone,Copy,Debug,Default,Deserialize,Eq,PartialEq)]
 #[serde(rename_all="kebab-case")]
-pub enum ListenerKind{#[default]Control,Business,Bootstrap,Recovery}
+pub enum ListenerKind{#[default]Control,Business,Bootstrap,Recovery,Attachment,IdentityPrelude}
 #[derive(Clone,Debug,Deserialize)]
 #[serde(deny_unknown_fields,rename_all="kebab-case")]
 pub struct Listener{pub address:SocketAddr,#[serde(default)]pub transport:Transport,#[serde(default)]pub kind:ListenerKind,#[serde(default)]pub advertise:Vec<String>}
@@ -72,7 +72,7 @@ impl NodeConfig {
         let mut locators=BTreeSet::new();for value in &self.bootstrap{validate_locator(value)?;if !locators.insert(value){return Err("duplicate bootstrap".into());}}
         let mut recovery=BTreeSet::new();for value in &self.recovery{validate_locator(value)?;if !value.starts_with("direct://")||!recovery.insert(value){return Err("public recovery requires distinct Direct locators".into());}}
         let mut listeners=BTreeSet::new();for listener in &self.listen{
-            match listener.kind { ListenerKind::Control|ListenerKind::Business|ListenerKind::Bootstrap|ListenerKind::Recovery => {} }
+            match listener.kind { ListenerKind::Control|ListenerKind::Business|ListenerKind::Bootstrap|ListenerKind::Recovery|ListenerKind::Attachment|ListenerKind::IdentityPrelude => {} }
             if listener.kind==ListenerKind::Recovery&&(listener.transport!=Transport::Direct||!listener.advertise.is_empty()){return Err("recovery listener is separate public Direct-only protocol".into());}
             if listener.address.port()==0||listener.address.ip().is_multicast()||!listeners.insert(listener.address)||listener.advertise.len()>8{return Err("invalid or duplicate listener".into());}
             for value in &listener.advertise{validate_locator(value)?;let cdn=value.starts_with("wss://");if cdn!=(listener.transport==Transport::CdnWss){return Err("advertised transport differs from listener".into());}}
