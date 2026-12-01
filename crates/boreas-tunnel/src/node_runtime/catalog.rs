@@ -15,6 +15,7 @@ const MAX_BYTES: usize = 32 * 1024 * 1024;
 const MAX_RECORDS: usize = 8192;
 const HEADER: usize = 8 + 16 + 32;
 const FLAGS: i32 = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+mod compact;
 pub struct Catalog {
     file: File,
     _lock: File,
@@ -22,6 +23,9 @@ pub struct Catalog {
     records: usize,
     known: BTreeSet<[u8; 32]>,
     poisoned: bool,
+    path:PathBuf,
+    owner:u32,
+    serial:u64,
 }
 pub struct HistoricalObject {
     pub object: RawObject,
@@ -194,6 +198,7 @@ impl Catalog {
                 records: records.len(),
                 known,
                 poisoned: false,
+                path,owner,serial:0,
             },
             records,
         ))
@@ -224,7 +229,10 @@ impl Catalog {
         }
         let size = 13 + object.bytes.len() + 32;
         if self.records >= MAX_RECORDS || self.bytes + size > MAX_BYTES {
-            return Err(io::Error::other("directory catalogue capacity exhausted"));
+            self.compact()?;
+        }
+        if self.records >= MAX_RECORDS || self.bytes + size > MAX_BYTES {
+            return Err(io::Error::other("directory catalogue live-set capacity exhausted"));
         }
         let mut raw = Vec::with_capacity(size);
         raw.push(object.kind as u8);
