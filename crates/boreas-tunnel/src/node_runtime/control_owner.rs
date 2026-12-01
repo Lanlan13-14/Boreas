@@ -26,6 +26,9 @@ pub struct ControlOwner {
     public: Vec<RawObject>,
     refresh: Instant,
     publication: Option<super::publication::PublicationOwner>,
+    bootstrap: Vec<super::bootstrap::server::BootstrapOwner>,
+    bootstrap_sync: Option<super::bootstrap::sync::BootstrapSync>,
+    local_node: Option<u16>,
 }
 impl ControlOwner {
     pub fn new(
@@ -60,7 +63,12 @@ impl ControlOwner {
             public,
             refresh: Instant::now(),
             publication: None,
+            bootstrap:Vec::new(),bootstrap_sync:None,local_node:None,
         })
+    }
+    pub fn with_bootstrap(mut self,local:u16,servers:Vec<super::bootstrap::server::BootstrapOwner>,sync:super::bootstrap::sync::BootstrapSync)->io::Result<Self>{
+        if servers.len()>8{return Err(io::Error::new(io::ErrorKind::InvalidInput,"too many bootstrap listeners"));}
+        self.local_node=Some(local);self.bootstrap=servers;self.bootstrap_sync=Some(sync);Ok(self)
     }
     pub fn with_publication(mut self,owner:super::publication::PublicationOwner)->Self{self.publication=Some(owner);self}
     pub fn with_recovery_sync(mut self, sync: super::recovery::sync::RecoverySync) -> Self { self.recovery_sync = Some(sync); self }
@@ -94,9 +102,25 @@ impl ControlOwner {
                 }
                 recovery.publish(public)?;
             }
+            if let Some(local)=self.local_node {
+                for server in &self.bootstrap {
+                    match super::bootstrap::BootstrapBundle::from_authority(&authority,local,utc,Instant::now()){
+                        Ok(bundle)=>server.publish(bundle)?,Err(_)=>server.withdraw()?,
+                    }
+                }
+            }
             self.refresh = Instant::now() + Duration::from_millis(50);
             progress = true;
         }
+        if let Some(sync)=&mut self.bootstrap_sync {
+            progress|=sync.tick()?;
+            for target in sync.take_ready(){
+                // Bootstrap evidence may race an endpoint update. Dropping the
+                // locator is safe; the periodic fetch retries current proof.
+                let _=self.sync.add_signed(target);
+            }
+        }
+        for server in &mut self.bootstrap {progress|=server.tick()?;}
         progress |= self.ingress.tick()?;
         progress |= self.sync.tick()?;
         if let Some(sync) = &mut self.recovery_sync { progress |= sync.tick()?; }
@@ -110,12 +134,16 @@ impl ControlOwner {
             authority.identities().clear();
         }
         self.ingress.cancel_all();
+        for server in &self.bootstrap {server.cancel_all();}
+        if let Some(sync)=&self.bootstrap_sync {sync.cancel_all();}
         self.sync.cancel_all();
         if let Some(sync) = &self.recovery_sync { sync.cancel_all(); }
         if let Some(recovery) = &self.recovery {
             recovery.cancel_all();
         }
         let mut failed = self.ingress.shutdown().is_err();
+        for server in &mut self.bootstrap{failed|=server.shutdown().is_err();}
+        if let Some(sync)=&mut self.bootstrap_sync{failed|=sync.shutdown().is_err();}
         failed |= self.sync.shutdown().is_err();
         if let Some(sync) = &mut self.recovery_sync { failed |= sync.shutdown().is_err(); }
         if let Some(recovery) = &mut self.recovery {
