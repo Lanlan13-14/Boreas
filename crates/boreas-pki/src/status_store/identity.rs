@@ -167,6 +167,21 @@ impl StatusStore {
             })
     }
 
+    /// Project an independently verified chain cutoff onto the active snapshot's
+    /// already-captured monotonic anchor. Rebuilding a borrowed peer proof while
+    /// UTC is stalled must not grant that chain a new duration from `mono_now`.
+    pub fn chain_deadline(&self, valid_until: u64, utc: u64, mono: std::time::Instant) -> Result<std::time::Instant, Error> {
+        self.check_active_snapshot(utc, mono)?;
+        let status_until = self.snapshot_valid_until.ok_or(Error::NotFresh)?;
+        let deadline = self.runtime_deadline.ok_or(Error::NotFresh)?;
+        let projected = if valid_until < status_until {
+            deadline.checked_sub(std::time::Duration::from_micros(status_until - valid_until))
+                .ok_or(Error::NotFresh)?
+        } else { deadline };
+        if mono >= projected { return Err(Error::NotFresh); }
+        Ok(projected)
+    }
+
     /// Export original signed carriers only from committed evidence and only
     /// while still admissible on a new recipient. Never send acceptance UTC.
     pub fn relayable_identity_revocations(&mut self, utc_us: u64) -> Result<Vec<&[u8]>, Error> {
