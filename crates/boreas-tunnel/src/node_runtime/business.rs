@@ -59,6 +59,7 @@ struct Shared {
     outer: Arc<OuterFactory>,
     e2e: Arc<E2eFactory>,
     mtu: u16,
+    receive_lanes: Arc<Mutex<super::receive_lanes::ReceiveLanes>>,
 }
 struct Listener {
     tcp: TcpListener,
@@ -174,7 +175,7 @@ impl BusinessOwner {
                 authority: config.authority, runtime: config.runtime, identities,
                 local: config.local, admission: config.admission, inner: config.inner,
                 outer: config.outer, e2e: config.e2e, mtu: config.mtu,
-            },
+                receive_lanes: Arc::new(Mutex::new(super::receive_lanes::ReceiveLanes::default())),            },
             listeners: Vec::new(), targets: BTreeMap::new(), receive_targets: BTreeMap::new(),
             retry: BTreeMap::new(), tasks: Vec::new(), maximum: config.maximum,
             refresh: Instant::now(), closed: false, counters: BusinessCounters::default(),

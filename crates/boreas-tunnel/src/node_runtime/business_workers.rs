@@ -46,6 +46,7 @@ pub fn ingress(shared: Shared, guard: Arc<Guard>, cancel: Arc<crate::socket_canc
     // to this locally authenticated identity. Core relays never reach here.
     let circuit = e2e::accept_e2e_with_l3_profile_until(&mut session, &*backend, peer, e2e::E2eL3Profile::SINGLE_LANE, &socket, Instant::now()+HANDSHAKE)?;
     let pair = ConfirmedPacketPair::from_circuit(&circuit, usize::from(shared.mtu)).map_err(|_| TunnelError::Poisoned)?;
+    if receive_lane && peer.role != NodeRole::Edge { return Err(TunnelError::Poisoned); }
     let owner_guard = guard.clone();
     let runtime_guard = guard.clone();
     let receive = receive_lane;
@@ -74,8 +75,10 @@ pub fn ingress(shared: Shared, guard: Arc<Guard>, cancel: Arc<crate::socket_canc
 /// publish confirmation to the sole TUN owner, then drive the existing packet
 /// worker until withdrawal/cancel. The permit is immutable; failed epochs are
 /// never retried from an old packet queue.
-pub fn outgoing(shared: Shared, guard: Arc<Guard>, cancel: Arc<crate::socket_cancellation::SocketCancellation>, endpoint: Endpoint, peer: PeerIdentity, permit: super::RoutePermit, _receive_lane: bool) -> Result<(), TunnelError> {
+pub fn outgoing(shared: Shared, guard: Arc<Guard>, cancel: Arc<crate::socket_cancellation::SocketCancellation>, endpoint: Endpoint, peer: PeerIdentity, permit: super::RoutePermit, receive_lane: bool) -> Result<(), TunnelError> {
+    if receive_lane && (shared.local.role != NodeRole::Edge || peer.role != NodeRole::Core) { return Err(TunnelError::Poisoned); }
     if !guard.current() || permit.destination().peer_identity() != peer { return Err(TunnelError::Poisoned); }
+
     let mut session = client(&shared, &endpoint, peer, cancel.clone())?;
     let socket = session.transport_socket()?;
     if !guard.current() { return Err(TunnelError::Poisoned); }
