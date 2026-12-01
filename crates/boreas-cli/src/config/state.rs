@@ -605,6 +605,10 @@ mod bounded_queries {
     #[test]
     fn query_saturated_backlog_does_not_block_connect() {
         let directory=root();let path=directory.join("node.sock");let listener=UnixListener::bind(&path).unwrap();fs::set_permissions(&path,fs::Permissions::from_mode(0o600)).unwrap();
+        // Clamp the kernel backlog: std may use SOMAXCONN (>256), in
+        // which case filling 256 slots tests exchange timeout, not connect.
+        use std::os::fd::AsRawFd;
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 1) }, 0);
         let mut filled=Vec::new();for _ in 0..256 {match super::linux::connect(&path) {Ok(stream)=>filled.push(stream),Err(_)=>break}}
         assert!(!filled.is_empty());let start=Instant::now();assert!(query(&path).is_err());assert!(start.elapsed()<Duration::from_secs(1));drop(filled);drop(listener);fs::remove_dir_all(directory).unwrap();
     }
