@@ -181,6 +181,7 @@ impl ControlOwner {
                     }
                     Ok::<(), io::Error>(())
                 })();
+                if let Err(error)=&outcome && std::env::var_os("BOREAS_RUNTIME_DIAGNOSTICS").is_some(){eprintln!("control owner stopped: {error:?}");}
                 health.store(false, Ordering::Release);
                 let teardown = owner.shutdown();
                 outcome.and(teardown)
