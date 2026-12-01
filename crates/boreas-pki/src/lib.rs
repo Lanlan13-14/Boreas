@@ -3,6 +3,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(all(feature = "openssl-backend", target_os = "linux"))]
+pub mod attachment_signer;
 #[cfg(feature = "openssl-backend")]
 pub mod authority_revocation;
 #[cfg(all(feature = "openssl-backend", target_os = "linux"))]

@@ -35,6 +35,10 @@ impl Journal{
   self.append(1,seq,utc,&[])?;self.seq=seq;self.utc=utc;self.pending=true;self.publish(raw)
  }
  pub fn reserve(&mut self,utc:u64)->io::Result<u64>{if utc<self.utc{self.block()?;return Err(invalid());}let seq=self.seq.checked_add(1).ok_or_else(invalid)?;self.append(1,seq,utc,&[])?;self.seq=seq;self.utc=utc;self.pending=true;Ok(seq)}
+ pub fn reserve_exact(&mut self,seq:u64,utc:u64)->io::Result<()>{
+  if seq<=self.seq||utc<self.utc{self.block()?;return Err(invalid());}
+  self.append(1,seq,utc,&[])?;self.seq=seq;self.utc=utc;self.pending=true;Ok(())
+ }
  pub fn publish(&mut self,raw:&[u8])->io::Result<()>{if !self.pending{return Err(invalid());}self.append(2,self.seq,self.utc,raw)?;self.pending=false;self.last=Some(raw.to_vec());Ok(())}
 }
 
