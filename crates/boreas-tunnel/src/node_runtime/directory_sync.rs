@@ -39,6 +39,7 @@ struct Target {
     samples: std::collections::VecDeque<u16>,
     healthy: Option<Instant>,
     outcomes: std::collections::VecDeque<bool>,
+    signed: bool,
 }
 struct Task {
     slot: usize,
@@ -91,6 +92,14 @@ impl DirectorySync {
     /// Locator is not membership or route authority. Its exact expected peer
     /// must also be in the currently verified live identity view before dial.
     pub fn add(&mut self, spec: SyncTarget) -> io::Result<()> {
+        // Explicit diagnostic/preprovisioned compatibility. Node v3 uses
+        // add_signed, whose locator is continuously root+endpoint joined.
+        self.add_target(spec,false)
+    }
+    pub fn add_signed(&mut self,spec:SyncTarget)->io::Result<()> {
+        self.add_target(spec,true)
+    }
+    fn add_target(&mut self, spec:SyncTarget,signed:bool)->io::Result<()> {
         if self.targets.len() >= MAX_TARGETS
             || spec.peer.net_id != self.local.net_id
             || spec.peer.node_id == self.local.node_id
@@ -111,6 +120,7 @@ impl DirectorySync {
             samples: std::collections::VecDeque::new(),
             healthy: None,
             outcomes: std::collections::VecDeque::new(),
+            signed,
         });
         Ok(())
     }
@@ -139,7 +149,9 @@ impl DirectorySync {
     }
     pub fn tick(&mut self) -> io::Result<bool> {
         for task in &self.tasks {
-            if !task.local.is_current() || !task.peer.is_current() {
+            let spec=&self.targets[task.slot];
+            let signed_current=!spec.signed||self.authority.lock().ok().is_some_and(|a|utc().is_ok_and(|now|a.sync_target_current(spec.spec.peer,&spec.spec.endpoint,now,Instant::now())));
+            if !task.local.is_current() || !task.peer.is_current() || !signed_current {
                 task.cancel.cancel();
             }
         }
@@ -182,6 +194,9 @@ impl DirectorySync {
                 continue;
             }
             target.next = Instant::now() + PERIOD;
+            if target.signed&&!self.authority.lock().ok().is_some_and(|a|utc().is_ok_and(|now|a.sync_target_current(target.spec.peer,&target.spec.endpoint,now,Instant::now()))){
+                target.healthy=None;self.counters.deferred=self.counters.deferred.saturating_add(1);continue;
+            }
             let (Some(local), Some(peer)) = (
                 self.identities.capture(self.local),
                 self.identities.capture(target.spec.peer),
@@ -196,6 +211,7 @@ impl DirectorySync {
                 self.counters.deferred = self.counters.deferred.saturating_add(1);
                 continue;
             };
+            let signed=target.signed;
             let endpoint = target.spec.endpoint.clone();
             let cancel = Arc::new(SocketCancellation::default());
             let task_cancel = cancel.clone();
@@ -207,7 +223,7 @@ impl DirectorySync {
                 .name("boreas-directory-sync".into())
                 .spawn(move || {
                     let _credits: (HandshakeCredit, ByteCredit) = (handshake, bytes);
-                    let current = || owned_local.is_current() && owned_peer.is_current();
+                    let current = || owned_local.is_current() && owned_peer.is_current() && (!signed||authority.lock().ok().is_some_and(|a|utc().is_ok_and(|now|a.sync_target_current(owned_peer.identity().peer_identity(),&endpoint,now,Instant::now()))));
                     let started=Instant::now();
                     let result = (|| {
                         if !current() {
