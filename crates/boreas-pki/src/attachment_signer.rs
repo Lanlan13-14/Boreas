@@ -27,8 +27,8 @@ impl<'a> AttachmentAuthorization<'a>{
  pub fn new(trust:&'a ManagementTrust,status:&'a StatusStore,membership:&'a VerifiedMembership,policy:VerifiedNetworkContext,edge_raw:&[u8],core_raw:&[u8],grant:&'a VerifiedIssuerAuthorization,utc:u64,mono:Instant)->Result<Self>{
   // Reauthenticate original identities with CURRENT IA grants without mutating
   // the replay map. No out-of-band issuer map is manufactured here.
-  let edge=trust.authenticate_at(edge_raw,utc,utc,None).map_err(|_|Error::Authorization)?;
-  let core=trust.authenticate_at(core_raw,utc,utc,None).map_err(|_|Error::Authorization)?;
+  let edge=trust.revalidate_node_identity(edge_raw,&policy,utc).map_err(|_|Error::Authorization)?;
+  let core=trust.revalidate_node_identity(core_raw,&policy,utc).map_err(|_|Error::Authorization)?;
   let auth=Self{trust,status,membership,policy,edge,core,grant};auth.check(utc,mono)?;Ok(auth)
  }
  fn nodes(&self)->Result<(&boreas_proto::objects::NodeIdentity,&boreas_proto::objects::NodeIdentity)>{
@@ -158,3 +158,6 @@ impl CoreAttachmentSigner{
   journal.publish(&raw)?;Ok(raw)
  }
 }
+
+#[cfg(test)]
+mod tests;
