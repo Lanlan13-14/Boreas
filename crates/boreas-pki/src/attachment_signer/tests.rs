@@ -65,3 +65,12 @@ fn forged_primary_wrong_core_key_wrong_role_and_core_fork_denied(){
  assert!(CoreAttachmentSigner::open(f.grants[0].clone(),f.core_keys[1].0.clone(),f.core_keys[1].1.clone(),&f.path,f.uid,f.policy).is_err());
  let mut fork=p.object().unwrap();fork.expires-=1;if let ObjectBody::AttachmentLease(l)=&mut fork.body{l.expires-=1;}let raw_tbs=objects::encode_tbs(&fork).unwrap();let primary=sign(&f.ed,&f.pq,&message(&raw_tbs).unwrap(),SignerRole::Primary).unwrap();let fork=AttachmentProposal{raw_tbs,primary};assert!(core.cosign(&fork,&auth,NOW).is_err());assert!(edge.verify_response(&fork,&raw,&auth,NOW).is_err());
 }
+
+#[test]
+fn unsafe_paths_and_modes_never_create_or_overwrite_signing_state(){
+ use std::os::unix::fs::PermissionsExt;
+ let f=Fixture::new();let target=f.path.join("protected");fs::write(&target,b"unchanged").unwrap();let path=f.path.join("symlink-epoch");std::os::unix::fs::symlink(&target,&path).unwrap();
+ assert!(EdgeAttachmentSigner::open(&f.edge,f.ed.clone(),f.pq.clone(),&path,f.uid,f.policy).is_err());assert_eq!(fs::read(&target).unwrap(),b"unchanged");
+ let path=f.path.join("mode-epoch");let edge=EdgeAttachmentSigner::open(&f.edge,f.ed.clone(),f.pq.clone(),&path,f.uid,f.policy).unwrap();drop(edge);fs::set_permissions(&path,fs::Permissions::from_mode(0o644)).unwrap();assert!(EdgeAttachmentSigner::open(&f.edge,f.ed.clone(),f.pq.clone(),&path,f.uid,f.policy).is_err());
+ let path=f.path.join("linked-epoch");let edge=EdgeAttachmentSigner::open(&f.edge,f.ed.clone(),f.pq.clone(),&path,f.uid,f.policy).unwrap();drop(edge);fs::hard_link(&path,f.path.join("second-link")).unwrap();assert!(EdgeAttachmentSigner::open(&f.edge,f.ed.clone(),f.pq.clone(),&path,f.uid,f.policy).is_err());
+}
