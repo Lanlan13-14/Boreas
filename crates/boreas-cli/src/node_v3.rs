@@ -82,7 +82,8 @@ fn start(config:NodeConfig)->Result<(),String>{
  let mut recovery=RecoverySync::new(authority.clone(),admission.clone());
  for locator in &config.recovery{let address=locator.strip_prefix("direct://").ok_or("invalid recovery locator")?.parse().map_err(fail)?;recovery.add(address).map_err(fail)?;}
  let public=vec![];
- let control=ControlOwner::new(authority.clone(),ingress,sync,None,public).map_err(fail)?.with_recovery_sync(recovery);
+ let publication=publication(&config,&roots,context,&local,owner,authority.clone(),now)?;
+ let control=ControlOwner::new(authority.clone(),ingress,sync,None,public).map_err(fail)?.with_recovery_sync(recovery).with_publication(publication);
  let (_device,tun)=boreas_tun::linux::LinuxTunDevice::open_provisioned(&config.tun.name,config.tun.mtu as usize).map_err(fail)?;
  let data=RuntimeOwner::new(tun,local.vip().into(),admission).map_err(fail)?;
  let mut node=NodeOwner::new(data,control.spawn().map_err(fail)?).map_err(fail)?;
@@ -91,4 +92,34 @@ fn start(config:NodeConfig)->Result<(),String>{
  let result=node.run_until(&STOP);
  unsafe{libc::signal(libc::SIGINT,previous_int);libc::signal(libc::SIGTERM,previous_term);}
  result.map(|_|()).map_err(fail)
+}
+
+fn publication(config:&NodeConfig,roots:&RootsBundle,policy:VerifiedNetworkContext,local:&boreas_tunnel::VerifiedNodeIdentity,owner:u32,authority:Arc<Mutex<AuthorityService>>,now:u64)->Result<boreas_tunnel::node_runtime::publication::PublicationOwner,String>{
+ use boreas_pki::{Authority,runtime_publisher::{OnlineCore,OnlineStatus}};
+ let (_,grants)=roots.verify_all(policy.net_id(),now).map_err(fail)?;
+ let mut output=boreas_tunnel::node_runtime::publication::PublicationOwner::new(authority);
+ let pair=|prefix:&str|->Result<Option<(openssl::pkey::PKey<openssl::pkey::Private>,openssl::pkey::PKey<openssl::pkey::Private>)>,String>{
+  let ed=format!("{prefix}.ed25519.key");let pq=format!("{prefix}.mldsa65.key");
+  let a=super::material_present(&config.materials.join(&ed))?;let b=super::material_present(&config.materials.join(&pq))?;
+  if !a&&!b{return Ok(None);}if a!=b{return Err("incomplete restricted online signing pair".into());}
+  Ok(Some((openssl::pkey::PKey::private_key_from_der(&read(&config.materials,&ed,8192)?).map_err(fail)?,openssl::pkey::PKey::private_key_from_der(&read(&config.materials,&pq,32768)?).map_err(fail)?)))
+ };
+ for name in ["root.ed25519.key","root.mldsa65.key","ia.ed25519.key","ia.mldsa65.key"] {if super::material_present(&config.materials.join(name))?{return Err("offline root/IA key must not be installed in node materials".into());}}
+ if let Some((ed,pq))=pair("core")?{
+  if local.role()!=boreas_crypto::NodeRole::Core{return Err("Edge cannot hold CoreOperational keys".into());}
+  let core=((local.node_id()>>8)+1)as u8;
+  let grant=grants.iter().find(|a|a.authority()==(Authority::CoreOperationalKey{core_id:core})&&ed.public_key_to_der().is_ok_and(|k|k==a.issuer_record().ed25519_public_key_der)&&pq.public_key_to_der().is_ok_and(|k|k==a.issuer_record().mldsa_public_key_der)).ok_or("CoreOperational keys lack exact root grant")?.clone();
+  let mut signer=OnlineCore::open(grant,ed,pq,&config.state_dir.join("core-publisher.state"),owner,policy,local.identity_generation()).map_err(fail)?;
+  if super::material_present(&config.materials.join("lsa.signed"))?{signer.import_lsa(&read(&config.materials,"lsa.signed",16384)?,now).map_err(fail)?;}
+  let mut locators:Vec<_>=config.listen.iter().filter(|l|l.kind==ListenerKind::Control).flat_map(|l|l.advertise.iter()).map(|url|boreas_proto::node_directory::Locator{url:url.clone(),region:String::new(),weight:1,capacity:config.limits.connections as u32}).collect();
+  locators.sort_by(|a,b|a.url.cmp(&b.url));locators.dedup_by(|a,b|a.url==b.url);
+  output=output.with_core(signer,locators).map_err(fail)?;
+ }
+ if let Some((ed,pq))=pair("status")?{
+  if local.role()!=boreas_crypto::NodeRole::Core{return Err("Edge cannot own the network StatusSigner".into());}
+  let grant=grants.iter().find(|a|a.authority()==Authority::StatusSigner&&ed.public_key_to_der().is_ok_and(|k|k==a.issuer_record().ed25519_public_key_der)&&pq.public_key_to_der().is_ok_and(|k|k==a.issuer_record().mldsa_public_key_der)).ok_or("StatusSigner keys lack exact root grant")?.clone();
+  let mut signer=OnlineStatus::open(grant,ed,pq,&config.state_dir.join("status-publisher.state"),owner,policy).map_err(fail)?;
+  if super::material_present(&config.materials.join("status.signed"))?{signer.import_snapshot(&read(&config.materials,"status.signed",16384)?,now).map_err(fail)?;}
+  output=output.with_status(signer);
+ }Ok(output)
 }
