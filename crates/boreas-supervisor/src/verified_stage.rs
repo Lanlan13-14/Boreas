@@ -6,7 +6,7 @@
 
 use std::{fs, io, path::Path};
 
-pub use crate::ready_client::DAEMON_STATE_SCHEMA;
+pub use crate::ready_client::{DAEMON_STATE_SCHEMA, NODE_STATE_SCHEMA};
 
 pub(crate) const WATERMARK: &str = "verified-release.state";
 
@@ -163,9 +163,9 @@ mod linux {
         if candidate.arch() != arch || inspect_elf(binary)?.machine != machine {
             return Err(io::Error::other("verified artifact must be a native static ELF").into());
         }
-        if candidate.manifest().manifest().min_compatible_state() != DAEMON_STATE_SCHEMA {
+        if !crate::ready_client::supported_state_schema(candidate.manifest().manifest().min_compatible_state()) {
             return Err(
-                io::Error::other("manifest must support the current daemon state schema").into(),
+                io::Error::other("manifest must support a known daemon or unified node state schema").into(),
             );
         }
         let version = format!(
