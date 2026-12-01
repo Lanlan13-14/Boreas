@@ -4,14 +4,14 @@ use std::path::Path;
 use openssl::{pkey::{PKey,Private,KeyType},sign::Signer};
 use boreas_proto::{objects::{self,ManagementObject,ObjectBody,ObjectType,SubjectIdentity,CoreLsa,Neighbor,StatusSnapshot,MldsaParameterSet},messages::{SignedObject,SignerSignatures,SignerRole},node_directory::{Endpoints,Locator}};
 use boreas_proto::revocation::{RevocationEntry,RevocationPayload};
-use crate::{Authority,management::{MANAGEMENT_SCHEMA_VERSION,ManagementTrust},root_authorization::VerifiedIssuerAuthorization,network_policy::VerifiedNetworkPolicy,node_directory::{Error,VerifiedMembership,signing::EndpointSigner}};
+use crate::{Authority,management::{MANAGEMENT_SCHEMA_VERSION,ManagementTrust},root_authorization::VerifiedIssuerAuthorization,network_policy::VerifiedNetworkContext,node_directory::{Error,VerifiedMembership,signing::EndpointSigner}};
 mod journal;
 use journal::Journal;
 fn err()->Error{Error::Scope}
 fn io(_:std::io::Error)->Error{Error::Time}
 struct SigningKey{grant:VerifiedIssuerAuthorization,ed:PKey<Private>,pq:PKey<Private>,journal:Journal}
 impl SigningKey{
- fn open(grant:VerifiedIssuerAuthorization,ed:PKey<Private>,pq:PKey<Private>,path:&Path,owner:u32,policy:&VerifiedNetworkPolicy)->Result<Self,Error>{
+ fn open(grant:VerifiedIssuerAuthorization,ed:PKey<Private>,pq:PKey<Private>,path:&Path,owner:u32,policy:&VerifiedNetworkContext)->Result<Self,Error>{
   let record=grant.issuer_record();if grant.net_id()!=policy.net_id()||grant.root_fingerprint()!=policy.root_key_fingerprint()||!ed.is_a(KeyType::ED25519)||!pq.is_a(KeyType::ML_DSA_65)||ed.public_key_to_der().map_err(|_|err())?!=record.ed25519_public_key_der||pq.public_key_to_der().map_err(|_|err())?!=record.mldsa_public_key_der{return Err(err());}
   let mut binding=policy.net_id().to_vec();binding.extend_from_slice(&policy.root_key_fingerprint());binding.extend_from_slice(&policy.policy_digest());binding.extend_from_slice(&record.issuer_generation.to_be_bytes());binding.extend_from_slice(&record.issuer_key_id);binding.extend_from_slice(&record.ed25519_public_key_der);binding.extend_from_slice(&record.mldsa_public_key_der);
   let journal=Journal::open(path,owner,&binding).map_err(io)?;Ok(Self{grant,ed,pq,journal})
@@ -29,9 +29,9 @@ impl SigningKey{
   self.journal.publish(&raw).map_err(io)?;Ok(raw)
  }
 }
-pub struct OnlineCore{key:SigningKey,core:u8,generation:u64,policy:VerifiedNetworkPolicy}
+pub struct OnlineCore{key:SigningKey,core:u8,generation:u64,policy:VerifiedNetworkContext}
 impl OnlineCore{
- pub fn open(grant:VerifiedIssuerAuthorization,ed:PKey<Private>,pq:PKey<Private>,path:&Path,owner:u32,policy:VerifiedNetworkPolicy,generation:u64)->Result<Self,Error>{
+ pub fn open(grant:VerifiedIssuerAuthorization,ed:PKey<Private>,pq:PKey<Private>,path:&Path,owner:u32,policy:VerifiedNetworkContext,generation:u64)->Result<Self,Error>{
   let Authority::CoreOperationalKey{core_id:core}=grant.authority()else{return Err(err());};if generation==0{return Err(err());}
   Ok(Self{key:SigningKey::open(grant,ed,pq,path,owner,&policy)?,core,generation,policy})
  }
@@ -49,9 +49,9 @@ impl OnlineCore{
   let signer=EndpointSigner::new(self.key.grant.clone(),&ed,&pq)?;let raw=signer.issue(&body,membership,&self.policy,utc)?;self.key.journal.publish(&raw).map_err(io)?;Ok(raw)
  }
 }
-pub struct OnlineStatus{key:SigningKey,policy:VerifiedNetworkPolicy,revocations:Vec<RevocationEntry>}
+pub struct OnlineStatus{key:SigningKey,policy:VerifiedNetworkContext,revocations:Vec<RevocationEntry>}
 impl OnlineStatus{
- pub fn open(grant:VerifiedIssuerAuthorization,ed:PKey<Private>,pq:PKey<Private>,path:&Path,owner:u32,policy:VerifiedNetworkPolicy)->Result<Self,Error>{
+ pub fn open(grant:VerifiedIssuerAuthorization,ed:PKey<Private>,pq:PKey<Private>,path:&Path,owner:u32,policy:VerifiedNetworkContext)->Result<Self,Error>{
   if grant.authority()!=Authority::StatusSigner{return Err(err());}let key=SigningKey::open(grant,ed,pq,path,owner,&policy)?;
   let revocations=if let Some(raw)=&key.journal.last{
    let signed=SignedObject::decode(raw).map_err(|_|err())?;if signed.object_type!=ObjectType::StatusSnapshot{return Err(err());}
