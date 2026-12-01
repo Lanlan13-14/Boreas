@@ -446,6 +446,7 @@ impl RuntimeOwner {
         Ok(())
     }
 
+    pub fn verify_tun(&self)->Result<(),OwnerError>{self.tun.verify().map_err(OwnerError::Tun)}
     pub fn counters(&self) -> OwnerCounters {
         self.counters
     }

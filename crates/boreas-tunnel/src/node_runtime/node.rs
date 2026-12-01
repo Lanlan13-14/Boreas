@@ -11,6 +11,7 @@ impl NodeOwner{
     }
     /// Independent services can request bounded worker installation, never
     /// access the TUN descriptor or use this queue as route authorization.
+    pub fn verify_tun(&self)->io::Result<()>{self.packets.verify_tun().map_err(|_|io::Error::other("real TUN verification failed"))}
     pub fn handle(&self)->RuntimeHandle{self.packets.handle()}
     pub fn counters(&self)->OwnerCounters{self.packets.counters()}
     pub fn worker_count(&self)->usize{self.packets.worker_count()}
