@@ -118,7 +118,7 @@ fn start(config:NodeConfig)->Result<(),String>{
  for listener in &config.listen{
   if listener.kind==ListenerKind::Recovery{
    if recovery_server.is_some(){return Err("only one public recovery listener per node is supported".into());}
-   recovery_server=Some(boreas_tunnel::node_runtime::recovery::server::RecoveryOwner::new(TcpListener::bind(listener.address).map_err(fail)?,admission.clone(),config.limits.connections).map_err(fail)?);continue;
+   recovery_server=Some(boreas_tunnel::node_runtime::recovery::server::RecoveryOwner::new(TcpListener::bind(listener.address).map_err(fail)?,admission.clone(),config.limits.connections.min(16)).map_err(fail)?);continue;
   }
   if listener.kind==ListenerKind::Bootstrap{
    use boreas_tunnel::node_runtime::bootstrap::{BootstrapOwner,BootstrapTransport};
@@ -128,7 +128,7 @@ fn start(config:NodeConfig)->Result<(),String>{
     let parsed=boreas_tunnel::ws_endpoint::WsUrl::parse(url).map_err(fail)?;
     BootstrapTransport::Wss{outer:Arc::new(acceptor),path:parsed.request_target()}
    };
-   bootstrap_servers.push(BootstrapOwner::new(TcpListener::bind(listener.address).map_err(fail)?,transport,admission.clone(),config.limits.connections).map_err(fail)?);continue;
+   bootstrap_servers.push(BootstrapOwner::new(TcpListener::bind(listener.address).map_err(fail)?,transport,admission.clone(),config.limits.connections.min(16)).map_err(fail)?);continue;
   }
   if listener.kind==ListenerKind::IdentityPrelude{
    use boreas_tunnel::node_runtime::attachment::prelude::{IdentityPreludeOwner,PreludeTransport};
