@@ -93,7 +93,8 @@ fn sign(key: &PKey<Private>, msg: &[u8]) -> Vec<u8> {
 }
 
 impl Fixture {
-    fn new() -> Self {
+    fn new() -> Self {Self::with_operational_lifetime(300_000_000)}
+    fn with_operational_lifetime(operational_lifetime_us:u64) -> Self {
         let now = utc_now().unwrap();
         use std::{
             os::unix::fs::DirBuilderExt,
@@ -173,7 +174,7 @@ impl Fixture {
                 mldsa_public_key_der: ml.public_key_to_der().unwrap(),
                 scope: Scope::CoreOperational { core_id: id },
                 not_before: now,
-                expires: now + 300_000_000,
+                expires: now + operational_lifetime_us,
                 chain_depth: MAX_CHAIN_DEPTH,
                 may_delegate: false,
             };
