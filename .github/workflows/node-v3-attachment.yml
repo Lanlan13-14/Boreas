@@ -69,7 +69,9 @@ jobs:
           cargo fmt --all
           git diff --binary > v3-format.patch
       - name: Real dual-key durable attachment tests
-        run: cargo test --locked -p boreas-pki --features openssl-backend attachment_signer -- --nocapture
+        run: |
+          cargo test --locked -p boreas-pki --features openssl-backend attachment_signer -- --nocapture
+          cargo test --locked -p boreas-pki --features openssl-backend runtime_publisher::journal -- --nocapture
       - name: Real attachment network tests
         run: cargo test --locked -p boreas-tunnel --features openssl-inner-tls --test mesh_probe_live attachment -- --nocapture
       - name: Strict feature lint
