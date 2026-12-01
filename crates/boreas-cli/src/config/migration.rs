@@ -161,6 +161,8 @@ pub fn to_v3_toml(config: &NodeConfig) -> Result<String, String> {
         let kind = match listener.kind {
             ListenerKind::Control => "control",
             ListenerKind::Business => "business",
+            ListenerKind::Bootstrap => "bootstrap",
+            ListenerKind::Recovery => "recovery",
         };
         text.push_str(&format!(
             "\n[[listen]]\naddress = {}\ntransport = {}\nkind = {}\nadvertise = [{}]\n",

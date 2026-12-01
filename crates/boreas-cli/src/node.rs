@@ -133,6 +133,7 @@ pub fn run(args: &[String]) -> (u8, String, String) {
     match args.first().map(String::as_str) {
         #[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
         Some("run") => node_v3::run(&args[1..]),
+        Some("state") => crate::config::state::run_cli(&args[1..]),
         Some("mesh-probe") => mesh_probe::run(&args[1..]),
         Some("mesh-run") => mesh_runtime::run(&args[1..]),
         Some("serve") if args.len() == 4 || args.len() == 6 => {
