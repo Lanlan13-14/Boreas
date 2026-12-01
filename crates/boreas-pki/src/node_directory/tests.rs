@@ -69,8 +69,23 @@ fn current_core_proof_joins_persisted_status_root_ia_cutoff_and_monotonic_deadli
  let snapshot=f.management(ObjectBody::StatusSnapshot(StatusSnapshot{issued_at:100,next_update:800,sequence:1,revocations:Vec::new()}),4,&f.status,1,100,800);
  let mono=Instant::now();status.accept_signed_snapshot(&snapshot,100,mono).unwrap();
  let proof=verify_core_peer(&raw,&trust,&membership,&endpoint,&f.policy,&status,100,mono).unwrap();assert_eq!(proof.valid_until(),500);assert_eq!(proof.node_id(),1);assert_eq!(proof.core_id(),1);proof.check_current(100,mono).unwrap();assert!(proof.check_current(500,mono).is_err());assert!(proof.check_current(100,mono+Duration::from_micros(400)).is_err());drop(proof);
- assert!(verify_core_peer(&raw,&trust,&membership,&endpoint,&f.policy,&status,99,mono).is_err());
+ // Small UTC rollback is clamped to the durable floor; it cannot extend the
+ // retained proof's monotonic cutoff or renew the status-store deadline.
+ assert!(verify_core_peer(&raw,&trust,&membership,&endpoint,&f.policy,&status,99,mono).is_ok());
  let edge=f.identity(1,1000,NodeRole::Edge);trust.verify_and_authorize(&edge,100).unwrap();let(edge_members,edge_endpoint)=f.directory(&edge);assert!(verify_core_peer(&edge,&trust,&edge_members,&edge_endpoint,&f.policy,&status,100,mono).is_err());
  let replacement=f.identity(2,1000,NodeRole::Core);trust.verify_and_authorize(&replacement,100).unwrap();assert!(verify_core_peer(&raw,&trust,&membership,&endpoint,&f.policy,&status,100,mono).is_err());
  drop(status);fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn attachment_cached_cutoff_includes_subject_identity_and_its_root_delegation(){
+ use boreas_proto::objects::AttachmentLease;
+ let f=Fixture::new();
+ for (identity_expiry,cutoff) in [(300,300),(1000,500)] {
+  let raw=f.identity(1,identity_expiry,NodeRole::Edge);let mut trust=f.trust();trust.verify_and_authorize(&raw,100).unwrap();
+  let object=ManagementObject{net_id:NET,issuer_key_id:vec![3],issuer_generation:1,subject_identity:SubjectIdentity::Node(2),seq:1,issued_at:100,expires:800,extensions:Vec::new(),body:ObjectBody::AttachmentLease(AttachmentLease{node_id:2,identity_generation:1,attach_generation:1,target_core_id:1,not_before:100,expires:800})};
+  let tbs=objects::encode_tbs(&object).unwrap();let msg=objects::signature_input(&tbs,object.body.object_type(),MANAGEMENT_SCHEMA_VERSION).unwrap();
+  let raw=SignedObject{object_type:object.body.object_type(),raw_tbs:tbs,signers:vec![SignerSignatures{role:SignerRole::Primary,ed25519:sign(&f.node.0,&msg).try_into().unwrap(),mldsa_parameter_set:MldsaParameterSet::Mldsa65,mldsa:sign(&f.node.1,&msg)},SignerSignatures{role:SignerRole::CoSign,ed25519:sign(&f.core.0,&msg).try_into().unwrap(),mldsa_parameter_set:MldsaParameterSet::Mldsa65,mldsa:sign(&f.core.1,&msg)}]}.encode().unwrap();
+  let lease=trust.verify_and_authorize(&raw,100).unwrap();assert_eq!(lease.valid_until(),cutoff);assert!(trust.verify_and_authorize(&raw,cutoff).is_err());
+ }
 }

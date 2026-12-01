@@ -11,7 +11,7 @@ pub mod sync;
 pub use sync::{BootstrapSync, BootstrapCounters};
 pub use server::{BootstrapOwner, BootstrapTransport};
 const MAGIC: &[u8; 16] = b"BOREASBOOTSTRAP\x01";
-pub const MAX_RESPONSE_BYTES: usize = 4 * MAX_OBJECT_BYTES + 32;
+pub const MAX_RESPONSE_BYTES: usize = 4 * MAX_OBJECT_BYTES + 16 + 4 * 5;
 pub const BUFFER_BUDGET: usize = 2 * MAX_RESPONSE_BYTES + crate::runtime::CONNECTION_BUFFER_BUDGET;
 const KINDS: [ObjectKind; 4] = [ObjectKind::Identity, ObjectKind::Membership, ObjectKind::Endpoint, ObjectKind::Status];
 fn invalid() -> io::Error { io::Error::new(io::ErrorKind::InvalidData, "invalid self bootstrap bundle") }
@@ -40,7 +40,8 @@ impl BootstrapBundle {
         let identity = SignedObject::decode(&sorted[0].bytes).map_err(|_| invalid())?;
         let identity = objects::decode_tbs(&identity.raw_tbs).map_err(|_| invalid())?;
         let ObjectBody::NodeIdentity(node) = &identity.body else { return Err(invalid()); };
-        if node.role != NodeRole::Core || !(1..=16).contains(&node.home_core_id) { return Err(invalid()); }
+        if node.role != NodeRole::Core || !(1..=16).contains(&node.home_core_id)
+            || node.node_id != (((u16::from(node.home_core_id) - 1) << 8) | 1) { return Err(invalid()); }
         let envelope = Envelope::decode(&sorted[1].bytes).map_err(|_| invalid())?;
         if envelope.kind != MEMBERSHIP_TYPE { return Err(invalid()); }
         let membership = Membership::decode(&envelope.tbs).map_err(|_| invalid())?;
