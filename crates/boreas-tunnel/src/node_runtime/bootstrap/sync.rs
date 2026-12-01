@@ -11,7 +11,7 @@ const MAX_ACTIVE:usize=2;
 const TIMEOUT:Duration=Duration::from_secs(5);
 const PERIOD:Duration=Duration::from_secs(5);
 struct Target { url:String, next:Instant, active:bool }
-struct Ready { target:SyncTarget, epoch:IdentityEpoch, _credit:ByteCredit }
+struct Ready { target:SyncTarget, epoch:IdentityEpoch, identity:Vec<u8>, endpoint_hash:[u8;32], _credit:ByteCredit }
 struct Task { slot:usize,cancel:Arc<SocketCancellation>,join:JoinHandle<Result<Ready,TunnelError>> }
 #[derive(Default,Clone,Copy,Debug)]
 pub struct BootstrapCounters { pub succeeded:u64,pub failed:u64,pub deferred:u64 }
@@ -34,7 +34,18 @@ impl BootstrapSync {
     pub fn counters(&self)->BootstrapCounters{self.counters}
     /// Targets remain ordinary locators, not retained permissions. DirectorySync
     /// must check the exact live peer at handshake, as its existing API does.
-    pub fn take_ready(&mut self)->Vec<SyncTarget>{self.ready.drain(..).filter(|r|r.epoch.is_current()).map(|r|r.target).collect()}
+    pub fn take_ready(&mut self)->Vec<SyncTarget>{
+        let Ok(now)=utc() else { self.ready.clear(); return Vec::new(); };
+        let mono=Instant::now();
+        let Ok(owner)=self.authority.lock() else { self.ready.clear(); return Vec::new(); };
+        self.ready.drain(..).filter(|r|{
+            if !r.epoch.is_current(){return false;}
+            let Ok(endpoints)=owner.current_endpoints(&r.epoch,now,mono) else{return false;};
+            let Ok(membership)=owner.membership(now) else{return false;};
+            endpoints.hash()==r.endpoint_hash && boreas_pki::node_directory::verify_core_peer(
+                &r.identity,owner.directory().verifier().trust(),membership,endpoints,&owner.policy(),owner.status(),now,mono).is_ok()
+        }).map(|r|r.target).collect()
+    }
     pub fn tick(&mut self)->io::Result<bool>{
         if self.stopped{return Err(io::Error::other("bootstrap sync stopped"));}
         let mut progress=false;let mut i=0;
@@ -64,7 +75,7 @@ impl BootstrapSync {
                     let proof=boreas_pki::node_directory::verify_core_peer(&identity.bytes,owner.directory().verifier().trust(),membership,endpoint,&owner.policy(),owner.status(),utc,mono).map_err(|_|TunnelError::Poisoned)?;
                     proof.check_current(utc,mono).map_err(|_|TunnelError::Poisoned)?;
                     let verified=VerifiedNodeIdentity::from_verified_object(proof.identity(),&owner.policy())?;
-                    let locators=proof.endpoints().body().locators.clone();let peer=verified.peer_identity();drop(owner);
+                    let locators=proof.endpoints().body().locators.clone();let endpoint_hash=proof.endpoints().hash();let peer=verified.peer_identity();let original_identity=identity.bytes.clone();drop(owner);
                     let mut selected=None;
                     for locator in locators {
                         if let Some(address)=locator.url.strip_prefix("direct://") {
@@ -76,7 +87,7 @@ impl BootstrapSync {
                     }
                     if !epoch.is_current()||Instant::now()>=deadline{return Err(TunnelError::Timeout);}
                     let endpoint=selected.ok_or(TunnelError::Poisoned)?;
-                    Ok(Ready{target:SyncTarget{peer,endpoint},epoch,_credit:bytes})
+                    Ok(Ready{target:SyncTarget{peer,endpoint},epoch,identity:original_identity,endpoint_hash,_credit:bytes})
                 })();registry.cancel();result
             }){Ok(join)=>{target.active=true;self.tasks.push(Task{slot,cancel,join});progress=true;},Err(error)=>{cancel.cancel();return Err(error);}}
         }Ok(progress)

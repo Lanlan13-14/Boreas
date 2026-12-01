@@ -1,5 +1,5 @@
 use super::*;
-use std::io::Cursor;
+use std::io::{Cursor, Read, Write};
 struct Memory(Cursor<Vec<u8>>);
 impl Read for Memory { fn read(&mut self, b:&mut[u8])->io::Result<usize>{self.0.read(b)} }
 impl Write for Memory { fn write(&mut self,b:&[u8])->io::Result<usize>{self.0.write(b)} fn flush(&mut self)->io::Result<()>{Ok(())} }
