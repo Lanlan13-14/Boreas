@@ -49,7 +49,10 @@ pub fn forward(
     {
         return Err(CircuitReject::WrongDestination.into());
     }
-    let _credit = admission.reserve_bytes(2 * boreas_proto::MAX_BODY_LEN as usize)?;
+    // Includes both application frames plus the bounded outer/hop transport
+    // queues. Credit lives until both sessions have stopped forwarding.
+    let _credit = admission.reserve_bytes(2 * (boreas_proto::MAX_BODY_LEN as usize
+        + 2 * crate::stream::queued_tls::TLS_PROGRESS_BYTES))?;
     let check = |current: &mut dyn FnMut() -> bool| {
         if Instant::now() >= deadline {
             return Err(TunnelError::Timeout);
@@ -92,51 +95,70 @@ pub fn forward(
         bounded_link_operation(sockets[0], deadline, || {
             sessions[0].send_control(ControlType::CircuitAccept, &accepted.encode()?)
         })?;
+        // Handshake operations above are bounded blocking transactions. Data
+        // forwarding is incremental: never spawn/join watchdog threads per
+        // authenticated fragment, and never block the opposite direction.
+        for session in sessions.iter_mut() {
+            if !session.enable_progress()? {
+                return Err(TunnelError::Unsupported("relay transport progress"));
+            }
+        }
         let mut offsets = [0u64; 2];
         let mut preferred = 0;
+        let mut pending: [Option<(Frame, Instant)>; 2] = [None, None];
+        let mut closing = false;
         loop {
             check(&mut current)?;
-            let mut fds = sockets.map(|socket| libc::pollfd {
-                fd: socket.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            });
-            let buffered = sessions.each_ref().map(|s| s.has_buffered_input());
-            let wait = if buffered.iter().any(|b| *b) { 0 } else { 10 };
-            // SAFETY: two initialized entries borrow the live owned sockets.
-            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, wait) };
-            if rc < 0 {
-                let error = std::io::Error::last_os_error();
-                if error.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
+            let mut advanced = false;
+            let mut write = [false; 2];
+            for side in [preferred, 1-preferred] {
+                let progress = sessions[side].progress_io()?;
+                advanced |= progress.advanced;
+                write[side] |= progress.write;
+                if let Some((frame, expires)) = &pending[side] {
+                    if Instant::now() >= *expires { return Err(TunnelError::Timeout); }
+                    check(&mut current)?;
+                    match sessions[side].send_frame(frame.header.kind, &frame.body) {
+                        Ok(()) => { pending[side] = None; advanced = true; },
+                        Err(TunnelError::Io(std::io::ErrorKind::WouldBlock)) => {},
+                        Err(error) => return Err(error),
+                    }
                 }
-                return Err(error.into());
+                write[side] |= sessions[side].output_pending();
             }
-            let Some(side) = [preferred, 1 - preferred]
-                .into_iter()
-                .find(|i| buffered[*i] || fds[*i].revents != 0)
-            else {
-                continue;
-            };
-            preferred = 1 - side;
-            let frame = bounded_link_operation(
-                sockets[side],
-                deadline.min(Instant::now() + Duration::from_secs(5)),
-                || sessions[side].recv_frame(),
-            )?;
-            check(&mut current)?;
-            let outgoing = forward_frame(frame, open.circuit_id, binding, side, &mut offsets)?;
-            let closed = outgoing.header.kind == Kind::Control;
-            bounded_link_operation(
-                sockets[1 - side],
-                deadline.min(Instant::now() + Duration::from_secs(5)),
-                || sessions[1 - side].send_frame(outgoing.header.kind, &outgoing.body),
-            )?;
-            if closed {
-                return Ok(RelayCounters {
-                    circuit_id: open.circuit_id,
-                    bytes: offsets,
+            if closing && pending.iter().all(Option::is_none)
+                && sessions.iter().all(|s| !s.output_pending()) {
+                return Ok(RelayCounters { circuit_id:open.circuit_id, bytes:offsets });
+            }
+            if !closing {
+                for side in [preferred, 1-preferred] {
+                    if pending[1-side].is_some() { continue; }
+                    check(&mut current)?;
+                    match sessions[side].recv_frame() {
+                        Ok(frame) => {
+                            let frame = forward_frame(frame, open.circuit_id, binding, side, &mut offsets)?;
+                            closing = frame.header.kind == Kind::Control;
+                            pending[1-side] = Some((frame, Instant::now()+Duration::from_secs(5)));
+                            advanced = true;
+                            if closing { break; }
+                        },
+                        Err(TunnelError::Io(std::io::ErrorKind::WouldBlock)) => {},
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+            preferred = 1-preferred;
+            if !advanced {
+                let mut fds = sockets.map(|socket| libc::pollfd {
+                    fd: socket.as_raw_fd(), events:libc::POLLIN, revents:0,
                 });
+                for side in 0..2 { if write[side] { fds[side].events |= libc::POLLOUT; } }
+                // SAFETY: two initialized entries borrow the live owned sockets.
+                let rc=unsafe { libc::poll(fds.as_mut_ptr(),2,10) };
+                if rc<0 {
+                    let error=std::io::Error::last_os_error();
+                    if error.kind()!=std::io::ErrorKind::Interrupted {return Err(error.into());}
+                }
             }
         }
     })();
