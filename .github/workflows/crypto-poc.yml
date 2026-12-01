@@ -84,7 +84,7 @@ jobs:
           cd openssl-upstream-tests
           ./Configure linux-x86_64 no-shared enable-tests > ../upstream-security-evidence/configure.log 2>&1
           make -j2 > ../upstream-security-evidence/build.log 2>&1
-          make test TESTS='test_dane test_verify test_verify_extra test_quic_stream test_quic_radix test_pem_reading test_pem_read_depr test_cms test_ech test_asn1 test_evp test_sslapitest' HARNESS_VERBOSE=yes 2>&1 | tee ../upstream-security-evidence/regressions.log
+          make test TESTS='test_dane test_verify test_verify_extra test_quic_stream test_quic_radix test_pem_reading test_pem_read_depr test_cms test_ech test_asn1_decode test_asn1_encode test_asn1_string test_evp test_sslapi' HARNESS_VERBOSE=yes 2>&1 | tee ../upstream-security-evidence/regressions.log
           printf 'UPSTREAM_REGRESSIONS=PASSED\n' > ../upstream-security-evidence/result.txt
       - name: Preserve upstream regression evidence
         if: always()
