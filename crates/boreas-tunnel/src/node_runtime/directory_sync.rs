@@ -260,7 +260,7 @@ impl DirectorySync {
                         let policy = SessionPolicy {
                             local: owned_local.identity().peer_identity(),
                             expected_peer: owned_peer.identity().peer_identity(),
-                            path_role: PathRole::Dir,
+                            path_role: if owned_local.identity().role()==boreas_crypto::NodeRole::Edge {PathRole::Cdn}else{PathRole::Dir},
                             security_mode: SecurityMode::E2eRequired,
                             suite: Suite::Pq768,
                             mtu_cap: 1360,

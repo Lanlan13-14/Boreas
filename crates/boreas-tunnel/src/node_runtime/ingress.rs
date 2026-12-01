@@ -246,7 +246,7 @@ impl IngressOwner {
                                 Ok(SessionPolicy {
                                     local,
                                     expected_peer: peer,
-                                    path_role,
+                                    path_role: if path_role==PathRole::Dir&&peer.role==boreas_crypto::NodeRole::Edge{PathRole::Cdn}else{path_role},
                                     security_mode: SecurityMode::E2eRequired,
                                     suite: Suite::Pq768,
                                     mtu_cap: mtu,
@@ -271,6 +271,7 @@ impl IngressOwner {
                         }
                         handle(&mut accepted, &socket, &guard)
                     })();
+                    if let Err(error)=&outcome && std::env::var_os("BOREAS_RUNTIME_DIAGNOSTICS").is_some(){eprintln!("ingress local={} role={path_role:?} failed={error:?}",local.node_id);}
                     task_cancel.cancel();
                     outcome.is_ok()
                 }) {
