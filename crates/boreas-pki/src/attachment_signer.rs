@@ -144,7 +144,9 @@ impl CoreAttachmentSigner{
   if auth.policy!=self.policy||auth.grant.issuer_record()!=self.grant.issuer_record()||auth.grant.validity()!=self.grant.validity(){return Err(Error::Authorization);}
   self._writer.reserve(utc)?;self._writer.publish(b"attachment-clock-floor")?;
   let mut binding=b"BOREAS-ATTACHMENT-CORE-EVIDENCE\0".to_vec();binding.extend_from_slice(&self.policy.net_id());binding.extend_from_slice(&self.policy.root_key_fingerprint());binding.extend_from_slice(&auth.edge_node_id().to_be_bytes());
-  let mut journal=Journal::open(&self.state.join(format!("attachment-edge-{:04x}",auth.edge_node_id())),self.owner,&binding)?;
+  let generation=match &object.body{ObjectBody::AttachmentLease(lease)=>lease.identity_generation,_=>return Err(Error::Encoding)};
+  binding.extend_from_slice(&generation.to_be_bytes());
+  let mut journal=Journal::open(&self.state.join(format!("attachment-edge-{:04x}-{generation:016x}",auth.edge_node_id())),self.owner,&binding)?;
   if utc<journal.utc{journal.block()?;return Err(Error::Expired);}
   if object.seq<journal.seq{return Err(Error::State);}
   if object.seq==journal.seq{
