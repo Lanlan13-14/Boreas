@@ -74,12 +74,33 @@ struct Task {
 }
 struct Guard {
     alive: AtomicBool,
+    route_valid: AtomicBool,
     identities: Mutex<Vec<super::identity::IdentityEpoch>>,
     sockets: Mutex<Vec<Arc<SocketCancellation>>>,
     route: Mutex<Option<RoutePermit>>,
+}
 impl Guard {
     fn new(cancel: Arc<SocketCancellation>) -> Arc<Self> {
-        Arc::new(Self { alive: AtomicBool::new(true), identities: Mutex::new(Vec::new()), sockets: Mutex::new(vec![cancel]) })
+        Arc::new(Self {
+            alive: AtomicBool::new(true),
+            route_valid: AtomicBool::new(true),
+            identities: Mutex::new(Vec::new()),
+            sockets: Mutex::new(vec![cancel]),
+            route: Mutex::new(None),
+        })
+    }
+    fn bind_route(&self, permit: RoutePermit) -> Result<(), TunnelError> {
+        *self.route.lock().map_err(|_| TunnelError::Poisoned)? = Some(permit);
+        Ok(())
+    }
+    fn revalidate_route(&self, shared: &Shared, now: u64) {
+        let valid = self.route.lock().ok().and_then(|route| route.clone()).is_none_or(|permit| {
+            shared.authority.lock().is_ok_and(|mut authority| {
+                authority.business_revalidate(&permit, now, Instant::now()).is_ok()
+            })
+        });
+        self.route_valid.store(valid, Ordering::Release);
+        if !valid { self.cancel(); }
     }
     fn bind(&self, peers: &[PeerIdentity], shared: &Shared) -> Result<(), TunnelError> {
         let epochs = peers.iter().map(|peer| shared.identities.capture(*peer).ok_or(TunnelError::Poisoned)).collect::<Result<Vec<_>, _>>()?;
@@ -98,6 +119,7 @@ impl Guard {
     }
     fn current(&self) -> bool {
         let current = self.alive.load(Ordering::Acquire)
+            && self.route_valid.load(Ordering::Acquire)
             && self.identities.lock().is_ok_and(|ids| ids.iter().all(|epoch| epoch.is_current()));
         if !current { self.cancel(); }
         current
@@ -229,7 +251,15 @@ impl BusinessOwner {
             let mut i = 0;
             while i < self.tasks.len() {
                 if self.tasks[i].guard.current() {
-                    i += 1;
+                    let now = utc().unwrap_or_default();
+                    self.tasks[i].guard.revalidate_route(&self.shared, now);
+                    if self.tasks[i].guard.current() { i += 1; } else {
+                        self.tasks[i].cancel.cancel();
+                        let task = self.tasks.swap_remove(i);
+                        if task.join.join().is_err() { return Err(io::Error::other("business worker panic")); }
+                        self.counters.failed = self.counters.failed.saturating_add(1);
+                        progress = true;
+                    }
                 } else {
                     self.tasks[i].cancel.cancel();
                     let task = self.tasks.swap_remove(i);
@@ -297,6 +327,7 @@ impl BusinessOwner {
             let peer = target.peer;
             self.launch(Some(peer.node_id), move |shared, guard, cancel| {
                 guard.bind(&[shared.local, peer], &shared)?;
+                guard.bind_route(permit.clone())?;
                 business_workers::outgoing(shared, guard, cancel, endpoint, peer, permit, receive_lane)
             })?;
             progress = true;
