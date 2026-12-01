@@ -51,6 +51,7 @@ pub struct AuthorityService {
     identities: LiveIdentities,
     failed: bool,
     cursor: usize,
+    signed: Option<super::signed_directory::SignedDirectory>,
 }
 fn typed(object: &RawObject) -> Result<(), AuthorityError> {
     match object.kind {
@@ -71,6 +72,11 @@ fn typed(object: &RawObject) -> Result<(), AuthorityError> {
             Ok(())
         }
         ObjectKind::IdentityRevocation | ObjectKind::CoreRevocation => Ok(()),
+        ObjectKind::Membership | ObjectKind::Endpoint => {
+            let envelope = boreas_proto::node_directory::Envelope::decode(&object.bytes).map_err(|_| AuthorityError::Object)?;
+            let kind = if object.kind == ObjectKind::Membership { boreas_proto::node_directory::MEMBERSHIP_TYPE } else { boreas_proto::node_directory::ENDPOINT_TYPE };
+            if envelope.kind != kind { return Err(AuthorityError::Object); } Ok(())
+        }
         // Roots/policy updates require the independently pinned, durable
         // bootstrap path; Membership/Endpoint have their separate verifier.
         _ => Err(AuthorityError::Object),
@@ -122,7 +128,16 @@ impl AuthorityService {
             identities,
             failed: false,
             cursor: 0,
+            signed: None,
         })
+    }
+    pub fn with_signed_directory(mut self, trust: super::signed_directory::DirectoryTrust, path: &Path, owner: u32, utc: u64) -> Result<Self, AuthorityError> {
+        let utc = self.status.observe_trusted_utc(utc).map_err(|_| AuthorityError::Status)?;
+        self.signed = Some(super::signed_directory::SignedDirectory::open(self.policy, trust, path, owner, utc)?);
+        Ok(self)
+    }
+    pub fn current_endpoints(&self, epoch: &super::identity::IdentityEpoch, utc: u64, mono: Instant) -> Result<&boreas_pki::node_directory::VerifiedEndpoints, AuthorityError> {
+        self.signed.as_ref().ok_or(AuthorityError::Object)?.current(epoch, &self.status, utc.max(self.status.last_trusted_utc()), mono)
     }
     pub fn identities(&self) -> LiveIdentities {
         self.identities.clone()
@@ -240,6 +255,12 @@ impl AuthorityService {
                     }
                 }
             }
+            for kind in [ObjectKind::Membership, ObjectKind::Endpoint] {
+                for object in objects.iter().filter(|o| o.kind == kind) {
+                    self.signed.as_mut().ok_or(AuthorityError::Object)?.ingest(object, utc)?;
+                    accepted += 1;
+                }
+            }
             Ok(accepted)
         })();
         if !self.failed {
@@ -288,6 +309,7 @@ impl AuthorityService {
                 bytes: raw.to_vec(),
             }));
         }
+        if let Some(signed) = &self.signed { candidates.extend(signed.originals()); }
         for record in self.directory.snapshot().active {
             let kind = match record.kind {
                 DirectoryObjectKind::NodeIdentity => ObjectKind::Identity,

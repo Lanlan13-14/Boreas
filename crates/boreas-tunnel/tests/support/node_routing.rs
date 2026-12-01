@@ -1085,12 +1085,18 @@ fn root_membership_and_scoped_endpoints_require_real_dual_signatures_and_exact_i
     use std::os::unix::fs::MetadataExt;
     let trust=||DirectoryTrust{pin:pin.clone(),grants:vec![grant.clone()]};let path=f._temp.0.join("signed-core-directory");let uid=fs::metadata(&f._temp.0).unwrap().uid();
     let mut current=SignedDirectory::open(f.policy,trust(),&path,uid,now).unwrap();
-    current.ingest(&RawObject{kind:ObjectKind::Membership,bytes:root_signed},now).unwrap();
-    current.ingest(&RawObject{kind:ObjectKind::Endpoint,bytes:signed},now).unwrap();
+    current.ingest(&RawObject{kind:ObjectKind::Membership,bytes:root_signed.clone()},now).unwrap();
+    current.ingest(&RawObject{kind:ObjectKind::Endpoint,bytes:signed.clone()},now).unwrap();
     let mut status=f.status(1);let live=LiveIdentities::default();live.publish(&mut directory,&mut status,f.policy,now,Instant::now()).unwrap();let epoch=live.capture(id.peer_identity()).unwrap();
     assert_eq!(current.current(&epoch,&status,now,Instant::now()).unwrap().body(),&endpoints);drop(current);
     let mut current=SignedDirectory::open(f.policy,trust(),&path,uid,now).unwrap();assert_eq!(current.originals().len(),2);
     assert!(current.current(&epoch,&status,endpoints.expires,Instant::now()).is_err());
     let mut fork=endpoints.clone();fork.locators[0].capacity=2000;assert!(current.ingest(&RawObject{kind:ObjectKind::Endpoint,bytes:pack(&fork)},now).is_err());drop(current);
     assert!(SignedDirectory::open(f.policy,trust(),&path,uid,now).is_err());
+    use boreas_tunnel::node_runtime::authority::AuthorityService;
+    let managed=f._temp.0.join("managed-directory");let management=mesh_trust(&f.roots,&f.policy,now).unwrap().0;
+    let mut authority=AuthorityService::open(f.policy,management,f.named_status(1,"managed-status"),&f._temp.0.join("managed-objects"),uid,now,Instant::now()).unwrap().with_signed_directory(trust(),&managed,uid,now).unwrap();
+    authority.ingest(&[RawObject{kind:ObjectKind::Identity,bytes:f.node(1).identity.clone()},RawObject{kind:ObjectKind::Endpoint,bytes:signed.clone()},RawObject{kind:ObjectKind::Membership,bytes:root_signed.clone()}],now,Instant::now()).unwrap();
+    let managed_epoch=authority.identities().capture(id.peer_identity()).unwrap();assert_eq!(authority.current_endpoints(&managed_epoch,now,Instant::now()).unwrap().body(),&endpoints);
+    let exported=authority.next_page(now).unwrap();assert!(exported.contains(&RawObject{kind:ObjectKind::Membership,bytes:root_signed}));assert!(exported.contains(&RawObject{kind:ObjectKind::Endpoint,bytes:signed}));
 }
