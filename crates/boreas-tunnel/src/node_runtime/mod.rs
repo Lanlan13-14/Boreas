@@ -8,6 +8,7 @@
 pub mod attachment;
 pub mod authority;
 pub mod bootstrap;
+pub mod business;
 mod catalog;
 pub mod control;
 pub mod control_owner;
