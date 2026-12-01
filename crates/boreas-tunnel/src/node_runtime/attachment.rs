@@ -2,6 +2,8 @@
 //! No TOML role or numeric slot is an attachment. A new lease becomes visible
 //! only after BOTH exact signatures pass durable AuthorityService ingestion.
 pub mod prelude;
+mod runtime;
+pub use runtime::{AttachmentRuntime,AttachmentTarget};
 use super::{authority::AuthorityService,control,control_wire::{ObjectKind,Operation,RawObject},identity::IdentityEpoch,ingress::IngressHandler};
 use crate::{PeerIdentity,TunnelError,session::EstablishedSession,directory::{DirectoryKey,DirectoryObjectKind}};
 use boreas_pki::{attachment_signer::{AttachmentAuthorization,AttachmentProposal,CoreAttachmentSigner,EdgeAttachmentSigner},root_authorization::VerifiedIssuerAuthorization};
