@@ -1,0 +1,13 @@
+# Thin Edge: no uplink, Core graph, self-asserted role or inbound listener.
+# Install as 0600; directories and signed materials are provisioned separately.
+version = 3
+materials = "/etc/boreas/materials"
+state-dir = "/var/lib/boreas/node"
+bootstrap = ["direct://192.0.2.10:7443", "wss://bootstrap.example.net/boreas"]
+# Separate unauthenticated PUBLIC trust/status retrieval only; not business.
+recovery = ["direct://192.0.2.10:7444"]
+selection = "nearest-healthy"
+
+[tun]
+name = "boreas0"
+mtu = 1360

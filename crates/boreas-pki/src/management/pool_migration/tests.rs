@@ -78,7 +78,7 @@ impl Fixture {
                 roles,
                 home_cores: homes,
             },
-            not_before: 120,
+            not_before: 100,
             expires: 600,
             chain_depth: root_authorization::MAX_CHAIN_DEPTH,
             may_delegate: false,

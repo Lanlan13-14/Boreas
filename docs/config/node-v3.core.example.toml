@@ -1,0 +1,28 @@
+# Core: explicit listener transport + endpoint candidates, never TOML authority.
+version = 3
+materials = "/etc/boreas/materials"
+state-dir = "/var/lib/boreas/node"
+bootstrap = ["direct://192.0.2.11:7443", "wss://directory.example.net/boreas"]
+selection = "nearest-healthy"
+
+[tun]
+name = "boreas0"
+mtu = 1360
+
+[[listen]]
+address = "0.0.0.0:7443"
+transport = "direct"
+kind = "control"
+advertise = ["direct://192.0.2.10:7443"]
+
+# For a provisioned CDN TLS origin only. Its outer.pem + outer.key live in
+# materials; those files NEVER enable TLS for the Direct listener above.
+# [[listen]]
+# address = "0.0.0.0:8443"
+# transport = "cdn-wss"
+# kind = "control"
+# advertise = ["wss://core-1.example.net/boreas"]
+
+[[neighbors]]
+identity = "/etc/boreas/pins/core-2.signed"
+endpoints = ["direct://192.0.2.11:7443", "wss://core-2.example.net/boreas"]

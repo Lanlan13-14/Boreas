@@ -1,4 +1,5 @@
 use super::*;
+use boreas_supervisor::ready_client::{DAEMON_STATE_SCHEMA, NODE_STATE_SCHEMA};
 use openssl::pkey::{Id, KeyType, PKey, Private};
 use openssl::sign::Signer;
 
@@ -111,6 +112,12 @@ fn requires_both_signatures_exact_bytes_and_local_root() {
 #[test]
 fn enforces_freshness_floor_native_target_and_schema() {
     let fixture = Fixture::new(1);
+    let v3_manifest = MANIFEST.replace(DAEMON_STATE_SCHEMA, NODE_STATE_SCHEMA);
+    let receipt = fixture
+        .check(fixture.bodies(&v3_manifest), fixture.trust(7), ARCH, ISSUED)
+        .expect("v3 state schema is a supported release contract");
+    assert_eq!(receipt.sequence, 7);
+
     for (arch, now, floor, error) in [
         (ARCH, ISSUED - 1, 1, Error::Clock),
         (ARCH, EXPIRES, 1, Error::Policy),

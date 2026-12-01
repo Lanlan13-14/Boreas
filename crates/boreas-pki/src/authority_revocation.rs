@@ -155,6 +155,14 @@ impl AuthorityRevocationTrust {
         self.issuers.len()
     }
 
+    pub(crate) fn has_network_root(&self, root: [u8; 32]) -> bool {
+        self.root == Some(root)
+            && self.issuers.values().any(|issuer| {
+                issuer.record.authority == Authority::NetworkRoot
+                    && issuer.record.issuer_key_id == root
+            })
+    }
+
     pub(crate) fn is_bound_to(&self, root: [u8; 32]) -> bool {
         self.root.is_none_or(|pinned| pinned == root)
     }

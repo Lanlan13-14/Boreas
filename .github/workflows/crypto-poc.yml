@@ -16,11 +16,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:
-      OPENSSL_COMMIT: a7e57082ccb27330a42f5f116a4e125b13bdcfef
-      OPENSSL_SHA256: 21a34f1e90d7accefefb9ad23b0e15a83a7d5504ffb53142f9193ecb44364340
+
+      OPENSSL_SHA256: cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62
       OPENSSL_VERSION_TRIPLE: 4.1.1
-      OPENSSL_PRERELEASE: dev
-      OPENSSL_VERSION: 4.1.1-dev
+      OPENSSL_PRERELEASE: ''
+      OPENSSL_VERSION: 4.1.1
       OPENSSL_PREFIX: ${{ github.workspace }}/.poc-openssl
       ARTIFACT_DIR: ${{ github.workspace }}/crypto-poc-artifacts
     steps:
@@ -79,12 +79,12 @@ jobs:
           # and retain the full TAP output including any explicit skips.
           mkdir -p upstream-security-evidence
           git rev-parse HEAD > upstream-security-evidence/boreas-sha.txt
-          printf '%s\n' "$OPENSSL_COMMIT" "$OPENSSL_SHA256" > upstream-security-evidence/openssl-pin.txt
+          printf '%s\n' "${OPENSSL_VERSION}" "$OPENSSL_SHA256" > upstream-security-evidence/openssl-pin.txt
           bash tools/dependencies/fetch-openssl.sh openssl-upstream-tests
           cd openssl-upstream-tests
           ./Configure linux-x86_64 no-shared enable-tests > ../upstream-security-evidence/configure.log 2>&1
           make -j2 > ../upstream-security-evidence/build.log 2>&1
-          make test TESTS='test_dane test_verify test_verify_extra test_quic_stream test_quic_radix test_pem_reading test_pem_read_depr test_cms' HARNESS_VERBOSE=yes 2>&1 | tee ../upstream-security-evidence/regressions.log
+          make test TESTS='test_dane test_verify test_verify_extra test_quic_stream test_quic_radix test_pem_reading test_pem_read_depr test_cms test_ech test_asn1_decode test_asn1_encode test_asn1_string test_evp test_sslapi' HARNESS_VERBOSE=yes 2>&1 | tee ../upstream-security-evidence/regressions.log
           printf 'UPSTREAM_REGRESSIONS=PASSED\n' > ../upstream-security-evidence/result.txt
       - name: Preserve upstream regression evidence
         if: always()

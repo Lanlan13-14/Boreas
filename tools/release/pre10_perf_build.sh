@@ -8,9 +8,11 @@ OUT="${1:?usage: pre10_perf_build.sh OUTPUT_DIR}"
 mkdir -p "$OUT"
 OUT="$(realpath "$OUT")"
 # Read the canonical dependency review, never introduce a second source pin.
-readarray -t PIN < <(python3 -c 'import json; x=json.load(open("tools/dependencies/openssl-review.json"))["fixed_commit"]; print(x["sha"]); print(x["archive_sha256"]); print(x["version"])')
+readarray -t PIN < <(python3 -c 'import json; r=json.load(open("tools/dependencies/openssl-review.json")); x=r.get("fixed_commit"); print(x["sha"] if x else ""); print(x["archive_sha256"] if x else r["configuration_review"]["release_sha256"]); print(x["version"] if x else r["version"])')
 export OPENSSL_COMMIT="${PIN[0]}" OPENSSL_SHA256="${PIN[1]}"
-export OPENSSL_VERSION="${PIN[2]}" OPENSSL_VERSION_TRIPLE="${PIN[2]%-dev}" OPENSSL_PRERELEASE=dev
+export OPENSSL_VERSION="${PIN[2]}" OPENSSL_VERSION_TRIPLE="${PIN[2]%-dev}"
+export OPENSSL_PRERELEASE=""
+if [[ $OPENSSL_VERSION == *-dev ]]; then export OPENSSL_PRERELEASE=dev; fi
 export OPENSSL_PREFIX="$OUT/openssl" OPENSSL_CONF="$OUT/openssl/ssl/openssl.cnf"
 export OPENSSL_DIR="$OPENSSL_PREFIX" OPENSSL_STATIC=1 OPENSSL_NO_VENDOR=1
 bash tools/dependencies/fetch-openssl.sh "$OUT/openssl-src"

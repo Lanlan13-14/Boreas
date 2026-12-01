@@ -1185,13 +1185,16 @@ impl<'a> E2eCircuit<'a> {
         self.info.circuit_id
     }
 
+    /// Authenticated EOF followed by CircuitClose on a dedicated v3 hop.
+    /// This consumes the hop's single circuit; do not reuse it afterwards.
     #[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
-    pub(crate) fn finish_dedicated(&mut self) -> Result<(), TunnelError> {
+    pub fn finish_dedicated(&mut self) -> Result<(), TunnelError> {
         self.stream.finish_dedicated()
     }
 
+    /// Require authenticated EOF and the matching dedicated CircuitClose.
     #[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
-    pub(crate) fn wait_dedicated_close(&mut self) -> Result<(), TunnelError> {
+    pub fn wait_dedicated_close(&mut self) -> Result<(), TunnelError> {
         self.stream.wait_dedicated_close()
     }
 

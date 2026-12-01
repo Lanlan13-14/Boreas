@@ -6,7 +6,7 @@
 
 use std::{fs, io, path::Path};
 
-pub use crate::ready_client::DAEMON_STATE_SCHEMA;
+pub use crate::ready_client::{DAEMON_STATE_SCHEMA, NODE_STATE_SCHEMA};
 
 pub(crate) const WATERMARK: &str = "verified-release.state";
 
@@ -163,10 +163,13 @@ mod linux {
         if candidate.arch() != arch || inspect_elf(binary)?.machine != machine {
             return Err(io::Error::other("verified artifact must be a native static ELF").into());
         }
-        if candidate.manifest().manifest().min_compatible_state() != DAEMON_STATE_SCHEMA {
-            return Err(
-                io::Error::other("manifest must support the current daemon state schema").into(),
-            );
+        if !crate::ready_client::supported_state_schema(
+            candidate.manifest().manifest().min_compatible_state(),
+        ) {
+            return Err(io::Error::other(
+                "manifest must support a known daemon or unified node state schema",
+            )
+            .into());
         }
         let version = format!(
             "release-{}-{}",
@@ -175,7 +178,9 @@ mod linux {
         );
         let manifest_hash = sha256(candidate.manifest().raw_bytes());
         if expected_manifest.is_some_and(|expected| expected != manifest_hash.as_str()) {
-            return Err(io::Error::other("manifest SHA-256 does not match operator approval").into());
+            return Err(
+                io::Error::other("manifest SHA-256 does not match operator approval").into(),
+            );
         }
         Ok(Admission {
             version,
@@ -203,12 +208,16 @@ mod linux {
                 .transpose()?
                 .is_some_and(|n| n > highest || (n == highest && active.as_ref() != Some(previous)))
             {
-                return Err(io::Error::other("active release disagrees with the release watermark").into());
+                return Err(io::Error::other(
+                    "active release disagrees with the release watermark",
+                )
+                .into());
             }
             if seq < highest {
                 return Err(io::Error::other("release sequence rollback").into());
             }
-            if seq == highest && (version != previous || &input.manifest_hash != previous_manifest) {
+            if seq == highest && (version != previous || &input.manifest_hash != previous_manifest)
+            {
                 return Err(io::Error::other(
                     "signed manifest equivocation at the same release sequence",
                 )

@@ -291,6 +291,7 @@ pub struct VerifiedNodeIdentity {
     not_before: u64,
     expires: u64,
     public_key_spki: Vec<u8>,
+    object_hash: [u8; 32],
 }
 
 impl VerifiedNodeIdentity {
@@ -304,7 +305,9 @@ impl VerifiedNodeIdentity {
         }
         let overlay = boreas_pki::OverlayPrefix::new(policy.overlay_base(), 16)
             .map_err(|_| TunnelError::Unsupported("non-private runtime network prefix"))?;
-        Self::from_validated_body(body, Some(*policy), overlay)
+        let mut identity = Self::from_validated_body(body, Some(*policy), overlay)?;
+        identity.object_hash = object.object_id();
+        Ok(identity)
     }
 
     /// Explicitly unbound compatibility path for hop-only diagnostics. The
@@ -313,7 +316,9 @@ impl VerifiedNodeIdentity {
         object: &VerifiedObject,
     ) -> Result<Self, TunnelError> {
         let body = verified_node_body(object, None)?;
-        Self::from_validated_body(body, None, boreas_pki::OverlayPrefix::DEFAULT)
+        let mut identity = Self::from_validated_body(body, None, boreas_pki::OverlayPrefix::DEFAULT)?;
+        identity.object_hash = object.object_id();
+        Ok(identity)
     }
 
     fn from_validated_body(
@@ -373,6 +378,7 @@ impl VerifiedNodeIdentity {
             not_before: body.not_before,
             expires: body.expires,
             public_key_spki: ml_dsa_spki(oid, &body.identity_pub_mldsa),
+            object_hash: [0; 32],
         })
     }
 
@@ -387,6 +393,9 @@ impl VerifiedNodeIdentity {
     pub fn identity_generation(&self) -> u64 {
         self.identity_generation
     }
+
+    /// SHA-256 of the exact verified NodeIdentity TBS, not merely its SPKI.
+    pub fn object_hash(&self) -> [u8; 32] { self.object_hash }
 
     pub fn role(&self) -> NodeRole {
         self.role

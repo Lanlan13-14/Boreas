@@ -18,9 +18,9 @@ def digest(path):
 dump(output / "manifest.json", {
     "source_sha": run("git", "rev-parse", "HEAD"),
     "binary_sha256": digest(output / "boreas"),
-    "openssl_commit": review["fixed_commit"]["sha"],
-    "openssl_archive_sha256": review["fixed_commit"]["archive_sha256"],
-    "openssl_version": review["fixed_commit"]["version"],
+    "openssl_commit": review.get("fixed_commit", {}).get("sha", "openssl-" + review["version"]),
+    "openssl_archive_sha256": review.get("fixed_commit", {}).get("archive_sha256", review["configuration_review"]["release_sha256"]),
+    "openssl_version": review.get("fixed_commit", {}).get("version", review["version"]),
     "openssl_options": review["configuration_review"]["required_options"],
     "openssl_verified": True, "crypto_features": "openssl-inner-tls", "cargo_locked": True,
     "evidence_sha256": {name: digest(output / name)

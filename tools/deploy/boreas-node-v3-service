@@ -1,0 +1,18 @@
+#!/bin/sh
+# Installed with the independently trusted supervisor, not from a candidate.
+set -eu
+umask 077
+PATH=/usr/bin:/bin
+export PATH
+unset OPENSSL_CONF OPENSSL_MODULES OPENSSL_ENGINES
+fail() { printf 'boreas-node-v3-service: %s\n' "$*" >&2; exit 78; }
+uid=$(id -u)
+[ "$uid" -ne 0 ] || fail 'refusing UID 0'
+[ "$uid" = "$(id -u boreas)" ] || fail 'requires the dedicated boreas user'
+min=${BOREAS_MIN_RUN_SEQUENCE:-1}
+case "$min" in ''|0*|*[!0-9]*) fail 'invalid BOREAS_MIN_RUN_SEQUENCE';; esac
+exec /usr/local/libexec/boreas/boreas-supervisor supervise \
+  --store /var/lib/boreas/releases --writable-state /var/lib/boreas/state \
+  --require-verified --min-run-sequence "$min" \
+  --ready-expected-schema boreas-node-state-v3 --ready-require-tun yes -- \
+  '{version}/boreas' node run --config /etc/boreas/node.toml
