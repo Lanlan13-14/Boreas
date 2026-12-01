@@ -5,7 +5,7 @@ pub mod prelude;
 use super::{authority::AuthorityService,control,control_wire::{ObjectKind,Operation,RawObject},identity::IdentityEpoch,ingress::IngressHandler};
 use crate::{PeerIdentity,TunnelError,session::EstablishedSession,directory::{DirectoryKey,DirectoryObjectKind}};
 use boreas_pki::{attachment_signer::{AttachmentAuthorization,AttachmentProposal,CoreAttachmentSigner,EdgeAttachmentSigner},root_authorization::VerifiedIssuerAuthorization};
-use boreas_proto::{messages::SignedObject,objects::{self,ObjectBody}};
+use boreas_proto::objects::ObjectBody;
 use std::{net::TcpStream,sync::{Arc,Mutex},time::{Duration,Instant,SystemTime,UNIX_EPOCH}};
 const EXCHANGE:Duration=Duration::from_secs(5);
 const TTL:u64=60_000_000;
