@@ -152,7 +152,7 @@ impl AuthorityService {
         self.identities.snapshot().into_iter().filter(|epoch| {
             let id=epoch.identity();
             if !epoch.is_current() || utc<id.not_before() || utc>=id.expires() { return false; }
-            if id.role()==boreas_crypto::NodeRole::Edge { return true; }
+            if id.role()==boreas_crypto::NodeRole::Edge { return self.membership(utc).is_ok(); }
             id.role()==boreas_crypto::NodeRole::Core && self.membership(utc).is_ok_and(|m|
                 u8::try_from((id.node_id()>>8)+1).is_ok_and(|core|m.permits(core,id.identity_generation(),id.object_hash())))
         }).map(|epoch|epoch.identity().clone()).collect()
