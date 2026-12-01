@@ -173,3 +173,17 @@ fn publication(config:&NodeConfig,roots:&RootsBundle,policy:VerifiedNetworkConte
   output=output.with_status(signer);
  }Ok(output)
 }
+
+#[cfg(test)]mod material_tests{
+ use super::*;use std::os::unix::fs::PermissionsExt;
+ struct Temp(std::path::PathBuf);impl Drop for Temp{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+ fn temp()->Temp{let path=std::env::temp_dir().join(format!("boreas-v3-material-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));fs::create_dir(&path).unwrap();fs::set_permissions(&path,fs::Permissions::from_mode(0o700)).unwrap();Temp(path)}
+ #[test]fn material_opens_are_bounded_private_single_link_and_no_follow(){
+  let base=temp();let key=base.0.join("identity.key");fs::write(&key,b"private-test-bytes").unwrap();fs::set_permissions(&key,fs::Permissions::from_mode(0o600)).unwrap();assert_eq!(read(&base.0,"identity.key",100).unwrap(),b"private-test-bytes");assert!(read(&base.0,"identity.key",2).is_err());
+  fs::set_permissions(&key,fs::Permissions::from_mode(0o644)).unwrap();assert!(read(&base.0,"identity.key",100).is_err());fs::set_permissions(&key,fs::Permissions::from_mode(0o600)).unwrap();
+  let alias=base.0.join("alias.key");std::os::unix::fs::symlink(&key,&alias).unwrap();assert!(read(&base.0,"alias.key",100).is_err());fs::remove_file(&alias).unwrap();fs::hard_link(&key,&alias).unwrap();assert!(read(&base.0,"identity.key",100).is_err());fs::remove_file(&alias).unwrap();
+  let public=base.0.join("self.signed");fs::write(&public,b"public-original").unwrap();fs::set_permissions(&public,fs::Permissions::from_mode(0o644)).unwrap();read(&base.0,"self.signed",100).unwrap();assert!(read(&base.0,"../self.signed",100).is_err());
+  let real=base.0.join("real");fs::create_dir(&real).unwrap();fs::set_permissions(&real,fs::Permissions::from_mode(0o700)).unwrap();fs::write(real.join("self.signed"),b"test").unwrap();std::os::unix::fs::symlink(&real,base.0.join("redirect")).unwrap();assert!(read(&base.0.join("redirect"),"self.signed",100).is_err());
+  fs::set_permissions(&base.0,fs::Permissions::from_mode(0o777)).unwrap();assert!(read(&base.0,"self.signed",100).is_err());fs::set_permissions(&base.0,fs::Permissions::from_mode(0o700)).unwrap();
+ }
+}
