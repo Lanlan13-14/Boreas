@@ -60,6 +60,7 @@ struct Shared {
     outer: Arc<OuterFactory>,
     e2e: Arc<E2eFactory>,
     mtu: u16,
+    active:Arc<Mutex<BTreeMap<u16,Arc<Guard>>>>,
     revision: Arc<std::sync::atomic::AtomicU64>,
     receive_lanes: Arc<Mutex<super::receive_lanes::ReceiveLanes>>,
 }
@@ -182,7 +183,7 @@ impl BusinessOwner {
         let revision=config.authority.lock().map_err(|_|io::Error::other("authority poisoned"))?.revision();
         Ok(Self {
             shared: Shared {
-                revision,
+                active:Arc::new(Mutex::new(BTreeMap::new())),revision,
                 authority: config.authority, runtime: config.runtime, identities,
                 local: config.local, admission: config.admission, inner: config.inner,
                 outer: config.outer, e2e: config.e2e, mtu: config.mtu,
@@ -321,6 +322,7 @@ impl BusinessOwner {
                 self.counters.accepted = self.counters.accepted.saturating_add(1);
             }
         }
+        self.shared.active.lock().map_err(|_|io::Error::other("active routes poisoned"))?.retain(|_,g|g.current());
         if self.tasks.len() < self.maximum { progress |= self.schedule(now)?; }
         Ok(progress)
     }
@@ -347,6 +349,7 @@ impl BusinessOwner {
         candidates.extend(self.receive_targets.values().cloned().map(|target| (true, target)));
         for (receive_lane, target) in candidates {
             if self.tasks.len() >= self.maximum || self.tasks.iter().any(|task| task.destination == Some(target.peer.node_id ^ if receive_lane {0x8000}else{0})) { continue; }
+            if !receive_lane&&self.shared.active.lock().map_err(|_|io::Error::other("active routes poisoned"))?.get(&target.peer.node_id).is_some_and(|g|g.current()){continue;}
             if !receive_lane&&self.shared.local.node_id>target.peer.node_id{continue;}
             if self.retry.get(&(target.peer.node_id ^ if receive_lane{0x8000}else{0})).is_some_and(|until| Instant::now() < *until) { continue; }
             let permit = match self.shared.authority.lock().map_err(|_| io::Error::other("authority poisoned"))?.business_route(self.shared.local.node_id, target.peer.node_id, utc().map_err(io::Error::other)?, Instant::now()) {
@@ -380,6 +383,7 @@ impl BusinessOwner {
         if self.closed { return Ok(()); }
         self.closed = true;
         self.cancel_all();
+        self.shared.active.lock().map_err(|_|io::Error::other("active routes poisoned"))?.values().for_each(|g|g.cancel());
         self.shared.receive_lanes.lock().map_err(|_|io::Error::other("receive lanes poisoned"))?.clear();
         let mut failed = false;
         for task in self.tasks.drain(..) { if task.join.join().is_err() { failed = true; } }
