@@ -63,7 +63,7 @@ fn start(config:NodeConfig)->Result<(),String>{
  config.validate_role(match local.role(){boreas_crypto::NodeRole::Core=>config::NodeRole::Core,boreas_crypto::NodeRole::Edge=>config::NodeRole::Edge,_=>return Err("unsupported signed node role".into())})?;
  let key=read(&config.materials,"identity.key",32768)?;let identity=PqWgIdentity::from_private_key_pem(&key).map_err(fail)?;
  let key_spki=identity.public_spki();
- let public=openssl::pkey::PKey::public_key_from_der(&key_spki).map_err(fail)?.raw_public_key().map_err(fail)?;
+ let public=openssl::pkey::PKey::public_key_from_der(key_spki).map_err(fail)?.raw_public_key().map_err(fail)?;
  if public!=node.identity_pub_mldsa{return Err("identity.key differs from the verified NodeIdentity".into());}
  let identities=authority.identities();let authority=Arc::new(Mutex::new(authority));
  let limits=Limits{handshakes_global:config.limits.connections,authenticated_global:config.limits.connections,authenticated_per_peer:8,bytes_global:config.limits.buffer_bytes};
@@ -87,7 +87,7 @@ fn start(config:NodeConfig)->Result<(),String>{
  let data=RuntimeOwner::new(tun,local.vip().into(),admission).map_err(fail)?;
  let mut node=NodeOwner::new(data,control.spawn().map_err(fail)?).map_err(fail)?;
  STOP.store(false,Ordering::Release);
- let previous_int=unsafe{libc::signal(libc::SIGINT,stop as libc::sighandler_t)};let previous_term=unsafe{libc::signal(libc::SIGTERM,stop as libc::sighandler_t)};
+ let previous_int=unsafe{libc::signal(libc::SIGINT,stop as *const () as libc::sighandler_t)};let previous_term=unsafe{libc::signal(libc::SIGTERM,stop as *const () as libc::sighandler_t)};
  let result=node.run_until(&STOP);
  unsafe{libc::signal(libc::SIGINT,previous_int);libc::signal(libc::SIGTERM,previous_term);}
  result.map(|_|()).map_err(fail)
