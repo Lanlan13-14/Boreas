@@ -173,3 +173,13 @@ fn no_route_is_live_state_and_drop_cancels_workers() {
     assert!(w.is_closed());
     assert_eq!(w.read_packet(), Err(TunError::QueueClosed));
 }
+
+#[test]
+fn retained_outbound_is_exact_and_epoch_fenced(){
+ let a=admission();let mut d=Dispatcher::new(ip(1),1360).unwrap();let(_,old)=install(&mut d,2,&a);
+ for mark in 0..PACKETS_PER_DIRECTION{d.dispatch(packet(ip(1),ip(2),mark as u8)).unwrap();}
+ let raw=packet(ip(1),ip(2),250);let route=d.route_for_packet(&raw).unwrap();
+ let(error,raw)=d.dispatch_retained(raw).unwrap_err();assert_eq!(error,DispatchError::QueueFull);assert_eq!(raw[20],250);
+ old.read_packet().unwrap();assert!(d.route_current(route));d.dispatch_retained(raw).unwrap();
+ let(_,new)=install(&mut d,2,&a);assert!(!d.route_current(route));assert!(new.read_packet().unwrap().is_none());
+}
