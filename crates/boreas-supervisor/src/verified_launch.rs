@@ -46,23 +46,41 @@ pub fn select_recovered(store: &UpgradeStore) -> Result<Option<Activation>, Stri
 pub fn validate_arguments(argv: &[OsString], schema: &str) -> Result<(), String> {
     let executable = argv.first().is_some_and(|arg| arg == "{version}/boreas");
     let bounded_test = argv.iter().any(|arg| {
-        arg == "--virtual-tun" || arg == "--max-packets" || arg == "--max-seconds"
-            || arg.to_str().is_some_and(|s| ["--virtual-tun=", "--max-packets=", "--max-seconds="].iter().any(|flag| s.starts_with(flag)))
+        arg == "--virtual-tun"
+            || arg == "--max-packets"
+            || arg == "--max-seconds"
+            || arg.to_str().is_some_and(|s| {
+                ["--virtual-tun=", "--max-packets=", "--max-seconds="]
+                    .iter()
+                    .any(|flag| s.starts_with(flag))
+            })
     });
     let legacy = argv.get(1).is_some_and(|arg| arg == "daemon")
-        && argv.get(2).is_some_and(|arg| arg == "serve" || arg == "connect")
+        && argv
+            .get(2)
+            .is_some_and(|arg| arg == "serve" || arg == "connect")
         && schema == verified_stage::DAEMON_STATE_SCHEMA;
     // Strict allowlist for the new owner: no extra commands, flags, aliases,
     // test transport or implicit relative config in a verified service launch.
     let node = argv.len() == 5
-        && argv[1] == "node" && argv[2] == "run" && argv[3] == "--config"
+        && argv[1] == "node"
+        && argv[2] == "run"
+        && argv[3] == "--config"
         && Path::new(&argv[4]).is_absolute()
-        && Path::new(&argv[4]).components().all(|c| matches!(c, std::path::Component::RootDir | std::path::Component::Prefix(_) | std::path::Component::Normal(_)))
+        && Path::new(&argv[4]).components().all(|c| {
+            matches!(
+                c,
+                std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+                    | std::path::Component::Normal(_)
+            )
+        })
         && schema == verified_stage::NODE_STATE_SCHEMA;
     if !executable || bounded_test || (!legacy && !node) {
         return Err(format!(
             "verified launch requires '{{version}}/boreas daemon serve|connect ...' with {} or '{{version}}/boreas node run --config <absolute path>' with {}",
-            verified_stage::DAEMON_STATE_SCHEMA, verified_stage::NODE_STATE_SCHEMA,
+            verified_stage::DAEMON_STATE_SCHEMA,
+            verified_stage::NODE_STATE_SCHEMA,
         ));
     }
     Ok(())
@@ -254,34 +272,119 @@ pub fn protect_child(command: &mut std::process::Command) -> std::io::Result<()>
 #[cfg(test)]
 mod node_launch_tests {
     use super::*;
-    fn args(values: &[&str]) -> Vec<OsString> { values.iter().map(OsString::from).collect() }
+    fn args(values: &[&str]) -> Vec<OsString> {
+        values.iter().map(OsString::from).collect()
+    }
     #[test]
     fn v3_exact_entry_and_schema_keeps_legacy_compatibility() {
-        let node=args(&["{version}/boreas","node","run","--config","/etc/boreas/node.toml"]);
-        validate_arguments(&node,verified_stage::NODE_STATE_SCHEMA).unwrap();
-        assert!(validate_arguments(&node,verified_stage::DAEMON_STATE_SCHEMA).is_err());
-        for command in ["serve","connect"] {
-            let legacy=args(&["{version}/boreas","daemon",command,"--config","/etc/boreas/config.toml"]);
-            validate_arguments(&legacy,verified_stage::DAEMON_STATE_SCHEMA).unwrap();
-            assert!(validate_arguments(&legacy,verified_stage::NODE_STATE_SCHEMA).is_err());
+        let node = args(&[
+            "{version}/boreas",
+            "node",
+            "run",
+            "--config",
+            "/etc/boreas/node.toml",
+        ]);
+        validate_arguments(&node, verified_stage::NODE_STATE_SCHEMA).unwrap();
+        assert!(validate_arguments(&node, verified_stage::DAEMON_STATE_SCHEMA).is_err());
+        for command in ["serve", "connect"] {
+            let legacy = args(&[
+                "{version}/boreas",
+                "daemon",
+                command,
+                "--config",
+                "/etc/boreas/config.toml",
+            ]);
+            validate_arguments(&legacy, verified_stage::DAEMON_STATE_SCHEMA).unwrap();
+            assert!(validate_arguments(&legacy, verified_stage::NODE_STATE_SCHEMA).is_err());
         }
     }
     #[test]
     fn v3_rejects_test_modes_aliases_unknown_flags_and_relative_config() {
         for values in [
-            vec!["{version}/boreas","node","run","--config","relative.toml"],
-            vec!["{version}/boreas","node","run","--config","/etc/../tmp/node.toml"],
-            vec!["/tmp/boreas","node","run","--config","/etc/boreas/node.toml"],
-            vec!["{version}/boreas","node","state","--config","/etc/boreas/node.toml"],
-            vec!["{version}/boreas","node","run","--config","/etc/boreas/node.toml","--virtual-tun"],
-            vec!["{version}/boreas","node","run","--config","/etc/boreas/node.toml","--max-seconds=1"],
-            vec!["{version}/boreas","node","run","--config","/etc/boreas/node.toml","--unknown"],
-            vec!["{version}/boreas","node","run"],
+            vec![
+                "{version}/boreas",
+                "node",
+                "run",
+                "--config",
+                "relative.toml",
+            ],
+            vec![
+                "{version}/boreas",
+                "node",
+                "run",
+                "--config",
+                "/etc/../tmp/node.toml",
+            ],
+            vec![
+                "/tmp/boreas",
+                "node",
+                "run",
+                "--config",
+                "/etc/boreas/node.toml",
+            ],
+            vec![
+                "{version}/boreas",
+                "node",
+                "state",
+                "--config",
+                "/etc/boreas/node.toml",
+            ],
+            vec![
+                "{version}/boreas",
+                "node",
+                "run",
+                "--config",
+                "/etc/boreas/node.toml",
+                "--virtual-tun",
+            ],
+            vec![
+                "{version}/boreas",
+                "node",
+                "run",
+                "--config",
+                "/etc/boreas/node.toml",
+                "--max-seconds=1",
+            ],
+            vec![
+                "{version}/boreas",
+                "node",
+                "run",
+                "--config",
+                "/etc/boreas/node.toml",
+                "--unknown",
+            ],
+            vec!["{version}/boreas", "node", "run"],
             vec![],
-        ] { assert!(validate_arguments(&args(&values),verified_stage::NODE_STATE_SCHEMA).is_err()); }
-        for flag in ["--virtual-tun", "--max-packets", "--max-seconds", "--max-packets=3", "--max-seconds=5"] {
-            assert!(validate_arguments(&args(&["{version}/boreas","daemon","serve",flag]),verified_stage::DAEMON_STATE_SCHEMA).is_err());
+        ] {
+            assert!(validate_arguments(&args(&values), verified_stage::NODE_STATE_SCHEMA).is_err());
         }
-        assert!(validate_arguments(&args(&["{version}/boreas","node","run","--config","/etc/boreas/node.toml"]),"boreas-node-state-v4").is_err());
+        for flag in [
+            "--virtual-tun",
+            "--max-packets",
+            "--max-seconds",
+            "--max-packets=3",
+            "--max-seconds=5",
+        ] {
+            assert!(
+                validate_arguments(
+                    &args(&["{version}/boreas", "daemon", "serve", flag]),
+                    verified_stage::DAEMON_STATE_SCHEMA
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            validate_arguments(
+                &args(&[
+                    "{version}/boreas",
+                    "node",
+                    "run",
+                    "--config",
+                    "/etc/boreas/node.toml"
+                ]),
+                "boreas-node-state-v4"
+            )
+            .is_err()
+        );
     }
 }
