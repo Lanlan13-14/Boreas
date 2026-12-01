@@ -27,7 +27,7 @@ impl AttachmentRuntime{
   for epoch in a.identities().snapshot(){
    let peer=epoch.identity().peer_identity();if peer.role!=boreas_crypto::NodeRole::Core{continue;}
    let Ok(endpoints)=a.current_endpoints(&epoch,now,Instant::now())else{continue;};
-   let Some(grant)=grants.iter().find(|g|g.authority()==(boreas_pki::Authority::CoreOperationalKey{core_id:((peer.node_id>>8)+1)as u8})&&g.issuer_record().issuer_key_id==endpoints.body().issuer&&g.issuer_record().issuer_generation==endpoints.body().issuer_generation)else{continue;};
+   let Some(grant)=grants.iter().find(|g|g.issuer_record().authority==(boreas_pki::Authority::CoreOperationalKey{core_id:((peer.node_id>>8)+1)as u8})&&g.issuer_record().issuer_key_id==endpoints.body().issuer&&g.issuer_record().issuer_generation==endpoints.body().issuer_generation)else{continue;};
    let locators=&endpoints.body().locators;
    let Some(url)=locators.iter().find(|l|l.service==boreas_proto::node_directory::Service::Attachment).map(|l|l.url.clone())else{continue;};
    let Some(prelude)=locators.iter().find(|l|l.service==boreas_proto::node_directory::Service::IdentityPrelude).map(|l|l.url.clone())else{continue;};
