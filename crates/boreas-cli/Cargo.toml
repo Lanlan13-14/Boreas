@@ -20,7 +20,6 @@ openssl-inner-tls = [
     "dep:boreas-supervisor",
     "boreas-supervisor/openssl-backend",
     "dep:boreas-tun",
-    "dep:boreas-tunnel",
     "boreas-crypto/openssl-backend",
     "boreas-pki/openssl-backend",
     "boreas-tunnel/openssl-inner-tls",
@@ -34,7 +33,9 @@ boreas-crypto = { path = "../boreas-crypto", optional = true }
 boreas-pki = { path = "../boreas-pki" }
 boreas-proto = { path = "../boreas-proto", optional = true }
 boreas-tun = { path = "../boreas-tun", optional = true }
-boreas-tunnel = { path = "../boreas-tunnel", optional = true }
+# Static v3 endpoint validation shares the backend-free URL parser. This does
+# not enable crypto/network runtime in the default package.
+boreas-tunnel = { path = "../boreas-tunnel" }
 # This optional normal dependency also serves real backend test fixtures.
 # Dev-dependencies cannot be optional; the feature is the only activation point.
 openssl = { version = "=0.10.82", optional = true }
