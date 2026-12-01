@@ -308,11 +308,14 @@ impl CurrentGraph {
             .usable_attachment_lease(status, &subject, &slot(target)?, utc, mono)
             .map_err(|_| RouteError::Status)?
             .ok_or(RouteError::Pending)?;
+        let signed=boreas_proto::messages::SignedObject::decode(&record.payload).map_err(|_|RouteError::Identity)?;
+        let lease=boreas_proto::objects::decode_tbs(&signed.raw_tbs).map_err(|_|RouteError::Identity)?;
+        let(circuit_epoch,_)=boreas_proto::objects::attachment_circuit_epoch(&lease).map_err(|_|RouteError::Identity)?;
         Ok((
             EndpointEpoch {
                 identity,
                 identity_hash,
-                attachment: Some(record.version),
+                attachment: Some(VersionKey::AttachmentLease{identity_generation:subject.identity_generation(),attach_generation:circuit_epoch}),
             },
             core,
         ))

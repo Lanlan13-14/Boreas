@@ -73,14 +73,19 @@ impl AttachmentEpoch {
         if identity_generation != edge.identity_generation {
             return Err(LaneError::Authorization);
         }
+        let envelope=boreas_proto::messages::SignedObject::decode(&lease.payload).map_err(|_|LaneError::Authorization)?;
+        let object=boreas_proto::objects::decode_tbs(&envelope.raw_tbs).map_err(|_|LaneError::Authorization)?;
+        let(epoch,started)=boreas_proto::objects::attachment_circuit_epoch(&object).map_err(|_|LaneError::Authorization)?;
+        if epoch>attach_generation{return Err(LaneError::Authorization);}
+        let mut binding=epoch.to_be_bytes().to_vec();binding.extend_from_slice(&started.to_be_bytes());binding.extend_from_slice(&identity_generation.to_be_bytes());binding.extend_from_slice(&core.node_id.to_be_bytes());
         Ok(Self {
             net_id: edge.net_id,
             node: edge.node_id,
             identity_generation,
             core: core.node_id,
             core_identity_generation: core.identity_generation,
-            attachment_generation: attach_generation,
-            hash: lease.content_hash,
+            attachment_generation: epoch,
+            hash: openssl::sha::sha256(&binding),
         })
     }
     pub fn node_id(&self) -> u16 {

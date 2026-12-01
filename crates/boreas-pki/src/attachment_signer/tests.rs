@@ -80,3 +80,12 @@ fn core_owner_clock_rollback_latches_even_across_other_edge_slots(){
  let f=Fixture::new();let mut edge=f.edge();let mut core=f.core(0);let auth=f.auth(0,NOW).unwrap();let proposal=edge.propose(&auth,NOW,10_000_000).unwrap();core.cosign(&proposal,&auth,NOW+5).unwrap();assert!(core.cosign(&proposal,&auth,NOW+4).is_err());drop(core);
  let state=f.path.join("core-state-0");assert!(CoreAttachmentSigner::open(f.grants[0].clone(),f.core_keys[0].0.clone(),f.core_keys[0].1.clone(),&state,f.uid,f.policy).is_err());
 }
+
+#[test]
+fn healthy_renewal_preserves_circuit_epoch_but_recovery_gap_and_migration_do_not(){
+ let f=Fixture::new();let mut edge=f.edge();let mut a=f.core(0);let auth=f.auth(0,NOW).unwrap();let p=edge.propose(&auth,NOW,30_000_000).unwrap();a.cosign(&p,&auth,NOW).unwrap();assert_eq!(objects::attachment_circuit_epoch(&p.object().unwrap()).unwrap(),(1,NOW));
+ let later=NOW+10_000_000;let auth=f.auth(0,later).unwrap();let p=edge.propose_renewing(&auth,later,30_000_000,true).unwrap();a.cosign(&p,&auth,later).unwrap();assert_eq!(p.object().unwrap().seq,2);assert_eq!(objects::attachment_circuit_epoch(&p.object().unwrap()).unwrap(),(1,NOW));
+ let gap=NOW+41_000_000;let auth=f.auth(0,gap).unwrap();let p=edge.propose_renewing(&auth,gap,30_000_000,true).unwrap();a.cosign(&p,&auth,gap).unwrap();assert_eq!(objects::attachment_circuit_epoch(&p.object().unwrap()).unwrap(),(3,gap));
+ let auth=f.auth(1,gap+1).unwrap();let p=edge.propose_renewing(&auth,gap+1,30_000_000,true).unwrap();f.core(1).cosign(&p,&auth,gap+1).unwrap();assert_eq!(objects::attachment_circuit_epoch(&p.object().unwrap()).unwrap(),(4,gap+1));
+ drop(edge);let mut edge=f.edge();let auth=f.auth(1,gap+2).unwrap();let p=edge.propose(&auth,gap+2,30_000_000).unwrap();assert_eq!(objects::attachment_circuit_epoch(&p.object().unwrap()).unwrap(),(5,gap+2));
+}

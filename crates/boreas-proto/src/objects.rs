@@ -6,6 +6,16 @@ pub const MAX_NEIGHBORS: usize = 15;
 pub const MAX_EXTENSIONS: usize = 32;
 pub const MAX_EXTENSION_VALUE: usize = 2048;
 pub const SIGNATURE_DOMAIN: &[u8] = b"BOREAS-MGMT-OBJECT\0";
+/// Dual-signed stable circuit epoch, independent of renewable lease sequence.
+/// Eight-byte epoch plus its eight-byte start time; legacy leases use seq.
+pub const ATTACHMENT_CIRCUIT_EPOCH_EXTENSION:u64=0x4252_4145;
+pub fn attachment_circuit_epoch(object:&ManagementObject)->Result<(u64,u64),Error>{
+ if !matches!(object.body,ObjectBody::AttachmentLease(_)){return Err(Error::InvalidField("attachment circuit epoch"));}
+ let Some(ext)=object.extensions.iter().find(|e|e.id==ATTACHMENT_CIRCUIT_EPOCH_EXTENSION)else{return Ok((object.seq,object.issued_at));};
+ if !ext.critical||ext.value.len()!=16{return Err(Error::InvalidField("attachment circuit epoch"));}
+ let epoch=u64::from_be_bytes(ext.value[..8].try_into().map_err(|_|Error::InvalidField("attachment circuit epoch"))?);let started=u64::from_be_bytes(ext.value[8..].try_into().map_err(|_|Error::InvalidField("attachment circuit epoch"))?);
+ if epoch==0||epoch>object.seq||started>object.issued_at{return Err(Error::InvalidField("attachment circuit epoch"));}Ok((epoch,started))
+}
 const SCHEMA_VERSION: u64 = 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -609,7 +619,9 @@ fn parse_body(ty: ObjectType, v: &V) -> Result<ObjectBody, Error> {
 pub const OFFLINE_IPV4_POOL_MIGRATION_EXTENSION: u64 = 0x4252_504d;
 
 fn check_extension(extension: &Extension, overlay_base: [u8; 4]) -> Result<(), Error> {
-    if extension.id == OFFLINE_IPV4_POOL_MIGRATION_EXTENSION
+    if extension.id==ATTACHMENT_CIRCUIT_EPOCH_EXTENSION {
+        if !extension.critical||extension.value.len()!=16{return Err(Error::InvalidField("attachment circuit epoch"));}
+    } else if extension.id == OFFLINE_IPV4_POOL_MIGRATION_EXTENSION
         && overlay_base != DEFAULT_IDENTITY_OVERLAY
     {
         if !extension.critical || extension.value.len() != 64 {
@@ -715,6 +727,7 @@ fn validate_context(x: &ManagementObject, overlay_base: [u8; 4]) -> Result<(), E
             }
         }
         ObjectBody::AttachmentLease(body) => {
+            attachment_circuit_epoch(x)?;
             if !valid_node_id(body.node_id)
                 || x.subject_identity != SubjectIdentity::Node(body.node_id)
                 || x.seq != body.attach_generation

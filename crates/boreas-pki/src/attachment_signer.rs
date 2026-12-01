@@ -84,7 +84,9 @@ impl AttachmentProposal{
  fn validate(&self,auth:&AttachmentAuthorization<'_>,utc:u64,mono:Instant)->Result<ManagementObject>{
   let until=auth.check(utc,mono)?;let object=self.object()?;let(edge,core)=auth.nodes()?;let record=auth.grant.issuer_record();
   let ObjectBody::AttachmentLease(lease)=&object.body else{return Err(Error::Encoding);};
-  if object.net_id!=auth.policy.net_id()||object.issuer_key_id!=record.issuer_key_id||object.issuer_generation!=record.issuer_generation||object.subject_identity!=SubjectIdentity::Node(edge.node_id)||lease.node_id!=edge.node_id||lease.identity_generation!=edge.identity_generation||lease.target_core_id!=core.home_core_id||object.seq!=lease.attach_generation||object.seq==0||object.issued_at!=lease.not_before||object.expires!=lease.expires||utc<object.issued_at||utc>=object.expires||object.expires>until||object.expires.saturating_sub(object.issued_at)>MAX_TTL||!object.extensions.is_empty(){return Err(Error::Authorization);}
+  let supported_extensions=object.extensions.is_empty()||matches!(object.extensions.as_slice(),[e] if e.id==objects::ATTACHMENT_CIRCUIT_EPOCH_EXTENSION&&e.critical&&e.value.len()==16);
+  objects::attachment_circuit_epoch(&object).map_err(|_|Error::Authorization)?;
+  if object.net_id!=auth.policy.net_id()||object.issuer_key_id!=record.issuer_key_id||object.issuer_generation!=record.issuer_generation||object.subject_identity!=SubjectIdentity::Node(edge.node_id)||lease.node_id!=edge.node_id||lease.identity_generation!=edge.identity_generation||lease.target_core_id!=core.home_core_id||object.seq!=lease.attach_generation||object.seq==0||object.issued_at!=lease.not_before||object.expires!=lease.expires||utc<object.issued_at||utc>=object.expires||object.expires>until||object.expires.saturating_sub(object.issued_at)>MAX_TTL||!supported_extensions{return Err(Error::Authorization);}
   let ed=PKey::public_key_from_raw_bytes(&edge.identity_pub_ed25519,openssl::pkey::Id::ED25519).map_err(|_|Error::Signature)?;
   let pq=PKey::public_key_from_raw_bytes_ex(None,KeyType::ML_DSA_65,None,&edge.identity_pub_mldsa).map_err(|_|Error::Signature)?;let msg=message(&self.raw_tbs)?;
   if !Verifier::new_without_digest(&ed).map_err(|_|Error::Signature)?.verify_oneshot(&self.primary.ed25519,&msg).map_err(|_|Error::Signature)?||!Verifier::new_without_digest(&pq).map_err(|_|Error::Signature)?.verify_oneshot(&self.primary.mldsa,&msg).map_err(|_|Error::Signature)?{return Err(Error::Signature);}Ok(object)
@@ -103,15 +105,20 @@ impl EdgeAttachmentSigner{
  }
  pub fn last_epoch(&self)->u64{self.journal.seq}
  pub fn last_proposal(&self)->Result<Option<AttachmentProposal>>{self.journal.last.as_deref().map(AttachmentProposal::decode).transpose()}
- pub fn propose(&mut self,auth:&AttachmentAuthorization<'_>,utc:u64,ttl_us:u64)->Result<AttachmentProposal>{
+ pub fn propose(&mut self,auth:&AttachmentAuthorization<'_>,utc:u64,ttl_us:u64)->Result<AttachmentProposal>{self.propose_renewing(auth,utc,ttl_us,false)}
+ pub fn propose_renewing(&mut self,auth:&AttachmentAuthorization<'_>,utc:u64,ttl_us:u64,renewing:bool)->Result<AttachmentProposal>{
   if utc<self.journal.utc{self.journal.block()?;return Err(Error::Expired);}
   let until=auth.check(utc,Instant::now())?;let(edge,core)=auth.nodes()?;
   if edge.node_id!=self.node||auth.policy!=self.policy||self.ed.raw_public_key().map_err(|_|Error::Signature)?.as_slice()!=edge.identity_pub_ed25519||self.pq.raw_public_key().map_err(|_|Error::Signature)?!=edge.identity_pub_mldsa{return Err(Error::Authorization);}
   if ttl_us==0||ttl_us>MAX_TTL{return Err(Error::Expired);}
   let expires=utc.checked_add(ttl_us).ok_or(Error::Expired)?.min(until);if expires<=utc{return Err(Error::Expired);}
+  let previous=self.last_proposal()?.and_then(|p|p.object().ok()).filter(|old|renewing&&old.expires>utc&&matches!(&old.body,ObjectBody::AttachmentLease(l) if l.identity_generation==edge.identity_generation&&l.target_core_id==core.home_core_id)&&old.issuer_key_id==auth.grant.issuer_record().issuer_key_id&&old.issuer_generation==auth.grant.issuer_record().issuer_generation);
   let seq=self.journal.reserve(utc)?; // fsync BEFORE constructing or signing TBS
+  let(epoch,started)=previous.as_ref().map(objects::attachment_circuit_epoch).transpose().map_err(|_|Error::State)?.unwrap_or((seq,utc));
+  let mut value=epoch.to_be_bytes().to_vec();value.extend_from_slice(&started.to_be_bytes());
+  let extensions=vec![objects::Extension{id:objects::ATTACHMENT_CIRCUIT_EPOCH_EXTENSION,critical:true,value}];
   let issuer=auth.grant.issuer_record();
-  let object=ManagementObject{net_id:self.policy.net_id(),issuer_key_id:issuer.issuer_key_id,issuer_generation:issuer.issuer_generation,subject_identity:SubjectIdentity::Node(self.node),seq,issued_at:utc,expires,extensions:Vec::new(),body:ObjectBody::AttachmentLease(AttachmentLease{node_id:self.node,identity_generation:edge.identity_generation,attach_generation:seq,target_core_id:core.home_core_id,not_before:utc,expires})};
+  let object=ManagementObject{net_id:self.policy.net_id(),issuer_key_id:issuer.issuer_key_id,issuer_generation:issuer.issuer_generation,subject_identity:SubjectIdentity::Node(self.node),seq,issued_at:utc,expires,extensions,body:ObjectBody::AttachmentLease(AttachmentLease{node_id:self.node,identity_generation:edge.identity_generation,attach_generation:seq,target_core_id:core.home_core_id,not_before:utc,expires})};
   let raw_tbs=objects::encode_tbs(&object).map_err(|_|Error::Encoding)?;let primary=sign(&self.ed,&self.pq,&message(&raw_tbs)?,SignerRole::Primary)?;
   let proposal=AttachmentProposal{raw_tbs,primary};self.journal.publish(&proposal.encode()?)?;Ok(proposal)
  }
@@ -154,6 +161,7 @@ impl CoreAttachmentSigner{
    if old.raw_tbs!=proposal.raw_tbs||old.signers.first()!=Some(&proposal.primary){journal.block()?;return Err(Error::State);}
    auth.trust.authenticate_at(raw,utc,utc,None).map_err(|_|Error::Authorization)?;return Ok(raw.clone());
   }
+  if let Some(raw)=journal.last.as_ref(){let old=SignedObject::decode(raw).map_err(|_|Error::State)?;let old=objects::decode_tbs(&old.raw_tbs).map_err(|_|Error::State)?;let(epoch,started)=objects::attachment_circuit_epoch(&object).map_err(|_|Error::State)?;let(old_epoch,old_started)=objects::attachment_circuit_epoch(&old).map_err(|_|Error::State)?;if epoch<old_epoch||(epoch==old_epoch&&(started!=old_started||object.issued_at>=old.expires)){return Err(Error::State);}}
   // Reserve the remote node epoch (possibly with gaps) BEFORE signing; the
   // journal records an empty reservation, then exact signed output. If a crash
   // interrupts signing, that epoch is never signed again with different TBS.
