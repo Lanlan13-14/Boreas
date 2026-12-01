@@ -46,7 +46,7 @@ impl AttachmentOwner{
  pub fn new(authority:Arc<Mutex<AuthorityService>>,signer:EdgeAttachmentSigner,local:PeerIdentity)->Self{Self{authority,signer,local,ttl:TTL,next:None,active:None,active_epochs:None}}
  pub fn with_ttl(mut self,ttl_us:u64)->Result<Self,TunnelError>{if ttl_us==0||ttl_us>TTL{return Err(invalid());}self.ttl=ttl_us;Ok(self)}
  pub fn next_due(&self)->Option<Instant>{self.next}
- pub fn active(&self)->Option<&CompletedAttachment>{self.active.as_ref()}
+ pub fn active(&self)->Option<&CompletedAttachment>{let (local,core,until)=self.active_epochs.as_ref()?;if Instant::now()>=*until||!local.is_current()||!core.is_current(){return None;}self.active.as_ref()}
  pub fn due(&self,mono:Instant)->bool{self.next.is_none_or(|due|mono>=due)}
  /// Begin against an exact currently admitted Core identity and root grant.
  /// The caller must dial only its currently signed endpoints. Re-check their

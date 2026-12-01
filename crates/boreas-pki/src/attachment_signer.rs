@@ -139,8 +139,10 @@ impl CoreAttachmentSigner{
  }
  pub fn grant(&self)->&VerifiedIssuerAuthorization{&self.grant}
  pub fn cosign(&mut self,proposal:&AttachmentProposal,auth:&AttachmentAuthorization<'_>,utc:u64)->Result<Vec<u8>>{
+  if utc<self._writer.utc{self._writer.block()?;return Err(Error::Expired);}
   let object=proposal.validate(auth,utc,Instant::now())?;
   if auth.policy!=self.policy||auth.grant.issuer_record()!=self.grant.issuer_record()||auth.grant.validity()!=self.grant.validity(){return Err(Error::Authorization);}
+  self._writer.reserve(utc)?;self._writer.publish(b"attachment-clock-floor")?;
   let mut binding=b"BOREAS-ATTACHMENT-CORE-EVIDENCE\0".to_vec();binding.extend_from_slice(&self.policy.net_id());binding.extend_from_slice(&self.policy.root_key_fingerprint());binding.extend_from_slice(&auth.edge_node_id().to_be_bytes());
   let mut journal=Journal::open(&self.state.join(format!("attachment-edge-{:04x}",auth.edge_node_id())),self.owner,&binding)?;
   if utc<journal.utc{journal.block()?;return Err(Error::Expired);}
