@@ -1072,7 +1072,7 @@ fn root_membership_and_scoped_endpoints_require_real_dual_signatures_and_exact_i
     let core=f.node(1);let forged=Envelope{kind:MEMBERSHIP_TYPE,tbs:raw,ed:sign(&core.lsa_ed,&msg),pq:sign(&core.lsa_ml,&msg)}.encode().unwrap();assert!(verify_membership(&forged,&pin,&f.policy,now).is_err());
     let authorization=f.roots.authorizations.iter().find(|a|RootAuthorizationCandidate::decode_candidate(&a.raw_candidate).unwrap().purpose==Purpose::CoreOperational&&RootAuthorizationCandidate::decode_candidate(&a.raw_candidate).unwrap().issuer_key_id==b"test-core-1").unwrap();
     let grant=verify_raw(&authorization.raw_candidate,&authorization.ed25519_signature,&authorization.mldsa_signature,&pin,NET,now).unwrap();
-    let endpoints=Endpoints{net:NET,policy:f.policy.policy_digest(),core:1,identity_generation:id.identity_generation(),identity_hash:id.object_hash(),issuer:b"test-core-1".to_vec(),issuer_generation:1,seq:1,issued:now,expires:now+30_000_000,locators:vec![wire::Locator{url:"direct://127.0.0.1:7443".into(),region:"ap".into(),weight:1,capacity:1000}]};
+    let endpoints=Endpoints{net:NET,policy:f.policy.policy_digest(),core:1,identity_generation:id.identity_generation(),identity_hash:id.object_hash(),issuer:b"test-core-1".to_vec(),issuer_generation:1,seq:1,issued:now,expires:now+30_000_000,locators:vec![wire::Locator{service:wire::Service::Directory,url:"direct://127.0.0.1:7443".into(),region:"ap".into(),weight:1,capacity:1000}]};
     let pack=|body:&Endpoints|{let raw=body.encode().unwrap();let msg=wire::signature_input(ENDPOINT_TYPE,&raw).unwrap();Envelope{kind:ENDPOINT_TYPE,tbs:raw,ed:sign(&core.lsa_ed,&msg),pq:sign(&core.lsa_ml,&msg)}.encode().unwrap()};
     let signed=pack(&endpoints);verify_endpoints(&signed,&grant,&verified,&f.policy,now).unwrap();
     use boreas_pki::node_directory::signing::{sign_membership_offline,EndpointSigner};
@@ -1122,7 +1122,7 @@ fn node_v3_online_publishers_renew_with_durable_single_writer_and_no_root_keys()
     assert!(OnlineCore::open(core_grant.clone(),core.lsa_ed.clone(),core.lsa_ml.clone(),&core_path,uid,f.policy,id.identity_generation()).is_err());
     let lsa=publisher.renew_lsa(vec![],now,30_000_000).unwrap();let mut verifier=mesh_trust(&f.roots,&f.policy,now).unwrap().0;
     let original=verifier.verify_and_authorize(&lsa,now).unwrap();assert_eq!(original.object().seq,1);
-    let endpoints=publisher.renew_endpoints(&membership,vec![Locator{url:"direct://127.0.0.1:8443".into(),region:"ap".into(),weight:1,capacity:1000}],now,30_000_000).unwrap();
+    let endpoints=publisher.renew_endpoints(&membership,vec![Locator{service:boreas_proto::node_directory::Service::Directory,url:"direct://127.0.0.1:8443".into(),region:"ap".into(),weight:1,capacity:1000}],now,30_000_000).unwrap();
     assert_eq!(verify_endpoints(&endpoints,&core_grant,&membership,&f.policy,now).unwrap().body().seq,2);drop(publisher);
     let mut publisher=OnlineCore::open(core_grant,core.lsa_ed.clone(),core.lsa_ml.clone(),&core_path,uid,f.policy,id.identity_generation()).unwrap();
     assert_eq!(verifier.verify_and_authorize(&publisher.renew_lsa(vec![],now,30_000_000).unwrap(),now).unwrap().object().seq,3);
@@ -1172,7 +1172,7 @@ fn node_v3_periodic_control_publication_outlives_seed_status_and_survives_restar
  let core_path=f._temp.0.join("renewal-core");let mut signer=OnlineCore::open(core_grant.clone(),core.lsa_ed.clone(),core.lsa_ml.clone(),&core_path,uid,f.policy,local.identity_generation()).unwrap();signer.import_lsa(&core.lsa,now).unwrap();
  let status_path=f._temp.0.join("renewal-signer");let ed=PKey::private_key_from_der(&read(&ca,"status.ed25519.key")).unwrap();let pq=PKey::private_key_from_der(&read(&ca,"status.mldsa65.key")).unwrap();
  let mut status=OnlineStatus::open(status_grant.clone(),ed.clone(),pq.clone(),&status_path,uid,f.policy).unwrap();status.import_snapshot(&f.status,now).unwrap();
- let mut publication=PublicationOwner::new(shared.clone()).with_status(status).with_core(signer,vec![Locator{url:"direct://127.0.0.1:7443".into(),region:String::new(),weight:1,capacity:10}]).unwrap();
+ let mut publication=PublicationOwner::new(shared.clone()).with_status(status).with_core(signer,vec![Locator{service:boreas_proto::node_directory::Service::Directory,url:url.clone(),region:String::new(),weight:1,capacity:10}]).unwrap();
  let clock=Instant::now();
  for seconds in (0..=140).step_by(20){let utc=now+seconds*1_000_000;let at=clock+Duration::from_secs(seconds);assert!(publication.tick(utc,at,Vec::new()).unwrap());let owner=shared.lock().unwrap();owner.status().check_active_snapshot(utc,at).unwrap();let epoch=owner.identities().snapshot().into_iter().find(|e|e.identity().node_id()==local.node_id()).unwrap();assert!(owner.current_endpoints(&epoch,utc,at).is_ok());}
  assert_eq!(shared.lock().unwrap().status().sequence(),Some(9));drop(publication);

@@ -173,7 +173,7 @@ fn publication(config:&NodeConfig,roots:&RootsBundle,policy:VerifiedNetworkConte
   let grant=grants.iter().find(|a|a.issuer_record().authority==(Authority::CoreOperationalKey{core_id:core})&&ed.public_key_to_der().is_ok_and(|k|k==a.issuer_record().ed25519_public_key_der)&&pq.public_key_to_der().is_ok_and(|k|k==a.issuer_record().mldsa_public_key_der)).ok_or("CoreOperational keys lack exact root grant")?.clone();
   let mut signer=OnlineCore::open(grant,ed,pq,&config.state_dir.join("core-publisher.state"),owner,policy,local.identity_generation()).map_err(fail)?;
   if super::material_present(&config.materials.join("lsa.signed"))?{signer.import_lsa(&read(&config.materials,"lsa.signed",16384)?,now).map_err(fail)?;}
-  let mut locators:Vec<_>=config.listen.iter().filter(|l|l.kind==ListenerKind::Control).flat_map(|l|l.advertise.iter()).map(|url|boreas_proto::node_directory::Locator{url:url.clone(),region:String::new(),weight:1,capacity:config.limits.connections as u32}).collect();
+  let mut locators:Vec<_>=config.listen.iter().filter(|l|l.kind==ListenerKind::Control).flat_map(|l|l.advertise.iter()).map(|url|boreas_proto::node_directory::Locator{service:boreas_proto::node_directory::Service::Directory,url:url.clone(),region:String::new(),weight:1,capacity:config.limits.connections as u32}).collect();
   locators.sort_by(|a,b|a.url.cmp(&b.url));locators.dedup_by(|a,b|a.url==b.url);
   output=output.with_core(signer,locators).map_err(fail)?;
  }
