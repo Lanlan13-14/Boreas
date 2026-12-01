@@ -74,3 +74,9 @@ fn unsafe_paths_and_modes_never_create_or_overwrite_signing_state(){
  let path=f.path.join("mode-epoch");let edge=EdgeAttachmentSigner::open(&f.edge,f.ed.clone(),f.pq.clone(),&path,f.uid,f.policy).unwrap();drop(edge);fs::set_permissions(&path,fs::Permissions::from_mode(0o644)).unwrap();assert!(EdgeAttachmentSigner::open(&f.edge,f.ed.clone(),f.pq.clone(),&path,f.uid,f.policy).is_err());
  let path=f.path.join("linked-epoch");let edge=EdgeAttachmentSigner::open(&f.edge,f.ed.clone(),f.pq.clone(),&path,f.uid,f.policy).unwrap();drop(edge);fs::hard_link(&path,f.path.join("second-link")).unwrap();assert!(EdgeAttachmentSigner::open(&f.edge,f.ed.clone(),f.pq.clone(),&path,f.uid,f.policy).is_err());
 }
+
+#[test]
+fn core_owner_clock_rollback_latches_even_across_other_edge_slots(){
+ let f=Fixture::new();let mut edge=f.edge();let mut core=f.core(0);let auth=f.auth(0,NOW).unwrap();let proposal=edge.propose(&auth,NOW,10_000_000).unwrap();core.cosign(&proposal,&auth,NOW+5).unwrap();assert!(core.cosign(&proposal,&auth,NOW+4).is_err());drop(core);
+ let state=f.path.join("core-state-0");assert!(CoreAttachmentSigner::open(f.grants[0].clone(),f.core_keys[0].0.clone(),f.core_keys[0].1.clone(),&state,f.uid,f.policy).is_err());
+}

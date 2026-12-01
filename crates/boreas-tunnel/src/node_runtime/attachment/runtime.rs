@@ -25,7 +25,7 @@ impl AttachmentRuntime{
   let now=utc().map_err(|_|io::Error::other("attachment clock"))?;let a=self.authority.lock().map_err(|_|io::Error::other("attachment authority"))?;
   if !super::target_current(&a,&target,now,Instant::now())||target.peer.role!=boreas_crypto::NodeRole::Core{return Err(io::Error::other("attachment target not currently root-authorized"));}
   if let Some(url)=&target.prelude_url{boreas_proto::node_directory::validate_url(url).map_err(|_|io::Error::other("invalid identity prelude URL"))?;}
-  if let Some(slot)=self.targets.iter().position(|t|t.peer.node_id==target.peer.node_id){self.targets[slot]=target;return Ok(());}
+  if let Some(slot)=self.targets.iter().position(|t|t.peer.node_id==target.peer.node_id){if let Some(worker)=&self.worker{if worker.slot==slot{worker.cancel.cancel();}}self.targets[slot]=target;self.next=Instant::now();return Ok(());}
   if self.targets.len()>=16{return Err(io::Error::other("attachment target bound"));}self.targets.push(target);Ok(())
  }
  pub fn active(&self)->Option<CompletedAttachment>{let mut owner=self.owner.lock().ok()?;owner.tick(utc().ok()?,Instant::now());owner.active().cloned()}
