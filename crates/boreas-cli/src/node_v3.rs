@@ -121,13 +121,17 @@ fn start(config:NodeConfig)->Result<(),String>{
  let local_role=match local.peer_identity().role{boreas_crypto::NodeRole::Core=>Role::Core,boreas_crypto::NodeRole::Edge=>Role::Edge,_=>return Err("unsupported node role".into())};
  let listeners=config.listen.len() as u32;
  let result=(||->Result<(),String>{
-  let mut next_state=Instant::now();
+  let mut next_state=Instant::now();let mut ready_reported=false;
   while !STOP.load(Ordering::Acquire){
    let progress=node.tick().map_err(fail)?;
    if Instant::now()>=next_state{
     let fresh=authority.lock().map_err(|_|"authority poisoned")?.identities().capture(local.peer_identity()).is_some();
     let workers=node.worker_count() as u32;let circuits=node.route_count() as u32;
     let phase=if !fresh{Phase::Recovering}else if workers!=0&&circuits!=0{Phase::Running}else{Phase::WaitingRoute};
+    if phase==Phase::Running&&!ready_reported{
+     use boreas_supervisor::ready_client::{SOCKET_ENV,NODE_STATE_SCHEMA,TunStatus,report_ready};
+     if let Some(socket)=std::env::var_os(SOCKET_ENV){node.verify_tun().map_err(fail)?;report_ready(Path::new(&socket),NODE_STATE_SCHEMA,workers,TunStatus::Ready).map_err(fail)?;}ready_reported=true;
+    }
     state_server.publish(NodeState{role:local_role,phase,workers,listeners,circuits,tun_real:true})?;next_state=Instant::now()+Duration::from_millis(200);
    }
    if !progress{std::thread::park_timeout(Duration::from_millis(1));}
