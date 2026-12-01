@@ -62,6 +62,34 @@ impl BootstrapBundle {
         let (core, node) = (node.home_core_id, node.node_id);
         Ok(Self { objects: sorted, core, node, _credit: None })
     }
+    pub fn from_authority(
+        authority: &super::authority::AuthorityService,
+        local_node_id: u16,
+        utc: u64,
+        mono: Instant,
+    ) -> Result<Self, TunnelError> {
+        use crate::directory::{DirectoryKey, DirectoryObjectKind};
+        let epoch = authority.identities().snapshot().into_iter()
+            .find(|epoch| epoch.identity().node_id() == local_node_id)
+            .ok_or(TunnelError::Poisoned)?;
+        let record = authority.directory().directory().get(DirectoryKey {
+            kind: DirectoryObjectKind::NodeIdentity, subject: local_node_id,
+        }).ok_or(TunnelError::Poisoned)?;
+        let membership = authority.membership(utc)?;
+        let endpoint = authority.current_endpoints(&epoch, utc, mono)?;
+        let proof = boreas_pki::node_directory::verify_core_peer(
+            &record.payload, authority.directory().verifier().trust(), membership,
+            endpoint, &authority.policy(), authority.status(), utc, mono,
+        ).map_err(|_| TunnelError::Poisoned)?;
+        proof.check_current(utc, mono).map_err(|_| TunnelError::Poisoned)?;
+        let status = authority.status().relayable_snapshot_original().ok_or(TunnelError::Poisoned)?;
+        Ok(Self::new(vec![
+            RawObject { kind: ObjectKind::Identity, bytes: record.payload.clone() },
+            RawObject { kind: ObjectKind::Membership, bytes: membership.raw().to_vec() },
+            RawObject { kind: ObjectKind::Endpoint, bytes: endpoint.raw().to_vec() },
+            RawObject { kind: ObjectKind::Status, bytes: status.to_vec() },
+        ])?)
+    }
     pub fn objects(&self) -> &[RawObject] { &self.objects }
     /// Untrusted hint until pinned durable verification succeeds.
     pub fn core_id(&self) -> u8 { self.core }

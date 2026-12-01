@@ -26,8 +26,6 @@ fn direct_bootstrap_fetch_needs_no_core_spki_is_self_only_and_releases_all_credi
  let mut bad=originals.clone();bad.push(RawObject{kind:ObjectKind::Attachment,bytes:vec![1]});assert!(BootstrapBundle::new(bad).is_err());let mut bad=originals;bad[0].bytes=f.node(2).identity.clone();assert!(BootstrapBundle::new(bad).is_err());
  owner.shutdown().unwrap();assert!(owner.tick().is_err());let counts=admission.snapshot().unwrap();assert_eq!(counts.handshakes,0);assert_eq!(counts.authenticated,0);assert_eq!(counts.bytes,0);
 }
-struct Resolver(SocketAddr);
-impl WsEndpointResolver for Resolver{fn resolve(&self,_:&str,_:u16,_:Instant)->io::Result<Vec<SocketAddr>>{Ok(vec![self.0])}}
 #[test]
 fn real_wss_bootstrap_redirect_observes_final_socket_preserves_origin_and_pinned_originals(){
  let f=Fixture::new();let(bundle,_)=self_bundle(&f,"wss://adhoc.boreas.test/tunnel");let originals=bundle.objects().to_vec();let budget=admission();
