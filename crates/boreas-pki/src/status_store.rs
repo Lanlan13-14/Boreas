@@ -825,6 +825,12 @@ impl StatusStore {
         self.state.snapshot.as_ref().map(|snapshot| snapshot.raw.as_slice())
     }
 
+    /// Exclusive signed status cutoff, including its root-authorized issuer.
+    /// This is not a freshness proof; callers must check_active_snapshot too.
+    pub fn active_valid_until(&self) -> Option<u64> {
+        self.snapshot_valid_until
+    }
+
     pub fn sequence(&self) -> Option<u64> {
         self.state.snapshot.as_ref().map(|snapshot| snapshot.seq)
     }

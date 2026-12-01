@@ -5,7 +5,7 @@ use openssl::{pkey::{PKey,Private,KeyType},sign::Signer};
 use boreas_proto::{objects::{self,ManagementObject,ObjectBody,ObjectType,SubjectIdentity,CoreLsa,Neighbor,StatusSnapshot,MldsaParameterSet},messages::{SignedObject,SignerSignatures,SignerRole},node_directory::{Endpoints,Locator}};
 use boreas_proto::revocation::{RevocationEntry,RevocationPayload};
 use crate::{Authority,management::{MANAGEMENT_SCHEMA_VERSION,ManagementTrust},root_authorization::VerifiedIssuerAuthorization,network_policy::VerifiedNetworkContext,node_directory::{Error,VerifiedMembership,signing::EndpointSigner}};
-mod journal;
+pub(crate) mod journal;
 use journal::Journal;
 fn err()->Error{Error::Scope}
 fn io(_:std::io::Error)->Error{Error::Time}

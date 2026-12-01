@@ -648,7 +648,7 @@ impl ManagementTrust {
         Ok(verified)
     }
 
-    fn authenticate_at(
+    pub(crate) fn authenticate_at(
         &self,
         raw_signed_object: &[u8],
         object_now_us: u64,
