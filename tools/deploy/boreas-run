@@ -47,6 +47,11 @@ BOREAS_WS_HOST=${BOREAS_WS_HOST:-}
 # Explicit selection; never infer transport from certificate file presence.
 BOREAS_WS_PATH=${BOREAS_WS_PATH:-/tunnel}
 BOREAS_WS_KEEPALIVE_SECONDS=${BOREAS_WS_KEEPALIVE_SECONDS:-125}
+BOREAS_TUN_TCPV4_GSO=${BOREAS_TUN_TCPV4_GSO:-0}
+case "$BOREAS_TUN_TCPV4_GSO" in
+  0|1) : ;;
+  *) die 'BOREAS_TUN_TCPV4_GSO must be 0 or 1' ;;
+esac
 case "$BOREAS_WS_PATH" in
   /*) : ;;
   *) die 'BOREAS_WS_PATH must start with /' ;;
@@ -270,6 +275,9 @@ if [ "$BOREAS_ROLE" = edge ] && [ "$BOREAS_TRANSPORT" = cdn-wss ]; then
   set -- "$@" --tls-name "$BOREAS_TLS_NAME" --ws-host "$WS_HOST"
 fi
 set -- "$@" --ws-path "$BOREAS_WS_PATH" --ws-keepalive-seconds "$BOREAS_WS_KEEPALIVE_SECONDS"
+if [ "$BOREAS_TUN_TCPV4_GSO" = 1 ]; then
+  set -- "$@" --tun-tcpv4-gso
+fi
 
 IP=$(command -v ip) || ex_config 'required command not found: ip'
 

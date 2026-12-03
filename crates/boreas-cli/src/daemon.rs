@@ -1799,10 +1799,26 @@ mod linux_daemon {
     }
 
     fn resolve_addr(spec: &str) -> Result<SocketAddr, String> {
-        spec.to_socket_addrs()
-            .map_err(|_| "daemon: cannot resolve endpoint address".to_string())?
-            .next()
-            .ok_or_else(|| "daemon: endpoint resolved to zero addresses".to_string())
+        #[cfg(target_os = "linux")]
+        let _ = std::process::Command::new("resolvectl").args(["flush-caches"]).status();
+        let mut last = "daemon: cannot resolve endpoint address".to_string();
+        for attempt in 0..2 {
+            match spec.to_socket_addrs() {
+                Ok(mut addrs) => {
+                    if let Some(addr) = addrs.next() {
+                        return Ok(addr);
+                    }
+                    last = "daemon: endpoint resolved to zero addresses".into();
+                }
+                Err(_) => {}
+            }
+            if attempt == 0 {
+                #[cfg(target_os = "linux")]
+                let _ = std::process::Command::new("resolvectl").args(["flush-caches"]).status();
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+        }
+        Err(last)
     }
 
     /// Bind the exact root bundle used to construct the durable status verifier
