@@ -2563,10 +2563,10 @@ mod linux_daemon {
         // 24h snapshot before it expires. The protocol cap stays 24h; this only
         // removes the manual daily resign. Keys stay in the CA directory.
         let ca = config.paths.state_dir.join("status-ca");
-        if ca.join("status.ed25519.key").is_file() {
-            if let Err(error) = renew_status_if_due(&ca, &status_path) {
-                return Err(format!("daemon: status auto-renew failed: {error}"));
-            }
+        if ca.join("status.ed25519.key").is_file()
+            && let Err(error) = renew_status_if_due(&ca, &status_path)
+        {
+            return Err(format!("daemon: status auto-renew failed: {error}"));
         }
         let cutover = plan.as_ref().zip(bound.as_ref());
         let mut status_store = if let Some((plan, bound)) = cutover {
