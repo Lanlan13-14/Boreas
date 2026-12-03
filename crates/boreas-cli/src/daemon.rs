@@ -1829,7 +1829,7 @@ mod linux_daemon {
     }
 
     fn resolve_hostport(spec: &str) -> Result<SocketAddr, String> {
-        Self::flush_dns();
+        flush_dns();
         let mut last = "daemon: cannot resolve endpoint address".to_string();
         for attempt in 0..2 {
             if let Ok(mut addrs) = spec.to_socket_addrs() {
@@ -1839,7 +1839,7 @@ mod linux_daemon {
                 last = "daemon: endpoint resolved to zero addresses".into();
             }
             if attempt == 0 {
-                Self::flush_dns();
+                flush_dns();
                 std::thread::sleep(std::time::Duration::from_millis(150));
             }
         }
@@ -1888,9 +1888,9 @@ mod linux_daemon {
         let lower = spec.to_ascii_lowercase();
         if lower.starts_with("http://") || lower.starts_with("https://") {
             let hostport = follow_http_redirects(spec)?;
-            return Self::resolve_hostport(&hostport);
+            return resolve_hostport(&hostport);
         }
-        Self::resolve_hostport(spec)
+        resolve_hostport(spec)
     }
 
     /// Bind the exact root bundle used to construct the durable status verifier
