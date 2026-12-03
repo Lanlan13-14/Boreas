@@ -58,6 +58,12 @@ for value in '999.0.0.1:8443' '-bad.test:8443' 'bad-.test:8443' 'bad..test:8443'
   fi
   [ ! -e "$T/daemonlog" ] && [ ! -e "$T/iplog" ]
 done
+run BOREAS_ROLE=edge BOREAS_CONNECT=origin.example.test:8443 BOREAS_TRANSPORT=direct BOREAS_TUN_TCPV4_GSO=1
+rg -q -- '^--tun-tcpv4-gso$' "$T/daemonlog"
+if run BOREAS_ROLE=edge BOREAS_CONNECT=origin.example.test:8443 BOREAS_TRANSPORT=direct BOREAS_TUN_TCPV4_GSO=yes; then
+  echo 'invalid GSO flag accepted' >&2; exit 1
+fi
+[ ! -e "$T/daemonlog" ] && [ ! -e "$T/iplog" ]
 if run BOREAS_ROLE=core BOREAS_LISTEN=0.0.0.0:8443 BOREAS_TRANSPORT=auto; then
   echo 'invalid mode accepted' >&2; exit 1
 fi

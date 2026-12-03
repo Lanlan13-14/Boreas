@@ -1001,6 +1001,21 @@ const MIN_SOCKET_TIMEOUT: Duration = Duration::from_millis(1);
 fn configure(tcp: &TcpStream, timeout: Option<Duration>) -> io::Result<()> {
     let timeout = timeout.map(|timeout| timeout.max(MIN_SOCKET_TIMEOUT));
     tcp.set_nodelay(true)?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let fd = tcp.as_raw_fd();
+        let one: libc::c_int = 1;
+        let idle: libc::c_int = 20;
+        let interval: libc::c_int = 5;
+        let count: libc::c_int = 3;
+        unsafe {
+            libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE, &one as *const _ as *const libc::c_void, std::mem::size_of_val(&one) as libc::socklen_t);
+            libc::setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, &idle as *const _ as *const libc::c_void, std::mem::size_of_val(&idle) as libc::socklen_t);
+            libc::setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, &interval as *const _ as *const libc::c_void, std::mem::size_of_val(&interval) as libc::socklen_t);
+            libc::setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPCNT, &count as *const _ as *const libc::c_void, std::mem::size_of_val(&count) as libc::socklen_t);
+        }
+    }
     tcp.set_read_timeout(timeout)?;
     tcp.set_write_timeout(timeout)
 }
