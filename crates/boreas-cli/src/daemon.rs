@@ -1798,6 +1798,31 @@ mod linux_daemon {
         })
     }
 
+    fn renew_status_if_due(ca_dir: &Path, status_path: &Path) -> Result<(), String> {
+        let now = now_utc_us()?;
+        let roots = ca_dir.join("roots.cbor");
+        let net_id = fs::read_to_string(ca_dir.join("net_id.hex"))
+            .map_err(|e| format!("read net id: {e}"))?;
+        let net_id = net_id.trim();
+        if net_id.len() != 32 { return Err("net id length".into()); }
+        let mut id = [0u8; 16];
+        for i in 0..16 {
+            id[i] = u8::from_str_radix(&net_id[i*2..i*2+2], 16).map_err(|_| "net id hex")?;
+        }
+        let (sequence, _issued, valid_until) = boreas_pki::provisioning::verify_status_freshness_from_roots(
+            &roots, status_path, id, now,
+        ).map_err(|e| format!("verify current status: {e:?}"))?;
+        if valid_until.saturating_sub(now) > 6 * 3_600 * 1_000_000 {
+            return Ok(());
+        }
+        let next_seq = sequence.checked_add(1).ok_or("status sequence overflow")?;
+        let tmp = status_path.with_extension("signed.renew");
+        boreas_pki::provisioning::sign_status_file(ca_dir, &tmp, next_seq, now, 86_400)
+            .map_err(|e| format!("sign: {e:?}"))?;
+        fs::rename(&tmp, status_path).map_err(|e| format!("install renewed status: {e}"))?;
+        Ok(())
+    }
+
     fn resolve_addr(spec: &str) -> Result<SocketAddr, String> {
         #[cfg(target_os = "linux")]
         let _ = std::process::Command::new("resolvectl").args(["flush-caches"]).status();
@@ -2534,6 +2559,15 @@ mod linux_daemon {
             status_state_file.file_name().ok_or("daemon: invalid status state filename")?,
         );
         let status_path = mat_dir.join("status.signed");
+        // Production path: if this host holds the StatusSigner keys, refresh the
+        // 24h snapshot before it expires. The protocol cap stays 24h; this only
+        // removes the manual daily resign. Keys stay in the CA directory.
+        let ca = config.paths.state_dir.join("status-ca");
+        if ca.join("status.ed25519.key").is_file() {
+            if let Err(error) = renew_status_if_due(&ca, &status_path) {
+                return Err(format!("daemon: status auto-renew failed: {error}"));
+            }
+        }
         let cutover = plan.as_ref().zip(bound.as_ref());
         let mut status_store = if let Some((plan, bound)) = cutover {
             if plan.action == CutoverAction::Resume {
