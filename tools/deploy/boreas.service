@@ -6,7 +6,7 @@ Wants=network-online.target
 # hot loop. 78 is EX_CONFIG from the wrapper (pre-existing TUN, unsafe pointer,
 # missing tool); it is not restarted at all.
 StartLimitIntervalSec=60
-StartLimitBurst=3
+StartLimitBurst=12
 
 [Service]
 Type=simple

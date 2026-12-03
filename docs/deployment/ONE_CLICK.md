@@ -121,7 +121,7 @@ BOREAS_TUN_NAME=btun0
 BOREAS_MTU=1360
 ```
 
-把 `203.0.113.10` 换成 Core 的公网 IP。不要把隧道 IP 填进 `BOREAS_CONNECT`。
+把 `203.0.113.10` 换成 Core 的公网 IP 或解析到 Core 的域名。不要把隧道 IP 填进 `BOREAS_CONNECT`。Direct 使用原始 TCP，遵循 DNS CNAME，但不支持 HTTP 重定向。重启后会重新向系统解析器查询；系统 DNS 缓存仍由系统解析器控制，不能保证绕过其缓存。
 
 | 参数 | 必填角色 | 含义 |
 | --- | --- | --- |
@@ -130,7 +130,7 @@ BOREAS_MTU=1360
 | `BOREAS_VIP` | 两端 | 本机隧道 IPv4，不带 `/32` |
 | `BOREAS_PEER_VIP` | 两端 | 对端隧道 IPv4，不带 `/32` |
 | `BOREAS_LISTEN` | Core | 数字 IPv4 + 监听端口 |
-| `BOREAS_CONNECT` | Edge | Core 的真实底层 IPv4 + 端口，不是隧道 IP |
+| `BOREAS_CONNECT` | Edge | Core 的底层 IPv4 或 DNS 域名及端口，不是隧道 IP；例如 `origin.example.com:8443` |
 | `BOREAS_TLS_NAME` | Edge，仅 CDN | 与 Core 的 `outer.pem` 中 DNS SAN 匹配；不带端口 |
 | `BOREAS_WS_HOST` | Edge | WebSocket HTTP Host；省略时使用 `BOREAS_TLS_NAME` |
 | `BOREAS_WS_PATH` | 两端可选 | WSS 路径，默认 `/tunnel`；两端须完全一致（含查询串），CDN 必须原样转发；不接受空格、片段或反斜杠 |
