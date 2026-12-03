@@ -48,6 +48,16 @@ run BOREAS_ROLE=edge BOREAS_CONNECT=192.0.2.1:8443 BOREAS_TLS_NAME=example.test 
 [ "$(rg -A1 -- "^--transport$" "$T/daemonlog")" = "$(printf '%s\n' --transport cdn-wss)" ]
 run BOREAS_ROLE=edge BOREAS_CONNECT=192.0.2.1:8443 BOREAS_TRANSPORT=direct
 [ "$(rg -A1 -- "^--transport$" "$T/daemonlog")" = "$(printf '%s\n' --transport direct)" ]
+run BOREAS_ROLE=edge BOREAS_CONNECT=origin.example.test:8443 BOREAS_TRANSPORT=direct
+[ "$(rg -A1 -- "^--connect$" "$T/daemonlog")" = "$(printf '%s\n' --connect origin.example.test:8443)" ]
+run BOREAS_ROLE=edge BOREAS_CONNECT=origin.example.test:8443 BOREAS_TRANSPORT=cdn-wss BOREAS_TLS_NAME=origin.example.test BOREAS_WS_HOST=origin.example.test:8443
+[ "$(rg -A1 -- "^--connect$" "$T/daemonlog")" = "$(printf '%s\n' --connect origin.example.test:8443)" ]
+for value in '999.0.0.1:8443' '-bad.test:8443' 'bad-.test:8443' 'bad..test:8443' 'good.test:0' 'good.test:65536' 'good.test/path:8443'; do
+  if run BOREAS_ROLE=edge BOREAS_CONNECT="$value" BOREAS_TRANSPORT=direct; then
+    echo "invalid connect endpoint accepted: $value" >&2; exit 1
+  fi
+  [ ! -e "$T/daemonlog" ] && [ ! -e "$T/iplog" ]
+done
 if run BOREAS_ROLE=core BOREAS_LISTEN=0.0.0.0:8443 BOREAS_TRANSPORT=auto; then
   echo 'invalid mode accepted' >&2; exit 1
 fi
