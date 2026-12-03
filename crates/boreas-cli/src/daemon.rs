@@ -1828,14 +1828,11 @@ mod linux_daemon {
         let _ = std::process::Command::new("resolvectl").args(["flush-caches"]).status();
         let mut last = "daemon: cannot resolve endpoint address".to_string();
         for attempt in 0..2 {
-            match spec.to_socket_addrs() {
-                Ok(mut addrs) => {
-                    if let Some(addr) = addrs.next() {
-                        return Ok(addr);
-                    }
-                    last = "daemon: endpoint resolved to zero addresses".into();
+            if let Ok(mut addrs) = spec.to_socket_addrs() {
+                if let Some(addr) = addrs.next() {
+                    return Ok(addr);
                 }
-                Err(_) => {}
+                last = "daemon: endpoint resolved to zero addresses".into();
             }
             if attempt == 0 {
                 #[cfg(target_os = "linux")]
