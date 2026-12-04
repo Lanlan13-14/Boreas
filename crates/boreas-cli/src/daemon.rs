@@ -1823,9 +1823,13 @@ mod linux_daemon {
         Ok(())
     }
 
-    fn resolve_addr(spec: &str) -> Result<SocketAddr, String> {
+    fn flush_dns() {
         #[cfg(target_os = "linux")]
         let _ = std::process::Command::new("resolvectl").args(["flush-caches"]).status();
+    }
+
+    fn resolve_hostport(spec: &str) -> Result<SocketAddr, String> {
+        flush_dns();
         let mut last = "daemon: cannot resolve endpoint address".to_string();
         for attempt in 0..2 {
             if let Ok(mut addrs) = spec.to_socket_addrs() {
@@ -1835,12 +1839,59 @@ mod linux_daemon {
                 last = "daemon: endpoint resolved to zero addresses".into();
             }
             if attempt == 0 {
-                #[cfg(target_os = "linux")]
-                let _ = std::process::Command::new("resolvectl").args(["flush-caches"]).status();
+                flush_dns();
                 std::thread::sleep(std::time::Duration::from_millis(150));
             }
         }
         Err(last)
+    }
+
+    /// `host:port` resolves directly. `http://` and `https://` are followed
+    /// (including HTTPS→HTTP). Only the final host and port are used; the
+    /// tunnel itself stays raw TCP to the resolved address.
+    /// Follow http/https redirects with the system curl so HTTPS works without
+    /// linking another TLS stack. The tunnel then dials only the final host:port.
+    fn follow_http_redirects(start: &str) -> Result<String, String> {
+        let out = std::process::Command::new("curl")
+            .args([
+                "-fsS", "--max-redirs", "5", "--max-time", "15",
+                "-o", "/dev/null", "-w", "%{url_effective}\n",
+                "--", start,
+            ])
+            .output()
+            .map_err(|e| format!("daemon: curl redirect probe: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "daemon: redirect probe failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        let final_url = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let rest = final_url.split_once("://").map(|(_, r)| r).unwrap_or(&final_url);
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+        let authority = authority.split('@').next_back().unwrap_or(authority);
+        let default_port = if final_url.to_ascii_lowercase().starts_with("https://") { "443" } else { "80" };
+        if let Some(h) = authority.strip_prefix('[') {
+            let (h, p) = h.split_once(']').ok_or("daemon: bad IPv6 redirect host")?;
+            let port = p.strip_prefix(':').filter(|s| !s.is_empty()).unwrap_or(default_port);
+            return Ok(format!("{h}:{port}"));
+        }
+        if let Some((h, p)) = authority.rsplit_once(':')
+            && !p.is_empty()
+            && p.chars().all(|c| c.is_ascii_digit())
+        {
+            return Ok(format!("{h}:{p}"));
+        }
+        Ok(format!("{authority}:{default_port}"))
+    }
+
+    fn resolve_addr(spec: &str) -> Result<SocketAddr, String> {
+        let lower = spec.to_ascii_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            let hostport = follow_http_redirects(spec)?;
+            return resolve_hostport(&hostport);
+        }
+        resolve_hostport(spec)
     }
 
     /// Bind the exact root bundle used to construct the durable status verifier

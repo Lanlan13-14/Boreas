@@ -136,6 +136,9 @@ valid_hostname() {
 # IPv4 literals and DNS names are accepted for outgoing connections only.
 # Literal listeners remain IPv4-only. Names are resolved on every daemon dial.
 valid_connect_hostport() {
+  case "$1" in
+    http://*|https://*|HTTP://*|HTTPS://*) return 0 ;;
+  esac
   case "$1" in *:*) : ;; *) return 1 ;; esac
   _ch_host=${1%:*}
   _ch_port=${1##*:}
@@ -245,8 +248,8 @@ case "$BOREAS_ROLE" in
       --listen "$BOREAS_LISTEN" --tun-name "$TUN" --mtu "$MTU" --transport "$BOREAS_TRANSPORT"
     ;;
   edge)
-    [ -n "$BOREAS_CONNECT" ] || die 'set BOREAS_CONNECT=IPv4-or-DNS:port for the edge role'
-    valid_connect_hostport "$BOREAS_CONNECT" || die "BOREAS_CONNECT must be IPv4-or-DNS:port with port 1..65535: $BOREAS_CONNECT"
+    [ -n "$BOREAS_CONNECT" ] || die 'set BOREAS_CONNECT=IPv4-or-DNS:port or http(s):// URL for the edge role'
+    valid_connect_hostport "$BOREAS_CONNECT" || die "BOREAS_CONNECT must be IPv4-or-DNS:port or http(s):// URL: $BOREAS_CONNECT"
     if [ "$BOREAS_TRANSPORT" = cdn-wss ]; then
       [ -n "$BOREAS_TLS_NAME" ] || die 'CDN WSS requires BOREAS_TLS_NAME'
       valid_hostname "$BOREAS_TLS_NAME" || die "invalid CDN TLS name"
