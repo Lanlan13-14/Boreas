@@ -1876,10 +1876,11 @@ mod linux_daemon {
             let port = p.strip_prefix(':').filter(|s| !s.is_empty()).unwrap_or(default_port);
             return Ok(format!("{h}:{port}"));
         }
-        if let Some((h, p)) = authority.rsplit_once(':') {
-            if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) {
-                return Ok(format!("{h}:{p}"));
-            }
+        if let Some((h, p)) = authority.rsplit_once(':')
+            && !p.is_empty()
+            && p.chars().all(|c| c.is_ascii_digit())
+        {
+            return Ok(format!("{h}:{p}"));
         }
         Ok(format!("{authority}:{default_port}"))
     }
