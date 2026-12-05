@@ -152,7 +152,7 @@ Core 精確比對完整路徑。路徑不是憑證；Ping/Pong 不略過憑證�
 
 需要普通瀏覽器存取同一 WSS 入口時，僅在 Core 的 `boreas.env` 加入 `BOREAS_WSS_FALLBACK=1`；無需 Nginx、額外連接埠、額外憑證或外部 HTML 檔案。等價 daemon 參數為 `--wss-fallback`。正式 `/tunnel` Upgrade 仍進入原有嚴格認證，不能改由網頁取代。普通 `GET`/`HEAD` 在既有絕對握手截止時間與連線預算內收到靜態回應後關閉，不建立 hop/E2E 或認證工作階段。
 
-頁面沒有外部資源、後端 API、動態檔案、請求內文處理或反向代理；伺服器不逐請求讀盤或壓縮。Brotli/gzip 是源碼階段產生的固定表示，支援 `HEAD`、強 ETag 與 `Vary: Accept-Encoding`；回應具有嚴格 CSP、`nosniff` 與禁止 framing。僅支援既有 TLS 內的 HTTP/1.1，不是 HTTP/2 或通用 Web 伺服器。CDN 必須同時放行 WebSocket Upgrade 與普通 HTTPS 請求。本頁不取代防火牆/限流，也不保證規避主動探測。
+頁面沒有外部資源、後端 API、動態檔案、請求內文處理或反向代理；伺服器不逐請求讀盤、拼接回應或壓縮，完整 identity 回應一次靜態寫出。僅支援 `GET`/`HEAD` 與嚴格 identity 協商；不實作 HTTP/2、條件請求、Brotli/gzip 或通用代理。明確拒絕 identity 的用戶端得到 `406`。回應具有嚴格 CSP、`nosniff` 與禁止 framing。CDN 必須同時放行 WebSocket Upgrade 與普通 HTTPS 請求。本頁不取代防火牆/限流，也不保證規避主動探測。
 
 未認證 TLS、WS 與 hop 握手拒絕只關閉該連線。單路 Core 有四個接入任務槽與最多八個同時握手預算，均有絕對截止時間，拒絕日誌限速並保留資源配額。超額 TLS/新連線洪泛需由上游 CDN/防火牆削峰。本機故障及認證後的協定/授權錯誤仍 fail-closed；這不是無限洪泛防護。
 
