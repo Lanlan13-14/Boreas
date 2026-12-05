@@ -1107,7 +1107,7 @@ impl HttpHead {
     /// Look up a singleton header. Hop-by-hop HTTP list fields must use the
     /// separately bounded iterator below: duplicate Connection/Accept-Encoding
     /// fields are combined by HTTP semantics, not silently rejected here.
-    pub(crate) fn field(&self, name: &str) -> Result<Option<&str>, WsError> {
+    pub(crate) fn field<'a>(&'a self, name: &str) -> Result<Option<&'a str>, WsError> {
         let mut values = self.fields_named(name)?;
         let first = values.next().map(|(_, value)| value);
         if values.next().is_some() {
