@@ -404,6 +404,14 @@ impl<S: Duplex> Duplex for QueueIo<S> {
     }
 }
 impl<S: Duplex> Duplex for QueuedTls<S> {
+    fn send_close_notify(&mut self) -> io::Result<()> {
+        // HTTP completes before authenticated progress queues are activated.
+        // Refuse active streams rather than discarding queued ciphertext.
+        if self.plain.is_some() || self.ssl.get_ref().active() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.ssl.shutdown().map(|_| ()).map_err(tls_error)
+    }
     fn has_pending_output(&self) -> bool {
         self.plain
             .as_ref()

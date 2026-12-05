@@ -23,7 +23,7 @@ pub enum Transport{#[default]Direct,CdnWss}
 pub enum ListenerKind{#[default]Control,Business,Bootstrap,Recovery,Attachment,IdentityPrelude}
 #[derive(Clone,Debug,Deserialize)]
 #[serde(deny_unknown_fields,rename_all="kebab-case")]
-pub struct Listener{pub address:SocketAddr,#[serde(default)]pub transport:Transport,#[serde(default)]pub kind:ListenerKind,#[serde(default)]pub advertise:Vec<String>}
+pub struct Listener{pub address:SocketAddr,#[serde(default)]pub transport:Transport,#[serde(default)]pub kind:ListenerKind,#[serde(default)]pub advertise:Vec<String>,#[serde(default)]pub wss_fallback:bool}
 #[derive(Clone,Debug,Deserialize)]
 #[serde(deny_unknown_fields,rename_all="kebab-case")]
 pub struct Tun{pub name:String,#[serde(default="mtu")]pub mtu:u16}
@@ -73,6 +73,7 @@ impl NodeConfig {
         let mut recovery=BTreeSet::new();for value in &self.recovery{validate_locator(value)?;if !value.starts_with("direct://")||!recovery.insert(value){return Err("public recovery requires distinct Direct locators".into());}}
         let mut listeners=BTreeSet::new();for listener in &self.listen{
             match listener.kind { ListenerKind::Control|ListenerKind::Business|ListenerKind::Bootstrap|ListenerKind::Recovery|ListenerKind::Attachment|ListenerKind::IdentityPrelude => {} }
+            if listener.wss_fallback&&(listener.transport!=Transport::CdnWss||listener.kind!=ListenerKind::Business){return Err("wss-fallback requires a CDN business listener".into());}
             if listener.kind==ListenerKind::Recovery&&(listener.transport!=Transport::Direct||!listener.advertise.is_empty()){return Err("recovery listener is separate public Direct-only protocol".into());}
             if listener.address.port()==0||listener.address.ip().is_multicast()||!listeners.insert(listener.address)||listener.advertise.len()>8{return Err("invalid or duplicate listener".into());}
             for value in &listener.advertise{validate_locator(value)?;let cdn=value.starts_with("wss://");if cdn!=(listener.transport==Transport::CdnWss){return Err("advertised transport differs from listener".into());}}
@@ -117,6 +118,16 @@ mod tests{
     #[test]fn v3_numeric_direct_and_explicit_cdn_only(){for value in ["direct://127.0.0.1:443","direct://[::1]:7443","wss://cdn.test/path?x=1"]{validate_locator(value).unwrap();}for value in ["tls://host:443","https://cdn.test/","ws://host/","direct://host:443","direct://127.0.0.1:0","wss://user:pass@host/","wss://host/#fragment","direct://0.0.0.0:4"]{assert!(validate_locator(value).is_err(),"accepted {value}");}}
     #[cfg(unix)]
     #[test]fn v3_core_explicit_listener_and_transport_binding(){let core=format!("{}\n[[listen]]\naddress='0.0.0.0:7443'\nadvertise=['direct://127.0.0.1:7443']\n",edge());let config=NodeConfig::parse(&core).unwrap();config.validate_role(NodeRole::Core).unwrap();assert!(config.validate_role(NodeRole::Edge).is_err());assert!(NodeConfig::parse(&core.replace("direct://127.0.0.1:7443']","wss://cdn.test/']")).is_err());}
+    #[test]fn v3_wss_fallback_is_business_cdn_only(){
+        let listener="[[listen]]\naddress='0.0.0.0:7443'\ntransport='cdn-wss'\nkind='business'\nadvertise=['wss://cdn.test/tunnel']\nwss-fallback=true\n";
+        let valid=format!("{}\n{}",edge(),listener);
+        let config=NodeConfig::parse(&valid).unwrap();assert!(config.listen[0].wss_fallback);
+        for invalid in [valid.replace("transport='cdn-wss'","transport='direct'"),valid.replace("kind='business'","kind='identity-prelude'")]{
+            assert!(NodeConfig::parse(&invalid).is_err(),"accepted {invalid}");
+        }
+        let default=format!("{}\n{}",edge(),listener.replace("wss-fallback=true\n",""));
+        assert!(!NodeConfig::parse(&default).unwrap().listen[0].wss_fallback);
+    }
     #[cfg(unix)]
     #[test]fn v3_public_recovery_is_distinct_direct_protocol(){let source=edge().replace("[tun]","recovery=['direct://127.0.0.1:7444']\n[tun]");NodeConfig::parse(&source).unwrap();assert!(NodeConfig::parse(&source.replace("direct://127.0.0.1:7444","wss://cdn.test/")).is_err());}
 }

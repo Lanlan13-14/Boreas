@@ -47,6 +47,11 @@ BOREAS_WS_HOST=${BOREAS_WS_HOST:-}
 # Explicit selection; never infer transport from certificate file presence.
 BOREAS_WS_PATH=${BOREAS_WS_PATH:-/tunnel}
 BOREAS_WS_KEEPALIVE_SECONDS=${BOREAS_WS_KEEPALIVE_SECONDS:-125}
+BOREAS_WSS_FALLBACK=${BOREAS_WSS_FALLBACK:-0}
+case "$BOREAS_WSS_FALLBACK" in
+  0|1) : ;;
+  *) die 'BOREAS_WSS_FALLBACK must be 0 or 1' ;;
+esac
 BOREAS_TUN_TCPV4_GSO=${BOREAS_TUN_TCPV4_GSO:-0}
 case "$BOREAS_TUN_TCPV4_GSO" in
   0|1) : ;;
@@ -73,6 +78,9 @@ case "$BOREAS_TRANSPORT" in
   cdn-wss|direct) : ;;
   *) die "BOREAS_TRANSPORT must be cdn-wss or direct: $BOREAS_TRANSPORT" ;;
 esac
+if [ "$BOREAS_WSS_FALLBACK" = 1 ] && { [ "$BOREAS_ROLE" != core ] || [ "$BOREAS_TRANSPORT" != cdn-wss ]; }; then
+  die 'BOREAS_WSS_FALLBACK=1 requires a Core cdn-wss listener'
+fi
 
 # Canonical dotted-quad only: no leading zeros (inet_pton would read 010 as
 # octal, so accepting it would mean validating something other than what `ip`
@@ -278,6 +286,9 @@ if [ "$BOREAS_ROLE" = edge ] && [ "$BOREAS_TRANSPORT" = cdn-wss ]; then
   set -- "$@" --tls-name "$BOREAS_TLS_NAME" --ws-host "$WS_HOST"
 fi
 set -- "$@" --ws-path "$BOREAS_WS_PATH" --ws-keepalive-seconds "$BOREAS_WS_KEEPALIVE_SECONDS"
+if [ "$BOREAS_WSS_FALLBACK" = 1 ]; then
+  set -- "$@" --wss-fallback
+fi
 if [ "$BOREAS_TUN_TCPV4_GSO" = 1 ]; then
   set -- "$@" --tun-tcpv4-gso
 fi

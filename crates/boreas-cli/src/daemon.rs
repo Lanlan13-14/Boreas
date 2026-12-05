@@ -46,6 +46,7 @@ pub fn run_daemon_command(args: &[String]) -> Result<(), String> {
 pub fn daemon_usage() -> &'static str {
     "Usage:
   Outer transport: --transport <direct|cdn-wss> (default: direct; cdn-wss explicitly provisions CDN ingress/origin). CDN WSS uses OpenSSL default roots plus optional outer-ca.pem; direct has no outer TLS/WebSocket. No automatic downgrade.
+  Core CDN-only optional static page: --wss-fallback (compiled-in immutable HTML; no files, backend, or HTTP proxy; normal Boreas upgrades remain authenticated).
   boreas daemon serve --config <FILE> --material-dir <DIR> --listen <IP:PORT> --status-state-file <ABS> --status-state-owner-uid <UID> --network-policy-tbs <FILE> --network-policy-ed25519-signature <FILE> --network-policy-mldsa65-signature <FILE> --network-root-ed25519-der <FILE> --network-root-mldsa65-der <FILE> --network-policy-state-file <ABS> --network-policy-state-owner-uid <UID> [--ws-path </tunnel>] [--ws-keepalive-seconds <1..86400>]  [--tun-name <NAME>] [--mtu <1280..1400>] [--max-packets <N>] [--max-seconds <N>] [--tun-tcpv4-gso | --virtual-tun]
   boreas daemon connect --config <FILE> --material-dir <DIR> --status-state-file <ABS> --status-state-owner-uid <UID> --network-policy-tbs <FILE> --network-policy-ed25519-signature <FILE> --network-policy-mldsa65-signature <FILE> --network-root-ed25519-der <FILE> --network-root-mldsa65-der <FILE> --network-policy-state-file <ABS> --network-policy-state-owner-uid <UID> [--connect <IP:PORT>] [--tls-name <DNS>] [--ws-host <HOST:PORT>] [--ws-path </tunnel>] [--ws-keepalive-seconds <1..86400>]  [--tun-name <NAME>] [--mtu <1280..1400>] [--max-packets <N>] [--max-seconds <N>] [--tun-tcpv4-gso | --virtual-tun]
   Direct IPv4 pool cutover (both roles): --pool-cutover <APPROVAL> --pool-cutover-action <check|commit|resume>.
@@ -2081,6 +2082,7 @@ mod linux_daemon {
         let mut ws_path: String = "/tunnel".to_string();
         let mut ws_path_set = false;
         let mut ws_keepalive = None;
+        let mut wss_fallback = false;
         let mut tun_name: Option<String> = None;
         let mut mtu: usize = 1360;
         let mut max_packets: Option<u64> = None;
@@ -2120,6 +2122,11 @@ mod linux_daemon {
                     i += 1;
                 }
                 "--private-dns-only" => return Err("daemon: duplicate --private-dns-only".into()),
+                "--wss-fallback" if !wss_fallback => {
+                    wss_fallback = true;
+                    i += 1;
+                }
+                "--wss-fallback" => return Err("daemon: duplicate --wss-fallback".into()),
                 "--virtual-tun" => {
                     virtual_tun = true;
                     i += 1;
@@ -2238,6 +2245,9 @@ mod linux_daemon {
         }
 
         let transport = transport.unwrap_or(OuterTransport::Direct);
+        if wss_fallback && (mode != Mode::Serve || transport != OuterTransport::Wss) {
+            return Err("daemon: --wss-fallback requires a Core --transport cdn-wss listener".into());
+        }
         if mode == Mode::Connect && transport == OuterTransport::Wss
             && !tls_name.as_deref().is_some_and(crate::node::valid_tls_name) {
             return Err("daemon: CDN WSS requires an explicit --tls-name".into());
@@ -2780,7 +2790,8 @@ mod linux_daemon {
                         extractor,
                     ).map_err(|_| "daemon serve: pq-wg inner acceptor setup failed")?))
                         .with_ws_keepalive(ws_keepalive).with_ws_path(&ws_path)
-                        .map_err(|_|"daemon serve: invalid WS path")?;
+                        .map_err(|_|"daemon serve: invalid WS path")?
+                        .with_wss_fallback(wss_fallback);
                     multi_active::Endpoint::Core(listener, server, outer)
                 }
                 Mode::Connect => {
@@ -2854,6 +2865,7 @@ mod linux_daemon {
                 transport,
                 ws_keepalive,
                 &ws_path,
+                wss_fallback,
                 &status_path,
                 policy_window,
                 status_store,
@@ -3311,6 +3323,7 @@ mod linux_daemon {
         transport: OuterTransport,
         ws_keepalive: WsKeepaliveInterval,
         ws_path: &str,
+        wss_fallback: bool,
         status_path: &Path,
         policy_window: PolicyWindow,
         status_store: Arc<Mutex<StatusStore>>,
@@ -3399,7 +3412,8 @@ mod linux_daemon {
             PqWgInnerAcceptor::new(pq_identity, tls_policy, extractor)
                 .map_err(|_| "daemon serve: pq-wg inner acceptor setup failed".to_string())?,
         )).with_ws_keepalive(ws_keepalive).with_ws_path(ws_path)
-            .map_err(|_|"daemon serve: invalid WS path")?);
+            .map_err(|_|"daemon serve: invalid WS path")?
+            .with_wss_fallback(wss_fallback));
         let outer_acc=outer_acc.map(|outer|Arc::new(outer) as Arc<dyn boreas_tunnel::OuterTlsAcceptor>);
         let (mut accepted, sock_fd) = ingress::accept_peer(
             &listener, link_server, outer_acc, session_policy, Arc::clone(&admission),

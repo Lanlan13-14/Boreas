@@ -135,6 +135,7 @@ Replace `203.0.113.10` with Core's public IP. Never put a tunnel IP in `BOREAS_C
 | `BOREAS_WS_HOST` | Edge | WebSocket HTTP Host; defaults to `BOREAS_TLS_NAME` |
 | `BOREAS_WS_PATH` | Optional, both | WSS request target; default `/tunnel`; both ends must match exactly, including query string; proxy must preserve it |
 | `BOREAS_WS_KEEPALIVE_SECONDS` | Optional, both | Idle WS Ping interval; default `125` seconds; integer `1..86400`; no WS frames in `direct` |
+| `BOREAS_WSS_FALLBACK` | Optional, Core CDN only | `0` (default) or `1`; serve immutable compiled-in HTML to non-tunnel `GET`/`HEAD`. Only `core` + `cdn-wss`; Edge/Direct use is rejected |
 | `BOREAS_TUN_NAME` | Optional | Defaults to `btun0`; do not pre-create the interface |
 | `BOREAS_MTU` | Optional | Defaults to `1360`; wrapper accepts `1280..1400` |
 
@@ -149,7 +150,11 @@ BOREAS_WS_KEEPALIVE_SECONDS=125
 
 Core now matches the complete request target exactly. A path is not a credential. Ping/Pong maintains only the outer transport and does not bypass certificate, identity, signed-status, policy-expiry or revocation checks. Configure a shorter interval (for example 30 seconds) when the proxy idle timeout is close to or below 125 seconds; the default cannot guarantee every CDN timeout.
 
-Unauthenticated TLS, WS and hop handshake rejection drops only that socket. The single-lane Core bounds concurrent deadline-limited handshakes to four, rate-limits rejection logs and retains resource admission. Local failures and authenticated protocol/authority errors remain fail-closed. This is not unlimited flood protection.
+To serve ordinary browsers on the same WSS endpoint, set `BOREAS_WSS_FALLBACK=1` only on the Core. No Nginx, extra listener/certificate, or external HTML file is required; the daemon equivalent is `--wss-fallback`. A valid `/tunnel` Upgrade still enters the original authenticated tunnel and can never fall back to a page. Ordinary `GET`/`HEAD` receives one static response within the existing absolute handshake deadline and admission budget, then closes without a hop/E2E or authenticated session.
+
+The page has no external resources, backend API, dynamic files, request-body handling, or reverse proxy. No per-request disk reads, response assembly, or compression occur. Only `GET`/`HEAD` and strict identity negotiation are supported, with one immutable identity write. HTTP/2, conditional requests, Brotli/gzip and general proxying are deliberately not implemented; clients refusing identity receive `406`. Responses have strict CSP, `nosniff`, and framing denial. The CDN must pass both WebSocket Upgrade and ordinary HTTPS requests. This page does not replace firewall/rate limits or guarantee resistance to active fingerprinting.
+
+Unauthenticated TLS, WS and hop handshake rejection drops only that socket. The single-lane Core has four ingress task slots and a budget of eight simultaneous deadline-limited handshakes, rate-limits rejection logs and retains resource admission. Excess TLS/new-connection floods need upstream CDN/firewall shedding. Local failures and authenticated protocol/authority errors remain fail-closed. This is not unlimited flood protection.
 
 If a static OpenSSL build cannot locate system CA roots on a host where `/etc/ssl/certs/ca-certificates.crt` exists, add:
 

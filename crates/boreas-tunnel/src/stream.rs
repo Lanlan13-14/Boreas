@@ -38,6 +38,10 @@ pub(crate) mod queued_tls;
 
 pub trait Duplex: Read + Write + Send {
     fn has_buffered_input(&self) -> bool;
+    /// Send the local TLS close notification without waiting for the peer's
+    /// reply. Only used after a complete non-tunnel HTTP response; never tears
+    /// down a shared authenticated session. Callers retain their deadline.
+    fn send_close_notify(&mut self) -> io::Result<()> { self.flush() }
     /// Explicit activation happens only after authenticated ordinary-path bind.
     fn enable_progress(&mut self) -> io::Result<bool> { Ok(false) }
     fn progress_io(&mut self) -> io::Result<ProgressIo> { Ok(ProgressIo::default()) }
@@ -128,6 +132,7 @@ impl Duplex for TcpStream {
 }
 
 impl<T: Duplex + ?Sized> Duplex for Box<T> {
+    fn send_close_notify(&mut self) -> io::Result<()> { (**self).send_close_notify() }
     fn has_pending_output(&self)->bool {(**self).has_pending_output()}
     fn wait_progress(&self,timeout:Duration,write:bool)->io::Result<()> {(**self).wait_progress(timeout,write)}
 
@@ -257,6 +262,11 @@ impl Duplex for CircuitStream<'_> {
 
 #[cfg(feature = "openssl-inner-tls")]
 impl<S: Duplex> Duplex for openssl::ssl::SslStream<S> {
+    fn send_close_notify(&mut self) -> io::Result<()> {
+        // The first SSL_shutdown sends close_notify and returns Sent. Do not
+        // call it again: an unauthenticated browser need not reply promptly.
+        self.shutdown().map(|_| ()).map_err(io::Error::other)
+    }
     fn has_buffered_input(&self) -> bool {
         self.ssl().pending() > 0 || self.get_ref().has_buffered_input()
     }
@@ -442,6 +452,10 @@ impl<T: Duplex> Write for DeadlineIo<T> {
 }
 
 impl<T: Duplex> Duplex for DeadlineIo<T> {
+    fn send_close_notify(&mut self) -> io::Result<()> {
+        self.prepare()?;
+        self.inner.send_close_notify().map_err(|error| self.map_error(error))
+    }
     fn has_pending_output(&self)->bool {self.inner.has_pending_output()}
     fn wait_progress(&self,timeout:Duration,write:bool)->io::Result<()> {self.inner.wait_progress(timeout,write)}
 
