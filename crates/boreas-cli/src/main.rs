@@ -41,6 +41,8 @@ mod i18n;
 mod network_policy_runtime;
 mod node;
 mod pki_cmd;
+#[cfg(feature = "openssl-inner-tls")]
+mod pki_v3;
 mod render;
 mod tui;
 mod update;
