@@ -1508,13 +1508,13 @@ pub(crate) fn server_handshake_until<T: Read + Write>(
     deadline: Instant,
 ) -> Result<WsStream<T>, WsError> {
     match server_handshake_path_until(io, deadline, None, false)? {
-        ServerHandshake::Tunnel(stream) => Ok(stream),
+        ServerHandshake::Tunnel(stream) => Ok(*stream),
         ServerHandshake::HttpComplete => Err(WsError::Closed),
     }
 }
 
 pub(crate) enum ServerHandshake<T> {
-    Tunnel(WsStream<T>),
+    Tunnel(Box<WsStream<T>>),
     /// The static response finished successfully. No Boreas authentication or
     /// session state exists; this is not a degraded tunnel.
     HttpComplete,
@@ -1558,9 +1558,9 @@ pub(crate) fn server_handshake_path_until<T: Read + Write>(
     if tail.len() > MAX_WS_MESSAGE_BYTES {
         return Err(WsError::MessageTooLarge);
     }
-    Ok(ServerHandshake::Tunnel(
+    Ok(ServerHandshake::Tunnel(Box::new(
         WsStream::new(io, WsRole::Server, WsLimits::default()).with_buffered_input(tail),
-    ))
+    )))
 }
 
 /// Convenience for tests and adapters that already own a `TcpStream`.
