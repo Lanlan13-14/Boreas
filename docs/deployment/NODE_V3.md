@@ -1,5 +1,7 @@
 # Node v3 production lifecycle
 
+简体中文部署指南：[Node v3：统一节点部署指南](NODE_V3.zh-CN.md)。该页说明材料布局、监听器、TUN、服务安装与验收，并标明当前发布所缺少的公开签发入口。
+
 `node run` is the long-lived Linux runtime, not `mesh-run`. Use a build with
 `openssl-inner-tls`, `pq768` and `e2e-required`. Direct is raw TCP with the
 project's authenticated PQ hop/E2E channels; only explicit `cdn-wss` ingress
