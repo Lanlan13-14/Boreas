@@ -1,7 +1,7 @@
 //! Offline v3 node material assembly. Root and IA keys remain in the CA dir.
 use std::{fs, path::{Path, PathBuf}};
 use boreas_pki::{NetworkRootPin, provisioning::RootsBundle, verify_network_policy};
-use boreas_proto::{node_directory::{self, Member, Membership}, objects::{self, ObjectBody, MldsaParameterSet}, messages::SignedObject};
+use boreas_proto::{node_directory::{Member, Membership}, objects::{self, ObjectBody, MldsaParameterSet, NodeRole}, messages::SignedObject};
 
 fn read(path: &Path) -> Result<Vec<u8>, String> {
     let raw = fs::read(path).map_err(|_| "pki v3: cannot read input")?;
@@ -42,12 +42,12 @@ pub fn prepare(args: &[String]) -> Result<(), String> {
     let envelope = SignedObject::decode(&identity_raw).map_err(|_| "pki v3: invalid Core identity")?;
     let object = objects::decode_tbs(&envelope.raw_tbs).map_err(|_| "pki v3: invalid identity object")?;
     let ObjectBody::NodeIdentity(node) = object.body else { return Err("pki v3: identity is not a node".into()); };
-    if node.role != boreas_crypto::NodeRole::Core || node.net_id != net { return Err("pki v3: identity is not a Core on this network".into()); }
+    if node.role != NodeRole::Core || node.net_id != net { return Err("pki v3: identity is not a Core on this network".into()); }
     let id_hash = openssl::sha::sha256(&envelope.raw_tbs);
     let body = Membership { net, root: root_fp, policy: context.policy_digest(), seq: 1, issued: now, expires: context.validity().1, members: vec![Member { core: 1, identity_generation: node.identity_generation, identity_hash: id_hash }] };
     let root_ed = read(&ca.join("root.ed25519.key"))?;
     let root_pq = read(&ca.join("root.mldsa65.key"))?;
-    let signed = node_directory::signing::sign_membership_offline(&body, &pin, &context, &root_ed, &root_pq, now).map_err(|_| "pki v3: membership signing rejected")?;
+    let signed = boreas_pki::node_directory::signing::sign_membership_offline(&body, &pin, &context, &root_ed, &root_pq, now).map_err(|_| "pki v3: membership signing rejected")?;
     fs::create_dir(&out).map_err(|_| "pki v3: output directory must not exist")?;
     output(&out.join("membership.signed"), &signed)?;
     output(&out.join("root-ed25519.der"), &roots.root_ed25519_pub_der)?;
