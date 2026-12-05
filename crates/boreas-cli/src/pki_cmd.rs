@@ -27,6 +27,7 @@ pub fn pki_usage() -> &'static str {
   boreas pki issue-node --ca-dir <DIR> --out-dir <DIR> --role <core|edge> --home-core <1..16> --vip-octet <1..251> [--generation <N>] [--validity-hours <N>] [--outer-san <DNS>]
   boreas pki sign-status --ca-dir <DIR> --out <FILE> --sequence <N> [--ttl-seconds <1..86400>]
   boreas pki sign-policy --ca-dir <DIR> --out-dir <DIR> --sequence <N> [--ttl-seconds <1..315360000>] [--overlay-prefix <RFC1918-/16>]
+  boreas pki v3-prepare --ca-dir <DIR> --core-dir <DIR> --policy-dir <DIR> --out-dir <DIR>
   boreas pki stage-pool-migration --ca-dir <DIR> --out <NEW-FILE> <migration inputs>
   boreas pki verify-pool-migration --staged-identity <FILE> <migration inputs>
     migration inputs: --legacy-identity <FILE> --roots <FILE> --expected-root-fingerprint <64HEX>
@@ -50,6 +51,7 @@ pub fn run_pki_command(args: &[String]) -> Result<(), String> {
         "issue-node" => cmd_issue_node(&args[1..]),
         "sign-status" => cmd_sign_status(&args[1..]),
         "sign-policy" => cmd_sign_policy(&args[1..]),
+        "v3-prepare" => crate::pki_v3::prepare(&args[1..]),
         command @ ("stage-pool-migration" | "verify-pool-migration") => {
             pool_migration::run(command, &args[1..])
         }
@@ -132,7 +134,7 @@ fn core_mesh(args: &[String]) -> Result<(), String> {
 }
 
 #[cfg(feature = "openssl-inner-tls")]
-fn now_utc_us() -> Result<u64, String> {
+pub(crate) fn now_utc_us() -> Result<u64, String> {
     let dur = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|_| "system clock is before UNIX_EPOCH".to_string())?;

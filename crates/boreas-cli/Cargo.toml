@@ -1,6 +1,6 @@
 [package]
 name = "boreas-cli"
-version = "0.1.0-pre.13"
+version = "0.1.0-pre.14"
 edition = "2024"
 rust-version = "1.100"
 license = "GPL-3.0-only"
@@ -28,7 +28,7 @@ openssl-inner-tls = [
 
 [dependencies]
 serde = { version = "=1.0.229", features = ["derive"] }
-toml = "=1.2.1+spec-1.1.0"
+toml = "=1.2.1"
 boreas-crypto = { path = "../boreas-crypto", optional = true }
 boreas-pki = { path = "../boreas-pki" }
 boreas-proto = { path = "../boreas-proto", optional = true }
