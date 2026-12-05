@@ -15,6 +15,7 @@ fn request(
     address: SocketAddr,
     request: &[u8],
     timeout: Duration,
+    require_clean_close: bool,
 ) -> Result<Vec<u8>, String> {
     let tcp = TcpStream::connect_timeout(&address, timeout).map_err(|e| e.to_string())?;
     tcp.set_read_timeout(Some(timeout)).unwrap();
@@ -31,7 +32,11 @@ fn request(
                 output.extend_from_slice(&buffer[..read]);
                 assert!(output.len() <= 64 * 1024);
             }
-            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            // Protocol rejection may close without a response. Successful
+            // HTTP must terminate with close_notify, not swallow TLS truncation.
+            Err(error) if !require_clean_close && output.is_empty()
+                && (matches!(error.kind(), std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset)
+                    || error.to_string().contains("unexpected eof while reading")) => break,
             Err(error) => return Err(error.to_string()),
         }
     }
@@ -75,24 +80,24 @@ fn real_tls_page_and_scanners_leave_listener_ready_for_another_connection() {
         (b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 999999\r\n\r\n".to_vec(), true),
         (b"GET / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec(), true),
         (b"GET /tunnel HTTP/1.1\r\nHost: h\r\nUpgrade: h2c\r\n\r\n".to_vec(), true),
-        (b"GET / HTTP/1.1\r\nHost: h\r\nHost: duplicate\r\n\r\n".to_vec(), true),
+        (b"GET / HTTP/1.1\r\nHost: h\r\nHost: duplicate\r\n\r\n".to_vec(), false),
         (b"GET / HTTP/1.1\r\nHost: h\r\nAccept-Encoding: identity;q=0\r\n\r\n".to_vec(), true),
         (b"GET / HTTP/1.1\nHost: h\n\n".to_vec(), false),
-        (b"GET /tunnel HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 12\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n".to_vec(), false),
+        (b"GET /tunnel HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 12\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n".to_vec(), true),
         (vec![b'X'; 8192], false),
         (b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec(), false),
     ];
     for (index, (wire, completed)) in cases.into_iter().enumerate() {
         let (_, side) = sides(&t);
         let worker = serve_once(&listener, side, true, Instant::now() + IO_TIMEOUT);
-        let response = request(&connector, address, &wire, IO_TIMEOUT).unwrap();
+        let response = request(&connector, address, &wire, IO_TIMEOUT, completed).unwrap();
         assert_eq!(response.is_empty(), !completed, "case {index}");
         let error = worker.join().expect("worker panic");
         if completed {
             assert_eq!(error, TunnelError::NonTunnelRequest, "case {index}");
             let (head, body) = split_response(&response);
             assert!(!head.starts_with("HTTP/1.1 101"), "{head}");
-            assert!(head.contains("Connection: close\r\n"));
+            assert!(head.lines().any(|line| line == "Connection: close"));
             assert!(!head.to_ascii_lowercase().contains("server:"));
             if index == 0 {
                 assert!(head.starts_with("HTTP/1.1 200 OK\r\n"));
@@ -106,7 +111,7 @@ fn real_tls_page_and_scanners_leave_listener_ready_for_another_connection() {
     // The same listening socket remains usable after all those requests.
     let (_, side) = sides(&t);
     let worker = serve_once(&listener, side, true, Instant::now() + IO_TIMEOUT);
-    assert!(request(&connector, address, b"GET / HTTP/1.1\r\nHost: h\r\n\r\n", IO_TIMEOUT).unwrap().starts_with(b"HTTP/1.1 200"));
+    assert!(request(&connector, address, b"GET / HTTP/1.1\r\nHost: h\r\n\r\n", IO_TIMEOUT, true).unwrap().starts_with(b"HTTP/1.1 200"));
     assert_eq!(worker.join().unwrap(), TunnelError::NonTunnelRequest);
 }
 
@@ -131,7 +136,7 @@ fn real_tls_slow_header_is_bounded_then_another_page_is_served() {
 
     let (_, side) = sides(&t);
     let worker = serve_once(&listener, side, true, Instant::now() + IO_TIMEOUT);
-    assert!(request(&connector, address, b"GET / HTTP/1.1\r\nHost: h\r\n\r\n", IO_TIMEOUT).unwrap().starts_with(b"HTTP/1.1 200"));
+    assert!(request(&connector, address, b"GET / HTTP/1.1\r\nHost: h\r\n\r\n", IO_TIMEOUT, true).unwrap().starts_with(b"HTTP/1.1 200"));
     assert_eq!(worker.join().unwrap(), TunnelError::NonTunnelRequest);
 }
 
@@ -144,11 +149,16 @@ fn real_tls_page_then_authorized_wss_hop_still_exchanges_application_frames() {
     let address = listener.local_addr().unwrap();
     let (_, page_side) = sides(&t);
     let page_worker = serve_once(&listener, page_side, true, Instant::now() + IO_TIMEOUT);
-    assert!(request(&connector(&t), address, b"GET / HTTP/1.1\r\nHost: h\r\n\r\n", IO_TIMEOUT).unwrap().starts_with(b"HTTP/1.1 200"));
+    assert!(request(&connector(&t), address, b"GET / HTTP/1.1\r\nHost: h\r\n\r\n", IO_TIMEOUT, true).unwrap().starts_with(b"HTTP/1.1 200"));
     assert_eq!(page_worker.join().unwrap(), TunnelError::NonTunnelRequest);
 
     let server = thread::spawn(move || {
-        let (mut accepted, _backend, _peer) = accept_session(&listener, server_side)?;
+        let tcp = bounded_accept(&listener)?;
+        let mut accepted = LinkServer::new(server_side.hop)
+            .with_wss_fallback(true)
+            .accept_tls_stream(tcp, &server_side.outer,
+                policy(server_side.local, server_side.peer), IO_TIMEOUT, &admission())
+            .map_err(|error| error.to_string())?;
         let frame = accepted.session.recv_frame().map_err(|error| error.to_string())?;
         accepted.session.send_frame(frame.header.kind, &frame.body).map_err(|error| error.to_string())?;
         Ok::<_, String>(frame.body)

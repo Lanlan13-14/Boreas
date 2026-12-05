@@ -14,9 +14,9 @@
 //! * HTTP head bytes, header count, frame payload, message size, fragment count
 //!   and control-frame payloads are all bounded.
 //!
-//! The reader consumes one byte at a time while parsing the HTTP head so that
-//! no payload byte can be swallowed by an over-read. That is a baseline
-//! trade-off: it is correct and bounded, not tuned for handshake throughput.
+//! The reader consumes bounded HTTP-head chunks and preserves bytes following
+//! CRLFCRLF in the WebSocket read buffer. Coalesced first frames therefore stay
+//! available to the existing frame parser instead of being lost at upgrade.
 
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
@@ -1509,7 +1509,7 @@ pub(crate) fn server_handshake_until<T: Read + Write>(
 ) -> Result<WsStream<T>, WsError> {
     match server_handshake_path_until(io, deadline, None, false)? {
         ServerHandshake::Tunnel(stream) => Ok(*stream),
-        ServerHandshake::HttpComplete => Err(WsError::Closed),
+        ServerHandshake::HttpComplete(_) => Err(WsError::Closed),
     }
 }
 
@@ -1517,7 +1517,7 @@ pub(crate) enum ServerHandshake<T> {
     Tunnel(Box<WsStream<T>>),
     /// The static response finished successfully. No Boreas authentication or
     /// session state exists; this is not a degraded tunnel.
-    HttpComplete,
+    HttpComplete(T),
 }
 
 pub(crate) fn server_handshake_path_until<T: Read + Write>(
@@ -1535,13 +1535,13 @@ pub(crate) fn server_handshake_path_until<T: Read + Write>(
         crate::http_fallback::ServerRoute::Page => {
             let response = crate::http_fallback::response(&head)?;
             write_all_until(&mut io, response, deadline)?;
-            return Ok(ServerHandshake::HttpComplete);
+            return Ok(ServerHandshake::HttpComplete(io));
         }
         crate::http_fallback::ServerRoute::Reject => {
             if fallback {
                 let response = crate::http_fallback::REJECTION_RESPONSE;
                 write_all_until(&mut io, response, deadline)?;
-                return Ok(ServerHandshake::HttpComplete);
+                return Ok(ServerHandshake::HttpComplete(io));
             }
             // Preserve the legacy failure classification when no page was
             // explicitly enabled: a rejected scanner is not a successful page.

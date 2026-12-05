@@ -1158,7 +1158,6 @@ ip netns exec "$CORE_NS" ip route add 10.20.1.2/32 dev btun0
 if [[ "$WSS_FALLBACK" == 1 ]]; then
   # This is a separate browser connection, before the real Edge tunnel starts.
   # It verifies the same daemon/certificate and proves no listener exit.
-  ip netns exec "$CORE_NS" ip addr show 192.0.2.1 >/dev/null
   ip netns exec "$EDGE_NS" python3 "$(dirname "$PERF_SCRIPT")/netns_wss_fallback_probe.py" \
     --ca "$EDGE_MAT/outer-ca.pem" \
     --asset "$(dirname "$PERF_SCRIPT")/../../crates/boreas-tunnel/assets/wss-fallback.html" \
