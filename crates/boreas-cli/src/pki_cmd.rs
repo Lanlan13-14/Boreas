@@ -51,6 +51,7 @@ pub fn run_pki_command(args: &[String]) -> Result<(), String> {
         "issue-node" => cmd_issue_node(&args[1..]),
         "sign-status" => cmd_sign_status(&args[1..]),
         "sign-policy" => cmd_sign_policy(&args[1..]),
+        "v3-prepare" => crate::pki_v3::prepare(&args[1..]),
         command @ ("stage-pool-migration" | "verify-pool-migration") => {
             pool_migration::run(command, &args[1..])
         }
