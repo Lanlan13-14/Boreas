@@ -61,7 +61,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y \
             build-essential perl curl ca-certificates pkg-config binutils \
-            musl-tools linux-libc-dev file brotli gzip iproute2 iputils-ping
+            musl-tools linux-libc-dev file brotli gzip iproute2 iputils-ping ripgrep
       - name: Verify immutable assets and deployment wrappers
         run: |
           python3 tools/deploy/build-wss-fallback.py
