@@ -966,7 +966,10 @@ impl LinkServer {
             transport, deadline, Some(&self.ws_path), self.wss_fallback,
         )? {
             ws::ServerHandshake::Tunnel(stream) => (*stream).with_keepalive(self.ws_keepalive),
-            ws::ServerHandshake::HttpComplete => return Err(TunnelError::NonTunnelRequest),
+            ws::ServerHandshake::HttpComplete(mut transport) => {
+                transport.send_close_notify()?;
+                return Err(TunnelError::NonTunnelRequest);
+            }
         };
         self.accept_established_raw(websocket, handshake, buffer_credit, policy)
     }
@@ -1136,7 +1139,10 @@ pub(crate) fn public_server_operation<T>(
                 DeadlineIo::new(outer, deadline, false), deadline, Some(path), false,
             )? {
                 ws::ServerHandshake::Tunnel(stream) => stream,
-                ws::ServerHandshake::HttpComplete => return Err(TunnelError::NonTunnelRequest),
+                ws::ServerHandshake::HttpComplete(mut transport) => {
+                transport.send_close_notify()?;
+                return Err(TunnelError::NonTunnelRequest);
+            }
             };
             operation(&mut stream)
         } else {
