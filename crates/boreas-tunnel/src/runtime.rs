@@ -965,7 +965,7 @@ impl LinkServer {
         let websocket = match ws::server_handshake_path_until(
             transport, deadline, Some(&self.ws_path), self.wss_fallback,
         )? {
-            ws::ServerHandshake::Tunnel(stream) => stream.with_keepalive(self.ws_keepalive),
+            ws::ServerHandshake::Tunnel(stream) => (*stream).with_keepalive(self.ws_keepalive),
             ws::ServerHandshake::HttpComplete => return Err(TunnelError::NonTunnelRequest),
         };
         self.accept_established_raw(websocket, handshake, buffer_credit, policy)
