@@ -252,9 +252,9 @@ jobs:
           cargo test --locked -p boreas-tunnel --features openssl-inner-tls \
             -- --test-threads=4 --show-output 2>&1 | tee rust-tls-tunnel-tests.log
           for test in \
-            'real_tls_page_and_scanners_leave_listener_ready_for_another_connection' \
-            'real_tls_slow_header_is_bounded_then_another_page_is_served' \
-            'real_tls_page_then_authorized_wss_hop_still_exchanges_application_frames' \
+            'wss_fallback::real_tls_page_and_scanners_leave_listener_ready_for_another_connection' \
+            'wss_fallback::real_tls_slow_header_is_bounded_then_another_page_is_served' \
+            'wss_fallback::real_tls_page_then_authorized_wss_hop_still_exchanges_application_frames' \
             'inner_untrusted_key_is_rejected_without_hop_only_fallback' \
             'inner_untrusted_server_key_is_rejected_by_client' \
             'signed_identity_requires_trusted_issuer_and_both_original_signatures' \
