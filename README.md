@@ -15,7 +15,7 @@ Boreas 用加密隧道连接两台 Linux 主机，让它们获得一对内网 IP
 10.20.1.2 ───── 加密隧道 ─────> 公网 IP:8443 ───── 10.20.1.1
 ```
 
-**第一次使用，直接看：[两台 Linux 主机互联教程](docs/deployment/README.md)。** 教程使用当前 `v0.1.0-pre.9`，从下载程序一直写到双向 `ping` 验证。
+**第一次使用，直接看：[两台 Linux 主机互联教程](docs/deployment/README.md)。** 教程使用当前 `v0.1.0-pre.9`，从下载程序一直写到双向 `ping` 验证。需要统一 Core/Thin Edge、多目的地、签名目录和运行时恢复，另见 [Node v3 部署指南](docs/deployment/NODE_V3.zh-CN.md)；它是独立运行路径，不是双机教程的参数扩展。
 
 ## 你需要准备什么
 

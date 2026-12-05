@@ -15,7 +15,7 @@ Boreas 透過加密隧道連接兩台 Linux 主機，讓它們取得一對內網
 10.20.1.2 ───── 加密隧道 ─────> 公網 IP:8443 ───── 10.20.1.1
 ```
 
-**第一次使用，直接看：[兩台 Linux 主機互連教學](docs/deployment/README.zh-TW.md)。** 教學使用目前的 `v0.1.0-pre.9`，從下載程式一直寫到雙向 `ping` 驗證。
+**第一次使用，直接看：[兩台 Linux 主機互連教學](docs/deployment/README.zh-TW.md)。** 教學使用目前的 `v0.1.0-pre.9`，從下載程式一直寫到雙向 `ping` 驗證。需要統一 Core/Thin Edge、多目的地、簽名目錄與執行時恢復，另見 [Node v3 說明](docs/deployment/NODE_V3.md)（[簡體中文部署指南](docs/deployment/NODE_V3.zh-CN.md)）；它是獨立運行路徑，不是雙機教學的參數擴充。
 
 ## 你需要準備什麼
 

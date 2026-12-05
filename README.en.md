@@ -15,7 +15,7 @@ Your computer / server (Edge)                    Public server (Core)
 10.20.1.2 ───── encrypted tunnel ─────> public IP:8443 ───── 10.20.1.1
 ```
 
-**New to Boreas? Start with [Connect two Linux hosts](docs/deployment/README.en.md).** The guide uses `v0.1.0-pre.9` and goes from downloading the program to a successful two-way `ping`.
+**New to Boreas? Start with [Connect two Linux hosts](docs/deployment/README.en.md).** The guide uses `v0.1.0-pre.9` and goes from downloading the program to a successful two-way `ping`. For the separate unified Core/Thin Edge lifecycle, signed directory, and runtime recovery, see the [Node v3 guide](docs/deployment/NODE_V3.md) ([中文部署指南](docs/deployment/NODE_V3.zh-CN.md)).
 
 ## What you need
 
