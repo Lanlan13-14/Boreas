@@ -44,8 +44,9 @@ fn serve_once(
     fallback: bool,
     deadline: Instant,
 ) -> thread::JoinHandle<TunnelError> {
-    let tcp = bounded_accept(listener).expect("bounded TCP accept");
+    let listener = listener.try_clone().expect("clone listening socket");
     thread::spawn(move || {
+        let tcp = bounded_accept(&listener).expect("bounded TCP accept");
         match LinkServer::new(side.hop)
             .with_wss_fallback(fallback)
             .accept_tls_stream_until(tcp, &side.outer, policy(side.local, side.peer), deadline, &admission())
