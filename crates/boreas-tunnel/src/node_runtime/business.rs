@@ -151,6 +151,19 @@ pub struct BusinessCounters {
     pub failed: u64,
     pub deferred: u64,
 }
+impl BusinessCounters {
+    /// HTTP has already finished before any peer identity or route is bound.
+    /// Classify it as completion, never as an authenticated business failure.
+    fn record_outcome(&mut self, result: &Result<(), TunnelError>) -> bool {
+        if result.is_ok() || matches!(result, Err(TunnelError::NonTunnelRequest)) {
+            self.completed = self.completed.saturating_add(1);
+            false
+        } else {
+            self.failed = self.failed.saturating_add(1);
+            true
+        }
+    }
+}
 #[derive(Clone)]
 pub struct BusinessTarget {
     /// The identity is obtained from the verified live directory. The public
@@ -292,10 +305,12 @@ impl BusinessOwner {
         while i < self.tasks.len() {
             if self.tasks[i].join.is_finished() {
                 let task = self.tasks.swap_remove(i);
-                match task.join.join() {
-                    Ok(Ok(())) => self.counters.completed = self.counters.completed.saturating_add(1),
-                    Ok(Err(error)) => { if std::env::var_os("BOREAS_RUNTIME_DIAGNOSTICS").is_some(){eprintln!("business local={} destination={:?} failed={error:?}",self.shared.local.node_id,task.destination);}task.guard.cancel(); self.counters.failed = self.counters.failed.saturating_add(1); },
-                    Err(_) => return Err(io::Error::other("business worker panic")),
+                let outcome = task.join.join().map_err(|_| io::Error::other("business worker panic"))?;
+                if self.counters.record_outcome(&outcome) && let Err(error) = &outcome {
+                    if std::env::var_os("BOREAS_RUNTIME_DIAGNOSTICS").is_some() {
+                        eprintln!("business local={} destination={:?} failed={error:?}", self.shared.local.node_id, task.destination);
+                    }
+                    task.guard.cancel();
                 }
                 progress = true;
             } else { i += 1; }
@@ -417,6 +432,15 @@ fn utc() -> Result<u64, TunnelError> { SystemTime::now().duration_since(UNIX_EPO
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn completed_http_is_not_a_failed_authenticated_business() {
+        let mut counters = BusinessCounters::default();
+        assert!(!counters.record_outcome(&Err(TunnelError::NonTunnelRequest)));
+        assert!(!counters.record_outcome(&Ok(())));
+        assert_eq!((counters.completed, counters.failed), (2, 0));
+        assert!(counters.record_outcome(&Err(TunnelError::Timeout)));
+        assert_eq!((counters.completed, counters.failed), (2, 1));
+    }
     #[test] fn direct_listener_does_not_select_outer_tls() { let endpoint = crate::Endpoint::direct("127.0.0.1:9".parse().unwrap()); assert_eq!(endpoint.transport(), crate::EndpointTransport::Direct); }
     #[test] fn guard_cancellation_is_latched_before_join() { let cancel = Arc::new(SocketCancellation::default()); let guard = Guard::new(cancel.clone()); guard.cancel(); assert!(!guard.current()); assert!(cancel.latest().is_err()); }
 }

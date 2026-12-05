@@ -33,11 +33,11 @@ pub(crate) fn classify_request(
     fallback: bool,
 ) -> Result<ServerRoute, WsError> {
     let (method, target) = crate::ws::parse_request_line(head.start_line())?;
-    if !matches!(method, "GET" | "HEAD") {
+    if !matches!(method, "GET" | "HEAD") || (!fallback && method != "GET") {
         return if fallback { Ok(ServerRoute::Reject) } else { Err(WsError::BadMethod) };
     }
     crate::ws::validate_path(target)?;
-    if fallback && head.field("host")?.is_none_or(|host| crate::ws::validate_host(host).is_err()) {
+    if fallback && !matches!(head.field("host"), Ok(Some(host)) if crate::ws::validate_host(host).is_ok()) {
         return Ok(ServerRoute::Reject);
     }
     if head.field("content-length")?.is_some() || head.field("transfer-encoding")?.is_some() {
@@ -47,7 +47,7 @@ pub(crate) fn classify_request(
         if method != "GET" || head.field("sec-websocket-version")? != Some("13") {
             return Ok(false);
         }
-        if head.field("upgrade")? != Some("websocket") {
+        if head.field("upgrade")?.is_none_or(|value| !value.eq_ignore_ascii_case("websocket")) {
             return Ok(false);
         }
         if !head.list_values("connection").any(|value| crate::ws::header_has_token(value, "upgrade")) {
@@ -68,7 +68,7 @@ pub(crate) fn classify_request(
     if !fallback {
         if expected_path.is_some_and(|path| path != target) { return Err(WsError::InvalidTarget); }
         if head.field("sec-websocket-version")? != Some("13") { return Err(WsError::BadVersion); }
-        if head.field("upgrade")? != Some("websocket") { return Err(WsError::BadUpgrade); }
+        if head.field("upgrade")?.is_none_or(|value| !value.eq_ignore_ascii_case("websocket")) { return Err(WsError::BadUpgrade); }
         if !head.list_values("connection").any(|value| crate::ws::header_has_token(value, "upgrade")) {
             return Err(WsError::BadConnectionHeader);
         }
@@ -151,6 +151,24 @@ mod tests {
         assert_eq!(classify_request(&get(""), Some("/tunnel"), true).unwrap(), ServerRoute::Page);
         assert_eq!(classify_request(&get("Upgrade: h2c\r\n"), Some("/tunnel"), true).unwrap(), ServerRoute::Reject);
         assert!(classify_request(&get(""), Some("/tunnel"), false).is_err());
+    }
+
+    #[test]
+    fn upgrade_case_and_duplicate_host_do_not_change_authority() {
+        for fallback in [false, true] {
+            for value in ["websocket", "WebSocket", "WEBSOCKET"] {
+                let wire = UPGRADE.replace("Upgrade: websocket", &format!("Upgrade: {value}"));
+                assert_eq!(classify_request(&request(&wire), Some("/tunnel"), fallback).unwrap(), ServerRoute::Tunnel);
+            }
+        }
+        for wire in [
+            UPGRADE.replace("Host: hub", "Host: hub\r\nHost: other"),
+            UPGRADE.replace("Host: hub", "Host: hub\r\nHost: other").replace("GET", "HEAD"),
+            "GET / HTTP/1.1\r\nHost: h\r\nHost: other\r\n\r\n".into(),
+        ] {
+            assert_eq!(classify_request(&request(&wire), Some("/tunnel"), true).unwrap(), ServerRoute::Reject);
+        }
+        assert_eq!(classify_request(&request(&UPGRADE.replace("GET", "HEAD")), None, false), Err(WsError::BadMethod));
     }
 
     #[test]

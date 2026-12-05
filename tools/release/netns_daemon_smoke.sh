@@ -1161,7 +1161,7 @@ if [[ "$WSS_FALLBACK" == 1 ]]; then
   ip netns exec "$EDGE_NS" python3 "$(dirname "$PERF_SCRIPT")/netns_wss_fallback_probe.py" \
     --ca "$EDGE_MAT/outer-ca.pem" \
     --asset "$(dirname "$PERF_SCRIPT")/../../crates/boreas-tunnel/assets/wss-fallback.html" \
-    --address 192.0.2.1 --port 8443
+    --address 192.0.2.1 --port "${CORE_LISTEN_PORT:-8443}"
   kill -0 "$(<"$WORK/core.pid")"
   [[ -f "$WORK/core.err" ]]
   ! grep -F 'local ingress failure' "$WORK/core.err"
