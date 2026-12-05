@@ -271,9 +271,9 @@ impl IngressOwner {
                         }
                         handle(&mut accepted, &socket, &guard)
                     })();
-                    if let Err(error)=&outcome && std::env::var_os("BOREAS_RUNTIME_DIAGNOSTICS").is_some(){eprintln!("ingress local={} role={path_role:?} failed={error:?}",local.node_id);}
+                    if let Err(error)=&outcome && *error!=TunnelError::NonTunnelRequest && std::env::var_os("BOREAS_RUNTIME_DIAGNOSTICS").is_some(){eprintln!("ingress local={} role={path_role:?} failed={error:?}",local.node_id);}
                     task_cancel.cancel();
-                    outcome.is_ok()
+                    outcome.is_ok()||matches!(outcome,Err(TunnelError::NonTunnelRequest))
                 }) {
                 Ok(join) => join,
                 Err(error) => {

@@ -108,6 +108,26 @@ fn pair() -> (QueuedTls<WireGate>, QueuedTls<WireGate>) {
     );
     (client, server.join().unwrap())
 }
+#[test]
+fn pre_auth_http_shutdown_sends_close_notify_without_waiting_for_peer() {
+    let (mut client, mut server) = pair();
+    server.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").unwrap();
+    let started = Instant::now();
+    server.send_close_notify().expect("local close_notify");
+    assert!(started.elapsed() < Duration::from_secs(2), "must not await peer reply");
+    drop(server);
+    let mut response = Vec::new();
+    client.read_to_end(&mut response).expect("authenticated TLS EOF, not truncation");
+    assert!(response.ends_with(b"\r\n\r\nok"));
+}
+
+#[test]
+fn http_shutdown_refuses_activated_authenticated_queues() {
+    let (_client, mut server) = pair();
+    server.enable_progress().unwrap();
+    assert_eq!(server.send_close_notify().unwrap_err().kind(), io::ErrorKind::InvalidInput);
+}
+
 fn pump(a: &mut QueuedTls<WireGate>, b: &mut QueuedTls<WireGate>) {
     a.progress_io().unwrap();
     b.progress_io().unwrap();

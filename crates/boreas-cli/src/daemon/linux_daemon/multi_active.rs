@@ -77,7 +77,7 @@ fn tunnel_failure(phase: &str, error: TunnelError) -> Failure {
 fn accepted_hop_rejection(error: &TunnelError) -> bool {
     use boreas_tunnel::{SessionReject, ws::WsError};
     match error {
-        TunnelError::Timeout | TunnelError::Closed => true,
+        TunnelError::Timeout | TunnelError::Closed | TunnelError::NonTunnelRequest => true,
         TunnelError::Io(kind) | TunnelError::Ws(WsError::Io(kind)) => {
             transport_kind(*kind) || *kind == ErrorKind::InvalidData
         }
@@ -1790,6 +1790,7 @@ mod tests {
         use boreas_tunnel::{SessionReject, ws::WsError};
         for error in [
             TunnelError::Closed,
+            TunnelError::NonTunnelRequest,
             TunnelError::Timeout,
             TunnelError::Io(ErrorKind::ConnectionReset),
             TunnelError::Io(ErrorKind::InvalidData),

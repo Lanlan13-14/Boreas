@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.1.0-pre.16 (candidate; not released until merged)
+
+### Optional CDN static fallback
+
+* Add an explicitly opt-in immutable HTML fallback on Core CDN-WSS listeners only: `daemon serve --wss-fallback`, `BOREAS_WSS_FALLBACK=1`, or v3 `[[listen]].wss-fallback = true` for a CDN Business listener. Reuse the existing outer TLS certificate/listener; no Nginx, dynamic file path, external resource, backend API or HTTP reverse proxy is introduced. Default behavior remains unchanged and Direct/Edge/non-Business configurations fail closed.
+* Preserve valid RFC6455 upgrades ahead of ordinary HTTP routing, preserve bytes coalesced after the HTTP head for the original WebSocket state machine, and replace per-byte TLS HTTP reads with bounded chunked reads. Normal fallback responses never create an authenticated session or terminate the listener.
+* Serve a source-generated immutable identity response and matching HEAD response, with no per-request disk read, response allocation or compression. Deliberately implement only GET/HEAD, bounded identity negotiation, CSP, nosniff, no framing and close-delimited one-request connections; no partial conditional-request/compression stack or test-only public HTTP bypass.
+* Add real-TLS malformed/oversized/slow-header probes, a real authenticated WSS-after-page regression, and full daemon/netns fallback-plus-TUN verification. These tests do not measure static-response RPS, hostile-flood capacity, or public-CDN/WAN performance. Passing evidence belongs to the exact verified commit; this entry alone is not a test result.
+
 ## v0.1.0-pre.11 (candidate; not released until merged)
 
 ### Unified node lifecycle

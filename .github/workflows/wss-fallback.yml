@@ -1,0 +1,98 @@
+name: '[Test] WSS immutable fallback and hostile scanner regressions'
+
+on:
+  pull_request:
+    paths:
+      - 'crates/boreas-tunnel/**'
+      - 'crates/boreas-cli/**'
+      - 'tools/deploy/**'
+      - 'tools/release/netns*'
+      - 'tools/dependencies/**'
+      - '.github/workflows/wss-fallback.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: wss-fallback-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  OPENSSL_SHA256: cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62
+  OPENSSL_VERSION_TRIPLE: 4.1.1
+  OPENSSL_PRERELEASE: ''
+  OPENSSL_VERSION: 4.1.1
+  OPENSSL_PREFIX: ${{ github.workspace }}/.fallback-openssl
+  OPENSSL_CONF: ${{ github.workspace }}/.fallback-openssl/ssl/openssl.cnf
+  OPENSSL_NO_VENDOR: '1'
+  BOREAS_OPENSSL_BIN: ${{ github.workspace }}/.fallback-openssl/bin/openssl
+  BOREAS_REQUIRE_TLS_TESTS: '1'
+
+jobs:
+  fallback:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable snapshot
+        with:
+          components: rustfmt, clippy
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.12'
+      - name: Install build and deployment test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            build-essential perl curl ca-certificates pkg-config binutils \
+            musl-tools linux-libc-dev file iproute2 iputils-ping ripgrep
+      - name: Verify immutable assets and deployment wrappers
+        run: |
+          python3 tools/deploy/build-wss-fallback.py
+          sh tools/deploy/test-transport-wrapper.sh
+          python3 -m py_compile tools/release/netns_wss_fallback_probe.py
+      - name: Build the pinned official OpenSSL
+        id: openssl
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          bash tools/dependencies/fetch-openssl.sh openssl-src
+          cd openssl-src
+          ./Configure linux-x86_64 no-quic no-cms no-siv no-shared no-tests \
+            --prefix="$OPENSSL_PREFIX" --openssldir="$OPENSSL_PREFIX/ssl"
+          make -j"$(nproc)"
+          make install_sw
+          mkdir -p "$OPENSSL_PREFIX/ssl"
+          printf '%s\n' 'openssl_conf = openssl_init' '' '[openssl_init]' \
+            'providers = provider_sect' '' '[provider_sect]' 'default = default_sect' \
+            '' '[default_sect]' 'activate = 1' > "$OPENSSL_PREFIX/ssl/openssl.cnf"
+          cd "$GITHUB_WORKSPACE"
+          bash tools/dependencies/verify-openssl-build.sh openssl-src "$OPENSSL_PREFIX" openssl-runtime.txt openssl-build.txt
+      - name: Verify candidate source and real production LinkServer paths
+        env:
+          OPENSSL_DIR: ${{ github.workspace }}/.fallback-openssl
+          OPENSSL_STATIC: '1'
+        run: |
+          set -euo pipefail
+          cargo fmt --all
+          git diff --binary > fallback-format.patch
+          cargo clippy --locked -p boreas-tunnel --features openssl-inner-tls \
+            --all-targets -- -D warnings
+          cargo test --locked -p boreas-tunnel --features openssl-inner-tls \
+            --test wss_e2e_openssl wss_fallback:: -- --test-threads=1 --show-output \
+            2>&1 | tee wss-fallback-integration.log
+          grep -F 'real_tls_page_and_scanners_leave_listener_ready_for_another_connection ... ok' wss-fallback-integration.log
+          grep -F 'real_tls_slow_header_is_bounded_then_another_page_is_served ... ok' wss-fallback-integration.log
+          grep -F 'real_tls_page_then_authorized_wss_hop_still_exchanges_application_frames ... ok' wss-fallback-integration.log
+      - name: Upload exact verification evidence (no private fixture keys)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: wss-fallback-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            wss-fallback-integration.log
+            fallback-format.patch
+            openssl-runtime.txt
+            openssl-build.txt
+          if-no-files-found: warn
+          retention-days: 14

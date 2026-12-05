@@ -14,9 +14,9 @@
 //! * HTTP head bytes, header count, frame payload, message size, fragment count
 //!   and control-frame payloads are all bounded.
 //!
-//! The reader consumes one byte at a time while parsing the HTTP head so that
-//! no payload byte can be swallowed by an over-read. That is a baseline
-//! trade-off: it is correct and bounded, not tuned for handshake throughput.
+//! The reader consumes bounded HTTP-head chunks and preserves bytes following
+//! CRLFCRLF in the WebSocket read buffer. Coalesced first frames therefore stay
+//! available to the existing frame parser instead of being lost at upgrade.
 
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
@@ -222,7 +222,9 @@ use incremental::{Incoming, ReceiveTurn};
 pub struct WsKeepaliveInterval(u64);
 
 impl Default for WsKeepaliveInterval {
-    fn default() -> Self { Self(125) }
+    fn default() -> Self {
+        Self(125)
+    }
 }
 impl WsKeepaliveInterval {
     pub fn new(seconds: u64) -> Result<Self, &'static str> {
@@ -231,7 +233,9 @@ impl WsKeepaliveInterval {
         }
         Ok(Self(seconds))
     }
-    pub fn seconds(self) -> u64 { self.0 }
+    pub fn seconds(self) -> u64 {
+        self.0
+    }
 }
 
 pub struct WsStream<T> {
@@ -254,7 +258,7 @@ pub struct WsStream<T> {
     write_payload_len: usize,
     write_opcode: OpCode,
     progress_enabled: bool,
-    control_reply: Option<(OpCode,Vec<u8>)>,
+    control_reply: Option<(OpCode, Vec<u8>)>,
     keepalive: WsKeepaliveInterval,
     last_wire_write: Instant,
     message: MessageState,
@@ -338,8 +342,13 @@ impl<T: Read + Write> WsStream<T> {
             pending_len: 0,
             pending_pos: 0,
             receive_turn: None,
-            write_pos:0, write_active:false, write_deadline:None, write_payload_len:0,
-            write_opcode:OpCode::Binary, progress_enabled:false, control_reply:None,
+            write_pos: 0,
+            write_active: false,
+            write_deadline: None,
+            write_payload_len: 0,
+            write_opcode: OpCode::Binary,
+            progress_enabled: false,
+            control_reply: None,
             keepalive: WsKeepaliveInterval::default(),
             last_wire_write: Instant::now(),
             message: MessageState::default(),
@@ -354,58 +363,96 @@ impl<T: Read + Write> WsStream<T> {
         self
     }
 
+    /// Bytes read beyond one bounded HTTP head are already owned by this
+    /// connection. BufferedReader consumes them before touching the transport.
+    fn with_buffered_input(mut self, bytes: Vec<u8>) -> Self {
+        debug_assert!(bytes.len() <= WS_READ_BUFFER_BYTES);
+        if !bytes.is_empty() {
+            self.read_len = bytes.len();
+            self.read_buf = bytes;
+        }
+        self
+    }
+
     fn send_frame(&mut self, opcode: OpCode, payload: &[u8]) -> Result<(), WsError> {
         if !self.write_active {
-            let frame_len=encode_frame_into(self.role == WsRole::Client, true, opcode, payload, &mut self.write_buf)?.len();
+            let frame_len = encode_frame_into(
+                self.role == WsRole::Client,
+                true,
+                opcode,
+                payload,
+                &mut self.write_buf,
+            )?
+            .len();
             self.write_buf.truncate(frame_len);
-            self.write_active=true;
-            self.write_pos=0;
-            self.write_payload_len=payload.len();
-            self.write_opcode=opcode;
-            self.write_deadline=Some(Instant::now()+self.limits.message_deadline);
-        } else if self.write_opcode!=opcode || self.write_payload_len!=payload.len() {
+            self.write_active = true;
+            self.write_pos = 0;
+            self.write_payload_len = payload.len();
+            self.write_opcode = opcode;
+            self.write_deadline = Some(Instant::now() + self.limits.message_deadline);
+        } else if self.write_opcode != opcode || self.write_payload_len != payload.len() {
             return Err(WsError::Poisoned);
         } else {
             let header_len = self.write_buf.len().saturating_sub(payload.len());
             let same = if self.role == WsRole::Client {
-                if header_len < 4 { false } else {
+                if header_len < 4 {
+                    false
+                } else {
                     let mask = &self.write_buf[header_len - 4..header_len];
-                    self.write_buf[header_len..].iter().zip(payload)
-                        .enumerate().all(|(i, (wire, plain))| *wire ^ mask[i % 4] == *plain)
+                    self.write_buf[header_len..]
+                        .iter()
+                        .zip(payload)
+                        .enumerate()
+                        .all(|(i, (wire, plain))| *wire ^ mask[i % 4] == *plain)
                 }
             } else {
                 self.write_buf[header_len..] == *payload
             };
-            if !same { return Err(WsError::Poisoned); }
+            if !same {
+                return Err(WsError::Poisoned);
+            }
         }
         self.pump_wire_frame()?;
-        self.write_active=false;
-        self.write_pos=0;
-        self.write_deadline=None;
-        self.last_wire_write=Instant::now();
+        self.write_active = false;
+        self.write_pos = 0;
+        self.write_deadline = None;
+        self.last_wire_write = Instant::now();
         #[cfg(any(test, feature = "record-diagnostics"))]
-        if opcode==OpCode::Binary {
-            crate::record_diagnostics::observe(crate::record_diagnostics::Layer::WebSocket,payload);
+        if opcode == OpCode::Binary {
+            crate::record_diagnostics::observe(
+                crate::record_diagnostics::Layer::WebSocket,
+                payload,
+            );
         }
         Ok(())
     }
 
     // Progress the original encoded frame without acknowledging a different
     // caller. In particular a queued Pong cannot replace a pending Binary.
-    fn pump_wire_frame(&mut self)->Result<(),WsError> {
-        if self.write_deadline.is_some_and(|d|Instant::now()>=d) {return Err(WsError::Timeout);}
-        while self.write_pos<self.write_buf.len() {
+    fn pump_wire_frame(&mut self) -> Result<(), WsError> {
+        if self.write_deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(WsError::Timeout);
+        }
+        while self.write_pos < self.write_buf.len() {
             match self.io.write(&self.write_buf[self.write_pos..]) {
-                Ok(0)=>return Err(WsError::Io(io::ErrorKind::WriteZero)),
-                Ok(n)=>self.write_pos+=n,
-                Err(e) if e.kind()==io::ErrorKind::WouldBlock=>return Err(WsError::Io(io::ErrorKind::WouldBlock)),
-                Err(e)=>return Err(map_io(e)),
+                Ok(0) => return Err(WsError::Io(io::ErrorKind::WriteZero)),
+                Ok(n) => self.write_pos += n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    return Err(WsError::Io(io::ErrorKind::WouldBlock));
+                }
+                Err(e) => return Err(map_io(e)),
             }
         }
-        self.io.flush().map_err(|e|if e.kind()==io::ErrorKind::WouldBlock {
-            WsError::Io(io::ErrorKind::WouldBlock)
-        } else {map_io(e)})?;
-        if self.write_deadline.is_some_and(|d|Instant::now()>=d) {return Err(WsError::Timeout);}
+        self.io.flush().map_err(|e| {
+            if e.kind() == io::ErrorKind::WouldBlock {
+                WsError::Io(io::ErrorKind::WouldBlock)
+            } else {
+                map_io(e)
+            }
+        })?;
+        if self.write_deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(WsError::Timeout);
+        }
         Ok(())
     }
 
@@ -454,34 +501,45 @@ impl<T: Read + Write> WsStream<T> {
                 return Err(WsError::Poisoned);
             };
             self.send_frame(opcode, &body)?;
-            self.control_reply=None;
-            if opcode==OpCode::Close { self.close_sent=true; self.close_received=true; }
+            self.control_reply = None;
+            if opcode == OpCode::Close {
+                self.close_sent = true;
+                self.close_received = true;
+            }
         }
         Ok(())
     }
 
     fn next_data_payload(&mut self) -> Result<bool, WsError> {
-        self.receive_turn.get_or_insert_with(|| ReceiveTurn::new(self.limits.message_deadline));
+        self.receive_turn
+            .get_or_insert_with(|| ReceiveTurn::new(self.limits.message_deadline));
         let mut payload = std::mem::take(&mut self.pending);
         loop {
             self.finish_control()?;
-            if self.close_received {self.receive_turn=None;return Ok(false);}
-            if let Some((opcode,body))=&self.control_reply {
-                if self.write_active && self.write_opcode==OpCode::Binary {
+            if self.close_received {
+                self.receive_turn = None;
+                return Ok(false);
+            }
+            if let Some((opcode, body)) = &self.control_reply {
+                if self.write_active && self.write_opcode == OpCode::Binary {
                     return Err(WsError::Io(io::ErrorKind::WouldBlock));
                 }
-                let (opcode,body)=(*opcode,body.clone());
-                self.send_frame(opcode,&body)?;
-                self.control_reply=None;
-                if opcode==OpCode::Close {
-                    self.close_sent=true;self.close_received=true;
-                    self.receive_turn=None;return Ok(false);
+                let (opcode, body) = (*opcode, body.clone());
+                self.send_frame(opcode, &body)?;
+                self.control_reply = None;
+                if opcode == OpCode::Close {
+                    self.close_sent = true;
+                    self.close_received = true;
+                    self.receive_turn = None;
+                    return Ok(false);
                 }
             }
             let turn = self.receive_turn.as_mut().expect("receive turn installed");
             if turn.incoming.is_none() {
                 turn.frames += 1;
-                if turn.frames > MAX_FRAMES_PER_READ { return Err(WsError::FrameFlood); }
+                if turn.frames > MAX_FRAMES_PER_READ {
+                    return Err(WsError::FrameFlood);
+                }
                 turn.incoming = Some(Incoming::new(payload));
             }
             let frame = {
@@ -491,7 +549,9 @@ impl<T: Read + Write> WsStream<T> {
                     pos: &mut self.read_pos,
                     len: &mut self.read_len,
                 };
-                turn.incoming.as_mut().expect("incoming installed")
+                turn.incoming
+                    .as_mut()
+                    .expect("incoming installed")
                     .receive(&mut reader, self.role, &self.limits, turn.deadline)?
             };
             turn.incoming = None;
@@ -509,13 +569,19 @@ impl<T: Read + Write> WsStream<T> {
                             self.control_reply = Some((OpCode::Pong, frame.payload().to_vec()));
                         }
                         OpCode::Close => {
-                            if !close_payload_valid(frame.payload()) { return Err(WsError::BadCloseFrame); }
+                            if !close_payload_valid(frame.payload()) {
+                                return Err(WsError::BadCloseFrame);
+                            }
                             if self.close_sent {
                                 self.close_received = true;
                                 self.receive_turn = None;
                                 return Ok(false);
                             }
-                            let echo = if frame.len >= 2 { frame.payload()[..2].to_vec() } else { Vec::new() };
+                            let echo = if frame.len >= 2 {
+                                frame.payload()[..2].to_vec()
+                            } else {
+                                Vec::new()
+                            };
                             self.control_reply = Some((OpCode::Close, echo));
                         }
                         _ => {}
@@ -544,47 +610,59 @@ impl<T: crate::stream::Duplex> WsStream<T> {
     /// A partial WebSocket frame is included conservatively; the event-loop
     /// owner still applies the normal bounded read and protocol checks.
     pub(crate) fn enable_transport_progress(&mut self) -> io::Result<bool> {
-        self.progress_enabled=self.io.enable_progress()?;
-        self.last_wire_write=Instant::now();
+        self.progress_enabled = self.io.enable_progress()?;
+        self.last_wire_write = Instant::now();
         Ok(self.progress_enabled)
     }
-    pub(crate) fn transport_output_pending(&self)->bool {
+    pub(crate) fn transport_output_pending(&self) -> bool {
         self.write_active || self.control_reply.is_some() || self.io.has_pending_output()
     }
-    pub(crate) fn wait_transport_progress(&self,timeout:Duration,write:bool)->io::Result<()> {
-        self.io.wait_progress(timeout,write)
+    pub(crate) fn wait_transport_progress(&self, timeout: Duration, write: bool) -> io::Result<()> {
+        self.io.wait_progress(timeout, write)
     }
     pub(crate) fn progress_transport_io(&mut self) -> io::Result<crate::stream::ProgressIo> {
-        if self.failed {return Err(poisoned());}
-        let mut result=self.io.progress_io()?;
+        if self.failed {
+            return Err(poisoned());
+        }
+        let mut result = self.io.progress_io()?;
         // One bounded control slot, sharing the existing frame encoder/cursor.
         // Never overwrite a partially acknowledged data frame or queue behind
         // backpressure. No keepalive thread ever writes to this socket.
-        if self.progress_enabled && !self.close_sent && !self.close_received
-            && !self.write_active && self.control_reply.is_none()
+        if self.progress_enabled
+            && !self.close_sent
+            && !self.close_received
+            && !self.write_active
+            && self.control_reply.is_none()
             && !self.io.has_pending_output()
             && self.last_wire_write.elapsed() >= Duration::from_secs(self.keepalive.seconds())
         {
-            self.control_reply=Some((OpCode::Ping,Vec::new()));
+            self.control_reply = Some((OpCode::Ping, Vec::new()));
         }
-        let before=self.write_pos;
-        let operation=if self.write_active && self.write_opcode==OpCode::Binary {
+        let before = self.write_pos;
+        let operation = if self.write_active && self.write_opcode == OpCode::Binary {
             self.pump_wire_frame()
-        } else if let Some((opcode,body))=&self.control_reply {
-            let (opcode,body)=(*opcode,body.clone());
-            self.send_frame(opcode,&body).map(|()| {
-                self.control_reply=None;
-                if opcode==OpCode::Close {
-                    self.close_sent=true;self.close_received=true;self.receive_turn=None;
+        } else if let Some((opcode, body)) = &self.control_reply {
+            let (opcode, body) = (*opcode, body.clone());
+            self.send_frame(opcode, &body).map(|()| {
+                self.control_reply = None;
+                if opcode == OpCode::Close {
+                    self.close_sent = true;
+                    self.close_received = true;
+                    self.receive_turn = None;
                 }
             })
-        } else {Ok(())};
+        } else {
+            Ok(())
+        };
         match operation {
-            Ok(())=>{},
-            Err(WsError::Io(io::ErrorKind::WouldBlock))=>{},
-            Err(error)=>{self.failed=true;return Err(io::Error::new(io::ErrorKind::InvalidData,error));},
+            Ok(()) => {}
+            Err(WsError::Io(io::ErrorKind::WouldBlock)) => {}
+            Err(error) => {
+                self.failed = true;
+                return Err(io::Error::new(io::ErrorKind::InvalidData, error));
+            }
         }
-        result.advanced|=self.write_pos!=before;
+        result.advanced |= self.write_pos != before;
         Ok(result)
     }
 
@@ -650,11 +728,16 @@ impl<T: Read + Write> Read for WsStream<T> {
                     // of a peer frame. A completed Ping/Pong is not a partial
                     // data frame either: discard its read-turn deadline at
                     // EAGAIN, while preserving any actually partial frame.
-                    let idle=self.receive_turn.as_ref().is_some_and(|turn|
-                        turn.incoming.as_ref().is_some_and(|incoming|!incoming.started()));
-                    if idle && let Some(turn)=self.receive_turn.take()
-                        && let Some(incoming)=turn.incoming {
-                        self.pending=incoming.into_storage();
+                    let idle = self.receive_turn.as_ref().is_some_and(|turn| {
+                        turn.incoming
+                            .as_ref()
+                            .is_some_and(|incoming| !incoming.started())
+                    });
+                    if idle
+                        && let Some(turn) = self.receive_turn.take()
+                        && let Some(incoming) = turn.incoming
+                    {
+                        self.pending = incoming.into_storage();
                     }
                     return Err(io::ErrorKind::WouldBlock.into());
                 }
@@ -691,20 +774,24 @@ impl<T: Read + Write> Write for WsStream<T> {
                 "websocket already closed",
             ));
         }
-        if let Err(error)=self.finish_control() {
-            if error==WsError::Io(io::ErrorKind::WouldBlock) {
+        if let Err(error) = self.finish_control() {
+            if error == WsError::Io(io::ErrorKind::WouldBlock) {
                 return Err(io::ErrorKind::WouldBlock.into());
             }
-            self.failed=true;
-            return Err(io::Error::new(io::ErrorKind::InvalidData,error));
+            self.failed = true;
+            return Err(io::Error::new(io::ErrorKind::InvalidData, error));
         }
-        if self.close_sent {return Err(io::ErrorKind::BrokenPipe.into());}
-        if self.control_reply.is_some() && !(self.write_active && self.write_opcode==OpCode::Binary) {
+        if self.close_sent {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        if self.control_reply.is_some()
+            && !(self.write_active && self.write_opcode == OpCode::Binary)
+        {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         let take = buf.len().min(self.limits.max_frame_payload);
         if let Err(error) = self.send_frame(OpCode::Binary, &buf[..take]) {
-            if error==WsError::Io(io::ErrorKind::WouldBlock) {
+            if error == WsError::Io(io::ErrorKind::WouldBlock) {
                 return Err(io::ErrorKind::WouldBlock.into());
             }
             self.failed = true;
@@ -1007,71 +1094,95 @@ fn is_token_byte(byte: u8) -> bool {
         | b'`' | b'|' | b'~' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z')
 }
 
-struct HttpHead {
+pub(crate) struct HttpHead {
     start_line: String,
     fields: Vec<(String, String)>,
 }
 
 impl HttpHead {
-    fn start_line(&self) -> &str {
+    pub(crate) fn start_line(&self) -> &str {
         &self.start_line
     }
 
-    /// Look up a header, rejecting duplicates of the same name.
-    fn field(&self, name: &str) -> Result<Option<&str>, WsError> {
-        let mut found = None;
-        for (key, value) in &self.fields {
-            if key.eq_ignore_ascii_case(name) {
-                if found.is_some() {
-                    return Err(WsError::DuplicateHeader);
-                }
-                found = Some(value.as_str());
-            }
+    /// Singleton fields reject duplicates. Only two explicitly supported list
+    /// fields have a simple borrowed-value iterator, with no name-lifetime
+    /// coupling or per-request allocation.
+    pub(crate) fn field(&self, name: &str) -> Result<Option<&str>, WsError> {
+        let mut fields = self.fields.iter().filter(|(key, _)| key == name);
+        let first = fields.next().map(|(_, value)| value.as_str());
+        if fields.next().is_some() {
+            return Err(WsError::DuplicateHeader);
         }
-        Ok(found)
+        Ok(first)
+    }
+
+    pub(crate) fn list_values<'a>(
+        &'a self,
+        name: &'static str,
+    ) -> impl Iterator<Item = &'a str> + 'a {
+        debug_assert!(matches!(name, "connection" | "accept-encoding"));
+        self.fields
+            .iter()
+            .filter(move |(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
     }
 }
 
-fn header_has_token(value: &str, token: &str) -> bool {
+pub(crate) fn header_has_token(value: &str, token: &str) -> bool {
     value.split(',').any(|part| {
         part.trim_matches(|c| c == ' ' || c == '\t')
             .eq_ignore_ascii_case(token)
     })
 }
 
-fn read_http_head<T: Read>(io: &mut T, deadline: Instant) -> Result<HttpHead, WsError> {
-    let mut raw: Vec<u8> = Vec::with_capacity(256);
-    let mut byte = [0u8; 1];
+fn read_http_head<T: Read>(io: &mut T, deadline: Instant) -> Result<(HttpHead, Vec<u8>), WsError> {
+    // One bounded allocation and one read per available TLS record, rather than
+    // a virtual TLS read for every header byte. Bytes after CRLFCRLF belong to
+    // the upgraded protocol, so preserve them in WsStream's existing read_buf.
+    let mut raw = Vec::with_capacity(1024);
     loop {
         if Instant::now() >= deadline {
             return Err(WsError::Timeout);
         }
-        let read = io.read(&mut byte).map_err(map_io)?;
+        let spare = MAX_HTTP_HEAD_BYTES - raw.len();
+        let start = raw.len();
+        raw.resize(start + spare.max(WS_READ_BUFFER_BYTES), 0);
+        let read = io.read(&mut raw[start..]).map_err(map_io)?;
+        raw.truncate(start + read);
         if read == 0 {
             return Err(WsError::Closed);
         }
-        // Check after the read as well: a blocking read may return exactly the
-        // terminating byte after the budget expired. The whole upgrade, not
-        // just the time spent waiting before each read, must fit the deadline.
         if Instant::now() >= deadline {
             return Err(WsError::Timeout);
         }
-        if byte[0] == b'\n' && raw.last().is_none_or(|last| *last != b'\r') {
-            return Err(WsError::HeadMalformed);
+        let header_end = raw
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .map(|end| end + 4);
+        if header_end.is_some_and(|end| end > MAX_HTTP_HEAD_BYTES) {
+            return Err(WsError::HeadTooLarge);
         }
-        raw.push(byte[0]);
-        if raw.ends_with(b"\r\n\r\n") {
-            break;
+        let checked = header_end.unwrap_or(raw.len());
+        // Any newline within the HTTP head is valid only immediately after CR.
+        for (index, &byte) in raw[start..checked].iter().enumerate() {
+            let index = start + index;
+            if byte == b'\n' && (index == 0 || raw[index - 1] != b'\r') {
+                return Err(WsError::HeadMalformed);
+            }
+        }
+        if let Some(end) = header_end {
+            let text = std::str::from_utf8(&raw[..end - 4]).map_err(|_| WsError::HeadMalformed)?;
+            let head = parse_head(text)?;
+            let tail = raw.split_off(end);
+            return Ok((head, tail));
         }
         if raw.len() >= MAX_HTTP_HEAD_BYTES {
             return Err(WsError::HeadTooLarge);
         }
     }
-    let text = std::str::from_utf8(&raw[..raw.len() - 4]).map_err(|_| WsError::HeadMalformed)?;
-    parse_head(text)
 }
 
-fn parse_head(text: &str) -> Result<HttpHead, WsError> {
+pub(crate) fn parse_head(text: &str) -> Result<HttpHead, WsError> {
     let mut lines = text.split("\r\n");
     let start_line = lines.next().ok_or(WsError::HeadMalformed)?.to_owned();
     if start_line.is_empty() {
@@ -1117,7 +1228,7 @@ fn parse_status_line(line: &str) -> Result<u16, WsError> {
     code.parse::<u16>().map_err(|_| WsError::HeadMalformed)
 }
 
-fn parse_request_line(line: &str) -> Result<(&str, &str), WsError> {
+pub(crate) fn parse_request_line(line: &str) -> Result<(&str, &str), WsError> {
     let mut parts = line.split(' ');
     let method = parts.next().ok_or(WsError::HeadMalformed)?;
     let target = parts.next().ok_or(WsError::HeadMalformed)?;
@@ -1128,7 +1239,7 @@ fn parse_request_line(line: &str) -> Result<(&str, &str), WsError> {
     Ok((method, target))
 }
 
-fn validate_host(host: &str) -> Result<(), WsError> {
+pub(crate) fn validate_host(host: &str) -> Result<(), WsError> {
     if host.is_empty() || host.len() > 255 {
         return Err(WsError::InvalidTarget);
     }
@@ -1185,7 +1296,7 @@ fn base64_value(byte: u8) -> Option<u8> {
     }
 }
 
-fn base64_decode(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn base64_decode(text: &str) -> Option<Vec<u8>> {
     // RFC 4648 encodes the empty octet string as the empty string. This is
     // distinct from malformed input; handshake keys are separately required
     // to decode to exactly 16 bytes.
@@ -1338,10 +1449,12 @@ pub(crate) fn client_upgrade_until<T: Read + Write>(
     request.push_str("\r\nSec-WebSocket-Version: 13\r\n\r\n");
     write_all_until(&mut io, request.as_bytes(), deadline)?;
 
-    let head = read_http_head(&mut io, deadline)?;
+    let (head, tail) = read_http_head(&mut io, deadline)?;
     match parse_status_line(head.start_line())? {
         301 | 302 | 307 | 308 => {
-            let location = head.field("location")?.filter(|v| !v.is_empty())
+            let location = head
+                .field("location")?
+                .filter(|v| !v.is_empty())
                 .ok_or(WsError::MissingLocation)?;
             return Ok(ClientUpgrade::Redirect(location.to_owned()));
         }
@@ -1373,7 +1486,14 @@ pub(crate) fn client_upgrade_until<T: Read + Write>(
         return Err(WsError::BadAcceptKey);
     }
 
-    Ok(ClientUpgrade::Established(Box::new(WsStream::new(io, WsRole::Client, WsLimits::default()))))
+    // A server may pipeline its first binary frame after 101, but an ordinary
+    // HTTP response body cannot become WebSocket data. Discard tail on redirect.
+    if !tail.is_empty() && tail.len() > MAX_WS_MESSAGE_BYTES {
+        return Err(WsError::MessageTooLarge);
+    }
+    Ok(ClientUpgrade::Established(Box::new(
+        WsStream::new(io, WsRole::Client, WsLimits::default()).with_buffered_input(tail),
+    )))
 }
 
 /// Perform the server side of the RFC 6455 handshake over an accepted
@@ -1387,53 +1507,60 @@ pub(crate) fn server_handshake_until<T: Read + Write>(
     io: T,
     deadline: Instant,
 ) -> Result<WsStream<T>, WsError> {
-    server_handshake_path_until(io, deadline, None)
+    match server_handshake_path_until(io, deadline, None, false)? {
+        ServerHandshake::Tunnel(stream) => Ok(*stream),
+        ServerHandshake::HttpComplete(_) => Err(WsError::Closed),
+    }
+}
+
+pub(crate) enum ServerHandshake<T> {
+    Tunnel(Box<WsStream<T>>),
+    /// The static response finished successfully. No Boreas authentication or
+    /// session state exists; this is not a degraded tunnel.
+    HttpComplete(T),
 }
 
 pub(crate) fn server_handshake_path_until<T: Read + Write>(
-    mut io: T, deadline: Instant, expected_path: Option<&str>,
-) -> Result<WsStream<T>, WsError> {
-    if let Some(path)=expected_path {validate_path(path)?;}
+    mut io: T,
+    deadline: Instant,
+    expected_path: Option<&str>,
+    fallback: bool,
+) -> Result<ServerHandshake<T>, WsError> {
+    if let Some(path) = expected_path {
+        validate_path(path)?;
+    }
     let deadline = handshake_deadline(deadline);
-    let head = read_http_head(&mut io, deadline)?;
-    let (method, target) = parse_request_line(head.start_line())?;
-    if method != "GET" {
-        return Err(WsError::BadMethod);
-    }
-    validate_path(target)?;
-    if expected_path.is_some_and(|path|path!=target) {return Err(WsError::InvalidTarget);}
-    match head.field("sec-websocket-version")? {
-        Some("13") => {}
-        _ => return Err(WsError::BadVersion),
-    }
-    let upgrade = head.field("upgrade")?.ok_or(WsError::BadUpgrade)?;
-    if !upgrade.eq_ignore_ascii_case("websocket") {
-        return Err(WsError::BadUpgrade);
-    }
-    let connection = head
-        .field("connection")?
-        .ok_or(WsError::BadConnectionHeader)?;
-    if !header_has_token(connection, "upgrade") {
-        return Err(WsError::BadConnectionHeader);
-    }
-    if head.field("sec-websocket-extensions")?.is_some() {
-        return Err(WsError::ExtensionOffered);
-    }
-    if head.field("content-length")?.is_some() {
-        return Err(WsError::RequestBody);
+    let (head, tail) = read_http_head(&mut io, deadline)?;
+    match crate::http_fallback::classify_request(&head, expected_path, fallback)? {
+        crate::http_fallback::ServerRoute::Page => {
+            let response = crate::http_fallback::response(&head)?;
+            write_all_until(&mut io, response, deadline)?;
+            return Ok(ServerHandshake::HttpComplete(io));
+        }
+        crate::http_fallback::ServerRoute::Reject => {
+            if fallback {
+                let response = crate::http_fallback::REJECTION_RESPONSE;
+                write_all_until(&mut io, response, deadline)?;
+                return Ok(ServerHandshake::HttpComplete(io));
+            }
+            // Preserve the legacy failure classification when no page was
+            // explicitly enabled: a rejected scanner is not a successful page.
+            return Err(WsError::BadUpgrade);
+        }
+        crate::http_fallback::ServerRoute::Tunnel => {}
     }
     let key = head.field("sec-websocket-key")?.ok_or(WsError::BadKey)?;
-    let decoded = base64_decode(key).ok_or(WsError::BadKey)?;
-    if decoded.len() != 16 {
-        return Err(WsError::BadKey);
-    }
-
     let accept = expected_accept_key(key);
     let response = format!(
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
     );
     write_all_until(&mut io, response.as_bytes(), deadline)?;
-    Ok(WsStream::new(io, WsRole::Server, WsLimits::default()))
+    if tail.len() > MAX_WS_MESSAGE_BYTES {
+        return Err(WsError::MessageTooLarge);
+    }
+    Ok(ServerHandshake::Tunnel(Box::new(
+        WsStream::new(io, WsRole::Server, WsLimits::default()).with_buffered_input(tail),
+    )))
 }
 
 /// Convenience for tests and adapters that already own a `TcpStream`.
@@ -1505,8 +1632,11 @@ mod tests {
             for (i, byte) in payload.iter_mut().enumerate() {
                 *byte = (i % 251) as u8;
             }
-            let expected: Vec<_> = payload.iter().zip(mask.into_iter().cycle())
-                .map(|(&byte, key)| byte ^ key).collect();
+            let expected: Vec<_> = payload
+                .iter()
+                .zip(mask.into_iter().cycle())
+                .map(|(&byte, key)| byte ^ key)
+                .collect();
             unmask_payload(payload, mask);
             assert_eq!(payload, expected.as_slice(), "length {length}");
             assert_eq!(actual[0], 0x5a);
@@ -1583,6 +1713,33 @@ mod tests {
         let output = String::from_utf8(stream.io.output.clone()).expect("ascii response");
         assert!(output.starts_with("HTTP/1.1 101 Switching Protocols\r\n"));
         assert!(output.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+    }
+
+    #[test]
+    fn chunked_http_head_preserves_upgraded_tail_and_bare_lf_is_rejected() {
+        let request = b"GET /tunnel HTTP/1.1\r\nHost: hub\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+        let frame = encode_frame(true, true, OpCode::Binary, b"first").unwrap();
+        let mut input = request.to_vec();
+        input.extend_from_slice(&frame);
+        let mut stream = server_handshake(memory(&input)).expect("upgrade with pipelined frame");
+        let mut output = [0u8; 5];
+        stream
+            .read_exact(&mut output)
+            .expect("tail frame survived HTTP buffering");
+        assert_eq!(&output, b"first");
+        assert_eq!(
+            stream.io.input.position() as usize,
+            input.len(),
+            "frame came from the preserved tail"
+        );
+
+        for bad in [
+            b"GET / HTTP/1.1\nHost: h\n\n".as_slice(),
+            b"GET / HTTP/1.1\r\nHost: h\nX: y\r\n\r\n".as_slice(),
+            b"GET / HTTP/1.1\r\nHost: h\r\n\r\nextra".as_slice(),
+        ] {
+            assert!(server_handshake(memory(bad)).is_err());
+        }
     }
 
     #[test]

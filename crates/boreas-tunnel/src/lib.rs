@@ -52,6 +52,7 @@ pub mod dns_replica;
 #[cfg(feature = "openssl-inner-tls")]
 pub mod dns_runtime;
 pub mod e2e;
+mod http_fallback;
 pub mod ws_endpoint;
 pub mod error;
 pub mod endpoint;

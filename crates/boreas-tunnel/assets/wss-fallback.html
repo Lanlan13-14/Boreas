@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en" data-lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; script-src 'sha256-YaXtT1S10rXiSYiHRx+xLx6jaAKtLCTEDO2mosvzJoI='; base-uri 'none'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%23071120'/%3E%3Cstop offset='100%25' stop-color='%23083344'/%3E%3C/linearGradient%3E%3ClinearGradient id='u' x1='0' y1='1' x2='1' y2='0'%3E%3Cstop offset='0%25' stop-color='%2338bdf8'/%3E%3Cstop offset='100%25' stop-color='%23ffffff'/%3E%3C/linearGradient%3E%3ClinearGradient id='l' x1='0' y1='0' x2='1' y2='0'%3E%3Cstop offset='0%25' stop-color='%230284c7'/%3E%3Cstop offset='100%25' stop-color='%23a5f3fc'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='15' fill='url(%23g)'/%3E%3Cpath d='M14 48C22 49 43 49 49 39C52 34 43 31 23 33C34 38 25 46 14 48Z' fill='url(%23l)'/%3E%3Cpath d='M15 35C23 22 37 16 51 15C45 26 34 31 18 35Z' fill='url(%23u)'/%3E%3C/svg%3E">
+  <title>Boreas — Atmospheric &amp; Environmental Telemetry Platform</title>
+  <script>(function(){var l=(navigator.languages&&navigator.languages[0]||navigator.language||"en").toLowerCase(),d=document.documentElement;if(l.indexOf("zh")===0){var t=l.indexOf("tw")>-1||l.indexOf("hk")>-1||l.indexOf("mo")>-1||l.indexOf("hant")>-1;d.lang=t?"zh-Hant":"zh-Hans";d.setAttribute("data-lang",t?"zh-Hant":"zh-Hans");}else{d.lang="en";d.setAttribute("data-lang","en");}})();</script>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f5f5f7;
+      --surface: #ffffff;
+      --surface-2: #eef0f4;
+      --glass: rgba(255, 255, 255, 0.76);
+      --text: #1d1d1f;
+      --text-2: #6e6e73;
+      --text-3: #86868b;
+      --accent: #0071e3;
+      --accent-soft: rgba(0, 113, 227, 0.1);
+      --ok: #28cd41;
+      --ok-soft: rgba(40, 205, 65, 0.14);
+      --border: rgba(0, 0, 0, 0.08);
+      --highlight: rgba(255, 255, 255, 0.85);
+      --shadow: 0 10px 30px -6px rgba(0, 0, 0, 0.05), 0 2px 6px -1px rgba(0, 0, 0, 0.03);
+      --ease: cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #000000; --surface: #141416; --surface-2: #1c1c1e;
+        --glass: rgba(22, 22, 24, 0.76); --text: #f5f5f7; --text-2: #a1a1a6;
+        --text-3: #6e6e73; --accent: #2997ff; --accent-soft: rgba(41, 151, 255, 0.15);
+        --ok: #30d158; --ok-soft: rgba(48, 209, 88, 0.16); --border: rgba(255, 255, 255, 0.11);
+        --highlight: rgba(255, 255, 255, 0.12); --shadow: 0 16px 36px -8px rgba(0, 0, 0, 0.7);
+      }
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html {
+      font: 100%/1.55 -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", "PingFang TC", "Helvetica Neue", system-ui, sans-serif;
+      font-optical-sizing: auto; -webkit-font-smoothing: antialiased;
+      background: var(--bg); color: var(--text); scroll-behavior: smooth;
+      transition: background-color 220ms ease, color 220ms ease;
+    }
+    [data-i18n] { display: none; }
+    html[data-lang="en"] [data-i18n="en"], html[data-lang="zh-Hans"] [data-i18n="zh-Hans"], html[data-lang="zh-Hant"] [data-i18n="zh-Hant"] { display: revert; }
+    body { min-height: 100vh; display: flex; flex-direction: column; }
+    .container { width: 100%; max-width: 980px; margin: 0 auto; padding: 0 1.5rem; }
+    .header-wrap { position: sticky; top: 0.9rem; z-index: 20; padding: 0 1.25rem; margin-top: 0.9rem; }
+    .navbar {
+      max-width: 950px; margin: 0 auto; height: 3.25rem; padding: 0 1.15rem; border-radius: 980px;
+      background: var(--glass); backdrop-filter: blur(22px) saturate(180%); -webkit-backdrop-filter: blur(22px) saturate(180%);
+      border: 1px solid var(--border); box-shadow: inset 0 1px 0 0 var(--highlight), var(--shadow);
+      display: flex; align-items: center; justify-content: space-between; gap: 0.75rem;
+    }
+    .brand { display: inline-flex; align-items: center; gap: 0.65rem; text-decoration: none; color: var(--text); }
+    .logo-mark {
+      width: 1.9rem; height: 1.9rem; border-radius: 8px; display: inline-flex; align-items: center;
+      justify-content: center; flex-shrink: 0; overflow: hidden;
+      box-shadow: 0 3px 10px rgba(2, 132, 199, 0.28), inset 0 1px 0 0 var(--highlight);
+    }
+    .logo-mark svg, .hero-icon svg { width: 100%; height: 100%; display: block; }
+    .brand-name { font-weight: 660; font-size: 1rem; letter-spacing: -0.02em; }
+    .nav-links { display: flex; gap: 1.65rem; font-size: 0.84rem; font-weight: 500; }
+    .nav-links a { color: var(--text-2); text-decoration: none; transition: color 150ms ease; }
+    .nav-links a:hover { color: var(--text); }
+    .nav-badge {
+      display: inline-flex; align-items: center; gap: 0.42rem; font-size: 0.75rem; font-weight: 560;
+      color: var(--text-2); background: var(--surface-2); border: 1px solid var(--border); padding: 0.24rem 0.72rem; border-radius: 980px;
+    }
+    .hero { text-align: center; padding: 4.8rem 0 3.4rem; max-width: 720px; margin: 0 auto; }
+    .hero-icon {
+      width: 4.8rem; height: 4.8rem; border-radius: 19px; display: inline-flex; align-items: center; justify-content: center;
+      margin-bottom: 1.4rem; overflow: hidden;
+      box-shadow: 0 18px 40px -10px rgba(2, 132, 199, 0.45), 0 4px 12px -2px rgba(15, 23, 42, 0.25), inset 0 1px 0 0 rgba(255, 255, 255, 0.35);
+      transition: transform 280ms var(--ease);
+    }
+    .hero-icon:hover { transform: translateY(-2px) scale(1.02); }
+    .status-pill {
+      display: inline-flex; align-items: center; gap: 0.5rem; padding: 0.28rem 0.88rem; border-radius: 980px;
+      background: var(--surface); border: 1px solid var(--border); font-size: 0.76rem; font-weight: 550; color: var(--text-2); margin-bottom: 1.15rem;
+    }
+    .dot { width: 0.45rem; height: 0.45rem; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 3px var(--ok-soft); flex-shrink: 0; }
+    .hero h1 { font-size: clamp(2.15rem, 4.8vw, 3.35rem); line-height: 1.08; letter-spacing: -0.03em; font-weight: 730; margin-bottom: 1rem; }
+    .hero p { font-size: 1.06rem; color: var(--text-2); line-height: 1.58; max-width: 600px; margin: 0 auto; }
+    .metrics { display: grid; grid-template-columns: repeat(3, 1fr); gap: 1.1rem; margin-bottom: 1.1rem; }
+    .card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 22px;
+      box-shadow: inset 0 1px 0 0 var(--highlight), var(--shadow); padding: 1.65rem; transition: transform 240ms var(--ease);
+    }
+    .card:hover { transform: translateY(-2px); }
+    .metric-label { font-size: 0.78rem; font-weight: 600; color: var(--text-2); text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 0.45rem; }
+    .metric-val { font-size: 2rem; font-weight: 720; letter-spacing: -0.03em; line-height: 1.15; margin-bottom: 0.35rem; }
+    .metric-unit { font-size: 0.95rem; font-weight: 500; color: var(--text-3); margin-left: 0.2rem; }
+    .metric-sub { font-size: 0.83rem; color: var(--text-2); }
+    .bento-two { display: grid; grid-template-columns: 1.15fr 1fr; gap: 1.1rem; margin-bottom: 3.8rem; }
+    .card h2 { font-size: 1.15rem; font-weight: 670; letter-spacing: -0.018em; margin-bottom: 0.5rem; }
+    .card p { font-size: 0.9rem; color: var(--text-2); line-height: 1.56; }
+    .station-list { margin-top: 1.05rem; display: flex; flex-direction: column; gap: 0.6rem; }
+    .station-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; padding: 0.62rem 0.85rem;
+      border-radius: 12px; background: var(--bg); border: 1px solid var(--border); font-size: 0.84rem;
+    }
+    .station-name { font-weight: 580; }
+    .station-meta { color: var(--text-2); font-family: "SF Mono", ui-monospace, Menlo, monospace; font-size: 0.78rem; }
+    .tag-ok { font-size: 0.72rem; font-weight: 620; color: var(--ok); background: var(--ok-soft); padding: 0.14rem 0.55rem; border-radius: 980px; flex-shrink: 0; }
+    .footer { margin-top: auto; border-top: 1px solid var(--border); padding: 1.8rem 0 2.4rem; font-size: 0.8rem; color: var(--text-3); }
+    .footer-inner { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 0.8rem; }
+    @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition-duration: 0.01ms !important; transform: none !important; } }
+    @media (prefers-reduced-transparency: reduce) { .navbar { background: var(--surface); backdrop-filter: none; -webkit-backdrop-filter: none; } }
+    @media (max-width: 780px) { .metrics, .bento-two { grid-template-columns: 1fr; } .nav-links { display: none; } .hero { padding: 3.4rem 0 2.4rem; } }
+  </style>
+</head>
+<body>
+  <svg width="0" height="0" style="position:absolute;overflow:hidden" aria-hidden="true">
+    <defs>
+      <linearGradient id="b-bg" x1="10%" y1="0%" x2="90%" y2="100%"><stop offset="0%" stop-color="#071120"/><stop offset="52%" stop-color="#0a223d"/><stop offset="100%" stop-color="#083344"/></linearGradient>
+      <radialGradient id="b-glow" cx="76%" cy="20%" r="68%"><stop offset="0%" stop-color="#38bdf8" stop-opacity="0.42"/><stop offset="55%" stop-color="#2dd4bf" stop-opacity="0.14"/><stop offset="100%" stop-color="#071120" stop-opacity="0"/></radialGradient>
+      <linearGradient id="b-ribbon-top" x1="12%" y1="75%" x2="88%" y2="18%"><stop offset="0%" stop-color="#38bdf8"/><stop offset="55%" stop-color="#e0f2fe"/><stop offset="100%" stop-color="#ffffff"/></linearGradient>
+      <linearGradient id="b-ribbon-bot" x1="16%" y1="35%" x2="90%" y2="75%"><stop offset="0%" stop-color="#0284c7" stop-opacity="0.65"/><stop offset="52%" stop-color="#22d3ee" stop-opacity="0.92"/><stop offset="100%" stop-color="#a5f3fc" stop-opacity="0.98"/></linearGradient>
+      <symbol id="boreas-glyph" viewBox="0 0 64 64">
+        <rect width="64" height="64" rx="15" fill="url(#b-bg)"/><rect width="64" height="64" rx="15" fill="url(#b-glow)"/>
+        <rect x="0.75" y="0.75" width="62.5" height="62.5" rx="14.25" fill="none" stroke="#ffffff" stroke-opacity="0.18" stroke-width="1.2"/>
+        <path d="M 14 48 C 22 49, 43 49, 49 39 C 52 34, 43 31, 23 33 C 34 38, 25 46, 14 48 Z" fill="url(#b-ribbon-bot)"/>
+        <path d="M 15 35 C 21 19, 36 13, 51 15 C 46 25, 36 30, 21 31 C 29 24, 34 20, 41 19 C 31 19, 21 24, 15 35 Z" fill="url(#b-ribbon-top)"/>
+        <path d="M 15 35 C 23 22, 37 16, 51 15 C 45 26, 34 31, 18 35 Z" fill="url(#b-ribbon-top)" fill-opacity="0.92"/>
+      </symbol>
+    </defs>
+  </svg>
+  <header class="header-wrap"><div class="navbar">
+    <a class="brand" href="#top"><span class="logo-mark" aria-hidden="true"><svg viewBox="0 0 64 64"><use href="#boreas-glyph"/></svg></span><span class="brand-name">Boreas Telemetry</span></a>
+    <nav class="nav-links" aria-label="Primary">
+      <a href="#telemetry"><span data-i18n="zh-Hans">实时观测</span><span data-i18n="zh-Hant">即時觀測</span><span data-i18n="en">Telemetry</span></a>
+      <a href="#stations"><span data-i18n="zh-Hans">站点状态</span><span data-i18n="zh-Hant">站點狀態</span><span data-i18n="en">Stations</span></a>
+    </nav>
+    <div class="nav-badge"><span class="dot" aria-hidden="true"></span><span data-i18n="zh-Hans">WSS 遥测流运行中</span><span data-i18n="zh-Hant">WSS 遙測流運行中</span><span data-i18n="en">WSS Stream Active</span></div>
+  </div></header>
+  <main id="top" class="container">
+    <section class="hero">
+      <div class="hero-icon" role="img" aria-label="Boreas Emblem"><svg viewBox="0 0 64 64"><use href="#boreas-glyph"/></svg></div>
+      <div><span class="status-pill"><span class="dot" aria-hidden="true"></span><span data-i18n="zh-Hans">所有气象传感器流同步正常</span><span data-i18n="zh-Hant">所有氣象感測器流同步正常</span><span data-i18n="en">All Sensor Streams Operational</span></span></div>
+      <h1><span data-i18n="zh-Hans">高纬大气与风场遥测平台</span><span data-i18n="zh-Hant">高緯大氣與風場遙測平台</span><span data-i18n="en">High-Latitude Wind &amp; Atmospheric Telemetry</span></h1>
+      <p><span data-i18n="zh-Hans">Boreas 采集并聚合地面气象站点的实时气压、风向矢量与温湿度时间序列，为微气候建模与环境监测提供低延迟数据订阅。</span><span data-i18n="zh-Hant">Boreas 採集並聚合地面氣象站點的即時氣壓、風向向量與溫濕度時間序列，為微氣候建模與環境監測提供低延遲資料訂閱。</span><span data-i18n="en">Boreas aggregates real-time barometric pressure, wind vectors, and thermo-hygrometric time series from surface stations for low-latency environmental modeling.</span></p>
+    </section>
+    <section id="telemetry" class="metrics" aria-label="Live Metrics">
+      <article class="card"><div class="metric-label"><span data-i18n="zh-Hans">海平面气压</span><span data-i18n="zh-Hant">海平面氣壓</span><span data-i18n="en">Barometric Pressure</span></div><div class="metric-val">1013.2<span class="metric-unit">hPa</span></div><div class="metric-sub"><span data-i18n="zh-Hans">标准大气压基准 · 过去 6 小时平稳</span><span data-i18n="zh-Hant">標準大氣壓基準 · 過去 6 小時平穩</span><span data-i18n="en">Standard baseline · Stable over last 6h</span></div></article>
+      <article class="card"><div class="metric-label"><span data-i18n="zh-Hans">北向风速矢量</span><span data-i18n="zh-Hant">北向風速向量</span><span data-i18n="en">Meridional Wind Vector</span></div><div class="metric-val">6.4<span class="metric-unit">m/s</span></div><div class="metric-sub"><span data-i18n="zh-Hans">方位角 014° NNE · 阵风峰值 8.1 m/s</span><span data-i18n="zh-Hant">方位角 014° NNE · 陣風峰值 8.1 m/s</span><span data-i18n="en">Azimuth 014° NNE · Gust peak 8.1 m/s</span></div></article>
+      <article class="card"><div class="metric-label"><span data-i18n="zh-Hans">采样同步周期</span><span data-i18n="zh-Hant">採樣同步週期</span><span data-i18n="en">Stream Cadence</span></div><div class="metric-val">250<span class="metric-unit">ms</span></div><div class="metric-sub"><span data-i18n="zh-Hans">连续遥测帧完整性 99.98%</span><span data-i18n="zh-Hant">連續遙測幀完整性 99.98%</span><span data-i18n="en">Continuous frame integrity 99.98%</span></div></article>
+    </section>
+    <section id="stations" class="bento-two">
+      <article class="card">
+        <h2><span data-i18n="zh-Hans">连续流式气象数据汇聚</span><span data-i18n="zh-Hant">連續流式氣象資料匯聚</span><span data-i18n="en">Continuous Atmospheric Stream Aggregation</span></h2>
+        <p><span data-i18n="zh-Hans">各观测节点通过持久化长连接向中心汇聚层推送高频风速计与气压计读数，支持跨区域时钟对齐、异常值过滤与多站点联合校准。</span><span data-i18n="zh-Hant">各觀測節點透過持久化長連線向中心匯聚層推送高頻風速計與氣壓計讀數，支援跨區域時鐘對齊、異常值過濾與多站點聯合校準。</span><span data-i18n="en">Observation nodes push high-frequency anemometer and barometer readings over persistent connections with cross-region clock alignment and outlier filtering.</span></p>
+        <div class="station-list">
+          <div class="station-row"><span class="station-name"><span data-i18n="zh-Hans">亚太北纬观测站 · AP-North-01</span><span data-i18n="zh-Hant">亞太北緯觀測站 · AP-North-01</span><span data-i18n="en">AP-North Station · AP-North-01</span></span><span class="station-meta">12.4 °C · 54% RH</span><span class="tag-ok"><span data-i18n="zh-Hans">在线</span><span data-i18n="zh-Hant">在線</span><span data-i18n="en">Online</span></span></div>
+          <div class="station-row"><span class="station-name"><span data-i18n="zh-Hans">沿海风廓线雷达 · Coastal-04</span><span data-i18n="zh-Hant">沿海風廓線雷達 · Coastal-04</span><span data-i18n="en">Coastal Wind Profiler · Coastal-04</span></span><span class="station-meta">16.8 °C · 68% RH</span><span class="tag-ok"><span data-i18n="zh-Hans">在线</span><span data-i18n="zh-Hant">在線</span><span data-i18n="en">Online</span></span></div>
+        </div>
+      </article>
+      <article class="card">
+        <h2><span data-i18n="zh-Hans">服务接入说明</span><span data-i18n="zh-Hant">服務接入說明</span><span data-i18n="en">Endpoint Access Specification</span></h2>
+        <p><span data-i18n="zh-Hans">本节点提供公开气象看板与标准化环境传感流归档。实时订阅客户端与自动化采集器请使用已登记的站点凭证连接对应数据端点。</span><span data-i18n="zh-Hant">本節點提供公開氣象看板與標準化環境感測流歸檔。即時訂閱用戶端與自動化採集器請使用已登記的站點憑證連線對應資料端點。</span><span data-i18n="en">This node serves public telemetry dashboards and standardized sensor archives. Authorized collectors connect to the streaming endpoint using registered station credentials.</span></p>
+        <div class="station-list">
+          <div class="station-row"><span class="station-name"><span data-i18n="zh-Hans">HTTPS 静态看板</span><span data-i18n="zh-Hant">HTTPS 靜態看板</span><span data-i18n="en">HTTPS Telemetry Dashboard</span></span><span class="station-meta">TLS 1.3 · HTTP/1.1</span><span class="tag-ok"><span data-i18n="zh-Hans">正常</span><span data-i18n="zh-Hant">正常</span><span data-i18n="en">Active</span></span></div>
+          <div class="station-row"><span class="station-name"><span data-i18n="zh-Hans">实时传感数据流 (WSS)</span><span data-i18n="zh-Hant">即時感測資料流 (WSS)</span><span data-i18n="en">Live Sensor Stream (WSS)</span></span><span class="station-meta">250ms Frame Interval</span><span class="tag-ok"><span data-i18n="zh-Hans">正常</span><span data-i18n="zh-Hant">正常</span><span data-i18n="en">Active</span></span></div>
+        </div>
+      </article>
+    </section>
+  </main>
+  <footer class="footer"><div class="container footer-inner">
+    <span><span data-i18n="zh-Hans">Boreas 大气遥测服务 · 环境数据汇聚节点</span><span data-i18n="zh-Hant">Boreas 大氣遙測服務 · 環境資料匯聚節點</span><span data-i18n="en">Boreas Atmospheric Telemetry Service · Environmental Data Node</span></span>
+    <span><span data-i18n="zh-Hans">状态：正常 · UTC 时钟已同步</span><span data-i18n="zh-Hant">狀態：正常 · UTC 時鐘已同步</span><span data-i18n="en">Status: Normal · UTC Synchronized</span></span>
+  </div></footer>
+</body>
+</html>
