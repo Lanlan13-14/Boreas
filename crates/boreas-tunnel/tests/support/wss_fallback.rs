@@ -52,13 +52,17 @@ fn serve_once(
     let listener = listener.try_clone().expect("clone listening socket");
     thread::spawn(move || {
         let tcp = bounded_accept(&listener).expect("bounded TCP accept");
-        match LinkServer::new(side.hop)
+        let limits = admission();
+        let outcome = match LinkServer::new(side.hop)
             .with_wss_fallback(fallback)
-            .accept_tls_stream_until(tcp, &side.outer, policy(side.local, side.peer), deadline, &admission())
+            .accept_tls_stream_until(tcp, &side.outer, policy(side.local, side.peer), deadline, &limits)
         {
             Err(error) => error,
             Ok(_) => panic!("ordinary HTTP unexpectedly created an authenticated session"),
-        }
+        };
+        let snapshot = limits.snapshot().unwrap();
+        assert_eq!((snapshot.handshakes, snapshot.authenticated, snapshot.bytes), (0, 0, 0));
+        outcome
     })
 }
 
@@ -80,7 +84,7 @@ fn real_tls_page_and_scanners_leave_listener_ready_for_another_connection() {
         (b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 999999\r\n\r\n".to_vec(), true),
         (b"GET / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec(), true),
         (b"GET /tunnel HTTP/1.1\r\nHost: h\r\nUpgrade: h2c\r\n\r\n".to_vec(), true),
-        (b"GET / HTTP/1.1\r\nHost: h\r\nHost: duplicate\r\n\r\n".to_vec(), false),
+        (b"GET / HTTP/1.1\r\nHost: h\r\nHost: duplicate\r\n\r\n".to_vec(), true),
         (b"GET / HTTP/1.1\r\nHost: h\r\nAccept-Encoding: identity;q=0\r\n\r\n".to_vec(), true),
         (b"GET / HTTP/1.1\nHost: h\n\n".to_vec(), false),
         (b"GET /tunnel HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 12\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n".to_vec(), true),
@@ -103,7 +107,12 @@ fn real_tls_page_and_scanners_leave_listener_ready_for_another_connection() {
                 assert!(head.starts_with("HTTP/1.1 200 OK\r\n"));
                 assert_eq!(body, include_bytes!("../../assets/wss-fallback.html"));
             }
-            if index == 1 { assert!(body.is_empty()); }
+            match index {
+                0 | 1 => assert!(head.starts_with("HTTP/1.1 200 OK\r\n")),
+                6 => assert!(head.starts_with("HTTP/1.1 406 Not Acceptable\r\n")),
+                _ => assert!(head.starts_with("HTTP/1.1 400 Bad Request\r\n")),
+            }
+            if index != 0 { assert!(body.is_empty()); }
         } else {
             assert_ne!(error, TunnelError::NonTunnelRequest, "case {index}");
         }
@@ -152,6 +161,7 @@ fn real_tls_page_then_authorized_wss_hop_still_exchanges_application_frames() {
     assert!(request(&connector(&t), address, b"GET / HTTP/1.1\r\nHost: h\r\n\r\n", IO_TIMEOUT, true).unwrap().starts_with(b"HTTP/1.1 200"));
     assert_eq!(page_worker.join().unwrap(), TunnelError::NonTunnelRequest);
 
+    // Fallback remains enabled for the real authorized hop on the same socket.
     let server = thread::spawn(move || {
         let tcp = bounded_accept(&listener)?;
         let mut accepted = LinkServer::new(server_side.hop)

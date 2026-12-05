@@ -1140,9 +1140,9 @@ pub(crate) fn public_server_operation<T>(
             )? {
                 ws::ServerHandshake::Tunnel(stream) => stream,
                 ws::ServerHandshake::HttpComplete(mut transport) => {
-                transport.send_close_notify()?;
-                return Err(TunnelError::NonTunnelRequest);
-            }
+                    transport.send_close_notify()?;
+                    return Err(TunnelError::NonTunnelRequest);
+                }
             };
             operation(&mut stream)
         } else {

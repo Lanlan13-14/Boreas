@@ -7,17 +7,20 @@ import socket
 import ssl
 
 
-def request(context: ssl.SSLContext, address: tuple[str, int], wire: bytes) -> bytes:
+def request(context: ssl.SSLContext, address: tuple[str, int], wire: bytes,
+            tls_name: str, allow_rejection: bool = False) -> bytes:
     with socket.create_connection(address, timeout=10) as tcp:
         tcp.settimeout(10)
-        with context.wrap_socket(tcp, server_hostname="wss.boreas.test") as tls:
+        with context.wrap_socket(tcp, server_hostname=tls_name, suppress_ragged_eofs=False) as tls:
             tls.sendall(wire)
             output = bytearray()
             while True:
                 try:
                     block = tls.recv(8192)
-                except (ssl.SSLError, ConnectionError, TimeoutError, OSError):
-                    break
+                except (ssl.SSLEOFError, ConnectionResetError):
+                    if allow_rejection and not output:
+                        break
+                    raise
                 if not block:
                     break
                 output.extend(block)
@@ -43,6 +46,7 @@ def main() -> None:
     parser.add_argument("--asset", required=True, type=Path)
     parser.add_argument("--address", default="192.0.2.1")
     parser.add_argument("--port", type=int, default=8443)
+    parser.add_argument("--tls-name", default="wss.boreas.test")
     args = parser.parse_args()
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.minimum_version = ssl.TLSVersion.TLSv1_3
@@ -57,10 +61,11 @@ def main() -> None:
         (b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 99999999\r\n\r\n", b"HTTP/1.1 400 Bad Request", b""),
         (b"GET / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", b"HTTP/1.1 400 Bad Request", b""),
         (b"GET /tunnel HTTP/1.1\r\nHost: h\r\nUpgrade: h2c\r\n\r\n", b"HTTP/1.1 400 Bad Request", b""),
+        (b"GET / HTTP/1.1\r\nHost: h\r\nHost: duplicate\r\n\r\n", b"HTTP/1.1 400 Bad Request", b""),
         (b"GET / HTTP/1.1\r\nHost: h\r\nAccept-Encoding: identity;q=0\r\n\r\n", b"HTTP/1.1 406 Not Acceptable", b""),
     ]
     for wire, status, expected_body in cases:
-        response = request(context, address, wire)
+        response = request(context, address, wire, args.tls_name)
         actual_status, fields, body = parse(response)
         assert actual_status == status, (actual_status, status)
         assert fields["connection"] == "close"
@@ -79,7 +84,7 @@ def main() -> None:
         b"GET / HTTP/1.1\r\nHost: h\r\nX: \xff\r\n\r\n",
         b"X" * 9000,
     ]:
-        assert not request(context, address, malformed).startswith(b"HTTP/1.1 101")
+        assert not request(context, address, malformed, args.tls_name, allow_rejection=True).startswith(b"HTTP/1.1 101")
     print("wss_fallback_daemon=https_certificate_html_head_security_headers_and_scanners_ok")
 
 
