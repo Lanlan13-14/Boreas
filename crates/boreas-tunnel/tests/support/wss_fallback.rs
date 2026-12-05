@@ -43,13 +43,16 @@ fn serve_once(
     side: ServerSide,
     fallback: bool,
     deadline: Instant,
-) -> thread::JoinHandle<Result<TunnelError, TunnelError>> {
+) -> thread::JoinHandle<TunnelError> {
     let tcp = bounded_accept(listener).expect("bounded TCP accept");
     thread::spawn(move || {
-        LinkServer::new(side.hop)
+        match LinkServer::new(side.hop)
             .with_wss_fallback(fallback)
             .accept_tls_stream_until(tcp, &side.outer, policy(side.local, side.peer), deadline, &admission())
-            .expect_err("ordinary HTTP cannot create an authenticated session")
+        {
+            Err(error) => error,
+            Ok(_) => panic!("ordinary HTTP unexpectedly created an authenticated session"),
+        }
     })
 }
 
@@ -83,7 +86,7 @@ fn real_tls_page_and_scanners_leave_listener_ready_for_another_connection() {
         let worker = serve_once(&listener, side, true, Instant::now() + IO_TIMEOUT);
         let response = request(&connector, address, &wire, IO_TIMEOUT).unwrap();
         assert_eq!(response.is_empty(), !completed, "case {index}");
-        let error = worker.join().expect("worker panic").expect("fallback result");
+        let error = worker.join().expect("worker panic");
         if completed {
             assert_eq!(error, TunnelError::NonTunnelRequest, "case {index}");
             let (head, body) = split_response(&response);
@@ -103,7 +106,7 @@ fn real_tls_page_and_scanners_leave_listener_ready_for_another_connection() {
     let (_, side) = sides(&t);
     let worker = serve_once(&listener, side, true, Instant::now() + IO_TIMEOUT);
     assert!(request(&connector, address, b"GET / HTTP/1.1\r\nHost: h\r\n\r\n", IO_TIMEOUT).unwrap().starts_with(b"HTTP/1.1 200"));
-    assert_eq!(worker.join().unwrap().unwrap(), TunnelError::NonTunnelRequest);
+    assert_eq!(worker.join().unwrap(), TunnelError::NonTunnelRequest);
 }
 
 #[test]
@@ -122,13 +125,13 @@ fn real_tls_slow_header_is_bounded_then_another_page_is_served() {
         if tls.write_all(&[*byte]).and_then(|()| tls.flush()).is_err() { break; }
         thread::sleep(Duration::from_millis(75));
     }
-    assert_ne!(worker.join().unwrap().unwrap(), TunnelError::NonTunnelRequest);
+    assert_ne!(worker.join().unwrap(), TunnelError::NonTunnelRequest);
     assert!(started.elapsed() < Duration::from_secs(15));
 
     let (_, side) = sides(&t);
     let worker = serve_once(&listener, side, true, Instant::now() + IO_TIMEOUT);
     assert!(request(&connector, address, b"GET / HTTP/1.1\r\nHost: h\r\n\r\n", IO_TIMEOUT).unwrap().starts_with(b"HTTP/1.1 200"));
-    assert_eq!(worker.join().unwrap().unwrap(), TunnelError::NonTunnelRequest);
+    assert_eq!(worker.join().unwrap(), TunnelError::NonTunnelRequest);
 }
 
 #[test]
@@ -141,7 +144,7 @@ fn real_tls_page_then_authorized_wss_hop_still_exchanges_application_frames() {
     let (_, page_side) = sides(&t);
     let page_worker = serve_once(&listener, page_side, true, Instant::now() + IO_TIMEOUT);
     assert!(request(&connector(&t), address, b"GET / HTTP/1.1\r\nHost: h\r\n\r\n", IO_TIMEOUT).unwrap().starts_with(b"HTTP/1.1 200"));
-    assert_eq!(page_worker.join().unwrap().unwrap(), TunnelError::NonTunnelRequest);
+    assert_eq!(page_worker.join().unwrap(), TunnelError::NonTunnelRequest);
 
     let server = thread::spawn(move || {
         let (mut accepted, _backend, _peer) = accept_session(&listener, server_side)?;
