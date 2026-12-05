@@ -1104,40 +1104,27 @@ impl HttpHead {
         &self.start_line
     }
 
-    /// Look up a singleton header. Hop-by-hop HTTP list fields must use the
-    /// separately bounded iterator below: duplicate Connection/Accept-Encoding
-    /// fields are combined by HTTP semantics, not silently rejected here.
-    pub(crate) fn field<'a, 'name: 'a>(&'a self, name: &'name str) -> Result<Option<&'a str>, WsError> {
-        let mut values = self.fields_named(name)?;
-        let first = values.next().map(|(_, value)| value);
-        if values.next().is_some() {
+    /// Singleton fields reject duplicates. Only two explicitly supported list
+    /// fields have a simple borrowed-value iterator, with no name-lifetime
+    /// coupling or per-request allocation.
+    pub(crate) fn field(&self, name: &str) -> Result<Option<&str>, WsError> {
+        let mut fields = self.fields.iter().filter(|(key, _)| key == name);
+        let first = fields.next().map(|(_, value)| value.as_str());
+        if fields.next().is_some() {
             return Err(WsError::DuplicateHeader);
         }
         Ok(first)
     }
 
-    pub(crate) fn fields_named<'a, 'name: 'a>(
+    pub(crate) fn list_values<'a>(
         &'a self,
-        name: &'name str,
-    ) -> Result<impl Iterator<Item = (&'a str, &'a str)> + 'a, WsError> {
-        if !name.bytes().all(is_token_byte) {
-            return Err(WsError::HeadMalformed);
-        }
-        let count = self.fields.iter().filter(|(key, _)| key == name).count();
-        if name != "accept-encoding" && name != "connection" && count > 1 {
-            return Err(WsError::DuplicateHeader);
-        }
-        Ok(self
-            .fields
-            .iter()
-            .filter(move |(key, _)| key == name)
-            .map(|(key, value)| (key.as_str(), value.as_str())))
-    }
-
-    pub(crate) fn fields(&self) -> impl Iterator<Item = (&str, &str)> {
+        name: &'static str,
+    ) -> impl Iterator<Item = &'a str> + 'a {
+        debug_assert!(matches!(name, "connection" | "accept-encoding"));
         self.fields
             .iter()
-            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .filter(move |(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
     }
 }
 
@@ -1522,7 +1509,7 @@ pub(crate) fn server_handshake_until<T: Read + Write>(
 ) -> Result<WsStream<T>, WsError> {
     match server_handshake_path_until(io, deadline, None, false)? {
         ServerHandshake::Tunnel(stream) => Ok(stream),
-        ServerHandshake::Complete => Err(WsError::Closed),
+        ServerHandshake::HttpComplete => Err(WsError::Closed),
     }
 }
 
@@ -1530,7 +1517,7 @@ pub(crate) enum ServerHandshake<T> {
     Tunnel(WsStream<T>),
     /// The static response finished successfully. No Boreas authentication or
     /// session state exists; this is not a degraded tunnel.
-    Complete,
+    HttpComplete,
 }
 
 pub(crate) fn server_handshake_path_until<T: Read + Write>(
@@ -1548,13 +1535,13 @@ pub(crate) fn server_handshake_path_until<T: Read + Write>(
         crate::http_fallback::ServerRoute::Page => {
             let response = crate::http_fallback::response(&head)?;
             write_all_until(&mut io, response, deadline)?;
-            return Ok(ServerHandshake::Complete);
+            return Ok(ServerHandshake::HttpComplete);
         }
         crate::http_fallback::ServerRoute::Reject => {
             if fallback {
                 let response = crate::http_fallback::REJECTION_RESPONSE;
                 write_all_until(&mut io, response, deadline)?;
-                return Ok(ServerHandshake::Complete);
+                return Ok(ServerHandshake::HttpComplete);
             }
             // Preserve the legacy failure classification when no page was
             // explicitly enabled: a rejected scanner is not a successful page.
