@@ -135,6 +135,7 @@ BOREAS_MTU=1360
 | `BOREAS_WS_HOST` | Edge | WebSocket HTTP Host；省略时使用 `BOREAS_TLS_NAME` |
 | `BOREAS_WS_PATH` | 两端可选 | WSS 路径，默认 `/tunnel`；两端须完全一致（含查询串），CDN 必须原样转发；不接受空格、片段或反斜杠 |
 | `BOREAS_WS_KEEPALIVE_SECONDS` | 两端可选 | 空闲发送 WS Ping 的间隔，默认 `125` 秒；整数 `1..86400`；`direct` 不发送 WS 帧 |
+| `BOREAS_WSS_FALLBACK` | Core，仅 CDN 可选 | `0`（默认关闭）或 `1`；非隧道 `GET`/`HEAD` 返回编译进二进制的不可变 HTML。只接受 `core` + `cdn-wss`，Edge/Direct 开启会被拒绝 |
 | `BOREAS_TUN_NAME` | 可选 | 默认 `btun0`；不要提前手工创建同名接口 |
 | `BOREAS_MTU` | 可选 | 默认 `1360`；启动脚本接受 `1280..1400` |
 
@@ -149,7 +150,11 @@ BOREAS_WS_KEEPALIVE_SECONDS=125
 
 Core 按完整请求路径精确匹配；旧版忽略路径的行为不再保留。路径不是凭证，不替代节点认证、证书校验或防火墙。WS Ping/Pong 只保活外层，不改端到端数据，也不跳过状态/策略过期与吊销检查。网络代理的空闲限制若小于或接近 125 秒，应配置更短周期（例如 30 秒）；本默认值不保证适配所有 CDN 超时。
 
-未认证 TLS、WS 或 hop 握手失败只丢弃该连接；单路 Core 最多并发处理 4 条有截止时间的握手，拒绝日志限速，已有资源上限继续生效。本地故障和认证后的协议/策略错误仍 fail-closed；这不是无限连接洪泛防护。
+需要普通浏览器访问同一 WSS 入口时，仅在 Core 的 `boreas.env` 添加 `BOREAS_WSS_FALLBACK=1`；无需 Nginx、额外端口、额外证书或外部 HTML 文件。等价 daemon 参数为 `--wss-fallback`。正式 `/tunnel` Upgrade 仍进入原有严格认证，不能被网页替代。普通 `GET`/`HEAD` 在既有绝对握手截止时间和连接预算内收到静态响应后关闭，不进入 hop/E2E、不创建认证会话。
+
+页面没有外部资源、后端 API、动态文件、请求体处理或反向代理；服务端不逐请求读盘、拼接响应或压缩，完整响应一次静态写出。Brotli/gzip 为源码阶段生成的固定表示，支持 `HEAD`、表示一致的弱 ETag 和 `Vary: Accept-Encoding`，响应带严格 CSP、`nosniff` 与禁止 framing。它只支持 TLS 内的 HTTP/1.1，不是 HTTP/2 或通用 Web 服务器。CDN 必须同时允许 WebSocket Upgrade 与这些普通 HTTPS 请求。伪装页不替代防火墙/限流，也不保证规避主动探测。
+
+未认证 TLS、WS 或 hop 握手失败只丢弃该连接；单路 Core 有 4 个接入任务槽和最多 8 个同时握手预算，均有绝对截止时间，拒绝日志限速，已有资源上限继续生效。本地故障和认证后的协议/策略错误仍 fail-closed；这不是无限连接洪泛防护，超额 TLS/新建连接洪泛需要 CDN/防火墙在上游削峰。
 
 静态构建若找不到系统 CA，且 `/etc/ssl/certs/ca-certificates.crt` 确实存在，可在 `boreas.env` 加：
 

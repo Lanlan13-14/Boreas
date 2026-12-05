@@ -53,6 +53,9 @@ mod optimization_differential;
 #[path = "support/ws_redirect.rs"]
 mod ws_redirect;
 #[cfg(target_os = "linux")]
+#[path = "support/wss_fallback.rs"]
+mod wss_fallback;
+#[cfg(target_os = "linux")]
 #[path = "support/node_runtime.rs"]
 mod node_runtime;
 #[cfg(all(target_os = "linux", feature = "record-diagnostics"))]

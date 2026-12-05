@@ -711,6 +711,7 @@ pub struct LinkServer {
     tls: Box<dyn InnerTlsAcceptor>,
     ws_keepalive: ws::WsKeepaliveInterval,
     ws_path: String,
+    wss_fallback: bool,
 }
 
 /// An accepted hop session plus its admission credits. Dropping the value
@@ -723,7 +724,14 @@ pub struct AcceptedSession {
 
 impl LinkServer {
     pub fn new(tls: Box<dyn InnerTlsAcceptor>) -> Self {
-        Self { tls, ws_keepalive: Default::default(), ws_path: "/tunnel".into() }
+        Self { tls, ws_keepalive: Default::default(), ws_path: "/tunnel".into(), wss_fallback: false }
+    }
+
+    /// This is a server-origin choice only. It never changes client transport,
+    /// disables authentication, or changes Direct sockets into an HTTP server.
+    pub fn with_wss_fallback(mut self, enabled: bool) -> Self {
+        self.wss_fallback = enabled;
+        self
     }
 
     pub fn with_ws_keepalive(mut self, interval: ws::WsKeepaliveInterval) -> Self {
@@ -954,8 +962,12 @@ impl LinkServer {
         policy: impl FnOnce(crate::tls::PeerIdentity) -> Result<SessionPolicy, TunnelError>,
         deadline: Instant,
     ) -> Result<AcceptedSession, TunnelError> {
-        let websocket = ws::server_handshake_path_until(transport, deadline, Some(&self.ws_path))?
-            .with_keepalive(self.ws_keepalive);
+        let websocket = match ws::server_handshake_path_until(
+            transport, deadline, Some(&self.ws_path), self.wss_fallback,
+        )? {
+            ws::ServerHandshake::Tunnel(stream) => stream.with_keepalive(self.ws_keepalive),
+            ws::ServerHandshake::Complete => return Err(TunnelError::NonTunnelRequest),
+        };
         self.accept_established_raw(websocket, handshake, buffer_credit, policy)
     }
 
@@ -1113,6 +1125,17 @@ pub(crate) fn public_server_operation<T>(
     tcp: TcpStream, outer: Option<&dyn crate::tls::OuterTlsAcceptor>, path: &str,
     deadline: Instant, operation: impl FnOnce(&mut dyn Duplex) -> Result<T, TunnelError>,
 ) -> Result<T, TunnelError> {
+    public_server_operation_with_fallback(tcp, outer, path, false, deadline, operation)
+}
+
+/// The same production TLS + bounded HTTP router used by public protocol
+/// ingress, with an explicit immutable-page opt-in. Test fixtures use this seam
+/// rather than reimplementing TLS or HTTP routing with different semantics.
+#[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
+pub fn public_server_operation_with_fallback<T>(
+    tcp: TcpStream, outer: Option<&dyn crate::tls::OuterTlsAcceptor>, path: &str,
+    fallback: bool, deadline: Instant, operation: impl FnOnce(&mut dyn Duplex) -> Result<T, TunnelError>,
+) -> Result<T, TunnelError> {
     configure(&tcp, Some(remaining_handshake_budget(deadline)?))?;
     let socket = tcp.try_clone()?;
     let mut guard = HandshakeGuard::arm(&tcp, deadline)?;
@@ -1120,8 +1143,12 @@ pub(crate) fn public_server_operation<T>(
         if let Some(outer) = outer {
             let outer = outer.accept(tcp)?;
             remaining_handshake_budget(deadline)?;
-            let mut stream = ws::server_handshake_path_until(
-                DeadlineIo::new(outer, deadline, false), deadline, Some(path))?;
+            let mut stream = match ws::server_handshake_path_until(
+                DeadlineIo::new(outer, deadline, false), deadline, Some(path), fallback,
+            )? {
+                ws::ServerHandshake::Tunnel(stream) => stream,
+                ws::ServerHandshake::Complete => return Err(TunnelError::NonTunnelRequest),
+            };
             operation(&mut stream)
         } else {
             let mut stream = DeadlineIo::new(tcp, deadline, false);

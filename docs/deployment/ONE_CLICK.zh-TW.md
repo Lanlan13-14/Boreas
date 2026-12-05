@@ -135,6 +135,7 @@ BOREAS_MTU=1360
 | `BOREAS_WS_HOST` | Edge | WebSocket HTTP Host；省略時使用 `BOREAS_TLS_NAME` |
 | `BOREAS_WS_PATH` | 兩端可選 | WSS 路徑；預設 `/tunnel`；兩端須完全相同（含查詢字串），代理須原樣轉發 |
 | `BOREAS_WS_KEEPALIVE_SECONDS` | 兩端可選 | 閒置 WS Ping 間隔，預設 `125` 秒；整數 `1..86400`；`direct` 不傳 WS 幀 |
+| `BOREAS_WSS_FALLBACK` | Core，僅 CDN 可選 | `0`（預設關閉）或 `1`；非隧道 `GET`/`HEAD` 回傳編譯進二進位的不可變 HTML。僅允許 `core` + `cdn-wss`，Edge/Direct 開啟會被拒絕 |
 | `BOREAS_TUN_NAME` | 選用 | 預設 `btun0`；不要提前手動建立同名介面 |
 | `BOREAS_MTU` | 選用 | 預設 `1360`；啟動腳本接受 `1280..1400` |
 
@@ -149,7 +150,11 @@ BOREAS_WS_KEEPALIVE_SECONDS=125
 
 Core 精確比對完整路徑。路徑不是憑證；Ping/Pong 不略過憑證、身分、簽名狀態、策略期限或撤銷檢查。代理閒置時限接近或低於 125 秒時，應配置較短週期（例如 30 秒）。
 
-未認證 TLS、WS 與 hop 握手拒絕只關閉該連線。單路 Core 最多四條有截止時間的並行握手、拒絕日誌限速並保留資源配額。本機故障及認證後的協定/授權錯誤仍 fail-closed；這不是無限洪泛防護。
+需要普通瀏覽器存取同一 WSS 入口時，僅在 Core 的 `boreas.env` 加入 `BOREAS_WSS_FALLBACK=1`；無需 Nginx、額外連接埠、額外憑證或外部 HTML 檔案。等價 daemon 參數為 `--wss-fallback`。正式 `/tunnel` Upgrade 仍進入原有嚴格認證，不能改由網頁取代。普通 `GET`/`HEAD` 在既有絕對握手截止時間與連線預算內收到靜態回應後關閉，不建立 hop/E2E 或認證工作階段。
+
+頁面沒有外部資源、後端 API、動態檔案、請求內文處理或反向代理；伺服器不逐請求讀盤或壓縮。Brotli/gzip 是源碼階段產生的固定表示，支援 `HEAD`、強 ETag 與 `Vary: Accept-Encoding`；回應具有嚴格 CSP、`nosniff` 與禁止 framing。僅支援既有 TLS 內的 HTTP/1.1，不是 HTTP/2 或通用 Web 伺服器。CDN 必須同時放行 WebSocket Upgrade 與普通 HTTPS 請求。本頁不取代防火牆/限流，也不保證規避主動探測。
+
+未認證 TLS、WS 與 hop 握手拒絕只關閉該連線。單路 Core 有四個接入任務槽與最多八個同時握手預算，均有絕對截止時間，拒絕日誌限速並保留資源配額。超額 TLS/新連線洪泛需由上游 CDN/防火牆削峰。本機故障及認證後的協定/授權錯誤仍 fail-closed；這不是無限洪泛防護。
 
 靜態建置若找不到系統 CA，且 `/etc/ssl/certs/ca-certificates.crt` 確實存在，可在 `boreas.env` 加：
 

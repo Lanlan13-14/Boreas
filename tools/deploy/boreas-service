@@ -16,6 +16,11 @@ min=${BOREAS_MIN_RUN_SEQUENCE:-1}
 case "$min" in ''|0*|*[!0-9]*) fail 'invalid BOREAS_MIN_RUN_SEQUENCE' ;; esac
 transport=${BOREAS_TRANSPORT:-direct}
 case "$transport" in direct|cdn-wss) ;; *) fail 'BOREAS_TRANSPORT must be direct or cdn-wss' ;; esac
+fallback=${BOREAS_WSS_FALLBACK:-0}
+case "$fallback" in 0|1) ;; *) fail 'BOREAS_WSS_FALLBACK must be 0 or 1' ;; esac
+if [ "$fallback" = 1 ] && { [ "${BOREAS_ROLE:-}" != core ] || [ "$transport" != cdn-wss ]; }; then
+  fail 'BOREAS_WSS_FALLBACK=1 requires a Core cdn-wss listener'
+fi
 case "${BOREAS_ROLE:-}" in
   core)
     [ -n "${BOREAS_LISTEN:-}" ] || fail 'BOREAS_LISTEN required (numeric IPv4:port)'
@@ -31,6 +36,9 @@ case "${BOREAS_ROLE:-}" in
     ;;
   *) fail 'BOREAS_ROLE must be core or edge' ;;
 esac
+if [ "$fallback" = 1 ]; then
+  set -- "$@" --wss-fallback
+fi
 
 exec /usr/local/libexec/boreas/boreas-supervisor supervise \
   --store "$release_store" --writable-state "$state" --require-verified --min-run-sequence "$min" \
