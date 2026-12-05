@@ -1,0 +1,38 @@
+[Unit]
+Description=Boreas v3 unified authenticated node
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=12
+
+[Service]
+Type=simple
+User=boreas
+Group=boreas
+UMask=0077
+Environment=BOREAS_RUNTIME_DIAGNOSTICS=1
+ExecStart=/usr/local/bin/boreas node run --config /etc/boreas-v3/node.toml
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=30
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+ReadWritePaths=/var/lib/boreas-v3/state
+
+[Install]
+WantedBy=multi-user.target
