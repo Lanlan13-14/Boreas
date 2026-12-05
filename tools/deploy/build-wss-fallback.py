@@ -43,6 +43,8 @@ def check(raw: bytes) -> None:
             assert not body
         else:
             assert body == raw
+        if name.endswith(".http"):
+            assert len(content) == len(responses(raw)["wss-fallback-identity.head"]) + len(raw)
     print(f"verified immutable identity responses: html={len(raw)} sha256={DIGEST}")
 
 

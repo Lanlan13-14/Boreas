@@ -1,0 +1,4 @@
+# Immutable protocol/HTTP assets are byte strings, not platform-native text.
+crates/boreas-tunnel/assets/*.html -text
+crates/boreas-tunnel/assets/*.head -text
+crates/boreas-tunnel/assets/*.http -text
