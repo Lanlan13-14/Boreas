@@ -49,27 +49,33 @@ The pre10 source rejects ambiguous legacy `wss`. The pre9 performance table belo
 
 Both modes use Boreas's own authentication and encryption. **It is not WireGuard, does not interoperate with WireGuard clients, and has not had an independent security audit.** This is a development preview. Test on rebuildable hosts while keeping out-of-band console access.
 
-## Measured performance (`v0.1.0-pre.11`)
+## Measured performance (`v0.1.0-pre.13`)
 
-Below are real-world numbers measured on 2026-12-02 across two fresh **1 vCPU** Linode instances (Tokyo Core / Singapore Edge) running `v0.1.0-pre.11` (`12934ff`). Under the `pre10+` source contract, bare non-CDN `wss` is rejected, so `direct` and `cdn-wss` (proxied through Cloudflare to Core port 443) were each measured once with **TUN TCPv4 GSO off** and once with it **on**:
+On 2026-12-05, we tested `v0.1.0-pre.13` (`664af7405556`) on two **Linode 2C4G shared-CPU instances** in Singapore. Both hosts ran Debian 13.8, Linux 6.12, and iperf3 3.18, with `pq768` end-to-end encryption enabled. We measured TCP Direct, Cloudflare CDN/WSS, and a diagnostic WSS connection without a CDN, each with GSO off and on.
 
-- **Method**: 4-packet `ping` in each direction; single-stream 5-second `iperf3` per direction, **one run per configuration per direction** (throughput below is receiver-side); CPU is average single-core utilization across the bidirectional test window.
-- **GSO**: `boreas daemon serve/connect --tun-tcpv4-gso` makes the TUN use `vnet_hdr` + TSO4 to cut TUN read syscalls. It is **off by default**, must be enabled on both ends, and needs a newly created real Linux TUN. In the table, `GSO off` is the default behavior and `GSO on` is explicit opt-in. **The official `boreas-run` service wrapper does not currently expose this switch**; for this test a one-line argument pass-through was temporarily added to `boreas-run` on both ends and restored afterward.
+Each direction used one TCP stream for 5 seconds. The table shows receiver-side throughput and mean RTT in both directions. Boreas CPU is average process utilization: 100% means one fully occupied core.
 
-| Path | GSO | Mean RTT (Core→Edge / Edge→Core) | Edge → Core throughput | Core → Edge throughput | Avg Boreas CPU (Core / Edge) |
+| Connection | GSO | Mean RTT (Core→Edge / Edge→Core) | Edge → Core | Core → Edge | Avg Boreas CPU (Core / Edge) |
 | --- | --- | --- | ---: | ---: | ---: |
-| Public internet baseline (no tunnel) | — | 67.3 / 67.3 ms | 1067.9 Mbps | 1080.2 Mbps | — |
-| **Direct TCP (`direct`)** | **off** | 67.4 / 67.4 ms | **394.6 Mbps** | **419.3 Mbps** | 29.0% / 52.5% |
-| **Direct TCP (`direct`)** | **on** | 68.0 / 67.9 ms | **518.0 Mbps** | **335.1 Mbps** | 26.2% / 56.5% |
-| **Cloudflare CDN/WSS (`cdn-wss`)\*** | **off** | 385.1 / 384.8 ms | **77.3 Mbps** | **84.3 Mbps** | 8.8% / 18.6% |
-| **Cloudflare CDN/WSS (`cdn-wss`)\*** | **on** | 384.2 / 383.0 ms | **88.4 Mbps** | **81.8 Mbps** | 8.5% / 18.1% |
+| Public network (no tunnel) | — | 0.4 / 0.5 ms | 4828 Mbps | 3968 Mbps | — |
+| **TCP Direct (`direct`)** | off | 0.7 / 0.9 ms | **700 Mbps** | **616 Mbps** | 58.4% / 67.2% |
+| **TCP Direct (`direct`)** | on | 1.4 / 0.9 ms | **670 Mbps** | **546 Mbps** | 55.6% / 64.5% |
+| WSS without a CDN¹ | off | 0.9 / 0.7 ms | 523 Mbps | 468 Mbps | 62.0% / 67.8% |
+| WSS without a CDN¹ | on | 0.9 / 1.0 ms | 526 Mbps | 459 Mbps | 59.8% / 67.8% |
+| **Cloudflare CDN/WSS (`cdn-wss`)** | off | 3.5 / 4.0 ms | **534 Mbps** | **467 Mbps** | 60.4% / 70.8% |
+| **Cloudflare CDN/WSS (`cdn-wss`)** | on | 6.5 / 5.3 ms | **587 Mbps** | **420 Mbps** | 50.5% / 65.2% |
 
-**What these numbers mean:**
+**What we saw:**
 
-- **Minimal latency overhead and `335–518 Mbps` on a 1 vCPU VM for `direct`**: `direct` adds `< 1 ms` over the public baseline (`~+0.1 ms` with GSO off); with `pq768` post-quantum end-to-end encryption throughout, receiver-side throughput lands at `31%–49%` of the same hosts' public baseline.
-- **\*Cloudflare CDN backhaul detour incident**: During the formal benchmark window (13:29–13:35 UTC), Edge reached Cloudflare's local Singapore PoP (`colo=SIN`) in `~1.5 ms`, but Cloudflare's SIN-to-Tokyo origin backhaul experienced a routing detour that pushed tunnel RTT to `383–385 ms`, limiting single-stream BDP to `77–88 Mbps` (with `0` inner TCP retransmits). Earlier on the same hosts and config in a non-detour window (13:16 UTC, Core → Edge RTT `70.6 ms`), a single `cdn-wss` (GSO off) check measured **416 Mbps** (Edge → Core, `6,955` retransmits) and **325 Mbps** (Core → Edge, `0` retransmits) receiver-side.
-- **GSO effect varies by direction and is not a universal speed-up**: with `direct`, `Edge → Core` improved (`394.6 → 518.0 Mbps`, inner retransmits `18,686 → 0`), while `Core → Edge` dropped (`419.3 → 335.1 Mbps`, `0` retransmits both ways); under the CDN detour window, `cdn-wss` off vs. on was within run variance (`77.3 → 88.4` / `84.3 → 81.8 Mbps`, `0` retransmits).
-- **Caveats**: each configuration has a single 5-second single-stream sample per direction, run-to-run variance was not quantified, and single runs on similar hosts have varied by about `±20%`, so differences within `±15%` should not be treated as conclusions; runs were sequential, not interleaved. Encryption plus userspace TUN forwarding is CPU-bound (`direct` Edge averages `52%–57%` of a single vCPU, peaking at `80%–86%`). Results depend on CPU speed, core count, network paths, CDN routing, and stream concurrency, and are not a bandwidth guarantee.
+- **TCP Direct delivered about 546–700 Mbps with a single stream.** Public RTT between the two hosts was under 1 ms, and the tunnel stayed in roughly the same range.
+- **Cloudflare CDN/WSS delivered about 420–587 Mbps.** The connection used `colo=SIN`, with a mean tunnel RTT of roughly 3.5–6.5 ms.
+- **Every tunnel configuration passed both 4-packet ping tests, and none of the inner iperf3 connections retransmitted.** The public baseline had 127108 retransmits from Edge to Core and 21630 from Core to Edge.
+- **GSO was not automatically faster.** Both Direct directions slowed down in this run. With CDN/WSS, Edge → Core improved while Core → Edge slowed down. One run per configuration is useful as a snapshot of these instances, not a definitive ranking.
+- These are single-stream results from shared-CPU instances. Location, CPU, and network paths will affect throughput; concurrent streams and CDN routing add further variation.
+
+¹ The WSS-without-CDN entry is a diagnostic connection used to inspect transport overhead. It used `cdn-wss` to connect directly to Core port 443 and verified the origin certificate with a private CA. Use `direct` for a normal non-CDN deployment; `wss` is not a standalone transport argument.
+
+GSO can be enabled with `BOREAS_TUN_TCPV4_GSO=1`, provided both ends use the same setting. This test did not modify `boreas-run` or the systemd service template.
 
 ## Everyday commands
 
