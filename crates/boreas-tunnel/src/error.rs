@@ -91,6 +91,9 @@ pub enum CircuitReject {
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum TunnelError {
+    /// An explicitly enabled static fallback completed without creating a hop.
+    /// It grants no authenticated admission, identity or application capability.
+    NonTunnelRequest,
     /// Transport I/O failed. Only the kind is retained.
     Io(io::ErrorKind),
     /// A socket read/write exceeded its configured timeout.

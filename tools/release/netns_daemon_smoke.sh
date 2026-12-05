@@ -34,6 +34,13 @@ case "$TRANSPORT" in
   cdn-wss|direct) ;;
   *) echo 'ERROR: BOREAS_NETNS_TRANSPORT must be cdn-wss or direct' >&2; exit 1 ;;
 esac
+WSS_FALLBACK="${BOREAS_TEST_WSS_FALLBACK:-0}"
+case "$WSS_FALLBACK" in
+  0) WSS_FALLBACK_ARGS=() ;;
+  1) [[ "$TRANSPORT" == cdn-wss ]] || { echo 'ERROR: WSS fallback test requires cdn-wss' >&2; exit 1; }
+     WSS_FALLBACK_ARGS=(--wss-fallback) ;;
+  *) echo 'ERROR: BOREAS_TEST_WSS_FALLBACK must be 0 or 1' >&2; exit 1 ;;
+esac
 TUN_MTU="${BOREAS_TUN_MTU:-1360}"
 TUN_GSO_ARGS=()
 WAN_TUNED="${BOREAS_NETNS_WAN_TUNED:-0}"
@@ -1106,7 +1113,7 @@ run_node "$CORE_NS" "$BIN" daemon serve \
   --status-state-file "$CORE_STATE/status.state" \
   --status-state-owner-uid "$STATE_OWNER_UID" \
   "${CORE_POLICY_ARGS[@]}" "${CORE_DNS_ARGS[@]}" \
-  --listen "192.0.2.1:${CORE_LISTEN_PORT:-8443}" \
+  --listen "192.0.2.1:${CORE_LISTEN_PORT:-8443}" "${WSS_FALLBACK_ARGS[@]}" \
   --tun-name "btun0" "${TUN_GSO_ARGS[@]}" "${ACTIVE_LANE_ARGS[@]}" \
   --mtu "$TUN_MTU" \
   --max-seconds "$CORE_LIFETIME_SECONDS" \
@@ -1148,6 +1155,18 @@ probe_ctl_state core_tun_observed core "$CORE_STATE/control.sock"
 ip netns exec "$CORE_NS" ip addr add 10.20.1.1/32 dev btun0
 ip netns exec "$CORE_NS" ip link set btun0 up
 ip netns exec "$CORE_NS" ip route add 10.20.1.2/32 dev btun0
+if [[ "$WSS_FALLBACK" == 1 ]]; then
+  # This is a separate browser connection, before the real Edge tunnel starts.
+  # It verifies the same daemon/certificate and proves no listener exit.
+  ip netns exec "$CORE_NS" ip addr show 192.0.2.1 >/dev/null
+  ip netns exec "$EDGE_NS" python3 "$(dirname "$PERF_SCRIPT")/netns_wss_fallback_probe.py" \
+    --ca "$EDGE_MAT/outer-ca.pem" \
+    --asset "$(dirname "$PERF_SCRIPT")/../../crates/boreas-tunnel/assets/wss-fallback.html" \
+    --address 192.0.2.1 --port 8443
+  kill -0 "$(<"$WORK/core.pid")"
+  [[ -f "$WORK/core.err" ]]
+  ! grep -F 'local ingress failure' "$WORK/core.err"
+fi
 
 # Start Edge daemon inside EDGE_NS (creates real /dev/net/tun `btun0` and dials 192.0.2.1:8443).
 mono_ms EDGE_LAUNCH_MS || EDGE_LAUNCH_MS=''

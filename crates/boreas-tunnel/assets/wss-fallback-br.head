@@ -1,0 +1,14 @@
+HTTP/1.1 200 OK
+Content-Type: text/html; charset=utf-8
+Content-Encoding: br
+Content-Length: 4969
+ETag: W/"05a00fa5b6b7f8602f951f47855c22c2c4539afb4ff8b8bf0432ec3555ee9c84-boreas"
+Vary: Accept-Encoding
+Cache-Control: public, max-age=3600
+Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; script-src 'sha256-YaXtT1S10rXiSYiHRx+xLx6jaAKtLCTEDO2mosvzJoI='; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'
+Cross-Origin-Resource-Policy: same-origin
+Referrer-Policy: no-referrer
+X-Content-Type-Options: nosniff
+X-Frame-Options: DENY
+Connection: close
+

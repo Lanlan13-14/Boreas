@@ -354,6 +354,17 @@ impl<T: Read + Write> WsStream<T> {
         self
     }
 
+    /// Bytes read beyond one bounded HTTP head are already owned by this
+    /// connection. BufferedReader consumes them before touching the transport.
+    fn with_buffered_input(mut self, bytes: Vec<u8>) -> Self {
+        debug_assert!(bytes.len() <= WS_READ_BUFFER_BYTES);
+        if !bytes.is_empty() {
+            self.read_len = bytes.len();
+            self.read_buf = bytes;
+        }
+        self
+    }
+
     fn send_frame(&mut self, opcode: OpCode, payload: &[u8]) -> Result<(), WsError> {
         if !self.write_active {
             let frame_len=encode_frame_into(self.role == WsRole::Client, true, opcode, payload, &mut self.write_buf)?.len();
@@ -1007,71 +1018,98 @@ fn is_token_byte(byte: u8) -> bool {
         | b'`' | b'|' | b'~' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z')
 }
 
-struct HttpHead {
+pub(crate) struct HttpHead {
     start_line: String,
     fields: Vec<(String, String)>,
 }
 
 impl HttpHead {
-    fn start_line(&self) -> &str {
+    pub(crate) fn start_line(&self) -> &str {
         &self.start_line
     }
 
-    /// Look up a header, rejecting duplicates of the same name.
+    /// Look up a singleton header. Hop-by-hop HTTP list fields must use the
+    /// separately bounded iterator below: duplicate Connection/Accept-Encoding
+    /// fields are combined by HTTP semantics, not silently rejected here.
     fn field(&self, name: &str) -> Result<Option<&str>, WsError> {
-        let mut found = None;
-        for (key, value) in &self.fields {
-            if key.eq_ignore_ascii_case(name) {
-                if found.is_some() {
-                    return Err(WsError::DuplicateHeader);
-                }
-                found = Some(value.as_str());
-            }
+        let mut values = self.fields_named(name)?;
+        let first = values.next();
+        if values.next().is_some() {
+            return Err(WsError::DuplicateHeader);
         }
-        Ok(found)
+        Ok(first)
+    }
+
+    pub(crate) fn fields_named<'a>(
+        &'a self, name: &'a str,
+    ) -> Result<impl Iterator<Item = (&'a str, &'a str)> + 'a, WsError> {
+        if !name.bytes().all(is_token_byte) {
+            return Err(WsError::HeadMalformed);
+        }
+        let count = self.fields.iter().filter(|(key, _)| key == name).count();
+        if name != "accept-encoding" && name != "connection" && count > 1 {
+            return Err(WsError::DuplicateHeader);
+        }
+        Ok(self.fields.iter().filter(move |(key, _)| key == name)
+            .map(|(key, value)| (key.as_str(), value.as_str())))
+    }
+
+    pub(crate) fn fields(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.fields.iter().map(|(key, value)| (key.as_str(), value.as_str()))
     }
 }
 
-fn header_has_token(value: &str, token: &str) -> bool {
+pub(crate) fn header_has_token(value: &str, token: &str) -> bool {
     value.split(',').any(|part| {
         part.trim_matches(|c| c == ' ' || c == '\t')
             .eq_ignore_ascii_case(token)
     })
 }
 
-fn read_http_head<T: Read>(io: &mut T, deadline: Instant) -> Result<HttpHead, WsError> {
-    let mut raw: Vec<u8> = Vec::with_capacity(256);
-    let mut byte = [0u8; 1];
+fn read_http_head<T: Read>(io: &mut T, deadline: Instant) -> Result<(HttpHead, Vec<u8>), WsError> {
+    // One bounded allocation and one read per available TLS record, rather than
+    // a virtual TLS read for every header byte. Bytes after CRLFCRLF belong to
+    // the upgraded protocol, so preserve them in WsStream's existing read_buf.
+    let mut raw = Vec::with_capacity(1024);
     loop {
         if Instant::now() >= deadline {
             return Err(WsError::Timeout);
         }
-        let read = io.read(&mut byte).map_err(map_io)?;
+        let spare = MAX_HTTP_HEAD_BYTES - raw.len();
+        let start = raw.len();
+        raw.resize(start + spare.max(WS_READ_BUFFER_BYTES), 0);
+        let read = io.read(&mut raw[start..]).map_err(map_io)?;
+        raw.truncate(start + read);
         if read == 0 {
             return Err(WsError::Closed);
         }
-        // Check after the read as well: a blocking read may return exactly the
-        // terminating byte after the budget expired. The whole upgrade, not
-        // just the time spent waiting before each read, must fit the deadline.
         if Instant::now() >= deadline {
             return Err(WsError::Timeout);
         }
-        if byte[0] == b'\n' && raw.last().is_none_or(|last| *last != b'\r') {
-            return Err(WsError::HeadMalformed);
+        let header_end = raw.windows(4).position(|window| window == b"\r\n\r\n").map(|end| end + 4);
+        if header_end.is_some_and(|end| end > MAX_HTTP_HEAD_BYTES) {
+            return Err(WsError::HeadTooLarge);
         }
-        raw.push(byte[0]);
-        if raw.ends_with(b"\r\n\r\n") {
-            break;
+        let checked = header_end.unwrap_or(raw.len());
+        // Any newline within the HTTP head is valid only immediately after CR.
+        for (index, &byte) in raw[start..checked].iter().enumerate() {
+            let index = start + index;
+            if byte == b'\n' && (index == 0 || raw[index - 1] != b'\r') {
+                return Err(WsError::HeadMalformed);
+            }
+        }
+        if let Some(end) = header_end {
+            let text = std::str::from_utf8(&raw[..end - 4]).map_err(|_| WsError::HeadMalformed)?;
+            let tail = raw.split_off(end);
+            return parse_head(text).map(|head| (head, tail));
         }
         if raw.len() >= MAX_HTTP_HEAD_BYTES {
             return Err(WsError::HeadTooLarge);
         }
     }
-    let text = std::str::from_utf8(&raw[..raw.len() - 4]).map_err(|_| WsError::HeadMalformed)?;
-    parse_head(text)
 }
 
-fn parse_head(text: &str) -> Result<HttpHead, WsError> {
+pub(crate) fn parse_head(text: &str) -> Result<HttpHead, WsError> {
     let mut lines = text.split("\r\n");
     let start_line = lines.next().ok_or(WsError::HeadMalformed)?.to_owned();
     if start_line.is_empty() {
@@ -1117,7 +1155,7 @@ fn parse_status_line(line: &str) -> Result<u16, WsError> {
     code.parse::<u16>().map_err(|_| WsError::HeadMalformed)
 }
 
-fn parse_request_line(line: &str) -> Result<(&str, &str), WsError> {
+pub(crate) fn parse_request_line(line: &str) -> Result<(&str, &str), WsError> {
     let mut parts = line.split(' ');
     let method = parts.next().ok_or(WsError::HeadMalformed)?;
     let target = parts.next().ok_or(WsError::HeadMalformed)?;
@@ -1185,7 +1223,7 @@ fn base64_value(byte: u8) -> Option<u8> {
     }
 }
 
-fn base64_decode(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn base64_decode(text: &str) -> Option<Vec<u8>> {
     // RFC 4648 encodes the empty octet string as the empty string. This is
     // distinct from malformed input; handshake keys are separately required
     // to decode to exactly 16 bytes.
@@ -1338,7 +1376,7 @@ pub(crate) fn client_upgrade_until<T: Read + Write>(
     request.push_str("\r\nSec-WebSocket-Version: 13\r\n\r\n");
     write_all_until(&mut io, request.as_bytes(), deadline)?;
 
-    let head = read_http_head(&mut io, deadline)?;
+    let (head, tail) = read_http_head(&mut io, deadline)?;
     match parse_status_line(head.start_line())? {
         301 | 302 | 307 | 308 => {
             let location = head.field("location")?.filter(|v| !v.is_empty())
@@ -1373,7 +1411,12 @@ pub(crate) fn client_upgrade_until<T: Read + Write>(
         return Err(WsError::BadAcceptKey);
     }
 
-    Ok(ClientUpgrade::Established(Box::new(WsStream::new(io, WsRole::Client, WsLimits::default()))))
+    // A server may pipeline its first binary frame after 101, but an ordinary
+    // HTTP response body cannot become WebSocket data. Discard tail on redirect.
+    if !tail.is_empty() && tail.len() > MAX_WS_MESSAGE_BYTES {
+        return Err(WsError::MessageTooLarge);
+    }
+    Ok(ClientUpgrade::Established(Box::new(WsStream::new(io, WsRole::Client, WsLimits::default()).with_buffered_input(tail))))
 }
 
 /// Perform the server side of the RFC 6455 handshake over an accepted
@@ -1387,53 +1430,53 @@ pub(crate) fn server_handshake_until<T: Read + Write>(
     io: T,
     deadline: Instant,
 ) -> Result<WsStream<T>, WsError> {
-    server_handshake_path_until(io, deadline, None)
+    match server_handshake_path_until(io, deadline, None, false)? {
+        ServerHandshake::Tunnel(stream) => Ok(stream),
+        ServerHandshake::Complete => Err(WsError::Closed),
+    }
+}
+
+pub(crate) enum ServerHandshake<T> {
+    Tunnel(WsStream<T>),
+    /// The static response finished successfully. No Boreas authentication or
+    /// session state exists; this is not a degraded tunnel.
+    Complete,
 }
 
 pub(crate) fn server_handshake_path_until<T: Read + Write>(
-    mut io: T, deadline: Instant, expected_path: Option<&str>,
-) -> Result<WsStream<T>, WsError> {
-    if let Some(path)=expected_path {validate_path(path)?;}
+    mut io: T, deadline: Instant, expected_path: Option<&str>, fallback: bool,
+) -> Result<ServerHandshake<T>, WsError> {
+    if let Some(path) = expected_path { validate_path(path)?; }
     let deadline = handshake_deadline(deadline);
-    let head = read_http_head(&mut io, deadline)?;
-    let (method, target) = parse_request_line(head.start_line())?;
-    if method != "GET" {
-        return Err(WsError::BadMethod);
-    }
-    validate_path(target)?;
-    if expected_path.is_some_and(|path|path!=target) {return Err(WsError::InvalidTarget);}
-    match head.field("sec-websocket-version")? {
-        Some("13") => {}
-        _ => return Err(WsError::BadVersion),
-    }
-    let upgrade = head.field("upgrade")?.ok_or(WsError::BadUpgrade)?;
-    if !upgrade.eq_ignore_ascii_case("websocket") {
-        return Err(WsError::BadUpgrade);
-    }
-    let connection = head
-        .field("connection")?
-        .ok_or(WsError::BadConnectionHeader)?;
-    if !header_has_token(connection, "upgrade") {
-        return Err(WsError::BadConnectionHeader);
-    }
-    if head.field("sec-websocket-extensions")?.is_some() {
-        return Err(WsError::ExtensionOffered);
-    }
-    if head.field("content-length")?.is_some() {
-        return Err(WsError::RequestBody);
+    let (head, tail) = read_http_head(&mut io, deadline)?;
+    match crate::http_fallback::classify_request(&head, expected_path, fallback)? {
+        crate::http_fallback::ServerRoute::Page => {
+            let response = crate::http_fallback::response(&head)?;
+            write_all_until(&mut io, response, deadline)?;
+            return Ok(ServerHandshake::Complete);
+        }
+        crate::http_fallback::ServerRoute::Reject => {
+            if fallback {
+                let response = crate::http_fallback::REJECTION_RESPONSE;
+                write_all_until(&mut io, response, deadline)?;
+                return Ok(ServerHandshake::Complete);
+            }
+            // Preserve the legacy failure classification when no page was
+            // explicitly enabled: a rejected scanner is not a successful page.
+            return Err(WsError::BadUpgrade);
+        }
+        crate::http_fallback::ServerRoute::Tunnel => {}
     }
     let key = head.field("sec-websocket-key")?.ok_or(WsError::BadKey)?;
-    let decoded = base64_decode(key).ok_or(WsError::BadKey)?;
-    if decoded.len() != 16 {
-        return Err(WsError::BadKey);
-    }
-
     let accept = expected_accept_key(key);
     let response = format!(
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
     );
     write_all_until(&mut io, response.as_bytes(), deadline)?;
-    Ok(WsStream::new(io, WsRole::Server, WsLimits::default()))
+    if tail.len() > MAX_WS_MESSAGE_BYTES {
+        return Err(WsError::MessageTooLarge);
+    }
+    Ok(ServerHandshake::Tunnel(WsStream::new(io, WsRole::Server, WsLimits::default()).with_buffered_input(tail)))
 }
 
 /// Convenience for tests and adapters that already own a `TcpStream`.
@@ -1583,6 +1626,27 @@ mod tests {
         let output = String::from_utf8(stream.io.output.clone()).expect("ascii response");
         assert!(output.starts_with("HTTP/1.1 101 Switching Protocols\r\n"));
         assert!(output.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+    }
+
+    #[test]
+    fn chunked_http_head_preserves_upgraded_tail_and_bare_lf_is_rejected() {
+        let request = b"GET /tunnel HTTP/1.1\r\nHost: hub\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+        let frame = encode_frame(true, true, OpCode::Binary, b"first").unwrap();
+        let mut input = request.to_vec();
+        input.extend_from_slice(&frame);
+        let mut stream = server_handshake(memory(&input)).expect("upgrade with pipelined frame");
+        let mut output = [0u8; 5];
+        stream.read_exact(&mut output).expect("tail frame survived HTTP buffering");
+        assert_eq!(&output, b"first");
+        assert_eq!(stream.io.input.position() as usize, input.len(), "frame came from the preserved tail");
+
+        for bad in [
+            b"GET / HTTP/1.1\nHost: h\n\n".as_slice(),
+            b"GET / HTTP/1.1\r\nHost: h\nX: y\r\n\r\n".as_slice(),
+            b"GET / HTTP/1.1\r\nHost: h\r\n\r\nextra".as_slice(),
+        ] {
+            assert!(server_handshake(memory(bad)).is_err());
+        }
     }
 
     #[test]

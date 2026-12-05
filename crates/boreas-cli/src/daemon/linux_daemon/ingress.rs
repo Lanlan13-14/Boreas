@@ -83,6 +83,10 @@ pub(super) fn accept_peer(
                     drop(done);
                     return Ok((accepted, fd));
                 }
+                Err(TunnelError::NonTunnelRequest) => {
+                    // Static HTTP has already completed. No error log, retry,
+                    // authenticated credit or listener failure is appropriate.
+                }
                 Err(error) if peer_rejection(&error) => { rejected = rejected.saturating_add(1); }
                 Err(error) => return Err(format!("daemon serve: local ingress failure: {error}")),
             }

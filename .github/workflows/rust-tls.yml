@@ -96,7 +96,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y \
             build-essential perl curl ca-certificates pkg-config binutils \
-            musl-tools linux-libc-dev file iproute2 iputils-ping
+            musl-tools linux-libc-dev file iproute2 iputils-ping brotli
       - name: Show what this run validates
         run: |
           {
@@ -252,6 +252,9 @@ jobs:
           cargo test --locked -p boreas-tunnel --features openssl-inner-tls \
             -- --test-threads=4 --show-output 2>&1 | tee rust-tls-tunnel-tests.log
           for test in \
+            'real_tls_page_scanners_do_not_consume_a_tunnel_or_kill_the_listener' \
+            'real_tls_slow_header_is_bounded_then_another_page_is_served' \
+            'real_tls_page_then_authorized_wss_hop_still_exchanges_application_frames' \
             'inner_untrusted_key_is_rejected_without_hop_only_fallback' \
             'inner_untrusted_server_key_is_rejected_by_client' \
             'signed_identity_requires_trusted_issuer_and_both_original_signatures' \
@@ -381,6 +384,17 @@ jobs:
             'Production gates in docs/engineering/gates.json remain OPEN; production_approved is false.' \
             > hop-node-linux/README-DEVELOPMENT.txt
           (cd hop-node-linux && sha256sum boreas boreas-linux-x86_64-musl-pq768 > SHA256SUMS)
+      - name: Production daemon WSS fallback, scanner probes and real TUN tunnel
+        if: ${{ !cancelled() && steps.daemon_build.outcome == 'success' }}
+        timeout-minutes: 4
+        env:
+          BOREAS_NETNS_TRANSPORT: cdn-wss
+          BOREAS_TEST_WSS_FALLBACK: '1'
+        run: |
+          set -euo pipefail
+          sudo -E bash tools/release/netns_daemon_smoke.sh hop-node-linux/boreas-linux-x86_64-musl-pq768 \
+            2>&1 | tee rust-tls-wss-fallback-netns.log
+          grep -F 'wss_fallback_daemon=https_certificate_html_head_compression_security_headers_and_scanners_ok' rust-tls-wss-fallback-netns.log
       - name: Default 125s WSS keepalive idle soak, custom path and real TUN resume
         if: ${{ !cancelled() && steps.daemon_build.outcome == 'success' }}
         timeout-minutes: 8
@@ -982,6 +996,7 @@ jobs:
             rust-tls-dns-tests.log
             rust-tls-cli-tests.log
             rust-tls-wss-idle-resume.log
+            rust-tls-wss-fallback-netns.log
             rust-tls-netns-e2e.log
             rust-tls-initial-backup.log
             rust-tls-initial-backup-negative.log

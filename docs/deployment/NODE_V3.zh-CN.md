@@ -234,6 +234,8 @@ advertise = ['wss://cdn.example.net/boreas']
 - 不把失败的 WSS 静默降级为 Direct；
 - Recovery 仍是独立的 Direct-only 协议。
 
+需要同一 CDN 业务入口向普通浏览器返回内置静态页时，仅在上面 `cdn-wss` 的 `business` 监听器块追加 `wss-fallback = true`。默认 `false`，不得用于 Direct、Bootstrap、Recovery、Attachment 或 Identity Prelude。它复用该监听器的外层证书与端口，不读取自定义 HTML，不需要 Nginx；正式 Upgrade 始终优先并继续原认证。页面是编译进二进制的固定内容，无后端/代理/动态文件，支持一次静态写出的 Brotli/gzip/identity 响应。普通 HTTP 仍受原有握手截止、并发和内存预算约束；高访问应让 CDN 缓存正常页面，恶意洪泛需上游削峰，不能将静态页 RPS 当作新建 TLS 或隧道容量保证。
+
 配置文件最多 8 个监听器。业务工作器和目的地队列也有有界上限；上限不是容量或吞吐保证。
 
 ## 7. 预配 TUN 与路由

@@ -70,6 +70,14 @@ fi
 [ ! -e "$T/daemonlog" ] && [ ! -e "$T/iplog" ]
 run BOREAS_ROLE=core BOREAS_LISTEN=0.0.0.0:8443 BOREAS_WS_PATH='/custom/ws?x=1' BOREAS_WS_KEEPALIVE_SECONDS=30
 [ "$(tail -n 4 "$T/daemonlog")" = "$(printf '%s\n' --ws-path '/custom/ws?x=1' --ws-keepalive-seconds 30)" ]
+run BOREAS_ROLE=core BOREAS_LISTEN=0.0.0.0:8443 BOREAS_TRANSPORT=cdn-wss BOREAS_WSS_FALLBACK=1
+[ "$(tail -n 1 "$T/daemonlog")" = '--wss-fallback' ]
+for invalid in 'BOREAS_ROLE=core BOREAS_LISTEN=0.0.0.0:8443 BOREAS_TRANSPORT=direct BOREAS_WSS_FALLBACK=1' 'BOREAS_ROLE=edge BOREAS_CONNECT=192.0.2.1:8443 BOREAS_TRANSPORT=cdn-wss BOREAS_TLS_NAME=example.test BOREAS_WSS_FALLBACK=1' 'BOREAS_ROLE=core BOREAS_LISTEN=0.0.0.0:8443 BOREAS_TRANSPORT=cdn-wss BOREAS_WSS_FALLBACK=yes'; do
+  if eval "run $invalid"; then
+    echo 'invalid WSS fallback configuration accepted' >&2; exit 1
+  fi
+  [ ! -e "$T/daemonlog" ] && [ ! -e "$T/iplog" ]
+done
 for value in 0 86401 abc; do
   if run BOREAS_ROLE=core BOREAS_LISTEN=0.0.0.0:8443 BOREAS_WS_KEEPALIVE_SECONDS="$value"; then
     echo 'invalid interval accepted' >&2; exit 1
