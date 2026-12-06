@@ -401,7 +401,15 @@ mod durable {
         let mut owner=Coordinator::open(&path,uid,CORE_ID,GENERATION,[9;32],b"local-core",membership.clone(),f.policy,NOW,&mut fence,verify,check).unwrap();
         assert_eq!(fence.0.generation(),1);
         assert_eq!(owner.readiness(NOW,Instant::now(),&[],&NoGrants).unwrap(),State::ReadySingleCore);
+        assert_eq!(owner.readiness(NOW+1,Instant::now(),&[],&NoGrants).unwrap(),State::ReadySingleCore);
+        assert!(owner.readiness(NOW,Instant::now(),&[],&NoGrants).is_err());
+        assert_eq!(owner.state(),State::Frozen);
+        drop(owner);
+        let mut fence=Fence(crate::next_revoke_fence::FenceIndex::new(NET_ID).unwrap());
+        let mut owner=Coordinator::open(&path,uid,CORE_ID,GENERATION,[9;32],b"local-core",membership.clone(),f.policy,NOW,&mut fence,verify,check).unwrap();
         assert!(owner.readiness(NOW+101,Instant::now(),&[],&NoGrants).is_err());
+        assert_eq!(owner.state(),State::Frozen);
+        assert!(owner.readiness(NOW,Instant::now(),&[],&NoGrants).is_err());
         assert!(owner.begin(CORE_ID,NOW).is_err());owner.freeze();
         assert_eq!(owner.state(),State::Frozen);assert!(owner.readiness(NOW,Instant::now(),&[],&NoGrants).is_err());
         drop(owner);fs::remove_dir_all(dir).unwrap();
