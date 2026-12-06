@@ -701,3 +701,23 @@ fn two_relays_of_one_event_apply_once_and_the_loser_is_stale() {
     assert_eq!(fixture.summary().events, 2);
     assert_eq!(fixture.summary().revision, 2);
 }
+
+#[test]
+fn instance_ids_are_unique_and_saturate_without_wrapping() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    // A local counter keeps this fixture away from the process-wide identity
+    // static: the near-overflow case is exercised without moving the global
+    // counter that other tests and the index factory share.
+    let counter = AtomicU64::new(1);
+    assert_eq!(allocate_index_id(&counter), Some(IndexId(1)));
+    assert_eq!(allocate_index_id(&counter), Some(IndexId(2)));
+    assert_eq!(counter.load(Ordering::Relaxed), 3);
+
+    let near_max = AtomicU64::new(u64::MAX - 1);
+    assert_eq!(allocate_index_id(&near_max), Some(IndexId(u64::MAX - 1)));
+    assert_eq!(allocate_index_id(&near_max), None);
+    // Refused, not wrapped: the last id issued stays the last one, and a failed
+    // allocation hands out nothing rather than reusing it.
+    assert_eq!(near_max.load(Ordering::Relaxed), u64::MAX);
+}

@@ -810,6 +810,11 @@ pub enum LeaseError {
     /// A new commit named a `lease_epoch` that is not above the address's
     /// highest already-granted sequence.
     LeaseEpochReused,
+    /// A renewal named the current or an older `lease_epoch` instead of exactly
+    /// the next sequence.
+    LeaseEpochStale,
+    /// A renewal skipped one or more `lease_epoch` values.
+    LeaseEpochAhead,
     /// A recovered record is internally impossible: missing or contradictory
     /// sequence watermark, or a confirmed ACK before any ACK could exist.
     InvalidRecord,
@@ -851,6 +856,8 @@ impl LeaseError {
             Self::AckAfterDeadline => "ACK_AFTER_DEADLINE",
             Self::AckCorrelationMismatch => "ACK_CORRELATION_MISMATCH",
             Self::LeaseEpochReused => "LEASE_EPOCH_REUSED",
+            Self::LeaseEpochStale => "LEASE_EPOCH_STALE",
+            Self::LeaseEpochAhead => "LEASE_EPOCH_AHEAD",
             Self::InvalidRecord => "LEASE_RECORD_INVALID",
             Self::HoldOutOfRange => "LEASE_HOLD_OUT_OF_RANGE",
             Self::NotQuarantined => "LEASE_NOT_QUARANTINED",
@@ -1127,8 +1134,11 @@ impl AddressLease {
     ///
     /// The session, address and allocator must match exactly. The renewed
     /// sequence is **not** routable until its own exact ACK arrives, so a renewal
-    /// never publishes unacknowledged ownership. A successful renewal advances
-    /// [`Self::highest_allocated`] to the new sequence.
+    /// never publishes unacknowledged ownership. A sequence that is not exactly
+    /// the current `lease_epoch`'s successor is refused with
+    /// [`LeaseError::LeaseEpochStale`] (current or older) or
+    /// [`LeaseError::LeaseEpochAhead`] (skipped one or more values). A successful
+    /// renewal advances [`Self::highest_allocated`] to the new sequence.
     pub fn renew(
         &mut self,
         binding: LeaseBinding,

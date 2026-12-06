@@ -650,7 +650,7 @@ pub fn plan_route_changes(input: &PlanInput) -> Result<RoutePlan, PlanError> {
                     } else {
                         RemovalReason::Replaced
                     };
-                    removals.push(Removal::from_owned(*prefix, *old, reason));
+                    removals.push(Removal::from_owned(*prefix, old, reason));
                 }
             }
             if exact {
@@ -674,7 +674,7 @@ pub fn plan_route_changes(input: &PlanInput) -> Result<RoutePlan, PlanError> {
             }
             let reason = removal_reason(rejection);
             for old in &owned {
-                removals.push(Removal::from_owned(*prefix, *old, reason));
+                removals.push(Removal::from_owned(*prefix, old, reason));
             }
         }
     }
@@ -878,11 +878,11 @@ fn foreign_route_conflict(
     })
 }
 
-fn select_grant<'a>(
+fn select_grant(
     prefix: V4Prefix,
     direction: RouteDirection,
-    grants: &'a [RouteGrant],
-) -> Result<&'a RouteGrant, RejectionReason> {
+    grants: &[RouteGrant],
+) -> Result<&RouteGrant, RejectionReason> {
     let mut covering: Vec<&RouteGrant> = Vec::new();
     let mut child_only = false;
     let mut wrong_direction = false;
@@ -925,10 +925,7 @@ fn select_grant<'a>(
 
     let mut distinct: Vec<&RouteGrant> = Vec::new();
     for grant in covering {
-        if !distinct
-            .iter()
-            .any(|other| grant_identity_eq(*other, grant))
-        {
+        if !distinct.iter().any(|other| grant_identity_eq(other, grant)) {
             distinct.push(grant);
         }
     }

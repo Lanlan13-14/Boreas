@@ -344,7 +344,7 @@ HELLO_ACK
 
 | 检查 | 层 | 失败后果 |
 |---|---|---|
-| 长度恰好 56、`reserved == 0` | schema（B1c） | 结构错误 → 会话层 `GOAWAY(FRAME_SIZE_ERROR)` / `PROTOCOL_ERROR` |
+| 长度恰好 56、`reserved == 0` | schema（B1d） | 结构错误 → 会话层 `GOAWAY(FRAME_SIZE_ERROR)` / `PROTOCOL_ERROR` |
 | `class` 取值是否已知 | **会话层** | `RST(UNSUPPORTED_CLASS)`，连接继续；schema 层必须把 `class` 当不透明 `u8`，**不得**在此拒绝 |
 | `class` 在该 role/状态下是否允许、`auth_epoch` 是否 current、`capability` 是否在授予集内、`address_ref` 是否属于本会话 | 会话层（§6.2） | `RST(NOT_AUTHORIZED)` / `RST(EPOCH_CHANGED)` |
 

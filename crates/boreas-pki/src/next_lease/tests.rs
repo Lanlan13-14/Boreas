@@ -612,7 +612,7 @@ fn restart_quarantines_old_live_leases_and_requires_reconciliation() {
     let unacked = committed();
     let record = unacked.record();
     let recovered_at = time(T0 + ACK_TIMEOUT);
-    let mut restored = AddressLease::recover(record, ctx(), recovered_at).unwrap();
+    let restored = AddressLease::recover(record, ctx(), recovered_at).unwrap();
     assert!(matches!(
         restored.state(),
         LeaseState::Quarantined {
@@ -625,7 +625,7 @@ fn restart_quarantines_old_live_leases_and_requires_reconciliation() {
 
     // A record restored after its old expiry is still not Free.
     let record = active().record();
-    let mut expired = AddressLease::recover(record, ctx(), time(T0 + 61_000_000)).unwrap();
+    let expired = AddressLease::recover(record, ctx(), time(T0 + 61_000_000)).unwrap();
     assert!(!expired.is_routable_at(time(T0 + 61_000_000)));
     assert!(!expired.is_free());
     assert!(matches!(expired.state(), LeaseState::Quarantined { .. }));

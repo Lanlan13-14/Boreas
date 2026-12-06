@@ -5,5 +5,6 @@
 
 pub mod fixed;
 pub mod frame;
+pub mod open;
 
 pub use frame::{Decoder, Frame, FrameError, FrameHeader, FrameKind, Push};
