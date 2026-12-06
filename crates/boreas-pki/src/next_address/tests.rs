@@ -189,6 +189,26 @@ fn recovery_rejects_duplicate_live_session_across_rows() {
 }
 
 #[test]
+fn recovery_rejects_duplicate_nonce_across_different_sessions() {
+    let mut store = store();
+    for i in 0..2 {
+        let address = addr((i + 1) as u8);
+        let mut machine = AddressLease::new(context(), address, time(1));
+        let binding = LeaseBinding::new(
+            LeaseId::from_bytes([(i + 1) as u8; 16]),
+            SessionId::from_bytes([(i + 3) as u8; 16]),
+            address,
+            context().core(),
+            context().epoch(),
+            LeaseEpoch::new(1).unwrap(),
+        );
+        machine.commit(AllocationRequest::new(binding, RequestNonce::from_bytes([6; 16])), time(2)).unwrap();
+        store.image.as_mut().unwrap().rows[i] = machine.record();
+    }
+    assert!(matches!(Allocator::recover(store, Deny, pool(), time(3)), Err(Error::MissingOrInvalidState)));
+}
+
+#[test]
 fn pool_clock_rollback_is_latched_across_different_addresses() {
     let mut allocator = Allocator::recover(store(), Deny, pool(), time(2)).unwrap();
     assert_eq!(allocator.tick(addr(1), time(10)).unwrap(), TickOutcome::Unchanged);

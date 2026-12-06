@@ -266,6 +266,7 @@ impl<S: DurableStore, A: LiveAuthority> Allocator<S, A> {
         let mut rows = Vec::with_capacity(image.rows.len());
         let mut sessions = BTreeSet::new();
         let mut ids = BTreeSet::new();
+        let mut nonces = BTreeSet::new();
         for (record, expected_address) in image.rows.iter().zip(&expected.addresses) {
             if record.address != *expected_address {
                 return Err(Error::MissingOrInvalidState);
@@ -274,6 +275,7 @@ impl<S: DurableStore, A: LiveAuthority> Allocator<S, A> {
                 && ((!matches!(live.phase, crate::next_lease::LeasePhase::Quarantined { .. })
                     && !sessions.insert(*live.binding.session_id().as_bytes()))
                     || !ids.insert(*live.binding.lease_id().as_bytes())
+                    || !nonces.insert(*live.request.as_bytes())
                     || live.binding.session_id().as_bytes() == &[0; 16]
                     || live.binding.lease_id().as_bytes() == &[0; 16]
                     || live.request.as_bytes() == &[0; 16])
