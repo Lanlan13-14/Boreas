@@ -559,6 +559,28 @@ pub struct CleanupProgress {
 }
 
 impl CleanupProgress {
+    /// Stable bitmask for a durable adapter: session, route, queue, ACK window
+    /// are bits 0..3 respectively. Decoding this value does not attest cleanup;
+    /// the adapter must trust the committed ledger and reject unknown bits.
+    pub const fn from_mask(mask: u8) -> Option<Self> {
+        if mask & !0x0f != 0 {
+            return None;
+        }
+        Some(Self {
+            session_closed: mask & 1 != 0,
+            route_withdrawn: mask & 2 != 0,
+            send_queue_drained: mask & 4 != 0,
+            ack_window_closed: mask & 8 != 0,
+        })
+    }
+
+    pub const fn mask(self) -> u8 {
+        (self.session_closed as u8)
+            | ((self.route_withdrawn as u8) << 1)
+            | ((self.send_queue_drained as u8) << 2)
+            | ((self.ack_window_closed as u8) << 3)
+    }
+
     pub const fn none() -> Self {
         Self {
             session_closed: false,
@@ -891,6 +913,18 @@ pub struct AddressLease {
 }
 
 impl AddressLease {
+    /// Private transactional copy; never exposed as a second allocator writer.
+    #[cfg(feature = "openssl-backend")]
+    pub(crate) fn staged_copy(&self) -> Self {
+        Self {
+            context: self.context,
+            address: self.address,
+            live: self.live,
+            highest: self.highest,
+            observed: self.observed,
+        }
+    }
+
     /// Creates the machine in `Free`, with `now` as the initial clock floor.
     ///
     /// This constructor starts with no allocation history (watermark empty). It

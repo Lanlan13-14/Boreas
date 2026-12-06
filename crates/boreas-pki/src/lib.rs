@@ -40,6 +40,9 @@ pub mod next_core_trust;
 #[cfg(feature = "openssl-backend")]
 pub mod next_edge_trust;
 pub mod next_enroll;
+/// Bounded address orchestration over durable and live-authorization adapters.
+#[cfg(feature = "openssl-backend")]
+pub mod next_address;
 pub mod next_lease;
 /// Independently verified v4 EdgeAccessRevoker authority scope.
 #[cfg(feature = "openssl-backend")]

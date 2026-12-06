@@ -1030,4 +1030,4 @@ fn sha256(data: &[u8]) -> Result<[u8; 32], Error> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
