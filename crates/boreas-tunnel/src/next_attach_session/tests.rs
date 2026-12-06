@@ -45,6 +45,16 @@ fn dummy_response() -> AttachResponse {
 }
 
 #[test]
+fn negotiated_frame_sizes_must_fit_both_attach_directions() {
+    let response = u32::try_from(ATTACH_RESPONSE_LEN).unwrap();
+    let request = u32::try_from(ATTACH_REQUEST_LEN).unwrap();
+    assert_eq!(validate_attach_frame_sizes(response, request), Ok(()));
+    assert_eq!(validate_attach_frame_sizes(response - 1, request), Err(AttachError::FrameLimit));
+    assert_eq!(validate_attach_frame_sizes(response, request - 1), Err(AttachError::FrameLimit));
+    assert_eq!(validate_attach_frame_sizes(4096, 4096), Err(AttachError::FrameLimit));
+}
+
+#[test]
 fn request_round_trips_and_stays_bounded() {
     let request = request();
     let encoded = request.encode();
