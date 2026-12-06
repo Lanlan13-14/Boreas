@@ -16,7 +16,6 @@ use boreas_proto::next::{
     frame::HEADER_LEN,
 };
 
-use crate::next_inner_progress::InnerProgressStats;
 use crate::{
     next_direct_heartbeat::{Control, DirectHeartbeat, DirectHeartbeatError},
     next_endpoint::NextTransport,
@@ -209,6 +208,8 @@ impl SessionIo {
 
         if self.start == self.end {
             self.start = 0;
+            // An idle read must not reuse the previous chunk on the next turn.
+            self.end = 0;
             self.end = match self.io.read_plaintext(&mut self.input, None)? {
                 ReadOutcome::Data(count) => count,
                 ReadOutcome::Idle { .. } => return Ok(None),
@@ -360,11 +361,6 @@ impl SessionIo {
 
     pub(crate) fn wss_matched_pongs(&self) -> Option<u64> {
         self.io.wss_matched_pongs()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn inner_stats(&self) -> InnerProgressStats {
-        self.io.stats()
     }
 
     pub(crate) fn wait(&mut self, max_wait: Duration) -> Result<WaitOutcome, SessionIoError> {

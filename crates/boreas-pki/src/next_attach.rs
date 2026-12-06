@@ -588,15 +588,6 @@ impl VerifiedCoreOperational {
     pub fn is_valid_at(&self, now_us: u64) -> bool {
         within(self.authorization_validity, now_us) && within(self.hop_validity, now_us)
     }
-
-    /// Authorized Ed25519 and ML-DSA-65 SPKI DER, for proof-family modules that
-    /// must verify a different object with the same restricted Core key.
-    pub(crate) fn core_public_keys(&self) -> (&[u8], &[u8]) {
-        (
-            &self.record.ed25519_public_key_der,
-            &self.record.mldsa_public_key_der,
-        )
-    }
 }
 
 fn within((not_before, expires): (u64, u64), now_us: u64) -> bool {
