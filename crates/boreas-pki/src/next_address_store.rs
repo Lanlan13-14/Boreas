@@ -29,7 +29,7 @@ use std::{
 // Version 1 lacked certificate and replay history and is deliberately rejected;
 // safe adoption requires explicit fenced migration, never silent re-provisioning.
 const MAGIC: &[u8; 8] = b"BADR\0\0\0\x02";
-// 4096 certificates of 3595 bytes plus rows, replay history and pool metadata.
+// 4096 certificates of 3587 bytes plus rows, replay history and pool metadata.
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Durable checkpoint. Multi-host deployments require an independent trusted
@@ -465,12 +465,12 @@ fn encode(image: &Snapshot, seq: u64) -> Result<Vec<u8>, StoreError> {
                 );
                 if t[0] != 1
                     || t[1..17] != *c.net().as_bytes()
-                    || t[97] != c.core().id()
-                    || t[106..114] != c.epoch().value().to_be_bytes()
-                    || t[114..130] != *b.lease_id().as_bytes()
-                    || t[130..138] != b.lease_epoch().value().to_be_bytes()
-                    || t[138..154] != *b.session_id().as_bytes()
-                    || t[154..158] != b.address().address().octets()
+                    || t[89] != c.core().id()
+                    || t[98..106] != c.epoch().value().to_be_bytes()
+                    || t[106..122] != *b.lease_id().as_bytes()
+                    || t[122..130] != b.lease_epoch().value().to_be_bytes()
+                    || t[130..146] != *b.session_id().as_bytes()
+                    || t[146..150] != b.address().address().octets()
                     || issued >= expires
                     || issued > image.clock_floor.micros()
                     || expires > limit
