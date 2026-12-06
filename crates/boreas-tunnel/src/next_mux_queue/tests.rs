@@ -730,7 +730,7 @@ fn stale_drops_are_bounded_by_the_round_work_quota() {
                 Ok(item) => item,
                 Err(_) => panic!("discard before write must succeed"),
             };
-            drop(item);
+            assert_eq!(item, "stale");
             dropped += 1;
         }
         assert_eq!(dropped, 2);
