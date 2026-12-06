@@ -189,6 +189,12 @@ mod native {
         let loaded = load::load(path).map_err(RunError::Load)?;
         let config = loaded.config;
         gate(&config)?;
+        // Until the revocation ledger and peer reconciliation are wired,
+        // accepting even the first ATTACH could authorize a revoked identity.
+        // Derive this decision from the current subsystem, never a CLI switch.
+        if !revocation_reconciled(&config) {
+            return Err(RunError::RuntimeNotReady);
+        }
         let now_us = trusted_now_us()?;
 
         let material =
@@ -264,6 +270,13 @@ mod native {
         // report a successfully started node while dropping both here.
         let _summary = outcome.report(&config, applied);
         Err(RunError::RuntimeNotReady)
+    }
+
+    /// This milestone has no authenticated peer roster or committed-revocation
+    /// replay to check. Structural TOML or a local gap-free index is not proof
+    /// that the mandatory network reconciliation succeeded.
+    fn revocation_reconciled(_config: &Config) -> bool {
+        false
     }
 
     /// Role and milestone gate. Every refusal is static and starts no socket.
