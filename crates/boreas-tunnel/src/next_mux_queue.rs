@@ -893,10 +893,7 @@ impl<T> MuxQueue<T> {
         let Some(next_bytes) = self.round_bytes[index].checked_add(entry.bytes) else {
             return false;
         };
-        if next_bytes > round.bytes {
-            return false;
-        }
-        true
+        next_bytes <= round.bytes
     }
 }
 
