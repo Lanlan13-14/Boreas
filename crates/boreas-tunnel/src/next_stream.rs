@@ -108,8 +108,8 @@ impl Parity {
     #[must_use]
     pub const fn accepts(self, id: StreamId) -> bool {
         match self {
-            Self::Odd => id.raw() % 2 == 1,
-            Self::Even => id.raw() % 2 == 0,
+            Self::Odd => !id.raw().is_multiple_of(2),
+            Self::Even => id.raw().is_multiple_of(2),
         }
     }
 }
@@ -145,7 +145,7 @@ impl StreamId {
     /// Parity of this identifier.
     #[must_use]
     pub const fn parity(self) -> Parity {
-        if self.0 % 2 == 0 {
+        if self.0.is_multiple_of(2) {
             Parity::Even
         } else {
             Parity::Odd

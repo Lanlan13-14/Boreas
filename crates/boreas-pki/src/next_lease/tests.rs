@@ -262,23 +262,24 @@ fn wrong_core_or_stale_allocator_epoch_is_refused_without_state_change() {
 
     let mut active = active();
     let before = active.state();
+    let now = active.observed_at();
     assert_eq!(
-        active.renew(binding_on(2, 1, 2, 2, 3), time(T0 + 2)),
+        active.renew(binding_on(2, 1, 2, 2, 3), now),
         Err(LeaseError::WrongAllocator)
     );
     assert_eq!(
-        active.renew(binding_on(2, 1, 2, 1, 2), time(T0 + 2)),
+        active.renew(binding_on(2, 1, 2, 1, 2), now),
         Err(LeaseError::AllocatorEpochStale)
     );
     assert_eq!(active.state(), before);
 
     let record = active.record();
     assert!(matches!(
-        AddressLease::recover(record, context_on(2, 3), time(T0 + 2)),
+        AddressLease::recover(record, context_on(2, 3), now),
         Err(LeaseError::WrongAllocator)
     ));
     assert!(matches!(
-        AddressLease::recover(record, context_on(1, 4), time(T0 + 2)),
+        AddressLease::recover(record, context_on(1, 4), now),
         Err(LeaseError::AllocatorEpochStale)
     ));
 }
@@ -1016,7 +1017,7 @@ fn recover_refuses_impossible_records_and_never_revives() {
         ..record
     };
     assert!(matches!(
-        AddressLease::recover(broken, ctx(), time(T0 + 1)),
+        AddressLease::recover(broken, ctx(), record.observed),
         Err(LeaseError::InvalidRecord)
     ));
 
