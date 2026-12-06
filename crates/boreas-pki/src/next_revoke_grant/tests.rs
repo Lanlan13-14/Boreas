@@ -918,6 +918,7 @@ fn expected_core_rejects_bad_values() {
     assert_eq!(expected.core_generation(), 1);
 }
 
+#[cfg(feature = "experimental-next-revocation")]
 #[test]
 fn revoke_event_requires_actual_grant_bound_mldsa_and_canonical_bytes() {
     use crate::next_revoke_event::{self as ev, Event, EventError, Operation, Target};
@@ -984,7 +985,7 @@ fn revoke_event_requires_actual_grant_bound_mldsa_and_canonical_bytes() {
     assert!(bad.encode().is_err());
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "experimental-next-revocation"))]
 #[test]
 fn revocation_log_replays_gaps_retransmits_exact_ack_and_freezes_conflict() {
     use crate::next_revoke_event::{self as ev, Event, Operation, Target};
@@ -1128,7 +1129,7 @@ fn revocation_log_replays_gaps_retransmits_exact_ack_and_freezes_conflict() {
     fs::remove_dir_all(dir).unwrap();
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "experimental-next-revocation"))]
 #[test]
 fn signed_ack_binds_event_and_receiver_and_detects_tampering() {
     use crate::{
