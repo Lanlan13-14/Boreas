@@ -727,7 +727,6 @@ fn deterministic_interleaving_keeps_identity_bookkeeping_exact() {
                     PeerOpen::Refused { .. } => {
                         assert_eq!(live.len(), usize::from(capacity));
                     }
-                    _ => unreachable!(),
                 }
             }
             2 => {

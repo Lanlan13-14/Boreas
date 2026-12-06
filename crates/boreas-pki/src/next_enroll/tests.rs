@@ -682,7 +682,13 @@ fn revocation_abandons_preparations_and_keeps_issued_results_recoverable() {
         .propose_issuance(&issued_claim, result_digest(9), NOW + 5 * SECOND)
         .unwrap()
     {
-        IssueOutcome::Applied(applied) => assert_eq!(applied, result),
+        IssueOutcome::Applied(applied) => {
+            assert_eq!(applied.reference(), result.reference());
+            assert_eq!(applied.result_digest(), result.result_digest());
+            assert_eq!(applied.issued_at_us(), result.issued_at_us());
+            assert_eq!(applied.recovery_until_us(), result.recovery_until_us());
+            assert_eq!(applied.delivered_at_us(), Some(NOW + 4 * SECOND));
+        }
         IssueOutcome::Pending(_) => panic!("expected the applied result"),
     }
     // Closing twice is harmless and changes nothing.
