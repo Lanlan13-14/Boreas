@@ -573,6 +573,47 @@ fn drive_attach(use_wss: bool, rollback: bool) {
         State::Current(_)
     ));
 
+    // Exercise ledger replay with the genuinely verified ATTACH results. The
+    // sample evidence is deliberately only a test fixture: production must
+    // authenticate and persist both authority decisions before calling this.
+    let old = &core_attached.permit;
+    let clearance = boreas_pki::next_static::ReuseClearance {
+        address: boreas_pki::next_static::V4Address::new(old.address()),
+        assignment_id: old.assignment_id(),
+        assignment_epoch: old.assignment_epoch(),
+        anchor_generation: old.anchor_generation(),
+        ended_permit_seq: Some(old.permit_seq()),
+        ended_session_id: Some(old.session_id()),
+        evidence: [0x72; 32],
+    };
+    let mut stale = clearance;
+    stale.ended_permit_seq = Some(old.permit_seq() + 1);
+    assert!(crate::next_static_recovery::restore_reusable_static_ledger(
+        &assignment, &core_attached.grant, old, [0x71; 32], &stale,
+    ).is_err());
+    assert!(crate::next_static_recovery::restore_reusable_static_ledger(
+        &assignment, &core_attached.grant, old, [0; 32], &clearance,
+    ).is_err());
+    let mut ledger = crate::next_static_recovery::restore_reusable_static_ledger(
+        &assignment, &core_attached.grant, old, [0x71; 32], &clearance,
+    ).expect("verified old holder can be restored and cleared with authority evidence");
+    let mut request = old.to_ledger_request(None);
+    let mut facts = boreas_pki::next_static::AttachmentFacts {
+        net_id: old.net_id(), session_id: old.session_id(), subject: old.subject_hash(),
+        identity_generation: old.identity_generation(), access_epoch: old.access_epoch(),
+        attach_epoch: old.attach_epoch(), target_core_id: old.anchor_core(),
+        target_core_generation: old.anchor_generation(), instance_id: None,
+    };
+    assert!(ledger.acquire(&facts, &request).is_err(), "old permit must not replay");
+    request.permit_seq += 1;
+    request.permit_id = [0xa4; 16];
+    request.session_id = [0xa5; 16];
+    request.attach_epoch += 1;
+    facts.session_id = request.session_id;
+    facts.attach_epoch = request.attach_epoch;
+    ledger.acquire(&facts, &request).expect("new session after exact clearance");
+    assert!(ledger.clear_for_reuse(&clearance).is_err(), "old clearance cannot clear new holder");
+
     // A real attached session must continue pumping its negotiated keepalive;
     // successful ATTACH alone does not prove either Ping or Pong was flushed.
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -680,6 +721,76 @@ fn drive_attach(use_wss: bool, rollback: bool) {
         }),
         Err(AttachCommitError::Rejected)
     );
+    edge_session.terminate_authorization(now);
+    core_session.terminate_authorization();
+    assert!(edge_session.attached().is_none());
+    assert!(core_session.committed().is_none());
+    assert!(matches!(edge_session.poll(real_tls::NOW_US, now), Err(AttachError::Expired)));
+    assert!(matches!(core_session.poll(real_tls::NOW_US), Err(AttachError::Expired)));
+
+    // Tear down the old transport and create a genuinely new TLS/HELLO/ATTACH
+    // generation. The clearance fixture is *not* production proof of isolation.
+    drop(edge_session);
+    drop(core_session);
+    let (edge, core) = if use_wss {
+        real_tls::wss_pair(&edge_client, &core_acceptor)
+    } else {
+        real_tls::pair(&edge_client, &core_acceptor)
+    };
+    let (edge_exchange, core_exchange) = hello_pair(edge.unwrap(), core.unwrap());
+    let new_binding = ChannelBinding::from_exporter(edge_exchange.channel_binding());
+    let ledger = crate::next_static_recovery::restore_reusable_static_ledger(
+        &assignment, &core_attached.grant, old, [0x71; 32], &clearance,
+    ).unwrap();
+    let guard = AdmissionGuard::new(VerifiedChannel::from_verified_access(
+        class, auth, granted, MonoTime::from_millis(expires_ms),
+    ).unwrap());
+    let previous = Some(old.position());
+    let previous_epoch = Some(core_attached.grant.attach_epoch());
+    let request = AttachRequest::from_initial_access(
+        &initial, LOCAL_TARGET, previous_epoch.unwrap() + 1, [0x92; 32],
+        real_tls::NOW_US + 40_000,
+    ).unwrap();
+    let mut edge_session = attach_edge(
+        edge_exchange, keepalive,
+        EdgeAttachInput { initial_access: initial.clone(), core: material.verified_core_operational(),
+            assignment: assignment.clone(), admission: guard, local_target,
+            previous_attach_epoch: previous_epoch, previous_permit: previous },
+        request, REQUEST_ID + 1, [0x67; 16], real_tls::NOW_US, now,
+        Box::new(EdgeRecorder(Arc::new(Mutex::new(EdgeRecord::default())))),
+    ).unwrap();
+    let mut core_session = attach_core(
+        core_exchange, keepalive,
+        CoreAttachInput { initial_access: initial.clone(), assignment: assignment.clone(),
+            core: material.verified_core_operational(),
+            attachment_signer: material.attachment_signer(new_binding),
+            permit_signer: material.static_permit_signer(), ledger, local_target,
+            previous_attach_epoch: previous_epoch, previous_permit: previous },
+        Box::new(CoreRecorder(Arc::new(Mutex::new(CoreRecord::default())))), real_tls::NOW_US,
+    ).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut new_edge = None;
+    let mut new_core = None;
+    while new_edge.is_none() || new_core.is_none() {
+        if new_edge.is_none() {
+            if let EdgeAttachEvent::Attached(value) = edge_session.poll(real_tls::NOW_US, now).unwrap() {
+                new_edge = Some(value);
+            }
+        }
+        if new_core.is_none() {
+            if let CoreAttachEvent::Committed(value) = core_session.poll(real_tls::NOW_US).unwrap() {
+                new_core = Some(value);
+            }
+        }
+        assert!(Instant::now() < deadline, "fresh ATTACH did not complete");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let new_edge = new_edge.unwrap();
+    let new_core = new_core.unwrap();
+    assert_eq!(new_edge.permit, new_core.permit);
+    assert_ne!(new_edge.permit.session_id(), old.session_id());
+    assert_eq!(new_edge.permit.permit_seq(), old.permit_seq() + 1);
+    assert_eq!(new_edge.grant.attach_epoch(), core_attached.grant.attach_epoch() + 1);
 }
 
 #[test]

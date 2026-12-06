@@ -265,11 +265,42 @@ mod native {
         }
         let install_now_us = time_not_before(trusted_now_us()?, now_us)?;
         let applied = apply_after_attach(&mut outcome, &config, install_now_us, &store)?;
-        // ATTACH and network setup are only milestones: this path has no
-        // business owner to keep either guard alive after returning. Never
-        // report a successfully started node while dropping both here.
         let _summary = outcome.report(&config, applied);
-        Err(RunError::RuntimeNotReady)
+        // The guard and session remain owned for the whole pump. Until a
+        // business dispatcher with E2E/ACL/revocation is wired, any business
+        // frame is terminal rather than forwarded without authorization.
+        drive_live(&mut outcome, now_us)
+    }
+
+    /// Drive both transports' real SessionIo and heartbeat after ATTACH. No
+    /// application bytes escape this owner until the missing authenticated
+    /// business dispatcher is connected. Drop of `outcome` rolls back routes
+    /// and closes the connection on every exit.
+    fn drive_live(outcome: &mut AttachedSession, mut time_floor: u64) -> Result<String, RunError> {
+        let started = outcome.started;
+        loop {
+            let now_us = time_not_before(trusted_now_us()?, time_floor)?;
+            time_floor = now_us;
+            let idle = match &mut outcome._session {
+                LiveAttach::Edge(session) => match session.poll(now_us, MonoTime::from_millis(elapsed_millis(started))) {
+                    Ok(EdgeAttachEvent::Idle) => true,
+                    Ok(_) => return Err(RunError::RuntimeNotReady),
+                    Err(error) => return Err(RunError::Attach(error)),
+                },
+                LiveAttach::Core(session) => match session.poll(now_us) {
+                    Ok(CoreAttachEvent::Idle) => true,
+                    Ok(_) => return Err(RunError::RuntimeNotReady),
+                    Err(error) => return Err(RunError::Attach(error)),
+                },
+            };
+            if idle {
+                let wake = match &outcome._session {
+                    LiveAttach::Edge(session) => session.next_wake(Instant::now()),
+                    LiveAttach::Core(session) => session.next_wake(Instant::now()),
+                };
+                sleep_attach_wake(wake);
+            }
+        }
     }
 
     /// This milestone has no authenticated peer roster or committed-revocation
@@ -1025,6 +1056,7 @@ mod native {
         _committed: AttachCommitted,
         _session: LiveAttach,
         _network: Option<LinuxNetGuard>,
+        started: Instant,
     }
 
     // These own the live connection until the runtime is stopped.
@@ -1049,6 +1081,7 @@ mod native {
             transport: NextTransport,
             committed: AttachCommitted,
             session: LiveAttach,
+            started: Instant,
         ) -> Self {
             Self {
                 permit,
@@ -1057,6 +1090,7 @@ mod native {
                 _committed: committed,
                 _session: session,
                 _network: None,
+                started,
             }
         }
 
@@ -1194,6 +1228,7 @@ mod native {
             class,
             attached.committed,
             LiveAttach::Edge(Box::new(session)),
+            started,
         ))
     }
 
@@ -1260,6 +1295,7 @@ mod native {
             class,
             attached.committed,
             LiveAttach::Core(Box::new(session)),
+            started,
         ))
     }
 
