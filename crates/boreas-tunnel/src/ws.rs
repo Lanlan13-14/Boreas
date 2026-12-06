@@ -705,7 +705,7 @@ impl<T: Read + Write> WsStream<T> {
                                 // Wrong and unsolicited Pongs are ignored. A
                                 // matching Pong that arrives at or after the
                                 // fixed deadline is a terminal timeout.
-                                let now = heartbeat.now();
+                                let now = self.v4_clock.now();
                                 if let Err(error) =
                                     heartbeat.on_pong(now, u64::from_be_bytes(sequence))
                                 {
@@ -766,13 +766,7 @@ impl<T: crate::stream::Duplex> WsStream<T> {
             || self.io.has_pending_output()
     }
     pub(crate) fn wait_transport_progress(&self, timeout: Duration, write: bool) -> io::Result<()> {
-        let timeout = if self.progress_enabled {
-            self.v4_heartbeat
-                .as_ref()
-                .map_or(timeout, |heartbeat| heartbeat.v4_wait_timeout(timeout))
-        } else {
-            timeout
-        };
+        let timeout = self.v4_wait_timeout(timeout);
         self.io
             .wait_progress(timeout, write || self.transport_output_pending())
     }
@@ -806,19 +800,29 @@ impl<T: crate::stream::Duplex> WsStream<T> {
         }
         // Resume a partially acknowledged data frame before controls. The
         // original encoded bytes and mask stay in `write_buf`; no control reply
-        // can replace them.
-        if self.write_active
-            && self.write_opcode == OpCode::Binary
-            && let Err(error) = self.pump_active_frame()
-            && error != WsError::Io(io::ErrorKind::WouldBlock)
-        {
-            return Err(self.mark_terminal(error));
-        }
-        match self.finish_control() {
-            Ok(()) => {}
-            Err(WsError::Io(io::ErrorKind::WouldBlock)) => {}
-            Err(error) => {
+        // can replace them. The legacy path deliberately leaves the frame
+        // active after its last byte, matching the old writer-retry contract;
+        // an explicit v4 connection completes it so queued Pongs/Pings can go
+        // out in the same progress turn.
+        if self.write_active && self.write_opcode == OpCode::Binary {
+            let operation = if self.v4_heartbeat.is_some() {
+                self.pump_active_frame()
+            } else {
+                self.pump_wire_frame()
+            };
+            if let Err(error) = operation
+                && error != WsError::Io(io::ErrorKind::WouldBlock)
+            {
                 return Err(self.mark_terminal(error));
+            }
+        }
+        if !(self.write_active && self.write_opcode == OpCode::Binary) {
+            match self.finish_control() {
+                Ok(()) => {}
+                Err(WsError::Io(io::ErrorKind::WouldBlock)) => {}
+                Err(error) => {
+                    return Err(self.mark_terminal(error));
+                }
             }
         }
         result.advanced |= self.write_pos != before_pos || self.last_wire_write != before_wire;
