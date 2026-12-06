@@ -244,6 +244,7 @@ pub struct Allocator<S: DurableStore, A: LiveAuthority> {
     pool: Pool,
     rows: Vec<AddressLease>,
     poisoned: bool,
+    clock_floor: LeaseTime,
 }
 
 impl<S: DurableStore, A: LiveAuthority> Allocator<S, A> {
@@ -295,7 +296,20 @@ impl<S: DurableStore, A: LiveAuthority> Allocator<S, A> {
             pool: expected,
             rows,
             poisoned: false,
+            clock_floor: now,
         })
+    }
+
+    fn observe_clock(&mut self, now: LeaseTime) -> Result<(), Error> {
+        if self.poisoned {
+            return Err(Error::Poisoned);
+        }
+        if now < self.clock_floor {
+            self.poisoned = true;
+            return Err(Error::Lease(LeaseError::ClockWentBackwards));
+        }
+        self.clock_floor = now;
+        Ok(())
     }
 
     fn check(
@@ -305,9 +319,7 @@ impl<S: DurableStore, A: LiveAuthority> Allocator<S, A> {
         op: Operation,
         now: LeaseTime,
     ) -> Result<SessionId, Error> {
-        if self.poisoned {
-            return Err(Error::Poisoned);
-        }
+        self.observe_clock(now)?;
         if attachment.net_id() != *self.pool.context.net().as_bytes()
             || attachment.target_core_id() != self.pool.context.core().id()
         {
@@ -502,6 +514,7 @@ impl<S: DurableStore, A: LiveAuthority> Allocator<S, A> {
         hold: LeaseDuration,
         now: LeaseTime,
     ) -> Result<LeaseTime, Error> {
+        self.observe_clock(now)?;
         if cause == ReleaseCause::ClientRelease {
             return Err(Error::InvalidRequest);
         }
@@ -515,10 +528,12 @@ impl<S: DurableStore, A: LiveAuthority> Allocator<S, A> {
         item: CleanupItem,
         now: LeaseTime,
     ) -> Result<CleanupOutcome, Error> {
+        self.observe_clock(now)?;
         let i = self.exact(binding.session_id(), binding)?;
         self.transact(i, |m| m.confirm_cleanup(item, now))
     }
     pub fn tick(&mut self, address: LeaseAddress, now: LeaseTime) -> Result<TickOutcome, Error> {
+        self.observe_clock(now)?;
         let i = self.index(address)?;
         self.transact(i, |m| m.tick(now))
     }

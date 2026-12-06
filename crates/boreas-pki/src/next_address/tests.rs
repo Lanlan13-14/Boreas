@@ -189,6 +189,15 @@ fn recovery_rejects_duplicate_live_session_across_rows() {
 }
 
 #[test]
+fn pool_clock_rollback_is_latched_across_different_addresses() {
+    let mut allocator = Allocator::recover(store(), Deny, pool(), time(2)).unwrap();
+    assert_eq!(allocator.tick(addr(1), time(10)).unwrap(), TickOutcome::Unchanged);
+    assert_eq!(allocator.tick(addr(2), time(9)), Err(Error::Lease(LeaseError::ClockWentBackwards)));
+    assert_eq!(allocator.tick(addr(1), time(11)), Err(Error::Poisoned));
+    assert_eq!(allocator.state(addr(1)), Err(Error::Poisoned));
+}
+
+#[test]
 fn uncertain_commit_poisoning_blocks_reuse() {
     let mut allocator = Allocator::recover(store(), Deny, pool(), time(2)).unwrap();
     allocator.store.fail = true;
