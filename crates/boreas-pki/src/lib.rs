@@ -74,6 +74,9 @@ pub mod next_revocation_ack_check;
 /// Lifecycle Event/ACK durable log; caller supplies authenticated trust and gate.
 #[cfg(all(feature = "openssl-backend", target_os = "linux"))]
 pub mod next_revocation_log;
+/// Bounded startup reconciliation over the verified lifecycle ledger.
+#[cfg(all(feature = "openssl-backend", target_os = "linux"))]
+pub mod next_reconcile;
 /// Experimental Linux revocation log; not a production enforcement gate.
 #[cfg(all(feature = "experimental-next-revocation", target_os = "linux"))]
 pub mod next_revoke_log;
