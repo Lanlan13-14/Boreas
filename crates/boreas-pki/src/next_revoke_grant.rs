@@ -426,6 +426,7 @@ pub struct VerifiedEdgeAccessRevokeScope {
     not_before: u64,
     expires: u64,
     root_fingerprint: [u8; 32],
+    grant_digest: [u8; 32],
 }
 
 impl VerifiedEdgeAccessRevokeScope {
@@ -472,6 +473,11 @@ impl VerifiedEdgeAccessRevokeScope {
     /// The grant validity window `[not_before, expires)`.
     pub fn validity(&self) -> (u64, u64) {
         (self.not_before, self.expires)
+    }
+
+    /// SHA-256 of the exact root-signed grant TBS, for key-binding statements.
+    pub fn grant_digest(&self) -> [u8; 32] {
+        self.grant_digest
     }
 
     /// The independently provisioned root pin fingerprint that signed it.
@@ -597,6 +603,7 @@ pub fn verify_edge_access_revoker_grant(
         not_before: grant.not_before,
         expires: grant.expires,
         root_fingerprint,
+        grant_digest: openssl::sha::sha256(input.grant),
     })
 }
 

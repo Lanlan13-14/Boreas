@@ -65,9 +65,15 @@ pub mod next_revoke_grant;
 pub mod next_revoke_index;
 /// Deterministic deny-state index; never substitutes for verified authority.
 pub mod next_revoke_fence;
+/// Lifecycle Event dual signatures and NetworkRoot revoker key binding.
+#[cfg(feature = "openssl-backend")]
+pub mod next_revocation_event;
 /// Dual-signature and CoreOperational scope checks, not complete admission.
 #[cfg(feature = "openssl-backend")]
 pub mod next_revocation_ack_check;
+/// Lifecycle Event/ACK durable log; caller supplies authenticated trust and gate.
+#[cfg(all(feature = "openssl-backend", target_os = "linux"))]
+pub mod next_revocation_log;
 /// Experimental Linux revocation log; not a production enforcement gate.
 #[cfg(all(feature = "experimental-next-revocation", target_os = "linux"))]
 pub mod next_revoke_log;
