@@ -22,8 +22,7 @@ use crate::{
     ws::WsKeepaliveInterval,
 };
 
-#[path = "../next_inner_named/real_tls_tests.rs"]
-mod real_tls;
+use crate::next_inner_named::real_tls_tests as real_tls;
 
 use super::*;
 
@@ -359,11 +358,11 @@ fn hello_pair(
     let peer = edge.peer();
     let net = peer.net_id();
     let limits = Limits::new(
-        4096,
-        4096,
+        16_384,
+        16_384,
         4,
-        4096,
-        LaneCeilings::from_array([4096, 0, 0, 0, 0, 0, 0, 0]),
+        16_384,
+        LaneCeilings::from_array([16_384, 0, 0, 0, 0, 0, 0, 0]),
     )
     .expect("HELLO limits");
     let hello = Hello::new(HelloFields {

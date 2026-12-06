@@ -251,7 +251,10 @@ mod native {
             _ => return Err(RunError::RoleMismatch),
         };
 
-        let applied = apply_after_attach(&outcome, &config, now_us, &store)?;
+        if !outcome._session.is_present() {
+            return Err(RunError::Permit);
+        }
+        let applied = apply_after_attach(&mut outcome, &config, now_us, &store)?;
         Ok(outcome.report(&config, applied))
     }
 
@@ -879,9 +882,19 @@ mod native {
         _network: Option<LinuxNetGuard>,
     }
 
+    // These own the live connection until the runtime is stopped.
     enum LiveAttach {
-        Edge(EdgeAttachSession),
-        Core(CoreAttachSession),
+        Edge(Box<EdgeAttachSession>),
+        Core(Box<CoreAttachSession>),
+    }
+
+    impl LiveAttach {
+        fn is_present(&self) -> bool {
+            match self {
+                Self::Edge(session) => session.attached().is_some(),
+                Self::Core(session) => session.committed().is_some(),
+            }
+        }
     }
 
     impl AttachedSession {
@@ -1035,7 +1048,7 @@ mod native {
             attached.grant,
             class,
             attached.committed,
-            LiveAttach::Edge(session),
+            LiveAttach::Edge(Box::new(session)),
         ))
     }
 
@@ -1095,7 +1108,7 @@ mod native {
             attached.grant,
             class,
             attached.committed,
-            LiveAttach::Core(session),
+            LiveAttach::Core(Box::new(session)),
         ))
     }
 
@@ -1111,7 +1124,7 @@ mod native {
             let now_us = trusted_now_us().unwrap_or(base_now_us);
             let mono = MonoTime::from_millis(elapsed_millis(started));
             match session.poll(now_us, mono) {
-                Ok(EdgeAttachEvent::Attached(attached)) => return Ok(attached),
+                Ok(EdgeAttachEvent::Attached(attached)) => return Ok(*attached),
                 Ok(EdgeAttachEvent::Idle) => sleep_attach_wake(session.next_wake(Instant::now())),
                 Ok(_) => {}
                 Err(error) => return Err(RunError::Attach(error)),
@@ -1133,7 +1146,7 @@ mod native {
         loop {
             let now_us = trusted_now_us().unwrap_or(base_now_us);
             match session.poll(now_us) {
-                Ok(CoreAttachEvent::Committed(attached)) => return Ok(attached),
+                Ok(CoreAttachEvent::Committed(attached)) => return Ok(*attached),
                 Ok(CoreAttachEvent::Idle) => sleep_attach_wake(session.next_wake(Instant::now())),
                 Ok(_) => {}
                 Err(error) => return Err(RunError::Attach(error)),
@@ -1591,6 +1604,7 @@ mod native {
     impl std::error::Error for RunError {}
 
     #[cfg(test)]
-    #[path = "../run/tests.rs"]
-    mod tests;
+    mod tests {
+        include!("run/tests.rs");
+    }
 }

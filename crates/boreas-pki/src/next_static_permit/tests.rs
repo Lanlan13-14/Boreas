@@ -417,7 +417,8 @@ fn verified_assignment_and_attachment_produce_a_verifiable_use_permit() {
 #[test]
 fn assignment_address_subject_anchor_session_and_epochs_are_exact() {
     let fixture = fixture();
-    let cases: [(&str, fn(&mut StaticUsePermit), Error); 10] = [
+    type PermitCase = (&'static str, fn(&mut StaticUsePermit), Error);
+    let cases: [PermitCase; 10] = [
         (
             "address",
             |body| body.address = [10, 20, 0, 8],

@@ -550,6 +550,7 @@ pub struct VerifiedNamedInner {
 }
 
 impl VerifiedNamedInner {
+    #[allow(clippy::too_many_arguments, reason = "all verified channel facts must remain bound")]
     fn new(
         established: EstablishedStream<Box<dyn Duplex>>,
         peer: VerifiedNamedPeer,
@@ -1048,7 +1049,7 @@ fn single_ml_dsa_spki(pem: &[u8]) -> Result<Vec<u8>, NamedInnerError> {
 
 #[cfg(test)]
 #[path = "next_inner_named/real_tls_tests.rs"]
-mod real_tls_tests;
+pub(crate) mod real_tls_tests;
 #[cfg(test)]
 #[path = "next_inner_named/session_tls_tests.rs"]
 mod session_tls_tests;

@@ -62,7 +62,7 @@ use boreas_tun::{
         SessionGuard, TransactionFailure, TransactionId, TransactionOutcome, execute_route_plan,
     },
     next_route_plan::{
-        InstalledOwner, InstalledRoute, Removal, RouteAuditKey, RoutePlan, V4Prefix,
+        InstalledOwner, InstalledRoute, Removal, RoutePlan, V4Prefix,
     },
 };
 
@@ -618,6 +618,8 @@ fn validate_intent(
         .map(cidr_prefix)
         .collect::<Result<_, _>>()?;
 
+    let permit_host = V4Prefix::new(permit_address, 32)
+        .map_err(|_| LinuxNetError::InvalidIntent)?;
     for route in &plan.additions {
         let prefix = route.audit_key.prefix;
         if prefix.is_default() {
@@ -626,7 +628,7 @@ fn validate_intent(
         if accept.contains(&prefix) {
             continue;
         }
-        if routing.accept_overlay && prefix.contains(permit_address) {
+        if routing.accept_overlay && prefix.contains(permit_host) {
             continue;
         }
         if advertise.contains(&prefix) {
@@ -639,7 +641,7 @@ fn validate_intent(
         let overlay_covered = plan
             .additions
             .iter()
-            .any(|route| route.audit_key.prefix.contains(permit_address));
+            .any(|route| route.audit_key.prefix.contains(permit_host));
         if !overlay_covered {
             return Err(LinuxNetError::OverlayRouteMissing);
         }
@@ -659,10 +661,10 @@ fn validate_tun_settings(settings: &LinuxTunSettings) -> Result<(), LinuxNetErro
     if settings.provisioned && settings.name.is_none() {
         return Err(LinuxNetError::InvalidTunSettings);
     }
-    if let Some(name) = settings.name.as_deref() {
-        if !valid_ifname(name) {
-            return Err(LinuxNetError::InvalidTunSettings);
-        }
+    if let Some(name) = settings.name.as_deref()
+        && !valid_ifname(name)
+    {
+        return Err(LinuxNetError::InvalidTunSettings);
     }
     Ok(())
 }
@@ -1203,7 +1205,7 @@ impl RouteOsAdapter for IpRouteAdapter {
             } else {
                 None
             };
-            installed.push(own.unwrap_or_else(|| InstalledRoute {
+            installed.push(own.unwrap_or(InstalledRoute {
                 prefix: route.prefix,
                 owner: InstalledOwner::Foreign,
             }));
@@ -1295,7 +1297,7 @@ fn metric_matches(observed: Option<u16>, expected: u16) -> bool {
 mod tests {
     use super::*;
     use boreas_tun::next_route_plan::{
-        PlanBoundaries, PlannedRoute, RollbackAction, RouteDirection, RoutePlan,
+        PlanBoundaries, PlannedRoute, RollbackAction, RouteAuditKey, RouteDirection, RoutePlan,
     };
 
     fn prefix(a: u8, b: u8, c: u8, d: u8, length: u8) -> V4Prefix {
