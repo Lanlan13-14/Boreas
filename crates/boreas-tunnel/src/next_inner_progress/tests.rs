@@ -248,6 +248,10 @@ impl PlaintextIo for Model {
     fn heartbeat_wake(&self) -> Option<Instant> {
         self.state.borrow().heartbeat
     }
+
+    fn matched_pongs(&self) -> Option<u64> {
+        None
+    }
 }
 
 fn activation() -> WssHeartbeatActivation {

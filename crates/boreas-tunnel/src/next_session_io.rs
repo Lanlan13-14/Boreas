@@ -154,6 +154,18 @@ impl SessionIo {
         header: FrameHeader,
         body: &[u8],
     ) -> Result<bool, SessionIoError> {
+        let result = self.queue_frame_inner(header, body);
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+
+    fn queue_frame_inner(
+        &mut self,
+        header: FrameHeader,
+        body: &[u8],
+    ) -> Result<bool, SessionIoError> {
         self.ensure_live()?;
         if !is_post_hello(header.kind())
             || matches!(header.kind(), FrameKind::Ping | FrameKind::Pong)
@@ -223,6 +235,7 @@ impl SessionIo {
                 direct.receive_ping(
                     Ping::parse_frame(&frame).map_err(|_| SessionIoError::UnexpectedFrame)?,
                 )?;
+                self.schedule_control(Instant::now())?;
                 Ok(None)
             }
             FrameKind::Pong => {
@@ -342,6 +355,10 @@ impl SessionIo {
 
     pub(crate) const fn direct_control_stats(&self) -> DirectControlStats {
         self.direct_stats
+    }
+
+    pub(crate) fn wss_matched_pongs(&self) -> Option<u64> {
+        self.io.wss_matched_pongs()
     }
 
     pub(crate) fn wait(&mut self, max_wait: Duration) -> Result<WaitOutcome, SessionIoError> {

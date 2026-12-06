@@ -77,6 +77,12 @@ pub trait Duplex: Read + Write + Send {
         None
     }
 
+    /// Diagnostic counter for real post-authentication WSS heartbeat tests.
+    #[doc(hidden)]
+    fn v4_wss_matched_pongs(&self) -> Option<u64> {
+        None
+    }
+
     /// Install a per-operation transport timeout for a bounded handshake.
     ///
     /// This is a transport hint, not a deadline model of its own: the socket
@@ -213,6 +219,10 @@ impl<T: Duplex + ?Sized> Duplex for Box<T> {
         (**self).next_wss_heartbeat_wake()
     }
 
+    fn v4_wss_matched_pongs(&self) -> Option<u64> {
+        (**self).v4_wss_matched_pongs()
+    }
+
     fn has_buffered_input(&self) -> bool {
         (**self).has_buffered_input()
     }
@@ -267,6 +277,10 @@ impl<T: Duplex> Duplex for WsStream<T> {
         self.next_v4_heartbeat_wake()
     }
 
+    fn v4_wss_matched_pongs(&self) -> Option<u64> {
+        self.v4_matched_pongs()
+    }
+
     fn has_buffered_input(&self) -> bool {
         self.has_buffered_input()
     }
@@ -303,6 +317,10 @@ impl<S: Duplex> Duplex for EstablishedStream<S> {
 
     fn next_wss_heartbeat_wake(&self) -> Option<Instant> {
         self.get_ref().next_wss_heartbeat_wake()
+    }
+
+    fn v4_wss_matched_pongs(&self) -> Option<u64> {
+        self.get_ref().v4_wss_matched_pongs()
     }
 }
 
@@ -592,6 +610,10 @@ impl<T: Duplex> Duplex for DeadlineIo<T> {
     }
     fn progress_io(&mut self) -> io::Result<ProgressIo> {
         self.inner.progress_io()
+    }
+
+    fn v4_wss_matched_pongs(&self) -> Option<u64> {
+        self.inner.v4_wss_matched_pongs()
     }
 
     fn has_buffered_input(&self) -> bool {
