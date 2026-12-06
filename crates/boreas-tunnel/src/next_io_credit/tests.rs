@@ -273,6 +273,8 @@ fn outbound_queue_refusal_charges_nothing_and_retries_once() {
     let first = credit
         .enqueue_data(&mut queue, Lane::Business, 2, 1u32)
         .expect("first frame fits the queue");
+    assert_eq!(first.lane(), Lane::Business);
+    assert_eq!(first.payload_bytes(), 2);
     assert_eq!(credit.outbound_reserved(Lane::Business), 2);
     assert_eq!(credit.outbound_sent(Lane::Business), 0);
     assert_eq!(credit.mark_sent(first), Ok(2));
@@ -282,6 +284,7 @@ fn outbound_queue_refusal_charges_nothing_and_retries_once() {
     let error = credit
         .enqueue_data(&mut queue, Lane::Business, 2, 2u32)
         .expect_err("the class frame cap allows only one item");
+    assert!(!error.is_connection_error());
     match error {
         OutboundError::Queue(error) => {
             assert_eq!(error.kind(), QueueError::ClassFramesFull);
@@ -439,6 +442,7 @@ fn conn_credit_stale_repeat_and_beyond_sent_are_fail_closed() {
     let repeat = credit
         .apply_conn_credit(conn_credit(Lane::Business, 4))
         .expect("a repeat is an idempotent no-op");
+    assert_eq!(repeat.lane(), Lane::Business);
     assert_eq!(
         repeat,
         ConnCreditOutcome::Stale {
