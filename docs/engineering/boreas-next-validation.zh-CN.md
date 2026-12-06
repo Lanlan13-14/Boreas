@@ -48,7 +48,7 @@
    `git log --all -- ...` 为空）。该工作流今天必然在加载账本处失败；这是 fail-closed
    的现状，不是缺陷，但意味着“生产晋升路径尚未可用”，不能拿它当发布前的绿灯。
 9. `[事实]` 发布链**不使用任何 GitHub Secrets**：全部工作流 `grep secrets\.` 无匹配。
-   预发行发布只用 `github.token`（`publish-prerelease.yml:716`，`permissions: contents: write`）；
+   预发行发布只用 `github.token`；构建作业只读，最后的 `publish` 作业才获得 `contents: write`；
    生产晋升门槛依赖仓库 Variables、`production-promotion` Environment 与离线签名 bundle。
 10. `[建议]` 本次不新增 EPYC 专属阈值，也不做机型分类；CPU 只保留原有 `lscpu` 原始输出。
     任何按型号自动放宽都会与 `pre10-performance-merge-gate.md:28` 明示的
@@ -87,9 +87,9 @@ A1–A9 九份产物齐备；互相引用的对象名与状态名一致；A9 的
 
 | 工作流 | 触发（实际） | 主要作业 | 产物/证据 | 对 Phase A 是否适用 |
 |---|---|---|---|---|
-| `ci.yml`（Quick checks） | push/PR，路径 `Cargo.*`、`crates/**`、`tools/**`、`gates.json`；push 分支硬编码 `main` 等 4 个（`ci.yml:5`） | Locked preflight、rustfmt（仅上传 patch，不判失败）、Rust checks（ubuntu+windows）、tools/gates 与 tools/release 单测 + `production_promotion.py --self-test` | `rustfmt-patch` 等 | 仅当改动代码/工具时 |
-| `rust-tls.yml`（Integration） | PR：路径逐个列出（`rust-tls.yml:36-61`）；信任 Next PR 跑完整作业，其他 PR 仍只跑 `openssl-rust-mtls`（见 §3.3）；push：分支列表原样保留（`rust-tls.yml:11`） | `acceptance-scope`（资格）、`openssl-rust-mtls` 构建+单测+真实 TUN/WSS 回退；`functional-netns` 6 用例（public_dns/private_dns/pool_cutover/dns_replicas/mesh/multi_active）；`serial-performance`；`mandatory-acceptance` | `rust-tls-<run_id>`、`rust-tls-runtime-…`、`rust-tls-functional-<case>-…`、`rust-tls-performance-…` | 否（纯文档不触发） |
-| `performance.yml`（Network delay） | `workflow_run`：`rust-tls` 在 `main` 上成功完成后自动（`performance.yml:4-7`）；手动需合法 `source_run_id` | 4 档 netem（50/0%、200/0.1%、400/1%、200/3%）、routing/MTU 1280+1500、可选 8MiB vs 64MiB 诊断 | `netem-…`、`routing-matrix-…`、`window-diagnostic-…` | 否 |
+| `ci.yml`（Checks / Workspace） | push/PR，路径 `Cargo.*`、`crates/**`、`tools/**`、`gates.json`；push 分支硬编码 `main` 等 4 个（`ci.yml:5`） | `Cargo.lock`、`Rust / Linux`、`Rust / Windows`、`Tools / Vectors and packaging` 并行；Linux Rust 作业在实际使用的格式化工作树上传补丁 | `rustfmt-patch` 等 | 仅当改动代码/工具时 |
+| `rust-tls.yml`（Integration / Linux tunnel） | PR：路径逐个列出；信任 Next PR 跑完整作业，其他 PR 仍按既有条件（见 §3.3）；push：分支列表原样保留 | `acceptance-scope`（资格）、`openssl-rust-mtls` 构建+单测+真实 TUN/WSS 回退；`functional-netns` 6 用例（public_dns/private_dns/pool_cutover/dns_replicas/mesh/multi_active）；`serial-performance`；`mandatory-acceptance` | `rust-tls-<run_id>`、`rust-tls-runtime-…`、`rust-tls-functional-<case>-…`、`rust-tls-performance-…` | 否（纯文档不触发） |
+| `performance.yml`（Integration / Network conditions） | 自动监听 `main` 上 `Integration / Linux tunnel` 的完成事件；手动需合法 `source_run_id` | 4 档 netem（50/0%、200/0.1%、400/1%、200/3%）、routing/MTU 1280+1500、可选 8MiB vs 64MiB 诊断；终态门拒绝缺少实际成功的必需项 | `netem-…`、`routing-matrix-…`、`window-diagnostic-…` | 否 |
 | `pre10-perfgate.yml`（strict 500） | push 仅 `test/pre10-perfgate`；**PR 到 `main`**；手动可给 `candidate_sha` | `contract`（工具单测）+ `gate`（16 格 ×3 交替 GSO，独立 nginx WSS 代理）+ `required` | `pre10-perfgate-…`，摘要含 CPU 与 500 Mbps | 否 |
 | `release-promotion-gate.yml` | 仅手动，且必须从 `main` 派发 | 精确提交证据 + 离线双签名 bundle + 独立 verifier；**从不发布** | `production-gate-ledger-…`、`production-promotion-report-…` | 否 |
 | `publish-prerelease.yml` | 仅手动，输入 `tag` | `validate-tag`→五平台 build/test→容器兼容→OpenWrt→pq768→`publish` | GitHub Release + `release-manifest.json` 提交到 `release` 分支 | 否 |
@@ -193,8 +193,8 @@ A1–A9 九份产物齐备；互相引用的对象名与状态名一致；A9 的
 
 ### 3.4 PR 门（按作业名核对，不只看整体绿色）
 
-`acceptance-scope`（确认 `next_pr=true`）、`Locked dependency preflight`、
-`Rust checks (ubuntu-latest)`、`Rust checks (windows-latest)`、
+`acceptance-scope`（确认 `next_pr=true`）、`Cargo.lock`、
+`Rust / Linux`、`Rust / Windows`、`Tools / Vectors and packaging`、
 `Real Linux tunnel with the pinned OpenSSL security snapshot`、
 `Functional netns / public_dns|private_dns|pool_cutover|dns_replicas|mesh|multi_active`、
 `Isolated serial netns performance`、`Mandatory real-device acceptance`、
@@ -209,7 +209,7 @@ Next 新架构的功能证明。它们在本 PR 上通过只说明“没有破�
 
 | 分类 | 项目 | 依据 |
 |---|---|---|
-| 自动必需（PR，现状） | `ci.yml` 的 `Locked dependency preflight` 与两个 `Rust checks`（`Apply stable rustfmt` 只上传 patch，从不判失败，不能算门）；`pre10-perfgate` 的 `Pre10 performance merge gate`；`rust-tls` 的 `openssl-rust-mtls`；`dependencies.yml` 的 RustSec | 当前实际触发链，见 §2 |
+| 自动必需（PR，现状） | `ci.yml` 的锁文件、两平台 Rust 和向量/发布工具检查；`pre10-perfgate` 的 `Pre10 performance merge gate`；`rust-tls` 的 `openssl-rust-mtls`；`dependencies.yml` 的 RustSec | 当前实际触发链，见 §2 |
 | 自动必需（PR，仅信任 Next PR） | `acceptance-scope` 判定 `next_pr=true` 后，`functional-netns` 6 用例、`serial-performance`、`mandatory-acceptance` 在测试合并提交上运行；其他 PR 不扩大 | 已实现，见 §3.3；netem/routing 仍只在 `main` 后自动 |
 | 落地回归（`main`，接线后） | 同一套作业在落地提交上再跑一次作回归确认；`performance.yml` netem+routing 自动 | 不得据此替代 PR 验收，也不得为同一 SHA 手动补派 |
 | 手动、非必需 | `window-diagnostic`（8MiB vs 64MiB）、单电路首秒多流诊断、`crypto-poc`、`ws-redirect`、`single-core-diagnostics`、`owner-backpressure`、`transport-boundary`、`pre10-retransmit/syscalls/pacing/tun-*` | 诊断性质；失败不得被写成通过，也不替代正式门 |

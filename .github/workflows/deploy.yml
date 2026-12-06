@@ -107,7 +107,7 @@ jobs:
                   and re.fullmatch(r'[0-9a-f]{40}', run['head_sha'])):
               raise SystemExit('Refusing untrusted or unsuccessful artifact source')
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
-              output.write('run=' + run_id + '\n')
+              output.write('sha=' + run['head_sha'] + '\nrun=' + run_id + '\n')
           print('binary_source_sha=' + run['head_sha'] + ' source_run=' + run_id)
       - uses: actions/download-artifact@v8
         with:
@@ -116,9 +116,13 @@ jobs:
           github-token: ${{ github.token }}
           path: artifact
       - name: Validate artifact and run real production installer in sandbox
+        env:
+          # Validated API head_sha from the step above, never the raw input.
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
         run: |
           set -euo pipefail
           (cd artifact && sha256sum --check --strict SHA256SUMS)
+          grep -Fx "Source commit: ${SOURCE_SHA}" artifact/README-DEVELOPMENT.txt
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y binutils
           chmod 0755 artifact/boreas-linux-x86_64-musl-pq768
