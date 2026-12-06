@@ -72,8 +72,14 @@ pub mod mesh_route;
 mod next_admission;
 pub mod next_credit;
 pub mod next_endpoint;
+#[cfg(test)]
+mod next_hello_policy;
 pub mod next_mux_driver;
 pub mod next_mux_queue;
+#[cfg(test)]
+mod next_session_dispatch;
+#[cfg(test)]
+mod next_session_policy;
 pub mod next_stream;
 pub mod next_transport;
 #[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
