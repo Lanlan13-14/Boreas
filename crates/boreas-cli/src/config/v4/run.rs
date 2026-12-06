@@ -213,6 +213,7 @@ mod native {
                 let (inner, class) = dial_edge(plan.outgoing(), &client, now_us)?;
                 let keepalive = plan.outgoing().ping_interval();
                 let (exchange, core_hop) = edge_hello(inner, &config, provisioned)?;
+                let attach_now = time_not_before(trusted_now_us()?, now_us)?;
                 attach_edge(
                     exchange,
                     core_hop,
@@ -222,7 +223,7 @@ mod native {
                     class,
                     keepalive,
                     &store,
-                    now_us,
+                    attach_now,
                 )?
             }
             (
@@ -236,7 +237,9 @@ mod native {
                     NextTransport::Direct => plan.direct_ping_interval(),
                     NextTransport::Wss => plan.wss_ping_interval(),
                 };
-                let exchange = core_hello(inner, &config, core, provisioned, now_us)?;
+                let hello_now = time_not_before(trusted_now_us()?, now_us)?;
+                let exchange = core_hello(inner, &config, core, provisioned, hello_now)?;
+                let attach_now = time_not_before(trusted_now_us()?, hello_now)?;
                 attach_core(
                     exchange,
                     &config,
@@ -245,7 +248,7 @@ mod native {
                     class,
                     keepalive,
                     &store,
-                    now_us,
+                    attach_now,
                 )?
             }
             _ => return Err(RunError::RoleMismatch),
@@ -422,6 +425,7 @@ mod native {
         dir: File,
         // Duplicated descriptors share this flock's open-file description.
         _lock: File,
+        transaction: std::sync::Arc<std::sync::Mutex<()>>,
     }
 
     impl DurableStore {
@@ -461,14 +465,18 @@ mod native {
             if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
                 return Err(RunError::StateBusy);
             }
-            Ok(Self { dir, _lock: lock })
+            Ok(Self {
+                dir,
+                _lock: lock,
+                transaction: std::sync::Arc::new(std::sync::Mutex::new(())),
+            })
         }
 
         /// An independently owned descriptor for the same verified directory.
         fn fork(&self) -> Result<Self, RunError> {
             let dir = self.dir.try_clone().map_err(|_| RunError::StateIo)?;
             let lock = self._lock.try_clone().map_err(|_| RunError::StateIo)?;
-            Ok(Self { dir, _lock: lock })
+            Ok(Self { dir, _lock: lock, transaction: self.transaction.clone() })
         }
 
         fn write_atomic(&self, name: &str, bytes: &[u8]) -> Result<(), RunError> {
@@ -609,56 +617,132 @@ mod native {
             }
         }
 
-        fn write_attach_epoch(&self, epoch: u64) -> Result<(), RunError> {
-            self.write_atomic("attach-epoch", &epoch.to_be_bytes())
+        /// One fsynced snapshot contains the signed objects and all replay
+        /// counters. Readers never combine different transaction generations.
+        fn read_attachment_state(&self) -> Result<Option<AttachmentState>, RunError> {
+            let bytes = self.read_if_present("attachment-state", MAX_DURABLE_RECORD)?;
+            let Some(bytes) = bytes else {
+                // Earlier milestone wrote three independent files. Never guess
+                // which ones survived a crash or silently roll back counters.
+                for name in ["core-attachment", "edge-attachment", "attach-epoch", "permit-position"] {
+                    if self.read_if_present(name, MAX_DURABLE_RECORD)?.is_some() {
+                        return Err(RunError::DurableConflict);
+                    }
+                }
+                return Ok(None);
+            };
+            AttachmentState::decode(&bytes).map(Some)
+        }
+
+        fn commit_attachment(
+            &self,
+            key: [u8; 16],
+            epoch: u64,
+            position: PermitPosition,
+            payload: &[u8],
+        ) -> Result<(), RunError> {
+            if payload.is_empty() || payload.len() > MAX_DURABLE_RECORD - AttachmentState::HEADER {
+                return Err(RunError::DurableShape);
+            }
+            let _guard = self.transaction.lock().map_err(|_| RunError::DurableIo)?;
+            let next = AttachmentState { key, epoch, position, payload: payload.to_vec() };
+            next.validate()?;
+            if let Some(previous) = self.read_attachment_state()? {
+                if previous.key == next.key {
+                    return if previous == next { Ok(()) } else { Err(RunError::DurableConflict) };
+                }
+                if next.epoch <= previous.epoch {
+                    return Err(RunError::DurableConflict);
+                }
+                if next.position.assignment_id == previous.position.assignment_id {
+                    if next.position.assignment_epoch < previous.position.assignment_epoch
+                        || (next.position.assignment_epoch == previous.position.assignment_epoch
+                            && next.position.permit_seq <= previous.position.permit_seq)
+                    {
+                        return Err(RunError::DurableConflict);
+                    }
+                    if next.position.permit_id == previous.position.permit_id {
+                        return Err(RunError::DurableConflict);
+                    }
+                }
+            }
+            self.write_atomic("attachment-state", &next.encode()?)
         }
 
         fn read_attach_epoch(&self) -> Result<Option<u64>, RunError> {
-            let Some(bytes) = self.read_if_present("attach-epoch", 8)? else {
-                return Ok(None);
-            };
-            let raw: [u8; 8] = bytes.try_into().map_err(|_| RunError::DurableShape)?;
-            Ok(Some(u64::from_be_bytes(raw)))
-        }
-
-        fn write_permit_position(&self, position: &PermitPosition) -> Result<(), RunError> {
-            let mut out = Vec::with_capacity(48);
-            out.extend_from_slice(&position.assignment_id);
-            out.extend_from_slice(&position.assignment_epoch.to_be_bytes());
-            out.extend_from_slice(&position.permit_id);
-            out.extend_from_slice(&position.permit_seq.to_be_bytes());
-            self.write_atomic("permit-position", &out)
+            Ok(self.read_attachment_state()?.map(|state| state.epoch))
         }
 
         fn read_permit_position(&self) -> Result<Option<PermitPosition>, RunError> {
-            let Some(bytes) = self.read_if_present("permit-position", 48)? else {
-                return Ok(None);
-            };
-            if bytes.len() != 48 {
+            Ok(self.read_attachment_state()?.map(|state| state.position))
+        }
+
+    }
+
+    /// Versioned, length-bounded record. Do not accept partial/trailing data.
+    #[derive(Debug, Eq, PartialEq)]
+    struct AttachmentState {
+        key: [u8; 16],
+        epoch: u64,
+        position: PermitPosition,
+        payload: Vec<u8>,
+    }
+
+    impl AttachmentState {
+        const HEADER: usize = 8 + 16 + 8 + 16 + 8 + 16 + 8 + 4;
+        fn validate(&self) -> Result<(), RunError> {
+            if self.key == [0; 16] || self.epoch == 0
+                || self.position.assignment_id == [0; 16]
+                || self.position.assignment_epoch == 0
+                || self.position.permit_id == [0; 16]
+                || self.position.permit_seq == 0
+                || self.payload.is_empty()
+                || self.payload.len() > MAX_DURABLE_RECORD - Self::HEADER
+            {
                 return Err(RunError::DurableShape);
             }
-            let assignment_id = bytes[0..16]
-                .try_into()
-                .map_err(|_| RunError::DurableShape)?;
-            let assignment_epoch = u64::from_be_bytes(
-                bytes[16..24]
-                    .try_into()
-                    .map_err(|_| RunError::DurableShape)?,
-            );
-            let permit_id = bytes[24..40]
-                .try_into()
-                .map_err(|_| RunError::DurableShape)?;
-            let permit_seq = u64::from_be_bytes(
-                bytes[40..48]
-                    .try_into()
-                    .map_err(|_| RunError::DurableShape)?,
-            );
-            Ok(Some(PermitPosition {
-                assignment_id,
-                assignment_epoch,
-                permit_id,
-                permit_seq,
-            }))
+            Ok(())
+        }
+        fn encode(&self) -> Result<Vec<u8>, RunError> {
+            self.validate()?;
+            let mut out = Vec::with_capacity(Self::HEADER + self.payload.len());
+            out.extend_from_slice(b"BNXAT01\0");
+            out.extend_from_slice(&self.key);
+            out.extend_from_slice(&self.epoch.to_be_bytes());
+            out.extend_from_slice(&self.position.assignment_id);
+            out.extend_from_slice(&self.position.assignment_epoch.to_be_bytes());
+            out.extend_from_slice(&self.position.permit_id);
+            out.extend_from_slice(&self.position.permit_seq.to_be_bytes());
+            let len = u32::try_from(self.payload.len()).map_err(|_| RunError::DurableShape)?;
+            out.extend_from_slice(&len.to_be_bytes());
+            out.extend_from_slice(&self.payload);
+            Ok(out)
+        }
+        fn decode(bytes: &[u8]) -> Result<Self, RunError> {
+            if bytes.len() < Self::HEADER || bytes.len() > MAX_DURABLE_RECORD
+                || &bytes[..8] != b"BNXAT01\0" {
+                return Err(RunError::DurableShape);
+            }
+            let number = |range: std::ops::Range<usize>| -> Result<u64, RunError> {
+                Ok(u64::from_be_bytes(bytes[range].try_into().map_err(|_| RunError::DurableShape)?))
+            };
+            let len = u32::from_be_bytes(bytes[80..84].try_into().map_err(|_| RunError::DurableShape)?) as usize;
+            if Self::HEADER.checked_add(len) != Some(bytes.len()) {
+                return Err(RunError::DurableShape);
+            }
+            let state = Self {
+                key: bytes[8..24].try_into().map_err(|_| RunError::DurableShape)?,
+                epoch: number(24..32)?,
+                position: PermitPosition {
+                    assignment_id: bytes[32..48].try_into().map_err(|_| RunError::DurableShape)?,
+                    assignment_epoch: number(48..56)?,
+                    permit_id: bytes[56..72].try_into().map_err(|_| RunError::DurableShape)?,
+                    permit_seq: number(72..80)?,
+                },
+                payload: bytes[Self::HEADER..].to_vec(),
+            };
+            state.validate()?;
+            Ok(state)
         }
     }
 
@@ -718,7 +802,10 @@ mod native {
             }
         };
         let class = transport.class();
-        let inner = client.connect(transport, now_us).map_err(RunError::Named)?;
+        // Dialling can take seconds; stale pre-dial time must not extend a
+        // signed identity's validity during the actual handshake.
+        let handshake_now = time_not_before(trusted_now_us()?, now_us)?;
+        let inner = client.connect(transport, handshake_now).map_err(RunError::Named)?;
         Ok((inner, class))
     }
 
@@ -759,8 +846,11 @@ mod native {
                 )
             }
         };
+        // The accept deadline may be much longer than an authorization's
+        // remaining validity, so do not authenticate against bind-time UTC.
+        let handshake_now = time_not_before(trusted_now_us()?, now_us)?;
         let inner = acceptor
-            .accept(transport, now_us)
+            .accept(transport, handshake_now)
             .map_err(RunError::Named)?;
         Ok((inner, class))
     }
@@ -1120,6 +1210,12 @@ mod native {
             LocalCoreTarget::from_verified(target_node).ok_or(RunError::AdmissionInput)?;
         let previous_attach_epoch = store.read_attach_epoch()?;
         let previous_permit = store.read_permit_position()?;
+        // The snapshot preserves replay counters, not release/expiry fencing.
+        // A freshly-created ledger cannot prove that an earlier session has
+        // stopped using this address; never issue a second active permit.
+        if previous_permit.is_some() {
+            return Err(RunError::Ledger(boreas_pki::next_static::Error::AddressFenced));
+        }
         let input = CoreAttachInput {
             initial_access,
             assignment,
@@ -1275,22 +1371,16 @@ mod native {
                 request.signed_grant,
                 request.signed_permit,
                 request.assignment,
-                request.verified_permit.attach_epoch(),
+                request.verified_grant.validity().1,
                 request.verified_permit.validity().1,
-                request.now_us,
                 None,
             )?;
-            self.commit_idempotent(
-                "edge-attachment",
+            self.commit_attachment(
                 request.verified_grant.attachment_id(),
+                request.verified_permit.attach_epoch(),
+                request.verified_permit.position(),
                 &payload,
-            )
-            .map_err(map_commit)?;
-            self.write_attach_epoch(request.verified_permit.attach_epoch())
-                .map_err(map_commit)?;
-            self.write_permit_position(&request.verified_permit.position())
-                .map_err(map_commit)?;
-            Ok(())
+            ).map_err(map_commit)
         }
     }
 
@@ -1307,16 +1397,14 @@ mod native {
                 request.assignment,
                 request.attachment_expires_us,
                 request.permit_expires_us,
-                request.now_us,
                 Some(request.request_id),
             )?;
-            self.commit_idempotent("core-attachment", request.idempotency_key, &payload)
-                .map_err(map_commit)?;
-            self.write_attach_epoch(request.verified_permit.attach_epoch())
-                .map_err(map_commit)?;
-            self.write_permit_position(&request.verified_permit.position())
-                .map_err(map_commit)?;
-            Ok(())
+            self.commit_attachment(
+                request.idempotency_key,
+                request.verified_permit.attach_epoch(),
+                request.verified_permit.position(),
+                &payload,
+            ).map_err(map_commit)
         }
     }
 
@@ -1335,7 +1423,6 @@ mod native {
         assignment: &VerifiedStaticAssignment,
         attachment_expires_us: u64,
         permit_expires_us: u64,
-        now_us: u64,
         request_id: Option<u64>,
     ) -> Result<Vec<u8>, AttachCommitError> {
         let mut out = Vec::with_capacity(16 * 1024);
@@ -1359,7 +1446,6 @@ mod native {
         out.extend_from_slice(&expires.to_be_bytes());
         out.extend_from_slice(&attachment_expires_us.to_be_bytes());
         out.extend_from_slice(&permit_expires_us.to_be_bytes());
-        out.extend_from_slice(&now_us.to_be_bytes());
         Ok(out)
     }
 
