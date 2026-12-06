@@ -448,6 +448,44 @@ fn hello_pair_for_class(
 }
 
 #[test]
+fn attach_authority_is_bound_to_the_verified_exchange_and_guard() {
+    let material = real_tls::material();
+    let foreign_material = real_tls::material();
+    let (edge, core) = real_tls::pair(&material.edge_client(), &material.core_acceptor());
+    let (edge, core) = hello_pair(edge.unwrap(), core.unwrap());
+    let initial = material.verified_initial_access();
+    let operational = material.verified_core_operational();
+    let target = LocalCoreTarget::from_verified(LOCAL_TARGET).unwrap();
+    assert_eq!(validate_exchange_authority(&edge, EndpointRole::Edge, &initial, &operational,
+        target, real_tls::NOW_US), Ok(()));
+    assert_eq!(validate_exchange_authority(&core, EndpointRole::Core, &initial, &operational,
+        target, real_tls::NOW_US), Ok(()));
+    assert_eq!(validate_exchange_authority(&edge, EndpointRole::Core, &initial, &operational,
+        target, real_tls::NOW_US), Err(AttachError::PeerMismatch));
+    let foreign_initial = foreign_material.verified_initial_access();
+    let foreign_core = foreign_material.verified_core_operational();
+    assert_eq!(validate_exchange_authority(&edge, EndpointRole::Edge, &foreign_initial,
+        &foreign_core, target, real_tls::NOW_US), Err(AttachError::TargetMismatch));
+    let class = Class::Device {
+        node_id: NonZeroU16::new(initial.device_id()).unwrap(),
+        generation: NonZeroU64::new(initial.identity_generation()).unwrap(),
+    };
+    let epoch = AuthEpoch::from_raw(initial.auth_epoch()).unwrap();
+    let caps = CapabilitySet::from_bits(u32::from(initial.capabilities().bits())).unwrap();
+    let guard = |class, epoch, caps| AdmissionGuard::new(
+        VerifiedChannel::from_verified_access(class, epoch, caps, MonoTime::from_millis(10)).unwrap());
+    assert_eq!(validate_edge_guard(&initial, &guard(class, epoch, caps)), Ok(()));
+    let wrong_class = Class::Device {
+        node_id: NonZeroU16::new(initial.device_id()).unwrap(),
+        generation: NonZeroU64::new(initial.identity_generation() + 1).unwrap(),
+    };
+    assert_eq!(validate_edge_guard(&initial, &guard(wrong_class, epoch, caps)), Err(AttachError::PeerMismatch));
+    let wrong_epoch = AuthEpoch::from_raw(initial.auth_epoch() + 1).unwrap();
+    assert_eq!(validate_edge_guard(&initial, &guard(class, wrong_epoch, caps)), Err(AttachError::AccessMismatch));
+    assert_eq!(validate_edge_guard(&initial, &guard(class, epoch, CapabilitySet::NONE)), Err(AttachError::AccessMismatch));
+}
+
+#[test]
 fn authenticated_public_only_hello_never_enables_attach() {
     let material = real_tls::material();
     let (edge, core) = real_tls::pair(&material.edge_client(), &material.core_acceptor());
