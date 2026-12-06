@@ -2,7 +2,7 @@
 //!
 //! These tests are deliberately limited to facts that can be decided without
 //! native ML-DSA material: the strict profile matrix, bounded target values,
-//! the test-only Edge binding fixture, anchor scope, statement shape and the
+//! the Edge evidence length, anchor scope, statement shape and the
 //! exporter context layout. A real handshake fixture (root-authorized IA
 //! anchor, signed Core hop statement, real Edge binding) must be added to the
 //! OpenSSL CI job; no fake binary, no BWG3 fallback and no unauthenticated
@@ -81,78 +81,46 @@ fn expected_targets_reject_zero_and_out_of_range_values() {
     assert_eq!(core.core_id(), 3);
     assert_eq!(core.identity_generation(), 9);
 
-    assert_eq!(
-        ExpectedNamedEdge::new(0, 1),
-        Err(NamedInnerError::EdgeBinding)
-    );
-    assert_eq!(
-        ExpectedNamedEdge::new(1, 0),
-        Err(NamedInnerError::EdgeBinding)
-    );
-    let edge = ExpectedNamedEdge::new(0x0102, 7).expect("valid Edge target");
-    assert_eq!(edge.node_id(), 0x0102);
+    assert!(ExpectedNamedEdgeHop::new(0, 1).is_err());
+    assert!(ExpectedNamedEdgeHop::new(2, 0).is_err());
+    let edge = ExpectedNamedEdgeHop::new(0x0102, 7).expect("valid Edge target");
+    assert_eq!(edge.device_id(), 0x0102);
+    assert_eq!(edge.home_core_id(), 2);
     assert_eq!(edge.identity_generation(), 7);
 }
 
 #[test]
-fn named_edge_fixture_is_typed_and_bounded() {
-    let hash = [0x5a; 32];
-    assert_eq!(
-        VerifiedNamedEdge::fixture_for_tests([0; 16], 1, 1, 1, hash, 1, 2),
-        Err(NamedInnerError::EdgeBinding)
-    );
-    assert_eq!(
-        VerifiedNamedEdge::fixture_for_tests([1; 16], 0, 1, 1, hash, 1, 2),
-        Err(NamedInnerError::EdgeBinding)
-    );
-    assert_eq!(
-        VerifiedNamedEdge::fixture_for_tests([1; 16], 1, 0, 1, hash, 1, 2),
-        Err(NamedInnerError::EdgeBinding)
-    );
-    assert_eq!(
-        VerifiedNamedEdge::fixture_for_tests([1; 16], 1, 1, 0, hash, 1, 2),
-        Err(NamedInnerError::EdgeBinding)
-    );
-    assert_eq!(
-        VerifiedNamedEdge::fixture_for_tests([1; 16], 1, 1, 17, hash, 1, 2),
-        Err(NamedInnerError::EdgeBinding)
-    );
-    assert_eq!(
-        VerifiedNamedEdge::fixture_for_tests([1; 16], 1, 1, 1, [0; 32], 1, 2),
-        Err(NamedInnerError::EdgeBinding)
-    );
-    assert_eq!(
-        VerifiedNamedEdge::fixture_for_tests([1; 16], 1, 1, 1, hash, 2, 2),
-        Err(NamedInnerError::EdgeBinding)
-    );
-    assert_eq!(
-        VerifiedNamedEdge::fixture_for_tests([1; 16], 0x0102, 7, 2, hash, 1, 2),
-        Err(NamedInnerError::EdgeBinding)
-    );
-
-    let binding = VerifiedNamedEdge::fixture_for_tests([1; 16], 0x0102, 7, 1, hash, 10, 20)
-        .expect("valid fixture binding");
-    assert_eq!(binding.net_id(), [1; 16]);
-    assert_eq!(binding.node_id(), 0x0102);
-    assert_eq!(binding.identity_generation(), 7);
-    assert_eq!(binding.home_core_id(), 1);
-    assert_eq!(binding.hop_spki_sha256(), hash);
-    assert_eq!(binding.validity(), (10, 20));
-    assert_eq!(binding.require_valid(10), Ok(()));
-    assert_eq!(binding.require_valid(19), Ok(()));
-    assert_eq!(binding.require_valid(9), Err(NamedInnerError::Validity));
-    assert_eq!(binding.require_valid(20), Err(NamedInnerError::Validity));
+fn named_edge_evidence_has_exact_lengths_but_is_not_a_verified_token() {
+    let raw = [0; NAMED_EDGE_HOP_TBS_LEN];
+    let ed = [1; 64];
+    let pq = [2; 3309];
+    for (statement, ed, pq) in [
+        (&raw[..raw.len() - 1], ed.as_slice(), pq.as_slice()),
+        (raw.as_slice(), &ed[..ed.len() - 1], pq.as_slice()),
+        (raw.as_slice(), ed.as_slice(), &pq[..pq.len() - 1]),
+    ] {
+        assert_eq!(
+            EdgeHopEvidence::new(statement, ed, pq).err(),
+            Some(NamedInnerError::EdgeBinding)
+        );
+    }
+    let evidence = EdgeHopEvidence::new(&raw, &ed, &pq).expect("bounded evidence");
+    assert_eq!(evidence.statement, raw);
+    assert_eq!(evidence.ed25519_signature, ed);
+    assert_eq!(*evidence.mldsa65_signature, pq);
 }
 
 #[test]
 fn home_core_mapping_is_bounded_and_edge_slots_only() {
-    assert_eq!(home_core_of(0x0102), Some(1));
-    assert_eq!(home_core_of(0x0ffb), Some(16));
-    assert_eq!(home_core_of(0x0001), None);
-    assert_eq!(home_core_of(0x0101), None);
-    assert_eq!(home_core_of(0x01fc), None);
-    assert_eq!(home_core_of(0x1002), None);
-    assert_eq!(home_core_of(0), None);
+    for (slot, home) in [(0x0002, 1), (0x0102, 2), (0x0ffb, 16)] {
+        assert_eq!(
+            ExpectedNamedEdgeHop::new(slot, 1).unwrap().home_core_id(),
+            home
+        );
+    }
+    for slot in [0x0001, 0x0101, 0x01fc, 0x1002, 0] {
+        assert!(ExpectedNamedEdgeHop::new(slot, 1).is_err());
+    }
 }
 
 #[test]

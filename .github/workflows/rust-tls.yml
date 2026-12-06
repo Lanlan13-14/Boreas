@@ -440,7 +440,7 @@ jobs:
           sudo -E bash tools/release/netns_daemon_smoke.sh hop-node-linux/boreas-linux-x86_64-musl-pq768 \
             2>&1 | tee rust-tls-wss-fallback-netns.log
           grep -F 'wss_fallback_daemon=https_certificate_html_head_security_headers_and_scanners_ok' rust-tls-wss-fallback-netns.log
-      - name: Default 125s WSS keepalive idle soak, custom path and real TUN resume
+      - name: Default 120s WSS keepalive idle soak, custom path and real TUN resume
         if: ${{ !cancelled() && steps.daemon_build.outcome == 'success' }}
         timeout-minutes: 8
         env:

@@ -467,6 +467,7 @@ pub fn verify_core_hop_key_binding(
 
     verify_root_signatures(
         input.root,
+        SIGNING_DOMAIN,
         input.statement,
         input.ed25519_signature,
         input.mldsa65_signature,
@@ -490,54 +491,94 @@ pub fn verify_core_hop_key_binding(
     })
 }
 
-fn verify_root_signatures(
+/// Failure classes of the shared NetworkRoot dual-signature check.
+///
+/// The check itself is domain-explicit: each statement version passes its own
+/// domain constant, so a Core statement and an Edge statement can never be
+/// verified under one another's domain. Call sites map this narrow type to
+/// their own stable statement error enum.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RootSignatureError {
+    /// The pinned root key is malformed or not the required algorithm.
+    InvalidRootKey,
+    /// One or both mandatory signatures are absent.
+    MissingSignature,
+    /// A signature is present but has the wrong length.
+    InvalidSignatureLength,
+    /// The Ed25519 signature does not verify.
+    InvalidEdSignature,
+    /// The ML-DSA-65 signature does not verify.
+    InvalidMlDsaSignature,
+    /// The OpenSSL backend failed.
+    Backend,
+}
+
+impl From<RootSignatureError> for CoreHopTrustError {
+    fn from(error: RootSignatureError) -> Self {
+        match error {
+            RootSignatureError::InvalidRootKey => Self::InvalidRootKey,
+            RootSignatureError::MissingSignature => Self::MissingSignature,
+            RootSignatureError::InvalidSignatureLength => Self::InvalidSignatureLength,
+            RootSignatureError::InvalidEdSignature => Self::InvalidEdSignature,
+            RootSignatureError::InvalidMlDsaSignature => Self::InvalidMlDsaSignature,
+            RootSignatureError::Backend => Self::Backend,
+        }
+    }
+}
+
+/// Verify both pinned NetworkRoot signatures over `domain || raw_statement`.
+///
+/// The caller supplies the domain explicitly; this function never selects one.
+pub(crate) fn verify_root_signatures(
     root: &NetworkRootPin,
+    domain: &[u8],
     raw_statement: &[u8],
     ed25519_signature: &[u8],
     mldsa65_signature: &[u8],
-) -> Result<(), CoreHopTrustError> {
+) -> Result<(), RootSignatureError> {
+    debug_assert!(!domain.is_empty(), "signature domain must be explicit");
     if root.mldsa_parameter_set() != MldsaParameterSet::Mldsa65 {
-        return Err(CoreHopTrustError::InvalidRootKey);
+        return Err(RootSignatureError::InvalidRootKey);
     }
     if ed25519_signature.is_empty() || mldsa65_signature.is_empty() {
-        return Err(CoreHopTrustError::MissingSignature);
+        return Err(RootSignatureError::MissingSignature);
     }
     if ed25519_signature.len() != ED25519_SIGNATURE_LEN
         || mldsa65_signature.len() != MLDSA65_SIGNATURE_LEN
     {
-        return Err(CoreHopTrustError::InvalidSignatureLength);
+        return Err(RootSignatureError::InvalidSignatureLength);
     }
 
     let ed_key = PKey::public_key_from_der(root.ed25519_public_key_der())
-        .map_err(|_| CoreHopTrustError::InvalidRootKey)?;
+        .map_err(|_| RootSignatureError::InvalidRootKey)?;
     if !ed_key.is_a(KeyType::ED25519) {
-        return Err(CoreHopTrustError::InvalidRootKey);
+        return Err(RootSignatureError::InvalidRootKey);
     }
     let pq_key = PKey::public_key_from_der(root.mldsa_public_key_der())
-        .map_err(|_| CoreHopTrustError::InvalidRootKey)?;
+        .map_err(|_| RootSignatureError::InvalidRootKey)?;
     if !pq_key.is_a(KeyType::ML_DSA_65) {
-        return Err(CoreHopTrustError::InvalidRootKey);
+        return Err(RootSignatureError::InvalidRootKey);
     }
 
-    let mut message = Vec::with_capacity(SIGNING_DOMAIN.len() + raw_statement.len());
-    message.extend_from_slice(SIGNING_DOMAIN);
+    let mut message = Vec::with_capacity(domain.len() + raw_statement.len());
+    message.extend_from_slice(domain);
     message.extend_from_slice(raw_statement);
 
     let mut ed_verifier =
-        Verifier::new_without_digest(&ed_key).map_err(|_| CoreHopTrustError::Backend)?;
+        Verifier::new_without_digest(&ed_key).map_err(|_| RootSignatureError::Backend)?;
     if !ed_verifier
         .verify_oneshot(ed25519_signature, &message)
-        .map_err(|_| CoreHopTrustError::Backend)?
+        .map_err(|_| RootSignatureError::Backend)?
     {
-        return Err(CoreHopTrustError::InvalidEdSignature);
+        return Err(RootSignatureError::InvalidEdSignature);
     }
     let mut pq_verifier =
-        Verifier::new_without_digest(&pq_key).map_err(|_| CoreHopTrustError::Backend)?;
+        Verifier::new_without_digest(&pq_key).map_err(|_| RootSignatureError::Backend)?;
     if !pq_verifier
         .verify_oneshot(mldsa65_signature, &message)
-        .map_err(|_| CoreHopTrustError::Backend)?
+        .map_err(|_| RootSignatureError::Backend)?
     {
-        return Err(CoreHopTrustError::InvalidMlDsaSignature);
+        return Err(RootSignatureError::InvalidMlDsaSignature);
     }
     Ok(())
 }

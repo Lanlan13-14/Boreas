@@ -31,6 +31,9 @@ pub mod next_static;
 /// sign statements.
 #[cfg(feature = "openssl-backend")]
 pub mod next_core_trust;
+/// Versioned v4 named Edge hop-key verification; not an access grant.
+#[cfg(feature = "openssl-backend")]
+pub mod next_edge_trust;
 #[cfg(feature = "openssl-backend")]
 pub mod node_directory;
 #[cfg(all(feature = "openssl-backend", target_os = "linux"))]

@@ -71,10 +71,12 @@ pub mod mesh_route;
 #[cfg(test)]
 mod next_admission;
 pub mod next_credit;
-#[cfg(test)]
+#[cfg(any(test, feature = "openssl-inner-tls"))]
 mod next_direct_heartbeat;
 pub mod next_endpoint;
-#[cfg(test)]
+#[cfg(feature = "openssl-inner-tls")]
+mod next_hello_exchange;
+#[cfg(any(test, feature = "openssl-inner-tls"))]
 mod next_hello_policy;
 #[cfg(feature = "openssl-inner-tls")]
 mod next_inner_named;
@@ -88,6 +90,8 @@ pub mod next_mux_driver;
 pub mod next_mux_queue;
 #[cfg(test)]
 mod next_session_dispatch;
+#[cfg(feature = "openssl-inner-tls")]
+mod next_session_io;
 #[cfg(test)]
 mod next_session_policy;
 pub mod next_stream;

@@ -392,7 +392,7 @@ fn would_block_read_is_idle_and_a_later_read_succeeds() {
 }
 
 #[test]
-fn read_eof_is_closed_once_and_never_reopened() {
+fn read_eof_is_stable_and_never_reopens_the_connection() {
     let (model, state) = Model::new();
     state.borrow_mut().read_steps.push_back(ReadStep::Eof);
     let mut progress = direct(model);
@@ -405,8 +405,9 @@ fn read_eof_is_closed_once_and_never_reopened() {
     assert_eq!(progress.phase(), Phase::Closed);
     assert_eq!(
         progress.read_plaintext(&mut [0u8; 1], None),
-        Err(InnerProgressError::Closed)
+        Ok(ReadOutcome::Closed)
     );
+    assert_eq!(state.borrow().read_calls, 1);
     assert_eq!(
         progress.queue_plaintext(b"x"),
         Err(InnerProgressError::Closed)
@@ -894,10 +895,10 @@ fn retained_write_is_retried_before_any_unrelated_read() {
         read_calls,
         "no SSL_read is issued while the exact write slice is outstanding"
     );
-    assert_eq!(
-        state.borrow().progress_calls,
-        progress_calls,
-        "outer progress is not used to resume the outstanding TLS write"
+    assert_eq!(state.borrow().write_calls.len(), 1);
+    assert!(
+        state.borrow().progress_calls > progress_calls,
+        "outer progress still drains the transport while SSL_write is pending"
     );
 
     let retried = progress.flush_plaintext(None).expect("retry flush");

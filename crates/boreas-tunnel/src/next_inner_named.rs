@@ -43,36 +43,13 @@
 //! presented as the dialing key must be rejected there, never relabelled as an
 //! Edge.
 //!
-//! **Server ([`NamedCoreAcceptor`], the Core).** It requires a
-//! [`VerifiedNamedEdge`] token, and after the handshake it requires the
-//! SHA-256 of the peer leaf SPKI to equal that token's bound hash, exactly.
-//!
-//! # The server Edge seam is pending, and fail-closed
-//!
-//! There is no reviewed **v4 native signed Edge** binding in this tree. The
-//! existing v3 `NodeIdentity`/`VerifiedObject` path is intentionally **not**
-//! used as the final v4 authorization: that would be a v3 compatibility path.
-//! Consequently [`VerifiedNamedEdge`] has private fields and **no production
-//! constructor**. The only constructor is
-//! [`VerifiedNamedEdge::fixture_for_tests`], compiled under `cfg(test)` for the
-//! unit tests in this module. In a non-test build no Edge token can be made, so
-//! [`NamedCoreAcceptor`] cannot be constructed at all: the server fails closed
-//! instead of accepting an unverified peer.
-//!
-//! What a real seam must provide (not invented here):
-//!
-//! ```text
-//! boreas_pki::next_edge_trust::verify_named_edge_binding(...)
-//!   -> VerifiedNamedEdge (opaque, private fields, no public constructor)
-//! ```
-//!
-//! with the same shape as `next_core_trust`: an exact fixed-layout,
-//! root-signed (or root-delegated under separate review) statement binding
-//! `net_id`, Edge `node_id`, identity generation, home CoreID, network policy
-//! digest, the SHA-256 of the Edge hop SPKI, and a half-open validity window.
-//! The unit-test fixture fabricates that token, but the handshake binding
-//! check against the peer SPKI is still real: a fixture token for a different
-//! key is rejected.
+//! **Server ([`NamedCoreAcceptor`], the Core).** Independently provisioned Edge
+//! evidence is verified only against the key from the completed strict mTLS
+//! handshake. The native v4 statement binds the network, named device slot,
+//! generation, home Core, exact policy digest, peer leaf SPKI and validity.
+//! It uses a distinct signing domain and cannot be substituted for Core
+//! evidence. No old `NodeIdentity` fallback, peer assertion, or fixture token
+//! can authorize the handshake. A hop binding is not an access authorization.
 //!
 //! # Pending PKI provisioning/input API
 //!
@@ -95,7 +72,6 @@
 //!   leaf only.
 //! * CoreHop statement issuance. It is an offline NetworkRoot operation; no
 //!   signer API exists in this tree.
-//! * The v4 native signed named-Edge binding described above.
 //! * `InnerTlsSession::from_verified_tls(PeerIdentity, NegotiatedParameters)`.
 //!   Without it a `VerifiedNamedInner` cannot become an `EstablishedInner` or a
 //!   runtime session.
@@ -121,9 +97,8 @@
 //!
 //! # Deliberately not included
 //!
-//! * No runtime wiring: this module is a feature-gated candidate slice. Nothing
-//!   in `boreas <config>` reaches it; the server half additionally has no
-//!   production Edge token.
+//! * No node startup wiring: this module is a feature-gated candidate slice.
+//!   Nothing in `boreas <config>` reaches it yet.
 //! * No WebSocket progress retry integration.
 //!   [`VerifiedNamedInner::into_established`] returns the reviewed
 //!   [`boreas_crypto::backend::EstablishedStream`] unchanged. That type's
@@ -155,7 +130,8 @@ use std::fmt;
 
 use boreas_crypto::backend::next_channel::{ExporterContext, ExporterSecret, export_next_channel};
 use boreas_crypto::backend::{
-    EstablishedStream, MAX_CERTIFICATE_PEM_BYTES, OpenSslAcceptor, OpenSslConnector, PemIdentity,
+    EstablishedStream, MAX_CERTIFICATE_PEM_BYTES, MAX_PRIVATE_KEY_PEM_BYTES, OpenSslAcceptor,
+    OpenSslConnector, PemIdentity,
 };
 use boreas_crypto::{
     Aead, HybridGroup, IdentitySignature, NegotiatedParameters, NodeRole, Policy, TlsVersion,
@@ -164,6 +140,10 @@ use boreas_pki::management::IssuerRecord;
 use boreas_pki::next_core_trust::{
     CORE_HOP_TBS_LEN, CoreHopAuthority, CoreHopVerification, ExpectedCoreHop, MAX_TRUSTED_TIME_US,
     verify_core_hop_key_binding,
+};
+use boreas_pki::next_edge_trust::{
+    ExpectedNamedEdgeHop, NAMED_EDGE_HOP_TBS_LEN, NamedEdgeHopVerification,
+    verify_named_edge_hop_binding,
 };
 use boreas_pki::provisioning::RootsBundle;
 use boreas_pki::{
@@ -254,41 +234,6 @@ impl fmt::Display for NamedInnerError {
 }
 
 impl std::error::Error for NamedInnerError {}
-
-/// Independently configured named Edge.
-///
-/// The values must come from local configuration or an offline provisioning
-/// step, never from a locator, DNS, `HELLO` or the peer's own claim.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ExpectedNamedEdge {
-    node_id: u16,
-    identity_generation: u64,
-}
-
-impl ExpectedNamedEdge {
-    /// Validate the expected node and generation; zero is refused.
-    pub fn new(node_id: u16, identity_generation: u64) -> Result<Self, NamedInnerError> {
-        if node_id == 0 || identity_generation == 0 {
-            return Err(NamedInnerError::EdgeBinding);
-        }
-        Ok(Self {
-            node_id,
-            identity_generation,
-        })
-    }
-
-    /// Expected NodeID.
-    #[must_use]
-    pub const fn node_id(self) -> u16 {
-        self.node_id
-    }
-
-    /// Expected identity generation.
-    #[must_use]
-    pub const fn identity_generation(self) -> u64 {
-        self.identity_generation
-    }
-}
 
 /// Exact v4 Core hop evidence presented alongside the client handshake.
 ///
@@ -490,106 +435,33 @@ impl fmt::Debug for AuthorizedTrustAnchor {
     }
 }
 
-/// A named Edge binding verified independently of the TLS transport.
-///
-/// Fields are private and there is no production constructor. In a non-test
-/// build this type cannot be created, so [`NamedCoreAcceptor`] cannot be
-/// constructed: the Core refuses Edge acceptance until a real v4 signed Edge
-/// seam exists. The `cfg(test)` fixture below is the only constructor, and the
-/// acceptor still checks the fixture's hash against the handshake SPKI.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct VerifiedNamedEdge {
-    net_id: [u8; 16],
-    node_id: u16,
-    identity_generation: u64,
-    home_core_id: u8,
-    hop_spki_sha256: [u8; 32],
-    not_before: u64,
-    expires: u64,
+/// Independently supplied Edge evidence, checked against the mTLS leaf at
+/// acceptance. Owning these bytes is not proof of identity or permission.
+pub struct EdgeHopEvidence {
+    statement: [u8; NAMED_EDGE_HOP_TBS_LEN],
+    ed25519_signature: [u8; 64],
+    mldsa65_signature: Box<[u8; 3309]>,
 }
 
-impl VerifiedNamedEdge {
-    /// Test-only binding fixture.
-    ///
-    /// This does **not** verify a signature and must never be reachable from a
-    /// non-test build or exposed as a public constructor. It exists so unit
-    /// tests can exercise the acceptor's exact SPKI/time/scope checks. A real
-    /// implementation must replace it with an opaque token returned by the
-    /// root-signed v4 Edge binding verifier.
-    #[cfg(test)]
-    pub(crate) fn fixture_for_tests(
-        net_id: [u8; 16],
-        node_id: u16,
-        identity_generation: u64,
-        home_core_id: u8,
-        hop_spki_sha256: [u8; 32],
-        not_before: u64,
-        expires: u64,
+impl EdgeHopEvidence {
+    pub fn new(
+        statement: &[u8],
+        ed25519_signature: &[u8],
+        mldsa65_signature: &[u8],
     ) -> Result<Self, NamedInnerError> {
-        if net_id == [0; 16]
-            || node_id == 0
-            || identity_generation == 0
-            || !(1..=MAX_HOME_CORE_ID).contains(&home_core_id)
-            || hop_spki_sha256 == [0; 32]
-            || not_before == 0
-            || not_before >= expires
-            || expires > MAX_TRUSTED_TIME_US
-            || home_core_of(node_id) != Some(home_core_id)
-        {
-            return Err(NamedInnerError::EdgeBinding);
-        }
         Ok(Self {
-            net_id,
-            node_id,
-            identity_generation,
-            home_core_id,
-            hop_spki_sha256,
-            not_before,
-            expires,
+            statement: statement
+                .try_into()
+                .map_err(|_| NamedInnerError::EdgeBinding)?,
+            ed25519_signature: ed25519_signature
+                .try_into()
+                .map_err(|_| NamedInnerError::EdgeBinding)?,
+            mldsa65_signature: Box::new(
+                mldsa65_signature
+                    .try_into()
+                    .map_err(|_| NamedInnerError::EdgeBinding)?,
+            ),
         })
-    }
-
-    /// Network named by the binding.
-    #[must_use]
-    pub const fn net_id(&self) -> [u8; 16] {
-        self.net_id
-    }
-
-    /// Edge NodeID named by the binding.
-    #[must_use]
-    pub const fn node_id(&self) -> u16 {
-        self.node_id
-    }
-
-    /// Edge identity generation named by the binding.
-    #[must_use]
-    pub const fn identity_generation(&self) -> u64 {
-        self.identity_generation
-    }
-
-    /// Home Core named by the binding.
-    #[must_use]
-    pub const fn home_core_id(&self) -> u8 {
-        self.home_core_id
-    }
-
-    /// Exact SHA-256 of the bound Edge hop SPKI.
-    #[must_use]
-    pub const fn hop_spki_sha256(&self) -> [u8; 32] {
-        self.hop_spki_sha256
-    }
-
-    /// Binding validity window `[not_before, expires)`.
-    #[must_use]
-    pub const fn validity(&self) -> (u64, u64) {
-        (self.not_before, self.expires)
-    }
-
-    fn require_valid(&self, now_us: u64) -> Result<(), NamedInnerError> {
-        if now_us < self.not_before || now_us >= self.expires {
-            return Err(NamedInnerError::Validity);
-        }
-        Ok(())
     }
 }
 
@@ -736,6 +608,12 @@ impl VerifiedNamedInner {
         &self.exporter
     }
 
+    /// Use the strict verified stream for the bounded HELLO/ACK exchange. The
+    /// caller must keep the same verified peer and exporter on the result.
+    pub(crate) fn established_mut(&mut self) -> &mut EstablishedStream<Box<dyn Duplex>> {
+        &mut self.established
+    }
+
     /// Hand the authenticated stream to the data plane.
     ///
     /// The returned type is the reviewed backend stream unchanged. Its `Duplex`
@@ -801,14 +679,12 @@ impl NamedEdgeClient {
         expected_core: ExpectedCoreHop,
         evidence: CoreHopEvidence,
     ) -> Result<Self, NamedInnerError> {
-        if anchor.net_id != policy.net_id() {
-            return Err(NamedInnerError::Policy);
-        }
-        let identity = PemIdentity {
-            certificate_pem: local_certificate_pem.to_vec(),
-            private_key_pem: local_private_key_pem.to_vec(),
-            trust_anchor_pem: anchor.certificate_pem.clone(),
-        };
+        let identity = local_identity(
+            local_certificate_pem,
+            local_private_key_pem,
+            &anchor,
+            &policy,
+        )?;
         let connector =
             OpenSslConnector::from_pem_identity(&identity, Policy::production_default())
                 .map_err(|_| NamedInnerError::LocalIdentity)?;
@@ -910,44 +786,35 @@ impl NamedEdgeClient {
 
 /// Server half: a Core accepting exactly one named Edge.
 ///
-/// Construction requires a [`VerifiedNamedEdge`] token, which has no production
-/// constructor in this tree. Until the real v4 signed Edge seam exists, a
-/// non-test build cannot accept any Edge here; that is the deliberate
-/// fail-closed state, not a bypass.
+/// The provisioned Edge ID and signed evidence are never read from HELLO. The
+/// actual TLS peer must match them before any application frame is consumed.
 pub struct NamedCoreAcceptor {
     acceptor: OpenSslAcceptor,
     anchor: AuthorizedTrustAnchor,
     policy: VerifiedNetworkContext,
     own_core: ExpectedCoreHop,
-    expected_edge: ExpectedNamedEdge,
-    verified_edge: VerifiedNamedEdge,
+    expected_edge: ExpectedNamedEdgeHop,
+    evidence: EdgeHopEvidence,
 }
 
 impl NamedCoreAcceptor {
     /// Build the strict acceptor from local Core identity bytes plus the
-    /// independently verified named Edge binding.
+    /// independently provisioned named Edge evidence.
     pub fn new(
         local_certificate_pem: &[u8],
         local_private_key_pem: &[u8],
         anchor: AuthorizedTrustAnchor,
         policy: VerifiedNetworkContext,
         own_core: ExpectedCoreHop,
-        expected_edge: ExpectedNamedEdge,
-        verified_edge: VerifiedNamedEdge,
+        expected_edge: ExpectedNamedEdgeHop,
+        evidence: EdgeHopEvidence,
     ) -> Result<Self, NamedInnerError> {
-        if anchor.net_id != policy.net_id() || verified_edge.net_id != policy.net_id() {
-            return Err(NamedInnerError::Policy);
-        }
-        if verified_edge.node_id != expected_edge.node_id
-            || verified_edge.identity_generation != expected_edge.identity_generation
-        {
-            return Err(NamedInnerError::EdgeBinding);
-        }
-        let identity = PemIdentity {
-            certificate_pem: local_certificate_pem.to_vec(),
-            private_key_pem: local_private_key_pem.to_vec(),
-            trust_anchor_pem: anchor.certificate_pem.clone(),
-        };
+        let identity = local_identity(
+            local_certificate_pem,
+            local_private_key_pem,
+            &anchor,
+            &policy,
+        )?;
         let acceptor = OpenSslAcceptor::from_pem_identity(&identity, Policy::production_default())
             .map_err(|_| NamedInnerError::LocalIdentity)?;
         Ok(Self {
@@ -956,7 +823,7 @@ impl NamedCoreAcceptor {
             policy,
             own_core,
             expected_edge,
-            verified_edge,
+            evidence,
         })
     }
 
@@ -984,37 +851,39 @@ impl NamedCoreAcceptor {
         require_profile(negotiated)?;
         require_policy_time(&self.policy, now_us)?;
         self.anchor.require_valid(now_us)?;
-        self.verified_edge.require_valid(now_us)?;
 
         let peer_spki = verified_peer_spki(&established)?;
-        if sha256(&peer_spki) != self.verified_edge.hop_spki_sha256 {
-            return Err(NamedInnerError::EdgeBinding);
-        }
-        if home_core_of(self.verified_edge.node_id) != Some(self.verified_edge.home_core_id) {
-            return Err(NamedInnerError::EdgeBinding);
+        let verified = verify_named_edge_hop_binding(&NamedEdgeHopVerification {
+            statement: &self.evidence.statement,
+            ed25519_signature: &self.evidence.ed25519_signature,
+            mldsa65_signature: self.evidence.mldsa65_signature.as_slice(),
+            root: &self.anchor.root,
+            expected_edge: self.expected_edge,
+            policy: &self.policy,
+            verified_peer_spki_der: &peer_spki,
+            now_us,
+        })
+        .map_err(|_| NamedInnerError::EdgeBinding)?;
+        if verified.root_fingerprint() != self.anchor.root_fingerprint {
+            return Err(NamedInnerError::TrustAnchor);
         }
         if !scope_covers(
             &self.anchor.issuer,
             PkiNodeRole::Edge,
-            self.verified_edge.home_core_id,
+            verified.home_core_id(),
         ) {
             return Err(NamedInnerError::EdgeScope);
         }
-        if self.verified_edge.node_id != self.expected_edge.node_id
-            || self.verified_edge.identity_generation != self.expected_edge.identity_generation
-        {
-            return Err(NamedInnerError::EdgeBinding);
-        }
 
         let peer_identity = PeerIdentity::policy_bound(
-            self.verified_edge.net_id,
-            self.verified_edge.node_id,
-            self.verified_edge.identity_generation,
+            verified.net_id(),
+            verified.device_id(),
+            verified.identity_generation(),
             NodeRole::Edge,
             self.policy,
         )
         .ok_or(NamedInnerError::Policy)?;
-        let peer = VerifiedNamedPeer::new(peer_identity, sha256(&peer_spki));
+        let peer = VerifiedNamedPeer::new(peer_identity, verified.hop_spki_sha256());
 
         let exporter = export_next_channel(
             &established,
@@ -1110,18 +979,30 @@ fn core_node_id(core_id: u8) -> Result<u16, NamedInnerError> {
     boreas_pki::node_id(core_id, 1, PkiNodeRole::Core).map_err(|_| NamedInnerError::CoreBinding)
 }
 
-/// Home Core encoded by the permanent Edge slot mapping.
-///
-/// This is a policy mapping from `boreas-pki`, not a peer claim. A future v4
-/// Edge identity mapping change must update this check together with the PKI
-/// mapping instead of silently accepting an inconsistent binding.
-fn home_core_of(node_id: u16) -> Option<u8> {
-    let host = (node_id & 0xff) as u8;
-    if !(2..=251).contains(&host) {
-        return None;
+fn local_identity(
+    certificate_pem: &[u8],
+    private_key_pem: &[u8],
+    anchor: &AuthorizedTrustAnchor,
+    policy: &VerifiedNetworkContext,
+) -> Result<PemIdentity, NamedInnerError> {
+    if anchor.net_id != policy.net_id() {
+        return Err(NamedInnerError::Policy);
     }
-    let core = (node_id >> 8).checked_add(1)?;
-    (core <= u16::from(MAX_HOME_CORE_ID)).then_some(core as u8)
+    if anchor.root_fingerprint != policy.root_key_fingerprint() {
+        return Err(NamedInnerError::TrustAnchor);
+    }
+    if certificate_pem.is_empty()
+        || certificate_pem.len() as u64 > MAX_CERTIFICATE_PEM_BYTES
+        || private_key_pem.is_empty()
+        || private_key_pem.len() as u64 > MAX_PRIVATE_KEY_PEM_BYTES
+    {
+        return Err(NamedInnerError::LocalIdentity);
+    }
+    Ok(PemIdentity {
+        certificate_pem: certificate_pem.to_vec(),
+        private_key_pem: private_key_pem.to_vec(),
+        trust_anchor_pem: anchor.certificate_pem.clone(),
+    })
 }
 
 fn scope_covers(issuer: &IssuerRecord, role: PkiNodeRole, home_core_id: u8) -> bool {
@@ -1153,5 +1034,11 @@ fn single_ml_dsa_spki(pem: &[u8]) -> Result<Vec<u8>, NamedInnerError> {
     Ok(spki)
 }
 
+#[cfg(test)]
+#[path = "next_inner_named/real_tls_tests.rs"]
+mod real_tls_tests;
+#[cfg(test)]
+#[path = "next_inner_named/session_tls_tests.rs"]
+mod session_tls_tests;
 #[cfg(test)]
 mod tests;

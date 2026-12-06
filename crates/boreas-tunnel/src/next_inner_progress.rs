@@ -365,7 +365,7 @@ struct ActiveWrite {
 /// The transport seam. It is private: production has exactly one implementation
 /// and tests use one controlled model. It deliberately exposes plaintext
 /// methods, not `Read`/`Write`, so no caller can bypass the exact-slice rule.
-trait PlaintextIo {
+pub(crate) trait PlaintextIo {
     fn read_plaintext(&mut self, out: &mut [u8]) -> io::Result<usize>;
     fn write_plaintext(&mut self, buf: &[u8]) -> io::Result<usize>;
     fn clear_deadline(&self) -> io::Result<()>;
@@ -746,15 +746,11 @@ impl<T: PlaintextIo> InnerProgress<T> {
         self.ensure_active()?;
         Self::check_deadline(deadline)?;
 
-        if self.active.is_some() {
-            // The exact plaintext write retry owns the current outer frame.
-            // Running progress here could complete that frame before the
-            // backend observes success, which is exactly the duplicate-frame
-            // hazard the WSS writer avoids. `flush_plaintext` is the only
-            // resume path until the active slice is acknowledged.
-            return Ok(OuterProgress::default());
-        }
-
+        // Lower transport progress is required even while SSL_write is waiting:
+        // it can drain encrypted output and stage inbound records. WsStream's
+        // progress never acknowledges an active Binary frame; only the original
+        // SSL_write retry below may acknowledge it. Do not call another inner
+        // SSL operation before retrying that exact plaintext slice.
         let progress = match self.io.progress_io() {
             Ok(progress) => progress,
             Err(error) => match error.kind() {
@@ -867,6 +863,10 @@ impl<T: PlaintextIo> InnerProgress<T> {
                         self.mark_closed();
                         return Ok(ReadOutcome::Closed);
                     }
+                    io::ErrorKind::InvalidData => {
+                        self.mark_failed();
+                        return Err(classify_outer_protocol(&error));
+                    }
                     _ => {
                         self.mark_failed();
                         return Err(InnerProgressError::RecordLayer);
@@ -970,6 +970,10 @@ impl<T: PlaintextIo> InnerProgress<T> {
                     io::ErrorKind::UnexpectedEof => {
                         self.mark_closed();
                         return Ok(IdlePump::Closed);
+                    }
+                    io::ErrorKind::InvalidData => {
+                        self.mark_failed();
+                        return Err(classify_outer_protocol(&error));
                     }
                     _ => {
                         self.mark_failed();
@@ -1079,6 +1083,10 @@ impl<T: PlaintextIo> InnerProgress<T> {
                     outcome.failure = Some(InnerProgressError::RecordLayer);
                     break;
                 }
+                WriteRound::OuterProtocol(error) => {
+                    outcome.failure = Some(error);
+                    break;
+                }
             }
         }
         Ok(outcome)
@@ -1166,6 +1174,9 @@ impl<T: PlaintextIo> InnerProgress<T> {
                         io::ErrorKind::Interrupted => Attempt::Interrupted,
                         io::ErrorKind::TimedOut => Attempt::Timeout,
                         io::ErrorKind::UnexpectedEof => Attempt::Closed,
+                        io::ErrorKind::InvalidData => {
+                            Attempt::OuterProtocol(classify_outer_protocol(&error))
+                        }
                         _ => Attempt::RecordLayer,
                     },
                 }
@@ -1208,6 +1219,10 @@ impl<T: PlaintextIo> InnerProgress<T> {
                     self.mark_failed();
                     return WriteRound::RecordLayer;
                 }
+                Attempt::OuterProtocol(error) => {
+                    self.mark_failed();
+                    return WriteRound::OuterProtocol(error);
+                }
             }
         }
     }
@@ -1223,6 +1238,7 @@ enum Attempt {
     WriteZero,
     InvalidProgress,
     RecordLayer,
+    OuterProtocol(InnerProgressError),
 }
 
 /// One bounded flush round outcome.
@@ -1237,6 +1253,7 @@ enum WriteRound {
     WriteZero,
     InvalidProgress,
     RecordLayer,
+    OuterProtocol(InnerProgressError),
 }
 
 #[cfg(test)]
