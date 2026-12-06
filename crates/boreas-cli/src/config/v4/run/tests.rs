@@ -230,6 +230,83 @@ fn durable_store_rejects_symlink_lock() {
 }
 
 #[test]
+fn attachment_snapshot_reconnect_is_atomic_and_replay_protected() {
+    let root = TempRoot::new("attachment-snapshot");
+    let config = edge_config(false);
+    let derived = StateRoot::derive_under(&root.0, &config).unwrap();
+    derived.ensure().unwrap();
+    let first = super::PermitPosition {
+        assignment_id: [1; 16], assignment_epoch: 1,
+        permit_id: [2; 16], permit_seq: 1,
+    };
+    let second = super::PermitPosition { permit_id: [3; 16], permit_seq: 2, ..first };
+    {
+        let store = DurableStore::open(&derived).unwrap();
+        store.commit_attachment([4; 16], 1, first, b"signed-first").unwrap();
+        store.commit_attachment([4; 16], 1, first, b"signed-first").unwrap();
+        assert!(matches!(store.commit_attachment([4; 16], 1, first, b"changed"), Err(RunError::DurableConflict)));
+        assert!(matches!(store.commit_attachment([5; 16], 1, second, b"replay"), Err(RunError::DurableConflict)));
+        assert!(matches!(store.commit_attachment([5; 16], 2, first, b"replay"), Err(RunError::DurableConflict)));
+        store.commit_attachment([5; 16], 2, second, b"signed-second").unwrap();
+    }
+    let reopened = DurableStore::open(&derived).unwrap();
+    assert_eq!(reopened.read_attach_epoch().unwrap(), Some(2));
+    assert_eq!(reopened.read_permit_position().unwrap(), Some(second));
+    assert_eq!(reopened.read_attachment_state().unwrap().unwrap().payload, b"signed-second");
+    assert!(matches!(reopened.commit_attachment([4; 16], 1, first, b"signed-first"), Err(RunError::DurableConflict)));
+}
+
+#[test]
+fn attachment_snapshot_serializes_concurrent_competing_commits() {
+    let root = TempRoot::new("attachment-race");
+    let config = edge_config(false);
+    let derived = StateRoot::derive_under(&root.0, &config).unwrap();
+    derived.ensure().unwrap();
+    let store = DurableStore::open(&derived).unwrap();
+    let a = store.fork().unwrap();
+    let b = store.fork().unwrap();
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+    let position = super::PermitPosition {
+        assignment_id: [1; 16], assignment_epoch: 1, permit_id: [2; 16], permit_seq: 1,
+    };
+    let handles: Vec<_> = [(a, [3; 16]), (b, [4; 16])].into_iter().map(|(store, key)| {
+        let barrier = barrier.clone();
+        std::thread::spawn(move || {
+            barrier.wait();
+            store.commit_attachment(key, 1, position, b"same-payload")
+        })
+    }).collect();
+    barrier.wait();
+    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    assert_eq!(results.iter().filter(|r| matches!(r, Err(RunError::DurableConflict))).count(), 1);
+    assert_eq!(store.read_attach_epoch().unwrap(), Some(1));
+}
+
+#[test]
+fn attachment_snapshot_fails_closed_on_truncation_or_legacy_partial_state() {
+    let root = TempRoot::new("attachment-corrupt");
+    let config = edge_config(false);
+    let derived = StateRoot::derive_under(&root.0, &config).unwrap();
+    derived.ensure().unwrap();
+    let store = DurableStore::open(&derived).unwrap();
+    store.write_atomic("attach-epoch", &1u64.to_be_bytes()).unwrap();
+    assert!(matches!(store.read_attachment_state(), Err(RunError::DurableConflict)));
+    fs::remove_file(derived.path.join("attach-epoch")).unwrap();
+    let position = super::PermitPosition { assignment_id: [1; 16], assignment_epoch: 1, permit_id: [2; 16], permit_seq: 1 };
+    store.commit_attachment([3; 16], 1, position, b"signed").unwrap();
+    let bytes = store.read_bounded("attachment-state", 1024).unwrap();
+    for length in 0..bytes.len() {
+        assert!(super::AttachmentState::decode(&bytes[..length]).is_err());
+    }
+    let mut trailing = bytes;
+    trailing.push(0);
+    assert!(super::AttachmentState::decode(&trailing).is_err());
+    store.write_atomic("attachment-state", b"truncated").unwrap();
+    assert!(matches!(store.read_attachment_state(), Err(RunError::DurableShape)));
+}
+
+#[test]
 fn durable_store_is_atomic_and_refuses_symlink_target() {
     let root = TempRoot::new("durable");
     let config = edge_config(false);
