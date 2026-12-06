@@ -539,8 +539,6 @@ fn unsupported_established_frames_are_rejected_not_guessed() {
     let cases = [
         (FrameKind::StreamWindow, 2, 1u32.to_be_bytes().to_vec()),
         (FrameKind::ConnWindow, 0, 1u32.to_be_bytes().to_vec()),
-        (FrameKind::Ping, 0, [0u8; 8].to_vec()),
-        (FrameKind::Pong, 0, [0u8; 8].to_vec()),
     ];
     for (kind, id, payload) in cases {
         let mut driver = driver(Role::Initiator, 4);
@@ -551,6 +549,21 @@ fn unsupported_established_frames_are_rejected_not_guessed() {
         assert_eq!(driver.stats().unsupported_frames, 1);
         assert!(driver.is_failed());
     }
+}
+
+#[test]
+fn direct_heartbeat_frames_are_typed_without_acknowledging_them() {
+    let mut driver = driver(Role::Initiator, 4);
+    let value = [0x42; 8];
+    for (kind, expected) in [
+        (FrameKind::Ping, DriverEvent::Ping(Ping::new(value))),
+        (FrameKind::Pong, DriverEvent::Pong(Pong::new(value))),
+    ] {
+        let step = push_ok(&mut driver, &frame_bytes(kind, 0, &value));
+        assert_eq!(step.into_event(), Some(expected));
+    }
+    assert_eq!(driver.active_streams(), 0);
+    assert!(!driver.is_failed());
 }
 
 #[test]

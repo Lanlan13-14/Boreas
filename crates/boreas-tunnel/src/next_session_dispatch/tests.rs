@@ -565,7 +565,7 @@ fn full_close_and_reset_purge_policy_state_idempotently() {
     let (reset_id, code, outcome) = expect_reset(push_ok(&mut dispatch, &rst_bytes(4, 7), t(10)));
     assert_eq!(reset_id, sid(4));
     assert_eq!(code, 7);
-    assert_eq!(outcome, ResetOutcome::Applied);
+    assert_eq!(outcome, ResetOutcome::Applied { class: Lane::Event });
     assert!(!dispatch.policy().contains(sid(4)));
     let (reset_id, _, outcome) = expect_reset(push_ok(&mut dispatch, &rst_bytes(4, 7), t(10)));
     assert_eq!(reset_id, sid(4));

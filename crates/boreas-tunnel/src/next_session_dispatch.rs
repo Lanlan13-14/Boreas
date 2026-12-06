@@ -71,7 +71,10 @@
 
 use std::{error::Error, fmt};
 
-use boreas_proto::next::{fixed::GoAway, lane_credit::ConnCredit};
+use boreas_proto::next::{
+    fixed::{GoAway, Ping, Pong},
+    lane_credit::ConnCredit,
+};
 
 use crate::{
     next_admission::{AdmissionGuard, MonoTime},
@@ -146,6 +149,10 @@ pub enum DispatchEvent {
     },
     /// Parsed cumulative lane release watermark; not applied here.
     ConnCredit(ConnCredit),
+    /// Direct keepalive probe, untouched by the stream authorization state.
+    Ping(Ping),
+    /// Direct keepalive echo candidate, not yet matched to a sent probe.
+    Pong(Pong),
     /// Peer `GOAWAY` watermark and unprocessed-local-stream report; not acted on.
     GoAway {
         /// Parsed fixed payload.
@@ -390,6 +397,14 @@ impl SessionDispatch {
             DriverEvent::ConnCredit(credit) => Ok(DispatchStep::with_event(
                 consumed,
                 DispatchEvent::ConnCredit(credit),
+            )),
+            DriverEvent::Ping(ping) => Ok(DispatchStep::with_event(
+                consumed,
+                DispatchEvent::Ping(ping),
+            )),
+            DriverEvent::Pong(pong) => Ok(DispatchStep::with_event(
+                consumed,
+                DispatchEvent::Pong(pong),
             )),
             DriverEvent::GoAway { notice, effect } => Ok(DispatchStep::with_event(
                 consumed,

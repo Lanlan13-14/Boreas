@@ -37,28 +37,52 @@
 //!    [`OuterTlsAcceptor::accept`]; verification, SNI and the TLS 1.3 floor
 //!    stay in that reviewed backend. This adapter can weaken neither, and has
 //!    no branch that skips outer TLS.
-//! 6. **The WSS keepalive interval is an explicit v4 input.** [`dial_wss`] and
-//!    [`WssIngress::new`] take the already-validated
-//!    [`WsKeepaliveInterval`] and apply it to the `WsStream` handed to the
-//!    inner channel. There is no hidden default and no "keepalive off" switch:
-//!    the 125-second default belongs to configuration
+//! 6. **The WSS heartbeat interval is explicit and its direction is decided
+//!    only after authentication.** [`dial_wss`] and [`WssIngress::new`] take
+//!    the already-validated [`WsKeepaliveInterval`] and store it on the
+//!    [`TransportSession`]. The upgraded `WsStream` is placed in
+//!    **response-only** v4 mode: it answers a peer Ping with a Pong but
+//!    originates no Ping and arms no Pong deadline. Consequently an
+//!    unauthenticated peer is never probed and no heartbeat timer exists before
+//!    authorization. There is no hidden default and no "keepalive off" switch:
+//!    the 120-second default belongs to configuration
 //!    (`WsKeepaliveInterval::default()`), so a caller that forgot to decide
-//!    does not silently inherit one here. Direct has no WebSocket layer and
-//!    therefore no protocol keepalive at all.
+//!    does not silently inherit one here.
+//!
+//!    After the inner channel has authenticated the peer, the verified session
+//!    driver binds the two role classes and this endpoint's own interval with
+//!    one [`WssHeartbeatActivation`] and applies it exactly once. The rule is
+//!    transport-neutral ([`SessionRole::heartbeat_direction`]):
+//!
+//!    | local role | authenticated peer role | direction |
+//!    |---|---|---|
+//!    | Core | Core | active |
+//!    | Edge | Core | active |
+//!    | Core | Edge | response-only |
+//!    | Edge | Edge | refused: not a v4 topology |
+//!
+//!    The direction is independent of which side dialled or accepted, so the
+//!    same Core-Core pair is active on both ends of the same connection. A
+//!    listener's interval is used only for sessions that listener accepted,
+//!    never for a dialled session, and no listener, locator, certificate or
+//!    `HELLO` value is treated as a role claim. Direct has no WebSocket layer
+//!    and therefore no WSS heartbeat: its byte stream is handed over unchanged,
+//!    it never enables OS TCP keepalive, and the transport-neutral direction
+//!    remains available for the future mux-level liveness mechanism.
 //!
 //!    The interval is **per endpoint**, provisioned independently on each side;
-//!    the two values need not match and are never negotiated or downgraded, so
-//!    this is not a shared-session parameter.
+//!    the two values need not match and are never negotiated or downgraded.
 //!
 //! # Deliberate limits (not production acceptance)
 //!
-//! * No admission, connection counting, identity registration, keepalive
-//!   *scheduling*, or shutdown ownership. The interval is stored, but the ping
-//!   is emitted by the existing `Duplex::progress_io` implementation inside
-//!   `WsStream`; this module starts no timer thread. The v4 listener owner must
-//!   reserve its own credit *before* calling the accept methods, exactly as the
-//!   v3 runtime reserves admission before outer TLS. Reusable seams stay
-//!   reentrant on purpose; they own no global state.
+//! * No admission, connection counting, identity registration, heartbeat
+//!   *scheduling*, or shutdown ownership. This module stores the per-endpoint
+//!   interval and the one-shot role decision, but starts no timer thread: the
+//!   concrete `WsStream` emits Pings and enforces the matching Pong deadline
+//!   from its own `progress_io`, and only after activation. The v4 listener
+//!   owner must reserve its own credit *before* calling the accept methods,
+//!   exactly as the v3 runtime reserves admission before outer TLS. Reusable
+//!   seams stay reentrant on purpose; they own no global state.
 //! * Deadlines are absolute at operation boundaries via the existing
 //!   `DeadlineIo` wrapper, plus a per-operation socket budget handed to the
 //!   outer-TLS backend. That backend may still loop inside one call, so this is
@@ -66,9 +90,9 @@
 //!   provides that lives in the v3 runtime and is not duplicated here. No
 //!   weaker substitute is claimed.
 //! * The returned stream is still *armed* with the handshake deadline. The
-//!   consumer must run the inner handshake under that same budget and then call
-//!   [`Duplex::clear_handshake_deadline`]; leaving it armed would turn a
-//!   legitimately idle v4 link into a timeout.
+//!   consumer must run the inner handshake and every identity/policy check under
+//!   that same budget, then call [`Duplex::clear_handshake_deadline`].
+//!   Leaving it armed would turn a legitimately idle v4 link into a timeout.
 //! * No HTTP/2 Extended CONNECT, no CDN/origin proxying, no query strings in
 //!   the request target beyond what the existing URL type already accepted.
 //!
@@ -83,25 +107,32 @@
 //! | timed read | ordinary `Read`; while the handshake deadline is armed each operation installs the remaining budget as a socket timeout, and after [`Duplex::clear_handshake_deadline`] it is plain blocking I/O again |
 //! | idle probe | [`Duplex::has_buffered_input`] (true for buffered TLS/WS bytes, not only socket data) and [`Duplex::has_pending_output`] |
 //! | idle wait | [`Duplex::wait_progress`] with an explicit **bounded** timeout; this is the `poll` seam the runtime already uses |
-//! | keepalive | [`Duplex::progress_io`] after [`Duplex::enable_progress`]: `WsStream` sends one bounded Ping when the configured interval has elapsed since the last wire write |
+//! | heartbeat | after one-shot activation, [`Duplex::progress_io`] originates at most one bounded Ping per local interval and enforces the fixed matching-Pong deadline; in response-only mode the same call only answers peer Pings and flushes controls |
+//! | heartbeat wake | `next_wss_heartbeat_wake` is the earliest actionable heartbeat instant; it is `None` for Direct, before activation, and while response-only |
 //!
-//! Ordering matters and is not optional: run the inner handshake, then
-//! `clear_handshake_deadline()` (the deadline wrapper refuses
-//! `enable_progress` while armed, by design), then `enable_progress()`, then
-//! loop `wait_progress(cap, write)` -> `progress_io()` -> read/write. Derive
-//! `cap` from [`TransportSession::keepalive`] (the value the caller just
-//! provisioned), never leave the wait unbounded: a cap no larger than the
-//! interval is fine, because waking at the cap only delays a Ping by at most
-//! that cap.
+//! Ordering matters and is not optional: run the inner handshake under the
+//! deadline, complete every identity/policy check, then
+//! `clear_handshake_deadline()`, then apply the [`WssHeartbeatActivation`] once
+//! (WSS only), then `enable_progress()`, then loop `wait_progress(cap, write)`
+//! -> `progress_io()` -> read/write. Nothing may configure or schedule a
+//! heartbeat before the clear; the activation value is the only way to leave
+//! response-only. Derive `cap` from `next_wss_heartbeat_wake` when it
+//! is `Some`, and use a bounded fallback no larger than the local interval when
+//! it is `None`; never leave the wait unbounded.
 //!
 //! ```text
+//! // after the inner verification: clear the deadline, apply the one-shot
+//! // WSS decision (WSS only), then enable progress.
 //! loop {
+//!     let cap = stream.next_wss_heartbeat_wake()
+//!         .map_or(fallback_cap, |wake| fallback_cap.min(wake - now));
 //!     match stream.wait_progress(cap, false) {
 //!         Err(e) if e.kind() == WouldBlock || e.kind() == TimedOut => {}
 //!         Err(e) => return Err(e),          // a real transport failure
 //!         Ok(()) => {}
 //!     }
-//!     stream.progress_io()?;                // the only place a Ping is emitted
+//!     stream.progress_io()?;   // the only place a Ping is emitted; response-only
+//!                              // mode answers peer Pings but originates none
 //!     // then attempt the bounded read/write the loop wanted
 //! }
 //! ```
@@ -205,6 +236,146 @@ fn remaining(deadline: Instant) -> Result<Duration, NextTransportError> {
         .ok_or(NextTransportError::Deadline)
 }
 
+/// The role one end of a v4 session owns or proved.
+///
+/// This is a role class, not an identity and not a peer claim. The local value
+/// must come from verified local configuration; the peer value must come from
+/// the completed inner verification. [`Self::heartbeat_direction`] is
+/// deliberately transport-neutral so the future Direct mux-level liveness
+/// mechanism reuses exactly one rule.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionRole {
+    /// A Core endpoint (Core -> Core or Core -> Edge).
+    Core,
+    /// An Edge endpoint (Edge -> Core only).
+    Edge,
+}
+
+impl SessionRole {
+    /// The only heartbeat direction this role pair permits.
+    ///
+    /// The result is independent of which side dialled or accepted: a Core
+    /// accepting a Core uses the same row as a Core dialling a Core. No
+    /// interval, transport or timer is part of this decision.
+    pub const fn heartbeat_direction(
+        self,
+        peer: Self,
+    ) -> Result<HeartbeatDirection, HeartbeatRoleError> {
+        match (self, peer) {
+            (Self::Core, Self::Core) | (Self::Edge, Self::Core) => Ok(HeartbeatDirection::Active),
+            // A Core must not originate heartbeat traffic toward an Edge.
+            (Self::Core, Self::Edge) => Ok(HeartbeatDirection::ResponseOnly),
+            // An Edge never accepts a v4 session, so Edge -> Edge cannot be an
+            // authenticated topology.
+            (Self::Edge, Self::Edge) => Err(HeartbeatRoleError::TopologyNotSupported),
+        }
+    }
+}
+
+/// Which side may originate heartbeat probes on one authenticated session.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HeartbeatDirection {
+    /// This side originates periodic probes at its own local interval.
+    Active,
+    /// This side never originates a probe; it answers the peer's.
+    ResponseOnly,
+}
+
+/// Why a role pair has no v4 heartbeat direction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum HeartbeatRoleError {
+    /// Edge -> Edge is not a v4 topology (an Edge never accepts a session).
+    TopologyNotSupported,
+}
+
+impl HeartbeatRoleError {
+    /// Static diagnostic text, with no peer input.
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::TopologyNotSupported => "role pair is not a v4 session topology",
+        }
+    }
+}
+
+impl fmt::Display for HeartbeatRoleError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for HeartbeatRoleError {}
+
+/// A one-shot decision that binds the authenticated roles to this endpoint's
+/// own WSS interval.
+///
+/// There is no public constructor: the `from_verified_roles` constructor is
+/// crate-visible, so only the tunnel's verified session driver can produce one
+/// after the inner channel authenticated both roles. The value is not `Clone`
+/// and [`Self::apply`] consumes it, so one connection cannot be activated
+/// twice. It does not authenticate anything by itself and carries no state.
+pub struct WssHeartbeatActivation {
+    interval: WsKeepaliveInterval,
+    direction: HeartbeatDirection,
+}
+
+impl WssHeartbeatActivation {
+    /// Bind the role decision to this endpoint's own validated WSS interval.
+    ///
+    /// `local` is the verified local endpoint role and `peer` is the role the
+    /// inner channel authenticated. A locator, listener, certificate name or
+    /// `HELLO` claim must never be substituted for either role.
+    #[allow(
+        dead_code,
+        reason = "the verified session driver composes this in the next slice"
+    )]
+    pub(crate) fn from_verified_roles(
+        local: SessionRole,
+        peer: SessionRole,
+        interval: WsKeepaliveInterval,
+    ) -> Result<Self, HeartbeatRoleError> {
+        Ok(Self {
+            direction: local.heartbeat_direction(peer)?,
+            interval,
+        })
+    }
+
+    /// The decided direction.
+    pub const fn direction(&self) -> HeartbeatDirection {
+        self.direction
+    }
+
+    /// The local interval this decision carries.
+    pub const fn interval(&self) -> WsKeepaliveInterval {
+        self.interval
+    }
+
+    /// Apply the decision once to the authenticated outer stream.
+    ///
+    /// The caller must have completed the inner verification and successfully
+    /// cleared the handshake deadline. `Active` installs this endpoint's local
+    /// interval as the periodic Ping schedule; `ResponseOnly` permanently leaves
+    /// the stream answering peer Pings without originating any. A Direct stream
+    /// has no WebSocket layer and its owner must not construct an activation;
+    /// the transport-neutral direction may still drive mux-level liveness.
+    pub fn apply(self, stream: &mut dyn Duplex) -> io::Result<()> {
+        let interval = match self.direction {
+            HeartbeatDirection::Active => Some(self.interval),
+            HeartbeatDirection::ResponseOnly => None,
+        };
+        stream.configure_v4_wss_heartbeat(interval)
+    }
+}
+
+impl fmt::Debug for WssHeartbeatActivation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WssHeartbeatActivation")
+            .field("direction", &self.direction)
+            .field("interval", &self.interval)
+            .finish_non_exhaustive()
+    }
+}
+
 /// One outer connection: bytes plus the class that produced them.
 ///
 /// Fields are private and there is no public constructor, so this value only
@@ -223,20 +394,36 @@ impl TransportSession {
         self.class
     }
 
-    /// The scheduling policy of this connection, as a typed value.
+    /// This endpoint's validated WSS interval, stored for the future one-shot
+    /// [`WssHeartbeatActivation`].
     ///
-    /// `Some(interval)` means the v4 owner may cap its idle `wait_progress`
-    /// wait by that interval and must call [`Duplex::progress_io`] when the cap
-    /// expires. `None` means the Direct class: there is no WebSocket layer, so
-    /// there is no protocol keepalive to schedule.
+    /// `Some(interval)` is local policy, not an active timer: the stream starts
+    /// response-only, so this value alone sends no Ping and schedules nothing.
+    /// `None` means the Direct class: there is no WebSocket layer, so there is
+    /// no WSS heartbeat. Direct's mux-level liveness is a separate mechanism
+    /// that does not use this method.
     pub fn keepalive(&self) -> Option<WsKeepaliveInterval> {
         self.keepalive
+    }
+
+    /// The next instant at which the v4 owner must run [`Duplex::progress_io`]
+    /// for the WSS heartbeat, if any.
+    ///
+    /// It is `None` for Direct, before the one-shot activation, and while the
+    /// stream is response-only. The value caps a bounded `wait_progress`; it
+    /// never makes the wait unbounded.
+    pub fn next_heartbeat_wake(&self) -> Option<Instant> {
+        self.stream.next_wss_heartbeat_wake()
     }
 
     /// Hand the outer byte stream to the explicitly configured inner channel.
     ///
     /// The handshake deadline remains armed (see the module limits); the
-    /// consumer clears it after the inner handshake succeeds.
+    /// consumer clears it after the inner handshake and every authorization
+    /// check succeed, then applies the one-shot WSS heartbeat decision once, and
+    /// only then enables progress. Capture [`Self::keepalive`] before this call:
+    /// the activation carries that local interval and is the only place the v4
+    /// WSS stream can learn it.
     pub fn into_stream(self) -> Box<dyn Duplex> {
         self.stream
     }
@@ -300,6 +487,9 @@ fn map_outer_tls(error: TunnelError) -> NextTransportError {
 ///
 /// The returned stream starts at the first byte the peer sends, which is the
 /// inner channel's first byte; nothing is consumed here to guess a version.
+/// Direct has no WebSocket layer, so this path neither sends WS control frames
+/// nor enables OS TCP keepalive; mux-level liveness remains a separate,
+/// transport-neutral mechanism.
 pub fn dial_direct(
     dialer: &dyn TransportDialer,
     address: SocketAddr,
@@ -322,8 +512,9 @@ pub fn dial_direct(
 ///
 /// `resolver` is only consulted when the endpoint carries no dial override, so
 /// a pinned route is not re-resolved. Redirects are refused, not followed.
-/// `keepalive` is the operator-provisioned v4 WSS policy; it is applied to the
-/// upgraded `WsStream`, never defaulted here.
+/// `keepalive` is the operator-provisioned local v4 WSS interval. It is stored
+/// for the post-authentication one-shot activation and never defaulted here;
+/// the upgraded `WsStream` itself starts response-only and originates nothing.
 pub fn dial_wss(
     dialer: &dyn TransportDialer,
     resolver: &dyn WsEndpointResolver,
@@ -375,7 +566,9 @@ pub fn dial_wss(
         deadline,
     ) {
         Ok(ws::ClientUpgrade::Established(stream)) => Ok(TransportSession {
-            stream: Box::new((*stream).with_keepalive(keepalive)),
+            // v4 mode starts response-only: it answers peer Pings but neither
+            // originates one nor arms a Pong deadline before authentication.
+            stream: Box::new((*stream).with_v4_heartbeat()),
             class: NextTransport::Wss,
             keepalive: Some(keepalive),
         }),
@@ -388,6 +581,7 @@ pub fn dial_wss(
 ///
 /// There is nothing to negotiate, so `accept` performs no I/O; it hands the
 /// freshly accepted socket to the inner channel under one absolute deadline.
+/// It sends no WS control frames and enables no OS TCP keepalive.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct DirectIngress;
 
@@ -417,10 +611,12 @@ impl DirectIngress {
 /// The path is validated once at construction and matched against the request
 /// line of the bounded HTTP head **before** `101` is written; the existing
 /// upgrade parser owns that check, so no second HTTP implementation exists here.
-/// The keepalive interval is likewise fixed at construction and applied to this
-/// listener's `WsStream`. It is a local policy: the dialing peer provisions its
-/// own value independently, the two need not match, and nothing negotiates or
-/// reconciles them.
+/// The interval is likewise fixed at construction and stored on every accepted
+/// [`TransportSession`], but this listener's `WsStream` starts response-only: no
+/// Ping is originated and no Pong deadline is armed until the verified session
+/// driver activates the authenticated roles. It is a local policy: the dialing
+/// peer provisions its own value independently, the two need not match, and
+/// nothing negotiates or reconciles them.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WssIngress {
     path: String,
@@ -442,8 +638,10 @@ impl WssIngress {
         &self.path
     }
 
-    /// The validated interval this listener applies; it is never a hidden
-    /// default and cannot be zero (`WsKeepaliveInterval::new` rejects that).
+    /// The validated local interval this listener hands to accepted sessions;
+    /// it is never a hidden default and cannot be zero
+    /// (`WsKeepaliveInterval::new` rejects that). Storing it does not start a
+    /// timer.
     pub fn keepalive(&self) -> WsKeepaliveInterval {
         self.keepalive
     }
@@ -469,7 +667,8 @@ impl WssIngress {
         match ws::server_handshake_path_until(transport, deadline, Some(self.path.as_str()), false)
         {
             Ok(ws::ServerHandshake::Tunnel(stream)) => Ok(TransportSession {
-                stream: Box::new((*stream).with_keepalive(self.keepalive)),
+                // Response-only until the inner channel authenticates a role.
+                stream: Box::new((*stream).with_v4_heartbeat()),
                 class: NextTransport::Wss,
                 keepalive: Some(self.keepalive),
             }),

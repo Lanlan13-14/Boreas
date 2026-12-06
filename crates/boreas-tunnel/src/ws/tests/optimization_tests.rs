@@ -59,7 +59,11 @@ fn receive_payload_allocation_reused_with_short_io_and_control_frames() {
                     first = Some(ptr);
                 }
                 assert!(stream.pending.capacity() >= 16384);
-                assert_eq!(stream.pending.len(), 16384, "initialized high-water retained");
+                assert_eq!(
+                    stream.pending.len(),
+                    16384,
+                    "initialized high-water retained"
+                );
                 assert_eq!(stream.pending_len, bytes.len());
             }
             let mut guard = [0x9a; 16];
@@ -86,7 +90,11 @@ fn truncated_reused_payload_never_exposes_old_or_partial_bytes_and_poison_is_ter
                     inner: memory(&wire),
                     max: 3,
                 },
-                if masked { WsRole::Server } else { WsRole::Client },
+                if masked {
+                    WsRole::Server
+                } else {
+                    WsRole::Client
+                },
                 WsLimits::default(),
             );
             let mut initial = [0; 4096];
@@ -104,8 +112,16 @@ fn truncated_reused_payload_never_exposes_old_or_partial_bytes_and_poison_is_ter
 #[test]
 fn reused_storage_exposes_only_current_data_and_control_prefixes() {
     for masked in [false, true] {
-        let role = if masked { WsRole::Server } else { WsRole::Client };
-        let peer_role = if masked { WsRole::Client } else { WsRole::Server };
+        let role = if masked {
+            WsRole::Server
+        } else {
+            WsRole::Client
+        };
+        let peer_role = if masked {
+            WsRole::Client
+        } else {
+            WsRole::Server
+        };
         let mut wire = encoded(masked, OpCode::Binary, &[0xa7; 4096]);
         wire.extend(encoded(masked, OpCode::Ping, b"p"));
         wire.extend(encoded(masked, OpCode::Binary, b""));
@@ -113,7 +129,10 @@ fn reused_storage_exposes_only_current_data_and_control_prefixes() {
         wire.extend(encoded(masked, OpCode::Binary, &[0x31; 3000]));
         wire.extend(encoded(masked, OpCode::Close, &[3, 232]));
         let mut stream = WsStream::new(
-            ShortIo { inner: memory(&wire), max: 7 },
+            ShortIo {
+                inner: memory(&wire),
+                max: 7,
+            },
             role,
             WsLimits::default(),
         );
@@ -145,11 +164,18 @@ fn reused_storage_exposes_only_current_data_and_control_prefixes() {
 #[test]
 fn shorter_fragment_is_checked_against_logical_message_length() {
     for masked in [false, true] {
-        let role = if masked { WsRole::Server } else { WsRole::Client };
+        let role = if masked {
+            WsRole::Server
+        } else {
+            WsRole::Client
+        };
         let mut wire = encoded(masked, OpCode::Binary, &[0x55; 32]);
         wire.extend(encode_frame(masked, false, OpCode::Binary, b"a").unwrap());
         wire.extend(encode_frame(masked, true, OpCode::Continuation, b"bc").unwrap());
-        let limits = WsLimits { max_message_bytes: 32, ..WsLimits::default() };
+        let limits = WsLimits {
+            max_message_bytes: 32,
+            ..WsLimits::default()
+        };
         let mut stream = WsStream::new(memory(&wire), role, limits);
         let mut out = [0; 32];
         assert_eq!(stream.read(&mut out).unwrap(), 32);
@@ -163,7 +189,11 @@ fn shorter_fragment_is_checked_against_logical_message_length() {
 #[test]
 fn short_caller_reads_stop_at_validated_boundary() {
     for masked in [false, true] {
-        let role = if masked { WsRole::Server } else { WsRole::Client };
+        let role = if masked {
+            WsRole::Server
+        } else {
+            WsRole::Client
+        };
         let mut wire = encoded(masked, OpCode::Binary, &[0x91; 64]);
         wire.extend(encoded(masked, OpCode::Binary, b"abc"));
         wire.extend(encoded(masked, OpCode::Binary, b"z"));
@@ -184,11 +214,18 @@ fn short_caller_reads_stop_at_validated_boundary() {
 #[test]
 fn fragmented_message_limit_still_fails_closed_after_large_frame() {
     for masked in [false, true] {
-        let role = if masked { WsRole::Server } else { WsRole::Client };
+        let role = if masked {
+            WsRole::Server
+        } else {
+            WsRole::Client
+        };
         let mut wire = encoded(masked, OpCode::Binary, &[0x66; 8]);
         wire.extend(encode_frame(masked, false, OpCode::Binary, b"12345").unwrap());
         wire.extend(encode_frame(masked, true, OpCode::Continuation, b"6789").unwrap());
-        let limits = WsLimits { max_message_bytes: 8, ..WsLimits::default() };
+        let limits = WsLimits {
+            max_message_bytes: 8,
+            ..WsLimits::default()
+        };
         let mut stream = WsStream::new(memory(&wire), role, limits);
         let mut out = [0; 16];
         assert_eq!(stream.read(&mut out).unwrap(), 8);
@@ -208,32 +245,52 @@ struct BlockAfterInput {
 impl Read for BlockAfterInput {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         let n = self.input.read(out)?;
-        if n == 0 { Err(io::ErrorKind::WouldBlock.into()) } else { Ok(n) }
+        if n == 0 {
+            Err(io::ErrorKind::WouldBlock.into())
+        } else {
+            Ok(n)
+        }
     }
 }
 impl Write for BlockAfterInput {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> { Ok(bytes.len()) }
-    fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 #[test]
 fn partial_frame_then_would_block_resumes_without_leaking_storage() {
     for masked in [false, true] {
-        let role = if masked { WsRole::Server } else { WsRole::Client };
+        let role = if masked {
+            WsRole::Server
+        } else {
+            WsRole::Client
+        };
         let mut wire = encoded(masked, OpCode::Binary, &[0x5a; 64]);
         let partial = encoded(masked, OpCode::Binary, b"abcdef");
         wire.extend_from_slice(&partial[..partial.len() - 1]);
         let mut stream = WsStream::new(
-            BlockAfterInput { input: Cursor::new(wire) },
+            BlockAfterInput {
+                input: Cursor::new(wire),
+            },
             role,
             WsLimits::default(),
         );
         let mut out = [0; 64];
         assert_eq!(stream.read(&mut out).unwrap(), 64);
         out.fill(0xd2);
-        assert_eq!(stream.read(&mut out).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(
+            stream.read(&mut out).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
         assert_eq!(out, [0xd2; 64]);
-        assert_eq!(stream.read(&mut out).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(
+            stream.read(&mut out).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
         assert_eq!(stream.write(b"later").unwrap(), 5);
         stream.io.input.get_mut().push(*partial.last().unwrap());
         assert_eq!(stream.read(&mut out).unwrap(), 6);

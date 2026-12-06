@@ -7,6 +7,10 @@
 //! * Only binary data messages are accepted; text frames are a protocol error.
 //! * `Ping`, `Pong` and `Close` are handled here and never enter the TLS byte
 //!   stream. A `Ping` is answered with a `Pong` carrying the same payload.
+//! * The v4 heartbeat is opt-in: [`WsStream::with_v4_heartbeat`] starts
+//!   response-only, and [`WsStream::configure_v4_heartbeat`] activates local
+//!   Pings after authentication. Only a fully flushed Ping starts the fixed
+//!   [`WS_V4_PONG_DEADLINE`]; wrong or unsolicited Pongs are ignored.
 //! * No extension is offered or accepted: `permessage-deflate` is rejected on
 //!   both sides, as are reserved bits.
 //! * Every client frame is masked with a fresh CSPRNG mask; an unmasked client
@@ -18,6 +22,7 @@
 //! CRLFCRLF in the WebSocket read buffer. Coalesced first frames therefore stay
 //! available to the existing frame parser instead of being lost at upgrade.
 
+use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
@@ -58,6 +63,10 @@ pub const MAX_CONTROL_BYTES_PER_READ: usize = 4096;
 /// control floods and empty binary frames: an empty frame makes no progress and
 /// must not restart the per-frame deadline.
 pub const MAX_FRAMES_PER_READ: usize = 32;
+/// Maximum unsent control frames retained behind the frame currently on the
+/// wire. Incoming control traffic is already bounded per read; this bounds the
+/// backlog that can accumulate while the peer is not accepting writes.
+const MAX_QUEUED_CONTROL_FRAMES: usize = 32;
 /// Hard ceiling for `WsLimits::max_frame_payload`.
 pub const HARD_MAX_WS_FRAME_PAYLOAD: usize = 64 * 1024;
 /// Hard ceiling for `WsLimits::max_message_bytes`.
@@ -148,6 +157,13 @@ pub enum WsError {
     FrameFlood,
     /// A previous framing error poisoned the stream; no resynchronisation.
     Poisoned,
+    /// A v4 heartbeat Ping was fully flushed but its matching Pong did not
+    /// arrive within [`WS_V4_PONG_DEADLINE`].
+    HeartbeatTimeout,
+    /// The connection-local heartbeat payload counter was exhausted. This is
+    /// unreachable in practice (2^64 pings), but the link fails closed rather
+    /// than reusing a payload.
+    HeartbeatExhausted,
 }
 
 impl std::fmt::Display for WsError {
@@ -211,9 +227,11 @@ const WS_READ_BUFFER_BYTES: usize = 32 * 1024;
 /// `Read` yields payload bytes of binary messages only. `Write` emits one
 /// binary message per call, splitting into frames at
 /// `limits.max_frame_payload`.
+pub(crate) mod heartbeat;
 mod incremental;
 #[cfg(test)]
 mod resume_tests;
+pub use heartbeat::WS_V4_PONG_DEADLINE;
 use incremental::{Incoming, ReceiveTurn};
 
 /// Validated WebSocket idle-ping interval in seconds. Zero is not a way to
@@ -223,7 +241,7 @@ pub struct WsKeepaliveInterval(u64);
 
 impl Default for WsKeepaliveInterval {
     fn default() -> Self {
-        Self(125)
+        Self(120)
     }
 }
 impl WsKeepaliveInterval {
@@ -259,12 +277,16 @@ pub struct WsStream<T> {
     write_opcode: OpCode,
     progress_enabled: bool,
     control_reply: Option<(OpCode, Vec<u8>)>,
+    control_queue: VecDeque<(OpCode, Vec<u8>)>,
     keepalive: WsKeepaliveInterval,
+    v4_heartbeat: Option<heartbeat::Heartbeat>,
+    v4_clock: heartbeat::Clock,
     last_wire_write: Instant,
     message: MessageState,
     close_sent: bool,
     close_received: bool,
     failed: bool,
+    terminal_error: Option<WsError>,
 }
 
 struct BufferedReader<'a, T> {
@@ -349,17 +371,25 @@ impl<T: Read + Write> WsStream<T> {
             write_opcode: OpCode::Binary,
             progress_enabled: false,
             control_reply: None,
+            control_queue: VecDeque::new(),
             keepalive: WsKeepaliveInterval::default(),
+            v4_heartbeat: None,
+            v4_clock: heartbeat::Clock::system(),
             last_wire_write: Instant::now(),
             message: MessageState::default(),
             close_sent: false,
             close_received: false,
             failed: false,
+            terminal_error: None,
         }
     }
 
+    /// Legacy idle keepalive path, retained only for the old runtime and its
+    /// existing tests. v4 callers use [`WsStream::with_v4_heartbeat`] and
+    /// [`WsStream::configure_v4_heartbeat`] instead.
     pub fn with_keepalive(mut self, interval: WsKeepaliveInterval) -> Self {
         self.keepalive = interval;
+        self.v4_heartbeat = None;
         self
     }
 
@@ -374,56 +404,102 @@ impl<T: Read + Write> WsStream<T> {
         self
     }
 
-    fn send_frame(&mut self, opcode: OpCode, payload: &[u8]) -> Result<(), WsError> {
-        if !self.write_active {
-            let frame_len = encode_frame_into(
-                self.role == WsRole::Client,
-                true,
-                opcode,
-                payload,
-                &mut self.write_buf,
-            )?
-            .len();
-            self.write_buf.truncate(frame_len);
-            self.write_active = true;
-            self.write_pos = 0;
-            self.write_payload_len = payload.len();
-            self.write_opcode = opcode;
-            self.write_deadline = Some(Instant::now() + self.limits.message_deadline);
-        } else if self.write_opcode != opcode || self.write_payload_len != payload.len() {
-            return Err(WsError::Poisoned);
-        } else {
-            let header_len = self.write_buf.len().saturating_sub(payload.len());
-            let same = if self.role == WsRole::Client {
-                if header_len < 4 {
-                    false
-                } else {
-                    let mask = &self.write_buf[header_len - 4..header_len];
-                    self.write_buf[header_len..]
-                        .iter()
-                        .zip(payload)
-                        .enumerate()
-                        .all(|(i, (wire, plain))| *wire ^ mask[i % 4] == *plain)
-                }
-            } else {
-                self.write_buf[header_len..] == *payload
-            };
-            if !same {
-                return Err(WsError::Poisoned);
-            }
+    fn begin_frame(&mut self, opcode: OpCode, payload: &[u8]) -> Result<(), WsError> {
+        debug_assert!(!self.write_active);
+        let frame_len = encode_frame_into(
+            self.role == WsRole::Client,
+            true,
+            opcode,
+            payload,
+            &mut self.write_buf,
+        )?
+        .len();
+        self.write_buf.truncate(frame_len);
+        self.write_active = true;
+        self.write_pos = 0;
+        self.write_payload_len = payload.len();
+        self.write_opcode = opcode;
+        self.write_deadline = Some(Instant::now() + self.limits.message_deadline);
+        Ok(())
+    }
+
+    /// Whether the caller is retrying exactly the frame already on the wire.
+    fn active_frame_matches(&self, opcode: OpCode, payload: &[u8]) -> bool {
+        if self.write_opcode != opcode || self.write_payload_len != payload.len() {
+            return false;
         }
-        self.pump_wire_frame()?;
+        let header_len = self.write_buf.len().saturating_sub(payload.len());
+        if self.role == WsRole::Client {
+            if header_len < 4 {
+                return false;
+            }
+            let mask = &self.write_buf[header_len - 4..header_len];
+            self.write_buf[header_len..]
+                .iter()
+                .zip(payload)
+                .enumerate()
+                .all(|(i, (wire, plain))| *wire ^ mask[i % 4] == *plain)
+        } else {
+            self.write_buf[header_len..] == *payload
+        }
+    }
+
+    fn complete_active_frame(&mut self, binary_payload: Option<&[u8]>) {
+        let opcode = self.write_opcode;
+        let control_payload = if opcode.is_control() {
+            self.control_reply
+                .as_ref()
+                .filter(|(queued, _)| *queued == opcode)
+                .map(|(_, body)| body.clone())
+        } else {
+            None
+        };
         self.write_active = false;
         self.write_pos = 0;
         self.write_deadline = None;
-        self.last_wire_write = Instant::now();
+        let now = self.v4_clock.now();
+        self.last_wire_write = now;
+        if opcode == OpCode::Close {
+            self.close_sent = true;
+            self.close_received = true;
+            self.control_queue.clear();
+            self.receive_turn = None;
+        }
+        if opcode.is_control() {
+            self.control_reply = None;
+        }
         #[cfg(any(test, feature = "record-diagnostics"))]
-        if opcode == OpCode::Binary {
+        if opcode == OpCode::Binary
+            && let Some(payload) = binary_payload
+        {
             crate::record_diagnostics::observe(
                 crate::record_diagnostics::Layer::WebSocket,
                 payload,
             );
         }
+        if opcode == OpCode::Ping
+            && let (Some(heartbeat), Some(payload)) =
+                (self.v4_heartbeat.as_mut(), control_payload.as_deref())
+            && let Ok(sequence) = <[u8; 8]>::try_from(payload)
+        {
+            heartbeat.on_ping_flushed(now, u64::from_be_bytes(sequence));
+        }
+    }
+
+    fn send_frame(&mut self, opcode: OpCode, payload: &[u8]) -> Result<(), WsError> {
+        if !self.write_active {
+            self.begin_frame(opcode, payload)?;
+        } else if !self.active_frame_matches(opcode, payload) {
+            return Err(WsError::Poisoned);
+        }
+        self.pump_wire_frame()?;
+        self.complete_active_frame((opcode == OpCode::Binary).then_some(payload));
+        Ok(())
+    }
+
+    fn pump_active_frame(&mut self) -> Result<(), WsError> {
+        self.pump_wire_frame()?;
+        self.complete_active_frame(None);
         Ok(())
     }
 
@@ -489,50 +565,104 @@ impl<T: Read + Write> WsStream<T> {
         Ok(())
     }
 
+    fn can_queue_control(&self) -> bool {
+        match self.control_reply {
+            Some(_) => self.control_queue.len() < MAX_QUEUED_CONTROL_FRAMES,
+            None => self.control_queue.is_empty(),
+        }
+    }
+
+    /// Queue one control reply without replacing a different frame that is
+    /// already partially on the wire. A higher-priority Close discards only
+    /// unsent replies; it never rewrites the active frame's bytes.
+    fn queue_control(&mut self, opcode: OpCode, payload: Vec<u8>) -> Result<(), WsError> {
+        if self.close_sent || self.close_received {
+            return Ok(());
+        }
+        if opcode == OpCode::Close {
+            self.control_queue.clear();
+            if self.write_active && self.write_opcode != OpCode::Binary {
+                self.control_queue.push_front((opcode, payload));
+            } else {
+                self.control_reply = Some((opcode, payload));
+            }
+            return Ok(());
+        }
+        if self.control_reply.is_none() && self.control_queue.is_empty() {
+            self.control_reply = Some((opcode, payload));
+            return Ok(());
+        }
+        if !self.can_queue_control() {
+            return Err(WsError::ControlFlood);
+        }
+        self.control_queue.push_back((opcode, payload));
+        Ok(())
+    }
+
+    fn control_close_pending(&self) -> bool {
+        self.control_reply
+            .as_ref()
+            .is_some_and(|(opcode, _)| *opcode == OpCode::Close)
+            || self
+                .control_queue
+                .iter()
+                .any(|(opcode, _)| *opcode == OpCode::Close)
+    }
+
+    /// Finish the active control frame, then drain queued control replies until
+    /// the transport would block. A partially written Binary frame is never
+    /// replaced: controls wait for it to finish or for its writer to retry.
+    fn finish_control(&mut self) -> Result<(), WsError> {
+        loop {
+            if self.write_active {
+                if self.write_opcode == OpCode::Binary {
+                    return Ok(());
+                }
+                self.pump_active_frame()?;
+                continue;
+            }
+            if self.control_reply.is_none() {
+                let Some(next) = self.control_queue.pop_front() else {
+                    return Ok(());
+                };
+                self.control_reply = Some(next);
+                continue;
+            }
+            let Some((opcode, body)) = self.control_reply.clone() else {
+                return Ok(());
+            };
+            self.send_frame(opcode, &body)?;
+            // A partial write returns `WouldBlock` above and keeps both the
+            // active frame and its matching `control_reply` for the next call.
+        }
+    }
+
     /// Read frames until a payload byte is available. Control frames are fully
-    /// handled here; `Ok(None)` means the peer closed the connection.
+    /// handled here; `Ok(false)` means the peer closed the connection.
     ///
     /// One absolute deadline covers the whole call, and a frame budget bounds
     /// both control floods and empty binary frames. An empty data frame makes no
     /// progress, so it must not restart the deadline or loop forever.
-    fn finish_control(&mut self) -> Result<(), WsError> {
-        if self.write_active && self.write_opcode != OpCode::Binary {
-            let Some((opcode, body)) = self.control_reply.clone() else {
-                return Err(WsError::Poisoned);
-            };
-            self.send_frame(opcode, &body)?;
-            self.control_reply = None;
-            if opcode == OpCode::Close {
-                self.close_sent = true;
-                self.close_received = true;
-            }
-        }
-        Ok(())
-    }
-
     fn next_data_payload(&mut self) -> Result<bool, WsError> {
         self.receive_turn
             .get_or_insert_with(|| ReceiveTurn::new(self.limits.message_deadline));
         let mut payload = std::mem::take(&mut self.pending);
         loop {
-            self.finish_control()?;
+            // Output backpressure must not stop inbound reads: a Pong that
+            // clears a heartbeat probe may still arrive while our reply or Ping
+            // queue cannot be written yet. Keep reading, but never read past a
+            // pending Close handshake. The bounded control queue still applies.
+            match self.finish_control() {
+                Ok(()) => {}
+                Err(WsError::Io(io::ErrorKind::WouldBlock)) => {}
+                Err(error) => return Err(error),
+            }
             if self.close_received {
                 self.receive_turn = None;
                 return Ok(false);
             }
-            if let Some((opcode, body)) = &self.control_reply {
-                if self.write_active && self.write_opcode == OpCode::Binary {
-                    return Err(WsError::Io(io::ErrorKind::WouldBlock));
-                }
-                let (opcode, body) = (*opcode, body.clone());
-                self.send_frame(opcode, &body)?;
-                self.control_reply = None;
-                if opcode == OpCode::Close {
-                    self.close_sent = true;
-                    self.close_received = true;
-                    self.receive_turn = None;
-                    return Ok(false);
-                }
+            if self.control_close_pending() {
+                return Err(WsError::Io(io::ErrorKind::WouldBlock));
             }
             let turn = self.receive_turn.as_mut().expect("receive turn installed");
             if turn.incoming.is_none() {
@@ -566,7 +696,22 @@ impl<T: Read + Write> WsStream<T> {
                     }
                     match frame.opcode {
                         OpCode::Ping => {
-                            self.control_reply = Some((OpCode::Pong, frame.payload().to_vec()));
+                            self.queue_control(OpCode::Pong, frame.payload().to_vec())?;
+                        }
+                        OpCode::Pong => {
+                            if let (Some(heartbeat), Ok(sequence)) =
+                                (&mut self.v4_heartbeat, <[u8; 8]>::try_from(frame.payload()))
+                            {
+                                // Wrong and unsolicited Pongs are ignored. A
+                                // matching Pong that arrives at or after the
+                                // fixed deadline is a terminal timeout.
+                                let now = heartbeat.now();
+                                if let Err(error) =
+                                    heartbeat.on_pong(now, u64::from_be_bytes(sequence))
+                                {
+                                    return Err(error.into());
+                                }
+                            }
                         }
                         OpCode::Close => {
                             if !close_payload_valid(frame.payload()) {
@@ -582,7 +727,7 @@ impl<T: Read + Write> WsStream<T> {
                             } else {
                                 Vec::new()
                             };
-                            self.control_reply = Some((OpCode::Close, echo));
+                            self.queue_control(OpCode::Close, echo)?;
                         }
                         _ => {}
                     }
@@ -615,54 +760,68 @@ impl<T: crate::stream::Duplex> WsStream<T> {
         Ok(self.progress_enabled)
     }
     pub(crate) fn transport_output_pending(&self) -> bool {
-        self.write_active || self.control_reply.is_some() || self.io.has_pending_output()
+        self.write_active
+            || self.control_reply.is_some()
+            || !self.control_queue.is_empty()
+            || self.io.has_pending_output()
     }
     pub(crate) fn wait_transport_progress(&self, timeout: Duration, write: bool) -> io::Result<()> {
-        self.io.wait_progress(timeout, write)
+        let timeout = if self.progress_enabled {
+            self.v4_heartbeat
+                .as_ref()
+                .map_or(timeout, |heartbeat| heartbeat.v4_wait_timeout(timeout))
+        } else {
+            timeout
+        };
+        self.io
+            .wait_progress(timeout, write || self.transport_output_pending())
     }
     pub(crate) fn progress_transport_io(&mut self) -> io::Result<crate::stream::ProgressIo> {
         if self.failed {
-            return Err(poisoned());
+            return Err(self.terminal_io());
         }
         let mut result = self.io.progress_io()?;
-        // One bounded control slot, sharing the existing frame encoder/cursor.
-        // Never overwrite a partially acknowledged data frame or queue behind
-        // backpressure. No keepalive thread ever writes to this socket.
-        if self.progress_enabled
+        let before_pos = self.write_pos;
+        let before_wire = self.last_wire_write;
+        // The v4 schedule is owned by the connection and is independent of
+        // traffic and Pong. It never runs a timer thread; this call is the
+        // nonblocking progress point.
+        if let Err(error) = self.poll_v4_heartbeat() {
+            return Err(self.mark_terminal(error));
+        }
+        // Legacy idle keepalive, retained only when no explicit v4 mode was
+        // selected. One bounded control slot shares the frame encoder/cursor.
+        if self.v4_heartbeat.is_none()
+            && self.progress_enabled
             && !self.close_sent
             && !self.close_received
             && !self.write_active
             && self.control_reply.is_none()
+            && self.control_queue.is_empty()
             && !self.io.has_pending_output()
             && self.last_wire_write.elapsed() >= Duration::from_secs(self.keepalive.seconds())
+            && let Err(error) = self.queue_control(OpCode::Ping, Vec::new())
         {
-            self.control_reply = Some((OpCode::Ping, Vec::new()));
+            return Err(self.mark_terminal(error));
         }
-        let before = self.write_pos;
-        let operation = if self.write_active && self.write_opcode == OpCode::Binary {
-            self.pump_wire_frame()
-        } else if let Some((opcode, body)) = &self.control_reply {
-            let (opcode, body) = (*opcode, body.clone());
-            self.send_frame(opcode, &body).map(|()| {
-                self.control_reply = None;
-                if opcode == OpCode::Close {
-                    self.close_sent = true;
-                    self.close_received = true;
-                    self.receive_turn = None;
-                }
-            })
-        } else {
-            Ok(())
-        };
-        match operation {
+        // Resume a partially acknowledged data frame before controls. The
+        // original encoded bytes and mask stay in `write_buf`; no control reply
+        // can replace them.
+        if self.write_active
+            && self.write_opcode == OpCode::Binary
+            && let Err(error) = self.pump_active_frame()
+            && error != WsError::Io(io::ErrorKind::WouldBlock)
+        {
+            return Err(self.mark_terminal(error));
+        }
+        match self.finish_control() {
             Ok(()) => {}
             Err(WsError::Io(io::ErrorKind::WouldBlock)) => {}
             Err(error) => {
-                self.failed = true;
-                return Err(io::Error::new(io::ErrorKind::InvalidData, error));
+                return Err(self.mark_terminal(error));
             }
         }
-        result.advanced |= self.write_pos != before;
+        result.advanced |= self.write_pos != before_pos || self.last_wire_write != before_wire;
         Ok(result)
     }
 
@@ -693,17 +852,31 @@ impl<T: crate::stream::Duplex> WsStream<T> {
     }
 }
 
-fn poisoned() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, WsError::Poisoned)
+impl<T: Read + Write> WsStream<T> {
+    fn mark_terminal(&mut self, error: WsError) -> io::Error {
+        self.failed = true;
+        self.terminal_error = Some(error);
+        io::Error::new(io::ErrorKind::InvalidData, error)
+    }
+
+    fn terminal_io(&self) -> io::Error {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            self.terminal_error.unwrap_or(WsError::Poisoned),
+        )
+    }
 }
 
 impl<T: Read + Write> Read for WsStream<T> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if self.failed {
-            return Err(poisoned());
+            return Err(self.terminal_io());
         }
         if out.is_empty() {
             return Ok(0);
+        }
+        if let Err(error) = self.poll_v4_heartbeat() {
+            return Err(self.mark_terminal(error));
         }
         loop {
             if self.pending_pos < self.pending_len {
@@ -753,7 +926,7 @@ impl<T: Read + Write> Read for WsStream<T> {
                     self.read_buf.clear();
                     self.read_pos = 0;
                     self.read_len = 0;
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, error));
+                    return Err(self.mark_terminal(error));
                 }
             }
         }
@@ -763,7 +936,7 @@ impl<T: Read + Write> Read for WsStream<T> {
 impl<T: Read + Write> Write for WsStream<T> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if self.failed {
-            return Err(poisoned());
+            return Err(self.terminal_io());
         }
         if buf.is_empty() {
             return Ok(0);
@@ -774,17 +947,19 @@ impl<T: Read + Write> Write for WsStream<T> {
                 "websocket already closed",
             ));
         }
+        if let Err(error) = self.poll_v4_heartbeat() {
+            return Err(self.mark_terminal(error));
+        }
         if let Err(error) = self.finish_control() {
             if error == WsError::Io(io::ErrorKind::WouldBlock) {
                 return Err(io::ErrorKind::WouldBlock.into());
             }
-            self.failed = true;
-            return Err(io::Error::new(io::ErrorKind::InvalidData, error));
+            return Err(self.mark_terminal(error));
         }
         if self.close_sent {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
-        if self.control_reply.is_some()
+        if (self.control_reply.is_some() || !self.control_queue.is_empty())
             && !(self.write_active && self.write_opcode == OpCode::Binary)
         {
             return Err(io::ErrorKind::WouldBlock.into());
@@ -794,8 +969,7 @@ impl<T: Read + Write> Write for WsStream<T> {
             if error == WsError::Io(io::ErrorKind::WouldBlock) {
                 return Err(io::ErrorKind::WouldBlock.into());
             }
-            self.failed = true;
-            return Err(io::Error::new(io::ErrorKind::InvalidData, error));
+            return Err(self.mark_terminal(error));
         }
         Ok(take)
     }

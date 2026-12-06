@@ -1107,7 +1107,7 @@ fi
 # Start Core daemon inside CORE_NS (creates real /dev/net/tun `btun0`).
 mono_ms CORE_LAUNCH_MS || CORE_LAUNCH_MS=''
 run_node "$CORE_NS" "$BIN" daemon serve \
-  --transport "$TRANSPORT" --ws-path "${BOREAS_TEST_WS_PATH:-/tunnel}" --ws-keepalive-seconds "${BOREAS_TEST_WS_KEEPALIVE_SECONDS:-125}" \
+  --transport "$TRANSPORT" --ws-path "${BOREAS_TEST_WS_PATH:-/tunnel}" \
   --config "$WORK/core.toml" \
   --material-dir "$CORE_MAT" \
   --status-state-file "$CORE_STATE/status.state" \
@@ -1170,7 +1170,7 @@ fi
 # Start Edge daemon inside EDGE_NS (creates real /dev/net/tun `btun0` and dials 192.0.2.1:8443).
 mono_ms EDGE_LAUNCH_MS || EDGE_LAUNCH_MS=''
 run_node "$EDGE_NS" "$BIN" daemon connect \
-  --transport "$TRANSPORT" --ws-path "${BOREAS_TEST_EDGE_WS_PATH:-${BOREAS_TEST_WS_PATH:-/tunnel}}" --ws-keepalive-seconds "${BOREAS_TEST_WS_KEEPALIVE_SECONDS:-125}" \
+  --transport "$TRANSPORT" --ws-path "${BOREAS_TEST_EDGE_WS_PATH:-${BOREAS_TEST_WS_PATH:-/tunnel}}" \
   --config "$WORK/edge.toml" \
   --material-dir "$EDGE_MAT" \
   --status-state-file "$EDGE_STATE/status.state" \

@@ -361,15 +361,26 @@ pub struct Config {
     pub role: Role,
     /// Derived state directory component; non-network semantics.
     pub instance: String,
-    /// Effective WebSocket keepalive policy for every local WSS stream.
+    /// Effective ping interval for this document's local WSS policy.
     ///
-    /// `Some` means this document has (or, for Core, can open) WSS streams, so
-    /// the interval applies to all of them, including Core outbound sessions.
-    /// `None` is reserved for a Direct-only Edge: it has no local WSS stream,
-    /// and an explicitly supplied setting is refused instead of being kept as
-    /// an inert value. A Core document is always `Some`, because its outbound
-    /// WSS paths use the policy even when both listeners are Direct.
-    pub ws_keepalive: Option<WsKeepaliveInterval>,
+    /// A WSS Edge uses it for its own WSS stream. A Core uses it for Core–Core
+    /// WSS links only; an incoming Edge WSS peer is answered but never adopts
+    /// the Core's initiating interval. `None` means the document does not select
+    /// WSS (a Direct Edge): an explicitly supplied `wss-ping-interval-seconds`
+    /// is refused instead of being kept as an inert value. A Core document is
+    /// always `Some`, because Core–Core WSS links may exist even when both
+    /// listeners are Direct.
+    pub wss_ping_interval: Option<WsKeepaliveInterval>,
+    /// Effective ping interval for this document's local Direct policy.
+    ///
+    /// A Direct Edge uses it for its own Direct stream. A Core uses it for
+    /// Direct links. `None` means the document does not select Direct (a WSS
+    /// Edge): an explicitly supplied `direct-ping-interval-seconds` is refused.
+    /// A Core document is always `Some`, because Direct links may exist even
+    /// when both listeners are WSS. The value is independent of
+    /// [`Config::wss_ping_interval`]; both default to `WsKeepaliveInterval`'s
+    /// default (120 seconds).
+    pub direct_ping_interval: Option<WsKeepaliveInterval>,
     pub trust: Trust,
     pub routing: Routing,
     pub body: Body,

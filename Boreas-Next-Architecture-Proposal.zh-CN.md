@@ -28,7 +28,7 @@
 16. **一键入网和手工配置同等重要**：链接只自动化部署，不能成为 Edge 配置复杂化的借口；手工 Edge 的目标复杂度是可略高于 WireGuard，但不应达到 OpenVPN 多配置文件/多证书细节的部署负担。
 17. **Edge 就是一个配置文件加一个程序启动**：默认 `boreas <config>` 即完成加载、认证、接入、地址处理、TUN 与路由配置和运行；不要求第二份配置、外部凭据文件、材料目录、预配 TUN 或路由脚本。
 18. **配置内有 endpoint、私有凭据与公共信任信息**：动态地址省略 address，静态地址只增加一行；凭据可由安装器生成后写入同一配置文件，普通用户不接触内部对象。
-19. **Direct 与 WSS 对 Edge 完全同构**：使用默认传输参数时只改一行 endpoint；两者均支持认证、多路复用、静态/DHCP、一次性邀请、Core–Core、撤销与自动路由。可选 WSS 保活设置只改变外层传输。
+19. **Direct 与 WSS 对 Edge 完全同构**：使用默认传输参数时只改一行 endpoint；两者均支持认证、多路复用、静态/DHCP、一次性邀请、Core–Core、撤销与自动路由。保活间隔可按传输独立设置。
 20. **Core 也只有一个逻辑配置**：默认一个自包含 `core.toml`，执行 `boreas <config>`；不要求手工拼装材料目录、多个证书文件、systemd 网络脚本和多个状态配置。
 21. **目录只是同一配置的可选拆分视图**：可将 Core 配置按职责拆到一个目录的多个 TOML 中，启动时按确定规则合并为一个文档；不是多套独立配置，也不改变单文件与目录部署的语义。
 
@@ -199,7 +199,7 @@ TCP connect
 
 WSS 的 HTTP 请求与 TLS 证书只解决外层传输和站点身份；Boreas 身份、NetworkRoot、当前接入授权和业务权限仍独立验证，与客户端使用静态地址还是 DHCP 无关。[INFERRED]
 
-本机配置可设顶层 `ws-keepalive-seconds`（整数 `1..=86400`，缺省 `125`）。它是本机 WSS 空闲发送 WebSocket Ping 的间隔；Core 的 WSS 入站和出站均使用本机值，WSS Edge 可独立设置。它不是 Pong 响应超时或租约续期参数，对 Direct、Boreas 会话认证及授权有效期不产生影响。
+本机可分别设置顶层 `wss-ping-interval-seconds` 与 `direct-ping-interval-seconds`，均为整数 `1..=86400`，缺省 `120`。WSS 使用 WebSocket 控制帧；Direct 使用已认证加密通道内的 Boreas `PING`/`PONG`，不是 TCP keepalive。Core 仅向其他 Core 主动发 Ping，Edge 只向当前 Core 主动发 Ping，Core 对 Edge 仅应答。两端不交换间隔。Ping 写出并刷新后最多等 30 秒匹配 Pong，不能以没收到对端主动 Ping 认定掉线。保活不修改会话授权和地址租约期限。
 
 入网前客户端尚无长期凭据，但仍须先验证目标 Core，且只能使用受限入网能力。凭据签发交付后，用新会话做完整认证；已建立的匿名公共会话和入网会话都不能原地升级。基线 BWG3 要求双方事先能按 SPKI 哈希解析彼此公钥，不提供这两种受限会话；新版须单独设计并验证此边界，不回退到明文或未验证的对端。[KNOWN/INFERRED]
 
@@ -953,7 +953,7 @@ policy = "<signed-public-network-policy>"
 
 只将 `[credential].private` 换成共享组凭据，其余不变。默认动态地址；如明确配置静态地址，多个并发实例不能使用同一地址。[INFERRED]
 
-#### 13.2.5 传输选择与可选 WSS 保活
+#### 13.2.5 传输选择与可选保活
 
 ```toml
 # Direct
@@ -963,7 +963,7 @@ endpoint = "direct://203.0.113.10:7443"
 endpoint = "wss://core.example.com/<random-path>"
 ```
 
-缺省不写保活项时，仅改 `endpoint` 即可切换。若代理的空闲超时比 125 秒短，可在 WSS 配置第一个表之前加 `ws-keepalive-seconds = 30`（按代理的实际超时选择）；切换成 Direct 时去掉该 WSS 专用字段。两种传输的手工部署、邀请生成、静态/DHCP 和接入授权语义一致；WSS 的路径和保活不得引入身份认证分叉。[INFERRED]
+缺省不写保活项时，仅改 `endpoint` 即可切换。WSS 经代理时可设 `wss-ping-interval-seconds = 30`（按代理实际空闲超时选择）；Direct 可独立使用 `direct-ping-interval-seconds`。Edge 只接受当前传输的对应字段，Core 可同时设置两项。两种传输的手工部署、邀请生成、静态/DHCP 和接入授权语义一致。[INFERRED]
 
 ### 13.3 手工配置与邀请链接完全同构
 
@@ -1185,7 +1185,7 @@ endpoint = "wss://core.example.com/<random-path>"
 - 静态 Edge 与动态 Edge 的配置差异只有一行 address。
 - 共享组手工配置同样简洁，并发实例获得独立地址。
 - Direct 和 WSS 分别用手工配置完整验证动态、静态、共享组和一键邀请，不只验证握手。
-- 两种传输使用默认配置时切换只需改 endpoint，其余 TOML 逐字节相同；显式 WSS 保活参数不进入 Direct Edge 配置。
+- 两种传输使用默认配置时切换只需改 endpoint，其余输入 TOML 逐字节相同；显式保活参数必须匹配 Edge 的传输。
 - 一键链接生成的配置与手工配置归一，无内部 listener、材料清单或路由脚本泄漏。
 - 手工配置可以离线审核、版本管理、备份和恢复，不依赖邀请仍有效。
 - 普通用户不需要配置 OpenVPN 式多个证书/密钥/脚本字段。
@@ -1212,7 +1212,8 @@ endpoint = "wss://core.example.com/<random-path>"
 - 邀请 fragment 不进入普通 HTTP 请求路径和访问日志。
 - CDN 缓存不缓存私有响应。
 - WSS 失败不自动降级到未授权 Direct。
-- WSS 接入后静置，验证缺省 `125` 秒与显式短间隔分别触发 Ping、自动应答 Pong，随后仍可双向通流；保活不延长 Attachment 或租约。
+- Direct 与 WSS 均验证：Edge 按自己间隔发 Ping，Core 只回 Pong；Core–Core 两端以不同间隔独立发 Ping，业务流量不会重置周期，也不因对端的较长间隔误断。WSS 不叠加第二套 Boreas 心跳。
+- 验证缺省 `120` 秒、短间隔、缺失或不匹配 Pong、断开后重建定时器和保活后双向通流；保活不延长 Attachment 或租约。
 
 ## 17. 主要风险与有意取舍
 

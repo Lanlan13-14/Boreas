@@ -66,13 +66,13 @@
 //! (`AdmissionPending`, `NoPendingAdmission`, `AdmissionMismatch`,
 //! `AdmissionClassMismatch`) and local-only ledger refusals do not.
 //! [`DriverError`] never echoes peer bytes, identifiers, field values, or
-//! capabilities. `STREAM_WINDOW`, `CONN_WINDOW`, `PING`, and `PONG` are
+//! capabilities. `STREAM_WINDOW` and `CONN_WINDOW` are
 //! structurally valid but outside this driver's seam: they are rejected as
-//! [`DriverError::UnsupportedFrame`] rather than guessed. `PING`/`PONG` stay
-//! refused because this driver keeps no ping ledger, and exposing a `PONG`
-//! without echo correlation would invite a premature acknowledgement. Rate
-//! limits, timers, retries, local frame encoding, and outbound queues remain
-//! with the caller.
+//! [`DriverError::UnsupportedFrame`] rather than guessed. `PING`/`PONG` are
+//! typed connection-level candidates, not acknowledgements. Only the Direct
+//! heartbeat owner consumes them, correlates an echo, and schedules a reply;
+//! WSS keepalive uses WebSocket control frames instead. Rate limits, timers,
+//! retries, local frame encoding, and outbound queues remain with the caller.
 
 #![forbid(unsafe_code)]
 
@@ -80,7 +80,7 @@ use std::{error::Error, fmt};
 
 use boreas_proto::next::{
     Decoder, Frame, FrameError, FrameKind,
-    fixed::{FixedError, GoAway, StreamRst},
+    fixed::{FixedError, GoAway, Ping, Pong, StreamRst},
     lane_credit::{ConnCredit, ConnCreditError},
     open::{OpenError, StreamOpen},
 };
@@ -235,6 +235,10 @@ pub enum DriverEvent {
     /// it to its own sender ledger and decides whether it is stale, repeated, or
     /// beyond the bytes this side sent.
     ConnCredit(ConnCredit),
+    /// Peer Direct heartbeat probe; an authenticated heartbeat owner may echo it.
+    Ping(Ping),
+    /// Candidate Direct heartbeat echo; not proof of a locally outstanding probe.
+    Pong(Pong),
     /// The peer declared a GOAWAY watermark and code.
     GoAway {
         /// Raw parsed fixed payload, including retry and drain hints.
@@ -712,6 +716,12 @@ impl MuxDriver {
                 let credit = ConnCredit::parse(&payload).map_err(DriverError::Credit)?;
                 Ok(DriverEvent::ConnCredit(credit))
             }
+            FrameKind::Ping => Ping::parse(&payload)
+                .map(DriverEvent::Ping)
+                .map_err(DriverError::Fixed),
+            FrameKind::Pong => Pong::parse(&payload)
+                .map(DriverEvent::Pong)
+                .map_err(DriverError::Fixed),
             FrameKind::Hello | FrameKind::HelloAck | FrameKind::Auth | FrameKind::AuthResult => {
                 self.stats.wrong_frames = self.stats.wrong_frames.saturating_add(1);
                 Err(DriverError::WrongPhase)
@@ -719,7 +729,7 @@ impl MuxDriver {
             // `CONN_WINDOW` is deliberately still refused here: it is a u32
             // increment, not a lane release watermark, and this driver does not
             // integrate window accounting.
-            FrameKind::StreamWindow | FrameKind::ConnWindow | FrameKind::Ping | FrameKind::Pong => {
+            FrameKind::StreamWindow | FrameKind::ConnWindow => {
                 self.stats.unsupported_frames = self.stats.unsupported_frames.saturating_add(1);
                 Err(DriverError::UnsupportedFrame)
             }
