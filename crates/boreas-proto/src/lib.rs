@@ -10,6 +10,7 @@ pub mod messages;
 pub mod network_policy;
 pub mod next;
 pub mod next_revocation;
+pub mod next_reconcile;
 pub mod node_control;
 pub mod node_directory;
 pub mod objects;

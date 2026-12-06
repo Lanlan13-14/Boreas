@@ -1,0 +1,545 @@
+//! Startup coordinator for the formal RevocationLog. No transport or admission
+//! gate is installed here: the caller must serialize this owner with every
+//! admission, fencing and log mutation, and close the gate on any I/O error.
+//! Membership/policy and signer status must be current and rollback resistant.
+//! Historical import is deliberately unavailable without independently anchored
+//! historical inclusion proofs. A signed remote statement is not such a proof.
+use crate::{
+    Authority, VerifiedNetworkContext,
+    next_revocation_ack_check::CheckedAckSignatures,
+    next_revocation_event::VerifiedEvent,
+    next_revocation_log::{AckSigner, Fence, Receive, RevocationLog},
+    next_revoke_index::{IssuerCore, IssuerKeyId, NamespaceKey, NetworkId},
+    node_directory::{CorePeer, VerifiedMembership},
+    root_authorization::VerifiedIssuerAuthorization,
+};
+use boreas_proto::next_reconcile::{self as wire, Namespace, Request, RequestEntry, Response};
+use openssl::{
+    pkey::{KeyType, PKey},
+    rand::rand_bytes,
+    sha::sha256,
+    sign::Verifier,
+};
+use std::{collections::BTreeMap, io, path::Path, time::Instant};
+
+fn bad() -> io::Error {
+    io::Error::other("reconciliation unsafe, incomplete or unauthenticated")
+}
+fn ns(n: NamespaceKey) -> Namespace {
+    Namespace {
+        net: n.net_id().0,
+        core: n.issuer_core().0,
+        key: n.issuer_key_id().0,
+        generation: n.issuer_generation(),
+        epoch: n.issuer_authorization_epoch(),
+    }
+}
+fn key(n: Namespace) -> NamespaceKey {
+    NamespaceKey::new(
+        NetworkId(n.net),
+        IssuerCore(n.core),
+        IssuerKeyId(n.key),
+        n.generation,
+        n.epoch,
+    )
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum State {
+    Reconciling,
+    Ready,
+    ReadySingleCore,
+    Frozen,
+}
+/// Integration must consult rollback-resistant current authorization and
+/// revocation state, not just the signed grant's validity interval. Return the
+/// exact currently active grant; failures leave reconciliation closed.
+pub trait CurrentPeerGrant {
+    fn current(&self, core: u8, utc: u64) -> io::Result<VerifiedIssuerAuthorization>;
+}
+struct PeerRound {
+    request: Request,
+    response: Option<Response>,
+    grant_until: u64,
+    grant_hash: [u8; 32],
+}
+fn grant_hash(grant: &VerifiedIssuerAuthorization) -> [u8; 32] {
+    let r = grant.issuer_record();
+    let mut b = b"BOREAS-NEXT-RECONCILE-GRANT\0".to_vec();
+    b.extend_from_slice(&grant.net_id());
+    b.extend_from_slice(&grant.root_fingerprint());
+    b.extend_from_slice(&grant.validity().0.to_be_bytes());
+    b.extend_from_slice(&grant.validity().1.to_be_bytes());
+    b.extend_from_slice(&(r.issuer_key_id.len() as u32).to_be_bytes());
+    b.extend_from_slice(&r.issuer_key_id);
+    b.extend_from_slice(&r.issuer_generation.to_be_bytes());
+    b.extend_from_slice(&(r.ed25519_public_key_der.len() as u32).to_be_bytes());
+    b.extend_from_slice(&r.ed25519_public_key_der);
+    b.extend_from_slice(&(r.mldsa_public_key_der.len() as u32).to_be_bytes());
+    b.extend_from_slice(&r.mldsa_public_key_der);
+    sha256(&b)
+}
+/// Owns the replayed ledger. No public constructor accepts a precomputed READY.
+/// Local `identity_hash` must come from independently authenticated, current
+/// local identity; the directory itself must be latest (anti-rollback checked).
+pub struct Coordinator {
+    log: RevocationLog,
+    membership: VerifiedMembership,
+    policy: VerifiedNetworkContext,
+    local: u8,
+    rounds: BTreeMap<u8, PeerRound>,
+    frozen: bool,
+}
+impl Coordinator {
+    #[allow(clippy::too_many_arguments)]
+    pub fn open<F, V, C>(
+        path: &Path,
+        owner: u32,
+        local: u8,
+        generation: u64,
+        identity_hash: [u8; 32],
+        binding: &[u8],
+        membership: VerifiedMembership,
+        policy: VerifiedNetworkContext,
+        now: u64,
+        fence: &mut F,
+        verify: V,
+        check_ack: C,
+    ) -> io::Result<Self>
+    where
+        F: Fence,
+        V: FnMut(&[u8], u64) -> io::Result<VerifiedEvent>,
+        C: FnMut(&[u8], [u8; 32]) -> io::Result<CheckedAckSignatures>,
+    {
+        membership.check_current(&policy, now).map_err(|_| bad())?;
+        if !membership.permits(local, generation, identity_hash) {
+            return Err(bad());
+        }
+        // `open` re-verifies every commit and installs the fence before returning.
+        let log = RevocationLog::open(
+            path,
+            owner,
+            policy.net_id(),
+            local,
+            generation,
+            binding,
+            fence,
+            verify,
+            check_ack,
+        )?;
+        Ok(Self {
+            log,
+            membership,
+            policy,
+            local,
+            rounds: BTreeMap::new(),
+            frozen: false,
+        })
+    }
+    pub fn state(&self) -> State {
+        if self.frozen {
+            State::Frozen
+        } else {
+            State::Reconciling
+        }
+    }
+    pub fn freeze(&mut self) {
+        self.frozen = true;
+        self.rounds.clear();
+    }
+    fn live(&self, now: u64) -> io::Result<()> {
+        if self.frozen || self.log.reconciliation_conflict() {
+            return Err(bad());
+        }
+        self.membership
+            .check_current(&self.policy, now)
+            .map_err(|_| bad())
+    }
+    /// Start a fresh challenge for one signed member. The nonce is generated by
+    /// OpenSSL, never selected by the remote or reused from persisted responses.
+    pub fn begin(&mut self, peer: u8, now: u64) -> io::Result<Vec<u8>> {
+        self.live(now)?;
+        let member = self
+            .membership
+            .body()
+            .members
+            .iter()
+            .find(|m| m.core == peer && peer != self.local)
+            .ok_or_else(bad)?;
+        let mut nonce = [0; 32];
+        rand_bytes(&mut nonce).map_err(|_| bad())?;
+        let mut entries = Vec::new();
+        for n in self.log.reconciliation_namespaces()? {
+            entries.push(RequestEntry {
+                namespace: ns(n),
+                high: self.log.reconciliation_high(n)?,
+            });
+        }
+        let request = Request {
+            net: self.policy.net_id(),
+            membership: self.membership.hash(),
+            peer,
+            generation: member.identity_generation,
+            nonce,
+            entries,
+        };
+        let bytes = request.encode().map_err(|_| bad())?;
+        self.rounds.insert(peer, PeerRound {
+            request,
+            response: None,
+            grant_until: 0,
+            grant_hash: [0; 32],
+        });
+        Ok(bytes)
+    }
+    /// Authenticated, root-delegated CoreOperational dual signatures are mandatory.
+    /// `peer` is the current directory/status proof, not a raw peer declaration;
+    /// the integrator must bind this round to its actual authenticated channel.
+    /// `grants` must independently establish latest, non-revoked authorization.
+    pub fn accept(
+        &mut self,
+        raw: &[u8],
+        peer: &CorePeer<'_>,
+        grants: &impl CurrentPeerGrant,
+        utc: u64,
+        mono: Instant,
+    ) -> io::Result<()> {
+        self.live(utc)?;
+        peer.check_current(utc, mono).map_err(|_| bad())?;
+        let id = peer.core_id();
+        let grant = grants.current(id, utc)?;
+        let member = self
+            .membership
+            .body()
+            .members
+            .iter()
+            .find(|m| m.core == id && id != self.local)
+            .ok_or_else(bad)?;
+        if peer.identity().object_id() != member.identity_hash
+            || peer.endpoints().body().identity_generation != member.identity_generation
+        {
+            return Err(bad());
+        }
+        let round = self.rounds.get(&id).ok_or_else(bad)?;
+        if round.response.is_some() {
+            return Err(bad());
+        }
+        let envelope = wire::SignedResponse::decode(raw).map_err(|_| bad())?;
+        let response = Response::decode(&envelope.tbs).map_err(|_| bad())?;
+        if response.peer != id
+            || response.generation != member.identity_generation
+            || response.request_hash != sha256(&round.request.encode().map_err(|_| bad())?)
+        {
+            return Err(bad());
+        }
+        let issuer = grant.issuer_record();
+        let (start, end) = grant.validity();
+        if grant.net_id() != self.policy.net_id()
+            || grant.root_fingerprint() != self.policy.root_key_fingerprint()
+            || issuer.authority != (Authority::CoreOperationalKey { core_id: id })
+            || issuer.scope != crate::management::IssuerScope::default()
+            || utc < start
+            || utc >= end
+        {
+            return Err(bad());
+        }
+        let msg = response.signing_input().map_err(|_| bad())?;
+        let ed = PKey::public_key_from_der(&issuer.ed25519_public_key_der).map_err(|_| bad())?;
+        let pq = PKey::public_key_from_der(&issuer.mldsa_public_key_der).map_err(|_| bad())?;
+        if !ed.is_a(KeyType::ED25519) || !pq.is_a(KeyType::ML_DSA_65) {
+            return Err(bad());
+        }
+        for (k, sig) in [(&ed, envelope.ed.as_slice()), (&pq, envelope.pq.as_slice())] {
+            let mut v = Verifier::new_without_digest(k).map_err(|_| bad())?;
+            if !v.verify_oneshot(sig, &msg).map_err(|_| bad())? {
+                return Err(bad());
+            }
+        }
+        for entry in &response.entries {
+            if entry.namespace.net != self.policy.net_id() {
+                return Err(bad());
+            }
+            let requested = round
+                .request
+                .entries
+                .binary_search_by_key(&entry.namespace, |e| e.namespace)
+                .ok()
+                .map_or(0, |i| round.request.entries[i].high);
+            if entry.overlap != requested.min(entry.high) {
+                return Err(bad());
+            }
+            if self
+                .log
+                .reconciliation_checkpoint(key(entry.namespace), entry.overlap)?
+                != entry.overlap_checkpoint
+            {
+                self.freeze();
+                return Err(bad());
+            }
+        }
+        let round = self.rounds.get_mut(&id).ok_or_else(bad)?;
+        round.response = Some(response);
+        round.grant_until = end;
+        round.grant_hash = grant_hash(&grant);
+        Ok(())
+    }
+    /// Import one next missing current-authorized event explicitly referenced by a
+    /// signed peer summary. Historical/retired key events cannot enter here.
+    /// The event verifier and ACK checker must consult current authenticated status.
+    /// receive() persists and fences before ACK; caller holds the shared gate.
+    pub fn import<F, A, C>(
+        &mut self,
+        peer: u8,
+        event: &VerifiedEvent,
+        now: u64,
+        fence: &mut F,
+        signer: &mut A,
+        check_ack: &mut C,
+    ) -> io::Result<Receive>
+    where
+        F: Fence,
+        A: AckSigner,
+        C: FnMut(&[u8], [u8; 32]) -> io::Result<CheckedAckSignatures>,
+    {
+        self.live(now)?;
+        let candidate = event.candidate();
+        let namespace = ns(candidate.namespace);
+        let round = self
+            .rounds
+            .get(&peer)
+            .and_then(|r| r.response.as_ref())
+            .ok_or_else(bad)?;
+        let target = round
+            .entries
+            .binary_search_by_key(&namespace, |e| e.namespace)
+            .ok()
+            .map(|i| round.entries[i].high)
+            .ok_or_else(bad)?;
+        let high = self.log.reconciliation_high(candidate.namespace)?;
+        if candidate.seq.raw() != high.checked_add(1).ok_or_else(bad)?
+            || candidate.seq.raw() > target
+        {
+            return Err(bad());
+        }
+        match self.log.receive(event, now, fence, signer, check_ack) {
+            Ok(Receive::Conflict) => {
+                self.freeze();
+                Ok(Receive::Conflict)
+            }
+            Ok(v) => Ok(v),
+            Err(e) => {
+                self.freeze();
+                Err(e)
+            }
+        }
+    }
+    /// Evaluate under the same gate immediately before each authorization. Caller
+    /// supplies a fresh CorePeer for every member and rechecks latest grant status.
+    /// Repeated observation alone does not produce a durable readiness token.
+    pub fn readiness(
+        &mut self,
+        utc: u64,
+        mono: Instant,
+        peers: &[CorePeer<'_>],
+        grants: &impl CurrentPeerGrant,
+    ) -> io::Result<State> {
+        self.live(utc)?;
+        if self.log.local_gap_or_conflict() {
+            return Err(bad());
+        }
+        let members = &self.membership.body().members;
+        if members.len() == 1 {
+            if !peers.is_empty() {
+                return Err(bad());
+            }
+            return Ok(State::ReadySingleCore);
+        }
+        if peers.len() != members.len() - 1 {
+            return Err(bad());
+        }
+        let mut seen = BTreeMap::new();
+        for peer in peers {
+            peer.check_current(utc, mono).map_err(|_| bad())?;
+            let id = peer.core_id();
+            let m = members
+                .iter()
+                .find(|m| m.core == id && id != self.local)
+                .ok_or_else(bad)?;
+            if peer.identity().object_id() != m.identity_hash
+                || peer.endpoints().body().identity_generation != m.identity_generation
+                || seen.insert(id, ()).is_some()
+            {
+                return Err(bad());
+            }
+            let round = self.rounds.get(&id).ok_or_else(bad)?;
+            let response = round.response.as_ref().ok_or_else(bad)?;
+            let current = grants.current(id, utc)?;
+            let record = current.issuer_record();
+            if utc >= round.grant_until
+                || utc < current.validity().0
+                || utc >= current.validity().1
+                || current.net_id() != self.policy.net_id()
+                || current.root_fingerprint() != self.policy.root_key_fingerprint()
+                || record.authority != (Authority::CoreOperationalKey { core_id: id })
+                || record.scope != crate::management::IssuerScope::default()
+                || grant_hash(&current) != round.grant_hash
+            {
+                return Err(bad());
+            }
+            for entry in &response.entries {
+                let n = key(entry.namespace);
+                if self.log.reconciliation_high(n)? < entry.high {
+                    return Err(bad());
+                }
+                if self.log.reconciliation_checkpoint(n, entry.high)? != entry.checkpoint {
+                    self.freeze();
+                    return Err(bad());
+                }
+            }
+        }
+        Ok(State::Ready)
+    }
+    /// Receive an independently verified current event while holding the shared
+    /// gate. Its durable commit changes what peers must reconcile; invalidate all
+    /// previous rounds before touching the log. Any failure freezes this owner.
+    pub fn receive<F, A, C>(
+        &mut self,
+        event: &VerifiedEvent,
+        now: u64,
+        fence: &mut F,
+        signer: &mut A,
+        check_ack: &mut C,
+    ) -> io::Result<Receive>
+    where
+        F: Fence,
+        A: AckSigner,
+        C: FnMut(&[u8], [u8; 32]) -> io::Result<CheckedAckSignatures>,
+    {
+        self.live(now)?;
+        self.rounds.clear();
+        match self.log.receive(event, now, fence, signer, check_ack) {
+            Ok(Receive::Conflict) => {
+                self.freeze();
+                Ok(Receive::Conflict)
+            }
+            Ok(result) => Ok(result),
+            Err(error) => {
+                self.freeze();
+                Err(error)
+            }
+        }
+    }
+    /// Re-fence and persist a missing ACK after a crash. ACKs do not change
+    /// namespace checkpoints; any failure still freezes the gate.
+    pub fn retry_ack<F, A, C>(
+        &mut self,
+        digest: [u8; 32],
+        now: u64,
+        fence: &mut F,
+        signer: &mut A,
+        check_ack: &mut C,
+    ) -> io::Result<Receive>
+    where
+        F: Fence,
+        A: AckSigner,
+        C: FnMut(&[u8], [u8; 32]) -> io::Result<CheckedAckSignatures>,
+    {
+        self.live(now)?;
+        match self.log.retry_ack(digest, fence, signer, check_ack) {
+            Ok(result) => Ok(result),
+            Err(error) => {
+                self.freeze();
+                Err(error)
+            }
+        }
+    }
+    /// Fetch only a single bounded durable envelope, not a claimed event.
+    pub fn event(&self, namespace: Namespace, seq: u64, now: u64) -> io::Result<Vec<u8>> {
+        self.live(now)?;
+        self.log.reconciliation_event(key(namespace), seq)
+    }
+    /// Invalidate all previous rounds before an external admission-affecting
+    /// authority, membership, log, or transport change. Owner must close gate.
+    pub fn invalidate(&mut self) {
+        self.rounds.clear();
+    }
+    /// Respond only from this owner's replayed, complete durable log. A caller
+    /// must authenticate the requester and sign the result with the local grant.
+    pub fn response_for(&self, request: &[u8], now: u64) -> io::Result<Response> {
+        self.live(now)?;
+        response_for(
+            &self.log,
+            request,
+            &self.membership,
+            &self.policy,
+            self.local,
+            now,
+        )
+    }
+    /// The session owner must invoke this before processing a newly received
+    /// revocation or any event that may advance a peer's advertised snapshot.
+    /// Closing the gate and beginning a fresh challenge are mandatory.
+    pub fn peer_changed(&mut self, peer: u8) {
+        self.rounds.remove(&peer);
+    }
+    /// A disconnect invalidates the peer's whole round, even after success.
+    pub fn disconnected(&mut self, peer: u8) {
+        self.rounds.remove(&peer);
+    }
+}
+/// Build a response from the actual locally replayed log. The caller must serve
+/// this only on an authenticated Core session, sign the returned exact TBS with
+/// its authorized dual CoreOperational keys, and serialize against log writes.
+pub fn response_for(
+    log: &RevocationLog,
+    request_bytes: &[u8],
+    membership: &VerifiedMembership,
+    policy: &VerifiedNetworkContext,
+    local: u8,
+    now: u64,
+) -> io::Result<Response> {
+    membership.check_current(policy, now).map_err(|_| bad())?;
+    if log.local_gap_or_conflict() {
+        return Err(bad());
+    }
+    let request = Request::decode(request_bytes).map_err(|_| bad())?;
+    let member = membership
+        .body()
+        .members
+        .iter()
+        .find(|m| m.core == local)
+        .ok_or_else(bad)?;
+    if request.net != policy.net_id()
+        || request.membership != membership.hash()
+        || request.peer != local
+        || request.generation != member.identity_generation
+    {
+        return Err(bad());
+    }
+    let mut entries = Vec::new();
+    for n in log.reconciliation_namespaces()? {
+        let namespace = ns(n);
+        let high = log.reconciliation_high(n)?;
+        if high == 0 {
+            continue;
+        }
+        let requested = request
+            .entries
+            .binary_search_by_key(&namespace, |e| e.namespace)
+            .ok()
+            .map_or(0, |i| request.entries[i].high);
+        let overlap = requested.min(high);
+        entries.push(wire::Entry {
+            namespace,
+            high,
+            checkpoint: log.reconciliation_checkpoint(n, high)?,
+            overlap,
+            overlap_checkpoint: log.reconciliation_checkpoint(n, overlap)?,
+        });
+    }
+    Ok(Response {
+        request_hash: sha256(request_bytes),
+        peer: local,
+        generation: member.identity_generation,
+        entries,
+    })
+}

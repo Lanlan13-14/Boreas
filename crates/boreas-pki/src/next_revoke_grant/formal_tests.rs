@@ -364,6 +364,88 @@ mod durable {
         );
         fs::remove_dir_all(dir).unwrap();
     }
+    struct NoGrants;
+    impl crate::next_reconcile::CurrentPeerGrant for NoGrants {
+        fn current(&self,_:u8,_:u64)->io::Result<ra::VerifiedIssuerAuthorization>{Err(bad())}
+    }
+    #[test]
+    fn reconciliation_single_core_requires_verified_directory_and_replay() {
+        use crate::next_reconcile::{Coordinator,State};
+        use std::time::Instant;
+        let f=fixture(); let scope=verify_fixture(&f,NOW).unwrap();
+        let keys=root_keys(19); let trusted=key_binding(&f,&scope,&keys);
+        let raw=signed_event(&statement(),&keys);
+        let event=ev::verify_current(&raw,&trusted,NOW,GENERATION,EPOCH).unwrap();
+        let ack_keys=root_keys(23);let (grant,membership)=ack_trust(&f,&ack_keys);
+        let check=|r:&[u8],d| ack::check_ack_signatures(r,d,CORE_ID,NOW,&grant,&membership,&f.policy).map_err(|_|bad());
+        let verify=|r:&[u8],received| ev::verify_committed(r,&trusted,NOW,received,GENERATION,EPOCH).map_err(|_|bad());
+        let (dir,uid)=setup();let path=dir.join("log");
+        let mut fence=Fence(crate::next_revoke_fence::FenceIndex::new(NET_ID).unwrap());
+        let mut journal=log::RevocationLog::create(&path,uid,NET_ID,CORE_ID,GENERATION,b"local-core").unwrap();
+        journal.receive(&event,NOW,&mut fence,&mut SignAck(&ack_keys),&mut check.clone()).unwrap();
+        let ns=event.candidate().namespace;let c=journal.reconciliation_checkpoint(ns,1).unwrap();
+        assert_ne!(c,journal.reconciliation_checkpoint(ns,0).unwrap());
+        assert!(journal.reconciliation_checkpoint(ns,2).is_err());
+        use boreas_proto::next_reconcile as rw;
+        let request=rw::Request{net:NET_ID,membership:membership.hash(),peer:CORE_ID,generation:GENERATION,nonce:[5;32],entries:vec![]}.encode().unwrap();
+        let response=crate::next_reconcile::response_for(&journal,&request,&membership,&f.policy,CORE_ID,NOW).unwrap();
+        assert_eq!(response.entries.len(),1);assert_eq!(response.entries[0].checkpoint,c);
+        assert_eq!(response.entries[0].overlap_checkpoint,journal.reconciliation_checkpoint(ns,0).unwrap());
+        let signed=rw::SignedResponse{tbs:response.encode().unwrap(),ed:sign(&ack_keys.ed,&response.signing_input().unwrap()),pq:sign(&ack_keys.pq,&response.signing_input().unwrap())};
+        assert_eq!(rw::SignedResponse::decode(&signed.encode().unwrap()).unwrap(),signed);
+        let mut malformed=request.clone();malformed.push(0);assert!(crate::next_reconcile::response_for(&journal,&malformed,&membership,&f.policy,CORE_ID,NOW).is_err());
+        drop(journal);
+        let mut fence=Fence(crate::next_revoke_fence::FenceIndex::new(NET_ID).unwrap());
+        assert!(Coordinator::open(&path,uid,CORE_ID,GENERATION,[8;32],b"local-core",membership.clone(),f.policy,NOW,&mut fence,verify.clone(),check.clone()).is_err());
+        assert!(Coordinator::open(&path,uid,CORE_ID,GENERATION,[9;32],b"local-core",membership.clone(),f.policy,NOW,&mut fence,|_,_|Err(bad()),check.clone()).is_err());
+        let mut owner=Coordinator::open(&path,uid,CORE_ID,GENERATION,[9;32],b"local-core",membership,f.policy,NOW,&mut fence,verify,check).unwrap();
+        assert_eq!(fence.0.generation(),1);
+        assert_eq!(owner.readiness(NOW,Instant::now(),&[],&NoGrants).unwrap(),State::ReadySingleCore);
+        assert!(owner.readiness(NOW+101,Instant::now(),&[],&NoGrants).is_err());
+        assert!(owner.begin(CORE_ID,NOW).is_err());owner.freeze();
+        assert_eq!(owner.state(),State::Frozen);assert!(owner.readiness(NOW,Instant::now(),&[],&NoGrants).is_err());
+        drop(owner);fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn multi_core_missing_peer_and_unsigned_directory_fail_closed() {
+        use crate::next_reconcile::{Coordinator,State};
+        use boreas_proto::next_reconcile as rw;
+        use std::time::Instant;
+        let f=fixture();let keys=root_keys(23);let (grant,_)=ack_trust(&f,&keys);
+        let mut members=vec![nd::Member{core:CORE_ID,identity_generation:GENERATION,identity_hash:[9;32]},nd::Member{core:if CORE_ID==1{2}else{1},identity_generation:1,identity_hash:[8;32]}];
+        members.sort_by_key(|m|m.core);let other=members.iter().find(|m|m.core!=CORE_ID).unwrap().core;
+        let body=nd::Membership{net:NET_ID,root:f.pin.fingerprint().unwrap(),policy:f.policy.policy_digest(),seq:1,issued:NOW,expires:NOW+100,members};
+        let tbs=body.encode().unwrap();let msg=nd::signature_input(nd::MEMBERSHIP_TYPE,&tbs).unwrap();
+        let mut envelope=nd::Envelope{kind:nd::MEMBERSHIP_TYPE,tbs,ed:sign(&f.keys.ed,&msg),pq:sign(&f.keys.pq,&msg)};
+        let membership=crate::node_directory::verify_membership(&envelope.encode().unwrap(),&f.pin,&f.policy,NOW).unwrap();
+        envelope.ed[0]^=1;assert!(crate::node_directory::verify_membership(&envelope.encode().unwrap(),&f.pin,&f.policy,NOW).is_err());
+        let (dir,uid)=setup();let path=dir.join("log");drop(log::RevocationLog::create(&path,uid,NET_ID,CORE_ID,GENERATION,b"local-core").unwrap());
+        let mut fence=Fence(crate::next_revoke_fence::FenceIndex::new(NET_ID).unwrap());
+        let check=|r:&[u8],d| ack::check_ack_signatures(r,d,CORE_ID,NOW,&grant,&membership,&f.policy).map_err(|_|bad());
+        let mut owner=Coordinator::open(&path,uid,CORE_ID,GENERATION,[9;32],b"local-core",membership.clone(),f.policy,NOW,&mut fence,|_,_|Err(bad()),check).unwrap();
+        assert_eq!(owner.state(),State::Reconciling);assert!(owner.readiness(NOW,Instant::now(),&[],&NoGrants).is_err());
+        let request=owner.begin(other,NOW).unwrap();let request2=owner.begin(other,NOW).unwrap();
+        let a=rw::Request::decode(&request).unwrap();let b=rw::Request::decode(&request2).unwrap();
+        assert_eq!(a.peer,other);assert_eq!(a.membership,membership.hash());assert_ne!(a.nonce,b.nonce);
+        owner.disconnected(other);assert!(owner.readiness(NOW,Instant::now(),&[],&NoGrants).is_err());
+        drop(owner);fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn replayed_gap_cannot_become_single_core_ready() {
+        use crate::next_reconcile::Coordinator;use std::time::Instant;
+        let f=fixture();let scope=verify_fixture(&f,NOW).unwrap();let keys=root_keys(19);let trusted=key_binding(&f,&scope,&keys);
+        let mut second=statement();second.seq=2;let raw=signed_event(&second,&keys);let event=ev::verify_current(&raw,&trusted,NOW,GENERATION,EPOCH).unwrap();
+        let ack_keys=root_keys(23);let (grant,membership)=ack_trust(&f,&ack_keys);
+        let check=|r:&[u8],d|ack::check_ack_signatures(r,d,CORE_ID,NOW,&grant,&membership,&f.policy).map_err(|_|bad());
+        let verify=|r:&[u8],received|ev::verify_committed(r,&trusted,NOW,received,GENERATION,EPOCH).map_err(|_|bad());
+        let (dir,uid)=setup();let path=dir.join("log");let mut fence=Fence(crate::next_revoke_fence::FenceIndex::new(NET_ID).unwrap());
+        let mut log=log::RevocationLog::create(&path,uid,NET_ID,CORE_ID,GENERATION,b"local-core").unwrap();
+        log.receive(&event,NOW,&mut fence,&mut SignAck(&ack_keys),&mut check.clone()).unwrap();
+        assert!(log.local_gap_or_conflict());assert_eq!(log.reconciliation_high(event.candidate().namespace).unwrap(),0);drop(log);
+        let mut fence=Fence(crate::next_revoke_fence::FenceIndex::new(NET_ID).unwrap());
+        let mut owner=Coordinator::open(&path,uid,CORE_ID,GENERATION,[9;32],b"local-core",membership,f.policy,NOW,&mut fence,verify,check).unwrap();
+        assert!(owner.readiness(NOW,Instant::now(),&[],&NoGrants).is_err());drop(owner);fs::remove_dir_all(dir).unwrap();
+    }
     struct Fails;
     impl log::AckSigner for Fails {
         fn sign(

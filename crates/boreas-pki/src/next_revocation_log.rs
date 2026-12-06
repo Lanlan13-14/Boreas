@@ -600,6 +600,50 @@ impl RevocationLog {
         let generation = self.commits.get(&key).ok_or_else(bad)?.1;
         self.make_ack(&event, generation, fence, signer, check_ack)
     }
+    /// Event prefix summary, computed only from verified, durable commits. It is
+    /// independent of local ACKs and append ordering between namespaces.
+    pub fn reconciliation_namespaces(&self) -> io::Result<Vec<NamespaceKey>> {
+        if self.reconciliation_conflict() { return Err(bad()); }
+        let mut result = Vec::new();
+        for (ns, _) in self.commits.keys() {
+            if result.last() != Some(ns) { result.push(*ns); }
+        }
+        Ok(result)
+    }
+    pub fn reconciliation_high(&self, ns: NamespaceKey) -> io::Result<u64> {
+        if self.reconciliation_conflict() || ns.net_id().0 != self.net_id { return Err(bad()); }
+        match self.index.handle_for(ns) {
+            None => Ok(0),
+            Some(h) => Ok(self.index.summary(h).map_err(|_| bad())?.contiguous.map_or(0, |s| s.raw())),
+        }
+    }
+    /// SHA-256 hash chain of exact TBS digests, bound to namespace and seq.
+    /// Zero means the namespace-specific empty prefix, not an all-zero digest.
+    pub fn reconciliation_checkpoint(&self, ns: NamespaceKey, high: u64) -> io::Result<[u8; 32]> {
+        if ns.net_id().0 != self.net_id || high > self.reconciliation_high(ns)? { return Err(bad()); }
+        let mut seed = b"BOREAS-NEXT-RECONCILE-PREFIX\0".to_vec();
+        seed.extend_from_slice(&ns.net_id().0); seed.push(ns.issuer_core().0);
+        seed.extend_from_slice(&ns.issuer_key_id().0);
+        seed.extend_from_slice(&ns.issuer_generation().to_be_bytes());
+        seed.extend_from_slice(&ns.issuer_authorization_epoch().to_be_bytes());
+        let mut hash = sha256(&seed);
+        if high == 0 { return Ok(hash); }
+        let mut count = 0u64;
+        for ((_, seq), (digest, _)) in self.commits.range((ns, 1)..=(ns, high)) {
+            count = count.checked_add(1).ok_or_else(bad)?;
+            if *seq != count { return Err(bad()); }
+            let mut input = b"BOREAS-NEXT-RECONCILE-LINK\0".to_vec();
+            input.extend_from_slice(&hash); input.extend_from_slice(&seq.to_be_bytes()); input.extend_from_slice(digest);
+            hash = sha256(&input);
+        }
+        if count != high { return Err(bad()); }
+        Ok(hash)
+    }
+    /// Never exports an uncommitted event or permits unbounded batches.
+    pub fn reconciliation_event(&self, ns: NamespaceKey, seq: u64) -> io::Result<Vec<u8>> {
+        if seq == 0 || seq > self.reconciliation_high(ns)? { return Err(bad()); }
+        Ok(self.events.get(&(ns, seq)).ok_or_else(bad)?.raw().to_vec())
+    }
     /// Local missing ranges in a previously observed namespace. An unknown
     /// namespace is not evidence of completeness: membership is external.
     pub fn gaps(
@@ -611,6 +655,12 @@ impl RevocationLog {
         }
         let handle = self.index.handle_for(namespace).ok_or_else(bad)?;
         self.index.gaps(handle).map_err(|_| bad())
+    }
+    pub fn reconciliation_conflict(&self) -> bool {
+        self.frozen || self.commits.keys().any(|(ns, _)| {
+            self.index.handle_for(*ns).and_then(|h| self.index.summary(h).ok())
+                .map(|s| s.conflicted).unwrap_or(true)
+        })
     }
     /// A local gap is sufficient to deny readiness; no local gap is NOT proof
     /// that other members have no newer events. Reconciliation is separate.
