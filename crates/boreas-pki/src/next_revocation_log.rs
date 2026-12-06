@@ -364,10 +364,12 @@ impl RevocationLog {
                 // accept ACKs for unknown events or overwrite exact bytes.
                 let found = self.find_digest(digest)?;
                 let generation = self.commits.get(&found).ok_or_else(bad)?.1;
+                let received_at = self.events.get(&found).ok_or_else(bad)?.verified_at();
                 validate_ack(
                     &r[35..],
                     digest.try_into().map_err(|_| bad())?,
                     generation,
+                    received_at,
                     None,
                     self.net_id,
                     self.receiver_core,
@@ -561,6 +563,7 @@ impl RevocationLog {
             &ack,
             *event.candidate().digest.as_bytes(),
             generation,
+            event.verified_at(),
             Some(state),
             self.net_id,
             self.receiver_core,
@@ -701,6 +704,7 @@ fn validate_ack<C>(
     raw: &[u8],
     digest: [u8; 32],
     generation: u64,
+    received_at: u64,
     state: Option<FenceState>,
     net_id: [u8; 16],
     receiver_core: u8,
@@ -722,6 +726,7 @@ where
         || a.receiver_generation != receiver_generation
         || a.event_digest != digest
         || a.ledger_epoch != generation
+        || a.executed_at < received_at
     {
         return Err(bad());
     }

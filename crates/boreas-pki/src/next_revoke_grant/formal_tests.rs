@@ -294,6 +294,27 @@ mod durable {
     }
 
     #[test]
+    fn signed_ack_before_event_receipt_is_never_published() {
+        let f = fixture();
+        let scope = verify_fixture(&f, NOW).unwrap();
+        let keys = root_keys(19);
+        let trusted = key_binding(&f, &scope, &keys);
+        let raw = signed_event(&statement(), &keys);
+        let event = ev::verify_current(&raw, &trusted, NOW + 1, GENERATION, EPOCH).unwrap();
+        let ack_keys = root_keys(23);
+        let (grant, membership) = ack_trust(&f, &ack_keys);
+        let mut check = |r: &[u8], d| ack::check_ack_signatures(r, d, CORE_ID, NOW + 1, &grant, &membership, &f.policy).map_err(|_| bad());
+        let (dir, uid) = setup();
+        let path = dir.join("log");
+        let mut fence = Fence(crate::next_revoke_fence::FenceIndex::new(NET_ID).unwrap());
+        let mut journal = log::RevocationLog::create(&path, uid, NET_ID, CORE_ID, GENERATION, b"local-core").unwrap();
+        assert!(journal.receive(&event, NOW + 1, &mut fence, &mut SignAck(&ack_keys), &mut check).is_err());
+        assert!(journal.local_gap_or_conflict());
+        drop(journal);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn exact_ack_survives_restart_and_truncation_never_looks_empty() {
         let f = fixture();
         let scope = verify_fixture(&f, NOW).unwrap();
