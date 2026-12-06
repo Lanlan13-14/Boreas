@@ -10,11 +10,11 @@
 //! authenticate the exact transaction on the bound live channel. The static
 //! path can use the same authorization check without enabling DHCP.
 //!
-//! File storage, a local single-host checkpoint, root-signed pool directory,
-//! lease signatures and ADDRESS message codec exist separately. They are not
-//! wired to a running DHCP service. A multi-host checkpoint, live authority,
-//! route/queue fencing, protocol dispatch and node propagation are still required. A caller must verify the configured disjoint Core-owned
-//! pool against current NetworkRoot-authorized policy before constructing `Pool`.
+//! File storage, local single-host checkpoint, signed directory/fence, lease
+//! signatures and a bounded dispatcher are available. They are not wired to a
+//! running service. Production still needs a real current-state adapter, trusted
+//! reconciliation, data-plane/queue fencing and node propagation. Local storage
+//! cannot establish cross-host exclusivity or survive whole-storage rollback.
 
 #![forbid(unsafe_code)]
 
@@ -369,6 +369,16 @@ impl<S: DurableStore, A: LiveAuthority> Allocator<S, A> {
         })
     }
 
+    /// Mutable access is for the serialized runtime to bind a decoded request.
+    /// It must never be used to replace live authorization with a cached grant.
+    pub(crate) fn authority_mut(&mut self) -> &mut A { &mut self.authority }
+
+    pub fn pool(&self) -> &Pool { &self.pool }
+
+    pub(crate) fn observe_for_dispatch(&mut self, now: LeaseTime) -> Result<(), Error> {
+        self.observe_clock(now)
+    }
+
     fn observe_clock(&mut self, now: LeaseTime) -> Result<(), Error> {
         if self.poisoned {
             return Err(Error::Poisoned);
@@ -653,7 +663,11 @@ impl<S: DurableStore, A: LiveAuthority> Allocator<S, A> {
         let i = self.exact(session, binding)?;
         let expires = match self.rows[i].state() {
             LeaseState::Committed { ack_deadline, .. } => ack_deadline,
-            LeaseState::Active { expires, .. } => expires,
+            LeaseState::Active { expires, acknowledged: false, .. } => expires,
+            // An ACKed lease cannot gain a fresh certificate from an ALLOCATE
+            // retry after the original signed assignment window expires.
+            LeaseState::Active { expires, acknowledged: true, .. }
+                if self.certificates[i].is_some() => expires,
             _ => return Err(Error::InvalidRequest),
         };
         let expires = expires
@@ -753,8 +767,9 @@ impl<S: DurableStore, A: LiveAuthority> Allocator<S, A> {
         self.transact(i, |m| m.acknowledge(ack, now))
     }
     /// Renewal retains the lease id; its next epoch becomes non-routable until
-    /// the new exact ACK. A repeated old-epoch RENEW is currently rejected, not
-    /// replayed. Caller must stop old data forwarding before publishing.
+    /// the new exact ACK. An exact old-epoch retry returns an unconfirmed successor
+    /// without advancing again. After confirmation, old-epoch retries fail closed.
+    /// The caller must fence old forwarding before renewal.
     pub fn renew(
         &mut self,
         access: &VerifiedInitialAccess,
@@ -763,7 +778,24 @@ impl<S: DurableStore, A: LiveAuthority> Allocator<S, A> {
         now: LeaseTime,
     ) -> Result<(LeaseBinding, LeaseTime), Error> {
         let session = self.check(access, attachment, Operation::Renew(old), now)?;
-        let i = self.exact(session, old)?;
+        let i = self.index(old.address())?;
+        if old.session_id() != session { return Err(Error::Unauthorized); }
+        if let LeaseState::Active { binding, expires, acknowledged: false } = self.rows[i].state()
+            && old.lease_epoch().successor() == Some(binding.lease_epoch())
+            && old.lease_id() == binding.lease_id()
+            && old.session_id() == binding.session_id()
+            && old.address() == binding.address()
+            && old.allocator() == binding.allocator()
+            && old.allocator_epoch() == binding.allocator_epoch()
+            && now < expires
+        {
+            if self.store.verify_fence().is_err() {
+                self.poisoned = true;
+                return Err(Error::Storage);
+            }
+            return Ok((binding, expires));
+        }
+        self.exact(session, old)?;
         if !self.rows[i].is_routable_at(now) {
             return Err(Error::InvalidRequest);
         }
