@@ -1359,6 +1359,22 @@ pub enum CoreAttachEvent {
     Reset { id: StreamId, outcome: ResetOutcome },
 }
 
+/// The current ATTACH exchange sends each signed object bundle in one frame.
+/// Check both directions before opening or durably committing anything.
+fn validate_attach_frame_limits(exchange: &VerifiedHelloExchange) -> Result<(), AttachError> {
+    validate_attach_frame_sizes(
+        exchange.hello_limits().max_frame(),
+        exchange.ack_limits().max_frame(),
+    )
+}
+
+fn validate_attach_frame_sizes(hello_max: u32, ack_max: u32) -> Result<(), AttachError> {
+    if (hello_max as usize) < ATTACH_RESPONSE_LEN || (ack_max as usize) < ATTACH_REQUEST_LEN {
+        return Err(AttachError::FrameLimit);
+    }
+    Ok(())
+}
+
 /// Edge entry: named inner + HELLO are already verified; this owns `SessionIo`.
 #[allow(clippy::too_many_arguments)]
 pub fn attach_edge(
@@ -1372,6 +1388,7 @@ pub fn attach_edge(
     now: MonoTime,
     ingest: Box<dyn EdgeAttachIngest>,
 ) -> Result<EdgeAttachSession, AttachError> {
+    validate_attach_frame_limits(&exchange)?;
     let binding = ChannelBinding::from_exporter(exchange.channel_binding());
     let mut dispatch =
         SessionDispatch::new(Role::Initiator, 4, input.admission, input.local_target)
@@ -1414,6 +1431,7 @@ pub fn attach_core(
     commit: Box<dyn CoreAttachCommit>,
     _now_us: u64,
 ) -> Result<CoreAttachSession, AttachError> {
+    validate_attach_frame_limits(&exchange)?;
     let binding = ChannelBinding::from_exporter(exchange.channel_binding());
     let peer = exchange.peer();
     let io = SessionIo::new(exchange, keepalive).map_err(|_| AttachError::Io)?;
@@ -1537,6 +1555,8 @@ pub enum AttachError {
     UnexpectedFrame,
     InvalidRequest,
     InvalidResponse,
+    /// Negotiated frames cannot carry the signed ATTACH exchange.
+    FrameLimit,
     Open(OpenError),
     PeerMismatch,
     AccessMismatch,
@@ -1580,6 +1600,7 @@ impl AttachError {
             Self::UnexpectedFrame => "attach frame type is not supported",
             Self::InvalidRequest => "attach request is invalid",
             Self::InvalidResponse => "attach response is invalid",
+            Self::FrameLimit => "negotiated frame limit cannot carry the attach exchange",
             Self::Open(error) => error.message(),
             Self::PeerMismatch => "attach peer/device does not match verified facts",
             Self::AccessMismatch => "attach access authorization does not match",
