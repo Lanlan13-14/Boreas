@@ -1423,9 +1423,9 @@ DELIVERED（结果仍可在 recovery_until 内恢复）
 2. 相同 `transaction_id`、不同公钥/不同请求：拒绝 `INVITE_BOUND_TO_DIFFERENT_REQUEST`。
 3. 新 `transaction_id`、新公钥：若 `max_successes` 仍有余额，可作为新主体入网；否则 `INVITE_EXHAUSTED`。
 4. 声明（PREPARED）与成功（ISSUED）分开记录；`max_inflight` 满时拒绝新 claim，不得挤掉已 PREPARED 事务。
-5. PREPARED 超时未签发：释放 inflight，但保留 transaction tombstone；不得让同一 transaction 改绑不同公钥。
+5. PREPARED 截止时间为准备窗口与邀请到期时间中较早者；到期前没有持久提交 ISSUED 时，释放 inflight，但保留 transaction tombstone，不让同一 transaction 改绑不同公钥。
 6. ISSUED 之后响应丢失：同一公钥/事务在 `recovery_until` 内可恢复结果；不同公钥不能抢取。
-7. `recovery_until = min(issued_at + recovery_window, invite.expires + recovery_window)`；恢复窗口不得让新 claim 在 `invite.expires` 之后发生。
+7. `recovery_until = min(issued_at + recovery_window, invite.expires + recovery_window)`；`now <= recovery_until` 可恢复既有结果。恢复窗口不能在 `invite.expires` 之后放行新 claim 或新签发。
 8. 过期、撤销、耗尽必须原子判断；`fsync`/磁盘满失败不得报告成功；失败后 store 进入 poisoned/frozen，需运维。
 9. 成功次数、声明、签发、交付分别记录；审计可区分“请求成功但未交付”。
 10. 组模式成功计数是交付次数；组凭据复制无法在密码学上阻止，必须明确说明。

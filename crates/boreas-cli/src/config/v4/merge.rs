@@ -187,7 +187,7 @@ impl Error {
 
     /// Stable category spelling, for diagnostics that do not want the enum.
     pub const fn code_str(self) -> &'static str {
-        self.code.as_str()
+        self.code().as_str()
     }
 
     /// Part slot at which the failure was detected.

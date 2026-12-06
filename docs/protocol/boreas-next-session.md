@@ -394,6 +394,12 @@ HELLO_ACK
 
 ### 6.2 每条 `STREAM_OPEN` 的重新检查
 
+发起方从 `1`、响应方从 `2` 开始，各自每次恰好 `+2`，不跳号也不重用。应用层拒绝（包括
+未知类或授权过期）和达到并发限制时仍消耗该 ID，但不接受流；正常的拒绝以对应 RST
+报告。`GOAWAY` 发出后，在途到达的合规后续 OPEN 同样消耗 ID，不推进已接受水位。
+本端未发任何 OPEN 的预检失败不消耗 ID。收到重复 `GOAWAY` 时，对端给出的最高已接受
+ID 可保持或降低，不能升高。
+
 服务端对每条 `STREAM_OPEN` 必须重新检查（**不得**因“同一连接已认证”而跳过）：
 
 1. `class` 在该 role / 该状态下是否允许；
@@ -409,7 +415,7 @@ IDLE ──OPEN──▶ OPEN ──FIN(send)──▶ HALF_CLOSED_LOCAL ──F
                  │  ▲                      │
                  │  └────FIN(recv)─────────┘ (HALF_CLOSED_REMOTE)
                  ├──RST(send/recv)──▶ RESET ──▶ CLOSED（ID 不可复用）
-                 └──GOAWAY 且 id > last_stream_id──▶ RETRYABLE（未开始，不消耗配额）
+                 └──GOAWAY 且 id > last_stream_id──▶ UNPROCESSED（上层另判能否重试）
 ```
 
 **并发竞态必须显式允许，不得报错**（上一版遗漏）：
@@ -421,9 +427,12 @@ IDLE ──OPEN──▶ OPEN ──FIN(send)──▶ HALF_CLOSED_LOCAL ──F
 | `RST` 后收到 `FIN` | 忽略 `FIN`（流已 `RESET`） |
 | `FIN` 后收到 `RST` | 正常：`RST` 可中止半关闭的流 |
 | `RST`/`FIN` 落在已 `CLOSED` 的流 | 静默忽略，不计数、不升级为连接错误 |
-| `RST` 与 `DATA` 交叉 | `RST` 生效后到达的 `DATA` 丢弃并归还配额，不报错 |
+| `RST` 与已在途 `DATA` 交叉 | 仅在有界重置上下文能确定该流、授权和信用归属时丢弃并结算一次；不得自动返还，也不得交付 |
 
-实现要求：状态机不得把“已 `RESET`/`CLOSED` 流上到达的 `RST`/`FIN`”判为 `PROTOCOL_ERROR`。**只有**“在从未打开过的流 ID 上收到 `DATA`/`WINDOW`”才是连接级错误（对端状态机已错乱）。
+实现要求：已消耗且终结的流上的重复 `RST`/`FIN` 可以幂等忽略。从未打开的流上收到
+`DATA`/`WINDOW` 或对端明确在同向 FIN 后发送新 DATA，都不能交付。没有匹配的有界重置
+上下文时，终结流上的 DATA 由会话层拒绝，不用永久历史或无限静默丢弃代替流控校验。
+`GOAWAY` 只报告未处理的流，不自动重放任何事务。
 
 ### 6.4 错误码
 
@@ -631,7 +640,7 @@ Phase B 不产生 `ENROLL` 流（class B 运行时关闭），其 8 KiB 保留�
 |---|---|---|---|
 | `STREAM_FIN` | 本方向不再发 `DATA`；进入半关闭 | 仍可向该流发送 | 用 FIN 表达错误；FIN 后再发 DATA |
 | `STREAM_RST` | 立即中止，双向关闭，归还配额 | 丢弃该流待发/待收字节；重复 RST 幂等 | 把 RST 当 FIN 继续读；复用该 ID |
-| `GOAWAY` | 本端不再新建流，声明 `last_stream_id` 与原因 | 停止开新流；`id > last` 标记可重试 | 用 GOAWAY 表达“撤销” |
+| `GOAWAY` | 本端不再新建流，声明 `last_stream_id` 与原因 | 停止开新流；`id > last` 标记未处理，上层检查事务幂等性后才可重试 | 用 GOAWAY 表达“撤销” |
 
 - 发送 `GOAWAY` 后仍可完成 `id ≤ last_stream_id` 的流；`drain_deadline_ms`（默认 5000）到期或全部流关闭后关闭连接。
 - **撤销不是关闭**：撤销走 `REVOKE` 流并触发本地 epoch 失效（§10）；关闭只是撤销之后的可选动作。

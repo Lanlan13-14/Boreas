@@ -5,6 +5,8 @@ mod canonical;
 mod cli;
 mod load;
 mod merge;
+#[cfg(test)]
+mod migrate;
 mod model;
 mod schema;
 mod source;
