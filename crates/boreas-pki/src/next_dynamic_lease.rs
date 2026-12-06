@@ -1,0 +1,202 @@
+//! Candidate Core-signed dynamic lease certificate (not a route or ACK proof).
+//! The unsigned binding must come from the committed allocator transaction.
+//! Receivers additionally need current attachment, exact ACK, revocation,
+//! directory anti-rollback and a live data-plane fence; a signature alone does
+//! not prove any of these. This format is experimental, not a frozen wire spec.
+use crate::{
+    next_address_directory::VerifiedDirectory,
+    next_attach::{VerifiedAttachmentGrant, VerifiedCoreOperational},
+    next_lease::{LeaseAddress, LeaseBinding},
+};
+use openssl::{
+    pkey::{KeyType, PKey, Private},
+    sign::{Signer, Verifier},
+};
+
+pub const DOMAIN: &[u8] = b"BOREAS-V4-DYNAMIC-LEASE\0";
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Error;
+#[derive(Clone, Debug)]
+pub struct SignedLease {
+    pub tbs: Vec<u8>,
+    pub ed25519: Vec<u8>,
+    pub mldsa65: Vec<u8>,
+}
+impl SignedLease {
+    /// Canonical bounded envelope, without implying authenticity.
+    pub fn encode(&self) -> Result<Vec<u8>, Error> {
+        if self.tbs.len() != 214 || self.ed25519.len() != 64 || self.mldsa65.len() != 3309 {
+            return Err(Error);
+        }
+        let mut b = self.tbs.clone();
+        b.extend_from_slice(&self.ed25519);
+        b.extend_from_slice(&self.mldsa65);
+        Ok(b)
+    }
+    pub fn decode(raw: &[u8]) -> Result<Self, Error> {
+        if raw.len() != 214 + 64 + 3309 {
+            return Err(Error);
+        }
+        Ok(Self {
+            tbs: raw[..214].to_vec(),
+            ed25519: raw[214..278].to_vec(),
+            mldsa65: raw[278..].to_vec(),
+        })
+    }
+}
+
+fn body(
+    core: &VerifiedCoreOperational,
+    directory: &VerifiedDirectory,
+    attachment: &VerifiedAttachmentGrant,
+    binding: LeaseBinding,
+    issued: u64,
+    expires: u64,
+    now: u64,
+) -> Result<Vec<u8>, Error> {
+    let (an, ae) = attachment.validity();
+    let (dn, de) = directory.validity();
+    let (cn, ce) = core.authorization_validity();
+    let (hn, he) = core.hop_validity();
+    if core.net_id() != directory.net_id()
+        || core.net_id() != attachment.net_id()
+        || core.policy_digest() != directory.policy_digest()
+        || core.policy_digest() != attachment.policy_digest()
+        || core.root_fingerprint() != attachment.root_fingerprint()
+        || core.root_fingerprint() != directory.root_fingerprint()
+        || core.core_id() != attachment.target_core_id()
+        || core.identity_generation() != attachment.target_core_generation()
+        || binding.session_id().as_bytes() != &attachment.session_id().as_bytes()
+        || binding.allocator().id() != core.core_id()
+        || binding.lease_id().as_bytes() == &[0; 16]
+        || binding.session_id().as_bytes() == &[0; 16]
+        || !directory.owns(
+            core.core_id(),
+            binding.allocator_epoch().value(),
+            binding.address(),
+        )
+        || issued < an
+        || issued < dn
+        || issued < cn
+        || issued < hn
+        || expires > ae
+        || expires > de
+        || expires > ce
+        || expires > he
+        || issued > now
+        || now >= expires
+    {
+        return Err(Error);
+    }
+    let mut b = vec![1];
+    b.extend_from_slice(&core.net_id());
+    b.extend_from_slice(&core.policy_digest());
+    b.extend_from_slice(&directory.hash());
+    b.extend_from_slice(&directory.sequence().to_be_bytes());
+    b.push(core.core_id());
+    b.extend_from_slice(&core.identity_generation().to_be_bytes());
+    b.extend_from_slice(&binding.allocator_epoch().value().to_be_bytes());
+    b.extend_from_slice(binding.lease_id().as_bytes());
+    b.extend_from_slice(&binding.lease_epoch().value().to_be_bytes());
+    b.extend_from_slice(binding.session_id().as_bytes());
+    b.extend_from_slice(&binding.address().address().octets());
+    b.extend_from_slice(&attachment.subject_hash());
+    b.extend_from_slice(&attachment.attachment_id());
+    b.extend_from_slice(&issued.to_be_bytes());
+    b.extend_from_slice(&expires.to_be_bytes());
+    Ok(b)
+}
+/// Restricted operational key signer. It does not itself persist or authorize
+/// the allocator transaction. Never expose to untrusted peers as a raw signing oracle.
+pub struct LeaseSigner {
+    core: VerifiedCoreOperational,
+    ed: PKey<Private>,
+    pq: PKey<Private>,
+}
+impl LeaseSigner {
+    pub fn new(core: VerifiedCoreOperational, ed_der: &[u8], pq_der: &[u8]) -> Result<Self, Error> {
+        let ed = PKey::private_key_from_der(ed_der).map_err(|_| Error)?;
+        let pq = PKey::private_key_from_der(pq_der).map_err(|_| Error)?;
+        let (expected_ed, expected_pq) = core.core_public_keys();
+        if !ed.is_a(KeyType::ED25519)
+            || !pq.is_a(KeyType::ML_DSA_65)
+            || ed.public_key_to_der().map_err(|_| Error)? != expected_ed
+            || pq.public_key_to_der().map_err(|_| Error)? != expected_pq
+        {
+            return Err(Error);
+        }
+        Ok(Self { core, ed, pq })
+    }
+    pub(crate) fn deadline(&self) -> u64 {
+        self.core
+            .authorization_validity()
+            .1
+            .min(self.core.hop_validity().1)
+    }
+    pub(crate) fn sign(
+        &self,
+        directory: &VerifiedDirectory,
+        attachment: &VerifiedAttachmentGrant,
+        binding: LeaseBinding,
+        issued: u64,
+        expires: u64,
+        now: u64,
+    ) -> Result<SignedLease, Error> {
+        let tbs = body(
+            &self.core, directory, attachment, binding, issued, expires, now,
+        )?;
+        let mut msg = DOMAIN.to_vec();
+        msg.extend_from_slice(&tbs);
+        let ed25519 = Signer::new_without_digest(&self.ed)
+            .and_then(|mut s| s.sign_oneshot_to_vec(&msg))
+            .map_err(|_| Error)?;
+        let mldsa65 = Signer::new_without_digest(&self.pq)
+            .and_then(|mut s| s.sign_oneshot_to_vec(&msg))
+            .map_err(|_| Error)?;
+        Ok(SignedLease {
+            tbs,
+            ed25519,
+            mldsa65,
+        })
+    }
+}
+/// Exact certificate validation against independently verified live inputs. The
+/// caller must get `issued`/`expires` from the bounded ADDRESS frame and check
+/// the ledger's committed deadline/expiry; they are compared to signed bytes.
+pub fn verify(
+    signed: &SignedLease,
+    core: &VerifiedCoreOperational,
+    directory: &VerifiedDirectory,
+    attachment: &VerifiedAttachmentGrant,
+    binding: LeaseBinding,
+    issued: u64,
+    expires: u64,
+    now: u64,
+) -> Result<(), Error> {
+    let expected = body(core, directory, attachment, binding, issued, expires, now)?;
+    if signed.tbs != expected || signed.ed25519.len() != 64 || signed.mldsa65.len() != 3309 {
+        return Err(Error);
+    }
+    let (ed, pq) = core.core_public_keys();
+    let ed = PKey::public_key_from_der(ed).map_err(|_| Error)?;
+    let pq = PKey::public_key_from_der(pq).map_err(|_| Error)?;
+    if !ed.is_a(KeyType::ED25519) || !pq.is_a(KeyType::ML_DSA_65) {
+        return Err(Error);
+    }
+    let mut msg = DOMAIN.to_vec();
+    msg.extend_from_slice(&expected);
+    if !Verifier::new_without_digest(&ed)
+        .and_then(|mut v| v.verify_oneshot(&signed.ed25519, &msg))
+        .map_err(|_| Error)?
+        || !Verifier::new_without_digest(&pq)
+            .and_then(|mut v| v.verify_oneshot(&signed.mldsa65, &msg))
+            .map_err(|_| Error)?
+    {
+        return Err(Error);
+    }
+    Ok(())
+}
+/// Convenience for rejecting malformed addresses before constructing bindings.
+pub fn address(octets: [u8; 4]) -> Result<LeaseAddress, Error> {
+    LeaseAddress::new(std::net::Ipv4Addr::from(octets)).map_err(|_| Error)
+}

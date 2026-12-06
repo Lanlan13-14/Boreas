@@ -27,6 +27,15 @@ mod network_policy;
 /// Root-signed v4 initial AccessAuthorization, required before AttachmentGrant.
 #[cfg(feature = "openssl-backend")]
 pub mod next_access;
+/// Bounded address orchestration over durable and live-authorization adapters.
+#[cfg(feature = "openssl-backend")]
+pub mod next_address;
+/// NetworkRoot-signed, globally disjoint dynamic address directory.
+#[cfg(feature = "openssl-backend")]
+pub mod next_address_directory;
+/// Linux allocator journal with an independently anchored monotonic checkpoint.
+#[cfg(all(feature = "openssl-backend", target_os = "linux"))]
+pub mod next_address_store;
 /// Native v4 signed AttachmentGrant issuance and verification.
 #[cfg(feature = "openssl-backend")]
 pub mod next_attach;
@@ -36,13 +45,13 @@ pub mod next_attach;
 /// sign statements.
 #[cfg(feature = "openssl-backend")]
 pub mod next_core_trust;
+/// Candidate Core-signed dynamic lease certificate.
+#[cfg(feature = "openssl-backend")]
+pub mod next_dynamic_lease;
 /// Versioned v4 named Edge hop-key verification; not an access grant.
 #[cfg(feature = "openssl-backend")]
 pub mod next_edge_trust;
 pub mod next_enroll;
-/// Bounded address orchestration over durable and live-authorization adapters.
-#[cfg(feature = "openssl-backend")]
-pub mod next_address;
 pub mod next_lease;
 /// Experimental candidate ACK format; not the frozen lifecycle contract.
 #[cfg(all(feature = "experimental-next-revocation", target_os = "linux"))]
