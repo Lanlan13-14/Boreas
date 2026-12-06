@@ -966,6 +966,10 @@ fn per_operation_timeout_is_capped_by_the_absolute_remainder() {
 }
 
 #[test]
+#[allow(
+    clippy::type_complexity,
+    reason = "this test deliberately checks the complete public callback signature"
+)]
 fn public_signatures_expose_named_inner_and_endpoint_role() {
     let _: fn(
         VerifiedNamedInner,

@@ -21,10 +21,12 @@ pub mod enrollment;
 /// It requires OpenSSL 3.5+ for the ML-DSA provider and is therefore feature-gated.
 #[cfg(feature = "openssl-backend")]
 pub mod management;
-pub mod next_enroll;
-pub mod next_lease;
-pub mod next_revoke_index;
-pub mod next_static;
+/// Dual-signature verification of isolated NetworkPolicy candidates (not runtime enablement).
+#[cfg(feature = "openssl-backend")]
+mod network_policy;
+/// Native v4 signed AttachmentGrant issuance and verification.
+#[cfg(feature = "openssl-backend")]
+pub mod next_attach;
 /// Versioned v4 Core hop key-binding statement verification. It consumes an
 /// independently provisioned NetworkRoot pin, a verified network policy, and a
 /// backend-verified peer SPKI; it does not perform TLS chain verification or
@@ -34,13 +36,15 @@ pub mod next_core_trust;
 /// Versioned v4 named Edge hop-key verification; not an access grant.
 #[cfg(feature = "openssl-backend")]
 pub mod next_edge_trust;
+pub mod next_enroll;
+pub mod next_lease;
+/// Independently verified v4 EdgeAccessRevoker authority scope.
+#[cfg(feature = "openssl-backend")]
+pub mod next_revoke_grant;
+pub mod next_revoke_index;
+pub mod next_static;
 #[cfg(feature = "openssl-backend")]
 pub mod node_directory;
-#[cfg(all(feature = "openssl-backend", target_os = "linux"))]
-pub mod runtime_publisher;
-/// Dual-signature verification of isolated NetworkPolicy candidates (not runtime enablement).
-#[cfg(feature = "openssl-backend")]
-mod network_policy;
 /// Offline authority separation, `roots.cbor` verification, ML-DSA-65 X.509 issuance,
 /// and signed `StatusSnapshot` lifecycle (§2.2 / §3.1 / §3.4).
 #[cfg(feature = "openssl-backend")]
@@ -49,6 +53,8 @@ pub mod revoke_cleanup;
 /// Bounded NetworkRoot authorization candidate validation; requires the real crypto backend.
 #[cfg(feature = "openssl-backend")]
 pub mod root_authorization;
+#[cfg(all(feature = "openssl-backend", target_os = "linux"))]
+pub mod runtime_publisher;
 #[cfg(feature = "openssl-backend")]
 pub use network_policy::{
     NetworkPolicyError, VerifiedNetworkContext, VerifiedNetworkPolicy, verify_network_policy,
