@@ -478,10 +478,7 @@ fn parse_core_document(table: &Table) -> Result<Config, ConfigError> {
     let instance = instance(table)?;
     // A Core always uses the policy: its outbound WSS streams exist even when
     // every listener is Direct, so an omitted value means the default interval.
-    let ws_keepalive = match parse_ws_keepalive(table, top("ws-keepalive-seconds"))? {
-        Some(interval) => interval,
-        None => WsKeepaliveInterval::default(),
-    };
+    let ws_keepalive = parse_ws_keepalive(table, top("ws-keepalive-seconds"))?.unwrap_or_default();
     let node = required_table(table, "node", top("node"))?;
     reject_unknown(node, NODE_KEYS, "node")?;
     let role = string_at(
