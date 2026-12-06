@@ -74,6 +74,7 @@ use crate::{
     },
     next_credit::Lane,
     next_hello_exchange::VerifiedHelloExchange,
+    next_hello_policy::EndpointRole,
     next_inner_named::VerifiedNamedPeer,
     next_session_dispatch::{DispatchError, SessionDispatch},
     next_session_io::SessionIo,
@@ -1456,6 +1457,84 @@ fn validate_attach_frame_sizes(hello_max: u32, ack_max: u32, hello_lane: u32, ac
     Ok(())
 }
 
+// An independently verified access token is not necessarily from the same
+// authority as this channel. Bind it to the exact named-TLS policy and target
+// before allowing either driver to touch the stream or durable store.
+fn validate_exchange_authority(
+    exchange: &VerifiedHelloExchange,
+    role: EndpointRole,
+    initial: &VerifiedInitialAccess,
+    core: &VerifiedCoreOperational,
+    target: LocalCoreTarget,
+    now_us: u64,
+) -> Result<(), AttachError> {
+    if exchange.local_role() != role {
+        return Err(AttachError::PeerMismatch);
+    }
+    let policy = exchange.policy();
+    let target_core = exchange.target_core();
+    let target_node = boreas_pki::node_id(target_core.core_id(), 1, boreas_pki::NodeRole::Core)
+        .map_err(|_| AttachError::TargetMismatch)?;
+    if target.node_id() != target_node
+        || target_core.core_id() != core.core_id()
+        || target_core.identity_generation() != core.identity_generation()
+        || policy.net_id() != initial.net_id()
+        || policy.policy_digest() != initial.policy_digest()
+        || policy.root_key_fingerprint() != initial.root_fingerprint()
+        || core.net_id() != initial.net_id()
+        || core.policy_digest() != initial.policy_digest()
+        || core.root_fingerprint() != initial.root_fingerprint()
+        || core.core_id() != initial.target_core_id()
+        || core.identity_generation() != initial.target_core_generation()
+    {
+        return Err(AttachError::TargetMismatch);
+    }
+    let peer = exchange.peer();
+    let peer_matches = match role {
+        EndpointRole::Edge => {
+            peer.role() == NodeRole::Core
+                && peer.node_id() == target_node
+                && peer.identity_generation() == core.identity_generation()
+        }
+        EndpointRole::Core => {
+            peer.role() == NodeRole::Edge
+                && peer.node_id() == initial.device_id()
+                && peer.identity_generation() == initial.identity_generation()
+        }
+    };
+    if !peer_matches || peer.net_id() != initial.net_id() {
+        return Err(AttachError::PeerMismatch);
+    }
+    let (policy_start, policy_end) = policy.validity();
+    if now_us < policy_start
+        || now_us >= policy_end
+        || !initial.is_valid_at(now_us)
+        || !core.is_valid_at(now_us)
+    {
+        return Err(AttachError::Expired);
+    }
+    Ok(())
+}
+
+fn validate_edge_guard(
+    initial: &VerifiedInitialAccess,
+    guard: &AdmissionGuard,
+) -> Result<(), AttachError> {
+    match guard.class() {
+        crate::next_admission::Class::Device { node_id, generation }
+            if node_id.get() == initial.device_id()
+                && generation.get() == initial.identity_generation() => {}
+        _ => return Err(AttachError::PeerMismatch),
+    }
+    if Some(guard.auth_epoch()) != AuthEpoch::from_raw(initial.auth_epoch())
+        || guard.granted().bits() & !u32::from(initial.capabilities().bits()) != 0
+        || guard.granted().bits() & CapabilitySet::ATTACH.bits() == 0
+    {
+        return Err(AttachError::AccessMismatch);
+    }
+    Ok(())
+}
+
 /// Edge entry: named inner + HELLO are already verified; this owns `SessionIo`.
 #[allow(clippy::too_many_arguments)]
 pub fn attach_edge(
@@ -1470,6 +1549,15 @@ pub fn attach_edge(
     ingest: Box<dyn EdgeAttachIngest>,
 ) -> Result<EdgeAttachSession, AttachError> {
     validate_attach_frame_limits(&exchange)?;
+    validate_exchange_authority(
+        &exchange,
+        EndpointRole::Edge,
+        &input.initial_access,
+        &input.core,
+        input.local_target,
+        now_us,
+    )?;
+    validate_edge_guard(&input.initial_access, &input.admission)?;
     let binding = ChannelBinding::from_exporter(exchange.channel_binding());
     let mut dispatch =
         SessionDispatch::new(Role::Initiator, 4, input.admission, input.local_target)
@@ -1516,6 +1604,14 @@ pub fn attach_core(
     now_us: u64,
 ) -> Result<CoreAttachSession, AttachError> {
     validate_attach_frame_limits(&exchange)?;
+    validate_exchange_authority(
+        &exchange,
+        EndpointRole::Core,
+        &input.initial_access,
+        &input.core,
+        input.local_target,
+        now_us,
+    )?;
     let binding = ChannelBinding::from_exporter(exchange.channel_binding());
     let peer = exchange.peer();
     let io = SessionIo::new(exchange, keepalive).map_err(|_| AttachError::Io)?;
