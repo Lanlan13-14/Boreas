@@ -14,10 +14,10 @@ use openssl::{
 };
 
 pub const DOMAIN: &[u8] = b"BOREAS-V4-DYNAMIC-LEASE\0";
-pub const TBS_LEN: usize = 222;
+pub const TBS_LEN: usize = 214;
 pub const ENVELOPE_LEN: usize = TBS_LEN + 64 + 3309;
-pub const ISSUED_OFFSET: usize = 206;
-pub const EXPIRES_OFFSET: usize = 214;
+pub const ISSUED_OFFSET: usize = 198;
+pub const EXPIRES_OFFSET: usize = 206;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Error;
 #[derive(Clone, Debug)]
