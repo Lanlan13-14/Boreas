@@ -917,3 +917,336 @@ fn expected_core_rejects_bad_values() {
     assert_eq!(expected.core_id(), 1);
     assert_eq!(expected.core_generation(), 1);
 }
+
+#[test]
+fn revoke_event_requires_actual_grant_bound_mldsa_and_canonical_bytes() {
+    use crate::next_revoke_event::{self as ev, Event, EventError, Operation, Target};
+    let f = fixture();
+    let scope = verify_fixture(&f, NOW).unwrap();
+    let key = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[9; 32]).unwrap();
+    let hash = sha256(&f.hop_spki);
+    let mut key_id = [0; 16];
+    key_id.copy_from_slice(&hash[..16]);
+    let event = Event {
+        net_id: NET_ID,
+        issuer_core: CORE_ID,
+        issuer_key_id: key_id,
+        issuer_generation: GENERATION,
+        authorization_epoch: EPOCH,
+        seq: 1,
+        issued_at: NOW,
+        event_id: [2; 16],
+        operation: Operation::Access,
+        target: Target::Device { device_id: 55 },
+        identity_generation: 3,
+        revoked_access_epoch: Some(7),
+        previous_authorization_hash: None,
+        reason: 0,
+    };
+    let raw = event.encode().unwrap();
+    assert_eq!(Event::decode(&raw).unwrap(), event);
+    let sig = sign(&key, &domain_message(ev::SIGNING_DOMAIN, &raw));
+    assert!(ev::verify_current(&raw, &sig, &f.hop_spki, &scope, GENERATION, EPOCH, NOW).is_ok());
+    assert!(matches!(
+        ev::verify_current(&raw, &sig, &f.hop_spki, &scope, GENERATION, EPOCH + 1, NOW),
+        Err(EventError::Unauthorized)
+    ));
+    assert!(matches!(
+        ev::verify_current(&raw, &sig, &f.hop_spki, &scope, GENERATION + 1, EPOCH, NOW),
+        Err(EventError::Unauthorized)
+    ));
+    let other = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[11; 32]).unwrap();
+    let bad_sig = sign(&other, &domain_message(ev::SIGNING_DOMAIN, &raw));
+    assert!(
+        ev::verify_current(&raw, &bad_sig, &f.hop_spki, &scope, GENERATION, EPOCH, NOW).is_err()
+    );
+    let cross_domain = sign(&key, &domain_message(SIGNING_DOMAIN, &raw));
+    assert!(
+        ev::verify_current(
+            &raw,
+            &cross_domain,
+            &f.hop_spki,
+            &scope,
+            GENERATION,
+            EPOCH,
+            NOW
+        )
+        .is_err()
+    );
+    let mut extra = raw.clone();
+    extra.push(0);
+    assert!(Event::decode(&extra).is_err());
+    let mut bad = event.clone();
+    bad.operation = Operation::Session;
+    assert!(bad.encode().is_err());
+    bad = event;
+    bad.revoked_access_epoch = None;
+    assert!(bad.encode().is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn revocation_log_replays_gaps_retransmits_exact_ack_and_freezes_conflict() {
+    use crate::next_revoke_event::{self as ev, Event, Operation, Target};
+    use crate::next_revoke_log::{AckSigner, Fence, FenceState, Receive, RevocationLog};
+    use std::{
+        fs, io,
+        os::unix::fs::{MetadataExt, PermissionsExt},
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+    static ID: AtomicUsize = AtomicUsize::new(0);
+    struct Executor(Vec<u64>);
+    impl Fence for Executor {
+        fn fence(&mut self, e: &Event, _: u64) -> io::Result<FenceState> {
+            self.0.push(e.seq);
+            Ok(FenceState::Residual)
+        }
+    }
+    struct Signer(u8);
+    impl AckSigner for Signer {
+        fn sign(&mut self, _: &ev::VerifiedEvent, _: u64, _: FenceState) -> io::Result<Vec<u8>> {
+            self.0 += 1;
+            Ok(vec![self.0, 42])
+        }
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "boreas-revoke-log-{}-{}",
+        std::process::id(),
+        ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let uid = fs::metadata(&dir).unwrap().uid();
+    let path = dir.join("journal");
+    let f = fixture();
+    let scope = verify_fixture(&f, NOW).unwrap();
+    let sk = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[9; 32]).unwrap();
+    let hash = sha256(&f.hop_spki);
+    let mut key_id = [0; 16];
+    key_id.copy_from_slice(&hash[..16]);
+    let make = |seq: u64, device_id: u16| {
+        let raw = Event {
+            net_id: NET_ID,
+            issuer_core: CORE_ID,
+            issuer_key_id: key_id,
+            issuer_generation: GENERATION,
+            authorization_epoch: EPOCH,
+            seq,
+            issued_at: NOW,
+            event_id: [seq as u8; 16],
+            operation: Operation::Access,
+            target: Target::Device { device_id },
+            identity_generation: 1,
+            revoked_access_epoch: Some(1),
+            previous_authorization_hash: None,
+            reason: 0,
+        }
+        .encode()
+        .unwrap();
+        let sig = sign(&sk, &domain_message(ev::SIGNING_DOMAIN, &raw));
+        ev::verify_current(&raw, &sig, &f.hop_spki, &scope, GENERATION, EPOCH, NOW).unwrap()
+    };
+    let verify = |raw: &[u8], sig: &[u8]| {
+        ev::verify_current(raw, sig, &f.hop_spki, &scope, GENERATION, EPOCH, NOW)
+            .map_err(|_| io::Error::other("bad event"))
+    };
+    let mut executor = Executor(vec![]);
+    let mut signer = Signer(0);
+    let mut log = RevocationLog::create(&path, uid, b"network-and-local-core").unwrap();
+    assert!(
+        RevocationLog::open(
+            &path,
+            uid,
+            b"network-and-local-core",
+            &mut Executor(vec![]),
+            verify
+        )
+        .is_err()
+    );
+    let two = make(2, 20);
+    let one = make(1, 10);
+    assert_eq!(
+        log.receive(&two, NOW, &mut executor, &mut signer).unwrap(),
+        Receive::Ack(vec![1, 42])
+    );
+    assert!(log.local_gap_or_conflict());
+    assert_eq!(
+        log.receive(&one, NOW, &mut executor, &mut signer).unwrap(),
+        Receive::Ack(vec![2, 42])
+    );
+    assert!(!log.local_gap_or_conflict());
+    assert_eq!(
+        log.receive(&two, NOW, &mut executor, &mut signer).unwrap(),
+        Receive::Ack(vec![1, 42])
+    );
+    assert_eq!(executor.0, vec![2, 1]);
+    drop(log);
+    let mut executor = Executor(vec![]);
+    let mut log =
+        RevocationLog::open(&path, uid, b"network-and-local-core", &mut executor, verify).unwrap();
+    assert_eq!(executor.0, vec![2, 1]);
+    assert_eq!(
+        log.receive(&two, NOW, &mut executor, &mut signer).unwrap(),
+        Receive::Ack(vec![1, 42])
+    );
+    assert_eq!(executor.0, vec![2, 1]);
+    struct FailingSigner;
+    impl AckSigner for FailingSigner {
+        fn sign(&mut self, _: &ev::VerifiedEvent, _: u64, _: FenceState) -> io::Result<Vec<u8>> {
+            Err(io::Error::other("signer failed"))
+        }
+    }
+    let three = make(3, 30);
+    assert!(
+        log.receive(&three, NOW, &mut executor, &mut FailingSigner)
+            .is_err()
+    );
+    drop(log);
+    let mut executor = Executor(vec![]);
+    let mut log =
+        RevocationLog::open(&path, uid, b"network-and-local-core", &mut executor, verify).unwrap();
+    assert_eq!(executor.0, vec![2, 1, 3]);
+    assert_eq!(
+        log.receive(&three, NOW, &mut executor, &mut signer)
+            .unwrap(),
+        Receive::Ack(vec![3, 42])
+    );
+    assert_eq!(executor.0, vec![2, 1, 3, 3]);
+    assert_eq!(
+        log.receive(&make(2, 99), NOW, &mut executor, &mut signer)
+            .unwrap(),
+        Receive::Conflict
+    );
+    assert_eq!(executor.0, vec![2, 1, 3, 3, 2]);
+    assert!(log.local_gap_or_conflict());
+    drop(log);
+    let mut executor = Executor(vec![]);
+    assert!(
+        RevocationLog::open(&path, uid, b"network-and-local-core", &mut executor, verify).is_err()
+    );
+    assert_eq!(executor.0, vec![2, 1, 3, 2]);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn signed_ack_binds_event_and_receiver_and_detects_tampering() {
+    use crate::{
+        next_revoke_ack::{self, LocalAckSigner},
+        next_revoke_event::{self as ev, Event, Operation, Target},
+        next_revoke_log::{AckSigner, FenceState},
+    };
+    let f = fixture();
+    let scope = verify_fixture(&f, NOW).unwrap();
+    let sk = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[9; 32]).unwrap();
+    let hash = sha256(&f.hop_spki);
+    let mut key_id = [0; 16];
+    key_id.copy_from_slice(&hash[..16]);
+    let raw = Event {
+        net_id: NET_ID,
+        issuer_core: CORE_ID,
+        issuer_key_id: key_id,
+        issuer_generation: GENERATION,
+        authorization_epoch: EPOCH,
+        seq: 1,
+        issued_at: NOW,
+        event_id: [3; 16],
+        operation: Operation::Identity,
+        target: Target::Device { device_id: 2 },
+        identity_generation: 1,
+        revoked_access_epoch: None,
+        previous_authorization_hash: None,
+        reason: 0,
+    }
+    .encode()
+    .unwrap();
+    let sig = sign(&sk, &domain_message(ev::SIGNING_DOMAIN, &raw));
+    let event =
+        ev::verify_current(&raw, &sig, &f.hop_spki, &scope, GENERATION, EPOCH, NOW).unwrap();
+    let mut signer = LocalAckSigner {
+        key: &sk,
+        hop: &f.hop,
+        current_generation: GENERATION,
+        now: NOW,
+        ledger_epoch: 1,
+        residual_digest: [8; 32],
+        operational_authorized: true,
+    };
+    let ack = signer.sign(&event, 1, FenceState::Residual).unwrap();
+    let digest = *event.candidate().digest.as_bytes();
+    assert_eq!(
+        next_revoke_ack::verify(
+            &ack,
+            digest,
+            NET_ID,
+            CORE_ID,
+            GENERATION,
+            NOW,
+            true,
+            &f.hop,
+            &f.hop_spki
+        )
+        .unwrap()
+        .state,
+        FenceState::Residual
+    );
+    assert!(
+        next_revoke_ack::verify(
+            &ack,
+            [9; 32],
+            NET_ID,
+            CORE_ID,
+            GENERATION,
+            NOW,
+            true,
+            &f.hop,
+            &f.hop_spki
+        )
+        .is_err()
+    );
+    assert!(
+        next_revoke_ack::verify(
+            &ack,
+            digest,
+            NET_ID,
+            CORE_ID + 1,
+            GENERATION,
+            NOW,
+            true,
+            &f.hop,
+            &f.hop_spki
+        )
+        .is_err()
+    );
+    assert!(
+        next_revoke_ack::verify(
+            &ack,
+            digest,
+            NET_ID,
+            CORE_ID,
+            GENERATION,
+            NOW,
+            false,
+            &f.hop,
+            &f.hop_spki
+        )
+        .is_err()
+    );
+    let mut damaged = ack;
+    let last = damaged.len() - 1;
+    damaged[last] ^= 1;
+    assert!(
+        next_revoke_ack::verify(
+            &damaged,
+            digest,
+            NET_ID,
+            CORE_ID,
+            GENERATION,
+            NOW,
+            true,
+            &f.hop,
+            &f.hop_spki
+        )
+        .is_err()
+    );
+}
