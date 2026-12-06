@@ -54,6 +54,11 @@ pub mod next_revoke_event;
 #[cfg(feature = "openssl-backend")]
 pub mod next_revoke_grant;
 pub mod next_revoke_index;
+/// Deterministic deny-state index; never substitutes for verified authority.
+pub mod next_revoke_fence;
+/// Dual-signature and CoreOperational scope checks, not complete admission.
+#[cfg(feature = "openssl-backend")]
+pub mod next_revocation_ack_check;
 /// Experimental Linux revocation log; not a production enforcement gate.
 #[cfg(all(feature = "experimental-next-revocation", target_os = "linux"))]
 pub mod next_revoke_log;
