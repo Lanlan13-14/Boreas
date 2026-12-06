@@ -1,8 +1,14 @@
-name: 'Integration / Network delay, loss and routing matrix'
+name: 'Integration / Network conditions'
 
 on:
   workflow_run:
-    workflows: ['Integration / Encrypted tunnel, failover and throughput']
+    # Matched by the source workflow's display name. `workflow_run` uses this
+    # file as it exists on the default branch, so the rename can only be
+    # verified after merge with a fresh `main` push of the source workflow; it
+    # cannot be proven from a PR branch. The branch filter, event type and the
+    # `source` job's path/event/run checks below remain the trust boundary, and
+    # no untrusted-branch listener is added.
+    workflows: ['Integration / Linux tunnel']
     branches: [main]
     types: [completed]
   workflow_dispatch:
@@ -120,6 +126,8 @@ jobs:
           github-token: ${{ github.token }}
           path: artifact
       - name: Install network-namespace tools
+        env:
+          SOURCE_SHA: ${{ needs.source.outputs.sha }}
         run: |
           set -euo pipefail
           sudo apt-get update
@@ -127,6 +135,7 @@ jobs:
           sudo modprobe tcp_bbr || true
           test -s artifact/boreas-linux-x86_64-musl-pq768
           (cd artifact && sha256sum --check --strict SHA256SUMS)
+          grep -Fx "Source commit: ${SOURCE_SHA}" artifact/README-DEVELOPMENT.txt
           chmod 0755 artifact/boreas-linux-x86_64-musl-pq768
       - uses: actions/setup-python@v7
         with:
@@ -181,9 +190,12 @@ jobs:
           github-token: ${{ github.token }}
           path: artifact
       - name: Validate artifact and install namespace tools
+        env:
+          SOURCE_SHA: ${{ needs.source.outputs.sha }}
         run: |
           set -euo pipefail
           (cd artifact && sha256sum --check --strict SHA256SUMS)
+          grep -Fx "Source commit: ${SOURCE_SHA}" artifact/README-DEVELOPMENT.txt
           chmod 0755 artifact/boreas-linux-x86_64-musl-pq768
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y iproute2 iputils-ping binutils
@@ -241,11 +253,14 @@ jobs:
           github-token: ${{ github.token }}
           path: artifact
       - name: Validate the single validated-source binary
+        env:
+          SOURCE_SHA: ${{ needs.source.outputs.sha }}
         run: |
           set -euo pipefail
           sudo modprobe tcp_bbr || true
           test -s artifact/boreas-linux-x86_64-musl-pq768
           (cd artifact && sha256sum --check --strict SHA256SUMS)
+          grep -Fx "Source commit: ${SOURCE_SHA}" artifact/README-DEVELOPMENT.txt
           chmod 0755 artifact/boreas-linux-x86_64-musl-pq768
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y iproute2 iputils-ping
@@ -347,3 +362,61 @@ jobs:
             diagnostic-status.txt
           if-no-files-found: warn
           retention-days: 14
+
+  required:
+    # Terminal decision job. `if: always()` makes it non-skippable: it also runs
+    # when `source`/`netem`/`routing` (or a deliberately invoked diagnostic) is
+    # skipped, failed or cancelled, and then fails. A green required check
+    # therefore means the validated main-branch source and every required
+    # condition job actually succeeded; a failed or intentionally excluded
+    # upstream run is never reported as acceptance.
+    if: always()
+    needs: [source, netem, routing, window-diagnostic]
+    name: Required network-condition acceptance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Decide from the actual required job results
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          SOURCE_RESULT: ${{ needs.source.result }}
+          NETEM_RESULT: ${{ needs.netem.result }}
+          ROUTING_RESULT: ${{ needs.routing.result }}
+          SOURCE_SHA: ${{ needs.source.outputs.sha }}
+          SOURCE_RUN: ${{ needs.source.outputs.run }}
+          DIAGNOSTIC_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.run_window_diagnostic || 'false' }}
+          DIAGNOSTIC_RESULT: ${{ needs.window-diagnostic.result }}
+        run: |
+          set -euo pipefail
+          failed=0
+          {
+            printf '\n### Required network-condition acceptance\n\n'
+            printf -- '- event: `%s`\n' "${EVENT_NAME:-unknown}"
+            printf -- '- source_sha: `%s`\n' "${SOURCE_SHA:-unset}"
+            printf -- '- source_run: `%s`\n' "${SOURCE_RUN:-unset}"
+            for check in SOURCE NETEM ROUTING; do
+              var="${check}_RESULT"
+              outcome="${!var}"
+              printf -- '- %s: `%s`\n' "$check" "${outcome:-missing}"
+              if [[ "$outcome" != success ]]; then
+                failed=1
+              fi
+            done
+            # The 8 MiB vs 64 MiB window diagnostic is opt-in and diagnostic
+            # only, so it is not part of the required matrix. When deliberately
+            # requested it must still succeed; when it was not requested the
+            # expected `skipped` result is neither required nor green evidence.
+            if [[ "$DIAGNOSTIC_REQUESTED" == 'true' ]]; then
+              printf -- '- WINDOW_DIAGNOSTIC: `%s` (requested and required)\n' "${DIAGNOSTIC_RESULT:-missing}"
+              if [[ "${DIAGNOSTIC_RESULT:-}" != success ]]; then
+                failed=1
+              fi
+            else
+              printf -- '- WINDOW_DIAGNOSTIC: `%s` (optional, not requested)\n' "${DIAGNOSTIC_RESULT:-not-run}"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          if (( failed != 0 )); then
+            echo 'ERROR: a required network-condition job did not succeed; this run is not acceptance.' >&2
+            exit 1
+          fi
+          echo 'required_network_condition_acceptance=pass'

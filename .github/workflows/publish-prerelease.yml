@@ -1,4 +1,4 @@
-name: '[Release] Build and publish (stable or prerelease)'
+name: 'Release / Build, verify and publish'
 
 # Manual publication of either a stable tag or a development prerelease.
 # The build is the existing five-platform bundle plus the Linux pq768 daemon
@@ -14,8 +14,10 @@ on:
         required: true
         type: string
 
+# Read-only by default. Only the final `publish` job may write repository
+# contents (release creation and the release-manifest commit).
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: publish-prerelease-${{ github.ref }}
@@ -43,15 +45,17 @@ jobs:
       - name: Require a stable or prerelease tag
         id: check
         shell: bash
+        env:
+          REQUESTED_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          tag='${{ inputs.tag }}'
-          if printf '%s\n' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+          tag="$REQUESTED_TAG"
+          if [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             channel=stable
-          elif printf '%s\n' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+-pre\.[1-9][0-9]*$'; then
+          elif [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-pre\.[1-9][0-9]*$ ]]; then
             channel=prerelease
           else
-            echo "tag must match vX.Y.Z or vX.Y.Z-pre.N, got: $tag" >&2
+            echo 'tag must match vX.Y.Z or vX.Y.Z-pre.N' >&2
             exit 1
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
@@ -93,6 +97,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Verify native runner architecture (Unix)
         if: runner.os != 'Windows'
@@ -376,6 +382,8 @@ jobs:
             openssl_target: linux-aarch64
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable snapshot
         with:
           targets: ${{ matrix.target }}
@@ -472,6 +480,8 @@ jobs:
       BOREAS_REQUIRE_TLS_TESTS: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable snapshot
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
@@ -598,10 +608,15 @@ jobs:
       - linux-runtime-compat
       - openwrt
       - pq768-linux
+    permissions:
+      contents: write
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          # Keep the job-scoped write credential for `git push origin HEAD:release`.
+          persist-credentials: true
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.12'

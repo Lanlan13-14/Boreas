@@ -1,4 +1,4 @@
-name: '[Test] Linux TUN real-device tests (netns)'
+name: 'Device / Linux TUN'
 
 # Real Linux TUN device gate.  This is deliberately separate from the CLI
 # foundation workflow: `doctor` output is not TUN evidence, and this workflow
@@ -52,10 +52,6 @@ jobs:
       - name: Format workspace (apply, never gate tests on formatting)
         continue-on-error: true
         run: cargo fmt --all
-
-      - name: Check crate
-        if: always()
-        run: cargo check -p boreas-tun --locked
 
       - name: Clippy crate
         if: always()
