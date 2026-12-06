@@ -44,6 +44,7 @@ struct Announcement {
 /// admission; dropping the owner or cancelling does not leave a detached worker.
 pub struct WorkerRegistration {
     worker: u64,
+    owner_wake: super::wake::Wake,
     announcements: SyncSender<Announcement>,
     cancellation: Arc<SocketCancellation>,
     stopped: Arc<AtomicBool>,
@@ -67,6 +68,7 @@ impl WorkerRegistration {
                 reply,
             })
             .map_err(|_| OwnerError::Limit)?;
+        self.owner_wake.notify();
         loop {
             if self.stopped.load(Ordering::Acquire) {
                 return Err(OwnerError::Closed);
@@ -105,6 +107,7 @@ struct SpawnRequest {
 #[derive(Clone)]
 pub struct RuntimeHandle {
     sender: SyncSender<SpawnRequest>,
+    owner_wake: super::wake::Wake,
 }
 impl RuntimeHandle {
     pub fn submit(
@@ -122,6 +125,7 @@ impl RuntimeHandle {
                 reply,
             })
             .map_err(|_| OwnerError::Limit)?;
+        self.owner_wake.notify();
         let result = match deadline.checked_duration_since(Instant::now()) {
             Some(remaining) => response
                 .recv_timeout(remaining)
@@ -204,6 +208,7 @@ impl RuntimeOwner {
     pub fn handle(&self) -> RuntimeHandle {
         RuntimeHandle {
             sender: self.spawn_sender.clone(),
+            owner_wake: self.dispatcher.waker(),
         }
     }
 
@@ -226,6 +231,7 @@ impl RuntimeOwner {
         let stopped = Arc::new(AtomicBool::new(false));
         let registration = WorkerRegistration {
             worker,
+            owner_wake: self.dispatcher.waker(),
             announcements: self.sender.clone(),
             cancellation: Arc::clone(&cancellation),
             stopped: Arc::clone(&stopped),
@@ -522,12 +528,15 @@ impl Drop for RuntimeOwner {
 }
 
 #[cfg(test)]
+mod event_tests;
+
+#[cfg(test)]
 mod handle_tests {
     use super::*;
     #[test]
     fn task_handle_expired_request_is_bounded_and_carries_no_tun() {
         let (sender, receiver) = mpsc::sync_channel(1);
-        let handle = RuntimeHandle { sender };
+        let handle = RuntimeHandle { sender, owner_wake: super::super::wake::Wake::new().unwrap() };
         assert!(
             handle
                 .submit(|_| panic!("expired task ran"), Instant::now())
@@ -563,7 +572,7 @@ mod submit_race_tests {
     use super::*;
     #[test]
     fn caller_timeout_remains_latched_after_owner_reply_race(){
-        let(sender,receiver)=mpsc::sync_channel(1);let handle=RuntimeHandle{sender};
+        let(sender,receiver)=mpsc::sync_channel(1);let handle=RuntimeHandle{sender,owner_wake:super::super::wake::Wake::new().unwrap()};
         let caller=thread::spawn(move||handle.submit(|_|{},Instant::now()+Duration::from_millis(10)));
         let request=receiver.recv_timeout(Duration::from_secs(1)).unwrap();
         assert!(caller.join().unwrap().is_err());

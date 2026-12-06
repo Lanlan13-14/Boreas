@@ -88,6 +88,8 @@ jobs:
         run: python3 tools/release/owner_backpressure_compare.py
       - name: Build candidate production node
         run: cargo build --release --locked -p boreas-cli --features openssl-inner-tls
+      - name: Paired production node startup and CPU screen
+        run: python3 tools/release/owner_backpressure_startup.py
       - name: Real nonroot three-Core thin-Edge lifecycle and throughput
         run: |
           TEST_BIN=$(cargo test --locked -p boreas-tunnel --features openssl-inner-tls --test mesh_probe_live --no-run --message-format=json | python3 -c 'import json,sys; print(next(j["executable"] for line in sys.stdin if (j:=json.loads(line)).get("reason")=="compiler-artifact" and j.get("executable")))')
