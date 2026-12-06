@@ -136,3 +136,6 @@ pub fn event_tbs_digest(tbs: &[u8]) -> Result<[u8; 32], Error> {
     }
     Ok(sha256(tbs))
 }
+
+#[cfg(test)]
+mod tests;
