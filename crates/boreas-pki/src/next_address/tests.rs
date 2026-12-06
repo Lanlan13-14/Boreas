@@ -12,6 +12,9 @@ impl DurableStore for MemoryStore {
     fn load(&mut self) -> Result<Snapshot, StoreError> {
         self.image.clone().ok_or(StoreError)
     }
+    fn verify_fence(&mut self) -> Result<(), StoreError> {
+        if self.image.is_some() { Ok(()) } else { Err(StoreError) }
+    }
     fn commit(&mut self, image: &Snapshot) -> Result<(), StoreError> {
         self.image = Some(image.clone());
         if self.fail { Err(StoreError) } else { Ok(()) }
@@ -235,6 +238,15 @@ fn pool_clock_rollback_is_latched_across_different_addresses() {
     );
     assert_eq!(allocator.tick(addr(1), time(11)), Err(Error::Poisoned));
     assert_eq!(allocator.state(addr(1)), Err(Error::Poisoned));
+}
+
+#[test]
+fn lost_store_fence_poisoned_even_at_same_timestamp() {
+    let mut allocator = Allocator::recover(store(), Deny, pool(), time(2)).unwrap();
+    allocator.store.image = None;
+    assert_eq!(allocator.tick(addr(1), time(2)), Err(Error::Storage));
+    assert_eq!(allocator.state(addr(1)), Err(Error::Poisoned));
+    assert_eq!(allocator.tick(addr(2), time(3)), Err(Error::Poisoned));
 }
 
 #[test]

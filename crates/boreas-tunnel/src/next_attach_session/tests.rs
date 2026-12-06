@@ -748,7 +748,7 @@ fn drive_attach(use_wss: bool, rollback: bool) {
     let previous = Some(old.position());
     let previous_epoch = Some(core_attached.grant.attach_epoch());
     let request = AttachRequest::from_initial_access(
-        &initial, LOCAL_TARGET, previous_epoch.unwrap() + 1, [0x92; 32],
+        &initial, LOCAL_TARGET, core_attached.grant.attach_epoch() + 1, [0x92; 32],
         real_tls::NOW_US + 40_000,
     ).unwrap();
     let mut edge_session = attach_edge(
@@ -772,15 +772,15 @@ fn drive_attach(use_wss: bool, rollback: bool) {
     let mut new_edge = None;
     let mut new_core = None;
     while new_edge.is_none() || new_core.is_none() {
-        if new_edge.is_none() {
-            if let EdgeAttachEvent::Attached(value) = edge_session.poll(real_tls::NOW_US, now).unwrap() {
-                new_edge = Some(value);
-            }
+        if new_edge.is_none()
+            && let EdgeAttachEvent::Attached(value) = edge_session.poll(real_tls::NOW_US, now).unwrap()
+        {
+            new_edge = Some(value);
         }
-        if new_core.is_none() {
-            if let CoreAttachEvent::Committed(value) = core_session.poll(real_tls::NOW_US).unwrap() {
-                new_core = Some(value);
-            }
+        if new_core.is_none()
+            && let CoreAttachEvent::Committed(value) = core_session.poll(real_tls::NOW_US).unwrap()
+        {
+            new_core = Some(value);
         }
         assert!(Instant::now() < deadline, "fresh ATTACH did not complete");
         std::thread::sleep(Duration::from_millis(1));

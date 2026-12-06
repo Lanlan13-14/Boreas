@@ -260,6 +260,9 @@ impl<C: Checkpoint> DurableStore for FileStore<C> {
         }
         result
     }
+    fn verify_fence(&mut self) -> Result<(), StoreError> {
+        self.validate().map(|_| ())
+    }
     fn commit(&mut self, image: &Snapshot) -> Result<(), StoreError> {
         let previous = self.load()?;
         let result = (|| {

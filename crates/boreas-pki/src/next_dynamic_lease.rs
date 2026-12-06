@@ -163,6 +163,7 @@ impl LeaseSigner {
 /// Exact certificate validation against independently verified live inputs. The
 /// caller must get `issued`/`expires` from the bounded ADDRESS frame and check
 /// the ledger's committed deadline/expiry; they are compared to signed bytes.
+#[allow(clippy::too_many_arguments, reason = "verified authority, exact lease binding and time are independent")]
 pub fn verify(
     signed: &SignedLease,
     core: &VerifiedCoreOperational,

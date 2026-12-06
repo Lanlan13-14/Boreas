@@ -218,6 +218,7 @@ impl VerifiedDirectory {
 }
 /// `expected_sequence` and `expected_hash` MUST come from a trusted independent
 /// anti-rollback control plane, not from this very object or the local disk.
+#[allow(clippy::too_many_arguments, reason = "independent root, policy, signatures and watermarks are required")]
 pub fn verify(
     raw: &[u8],
     ed: &[u8],
