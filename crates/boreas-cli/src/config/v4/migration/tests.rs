@@ -193,9 +193,26 @@ mod linux {
             assert!(document.contains(EDGE_V4));
             assert!(!document.contains("/old/state"));
             assert!(load::load(&file).is_ok());
+            #[cfg(feature = "openssl-inner-tls")]
+            assert_eq!(verify_candidate(&file, &id).unwrap_err(), "E_V4_MATERIAL_INVALID");
+            #[cfg(not(feature = "openssl-inner-tls"))]
+            assert_eq!(verify_candidate(&file, &id).unwrap_err(), "E_V4_VERIFICATION_UNAVAILABLE");
             assert_eq!(fs::read_to_string(&old).unwrap(), EDGE_V3);
             assert_eq!(fs::read_to_string(&template).unwrap(), EDGE_V4);
             assert_eq!(fs::read(&id).unwrap(), envelope(SignedRole::Edge));
+
+            // A valid v4 single document is allowed to exceed v3's 64 KiB
+            // configuration limit. Review still writes private exact bytes.
+            let large = format!("{EDGE_V4}\n#{}\n", "x".repeat(70 * 1024));
+            write(&template, large.as_bytes());
+            assert!(create(&old, &id, &template).unwrap().contains("\"saved\":true"));
+            let files = fs::read_dir(&dir).unwrap().collect::<Vec<_>>();
+            assert_eq!(files.len(), 2);
+            let large_path = files.iter().map(|e| e.as_ref().unwrap().path())
+                .find(|path| fs::metadata(path).unwrap().len() > 64 * 1024).unwrap();
+            assert_eq!(fs::metadata(&large_path).unwrap().permissions().mode() & 0o777, 0o600);
+            assert!(load::load(&large_path).is_ok());
+            fs::remove_file(large_path).unwrap();
 
             // No file appears after role/network/state/path/format failures.
             write(
