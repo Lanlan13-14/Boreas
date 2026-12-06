@@ -121,6 +121,9 @@ impl Snapshot {
 pub trait DurableStore {
     /// Validate size before decoding or allocating. No absence-to-empty fallback.
     fn load(&mut self) -> Result<Snapshot, StoreError>;
+    /// Verify the distributed fence and the authenticated durable head now;
+    /// even a repeated timestamp or read-only forwarding check must call this.
+    fn verify_fence(&mut self) -> Result<(), StoreError>;
     /// An error includes indeterminate durability and must never be retried in-place.
     fn commit(&mut self, image: &Snapshot) -> Result<(), StoreError>;
 }
@@ -323,6 +326,10 @@ impl<S: DurableStore, A: LiveAuthority> Allocator<S, A> {
     fn observe_clock(&mut self, now: LeaseTime) -> Result<(), Error> {
         if self.poisoned {
             return Err(Error::Poisoned);
+        }
+        if self.store.verify_fence().is_err() {
+            self.poisoned = true;
+            return Err(Error::Storage);
         }
         if now < self.clock_floor {
             self.poisoned = true;

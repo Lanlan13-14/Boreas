@@ -241,10 +241,7 @@ impl EventBody {
                 None,
             ) if *group_generation == self.identity_generation => (),
             (Operation::RevokeSession, Subject::Session { .. }, None, Some(hash))
-                if hash != [0; 32] =>
-            {
-                ()
-            }
+                if hash != [0; 32] => {}
             _ => return Err(Error::Invalid),
         }
         map(
@@ -440,10 +437,10 @@ impl Statement {
         {
             return Err(Error::Invalid);
         }
-        if let Body::Ack(a) = &self.body {
-            if self.issuer_core != a.receiver_core {
-                return Err(Error::Invalid);
-            }
+        if let Body::Ack(a) = &self.body
+            && self.issuer_core != a.receiver_core
+        {
+            return Err(Error::Invalid);
         }
         let mut out = Vec::new();
         map(&mut out, 13 + self.previous_object_hash.is_some() as u64);
