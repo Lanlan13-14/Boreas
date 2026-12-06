@@ -85,8 +85,10 @@ pub mod next_inner_named;
 mod next_inner_progress;
 #[cfg(test)]
 mod next_io_credit;
-#[cfg(test)]
-mod next_link_retry;
+pub mod next_link_retry;
+pub mod next_link_owner;
+#[cfg(feature = "openssl-inner-tls")]
+pub mod next_static_recovery;
 pub mod next_mux_driver;
 pub mod next_mux_queue;
 #[cfg(any(test, feature = "openssl-inner-tls"))]

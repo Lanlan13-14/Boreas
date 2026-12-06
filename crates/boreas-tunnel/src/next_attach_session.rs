@@ -1081,11 +1081,10 @@ impl AttachServer {
             self.assignment.assignment_epoch(),
             self.previous_permit,
         )?;
-        let predecessor = self.previous_permit.and_then(|previous| {
-            (previous.assignment_id == self.assignment.assignment_id()
-                && previous.assignment_epoch == self.assignment.assignment_epoch())
-            .then_some(previous.permit_seq)
-        });
+        // A new channel-bound ATTACH is a new session, not a renewal of the
+        // old active permit. A restored ledger must already have ended and
+        // cleared the old holder; the durable position still advances replay
+        // protection and the signature verifier independently checks it.
         let permit_id = fresh_id()?;
         let request_permit = PermitRequest {
             address: V4Address::new(self.assignment.address().octets()),
@@ -1099,7 +1098,7 @@ impl AttachServer {
             session_id: verified_grant.session_id().as_bytes(),
             instance_id: None,
             anchor_generation: self.assignment.anchor().generation,
-            predecessor_permit_seq: predecessor,
+            predecessor_permit_seq: None,
         };
         let mut staged = self.ledger.clone();
         let acquisition = staged
@@ -1296,6 +1295,15 @@ impl EdgeAttachSession {
         self.dispatch.policy().guard()
     }
 
+    /// Called by the authenticated revocation/fencing owner after its durable
+    /// decision commits. All subsequent polls fail closed; the caller must
+    /// immediately drop the session and every associated data-plane resource.
+    /// This method does not verify or persist a revocation event.
+    pub fn terminate_authorization(&mut self, now: MonoTime) {
+        self.dispatch.guard_mut().revoke(now);
+        self.expired = true;
+    }
+
     /// Finish the local ATTACH stream after `Attached`.
     pub fn finish_attach(&mut self) -> Option<crate::next_stream::LocalClose> {
         self.dispatch.fin_local(self.client.stream)
@@ -1399,6 +1407,13 @@ impl CoreAttachSession {
 
     pub fn committed(&self) -> Option<&CoreAttached> {
         if self.expired { None } else { self.committed.as_ref() }
+    }
+
+    /// Apply an independently verified, durable revocation/fence decision.
+    /// The owner must immediately drop the session and its data-plane state;
+    /// this method does not authenticate or persist the decision itself.
+    pub fn terminate_authorization(&mut self) {
+        self.expired = true;
     }
 }
 
