@@ -350,6 +350,7 @@ fn run_with_columns(
             (0, format!("Boreas {}", update::local_build()), String::new())
         }
         Some("confirm") => run_confirm(&args[1..]),
+        Some("config") => config::v4::run(&args[1..]),
         Some("config-check") => run_config_check(&args[1..]),
         Some("config-migrate") => run_config_migrate(&args[1..]),
         Some("config-save-candidate") => run_config_save_candidate(&args[1..]),
@@ -1542,6 +1543,7 @@ fn help_text() -> String {
      \x20 boreas [doctor|self-check|status [--json]|menu [--json] [--narrow]|console [--json] [--socket <p>] [--config <f>] [--service <u>]|confirm <action> <typed...>|config-check <path>|config-migrate <path>|config-save-candidate ...|node serve|node connect|help]\n\
      \x20 boreas-easy   (line-mode console: menu, service status/start/stop, updates)\n\
      \x20 boreas --version          local CLI build identity\n\
+     \x20 boreas config --help      read-only Boreas Next (v4) configuration tools\n\
      \x20 boreas update-check [--channel stable|pre]  advisory discovery (default: stable)\n\
      \x20 boreas update-check --help  includes signed metadata discovery (Linux/OpenSSL)\n\
      \x20 boreas update --help     operator-only verified update (Linux/systemd)\n\n\

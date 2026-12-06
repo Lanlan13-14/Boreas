@@ -34,6 +34,7 @@ on:
       - 'tools/dependencies/report.py'
       - '.github/workflows/rust-tls.yml'
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -67,8 +68,47 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  acceptance-scope:
+    name: Full acceptance scope (trusted Next PR or existing refs)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    outputs:
+      next_pr: ${{ steps.scope.outputs.next_pr }}
+      detail: ${{ steps.scope.outputs.detail }}
+    steps:
+      - name: Resolve full-acceptance eligibility
+        id: scope
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_REF: ${{ github.head_ref }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          next_pr=false
+          detail="event=${EVENT_NAME} ref=${GITHUB_REF}"
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            detail="base=${BASE_REF} head=${HEAD_REF} head_repo=${HEAD_REPO} draft=${PR_DRAFT}"
+            # Single trusted exception: this repository's Next branch, PR into
+            # main, not a draft. Every other event keeps the pre-existing rules.
+            if [[ "$REPOSITORY" == "Lanlan13-14/Boreas" \
+               && "$BASE_REF" == "main" \
+               && "$HEAD_REF" == "work/boreas-next" \
+               && "$HEAD_REPO" == "$REPOSITORY" \
+               && "$PR_DRAFT" == "false" ]]; then
+              next_pr=true
+            fi
+          fi
+          printf 'next_pr=%s\n' "$next_pr" >> "$GITHUB_OUTPUT"
+          printf 'detail=%s\n' "$detail" >> "$GITHUB_OUTPUT"
+          printf 'acceptance_scope_next_pr=%s\nacceptance_scope_detail=%s\n' \
+            "$next_pr" "$detail" >> "$GITHUB_STEP_SUMMARY"
   openssl-rust-mtls:
     name: Real Linux tunnel with the pinned OpenSSL security snapshot
+    needs: acceptance-scope
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     outputs:
@@ -88,6 +128,11 @@ jobs:
       BOREAS_REQUIRE_TLS_TESTS: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Confirm the checkout matches the CI candidate
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable snapshot
         with:
           components: rustfmt, clippy
@@ -929,7 +974,7 @@ jobs:
           retention-days: 14
       - name: Build the mesh netns test and its debug daemon once
         id: mesh_build
-        if: ${{ !cancelled() && steps.acceptance_binary.outcome == 'success' && github.repository == 'Lanlan13-14/Boreas' && (((github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/node-v3-runtime' || github.ref == 'refs/heads/fix/pre10-emergency' || (github.head_ref == 'fix/pre10-emergency' || github.head_ref == 'feat/node-v3-runtime')) || github.ref == 'refs/heads/work/v111-handoff' || github.ref == 'refs/heads/feat/pq-wg-transport' || github.ref == 'refs/heads/fix/ws-keepalive-admission') || (github.ref == 'refs/heads/fix/v111-integration' || github.ref == 'refs/heads/test/v111-integrated-runtime') || github.ref == 'refs/heads/test/v111-mesh-runtime') }}
+        if: ${{ !cancelled() && steps.acceptance_binary.outcome == 'success' && github.repository == 'Lanlan13-14/Boreas' && (needs.acceptance-scope.outputs.next_pr == 'true' || ((github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/node-v3-runtime' || github.ref == 'refs/heads/fix/pre10-emergency' || (github.head_ref == 'fix/pre10-emergency' || github.head_ref == 'feat/node-v3-runtime')) || github.ref == 'refs/heads/work/v111-handoff' || github.ref == 'refs/heads/feat/pq-wg-transport' || github.ref == 'refs/heads/fix/ws-keepalive-admission') || (github.ref == 'refs/heads/fix/v111-integration' || github.ref == 'refs/heads/test/v111-integrated-runtime') || github.ref == 'refs/heads/test/v111-mesh-runtime') }}
         timeout-minutes: 5
         env:
           OPENSSL_DIR: ${{ github.workspace }}/.rust-tls-openssl
@@ -960,7 +1005,7 @@ jobs:
           retention-days: 14
       - name: Package the verified OpenSSL runtime
         id: acceptance_package
-        if: ${{ !cancelled() && steps.openssl_build.outcome == 'success' && steps.acceptance_binary.outcome == 'success' && (((github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/node-v3-runtime' || github.ref == 'refs/heads/fix/pre10-emergency' || (github.head_ref == 'fix/pre10-emergency' || github.head_ref == 'feat/node-v3-runtime')) || github.ref == 'refs/heads/work/v111-handoff' || github.ref == 'refs/heads/feat/pq-wg-transport' || github.ref == 'refs/heads/fix/ws-keepalive-admission') || (github.ref == 'refs/heads/fix/v111-integration' || github.ref == 'refs/heads/test/v111-integrated-runtime') || github.ref == 'refs/heads/fix/v111-release-blockers' || (github.repository == 'Lanlan13-14/Boreas' && (github.ref == 'refs/heads/test/v111-tcpv4-gso' || github.ref == 'refs/heads/test/v111-dns-public-forwarding' || github.ref == 'refs/heads/test/v111-dns-daemon' || github.ref == 'refs/heads/test/v111-dns-deployment-tcp' || github.ref == 'refs/heads/test/v111-mesh-runtime'))) }}
+        if: ${{ !cancelled() && steps.openssl_build.outcome == 'success' && steps.acceptance_binary.outcome == 'success' && (needs.acceptance-scope.outputs.next_pr == 'true' || ((github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/node-v3-runtime' || github.ref == 'refs/heads/fix/pre10-emergency' || (github.head_ref == 'fix/pre10-emergency' || github.head_ref == 'feat/node-v3-runtime')) || github.ref == 'refs/heads/work/v111-handoff' || github.ref == 'refs/heads/feat/pq-wg-transport' || github.ref == 'refs/heads/fix/ws-keepalive-admission') || (github.ref == 'refs/heads/fix/v111-integration' || github.ref == 'refs/heads/test/v111-integrated-runtime') || github.ref == 'refs/heads/fix/v111-release-blockers' || (github.repository == 'Lanlan13-14/Boreas' && (github.ref == 'refs/heads/test/v111-tcpv4-gso' || github.ref == 'refs/heads/test/v111-dns-public-forwarding' || github.ref == 'refs/heads/test/v111-dns-daemon' || github.ref == 'refs/heads/test/v111-dns-deployment-tcp' || github.ref == 'refs/heads/test/v111-mesh-runtime'))) }}
         run: |
           set -euo pipefail
           mkdir -p acceptance-runtime
@@ -1006,16 +1051,17 @@ jobs:
 
   functional-netns:
     name: Functional netns / ${{ matrix.case }}
-    needs: openssl-rust-mtls
+    needs: [openssl-rust-mtls, acceptance-scope]
     # Build failures still fail the workflow, but a failed mesh compile must
     # not suppress the other fixtures if the verified runtime was uploaded.
-    if: ${{ !cancelled() && needs.openssl-rust-mtls.outputs.runtime_id != '' && github.repository == 'Lanlan13-14/Boreas' && (((github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/node-v3-runtime' || github.ref == 'refs/heads/fix/pre10-emergency' || (github.head_ref == 'fix/pre10-emergency' || github.head_ref == 'feat/node-v3-runtime')) || github.ref == 'refs/heads/work/v111-handoff' || github.ref == 'refs/heads/feat/pq-wg-transport' || github.ref == 'refs/heads/fix/ws-keepalive-admission') || (github.ref == 'refs/heads/fix/v111-integration' || github.ref == 'refs/heads/test/v111-integrated-runtime') || github.ref == 'refs/heads/test/v111-dns-public-forwarding' || github.ref == 'refs/heads/test/v111-dns-daemon' || github.ref == 'refs/heads/test/v111-dns-deployment-tcp' || github.ref == 'refs/heads/test/v111-mesh-runtime') }}
+    if: ${{ !cancelled() && needs.openssl-rust-mtls.outputs.runtime_id != '' && github.repository == 'Lanlan13-14/Boreas' && (needs.acceptance-scope.outputs.next_pr == 'true' || ((github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/node-v3-runtime' || github.ref == 'refs/heads/fix/pre10-emergency' || (github.head_ref == 'fix/pre10-emergency' || github.head_ref == 'feat/node-v3-runtime')) || github.ref == 'refs/heads/work/v111-handoff' || github.ref == 'refs/heads/feat/pq-wg-transport' || github.ref == 'refs/heads/fix/ws-keepalive-admission') || (github.ref == 'refs/heads/fix/v111-integration' || github.ref == 'refs/heads/test/v111-integrated-runtime') || github.ref == 'refs/heads/test/v111-dns-public-forwarding' || github.ref == 'refs/heads/test/v111-dns-daemon' || github.ref == 'refs/heads/test/v111-dns-deployment-tcp' || github.ref == 'refs/heads/test/v111-mesh-runtime') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         case: ${{ fromJSON(
+          needs.acceptance-scope.outputs.next_pr == 'true' && '["public_dns","private_dns","pool_cutover","dns_replicas","mesh","multi_active"]' ||
           ((github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/node-v3-runtime' || github.ref == 'refs/heads/fix/pre10-emergency' || (github.head_ref == 'fix/pre10-emergency' || github.head_ref == 'feat/node-v3-runtime')) || github.ref == 'refs/heads/work/v111-handoff' || github.ref == 'refs/heads/feat/pq-wg-transport' || github.ref == 'refs/heads/fix/ws-keepalive-admission') && '["public_dns","private_dns","pool_cutover","dns_replicas","mesh","multi_active"]' ||
           (github.ref == 'refs/heads/fix/v111-integration' || github.ref == 'refs/heads/test/v111-integrated-runtime') && '["public_dns","private_dns","pool_cutover","dns_replicas","mesh"]' ||
           github.ref == 'refs/heads/test/v111-dns-public-forwarding' && '["public_dns"]' ||
@@ -1199,13 +1245,14 @@ jobs:
 
   serial-performance:
     name: Isolated serial netns performance
-    needs: openssl-rust-mtls
-    if: ${{ !cancelled() && needs.openssl-rust-mtls.outputs.runtime_id != '' && (((github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/node-v3-runtime' || github.ref == 'refs/heads/fix/pre10-emergency' || (github.head_ref == 'fix/pre10-emergency' || github.head_ref == 'feat/node-v3-runtime')) || github.ref == 'refs/heads/work/v111-handoff' || github.ref == 'refs/heads/feat/pq-wg-transport' || github.ref == 'refs/heads/fix/ws-keepalive-admission') || (github.ref == 'refs/heads/fix/v111-integration' || github.ref == 'refs/heads/test/v111-integrated-runtime') || github.ref == 'refs/heads/fix/v111-release-blockers' || (github.repository == 'Lanlan13-14/Boreas' && github.ref == 'refs/heads/test/v111-tcpv4-gso')) }}
+    needs: [openssl-rust-mtls, acceptance-scope]
+    if: ${{ !cancelled() && needs.openssl-rust-mtls.outputs.runtime_id != '' && (needs.acceptance-scope.outputs.next_pr == 'true' || ((github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/node-v3-runtime' || github.ref == 'refs/heads/fix/pre10-emergency' || (github.head_ref == 'fix/pre10-emergency' || github.head_ref == 'feat/node-v3-runtime')) || github.ref == 'refs/heads/work/v111-handoff' || github.ref == 'refs/heads/feat/pq-wg-transport' || github.ref == 'refs/heads/fix/ws-keepalive-admission') || (github.ref == 'refs/heads/fix/v111-integration' || github.ref == 'refs/heads/test/v111-integrated-runtime') || github.ref == 'refs/heads/fix/v111-release-blockers' || (github.repository == 'Lanlan13-14/Boreas' && github.ref == 'refs/heads/test/v111-tcpv4-gso')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     outputs:
       delayed: ${{ steps.candidate_delayed.outcome }}
       gigabit: ${{ steps.candidate_gigabit.outcome }}
+      direct: ${{ steps.candidate_direct.outcome }}
       gso: ${{ steps.acceptance_gso.outcome }}
     env:
       OPENSSL_CONF: ${{ github.workspace }}/.rust-tls-openssl/ssl/openssl.cnf
@@ -1248,7 +1295,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable snapshot
         id: perf_toolchain
       - name: Record performance runner and exact binary
-        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && steps.perf_toolchain.outcome == 'success' && (github.ref == 'refs/heads/fix/v111-release-blockers' || ((github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/node-v3-runtime' || github.ref == 'refs/heads/fix/pre10-emergency' || (github.head_ref == 'fix/pre10-emergency' || github.head_ref == 'feat/node-v3-runtime')) || github.ref == 'refs/heads/fix/v111-integration' || github.ref == 'refs/heads/test/v111-integrated-runtime' || github.ref == 'refs/heads/work/v111-handoff' || github.ref == 'refs/heads/feat/pq-wg-transport' || github.ref == 'refs/heads/fix/ws-keepalive-admission')) }}
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && steps.perf_toolchain.outcome == 'success' && (needs.acceptance-scope.outputs.next_pr == 'true' || github.ref == 'refs/heads/fix/v111-release-blockers' || ((github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/node-v3-runtime' || github.ref == 'refs/heads/fix/pre10-emergency' || (github.head_ref == 'fix/pre10-emergency' || github.head_ref == 'feat/node-v3-runtime')) || github.ref == 'refs/heads/fix/v111-integration' || github.ref == 'refs/heads/test/v111-integrated-runtime' || github.ref == 'refs/heads/work/v111-handoff' || github.ref == 'refs/heads/feat/pq-wg-transport' || github.ref == 'refs/heads/fix/ws-keepalive-admission')) }}
         run: |
           set -euo pipefail
           {
@@ -1262,7 +1309,7 @@ jobs:
           } > rust-tls-perf-environment.txt
       - name: Check three delayed full-duplex samples
         id: candidate_delayed
-        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && steps.perf_toolchain.outcome == 'success' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && (github.head_ref == 'fix/pre10-emergency' || github.head_ref == 'feat/node-v3-runtime'))) && (github.ref == 'refs/heads/fix/v111-release-blockers' || ((github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/node-v3-runtime' || github.ref == 'refs/heads/fix/pre10-emergency' || (github.head_ref == 'fix/pre10-emergency' || github.head_ref == 'feat/node-v3-runtime')) || github.ref == 'refs/heads/fix/v111-integration' || github.ref == 'refs/heads/test/v111-integrated-runtime' || github.ref == 'refs/heads/work/v111-handoff' || github.ref == 'refs/heads/feat/pq-wg-transport' || github.ref == 'refs/heads/fix/ws-keepalive-admission')) }}
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && steps.perf_toolchain.outcome == 'success' && (needs.acceptance-scope.outputs.next_pr == 'true' || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && (github.head_ref == 'fix/pre10-emergency' || github.head_ref == 'feat/node-v3-runtime'))) && (github.ref == 'refs/heads/fix/v111-release-blockers' || ((github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/node-v3-runtime' || github.ref == 'refs/heads/fix/pre10-emergency' || (github.head_ref == 'fix/pre10-emergency' || github.head_ref == 'feat/node-v3-runtime')) || github.ref == 'refs/heads/fix/v111-integration' || github.ref == 'refs/heads/test/v111-integrated-runtime' || github.ref == 'refs/heads/work/v111-handoff' || github.ref == 'refs/heads/feat/pq-wg-transport' || github.ref == 'refs/heads/fix/ws-keepalive-admission')))) }}
         timeout-minutes: 7
         env:
           BOREAS_NETEM_RTT_MS: '200'
@@ -1377,7 +1424,7 @@ jobs:
       - name: Measure explicitly enabled TCPv4 GSO over real TUN and strict E2E
         id: acceptance_gso
         # This profile never replaces the earlier default-profile gates.
-        if: ${{ !cancelled() && github.repository == 'Lanlan13-14/Boreas' && ((github.ref == 'refs/heads/test/v111-tcpv4-gso' && success()) || (((github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/node-v3-runtime' || github.ref == 'refs/heads/fix/pre10-emergency' || (github.head_ref == 'fix/pre10-emergency' || github.head_ref == 'feat/node-v3-runtime')) || github.ref == 'refs/heads/work/v111-handoff' || github.ref == 'refs/heads/feat/pq-wg-transport' || github.ref == 'refs/heads/fix/ws-keepalive-admission') && (steps.candidate_gigabit.outcome == 'success' || steps.candidate_gigabit.outcome == 'failure'))) }}
+        if: ${{ !cancelled() && github.repository == 'Lanlan13-14/Boreas' && ((needs.acceptance-scope.outputs.next_pr == 'true' && (steps.candidate_gigabit.outcome == 'success' || steps.candidate_gigabit.outcome == 'failure')) || ((github.ref == 'refs/heads/test/v111-tcpv4-gso' && success()) || (((github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/node-v3-runtime' || github.ref == 'refs/heads/fix/pre10-emergency' || (github.head_ref == 'fix/pre10-emergency' || github.head_ref == 'feat/node-v3-runtime')) || github.ref == 'refs/heads/work/v111-handoff' || github.ref == 'refs/heads/feat/pq-wg-transport' || github.ref == 'refs/heads/fix/ws-keepalive-admission') && (steps.candidate_gigabit.outcome == 'success' || steps.candidate_gigabit.outcome == 'failure')))) }}
         timeout-minutes: 5
         env:
           BOREAS_NETNS_TCPV4_GSO: '1'
@@ -1413,8 +1460,8 @@ jobs:
 
   mandatory-acceptance:
     name: Mandatory real-device acceptance
-    needs: [functional-netns, serial-performance]
-    if: ${{ !cancelled() && github.repository == 'Lanlan13-14/Boreas' && ((github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/node-v3-runtime' || github.ref == 'refs/heads/fix/pre10-emergency' || (github.head_ref == 'fix/pre10-emergency' || github.head_ref == 'feat/node-v3-runtime')) || github.ref == 'refs/heads/work/v111-handoff') && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && (github.head_ref == 'fix/pre10-emergency' || github.head_ref == 'feat/node-v3-runtime'))) }}
+    needs: [functional-netns, serial-performance, acceptance-scope]
+    if: ${{ !cancelled() && github.repository == 'Lanlan13-14/Boreas' && (needs.acceptance-scope.outputs.next_pr == 'true' || (((github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/node-v3-runtime' || github.ref == 'refs/heads/fix/pre10-emergency' || (github.head_ref == 'fix/pre10-emergency' || github.head_ref == 'feat/node-v3-runtime')) || github.ref == 'refs/heads/work/v111-handoff') && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && (github.head_ref == 'fix/pre10-emergency' || github.head_ref == 'feat/node-v3-runtime'))))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -1423,14 +1470,27 @@ jobs:
           FUNCTIONAL_RESULT: ${{ needs.functional-netns.result }}
           DELAYED_RESULT: ${{ needs.serial-performance.outputs.delayed }}
           GIGABIT_RESULT: ${{ needs.serial-performance.outputs.gigabit }}
+          DIRECT_RESULT: ${{ needs.serial-performance.outputs.direct }}
           GSO_RESULT: ${{ needs.serial-performance.outputs.gso }}
           PERFORMANCE_RESULT: ${{ needs.serial-performance.result }}
+          TESTED_SHA: ${{ github.sha }}
+          NEXT_PR: ${{ needs.acceptance-scope.outputs.next_pr }}
+          SCOPE_DETAIL: ${{ needs.acceptance-scope.outputs.detail }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
           failed=0
           {
             printf '\n### Mandatory real-device acceptance\n\n'
-            for check in FUNCTIONAL DELAYED GIGABIT GSO PERFORMANCE; do
+            printf -- '- tested_sha: `%s`\n' "${TESTED_SHA:-unknown}"
+            printf -- '- scope: `next_pr=%s` (%s)\n' "${NEXT_PR:-unknown}" "${SCOPE_DETAIL:-unknown}"
+            if [[ -n "${PR_NUMBER:-}" ]]; then
+              printf -- '- pull_request: #%s base `%s` head `%s`\n' \
+                "$PR_NUMBER" "${BASE_SHA:-unknown}" "${HEAD_SHA:-unknown}"
+            fi
+            for check in FUNCTIONAL DELAYED GIGABIT DIRECT GSO PERFORMANCE; do
               var="${check}_RESULT"
               outcome="${!var}"
               printf -- '- %s: `%s`\n' "$check" "${outcome:-not-run}"

@@ -1,0 +1,809 @@
+//! Positive and negative schema tests. Pure: no file, no network, no crypto.
+//!
+//! Fixtures are obviously fake strings; none of them is a key, a password or an
+//! encoding claim.
+
+use super::super::model::{self, Body, EndpointKind, Role, Transport};
+use super::{ConfigError, ErrorCode, parse_document};
+use toml::Table;
+
+const EDGE: &str = r#"
+version = 4
+endpoint = "direct://203.0.113.10:7443"
+
+[credential]
+private = "fixture-credential-not-a-real-key"
+
+[trust]
+network = "00112233445566778899aabbccddeeff"
+root-pin = "fixture-root-pin"
+policy = "fixture-policy"
+"#;
+
+const CORE_DIRECT: &str = r#"
+version = 4
+
+[node]
+role = "core"
+private = "fixture-node-private"
+root-grant = "fixture-root-grant"
+revocation-grant = "fixture-revocation-grant"
+
+[trust]
+network = "00112233445566778899aabbccddeeff"
+root-pin = "fixture-root-pin"
+policy = "fixture-policy"
+
+[[listen]]
+transport = "direct"
+address = "0.0.0.0:7443"
+advertise = "direct://203.0.113.10:7443"
+"#;
+
+const CORE_WSS: &str = r#"
+version = 4
+
+[node]
+role = "core"
+private = "fixture-node-private"
+root-grant = "fixture-root-grant"
+revocation-grant = "fixture-revocation-grant"
+
+[trust]
+network = "00112233445566778899aabbccddeeff"
+root-pin = "fixture-root-pin"
+policy = "fixture-policy"
+
+[[listen]]
+transport = "wss"
+address = "0.0.0.0:443"
+advertise = "wss://core.example.com/"
+certificate-chain = "fixture-certificate-chain"
+private-key = "fixture-private-key"
+"#;
+
+fn load(source: &str) -> Result<model::Config, ConfigError> {
+    let table: Table = toml::from_str(source).expect("fixture must be valid TOML");
+    parse_document(&table)
+}
+
+fn accepted(source: &str) -> model::Config {
+    match load(source) {
+        Ok(config) => config,
+        Err(error) => panic!("expected acceptance, got {error}"),
+    }
+}
+
+fn rejected(source: &str) -> ConfigError {
+    match load(source) {
+        Ok(_) => panic!("expected rejection"),
+        Err(error) => error,
+    }
+}
+
+fn edge(config: &model::Config) -> &model::Edge {
+    match &config.body {
+        Body::Edge(edge) => edge,
+        Body::Core(_) => panic!("expected an Edge document"),
+    }
+}
+
+fn core(config: &model::Config) -> &model::Core {
+    match &config.body {
+        Body::Core(core) => core,
+        Body::Edge(_) => panic!("expected a Core document"),
+    }
+}
+
+fn wss_listener(transport: &str, address: &str, advertise: &str) -> String {
+    format!(
+        "\n[[listen]]\ntransport = \"{transport}\"\naddress = \"{address}\"\nadvertise = \"{advertise}\"\ncertificate-chain = \"fixture-certificate-chain\"\nprivate-key = \"fixture-private-key\"\n"
+    )
+}
+
+#[test]
+fn edge_dynamic_minimal_is_accepted() {
+    let config = accepted(EDGE);
+    assert_eq!(config.role, Role::Edge);
+    assert_eq!(config.instance, "default");
+    let edge = edge(&config);
+    assert_eq!(edge.endpoint.as_str(), "direct://203.0.113.10:7443");
+    assert_eq!(edge.endpoint.kind(), EndpointKind::Direct);
+    assert_eq!(edge.address, None);
+    assert!(!config.routing.accept_overlay);
+    assert!(config.routing.accept.is_empty());
+    assert!(config.routing.advertise.is_empty());
+}
+
+#[test]
+fn edge_static_differs_only_by_address() {
+    let dynamic = accepted(EDGE);
+    let static_source = EDGE.replace(
+        "endpoint = \"direct://203.0.113.10:7443\"",
+        "endpoint = \"direct://203.0.113.10:7443\"\naddress = \"10.20.1.8/32\"",
+    );
+    let fixed = accepted(&static_source);
+    assert_eq!(
+        edge(&fixed).address,
+        Some(std::net::Ipv4Addr::new(10, 20, 1, 8))
+    );
+    assert_eq!(edge(&fixed).endpoint, edge(&dynamic).endpoint);
+    assert_eq!(edge(&fixed).credential, edge(&dynamic).credential);
+    assert_eq!(fixed.trust, dynamic.trust);
+}
+
+#[test]
+fn edge_wss_root_path_is_accepted_and_canonicalized() {
+    // Owned by NextEndpoint: `wss://host` canonicalizes to `wss://host/`.
+    let source = EDGE.replace("direct://203.0.113.10:7443", "wss://core.example.com/");
+    let config = accepted(&source);
+    let endpoint = &edge(&config).endpoint;
+    assert_eq!(endpoint.kind(), EndpointKind::Wss);
+    assert_eq!(endpoint.as_str(), "wss://core.example.com/");
+    assert!(!config.routing.accept_overlay);
+}
+
+#[test]
+fn edge_routing_intent_is_optional_and_empty_by_default() {
+    let config = accepted(EDGE);
+    assert!(!config.routing.accept_overlay);
+    assert!(config.routing.accept.is_empty());
+
+    let explicit = format!(
+        "{EDGE}\n[routing]\naccept-overlay = true\naccept = [\"192.168.10.0/24\"]\nadvertise = [\"192.168.2.0/24\"]\n"
+    );
+    let config = accepted(&explicit);
+    assert!(config.routing.accept_overlay);
+    assert_eq!(config.routing.accept.len(), 1);
+    assert_eq!(config.routing.advertise.len(), 1);
+    assert_eq!(config.routing.accept[0].to_string(), "192.168.10.0/24");
+}
+
+#[test]
+fn edge_rejects_core_only_sections() {
+    for section in [
+        "[[listen]]\ntransport = \"direct\"\naddress = \"0.0.0.0:7443\"\nadvertise = \"direct://203.0.113.10:7443\"\n",
+        "[addressing]\ndynamic = false\n",
+        "[enrollment]\nenabled = false\n",
+        "[limits]\nsessions = 8\n",
+    ] {
+        let source = format!("{EDGE}\n{section}");
+        assert_eq!(rejected(&source).code, ErrorCode::RoleForbiddenSection);
+    }
+}
+
+#[test]
+fn shape_is_decided_by_presence_not_by_a_role_claim() {
+    let both = format!("{EDGE}\n[node]\nrole = \"core\"\n");
+    assert_eq!(rejected(&both).code, ErrorCode::RoleShapeConflict);
+
+    let neither = "version = 4\n";
+    assert_eq!(rejected(neither).code, ErrorCode::RoleShapeConflict);
+}
+
+#[test]
+fn core_direct_only_is_accepted_with_defaults() {
+    let config = accepted(CORE_DIRECT);
+    assert_eq!(config.role, Role::Core);
+    let core = core(&config);
+    assert_eq!(core.listeners.len(), 1);
+    assert_eq!(core.listeners[0].transport, Transport::Direct);
+    assert!(core.listeners[0].tls.is_none());
+    assert_eq!(core.listeners[0].bind.port(), 7443);
+    assert!(!core.addressing.dynamic);
+    assert!(core.addressing.pool.is_empty());
+    assert!(core.addressing.statics.is_empty());
+    assert!(!core.enrollment.enabled);
+    assert!(core.enrollment_grant.is_none());
+    assert_eq!(core.limits.sessions, model::DEFAULT_SESSIONS);
+    assert_eq!(
+        core.limits.streams_per_session,
+        model::DEFAULT_STREAMS_PER_SESSION
+    );
+    assert_eq!(core.limits.buffer_bytes, model::DEFAULT_BUFFER_BYTES);
+}
+
+#[test]
+fn core_wss_only_is_accepted_with_inline_material() {
+    let config = accepted(CORE_WSS);
+    let core = core(&config);
+    assert_eq!(core.listeners.len(), 1);
+    let listener = &core.listeners[0];
+    assert_eq!(listener.transport, Transport::Wss);
+    assert_eq!(listener.advertise.as_str(), "wss://core.example.com/");
+    let tls = listener.tls.as_ref().expect("wss listener carries tls");
+    assert_eq!(tls.certificate_chain.as_str(), "fixture-certificate-chain");
+}
+
+#[test]
+fn core_dual_entry_is_accepted() {
+    let source = format!(
+        "{CORE_DIRECT}{}",
+        wss_listener("wss", "0.0.0.0:443", "wss://core.example.com/")
+    );
+    let config = accepted(&source);
+    let core = core(&config);
+    assert_eq!(core.listeners.len(), 2);
+    assert_eq!(core.listeners[0].transport, Transport::Direct);
+    assert_eq!(core.listeners[1].transport, Transport::Wss);
+    assert!(!config.routing.accept_overlay);
+}
+
+#[test]
+fn core_requires_revocation_and_root_grants() {
+    for (needle, path) in [
+        (
+            "revocation-grant = \"fixture-revocation-grant\"\n",
+            "node.revocation-grant",
+        ),
+        ("root-grant = \"fixture-root-grant\"\n", "node.root-grant"),
+    ] {
+        let source = CORE_DIRECT.replace(needle, "");
+        let error = rejected(&source);
+        assert_eq!(error.code, ErrorCode::MissingField);
+        assert_eq!(error.path.to_string(), path);
+    }
+}
+
+#[test]
+fn enrollment_grant_must_match_the_switch() {
+    let enabled_without_grant = format!("{CORE_DIRECT}\n[enrollment]\nenabled = true\n");
+    let error = rejected(&enabled_without_grant);
+    assert_eq!(error.code, ErrorCode::MissingField);
+    assert_eq!(error.path.to_string(), "node.enrollment-grant");
+
+    let disabled_with_grant = CORE_DIRECT.replace(
+        "revocation-grant = \"fixture-revocation-grant\"",
+        "revocation-grant = \"fixture-revocation-grant\"\nenrollment-grant = \"fixture-enrollment-grant\"",
+    );
+    assert_eq!(rejected(&disabled_with_grant).code, ErrorCode::UnusedSecret);
+
+    let enabled_with_grant = format!("{disabled_with_grant}\n[enrollment]\nenabled = true\n");
+    let core_config = accepted(&enabled_with_grant);
+    assert!(core(&core_config).enrollment.enabled);
+    assert!(core(&core_config).enrollment_grant.is_some());
+}
+
+#[test]
+fn listener_count_and_transport_uniqueness() {
+    let none = CORE_DIRECT.replace(
+        "[[listen]]\ntransport = \"direct\"\naddress = \"0.0.0.0:7443\"\nadvertise = \"direct://203.0.113.10:7443\"\n",
+        "",
+    );
+    assert_eq!(rejected(&none).code, ErrorCode::ListenerCount);
+
+    let three = format!(
+        "{CORE_DIRECT}{}{}",
+        wss_listener("wss", "0.0.0.0:443", "wss://core.example.com/"),
+        "\n[[listen]]\ntransport = \"direct\"\naddress = \"0.0.0.0:7444\"\nadvertise = \"direct://203.0.113.10:7444\"\n",
+    );
+    assert_eq!(rejected(&three).code, ErrorCode::ListenerCount);
+
+    let duplicate = format!(
+        "{CORE_DIRECT}\n[[listen]]\ntransport = \"direct\"\naddress = \"0.0.0.0:7444\"\nadvertise = \"direct://203.0.113.10:7444\"\n",
+    );
+    assert_eq!(
+        rejected(&duplicate).code,
+        ErrorCode::ListenerDuplicateTransport
+    );
+}
+
+#[test]
+fn listener_fields_are_scoped_to_their_transport() {
+    let direct_with_tls = CORE_DIRECT.replace(
+        "advertise = \"direct://203.0.113.10:7443\"",
+        "advertise = \"direct://203.0.113.10:7443\"\ncertificate-chain = \"fixture-chain\"\nprivate-key = \"fixture-key\"",
+    );
+    assert_eq!(
+        rejected(&direct_with_tls).code,
+        ErrorCode::ListenerFieldScope
+    );
+
+    let wss_missing_key = CORE_WSS.replace("private-key = \"fixture-private-key\"\n", "");
+    assert_eq!(
+        rejected(&wss_missing_key).code,
+        ErrorCode::ListenerCredentialPair
+    );
+
+    let wss_missing_chain =
+        CORE_WSS.replace("certificate-chain = \"fixture-certificate-chain\"\n", "");
+    assert_eq!(
+        rejected(&wss_missing_chain).code,
+        ErrorCode::ListenerCredentialPair
+    );
+
+    let direct_with_fallback = CORE_DIRECT.replace(
+        "advertise = \"direct://203.0.113.10:7443\"",
+        "advertise = \"direct://203.0.113.10:7443\"\nfallback-page = true",
+    );
+    assert_eq!(
+        rejected(&direct_with_fallback).code,
+        ErrorCode::ListenerFieldScope
+    );
+}
+
+#[test]
+fn random_path_is_pending_and_never_a_behaviour_claim() {
+    let pending = CORE_WSS.replace(
+        "private-key = \"fixture-private-key\"",
+        "private-key = \"fixture-private-key\"\nrandom-path = true",
+    );
+    let error = rejected(&pending);
+    assert_eq!(error.code, ErrorCode::PendingFeature);
+    assert_eq!(error.path.to_string(), "listen[0].random-path");
+
+    let explicit_false = CORE_WSS.replace(
+        "private-key = \"fixture-private-key\"",
+        "private-key = \"fixture-private-key\"\nrandom-path = false",
+    );
+    assert_eq!(accepted(&explicit_false).role, Role::Core);
+
+    let on_direct = CORE_DIRECT.replace(
+        "advertise = \"direct://203.0.113.10:7443\"",
+        "advertise = \"direct://203.0.113.10:7443\"\nrandom-path = false",
+    );
+    assert_eq!(rejected(&on_direct).code, ErrorCode::ListenerFieldScope);
+}
+
+#[test]
+fn bind_addresses_are_literal_and_conservatively_disjoint() {
+    let port_zero = CORE_DIRECT.replace("0.0.0.0:7443", "0.0.0.0:0");
+    assert_eq!(rejected(&port_zero).code, ErrorCode::ListenerBindInvalid);
+
+    let hostname = CORE_DIRECT.replace("0.0.0.0:7443", "core.example.com:7443");
+    assert_eq!(rejected(&hostname).code, ErrorCode::ListenerBindInvalid);
+
+    let multicast = CORE_DIRECT.replace("0.0.0.0:7443", "239.1.1.1:7443");
+    assert_eq!(rejected(&multicast).code, ErrorCode::ListenerBindInvalid);
+
+    let same_socket = format!(
+        "{CORE_DIRECT}{}",
+        wss_listener("wss", "0.0.0.0:7443", "wss://core.example.com/"),
+    );
+    assert_eq!(
+        rejected(&same_socket).code,
+        ErrorCode::ListenerBindDuplicate
+    );
+
+    let cross_family_443 = format!(
+        "{}{}",
+        CORE_DIRECT
+            .replace("0.0.0.0:7443", "0.0.0.0:443")
+            .replace("direct://203.0.113.10:7443", "direct://203.0.113.10:443"),
+        wss_listener("wss", "[::]:443", "wss://core.example.com/"),
+    );
+    assert_eq!(
+        rejected(&cross_family_443).code,
+        ErrorCode::ListenerBindOverlapUnproven
+    );
+
+    let wildcard_vs_specific = format!(
+        "{}{}",
+        CORE_DIRECT
+            .replace("0.0.0.0:7443", "0.0.0.0:443")
+            .replace("direct://203.0.113.10:7443", "direct://203.0.113.10:443"),
+        wss_listener("wss", "192.0.2.10:443", "wss://core.example.com/"),
+    );
+    assert_eq!(
+        rejected(&wildcard_vs_specific).code,
+        ErrorCode::ListenerBindOverlapUnproven
+    );
+
+    // Different ports are fine even when both are wildcards.
+    let different_ports = format!(
+        "{CORE_DIRECT}{}",
+        wss_listener("wss", "0.0.0.0:443", "wss://core.example.com/"),
+    );
+    assert_eq!(accepted(&different_ports).role, Role::Core);
+}
+
+#[test]
+fn advertise_scheme_must_match_transport() {
+    let direct_with_wss_advertise =
+        CORE_DIRECT.replace("direct://203.0.113.10:7443", "wss://core.example.com/");
+    assert_eq!(
+        rejected(&direct_with_wss_advertise).code,
+        ErrorCode::EndpointAdvertiseMismatch
+    );
+
+    let wss_with_direct_advertise =
+        CORE_WSS.replace("wss://core.example.com/", "direct://203.0.113.10:443");
+    assert_eq!(
+        rejected(&wss_with_direct_advertise).code,
+        ErrorCode::EndpointAdvertiseMismatch
+    );
+}
+
+#[test]
+fn locator_rejections_are_classified_into_three_classes() {
+    for (locator, code) in [
+        (
+            "tls://core.example.com:443",
+            ErrorCode::EndpointUnsupportedScheme,
+        ),
+        (
+            "DIRECT://203.0.113.10:7443",
+            ErrorCode::EndpointUnsupportedScheme,
+        ),
+        (
+            "ws://core.example.com/",
+            ErrorCode::EndpointUnsupportedScheme,
+        ),
+        (
+            "direct://core.example.com:7443",
+            ErrorCode::EndpointInvalidDirect,
+        ),
+        ("direct://0.0.0.0:7443", ErrorCode::EndpointInvalidDirect),
+        ("direct://203.0.113.10:0", ErrorCode::EndpointInvalidDirect),
+        ("direct://[fe80::1]:7443", ErrorCode::EndpointInvalidDirect),
+        ("wss://core.example.com/?x=1", ErrorCode::EndpointInvalidWss),
+        (
+            "wss://core.example.com/#fragment",
+            ErrorCode::EndpointInvalidWss,
+        ),
+        (
+            "wss://user:pass@core.example.com/",
+            ErrorCode::EndpointInvalidWss,
+        ),
+    ] {
+        let source = CORE_DIRECT.replace("direct://203.0.113.10:7443", locator);
+        let error = rejected(&source);
+        assert_eq!(error.code, code, "locator {locator}");
+        assert_eq!(error.path.to_string(), "listen[0].advertise");
+    }
+}
+
+#[test]
+fn locator_canonical_forms_are_owned_by_next_endpoint() {
+    // These assertions describe NextEndpoint's canonicalization rules. A failure
+    // here is a locator-module change, not a schema change.
+    let wss = accepted(&EDGE.replace("direct://203.0.113.10:7443", "wss://core.example.com"));
+    assert_eq!(edge(&wss).endpoint.as_str(), "wss://core.example.com/");
+
+    let mapped = accepted(&EDGE.replace(
+        "direct://203.0.113.10:7443",
+        "direct://[::ffff:192.0.2.1]:7443",
+    ));
+    assert_eq!(edge(&mapped).endpoint.as_str(), "direct://192.0.2.1:7443");
+
+    let trailing = accepted(&EDGE.replace(
+        "direct://203.0.113.10:7443",
+        "wss://core.example.com/tunnel/",
+    ));
+    assert_eq!(
+        edge(&trailing).endpoint.as_str(),
+        "wss://core.example.com/tunnel/"
+    );
+}
+
+#[test]
+fn addressing_pool_and_static_rules() {
+    let pool_without_dynamic =
+        format!("{CORE_DIRECT}\n[addressing]\npool = [\"10.20.128.0/17\"]\n");
+    assert_eq!(
+        rejected(&pool_without_dynamic).code,
+        ErrorCode::PoolRequiresDynamic
+    );
+
+    let dynamic_without_pool = format!("{CORE_DIRECT}\n[addressing]\ndynamic = true\n");
+    let error = rejected(&dynamic_without_pool);
+    assert_eq!(error.code, ErrorCode::MissingField);
+    assert_eq!(error.path.to_string(), "addressing.pool");
+
+    let non_canonical =
+        format!("{CORE_DIRECT}\n[addressing]\ndynamic = true\npool = [\"10.20.1.8/17\"]\n");
+    assert_eq!(rejected(&non_canonical).code, ErrorCode::PoolNotCanonical);
+
+    let overlapping = format!(
+        "{CORE_DIRECT}\n[addressing]\ndynamic = true\npool = [\"10.20.0.0/16\", \"10.20.1.0/24\"]\n"
+    );
+    assert_eq!(rejected(&overlapping).code, ErrorCode::PoolOverlap);
+
+    let duplicate = format!(
+        "{CORE_DIRECT}\n[addressing]\ndynamic = true\npool = [\"10.20.0.0/16\", \"10.20.0.0/16\"]\n"
+    );
+    assert_eq!(rejected(&duplicate).code, ErrorCode::PoolOverlap);
+
+    let static_in_pool = format!(
+        "{CORE_DIRECT}\n[addressing]\ndynamic = true\npool = [\"10.20.0.0/16\"]\nstatic = [\"10.20.1.8/32=edge-a\"]\n"
+    );
+    assert_eq!(rejected(&static_in_pool).code, ErrorCode::StaticInPool);
+
+    let duplicate_address = format!(
+        "{CORE_DIRECT}\n[addressing]\nstatic = [\"10.20.1.8/32=edge-a\", \"10.20.1.8/32=edge-b\"]\n"
+    );
+    assert_eq!(
+        rejected(&duplicate_address).code,
+        ErrorCode::StaticDuplicate
+    );
+
+    let duplicate_device = format!(
+        "{CORE_DIRECT}\n[addressing]\nstatic = [\"10.20.1.8/32=edge-a\", \"10.20.1.9/32=edge-a\"]\n"
+    );
+    assert_eq!(rejected(&duplicate_device).code, ErrorCode::StaticDuplicate);
+
+    let good = format!(
+        "{CORE_DIRECT}\n[addressing]\ndynamic = true\npool = [\"10.20.128.0/17\"]\nstatic = [\"10.20.1.8/32=edge-a\"]\n"
+    );
+    let config = accepted(&good);
+    let core = core(&config);
+    assert!(core.addressing.dynamic);
+    assert_eq!(core.addressing.pool.len(), 1);
+    assert_eq!(core.addressing.statics.len(), 1);
+    assert_eq!(core.addressing.statics[0].device.as_str(), "edge-a");
+}
+
+#[test]
+fn static_address_must_be_a_canonical_host() {
+    let not_host = format!("{CORE_DIRECT}\n[addressing]\nstatic = [\"10.20.1.0/24=edge-a\"]\n");
+    assert_eq!(rejected(&not_host).code, ErrorCode::AddressNotHost32);
+
+    for bad in [
+        "0.0.0.0/32=edge-a",
+        "10.20.1.256/32=edge-a",
+        "10.20.01.8/32=edge-a",
+        "10.20.1.8/32=Edge-A",
+        "10.20.1.8/32=",
+    ] {
+        let source = format!("{CORE_DIRECT}\n[addressing]\nstatic = [\"{bad}\"]\n");
+        let code = rejected(&source).code;
+        assert!(
+            code == ErrorCode::AddressInvalid || code == ErrorCode::CanonicalForm,
+            "unexpected code {code:?} for {bad}"
+        );
+    }
+
+    let edge_not_host = EDGE.replace(
+        "endpoint = \"direct://203.0.113.10:7443\"",
+        "endpoint = \"direct://203.0.113.10:7443\"\naddress = \"10.20.1.0/24\"",
+    );
+    assert_eq!(rejected(&edge_not_host).code, ErrorCode::AddressNotHost32);
+}
+
+#[test]
+fn routing_refuses_default_route_and_non_canonical_prefixes() {
+    let default_route = format!("{CORE_DIRECT}\n[routing]\nallow-default = true\n");
+    let error = rejected(&default_route);
+    assert_eq!(error.code, ErrorCode::DefaultRouteUnsupported);
+    assert_eq!(error.path.to_string(), "routing.allow-default");
+
+    let zero_prefix = format!("{CORE_DIRECT}\n[routing]\naccept = [\"0.0.0.0/0\"]\n");
+    assert_eq!(rejected(&zero_prefix).code, ErrorCode::RoutePrefix);
+
+    let host_bits = format!("{CORE_DIRECT}\n[routing]\naccept = [\"192.168.10.1/24\"]\n");
+    assert_eq!(rejected(&host_bits).code, ErrorCode::RoutePrefix);
+
+    let duplicate =
+        format!("{CORE_DIRECT}\n[routing]\naccept = [\"192.168.10.0/24\", \"192.168.10.0/24\"]\n");
+    assert_eq!(rejected(&duplicate).code, ErrorCode::RouteDuplicate);
+}
+
+#[test]
+fn limits_bounds_are_enforced_and_public_streams_is_gone() {
+    let streams_too_high = format!("{CORE_DIRECT}\n[limits]\nstreams-per-session = 65\n");
+    assert_eq!(rejected(&streams_too_high).code, ErrorCode::Range);
+
+    let sessions_zero = format!("{CORE_DIRECT}\n[limits]\nsessions = 0\n");
+    assert_eq!(rejected(&sessions_zero).code, ErrorCode::Range);
+
+    let sessions_too_high = format!("{CORE_DIRECT}\n[limits]\nsessions = 1025\n");
+    assert_eq!(rejected(&sessions_too_high).code, ErrorCode::Range);
+
+    let buffer_too_small = format!("{CORE_DIRECT}\n[limits]\nbuffer-bytes = 1048575\n");
+    assert_eq!(rejected(&buffer_too_small).code, ErrorCode::Range);
+
+    let buffer_too_large = format!("{CORE_DIRECT}\n[limits]\nbuffer-bytes = 268435457\n");
+    assert_eq!(rejected(&buffer_too_large).code, ErrorCode::Range);
+
+    // Not claimed at all: class A/B work is transactional today, so a public
+    // stream counter must not be silently accepted.
+    let public_streams = format!("{CORE_DIRECT}\n[limits]\npublic-streams = 8\n");
+    assert_eq!(rejected(&public_streams).code, ErrorCode::UnknownField);
+
+    let accepted_limits = format!(
+        "{CORE_DIRECT}\n[limits]\nsessions = 8\nstreams-per-session = 8\nbuffer-bytes = 1048576\n"
+    );
+    let core_config = accepted(&accepted_limits);
+    assert_eq!(core(&core_config).limits.sessions, 8);
+    assert_eq!(core(&core_config).limits.streams_per_session, 8);
+    assert_eq!(core(&core_config).limits.buffer_bytes, 1048576);
+}
+
+#[test]
+fn version_matrix_is_strict() {
+    let missing = EDGE.replace("version = 4\n", "");
+    assert_eq!(rejected(&missing).code, ErrorCode::VersionMissing);
+
+    let stringly = EDGE.replace("version = 4", "version = \"4\"");
+    assert_eq!(rejected(&stringly).code, ErrorCode::VersionNotInteger);
+
+    let legacy = EDGE.replace("version = 4", "version = 3");
+    assert_eq!(rejected(&legacy).code, ErrorCode::VersionLegacy);
+
+    let future = EDGE.replace("version = 4", "version = 5");
+    assert_eq!(rejected(&future).code, ErrorCode::VersionUnsupported);
+}
+
+#[test]
+fn wrong_toml_types_are_reported_as_type_mismatch() {
+    let single_listen = CORE_DIRECT.replace("[[listen]]", "[listen]");
+    assert_eq!(rejected(&single_listen).code, ErrorCode::TypeMismatch);
+
+    let numeric_private = EDGE.replace(
+        "private = \"fixture-credential-not-a-real-key\"",
+        "private = 5",
+    );
+    assert_eq!(rejected(&numeric_private).code, ErrorCode::TypeMismatch);
+
+    let numeric_prefix = format!("{CORE_DIRECT}\n[routing]\naccept = [1]\n");
+    assert_eq!(rejected(&numeric_prefix).code, ErrorCode::TypeMismatch);
+
+    let string_sessions = format!("{CORE_DIRECT}\n[limits]\nsessions = \"8\"\n");
+    assert_eq!(rejected(&string_sessions).code, ErrorCode::TypeMismatch);
+
+    let table_pool = format!("{CORE_DIRECT}\n[addressing]\ndynamic = true\n[addressing.pool]\n");
+    assert_eq!(rejected(&table_pool).code, ErrorCode::TypeMismatch);
+}
+
+#[test]
+fn unknown_fields_never_echo_key_names_or_values() {
+    let source = EDGE
+        .replace(
+            "private = \"fixture-credential-not-a-real-key\"",
+            "private = \"CANARY-SECRET-DO-NOT-ECHO-7f3a\"",
+        )
+        .replace("[trust]", "bogus-key = 1\n\n[trust]");
+    let error = rejected(&source);
+    assert_eq!(error.code, ErrorCode::UnknownField);
+    assert_eq!(error.path.to_string(), "*");
+    let text = error.to_string();
+    assert!(!text.contains("bogus"));
+    assert!(!text.contains("CANARY"));
+}
+
+#[test]
+fn secrets_are_bounded_but_never_shape_guessed() {
+    let empty = EDGE.replace(
+        "private = \"fixture-credential-not-a-real-key\"",
+        "private = \"\"",
+    );
+    assert_eq!(rejected(&empty).code, ErrorCode::SecretEmpty);
+
+    let huge = "x".repeat(model::PRIVATE_CREDENTIAL_MAX + 1);
+    let too_long = EDGE.replace(
+        "private = \"fixture-credential-not-a-real-key\"",
+        &format!("private = \"{huge}\""),
+    );
+    assert_eq!(rejected(&too_long).code, ErrorCode::SecretTooLong);
+
+    // A NUL cannot be embedded through a fixture without relying on a
+    // parser-specific escape, so exercise the bounded-text helper directly. The
+    // helper is private to the schema module; this child module may call it.
+    let path = super::top("credential.private");
+    let nul_error =
+        super::checked_secret_text("fixture\u{0}key", path, model::PRIVATE_CREDENTIAL_MAX)
+            .expect_err("NUL must be refused");
+    assert_eq!(nul_error.code, ErrorCode::SecretNul);
+
+    let control_error =
+        super::checked_secret_text("fixture\u{7}key", path, model::PRIVATE_CREDENTIAL_MAX)
+            .expect_err("C0 control must be refused");
+    assert_eq!(control_error.code, ErrorCode::SecretControl);
+
+    // PEM-shaped and path-shaped values are opaque: bounds and control characters
+    // only, no guess about the encoding.
+    let pem = CORE_WSS.replace(
+        "private-key = \"fixture-private-key\"",
+        "private-key = \"\"\"-----BEGIN PRIVATE KEY-----\\nnot-a-key\\n-----END PRIVATE KEY-----\\n\"\"\"",
+    );
+    assert_eq!(accepted(&pem).role, Role::Core);
+
+    let path_shaped = EDGE.replace(
+        "private = \"fixture-credential-not-a-real-key\"",
+        "private = \"/etc/boreas/keys/identity.key\"",
+    );
+    assert_eq!(accepted(&path_shaped).role, Role::Edge);
+}
+
+#[test]
+fn debug_output_is_redacted() {
+    let config = accepted(EDGE);
+    let text = format!("{config:?}");
+    assert!(text.contains("Secret(<redacted>)"));
+    assert!(!text.contains("fixture-credential-not-a-real-key"));
+
+    let core_config = accepted(CORE_DIRECT);
+    let text = format!("{core_config:?}");
+    assert_eq!(text.matches("Grant(<redacted>)").count(), 2);
+    assert!(!text.contains("fixture-root-grant"));
+    assert!(!text.contains("fixture-revocation-grant"));
+    assert!(!text.contains("fixture-node-private"));
+}
+
+#[test]
+fn trust_fields_are_canonical_and_bounded() {
+    let uppercase = EDGE.replace(
+        "network = \"00112233445566778899aabbccddeeff\"",
+        "network = \"00112233445566778899AABBCCDDEEFF\"",
+    );
+    assert_eq!(rejected(&uppercase).code, ErrorCode::CanonicalForm);
+
+    let short = EDGE.replace(
+        "network = \"00112233445566778899aabbccddeeff\"",
+        "network = \"00112233\"",
+    );
+    assert_eq!(rejected(&short).code, ErrorCode::CanonicalForm);
+
+    let multiline_pin = EDGE.replace(
+        "root-pin = \"fixture-root-pin\"",
+        "root-pin = \"\"\"line one\\nline two\"\"\"",
+    );
+    assert_eq!(rejected(&multiline_pin).code, ErrorCode::CanonicalForm);
+
+    let empty_policy = EDGE.replace("policy = \"fixture-policy\"", "policy = \"\"");
+    assert_eq!(rejected(&empty_policy).code, ErrorCode::Range);
+}
+
+#[test]
+fn instance_is_optional_but_syntax_checked() {
+    let with_instance = EDGE.replace("version = 4", "version = 4\ninstance = \"group-a\"");
+    assert_eq!(accepted(&with_instance).instance, "group-a");
+
+    for bad in [
+        "\"Group-A\"",
+        "\"-group\"",
+        "\"has space\"",
+        "\"\"",
+        "\"0123456789012345678901234567890123\"",
+    ] {
+        let source = EDGE.replace("version = 4", &format!("version = 4\ninstance = {bad}"));
+        assert_eq!(
+            rejected(&source).code,
+            ErrorCode::CanonicalForm,
+            "instance {bad}"
+        );
+    }
+}
+
+#[test]
+fn core_rejects_edge_only_fields() {
+    let with_endpoint = CORE_DIRECT.replace(
+        "version = 4",
+        "version = 4\nendpoint = \"direct://203.0.113.10:7443\"",
+    );
+    assert_eq!(rejected(&with_endpoint).code, ErrorCode::RoleShapeConflict);
+
+    let with_credential = format!("{CORE_DIRECT}\n[credential]\nprivate = \"fixture\"\n");
+    assert_eq!(
+        rejected(&with_credential).code,
+        ErrorCode::RoleForbiddenSection
+    );
+
+    let wrong_role = CORE_DIRECT.replace("role = \"core\"", "role = \"edge\"");
+    assert_eq!(rejected(&wrong_role).code, ErrorCode::EnumValue);
+
+    let missing_role = CORE_DIRECT.replace("role = \"core\"\n", "");
+    assert_eq!(rejected(&missing_role).code, ErrorCode::MissingField);
+}
+
+#[test]
+fn removed_concepts_are_refused_not_ignored() {
+    for section in [
+        "materials = \"/etc/boreas/materials\"",
+        "[tun]\nname = \"boreas0\"",
+    ] {
+        let source = CORE_DIRECT.replace("version = 4", &format!("version = 4\n{section}"));
+        assert_eq!(rejected(&source).code, ErrorCode::UnknownField);
+    }
+
+    let neighbor = format!(
+        "{CORE_DIRECT}\n[[neighbors]]\nidentity = \"/etc/boreas/pins/core2.signed\"\nendpoints = [\"direct://192.0.2.2:7443\"]\n"
+    );
+    assert_eq!(rejected(&neighbor).code, ErrorCode::UnknownField);
+
+    let listener_kind = CORE_DIRECT.replace(
+        "transport = \"direct\"",
+        "transport = \"direct\"\nkind = \"control\"",
+    );
+    assert_eq!(rejected(&listener_kind).code, ErrorCode::UnknownField);
+}
