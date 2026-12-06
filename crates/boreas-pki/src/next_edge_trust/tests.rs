@@ -549,7 +549,7 @@ fn rejects_wrong_network_policy_edge_and_time() {
 
     let mut statement = fixture.statement.clone();
     statement.device_id = 0x0202;
-    statement.home_core_id = 2;
+    statement.home_core_id = 3;
     let (raw, ed_sig, pq_sig) = signed_statement(&fixture.keys, &statement);
     let mut check = fixture.check();
     check.raw = raw;

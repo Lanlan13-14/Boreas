@@ -377,6 +377,7 @@ pub(crate) trait PlaintextIo {
     fn has_pending_output(&self) -> bool;
     fn has_buffered_input(&self) -> bool;
     fn heartbeat_wake(&self) -> Option<Instant>;
+    fn matched_pongs(&self) -> Option<u64>;
 }
 
 impl PlaintextIo for EstablishedStream<Box<dyn Duplex>> {
@@ -427,6 +428,10 @@ impl PlaintextIo for EstablishedStream<Box<dyn Duplex>> {
 
     fn heartbeat_wake(&self) -> Option<Instant> {
         self.get_ref().next_wss_heartbeat_wake()
+    }
+
+    fn matched_pongs(&self) -> Option<u64> {
+        self.get_ref().v4_wss_matched_pongs()
     }
 }
 
@@ -1132,6 +1137,10 @@ impl<T: PlaintextIo> InnerProgress<T> {
             return None;
         }
         self.io.heartbeat_wake().map(|wake| wake.max(now))
+    }
+
+    pub(crate) fn wss_matched_pongs(&self) -> Option<u64> {
+        self.io.matched_pongs()
     }
 
     fn write_round(&mut self, deadline: Option<Instant>) -> WriteRound {

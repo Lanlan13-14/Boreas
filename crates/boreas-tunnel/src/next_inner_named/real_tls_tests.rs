@@ -188,7 +188,7 @@ impl RootKeys {
             authorizations: vec![SignedRootAuthorization {
                 raw_candidate: raw,
                 ed25519_signature: ed_sig,
-                mldsa65_signature: pq_sig,
+                mldsa_signature: pq_sig,
             }],
         }
     }

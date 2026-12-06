@@ -1,5 +1,10 @@
 //! Boreas Next **B5c candidate**: `HELLO` / `HELLO_ACK` policy validation after
 //! the inner channel and before the multiplexed session exists.
+
+#![allow(
+    dead_code,
+    reason = "the node startup owner is not yet wired; tests cover the full policy"
+)]
 //!
 //! This module answers one question for the session integration adapter: *does
 //! the peer's handshake declaration agree with the facts the verifier already

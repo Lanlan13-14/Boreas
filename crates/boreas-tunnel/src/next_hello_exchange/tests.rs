@@ -614,7 +614,6 @@ fn core_does_not_read_past_the_hello() {
 
 #[test]
 fn core_wrong_frame_type_is_refused_before_payload_read() {
-    let hello = hello();
     let header = FrameHeader::new(FrameKind::HelloAck, 0, 1)
         .unwrap()
         .encode();

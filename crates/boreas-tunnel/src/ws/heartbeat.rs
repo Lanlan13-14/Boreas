@@ -62,6 +62,7 @@ pub(crate) struct Heartbeat {
     next_ping_at: Option<Instant>,
     pending: Option<PendingPing>,
     next_sequence: u64,
+    matched_pongs: u64,
 }
 
 impl Heartbeat {
@@ -74,6 +75,7 @@ impl Heartbeat {
             next_ping_at: None,
             pending: None,
             next_sequence: 1,
+            matched_pongs: 0,
         }
     }
 
@@ -106,6 +108,11 @@ impl Heartbeat {
 
     pub(crate) fn is_active(&self) -> bool {
         self.interval.is_some()
+    }
+
+    /// Counts only matching Pongs for an actually flushed local probe.
+    pub(crate) const fn matched_pongs(&self) -> u64 {
+        self.matched_pongs
     }
 
     /// Only a fully flushed originated Ping has a Pong deadline.
@@ -208,6 +215,7 @@ impl Heartbeat {
         });
         if matches {
             self.pending = None;
+            self.matched_pongs = self.matched_pongs.saturating_add(1);
         }
         Ok(matches)
     }
@@ -296,6 +304,10 @@ impl<T: Read + Write> WsStream<T> {
 
     pub fn v4_heartbeat_active(&self) -> bool {
         self.v4_heartbeat.as_ref().is_some_and(Heartbeat::is_active)
+    }
+
+    pub(crate) fn v4_matched_pongs(&self) -> Option<u64> {
+        self.v4_heartbeat.as_ref().map(Heartbeat::matched_pongs)
     }
 
     /// Next instant `progress_io` should run for the heartbeat. `None` before

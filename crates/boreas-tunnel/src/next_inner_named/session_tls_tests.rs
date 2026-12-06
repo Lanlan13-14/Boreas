@@ -135,3 +135,51 @@ fn real_named_direct_session_pumps_heartbeat_and_both_frame_directions() {
     }
     panic!("both frame directions and a matched Direct echo did not finish within the test budget");
 }
+
+#[test]
+fn real_named_wss_session_exchanges_frames_and_matches_idle_echoes() {
+    let material = real_tls_tests::material();
+    let (edge, core) = real_tls_tests::wss_pair(&material.edge_client(), &material.core_acceptor());
+    let (edge, core) = exchange_pair(edge.unwrap(), core.unwrap());
+    let interval = WsKeepaliveInterval::new(1).unwrap();
+    let mut edge = SessionIo::new(edge, interval).unwrap();
+    let mut core = SessionIo::new(core, interval).unwrap();
+    assert!(core.wss_matched_pongs().is_some());
+    assert!(core.next_wake(Instant::now()).is_none());
+
+    assert!(
+        edge.queue_frame(
+            FrameHeader::new(FrameKind::StreamData, 1, 4).unwrap(),
+            b"edge"
+        )
+        .unwrap()
+    );
+    assert!(
+        core.queue_frame(
+            FrameHeader::new(FrameKind::StreamData, 2, 4).unwrap(),
+            b"core"
+        )
+        .unwrap()
+    );
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut delivered = [false; 2];
+    while Instant::now() < deadline {
+        if let Some(frame) = edge.poll_frame().expect("Edge WSS I/O") {
+            assert_eq!(frame.header().stream_id(), 2);
+            assert_eq!(frame.payload(), b"core");
+            delivered[0] = true;
+        }
+        if let Some(frame) = core.poll_frame().expect("Core WSS I/O") {
+            assert_eq!(frame.header().stream_id(), 1);
+            assert_eq!(frame.payload(), b"edge");
+            delivered[1] = true;
+        }
+        if delivered == [true; 2] && edge.wss_matched_pongs().is_some_and(|count| count > 0) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!(
+        "WSS frames and a matched post-authentication Pong did not finish within the test budget"
+    );
+}
