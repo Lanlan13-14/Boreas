@@ -680,29 +680,29 @@ fn goaway_reports_unprocessed_and_freezes_both_directions() {
 
 #[test]
 fn invalid_or_raised_goaway_watermarks_fail_the_connection() {
-    let mut driver = driver(Role::Initiator, 4);
-    assert_eq!(driver.open_local(Lane::Control), Ok(wire(1)));
-    assert_eq!(driver.open_local(Lane::Control), Ok(wire(3)));
+    let mut raised = driver(Role::Initiator, 4);
+    assert_eq!(raised.open_local(Lane::Control), Ok(wire(1)));
+    assert_eq!(raised.open_local(Lane::Control), Ok(wire(3)));
     assert!(
-        push_ok(&mut driver, &goaway_bytes(3, 0))
+        push_ok(&mut raised, &goaway_bytes(3, 0))
             .into_event()
             .is_some()
     );
     assert!(
-        push_ok(&mut driver, &goaway_bytes(3, 0))
+        push_ok(&mut raised, &goaway_bytes(3, 0))
             .into_event()
             .is_some()
     );
     assert!(
-        push_ok(&mut driver, &goaway_bytes(1, 0))
+        push_ok(&mut raised, &goaway_bytes(1, 0))
             .into_event()
             .is_some()
     );
     assert_eq!(
-        driver.push(&goaway_bytes(3, 0)).unwrap_err(),
+        raised.push(&goaway_bytes(3, 0)).unwrap_err(),
         DriverError::Stream(StreamError::InvalidGoaway)
     );
-    assert!(driver.is_failed());
+    assert!(raised.is_failed());
 
     // Wrong parity for this role is invalid even on a fresh connection.
     let mut wrong_parity = driver(Role::Initiator, 2);

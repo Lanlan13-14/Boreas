@@ -43,12 +43,10 @@ const ACK_HEX: &str = concat!(
 );
 
 fn hex(text: &str) -> Vec<u8> {
-    assert!(
-        text.len().is_multiple_of(2),
-        "hex test vector has whole bytes"
-    );
-    text.as_bytes()
-        .chunks_exact(2)
+    let (pairs, remainder) = text.as_bytes().as_chunks::<2>();
+    assert!(remainder.is_empty(), "hex test vector has whole bytes");
+    pairs
+        .iter()
         .map(|pair| {
             let digits = std::str::from_utf8(pair).expect("hex vector is ASCII");
             u8::from_str_radix(digits, 16).expect("hex vector contains only hex digits")
