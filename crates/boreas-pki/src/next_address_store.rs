@@ -1,19 +1,21 @@
 //! Linux crash-safe allocator snapshot adapter.
 //!
-//! The independently authenticated, monotonic `Checkpoint` is mandatory: a
-//! local hash or lock cannot detect a whole-directory rollback or fence another
-//! host. The implementation supplied by the integrator MUST hold a distributed
-//! exclusive fencing lease for the entire store lifetime, and perform durable,
-//! linearizable compare-and-swap in a rollback-resistant failure domain. It must
-//! reject an expired/lost fence on *every* call. No such backend is supplied by
-//! this module. Do not deploy using an in-memory checkpoint.
+//! `LocalCheckpoint` supplies a real durable single-host exclusive authority.
+//! It is safe only where exactly one host can access the allocator and checkpoint,
+//! trusted storage is never restored/rolled back, and time is trustworthy across
+//! restarts. Local locks and hashes cannot detect whole-disk rollback or fence a
+//! different host. Multi-host operation instead requires an independently trusted,
+//! durable linearizable remote checkpoint and fencing service; none is supplied.
+//! Every fence check must reject stale ownership and uncertainty.
 //!
 //! The parent directory and ancestors must be trusted, private, and protected
 //! from replacement. Files must be on a filesystem providing durable file and
 //! directory fsync and atomic same-directory rename. Creation is explicitly
 //! separate from opening; ambiguous failures leave the allocator closed.
 
-use crate::next_address::{DurableStore, MAX_POOL_ADDRESSES, Pool, Snapshot, StoreError};
+use crate::next_address::{
+    DurableStore, MAX_POOL_ADDRESSES, MAX_REPLAY_ENTRIES, Pool, ReplayEntry, Snapshot, StoreError,
+};
 use crate::next_lease::*;
 use openssl::sha::sha256;
 use std::{
@@ -24,17 +26,23 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const MAGIC: &[u8; 8] = b"BADR\0\0\0\x01";
-const MAX_BYTES: u64 = 1024 * 1024;
+// Version 1 lacked certificate and replay history and is deliberately rejected;
+// safe adoption requires explicit fenced migration, never silent re-provisioning.
+const MAGIC: &[u8; 8] = b"BADR\0\0\0\x02";
+// 4096 certificates of 3595 bytes plus rows, replay history and pool metadata.
+const MAX_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Checkpoint in a failure domain independent of the allocator filesystem.
+/// Durable checkpoint. Multi-host deployments require an independent trusted
+/// remote failure domain; local-only deployments instead rely on the documented
+/// no-rollback and single-host assumptions of `LocalCheckpoint`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Head {
     pub sequence: u64,
     pub digest: [u8; 32],
 }
 
-/// Must be an already acquired, exclusive, durable distributed fence.
+/// Must already hold an exclusive durable fence across all possible writers.
+/// Cross-host deployments need a trusted remote service, never a local lock.
 /// `compare_advance` must durably and atomically change only `old` to `new`,
 /// reject stale owners, and never permit head regression/equivocation. Returning
 /// an error may mean it committed: drop the store and recover under a new fence.
@@ -199,6 +207,12 @@ impl<C: Checkpoint> FileStore<C> {
             sync_parent(path)?;
         } else if main_matches && stage.is_none() {
             decode(main.as_ref().ok_or(StoreError)?)?;
+        } else if main_matches && stage_matches && h.sequence == 1 {
+            // Initial provisioning may have synced both identical files before
+            // removing the stage. Checkpoint is already authoritative.
+            decode(main.as_ref().ok_or(StoreError)?)?;
+            fs::remove_file(&staging).map_err(|_| StoreError)?;
+            sync_parent(path)?;
         } else {
             // A pre-CAS staging image or malformed/extra file is ambiguous.
             return Err(StoreError);
@@ -269,6 +283,23 @@ impl<C: Checkpoint> DurableStore for FileStore<C> {
             if image.pool != previous.pool
                 || image.clock_floor < previous.clock_floor
                 || image.rows.len() != previous.rows.len()
+                || image.certificates.len() != previous.certificates.len()
+                || !image.replay.starts_with(&previous.replay)
+                || image
+                    .rows
+                    .iter()
+                    .zip(&previous.rows)
+                    .zip(image.certificates.iter().zip(&previous.certificates))
+                    .any(|((new, old), (new_cert, old_cert))| {
+                        old.live.map(|v| v.binding) == new.live.map(|v| v.binding)
+                            && new.live.is_some()
+                            && matches!(
+                                new.live.map(|v| v.phase),
+                                Some(LeasePhase::Committed { .. } | LeasePhase::Active { .. })
+                            )
+                            && old_cert.is_some()
+                            && new_cert != old_cert
+                    })
                 || image
                     .rows
                     .iter()
@@ -305,7 +336,10 @@ fn put_addr(out: &mut Vec<u8>, a: LeaseAddress) {
     out.extend_from_slice(&a.address().octets());
 }
 fn encode(image: &Snapshot, seq: u64) -> Result<Vec<u8>, StoreError> {
-    if seq == 0 || image.rows.len() != image.pool.addresses().len() {
+    if seq == 0
+        || image.rows.len() != image.pool.addresses().len()
+        || image.certificates.len() != image.rows.len()
+    {
         return Err(StoreError);
     }
     let c = image.pool.context();
@@ -403,6 +437,76 @@ fn encode(image: &Snapshot, seq: u64) -> Result<Vec<u8>, StoreError> {
         } else {
             out.push(0);
         }
+    }
+    for (row, cert) in image.rows.iter().zip(&image.certificates) {
+        match cert {
+            None => out.push(0),
+            Some(raw) => {
+                let signed =
+                    crate::next_dynamic_lease::SignedLease::decode(raw).map_err(|_| StoreError)?;
+                let live = row.live.ok_or(StoreError)?;
+                let limit = match live.phase {
+                    LeasePhase::Committed { ack_deadline } => ack_deadline.micros(),
+                    LeasePhase::Active { expires } => expires.micros(),
+                    LeasePhase::Quarantined { .. } => return Err(StoreError),
+                };
+                let b = live.binding;
+                let t = &signed.tbs;
+                use crate::next_dynamic_lease::{EXPIRES_OFFSET, ISSUED_OFFSET, TBS_LEN};
+                let issued = u64::from_be_bytes(
+                    t[ISSUED_OFFSET..EXPIRES_OFFSET]
+                        .try_into()
+                        .map_err(|_| StoreError)?,
+                );
+                let expires = u64::from_be_bytes(
+                    t[EXPIRES_OFFSET..TBS_LEN]
+                        .try_into()
+                        .map_err(|_| StoreError)?,
+                );
+                if t[0] != 1
+                    || t[1..17] != *c.net().as_bytes()
+                    || t[97] != c.core().id()
+                    || t[106..114] != c.epoch().value().to_be_bytes()
+                    || t[114..130] != *b.lease_id().as_bytes()
+                    || t[130..138] != b.lease_epoch().value().to_be_bytes()
+                    || t[138..154] != *b.session_id().as_bytes()
+                    || t[154..158] != b.address().address().octets()
+                    || issued >= expires
+                    || issued > image.clock_floor.micros()
+                    || expires > limit
+                {
+                    return Err(StoreError);
+                }
+                out.push(1);
+                out.extend_from_slice(raw);
+            }
+        }
+    }
+    if image.replay.len() > MAX_REPLAY_ENTRIES {
+        return Err(StoreError);
+    }
+    let mut nonces = std::collections::BTreeMap::new();
+    let mut ids = std::collections::BTreeSet::new();
+    out.extend_from_slice(&(image.replay.len() as u32).to_be_bytes());
+    for e in &image.replay {
+        if e.nonce.as_bytes() == &[0; 16]
+            || e.lease_id.as_bytes() == &[0; 16]
+            || nonces
+                .insert(e.nonce, (e.lease_id, e.initial_epoch))
+                .is_some()
+            || !ids.insert(*e.lease_id.as_bytes())
+        {
+            return Err(StoreError);
+        }
+        out.extend_from_slice(e.nonce.as_bytes());
+        out.extend_from_slice(e.lease_id.as_bytes());
+        put64(&mut out, e.initial_epoch.value());
+    }
+    if image.rows.iter().filter_map(|r| r.live).any(|live| {
+        !matches!(nonces.get(&live.request), Some((id, epoch))
+            if *id == live.binding.lease_id() && *epoch <= live.binding.lease_epoch())
+    }) {
+        return Err(StoreError);
     }
     if out.len() as u64 > MAX_BYTES {
         return Err(StoreError);
@@ -535,10 +639,32 @@ fn decode(bytes: &[u8]) -> Result<Snapshot, StoreError> {
             live,
         });
     }
+    let mut certificates = Vec::with_capacity(n);
+    for _ in 0..n {
+        certificates.push(match r.u8()? {
+            0 => None,
+            1 => Some(r.take(crate::next_dynamic_lease::ENVELOPE_LEN)?.to_vec()),
+            _ => return Err(StoreError),
+        });
+    }
+    let count = u32::from_be_bytes(r.take(4)?.try_into().map_err(|_| StoreError)?) as usize;
+    if count > MAX_REPLAY_ENTRIES {
+        return Err(StoreError);
+    }
+    let mut replay = Vec::with_capacity(count);
+    for _ in 0..count {
+        replay.push(ReplayEntry {
+            nonce: RequestNonce::from_bytes(r.id()?),
+            lease_id: LeaseId::from_bytes(r.id()?),
+            initial_epoch: LeaseEpoch::new(r.u64()?).ok_or(StoreError)?,
+        });
+    }
     let image = Snapshot {
         pool,
         clock_floor: clock,
         rows,
+        certificates,
+        replay,
     };
     if r.pos != bytes.len() || encode(&image, h.sequence)? != bytes {
         return Err(StoreError);
@@ -650,10 +776,15 @@ mod tests {
         let mut committed = initial.clone();
         committed.clock_floor = LeaseTime::from_micros(2);
         committed.rows[0] = row.record();
+        committed.replay.push(ReplayEntry {
+            nonce: RequestNonce::from_bytes([3; 16]),
+            lease_id: binding.lease_id(),
+            initial_epoch: binding.lease_epoch(),
+        });
         store.commit(&committed).unwrap();
         drop(store);
         let reopened = FileStore::open(&path, owner, cp.clone()).unwrap();
-        let a = crate::next_address::Allocator::recover(
+        let mut a = crate::next_address::Allocator::recover(
             reopened,
             Deny,
             initial.pool,
@@ -714,5 +845,254 @@ mod tests {
         cp.0.borrow_mut().as_mut().unwrap().digest[0] ^= 1;
         assert!(FileStore::open(&path, owner, cp.clone()).is_err());
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+}
+
+/// Local single-host fencing and durable checkpoint. The directory and all its
+/// ancestors must be private and trusted; neither this directory nor the lease
+/// store may be rolled back, copied to a second host, or restored from backup.
+/// This is not a distributed fence or rollback-resistant hardware. A trusted
+/// external clock with persistent anti-rollback is also required by Allocator.
+/// Provision once with `create`, then reopen with `open`. Never delete remnants
+/// or re-provision after an error. Incomplete writes fail closed.
+pub struct LocalCheckpoint {
+    path: PathBuf,
+    lock_path: PathBuf,
+    lock: File,
+    owner: u32,
+    expected: Option<Head>,
+    poisoned: bool,
+}
+
+const LOCAL_MAGIC: &[u8; 8] = b"BALC\0\0\0\x01";
+fn local_bytes(h: Option<Head>) -> Vec<u8> {
+    let mut b = LOCAL_MAGIC.to_vec();
+    match h {
+        None => b.push(0),
+        Some(h) => {
+            b.push(1);
+            b.extend_from_slice(&h.sequence.to_be_bytes());
+            b.extend_from_slice(&h.digest);
+        }
+    }
+    b
+}
+fn local_decode(b: &[u8]) -> Result<Option<Head>, StoreError> {
+    if b == local_bytes(None) {
+        return Ok(None);
+    }
+    if b.len() != 49 || &b[..8] != LOCAL_MAGIC || b[8] != 1 {
+        return Err(StoreError);
+    }
+    let sequence = u64::from_be_bytes(b[9..17].try_into().map_err(|_| StoreError)?);
+    if sequence == 0 {
+        return Err(StoreError);
+    }
+    Ok(Some(Head {
+        sequence,
+        digest: b[17..49].try_into().map_err(|_| StoreError)?,
+    }))
+}
+impl LocalCheckpoint {
+    /// Explicit provisioning on one host only, before creating FileStore.
+    pub fn create(path: &Path, owner: u32) -> Result<Self, StoreError> {
+        if !path.is_absolute() {
+            return Err(StoreError);
+        }
+        let lock_path = side(path, ".lock");
+        let lock = options(true).open(&lock_path).map_err(|_| StoreError)?;
+        check(&lock, owner)?;
+        lock.try_lock().map_err(|_| StoreError)?;
+        lock.sync_all().map_err(|_| StoreError)?;
+        sync_parent(path)?;
+        write_stage(path, owner, &local_bytes(None))?;
+        sync_parent(path)?;
+        Ok(Self {
+            path: path.into(),
+            lock_path,
+            lock,
+            owner,
+            expected: None,
+            poisoned: false,
+        })
+    }
+    /// Open only an existing fully committed checkpoint; never initialize on absence.
+    pub fn open(path: &Path, owner: u32) -> Result<Self, StoreError> {
+        if !path.is_absolute() {
+            return Err(StoreError);
+        }
+        let lock_path = side(path, ".lock");
+        let lock = options(false).open(&lock_path).map_err(|_| StoreError)?;
+        check(&lock, owner)?;
+        lock.try_lock().map_err(|_| StoreError)?;
+        match fs::symlink_metadata(side(path, ".staging")) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err(StoreError),
+        }
+        let expected = local_decode(&read_file(path, owner)?)?;
+        Ok(Self {
+            path: path.into(),
+            lock_path,
+            lock,
+            owner,
+            expected,
+            poisoned: false,
+        })
+    }
+    fn validate(&mut self) -> Result<Option<Head>, StoreError> {
+        if self.poisoned {
+            return Err(StoreError);
+        }
+        let result = (|| {
+            let lock = options(false)
+                .open(&self.lock_path)
+                .map_err(|_| StoreError)?;
+            check(&lock, self.owner)?;
+            if !same_file(&self.lock, &lock)? {
+                return Err(StoreError);
+            }
+            match fs::symlink_metadata(side(&self.path, ".staging")) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return Err(StoreError),
+            }
+            let actual = local_decode(&read_file(&self.path, self.owner)?)?;
+            if actual != self.expected {
+                return Err(StoreError);
+            }
+            Ok(actual)
+        })();
+        if result.is_err() {
+            self.poisoned = true;
+        }
+        result
+    }
+}
+impl Checkpoint for LocalCheckpoint {
+    fn current(&mut self) -> Result<Option<Head>, StoreError> {
+        self.validate()
+    }
+    fn compare_advance(&mut self, old: Option<Head>, new: Head) -> Result<(), StoreError> {
+        let result = (|| {
+            if self.validate()? != old
+                || new.sequence
+                    != old
+                        .map_or(Some(1), |h| h.sequence.checked_add(1))
+                        .ok_or(StoreError)?
+            {
+                return Err(StoreError);
+            }
+            let stage = side(&self.path, ".staging");
+            write_stage(&stage, self.owner, &local_bytes(Some(new)))?;
+            sync_parent(&self.path)?;
+            fs::rename(&stage, &self.path).map_err(|_| StoreError)?;
+            sync_parent(&self.path)?;
+            self.expected = Some(new);
+            self.validate()?;
+            Ok(())
+        })();
+        if result.is_err() {
+            self.poisoned = true;
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod local_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static ID: AtomicU64 = AtomicU64::new(0);
+    fn setup() -> (PathBuf, u32, Snapshot) {
+        let dir = std::env::temp_dir().join(format!(
+            "boreas-local-checkpoint-{}-{}",
+            std::process::id(),
+            ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&dir).unwrap();
+        let owner = fs::metadata(&dir).unwrap().uid();
+        let duration = |n| LeaseDuration::from_micros(n).unwrap();
+        let context = AllocatorContext::new(
+            NetId::from_bytes([1; 16]),
+            CoreId::new(1).unwrap(),
+            AllocatorEpoch::new(1).unwrap(),
+            duration(10),
+            duration(100),
+            duration(20),
+            duration(40),
+        )
+        .unwrap();
+        let pool = Pool::new(
+            context,
+            vec![LeaseAddress::new(Ipv4Addr::new(10, 0, 0, 1)).unwrap()],
+            vec![],
+        )
+        .unwrap();
+        (
+            dir,
+            owner,
+            Snapshot::initial(pool, LeaseTime::from_micros(1)),
+        )
+    }
+    #[test]
+    fn real_local_checkpoint_fences_and_rejects_partial_rollback() {
+        let (dir, owner, initial) = setup();
+        let cp_path = dir.join("authority");
+        let path = dir.join("leases");
+        let cp = LocalCheckpoint::create(&cp_path, owner).unwrap();
+        assert!(LocalCheckpoint::open(&cp_path, owner).is_err());
+        let mut store = FileStore::create(&path, owner, cp, &initial).unwrap();
+        let old = fs::read(&path).unwrap();
+        let mut next = initial.clone();
+        next.clock_floor = LeaseTime::from_micros(2);
+        store.commit(&next).unwrap();
+        drop(store);
+        let cp = LocalCheckpoint::open(&cp_path, owner).unwrap();
+        let mut reopened = FileStore::open(&path, owner, cp).unwrap();
+        assert_eq!(reopened.load().unwrap(), next);
+        drop(reopened);
+        fs::write(&path, old).unwrap();
+        let cp = LocalCheckpoint::open(&cp_path, owner).unwrap();
+        assert!(FileStore::open(&path, owner, cp).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn real_local_checkpoint_recovers_advanced_staging_after_crash() {
+        let (dir, owner, initial) = setup();
+        let cp_path = dir.join("authority");
+        let path = dir.join("leases");
+        let cp = LocalCheckpoint::create(&cp_path, owner).unwrap();
+        let store = FileStore::create(&path, owner, cp, &initial).unwrap();
+        let old = store.head;
+        drop(store);
+        let mut next = initial.clone();
+        next.clock_floor = LeaseTime::from_micros(2);
+        let bytes = encode(&next, old.sequence + 1).unwrap();
+        write_stage(&side(&path, ".staging"), owner, &bytes).unwrap();
+        sync_parent(&path).unwrap();
+        let mut cp = LocalCheckpoint::open(&cp_path, owner).unwrap();
+        cp.compare_advance(Some(old), head(&bytes).unwrap())
+            .unwrap();
+        drop(cp);
+        let cp = LocalCheckpoint::open(&cp_path, owner).unwrap();
+        let mut store = FileStore::open(&path, owner, cp).unwrap();
+        assert_eq!(store.load().unwrap(), next);
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn local_lock_replacement_and_incomplete_checkpoint_fail_closed() {
+        let (dir, owner, initial) = setup();
+        let cp_path = dir.join("authority");
+        let cp = LocalCheckpoint::create(&cp_path, owner).unwrap();
+        let mut store = FileStore::create(&dir.join("leases"), owner, cp, &initial).unwrap();
+        let lock = side(&cp_path, ".lock");
+        fs::rename(&lock, side(&lock, ".old")).unwrap();
+        options(true).open(&lock).unwrap();
+        assert!(store.verify_fence().is_err());
+        assert!(store.verify_fence().is_err());
+        drop(store);
+        write_stage(&side(&cp_path, ".staging"), owner, b"partial").unwrap();
+        assert!(LocalCheckpoint::open(&cp_path, owner).is_err());
+        fs::remove_dir_all(dir).unwrap();
     }
 }

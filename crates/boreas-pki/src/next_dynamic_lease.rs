@@ -14,6 +14,10 @@ use openssl::{
 };
 
 pub const DOMAIN: &[u8] = b"BOREAS-V4-DYNAMIC-LEASE\0";
+pub const TBS_LEN: usize = 222;
+pub const ENVELOPE_LEN: usize = TBS_LEN + 64 + 3309;
+pub const ISSUED_OFFSET: usize = 206;
+pub const EXPIRES_OFFSET: usize = 214;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Error;
 #[derive(Clone, Debug)]
@@ -25,7 +29,7 @@ pub struct SignedLease {
 impl SignedLease {
     /// Canonical bounded envelope, without implying authenticity.
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
-        if self.tbs.len() != 214 || self.ed25519.len() != 64 || self.mldsa65.len() != 3309 {
+        if self.tbs.len() != TBS_LEN || self.ed25519.len() != 64 || self.mldsa65.len() != 3309 {
             return Err(Error);
         }
         let mut b = self.tbs.clone();
@@ -34,13 +38,13 @@ impl SignedLease {
         Ok(b)
     }
     pub fn decode(raw: &[u8]) -> Result<Self, Error> {
-        if raw.len() != 214 + 64 + 3309 {
+        if raw.len() != ENVELOPE_LEN {
             return Err(Error);
         }
         Ok(Self {
-            tbs: raw[..214].to_vec(),
-            ed25519: raw[214..278].to_vec(),
-            mldsa65: raw[278..].to_vec(),
+            tbs: raw[..TBS_LEN].to_vec(),
+            ed25519: raw[TBS_LEN..TBS_LEN + 64].to_vec(),
+            mldsa65: raw[TBS_LEN + 64..].to_vec(),
         })
     }
 }
@@ -104,6 +108,9 @@ fn body(
     b.extend_from_slice(&attachment.attachment_id());
     b.extend_from_slice(&issued.to_be_bytes());
     b.extend_from_slice(&expires.to_be_bytes());
+    if b.len() != TBS_LEN {
+        return Err(Error);
+    }
     Ok(b)
 }
 /// Restricted operational key signer. It does not itself persist or authorize
@@ -132,6 +139,40 @@ impl LeaseSigner {
             .authorization_validity()
             .1
             .min(self.core.hop_validity().1)
+    }
+    /// Validate stored bytes against the current independently verified authority.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "verified identity, binding and time are independent"
+    )]
+    pub(crate) fn verify_stored(
+        &self,
+        signed: &SignedLease,
+        directory: &VerifiedDirectory,
+        attachment: &VerifiedAttachmentGrant,
+        binding: LeaseBinding,
+        now: u64,
+        maximum_expiry: u64,
+    ) -> Result<(), Error> {
+        if signed.tbs.len() != TBS_LEN {
+            return Err(Error);
+        }
+        let issued = u64::from_be_bytes(
+            signed.tbs[ISSUED_OFFSET..EXPIRES_OFFSET]
+                .try_into()
+                .map_err(|_| Error)?,
+        );
+        let expires = u64::from_be_bytes(
+            signed.tbs[EXPIRES_OFFSET..TBS_LEN]
+                .try_into()
+                .map_err(|_| Error)?,
+        );
+        if expires > maximum_expiry {
+            return Err(Error);
+        }
+        verify(
+            signed, &self.core, directory, attachment, binding, issued, expires, now,
+        )
     }
     pub(crate) fn sign(
         &self,
@@ -163,7 +204,10 @@ impl LeaseSigner {
 /// Exact certificate validation against independently verified live inputs. The
 /// caller must get `issued`/`expires` from the bounded ADDRESS frame and check
 /// the ledger's committed deadline/expiry; they are compared to signed bytes.
-#[allow(clippy::too_many_arguments, reason = "verified authority, exact lease binding and time are independent")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "verified authority, exact lease binding and time are independent"
+)]
 pub fn verify(
     signed: &SignedLease,
     core: &VerifiedCoreOperational,

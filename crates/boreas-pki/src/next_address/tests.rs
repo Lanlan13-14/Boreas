@@ -13,7 +13,11 @@ impl DurableStore for MemoryStore {
         self.image.clone().ok_or(StoreError)
     }
     fn verify_fence(&mut self) -> Result<(), StoreError> {
-        if self.image.is_some() { Ok(()) } else { Err(StoreError) }
+        if self.image.is_some() {
+            Ok(())
+        } else {
+            Err(StoreError)
+        }
     }
     fn commit(&mut self, image: &Snapshot) -> Result<(), StoreError> {
         self.image = Some(image.clone());
@@ -144,6 +148,11 @@ fn crash_recovery_never_restores_old_session_and_preserves_epoch() {
         )
         .unwrap();
     s.image.as_mut().unwrap().rows[0] = machine.record();
+    s.image.as_mut().unwrap().replay.push(ReplayEntry {
+        nonce: RequestNonce::from_bytes([6; 16]),
+        lease_id: binding.lease_id(),
+        initial_epoch: binding.lease_epoch(),
+    });
     s.image.as_mut().unwrap().clock_floor = time(2);
     let mut allocator = Allocator::recover(s, Deny, pool(), time(3)).unwrap();
     assert!(matches!(
@@ -167,6 +176,13 @@ fn crash_recovery_never_restores_old_session_and_preserves_epoch() {
         TickOutcome::Freed
     );
     assert_eq!(allocator.rows[0].highest_allocated(), LeaseEpoch::new(1));
+    assert!(
+        allocator
+            .replay
+            .iter()
+            .any(|entry| entry.nonce == RequestNonce::from_bytes([6; 16])
+                && entry.lease_id == binding.lease_id())
+    );
 }
 
 #[test]
@@ -185,11 +201,17 @@ fn recovery_rejects_duplicate_live_session_across_rows() {
         );
         machine
             .commit(
-                AllocationRequest::new(binding, RequestNonce::from_bytes([6; 16])),
+                AllocationRequest::new(binding, RequestNonce::from_bytes([(i + 6) as u8; 16])),
                 time(2),
             )
             .unwrap();
         s.image.as_mut().unwrap().rows[i] = machine.record();
+        s.image.as_mut().unwrap().clock_floor = time(2);
+        s.image.as_mut().unwrap().replay.push(ReplayEntry {
+            nonce: RequestNonce::from_bytes([(i + 6) as u8; 16]),
+            lease_id: binding.lease_id(),
+            initial_epoch: binding.lease_epoch(),
+        });
     }
     assert!(matches!(
         Allocator::recover(s, Deny, pool(), time(3)),
@@ -430,6 +452,18 @@ fn authenticated_allocate_retry_ack_renew_revoke_and_recovery() {
         .unwrap();
     assert_eq!(outcome, CommitOutcome::Committed);
     assert_eq!(
+        a.allocate_request(
+            &access,
+            &attachment,
+            nonce,
+            LeaseId::from_bytes([99; 16]),
+            time(1501)
+        )
+        .unwrap()
+        .0,
+        binding
+    );
+    assert_eq!(
         a.allocate(&access, &attachment, nonce, lease_id, time(1502))
             .unwrap()
             .0,
@@ -467,6 +501,16 @@ fn authenticated_allocate_retry_ack_renew_revoke_and_recovery() {
         binding.address(),
         AckCorrelation::from_bytes([4; 16]),
     );
+    assert_eq!(
+        a.acknowledge(&access, &attachment, binding, ack, time(1502)),
+        Err(Error::InvalidRequest)
+    );
+    // MemoryStore exercises the lease state machine only; real signatures and
+    // durable bytes are covered by the separate file-backed integration test.
+    let mut placeholder = vec![0; crate::next_dynamic_lease::ENVELOPE_LEN];
+    placeholder[crate::next_dynamic_lease::EXPIRES_OFFSET..crate::next_dynamic_lease::TBS_LEN]
+        .copy_from_slice(&1600u64.to_be_bytes());
+    a.certificates[0] = Some(placeholder);
     a.acknowledge(&access, &attachment, binding, ack, time(1502))
         .unwrap();
     assert!(
@@ -475,6 +519,16 @@ fn authenticated_allocate_retry_ack_renew_revoke_and_recovery() {
     );
     let (renewed, _) = a.renew(&access, &attachment, binding, time(1503)).unwrap();
     assert_eq!(renewed.lease_id(), binding.lease_id());
+    assert_eq!(
+        a.allocate_request(
+            &access,
+            &attachment,
+            nonce,
+            LeaseId::from_bytes([99; 16]),
+            time(1503)
+        ),
+        Err(Error::Duplicate)
+    );
     assert!(
         !a.routable(&access, &attachment, renewed, time(1503))
             .unwrap()
@@ -496,7 +550,7 @@ fn authenticated_allocate_retry_ack_renew_revoke_and_recovery() {
     ));
     let image = a.store.image.clone().unwrap();
     let p = a.pool.clone();
-    let recovered = Allocator::recover(
+    let mut recovered = Allocator::recover(
         MemoryStore {
             image: Some(image),
             fail: false,

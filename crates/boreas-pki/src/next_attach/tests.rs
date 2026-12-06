@@ -599,12 +599,20 @@ pub(crate) fn address_test_tokens(
     crate::next_access::VerifiedInitialAccess,
     VerifiedAttachmentGrant,
 ) {
+    address_tokens_from(&fixture(), capabilities)
+}
+fn address_tokens_from(
+    f: &Fixture,
+    capabilities: crate::next_access::AccessCapabilities,
+) -> (
+    crate::next_access::VerifiedInitialAccess,
+    VerifiedAttachmentGrant,
+) {
     use crate::next_access::{
         ExpectedInitialAccess, INITIAL_ACCESS_EPOCH, InitialAccessStatement,
         InitialAccessVerification, SIGNING_DOMAIN as ACCESS_DOMAIN, verify_initial_access,
     };
     use crate::next_static_trust::DeviceSubject;
-    let f = fixture();
     let statement = InitialAccessStatement {
         net_id: NET,
         device: DeviceSubject {
@@ -658,10 +666,10 @@ pub(crate) fn address_test_tokens(
         10_000,
     )
     .unwrap();
-    let signed = signer(&f).sign(&grant, NOW).unwrap();
+    let signed = signer(f).sign(&grant, NOW).unwrap();
     let mut expected = expectation();
     expected.access_epoch = INITIAL_ACCESS_EPOCH;
-    let attachment = verify(&f, &signed, &expected, f.binding, None, NOW).unwrap();
+    let attachment = verify(f, &signed, &expected, f.binding, None, NOW).unwrap();
     (access, attachment)
 }
 
@@ -722,6 +730,11 @@ fn dynamic_lease_dual_signatures_bind_session_directory_and_expiry() {
     let cert = lease_signer
         .sign(&directory, &attachment, binding, NOW, NOW + 10, NOW)
         .unwrap();
+    assert_eq!(cert.tbs.len(), crate::next_dynamic_lease::TBS_LEN);
+    assert_eq!(
+        cert.encode().unwrap().len(),
+        crate::next_dynamic_lease::ENVELOPE_LEN
+    );
     let decoded = SignedLease::decode(&cert.encode().unwrap()).unwrap();
     assert!(
         crate::next_dynamic_lease::verify(
@@ -800,4 +813,402 @@ fn dynamic_lease_dual_signatures_bind_session_directory_and_expiry() {
         )
         .is_err()
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn dynamic_certificate_is_persisted_before_publication_and_replayed_exactly() {
+    use crate::next_access::AccessCapabilities;
+    use crate::next_address::{
+        Allocator, AuthorityRejected, LiveAuthority, Operation, Pool, Snapshot,
+    };
+    use crate::next_address_directory::{Directory, Range};
+    use crate::next_address_store::{FileStore, LocalCheckpoint};
+    use crate::next_dynamic_lease::LeaseSigner;
+    use crate::next_lease::{
+        AckCorrelation, AllocatorContext, AllocatorEpoch, CoreId, LeaseAck, LeaseAddress,
+        LeaseDuration, LeaseId, LeaseTime, RequestNonce,
+    };
+    use std::os::unix::fs::MetadataExt;
+    struct Gate;
+    struct FailingStore<S> {
+        inner: S,
+        fail: std::rc::Rc<std::cell::Cell<bool>>,
+    }
+    impl<S: crate::next_address::DurableStore> crate::next_address::DurableStore for FailingStore<S> {
+        fn load(&mut self) -> Result<Snapshot, crate::next_address::StoreError> {
+            self.inner.load()
+        }
+        fn verify_fence(&mut self) -> Result<(), crate::next_address::StoreError> {
+            self.inner.verify_fence()
+        }
+        fn commit(&mut self, image: &Snapshot) -> Result<(), crate::next_address::StoreError> {
+            self.inner.commit(image)?;
+            if self.fail.get() {
+                return Err(crate::next_address::StoreError);
+            }
+            Ok(())
+        }
+    }
+    impl LiveAuthority for Gate {
+        fn check(
+            &mut self,
+            _: &VerifiedAttachmentGrant,
+            _: Operation,
+            _: LeaseTime,
+        ) -> Result<(), AuthorityRejected> {
+            Ok(())
+        }
+    }
+    let f = fixture();
+    let (access, attachment) = address_tokens_from(&f, AccessCapabilities::EDGE_ALLOWED);
+    let d = Directory {
+        net: NET,
+        policy_digest: f.policy.policy_digest(),
+        sequence: 1,
+        not_before: 1200,
+        expires: 10000,
+        ranges: vec![Range {
+            core: CORE,
+            allocator_epoch: 1,
+            first: 0x0a140101,
+            last: 0x0a140102,
+        }],
+        static_reservations: vec![],
+    };
+    let raw = d.encode().unwrap();
+    let mut msg = crate::next_address_directory::DOMAIN.to_vec();
+    msg.extend_from_slice(&raw);
+    let directory = crate::next_address_directory::verify(
+        &raw,
+        &sign(&f.root.ed, &msg),
+        &sign(&f.root.pq, &msg),
+        &f.pin,
+        &f.policy,
+        1,
+        openssl_sha256(&raw),
+        NOW,
+    )
+    .unwrap();
+    let signer = LeaseSigner::new(
+        f.core.clone(),
+        &f.core_ed.private_key_to_der().unwrap(),
+        &f.core_pq.private_key_to_der().unwrap(),
+    )
+    .unwrap();
+    let duration = |v| LeaseDuration::from_micros(v).unwrap();
+    let context = AllocatorContext::new(
+        crate::next_lease::NetId::from_bytes(NET),
+        CoreId::new(CORE).unwrap(),
+        AllocatorEpoch::new(1).unwrap(),
+        duration(10),
+        duration(100),
+        duration(20),
+        duration(40),
+    )
+    .unwrap();
+    let pool = Pool::new(
+        context,
+        vec![LeaseAddress::new(std::net::Ipv4Addr::new(10, 20, 1, 1)).unwrap()],
+        vec![],
+    )
+    .unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "boreas-signed-address-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let owner = std::fs::metadata(&dir).unwrap().uid();
+    let cp_path = dir.join("checkpoint");
+    let path = dir.join("lease");
+    let failed_cp = LocalCheckpoint::create(&dir.join("failed-checkpoint"), owner).unwrap();
+    let failed_file = FileStore::create(
+        &dir.join("failed-lease"),
+        owner,
+        failed_cp,
+        &Snapshot::initial(pool.clone(), LeaseTime::from_micros(NOW)),
+    )
+    .unwrap();
+    let fail = std::rc::Rc::new(std::cell::Cell::new(false));
+    let mut failed = Allocator::recover(
+        FailingStore {
+            inner: failed_file,
+            fail: fail.clone(),
+        },
+        Gate,
+        pool.clone(),
+        LeaseTime::from_micros(NOW),
+    )
+    .unwrap();
+    let (failed_binding, _) = failed
+        .allocate(
+            &access,
+            &attachment,
+            RequestNonce::from_bytes([21; 16]),
+            LeaseId::from_bytes([22; 16]),
+            LeaseTime::from_micros(NOW),
+        )
+        .unwrap();
+    fail.set(true);
+    assert!(
+        failed
+            .issue_certificate(
+                &access,
+                &attachment,
+                &directory,
+                &signer,
+                failed_binding,
+                LeaseTime::from_micros(NOW)
+            )
+            .is_err()
+    );
+    assert!(
+        failed
+            .issue_certificate(
+                &access,
+                &attachment,
+                &directory,
+                &signer,
+                failed_binding,
+                LeaseTime::from_micros(NOW)
+            )
+            .is_err()
+    );
+    drop(failed);
+    let cp = LocalCheckpoint::create(&cp_path, owner).unwrap();
+    let store = FileStore::create(
+        &path,
+        owner,
+        cp,
+        &Snapshot::initial(pool.clone(), LeaseTime::from_micros(NOW)),
+    )
+    .unwrap();
+    let mut a = Allocator::recover(store, Gate, pool.clone(), LeaseTime::from_micros(NOW)).unwrap();
+    let nonce = RequestNonce::from_bytes([1; 16]);
+    let id = LeaseId::from_bytes([2; 16]);
+    let (binding, _) = a
+        .allocate(&access, &attachment, nonce, id, LeaseTime::from_micros(NOW))
+        .unwrap();
+    let early_ack = LeaseAck::new(
+        id,
+        binding.lease_epoch(),
+        binding.session_id(),
+        binding.address(),
+        AckCorrelation::from_bytes([4; 16]),
+    );
+    assert!(
+        a.acknowledge(
+            &access,
+            &attachment,
+            binding,
+            early_ack,
+            LeaseTime::from_micros(NOW)
+        )
+        .is_err()
+    );
+    let cert = a
+        .issue_certificate(
+            &access,
+            &attachment,
+            &directory,
+            &signer,
+            binding,
+            LeaseTime::from_micros(NOW),
+        )
+        .unwrap()
+        .encode()
+        .unwrap();
+    let request = boreas_proto::next::address::Message::Allocate { nonce: [1; 16] };
+    let (replayed_binding, response) = a
+        .assign_request(
+            &access,
+            &attachment,
+            &directory,
+            &signer,
+            &request,
+            LeaseId::from_bytes([99; 16]),
+            LeaseTime::from_micros(NOW + 1),
+        )
+        .unwrap();
+    assert_eq!(replayed_binding, binding);
+    let wire = response.encode().unwrap();
+    let retry = match boreas_proto::next::address::Message::decode(&wire).unwrap() {
+        boreas_proto::next::address::Message::Assign { certificate } => certificate,
+        _ => panic!("expected assignment"),
+    };
+    assert_eq!(cert, retry);
+    let envelope = crate::next_dynamic_lease::SignedLease::decode(&retry).unwrap();
+    crate::next_dynamic_lease::verify(
+        &envelope,
+        &f.core,
+        &directory,
+        &attachment,
+        binding,
+        NOW,
+        NOW + 10,
+        NOW + 1,
+    )
+    .unwrap();
+    assert!(
+        crate::next_dynamic_lease::verify(
+            &envelope,
+            &f.core,
+            &directory,
+            &attachment,
+            binding,
+            NOW,
+            NOW + 10,
+            NOW + 10
+        )
+        .is_err()
+    );
+    for ed in [true, false] {
+        let mut invalid = envelope.clone();
+        if ed {
+            invalid.ed25519[0] ^= 1;
+        } else {
+            invalid.mldsa65[0] ^= 1;
+        }
+        assert!(
+            crate::next_dynamic_lease::verify(
+                &invalid,
+                &f.core,
+                &directory,
+                &attachment,
+                binding,
+                NOW,
+                NOW + 10,
+                NOW + 1
+            )
+            .is_err()
+        );
+    }
+    assert!(
+        std::fs::read(&path)
+            .unwrap()
+            .windows(cert.len())
+            .any(|window| window == cert)
+    );
+    let ack = LeaseAck::new(
+        id,
+        binding.lease_epoch(),
+        binding.session_id(),
+        binding.address(),
+        AckCorrelation::from_bytes([4; 16]),
+    );
+    a.acknowledge(
+        &access,
+        &attachment,
+        binding,
+        ack,
+        LeaseTime::from_micros(NOW + 2),
+    )
+    .unwrap();
+    assert!(
+        a.routable(
+            &access,
+            &attachment,
+            binding,
+            LeaseTime::from_micros(NOW + 2)
+        )
+        .unwrap()
+    );
+    // The same ACK remains idempotent during the active lease; the original
+    // assignment certificate itself must not be reissued after its deadline.
+    a.acknowledge(
+        &access,
+        &attachment,
+        binding,
+        ack,
+        LeaseTime::from_micros(NOW + 10),
+    )
+    .unwrap();
+    assert!(
+        a.issue_certificate(
+            &access,
+            &attachment,
+            &directory,
+            &signer,
+            binding,
+            LeaseTime::from_micros(NOW + 10)
+        )
+        .is_err()
+    );
+    let mut lock_name = cp_path.as_os_str().to_os_string();
+    lock_name.push(".lock");
+    let lock = std::path::PathBuf::from(lock_name);
+    std::fs::rename(&lock, dir.join("detached-lock")).unwrap();
+    std::fs::write(&lock, b"").unwrap();
+    assert!(
+        a.routable(
+            &access,
+            &attachment,
+            binding,
+            LeaseTime::from_micros(NOW + 10)
+        )
+        .is_err()
+    );
+    assert!(
+        a.routable(
+            &access,
+            &attachment,
+            binding,
+            LeaseTime::from_micros(NOW + 10)
+        )
+        .is_err()
+    );
+    drop(a);
+    std::fs::remove_file(&lock).unwrap();
+    std::fs::rename(dir.join("detached-lock"), &lock).unwrap();
+    let cp = LocalCheckpoint::open(&cp_path, owner).unwrap();
+    let store = FileStore::open(&path, owner, cp).unwrap();
+    let mut a = Allocator::recover(store, Gate, pool, LeaseTime::from_micros(NOW + 11)).unwrap();
+    assert!(
+        a.issue_certificate(
+            &access,
+            &attachment,
+            &directory,
+            &signer,
+            binding,
+            LeaseTime::from_micros(NOW + 11)
+        )
+        .is_err()
+    );
+    assert!(
+        a.allocate(
+            &access,
+            &attachment,
+            nonce,
+            id,
+            LeaseTime::from_micros(NOW + 11)
+        )
+        .is_err()
+    );
+    for item in [
+        crate::next_lease::CleanupItem::SessionClosed,
+        crate::next_lease::CleanupItem::RouteWithdrawn,
+        crate::next_lease::CleanupItem::SendQueueDrained,
+        crate::next_lease::CleanupItem::AckWindowClosed,
+    ] {
+        a.confirm_cleanup(binding, item, LeaseTime::from_micros(NOW + 31))
+            .unwrap();
+    }
+    a.tick(binding.address(), LeaseTime::from_micros(NOW + 31))
+        .unwrap();
+    assert!(
+        a.allocate_request(
+            &access,
+            &attachment,
+            nonce,
+            LeaseId::from_bytes([9; 16]),
+            LeaseTime::from_micros(NOW + 31)
+        )
+        .is_err()
+    );
+    drop(a);
+    std::fs::remove_dir_all(dir).unwrap();
 }
