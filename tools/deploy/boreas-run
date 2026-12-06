@@ -46,7 +46,6 @@ BOREAS_TLS_NAME=${BOREAS_TLS_NAME:-}
 BOREAS_WS_HOST=${BOREAS_WS_HOST:-}
 # Explicit selection; never infer transport from certificate file presence.
 BOREAS_WS_PATH=${BOREAS_WS_PATH:-/tunnel}
-BOREAS_WS_KEEPALIVE_SECONDS=${BOREAS_WS_KEEPALIVE_SECONDS:-125}
 BOREAS_WSS_FALLBACK=${BOREAS_WSS_FALLBACK:-0}
 case "$BOREAS_WSS_FALLBACK" in
   0|1) : ;;
@@ -68,11 +67,6 @@ export LC_ALL
 case "$BOREAS_WS_PATH" in
   *[!\!-~]*|*'#'*|*\\*) die 'invalid BOREAS_WS_PATH' ;;
 esac
-case "$BOREAS_WS_KEEPALIVE_SECONDS" in
-  ''|0*|*[!0-9]*) die 'BOREAS_WS_KEEPALIVE_SECONDS must be 1..86400' ;;
-esac
-[ "${#BOREAS_WS_KEEPALIVE_SECONDS}" -le 5 ] || die 'BOREAS_WS_KEEPALIVE_SECONDS must be 1..86400'
-[ "$BOREAS_WS_KEEPALIVE_SECONDS" -le 86400 ] || die 'BOREAS_WS_KEEPALIVE_SECONDS must be 1..86400'
 BOREAS_TRANSPORT=${BOREAS_TRANSPORT:-direct}
 case "$BOREAS_TRANSPORT" in
   cdn-wss|direct) : ;;
@@ -285,7 +279,7 @@ esac
 if [ "$BOREAS_ROLE" = edge ] && [ "$BOREAS_TRANSPORT" = cdn-wss ]; then
   set -- "$@" --tls-name "$BOREAS_TLS_NAME" --ws-host "$WS_HOST"
 fi
-set -- "$@" --ws-path "$BOREAS_WS_PATH" --ws-keepalive-seconds "$BOREAS_WS_KEEPALIVE_SECONDS"
+set -- "$@" --ws-path "$BOREAS_WS_PATH"
 if [ "$BOREAS_WSS_FALLBACK" = 1 ]; then
   set -- "$@" --wss-fallback
 fi

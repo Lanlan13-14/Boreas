@@ -139,6 +139,17 @@ fn read_frame(tcp: &mut TcpStream) -> io::Result<(u8, bool, usize)> {
     Ok((opcode, masked, length))
 }
 
+/// Write one unmasked server frame. The raw peers below need to originate a
+/// Ping (and deliver one data byte) so a response-only client must answer
+/// without ever starting its own heartbeat.
+fn write_server_frame(tcp: &mut TcpStream, opcode: u8, payload: &[u8]) {
+    assert!(payload.len() < 126, "test frames stay in the short form");
+    let mut frame = vec![0x80 | opcode, payload.len() as u8];
+    frame.extend_from_slice(payload);
+    tcp.write_all(&frame).expect("write server frame");
+    tcp.flush().expect("flush server frame");
+}
+
 /// Wait up to `budget` for the first frame. `None` means the peer stayed silent
 /// (or closed), which two cases below assert deliberately.
 fn frame_within(tcp: &mut TcpStream, budget: Duration) -> Option<(u8, bool, usize)> {
@@ -159,6 +170,73 @@ fn frame_within(tcp: &mut TcpStream, budget: Duration) -> Option<(u8, bool, usiz
         }
         Err(error) => panic!("raw frame read failed: {error:?}"),
     }
+}
+
+/// The only supported production order: the caller has already cleared the
+/// handshake deadline, then applies the one-shot role decision once.
+fn activate_after_clear(
+    stream: &mut dyn Duplex,
+    local: SessionRole,
+    peer: SessionRole,
+    interval: WsKeepaliveInterval,
+) {
+    stream.clear_handshake_deadline().expect("clear deadline");
+    WssHeartbeatActivation::from_verified_roles(local, peer, interval)
+        .expect("v4 role topology")
+        .apply(stream)
+        .expect("configure v4 wss heartbeat");
+}
+
+/// Write one masked client frame. A raw peer that drives a `WssIngress` must
+/// satisfy the server's client-masking rule.
+fn write_client_frame(tcp: &mut TcpStream, opcode: u8, payload: &[u8]) {
+    assert!(payload.len() < 126, "test frames stay in the short form");
+    let mask = [0x37u8, 0xfa, 0x21, 0x3d];
+    let mut frame = vec![0x80 | opcode, 0x80 | payload.len() as u8];
+    frame.extend_from_slice(&mask);
+    for (index, byte) in payload.iter().enumerate() {
+        frame.push(byte ^ mask[index % 4]);
+    }
+    tcp.write_all(&frame).expect("write client frame");
+    tcp.flush().expect("flush client frame");
+}
+
+/// Drive `progress_io` for a bounded window without any read, so an
+/// unsolicited heartbeat would be observable by the raw peer.
+fn pump_progress(stream: &mut dyn Duplex, budget: Duration) {
+    let until = Instant::now() + budget;
+    while Instant::now() < until {
+        if stream.progress_io().is_err() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Read one payload byte under a bounded wait. The stream may be nonblocking
+/// after `enable_progress`, so `WouldBlock` is retried rather than treated as a
+/// failure.
+fn read_byte_within(stream: &mut dyn Duplex, budget: Duration) -> Option<u8> {
+    let until = Instant::now() + budget;
+    let mut byte = [0u8; 1];
+    while Instant::now() < until {
+        match stream.read(&mut byte) {
+            Ok(0) => return None,
+            Ok(_) => return Some(byte[0]),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("payload read failed: {error:?}"),
+        }
+    }
+    None
 }
 
 #[derive(Default)]
@@ -202,6 +280,11 @@ fn direct_loopback_hands_over_the_peer_first_byte_and_echoes() {
         None,
         "Direct has no protocol keepalive"
     );
+    assert_eq!(
+        session.next_heartbeat_wake(),
+        None,
+        "Direct has no WSS heartbeat to schedule"
+    );
     let mut stream = session.into_stream();
     read_exact_within(&mut stream, b"BWG3");
     stream.write_all(b"pong").expect("write");
@@ -219,6 +302,7 @@ fn direct_ingress_hands_back_the_same_first_byte() {
             .expect("accept direct");
         assert_eq!(session.class(), NextTransport::Direct);
         assert_eq!(session.keepalive(), None);
+        assert_eq!(session.next_heartbeat_wake(), None);
         let mut stream = session.into_stream();
         let mut opening = [0u8; 4];
         stream.read_exact(&mut opening).expect("read opening");
@@ -304,6 +388,11 @@ fn wss_wiring_over_loopback_plaintext_outer_fixture() {
             Some(WsKeepaliveInterval::default()),
             "the listener's own configured interval is reported back"
         );
+        assert_eq!(
+            session.next_heartbeat_wake(),
+            None,
+            "the upgrade starts response-only"
+        );
         let mut stream = session.into_stream();
         let mut request = [0u8; 4];
         stream.read_exact(&mut request).expect("read request");
@@ -327,6 +416,11 @@ fn wss_wiring_over_loopback_plaintext_outer_fixture() {
     .expect("wss dial");
     assert_eq!(session.class(), NextTransport::Wss);
     assert_eq!(session.keepalive(), Some(WsKeepaliveInterval::default()));
+    assert_eq!(
+        session.next_heartbeat_wake(),
+        None,
+        "the dial starts response-only"
+    );
     let mut stream = session.into_stream();
     stream.write_all(b"ping").expect("write");
     stream.flush().expect("flush");
@@ -441,7 +535,7 @@ fn wss_ingress_stores_the_explicit_keepalive_interval() {
     let ingress = WssIngress::new("/tunnel", short).expect("ingress");
     assert_eq!(ingress.keepalive(), short);
     assert_ne!(ingress.keepalive(), WsKeepaliveInterval::default());
-    assert_eq!(WsKeepaliveInterval::default().seconds(), 125);
+    assert_eq!(WsKeepaliveInterval::default().seconds(), 120);
     // There is no "off" spelling: zero seconds is refused before it reaches the
     // listener, so a v4 WSS link always carries a bounded interval.
     assert!(WsKeepaliveInterval::new(0).is_err());
@@ -478,9 +572,10 @@ fn wss_dial_without_outer_tls_sends_no_upgrade_request() {
     );
 }
 
-/// The configured interval must reach the client's `WsStream` unchanged. A
-/// silent transport default (125 s) would emit nothing inside the 1 s case, so
-/// this test fails if the parameter is ignored.
+/// The configured interval must reach the client's `WsStream` unchanged once
+/// the authenticated Core-Core role decision activates it. A silent transport
+/// default (120 s) would emit nothing inside the 1 s case, so this test fails
+/// if the parameter is ignored.
 #[test]
 fn wss_dial_applies_the_configured_keepalive_interval() {
     for (interval, ping_expected) in [
@@ -532,11 +627,15 @@ fn wss_dial_applies_the_configured_keepalive_interval() {
             "the dialer's own configured interval is reported back"
         );
         let mut stream = session.into_stream();
-        // Documented order: the keepalive has no timer thread, so the owner
-        // clears the handshake deadline, enables progress, and then drives
-        // `progress_io`; only that call can emit the bounded Ping.
-        stream.clear_handshake_deadline().expect("clear deadline");
+        // Documented order: inner verification, then clear the deadline, then
+        // the one-shot role decision, then enable progress. Only `progress_io`
+        // can emit the bounded Ping.
+        activate_after_clear(&mut *stream, SessionRole::Core, SessionRole::Core, interval);
         assert!(stream.enable_progress().expect("enable progress"));
+        assert!(
+            stream.next_wss_heartbeat_wake().is_some(),
+            "an active Core-Core stream must expose its next heartbeat wake"
+        );
         let until = Instant::now() + Duration::from_millis(if ping_expected { 2000 } else { 1600 });
         while Instant::now() < until && !seen.load(Ordering::Acquire) {
             if stream.progress_io().is_err() {
@@ -558,7 +657,9 @@ fn wss_dial_applies_the_configured_keepalive_interval() {
     }
 }
 
-/// The same policy must reach the *server's* `WsStream`, not only the dialer.
+/// Core-Core is active regardless of direction: the accepting Core's `WsStream`
+/// must expose the same schedule as the dialer's. The same local interval must
+/// reach the *server*, not only the client.
 #[test]
 fn wss_ingress_applies_the_configured_keepalive_interval() {
     let interval = WsKeepaliveInterval::new(1).expect("interval");
@@ -574,8 +675,12 @@ fn wss_ingress_applies_the_configured_keepalive_interval() {
         assert_eq!(session.class(), NextTransport::Wss);
         assert_eq!(session.keepalive(), Some(interval));
         let mut stream = session.into_stream();
-        stream.clear_handshake_deadline().expect("clear deadline");
+        activate_after_clear(&mut *stream, SessionRole::Core, SessionRole::Core, interval);
         assert!(stream.enable_progress().expect("enable progress"));
+        assert!(
+            stream.next_wss_heartbeat_wake().is_some(),
+            "an active Core-Core stream must expose its next heartbeat wake"
+        );
         let until = Instant::now() + Duration::from_secs(2);
         while Instant::now() < until && !server_seen.load(Ordering::Acquire) {
             if stream.progress_io().is_err() {
@@ -615,5 +720,272 @@ fn wss_ingress_applies_the_configured_keepalive_interval() {
         frame.map(|(opcode, masked, _)| (opcode, masked)),
         Some((0x9, false)),
         "the 1 s listener policy must emit an unmasked server Ping"
+    );
+}
+
+#[test]
+fn heartbeat_direction_is_transport_neutral_and_rejects_edge_edge() {
+    use SessionRole::{Core, Edge};
+
+    assert_eq!(
+        Core.heartbeat_direction(Core),
+        Ok(HeartbeatDirection::Active),
+        "Core-Core is active on both dial and accept"
+    );
+    assert_eq!(
+        Edge.heartbeat_direction(Core),
+        Ok(HeartbeatDirection::Active),
+        "an Edge dialling a Core is the initiating side"
+    );
+    assert_eq!(
+        Core.heartbeat_direction(Edge),
+        Ok(HeartbeatDirection::ResponseOnly),
+        "a Core never originates heartbeat traffic toward an Edge"
+    );
+    assert_eq!(
+        Edge.heartbeat_direction(Edge),
+        Err(HeartbeatRoleError::TopologyNotSupported),
+        "an Edge never accepts a v4 session"
+    );
+
+    // The decision has no dial/accept input and no endpoint-specific branch;
+    // repeating it yields exactly the same answer.
+    assert_eq!(
+        Core.heartbeat_direction(Core),
+        Core.heartbeat_direction(Core)
+    );
+
+    let interval = WsKeepaliveInterval::new(30).expect("interval");
+    let response_only = WssHeartbeatActivation::from_verified_roles(Core, Edge, interval)
+        .expect("Core->Edge is a valid topology");
+    assert_eq!(response_only.direction(), HeartbeatDirection::ResponseOnly);
+    assert_eq!(response_only.interval(), interval);
+    assert!(matches!(
+        WssHeartbeatActivation::from_verified_roles(Edge, Edge, interval),
+        Err(HeartbeatRoleError::TopologyNotSupported)
+    ));
+}
+
+/// The interval alone must never start a heartbeat. Even with progress enabled,
+/// an upgrade that has not received the one-shot role decision stays silent.
+#[test]
+fn wss_upgrade_stays_response_only_before_activation() {
+    let interval = WsKeepaliveInterval::new(1).expect("interval");
+    let (listener, address) = loopback();
+    let peer = thread::spawn(move || {
+        let (mut tcp, _) = listener.accept().expect("accept");
+        tcp.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        let head = read_head(&mut tcp, 8192);
+        assert!(head.starts_with("GET /tunnel HTTP/1.1\r\n"), "{head}");
+        let key = header(&head, "sec-websocket-key").expect("client key");
+        let accept = accept_key(key);
+        tcp.write_all(
+            format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
+                 Connection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .expect("write 101");
+        tcp.flush().expect("flush");
+        frame_within(&mut tcp, Duration::from_millis(1400))
+    });
+
+    let endpoint = WsEndpoint::parse("wss://core.example/tunnel")
+        .expect("url")
+        .with_overrides(Some(address), None, None)
+        .expect("overrides");
+    let session = dial_wss(
+        &SystemDialer,
+        &SystemWsEndpointResolver,
+        &endpoint,
+        &TestOnlyPlaintextOuter,
+        interval,
+        deadline_in(10),
+    )
+    .expect("wss dial");
+    assert_eq!(
+        session.keepalive(),
+        Some(interval),
+        "the local interval is stored but not active"
+    );
+    assert_eq!(
+        session.next_heartbeat_wake(),
+        None,
+        "the upgrade starts response-only"
+    );
+
+    let mut stream = session.into_stream();
+    stream.clear_handshake_deadline().expect("clear deadline");
+    assert!(stream.enable_progress().expect("enable progress"));
+    assert_eq!(
+        stream.next_wss_heartbeat_wake(),
+        None,
+        "an interval without the role decision schedules nothing"
+    );
+    // Bounded poll seam: no heartbeat and no data must not report readiness.
+    match stream.wait_progress(Duration::from_millis(30), false) {
+        Ok(()) => panic!("response-only stream reported unsolicited readiness"),
+        Err(error) => assert!(
+            matches!(
+                error.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::Unsupported
+            ),
+            "unexpected wait_progress error: {error:?}"
+        ),
+    }
+    pump_progress(&mut *stream, Duration::from_millis(1200));
+
+    assert_eq!(
+        peer.join().expect("peer"),
+        None,
+        "no Ping may be originated before authentication"
+    );
+}
+
+/// Core -> Edge on the dial side: active is not permitted, and answering a peer
+/// Ping must still work without originating one.
+#[test]
+fn wss_core_to_edge_dial_is_response_only_and_answers_ping() {
+    let interval = WsKeepaliveInterval::new(1).expect("interval");
+    let (listener, address) = loopback();
+    let peer = thread::spawn(move || {
+        let (mut tcp, _) = listener.accept().expect("accept");
+        tcp.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        let head = read_head(&mut tcp, 8192);
+        assert!(head.starts_with("GET /tunnel HTTP/1.1\r\n"), "{head}");
+        let key = header(&head, "sec-websocket-key").expect("client key");
+        let accept = accept_key(key);
+        tcp.write_all(
+            format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
+                 Connection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .expect("write 101");
+        tcp.flush().expect("flush");
+        let unsolicited = frame_within(&mut tcp, Duration::from_millis(900));
+        write_server_frame(&mut tcp, 0x9, b"hb");
+        write_server_frame(&mut tcp, 0x2, b"x");
+        let pong = frame_within(&mut tcp, Duration::from_secs(2));
+        (unsolicited, pong)
+    });
+
+    let endpoint = WsEndpoint::parse("wss://core.example/tunnel")
+        .expect("url")
+        .with_overrides(Some(address), None, None)
+        .expect("overrides");
+    let session = dial_wss(
+        &SystemDialer,
+        &SystemWsEndpointResolver,
+        &endpoint,
+        &TestOnlyPlaintextOuter,
+        interval,
+        deadline_in(10),
+    )
+    .expect("wss dial");
+    let mut stream = session.into_stream();
+    activate_after_clear(&mut *stream, SessionRole::Core, SessionRole::Edge, interval);
+    assert!(stream.enable_progress().expect("enable progress"));
+    assert_eq!(
+        stream.next_wss_heartbeat_wake(),
+        None,
+        "response-only never arms a Pong or Ping deadline"
+    );
+    pump_progress(&mut *stream, Duration::from_millis(1200));
+    assert_eq!(
+        read_byte_within(&mut *stream, Duration::from_secs(2)),
+        Some(b'x'),
+        "the data frame after the peer Ping is still delivered"
+    );
+    assert_eq!(
+        stream.next_wss_heartbeat_wake(),
+        None,
+        "answering a peer Ping does not activate this side"
+    );
+
+    let (unsolicited, pong) = peer.join().expect("peer");
+    assert_eq!(
+        unsolicited, None,
+        "Core must not originate a Ping toward an Edge"
+    );
+    assert_eq!(
+        pong.map(|(opcode, masked, _)| (opcode, masked)),
+        Some((0xA, true)),
+        "the client-side Pong is masked and still answers the peer"
+    );
+}
+
+/// The accepting Core must use the same response-only direction toward a named
+/// Edge, with its own listener interval.
+#[test]
+fn wss_core_to_edge_ingress_is_response_only_and_answers_ping() {
+    let interval = WsKeepaliveInterval::new(1).expect("interval");
+    let (listener, address) = loopback();
+    let server = thread::spawn(move || {
+        let (tcp, _) = listener.accept().expect("accept");
+        let session = WssIngress::new("/tunnel", interval)
+            .expect("ingress")
+            .accept(tcp, &TestOnlyPlaintextOuter, deadline_in(10))
+            .expect("accept");
+        assert_eq!(
+            session.next_heartbeat_wake(),
+            None,
+            "the accepted upgrade starts response-only"
+        );
+        let mut stream = session.into_stream();
+        activate_after_clear(&mut *stream, SessionRole::Core, SessionRole::Edge, interval);
+        assert!(stream.enable_progress().expect("enable progress"));
+        assert_eq!(
+            stream.next_wss_heartbeat_wake(),
+            None,
+            "response-only never arms a Pong or Ping deadline"
+        );
+        pump_progress(&mut *stream, Duration::from_millis(1200));
+        assert_eq!(
+            read_byte_within(&mut *stream, Duration::from_secs(2)),
+            Some(b'x')
+        );
+    });
+
+    let mut peer = TcpStream::connect(address).expect("connect");
+    peer.set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("timeout");
+    let key = "dGhlIHNhbXBsZSBub25jZQ==";
+    peer.write_all(
+        format!(
+            "GET /tunnel HTTP/1.1\r\nHost: core.example\r\nUpgrade: websocket\r\n\
+             Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .expect("write upgrade");
+    peer.flush().expect("flush");
+    let head = read_head(&mut peer, 8192);
+    assert!(head.starts_with("HTTP/1.1 101 "), "{head}");
+    let expected = accept_key(key);
+    assert_eq!(
+        header(&head, "sec-websocket-accept"),
+        Some(expected.as_str())
+    );
+
+    let unsolicited = frame_within(&mut peer, Duration::from_millis(900));
+    write_client_frame(&mut peer, 0x9, b"hb");
+    write_client_frame(&mut peer, 0x2, b"x");
+    let pong = frame_within(&mut peer, Duration::from_secs(2));
+    server.join().expect("server");
+
+    assert_eq!(
+        unsolicited, None,
+        "Core ingress must not originate a Ping toward an Edge"
+    );
+    assert_eq!(
+        pong.map(|(opcode, masked, _)| (opcode, masked)),
+        Some((0xA, false)),
+        "the server-side Pong is unmasked and still answers the peer"
     );
 }

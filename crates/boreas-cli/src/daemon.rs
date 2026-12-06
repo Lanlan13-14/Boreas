@@ -47,8 +47,8 @@ pub fn daemon_usage() -> &'static str {
     "Usage:
   Outer transport: --transport <direct|cdn-wss> (default: direct; cdn-wss explicitly provisions CDN ingress/origin). CDN WSS uses OpenSSL default roots plus optional outer-ca.pem; direct has no outer TLS/WebSocket. No automatic downgrade.
   Core CDN-only optional static page: --wss-fallback (compiled-in immutable HTML; no files, backend, or HTTP proxy; normal Boreas upgrades remain authenticated).
-  boreas daemon serve --config <FILE> --material-dir <DIR> --listen <IP:PORT> --status-state-file <ABS> --status-state-owner-uid <UID> --network-policy-tbs <FILE> --network-policy-ed25519-signature <FILE> --network-policy-mldsa65-signature <FILE> --network-root-ed25519-der <FILE> --network-root-mldsa65-der <FILE> --network-policy-state-file <ABS> --network-policy-state-owner-uid <UID> [--ws-path </tunnel>] [--ws-keepalive-seconds <1..86400>]  [--tun-name <NAME>] [--mtu <1280..1400>] [--max-packets <N>] [--max-seconds <N>] [--tun-tcpv4-gso | --virtual-tun]
-  boreas daemon connect --config <FILE> --material-dir <DIR> --status-state-file <ABS> --status-state-owner-uid <UID> --network-policy-tbs <FILE> --network-policy-ed25519-signature <FILE> --network-policy-mldsa65-signature <FILE> --network-root-ed25519-der <FILE> --network-root-mldsa65-der <FILE> --network-policy-state-file <ABS> --network-policy-state-owner-uid <UID> [--connect <IP:PORT>] [--tls-name <DNS>] [--ws-host <HOST:PORT>] [--ws-path </tunnel>] [--ws-keepalive-seconds <1..86400>]  [--tun-name <NAME>] [--mtu <1280..1400>] [--max-packets <N>] [--max-seconds <N>] [--tun-tcpv4-gso | --virtual-tun]
+  boreas daemon serve --config <FILE> --material-dir <DIR> --listen <IP:PORT> --status-state-file <ABS> --status-state-owner-uid <UID> --network-policy-tbs <FILE> --network-policy-ed25519-signature <FILE> --network-policy-mldsa65-signature <FILE> --network-root-ed25519-der <FILE> --network-root-mldsa65-der <FILE> --network-policy-state-file <ABS> --network-policy-state-owner-uid <UID> [--ws-path </tunnel>] [--tun-name <NAME>] [--mtu <1280..1400>] [--max-packets <N>] [--max-seconds <N>] [--tun-tcpv4-gso | --virtual-tun]
+  boreas daemon connect --config <FILE> --material-dir <DIR> --status-state-file <ABS> --status-state-owner-uid <UID> --network-policy-tbs <FILE> --network-policy-ed25519-signature <FILE> --network-policy-mldsa65-signature <FILE> --network-root-ed25519-der <FILE> --network-root-mldsa65-der <FILE> --network-policy-state-file <ABS> --network-policy-state-owner-uid <UID> [--connect <IP:PORT>] [--tls-name <DNS>] [--ws-host <HOST:PORT>] [--ws-path </tunnel>] [--tun-name <NAME>] [--mtu <1280..1400>] [--max-packets <N>] [--max-seconds <N>] [--tun-tcpv4-gso | --virtual-tun]
   Direct IPv4 pool cutover (both roles): --pool-cutover <APPROVAL> --pool-cutover-action <check|commit|resume>.
   See docs/engineering/signed-ipv4-pool-staging.md; check and commit are offline.
   Direct multi-active IPv4/TCP (either role, real TUN only): add --e2e-active-lanes <2|3|4>
@@ -2081,7 +2081,6 @@ mod linux_daemon {
         let mut ws_host: Option<String> = None;
         let mut ws_path: String = "/tunnel".to_string();
         let mut ws_path_set = false;
-        let mut ws_keepalive = None;
         let mut wss_fallback = false;
         let mut tun_name: Option<String> = None;
         let mut mtu: usize = 1360;
@@ -2201,12 +2200,6 @@ mod linux_daemon {
                             ws_path = val.clone(); ws_path_set=true;
                         }
                         "--ws-path" => return Err("daemon: duplicate --ws-path".into()),
-                        "--ws-keepalive-seconds" if ws_keepalive.is_none() => {
-                            ws_keepalive=Some(WsKeepaliveInterval::new(val.parse::<u64>()
-                                .map_err(|_|"daemon: invalid --ws-keepalive-seconds")?)
-                                .map_err(|e|format!("daemon: {e}"))?);
-                        }
-                        "--ws-keepalive-seconds" => return Err("daemon: duplicate --ws-keepalive-seconds".into()),
                         "--tun-name" => tun_name = Some(val.clone()),
                         "--e2e-active-lanes" if multi_active_profile.is_none() => {
                             multi_active_profile = val
@@ -2252,7 +2245,9 @@ mod linux_daemon {
             && !tls_name.as_deref().is_some_and(crate::node::valid_tls_name) {
             return Err("daemon: CDN WSS requires an explicit --tls-name".into());
         }
-        let ws_keepalive=ws_keepalive.unwrap_or_default();
+        // Legacy CLI keeps the built-in idle Ping interval; the removable
+        // public override is gone and v4 config owns its own ping interval.
+        let ws_keepalive = WsKeepaliveInterval::default();
         let plan = match (pool_approval, pool_action) {
             (None, None) => None,
             (Some(text), Some(action)) => Some(pool_cutover::Plan::parse(text, action)?),

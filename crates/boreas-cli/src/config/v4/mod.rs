@@ -6,6 +6,7 @@ mod cli;
 mod load;
 mod merge;
 mod model;
+mod plan;
 mod schema;
 mod source;
 
@@ -84,13 +85,10 @@ policy = "policy-fixture"
 
 #[cfg(test)]
 #[test]
-fn core_file_passes_validated_keepalive_to_wss_ingress() {
-    use boreas_tunnel::next_endpoint::NextEndpoint;
-    use boreas_tunnel::next_transport::WssIngress;
-
+fn core_file_carries_local_ping_interval_independently_of_listener() {
     let core = r#"
 version = 4
-ws-keepalive-seconds = 30
+wss-ping-interval-seconds = 30
 [node]
 role = "core"
 private = "private-fixture"
@@ -112,15 +110,6 @@ private-key = "tls-key-fixture"
         &[merge::Part::new(0, "<single>", core)],
     )
     .unwrap();
-    let model::Body::Core(core) = config.body else {
-        panic!("expected Core config");
-    };
-    let endpoint: NextEndpoint = core.listeners[0].advertise.as_str().parse().unwrap();
-    let ingress = WssIngress::new(
-        endpoint.wss_url().unwrap().path(),
-        config.ws_keepalive.unwrap(),
-    )
-    .unwrap();
-    assert_eq!(ingress.path(), "/tunnel");
-    assert_eq!(ingress.keepalive().seconds(), 30);
+    assert_eq!(config.role, model::Role::Core);
+    assert_eq!(config.wss_ping_interval.unwrap().seconds(), 30);
 }

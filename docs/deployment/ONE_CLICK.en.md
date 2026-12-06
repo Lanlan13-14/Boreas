@@ -134,21 +134,19 @@ Replace `203.0.113.10` with Core's public IP. Never put a tunnel IP in `BOREAS_C
 | `BOREAS_TLS_NAME` | Edge, CDN only | DNS SAN matching Core's `outer.pem`; no port |
 | `BOREAS_WS_HOST` | Edge | WebSocket HTTP Host; defaults to `BOREAS_TLS_NAME` |
 | `BOREAS_WS_PATH` | Optional, both | WSS request target; default `/tunnel`; both ends must match exactly, including query string; proxy must preserve it |
-| `BOREAS_WS_KEEPALIVE_SECONDS` | Optional, both | Idle WS Ping interval; default `125` seconds; integer `1..86400`; no WS frames in `direct` |
 | `BOREAS_WSS_FALLBACK` | Optional, Core CDN only | `0` (default) or `1`; serve immutable compiled-in HTML to non-tunnel `GET`/`HEAD`. Only `core` + `cdn-wss`; Edge/Direct use is rejected |
 | `BOREAS_TUN_NAME` | Optional | Defaults to `btun0`; do not pre-create the interface |
 | `BOREAS_MTU` | Optional | Defaults to `1360`; wrapper accepts `1280..1400` |
 
 `cdn-wss` requires `outer.pem` and matching `outer.key` in Core's `material/`. Edge uses `outer-ca.pem` for a private CA, or OpenSSL system trust roots for a public CA. `direct` omits outer TLS/WebSocket while keeping Boreas authentication and encryption, and cannot pass through a CDN.
 
-Both `daemon serve` and `daemon connect` accept `--ws-path` and `--ws-keepalive-seconds`. Set the same path on both ends:
+Both `daemon serve` and `daemon connect` accept `--ws-path`. The idle WS Ping interval is the built-in default; the former public `--ws-keepalive-seconds` flag and `BOREAS_WS_KEEPALIVE_SECONDS` variable are removed, with no alias or shell fallback. Set the same path on both ends:
 
 ```ini
 BOREAS_WS_PATH=/my-service/ws
-BOREAS_WS_KEEPALIVE_SECONDS=125
 ```
 
-Core now matches the complete request target exactly. A path is not a credential. Ping/Pong maintains only the outer transport and does not bypass certificate, identity, signed-status, policy-expiry or revocation checks. Configure a shorter interval (for example 30 seconds) when the proxy idle timeout is close to or below 125 seconds; the default cannot guarantee every CDN timeout.
+Core now matches the complete request target exactly. A path is not a credential. Ping/Pong maintains only the outer transport and does not bypass certificate, identity, signed-status, policy-expiry or revocation checks. The legacy daemon cannot shorten the built-in default interval; relax the proxy idle timeout upstream when it is close to or below that default. The default cannot guarantee every CDN timeout.
 
 To serve ordinary browsers on the same WSS endpoint, set `BOREAS_WSS_FALLBACK=1` only on the Core. No Nginx, extra listener/certificate, or external HTML file is required; the daemon equivalent is `--wss-fallback`. A valid `/tunnel` Upgrade still enters the original authenticated tunnel and can never fall back to a page. Ordinary `GET`/`HEAD` receives one static response within the existing absolute handshake deadline and admission budget, then closes without a hop/E2E or authenticated session.
 

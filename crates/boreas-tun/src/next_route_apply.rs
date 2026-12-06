@@ -264,12 +264,12 @@ impl RouteSnapshot {
             });
         }
         for route in &routes {
-            if let InstalledOwner::Boreas(owned) = &route.owner {
-                if owned.cookie.len() > MAX_COOKIE_LEN {
-                    return Err(SnapshotError::CookieTooLong {
-                        prefix: route.prefix,
-                    });
-                }
+            if let InstalledOwner::Boreas(owned) = &route.owner
+                && owned.cookie.len() > MAX_COOKIE_LEN
+            {
+                return Err(SnapshotError::CookieTooLong {
+                    prefix: route.prefix,
+                });
             }
         }
         routes.sort();
@@ -1178,11 +1178,11 @@ fn prepare_actions(
     }
 
     for removal in &plan.removals {
-        let cookie = RouteCookie::parse_observed(&removal.cookie).ok_or_else(|| {
+        let cookie = RouteCookie::parse_observed(&removal.cookie).ok_or(
             TransactionError::InvalidPlan(PlanValidationError::CookieInvalid {
                 prefix: removal.audit_key.prefix,
-            })
-        })?;
+            }),
+        )?;
         let present = fresh
             .routes()
             .iter()
@@ -1446,7 +1446,7 @@ fn verify_postconditions(
         let at_prefix = final_snapshot.routes_at_prefix(prefix);
         if !at_prefix
             .iter()
-            .any(|route| ready_addition_matches(ready, *route))
+            .any(|route| ready_addition_matches(ready, route))
         {
             return Err(PostconditionFailure {
                 prefix,
@@ -1455,7 +1455,7 @@ fn verify_postconditions(
         }
         if at_prefix
             .iter()
-            .any(|route| !ready_addition_matches(ready, *route))
+            .any(|route| !ready_addition_matches(ready, route))
         {
             return Err(PostconditionFailure {
                 prefix,

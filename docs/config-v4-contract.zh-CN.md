@@ -134,7 +134,8 @@ policy = "<opaque-public-policy>"
 | `endpoint` | 字符串 | 是 | 只能 `NextEndpoint`（§4），ASCII ≤ 1024 B（与会话契约一致） |
 | `address` | 字符串 | 否 | 规范 `a.b.c.d/32`，主机位为零，IPv4 单地址；出现即静态，缺省即动态 |
 | `instance` | 字符串 | 否 | `[a-z0-9][a-z0-9-]{0,31}`，默认 `default`；**非网络语义**，只用于同机多实例的状态目录隔离（共享组必需时才写），普通 Edge 不必配置 |
-| `ws-keepalive-seconds` | 整数 | 否 | 仅 WSS Edge，`1..=86400`，默认 `125`；Direct Edge 显式设置 ⇒ `E_WS_KEEPALIVE_SCOPE` |
+| `direct-ping-interval-seconds` | 整数 | 否 | Direct Edge 主动向 Core 发送 Ping 的间隔，`1..=86400`，默认 `120`；WSS Edge 显式设置 ⇒ `E_DIRECT_KEEPALIVE_SCOPE` |
+| `wss-ping-interval-seconds` | 整数 | 否 | WSS Edge 主动向 Core 发送 Ping 的间隔，`1..=86400`，默认 `120`；Direct Edge 显式设置 ⇒ `E_WS_KEEPALIVE_SCOPE` |
 | `[credential].private` | 字符串 | 是 | 私有凭据（也许是私钥），≤ 32 KiB；§3.3 |
 | `[trust].network` | 字符串 | 是 | 32 个**小写**十六进制（16 字节）；大写即 `E_CANONICAL_FORM` |
 | `[trust].root-pin` | 字符串 | 是 | 单行、≤ 512 B；公共值 |
@@ -163,14 +164,17 @@ Edge 禁止 `[node]`、`[[listen]]`、`[addressing]`、`[enrollment]`、`[limits
 （`E_ROLE_SECTION_FORBIDDEN`），以及 `materials`、`state-dir`、`bootstrap`、`selection`、
 `recovery`、`neighbors`、`[tun]`、`[dns]`、`listen.kind`（`E_UNKNOWN_FIELD`）。
 
-### 2.4 可选 WSS 空闲保活（Core 与 WSS Edge）
+### 2.4 可选 Direct / WSS 周期保活
 
-把 `ws-keepalive-seconds = 30` 写在第一个表（如 `[credential]` 或 `[node]`）之前。
-这是本机在 WSS 发送方向空闲后发出 WebSocket Ping 的间隔，单位秒；不是 Pong 超时、TCP
-keepalive 或 Boreas 租约续期。两端可分别设置，无需协商。Core 的 WSS 入站和出站共用
-这个值，即使只监听 Direct，Core 仍可主动拨号 WSS。Direct 连接不受影响。
-省略为 `125`；`0`、负数或大于 `86400` ⇒ `E_RANGE`，非整数 ⇒ `E_TYPE_MISMATCH`。
-例如 WSS 经反向代理时，可设为短于该代理的空闲超时。
+把 `direct-ping-interval-seconds = 60` 或 `wss-ping-interval-seconds = 30` 写在第一个表（如 `[credential]` 或 `[node]`）之前。每台节点对每种传输最多一个本地值，不从对端读取，不协商，也没有按监听器或对端覆盖：
+
+- Core 只在已认证的 Core–Core 会话中按当前传输对应的本地值主动发 Ping，不论本端是拨号方还是监听方。
+- Edge 按自己所用传输的值向 Core 主动发 Ping；Core 在 Edge–Core 会话中只响应 Pong，不主动发 Ping。Edge 的另一种传输字段不适用，显式设置会报错。
+- Direct 在已认证的加密会话内发 Boreas `PING`/`PONG`，WSS 使用 WebSocket 控制帧，不在同一连接叠加两套探测。Core 可以同时配置两项，即使当前只监听一种传输，它也可主动拨号另一种传输。
+
+适用字段省略时为 `120` 秒；`0`、负数或大于 `86400` ⇒ `E_RANGE`，非整数 ⇒ `E_TYPE_MISMATCH`。不接受旧字段、CLI 参数或环境变量作为替代。启动时读取，修改后需重启。
+
+发送方按本地单调时钟调度，业务与 Pong 不重置周期；遇到背压跳过错过的周期，不突发补发。最多等待一个 Pong；Ping 完整写出并刷新后启动固定的 30 秒配对等待。没有收到对端主动 Ping 不是超时条件，配置较长的间隔不会被对端的较短间隔覆盖。断开销毁计时与未完成 Ping，重连通过身份校验后重新计时。保活不是 TCP keepalive，也不续期任何授权或地址租约。若经过反向代理，发送间隔宜短于该代理自己的空闲断开时间。
 
 ---
 
@@ -231,7 +235,8 @@ schema、同一合并器、同一校验结果。
 |---|---|---|---|
 | `version` | 整数 | 是 | 精确 `4` |
 | `instance` | 字符串 | 否 | 同 §2.2 |
-| `ws-keepalive-seconds` | 整数 | 否 | 本机所有 WSS 入站/出站的空闲 Ping 间隔，`1..=86400`，默认 `125`；见 §2.4 |
+| `direct-ping-interval-seconds` | 整数 | 否 | 本机在 Core–Core Direct 会话中的主动 Ping 间隔，`1..=86400`，默认 `120`；见 §2.4 |
+| `wss-ping-interval-seconds` | 整数 | 否 | 本机在 Core–Core WSS 会话中的主动 Ping 间隔，`1..=86400`，默认 `120`；见 §2.4 |
 | `[node].role` | 字符串 | 是 | 精确小写 `core` |
 | `[node].private` | 字符串 | 是 | ≤ 32 KiB；§3.3 |
 | `[node].root-grant` | 字符串 | 是 | 签名授权 ≤ 16 KiB；§3.3 |
@@ -387,12 +392,11 @@ wildcard/multicast/broadcast/port 0”。
 
 ### 6.2 规范形式（唯一拼写）
 
-- 段序固定：Edge `version, endpoint, address, instance, ws-keepalive-seconds, [credential], [trust], [routing]`；
-  Core `version, instance, ws-keepalive-seconds, [node], [trust], [[listen]](direct→wss), [addressing],
+- 段序固定：Edge `version, endpoint, address, instance, <当前传输的 ping 间隔>, [credential], [trust], [routing]`；
+  Core `version, instance, direct-ping-interval-seconds, wss-ping-interval-seconds, [node], [trust], [[listen]](direct→wss), [addressing],
   [routing], [enrollment], [limits]`。
 - 段内键序 = schema 声明序；缺省值**展开写出**（写全与省略等价）。
-- Core 和 WSS Edge 写出有效的保活值，省略与显式 `125` 的规范文档和摘要一致；
-  Direct Edge 不写出此字段。
+- Core 写出两种传输的有效值，Edge 只写当前传输的有效值。省略与显式 `120` 的规范文档和摘要一致。
 - 空数组 `[]`；数组按声明顺序，不排序（去重是校验，不是规范化）。
 - 字符串一律基本字符串 `"…"`，转义仅 `\"`、`\\`、`\n`、`\t`、`\u00XX`（其余控制字符）；
   多行 PEM 以 `\n` 转义输出，内容逐字节保真；不用内联表。
@@ -616,7 +620,7 @@ Linux 运行时根：/var/lib/boreas/v4/<network:32hex-lower>/<role>/<instance>/
 | `[limits].*` | 可，仅对新会话生效（存量不回收） |
 | `[enrollment].enabled` + `enrollment-grant` | 可，整体成功或整体失败 |
 | `[addressing].static` | 可（Phase D 后） |
-| `endpoint`、`[[listen]]`（地址/传输/证书）、`ws-keepalive-seconds`、`[node].private`、三个 grant、`[trust].*`、Edge `address`、`[node].role`、`instance` | **必须重启**（`E_RELOAD_NONRELOADABLE`，列字段路径） |
+| `endpoint`、`[[listen]]`（地址/传输/证书）、`direct-ping-interval-seconds`、`wss-ping-interval-seconds`、`[node].private`、三个 grant、`[trust].*`、Edge `address`、`[node].role`、`instance` | **必须重启**（`E_RELOAD_NONRELOADABLE`，列字段路径） |
 
 `config_hash` 相同 ⇒ 空操作成功（`changed:false`，不触碰运行时）；不同且只涉及“必须重启”
 字段 ⇒ 拒绝并提示重启，**不**应用其余部分。因为摘要包含秘密字节，同长度换钥同样会被发现；
@@ -693,7 +697,7 @@ v4 不提供旧版配置或材料的审查、转换或导入命令，也不复�
 | `v4_transport_is_derived_and_transport_key_rejected` | `transport = "direct"` ⇒ `E_UNKNOWN_FIELD`；不设置 WSS 保活时，两种传输的原始输入只改 `endpoint` |
 | `v4_core_single_and_dual_entry` | 1/2 个 listener 通过；0/3 个、同传输重复 ⇒ 对应码 |
 | `v4_core_listener_field_scope_and_pairing` | `direct` 带证书链、`wss` 缺私钥、只给一半 ⇒ `E_LISTENER_FIELD_SCOPE`/`E_LISTENER_CREDENTIAL_PAIR` |
-| WSS 保活配置 | 缺省与显式 `125` 等价；`1`/`86400` 接受；非整数、越界、Direct Edge 显式设置均拒绝；非默认值改变摘要 |
+| Direct / WSS 保活配置 | 缺省与显式 `120` 等价；`1`/`86400` 接受；非整数、越界、Edge 设置了不适用字段均拒绝；非默认值改变摘要 |
 | `v4_core_requires_revocation_grant` | 缺 `revocation-grant` ⇒ 拒绝；`capabilities.revocation` 恒 `true`；`enrollment.enabled` 时缺 grant ⇒ 拒绝，`false` 时带 grant ⇒ `E_UNUSED_SECRET` |
 | `v4_edge_routing_defaults_are_empty_not_all` | 无 `[routing]` ⇒ `accept` 空、`accept-overlay=false`；`allow-default=true` ⇒ `E_DEFAULT_ROUTE_UNSUPPORTED`（SSH/管理网风险） |
 | `v4_unknown_and_deleted_concepts_rejected_with_path` | `materials`/`[tun]`/`[[neighbors]]`/`[dns]`/`listen.kind` 各自给路径与提示 |
@@ -805,7 +809,7 @@ v4 不提供旧版配置或材料的审查、转换或导入命令，也不复�
 | 角色 | `E_ROLE_AMBIGUOUS`、`E_ROLE_SECTION_FORBIDDEN` |
 | 秘密/授权 | `E_SECRET_EMPTY`、`E_SECRET_TOO_LONG`、`E_SECRET_NUL`、`E_UNUSED_SECRET` |
 | 定位符 | `E_ENDPOINT_UNSUPPORTED_SCHEME`、`E_ENDPOINT_INVALID_DIRECT`、`E_ENDPOINT_INVALID_WSS`、`E_ENDPOINT_ADVERTISE_MISMATCH`（映射 `NextEndpoint` 的 `UnsupportedScheme`/`InvalidDirect`/`InvalidWss`，只附加位置） |
-| WSS 保活 | `E_WS_KEEPALIVE_SCOPE`：Direct Edge 显式设置 WSS 保活 |
+| 保活 | `E_WS_KEEPALIVE_SCOPE`：Direct Edge 显式设置 WSS 保活；`E_DIRECT_KEEPALIVE_SCOPE`：WSS Edge 显式设置 Direct 保活 |
 | 监听 | `E_CORE_LISTENER_COUNT`、`E_CORE_LISTENER_DUPLICATE_TRANSPORT`、`E_CORE_LISTENER_BIND_DUPLICATE`、`E_LISTENER_BIND`、`E_LISTENER_FIELD_SCOPE`、`E_LISTENER_CREDENTIAL_PAIR` |
 | 地址 | `E_ADDRESS_NOT_HOST32`、`E_POOL_NOT_CANONICAL`、`E_POOL_OVERLAP`、`E_STATIC_IN_POOL`、`E_STATIC_DUPLICATE` |
 | 路由 | `E_ROUTE_PREFIX`、`E_DEFAULT_ROUTE_UNSUPPORTED` |

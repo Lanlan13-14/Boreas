@@ -101,8 +101,14 @@ fn wss_listener(transport: &str, address: &str, advertise: &str) -> String {
     )
 }
 
-fn keepalive_seconds(config: &model::Config) -> Option<u64> {
-    config.ws_keepalive.map(|interval| interval.seconds())
+fn direct_ping_seconds(config: &model::Config) -> Option<u64> {
+    config
+        .direct_ping_interval
+        .map(|interval| interval.seconds())
+}
+
+fn wss_ping_seconds(config: &model::Config) -> Option<u64> {
+    config.wss_ping_interval.map(|interval| interval.seconds())
 }
 
 fn wss_edge_source() -> String {
@@ -224,71 +230,147 @@ fn core_wss_only_is_accepted_with_inline_material() {
 }
 
 #[test]
-fn ws_keepalive_defaults_where_the_document_has_wss_streams() {
-    // A Direct-only Edge has no local WSS stream, so it has no policy value.
-    assert_eq!(keepalive_seconds(&accepted(EDGE)), None);
+fn ping_interval_defaults_follow_the_selected_transports() {
+    // A Direct Edge selects Direct only.
+    let direct_edge = accepted(EDGE);
+    assert_eq!(direct_ping_seconds(&direct_edge), Some(120));
+    assert_eq!(wss_ping_seconds(&direct_edge), None);
 
-    // A WSS Edge applies the default to its stream.
-    assert_eq!(keepalive_seconds(&accepted(&wss_edge_source())), Some(125));
+    // A WSS Edge selects WSS only.
+    let wss_edge = accepted(&wss_edge_source());
+    assert_eq!(wss_ping_seconds(&wss_edge), Some(120));
+    assert_eq!(direct_ping_seconds(&wss_edge), None);
 
-    // A Core always has the policy: outbound WSS streams exist even when every
-    // listener is Direct.
-    assert_eq!(keepalive_seconds(&accepted(CORE_DIRECT)), Some(125));
-    assert_eq!(keepalive_seconds(&accepted(CORE_WSS)), Some(125));
+    // A Core can dial either transport, so both defaults are effective even
+    // when its listeners use only one of them.
+    for source in [CORE_DIRECT, CORE_WSS] {
+        let config = accepted(source);
+        assert_eq!(direct_ping_seconds(&config), Some(120));
+        assert_eq!(wss_ping_seconds(&config), Some(120));
+    }
 }
 
 #[test]
-fn ws_keepalive_accepts_the_bounds_and_a_nondefault_value() {
+fn ping_intervals_accept_the_bounds_and_independent_nondefaults() {
     for seconds in [1u64, 30, 86_400] {
         let edge = wss_edge_source().replace(
             "version = 4",
-            &format!("version = 4\nws-keepalive-seconds = {seconds}"),
+            &format!("version = 4\nwss-ping-interval-seconds = {seconds}"),
         );
-        assert_eq!(keepalive_seconds(&accepted(&edge)), Some(seconds));
+        let config = accepted(&edge);
+        assert_eq!(wss_ping_seconds(&config), Some(seconds));
+        assert_eq!(direct_ping_seconds(&config), None);
 
-        let core = CORE_DIRECT.replace(
+        let direct_edge = EDGE.replace(
             "version = 4",
-            &format!("version = 4\nws-keepalive-seconds = {seconds}"),
+            &format!("version = 4\ndirect-ping-interval-seconds = {seconds}"),
         );
-        assert_eq!(keepalive_seconds(&accepted(&core)), Some(seconds));
+        let config = accepted(&direct_edge);
+        assert_eq!(direct_ping_seconds(&config), Some(seconds));
+        assert_eq!(wss_ping_seconds(&config), None);
     }
+
+    let independent = CORE_DIRECT.replace(
+        "version = 4",
+        "version = 4\ndirect-ping-interval-seconds = 30\nwss-ping-interval-seconds = 86400",
+    );
+    let config = accepted(&independent);
+    assert_eq!(direct_ping_seconds(&config), Some(30));
+    assert_eq!(wss_ping_seconds(&config), Some(86_400));
+
+    // Changing one transport's value must not change the other's default.
+    let direct_only = CORE_DIRECT.replace(
+        "version = 4",
+        "version = 4\ndirect-ping-interval-seconds = 30",
+    );
+    let config = accepted(&direct_only);
+    assert_eq!(direct_ping_seconds(&config), Some(30));
+    assert_eq!(wss_ping_seconds(&config), Some(120));
+
+    let wss_only =
+        CORE_DIRECT.replace("version = 4", "version = 4\nwss-ping-interval-seconds = 30");
+    let config = accepted(&wss_only);
+    assert_eq!(direct_ping_seconds(&config), Some(120));
+    assert_eq!(wss_ping_seconds(&config), Some(30));
 }
 
 #[test]
-fn ws_keepalive_bounds_are_owned_by_the_ws_type() {
+fn ping_interval_bounds_are_owned_by_the_ws_type() {
     for value in ["0", "86401", "-1", "-86400"] {
-        let edge = wss_edge_source().replace(
+        let wss_edge = wss_edge_source().replace(
             "version = 4",
-            &format!("version = 4\nws-keepalive-seconds = {value}"),
+            &format!("version = 4\nwss-ping-interval-seconds = {value}"),
         );
-        let error = rejected(&edge);
-        assert_eq!(error.code, ErrorCode::Range, "value {value}");
-        assert_eq!(error.path.to_string(), "ws-keepalive-seconds");
+        let error = rejected(&wss_edge);
+        assert_eq!(error.code, ErrorCode::Range, "wss value {value}");
+        assert_eq!(error.path.to_string(), "wss-ping-interval-seconds");
+
+        let direct_edge = EDGE.replace(
+            "version = 4",
+            &format!("version = 4\ndirect-ping-interval-seconds = {value}"),
+        );
+        let error = rejected(&direct_edge);
+        assert_eq!(error.code, ErrorCode::Range, "direct value {value}");
+        assert_eq!(error.path.to_string(), "direct-ping-interval-seconds");
     }
 
-    let core = CORE_DIRECT.replace("version = 4", "version = 4\nws-keepalive-seconds = 0");
-    assert_eq!(rejected(&core).code, ErrorCode::Range);
+    for key in ["direct-ping-interval-seconds", "wss-ping-interval-seconds"] {
+        let core = CORE_DIRECT.replace("version = 4", &format!("version = 4\n{key} = 0"));
+        let error = rejected(&core);
+        assert_eq!(error.code, ErrorCode::Range, "core key {key}");
+        assert_eq!(error.path.to_string(), key);
+    }
 }
 
 #[test]
-fn ws_keepalive_type_mismatch_is_reported_at_the_top_level_path() {
-    for literal in ["\"125\"", "125.0", "true"] {
-        let edge = wss_edge_source().replace(
+fn ping_interval_type_mismatch_is_reported_at_the_exact_key_path() {
+    for literal in ["\"30\"", "30.0", "true"] {
+        let wss_edge = wss_edge_source().replace(
             "version = 4",
-            &format!("version = 4\nws-keepalive-seconds = {literal}"),
+            &format!("version = 4\nwss-ping-interval-seconds = {literal}"),
         );
-        let error = rejected(&edge);
-        assert_eq!(error.code, ErrorCode::TypeMismatch, "literal {literal}");
-        assert_eq!(error.path.to_string(), "ws-keepalive-seconds");
+        let error = rejected(&wss_edge);
+        assert_eq!(error.code, ErrorCode::TypeMismatch, "wss literal {literal}");
+        assert_eq!(error.path.to_string(), "wss-ping-interval-seconds");
+
+        let direct_edge = EDGE.replace(
+            "version = 4",
+            &format!("version = 4\ndirect-ping-interval-seconds = {literal}"),
+        );
+        let error = rejected(&direct_edge);
+        assert_eq!(
+            error.code,
+            ErrorCode::TypeMismatch,
+            "direct literal {literal}"
+        );
+        assert_eq!(error.path.to_string(), "direct-ping-interval-seconds");
     }
 }
 
 #[test]
-fn direct_edge_refuses_an_explicit_keepalive_instead_of_ignoring_it() {
-    let source = EDGE.replace("version = 4", "version = 4\nws-keepalive-seconds = 125");
-    let error = rejected(&source);
+fn wrong_transport_ping_interval_is_refused_instead_of_ignored() {
+    let direct_edge_with_wss =
+        EDGE.replace("version = 4", "version = 4\nwss-ping-interval-seconds = 30");
+    let error = rejected(&direct_edge_with_wss);
     assert_eq!(error.code, ErrorCode::WsKeepaliveScope);
-    assert_eq!(error.path.to_string(), "ws-keepalive-seconds");
+    assert_eq!(error.path.to_string(), "wss-ping-interval-seconds");
+
+    let wss_edge_with_direct = wss_edge_source().replace(
+        "version = 4",
+        "version = 4\ndirect-ping-interval-seconds = 30",
+    );
+    let error = rejected(&wss_edge_with_direct);
+    assert_eq!(error.code, ErrorCode::DirectKeepaliveScope);
+    assert_eq!(error.path.to_string(), "direct-ping-interval-seconds");
+}
+
+#[test]
+fn the_retired_keepalive_key_is_not_an_alias() {
+    let edge = EDGE.replace("version = 4", "version = 4\nws-keepalive-seconds = 120");
+    assert_eq!(rejected(&edge).code, ErrorCode::UnknownField);
+
+    let core = CORE_DIRECT.replace("version = 4", "version = 4\nws-keepalive-seconds = 120");
+    assert_eq!(rejected(&core).code, ErrorCode::UnknownField);
 }
 
 #[test]

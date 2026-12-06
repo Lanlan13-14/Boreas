@@ -41,17 +41,41 @@ pub trait Duplex: Read + Write + Send {
     /// Send the local TLS close notification without waiting for the peer's
     /// reply. Only used after a complete non-tunnel HTTP response; never tears
     /// down a shared authenticated session. Callers retain their deadline.
-    fn send_close_notify(&mut self) -> io::Result<()> { self.flush() }
+    fn send_close_notify(&mut self) -> io::Result<()> {
+        self.flush()
+    }
     /// Explicit activation happens only after authenticated ordinary-path bind.
-    fn enable_progress(&mut self) -> io::Result<bool> { Ok(false) }
-    fn progress_io(&mut self) -> io::Result<ProgressIo> { Ok(ProgressIo::default()) }
-    fn is_raw_socket(&self) -> bool { false }
-    fn has_pending_output(&self) -> bool { false }
+    fn enable_progress(&mut self) -> io::Result<bool> {
+        Ok(false)
+    }
+    fn progress_io(&mut self) -> io::Result<ProgressIo> {
+        Ok(ProgressIo::default())
+    }
+    fn is_raw_socket(&self) -> bool {
+        false
+    }
+    fn has_pending_output(&self) -> bool {
+        false
+    }
     fn wait_progress(&self, _timeout: Duration, _write: bool) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())
     }
 
+    /// Internal v4 transport hook. The caller must have authenticated the
+    /// roles before activating an interval. This operation does not verify a peer.
+    #[doc(hidden)]
+    fn configure_v4_wss_heartbeat(
+        &mut self,
+        _interval: Option<crate::ws::WsKeepaliveInterval>,
+    ) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
 
+    /// Earliest actionable WSS heartbeat deadline, independent of socket readiness.
+    #[doc(hidden)]
+    fn next_wss_heartbeat_wake(&self) -> Option<Instant> {
+        None
+    }
 
     /// Install a per-operation transport timeout for a bounded handshake.
     ///
@@ -91,31 +115,57 @@ impl Duplex for TcpStream {
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd;
-            let until=Instant::now()+timeout;
+            let until = Instant::now() + timeout;
             loop {
-                let remaining=until.saturating_duration_since(Instant::now());
-                if remaining.is_zero() { return Err(io::ErrorKind::TimedOut.into()); }
-                let mut fd=libc::pollfd {fd:self.as_raw_fd(),events:libc::POLLIN | if write {libc::POLLOUT}else{0},revents:0};
-                let ms=remaining.as_millis().saturating_add(1).min(i32::MAX as u128) as i32;
-                let result=unsafe {libc::poll(&mut fd,1,ms)};
-                if result>0 {
-                    if fd.revents & libc::POLLNVAL != 0 {return Err(io::ErrorKind::InvalidInput.into());}
+                let remaining = until.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                let mut fd = libc::pollfd {
+                    fd: self.as_raw_fd(),
+                    events: libc::POLLIN | if write { libc::POLLOUT } else { 0 },
+                    revents: 0,
+                };
+                let ms = remaining
+                    .as_millis()
+                    .saturating_add(1)
+                    .min(i32::MAX as u128) as i32;
+                let result = unsafe { libc::poll(&mut fd, 1, ms) };
+                if result > 0 {
+                    if fd.revents & libc::POLLNVAL != 0 {
+                        return Err(io::ErrorKind::InvalidInput.into());
+                    }
                     return Ok(());
                 }
-                if result==0 {return Err(io::ErrorKind::TimedOut.into());}
-                let error=io::Error::last_os_error();
-                if error.kind()!=io::ErrorKind::Interrupted {return Err(error);}
+                if result == 0 {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
             }
         }
         #[cfg(not(target_os = "linux"))]
-        { let _=(timeout,write);Err(io::ErrorKind::Unsupported.into()) }
+        {
+            let _ = (timeout, write);
+            Err(io::ErrorKind::Unsupported.into())
+        }
     }
 
-    fn enable_progress(&mut self) -> io::Result<bool> { self.set_nonblocking(true)?; Ok(true) }
-    fn progress_io(&mut self) -> io::Result<ProgressIo> {
-        Ok(ProgressIo { read: true, ..Default::default() })
+    fn enable_progress(&mut self) -> io::Result<bool> {
+        self.set_nonblocking(true)?;
+        Ok(true)
     }
-    fn is_raw_socket(&self) -> bool { true }
+    fn progress_io(&mut self) -> io::Result<ProgressIo> {
+        Ok(ProgressIo {
+            read: true,
+            ..Default::default()
+        })
+    }
+    fn is_raw_socket(&self) -> bool {
+        true
+    }
 
     fn has_buffered_input(&self) -> bool {
         false
@@ -132,13 +182,36 @@ impl Duplex for TcpStream {
 }
 
 impl<T: Duplex + ?Sized> Duplex for Box<T> {
-    fn send_close_notify(&mut self) -> io::Result<()> { (**self).send_close_notify() }
-    fn has_pending_output(&self)->bool {(**self).has_pending_output()}
-    fn wait_progress(&self,timeout:Duration,write:bool)->io::Result<()> {(**self).wait_progress(timeout,write)}
+    fn send_close_notify(&mut self) -> io::Result<()> {
+        (**self).send_close_notify()
+    }
+    fn has_pending_output(&self) -> bool {
+        (**self).has_pending_output()
+    }
+    fn wait_progress(&self, timeout: Duration, write: bool) -> io::Result<()> {
+        (**self).wait_progress(timeout, write)
+    }
 
-    fn enable_progress(&mut self) -> io::Result<bool> { (**self).enable_progress() }
-    fn progress_io(&mut self) -> io::Result<ProgressIo> { (**self).progress_io() }
-    fn is_raw_socket(&self) -> bool { (**self).is_raw_socket() }
+    fn enable_progress(&mut self) -> io::Result<bool> {
+        (**self).enable_progress()
+    }
+    fn progress_io(&mut self) -> io::Result<ProgressIo> {
+        (**self).progress_io()
+    }
+    fn is_raw_socket(&self) -> bool {
+        (**self).is_raw_socket()
+    }
+
+    fn configure_v4_wss_heartbeat(
+        &mut self,
+        interval: Option<crate::ws::WsKeepaliveInterval>,
+    ) -> io::Result<()> {
+        (**self).configure_v4_wss_heartbeat(interval)
+    }
+
+    fn next_wss_heartbeat_wake(&self) -> Option<Instant> {
+        (**self).next_wss_heartbeat_wake()
+    }
 
     fn has_buffered_input(&self) -> bool {
         (**self).has_buffered_input()
@@ -165,11 +238,34 @@ impl Duplex for Cursor<Vec<u8>> {
 }
 
 impl<T: Duplex> Duplex for WsStream<T> {
-    fn has_pending_output(&self)->bool {self.transport_output_pending()}
-    fn wait_progress(&self,timeout:Duration,write:bool)->io::Result<()> {self.wait_transport_progress(timeout,write)}
+    fn has_pending_output(&self) -> bool {
+        self.transport_output_pending()
+    }
+    fn wait_progress(&self, timeout: Duration, write: bool) -> io::Result<()> {
+        self.wait_transport_progress(timeout, write)
+    }
 
-    fn enable_progress(&mut self) -> io::Result<bool> { self.enable_transport_progress() }
-    fn progress_io(&mut self) -> io::Result<ProgressIo> { self.progress_transport_io() }
+    fn enable_progress(&mut self) -> io::Result<bool> {
+        self.enable_transport_progress()
+    }
+    fn progress_io(&mut self) -> io::Result<ProgressIo> {
+        self.progress_transport_io()
+    }
+
+    fn configure_v4_wss_heartbeat(
+        &mut self,
+        interval: Option<crate::ws::WsKeepaliveInterval>,
+    ) -> io::Result<()> {
+        if self.configure_v4_heartbeat(interval) {
+            Ok(())
+        } else {
+            Err(io::ErrorKind::InvalidInput.into())
+        }
+    }
+
+    fn next_wss_heartbeat_wake(&self) -> Option<Instant> {
+        self.next_v4_heartbeat_wake()
+    }
 
     fn has_buffered_input(&self) -> bool {
         self.has_buffered_input()
@@ -197,6 +293,17 @@ impl<S: Duplex> Duplex for EstablishedStream<S> {
     fn clear_handshake_deadline(&self) -> io::Result<()> {
         self.get_ref().clear_handshake_deadline()
     }
+
+    fn configure_v4_wss_heartbeat(
+        &mut self,
+        interval: Option<crate::ws::WsKeepaliveInterval>,
+    ) -> io::Result<()> {
+        self.get_mut().configure_v4_wss_heartbeat(interval)
+    }
+
+    fn next_wss_heartbeat_wake(&self) -> Option<Instant> {
+        self.get_ref().next_wss_heartbeat_wake()
+    }
 }
 
 #[cfg(feature = "openssl-inner-tls")]
@@ -206,7 +313,8 @@ impl<S: Duplex> Duplex for boreas_crypto::pq_wg::PqWgStream<S> {
     }
 
     fn wait_progress(&self, timeout: Duration, write: bool) -> io::Result<()> {
-        self.get_ref().wait_progress(timeout, write || self.has_pending_output())
+        self.get_ref()
+            .wait_progress(timeout, write || self.has_pending_output())
     }
 
     fn enable_progress(&mut self) -> io::Result<bool> {
@@ -218,7 +326,10 @@ impl<S: Duplex> Duplex for boreas_crypto::pq_wg::PqWgStream<S> {
         let had_pending = self.has_pending_output();
         if had_pending {
             match self.flush_pending_output() {
-                Ok(()) => { progress.advanced = true; progress.write = true; }
+                Ok(()) => {
+                    progress.advanced = true;
+                    progress.write = true;
+                }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) => return Err(error),
@@ -241,11 +352,19 @@ impl<S: Duplex> Duplex for boreas_crypto::pq_wg::PqWgStream<S> {
 }
 
 impl Duplex for CircuitStream<'_> {
-    fn has_pending_output(&self)->bool {self.session_output_pending()}
-    fn wait_progress(&self,timeout:Duration,write:bool)->io::Result<()> {self.wait_session_progress(timeout,write)}
+    fn has_pending_output(&self) -> bool {
+        self.session_output_pending()
+    }
+    fn wait_progress(&self, timeout: Duration, write: bool) -> io::Result<()> {
+        self.wait_session_progress(timeout, write)
+    }
 
-    fn enable_progress(&mut self) -> io::Result<bool> { self.enable_session_progress() }
-    fn progress_io(&mut self) -> io::Result<ProgressIo> { self.progress_session_io() }
+    fn enable_progress(&mut self) -> io::Result<bool> {
+        self.enable_session_progress()
+    }
+    fn progress_io(&mut self) -> io::Result<ProgressIo> {
+        self.progress_session_io()
+    }
 
     fn has_buffered_input(&self) -> bool {
         self.has_buffered_input()
@@ -454,16 +573,26 @@ impl<T: Duplex> Write for DeadlineIo<T> {
 impl<T: Duplex> Duplex for DeadlineIo<T> {
     fn send_close_notify(&mut self) -> io::Result<()> {
         self.prepare()?;
-        self.inner.send_close_notify().map_err(|error| self.map_error(error))
+        self.inner
+            .send_close_notify()
+            .map_err(|error| self.map_error(error))
     }
-    fn has_pending_output(&self)->bool {self.inner.has_pending_output()}
-    fn wait_progress(&self,timeout:Duration,write:bool)->io::Result<()> {self.inner.wait_progress(timeout,write)}
+    fn has_pending_output(&self) -> bool {
+        self.inner.has_pending_output()
+    }
+    fn wait_progress(&self, timeout: Duration, write: bool) -> io::Result<()> {
+        self.inner.wait_progress(timeout, write)
+    }
 
     fn enable_progress(&mut self) -> io::Result<bool> {
-        if self.armed.load(Ordering::Relaxed) { return Err(io::ErrorKind::PermissionDenied.into()); }
+        if self.armed.load(Ordering::Relaxed) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         self.inner.enable_progress()
     }
-    fn progress_io(&mut self) -> io::Result<ProgressIo> { self.inner.progress_io() }
+    fn progress_io(&mut self) -> io::Result<ProgressIo> {
+        self.inner.progress_io()
+    }
 
     fn has_buffered_input(&self) -> bool {
         self.inner.has_buffered_input()
@@ -599,7 +728,9 @@ mod tests {
             let (value, nested) = observe_outer_io(|| 42);
             assert_eq!(value, 42);
             assert_eq!(nested, OuterIoTiming::default());
-            assert!(std::panic::catch_unwind(|| observe_outer_io(|| panic!("scope test"))).is_err());
+            assert!(
+                std::panic::catch_unwind(|| observe_outer_io(|| panic!("scope test"))).is_err()
+            );
             assert_eq!(OUTER_IO_TIMING.with(Cell::get), Some(marker));
         });
         assert_eq!(total, marker);

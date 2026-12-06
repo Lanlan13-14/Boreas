@@ -33,8 +33,9 @@ fn quoted(value: &str) -> String {
     out
 }
 
-/// [`CORE_WSS`] with the only WSS listener replaced by a Direct one. The
-/// outbound keepalive policy is still effective, so this document must render it.
+/// [`CORE_WSS`] with the only WSS listener replaced by a Direct one. A Core
+/// carries both local policies regardless of listener transport, so this
+/// document must render both.
 fn direct_core_source() -> String {
     CORE_WSS.replace(
         "transport = \"wss\"\n\
@@ -72,7 +73,7 @@ const EDGE_REDACTED: &str = r#"# REDACTED v4: secret fields emptied; this file i
 version = 4
 endpoint = "wss://edge.example.com/"
 instance = "alpha"
-ws-keepalive-seconds = 125
+wss-ping-interval-seconds = 120
 
 [credential]
 private = ""
@@ -137,7 +138,8 @@ const CORE_WSS_REDACTED: &str = r#"# REDACTED v4: secret fields emptied; this fi
 # opaque blobs (root-pin, policy, certificate-chain) are emptied too: their slots are unparsed and may hold a misplaced credential
 version = 4
 instance = "default"
-ws-keepalive-seconds = 125
+direct-ping-interval-seconds = 120
+wss-ping-interval-seconds = 120
 
 [node]
 role = "core"
@@ -233,7 +235,8 @@ const CORE_DUAL_REDACTED: &str = r#"# REDACTED v4: secret fields emptied; this f
 # opaque blobs (root-pin, policy, certificate-chain) are emptied too: their slots are unparsed and may hold a misplaced credential
 version = 4
 instance = "core-a"
-ws-keepalive-seconds = 125
+direct-ping-interval-seconds = 120
+wss-ping-interval-seconds = 120
 
 [node]
 role = "core"
@@ -333,33 +336,42 @@ fn core_dual_entry_orders_listeners_direct_then_wss() {
 }
 
 #[test]
-fn keepalive_is_rendered_only_for_documents_with_local_wss_streams() {
+fn ping_intervals_are_rendered_for_the_selected_transports() {
+    // WSS Edge writes only the WSS interval.
     let wss_document = redacted_toml(&parse(EDGE));
-    assert!(wss_document.contains("instance = \"alpha\"\nws-keepalive-seconds = 125\n"));
+    assert!(wss_document.contains("instance = \"alpha\"\nwss-ping-interval-seconds = 120\n"));
+    assert!(!wss_document.contains("direct-ping-interval-seconds"));
 
+    // Direct Edge writes only the Direct interval.
     let direct_edge = EDGE.replace("wss://edge.example.com/", "direct://203.0.113.10:7443");
     let direct_document = redacted_toml(&parse(&direct_edge));
-    assert!(!direct_document.contains("ws-keepalive-seconds"));
+    assert!(direct_document.contains("instance = \"alpha\"\ndirect-ping-interval-seconds = 120\n"));
+    assert!(!direct_document.contains("wss-ping-interval-seconds"));
 
-    // Core keeps the policy even when its own listeners are Direct-only: the
-    // interval applies to Core outbound WSS streams.
+    // Core can dial either transport, so both are effective even when its own
+    // listeners are Direct-only. Direct is written first.
     let core_document = redacted_toml(&parse(&direct_core_source()));
-    assert!(core_document.contains("instance = \"default\"\nws-keepalive-seconds = 125\n"));
+    assert!(core_document.contains(
+        "instance = \"default\"\ndirect-ping-interval-seconds = 120\n\
+         wss-ping-interval-seconds = 120\n"
+    ));
 }
 
 #[test]
-fn omitted_and_explicit_default_keepalive_render_identically() {
+fn omitted_and_explicit_default_ping_intervals_render_identically() {
     let explicit_edge = EDGE.replace(
         "instance = \"alpha\"",
-        "instance = \"alpha\"\nws-keepalive-seconds = 125",
+        "instance = \"alpha\"\nwss-ping-interval-seconds = 120",
     );
     assert_eq!(
         redacted_toml(&parse(EDGE)),
         redacted_toml(&parse(&explicit_edge))
     );
 
-    let explicit_core =
-        direct_core_source().replace("version = 4", "version = 4\nws-keepalive-seconds = 125");
+    let explicit_core = direct_core_source().replace(
+        "version = 4",
+        "version = 4\ndirect-ping-interval-seconds = 120\nwss-ping-interval-seconds = 120",
+    );
     assert_eq!(
         redacted_toml(&parse(&direct_core_source())),
         redacted_toml(&parse(&explicit_core))
@@ -367,19 +379,33 @@ fn omitted_and_explicit_default_keepalive_render_identically() {
 }
 
 #[test]
-fn nondefault_keepalive_is_rendered_in_place() {
+fn nondefault_ping_intervals_are_rendered_independently() {
     let edge = EDGE.replace(
         "instance = \"alpha\"",
-        "instance = \"alpha\"\nws-keepalive-seconds = 30",
+        "instance = \"alpha\"\nwss-ping-interval-seconds = 30",
     );
     let document = redacted_toml(&parse(&edge));
-    assert!(document.contains("instance = \"alpha\"\nws-keepalive-seconds = 30\n"));
+    assert!(document.contains("instance = \"alpha\"\nwss-ping-interval-seconds = 30\n"));
     assert_ne!(document, redacted_toml(&parse(EDGE)));
 
-    let core =
-        direct_core_source().replace("version = 4", "version = 4\nws-keepalive-seconds = 30");
+    let direct_edge = EDGE.replace("wss://edge.example.com/", "direct://203.0.113.10:7443");
+    let direct_edge = direct_edge.replace(
+        "instance = \"alpha\"",
+        "instance = \"alpha\"\ndirect-ping-interval-seconds = 30",
+    );
+    let document = redacted_toml(&parse(&direct_edge));
+    assert!(document.contains("instance = \"alpha\"\ndirect-ping-interval-seconds = 30\n"));
+    assert!(!document.contains("wss-ping-interval-seconds"));
+
+    let core = direct_core_source().replace(
+        "version = 4",
+        "version = 4\ndirect-ping-interval-seconds = 30\nwss-ping-interval-seconds = 86400",
+    );
     let core_document = redacted_toml(&parse(&core));
-    assert!(core_document.contains("instance = \"default\"\nws-keepalive-seconds = 30\n"));
+    assert!(core_document.contains(
+        "instance = \"default\"\ndirect-ping-interval-seconds = 30\n\
+         wss-ping-interval-seconds = 86400\n"
+    ));
     assert_ne!(core_document, redacted_toml(&parse(&direct_core_source())));
 }
 
@@ -488,7 +514,7 @@ fn hex(digest: [u8; 32]) -> String {
 /// Known-answer vector: SHA-256 over the canonical bytes of [`EDGE`] with the
 /// real secret and opaque bytes present (no header, LF line endings).
 #[cfg(feature = "openssl-inner-tls")]
-const EDGE_DIGEST: &str = "ae239705824cc240b0101d4bcbda2bd041dbc0dec18343a11a759e1ba0e4b0b9";
+const EDGE_DIGEST: &str = "4efa8792077f7dced301879a5a861aeee651d6013735d1bc813a4f493a488b07";
 
 #[cfg(feature = "openssl-inner-tls")]
 #[test]
@@ -559,31 +585,48 @@ fn digest_preserves_declared_array_order() {
 
 #[cfg(feature = "openssl-inner-tls")]
 #[test]
-fn digest_tracks_the_effective_keepalive_policy() {
+fn digest_tracks_the_effective_ping_interval_policy() {
     let default_edge = match config_digest(&parse(EDGE)) {
         Some(digest) => digest,
         None => panic!("digest must be available with the backend feature"),
     };
     let explicit_default = parse(&EDGE.replace(
         "instance = \"alpha\"",
-        "instance = \"alpha\"\nws-keepalive-seconds = 125",
+        "instance = \"alpha\"\nwss-ping-interval-seconds = 120",
     ));
     assert_eq!(config_digest(&explicit_default), Some(default_edge));
 
     let nondefault = parse(&EDGE.replace(
         "instance = \"alpha\"",
-        "instance = \"alpha\"\nws-keepalive-seconds = 30",
+        "instance = \"alpha\"\nwss-ping-interval-seconds = 30",
     ));
     assert_ne!(config_digest(&nondefault), Some(default_edge));
 
-    // A Direct-only Core has the same outbound policy surface: non-default must
-    // change the digest there too.
+    // A Core carries both independent policies: changing either one must change
+    // the digest, including when its listeners are Direct-only.
     let core_default = match config_digest(&parse(&direct_core_source())) {
         Some(digest) => digest,
         None => panic!("digest must be available with the backend feature"),
     };
-    let core_nondefault = parse(
-        &direct_core_source().replace("version = 4", "version = 4\nws-keepalive-seconds = 30"),
+    let core_direct_nondefault = parse(&direct_core_source().replace(
+        "version = 4",
+        "version = 4\ndirect-ping-interval-seconds = 30",
+    ));
+    assert_ne!(config_digest(&core_direct_nondefault), Some(core_default));
+    let core_wss_nondefault = parse(
+        &direct_core_source().replace("version = 4", "version = 4\nwss-ping-interval-seconds = 30"),
     );
-    assert_ne!(config_digest(&core_nondefault), Some(core_default));
+    assert_ne!(config_digest(&core_wss_nondefault), Some(core_default));
+
+    // A Direct Edge has the Direct policy only.
+    let direct_edge = EDGE.replace("wss://edge.example.com/", "direct://203.0.113.10:7443");
+    let direct_default = match config_digest(&parse(&direct_edge)) {
+        Some(digest) => digest,
+        None => panic!("digest must be available with the backend feature"),
+    };
+    let direct_nondefault = parse(&direct_edge.replace(
+        "instance = \"alpha\"",
+        "instance = \"alpha\"\ndirect-ping-interval-seconds = 30",
+    ));
+    assert_ne!(config_digest(&direct_nondefault), Some(direct_default));
 }

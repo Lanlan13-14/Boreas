@@ -71,9 +71,19 @@ pub mod mesh_route;
 #[cfg(test)]
 mod next_admission;
 pub mod next_credit;
+#[cfg(test)]
+mod next_direct_heartbeat;
 pub mod next_endpoint;
 #[cfg(test)]
 mod next_hello_policy;
+#[cfg(feature = "openssl-inner-tls")]
+mod next_inner_named;
+#[cfg(feature = "openssl-inner-tls")]
+mod next_inner_progress;
+#[cfg(test)]
+mod next_io_credit;
+#[cfg(test)]
+mod next_link_retry;
 pub mod next_mux_driver;
 pub mod next_mux_queue;
 #[cfg(test)]

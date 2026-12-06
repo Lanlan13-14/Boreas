@@ -363,7 +363,7 @@ HELLO_ACK
 
 **`GOAWAY`（14 字节）**：`last_stream_id: u32`、`code: u16`、`retry_after_ms: u32`、`drain_deadline_ms: u32`。
 
-**`PING` / `PONG`（各 8 字节）**：8 字节不透明值；`PONG` 必须原样回显对应 `PING` 的值。不等即 `PROTOCOL_ERROR`。
+**`PING` / `PONG`（各 8 字节）**：Direct 保活使用已认证加密会话内的连接级帧。`PONG` 原样回显对应 `PING` 的值；未匹配或非预期的 `PONG` 不确认任何探测，也不延后其期限。WSS 保活使用外层 WebSocket Ping/Pong，不再发送第二套保活帧。两种传输都只在已认证角色确定后启动周期发送：Edge 向 Core 发起；Core 对 Edge 只应答，Core 对 Core 独立发起。发送周期取本地对应配置，不协商；只允许一个待响应探测，完整写出并刷新后等待匹配 Pong 30 秒。连接断开时销毁探测状态，新连接重新认证并重新计时。
 
 ### 5.4 只有一套应用帧
 

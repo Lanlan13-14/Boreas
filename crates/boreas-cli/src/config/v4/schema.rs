@@ -67,6 +67,7 @@ pub enum ErrorCode {
     ListenerFieldScope,
     ListenerCredentialPair,
     WsKeepaliveScope,
+    DirectKeepaliveScope,
     AddressNotHost32,
     AddressInvalid,
     PoolNotCanonical,
@@ -113,6 +114,7 @@ impl ErrorCode {
             Self::ListenerFieldScope => "E_LISTENER_FIELD_SCOPE",
             Self::ListenerCredentialPair => "E_LISTENER_CREDENTIAL_PAIR",
             Self::WsKeepaliveScope => "E_WS_KEEPALIVE_SCOPE",
+            Self::DirectKeepaliveScope => "E_DIRECT_KEEPALIVE_SCOPE",
             Self::AddressNotHost32 => "E_ADDRESS_NOT_HOST32",
             Self::AddressInvalid => "E_ADDRESS_INVALID",
             Self::PoolNotCanonical => "E_POOL_NOT_CANONICAL",
@@ -175,8 +177,12 @@ impl ErrorCode {
                 "certificate-chain and private-key must both be present or both absent"
             }
             Self::WsKeepaliveScope => {
-                "ws-keepalive-seconds is only effective for a document with a local WSS stream; \
-                 a Direct-only Edge has none"
+                "wss-ping-interval-seconds is only effective for a document with a local WSS \
+                 stream; a Direct-only Edge has none"
+            }
+            Self::DirectKeepaliveScope => {
+                "direct-ping-interval-seconds is only effective for a document with a local \
+                 Direct stream; a WSS-only Edge has none"
             }
             Self::AddressNotHost32 => "static address must be a single host address with /32",
             Self::AddressInvalid => "address is not a valid host address",
@@ -321,7 +327,8 @@ const EDGE_KEYS: &[&str] = &[
     "instance",
     "endpoint",
     "address",
-    "ws-keepalive-seconds",
+    "direct-ping-interval-seconds",
+    "wss-ping-interval-seconds",
     "credential",
     "trust",
     "routing",
@@ -329,7 +336,8 @@ const EDGE_KEYS: &[&str] = &[
 const CORE_KEYS: &[&str] = &[
     "version",
     "instance",
-    "ws-keepalive-seconds",
+    "direct-ping-interval-seconds",
+    "wss-ping-interval-seconds",
     "node",
     "trust",
     "listen",
@@ -419,16 +427,34 @@ fn parse_edge_document(table: &Table) -> Result<Config, ConfigError> {
 
     let instance = instance(table)?;
     let endpoint = endpoint_field(table, "endpoint", top("endpoint"))?;
-    let requested_keepalive = parse_ws_keepalive(table, top("ws-keepalive-seconds"))?;
-    let ws_keepalive = match (endpoint.kind(), requested_keepalive) {
-        (EndpointKind::Wss, None) => Some(WsKeepaliveInterval::default()),
-        (EndpointKind::Wss, Some(interval)) => Some(interval),
-        (EndpointKind::Direct, None) => None,
-        (EndpointKind::Direct, Some(_)) => {
-            return Err(fail(
-                ErrorCode::WsKeepaliveScope,
-                top("ws-keepalive-seconds"),
-            ));
+    let requested_wss = parse_ping_interval(
+        table,
+        "wss-ping-interval-seconds",
+        top("wss-ping-interval-seconds"),
+    )?;
+    let requested_direct = parse_ping_interval(
+        table,
+        "direct-ping-interval-seconds",
+        top("direct-ping-interval-seconds"),
+    )?;
+    let (wss_ping_interval, direct_ping_interval) = match endpoint.kind() {
+        EndpointKind::Wss => {
+            if requested_direct.is_some() {
+                return Err(fail(
+                    ErrorCode::DirectKeepaliveScope,
+                    top("direct-ping-interval-seconds"),
+                ));
+            }
+            (Some(requested_wss.unwrap_or_default()), None)
+        }
+        EndpointKind::Direct => {
+            if requested_wss.is_some() {
+                return Err(fail(
+                    ErrorCode::WsKeepaliveScope,
+                    top("wss-ping-interval-seconds"),
+                ));
+            }
+            (None, Some(requested_direct.unwrap_or_default()))
         }
     };
     let address = match table.get("address") {
@@ -459,7 +485,8 @@ fn parse_edge_document(table: &Table) -> Result<Config, ConfigError> {
             address,
             credential: private,
         }),
-        ws_keepalive,
+        wss_ping_interval,
+        direct_ping_interval,
     })
 }
 
@@ -476,9 +503,20 @@ fn parse_core_document(table: &Table) -> Result<Config, ConfigError> {
     reject_unknown(table, CORE_KEYS, "")?;
 
     let instance = instance(table)?;
-    // A Core always uses the policy: its outbound WSS streams exist even when
-    // every listener is Direct, so an omitted value means the default interval.
-    let ws_keepalive = parse_ws_keepalive(table, top("ws-keepalive-seconds"))?.unwrap_or_default();
+    // A Core can dial either transport, so both local policies are always
+    // effective: an omitted value means that transport's default interval.
+    let wss_ping_interval = parse_ping_interval(
+        table,
+        "wss-ping-interval-seconds",
+        top("wss-ping-interval-seconds"),
+    )?
+    .unwrap_or_default();
+    let direct_ping_interval = parse_ping_interval(
+        table,
+        "direct-ping-interval-seconds",
+        top("direct-ping-interval-seconds"),
+    )?
+    .unwrap_or_default();
     let node = required_table(table, "node", top("node"))?;
     reject_unknown(node, NODE_KEYS, "node")?;
     let role = string_at(
@@ -538,7 +576,8 @@ fn parse_core_document(table: &Table) -> Result<Config, ConfigError> {
             enrollment,
             limits,
         }),
-        ws_keepalive: Some(ws_keepalive),
+        wss_ping_interval: Some(wss_ping_interval),
+        direct_ping_interval: Some(direct_ping_interval),
     })
 }
 
@@ -567,17 +606,18 @@ fn instance_valid(raw: &str) -> bool {
         .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
 }
 
-/// Parse the optional top-level `ws-keepalive-seconds`.
+/// Parse one optional top-level transport ping interval.
 ///
 /// The accepted range (1..=86400) and the default are owned by
 /// [`WsKeepaliveInterval`]; this function only rejects negatives before the
 /// unsigned conversion and attaches the schema path. A non-integer value is a
 /// type mismatch, never a silently ignored setting.
-fn parse_ws_keepalive(
+fn parse_ping_interval(
     table: &Table,
+    key: &str,
     path: FieldPath,
 ) -> Result<Option<WsKeepaliveInterval>, ConfigError> {
-    let value = match optional_integer(table, "ws-keepalive-seconds", path)? {
+    let value = match optional_integer(table, key, path)? {
         None => return Ok(None),
         Some(value) => value,
     };
