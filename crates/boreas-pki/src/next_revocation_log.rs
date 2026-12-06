@@ -183,6 +183,7 @@ impl RevocationLog {
     /// Reopen only an existing initialized ledger. `verify` MUST cryptographically
     /// verify the exact logged formal dual-signed envelope and historical authorization; it
     /// must not trust the log as an authority. Every commit is fenced before return.
+    #[allow(clippy::too_many_arguments, reason = "network, receiver, storage and verifier authorities are independent")]
     pub fn open<F, V, C>(
         path: &Path,
         owner: u32,
@@ -645,6 +646,7 @@ fn event_record(
     Ok(rec)
 }
 
+#[allow(clippy::too_many_arguments, reason = "event, fence generation and receiver identity must be checked independently")]
 fn validate_ack<C>(
     raw: &[u8],
     digest: [u8; 32],
