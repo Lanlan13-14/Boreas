@@ -263,7 +263,7 @@ impl Step {
         }
     }
 
-    fn event(consumed: usize, event: DriverEvent) -> Self {
+    fn with_event(consumed: usize, event: DriverEvent) -> Self {
         Self {
             consumed,
             event: Some(event),
@@ -550,7 +550,7 @@ impl MuxDriver {
         self.stats.frames = self.stats.frames.saturating_add(1);
 
         match self.classify(frame) {
-            Ok(event) => Ok(Step::event(consumed, event)),
+            Ok(event) => Ok(Step::with_event(consumed, event)),
             Err(error) => {
                 self.note_error();
                 if error.is_connection_error() {
