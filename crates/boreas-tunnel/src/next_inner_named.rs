@@ -1052,6 +1052,6 @@ fn single_ml_dsa_spki(pem: &[u8]) -> Result<Vec<u8>, NamedInnerError> {
 pub(crate) mod real_tls_tests;
 #[cfg(test)]
 #[path = "next_inner_named/session_tls_tests.rs"]
-mod session_tls_tests;
+pub(crate) mod session_tls_tests;
 #[cfg(test)]
 mod tests;

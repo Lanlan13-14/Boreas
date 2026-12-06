@@ -83,8 +83,12 @@ pub mod next_hello_policy;
 pub mod next_inner_named;
 #[cfg(feature = "openssl-inner-tls")]
 mod next_inner_progress;
-#[cfg(test)]
+#[cfg(any(test, feature = "openssl-inner-tls"))]
 mod next_io_credit;
+#[cfg(feature = "openssl-inner-tls")]
+mod next_session_bridge;
+#[cfg(feature = "openssl-inner-tls")]
+mod next_business_stream;
 pub mod next_link_retry;
 pub mod next_link_owner;
 #[cfg(feature = "openssl-inner-tls")]
