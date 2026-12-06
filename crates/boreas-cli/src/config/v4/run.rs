@@ -254,7 +254,8 @@ mod native {
         if !outcome._session.is_present() {
             return Err(RunError::Permit);
         }
-        let applied = apply_after_attach(&mut outcome, &config, now_us, &store)?;
+        let install_now_us = time_not_before(trusted_now_us()?, now_us)?;
+        let applied = apply_after_attach(&mut outcome, &config, install_now_us, &store)?;
         Ok(outcome.report(&config, applied))
     }
 
@@ -285,6 +286,13 @@ mod native {
             .duration_since(UNIX_EPOCH)
             .map_err(|_| RunError::Time)?;
         u64::try_from(elapsed.as_micros()).map_err(|_| RunError::Time)
+    }
+
+    fn time_not_before(now: u64, floor: u64) -> Result<u64, RunError> {
+        if now < floor {
+            return Err(RunError::Time);
+        }
+        Ok(now)
     }
 
     /// Fixed, derived, owner-bound state root.
@@ -412,6 +420,8 @@ mod native {
     /// wraps this store in its own durable-adapter interface.
     struct DurableStore {
         dir: File,
+        // Duplicated descriptors share this flock's open-file description.
+        _lock: File,
     }
 
     impl DurableStore {
@@ -423,13 +433,42 @@ mod native {
                 .map_err(|_| RunError::StateIo)?;
             let meta = dir.metadata().map_err(|_| RunError::StateIo)?;
             verify_dir(&root.path, &meta, true, true)?;
-            Ok(Self { dir })
+            let name = c_name("runtime.lock")?;
+            // SAFETY: the directory descriptor and fixed NUL-terminated name
+            // are valid. O_NOFOLLOW prevents following an attacker-supplied link.
+            let fd = unsafe {
+                libc::openat(
+                    dir.as_raw_fd(),
+                    name.as_ptr(),
+                    libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+                    0o600,
+                )
+            };
+            if fd < 0 {
+                return Err(RunError::StateIo);
+            }
+            // SAFETY: fd is newly opened and is owned here.
+            let lock = unsafe { File::from_raw_fd(fd) };
+            let lock_meta = lock.metadata().map_err(|_| RunError::StateIo)?;
+            if !lock_meta.is_file()
+                || lock_meta.uid() != meta.uid()
+                || lock_meta.nlink() != 1
+                || lock_meta.mode() & 0o077 != 0
+            {
+                return Err(RunError::StateShape);
+            }
+            // SAFETY: flock operates on a valid owned descriptor.
+            if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                return Err(RunError::StateBusy);
+            }
+            Ok(Self { dir, _lock: lock })
         }
 
         /// An independently owned descriptor for the same verified directory.
         fn fork(&self) -> Result<Self, RunError> {
             let dir = self.dir.try_clone().map_err(|_| RunError::StateIo)?;
-            Ok(Self { dir })
+            let lock = self._lock.try_clone().map_err(|_| RunError::StateIo)?;
+            Ok(Self { dir, _lock: lock })
         }
 
         fn write_atomic(&self, name: &str, bytes: &[u8]) -> Result<(), RunError> {
@@ -1120,8 +1159,10 @@ mod native {
         let deadline = started
             .checked_add(ATTACH_DRIVE_BUDGET)
             .ok_or(RunError::Deadline)?;
+        let mut time_floor = base_now_us;
         loop {
-            let now_us = trusted_now_us().unwrap_or(base_now_us);
+            let now_us = time_not_before(trusted_now_us()?, time_floor)?;
+            time_floor = now_us;
             let mono = MonoTime::from_millis(elapsed_millis(started));
             match session.poll(now_us, mono) {
                 Ok(EdgeAttachEvent::Attached(attached)) => return Ok(*attached),
@@ -1143,8 +1184,10 @@ mod native {
         let deadline = started
             .checked_add(ATTACH_DRIVE_BUDGET)
             .ok_or(RunError::Deadline)?;
+        let mut time_floor = base_now_us;
         loop {
-            let now_us = trusted_now_us().unwrap_or(base_now_us);
+            let now_us = time_not_before(trusted_now_us()?, time_floor)?;
+            time_floor = now_us;
             match session.poll(now_us) {
                 Ok(CoreAttachEvent::Committed(attached)) => return Ok(*attached),
                 Ok(CoreAttachEvent::Idle) => sleep_attach_wake(session.next_wake(Instant::now())),
@@ -1461,6 +1504,7 @@ mod native {
         StateOwner,
         StateMode,
         StateIo,
+        StateBusy,
         DurableShape,
         DurableIo,
         DurableConflict,
@@ -1502,6 +1546,7 @@ mod native {
                 Self::StateOwner => "E_RUNTIME_STATE_OWNER",
                 Self::StateMode => "E_RUNTIME_STATE_MODE",
                 Self::StateIo => "E_RUNTIME_STATE_IO",
+                Self::StateBusy => "E_RUNTIME_STATE_BUSY",
                 Self::DurableShape => "E_RUNTIME_DURABLE_SHAPE",
                 Self::DurableIo => "E_RUNTIME_DURABLE_IO",
                 Self::DurableConflict => "E_RUNTIME_DURABLE_CONFLICT",
@@ -1567,6 +1612,7 @@ mod native {
                     formatter.write_str("state directory permissions are not 0700 / too open")
                 }
                 Self::StateIo => formatter.write_str("state directory could not be opened"),
+                Self::StateBusy => formatter.write_str("another process owns this instance state"),
                 Self::DurableShape => {
                     formatter.write_str("durable record name or shape is invalid")
                 }
