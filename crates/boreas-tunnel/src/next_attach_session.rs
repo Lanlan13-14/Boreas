@@ -54,9 +54,9 @@ use boreas_pki::{
         CoreAttachmentSigner, SignedAttachmentGrant, VerifiedAttachmentGrant,
         VerifiedCoreOperational, verify_attachment_grant,
     },
-    next_static::{AttachmentFacts, PermitPosition, PermitRequest, StaticPermitLedger, V4Address},
+    next_static::{AttachmentFacts, PermitRequest, StaticPermitLedger, V4Address},
     next_static_permit::{
-        CoreStaticPermitSigner, SignedStaticUsePermit, StaticUsePermitVerification,
+        CoreStaticPermitSigner, PermitPosition, SignedStaticUsePermit, StaticUsePermitVerification,
         VerifiedStaticUsePermit, verify_static_use_permit,
     },
     next_static_trust::VerifiedStaticAssignment,
@@ -637,7 +637,7 @@ impl AttachClient {
 
     /// The exact signed-open body this client sent.
     #[must_use]
-    pub const fn open(&self) -> StreamOpen {
+    pub const fn signed_open(&self) -> StreamOpen {
         self.open
     }
 
@@ -1501,7 +1501,8 @@ fn mono_deadline(now: MonoTime, now_us: u64, expires_us: u64) -> Result<MonoTime
     if remaining_ms == 0 {
         return Err(AttachError::ExpiryTooSoon);
     }
-    now.checked_add(remaining_ms).ok_or(AttachError::Overflow)
+    now.checked_add_millis(remaining_ms)
+        .ok_or(AttachError::Overflow)
 }
 
 /// Failure classes are secret-free and choose no wire code.

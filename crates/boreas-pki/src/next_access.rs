@@ -641,6 +641,7 @@ impl VerifiedInitialAccess {
     /// generation. It does not create or sign an `AttachmentGrant`; it only
     /// decides whether this initial access covers the proposed attachment facts.
     #[must_use]
+    #[allow(clippy::too_many_arguments, reason = "each field is an independent signed binding")]
     pub fn authorizes_attachment(
         &self,
         now_us: u64,

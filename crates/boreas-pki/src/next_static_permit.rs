@@ -760,10 +760,10 @@ fn check_sequence(previous: Option<PermitPosition>, body: &StaticUsePermit) -> R
     if previous.assignment_epoch > body.assignment_epoch {
         return Err(Error::StaleAssignmentEpoch);
     }
-    if previous.assignment_epoch == body.assignment_epoch {
-        if body.permit_seq <= previous.permit_seq {
-            return Err(Error::StalePermitSequence);
-        }
+    if previous.assignment_epoch == body.assignment_epoch
+        && body.permit_seq <= previous.permit_seq
+    {
+        return Err(Error::StalePermitSequence);
     }
     Ok(())
 }

@@ -139,7 +139,7 @@ use boreas_crypto::{
 use boreas_pki::management::IssuerRecord;
 use boreas_pki::next_core_trust::{
     CORE_HOP_TBS_LEN, CoreHopAuthority, CoreHopVerification, ExpectedCoreHop, MAX_TRUSTED_TIME_US,
-    verify_core_hop_key_binding,
+    VerifiedCoreHopKey, verify_core_hop_key_binding,
 };
 use boreas_pki::next_edge_trust::{
     ExpectedNamedEdgeHop, NAMED_EDGE_HOP_TBS_LEN, NamedEdgeHopVerification,
