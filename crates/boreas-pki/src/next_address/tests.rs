@@ -19,8 +19,8 @@ impl DurableStore for MemoryStore {
 }
 struct Deny;
 impl LiveAuthority for Deny {
-    fn check(&mut self, _: &VerifiedAttachmentGrant, _: Operation, _: LeaseTime) -> Result<(), ()> {
-        Err(())
+    fn check(&mut self, _: &VerifiedAttachmentGrant, _: Operation, _: LeaseTime) -> Result<(), AuthorityRejected> {
+        Err(AuthorityRejected)
     }
 }
 fn time(t: u64) -> LeaseTime {
@@ -203,8 +203,8 @@ struct Gate {
     allow: bool,
 }
 impl LiveAuthority for Gate {
-    fn check(&mut self, _: &VerifiedAttachmentGrant, _: Operation, _: LeaseTime) -> Result<(), ()> {
-        if self.allow { Ok(()) } else { Err(()) }
+    fn check(&mut self, _: &VerifiedAttachmentGrant, _: Operation, _: LeaseTime) -> Result<(), AuthorityRejected> {
+        if self.allow { Ok(()) } else { Err(AuthorityRejected) }
     }
 }
 fn signed_pool() -> Pool {

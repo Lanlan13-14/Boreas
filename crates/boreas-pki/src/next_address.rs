@@ -148,13 +148,16 @@ pub enum Operation {
 /// operation (including ACK/RELEASE) was authenticated on that channel.
 /// The result is not cached. An adapter which merely returns `Ok(())` is not an
 /// authority and must never be used in production.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AuthorityRejected;
+
 pub trait LiveAuthority {
     fn check(
         &mut self,
         attachment: &VerifiedAttachmentGrant,
         operation: Operation,
         now: LeaseTime,
-    ) -> Result<(), ()>;
+    ) -> Result<(), AuthorityRejected>;
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -196,16 +199,15 @@ pub fn authorize<A: LiveAuthority>(
     now: LeaseTime,
 ) -> Result<(), Error> {
     let n = now.micros();
-    if let Operation::Static(request) | Operation::StaticRoute(request) = op {
-        if request.session_id != attachment.session_id().as_bytes()
+    if let Operation::Static(request) | Operation::StaticRoute(request) = op
+        && (request.session_id != attachment.session_id().as_bytes()
             || request.identity_generation != attachment.identity_generation()
             || request.access_epoch != attachment.access_epoch()
             || request.attach_epoch != attachment.attach_epoch()
             || request.anchor_generation != attachment.target_core_generation()
-            || request.instance_id.is_some()
-        {
-            return Err(Error::Unauthorized);
-        }
+            || request.instance_id.is_some())
+    {
+        return Err(Error::Unauthorized);
     }
     if !access.authorizes_attachment(
         n,
@@ -267,18 +269,15 @@ impl<S: DurableStore, A: LiveAuthority> Allocator<S, A> {
             if record.address != *expected_address {
                 return Err(Error::MissingOrInvalidState);
             }
-            if let Some(live) = record.live {
-                if (!matches!(
-                    live.phase,
-                    crate::next_lease::LeasePhase::Quarantined { .. }
-                ) && !sessions.insert(*live.binding.session_id().as_bytes()))
+            if let Some(live) = record.live
+                && ((!matches!(live.phase, crate::next_lease::LeasePhase::Quarantined { .. })
+                    && !sessions.insert(*live.binding.session_id().as_bytes()))
                     || !ids.insert(*live.binding.lease_id().as_bytes())
                     || live.binding.session_id().as_bytes() == &[0; 16]
                     || live.binding.lease_id().as_bytes() == &[0; 16]
-                    || live.request.as_bytes() == &[0; 16]
-                {
-                    return Err(Error::MissingOrInvalidState);
-                }
+                    || live.request.as_bytes() == &[0; 16])
+            {
+                return Err(Error::MissingOrInvalidState);
             }
             rows.push(
                 AddressLease::recover(*record, expected.context, now)

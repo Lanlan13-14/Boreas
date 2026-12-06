@@ -573,6 +573,25 @@ fn drive_attach(use_wss: bool) {
         State::Current(_)
     ));
 
+    // A real attached session must continue pumping its negotiated keepalive;
+    // successful ATTACH alone does not prove either Ping or Pong was flushed.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(matches!(edge_session.poll(real_tls::NOW_US, now).unwrap(), EdgeAttachEvent::Idle));
+        assert!(matches!(core_session.poll(real_tls::NOW_US).unwrap(), CoreAttachEvent::Idle));
+        let matched = if use_wss {
+            edge_session.io.wss_matched_pongs().unwrap_or(0) > 0
+        } else {
+            let edge_stats = edge_session.io.direct_control_stats();
+            let core_stats = core_session.io.direct_control_stats();
+            edge_stats.probes_sent > 0 && edge_stats.echoes_matched > 0
+                && core_stats.echoes_sent > 0 && core_stats.probes_sent == 0
+        };
+        if matched { break; }
+        assert!(Instant::now() < deadline, "attached session did not match heartbeat echo");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
     // The recorders accept idempotent exact re-delivery and reject the same key
     // with different signed bytes.
     let mut core_probe = CoreRecorder(Arc::new(Mutex::new(CoreRecord::default())));

@@ -145,6 +145,12 @@ fn startup_clock_must_never_recede_below_its_trusted_floor() {
 }
 
 #[test]
+fn runtime_must_not_claim_success_without_data_plane() {
+    assert_eq!(RunError::RuntimeNotReady.code(), "E_RUNTIME_NOT_WIRED");
+    assert!(RunError::RuntimeNotReady.to_string().contains("no node was started"));
+}
+
+#[test]
 fn gate_refuses_dynamic_edge_and_multiple_listeners() {
     assert!(matches!(
         gate(&edge_config(true)),

@@ -15,7 +15,7 @@
 
 ## 验证
 
-本地禁止编译或连接服务器；只执行了 `rustfmt` 语法/格式处理与 `git diff --check`，不能表述为编译或测试通过。受控 CI/远端 Linux 应使用项目锁定的 Rust stable 与 OpenSSL 3.6.5（参照 `.github/workflows/rust-tls.yml`）并运行：
+这些组件尚未接入生产运行时。项目正式集成验收使用工作流固定的 OpenSSL 4.1.1（参照 `.github/workflows/rust-tls.yml`）；受控 Linux 测试可运行以下命令，测试通过不等于多 Core 撤销验收通过：
 
 ```sh
 cargo test --locked -p boreas-pki --features openssl-backend next_revoke

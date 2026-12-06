@@ -15,7 +15,7 @@
 
 可以并行实现不共享接口的内部模块；跨阶段接口要在同一个契约中确定后再汇合。特别是配置结构可提前解析，不能在会话、权限、路由均未接通时把 `boreas <config>` 做成伪启动或自动回退到旧运行时。编解码、状态账本、负载夹具分别通过的证据也不能替代真实多节点验收。
 
-四份待审契约：[传输会话与帧](../protocol/boreas-next-session.md)、[身份与接入生命周期](../protocol/boreas-next-lifecycle.zh-CN.md)、[配置](../config-v4-contract.zh-CN.md)、[验收与 CI](boreas-next-validation.zh-CN.md)。独立的 v4 `AttachmentGrant` 必须绑定本次会话、目标 Core 与当前授权世代；现有 v3 对象只提供可复用的双签和持久事务思路，不能直接被新协议接受。v4 不提供旧配置迁移或审查命令，不导入旧状态。
+四份待审契约：[传输会话与帧](../protocol/boreas-next-session.md)、[身份与接入生命周期](../protocol/boreas-next-lifecycle.zh-CN.md)、[配置](../config-v4-contract.zh-CN.md)、[验收与 CI](boreas-next-validation.zh-CN.md)。独立的 v4 `AttachmentGrant` 必须绑定本次会话、目标 Core 与当前授权世代；现有 v3 对象只提供可复用的双签和持久事务思路，不能直接被新协议接受。v4 不导入旧运行状态；独立的旧配置审查和待审核候选命令已开始实现，其当前边界见 [迁移工具](../config/next-legacy-migration.zh-CN.md)，尚不构成完整迁移验收。
 
 ### 已开始的独立基础组件
 
