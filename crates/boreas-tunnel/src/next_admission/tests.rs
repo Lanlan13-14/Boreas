@@ -66,11 +66,11 @@ fn core_class() -> Class {
 }
 
 fn channel(class: Class, granted: CapabilitySet) -> VerifiedChannel {
-    VerifiedChannel::from_inner_channel(class, auth(1), granted, t(10_000)).unwrap()
+    VerifiedChannel::from_verified_access(class, auth(1), granted, t(10_000)).unwrap()
 }
 
 fn expiring_channel(class: Class, granted: CapabilitySet, expires: u64) -> VerifiedChannel {
-    VerifiedChannel::from_inner_channel(class, auth(1), granted, t(expires)).unwrap()
+    VerifiedChannel::from_verified_access(class, auth(1), granted, t(expires)).unwrap()
 }
 
 fn guard(class: Class, granted: CapabilitySet) -> AdmissionGuard {
@@ -185,17 +185,22 @@ fn classes_have_fixed_capability_limits_and_zero_epochs_are_refused() {
         (core_class(), CapabilitySet::ATTACH),
     ] {
         assert_eq!(
-            VerifiedChannel::from_inner_channel(class, auth(1), granted, t(100)),
+            VerifiedChannel::from_verified_access(class, auth(1), granted, t(100)),
             Err(AdmissionError::CapabilityNotAllowed)
         );
     }
 
     assert!(
-        VerifiedChannel::from_inner_channel(Class::Anonymous, auth(1), CapabilitySet::NONE, t(100))
-            .is_ok()
+        VerifiedChannel::from_verified_access(
+            Class::Anonymous,
+            auth(1),
+            CapabilitySet::NONE,
+            t(100)
+        )
+        .is_ok()
     );
     assert!(
-        VerifiedChannel::from_inner_channel(
+        VerifiedChannel::from_verified_access(
             Class::EnrollmentOnly,
             auth(1),
             CapabilitySet::ENROLL,
@@ -204,10 +209,10 @@ fn classes_have_fixed_capability_limits_and_zero_epochs_are_refused() {
         .is_ok()
     );
     assert!(
-        VerifiedChannel::from_inner_channel(device_class(), auth(1), edge_caps(), t(100)).is_ok()
+        VerifiedChannel::from_verified_access(device_class(), auth(1), edge_caps(), t(100)).is_ok()
     );
     assert!(
-        VerifiedChannel::from_inner_channel(core_class(), auth(1), core_caps(), t(100)).is_ok()
+        VerifiedChannel::from_verified_access(core_class(), auth(1), core_caps(), t(100)).is_ok()
     );
 }
 
@@ -715,7 +720,7 @@ fn anonymous_and_enrollment_never_promote_in_the_same_session() {
 
     // The adapter cannot hand anonymous a promotion-enabling capability.
     assert_eq!(
-        VerifiedChannel::from_inner_channel(
+        VerifiedChannel::from_verified_access(
             Class::Anonymous,
             auth(1),
             CapabilitySet::ENROLL,

@@ -22,6 +22,8 @@
 //! cannot detect, therefore the renderer never prints raw opaque bytes.
 //! Structured, schema-checked fields (network id, locators, bind addresses,
 //! CIDRs, device ids, limits) are rendered verbatim.
+//! The optional `[hop]` table is public signed material: its string/integer
+//! leaves are rendered verbatim in both forms, never silently dropped.
 //!
 //! # Buffers and lifetimes
 //!
@@ -52,6 +54,8 @@
 
 use std::fmt::Display;
 
+use toml::Value;
+
 use super::model::{
     Addressing, Body, Cidr, Config, Core, Edge, Listener, Routing, StaticAssignment, Transport,
     Trust,
@@ -76,6 +80,7 @@ const REDACTED_BLOB_NOTE: &str = "# opaque blobs (root-pin, policy, certificate-
 ///   schema declaration order; defaults are expanded;
 /// * every secret, signed grant, TLS private key and opaque blob is written as
 ///   `""`; structured fields are written in their one canonical spelling;
+/// * the public `[hop]` table's string/integer leaves are preserved verbatim;
 /// * arrays keep their declared order (deduplication is validation, not
 ///   normalization);
 /// * lines end with LF, the file ends with exactly one LF, and there is no BOM
@@ -183,7 +188,7 @@ fn emit(config: &Config, sink: &mut impl Sink) {
 
 /// Edge order per §6.2: `version, endpoint, address, instance,
 /// direct-ping-interval-seconds, wss-ping-interval-seconds, [credential],
-/// [trust], [routing]`.
+/// [trust], [hop], [routing]`.
 fn emit_edge(config: &Config, edge: &Edge, sink: &mut impl Sink) {
     write_string(sink, "endpoint", edge.endpoint.as_str());
     if let Some(address) = edge.address {
@@ -201,12 +206,14 @@ fn emit_edge(config: &Config, edge: &Edge, sink: &mut impl Sink) {
     section(sink, "[trust]");
     emit_trust(&config.trust, sink);
 
+    emit_hop(config, sink);
+
     section(sink, "[routing]");
     emit_routing(&config.routing, sink);
 }
 
 /// Core order per §6.2: `version, instance, direct-ping-interval-seconds,
-/// wss-ping-interval-seconds, [node], [trust], [[listen]] (direct→wss),
+/// wss-ping-interval-seconds, [node], [trust], [hop], [[listen]] (direct→wss),
 /// [addressing], [routing], [enrollment], [limits]`.
 fn emit_core(config: &Config, core: &Core, sink: &mut impl Sink) {
     write_string(sink, "instance", &config.instance);
@@ -215,6 +222,9 @@ fn emit_core(config: &Config, core: &Core, sink: &mut impl Sink) {
     section(sink, "[node]");
     write_string(sink, "role", "core");
     write_protected(sink, "private", core.private.expose());
+    if let Some(private) = &core.operational_ed25519_private {
+        write_protected(sink, "operational-ed25519-private", private.expose());
+    }
     if let Some(certificate) = &core.certificate {
         write_string(sink, "certificate", certificate.as_str());
     }
@@ -226,6 +236,8 @@ fn emit_core(config: &Config, core: &Core, sink: &mut impl Sink) {
 
     section(sink, "[trust]");
     emit_trust(&config.trust, sink);
+
+    emit_hop(config, sink);
 
     // One listener per transport, direct before wss regardless of input order.
     // Filtering (not `find`) keeps an invalid hand-built duplicate visible
@@ -271,6 +283,87 @@ fn emit_trust(trust: &Trust, sink: &mut impl Sink) {
     write_string(sink, "network", &trust.network.to_hex());
     write_protected(sink, "root-pin", trust.root_pin.as_str());
     write_protected(sink, "policy", trust.policy.as_str());
+}
+
+/// Deterministic `[hop]` key order: common fields first, then the Core-only
+/// operational/revocation/named-Edge fields. Unknown string/integer keys are
+/// preserved after these in lexical order, never dropped.
+const HOP_KEY_ORDER: &[&str] = &[
+    "roots",
+    "identity-ca",
+    "policy-ed25519",
+    "policy-mldsa65",
+    "core-id",
+    "core-generation",
+    "core-hop",
+    "core-hop-ed25519",
+    "core-hop-mldsa65",
+    "access",
+    "access-ed25519",
+    "access-mldsa65",
+    "core-operational",
+    "operational-ed25519",
+    "operational-mldsa65",
+    "revocation-ed25519",
+    "revocation-mldsa65",
+    "edge-device-id",
+    "edge-identity-generation",
+    "edge-hop",
+    "edge-hop-ed25519",
+    "edge-hop-mldsa65",
+    "static-assignment",
+    "static-assignment-ed25519",
+    "static-assignment-mldsa65",
+];
+
+fn emit_hop(config: &Config, sink: &mut impl Sink) {
+    let Some(hop) = config.hop.as_ref() else {
+        return;
+    };
+    section(sink, "[hop]");
+    for key in HOP_KEY_ORDER {
+        if let Some(value) = hop.get(*key) {
+            write_hop_entry(sink, *key, value);
+        }
+    }
+    let mut unknown: Vec<(&String, &Value)> = hop
+        .iter()
+        .filter(|(key, _)| !HOP_KEY_ORDER.contains(&key.as_str()))
+        .collect();
+    unknown.sort_by(|(left, _), (right, _)| left.as_str().cmp(right.as_str()));
+    for (key, value) in unknown {
+        write_hop_entry(sink, key.as_str(), value);
+    }
+}
+
+fn write_hop_entry(sink: &mut impl Sink, key: &str, value: &Value) {
+    write_hop_key(sink, key);
+    sink.text(" = ");
+    match value {
+        Value::String(value) => {
+            let mut quoted = String::new();
+            write_quoted(value.as_str(), |chunk| quoted.push_str(chunk));
+            sink.text(&quoted);
+        }
+        Value::Integer(value) => sink.text(&value.to_string()),
+        // The structural schema rejects every other leaf before `Config`.
+        _ => {}
+    }
+    sink.text("\n");
+}
+
+fn write_hop_key(sink: &mut impl Sink, key: &str) {
+    let bare = !key.is_empty()
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_');
+    if bare {
+        sink.text(key);
+    } else {
+        let mut quoted = String::new();
+        write_quoted(key, |chunk| quoted.push_str(chunk));
+        sink.text(&quoted);
+    }
 }
 
 fn emit_routing(routing: &Routing, sink: &mut impl Sink) {

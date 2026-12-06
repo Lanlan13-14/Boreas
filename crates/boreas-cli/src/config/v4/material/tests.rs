@@ -7,14 +7,19 @@
 //! touched.
 
 use super::super::{
-    model::{Config, Role},
+    canonical::{config_digest, redacted_toml},
+    model::{Body, Config, Role},
     schema,
 };
 use super::*;
 use boreas_pki::{
+    next_access::{AccessCapabilities, InitialAccessStatement},
     next_core_trust::{CoreHopAuthority, CoreHopStatement},
     next_edge_trust::{EdgeHopAuthority, NamedEdgeHopStatement},
     next_revoke_grant::{GrantAuthority, RevokeCapabilities, RevokeGrantStatement, RevokeScope},
+    next_static_trust::{
+        Anchor, DeviceSubject, StaticAssignmentAuthority, StaticAssignmentStatement,
+    },
     provisioning::{RootsBundle, SignedRootAuthorization},
 };
 use openssl::{
@@ -115,6 +120,46 @@ fn revoke_statement() -> RevokeGrantStatement {
     }
 }
 
+fn access_statement() -> InitialAccessStatement {
+    InitialAccessStatement {
+        net_id: NET,
+        device: DeviceSubject {
+            device_id: EDGE_DEVICE_ID,
+            identity_generation: EDGE_GENERATION,
+        },
+        access_epoch: 1,
+        target_core_id: CORE_ID,
+        target_core_generation: CORE_GENERATION,
+        capabilities: AccessCapabilities::ATTACH,
+        network_policy_digest: POLICY_DIGEST,
+        not_before: 1,
+        expires: 100,
+    }
+}
+
+fn static_assignment_statement() -> StaticAssignmentStatement {
+    StaticAssignmentStatement {
+        net_id: NET,
+        assignment_id: [0x44; 16],
+        address: [10, 20, 1, 8],
+        prefix_len: 32,
+        subject: DeviceSubject {
+            device_id: EDGE_DEVICE_ID,
+            identity_generation: EDGE_GENERATION,
+        },
+        assignment_epoch: 1,
+        anchor: Anchor {
+            core_id: CORE_ID,
+            generation: CORE_GENERATION,
+        },
+        max_instances: 1,
+        authority: StaticAssignmentAuthority::NetworkRoot,
+        network_policy_digest: POLICY_DIGEST,
+        not_before: 1,
+        expires: 100,
+    }
+}
+
 fn insert_string(table: &mut Table, key: &str, value: &str) {
     table.insert(key.to_owned(), Value::String(value.to_owned()));
 }
@@ -123,8 +168,9 @@ fn insert_integer(table: &mut Table, key: &str, value: i64) {
     table.insert(key.to_owned(), Value::Integer(value));
 }
 
-fn edge_hop_table(roots: &RootsBundle) -> Table {
+fn common_hop_table(roots: &RootsBundle) -> Table {
     let core_hop = core_hop_statement().encode_tbs().expect("core hop TBS");
+    let access = access_statement().encode_tbs().expect("access TBS");
     let mut hop = Table::new();
     insert_string(&mut hop, "roots", &base64(&roots.encode().expect("roots")));
     insert_string(&mut hop, "identity-ca", &pem("CERTIFICATE", &[0x30, 0x00]));
@@ -135,21 +181,38 @@ fn edge_hop_table(roots: &RootsBundle) -> Table {
     insert_string(&mut hop, "core-hop", &base64(&core_hop));
     insert_string(&mut hop, "core-hop-ed25519", &hex(&[0u8; 64]));
     insert_string(&mut hop, "core-hop-mldsa65", &hex(&[0u8; 3309]));
+    insert_string(&mut hop, "access", &base64(&access));
+    insert_string(&mut hop, "access-ed25519", &hex(&[0u8; 64]));
+    insert_string(&mut hop, "access-mldsa65", &hex(&[0u8; 3309]));
+    insert_integer(&mut hop, "edge-device-id", i64::from(EDGE_DEVICE_ID));
+    insert_integer(&mut hop, "edge-identity-generation", EDGE_GENERATION as i64);
+    hop
+}
+
+fn edge_hop_table(roots: &RootsBundle) -> Table {
+    let mut hop = common_hop_table(roots);
+    insert_string(&mut hop, "core-operational", &base64(&[4, 5, 6]));
+    insert_string(&mut hop, "operational-ed25519", &hex(&[0u8; 64]));
+    insert_string(&mut hop, "operational-mldsa65", &hex(&[0u8; 3309]));
     hop
 }
 
 fn core_hop_table(roots: &RootsBundle) -> Table {
-    let mut hop = edge_hop_table(roots);
+    let mut hop = common_hop_table(roots);
     let edge_hop = edge_hop_statement().encode_tbs().expect("edge hop TBS");
+    let static_assignment = static_assignment_statement()
+        .encode_tbs()
+        .expect("static assignment TBS");
     insert_string(&mut hop, "operational-ed25519", &hex(&[0u8; 64]));
     insert_string(&mut hop, "operational-mldsa65", &hex(&[0u8; 3309]));
     insert_string(&mut hop, "revocation-ed25519", &hex(&[0u8; 64]));
     insert_string(&mut hop, "revocation-mldsa65", &hex(&[0u8; 3309]));
-    insert_integer(&mut hop, "edge-device-id", i64::from(EDGE_DEVICE_ID));
-    insert_integer(&mut hop, "edge-identity-generation", EDGE_GENERATION as i64);
     insert_string(&mut hop, "edge-hop", &base64(&edge_hop));
     insert_string(&mut hop, "edge-hop-ed25519", &hex(&[0u8; 64]));
     insert_string(&mut hop, "edge-hop-mldsa65", &hex(&[0u8; 3309]));
+    insert_string(&mut hop, "static-assignment", &base64(&static_assignment));
+    insert_string(&mut hop, "static-assignment-ed25519", &hex(&[0u8; 64]));
+    insert_string(&mut hop, "static-assignment-mldsa65", &hex(&[0u8; 3309]));
     hop
 }
 
@@ -201,6 +264,7 @@ version = 4
 [node]
 role = "core"
 private = """{private_key}"""
+operational-ed25519-private = """{ed25519_private_key}"""
 certificate = """{certificate}"""
 root-grant = "{root_grant}"
 revocation-grant = "{revocation}"
@@ -214,10 +278,14 @@ policy = "{policy}"
 transport = "direct"
 address = "0.0.0.0:7443"
 advertise = "direct://203.0.113.10:7443"
+
+[addressing]
+static = ["10.20.1.8/32=edge"]
 "#,
         root_grant = base64(&[1, 2, 3]),
         revocation = base64(&revoke),
-        policy = base64(&[0x80])
+        policy = base64(&[0x80]),
+        ed25519_private_key = pem("PRIVATE KEY", &[0x30, 0x02, 0x01, 0x00]),
     );
     let mut table: Table = toml::from_str(&source).expect("core TOML");
     table.insert("hop".to_owned(), Value::Table(core_hop_table(&roots)));
@@ -271,6 +339,7 @@ fn pem_is_exactly_one_bounded_block() {
 fn edge_hop_material_parses_but_provision_still_requires_signatures() {
     let (config, table) = edge_config_and_table();
     let material = Material::from_table(&table, &config).expect("edge material");
+    Material::from_config(&config).expect("edge material from config");
     assert_eq!(material.role(), Role::Edge);
     assert_eq!(material.network(), NET);
     assert!(!format!("{material:?}").contains("PRIVATE KEY"));
@@ -293,15 +362,16 @@ fn core_hop_material_parses_all_mandatory_grant_material() {
 
 #[test]
 fn role_scoped_hop_keys_are_strict() {
-    let (config, mut table) = edge_config_and_table();
+    let (_, mut table) = edge_config_and_table();
     let mut hop = table
         .remove("hop")
         .expect("hop")
         .as_table()
         .expect("table")
         .clone();
-    insert_integer(&mut hop, "edge-device-id", i64::from(EDGE_DEVICE_ID));
+    insert_string(&mut hop, "edge-hop", "not-valid-for-edge");
     table.insert("hop".to_owned(), Value::Table(hop));
+    let config = schema::parse_document(&table).expect("edge schema");
     assert_eq!(
         Material::from_table(&table, &config).unwrap_err(),
         MaterialError::UnknownHopField
@@ -329,5 +399,60 @@ policy = "AA=="
     assert_eq!(
         Material::from_table(&table, &config).unwrap_err(),
         MaterialError::HopNotTable
+    );
+}
+
+#[test]
+fn accepted_hop_survives_canonical_redacted_and_digest() {
+    let (config, table) = edge_config_and_table();
+    Material::from_table(&table, &config).expect("material");
+
+    let redacted = redacted_toml(&config);
+    for (key, value) in config.hop.as_ref().expect("hop") {
+        match value {
+            Value::String(value) => {
+                let escaped = value.replace('\n', "\\n");
+                assert!(redacted.contains(escaped.as_str()), "hop {key} bytes lost");
+            }
+            Value::Integer(value) => {
+                assert!(
+                    redacted.contains(format!("{key} = {value}").as_str()),
+                    "hop {key} lost"
+                );
+            }
+            _ => panic!("schema accepted a non-string/integer hop field"),
+        }
+    }
+    assert!(!redacted.contains("PRIVATE KEY"));
+
+    let before = config_digest(&config).expect("digest");
+    let mut changed = config.clone();
+    changed.hop.as_mut().expect("hop").insert(
+        "core-hop-mldsa65".to_owned(),
+        Value::String("11".repeat(3309)),
+    );
+    let after = config_digest(&changed).expect("digest");
+    assert_ne!(before, after);
+    assert!(redacted_toml(&changed).contains("11".repeat(3309).as_str()));
+}
+
+#[test]
+fn static_assignment_scope_and_presence_are_enforced() {
+    let (mut edge_config, edge_table) = edge_config_and_table();
+    if let Body::Edge(edge) = &mut edge_config.body {
+        edge.address = Some("10.20.1.8".parse().expect("address"));
+    }
+    assert_eq!(
+        Material::from_table(&edge_table, &edge_config).unwrap_err(),
+        MaterialError::StaticAssignmentMissing
+    );
+
+    let (mut core_config, core_table) = core_config_and_table();
+    if let Body::Core(core) = &mut core_config.body {
+        core.addressing.dynamic = true;
+    }
+    assert_eq!(
+        Material::from_table(&core_table, &core_config).unwrap_err(),
+        MaterialError::StaticAssignmentScope
     );
 }

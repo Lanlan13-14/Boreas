@@ -410,6 +410,58 @@ fn credential_certificate_is_optional_and_bounded() {
 }
 
 #[test]
+fn operational_ed25519_private_is_optional_and_bounded() {
+    let source = CORE_DIRECT.replace(
+        "private = \"fixture-node-private\"",
+        "private = \"fixture-node-private\"\noperational-ed25519-private = \"fixture-op-ed25519\"",
+    );
+    let config = accepted(&source);
+    assert!(core(&config).operational_ed25519_private.is_some());
+
+    let oversized = "x".repeat(model::TLS_PRIVATE_KEY_MAX + 1);
+    let invalid = CORE_DIRECT.replace(
+        "private = \"fixture-node-private\"",
+        &format!(
+            "private = \"fixture-node-private\"\noperational-ed25519-private = \"{oversized}\""
+        ),
+    );
+    let error = rejected(&invalid);
+    assert_eq!(error.code, ErrorCode::SecretTooLong);
+    assert_eq!(error.path.to_string(), "node.operational-ed25519-private");
+}
+
+#[test]
+fn hop_is_an_optional_string_integer_table() {
+    let source = EDGE.replace(
+        "[trust]",
+        "[hop]\nroots = \"fixture-roots\"\ncore-id = 4\n[trust]",
+    );
+    let config = accepted(&source);
+    let hop = config.hop.as_ref().expect("hop table");
+    assert_eq!(
+        hop.get("roots").and_then(toml::Value::as_str),
+        Some("fixture-roots")
+    );
+    assert_eq!(
+        hop.get("core-id").and_then(toml::Value::as_integer),
+        Some(4)
+    );
+
+    let nested = EDGE.replace(
+        "[trust]",
+        "[hop]\nroots = \"fixture-roots\"\nnested = [1]\n[trust]",
+    );
+    let error = rejected(&nested);
+    assert_eq!(error.code, ErrorCode::TypeMismatch);
+    assert_eq!(error.path.to_string(), "hop");
+
+    let not_table = EDGE.replace("[trust]", "hop = \"not-a-table\"\n[trust]");
+    let error = rejected(&not_table);
+    assert_eq!(error.code, ErrorCode::TypeMismatch);
+    assert_eq!(error.path.to_string(), "hop");
+}
+
+#[test]
 fn core_dual_entry_is_accepted() {
     let source = format!(
         "{CORE_DIRECT}{}",

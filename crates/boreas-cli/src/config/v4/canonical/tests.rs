@@ -379,6 +379,40 @@ fn certificate_is_emitted_immediately_after_private() {
 }
 
 #[test]
+fn operational_ed25519_private_is_redacted_after_private() {
+    let core_source = CORE_WSS.replace(
+        "private = \"node-private-canary\"",
+        "private = \"node-private-canary\"\noperational-ed25519-private = \"op-private-canary\"",
+    );
+    let document = redacted_toml(&parse(&core_source));
+    assert!(
+        document.contains(
+            "[node]\nrole = \"core\"\nprivate = \"\"\noperational-ed25519-private = \"\"\n"
+        )
+    );
+    assert!(!document.contains("op-private-canary"));
+}
+
+#[test]
+fn hop_is_emitted_after_trust_in_stable_key_order() {
+    let source = EDGE.replace(
+        "[trust]",
+        "[hop]\nzzz = \"z\"\naaa = 1\nedge-hop = \"z\"\nroots = \"r\"\ncore-id = 4\n[trust]",
+    );
+    let document = redacted_toml(&parse(&source));
+    let trust = document.find("[trust]").expect("trust");
+    let hop = document.find("[hop]").expect("hop");
+    let routing = document.find("[routing]").expect("routing");
+    assert!(trust < hop && hop < routing);
+    let roots = document.find("roots =").expect("roots");
+    let core = document.find("core-id =").expect("core-id");
+    let edge = document.find("edge-hop =").expect("edge-hop");
+    let unknown_a = document.find("aaa =").expect("aaa");
+    let unknown_z = document.find("zzz =").expect("zzz");
+    assert!(roots < core && core < edge && edge < unknown_a && unknown_a < unknown_z);
+}
+
+#[test]
 fn omitted_and_explicit_default_ping_intervals_render_identically() {
     let explicit_edge = EDGE.replace(
         "instance = \"alpha\"",

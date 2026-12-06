@@ -24,6 +24,9 @@ pub mod management;
 /// Dual-signature verification of isolated NetworkPolicy candidates (not runtime enablement).
 #[cfg(feature = "openssl-backend")]
 mod network_policy;
+/// Root-signed v4 initial AccessAuthorization, required before AttachmentGrant.
+#[cfg(feature = "openssl-backend")]
+pub mod next_access;
 /// Native v4 signed AttachmentGrant issuance and verification.
 #[cfg(feature = "openssl-backend")]
 pub mod next_attach;
@@ -43,6 +46,9 @@ pub mod next_lease;
 pub mod next_revoke_grant;
 pub mod next_revoke_index;
 pub mod next_static;
+/// Core-signed v4 StaticUsePermit issuance and independent verification.
+#[cfg(feature = "openssl-backend")]
+pub mod next_static_permit;
 /// Root-signed v4 static address assignments for the native permit ledger.
 #[cfg(feature = "openssl-backend")]
 pub mod next_static_trust;

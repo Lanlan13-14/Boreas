@@ -7,9 +7,12 @@
 //! [`NamedCoreAcceptor`].
 //!
 //! It performs no file, network, daemon or state-directory I/O. Decoding and
-//! structural validation happen in [`Material::from_table`]; cryptographic
-//! verification and typed client construction happen only in
-//! [`Material::provision`] with a caller-supplied trusted `now_us`.
+//! structural validation happen in [`Material::from_config`] /
+//! [`Material::from_table`]; cryptographic verification and typed client
+//! construction happen only in [`Material::provision`] with a caller-supplied
+//! trusted `now_us`.
+//! Runtime code should use [`Material::from_config`], which reads the
+//! schema-stored `Config.hop` table.
 //!
 //! # Material is not full runtime readiness
 //!
@@ -42,7 +45,14 @@ use std::fmt;
 
 use boreas_pki::{
     MAX_HOME_CORE_ID, NetworkRootPin, VerifiedNetworkContext,
-    next_attach::{VerifiedCoreOperational, verify_core_operational},
+    next_access::{
+        ExpectedInitialAccess, INITIAL_ACCESS_EPOCH, INITIAL_ACCESS_TBS_LEN,
+        InitialAccessVerification, VerifiedInitialAccess, verify_initial_access,
+    },
+    next_attach::{
+        ChannelBinding, CoreAttachmentSigner, VerifiedCoreOperational,
+        verify_core_operational as verify_core_operational_grant,
+    },
     next_core_trust::{
         CORE_HOP_TBS_LEN, CoreHopStatement, CoreHopVerification, ExpectedCoreHop,
         VerifiedCoreHopKey, verify_core_hop_key_binding,
@@ -52,6 +62,11 @@ use boreas_pki::{
         EDGE_ACCESS_REVOKER_GRANT_TBS_LEN, ExpectedRevokerCore, RevokeGrantStatement,
         RevokeGrantVerification, VerifiedEdgeAccessRevokeScope, verify_edge_access_revoker_grant,
     },
+    next_static_permit::CoreStaticPermitSigner,
+    next_static_trust::{
+        Anchor, DeviceSubject, ExpectedStaticAssignment, STATIC_ASSIGNMENT_TBS_LEN,
+        StaticAssignmentVerification, VerifiedStaticAssignment, verify_static_assignment,
+    },
     provisioning::RootsBundle,
     verify_network_policy,
 };
@@ -59,7 +74,7 @@ use boreas_tunnel::next_inner_named::{
     AuthorizedTrustAnchor, CoreHopEvidence, EdgeHopEvidence, NamedCoreAcceptor, NamedEdgeClient,
     NamedInnerError,
 };
-use openssl::x509::X509;
+use openssl::{pkey::PKey, x509::X509};
 use toml::{Table, Value};
 
 use super::model::{Body, Config, Core, Edge, Role};
@@ -83,7 +98,7 @@ const MAX_PEM_LINE: usize = 64;
 const ED25519_SIGNATURE_LEN: usize = 64;
 const MLDSA65_SIGNATURE_LEN: usize = 3309;
 
-const COMMON_HOP_KEYS: &[&str] = &[
+const EDGE_HOP_KEYS: &[&str] = &[
     "roots",
     "identity-ca",
     "policy-ed25519",
@@ -93,8 +108,18 @@ const COMMON_HOP_KEYS: &[&str] = &[
     "core-hop",
     "core-hop-ed25519",
     "core-hop-mldsa65",
+    "access",
+    "access-ed25519",
+    "access-mldsa65",
+    "edge-device-id",
+    "edge-identity-generation",
+    "core-operational",
+    "operational-ed25519",
+    "operational-mldsa65",
+    "static-assignment",
+    "static-assignment-ed25519",
+    "static-assignment-mldsa65",
 ];
-const EDGE_HOP_KEYS: &[&str] = COMMON_HOP_KEYS;
 const CORE_HOP_KEYS: &[&str] = &[
     "roots",
     "identity-ca",
@@ -105,6 +130,9 @@ const CORE_HOP_KEYS: &[&str] = &[
     "core-hop",
     "core-hop-ed25519",
     "core-hop-mldsa65",
+    "access",
+    "access-ed25519",
+    "access-mldsa65",
     "operational-ed25519",
     "operational-mldsa65",
     "revocation-ed25519",
@@ -114,6 +142,9 @@ const CORE_HOP_KEYS: &[&str] = &[
     "edge-hop",
     "edge-hop-ed25519",
     "edge-hop-mldsa65",
+    "static-assignment",
+    "static-assignment-ed25519",
+    "static-assignment-mldsa65",
 ];
 
 /// Why the `[hop]` material could not be turned into a typed provisioned value.
@@ -125,6 +156,7 @@ pub enum MaterialError {
     RoleBodyMismatch,
     MissingHop,
     HopNotTable,
+    HopMismatch,
     UnknownHopField,
     MissingHopField,
     FieldType,
@@ -140,10 +172,16 @@ pub enum MaterialError {
     Policy,
     TrustAnchor(NamedInnerError),
     CoreHop,
+    Access,
     OperationalGrant,
     RevocationAuthority,
+    StaticAssignment,
+    StaticAssignmentMissing,
+    StaticAssignmentUnexpected,
+    StaticAssignmentScope,
     EdgeEvidence,
     EnrollmentUnsupported,
+    AttachmentSigner,
     NamedHop(NamedInnerError),
 }
 
@@ -153,6 +191,9 @@ impl fmt::Display for MaterialError {
             Self::RoleBodyMismatch => formatter.write_str("configuration role and body disagree"),
             Self::MissingHop => formatter.write_str("hop trust table is required"),
             Self::HopNotTable => formatter.write_str("hop must be a table"),
+            Self::HopMismatch => {
+                formatter.write_str("hop table does not match the stored configuration")
+            }
             Self::UnknownHopField => {
                 formatter.write_str("hop contains a field not valid for this role")
             }
@@ -186,16 +227,34 @@ impl fmt::Display for MaterialError {
             Self::CoreHop => {
                 formatter.write_str("core hop statement is invalid for this configuration")
             }
+            Self::Access => formatter.write_str("initial access authorization is invalid"),
             Self::OperationalGrant => formatter.write_str("core operational grant is invalid"),
             Self::RevocationAuthority => {
                 formatter.write_str("edge access revocation authority is invalid")
+            }
+            Self::StaticAssignment => formatter.write_str("static assignment is invalid"),
+            Self::StaticAssignmentMissing => {
+                formatter.write_str("static assignment material is required")
+            }
+            Self::StaticAssignmentUnexpected => {
+                formatter.write_str("static assignment material is not valid for this address")
+            }
+            Self::StaticAssignmentScope => {
+                formatter.write_str("static assignment scope is not the first named slice")
             }
             Self::EdgeEvidence => formatter.write_str("named Edge evidence is invalid"),
             Self::EnrollmentUnsupported => {
                 formatter.write_str("enrollment is not supported by this material slice")
             }
+            Self::AttachmentSigner => {
+                formatter.write_str("Core attachment signer keys do not match the op grant")
+            }
             Self::NamedHop(error) => {
-                write!(formatter, "named hop client rejected: {}", (*error).message())
+                write!(
+                    formatter,
+                    "named hop client rejected: {}",
+                    (*error).message()
+                )
             }
         }
     }
@@ -206,11 +265,10 @@ impl std::error::Error for MaterialError {}
 /// Local policy availability for full startup.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Readiness {
-    /// Named-hop clients and policy are provisioned; a Core also carries the
-    /// verified CoreOperational and EdgeAccessRevoker scopes. Full v4 startup
-    /// still requires the separately delivered static-assignment authority and
-    /// non-material layers; an unsigned address is never treated as a permit
-    /// here.
+    /// Named-hop clients, policy, initial access, and static assignment are
+    /// provisioned; a Core also carries the verified CoreOperational and
+    /// EdgeAccessRevoker scopes. Full v4 startup still requires non-material
+    /// layers; an unsigned address is never treated as a permit here.
     MaterialOnly,
 }
 
@@ -229,33 +287,53 @@ pub struct Material {
     expected_core: ExpectedCoreHop,
     core_statement: CoreHopStatement,
     core_hop: CoreHopBytes,
+    access: AccessBytes,
+    expected_edge: ExpectedNamedEdgeHop,
     local: LocalIdentity,
     operational: Option<OperationalGrantBytes>,
+    core_operational: Option<CoreOperationalBytes>,
     revocation: Option<RevocationGrantBytes>,
-    expected_edge: Option<ExpectedNamedEdgeHop>,
     edge_statement: Option<NamedEdgeHopStatement>,
     edge_hop: Option<EdgeHopBytes>,
+    static_address: Option<[u8; 4]>,
+    static_assignment: Option<StaticAssignmentBytes>,
 }
 
 impl Material {
-    /// Parse one strict `[hop]` table from the already-merged document and the
-    /// matching typed [`Config`].
+    /// Parse the strict `[hop]` table already stored in the validated [`Config`].
     ///
     /// This validates text encodings, role-scoped key sets, PEM envelopes,
     /// roots-bundle structure, root-pin equality, and the Core/Edge statement
     /// shape. It does not verify signatures; [`Self::provision`] does that with
     /// trusted time.
+    pub fn from_config(config: &Config) -> Result<Self, MaterialError> {
+        let hop = config.hop.as_ref().ok_or(MaterialError::MissingHop)?;
+        Self::parse_hop(hop, config)
+    }
+
+    /// Parse from an already-merged table only when it carries the exact same
+    /// `[hop]` table that the schema stored in `config.hop`.
+    ///
+    /// Runtime code should prefer [`Self::from_config`]; this entry point keeps
+    /// the pure table-based tests and any pre-integration assembly explicit.
     pub fn from_table(table: &Table, config: &Config) -> Result<Self, MaterialError> {
-        let role = match (&config.body, config.role) {
-            (Body::Edge(_), Role::Edge) => Role::Edge,
-            (Body::Core(_), Role::Core) => Role::Core,
-            _ => return Err(MaterialError::RoleBodyMismatch),
-        };
         let hop = table
             .get("hop")
             .ok_or(MaterialError::MissingHop)?
             .as_table()
             .ok_or(MaterialError::HopNotTable)?;
+        if config.hop.as_ref() != Some(hop) {
+            return Err(MaterialError::HopMismatch);
+        }
+        Self::parse_hop(hop, config)
+    }
+
+    fn parse_hop(hop: &Table, config: &Config) -> Result<Self, MaterialError> {
+        let role = match (&config.body, config.role) {
+            (Body::Edge(_), Role::Edge) => Role::Edge,
+            (Body::Core(_), Role::Core) => Role::Core,
+            _ => return Err(MaterialError::RoleBodyMismatch),
+        };
         reject_unknown(hop, role)?;
 
         let network = config.trust.network.octets();
@@ -309,31 +387,70 @@ impl Material {
         {
             return Err(MaterialError::CoreHop);
         }
+        let access = AccessBytes::parse(hop)?;
+        let expected_edge = parse_expected_edge(hop)?;
+        if expected_edge.home_core_id() != core_id {
+            return Err(MaterialError::EdgeEvidence);
+        }
+        let static_assignment = StaticAssignmentBytes::parse_optional(hop)?;
 
-        let (local, operational, revocation, expected_edge, edge_statement, edge_hop): (
+        let (
+            local,
+            operational,
+            core_operational,
+            revocation,
+            edge_statement,
+            edge_hop,
+            static_address,
+            static_assignment,
+        ): (
             LocalIdentity,
             Option<OperationalGrantBytes>,
+            Option<CoreOperationalBytes>,
             Option<RevocationGrantBytes>,
-            Option<ExpectedNamedEdgeHop>,
             Option<NamedEdgeHopStatement>,
             Option<EdgeHopBytes>,
+            Option<[u8; 4]>,
+            Option<StaticAssignmentBytes>,
         ) = match (&config.body, role) {
-            (Body::Edge(edge), Role::Edge) => (local_identity(edge)?, None, None, None, None, None),
+            (Body::Edge(edge), Role::Edge) => {
+                let static_address = edge.address.map(|address| address.octets());
+                match (static_address, static_assignment.as_ref()) {
+                    (None, None) | (Some(_), Some(_)) => {}
+                    (None, Some(_)) => return Err(MaterialError::StaticAssignmentUnexpected),
+                    (Some(_), None) => return Err(MaterialError::StaticAssignmentMissing),
+                }
+                (
+                    local_identity(edge)?,
+                    None,
+                    Some(CoreOperationalBytes::parse_edge(hop)?),
+                    None,
+                    None,
+                    None,
+                    static_address,
+                    static_assignment,
+                )
+            }
             (Body::Core(core), Role::Core) => {
                 if core.enrollment.enabled {
                     return Err(MaterialError::EnrollmentUnsupported);
                 }
                 let operational = OperationalGrantBytes::parse(hop, core)?;
                 let revocation = RevocationGrantBytes::parse(hop, core)?;
-                let (expected_edge, edge_statement, edge_hop) =
-                    parse_named_edge(hop, network, core_id)?;
+                let (edge_statement, edge_hop) =
+                    parse_edge_hop(hop, network, core_id, expected_edge)?;
+                let static_address = core_static_address(core)?;
+                let static_assignment =
+                    static_assignment.ok_or(MaterialError::StaticAssignmentMissing)?;
                 (
                     local_identity_core(core)?,
                     Some(operational),
+                    None,
                     Some(revocation),
-                    Some(expected_edge),
                     Some(edge_statement),
                     Some(edge_hop),
+                    Some(static_address),
+                    Some(static_assignment),
                 )
             }
             _ => return Err(MaterialError::RoleBodyMismatch),
@@ -352,12 +469,16 @@ impl Material {
             expected_core,
             core_statement,
             core_hop,
+            access,
+            expected_edge,
             local,
             operational,
+            core_operational,
             revocation,
-            expected_edge,
             edge_statement,
             edge_hop,
+            static_address,
+            static_assignment,
         })
     }
 
@@ -385,6 +506,24 @@ impl Material {
         let anchor =
             AuthorizedTrustAnchor::provision(&self.roots, policy, &self.identity_ca_pem, now_us)
                 .map_err(MaterialError::TrustAnchor)?;
+        let access = verify_initial_access(&InitialAccessVerification {
+            statement: &self.access.statement,
+            ed25519_signature: &self.access.ed25519,
+            mldsa65_signature: &self.access.mldsa65[..],
+            root: &self.root_pin,
+            policy: &policy,
+            expected: ExpectedInitialAccess {
+                net_id: self.network,
+                device_id: self.expected_edge.device_id(),
+                identity_generation: self.expected_edge.identity_generation(),
+                access_epoch: INITIAL_ACCESS_EPOCH,
+                target_core_id: self.expected_core.core_id(),
+                target_core_generation: self.expected_core.identity_generation(),
+            },
+            now_us,
+        })
+        .map_err(|_| MaterialError::Access)?;
+        let static_assignment = self.verify_static(&policy, now_us)?;
 
         match self.role {
             Role::Edge => Ok(ProvisionedMaterial::Edge(ProvisionedEdge {
@@ -393,6 +532,13 @@ impl Material {
                 local: self.local.clone(),
                 expected_core: self.expected_core,
                 core_hop: self.core_hop.clone(),
+                root_pin: self.root_pin.clone(),
+                core_operational: self
+                    .core_operational
+                    .clone()
+                    .ok_or(MaterialError::OperationalGrant)?,
+                access,
+                static_assignment,
             })),
             Role::Core => {
                 let core_spki = core_leaf_spki(&self.local.certificate_pem)?;
@@ -412,7 +558,7 @@ impl Material {
                     .operational
                     .as_ref()
                     .ok_or(MaterialError::OperationalGrant)?;
-                let verified_operational = verify_core_operational(
+                let verified_operational = verify_core_operational_grant(
                     &operational.raw,
                     &operational.ed25519,
                     &operational.mldsa65[..],
@@ -451,7 +597,9 @@ impl Material {
                 if statement.network_policy_digest != policy.policy_digest() {
                     return Err(MaterialError::EdgeEvidence);
                 }
-                let expected_edge = self.expected_edge.ok_or(MaterialError::EdgeEvidence)?;
+                let expected_edge = self.expected_edge;
+                let static_assignment =
+                    static_assignment.ok_or(MaterialError::StaticAssignmentMissing)?;
                 Ok(ProvisionedMaterial::Core(ProvisionedCore {
                     anchor,
                     policy,
@@ -460,6 +608,8 @@ impl Material {
                     expected_edge,
                     edge_hop: edge.clone(),
                     core_hop,
+                    access,
+                    static_assignment,
                     operational: ProvisionedOperationalGrant {
                         verified: verified_operational,
                     },
@@ -477,6 +627,43 @@ impl Material {
 
     pub fn network(&self) -> [u8; 16] {
         self.network
+    }
+
+    fn verify_static(
+        &self,
+        policy: &VerifiedNetworkContext,
+        now_us: u64,
+    ) -> Result<Option<VerifiedStaticAssignment>, MaterialError> {
+        let Some(raw) = self.static_assignment.as_ref() else {
+            return Ok(None);
+        };
+        let address = self
+            .static_address
+            .ok_or(MaterialError::StaticAssignmentMissing)?;
+        let expected = ExpectedStaticAssignment {
+            subject: Some(DeviceSubject {
+                device_id: self.expected_edge.device_id(),
+                identity_generation: self.expected_edge.identity_generation(),
+            }),
+            anchor: Some(Anchor {
+                core_id: self.expected_core.core_id(),
+                generation: self.expected_core.identity_generation(),
+            }),
+        };
+        let verified = verify_static_assignment(&StaticAssignmentVerification {
+            statement: &raw.statement,
+            ed25519_signature: &raw.ed25519,
+            mldsa65_signature: &raw.mldsa65[..],
+            root: &self.root_pin,
+            policy,
+            expected,
+            now_us,
+        })
+        .map_err(|_| MaterialError::StaticAssignment)?;
+        if verified.address().octets() != address {
+            return Err(MaterialError::StaticAssignment);
+        }
+        Ok(Some(verified))
     }
 }
 
@@ -539,6 +726,10 @@ pub struct ProvisionedEdge {
     local: LocalIdentity,
     expected_core: ExpectedCoreHop,
     core_hop: CoreHopBytes,
+    root_pin: NetworkRootPin,
+    core_operational: CoreOperationalBytes,
+    access: VerifiedInitialAccess,
+    static_assignment: Option<VerifiedStaticAssignment>,
 }
 
 impl ProvisionedEdge {
@@ -568,6 +759,33 @@ impl ProvisionedEdge {
     pub fn expected_core(&self) -> ExpectedCoreHop {
         self.expected_core
     }
+
+    pub fn initial_access(&self) -> &VerifiedInitialAccess {
+        &self.access
+    }
+
+    pub fn static_assignment(&self) -> Option<&VerifiedStaticAssignment> {
+        self.static_assignment.as_ref()
+    }
+
+    /// Verify the Core operational grant after the named connection has proved
+    /// the actual Core hop key. The configured Edge has no peer SPKI before that
+    /// point, so only the exact lower-level bytes are provisioned here.
+    pub fn verify_core_operational(
+        &self,
+        core_hop: &VerifiedCoreHopKey,
+        now_us: u64,
+    ) -> Result<VerifiedCoreOperational, MaterialError> {
+        verify_core_operational_grant(
+            &self.core_operational.raw,
+            &self.core_operational.ed25519,
+            &self.core_operational.mldsa65[..],
+            &self.root_pin,
+            core_hop,
+            now_us,
+        )
+        .map_err(|_| MaterialError::OperationalGrant)
+    }
 }
 
 impl fmt::Debug for ProvisionedEdge {
@@ -594,6 +812,8 @@ pub struct ProvisionedCore {
     expected_edge: ExpectedNamedEdgeHop,
     edge_hop: EdgeHopBytes,
     core_hop: VerifiedCoreHopKey,
+    access: VerifiedInitialAccess,
+    static_assignment: VerifiedStaticAssignment,
     operational: ProvisionedOperationalGrant,
     revocation: ProvisionedRevocationAuthority,
 }
@@ -623,6 +843,14 @@ impl ProvisionedCore {
         &self.core_hop
     }
 
+    pub fn initial_access(&self) -> &VerifiedInitialAccess {
+        &self.access
+    }
+
+    pub fn static_assignment(&self) -> &VerifiedStaticAssignment {
+        &self.static_assignment
+    }
+
     pub fn operational_grant(&self) -> &ProvisionedOperationalGrant {
         &self.operational
     }
@@ -641,6 +869,49 @@ impl ProvisionedCore {
 
     pub fn expected_edge(&self) -> ExpectedNamedEdgeHop {
         self.expected_edge
+    }
+
+    /// Bind both provisioned Core private keys to the verified operational grant.
+    ///
+    /// `binding` must come from the same live named connection. This uses no
+    /// root key; the operational grant is already verified in [`Self`].
+    pub fn attachment_signer(
+        &self,
+        binding: ChannelBinding,
+    ) -> Result<CoreAttachmentSigner, MaterialError> {
+        let ed25519_pem = self
+            .local
+            .operational_ed25519_private_pem
+            .as_ref()
+            .ok_or(MaterialError::LocalIdentity)?;
+        let ed25519_der = private_key_der(ed25519_pem)?;
+        let mldsa65_der = private_key_der(&self.local.private_key_pem)?;
+        CoreAttachmentSigner::new(
+            self.operational.verified().clone(),
+            binding,
+            &ed25519_der,
+            &mldsa65_der,
+        )
+        .map_err(|_| MaterialError::AttachmentSigner)
+    }
+
+    /// Bind the same restricted Core key to static-permit issuance. No channel
+    /// binding is needed: a permit is bound to the attachment, not to the
+    /// exporter directly.
+    pub fn static_permit_signer(&self) -> Result<CoreStaticPermitSigner, MaterialError> {
+        let ed25519_pem = self
+            .local
+            .operational_ed25519_private_pem
+            .as_ref()
+            .ok_or(MaterialError::LocalIdentity)?;
+        let ed25519_der = private_key_der(ed25519_pem)?;
+        let mldsa65_der = private_key_der(&self.local.private_key_pem)?;
+        CoreStaticPermitSigner::new(
+            self.operational.verified().clone(),
+            &ed25519_der,
+            &mldsa65_der,
+        )
+        .map_err(|_| MaterialError::AttachmentSigner)
     }
 }
 
@@ -691,6 +962,7 @@ impl ProvisionedRevocationAuthority {
 struct LocalIdentity {
     certificate_pem: Vec<u8>,
     private_key_pem: Vec<u8>,
+    operational_ed25519_private_pem: Option<Vec<u8>>,
 }
 
 impl Clone for LocalIdentity {
@@ -698,6 +970,7 @@ impl Clone for LocalIdentity {
         Self {
             certificate_pem: self.certificate_pem.clone(),
             private_key_pem: self.private_key_pem.clone(),
+            operational_ed25519_private_pem: self.operational_ed25519_private_pem.clone(),
         }
     }
 }
@@ -724,6 +997,77 @@ struct EdgeHopBytes {
     statement: [u8; NAMED_EDGE_HOP_TBS_LEN],
     ed25519: [u8; ED25519_SIGNATURE_LEN],
     mldsa65: Box<[u8; MLDSA65_SIGNATURE_LEN]>,
+}
+
+struct AccessBytes {
+    statement: [u8; INITIAL_ACCESS_TBS_LEN],
+    ed25519: [u8; ED25519_SIGNATURE_LEN],
+    mldsa65: Box<[u8; MLDSA65_SIGNATURE_LEN]>,
+}
+
+impl AccessBytes {
+    fn parse(hop: &Table) -> Result<Self, MaterialError> {
+        Ok(Self {
+            statement: decode_base64_exact(required_str(hop, "access")?, INITIAL_ACCESS_TBS_LEN)?,
+            ed25519: decode_hex_array(required_str(hop, "access-ed25519")?)?,
+            mldsa65: decode_hex_box(required_str(hop, "access-mldsa65")?)?,
+        })
+    }
+}
+
+#[derive(Clone)]
+struct CoreOperationalBytes {
+    raw: Vec<u8>,
+    ed25519: [u8; ED25519_SIGNATURE_LEN],
+    mldsa65: Box<[u8; MLDSA65_SIGNATURE_LEN]>,
+}
+
+impl CoreOperationalBytes {
+    fn parse_edge(hop: &Table) -> Result<Self, MaterialError> {
+        let raw = decode_base64(
+            required_str(hop, "core-operational")?,
+            MAX_OPERATIONAL_GRANT,
+        )?;
+        if raw.is_empty() || raw.len() > MAX_OPERATIONAL_GRANT {
+            return Err(MaterialError::OperationalGrant);
+        }
+        Ok(Self {
+            raw,
+            ed25519: decode_hex_array(required_str(hop, "operational-ed25519")?)?,
+            mldsa65: decode_hex_box(required_str(hop, "operational-mldsa65")?)?,
+        })
+    }
+}
+
+struct StaticAssignmentBytes {
+    statement: [u8; STATIC_ASSIGNMENT_TBS_LEN],
+    ed25519: [u8; ED25519_SIGNATURE_LEN],
+    mldsa65: Box<[u8; MLDSA65_SIGNATURE_LEN]>,
+}
+
+impl StaticAssignmentBytes {
+    fn parse_optional(hop: &Table) -> Result<Option<Self>, MaterialError> {
+        let keys = [
+            "static-assignment",
+            "static-assignment-ed25519",
+            "static-assignment-mldsa65",
+        ];
+        let present = keys.iter().filter(|key| hop.get(**key).is_some()).count();
+        if present == 0 {
+            return Ok(None);
+        }
+        if present != keys.len() {
+            return Err(MaterialError::MissingHopField);
+        }
+        Ok(Some(Self {
+            statement: decode_base64_exact(
+                required_str(hop, "static-assignment")?,
+                STATIC_ASSIGNMENT_TBS_LEN,
+            )?,
+            ed25519: decode_hex_array(required_str(hop, "static-assignment-ed25519")?)?,
+            mldsa65: decode_hex_box(required_str(hop, "static-assignment-mldsa65")?)?,
+        }))
+    }
 }
 
 struct OperationalGrantBytes {
@@ -783,18 +1127,29 @@ fn core_leaf_spki(certificate_pem: &[u8]) -> Result<Vec<u8>, MaterialError> {
     Ok(spki)
 }
 
-fn parse_named_edge(
-    hop: &Table,
-    network: [u8; 16],
-    core_id: u8,
-) -> Result<(ExpectedNamedEdgeHop, NamedEdgeHopStatement, EdgeHopBytes), MaterialError> {
+fn private_key_der(private_key_pem: &[u8]) -> Result<Vec<u8>, MaterialError> {
+    let key =
+        PKey::private_key_from_pem(private_key_pem).map_err(|_| MaterialError::LocalIdentity)?;
+    key.private_key_to_der()
+        .map_err(|_| MaterialError::LocalIdentity)
+}
+
+fn parse_expected_edge(hop: &Table) -> Result<ExpectedNamedEdgeHop, MaterialError> {
     let device_id = required_u16(hop, "edge-device-id")?;
     if device_id == 0 {
         return Err(MaterialError::FieldRange);
     }
     let identity_generation = required_u64_nonzero(hop, "edge-identity-generation")?;
-    let expected_edge = ExpectedNamedEdgeHop::new(device_id, identity_generation)
-        .map_err(|_| MaterialError::EdgeEvidence)?;
+    ExpectedNamedEdgeHop::new(device_id, identity_generation)
+        .map_err(|_| MaterialError::EdgeEvidence)
+}
+
+fn parse_edge_hop(
+    hop: &Table,
+    network: [u8; 16],
+    core_id: u8,
+    expected_edge: ExpectedNamedEdgeHop,
+) -> Result<(NamedEdgeHopStatement, EdgeHopBytes), MaterialError> {
     let edge_hop = EdgeHopBytes {
         statement: decode_base64_exact(required_str(hop, "edge-hop")?, NAMED_EDGE_HOP_TBS_LEN)?,
         ed25519: decode_hex_array(required_str(hop, "edge-hop-ed25519")?)?,
@@ -803,13 +1158,23 @@ fn parse_named_edge(
     let statement = NamedEdgeHopStatement::decode_tbs(&edge_hop.statement)
         .map_err(|_| MaterialError::EdgeEvidence)?;
     if statement.net_id != network
-        || statement.device_id != device_id
-        || statement.identity_generation != identity_generation
+        || statement.device_id != expected_edge.device_id()
+        || statement.identity_generation != expected_edge.identity_generation()
         || statement.home_core_id != core_id
     {
         return Err(MaterialError::EdgeEvidence);
     }
-    Ok((expected_edge, statement, edge_hop))
+    Ok((statement, edge_hop))
+}
+
+fn core_static_address(core: &Core) -> Result<[u8; 4], MaterialError> {
+    if core.addressing.dynamic
+        || !core.addressing.pool.is_empty()
+        || core.addressing.statics.len() != 1
+    {
+        return Err(MaterialError::StaticAssignmentScope);
+    }
+    Ok(core.addressing.statics[0].address.octets())
 }
 
 fn local_identity(edge: &Edge) -> Result<LocalIdentity, MaterialError> {
@@ -828,6 +1193,7 @@ fn local_identity(edge: &Edge) -> Result<LocalIdentity, MaterialError> {
             MAX_PRIVATE_KEY_PEM,
             PemKind::PrivateKey,
         )?,
+        operational_ed25519_private_pem: None,
     })
 }
 
@@ -847,6 +1213,14 @@ fn local_identity_core(core: &Core) -> Result<LocalIdentity, MaterialError> {
             MAX_PRIVATE_KEY_PEM,
             PemKind::PrivateKey,
         )?,
+        operational_ed25519_private_pem: Some(parse_pem(
+            core.operational_ed25519_private
+                .as_ref()
+                .ok_or(MaterialError::LocalIdentity)?
+                .expose(),
+            MAX_PRIVATE_KEY_PEM,
+            PemKind::PrivateKey,
+        )?),
     })
 }
 

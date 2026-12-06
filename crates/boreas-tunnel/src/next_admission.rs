@@ -7,7 +7,7 @@
 //!
 //! # Trusted input only
 //!
-//! `VerifiedChannel::from_inner_channel` is parent-visible on purpose. Its
+//! `VerifiedChannel::from_verified_access` is public on purpose. Its
 //! four inputs are outputs of the integration adapter **after** the inner
 //! channel verifier: the authenticated subject, the session authorization
 //! epoch, the granted capability bits, and the authorization deadline.
@@ -323,7 +323,9 @@ pub struct VerifiedChannel {
 impl VerifiedChannel {
     /// Assemble verified channel facts and enforce the class's fixed capability
     /// limit (a core can never hold `ATTACH`, anonymous never `ENROLL`).
-    pub(super) fn from_inner_channel(
+    /// Assemble channel facts that the native verifier has already proved.
+    /// This constructor never runs a handshake; callers supply the result of one.
+    pub fn from_verified_access(
         class: Class,
         auth_epoch: AuthEpoch,
         granted: CapabilitySet,

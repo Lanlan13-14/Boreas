@@ -545,10 +545,11 @@ pub struct VerifiedNamedInner {
     target_core: ExpectedCoreHop,
     policy: VerifiedNetworkContext,
     class: NextTransport,
+    /// Present on the dialing Edge: the verified peer Core hop token.
+    verified_core_hop: Option<VerifiedCoreHopKey>,
 }
 
 impl VerifiedNamedInner {
-    #[allow(clippy::too_many_arguments)]
     fn new(
         established: EstablishedStream<Box<dyn Duplex>>,
         peer: VerifiedNamedPeer,
@@ -557,6 +558,7 @@ impl VerifiedNamedInner {
         target_core: ExpectedCoreHop,
         policy: VerifiedNetworkContext,
         class: NextTransport,
+        verified_core_hop: Option<VerifiedCoreHopKey>,
     ) -> Self {
         Self {
             established,
@@ -566,7 +568,15 @@ impl VerifiedNamedInner {
             target_core,
             policy,
             class,
+            verified_core_hop,
         }
+    }
+
+    /// On the dialing Edge, the peer Core hop binding verified during the
+    /// named handshake. `None` on a Core that accepted an Edge.
+    #[must_use]
+    pub fn verified_core_hop(&self) -> Option<&VerifiedCoreHopKey> {
+        self.verified_core_hop.as_ref()
     }
 
     /// Verified peer facts.
@@ -780,6 +790,7 @@ impl NamedEdgeClient {
             self.expected_core,
             self.policy,
             class,
+            Some(verified),
         ))
     }
 }
@@ -905,6 +916,7 @@ impl NamedCoreAcceptor {
             self.own_core,
             self.policy,
             class,
+            None,
         ))
     }
 }

@@ -1,0 +1,1598 @@
+//! Native `boreas <config>` v4 startup.
+//!
+//! There is exactly one accepted command shape: one configuration path. The
+//! document is opened and merged by the guarded v4 source/merge/schema path;
+//! no old daemon, v3 converter, material directory, environment-derived
+//! configuration or anonymous default is reachable from here.
+//!
+//! This milestone admits exactly:
+//!
+//! * a Linux build with `openssl-inner-tls`;
+//! * one named static Edge (`[edge].address` present), or one Core listener
+//!   with exactly one named Edge enrollment;
+//! * one Direct or WSS transport, one Core listener, one Edge dial.
+//!
+//! Dynamic address allocation, group credentials, multiple listeners,
+//! multiple Cores and Core-to-Core startup are refused with static codes. They
+//! are not silently mapped onto anything.
+//!
+//! # Ordering that is part of the authorization
+//!
+//! 1. Guarded load, schema validation and role gate.
+//! 2. `[hop]` material decode and provisioning against trusted UTC time.
+//! 3. Pure transport plan projection from the *same* `Config`.
+//! 4. Secure derived state root; no caller path and no production override.
+//! 5. One transport with absolute deadline: bind+accept/ dial.
+//! 6. Named inner TLS (real `NamedEdgeClient` / `NamedCoreAcceptor`).
+//! 7. Bounded `HELLO` / `HELLO_ACK`.
+//! 8. Real `next_attach_session` handoff, which must return both a durable
+//!    commit proof and the verified static permit.
+//! 9. TUN / routing only after that permit; refusal and cleanup are explicit.
+//!
+//! The private `AttachedSession` constructor in this module is the only place
+//! that can turn a handoff result into a value accepted by step 9, so a caller
+//! cannot skip the real attach session by constructing a permit locally.
+
+use std::path::Path;
+
+/// Usage text for the single accepted runtime shape.
+pub(crate) const USAGE: &str = "usage: boreas <config>";
+
+/// Entry point used by `main` for one positional path-shaped argument.
+///
+/// The caller has already excluded known subcommands. This function still
+/// refuses every shape except the single configuration path, for every
+/// platform and feature combination.
+pub(crate) fn start(args: &[String]) -> (u8, String, String) {
+    let Some(path) = path_argument(args) else {
+        return (2, String::new(), format!("E_RUNTIME_USAGE\n{USAGE}"));
+    };
+    #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
+    {
+        native::start(path)
+    }
+    #[cfg(not(all(target_os = "linux", feature = "openssl-inner-tls")))]
+    {
+        let _ = path;
+        (
+            2,
+            String::new(),
+            "E_RUNTIME_PLATFORM_UNSUPPORTED: native v4 startup requires Linux with openssl-inner-tls".into(),
+        )
+    }
+}
+
+/// Decide whether one argument has the v4 configuration path *shape*.
+///
+/// This is intentionally a grammar check, not a filesystem probe: an unknown
+/// bare word stays an unknown subcommand and is never `stat`ed. Accepted
+/// shapes are an absolute path, anything containing a separator (including
+/// `./`), or a lower-case `.toml` file name. The guarded source layer still
+/// rejects parent components, the bare root and an empty path.
+pub(crate) fn path_argument(args: &[String]) -> Option<&str> {
+    let [argument] = args else {
+        return None;
+    };
+    if argument.is_empty() || argument.starts_with('-') || argument.chars().any(char::is_control) {
+        return None;
+    }
+    let path_shaped =
+        argument.starts_with('/') || argument.contains('/') || argument.ends_with(".toml");
+    path_shaped.then_some(argument.as_str())
+}
+
+#[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
+mod native {
+    use std::{
+        fmt,
+        fs::{self, DirBuilder, File, OpenOptions},
+        io::{self, Read, Write},
+        net::{TcpListener, TcpStream},
+        num::{NonZeroU16, NonZeroU64},
+        os::unix::{
+            fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+            io::{AsRawFd, FromRawFd},
+        },
+        path::{Path, PathBuf},
+        sync::atomic::{AtomicU64, Ordering},
+        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    };
+
+    use boreas_pki::{
+        NodeRole as PkiNodeRole,
+        next_access::VerifiedInitialAccess,
+        next_attach::{ChannelBinding, SignedAttachmentGrant, VerifiedAttachmentGrant},
+        next_core_trust::VerifiedCoreHopKey,
+        next_static::StaticPermitLedger,
+        next_static_permit::{PermitPosition, SignedStaticUsePermit, VerifiedStaticUsePermit},
+        next_static_trust::VerifiedStaticAssignment,
+    };
+    use boreas_proto::next::hello::{
+        HELLO_VERSION, Hello, HelloAck, HelloAckFields, HelloFields, LaneCeilings, Limits, Mode,
+        TargetCore,
+    };
+    use boreas_tun::next_route_plan::{PlanBoundaries, RoutePlan};
+    use boreas_tunnel::{
+        csprng,
+        next_admission::{
+            AdmissionGuard, AuthEpoch, CapabilitySet, Class, MonoTime, VerifiedChannel,
+        },
+        next_attach_session::{
+            AttachCommitError, AttachCommitted, AttachError, AttachRequest, CoreAttachCommit,
+            CoreAttachCommitRequest, CoreAttachEvent, CoreAttachInput, CoreAttachSession,
+            CoreAttached, EdgeAttachEvent, EdgeAttachIngest, EdgeAttachIngestRequest,
+            EdgeAttachInput, EdgeAttachSession, EdgeAttached,
+        },
+        next_endpoint::NextTransport,
+        next_hello_exchange::{HelloExchangeBounds, VerifiedHelloExchange},
+        next_hello_policy::{CoreTarget, EndpointRole, HelloPolicy, NetworkId},
+        next_inner_named::{NamedCoreAcceptor, NamedEdgeClient, VerifiedNamedInner},
+        next_session_policy::LocalCoreTarget,
+        next_transport::{SystemDialer, dial_direct, dial_wss},
+        openssl_inner_tls::{OpenSslOuterTlsAcceptor, OpenSslOuterTlsConnector},
+        ws::WsKeepaliveInterval,
+        ws_endpoint::SystemWsEndpointResolver,
+    };
+
+    use super::super::{
+        linux_net::{LinuxNetGuard, LinuxTunSettings, MAX_LINUX_TUN_MTU, apply_static_network},
+        load::{self, LoadError},
+        model::{
+            Body, Config, Core as CoreBody, DEFAULT_STREAMS_PER_SESSION, Edge as EdgeBody,
+            INSTANCE_MAX, Role,
+        },
+        plan::{CoreIngress, Egress, PlanError, RuntimePlan},
+    };
+    /// Absolute install root. There is deliberately no flag and no environment
+    /// variable that can replace it.
+    const INSTALL_BASE: &str = "/var/lib/boreas";
+    /// Derived state root prefix.
+    const STATE_PREFIX: &str = "v4";
+
+    /// Bound on one TCP connect/accept and the following named handshake.
+    const START_BUDGET: Duration = Duration::from_secs(30);
+    /// Bound on one core accept wait. A Core with no Edge exits, it does not
+    /// wait forever outside a service manager.
+    const ACCEPT_BUDGET: Duration = Duration::from_secs(60);
+    /// Bound on one blocking HELLO read/write.
+    const HELLO_BUDGET: Duration = Duration::from_secs(20);
+    /// Per-operation socket cap inside the HELLO exchange.
+    const HELLO_PER_OPERATION: Duration = Duration::from_secs(5);
+    /// Bound on driving ATTACH to its first Attached/Committed event.
+    const ATTACH_DRIVE_BUDGET: Duration = Duration::from_secs(60);
+    /// Longest idle wait between ATTACH polls.
+    const ATTACH_IDLE_CAP: Duration = Duration::from_millis(50);
+    /// Requested attachment lifetime when the signed grant allows it.
+    const ATTACH_TTL_US: u64 = 300_000_000;
+
+    /// Session-contract windows. Configuration deliberately does not own these.
+    const HELLO_CONN_WINDOW: u32 = 131_072;
+    const HELLO_STREAM_WINDOW: u32 = 16_384;
+    const HELLO_MAX_FRAME: u32 = 16_384;
+    const HELLO_LANE_CEILING: u32 = 4_096;
+    /// Bound on any one durable attachment record.
+    const MAX_DURABLE_RECORD: usize = 128 * 1024;
+    /// Distinguishes concurrent temp files in this process.
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    /// Classes a named Edge may use; mirrors the named-Edge session contract.
+    const EDGE_CLASSES: u16 = 0x007D;
+    /// Classes a Core may itself use; the Core accepts an Edge's class set only
+    /// inside `HELLO` validation, not by relabelling its own role.
+    const CORE_CLASSES: u16 = 0x00E5;
+
+    pub(super) fn start(path: &str) -> (u8, String, String) {
+        match run_path(Path::new(path)) {
+            Ok(summary) => (0, summary, String::new()),
+            Err(error) => (2, String::new(), error.render()),
+        }
+    }
+
+    fn run_path(path: &Path) -> Result<String, RunError> {
+        let loaded = load::load(path).map_err(RunError::Load)?;
+        let config = loaded.config;
+        gate(&config)?;
+        let now_us = trusted_now_us()?;
+
+        let material =
+            super::super::material::Material::from_config(&config).map_err(RunError::Material)?;
+        let provisioned = material.provision(now_us).map_err(RunError::Material)?;
+        if provisioned.role() != config.role {
+            return Err(RunError::RoleMismatch);
+        }
+        let plan = RuntimePlan::new(&config).map_err(RunError::Plan)?;
+
+        let root = StateRoot::derive(&config)?;
+        root.ensure()?;
+        let store = DurableStore::open(&root)?;
+
+        let mut outcome = match (&config.body, &plan, &provisioned) {
+            (
+                Body::Edge(edge),
+                RuntimePlan::Edge(plan),
+                super::super::material::ProvisionedMaterial::Edge(provisioned),
+            ) => {
+                let client = provisioned.edge_client().map_err(RunError::Material)?;
+                let (inner, class) = dial_edge(plan.outgoing(), &client, now_us)?;
+                let keepalive = plan.outgoing().ping_interval();
+                let (exchange, core_hop) = edge_hello(inner, &config, provisioned)?;
+                attach_edge(
+                    exchange,
+                    core_hop,
+                    &config,
+                    edge,
+                    provisioned,
+                    class,
+                    keepalive,
+                    &store,
+                    now_us,
+                )?
+            }
+            (
+                Body::Core(core),
+                RuntimePlan::Core(plan),
+                super::super::material::ProvisionedMaterial::Core(provisioned),
+            ) => {
+                let acceptor = provisioned.core_acceptor().map_err(RunError::Material)?;
+                let (inner, class) = accept_core(plan, &acceptor, now_us)?;
+                let keepalive = match class {
+                    NextTransport::Direct => plan.direct_ping_interval(),
+                    NextTransport::Wss => plan.wss_ping_interval(),
+                };
+                let exchange = core_hello(inner, &config, core, provisioned, now_us)?;
+                attach_core(
+                    exchange,
+                    &config,
+                    core,
+                    provisioned,
+                    class,
+                    keepalive,
+                    &store,
+                    now_us,
+                )?
+            }
+            _ => return Err(RunError::RoleMismatch),
+        };
+
+        let applied = apply_after_attach(&outcome, &config, now_us, &store)?;
+        Ok(outcome.report(&config, applied))
+    }
+
+    /// Role and milestone gate. Every refusal is static and starts no socket.
+    fn gate(config: &Config) -> Result<(), RunError> {
+        match (&config.body, config.role) {
+            (Body::Edge(edge), Role::Edge) => {
+                if edge.address.is_none() {
+                    return Err(RunError::DynamicEdgeUnsupported);
+                }
+                Ok(())
+            }
+            (Body::Core(core), Role::Core) => {
+                if core.enrollment.enabled {
+                    return Err(RunError::EnrollmentUnsupported);
+                }
+                if core.listeners.len() != 1 {
+                    return Err(RunError::MultiListenerUnsupported);
+                }
+                Ok(())
+            }
+            _ => Err(RunError::RoleMismatch),
+        }
+    }
+
+    fn trusted_now_us() -> Result<u64, RunError> {
+        let elapsed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| RunError::Time)?;
+        u64::try_from(elapsed.as_micros()).map_err(|_| RunError::Time)
+    }
+
+    /// Fixed, derived, owner-bound state root.
+    ///
+    /// Production accepts only [`INSTALL_BASE`] plus
+    /// `v4/<network-hex>/<core|edge>/<instance>`. `derive_under` exists for
+    /// process-level tests that provision a root-owned temporary directory; it
+    /// is not a production flag.
+    struct StateRoot {
+        path: PathBuf,
+        base: PathBuf,
+    }
+
+    impl StateRoot {
+        fn derive(config: &Config) -> Result<Self, RunError> {
+            Self::derive_under(Path::new(INSTALL_BASE), config)
+        }
+
+        fn derive_under(base: &Path, config: &Config) -> Result<Self, RunError> {
+            if !base.is_absolute() {
+                return Err(RunError::StateRoot);
+            }
+            let instance = config.instance.as_str();
+            if instance.is_empty()
+                || instance.len() > INSTANCE_MAX
+                || !instance
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+            {
+                return Err(RunError::StateRoot);
+            }
+            let role = match config.role {
+                Role::Core => "core",
+                Role::Edge => "edge",
+            };
+            let network = config.trust.network.to_hex();
+            let path = base
+                .join(STATE_PREFIX)
+                .join(network)
+                .join(role)
+                .join(instance);
+            Ok(Self {
+                path,
+                base: base.to_path_buf(),
+            })
+        }
+
+        #[cfg(target_os = "linux")]
+        fn ensure(&self) -> Result<(), RunError> {
+            ensure_dir(&self.path, &self.base, true)?;
+            Ok(())
+        }
+    }
+
+    /// Create or verify every component. Components outside `base` must
+    /// already exist; nothing above the install root is created.
+    #[cfg(target_os = "linux")]
+    fn ensure_dir(path: &Path, base: &Path, leaf: bool) -> Result<(), RunError> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if path != Path::new("/") {
+                    let parent = path.parent().ok_or(RunError::StateRoot)?;
+                    ensure_dir(parent, base, false)?;
+                }
+                verify_dir(path, &meta, path.starts_with(base) && path != base, leaf)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if !path.starts_with(base) {
+                    return Err(RunError::StateRoot);
+                }
+                let parent = path.parent().ok_or(RunError::StateRoot)?;
+                ensure_dir(parent, base, false)?;
+                DirBuilder::new()
+                    .recursive(false)
+                    .mode(0o700)
+                    .create(path)
+                    .map_err(|_| RunError::StateIo)?;
+                fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+                    .map_err(|_| RunError::StateIo)?;
+                let meta = fs::symlink_metadata(path).map_err(|_| RunError::StateIo)?;
+                verify_dir(path, &meta, path.starts_with(base) && path != base, leaf)
+            }
+            Err(_) => Err(RunError::StateIo),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn verify_dir(
+        path: &Path,
+        meta: &fs::Metadata,
+        private: bool,
+        leaf: bool,
+    ) -> Result<(), RunError> {
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            return Err(RunError::StateShape);
+        }
+        let mode = meta.mode() & 0o7777;
+        // SAFETY: `geteuid` is a pure getter with no arguments or preconditions.
+        let euid = unsafe { libc::geteuid() };
+        let sticky_temp = matches!(path.to_str(), Some("/tmp" | "/var/tmp"))
+            && meta.uid() == 0
+            && mode & libc::S_ISVTX != 0;
+        if !sticky_temp && meta.uid() != 0 && meta.uid() != euid {
+            return Err(RunError::StateOwner);
+        }
+        if !sticky_temp && mode & 0o022 != 0 {
+            return Err(RunError::StateMode);
+        }
+        if private || leaf {
+            if meta.uid() != euid {
+                return Err(RunError::StateOwner);
+            }
+            if mode & 0o777 != 0o700 {
+                return Err(RunError::StateMode);
+            }
+        }
+        Ok(())
+    }
+
+    /// Durable, directory-fd-relative store under the verified state root.
+    ///
+    /// File names are fixed ASCII tokens chosen by this module. Every open uses
+    /// `O_NOFOLLOW`; every write is a bounded, fsynced temp file renamed over
+    /// the target and followed by a directory fsync. The real attach session
+    /// wraps this store in its own durable-adapter interface.
+    struct DurableStore {
+        dir: File,
+    }
+
+    impl DurableStore {
+        fn open(root: &StateRoot) -> Result<Self, RunError> {
+            let dir = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&root.path)
+                .map_err(|_| RunError::StateIo)?;
+            let meta = dir.metadata().map_err(|_| RunError::StateIo)?;
+            verify_dir(&root.path, &meta, true, true)?;
+            Ok(Self { dir })
+        }
+
+        /// An independently owned descriptor for the same verified directory.
+        fn fork(&self) -> Result<Self, RunError> {
+            let dir = self.dir.try_clone().map_err(|_| RunError::StateIo)?;
+            Ok(Self { dir })
+        }
+
+        fn write_atomic(&self, name: &str, bytes: &[u8]) -> Result<(), RunError> {
+            let name = checked_name(name)?;
+            let temp = temp_name(name);
+            let temp_c = c_name(&temp)?;
+            let name_c = c_name(name)?;
+            let dir_fd = self.dir.as_raw_fd();
+            // SAFETY: `openat` is called with a live directory descriptor, a
+            // validated NUL-terminated single-component name, and an explicit
+            // mode. O_NOFOLLOW keeps a pre-created symlink out of the open.
+            let fd = unsafe {
+                libc::openat(
+                    dir_fd,
+                    temp_c.as_ptr(),
+                    libc::O_WRONLY
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC,
+                    0o600,
+                )
+            };
+            if fd < 0 {
+                return Err(RunError::DurableIo);
+            }
+            // SAFETY: `fd` was returned by `openat` above and is owned here.
+            let mut file = unsafe { File::from_raw_fd(fd) };
+            if file.write_all(bytes).is_err() || file.sync_all().is_err() {
+                // SAFETY: unlinking the validated temp name in this directory
+                // cannot follow a component outside it.
+                let _ = unsafe { libc::unlinkat(dir_fd, temp_c.as_ptr(), 0) };
+                return Err(RunError::DurableIo);
+            }
+            drop(file);
+            // SAFETY: both names are validated single components and the
+            // directory descriptor is live. `renameat` atomically replaces the
+            // target within this directory.
+            if unsafe { libc::renameat(dir_fd, temp_c.as_ptr(), dir_fd, name_c.as_ptr()) } != 0 {
+                let _ = unsafe { libc::unlinkat(dir_fd, temp_c.as_ptr(), 0) };
+                return Err(RunError::DurableIo);
+            }
+            // SAFETY: fsync on the live directory descriptor persists the
+            // rename itself; failure means the record is not durably committed.
+            if unsafe { libc::fsync(dir_fd) } != 0 {
+                return Err(RunError::DurableIo);
+            }
+            Ok(())
+        }
+
+        #[allow(
+            dead_code,
+            reason = "durable-attachment adapters read committed records through this bounded reader"
+        )]
+        fn read_bounded(&self, name: &str, max: usize) -> Result<Vec<u8>, RunError> {
+            self.read_if_present(name, max)?.ok_or(RunError::DurableIo)
+        }
+
+        /// Read a committed record, distinguishing "absent" from a refusal.
+        ///
+        /// `O_NOFOLLOW` and the fstat checks are identical to `read_bounded`;
+        /// an absent file is the only accepted `None`.
+        #[allow(
+            dead_code,
+            reason = "durable-attachment adapters compare an existing commit before writing"
+        )]
+        fn read_if_present(&self, name: &str, max: usize) -> Result<Option<Vec<u8>>, RunError> {
+            let name = checked_name(name)?;
+            let name_c = c_name(name)?;
+            let dir_fd = self.dir.as_raw_fd();
+            // SAFETY: validated single-component name, live directory fd.
+            let fd = unsafe {
+                libc::openat(
+                    dir_fd,
+                    name_c.as_ptr(),
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::NotFound {
+                    return Ok(None);
+                }
+                return Err(RunError::DurableIo);
+            }
+            // SAFETY: `fd` is owned by this function after a successful open.
+            let mut file = unsafe { File::from_raw_fd(fd) };
+            let meta = file.metadata().map_err(|_| RunError::DurableIo)?;
+            // SAFETY: `geteuid` is a pure getter.
+            let euid = unsafe { libc::geteuid() };
+            if !meta.is_file()
+                || meta.uid() != euid
+                || meta.mode() & 0o077 != 0
+                || meta.nlink() != 1
+                || meta.len() > max as u64
+            {
+                return Err(RunError::DurableShape);
+            }
+            let mut out = Vec::new();
+            file.read_to_end(&mut out)
+                .map_err(|_| RunError::DurableIo)?;
+            Ok(Some(out))
+        }
+
+        /// Idempotent durable commit.
+        ///
+        /// An absent record is written with the exact idempotency key and
+        /// payload. An existing record with byte-equal key and payload is the
+        /// same commit and succeeds; any other existing content is a conflict,
+        /// never an overwrite. The adapter surfaces only the attach module's
+        /// `Rejected`/`Unavailable` classes.
+        #[allow(
+            dead_code,
+            reason = "EdgeAttachIngest / CoreAttachCommit call this once the module is registered"
+        )]
+        fn commit_idempotent(
+            &self,
+            name: &str,
+            idempotency_key: [u8; 16],
+            payload: &[u8],
+        ) -> Result<(), RunError> {
+            let mut record = Vec::with_capacity(8 + 16 + 4 + payload.len());
+            record.extend_from_slice(b"BRV4ATT\0");
+            record.extend_from_slice(&idempotency_key);
+            record.extend_from_slice(
+                &u32::try_from(payload.len())
+                    .map_err(|_| RunError::DurableShape)?
+                    .to_be_bytes(),
+            );
+            record.extend_from_slice(payload);
+            if record.len() > MAX_DURABLE_RECORD {
+                return Err(RunError::DurableShape);
+            }
+            match self.read_if_present(name, MAX_DURABLE_RECORD)? {
+                None => self.write_atomic(name, &record),
+                Some(existing) if existing == record => Ok(()),
+                Some(_) => Err(RunError::DurableConflict),
+            }
+        }
+
+        fn write_attach_epoch(&self, epoch: u64) -> Result<(), RunError> {
+            self.write_atomic("attach-epoch", &epoch.to_be_bytes())
+        }
+
+        fn read_attach_epoch(&self) -> Result<Option<u64>, RunError> {
+            let Some(bytes) = self.read_if_present("attach-epoch", 8)? else {
+                return Ok(None);
+            };
+            let raw: [u8; 8] = bytes.try_into().map_err(|_| RunError::DurableShape)?;
+            Ok(Some(u64::from_be_bytes(raw)))
+        }
+
+        fn write_permit_position(&self, position: &PermitPosition) -> Result<(), RunError> {
+            let mut out = Vec::with_capacity(48);
+            out.extend_from_slice(&position.assignment_id);
+            out.extend_from_slice(&position.assignment_epoch.to_be_bytes());
+            out.extend_from_slice(&position.permit_id);
+            out.extend_from_slice(&position.permit_seq.to_be_bytes());
+            self.write_atomic("permit-position", &out)
+        }
+
+        fn read_permit_position(&self) -> Result<Option<PermitPosition>, RunError> {
+            let Some(bytes) = self.read_if_present("permit-position", 48)? else {
+                return Ok(None);
+            };
+            if bytes.len() != 48 {
+                return Err(RunError::DurableShape);
+            }
+            let assignment_id = bytes[0..16]
+                .try_into()
+                .map_err(|_| RunError::DurableShape)?;
+            let assignment_epoch = u64::from_be_bytes(
+                bytes[16..24]
+                    .try_into()
+                    .map_err(|_| RunError::DurableShape)?,
+            );
+            let permit_id = bytes[24..40]
+                .try_into()
+                .map_err(|_| RunError::DurableShape)?;
+            let permit_seq = u64::from_be_bytes(
+                bytes[40..48]
+                    .try_into()
+                    .map_err(|_| RunError::DurableShape)?,
+            );
+            Ok(Some(PermitPosition {
+                assignment_id,
+                assignment_epoch,
+                permit_id,
+                permit_seq,
+            }))
+        }
+    }
+
+    fn checked_name(name: &str) -> Result<&str, RunError> {
+        if name.is_empty()
+            || name.len() > 64
+            || name.starts_with('.')
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        {
+            return Err(RunError::DurableShape);
+        }
+        Ok(name)
+    }
+
+    fn temp_name(name: &str) -> String {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        format!(".{name}.{}.{nanos}.{counter}.tmp", std::process::id())
+    }
+
+    fn c_name(name: &str) -> Result<std::ffi::CString, RunError> {
+        std::ffi::CString::new(name.as_bytes()).map_err(|_| RunError::DurableShape)
+    }
+
+    /// One Dial path. Direct and WSS share one deadline and never fall back to
+    /// the other class.
+    fn dial_edge(
+        egress: &Egress,
+        client: &NamedEdgeClient,
+        now_us: u64,
+    ) -> Result<(VerifiedNamedInner, NextTransport), RunError> {
+        let deadline = Instant::now()
+            .checked_add(START_BUDGET)
+            .ok_or(RunError::Deadline)?;
+        let transport = match egress {
+            Egress::Direct { address, .. } => {
+                dial_direct(&SystemDialer, *address, deadline).map_err(RunError::Dial)?
+            }
+            Egress::Wss {
+                endpoint,
+                ping_interval,
+            } => {
+                let connector = OpenSslOuterTlsConnector::web_pki().map_err(RunError::OuterTls)?;
+                dial_wss(
+                    &SystemDialer,
+                    &SystemWsEndpointResolver,
+                    endpoint,
+                    &connector,
+                    *ping_interval,
+                    deadline,
+                )
+                .map_err(RunError::Dial)?
+            }
+        };
+        let class = transport.class();
+        let inner = client.connect(transport, now_us).map_err(RunError::Named)?;
+        Ok((inner, class))
+    }
+
+    /// One Core listener accept path, exactly one configured listener.
+    fn accept_core(
+        plan: &super::super::plan::CorePlan<'_>,
+        acceptor: &NamedCoreAcceptor,
+        now_us: u64,
+    ) -> Result<(VerifiedNamedInner, NextTransport), RunError> {
+        let ingress = plan
+            .ingress()
+            .first()
+            .ok_or(RunError::MultiListenerUnsupported)?;
+        let bind = ingress.bind();
+        let listener = TcpListener::bind(bind).map_err(|_| RunError::Bind)?;
+        listener.set_nonblocking(true).map_err(|_| RunError::Bind)?;
+        let deadline = Instant::now()
+            .checked_add(ACCEPT_BUDGET)
+            .ok_or(RunError::Deadline)?;
+        let tcp = accept_bounded(&listener, deadline)?;
+        let (class, transport) = match ingress {
+            CoreIngress::Direct { ingress, .. } => (
+                NextTransport::Direct,
+                ingress.accept(tcp, deadline).map_err(RunError::Dial)?,
+            ),
+            CoreIngress::Wss { ingress, tls, .. } => {
+                let acceptor = OpenSslOuterTlsAcceptor::from_pem(
+                    tls.certificate_chain().as_bytes(),
+                    tls.private_key().as_bytes(),
+                )
+                .map_err(RunError::OuterTls)?;
+                (
+                    NextTransport::Wss,
+                    ingress
+                        .clone()
+                        .accept(tcp, &acceptor, deadline)
+                        .map_err(RunError::Dial)?,
+                )
+            }
+        };
+        let inner = acceptor
+            .accept(transport, now_us)
+            .map_err(RunError::Named)?;
+        Ok((inner, class))
+    }
+
+    fn accept_bounded(listener: &TcpListener, deadline: Instant) -> Result<TcpStream, RunError> {
+        loop {
+            match listener.accept() {
+                Ok((tcp, _peer)) => {
+                    tcp.set_nonblocking(false).map_err(|_| RunError::Bind)?;
+                    return Ok(tcp);
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        return Err(RunError::AcceptTimeout);
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => return Err(RunError::Bind),
+            }
+        }
+    }
+
+    /// Edge `HELLO` is built from the verified Core target and the same local
+    /// configuration used for the TLS client.
+    fn edge_hello(
+        inner: VerifiedNamedInner,
+        config: &Config,
+        provisioned: &super::super::material::ProvisionedEdge,
+    ) -> Result<(VerifiedHelloExchange, VerifiedCoreHopKey), RunError> {
+        let core_hop = inner
+            .verified_core_hop()
+            .cloned()
+            .ok_or(RunError::NamedCoreHop)?;
+        let net = config.trust.network.octets();
+        let expected_core = provisioned.expected_core();
+        let core_node = core_node_id(expected_core.core_id())?;
+        let core_generation = expected_core.identity_generation();
+        let limits = local_limits(EDGE_CLASSES)?;
+        let hello = Hello::new(HelloFields {
+            version_min: HELLO_VERSION,
+            version_max: HELLO_VERSION,
+            net_id: net,
+            target_core: TargetCore::new(core_node, core_generation)
+                .map_err(|_| RunError::HelloProfile)?,
+            mode: Mode::Device,
+            capabilities: 0,
+            limits,
+            classes: EDGE_CLASSES,
+            conn_epoch: nonzero_epoch()?,
+        })
+        .map_err(|_| RunError::HelloProfile)?;
+        let policy = HelloPolicy::new(
+            EndpointRole::Edge,
+            NetworkId::from_local(net).ok_or(RunError::HelloProfile)?,
+            CoreTarget::from_local(core_node, core_generation).ok_or(RunError::HelloProfile)?,
+            0,
+            limits,
+        );
+        let bounds = HelloExchangeBounds::from_budget(HELLO_BUDGET, HELLO_PER_OPERATION)
+            .map_err(RunError::Hello)?;
+        let exchange = VerifiedHelloExchange::edge_initiate(inner, hello, policy, limits, bounds)
+            .map_err(RunError::Hello)?;
+        Ok((exchange, core_hop))
+    }
+
+    /// Core `HELLO` validation and caller-owned `HELLO_ACK`.
+    ///
+    /// The ACK grants only a subset of the validated `HELLO` class set, echoes
+    /// the exact epoch, and never mirrors a lane the caller did not request.
+    fn core_hello(
+        inner: VerifiedNamedInner,
+        config: &Config,
+        _core: &CoreBody,
+        provisioned: &super::super::material::ProvisionedCore,
+        now_us: u64,
+    ) -> Result<VerifiedHelloExchange, RunError> {
+        let net = config.trust.network.octets();
+        let own_core = provisioned.own_core();
+        let core_node = core_node_id(own_core.core_id())?;
+        let core_generation = own_core.identity_generation();
+        let local = local_limits(EDGE_CLASSES | CORE_CLASSES)?;
+        let policy = HelloPolicy::new(
+            EndpointRole::Core,
+            NetworkId::from_local(net).ok_or(RunError::HelloProfile)?,
+            CoreTarget::from_local(core_node, core_generation).ok_or(RunError::HelloProfile)?,
+            0,
+            local,
+        );
+        let bounds = HelloExchangeBounds::from_budget(HELLO_BUDGET, HELLO_PER_OPERATION)
+            .map_err(RunError::Hello)?;
+        VerifiedHelloExchange::core_accept(inner, policy, local, bounds, |hello, _peer| {
+            let granted = hello.classes() & EDGE_CLASSES;
+            if granted == 0 {
+                return Err(boreas_tunnel::next_hello_exchange::HelloExchangeError::AckBuild);
+            }
+            let limits = limits_for(granted)
+                .map_err(|_| boreas_tunnel::next_hello_exchange::HelloExchangeError::AckBuild)?;
+            HelloAck::new(HelloAckFields {
+                version: HELLO_VERSION,
+                net_id: net,
+                transport_id: csprng::random_array::<16>().map_err(|_| {
+                    boreas_tunnel::next_hello_exchange::HelloExchangeError::AckBuild
+                })?,
+                limits,
+                granted_classes: granted,
+                conn_epoch: hello.conn_epoch(),
+                server_time: now_us,
+            })
+            .map_err(|_| boreas_tunnel::next_hello_exchange::HelloExchangeError::AckBuild)
+        })
+        .map_err(RunError::Hello)
+    }
+
+    fn core_node_id(core_id: u8) -> Result<u16, RunError> {
+        boreas_pki::node_id(core_id, 1, PkiNodeRole::Core).map_err(|_| RunError::HelloProfile)
+    }
+
+    fn nonzero_epoch() -> Result<u64, RunError> {
+        let bytes = csprng::random_array::<8>().map_err(|_| RunError::Entropy)?;
+        Ok(u64::from_be_bytes(bytes) | 1)
+    }
+
+    fn local_limits(classes: u16) -> Result<Limits, RunError> {
+        limits_for(classes)
+    }
+
+    /// One canonical lane array: every enabled class gets the same reviewed
+    /// ceiling, every other lane is exactly zero. The lane mask therefore equals
+    /// the class bitmap by construction.
+    fn limits_for(classes: u16) -> Result<Limits, RunError> {
+        let lanes: [u32; 8] = std::array::from_fn(|index| {
+            if classes & (1u16 << index) != 0 {
+                HELLO_LANE_CEILING
+            } else {
+                0
+            }
+        });
+        Limits::new(
+            HELLO_CONN_WINDOW,
+            HELLO_STREAM_WINDOW,
+            DEFAULT_STREAMS_PER_SESSION,
+            HELLO_MAX_FRAME,
+            LaneCeilings::from_array(lanes),
+        )
+        .map_err(|_| RunError::HelloProfile)
+    }
+
+    /// A verified handoff result. The constructor requires the attach module's
+    /// private `AttachCommitted` ordering marker, so no caller can reach TUN or
+    /// routing without a real, durably committed attachment.
+    struct AttachedSession {
+        permit: VerifiedStaticUsePermit,
+        grant: VerifiedAttachmentGrant,
+        transport: &'static str,
+        _committed: AttachCommitted,
+        _session: LiveAttach,
+        _network: Option<LinuxNetGuard>,
+    }
+
+    enum LiveAttach {
+        Edge(EdgeAttachSession),
+        Core(CoreAttachSession),
+    }
+
+    impl AttachedSession {
+        fn new(
+            permit: VerifiedStaticUsePermit,
+            grant: VerifiedAttachmentGrant,
+            transport: NextTransport,
+            committed: AttachCommitted,
+            session: LiveAttach,
+        ) -> Self {
+            Self {
+                permit,
+                grant,
+                transport: transport_name(transport),
+                _committed: committed,
+                _session: session,
+                _network: None,
+            }
+        }
+
+        fn install_network(&mut self, guard: LinuxNetGuard) {
+            self._network = Some(guard);
+        }
+
+        fn report(&self, config: &Config, applied: Applied) -> String {
+            let role = match config.role {
+                Role::Core => "core",
+                Role::Edge => "edge",
+            };
+            format!(
+                concat!(
+                    "{{\"schema\":\"boreas-runtime-v4\",\"version\":4,",
+                    "\"role\":\"{}\",\"network\":\"{}\",\"instance\":\"{}\",",
+                    "\"transport\":\"{}\",\"named_tls\":\"verified\",",
+                    "\"hello\":\"verified\",\"attach\":\"committed\",",
+                    "\"tun\":\"{}\",\"routes\":{}}}"
+                ),
+                role,
+                config.trust.network.to_hex(),
+                config.instance,
+                self.transport,
+                applied.state,
+                applied.routes,
+            )
+        }
+    }
+
+    fn transport_name(transport: NextTransport) -> &'static str {
+        match transport {
+            NextTransport::Direct => "direct",
+            NextTransport::Wss => "wss",
+        }
+    }
+
+    /// Real named-Edge ATTACH handoff.
+    ///
+    /// The request, admission guard and every input are derived only from the
+    /// verified initial access, the freshly verified Core operational token and
+    /// the same session's exporter binding. Ingest happens before the guard
+    /// installs state; TUN is not reachable until `Attached`.
+    #[allow(clippy::too_many_arguments)]
+    fn attach_edge(
+        exchange: VerifiedHelloExchange,
+        core_hop: VerifiedCoreHopKey,
+        config: &Config,
+        edge: &EdgeBody,
+        provisioned: &super::super::material::ProvisionedEdge,
+        class: NextTransport,
+        keepalive: WsKeepaliveInterval,
+        store: &DurableStore,
+        now_us: u64,
+    ) -> Result<AttachedSession, RunError> {
+        let initial_access = provisioned.initial_access().clone();
+        if initial_access.net_id() != config.trust.network.octets() {
+            return Err(RunError::AttachMaterial);
+        }
+        let assignment = provisioned
+            .static_assignment()
+            .cloned()
+            .ok_or(RunError::AttachMaterial)?;
+        let Some(configured_address) = edge.address else {
+            return Err(RunError::DynamicEdgeUnsupported);
+        };
+        if assignment.address().octets() != configured_address.octets() {
+            return Err(RunError::AttachMaterial);
+        }
+        let core = provisioned
+            .verify_core_operational(&core_hop, now_us)
+            .map_err(RunError::Material)?;
+
+        let device_class = Class::Device {
+            node_id: NonZeroU16::new(initial_access.device_id()).ok_or(RunError::AdmissionInput)?,
+            generation: NonZeroU64::new(initial_access.identity_generation())
+                .ok_or(RunError::AdmissionInput)?,
+        };
+        let auth_epoch =
+            AuthEpoch::from_raw(initial_access.auth_epoch()).ok_or(RunError::AdmissionInput)?;
+        let granted = CapabilitySet::from_bits(u32::from(initial_access.capabilities().bits()))
+            .map_err(RunError::Admission)?;
+        let channel = VerifiedChannel::from_verified_access(
+            device_class,
+            auth_epoch,
+            granted,
+            admission_expiry(&initial_access, now_us)?,
+        )
+        .map_err(RunError::Admission)?;
+        let admission = AdmissionGuard::new(channel);
+
+        let target_node = core_node_id(provisioned.expected_core().core_id())?;
+        let local_target =
+            LocalCoreTarget::from_verified(target_node).ok_or(RunError::AdmissionInput)?;
+        let previous_attach_epoch = store.read_attach_epoch()?;
+        let previous_permit = store.read_permit_position()?;
+        let requested_attach_epoch = next_attach_epoch(previous_attach_epoch)?;
+        let requested_expires = requested_expiry(&initial_access, now_us)?;
+        let client_nonce = random32()?;
+        let request = AttachRequest::from_initial_access(
+            &initial_access,
+            target_node,
+            requested_attach_epoch,
+            client_nonce,
+            requested_expires,
+        )
+        .map_err(RunError::Attach)?;
+        let input = EdgeAttachInput {
+            initial_access,
+            core,
+            assignment,
+            admission,
+            local_target,
+            previous_attach_epoch,
+            previous_permit,
+        };
+
+        let started = Instant::now();
+        let mut session = boreas_tunnel::next_attach_session::attach_edge(
+            exchange,
+            keepalive,
+            input,
+            request,
+            nonzero_epoch()?,
+            random16()?,
+            now_us,
+            MonoTime::from_millis(0),
+            Box::new(store.fork()?),
+        )
+        .map_err(RunError::Attach)?;
+        let attached = drive_edge(&mut session, now_us, started)?;
+        Ok(AttachedSession::new(
+            attached.permit,
+            attached.grant,
+            class,
+            attached.committed,
+            LiveAttach::Edge(session),
+        ))
+    }
+
+    /// Real named-Core ATTACH handoff for exactly one named static Edge.
+    #[allow(clippy::too_many_arguments)]
+    fn attach_core(
+        exchange: VerifiedHelloExchange,
+        config: &Config,
+        _core: &CoreBody,
+        provisioned: &super::super::material::ProvisionedCore,
+        class: NextTransport,
+        keepalive: WsKeepaliveInterval,
+        store: &DurableStore,
+        now_us: u64,
+    ) -> Result<AttachedSession, RunError> {
+        let initial_access = provisioned.initial_access().clone();
+        let assignment = provisioned.static_assignment().clone();
+        let core = provisioned.operational_grant().verified().clone();
+        let binding = ChannelBinding::from_exporter(exchange.channel_binding());
+        let attachment_signer = provisioned
+            .attachment_signer(binding)
+            .map_err(RunError::Material)?;
+        let permit_signer = provisioned
+            .static_permit_signer()
+            .map_err(RunError::Material)?;
+        let ledger =
+            StaticPermitLedger::new(config.trust.network.octets()).map_err(RunError::Ledger)?;
+        let target_node = core_node_id(provisioned.own_core().core_id())?;
+        let local_target =
+            LocalCoreTarget::from_verified(target_node).ok_or(RunError::AdmissionInput)?;
+        let previous_attach_epoch = store.read_attach_epoch()?;
+        let previous_permit = store.read_permit_position()?;
+        let input = CoreAttachInput {
+            initial_access,
+            assignment,
+            core,
+            attachment_signer,
+            permit_signer,
+            ledger,
+            local_target,
+            previous_attach_epoch,
+            previous_permit,
+        };
+
+        let started = Instant::now();
+        let mut session = boreas_tunnel::next_attach_session::attach_core(
+            exchange,
+            keepalive,
+            input,
+            Box::new(store.fork()?),
+            now_us,
+        )
+        .map_err(RunError::Attach)?;
+        let attached = drive_core(&mut session, now_us, started)?;
+        Ok(AttachedSession::new(
+            attached.permit,
+            attached.grant,
+            class,
+            attached.committed,
+            LiveAttach::Core(session),
+        ))
+    }
+
+    fn drive_edge(
+        session: &mut EdgeAttachSession,
+        base_now_us: u64,
+        started: Instant,
+    ) -> Result<EdgeAttached, RunError> {
+        let deadline = started
+            .checked_add(ATTACH_DRIVE_BUDGET)
+            .ok_or(RunError::Deadline)?;
+        loop {
+            let now_us = trusted_now_us().unwrap_or(base_now_us);
+            let mono = MonoTime::from_millis(elapsed_millis(started));
+            match session.poll(now_us, mono) {
+                Ok(EdgeAttachEvent::Attached(attached)) => return Ok(attached),
+                Ok(EdgeAttachEvent::Idle) => sleep_attach_wake(session.next_wake(Instant::now())),
+                Ok(_) => {}
+                Err(error) => return Err(RunError::Attach(error)),
+            }
+            if Instant::now() >= deadline {
+                return Err(RunError::AttachTimeout);
+            }
+        }
+    }
+
+    fn drive_core(
+        session: &mut CoreAttachSession,
+        base_now_us: u64,
+        started: Instant,
+    ) -> Result<CoreAttached, RunError> {
+        let deadline = started
+            .checked_add(ATTACH_DRIVE_BUDGET)
+            .ok_or(RunError::Deadline)?;
+        loop {
+            let now_us = trusted_now_us().unwrap_or(base_now_us);
+            match session.poll(now_us) {
+                Ok(CoreAttachEvent::Committed(attached)) => return Ok(attached),
+                Ok(CoreAttachEvent::Idle) => sleep_attach_wake(session.next_wake(Instant::now())),
+                Ok(_) => {}
+                Err(error) => return Err(RunError::Attach(error)),
+            }
+            if Instant::now() >= deadline {
+                return Err(RunError::AttachTimeout);
+            }
+        }
+    }
+
+    fn sleep_attach_wake(wake: Option<Instant>) {
+        let wait = wake.map_or(ATTACH_IDLE_CAP, |wake| {
+            wake.saturating_duration_since(Instant::now())
+                .min(ATTACH_IDLE_CAP)
+        });
+        std::thread::sleep(wait.max(Duration::from_millis(1)));
+    }
+
+    fn elapsed_millis(started: Instant) -> u64 {
+        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn admission_expiry(
+        initial_access: &VerifiedInitialAccess,
+        now_us: u64,
+    ) -> Result<MonoTime, RunError> {
+        let (_, expires) = initial_access.validity();
+        if expires <= now_us {
+            return Err(RunError::AttachExpiry);
+        }
+        let millis = (expires - now_us) / 1_000;
+        if millis == 0 {
+            return Err(RunError::AttachExpiry);
+        }
+        Ok(MonoTime::from_millis(millis))
+    }
+
+    fn requested_expiry(
+        initial_access: &VerifiedInitialAccess,
+        now_us: u64,
+    ) -> Result<u64, RunError> {
+        let requested = now_us
+            .checked_add(ATTACH_TTL_US)
+            .ok_or(RunError::AttachExpiry)?;
+        let expires = requested.min(initial_access.validity().1);
+        if expires <= now_us {
+            return Err(RunError::AttachExpiry);
+        }
+        Ok(expires)
+    }
+
+    fn next_attach_epoch(previous: Option<u64>) -> Result<u64, RunError> {
+        match previous {
+            None => Ok(1),
+            Some(previous) => previous.checked_add(1).ok_or(RunError::AttachExpiry),
+        }
+    }
+
+    fn random16() -> Result<[u8; 16], RunError> {
+        let mut bytes = csprng::random_array::<16>().map_err(|_| RunError::Entropy)?;
+        if bytes == [0; 16] {
+            bytes[0] = 1;
+        }
+        Ok(bytes)
+    }
+
+    fn random32() -> Result<[u8; 32], RunError> {
+        let mut bytes = csprng::random_array::<32>().map_err(|_| RunError::Entropy)?;
+        if bytes == [0; 32] {
+            bytes[0] = 1;
+        }
+        Ok(bytes)
+    }
+
+    /// The Edge persists both exact signed objects before installing admission
+    /// state. The idempotency key is the verified attachment id.
+    impl EdgeAttachIngest for DurableStore {
+        fn ingest(
+            &mut self,
+            request: EdgeAttachIngestRequest<'_>,
+        ) -> Result<(), AttachCommitError> {
+            let payload = encode_attachment(
+                request.signed_grant,
+                request.signed_permit,
+                request.assignment,
+                request.verified_permit.attach_epoch(),
+                request.verified_permit.validity().1,
+                request.now_us,
+                None,
+            )?;
+            self.commit_idempotent(
+                "edge-attachment",
+                request.verified_grant.attachment_id(),
+                &payload,
+            )
+            .map_err(map_commit)?;
+            self.write_attach_epoch(request.verified_permit.attach_epoch())
+                .map_err(map_commit)?;
+            self.write_permit_position(&request.verified_permit.position())
+                .map_err(map_commit)?;
+            Ok(())
+        }
+    }
+
+    /// The Core commits both exact signed objects after both signatures verify
+    /// and the staged ledger acquired the permit, before any response is queued.
+    impl CoreAttachCommit for DurableStore {
+        fn commit(
+            &mut self,
+            request: CoreAttachCommitRequest<'_>,
+        ) -> Result<(), AttachCommitError> {
+            let payload = encode_attachment(
+                request.signed_grant,
+                request.signed_permit,
+                request.assignment,
+                request.attachment_expires_us,
+                request.permit_expires_us,
+                request.now_us,
+                Some(request.request_id),
+            )?;
+            self.commit_idempotent("core-attachment", request.idempotency_key, &payload)
+                .map_err(map_commit)?;
+            self.write_attach_epoch(request.verified_permit.attach_epoch())
+                .map_err(map_commit)?;
+            self.write_permit_position(&request.verified_permit.position())
+                .map_err(map_commit)?;
+            Ok(())
+        }
+    }
+
+    fn map_commit(error: RunError) -> AttachCommitError {
+        match error {
+            RunError::DurableConflict | RunError::DurableShape => AttachCommitError::Rejected,
+            _ => AttachCommitError::Unavailable,
+        }
+    }
+
+    /// Exact durable payload: both signed objects byte-for-byte plus the
+    /// verified assignment facts and the caller's expiry/request context.
+    fn encode_attachment(
+        grant: &SignedAttachmentGrant,
+        permit: &SignedStaticUsePermit,
+        assignment: &VerifiedStaticAssignment,
+        attachment_expires_us: u64,
+        permit_expires_us: u64,
+        now_us: u64,
+        request_id: Option<u64>,
+    ) -> Result<Vec<u8>, AttachCommitError> {
+        let mut out = Vec::with_capacity(16 * 1024);
+        out.extend_from_slice(b"BOREAS-V4-DURABLE-ATTACH\0");
+        if let Some(request_id) = request_id {
+            out.extend_from_slice(&request_id.to_be_bytes());
+        }
+        push_blob(&mut out, grant.tbs())?;
+        push_blob(&mut out, grant.ed25519_signature())?;
+        push_blob(&mut out, grant.mldsa65_signature())?;
+        push_blob(&mut out, permit.tbs())?;
+        push_blob(&mut out, permit.ed25519_signature())?;
+        push_blob(&mut out, permit.mldsa65_signature())?;
+        out.extend_from_slice(&assignment.net_id());
+        out.extend_from_slice(&assignment.assignment_id());
+        out.extend_from_slice(&assignment.address().octets());
+        out.extend_from_slice(&assignment.assignment_epoch().to_be_bytes());
+        out.extend_from_slice(&assignment.subject_hash());
+        let (not_before, expires) = assignment.validity();
+        out.extend_from_slice(&not_before.to_be_bytes());
+        out.extend_from_slice(&expires.to_be_bytes());
+        out.extend_from_slice(&attachment_expires_us.to_be_bytes());
+        out.extend_from_slice(&permit_expires_us.to_be_bytes());
+        out.extend_from_slice(&now_us.to_be_bytes());
+        Ok(out)
+    }
+
+    fn push_blob(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), AttachCommitError> {
+        let length = u32::try_from(bytes.len()).map_err(|_| AttachCommitError::Rejected)?;
+        out.extend_from_slice(&length.to_be_bytes());
+        out.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    /// TUN/routing is reached only with an `AttachedSession`, i.e. only after
+    /// the real attach session returned a durable commit proof and a verified
+    /// static permit.
+    fn apply_after_attach(
+        attached: &mut AttachedSession,
+        config: &Config,
+        now_us: u64,
+        store: &DurableStore,
+    ) -> Result<Applied, RunError> {
+        validate_permit(&attached.permit, config, now_us)?;
+        if config.role == Role::Edge {
+            store.write_atomic("runtime-permit", &permit_record(&attached.permit))?;
+        }
+        install_tun_and_routes(attached, config, now_us)
+    }
+
+    fn validate_permit(
+        permit: &VerifiedStaticUsePermit,
+        config: &Config,
+        now_us: u64,
+    ) -> Result<(), RunError> {
+        let (not_before, expires) = permit.validity();
+        if permit.net_id() != config.trust.network.octets()
+            || now_us < not_before
+            || now_us >= expires
+            || permit.session_id().iter().all(|byte| *byte == 0)
+            || permit.attach_epoch() == 0
+            || permit.permit_seq() == 0
+        {
+            return Err(RunError::Permit);
+        }
+        match (&config.body, config.role) {
+            (Body::Edge(edge), Role::Edge) => {
+                let Some(address) = edge.address else {
+                    return Err(RunError::DynamicEdgeUnsupported);
+                };
+                if permit.address() != address.octets() {
+                    return Err(RunError::Permit);
+                }
+            }
+            (Body::Core(_), Role::Core) => {}
+            _ => return Err(RunError::RoleMismatch),
+        }
+        Ok(())
+    }
+
+    fn permit_record(permit: &VerifiedStaticUsePermit) -> Vec<u8> {
+        let mut out = Vec::with_capacity(100);
+        out.extend_from_slice(&permit.net_id());
+        out.extend_from_slice(&permit.address());
+        out.extend_from_slice(&permit.assignment_id());
+        out.extend_from_slice(&permit.permit_id());
+        out.extend_from_slice(&permit.permit_seq().to_be_bytes());
+        out.extend_from_slice(&permit.attach_epoch().to_be_bytes());
+        out.extend_from_slice(&permit.session_id());
+        let (not_before, expires) = permit.validity();
+        out.extend_from_slice(&not_before.to_be_bytes());
+        out.extend_from_slice(&expires.to_be_bytes());
+        out
+    }
+
+    #[allow(
+        dead_code,
+        reason = "constructed by the narrow TUN/route helper once it lands"
+    )]
+    struct Applied {
+        state: &'static str,
+        routes: usize,
+    }
+
+    /// Real TUN/route application is the narrow helper owned by the route
+    /// transaction slice. This seam refuses rather than partially applying a
+    /// route, masking a conflict, or claiming a device that was not installed.
+    fn install_tun_and_routes(
+        attached: &mut AttachedSession,
+        config: &Config,
+        now_us: u64,
+    ) -> Result<Applied, RunError> {
+        if config.role == Role::Core {
+            return Ok(Applied {
+                state: "not-applicable",
+                routes: 0,
+            });
+        }
+        // Local routing intent needs independently verified RouteGrant and
+        // RouteOwnership objects; the static assignment/permit does not carry
+        // them. Refuse rather than silently installing only part of the intent.
+        if !config.routing.accept.is_empty()
+            || !config.routing.advertise.is_empty()
+            || config.routing.accept_overlay
+        {
+            return Err(RunError::RouteAuthorityUnavailable);
+        }
+        let plan = RoutePlan {
+            additions: Vec::new(),
+            removals: Vec::new(),
+            unchanged: Vec::new(),
+            rejected: Vec::new(),
+            rollback: Vec::new(),
+            boundaries: PlanBoundaries::after_plan(),
+        };
+        let tun = LinuxTunSettings::create(None, MAX_LINUX_TUN_MTU);
+        let guard = apply_static_network(
+            &attached.permit,
+            &attached.grant,
+            &config.routing,
+            &plan,
+            tun,
+            now_us,
+        )
+        .map_err(RunError::LinuxNet)?;
+        let routes = guard.installed_routes();
+        attached.install_network(guard);
+        Ok(Applied {
+            state: "applied",
+            routes,
+        })
+    }
+
+    #[derive(Debug)]
+    enum RunError {
+        Load(LoadError),
+        Time,
+        RoleMismatch,
+        DynamicEdgeUnsupported,
+        EnrollmentUnsupported,
+        MultiListenerUnsupported,
+        Material(super::super::material::MaterialError),
+        Plan(PlanError),
+        StateRoot,
+        StateShape,
+        StateOwner,
+        StateMode,
+        StateIo,
+        DurableShape,
+        DurableIo,
+        DurableConflict,
+        Entropy,
+        Bind,
+        AcceptTimeout,
+        Deadline,
+        Dial(boreas_tunnel::next_transport::NextTransportError),
+        OuterTls(boreas_tunnel::TunnelError),
+        Named(boreas_tunnel::next_inner_named::NamedInnerError),
+        NamedCoreHop,
+        HelloProfile,
+        Hello(boreas_tunnel::next_hello_exchange::HelloExchangeError),
+        AttachMaterial,
+        AdmissionInput,
+        Admission(boreas_tunnel::next_admission::AdmissionError),
+        Ledger(boreas_pki::next_static::Error),
+        Attach(AttachError),
+        AttachExpiry,
+        AttachTimeout,
+        Permit,
+        LinuxNet(super::super::linux_net::LinuxNetFailure),
+        RouteAuthorityUnavailable,
+    }
+
+    impl RunError {
+        fn code(&self) -> &'static str {
+            match self {
+                Self::Load(_) => "E_RUNTIME_CONFIG",
+                Self::Time => "E_RUNTIME_TIME",
+                Self::RoleMismatch => "E_RUNTIME_ROLE_BODY_MISMATCH",
+                Self::DynamicEdgeUnsupported => "E_RUNTIME_DYNAMIC_UNSUPPORTED",
+                Self::EnrollmentUnsupported => "E_RUNTIME_ENROLLMENT_UNSUPPORTED",
+                Self::MultiListenerUnsupported => "E_RUNTIME_MULTI_LISTENER_UNSUPPORTED",
+                Self::Material(_) => "E_RUNTIME_MATERIAL",
+                Self::Plan(_) => "E_RUNTIME_PLAN",
+                Self::StateRoot => "E_RUNTIME_STATE_ROOT",
+                Self::StateShape => "E_RUNTIME_STATE_SHAPE",
+                Self::StateOwner => "E_RUNTIME_STATE_OWNER",
+                Self::StateMode => "E_RUNTIME_STATE_MODE",
+                Self::StateIo => "E_RUNTIME_STATE_IO",
+                Self::DurableShape => "E_RUNTIME_DURABLE_SHAPE",
+                Self::DurableIo => "E_RUNTIME_DURABLE_IO",
+                Self::DurableConflict => "E_RUNTIME_DURABLE_CONFLICT",
+                Self::Entropy => "E_RUNTIME_ENTROPY",
+                Self::Bind => "E_RUNTIME_BIND",
+                Self::AcceptTimeout => "E_RUNTIME_ACCEPT_TIMEOUT",
+                Self::Deadline => "E_RUNTIME_DEADLINE",
+                Self::Dial(_) => "E_RUNTIME_TRANSPORT",
+                Self::OuterTls(_) => "E_RUNTIME_OUTER_TLS",
+                Self::Named(_) => "E_RUNTIME_NAMED_INNER",
+                Self::NamedCoreHop => "E_RUNTIME_NAMED_CORE_HOP",
+                Self::HelloProfile => "E_RUNTIME_HELLO_PROFILE",
+                Self::Hello(_) => "E_RUNTIME_HELLO",
+                Self::AttachMaterial => "E_RUNTIME_ATTACH_MATERIAL",
+                Self::AdmissionInput => "E_RUNTIME_ADMISSION_INPUT",
+                Self::Admission(_) => "E_RUNTIME_ADMISSION",
+                Self::Ledger(_) => "E_RUNTIME_LEDGER",
+                Self::Attach(_) => "E_RUNTIME_ATTACH",
+                Self::AttachExpiry => "E_RUNTIME_ATTACH_EXPIRY",
+                Self::AttachTimeout => "E_RUNTIME_ATTACH_TIMEOUT",
+                Self::Permit => "E_RUNTIME_PERMIT",
+                Self::LinuxNet(_) => "E_RUNTIME_LINUX_NET",
+                Self::RouteAuthorityUnavailable => "E_RUNTIME_ROUTE_AUTHORITY",
+            }
+        }
+
+        fn render(&self) -> String {
+            format!("{}: {}", self.code(), self)
+        }
+    }
+
+    impl fmt::Display for RunError {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Self::Load(error) => fmt::Display::fmt(error, formatter),
+                Self::Material(error) => fmt::Display::fmt(error, formatter),
+                Self::Plan(error) => fmt::Display::fmt(error, formatter),
+                Self::Dial(error) => fmt::Display::fmt(error, formatter),
+                Self::OuterTls(error) => fmt::Display::fmt(error, formatter),
+                Self::Named(error) => fmt::Display::fmt(error, formatter),
+                Self::Hello(error) => fmt::Display::fmt(error, formatter),
+                Self::Admission(error) => fmt::Display::fmt(error, formatter),
+                Self::Ledger(error) => fmt::Display::fmt(error, formatter),
+                Self::Attach(error) => fmt::Display::fmt(error, formatter),
+                Self::LinuxNet(error) => fmt::Display::fmt(error, formatter),
+                Self::Time => formatter.write_str("trusted wall clock is unavailable"),
+                Self::RoleMismatch => formatter.write_str("configuration role and body disagree"),
+                Self::DynamicEdgeUnsupported => {
+                    formatter.write_str("dynamic Edge address allocation is not implemented")
+                }
+                Self::EnrollmentUnsupported => {
+                    formatter.write_str("enrollment is outside this native startup milestone")
+                }
+                Self::MultiListenerUnsupported => {
+                    formatter.write_str("exactly one Core listener is supported in this milestone")
+                }
+                Self::StateRoot => formatter.write_str("state root is not the derived path"),
+                Self::StateShape => formatter.write_str("state path is not a real directory"),
+                Self::StateOwner => {
+                    formatter.write_str("state directory owner is not this process")
+                }
+                Self::StateMode => {
+                    formatter.write_str("state directory permissions are not 0700 / too open")
+                }
+                Self::StateIo => formatter.write_str("state directory could not be opened"),
+                Self::DurableShape => {
+                    formatter.write_str("durable record name or shape is invalid")
+                }
+                Self::DurableIo => formatter.write_str("durable record I/O failed"),
+                Self::DurableConflict => {
+                    formatter.write_str("durable record already exists with different content")
+                }
+                Self::Entropy => formatter.write_str("system entropy is unavailable"),
+                Self::Bind => formatter.write_str("listener bind or accept failed"),
+                Self::AcceptTimeout => {
+                    formatter.write_str("no peer arrived within the accept deadline")
+                }
+                Self::Deadline => formatter.write_str("startup deadline could not be represented"),
+                Self::HelloProfile => formatter.write_str("native v4 HELLO profile is unavailable"),
+                Self::NamedCoreHop => {
+                    formatter.write_str("named inner session lacks its verified Core hop token")
+                }
+                Self::AttachMaterial => {
+                    formatter.write_str("verified static attachment material is unavailable")
+                }
+                Self::AdmissionInput => formatter.write_str("verified admission input is unusable"),
+                Self::AttachExpiry => {
+                    formatter.write_str("verified attachment validity is too short")
+                }
+                Self::AttachTimeout => formatter
+                    .write_str("ATTACH did not reach its committed event before the deadline"),
+                Self::Permit => formatter.write_str("static permit did not match this session"),
+                Self::RouteAuthorityUnavailable => {
+                    formatter.write_str("configured routes have no independent grant authority")
+                }
+            }
+        }
+    }
+
+    impl std::error::Error for RunError {}
+
+    #[cfg(test)]
+    #[path = "../run/tests.rs"]
+    mod tests;
+}

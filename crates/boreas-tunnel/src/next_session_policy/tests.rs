@@ -87,11 +87,11 @@ fn target() -> LocalCoreTarget {
     LocalCoreTarget::from_verified(TARGET).unwrap()
 }
 
-// Test-only reduction of the real verifier seam. `from_inner_channel` is the
+// Test-only reduction of the real verifier seam. `from_verified_access` is the
 // crate-internal adapter constructor that production callers use after
 // authentication; there is no peer-visible or alternate constructor.
 fn verified_channel(class: Class, granted: CapabilitySet, expires: u64) -> VerifiedChannel {
-    VerifiedChannel::from_inner_channel(class, auth(1), granted, t(expires)).unwrap()
+    VerifiedChannel::from_verified_access(class, auth(1), granted, t(expires)).unwrap()
 }
 
 fn policy(class: Class, granted: CapabilitySet, expires: u64) -> SessionPolicy {

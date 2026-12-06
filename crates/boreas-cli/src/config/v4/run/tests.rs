@@ -1,0 +1,275 @@
+//! Unit tests for the native v4 startup grammar, gates and secure state root.
+//!
+//! These never open a real network socket and never need a root-owned
+//! production path. Process-level namespace/TUN fixtures remain in CI.
+
+use std::{
+    fs,
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use super::super::super::model::Config;
+use super::super::super::{load, merge, source};
+use super::{
+    DEFAULT_STREAMS_PER_SESSION, DurableStore, EDGE_CLASSES, HELLO_CONN_WINDOW, HELLO_MAX_FRAME,
+    RunError, StateRoot, gate, limits_for, transport_name,
+};
+use boreas_tunnel::next_endpoint::NextTransport;
+
+fn config_from(text: &str) -> Config {
+    load::validate(
+        source::Shape::SingleFile,
+        &[merge::Part::new(0, "<test>", text)],
+    )
+    .expect("fixture must validate")
+}
+
+fn edge_text(dynamic: bool, address: &str) -> String {
+    let address = if dynamic {
+        String::new()
+    } else {
+        format!("address = \"{address}\"\n")
+    };
+    format!(
+        "version = 4\n\
+         endpoint = \"direct://192.0.2.7:7443\"\n\
+         {address}\
+         [credential]\n\
+         private = \"fixture-private\"\n\
+         [trust]\n\
+         network = \"00112233445566778899aabbccddeeff\"\n\
+         root-pin = \"fixture-pin\"\n\
+         policy = \"fixture-policy\"\n"
+    )
+}
+
+fn edge_config(dynamic: bool) -> Config {
+    config_from(&edge_text(dynamic, "10.20.0.2/32"))
+}
+
+fn core_text(enrollment: bool, second_listener: bool) -> String {
+    let grant = if enrollment {
+        "enrollment-grant = \"fixture-enrollment-grant\"\n"
+    } else {
+        ""
+    };
+    let enrollment = if enrollment {
+        "[enrollment]\nenabled = true\n"
+    } else {
+        ""
+    };
+    let second = if second_listener {
+        "[[listen]]\n\
+         transport = \"wss\"\n\
+         address = \"127.0.0.1:8443\"\n\
+         advertise = \"wss://core.example.test/tunnel\"\n\
+         certificate-chain = \"fixture-chain\"\n\
+         private-key = \"fixture-key\"\n"
+    } else {
+        ""
+    };
+    format!(
+        "version = 4\n\
+         [node]\n\
+         role = \"core\"\n\
+         private = \"fixture-private\"\n\
+         root-grant = \"fixture-root-grant\"\n\
+         revocation-grant = \"fixture-revocation-grant\"\n\
+         {grant}\
+         [trust]\n\
+         network = \"00112233445566778899aabbccddeeff\"\n\
+         root-pin = \"fixture-pin\"\n\
+         policy = \"fixture-policy\"\n\
+         [[listen]]\n\
+         transport = \"direct\"\n\
+         address = \"127.0.0.1:7443\"\n\
+         advertise = \"direct://192.0.2.7:7443\"\n\
+         {second}\
+         {enrollment}"
+    )
+}
+
+struct TempRoot(PathBuf);
+
+impl TempRoot {
+    fn new(tag: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "boreas-v4-run-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .expect("temp root");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("temp mode");
+        Self(path)
+    }
+}
+
+impl Drop for TempRoot {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn runtime_accepts_only_one_path_shaped_argument() {
+    let call = |args: &[&str]| {
+        let args = args.iter().copied().map(String::from).collect::<Vec<_>>();
+        super::super::super::run::path_argument(&args).map(str::to_owned)
+    };
+    assert_eq!(call(&["edge.toml"]).as_deref(), Some("edge.toml"));
+    assert_eq!(call(&["./shards"]).as_deref(), Some("./shards"));
+    assert_eq!(
+        call(&["/etc/boreas/net/core"]).as_deref(),
+        Some("/etc/boreas/net/core")
+    );
+    assert_eq!(call(&["status"]), None);
+    assert_eq!(call(&["boreas"]), None);
+    assert_eq!(call(&["--config"]), None);
+    assert_eq!(call(&["a.toml", "b.toml"]), None);
+    assert_eq!(call(&["bad\npath.toml"]), None);
+}
+
+#[test]
+fn gate_refuses_dynamic_edge_and_multiple_listeners() {
+    assert!(matches!(
+        gate(&edge_config(true)),
+        Err(RunError::DynamicEdgeUnsupported)
+    ));
+    assert!(gate(&edge_config(false)).is_ok());
+
+    let core = config_from(&core_text(false, false));
+    assert!(gate(&core).is_ok());
+    let core = config_from(&core_text(false, true));
+    assert!(matches!(
+        gate(&core),
+        Err(RunError::MultiListenerUnsupported)
+    ));
+    let core = config_from(&core_text(true, false));
+    assert!(matches!(gate(&core), Err(RunError::EnrollmentUnsupported)));
+}
+
+#[test]
+fn state_root_is_derived_from_config_only() {
+    let root = TempRoot::new("derive");
+    let config = edge_config(false);
+    let derived = StateRoot::derive_under(&root.0, &config).expect("derived root");
+    assert_eq!(
+        derived.path,
+        root.0
+            .join("v4")
+            .join("00112233445566778899aabbccddeeff")
+            .join("edge")
+            .join("default")
+    );
+    derived.ensure().expect("secured state root");
+    let meta = fs::symlink_metadata(&derived.path).expect("state metadata");
+    assert!(meta.is_dir());
+    assert_eq!(meta.mode() & 0o777, 0o700);
+    assert_eq!(meta.uid(), unsafe { libc::geteuid() });
+    assert!(derived.path.ends_with("edge/default"));
+}
+
+#[test]
+fn state_root_refuses_open_mode_and_symlink_leaf() {
+    let root = TempRoot::new("refuse");
+    let config = edge_config(false);
+    let derived = StateRoot::derive_under(&root.0, &config).expect("derived root");
+    derived.ensure().expect("secured state root");
+
+    fs::set_permissions(&derived.path, fs::Permissions::from_mode(0o755)).expect("open mode");
+    assert!(matches!(derived.ensure(), Err(RunError::StateMode)));
+    fs::set_permissions(&derived.path, fs::Permissions::from_mode(0o700)).expect("restore mode");
+
+    let moved = root.0.join("moved-leaf");
+    fs::rename(&derived.path, &moved).expect("move leaf");
+    std::os::unix::fs::symlink(&moved, &derived.path).expect("symlink leaf");
+    assert!(matches!(derived.ensure(), Err(RunError::StateShape)));
+}
+
+#[test]
+fn durable_store_is_atomic_and_refuses_symlink_target() {
+    let root = TempRoot::new("durable");
+    let config = edge_config(false);
+    let derived = StateRoot::derive_under(&root.0, &config).expect("derived root");
+    derived.ensure().expect("secured state root");
+    let store = DurableStore::open(&derived).expect("store");
+    store
+        .write_atomic("runtime-permit", b"first")
+        .expect("first write");
+    assert_eq!(
+        store.read_bounded("runtime-permit", 1024).expect("read"),
+        b"first"
+    );
+    store
+        .write_atomic("runtime-permit", b"second")
+        .expect("replace");
+    assert_eq!(
+        store.read_bounded("runtime-permit", 1024).expect("read"),
+        b"second"
+    );
+    assert!(matches!(
+        store.write_atomic("../escape", b"x"),
+        Err(RunError::DurableShape)
+    ));
+    store
+        .commit_idempotent("attach-commit", [7; 16], b"exact")
+        .expect("first commit");
+    store
+        .commit_idempotent("attach-commit", [7; 16], b"exact")
+        .expect("same commit is idempotent");
+    assert!(matches!(
+        store.commit_idempotent("attach-commit", [7; 16], b"changed"),
+        Err(RunError::DurableConflict)
+    ));
+    assert!(matches!(
+        store.commit_idempotent("attach-commit", [8; 16], b"exact"),
+        Err(RunError::DurableConflict)
+    ));
+
+    let outside = root.0.join("outside");
+    fs::write(&outside, b"outside").expect("outside file");
+    std::os::unix::fs::symlink(&outside, derived.path.join("symlink-test"))
+        .expect("symlink target");
+    assert!(matches!(
+        store.read_bounded("symlink-test", 1024),
+        Err(RunError::DurableIo | RunError::DurableShape)
+    ));
+}
+
+#[test]
+fn hello_limits_match_the_class_bitmap_exactly() {
+    let limits = limits_for(EDGE_CLASSES).expect("edge limits");
+    let lanes = limits.lanes().as_array();
+    assert_eq!(limits.max_streams(), DEFAULT_STREAMS_PER_SESSION);
+    assert_eq!(limits.max_frame(), HELLO_MAX_FRAME);
+    assert_eq!(limits.conn_window(), HELLO_CONN_WINDOW);
+    let mut mask = 0u16;
+    for (index, ceiling) in lanes.iter().enumerate() {
+        if *ceiling != 0 {
+            mask |= 1u16 << index;
+        }
+    }
+    assert_eq!(mask, EDGE_CLASSES);
+    assert!(limits.lanes().total() <= u64::from(limits.conn_window()));
+}
+
+#[test]
+fn transport_names_are_stable_and_never_include_a_locator() {
+    assert_eq!(transport_name(NextTransport::Direct), "direct");
+    assert_eq!(transport_name(NextTransport::Wss), "wss");
+}
+
+#[test]
+fn state_root_rejects_paths_outside_the_install_root() {
+    let config = edge_config(false);
+    assert!(StateRoot::derive_under(Path::new("relative"), &config).is_err());
+    assert!(StateRoot::derive_under(Path::new("/var/lib/boreas"), &config).is_ok());
+}

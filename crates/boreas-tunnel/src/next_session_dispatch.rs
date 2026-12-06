@@ -64,7 +64,8 @@
 //! # Deliberately not modelled
 //!
 //! Wire error codes, RST/GOAWAY emission, retry policy, byte credit, queues,
-//! timers, handshake/auth, local stream opening, and transport. `CONN_CREDIT`
+//! timers, handshake/auth, and transport. Local opening is limited to the
+//! policy/mux allocation path in [`SessionDispatch::open_local`]. `CONN_CREDIT`
 //! and `GOAWAY` are passed through as classified candidates only.
 
 #![forbid(unsafe_code)]
@@ -74,6 +75,7 @@ use std::{error::Error, fmt};
 use boreas_proto::next::{
     fixed::{GoAway, Ping, Pong},
     lane_credit::ConnCredit,
+    open::StreamOpen,
 };
 
 use crate::{
@@ -216,6 +218,8 @@ pub enum DispatchError {
     /// The mux accepted but the policy commit refused. The stream was purged
     /// and the wrapper is terminal.
     CommitRefused(PolicyError),
+    /// A local open was refused by the policy before any stream was committed.
+    LocalOpenRefused(PolicyError),
     /// The mux has a live stream with no committed policy request.
     UntrackedStream,
     /// The stored lane or epoch did not match the mux's data classification.
@@ -234,6 +238,7 @@ impl DispatchError {
             | Self::UntrackedStream
             | Self::LaneMismatch
             | Self::Poisoned => ErrorScope::Connection,
+            Self::LocalOpenRefused(_) => ErrorScope::Local,
         }
     }
 
@@ -249,6 +254,7 @@ impl DispatchError {
         match self {
             Self::Driver(error) => error.message(),
             Self::CommitRefused(error) => error.message(),
+            Self::LocalOpenRefused(error) => error.message(),
             Self::UntrackedStream => "stream data has no committed policy request",
             Self::LaneMismatch => "stream data does not match the committed request",
             Self::Poisoned => "session dispatch is poisoned after a terminal failure",
@@ -267,6 +273,7 @@ impl Error for DispatchError {
         match self {
             Self::Driver(error) => Some(error),
             Self::CommitRefused(error) => Some(error),
+            Self::LocalOpenRefused(error) => Some(error),
             _ => None,
         }
     }
@@ -354,6 +361,48 @@ impl SessionDispatch {
     /// the new state.
     pub fn guard_mut(&mut self) -> &mut AdmissionGuard {
         self.policy.guard_mut()
+    }
+
+    /// Open one locally initiated stream under the same verified policy used
+    /// for inbound opens.
+    ///
+    /// The caller supplies the exact `STREAM_OPEN` body it will encode. The
+    /// mux allocates the identifier first; a policy refusal rolls that
+    /// allocation back, so a refused local open leaves no stream, no policy
+    /// request, and no leaked identifier-side request entry. A commit
+    /// refusal after mux acceptance is an internal invariant failure and
+    /// poisons the wrapper.
+    pub fn open_local(
+        &mut self,
+        body: StreamOpen,
+        now: MonoTime,
+    ) -> Result<StreamId, DispatchError> {
+        self.ensure_usable()?;
+        let lane = Lane::from_code(body.class()).ok_or(DispatchError::LocalOpenRefused(
+            PolicyError::UnsupportedClass,
+        ))?;
+        let id = match self.mux.open_local(lane) {
+            Ok(id) => id,
+            Err(error) => {
+                if error.is_connection_error() {
+                    self.fail();
+                }
+                return Err(DispatchError::Driver(error));
+            }
+        };
+        let permit = match self.policy.admit_open(id, body, now) {
+            Ok(permit) => permit,
+            Err(error) => {
+                let _ = self.mux.reset_local(id);
+                return Err(DispatchError::LocalOpenRefused(error));
+            }
+        };
+        if let Err(error) = self.policy.observe_commit(permit, now) {
+            let _ = self.mux.reset_local(id);
+            self.fail();
+            return Err(DispatchError::CommitRefused(error));
+        }
+        Ok(id)
     }
 
     /// Feed one input slice and resolve at most one frame.
