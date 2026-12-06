@@ -25,11 +25,12 @@ use crate::{
 };
 
 const MAX_INBOUND_FRAMES: usize = 256;
-const MAX_DIRECTION_CREDIT: u64 = 8 * 1024 * 1024;
+const MAX_DIRECTION_CREDIT: u64 = 128 * 1024;
 const MAX_STREAMS: usize = 64;
 const MAX_QUEUED_PER_STREAM: usize = 8;
-const LANE_QUEUE_BYTES: u64 = 256 * 1024;
 const LANE_QUEUE_FRAMES: u64 = 64;
+// Queue byte accounting includes a 16-byte header for every frame.
+const LANE_QUEUE_BYTES: u64 = 16 * 1024 + 16 * LANE_QUEUE_FRAMES;
 const CONTROL_BYTES: u64 = 16 * 1024;
 const CONTROL_FRAMES: u64 = 128;
 
@@ -181,8 +182,14 @@ impl SessionBridge {
         self.next_serial = self.next_serial.checked_add(1).ok_or(BridgeError::Closed)?;
         let mut item = Self::out(FrameKind::StreamData, id.raw(), bytes[..n].to_vec(), Kind::Data, Some(id))?;
         item.serial = serial;
-        let reservation = self.credit.enqueue_data(&mut self.queue, lane, n as u32, item)
-            .map_err(|_| BridgeError::Busy)?;
+        let reservation = match self.credit.enqueue_data(&mut self.queue, lane, n as u32, item) {
+            Ok(reservation) => reservation,
+            Err(error) if error.is_connection_error() => {
+                self.failed = true;
+                return Err(BridgeError::Credit);
+            }
+            Err(_) => return Err(BridgeError::Busy),
+        };
         self.reservations.insert(serial, Reservation { id, value: reservation });
         Ok(n)
     }
@@ -293,11 +300,11 @@ impl SessionBridge {
                 if self.enqueue(Class::Transport, item).is_ok() { self.credit_pending[index] = None; }
             }
         }
-        if let Some(item) = self.in_flight.as_ref() {
-            if matches!(item.kind, Kind::Data | Kind::Open | Kind::Fin) {
-                let id = item.id.ok_or(BridgeError::Protocol)?;
-                self.dispatch.recheck_outbound(id, now).map_err(|_| BridgeError::Authorization)?;
-            }
+        if let Some(item) = self.in_flight.as_ref()
+            && matches!(item.kind, Kind::Data | Kind::Open | Kind::Fin)
+        {
+            let id = item.id.ok_or(BridgeError::Protocol)?;
+            self.dispatch.recheck_outbound(id, now).map_err(|_| BridgeError::Authorization)?;
         }
         self.settle_output()?;
         if self.in_flight.is_none() {
@@ -379,7 +386,6 @@ impl SessionBridge {
             }
             DispatchEvent::GoAway { .. } => Err(BridgeError::Closed),
             DispatchEvent::Ping(_) | DispatchEvent::Pong(_) => Err(BridgeError::Protocol),
-            _ => Err(BridgeError::Protocol),
         }
     }
 
@@ -482,10 +488,10 @@ mod tests {
         let mut received = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
         while received.iter().any(|v| v.len() < 5) && Instant::now() < deadline {
             for (idx, id, payload) in [(0, s1, &b"alpha"[..]), (1, s2, &b"bravo"[..])] {
-                if !sent[idx] { if let Ok(n) = a.write(id, payload, now) { assert_eq!(n, 5); sent[idx] = true; } }
+                if !sent[idx] && let Ok(n) = a.write(id, payload, now) { assert_eq!(n, 5); sent[idx] = true; }
             }
             for (idx, id, payload) in [(2, s1, &b"gamma"[..]), (3, s2, &b"delta"[..])] {
-                if !sent[idx] { if let Ok(n) = b.write(id, payload, now) { assert_eq!(n, 5); sent[idx] = true; } }
+                if !sent[idx] && let Ok(n) = b.write(id, payload, now) { assert_eq!(n, 5); sent[idx] = true; }
             }
             a.poll(now).unwrap(); b.poll(now).unwrap();
             for (idx, id) in [(0, s1), (1, s2)] {
