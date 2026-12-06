@@ -252,7 +252,7 @@ impl ManualClock {
 
     pub(crate) fn advance(&self, by: Duration) {
         let mut now = self.0.lock().expect("manual heartbeat clock");
-        *now = *now + by;
+        *now += by;
     }
 
     pub(crate) fn set(&self, at: Instant) {

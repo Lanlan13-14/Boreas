@@ -568,8 +568,9 @@ fn permits_are_tentative_and_commit_never_replaces_an_active_request() {
     assert_eq!(policy.recheck_data(id, t(10)), Ok(Lane::Public));
 
     // A mux refusal is just a dropped permit: the policy ledger never saw it.
-    let refused = policy.admit_open(sid(4), event_open(), t(10)).unwrap();
-    drop(refused);
+    {
+        let _refused = policy.admit_open(sid(4), event_open(), t(10)).unwrap();
+    }
     assert!(!policy.contains(sid(4)));
     assert_eq!(policy.active_len(), 1);
 
