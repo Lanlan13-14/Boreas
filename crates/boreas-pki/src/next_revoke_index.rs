@@ -703,13 +703,24 @@ struct IndexId(u64);
 
 static NEXT_INDEX_ID: AtomicU64 = AtomicU64::new(1);
 
-fn allocate_index_id() -> Option<IndexId> {
-    NEXT_INDEX_ID
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-            current.checked_add(1)
-        })
-        .ok()
-        .map(IndexId)
+/// Claim the counter's next value and advance it, or `None` at `u64::MAX`.
+///
+/// `AtomicU64::fetch_update` documents exactly this checked exchange and is
+/// deprecated by the current toolchain (renamed `try_update`), so the loop is
+/// spelled out here. It uses only `load`, `checked_add` and
+/// `compare_exchange_weak`, which are stable far below the declared MSRV; no
+/// renamed atomic API is required. Only a successful exchange hands out an id,
+/// and `checked_add` refuses at `u64::MAX` instead of wrapping, so ids stay
+/// unique and are never reused.
+fn allocate_index_id(counter: &AtomicU64) -> Option<IndexId> {
+    let mut current = counter.load(Ordering::Relaxed);
+    loop {
+        let next = current.checked_add(1)?;
+        match counter.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break Some(IndexId(current)),
+            Err(observed) => current = observed,
+        }
+    }
 }
 
 struct Slot {
@@ -840,7 +851,7 @@ impl RevokeIndex {
     /// instance-id counter, which the caller must treat as fail closed rather
     /// than share an identity.
     pub fn new(limits: Limits) -> Result<Self, Refusal> {
-        let id = allocate_index_id().ok_or(Refusal::CounterOverflow)?;
+        let id = allocate_index_id(&NEXT_INDEX_ID).ok_or(Refusal::CounterOverflow)?;
         Ok(Self {
             id,
             limits,
