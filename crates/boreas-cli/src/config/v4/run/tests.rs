@@ -14,7 +14,7 @@ use super::super::super::model::Config;
 use super::super::super::{load, merge, source};
 use super::{
     DEFAULT_STREAMS_PER_SESSION, DurableStore, EDGE_CLASSES, HELLO_CONN_WINDOW, HELLO_MAX_FRAME,
-    RunError, StateRoot, gate, limits_for, transport_name,
+    RunError, StateRoot, gate, limits_for, time_not_before, transport_name,
 };
 use boreas_tunnel::next_endpoint::NextTransport;
 
@@ -138,6 +138,13 @@ fn runtime_accepts_only_one_path_shaped_argument() {
 }
 
 #[test]
+fn startup_clock_must_never_recede_below_its_trusted_floor() {
+    assert_eq!(time_not_before(100, 100).unwrap(), 100);
+    assert_eq!(time_not_before(101, 100).unwrap(), 101);
+    assert!(matches!(time_not_before(99, 100), Err(RunError::Time)));
+}
+
+#[test]
 fn gate_refuses_dynamic_edge_and_multiple_listeners() {
     assert!(matches!(
         gate(&edge_config(true)),
@@ -192,6 +199,34 @@ fn state_root_refuses_open_mode_and_symlink_leaf() {
     fs::rename(&derived.path, &moved).expect("move leaf");
     std::os::unix::fs::symlink(&moved, &derived.path).expect("symlink leaf");
     assert!(matches!(derived.ensure(), Err(RunError::StateShape)));
+}
+
+#[test]
+fn durable_store_instance_lock_rejects_a_second_owner() {
+    let root = TempRoot::new("exclusive");
+    let config = edge_config(false);
+    let derived = StateRoot::derive_under(&root.0, &config).expect("derived root");
+    derived.ensure().expect("secured state root");
+    let first = DurableStore::open(&derived).expect("first owner");
+    let fork = first.fork().expect("shared lock");
+    assert!(matches!(DurableStore::open(&derived), Err(RunError::StateBusy)));
+    drop(first);
+    assert!(matches!(DurableStore::open(&derived), Err(RunError::StateBusy)));
+    drop(fork);
+    assert!(DurableStore::open(&derived).is_ok());
+}
+
+#[test]
+fn durable_store_rejects_symlink_lock() {
+    let root = TempRoot::new("lock-symlink");
+    let config = edge_config(false);
+    let derived = StateRoot::derive_under(&root.0, &config).expect("derived root");
+    derived.ensure().expect("secured state root");
+    let outside = root.0.join("outside-lock");
+    fs::write(&outside, b"unchanged").expect("outside file");
+    std::os::unix::fs::symlink(&outside, derived.path.join("runtime.lock")).unwrap();
+    assert!(matches!(DurableStore::open(&derived), Err(RunError::StateIo)));
+    assert_eq!(fs::read(outside).unwrap(), b"unchanged");
 }
 
 #[test]
