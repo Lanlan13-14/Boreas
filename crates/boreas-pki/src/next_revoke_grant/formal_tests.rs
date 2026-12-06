@@ -266,6 +266,34 @@ mod durable {
         (grant, membership)
     }
     #[test]
+    fn operational_ack_signer_enforces_member_keys_and_emits_verifiable_dual_signature() {
+        use crate::next_revocation_ack_signer::OperationalAckSigner;
+        use crate::next_revocation_log::AckSigner;
+        let f = fixture();
+        let scope = verify_fixture(&f, NOW).unwrap();
+        let keys = root_keys(19);
+        let trusted = key_binding(&f, &scope, &keys);
+        let event = ev::verify_current(&signed_event(&statement(), &keys), &trusted, NOW, GENERATION, EPOCH).unwrap();
+        let ack_keys = root_keys(23);
+        let (grant, membership) = ack_trust(&f, &ack_keys);
+        let ed = ack_keys.ed.private_key_to_der().unwrap();
+        let pq = ack_keys.pq.private_key_to_der().unwrap();
+        assert!(OperationalAckSigner::new(grant.clone(), membership.clone(), f.policy, CORE_ID, GENERATION,
+            [8; 32], 1, NOW, NOW + 90, [0; 32], &ed, &pq).is_err());
+        let wrong = root_keys(24);
+        assert!(OperationalAckSigner::new(grant.clone(), membership.clone(), f.policy, CORE_ID, GENERATION,
+            [9; 32], 1, NOW, NOW + 90, [0; 32], &wrong.ed.private_key_to_der().unwrap(), &pq).is_err());
+        let mut signer = OperationalAckSigner::new(grant.clone(), membership.clone(), f.policy, CORE_ID, GENERATION,
+            [9; 32], 1, NOW, NOW + 90, [0; 32], &ed, &pq).unwrap();
+        let raw = signer.sign(&event, 1, log::FenceState::Fenced).unwrap();
+        let checked = ack::check_ack_signatures(&raw, *event.candidate().digest.as_bytes(), CORE_ID, NOW,
+            &grant, &membership, &f.policy).unwrap();
+        assert!(!checked.is_failed());
+        assert_eq!(checked.statement().issuer_authorization_epoch, 1);
+        assert!(signer.sign(&event, 2, log::FenceState::Fenced).is_err());
+    }
+
+    #[test]
     fn exact_ack_survives_restart_and_truncation_never_looks_empty() {
         let f = fixture();
         let scope = verify_fixture(&f, NOW).unwrap();
