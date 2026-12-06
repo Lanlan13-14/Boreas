@@ -10,7 +10,7 @@ path = "src/lib.rs"
 [features]
 default = []
 # Real ML-DSA/Ed25519 verification and IdentityAuthority signing. Requires OpenSSL 3.5+
-# (the CI rust-tls workflow pins 3.6.5); the default workspace build stays backend-free.
+# (the CI rust-tls workflow pins 4.1.1); the default workspace build stays backend-free.
 openssl-backend = [
     "dep:openssl",
     "dep:boreas-crypto",
@@ -24,3 +24,6 @@ boreas-crypto = { path = "../boreas-crypto", optional = true }
 openssl = { version = "=0.10.82", optional = true }
 # Constant-time comparison for the fixed-size invitation bearer secret.
 subtle = "2.6"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

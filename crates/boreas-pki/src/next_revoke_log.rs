@@ -36,10 +36,6 @@ const MAGIC: &[u8; 8] = b"BRVLOG\0\x01";
 const MAX_RECORD: usize = 8192;
 const MAX_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_ACK: usize = 4096;
-#[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
-const NOFOLLOW: i32 = 0o100000;
-#[cfg(not(any(target_arch = "arm", target_arch = "aarch64")))]
-const NOFOLLOW: i32 = 0o400000;
 fn bad() -> io::Error {
     io::Error::other("revocation log unsafe, corrupt, frozen or incomplete")
 }
@@ -53,7 +49,7 @@ fn open_options(create: bool) -> OpenOptions {
     o.read(true)
         .write(true)
         .mode(0o600)
-        .custom_flags(NOFOLLOW | 0x800 | 0x80000);
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
     if create {
         o.create_new(true);
     }
@@ -533,6 +529,30 @@ mod storage_tests {
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
         let owner = fs::metadata(&dir).unwrap().uid();
         (dir, owner)
+    }
+    #[test]
+    fn lock_and_ledger_must_not_follow_links() {
+        let (dir, owner) = setup();
+        let path = dir.join("ledger");
+        let log = RevocationLog::create(&path, owner, b"bound").unwrap();
+        drop(log);
+        let lock = lock_path(&path);
+        let actual_lock = dir.join("original-lock");
+        fs::rename(&lock, &actual_lock).unwrap();
+        std::os::unix::fs::symlink(&actual_lock, &lock).unwrap();
+        assert!(RevocationLog::open(&path, owner, b"bound", &mut NoFence, |_, _| Err(bad())).is_err());
+        fs::remove_file(&lock).unwrap();
+        fs::rename(&actual_lock, &lock).unwrap();
+        let duplicate = dir.join("linked-ledger");
+        fs::hard_link(&path, &duplicate).unwrap();
+        assert!(RevocationLog::open(&path, owner, b"bound", &mut NoFence, |_, _| Err(bad())).is_err());
+        fs::remove_file(&duplicate).unwrap();
+        let original = dir.join("original-ledger");
+        fs::rename(&path, &original).unwrap();
+        std::os::unix::fs::symlink(&original, &path).unwrap();
+        assert!(RevocationLog::open(&path, owner, b"bound", &mut NoFence, |_, _| Err(bad())).is_err());
+        assert!(fs::metadata(&original).unwrap().len() > 0);
+        fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn poisoned_or_torn_tail_and_missing_ledger_fail_closed() {
