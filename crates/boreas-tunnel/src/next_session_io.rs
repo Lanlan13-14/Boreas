@@ -1,0 +1,376 @@
+//! Bounded frame I/O after named inner authentication and HELLO/ACK. The link
+//! owner handles reconnect and current authorization; this layer never treats
+//! an authenticated frame, Ping, or matching Pong as a stream permission.
+
+#![allow(
+    dead_code,
+    reason = "native node startup does not call the session owner yet"
+)]
+
+use std::time::{Duration, Instant};
+
+use boreas_crypto::NodeRole;
+use boreas_proto::next::{
+    Decoder, Frame, FrameError, FrameHeader, FrameKind,
+    fixed::{Ping, Pong},
+    frame::HEADER_LEN,
+};
+
+use crate::{
+    next_direct_heartbeat::{Control, DirectHeartbeat, DirectHeartbeatError},
+    next_endpoint::NextTransport,
+    next_hello_exchange::VerifiedHelloExchange,
+    next_hello_policy::EndpointRole,
+    next_inner_progress::{InnerProgress, InnerProgressError, ReadOutcome, WaitOutcome},
+    next_transport::{SessionRole, WssHeartbeatActivation},
+    ws::{WsKeepaliveInterval, heartbeat::HeartbeatError},
+};
+
+const READ_CHUNK: usize = 4096;
+const FRAME_IO_BUDGET: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SessionIoError {
+    UnsupportedPeer,
+    UnexpectedFrame,
+    Frame(FrameError),
+    DirectControl(DirectHeartbeatError),
+    Transport(InnerProgressError),
+    HeartbeatTimeout,
+    ReadDeadline,
+    WriteDeadline,
+    Closed,
+    Poisoned,
+}
+
+impl From<DirectHeartbeatError> for SessionIoError {
+    fn from(error: DirectHeartbeatError) -> Self {
+        match error {
+            DirectHeartbeatError::Timer(HeartbeatError::Timeout) => Self::HeartbeatTimeout,
+            other => Self::DirectControl(other),
+        }
+    }
+}
+
+impl From<InnerProgressError> for SessionIoError {
+    fn from(error: InnerProgressError) -> Self {
+        match error {
+            InnerProgressError::WssHeartbeatTimeout => Self::HeartbeatTimeout,
+            InnerProgressError::Closed => Self::Closed,
+            other => Self::Transport(other),
+        }
+    }
+}
+
+struct Outbound {
+    control: Option<Control>,
+    deadline: Instant,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct DirectControlStats {
+    pub(crate) probes_sent: u64,
+    pub(crate) echoes_sent: u64,
+    pub(crate) echoes_matched: u64,
+}
+
+/// Uses one writer for both ordinary frames and Direct connection controls.
+/// A queued write is not a transmission; only a completed plaintext write and
+/// drained lower transport may start the Direct Pong deadline.
+pub(crate) struct SessionIo {
+    io: InnerProgress,
+    direct: Option<DirectHeartbeat>,
+    decoder: Decoder,
+    input: [u8; READ_CHUNK],
+    start: usize,
+    end: usize,
+    read_deadline: Option<Instant>,
+    output: Option<Outbound>,
+    inbound_max_data: u32,
+    outbound_max_data: u32,
+    direct_stats: DirectControlStats,
+    failed: bool,
+}
+
+impl SessionIo {
+    pub(crate) fn new(
+        exchange: VerifiedHelloExchange,
+        local_interval: WsKeepaliveInterval,
+    ) -> Result<Self, SessionIoError> {
+        let (local_role, inbound_max_data, outbound_max_data) = match exchange.local_role() {
+            EndpointRole::Edge => (
+                SessionRole::Edge,
+                exchange.hello_limits().max_frame(),
+                exchange.ack_limits().max_frame(),
+            ),
+            EndpointRole::Core => (
+                SessionRole::Core,
+                exchange.ack_limits().max_frame(),
+                exchange.hello_limits().max_frame(),
+            ),
+        };
+        let peer_role = match exchange.peer().role() {
+            NodeRole::Edge => SessionRole::Edge,
+            NodeRole::Core => SessionRole::Core,
+            NodeRole::EnrollmentService => return Err(SessionIoError::UnsupportedPeer),
+        };
+        let class = exchange.transport_class();
+        let activation = match class {
+            NextTransport::Direct => None,
+            NextTransport::Wss => Some(
+                WssHeartbeatActivation::from_verified_roles(local_role, peer_role, local_interval)
+                    .map_err(|_| SessionIoError::UnsupportedPeer)?,
+            ),
+        };
+        let mut io = InnerProgress::from_verified_named(exchange.into_named_inner(), activation)?;
+        io.enable()?;
+        let direct = match class {
+            NextTransport::Wss => None,
+            NextTransport::Direct => Some(
+                DirectHeartbeat::for_roles(local_role, peer_role, local_interval, Instant::now())
+                    .map_err(|_| SessionIoError::UnsupportedPeer)?,
+            ),
+        };
+        Ok(Self {
+            io,
+            direct,
+            decoder: Decoder::new(),
+            input: [0; READ_CHUNK],
+            start: 0,
+            end: 0,
+            read_deadline: None,
+            output: None,
+            inbound_max_data,
+            outbound_max_data,
+            direct_stats: DirectControlStats::default(),
+            failed: false,
+        })
+    }
+
+    /// Queue one ordinary frame from the policy owner. A busy writer returns
+    /// `false`; control frames have their own bounded slot and priority.
+    pub(crate) fn queue_frame(
+        &mut self,
+        header: FrameHeader,
+        body: &[u8],
+    ) -> Result<bool, SessionIoError> {
+        self.ensure_live()?;
+        if !is_post_hello(header.kind())
+            || matches!(header.kind(), FrameKind::Ping | FrameKind::Pong)
+            || usize::try_from(header.payload_len()) != Ok(body.len())
+            || (header.kind() == FrameKind::StreamData
+                && header.payload_len() > self.outbound_max_data)
+        {
+            return Err(SessionIoError::UnexpectedFrame);
+        }
+        let now = Instant::now();
+        self.schedule_control(now)?;
+        if self.output.is_some() {
+            return Ok(false);
+        }
+        let mut encoded = Vec::with_capacity(HEADER_LEN + body.len());
+        encoded.extend_from_slice(&header.encode());
+        encoded.extend_from_slice(body);
+        self.queue_encoded(&encoded, None, now)?;
+        Ok(true)
+    }
+
+    /// Run one I/O turn; returns at most one complete *unadmitted* frame. A
+    /// Direct heartbeat never enters the caller's stream dispatcher.
+    pub(crate) fn poll_frame(&mut self) -> Result<Option<Frame>, SessionIoError> {
+        self.ensure_live()?;
+        let result = self.poll_one();
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+
+    fn poll_one(&mut self) -> Result<Option<Frame>, SessionIoError> {
+        let now = Instant::now();
+        if self.read_deadline.is_some_and(|deadline| now >= deadline) {
+            return Err(SessionIoError::ReadDeadline);
+        }
+        self.schedule_control(now)?;
+        self.drive_output(now)?;
+
+        if self.start == self.end {
+            self.start = 0;
+            self.end = match self.io.read_plaintext(&mut self.input, None)? {
+                ReadOutcome::Data(count) => count,
+                ReadOutcome::Idle { .. } => return Ok(None),
+                ReadOutcome::Closed => return Err(SessionIoError::Closed),
+            };
+        }
+        self.read_deadline
+            .get_or_insert_with(|| now + FRAME_IO_BUDGET);
+        let (frame, consumed) = self
+            .decoder
+            .push(&self.input[self.start..self.end])
+            .map_err(SessionIoError::Frame)?
+            .into_parts();
+        self.start += consumed;
+        let Some(frame) = frame else {
+            return Ok(None);
+        };
+        self.read_deadline = None;
+        match frame.header().kind() {
+            FrameKind::Ping => {
+                let direct = self
+                    .direct
+                    .as_mut()
+                    .ok_or(SessionIoError::UnexpectedFrame)?;
+                direct.receive_ping(
+                    Ping::parse_frame(&frame).map_err(|_| SessionIoError::UnexpectedFrame)?,
+                )?;
+                Ok(None)
+            }
+            FrameKind::Pong => {
+                let direct = self
+                    .direct
+                    .as_mut()
+                    .ok_or(SessionIoError::UnexpectedFrame)?;
+                let pong =
+                    Pong::parse_frame(&frame).map_err(|_| SessionIoError::UnexpectedFrame)?;
+                if direct.receive_pong(pong, Instant::now())? {
+                    self.direct_stats.echoes_matched =
+                        self.direct_stats.echoes_matched.saturating_add(1);
+                }
+                Ok(None)
+            }
+            kind if !is_post_hello(kind) => Err(SessionIoError::UnexpectedFrame),
+            FrameKind::StreamData if frame.header().payload_len() > self.inbound_max_data => {
+                Err(SessionIoError::UnexpectedFrame)
+            }
+            _ => Ok(Some(frame)),
+        }
+    }
+
+    fn schedule_control(&mut self, now: Instant) -> Result<(), SessionIoError> {
+        if let Some(direct) = &mut self.direct {
+            direct.check_timeout(now)?;
+            if self.output.is_none()
+                && let Some(frame) = direct.poll_write(now)?
+            {
+                self.queue_encoded(
+                    &frame.encode().map_err(SessionIoError::Frame)?,
+                    Some(frame),
+                    now,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn queue_encoded(
+        &mut self,
+        bytes: &[u8],
+        control: Option<Control>,
+        now: Instant,
+    ) -> Result<(), SessionIoError> {
+        if self.io.queue_plaintext(bytes)? != bytes.len() {
+            self.failed = true;
+            return Err(SessionIoError::Poisoned);
+        }
+        self.output = Some(Outbound {
+            control,
+            deadline: now + FRAME_IO_BUDGET,
+        });
+        Ok(())
+    }
+
+    fn drive_output(&mut self, now: Instant) -> Result<(), SessionIoError> {
+        let Some(outbound) = &self.output else {
+            return Ok(());
+        };
+        if now >= outbound.deadline {
+            return Err(SessionIoError::WriteDeadline);
+        }
+        let result = self.io.flush_plaintext(Some(outbound.deadline))?;
+        if let Some(error) = result.failure {
+            return Err(error.into());
+        }
+        if result.ended {
+            return Err(SessionIoError::Closed);
+        }
+        if result.deadline_reached {
+            return Err(SessionIoError::WriteDeadline);
+        }
+        // Drive the lower transport at least once after the final SSL_write.
+        // Plaintext acceptance alone is not completion on a queued transport.
+        if self.io.retained_len() == 0 {
+            let transport = self.io.drive_outer(Some(outbound.deadline))?;
+            if transport.flushed && !self.io.needs_write() {
+                if let Some(control) = outbound.control {
+                    self.direct
+                        .as_mut()
+                        .ok_or(SessionIoError::Poisoned)?
+                        .flushed(control, Instant::now())?;
+                    match control {
+                        Control::Ping(_) => {
+                            self.direct_stats.probes_sent =
+                                self.direct_stats.probes_sent.saturating_add(1)
+                        }
+                        Control::Pong(_) => {
+                            self.direct_stats.echoes_sent =
+                                self.direct_stats.echoes_sent.saturating_add(1)
+                        }
+                    }
+                }
+                self.output = None;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn next_wake(&self, now: Instant) -> Option<Instant> {
+        if self.failed {
+            return None;
+        }
+        [
+            self.io.next_wake(now),
+            self.direct
+                .as_ref()
+                .and_then(|direct| direct.next_wake(now, self.output.is_none())),
+            self.output.as_ref().map(|output| output.deadline),
+            self.read_deadline,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    pub(crate) const fn direct_control_stats(&self) -> DirectControlStats {
+        self.direct_stats
+    }
+
+    pub(crate) fn wait(&mut self, max_wait: Duration) -> Result<WaitOutcome, SessionIoError> {
+        self.ensure_live()?;
+        if self.start < self.end || self.io.has_buffered_input() || max_wait.is_zero() {
+            return Ok(WaitOutcome::Ready);
+        }
+        let now = Instant::now();
+        let wait = self.next_wake(now).map_or(max_wait, |wake| {
+            max_wait.min(wake.saturating_duration_since(now))
+        });
+        if wait.is_zero() {
+            return Ok(WaitOutcome::TimedOut);
+        }
+        Ok(self.io.wait_progress(wait, self.output.is_some())?)
+    }
+
+    fn ensure_live(&self) -> Result<(), SessionIoError> {
+        if self.failed {
+            Err(SessionIoError::Poisoned)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn is_post_hello(kind: FrameKind) -> bool {
+    !matches!(
+        kind,
+        FrameKind::Hello | FrameKind::HelloAck | FrameKind::Auth | FrameKind::AuthResult
+    )
+}
