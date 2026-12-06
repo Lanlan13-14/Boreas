@@ -3,8 +3,11 @@
 //! These tests generate ephemeral Ed25519 and ML-DSA-65 keys in-process and
 //! build a real Core hop token, a real NetworkPolicy, and a real dual-signed
 //! grant. They run only where `boreas-pki` is built with `openssl-backend` and
-//! the OpenSSL provider supports ML-DSA-65. They perform no I/O, start no
-//! listener, and use no CLI.
+//! the OpenSSL provider supports ML-DSA-65. Durable-log tests use temporary
+//! local files; no tests start a listener or use the CLI.
+
+#[path = "formal_tests.rs"]
+mod formal_tests;
 
 use super::*;
 
