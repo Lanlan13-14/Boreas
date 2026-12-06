@@ -1226,6 +1226,8 @@ pub struct EdgeAttachSession {
     ingest: Box<dyn EdgeAttachIngest>,
     attached: Option<EdgeAttached>,
     expired: bool,
+    utc_floor: u64,
+    mono_floor: MonoTime,
 }
 
 impl EdgeAttachSession {
@@ -1235,6 +1237,12 @@ impl EdgeAttachSession {
         if self.expired {
             return Err(AttachError::Expired);
         }
+        if now_us < self.utc_floor || now < self.mono_floor {
+            self.expired = true;
+            return Err(AttachError::Expired);
+        }
+        self.utc_floor = now_us;
+        self.mono_floor = now;
         if let Some(attached) = &self.attached
             && (check_attached_validity(&attached.grant, &attached.permit, now_us).is_err()
                 || !self.client.initial_access.is_valid_at(now_us)
@@ -1311,6 +1319,7 @@ pub struct CoreAttachSession {
     flushing: Option<CoreAttached>,
     committed: Option<CoreAttached>,
     expired: bool,
+    utc_floor: u64,
 }
 
 impl CoreAttachSession {
@@ -1320,6 +1329,11 @@ impl CoreAttachSession {
         if self.expired {
             return Err(AttachError::Expired);
         }
+        if now_us < self.utc_floor {
+            self.expired = true;
+            return Err(AttachError::Expired);
+        }
+        self.utc_floor = now_us;
         if let Some(attached) = self.committed.as_ref()
             .or(self.flushing.as_ref())
             .or_else(|| self.pending.as_ref().map(|(_, _, attached)| attached))
@@ -1461,6 +1475,8 @@ pub fn attach_edge(
         ingest,
         attached: None,
         expired: false,
+        utc_floor: now_us,
+        mono_floor: now,
     })
 }
 
@@ -1471,7 +1487,7 @@ pub fn attach_core(
     keepalive: WsKeepaliveInterval,
     input: CoreAttachInput,
     commit: Box<dyn CoreAttachCommit>,
-    _now_us: u64,
+    now_us: u64,
 ) -> Result<CoreAttachSession, AttachError> {
     validate_attach_frame_limits(&exchange)?;
     let binding = ChannelBinding::from_exporter(exchange.channel_binding());
@@ -1498,6 +1514,7 @@ pub fn attach_core(
         flushing: None,
         committed: None,
         expired: false,
+        utc_floor: now_us,
     })
 }
 

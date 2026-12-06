@@ -435,7 +435,7 @@ fn hello_pair(
     })
 }
 
-fn drive_attach(use_wss: bool) {
+fn drive_attach(use_wss: bool, rollback: bool) {
     let material = real_tls::material();
     let edge_client = material.edge_client();
     let core_acceptor = material.core_acceptor();
@@ -594,9 +594,13 @@ fn drive_attach(use_wss: bool) {
 
     // Even a responsive transport cannot extend signed attachment/permit
     // lifetimes. The boundary is exclusive on both peers.
-    let expires = edge_attached.grant.validity().1.min(edge_attached.permit.validity().1);
-    assert!(matches!(edge_session.poll(expires, now), Err(AttachError::Expired)));
-    assert!(matches!(core_session.poll(expires), Err(AttachError::Expired)));
+    let invalid_time = if rollback {
+        real_tls::NOW_US - 1
+    } else {
+        edge_attached.grant.validity().1.min(edge_attached.permit.validity().1)
+    };
+    assert!(matches!(edge_session.poll(invalid_time, now), Err(AttachError::Expired)));
+    assert!(matches!(core_session.poll(invalid_time), Err(AttachError::Expired)));
     assert!(matches!(edge_session.poll(real_tls::NOW_US, now), Err(AttachError::Expired)));
     assert!(matches!(core_session.poll(real_tls::NOW_US), Err(AttachError::Expired)));
     assert!(edge_session.attached().is_none());
@@ -680,10 +684,20 @@ fn drive_attach(use_wss: bool) {
 
 #[test]
 fn real_named_direct_attach_vertical() {
-    drive_attach(false);
+    drive_attach(false, false);
 }
 
 #[test]
 fn real_named_wss_attach_vertical() {
-    drive_attach(true);
+    drive_attach(true, false);
+}
+
+#[test]
+fn real_named_direct_clock_rollback_closes_attached_session() {
+    drive_attach(false, true);
+}
+
+#[test]
+fn real_named_wss_clock_rollback_closes_attached_session() {
+    drive_attach(true, true);
 }
