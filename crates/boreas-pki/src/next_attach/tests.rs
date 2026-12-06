@@ -590,3 +590,77 @@ fn malformed_grants_and_zero_fields_fail_closed() {
         Some(Error::InvalidGrant)
     );
 }
+
+// Real dual-signed tokens for the address integration tests; never compiled into
+// production. The runtime authority and durability adapters remain separate.
+pub(crate) fn address_test_tokens(
+    capabilities: crate::next_access::AccessCapabilities,
+) -> (
+    crate::next_access::VerifiedInitialAccess,
+    VerifiedAttachmentGrant,
+) {
+    use crate::next_access::{
+        ExpectedInitialAccess, INITIAL_ACCESS_EPOCH, InitialAccessStatement,
+        InitialAccessVerification, SIGNING_DOMAIN as ACCESS_DOMAIN, verify_initial_access,
+    };
+    use crate::next_static_trust::DeviceSubject;
+    let f = fixture();
+    let statement = InitialAccessStatement {
+        net_id: NET,
+        device: DeviceSubject {
+            device_id: DEVICE,
+            identity_generation: DEVICE_GEN,
+        },
+        access_epoch: INITIAL_ACCESS_EPOCH,
+        target_core_id: CORE,
+        target_core_generation: CORE_GEN,
+        capabilities,
+        network_policy_digest: f.policy.policy_digest(),
+        not_before: 1_200,
+        expires: 10_000,
+    };
+    let raw = statement.encode_tbs().unwrap();
+    let mut message = ACCESS_DOMAIN.to_vec();
+    message.extend_from_slice(&raw);
+    let ed = sign(&f.root.ed, &message);
+    let pq = sign(&f.root.pq, &message);
+    let expected = ExpectedInitialAccess {
+        net_id: NET,
+        device_id: DEVICE,
+        identity_generation: DEVICE_GEN,
+        access_epoch: INITIAL_ACCESS_EPOCH,
+        target_core_id: CORE,
+        target_core_generation: CORE_GEN,
+    };
+    let access = verify_initial_access(&InitialAccessVerification {
+        statement: &raw,
+        ed25519_signature: &ed,
+        mldsa65_signature: &pq,
+        root: &f.pin,
+        policy: &f.policy,
+        expected,
+        now_us: NOW,
+    })
+    .unwrap();
+    let grant = AttachmentGrant::new(
+        f.binding,
+        NET,
+        [0x11; 16],
+        DEVICE,
+        DEVICE_GEN,
+        INITIAL_ACCESS_EPOCH,
+        ATTACH_EPOCH,
+        CORE,
+        CORE_GEN,
+        [0x21; 32],
+        [0x22; 32],
+        1_400,
+        10_000,
+    )
+    .unwrap();
+    let signed = signer(&f).sign(&grant, NOW).unwrap();
+    let mut expected = expectation();
+    expected.access_epoch = INITIAL_ACCESS_EPOCH;
+    let attachment = verify(&f, &signed, &expected, f.binding, None, NOW).unwrap();
+    (access, attachment)
+}
