@@ -146,9 +146,12 @@ impl DirectHeartbeat {
     /// Timer wakeup is separate from the writer's normal readiness. The owner
     /// must check timeout on wakeups even while an output frame is blocked.
     pub(crate) fn next_wake(&self, now: Instant, writer_available: bool) -> Option<Instant> {
-        if !writer_available || self.writing.is_some() || self.reply.is_some() {
+        if !writer_available {
             // An outstanding echo deadline still matters during a blocked Pong.
             return self.timer.awaiting_deadline();
+        }
+        if self.writing.is_some() || self.reply.is_some() {
+            return Some(now);
         }
         self.timer.next_wake(now)
     }
@@ -208,6 +211,8 @@ mod tests {
         assert_eq!(owner.poll_write(later), Ok(None));
         let ping = Ping::new(*b"echo me!");
         owner.receive_ping(ping).unwrap();
+        assert_eq!(owner.next_wake(later, true), Some(later));
+        assert_eq!(owner.next_wake(later, false), None);
         let reply = Control::Pong(Pong::new(ping.value()));
         assert_eq!(owner.poll_write(later), Ok(Some(reply)));
         let bytes = reply.encode().unwrap();

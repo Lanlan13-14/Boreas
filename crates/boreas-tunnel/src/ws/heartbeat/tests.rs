@@ -187,7 +187,7 @@ fn response_only_never_originates_and_still_echoes_peer_ping() {
         assert_eq!(wire.len(), 1);
         assert_eq!(wire[0].0, OpCode::Pong);
         assert_eq!(wire[0].1, role == WsRole::Client, "client mask parity");
-        assert_eq!(wire[0].2, b"probe");
+        assert_eq!(wire[0].2.as_slice(), b"probe");
     }
 }
 
@@ -216,7 +216,7 @@ fn one_second_interval_pings_then_arms_exactly_thirty_seconds() {
         assert_eq!(wire.len(), 1);
         assert_eq!(wire[0].0, OpCode::Ping);
         assert_eq!(wire[0].1, role == WsRole::Client, "client mask parity");
-        assert_eq!(wire[0].2, 1u64.to_be_bytes());
+        assert_eq!(wire[0].2.as_slice(), 1u64.to_be_bytes().as_slice());
         assert_eq!(
             harness.ws.next_v4_heartbeat_wake(),
             Some(harness.clock.now() + WS_V4_PONG_DEADLINE)
@@ -256,7 +256,7 @@ fn three_hundred_second_interval_and_matching_pong_preserve_cadence() {
     let wire = frames(&harness.ws.io.output);
     assert_eq!(wire.len(), 1);
     assert_eq!(wire[0].0, OpCode::Ping);
-    assert_eq!(wire[0].2, 1u64.to_be_bytes());
+    assert_eq!(wire[0].2.as_slice(), 1u64.to_be_bytes().as_slice());
 
     // A matching Pong inside the fixed window clears the outstanding Ping. The
     // next Ping is still the independent 600 s schedule tick, not "now + 300".
@@ -284,7 +284,7 @@ fn three_hundred_second_interval_and_matching_pong_preserve_cadence() {
     let wire = frames(&harness.ws.io.output);
     assert_eq!(wire.len(), 2);
     assert_eq!(wire[1].0, OpCode::Ping);
-    assert_eq!(wire[1].2, 2u64.to_be_bytes());
+    assert_eq!(wire[1].2.as_slice(), 2u64.to_be_bytes().as_slice());
 }
 
 #[test]
@@ -433,16 +433,69 @@ fn backpressure_does_not_clobber_partial_data_pong_or_heartbeat_ping() {
     assert_eq!(harness.ws.io.output.len(), 4);
 
     harness.ws.io.allow_writes();
-    harness.ws.progress_transport_io().expect("resume wire");
+    harness.ws.progress_transport_io().expect("pump data wire");
+    assert!(
+        harness.ws.write_active,
+        "progress must not acknowledge the writer's frame"
+    );
+    assert_eq!(frames(&harness.ws.io.output).len(), 1);
+    assert_eq!(
+        harness.ws.write(b"payload").expect("exact retry"),
+        7,
+        "the original writer acknowledges the pumped slice exactly once"
+    );
+    harness
+        .ws
+        .progress_transport_io()
+        .expect("send queued controls");
     let wire = frames(&harness.ws.io.output);
     assert_eq!(wire.len(), 3);
     assert_eq!(wire[0].0, OpCode::Binary);
-    assert_eq!(wire[0].2, b"payload");
+    assert_eq!(wire[0].2.as_slice(), b"payload");
     assert_eq!(wire[1].0, OpCode::Pong);
-    assert_eq!(wire[1].2, b"peer");
+    assert_eq!(wire[1].2.as_slice(), b"peer");
     assert_eq!(wire[2].0, OpCode::Ping);
-    assert_eq!(wire[2].2, 1u64.to_be_bytes());
+    assert_eq!(wire[2].2.as_slice(), 1u64.to_be_bytes().as_slice());
     assert!(wire.iter().all(|frame| frame.1), "client masks every frame");
+}
+
+#[test]
+fn progress_pumps_partial_data_and_exact_retry_does_not_duplicate_ciphertext() {
+    let mut harness = harness(WsRole::Client, Vec::new(), 4);
+    assert_eq!(
+        harness
+            .ws
+            .write(b"payload")
+            .expect_err("partial data")
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert_eq!(harness.ws.io.output.len(), 4);
+
+    harness.ws.io.allow_writes();
+    harness
+        .ws
+        .progress_transport_io()
+        .expect("pump remaining data");
+    assert!(
+        harness.ws.write_active,
+        "the unacknowledged writer still owns the active frame"
+    );
+    let full_len = harness.ws.io.output.len();
+    assert!(full_len > 4);
+
+    assert_eq!(harness.ws.write(b"payload").expect("exact slice retry"), 7);
+    assert_eq!(
+        harness.ws.io.output.len(),
+        full_len,
+        "the retry acknowledges the same encoded frame, it does not append one"
+    );
+    let wire = frames(&harness.ws.io.output);
+    assert_eq!(wire.len(), 1);
+    assert_eq!(wire[0].0, OpCode::Binary);
+    assert_eq!(wire[0].2.as_slice(), b"payload");
+    harness.ws.progress_transport_io().expect("nothing extra");
+    assert_eq!(frames(&harness.ws.io.output).len(), 1);
 }
 
 #[test]
@@ -514,18 +567,27 @@ fn stalled_writer_with_full_control_backlog_has_no_busy_timer() {
         .expect("no spinner while backlogged");
     assert_eq!(harness.ws.next_v4_heartbeat_wake(), None);
 
-    // Let the stalled data frame and reply backlog drain. The overdue heartbeat
-    // is emitted only on the following progress call, and its next schedule is
-    // now + interval rather than a catch-up burst.
+    // Progress may finish writing the data bytes, but only the original writer's
+    // exact retry acknowledges that frame. Until then the reply backlog stays
+    // queued and the heartbeat stays unarmed.
     harness.ws.io.allow_writes();
-    harness
-        .ws
-        .progress_transport_io()
-        .expect("drain data and replies");
+    harness.ws.progress_transport_io().expect("pump data only");
+    assert!(harness.ws.write_active);
+    assert_eq!(frames(&harness.ws.io.output).len(), 1);
     assert_eq!(
         harness.ws.v4_heartbeat.as_ref().unwrap().pending_sequence(),
         None
     );
+    assert_eq!(harness.ws.write(b"payload").expect("acknowledge data"), 7);
+    harness
+        .ws
+        .progress_transport_io()
+        .expect("drain replies after acknowledgement");
+    assert_eq!(
+        harness.ws.v4_heartbeat.as_ref().unwrap().pending_sequence(),
+        None
+    );
+    assert_eq!(frames(&harness.ws.io.output).len(), 34);
     harness
         .ws
         .progress_transport_io()
@@ -538,7 +600,7 @@ fn stalled_writer_with_full_control_backlog_has_no_busy_timer() {
     assert_eq!(wire.len(), 35, "data + 33 Pongs + exactly one Ping");
     assert_eq!(wire[0].0, OpCode::Binary);
     assert_eq!(wire[34].0, OpCode::Ping);
-    assert_eq!(wire[34].2, 1u64.to_be_bytes());
+    assert_eq!(wire[34].2.as_slice(), 1u64.to_be_bytes().as_slice());
     let deadline = harness.clock.now() + WS_V4_PONG_DEADLINE;
     assert_eq!(harness.ws.next_v4_heartbeat_wake(), Some(deadline));
     harness.clock.advance(Duration::from_secs(1));

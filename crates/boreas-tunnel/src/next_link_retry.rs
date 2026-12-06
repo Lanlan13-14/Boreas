@@ -209,8 +209,8 @@ impl ReconnectPolicy {
 
     /// Window for one retry round, before the jitter sample is applied.
     fn window(self, retry_round: u32) -> Duration {
-        // Beyond round 31 every meaningful base saturates at the ceiling, so
-        // clamping the shift keeps the multiplication bounded.
+        // Clamping the shift keeps this multiplication bounded; the result is
+        // capped by `max` immediately afterwards.
         let factor = 1u32 << retry_round.min(31);
         self.base.saturating_mul(factor).min(self.max)
     }
@@ -477,6 +477,7 @@ pub enum Ignored {
 
 /// What the caller must do next. These are intents only; the caller still owns
 /// the dial, authentication, timer creation and authorization teardown.
+#[must_use = "the lifecycle decision is the next required action"]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Decision {
     /// Perform the original outbound attempt now. Only a dialer ever receives
@@ -840,7 +841,7 @@ impl LinkLifecycle {
     /// Liveness or data traffic. This is deliberately a no-op: a Pong, a
     /// keepalive frame, or bytes on any lane cannot reset backoff, skip a retry
     /// deadline, extend a session or arm a timer.
-    pub fn on_activity(&mut self) -> Decision {
+    pub fn on_activity(&self) -> Decision {
         Decision::Unchanged
     }
 

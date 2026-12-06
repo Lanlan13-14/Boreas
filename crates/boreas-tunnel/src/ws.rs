@@ -222,11 +222,6 @@ impl WsLimits {
 /// does not issue 3–4 tiny TLS/socket reads per frame.
 const WS_READ_BUFFER_BYTES: usize = 32 * 1024;
 
-/// A WebSocket connection exposed as a byte stream.
-///
-/// `Read` yields payload bytes of binary messages only. `Write` emits one
-/// binary message per call, splitting into frames at
-/// `limits.max_frame_payload`.
 pub(crate) mod heartbeat;
 mod incremental;
 #[cfg(test)]
@@ -256,6 +251,11 @@ impl WsKeepaliveInterval {
     }
 }
 
+/// A WebSocket connection exposed as a byte stream.
+///
+/// `Read` yields payload bytes of binary messages only. `Write` emits one
+/// binary message per call, splitting into frames at
+/// `limits.max_frame_payload`.
 pub struct WsStream<T> {
     io: T,
     role: WsRole,
@@ -445,6 +445,10 @@ impl<T: Read + Write> WsStream<T> {
     }
 
     fn complete_active_frame(&mut self, binary_payload: Option<&[u8]>) {
+        // The payload is only consumed by the diagnostics build; keep the
+        // parameter used in ordinary builds without an underscore binding.
+        #[cfg(not(any(test, feature = "record-diagnostics")))]
+        let _ = binary_payload;
         let opcode = self.write_opcode;
         let control_payload = if opcode.is_control() {
             self.control_reply
@@ -800,21 +804,16 @@ impl<T: crate::stream::Duplex> WsStream<T> {
         }
         // Resume a partially acknowledged data frame before controls. The
         // original encoded bytes and mask stay in `write_buf`; no control reply
-        // can replace them. The legacy path deliberately leaves the frame
-        // active after its last byte, matching the old writer-retry contract;
-        // an explicit v4 connection completes it so queued Pongs/Pings can go
-        // out in the same progress turn.
-        if self.write_active && self.write_opcode == OpCode::Binary {
-            let operation = if self.v4_heartbeat.is_some() {
-                self.pump_active_frame()
-            } else {
-                self.pump_wire_frame()
-            };
-            if let Err(error) = operation
-                && error != WsError::Io(io::ErrorKind::WouldBlock)
-            {
-                return Err(self.mark_terminal(error));
-            }
+        // can replace them. Completing the frame here would let a later
+        // `Write::write` retry append the same plaintext as a second ciphertext
+        // frame, because the caller has not yet observed a successful write.
+        // Only the original writer's exact-slice retry acknowledges it.
+        if self.write_active
+            && self.write_opcode == OpCode::Binary
+            && let Err(error) = self.pump_wire_frame()
+            && error != WsError::Io(io::ErrorKind::WouldBlock)
+        {
+            return Err(self.mark_terminal(error));
         }
         if !(self.write_active && self.write_opcode == OpCode::Binary) {
             match self.finish_control() {
@@ -903,12 +902,14 @@ impl<T: Read + Write> Read for WsStream<T> {
                 Err(WsError::Io(io::ErrorKind::WouldBlock)) => {
                     // Starting an empty nonblocking read is not the beginning
                     // of a peer frame. A completed Ping/Pong is not a partial
-                    // data frame either: discard its read-turn deadline at
-                    // EAGAIN, while preserving any actually partial frame.
+                    // data frame either, and a control/close backpressure wait
+                    // may not have installed a frame yet: discard the read-turn
+                    // deadline at EAGAIN while preserving any actually partial
+                    // frame.
                     let idle = self.receive_turn.as_ref().is_some_and(|turn| {
                         turn.incoming
                             .as_ref()
-                            .is_some_and(|incoming| !incoming.started())
+                            .is_none_or(|incoming| !incoming.started())
                     });
                     if idle
                         && let Some(turn) = self.receive_turn.take()

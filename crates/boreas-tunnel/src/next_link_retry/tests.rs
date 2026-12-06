@@ -45,7 +45,10 @@ fn authenticated(
 fn startup_authenticates_then_drops_and_reconnects() {
     let t0 = Instant::now();
     let current = config(LinkRole::Dialer, Some(30_000));
-    let mut link = LinkLifecycle::new(LinkRole::Dialer, policy(1_000, 30_000));
+    let bounds = policy(1_000, 30_000);
+    let mut link = LinkLifecycle::new(LinkRole::Dialer, bounds);
+    assert_eq!(link.role(), LinkRole::Dialer);
+    assert_eq!(link.policy(), bounds);
 
     let first = start_dialer(&mut link, &current);
     assert_eq!(link.state(), LinkState::Dialing { generation: first });
@@ -80,6 +83,14 @@ fn startup_authenticates_then_drops_and_reconnects() {
     assert_eq!(generation, first);
     assert_eq!(ping_interval, Some(ms(30_000)));
     assert_eq!(since, up);
+    assert_eq!(
+        link.state(),
+        LinkState::Active {
+            generation: first,
+            ping_interval: Some(ms(30_000)),
+            since: up,
+        }
+    );
     assert_eq!(link.next_wake(), None);
     assert_eq!(link.retry_round(), 0);
 
@@ -101,7 +112,15 @@ fn startup_authenticates_then_drops_and_reconnects() {
     assert_eq!(dropped, first);
     assert_eq!(retry_round, 0);
     assert_eq!(retry_at, lost + ms(500));
-    assert!(matches!(link.state(), LinkState::Backoff { .. }));
+    let LinkState::Backoff {
+        until,
+        retry_round: state_round,
+    } = link.state()
+    else {
+        panic!("expected Backoff");
+    };
+    assert_eq!(until, retry_at);
+    assert_eq!(state_round, 0);
     assert_eq!(link.next_wake(), Some(retry_at));
     assert_eq!(link.retry_round(), 1);
 
@@ -129,6 +148,7 @@ fn startup_authenticates_then_drops_and_reconnects() {
         panic!("expected Dial after the backoff deadline");
     };
     assert!(second > first);
+    assert!(second.get() > first.get());
     assert_eq!(link.state(), LinkState::Dialing { generation: second });
     assert_eq!(link.next_wake(), None);
     assert_eq!(
@@ -378,6 +398,15 @@ fn configuration_and_policy_validation_is_bounded() {
     );
     assert_eq!(JitterSample::new(1_001), None);
     assert_eq!(JitterSample::new(0).map(JitterSample::permille), Some(0));
+    let snapshot = config(LinkRole::Dialer, Some(1_500));
+    assert_eq!(snapshot.role(), LinkRole::Dialer);
+    assert_eq!(snapshot.ping_interval(), Some(ms(1_500)));
+    assert_eq!(ReconnectPolicy::DEFAULT.base(), DEFAULT_RECONNECT_BASE);
+    assert_eq!(ReconnectPolicy::DEFAULT.max(), DEFAULT_RECONNECT_MAX);
+    assert!(AttemptFailure::Transport.is_retryable());
+    assert!(!AttemptFailure::Security(SecurityFailure::Authentication).is_retryable());
+    assert!(SessionLoss::HeartbeatTimeout.is_retryable());
+    assert!(!SessionLoss::NonRetryable.is_retryable());
 
     let policy = policy(1_000, 30_000);
     assert_eq!(policy.delay(0, JitterSample::ZERO), ms(500));
@@ -552,6 +581,35 @@ fn non_retryable_failures_and_proactive_termination_stay_stopped() {
         failed.shutdown(Termination::Operator),
         Decision::Ignored(Ignored::WrongPhase)
     );
+
+    let mut session_failed = LinkLifecycle::new(LinkRole::Dialer, policy(1_000, 30_000));
+    let first = start_dialer(&mut session_failed, &current);
+    let first = connect(&mut session_failed, first);
+    let live = authenticated(&mut session_failed, &current, first, t0 + SEC);
+    let Decision::Stopped {
+        reason: StopReason::NonRetryable,
+        dropped: Some(dropped),
+    } = session_failed.on_session_lost(
+        live,
+        SessionLoss::NonRetryable,
+        &current,
+        t0 + SEC + SEC,
+        JitterSample::ZERO,
+    )
+    else {
+        panic!("expected a terminal non-retryable loss");
+    };
+    assert_eq!(dropped, live);
+    assert_eq!(session_failed.next_wake(), None);
+
+    let mut reconfigured = LinkLifecycle::new(LinkRole::Dialer, policy(1_000, 30_000));
+    assert!(matches!(
+        reconfigured.shutdown(Termination::Reconfigured),
+        Decision::Stopped {
+            reason: StopReason::Proactive(Termination::Reconfigured),
+            dropped: None,
+        }
+    ));
 
     let mut active = LinkLifecycle::new(LinkRole::Dialer, policy(1_000, 30_000));
     let first = start_dialer(&mut active, &current);
@@ -735,6 +793,28 @@ fn role_change_is_fatal_and_interval_is_read_only_after_authentication() {
         link.on_timer(&dial, up + SEC + SEC),
         Decision::Ignored(Ignored::WrongPhase)
     );
+
+    let mut fresh = LinkLifecycle::new(LinkRole::Dialer, policy(1_000, 30_000));
+    assert_eq!(
+        fresh.start(&changed),
+        Decision::Stopped {
+            reason: StopReason::Configuration,
+            dropped: None,
+        }
+    );
+    assert_eq!(fresh.next_wake(), None);
+
+    let mut candidate = LinkLifecycle::new(LinkRole::Dialer, policy(1_000, 30_000));
+    let first = start_dialer(&mut candidate, &dial);
+    let first = connect(&mut candidate, first);
+    assert_eq!(
+        candidate.on_authenticated(first, &changed, up),
+        Decision::Stopped {
+            reason: StopReason::Configuration,
+            dropped: Some(first),
+        }
+    );
+    assert_eq!(candidate.next_wake(), None);
 
     let mut other = LinkLifecycle::new(LinkRole::Dialer, policy(1_000, 30_000));
     let first = start_dialer(&mut other, &dial);
