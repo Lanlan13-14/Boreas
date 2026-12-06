@@ -81,6 +81,35 @@ pub(super) fn read(path: &Path) -> Result<Source, SourceError> {
     read_platform(path)
 }
 
+/// Single text file only; refuse a directory before enumerating any members.
+pub(super) fn read_single(path: &Path) -> Result<Source, SourceError> {
+    #[cfg(target_os = "linux")]
+    {
+        let absolute = linux::absolute_path(path)?;
+        linux::read_single_absolute(&absolute)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        Err(SourceError::SecretConfidentialityUnverified)
+    }
+}
+
+/// Bounded single binary file with the same descriptor/owner/ancestor policy.
+/// This never opens directories as document collections or decodes secret bytes.
+pub(super) fn read_binary(path: &Path, limit: usize) -> Result<Vec<u8>, SourceError> {
+    #[cfg(target_os = "linux")]
+    {
+        let absolute = linux::absolute_path(path)?;
+        linux::read_binary_absolute(&absolute, limit)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (path, limit);
+        Err(SourceError::SecretConfidentialityUnverified)
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn read_platform(path: &Path) -> Result<Source, SourceError> {
     let absolute = linux::absolute_path(path)?;
@@ -390,6 +419,50 @@ mod linux {
     /// handle. One open per run: the path string is not resolved a second time.
     pub(super) fn read_absolute(absolute: &Path) -> Result<Source, SourceError> {
         source_from_target(open_absolute(absolute)?)
+    }
+
+    pub(super) fn read_single_absolute(absolute: &Path) -> Result<Source, SourceError> {
+        let target = open_absolute(absolute)?;
+        if target.meta.file_type().is_symlink() {
+            return Err(SourceError::Symlink);
+        }
+        if !target.meta.is_file() {
+            return Err(SourceError::NotRegular);
+        }
+        if !owner_is_trusted(target.meta.uid()) {
+            return Err(SourceError::Owner);
+        }
+        read_single_file(target)
+    }
+
+    pub(super) fn read_binary_absolute(
+        absolute: &Path,
+        limit: usize,
+    ) -> Result<Vec<u8>, SourceError> {
+        if limit == 0 || limit > MAX_DOCUMENT_BYTES {
+            return Err(SourceError::TooLarge);
+        }
+        let target = open_absolute(absolute)?;
+        let meta = &target.meta;
+        if meta.file_type().is_symlink() {
+            return Err(SourceError::Symlink);
+        }
+        if !meta.is_file() {
+            return Err(SourceError::NotRegular);
+        }
+        if !owner_is_trusted(meta.uid()) {
+            return Err(SourceError::Owner);
+        }
+        if meta.nlink() != 1 {
+            return Err(SourceError::LinkCount);
+        }
+        if meta.mode() & 0o7777 != 0o600 {
+            return Err(SourceError::Permissions);
+        }
+        if meta.size() == 0 || meta.size() > limit as u64 {
+            return Err(SourceError::TooLarge);
+        }
+        read_verified_bytes(&target, limit, SourceError::TooLarge)
     }
 
     fn open_absolute(absolute: &Path) -> Result<Target, SourceError> {
@@ -923,6 +996,14 @@ mod linux {
         limit: usize,
         too_large: SourceError,
     ) -> Result<String, SourceError> {
+        decode_checked(read_verified_bytes(target, limit, too_large)?)
+    }
+
+    fn read_verified_bytes(
+        target: &Target,
+        limit: usize,
+        too_large: SourceError,
+    ) -> Result<Vec<u8>, SourceError> {
         let file = reopen_file(target, libc::O_RDONLY)?;
         let before = Identity::of(&target.meta);
         let mut bytes = Vec::with_capacity(limit.min(8 * 1024));
@@ -937,7 +1018,7 @@ mod linux {
         if Identity::of(&after) != before || after.size() != bytes.len() as u64 {
             return Err(SourceError::ChangedDuringRead);
         }
-        decode_checked(bytes)
+        Ok(bytes)
     }
 
     /// UTF-8, no BOM, no NUL. The exact bytes are preserved: nothing is trimmed,
