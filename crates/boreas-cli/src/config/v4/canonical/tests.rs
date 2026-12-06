@@ -358,6 +358,27 @@ fn ping_intervals_are_rendered_for_the_selected_transports() {
 }
 
 #[test]
+fn certificate_is_emitted_immediately_after_private() {
+    let source = EDGE.replace(
+        "private = \"canary-credential-not-a-key\"",
+        "private = \"canary-credential-not-a-key\"\ncertificate = \"certificate-canary\"",
+    );
+    let document = redacted_toml(&parse(&source));
+    assert!(
+        document.contains("[credential]\nprivate = \"\"\ncertificate = \"certificate-canary\"\n")
+    );
+
+    let core_source = CORE_WSS.replace(
+        "private = \"node-private-canary\"",
+        "private = \"node-private-canary\"\ncertificate = \"core-certificate-canary\"",
+    );
+    let core_document = redacted_toml(&parse(&core_source));
+    assert!(core_document.contains(
+        "[node]\nrole = \"core\"\nprivate = \"\"\ncertificate = \"core-certificate-canary\"\n"
+    ));
+}
+
+#[test]
 fn omitted_and_explicit_default_ping_intervals_render_identically() {
     let explicit_edge = EDGE.replace(
         "instance = \"alpha\"",

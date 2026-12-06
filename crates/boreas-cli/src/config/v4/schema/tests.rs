@@ -374,6 +374,42 @@ fn the_retired_keepalive_key_is_not_an_alias() {
 }
 
 #[test]
+fn credential_certificate_is_optional_and_bounded() {
+    let edge_source = EDGE.replace(
+        "private = \"fixture-credential-not-a-real-key\"",
+        "private = \"fixture-credential-not-a-real-key\"\ncertificate = \"fixture-edge-certificate\"",
+    );
+    let edge_config = accepted(&edge_source);
+    assert_eq!(
+        edge(&edge_config)
+            .certificate
+            .as_ref()
+            .map(model::PublicBlob::as_str),
+        Some("fixture-edge-certificate")
+    );
+
+    let core_source = CORE_DIRECT.replace(
+        "private = \"fixture-node-private\"",
+        "private = \"fixture-node-private\"\ncertificate = \"fixture-core-certificate\"",
+    );
+    let core_config = accepted(&core_source);
+    assert_eq!(
+        core(&core_config)
+            .certificate
+            .as_ref()
+            .map(model::PublicBlob::as_str),
+        Some("fixture-core-certificate")
+    );
+
+    let oversized = "x".repeat(model::TLS_CERTIFICATE_CHAIN_MAX + 1);
+    let invalid = EDGE.replace(
+        "private = \"fixture-credential-not-a-real-key\"",
+        &format!("private = \"fixture-credential-not-a-real-key\"\ncertificate = \"{oversized}\""),
+    );
+    assert_eq!(rejected(&invalid).code, ErrorCode::Range);
+}
+
+#[test]
 fn core_dual_entry_is_accepted() {
     let source = format!(
         "{CORE_DIRECT}{}",

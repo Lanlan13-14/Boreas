@@ -79,7 +79,7 @@ mod next_hello_exchange;
 #[cfg(any(test, feature = "openssl-inner-tls"))]
 mod next_hello_policy;
 #[cfg(feature = "openssl-inner-tls")]
-mod next_inner_named;
+pub mod next_inner_named;
 #[cfg(feature = "openssl-inner-tls")]
 mod next_inner_progress;
 #[cfg(test)]

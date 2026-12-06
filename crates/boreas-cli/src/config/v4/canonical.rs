@@ -194,6 +194,9 @@ fn emit_edge(config: &Config, edge: &Edge, sink: &mut impl Sink) {
 
     section(sink, "[credential]");
     write_protected(sink, "private", edge.credential.expose());
+    if let Some(certificate) = &edge.certificate {
+        write_string(sink, "certificate", certificate.as_str());
+    }
 
     section(sink, "[trust]");
     emit_trust(&config.trust, sink);
@@ -212,6 +215,9 @@ fn emit_core(config: &Config, core: &Core, sink: &mut impl Sink) {
     section(sink, "[node]");
     write_string(sink, "role", "core");
     write_protected(sink, "private", core.private.expose());
+    if let Some(certificate) = &core.certificate {
+        write_string(sink, "certificate", certificate.as_str());
+    }
     write_protected(sink, "root-grant", core.root_grant.expose());
     write_protected(sink, "revocation-grant", core.revocation_grant.expose());
     if let Some(grant) = &core.enrollment_grant {

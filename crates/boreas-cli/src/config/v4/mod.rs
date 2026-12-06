@@ -4,6 +4,8 @@
 mod canonical;
 mod cli;
 mod load;
+#[cfg(feature = "openssl-inner-tls")]
+mod material;
 mod merge;
 mod model;
 mod plan;
