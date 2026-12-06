@@ -346,9 +346,11 @@ fn run_with_columns(
         Some("console") => run_console(&args[1..], lang, stdout_tty, columns),
         Some("update-check") => update::run(&args[1..], lang),
         Some("update") => update::apply(&args[1..], lang),
-        Some("--version") if args.len() == 1 => {
-            (0, format!("Boreas {}", update::local_build()), String::new())
-        }
+        Some("--version") if args.len() == 1 => (
+            0,
+            format!("Boreas {}", update::local_build()),
+            String::new(),
+        ),
         Some("confirm") => run_confirm(&args[1..]),
         Some("config") => config::v4::run(&args[1..]),
         Some("config-check") => run_config_check(&args[1..]),
@@ -387,6 +389,10 @@ fn run_with_columns(
             String::new(),
             "error: unexpected argument; run `boreas help`".into(),
         ),
+        // The only runtime command shape is one configuration path. The path
+        // grammar is checked before any filesystem access, so an unknown bare
+        // word remains an unknown subcommand and is never stat'ed here.
+        Some(_) if config::v4::run::path_argument(&args).is_some() => config::v4::run::start(&args),
         Some(command) => (
             2,
             String::new(),
@@ -758,12 +764,32 @@ fn console_json(
         lang.code(),
         esc(&snapshot.version),
         if live { "live" } else { "offline" },
-        if live { format!("\"{daemon}\"") } else { "null".to_string() },
+        if live {
+            format!("\"{daemon}\"")
+        } else {
+            "null".to_string()
+        },
         esc(&sanitize_line(&snapshot.node_name)),
-        if live { snapshot.inbound_on.to_string() } else { "null".to_string() },
-        if live { snapshot.inbound_connections.to_string() } else { "null".to_string() },
-        if live { snapshot.outbound_upstreams.to_string() } else { "null".to_string() },
-        if live { format!("\"{}\"", snapshot.security_mode.as_str()) } else { "null".to_string() },
+        if live {
+            snapshot.inbound_on.to_string()
+        } else {
+            "null".to_string()
+        },
+        if live {
+            snapshot.inbound_connections.to_string()
+        } else {
+            "null".to_string()
+        },
+        if live {
+            snapshot.outbound_upstreams.to_string()
+        } else {
+            "null".to_string()
+        },
+        if live {
+            format!("\"{}\"", snapshot.security_mode.as_str())
+        } else {
+            "null".to_string()
+        },
         esc(&socket.display().to_string()),
         service_field,
         error_field,
@@ -822,9 +848,9 @@ impl ConsoleIo {
                 }
             }
             ConsoleEffect::Telemetry => self.telemetry(lang),
-            ConsoleEffect::Inspect(section) => ConsoleOutcome::rows(
-                console_inspect::inspect(&self.config, section, lang),
-            ),
+            ConsoleEffect::Inspect(section) => {
+                ConsoleOutcome::rows(console_inspect::inspect(&self.config, section, lang))
+            }
             ConsoleEffect::ServiceStatus => self.service("status"),
             ConsoleEffect::ServiceStart => self.service("start"),
             ConsoleEffect::ServiceStop => self.service("stop"),
@@ -840,10 +866,16 @@ impl ConsoleIo {
     }
 
     fn telemetry(&self, lang: Lang) -> ConsoleOutcome {
-        let (live, snapshot, error, byte_counters) = match daemon::query_control_socket(&self.socket) {
-            Ok((snapshot, raw)) => (true, snapshot, None, daemon::control_byte_counters(&raw)),
-            Err(error) => (false, StatusSnapshot::offline(env!("CARGO_PKG_VERSION")), Some(error), None),
-        };
+        let (live, snapshot, error, byte_counters) =
+            match daemon::query_control_socket(&self.socket) {
+                Ok((snapshot, raw)) => (true, snapshot, None, daemon::control_byte_counters(&raw)),
+                Err(error) => (
+                    false,
+                    StatusSnapshot::offline(env!("CARGO_PKG_VERSION")),
+                    Some(error),
+                    None,
+                ),
+            };
         let name = if snapshot.node_name.is_empty() {
             text(lang, Msg::UnknownNode).to_string()
         } else {
@@ -861,12 +893,15 @@ impl ConsoleIo {
         ));
         if !live {
             rows.push(format!("{}: unknown", text(lang, Msg::NodeLabel)));
-            rows.push(update::localized(
-                lang,
-                "status unavailable; counters and mode unknown",
-                "状态不可用；计数和模式未知",
-                "狀態無法取得；計數和模式未知",
-            ).to_string());
+            rows.push(
+                update::localized(
+                    lang,
+                    "status unavailable; counters and mode unknown",
+                    "状态不可用；计数和模式未知",
+                    "狀態無法取得；計數和模式未知",
+                )
+                .to_string(),
+            );
             if let Some(error) = error {
                 rows.push(sanitize_line(&error));
             }
@@ -904,9 +939,14 @@ impl ConsoleIo {
                 "policy only; E2E activation not reported",
                 "仅为策略；未报告端到端会话是否激活",
                 "僅為策略；未回報端對端連線是否啟用",
-            ).to_string()
+            )
+            .to_string()
         };
-        rows.push(format!("{}: {} ({mode_note})", text(lang, Msg::ModeLabel), snapshot.security_mode.as_str()));
+        rows.push(format!(
+            "{}: {} ({mode_note})",
+            text(lang, Msg::ModeLabel),
+            snapshot.security_mode.as_str()
+        ));
         rows.push(
             text(
                 lang,
@@ -1543,6 +1583,7 @@ fn help_text() -> String {
      \x20 boreas [doctor|self-check|status [--json]|menu [--json] [--narrow]|console [--json] [--socket <p>] [--config <f>] [--service <u>]|confirm <action> <typed...>|config-check <path>|config-migrate <path>|config-save-candidate ...|node serve|node connect|help]\n\
      \x20 boreas-easy   (line-mode console: menu, service status/start/stop, updates)\n\
      \x20 boreas --version          local CLI build identity\n\
+     \x20 boreas <config>           native v4 startup (Linux + openssl-inner-tls)\n\
      \x20 boreas config --help      read-only Boreas Next (v4) configuration tools\n\
      \x20 boreas update-check [--channel stable|pre]  advisory discovery (default: stable)\n\
      \x20 boreas update-check --help  includes signed metadata discovery (Linux/OpenSSL)\n\
@@ -2354,16 +2395,23 @@ uplinks = ["wss://hub-us-c.example.net"]
             calls += 1;
             if calls == 1 {
                 ConsoleOutcome {
-                    rows: vec![], live: Some(true), node: Some("new".into()),
-                    mode: Some(render::SecurityMode::HopOnly), endpoints: None,
+                    rows: vec![],
+                    live: Some(true),
+                    node: Some("new".into()),
+                    mode: Some(render::SecurityMode::HopOnly),
+                    endpoints: None,
                 }
             } else {
                 ConsoleOutcome {
-                    rows: vec![], live: Some(false), node: Some(String::new()),
-                    mode: None, endpoints: None,
+                    rows: vec![],
+                    live: Some(false),
+                    node: Some(String::new()),
+                    mode: None,
+                    endpoints: None,
                 }
             }
-        }).unwrap();
+        })
+        .unwrap();
         let painted = String::from_utf8(out).unwrap();
         assert!(painted.contains("PLAINTEXT AT CORE"));
         assert!(!state.live);
@@ -2510,13 +2558,18 @@ uplinks = ["wss://hub-us-c.example.net"]
         let before = std::fs::read(&config).unwrap();
         let path = config.to_str().unwrap();
         let painted = painted_screen(
-            &["--config", path, "--narrow"], Lang::En, Some(40),
+            &["--config", path, "--narrow"],
+            Lang::En,
+            Some(40),
             b"2\n\n\n3\n\n\n4\n\n\n6\n\nq\n",
         );
         assert!(painted.contains("role: core"), "{painted}");
         assert!(painted.contains("primary configured: yes"), "{painted}");
         assert!(painted.contains("advertise routes: no"), "{painted}");
-        assert!(painted.contains("configured policy: e2e-required"), "{painted}");
+        assert!(
+            painted.contains("configured policy: e2e-required"),
+            "{painted}"
+        );
         assert!(painted.contains("E2E activation: unknown"), "{painted}");
         assert!(!painted.contains("hub-us-c.example.net"));
         assert!(!painted.contains("identity.key"));
@@ -2849,8 +2902,8 @@ uplinks = ["wss://hub-us-c.example.net"]
 
     #[test]
     fn update_screen_checks_only_on_request_and_keeps_channel_results_separate() {
-        use std::io::BufReader;
         use crate::update::Channel;
+        use std::io::BufReader;
 
         let mut reader = BufReader::new(&b"7\n\nc\n2\nc\nb\nq\n"[..]);
         let mut state = ConsoleState::new(Lang::En, false);
@@ -3036,7 +3089,9 @@ uplinks = ["wss://hub-us-c.example.net"]
             let (mut stream, _) = listener.accept().expect("accept");
             // BSD can inherit nonblocking mode from the listener. The
             // fixture needs a bounded blocking read of the complete request.
-            stream.set_nonblocking(false).expect("blocking fixture stream");
+            stream
+                .set_nonblocking(false)
+                .expect("blocking fixture stream");
             stream
                 .set_read_timeout(Some(FIXTURE_TIMEOUT))
                 .expect("fixture read timeout");
@@ -3141,7 +3196,9 @@ uplinks = ["wss://hub-us-c.example.net"]
             let (mut stream, _) = listener.accept().expect("accept");
             // BSD can inherit nonblocking mode from the listener. The
             // fixture needs a bounded blocking read of the complete request.
-            stream.set_nonblocking(false).expect("blocking fixture stream");
+            stream
+                .set_nonblocking(false)
+                .expect("blocking fixture stream");
             stream
                 .set_read_timeout(Some(FIXTURE_TIMEOUT))
                 .expect("fixture read timeout");

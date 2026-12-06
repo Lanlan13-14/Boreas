@@ -1,0 +1,651 @@
+//! Bounded ATTACH wire/request vectors plus the real named-inner sign/verify
+//! vertical. The vertical uses the existing in-process root, policy, leaf and
+//! named-TLS fixture; there is no fake trust token or in-memory durability
+//! substitute.
+
+use boreas_proto::next::frame::MAX_FRAME_PAYLOAD;
+use std::{
+    num::{NonZeroU16, NonZeroU64},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use boreas_proto::next::hello::{
+    Hello, HelloAck, HelloAckFields, HelloFields, LaneCeilings, Limits, Mode, TargetCore,
+};
+
+use crate::{
+    next_admission::{Class, State, VerifiedChannel},
+    next_hello_exchange::{HelloExchangeBounds, VerifiedHelloExchange},
+    next_hello_policy::{CoreTarget, EndpointRole, HelloPolicy, NetworkId},
+    next_inner_named::VerifiedNamedInner,
+    ws::WsKeepaliveInterval,
+};
+
+#[path = "../next_inner_named/real_tls_tests.rs"]
+mod real_tls;
+
+use super::*;
+
+fn request() -> AttachRequest {
+    AttachRequest::new(7, 0x0204, 13, 1, 9, 3, [0x21; 32], 2_000_000).unwrap()
+}
+
+fn dummy_response() -> AttachResponse {
+    let grant = SignedAttachmentGrant::from_parts(
+        vec![0x11; ATTACHMENT_TBS_LEN],
+        vec![0x12; ED25519_SIGNATURE_LEN],
+        vec![0x13; MLDSA65_SIGNATURE_LEN],
+    );
+    let permit = SignedStaticUsePermit::from_parts(
+        vec![0x21; PERMIT_TBS_LEN],
+        vec![0x22; ED25519_SIGNATURE_LEN],
+        vec![0x23; MLDSA65_SIGNATURE_LEN],
+    );
+    AttachResponse::new([0x31; 32], grant, permit)
+}
+
+#[test]
+fn request_round_trips_and_stays_bounded() {
+    let request = request();
+    let encoded = request.encode();
+    assert_eq!(encoded.len(), ATTACH_REQUEST_LEN);
+    assert!(ATTACH_REQUEST_LEN <= MAX_FRAME_PAYLOAD as usize);
+    assert_eq!(AttachRequest::parse(&encoded).unwrap(), request);
+    assert_eq!(request.device_id(), 7);
+    assert_eq!(request.target_core(), 0x0204);
+    assert_eq!(request.identity_generation(), 13);
+    assert_eq!(request.access_epoch(), 1);
+    assert_eq!(request.requested_attach_epoch(), 9);
+    assert_eq!(request.target_core_generation(), 3);
+    assert_eq!(request.client_nonce(), [0x21; 32]);
+    assert_eq!(request.requested_expires(), 2_000_000);
+}
+
+#[test]
+fn request_rejects_shape_and_version_tampering() {
+    assert_eq!(AttachRequest::parse(&[]), Err(AttachError::InvalidRequest));
+    assert_eq!(
+        AttachRequest::parse(&[0; ATTACH_REQUEST_LEN - 1]),
+        Err(AttachError::InvalidRequest)
+    );
+    assert_eq!(
+        AttachRequest::parse(&[0; ATTACH_REQUEST_LEN + 1]),
+        Err(AttachError::InvalidRequest)
+    );
+
+    let mut encoded = request().encode();
+    encoded[0] = 2;
+    assert_eq!(
+        AttachRequest::parse(&encoded),
+        Err(AttachError::InvalidRequest)
+    );
+    let mut encoded = request().encode();
+    encoded[1] = 1;
+    assert_eq!(
+        AttachRequest::parse(&encoded),
+        Err(AttachError::InvalidRequest)
+    );
+    let mut encoded = request().encode();
+    encoded[38..70].fill(0);
+    assert_eq!(
+        AttachRequest::parse(&encoded),
+        Err(AttachError::InvalidRequest)
+    );
+}
+
+#[test]
+fn request_cross_checks_peer_access_and_target() {
+    let request = request();
+    let expected = AttachRequestExpectation {
+        device_id: 7,
+        identity_generation: 13,
+        access_epoch: 1,
+        target_core: 0x0204,
+        target_core_generation: 3,
+    };
+    assert_eq!(request.validate_against(expected), Ok(()));
+
+    assert_eq!(
+        request.validate_against(AttachRequestExpectation {
+            device_id: 8,
+            ..expected
+        }),
+        Err(AttachError::PeerMismatch)
+    );
+    assert_eq!(
+        request.validate_against(AttachRequestExpectation {
+            access_epoch: 2,
+            ..expected
+        }),
+        Err(AttachError::AccessMismatch)
+    );
+    assert_eq!(
+        request.validate_against(AttachRequestExpectation {
+            target_core: 0x0205,
+            ..expected
+        }),
+        Err(AttachError::TargetMismatch)
+    );
+    assert_eq!(
+        request.validate_against(AttachRequestExpectation {
+            target_core_generation: 4,
+            ..expected
+        }),
+        Err(AttachError::TargetMismatch)
+    );
+}
+
+#[test]
+fn request_rejects_expiry_and_replayed_attach_epoch() {
+    let request = request();
+    assert_eq!(request.validate_freshness(1_999_999, None), Ok(()));
+    assert_eq!(
+        request.validate_freshness(2_000_000, None),
+        Err(AttachError::Expired)
+    );
+    assert_eq!(
+        request.validate_freshness(1_999_999, Some(9)),
+        Err(AttachError::EpochReplay)
+    );
+    assert_eq!(request.validate_freshness(1_999_999, Some(8)), Ok(()));
+}
+
+#[test]
+fn response_round_trips_exact_signed_bytes_and_stays_under_frame_cap() {
+    let response = dummy_response();
+    let encoded = response.encode();
+    assert_eq!(encoded.len(), ATTACH_RESPONSE_LEN);
+    assert!(ATTACH_RESPONSE_LEN <= MAX_FRAME_PAYLOAD as usize);
+    let parsed = AttachResponse::parse(&encoded).unwrap();
+    assert_eq!(parsed, response);
+    assert_eq!(parsed.server_nonce(), [0x31; 32]);
+    assert_eq!(parsed.grant().tbs().len(), ATTACHMENT_TBS_LEN);
+    assert_eq!(parsed.permit().tbs().len(), PERMIT_TBS_LEN);
+}
+
+#[test]
+fn response_rejects_tampering_and_short_or_long_bodies() {
+    let response = dummy_response();
+    let encoded = response.encode();
+    assert_eq!(
+        AttachResponse::parse(&encoded[..encoded.len() - 1]),
+        Err(AttachError::InvalidResponse)
+    );
+    let mut extended = encoded.clone();
+    extended.push(0);
+    assert_eq!(
+        AttachResponse::parse(&extended),
+        Err(AttachError::InvalidResponse)
+    );
+
+    let mut wrong_version = encoded.clone();
+    wrong_version[0] = 2;
+    assert_eq!(
+        AttachResponse::parse(&wrong_version),
+        Err(AttachError::InvalidResponse)
+    );
+    let mut wrong_flags = encoded.clone();
+    wrong_flags[1] = 1;
+    assert_eq!(
+        AttachResponse::parse(&wrong_flags),
+        Err(AttachError::InvalidResponse)
+    );
+    let mut zero_nonce = encoded;
+    zero_nonce[2..34].fill(0);
+    assert_eq!(
+        AttachResponse::parse(&zero_nonce),
+        Err(AttachError::InvalidResponse)
+    );
+}
+
+#[test]
+fn monotonic_deadline_is_conservative_and_never_extends_past_the_signed_expiry() {
+    let now = MonoTime::from_millis(1_000);
+    assert_eq!(
+        mono_deadline(now, 1_000_000, 1_000_999),
+        Err(AttachError::ExpiryTooSoon)
+    );
+    assert_eq!(
+        mono_deadline(now, 1_000_000, 1_001_000).unwrap().millis(),
+        1_001
+    );
+    assert_eq!(
+        mono_deadline(now, 1_000_000, 1_000_000),
+        Err(AttachError::Expired)
+    );
+}
+
+#[test]
+fn permit_sequence_is_per_assignment_epoch_and_never_wraps() {
+    let previous = PermitPosition {
+        assignment_id: [1; 16],
+        assignment_epoch: 4,
+        permit_id: [2; 16],
+        permit_seq: 8,
+    };
+    assert_eq!(next_permit_seq([1; 16], 4, Some(previous)), Ok(9));
+    assert_eq!(next_permit_seq([1; 16], 5, Some(previous)), Ok(1));
+    assert_eq!(next_permit_seq([2; 16], 4, Some(previous)), Ok(1));
+    assert_eq!(next_permit_seq([1; 16], 4, None), Ok(1));
+    let final_position = PermitPosition {
+        permit_seq: u64::MAX,
+        ..previous
+    };
+    assert_eq!(
+        next_permit_seq([1; 16], 4, Some(final_position)),
+        Err(AttachError::EpochReplay)
+    );
+}
+
+#[test]
+fn own_error_messages_are_static_and_secret_free() {
+    let errors = [
+        AttachError::Io,
+        AttachError::Busy,
+        AttachError::NotSent,
+        AttachError::AlreadyAttached,
+        AttachError::WrongStream,
+        AttachError::WrongState,
+        AttachError::UnexpectedFrame,
+        AttachError::InvalidRequest,
+        AttachError::InvalidResponse,
+        AttachError::PeerMismatch,
+        AttachError::AccessMismatch,
+        AttachError::TargetMismatch,
+        AttachError::EpochMismatch,
+        AttachError::EpochReplay,
+        AttachError::Expired,
+        AttachError::ExpiryTooSoon,
+        AttachError::Overflow,
+        AttachError::Entropy,
+        AttachError::DataWithoutContext,
+        AttachError::OpenRejected {
+            id: StreamId::from_wire(1).unwrap(),
+        },
+        AttachError::OpenRefused {
+            id: StreamId::from_wire(1).unwrap(),
+            refusal: Refusal::Draining,
+        },
+        AttachError::Commit(AttachCommitError::Rejected),
+        AttachError::Commit(AttachCommitError::Unavailable),
+    ];
+    for error in errors {
+        let text = error.message();
+        assert!(!text.is_empty());
+        assert!(!text.chars().any(|c| c.is_ascii_digit()), "{text}");
+        assert_eq!(format!("{error}"), text);
+    }
+    assert!(!AttachError::Busy.is_connection_error());
+    assert!(
+        !AttachError::OpenRejected {
+            id: StreamId::from_wire(1).unwrap()
+        }
+        .is_connection_error()
+    );
+    assert!(AttachError::WrongState.is_connection_error());
+    assert!(AttachError::Commit(AttachCommitError::Unavailable).is_connection_error());
+}
+
+// ---------------------------------------------------------------------------
+// Real named-inner sign/verify vertical.
+// ---------------------------------------------------------------------------
+
+const LOCAL_TARGET: u16 = 0x0204;
+const REQUEST_ID: u64 = 0x1234_5678;
+const REQUEST_KEY: [u8; 16] = [0x66; 16];
+const CLIENT_NONCE: [u8; 32] = [0x91; 32];
+
+#[derive(Default)]
+struct CoreRecord {
+    calls: usize,
+    key: Option<[u8; 16]>,
+    grant: Option<SignedAttachmentGrant>,
+    permit: Option<SignedStaticUsePermit>,
+}
+
+struct CoreRecorder(Arc<Mutex<CoreRecord>>);
+
+impl CoreAttachCommit for CoreRecorder {
+    fn commit(&mut self, request: CoreAttachCommitRequest<'_>) -> Result<(), AttachCommitError> {
+        let mut record = self.0.lock().expect("core record lock");
+        if let (Some(grant), Some(permit), Some(key)) = (&record.grant, &record.permit, record.key)
+        {
+            if key != request.idempotency_key {
+                return Err(AttachCommitError::Rejected);
+            }
+            if grant == request.signed_grant && permit == request.signed_permit {
+                return Ok(());
+            }
+            return Err(AttachCommitError::Rejected);
+        }
+        record.key = Some(request.idempotency_key);
+        record.grant = Some(request.signed_grant.clone());
+        record.permit = Some(request.signed_permit.clone());
+        record.calls += 1;
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct EdgeRecord {
+    calls: usize,
+    grant: Option<SignedAttachmentGrant>,
+    permit: Option<SignedStaticUsePermit>,
+}
+
+struct EdgeRecorder(Arc<Mutex<EdgeRecord>>);
+
+impl EdgeAttachIngest for EdgeRecorder {
+    fn ingest(&mut self, request: EdgeAttachIngestRequest<'_>) -> Result<(), AttachCommitError> {
+        let mut record = self.0.lock().expect("edge record lock");
+        if let (Some(grant), Some(permit)) = (&record.grant, &record.permit) {
+            if grant == request.signed_grant && permit == request.signed_permit {
+                return Ok(());
+            }
+            return Err(AttachCommitError::Rejected);
+        }
+        record.grant = Some(request.signed_grant.clone());
+        record.permit = Some(request.signed_permit.clone());
+        record.calls += 1;
+        Ok(())
+    }
+}
+
+fn hello_pair(
+    edge: VerifiedNamedInner,
+    core: VerifiedNamedInner,
+) -> (VerifiedHelloExchange, VerifiedHelloExchange) {
+    let peer = edge.peer();
+    let net = peer.net_id();
+    let limits = Limits::new(
+        4096,
+        4096,
+        4,
+        4096,
+        LaneCeilings::from_array([4096, 0, 0, 0, 0, 0, 0, 0]),
+    )
+    .expect("HELLO limits");
+    let hello = Hello::new(HelloFields {
+        version_min: 1,
+        version_max: 1,
+        net_id: net,
+        target_core: TargetCore::new(peer.node_id(), peer.identity_generation())
+            .expect("target Core"),
+        mode: Mode::Device,
+        capabilities: 0,
+        limits,
+        classes: 1,
+        conn_epoch: 7,
+    })
+    .expect("HELLO");
+    let policy = |role| {
+        HelloPolicy::new(
+            role,
+            NetworkId::from_local(net).expect("network"),
+            CoreTarget::from_local(peer.node_id(), peer.identity_generation())
+                .expect("Core target"),
+            0,
+            limits,
+        )
+    };
+    let bounds = HelloExchangeBounds::from_budget(Duration::from_secs(10), Duration::from_secs(3))
+        .expect("exchange bounds");
+    std::thread::scope(|scope| {
+        let server = scope.spawn(|| {
+            VerifiedHelloExchange::core_accept(
+                core,
+                policy(EndpointRole::Core),
+                limits,
+                bounds,
+                |received, edge_peer| {
+                    assert_eq!(edge_peer.role(), boreas_crypto::NodeRole::Edge);
+                    Ok(HelloAck::new(HelloAckFields {
+                        version: 1,
+                        net_id: net,
+                        transport_id: [0x55; 16],
+                        limits,
+                        granted_classes: 1,
+                        conn_epoch: received.conn_epoch(),
+                        server_time: real_tls::NOW_US,
+                    })
+                    .expect("HELLO_ACK"))
+                },
+            )
+            .expect("Core verified HELLO")
+        });
+        let client = VerifiedHelloExchange::edge_initiate(
+            edge,
+            hello,
+            policy(EndpointRole::Edge),
+            limits,
+            bounds,
+        )
+        .expect("Edge verified HELLO_ACK");
+        (client, server.join().expect("HELLO server thread"))
+    })
+}
+
+fn drive_attach(use_wss: bool) {
+    let material = real_tls::material();
+    let edge_client = material.edge_client().expect("Edge named client");
+    let core_acceptor = material.core_acceptor().expect("Core named acceptor");
+    let (edge, core) = if use_wss {
+        real_tls::wss_pair(&edge_client, &core_acceptor)
+    } else {
+        real_tls::pair(&edge_client, &core_acceptor)
+    };
+    let (edge_exchange, core_exchange) = hello_pair(
+        edge.expect("real Edge named inner"),
+        core.expect("real Core named inner"),
+    );
+    let binding = ChannelBinding::from_exporter(edge_exchange.channel_binding());
+    let now = MonoTime::from_millis(0);
+    let initial = material.verified_initial_access();
+    let assignment = material.verified_static_assignment();
+    let core_operational = material.verified_core_operational();
+    let class = Class::Device {
+        node_id: NonZeroU16::new(initial.device_id()).expect("device id"),
+        generation: NonZeroU64::new(initial.identity_generation()).expect("generation"),
+    };
+    let granted = CapabilitySet::from_bits(u32::from(initial.capabilities().bits()))
+        .expect("edge capabilities");
+    let auth = AuthEpoch::from_raw(initial.auth_epoch()).expect("auth epoch");
+    let expires_ms = (initial.expires() - real_tls::NOW_US) / 1_000;
+    assert!(expires_ms > 0);
+    let guard = AdmissionGuard::new(
+        VerifiedChannel::from_verified_access(
+            class,
+            auth,
+            granted,
+            MonoTime::from_millis(expires_ms),
+        )
+        .expect("verified channel"),
+    );
+    let local_target = LocalCoreTarget::from_verified(LOCAL_TARGET).expect("local target");
+    let request = AttachRequest::from_initial_access(
+        &initial,
+        LOCAL_TARGET,
+        1,
+        CLIENT_NONCE,
+        real_tls::NOW_US + 40_000,
+    )
+    .expect("attach request");
+    let edge_record = Arc::new(Mutex::new(EdgeRecord::default()));
+    let core_record = Arc::new(Mutex::new(CoreRecord::default()));
+    let keepalive = WsKeepaliveInterval::new(1).expect("keepalive");
+    let mut edge_session = attach_edge(
+        edge_exchange,
+        keepalive,
+        EdgeAttachInput {
+            initial_access: initial.clone(),
+            core: core_operational.clone(),
+            assignment: assignment.clone(),
+            admission: guard,
+            local_target,
+            previous_attach_epoch: None,
+            previous_permit: None,
+        },
+        request,
+        REQUEST_ID,
+        REQUEST_KEY,
+        real_tls::NOW_US,
+        now,
+        Box::new(EdgeRecorder(edge_record.clone())),
+    )
+    .expect("Edge attach session");
+    let mut core_session = attach_core(
+        core_exchange,
+        keepalive,
+        CoreAttachInput {
+            initial_access: initial.clone(),
+            assignment: assignment.clone(),
+            core: core_operational,
+            attachment_signer: material.attachment_signer(binding),
+            permit_signer: material.static_permit_signer(),
+            ledger: StaticPermitLedger::new(initial.net_id()).expect("permit ledger"),
+            local_target,
+            previous_attach_epoch: None,
+            previous_permit: None,
+        },
+        Box::new(CoreRecorder(core_record.clone())),
+        real_tls::NOW_US,
+    )
+    .expect("Core attach session");
+
+    let mut edge_attached = None;
+    let mut core_attached = None;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while edge_attached.is_none() || core_attached.is_none() {
+        if core_attached.is_none() {
+            match core_session.poll(real_tls::NOW_US).expect("Core attach") {
+                CoreAttachEvent::Idle
+                | CoreAttachEvent::OpenAccepted { .. }
+                | CoreAttachEvent::Frame(_) => {}
+                CoreAttachEvent::Committed(attached) => core_attached = Some(attached),
+                CoreAttachEvent::Fin { .. } | CoreAttachEvent::Reset { .. } => {
+                    panic!("ATTACH stream ended before Core commit")
+                }
+            }
+        }
+        if edge_attached.is_none() {
+            match edge_session
+                .poll(real_tls::NOW_US, now)
+                .expect("Edge attach")
+            {
+                EdgeAttachEvent::Idle | EdgeAttachEvent::Frame(_) => {}
+                EdgeAttachEvent::Attached(attached) => edge_attached = Some(attached),
+            }
+        }
+        if edge_attached.is_some() && core_attached.is_some() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "real ATTACH vertical did not finish"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let edge_attached = edge_attached.expect("Edge attached");
+    let core_attached = core_attached.expect("Core committed");
+    assert_eq!(edge_attached.stream, core_attached.stream);
+    assert_eq!(edge_attached.grant, core_attached.grant);
+    assert_eq!(edge_attached.permit, core_attached.permit);
+    assert_eq!(edge_attached.permit.position(), core_attached.position);
+    assert_eq!(edge_attached.assignment, assignment);
+    assert_eq!(edge_record.lock().expect("edge record").calls, 1);
+    assert_eq!(core_record.lock().expect("core record").calls, 1);
+    assert!(matches!(
+        edge_session.guard().attachment_state(now),
+        State::Current(_)
+    ));
+    assert!(matches!(
+        edge_session.guard().address_state(now),
+        State::Current(_)
+    ));
+
+    // The recorders accept idempotent exact re-delivery and reject the same key
+    // with different signed bytes.
+    let mut core_probe = CoreRecorder(Arc::new(Mutex::new(CoreRecord::default())));
+    core_probe
+        .commit(CoreAttachCommitRequest {
+            request_id: REQUEST_ID,
+            idempotency_key: REQUEST_KEY,
+            signed_grant: &core_attached.signed_grant,
+            signed_permit: &core_attached.signed_permit,
+            verified_grant: &core_attached.grant,
+            verified_permit: &core_attached.permit,
+            assignment: &assignment,
+            attachment_expires_us: core_attached.grant.validity().1,
+            permit_expires_us: core_attached.permit.validity().1,
+            now_us: real_tls::NOW_US,
+        })
+        .expect("exact core commit");
+    core_probe
+        .commit(CoreAttachCommitRequest {
+            request_id: REQUEST_ID,
+            idempotency_key: REQUEST_KEY,
+            signed_grant: &core_attached.signed_grant,
+            signed_permit: &core_attached.signed_permit,
+            verified_grant: &core_attached.grant,
+            verified_permit: &core_attached.permit,
+            assignment: &assignment,
+            attachment_expires_us: core_attached.grant.validity().1,
+            permit_expires_us: core_attached.permit.validity().1,
+            now_us: real_tls::NOW_US,
+        })
+        .expect("idempotent core commit");
+    let conflicting_grant = SignedAttachmentGrant::from_parts(
+        vec![0xAA; ATTACHMENT_TBS_LEN],
+        vec![0xBB; ED25519_SIGNATURE_LEN],
+        vec![0xCC; MLDSA65_SIGNATURE_LEN],
+    );
+    assert_eq!(
+        core_probe.commit(CoreAttachCommitRequest {
+            request_id: REQUEST_ID,
+            idempotency_key: REQUEST_KEY,
+            signed_grant: &conflicting_grant,
+            signed_permit: &core_attached.signed_permit,
+            verified_grant: &core_attached.grant,
+            verified_permit: &core_attached.permit,
+            assignment: &assignment,
+            attachment_expires_us: core_attached.grant.validity().1,
+            permit_expires_us: core_attached.permit.validity().1,
+            now_us: real_tls::NOW_US,
+        }),
+        Err(AttachCommitError::Rejected)
+    );
+
+    let mut edge_probe = EdgeRecorder(Arc::new(Mutex::new(EdgeRecord::default())));
+    edge_probe
+        .ingest(EdgeAttachIngestRequest {
+            signed_grant: &core_attached.signed_grant,
+            signed_permit: &core_attached.signed_permit,
+            verified_grant: &core_attached.grant,
+            verified_permit: &core_attached.permit,
+            assignment: &assignment,
+            now_us: real_tls::NOW_US,
+        })
+        .expect("exact edge ingest");
+    assert_eq!(
+        edge_probe.ingest(EdgeAttachIngestRequest {
+            signed_grant: &conflicting_grant,
+            signed_permit: &core_attached.signed_permit,
+            verified_grant: &core_attached.grant,
+            verified_permit: &core_attached.permit,
+            assignment: &assignment,
+            now_us: real_tls::NOW_US,
+        }),
+        Err(AttachCommitError::Rejected)
+    );
+}
+
+#[test]
+fn real_named_direct_attach_vertical() {
+    drive_attach(false);
+}
+
+#[test]
+fn real_named_wss_attach_vertical() {
+    drive_attach(true);
+}

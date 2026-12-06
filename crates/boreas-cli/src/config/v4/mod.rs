@@ -3,12 +3,16 @@
 
 mod canonical;
 mod cli;
+#[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
+mod linux_net;
 mod load;
 #[cfg(feature = "openssl-inner-tls")]
 mod material;
 mod merge;
 mod model;
 mod plan;
+#[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
+pub(crate) mod run;
 mod schema;
 mod source;
 

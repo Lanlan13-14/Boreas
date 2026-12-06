@@ -588,6 +588,15 @@ impl VerifiedCoreOperational {
     pub fn is_valid_at(&self, now_us: u64) -> bool {
         within(self.authorization_validity, now_us) && within(self.hop_validity, now_us)
     }
+
+    /// Authorized public keys for another proof family issued by this same
+    /// restricted Core key; no issuer record or private material is exposed.
+    pub fn core_public_keys(&self) -> (&[u8], &[u8]) {
+        (
+            &self.record.ed25519_public_key_der,
+            &self.record.mldsa_public_key_der,
+        )
+    }
 }
 
 fn within((not_before, expires): (u64, u64), now_us: u64) -> bool {

@@ -35,6 +35,7 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use boreas_tunnel::ws::WsKeepaliveInterval;
+use toml::Table;
 
 /// Maximum bytes of an inline private credential or node private value.
 ///
@@ -356,7 +357,7 @@ impl fmt::Display for BindAddr {
 }
 
 /// One parsed `version = 4` document.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     pub role: Role,
     /// Derived state directory component; non-network semantics.
@@ -382,6 +383,10 @@ pub struct Config {
     /// default (120 seconds).
     pub direct_ping_interval: Option<WsKeepaliveInterval>,
     pub trust: Trust,
+    /// Public signed `[hop]` material, stored exactly as accepted by the
+    /// structural schema. It contains no private key; `material.rs` interprets
+    /// and rejects unknown/role-invalid fields.
+    pub hop: Option<Table>,
     pub routing: Routing,
     pub body: Body,
 }
@@ -424,6 +429,11 @@ pub struct Trust {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Core {
     pub private: Secret,
+    /// Optional Ed25519 operational private key PEM for AttachmentGrant signing.
+    ///
+    /// Required by named Core material; `private` remains the ML-DSA TLS/operational
+    /// key and both must match the same CoreOperational authorization.
+    pub operational_ed25519_private: Option<Secret>,
     /// Optional peer-role leaf certificate PEM, bounded like other certificates.
     ///
     /// The named-hop assembly requires it; the structural schema only bounds it.

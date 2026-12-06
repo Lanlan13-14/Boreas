@@ -52,13 +52,12 @@ pub mod dns_replica;
 #[cfg(feature = "openssl-inner-tls")]
 pub mod dns_runtime;
 pub mod e2e;
-mod http_fallback;
-pub mod ws_endpoint;
-pub mod error;
 pub mod endpoint;
+pub mod error;
 pub mod failover;
 pub mod h2credit;
 pub mod hedge;
+mod http_fallback;
 pub mod memledger;
 #[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
 pub mod mesh_packet;
@@ -68,16 +67,18 @@ pub mod mesh_probe;
 pub mod mesh_relay;
 #[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
 pub mod mesh_route;
-#[cfg(test)]
-mod next_admission;
+#[cfg(any(test, feature = "openssl-inner-tls"))]
+pub mod next_admission;
+#[cfg(feature = "openssl-inner-tls")]
+pub mod next_attach_session;
 pub mod next_credit;
 #[cfg(any(test, feature = "openssl-inner-tls"))]
 mod next_direct_heartbeat;
 pub mod next_endpoint;
 #[cfg(feature = "openssl-inner-tls")]
-mod next_hello_exchange;
+pub mod next_hello_exchange;
 #[cfg(any(test, feature = "openssl-inner-tls"))]
-mod next_hello_policy;
+pub mod next_hello_policy;
 #[cfg(feature = "openssl-inner-tls")]
 pub mod next_inner_named;
 #[cfg(feature = "openssl-inner-tls")]
@@ -88,12 +89,12 @@ mod next_io_credit;
 mod next_link_retry;
 pub mod next_mux_driver;
 pub mod next_mux_queue;
-#[cfg(test)]
-mod next_session_dispatch;
-#[cfg(feature = "openssl-inner-tls")]
-mod next_session_io;
-#[cfg(test)]
-mod next_session_policy;
+#[cfg(any(test, feature = "openssl-inner-tls"))]
+pub mod next_session_dispatch;
+#[cfg(any(test, feature = "openssl-inner-tls"))]
+pub mod next_session_io;
+#[cfg(any(test, feature = "openssl-inner-tls"))]
+pub mod next_session_policy;
 pub mod next_stream;
 pub mod next_transport;
 #[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
@@ -108,18 +109,18 @@ pub mod resource;
 pub mod runtime;
 pub mod scheduler;
 pub mod session;
-pub mod socket_cancellation;
 pub mod sha1;
+pub mod socket_cancellation;
 pub mod stream;
 pub mod tcp_opts;
 pub mod tls;
 pub mod ws;
+pub mod ws_endpoint;
 
 #[cfg(feature = "openssl-inner-tls")]
 pub mod openssl_inner_tls;
 
 pub use endpoint::{Endpoint, EndpointTransport, Ingress};
-pub use ws_endpoint::{WsEndpoint, WsEndpointError, WsEndpointResolver, RedirectChain, SystemWsEndpointResolver, WsScheme, WsUrl, MAX_WS_REDIRECTS};
 pub use error::{CircuitReject, SessionReject, TunnelError};
 #[cfg(feature = "openssl-inner-tls")]
 pub use openssl_inner_tls::{
@@ -135,6 +136,10 @@ pub use stream::Duplex;
 pub use tls::{
     EstablishedInner, InnerTlsAcceptor, InnerTlsConnector, InnerTlsSession, OuterTlsAcceptor,
     OuterTlsConnector, PeerIdentity, PeerIdentityExtractor, TransportMode,
+};
+pub use ws_endpoint::{
+    MAX_WS_REDIRECTS, RedirectChain, SystemWsEndpointResolver, WsEndpoint, WsEndpointError,
+    WsEndpointResolver, WsScheme, WsUrl,
 };
 
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -507,9 +512,12 @@ pub fn arbitrate_routes(input: &[RouteCandidate]) -> Result<Vec<RouteDecision>, 
                     group_names[ix].3.push(c.subject_id);
                 }
             } else {
-                group_names.push((c.issuer_id.clone(), g.clone(), vec![c.prefix], vec![
-                    c.subject_id,
-                ]));
+                group_names.push((
+                    c.issuer_id.clone(),
+                    g.clone(),
+                    vec![c.prefix],
+                    vec![c.subject_id],
+                ));
             }
         }
     }

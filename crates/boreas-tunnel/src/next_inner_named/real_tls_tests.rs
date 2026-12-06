@@ -69,12 +69,27 @@ use boreas_crypto::{
     Aead, HybridGroup, IdentitySignature, NegotiatedParameters, NodeRole, TlsVersion,
 };
 use boreas_pki::NodeRole as PkiNodeRole;
+use boreas_pki::next_access::{
+    AccessCapabilities, ExpectedInitialAccess, INITIAL_ACCESS_EPOCH, InitialAccessStatement,
+    InitialAccessVerification, SIGNING_DOMAIN as ACCESS_SIGNING_DOMAIN, VerifiedInitialAccess,
+    verify_initial_access,
+};
+use boreas_pki::next_attach::{
+    ChannelBinding, CoreAttachmentSigner, VerifiedCoreOperational, verify_core_operational,
+};
 use boreas_pki::next_core_trust::{
-    CoreHopAuthority, CoreHopStatement, ExpectedCoreHop, SIGNING_DOMAIN as CORE_SIGNING_DOMAIN,
+    CoreHopAuthority, CoreHopStatement, CoreHopVerification, ExpectedCoreHop,
+    SIGNING_DOMAIN as CORE_SIGNING_DOMAIN, VerifiedCoreHopKey, verify_core_hop_key_binding,
 };
 use boreas_pki::next_edge_trust::{
     EdgeHopAuthority, ExpectedNamedEdgeHop, NamedEdgeHopStatement,
     SIGNING_DOMAIN as EDGE_SIGNING_DOMAIN,
+};
+use boreas_pki::next_static_permit::CoreStaticPermitSigner;
+use boreas_pki::next_static_trust::{
+    Anchor, DeviceSubject, ExpectedStaticAssignment, SIGNING_DOMAIN as STATIC_SIGNING_DOMAIN,
+    StaticAssignmentAuthority, StaticAssignmentStatement, StaticAssignmentVerification,
+    VerifiedStaticAssignment, verify_static_assignment,
 };
 use boreas_pki::provisioning::{RootsBundle, SignedRootAuthorization};
 use boreas_pki::root_authorization::{
@@ -234,6 +249,155 @@ fn verified_policy(keys: &RootKeys, pin: &NetworkRootPin) -> boreas_pki::Verifie
 }
 
 // ---------------------------------------------------------------------------
+// Verified Access / Attach / Static material used by the ATTACH vertical.
+// ---------------------------------------------------------------------------
+
+fn core_hop_token(
+    keys: &RootKeys,
+    pin: &NetworkRootPin,
+    policy: &boreas_pki::VerifiedNetworkContext,
+    core_spki_der: &[u8],
+) -> VerifiedCoreHopKey {
+    let statement = CoreHopStatement {
+        net_id: NET_ID,
+        core_id: CORE_ID,
+        identity_generation: CORE_GENERATION,
+        authority: CoreHopAuthority::NetworkRoot,
+        authority_ref: [0; 16],
+        hop_spki_sha256: openssl::sha::sha256(core_spki_der),
+        network_policy_digest: policy.policy_digest(),
+        not_before: WINDOW_START_US,
+        expires: WINDOW_END_US,
+    };
+    let raw = statement.encode_tbs().expect("Core hop TBS");
+    let (ed, pq) = keys.sign_domain(CORE_SIGNING_DOMAIN, &raw);
+    verify_core_hop_key_binding(&CoreHopVerification {
+        statement: &raw,
+        ed25519_signature: &ed,
+        mldsa65_signature: &pq,
+        root: pin,
+        expected_core: ExpectedCoreHop::new(CORE_ID, CORE_GENERATION).expect("expected Core"),
+        policy,
+        verified_peer_spki_der: core_spki_der,
+        now_us: NOW_US,
+    })
+    .expect("verified Core hop")
+}
+
+fn core_operational_token(
+    keys: &RootKeys,
+    pin: &NetworkRootPin,
+    core_hop: &VerifiedCoreHopKey,
+    core_ed: &PKey<Private>,
+    core_pq: &PKey<Private>,
+) -> VerifiedCoreOperational {
+    let candidate = RootAuthorizationCandidate {
+        net_id: NET_ID,
+        issuer_key_id: b"core-operational".to_vec(),
+        issuer_generation: 1,
+        purpose: Purpose::CoreOperational,
+        ed25519_public_key_der: core_ed.public_key_to_der().expect("operational Ed SPKI"),
+        mldsa_parameter_set: MldsaParameterSet::Mldsa65,
+        mldsa_public_key_der: core_pq.public_key_to_der().expect("operational PQ SPKI"),
+        scope: Scope::CoreOperational { core_id: CORE_ID },
+        not_before: WINDOW_START_US,
+        expires: WINDOW_END_US,
+        chain_depth: 1,
+        may_delegate: false,
+    };
+    let raw = candidate
+        .encode_candidate()
+        .expect("Core operational authorization");
+    let (ed, pq) = keys.sign_domain(ROOT_AUTHORIZATION_DOMAIN, &raw);
+    verify_core_operational(&raw, &ed, &pq, pin, core_hop, NOW_US)
+        .expect("verified Core operational")
+}
+
+fn initial_access_token(
+    keys: &RootKeys,
+    pin: &NetworkRootPin,
+    policy: &boreas_pki::VerifiedNetworkContext,
+) -> VerifiedInitialAccess {
+    let statement = InitialAccessStatement {
+        net_id: NET_ID,
+        device: DeviceSubject {
+            device_id: EDGE_DEVICE_ID,
+            identity_generation: EDGE_GENERATION,
+        },
+        access_epoch: INITIAL_ACCESS_EPOCH,
+        target_core_id: CORE_ID,
+        target_core_generation: CORE_GENERATION,
+        capabilities: AccessCapabilities::EDGE_ALLOWED,
+        network_policy_digest: policy.policy_digest(),
+        not_before: WINDOW_START_US,
+        expires: WINDOW_END_US,
+    };
+    let raw = statement.encode_tbs().expect("InitialAccess TBS");
+    let (ed, pq) = keys.sign_domain(ACCESS_SIGNING_DOMAIN, &raw);
+    verify_initial_access(&InitialAccessVerification {
+        statement: &raw,
+        ed25519_signature: &ed,
+        mldsa65_signature: &pq,
+        root: pin,
+        policy,
+        expected: ExpectedInitialAccess {
+            net_id: NET_ID,
+            device_id: EDGE_DEVICE_ID,
+            identity_generation: EDGE_GENERATION,
+            access_epoch: INITIAL_ACCESS_EPOCH,
+            target_core_id: CORE_ID,
+            target_core_generation: CORE_GENERATION,
+        },
+        now_us: NOW_US,
+    })
+    .expect("verified InitialAccess")
+}
+
+fn static_assignment_token(
+    keys: &RootKeys,
+    pin: &NetworkRootPin,
+    policy: &boreas_pki::VerifiedNetworkContext,
+) -> VerifiedStaticAssignment {
+    let subject = DeviceSubject {
+        device_id: EDGE_DEVICE_ID,
+        identity_generation: EDGE_GENERATION,
+    };
+    let anchor = Anchor {
+        core_id: CORE_ID,
+        generation: CORE_GENERATION,
+    };
+    let statement = StaticAssignmentStatement {
+        net_id: NET_ID,
+        assignment_id: [0x91; 16],
+        address: [10, 20, 2, 5],
+        prefix_len: 32,
+        subject,
+        assignment_epoch: 1,
+        anchor,
+        max_instances: 1,
+        authority: StaticAssignmentAuthority::NetworkRoot,
+        network_policy_digest: policy.policy_digest(),
+        not_before: WINDOW_START_US,
+        expires: WINDOW_END_US,
+    };
+    let raw = statement.encode_tbs().expect("StaticAssignment TBS");
+    let (ed, pq) = keys.sign_domain(STATIC_SIGNING_DOMAIN, &raw);
+    verify_static_assignment(&StaticAssignmentVerification {
+        statement: &raw,
+        ed25519_signature: &ed,
+        mldsa65_signature: &pq,
+        root: pin,
+        policy,
+        expected: ExpectedStaticAssignment {
+            subject: Some(subject),
+            anchor: Some(anchor),
+        },
+        now_us: NOW_US,
+    })
+    .expect("verified StaticAssignment")
+}
+
+// ---------------------------------------------------------------------------
 // Ephemeral X.509 material: self-signed IA CA, Core leaf, Edge leaf.
 // ---------------------------------------------------------------------------
 
@@ -384,6 +548,11 @@ pub(super) struct Material {
     policy: boreas_pki::VerifiedNetworkContext,
     core: LeafMaterial,
     edge: LeafMaterial,
+    core_operational_ed: PKey<Private>,
+    core_operational_pq: PKey<Private>,
+    core_operational: VerifiedCoreOperational,
+    initial_access: VerifiedInitialAccess,
+    static_assignment: VerifiedStaticAssignment,
 }
 
 pub(super) fn material() -> Material {
@@ -422,12 +591,30 @@ pub(super) fn material() -> Material {
         MessageDigest::null(),
     );
 
+    let core_leaf = LeafMaterial::new(&core_key, &core_certificate);
+    let core_hop = core_hop_token(&keys, &pin, &policy, &core_leaf.spki_der);
+    let (core_operational_ed, core_operational_pq) = pair(0x81);
+    let core_operational = core_operational_token(
+        &keys,
+        &pin,
+        &core_hop,
+        &core_operational_ed,
+        &core_operational_pq,
+    );
+    let initial_access = initial_access_token(&keys, &pin, &policy);
+    let static_assignment = static_assignment_token(&keys, &pin, &policy);
+
     Material {
         keys,
         anchor,
         policy,
-        core: LeafMaterial::new(&core_key, &core_certificate),
+        core: core_leaf,
         edge: LeafMaterial::new(&edge_key, &edge_certificate),
+        core_operational_ed,
+        core_operational_pq,
+        core_operational,
+        initial_access,
+        static_assignment,
     }
 }
 
@@ -438,6 +625,49 @@ impl Material {
 
     fn expected_edge(&self) -> ExpectedNamedEdgeHop {
         ExpectedNamedEdgeHop::new(EDGE_DEVICE_ID, EDGE_GENERATION).expect("expected Edge")
+    }
+
+    pub(super) fn verified_initial_access(&self) -> VerifiedInitialAccess {
+        self.initial_access.clone()
+    }
+
+    pub(super) fn verified_static_assignment(&self) -> VerifiedStaticAssignment {
+        self.static_assignment.clone()
+    }
+
+    pub(super) fn verified_core_operational(&self) -> VerifiedCoreOperational {
+        self.core_operational.clone()
+    }
+
+    pub(super) fn attachment_signer(&self, binding: ChannelBinding) -> CoreAttachmentSigner {
+        CoreAttachmentSigner::new(
+            self.core_operational.clone(),
+            binding,
+            &self
+                .core_operational_ed
+                .private_key_to_der()
+                .expect("operational Ed private DER"),
+            &self
+                .core_operational_pq
+                .private_key_to_der()
+                .expect("operational PQ private DER"),
+        )
+        .expect("attachment signer")
+    }
+
+    pub(super) fn static_permit_signer(&self) -> CoreStaticPermitSigner {
+        CoreStaticPermitSigner::new(
+            self.core_operational.clone(),
+            &self
+                .core_operational_ed
+                .private_key_to_der()
+                .expect("operational Ed private DER"),
+            &self
+                .core_operational_pq
+                .private_key_to_der()
+                .expect("operational PQ private DER"),
+        )
+        .expect("static permit signer")
     }
 
     /// Root-signed Core hop evidence binding the actual Core leaf SPKI.

@@ -353,6 +353,7 @@ const TRUST_KEYS: &[&str] = &["network", "root-pin", "policy"];
 const NODE_KEYS: &[&str] = &[
     "role",
     "private",
+    "operational-ed25519-private",
     "certificate",
     "root-grant",
     "revocation-grant",
@@ -427,9 +428,7 @@ fn parse_edge_document(table: &Table) -> Result<Config, ConfigError> {
         return Err(fail(ErrorCode::RoleForbiddenSection, top("limits")));
     }
     reject_unknown(table, EDGE_KEYS, "")?;
-    if let Some(value) = table.get("hop") {
-        let _ = table_at(value, top("hop"))?;
-    }
+    let hop = hop(table)?;
 
     let instance = instance(table)?;
     let endpoint = endpoint_field(table, "endpoint", top("endpoint"))?;
@@ -500,6 +499,7 @@ fn parse_edge_document(table: &Table) -> Result<Config, ConfigError> {
         }),
         wss_ping_interval,
         direct_ping_interval,
+        hop,
     })
 }
 
@@ -514,9 +514,7 @@ fn parse_core_document(table: &Table) -> Result<Config, ConfigError> {
         return Err(fail(ErrorCode::RoleForbiddenSection, top("credential")));
     }
     reject_unknown(table, CORE_KEYS, "")?;
-    if let Some(value) = table.get("hop") {
-        let _ = table_at(value, top("hop"))?;
-    }
+    let hop = hop(table)?;
 
     let instance = instance(table)?;
     // A Core can dial either transport, so both local policies are always
@@ -547,6 +545,12 @@ fn parse_core_document(table: &Table) -> Result<Config, ConfigError> {
         "private",
         child("node", "private"),
         PRIVATE_CREDENTIAL_MAX,
+    )?;
+    let operational_ed25519_private = optional_secret_field(
+        node,
+        "operational-ed25519-private",
+        child("node", "operational-ed25519-private"),
+        TLS_PRIVATE_KEY_MAX,
     )?;
     let certificate = optional_public_blob(
         node,
@@ -590,6 +594,7 @@ fn parse_core_document(table: &Table) -> Result<Config, ConfigError> {
         routing,
         body: Body::Core(Core {
             private,
+            operational_ed25519_private,
             certificate,
             root_grant,
             revocation_grant,
@@ -601,6 +606,7 @@ fn parse_core_document(table: &Table) -> Result<Config, ConfigError> {
         }),
         wss_ping_interval: Some(wss_ping_interval),
         direct_ping_interval: Some(direct_ping_interval),
+        hop,
     })
 }
 
@@ -627,6 +633,22 @@ fn instance_valid(raw: &str) -> bool {
     bytes
         .iter()
         .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
+}
+
+/// Optional public `[hop]` table. Only string and integer leaves are accepted;
+/// any nested table/array/boolean/float is `E_TYPE_MISMATCH` at top `hop`.
+fn hop(table: &Table) -> Result<Option<Table>, ConfigError> {
+    let Some(value) = table.get("hop") else {
+        return Ok(None);
+    };
+    let hop = table_at(value, top("hop"))?;
+    if hop
+        .iter()
+        .any(|(_, value)| !matches!(value, Value::String(_) | Value::Integer(_)))
+    {
+        return Err(fail(ErrorCode::TypeMismatch, top("hop")));
+    }
+    Ok(Some(hop.clone()))
 }
 
 /// Parse one optional top-level transport ping interval.
@@ -1115,6 +1137,18 @@ fn secret_field(
 ) -> Result<Secret, ConfigError> {
     let raw = string_at(require(table, key, path)?, path)?;
     secret_value(raw, path, max)
+}
+
+fn optional_secret_field(
+    table: &Table,
+    key: &str,
+    path: FieldPath,
+    max: usize,
+) -> Result<Option<Secret>, ConfigError> {
+    match table.get(key) {
+        None => Ok(None),
+        Some(value) => Ok(Some(secret_value(string_at(value, path)?, path, max)?)),
+    }
 }
 
 fn secret_value(raw: &str, path: FieldPath, max: usize) -> Result<Secret, ConfigError> {
