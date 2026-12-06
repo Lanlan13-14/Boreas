@@ -396,9 +396,9 @@ mod durable {
         let mut malformed=request.clone();malformed.push(0);assert!(crate::next_reconcile::response_for(&journal,&malformed,&membership,&f.policy,CORE_ID,NOW).is_err());
         drop(journal);
         let mut fence=Fence(crate::next_revoke_fence::FenceIndex::new(NET_ID).unwrap());
-        assert!(Coordinator::open(&path,uid,CORE_ID,GENERATION,[8;32],b"local-core",membership.clone(),f.policy,NOW,&mut fence,verify.clone(),check.clone()).is_err());
-        assert!(Coordinator::open(&path,uid,CORE_ID,GENERATION,[9;32],b"local-core",membership.clone(),f.policy,NOW,&mut fence,|_,_|Err(bad()),check.clone()).is_err());
-        let mut owner=Coordinator::open(&path,uid,CORE_ID,GENERATION,[9;32],b"local-core",membership,f.policy,NOW,&mut fence,verify,check).unwrap();
+        assert!(Coordinator::open(&path,uid,CORE_ID,GENERATION,[8;32],b"local-core",membership.clone(),f.policy,NOW,&mut fence,verify,check).is_err());
+        assert!(Coordinator::open(&path,uid,CORE_ID,GENERATION,[9;32],b"local-core",membership.clone(),f.policy,NOW,&mut fence,|_,_|Err(bad()),check).is_err());
+        let mut owner=Coordinator::open(&path,uid,CORE_ID,GENERATION,[9;32],b"local-core",membership.clone(),f.policy,NOW,&mut fence,verify,check).unwrap();
         assert_eq!(fence.0.generation(),1);
         assert_eq!(owner.readiness(NOW,Instant::now(),&[],&NoGrants).unwrap(),State::ReadySingleCore);
         assert!(owner.readiness(NOW+101,Instant::now(),&[],&NoGrants).is_err());
@@ -443,7 +443,7 @@ mod durable {
         log.receive(&event,NOW,&mut fence,&mut SignAck(&ack_keys),&mut check.clone()).unwrap();
         assert!(log.local_gap_or_conflict());assert_eq!(log.reconciliation_high(event.candidate().namespace).unwrap(),0);drop(log);
         let mut fence=Fence(crate::next_revoke_fence::FenceIndex::new(NET_ID).unwrap());
-        let mut owner=Coordinator::open(&path,uid,CORE_ID,GENERATION,[9;32],b"local-core",membership,f.policy,NOW,&mut fence,verify,check).unwrap();
+        let mut owner=Coordinator::open(&path,uid,CORE_ID,GENERATION,[9;32],b"local-core",membership.clone(),f.policy,NOW,&mut fence,verify,check).unwrap();
         assert!(owner.readiness(NOW,Instant::now(),&[],&NoGrants).is_err());drop(owner);fs::remove_dir_all(dir).unwrap();
     }
     struct Fails;
