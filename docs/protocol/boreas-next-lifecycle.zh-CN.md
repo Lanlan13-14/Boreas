@@ -1726,7 +1726,7 @@ recovery-window = "24h"   # 不得超过现有上限
 5. **静态 re-anchor 可用性**：本文选择“无法证明旧 anchor 释放就 fail closed”，牺牲可用性换无双占。若产品要求更高可用性，必须另立带 quorum/租约的地址所有权协议，不能降低 fencing 规则。
 6. **时钟信任**：所有时间窗依赖可信 UTC；当前没有独立可信时钟服务。实现必须定义时钟跳变、回拨、闰秒和离线漂移的失败策略。
 7. **Windows 目录持久性**：现有 enrollment store 明确 `directory_entry_durability_guaranteed=false`；新版邀请/账本若要在 Windows 宣称崩溃持久，必须单独解决目录项 flush，不能沿用文件 `sync_all` 推断。
-8. **旧对象迁移**：v3 `NodeIdentity`/`AttachmentLease`/`RouteGrant`/`AuthorityRevocation` 不自动变成 v4；v4 APP 只接受 `AttachmentGrant`，v3 lease 不得出现在 v4 ATTACH。Phase G 迁移工具必须只读解析、列出需重签对象，不把旧状态当新 Session/Lease/Attachment 导入。
+8. **破坏性对象边界**：v3 `NodeIdentity`/`AttachmentLease`/`RouteGrant`/`AuthorityRevocation` 不被 v4 接受或转换；v4 APP 只接受 `AttachmentGrant`，v3 lease 不得出现在 v4 ATTACH。旧运行状态不得作为新 Session/Lease/Attachment 导入。
 9. **撤销账本压缩**：过期事件何时可压缩、压缩后如何证明“没有复活”、备份/恢复如何避免整账本回滚，需要单独的持久性设计；本文只要求活跃事件不驱逐、checkpoint 连续。
 10. **性能测量**：毫秒级撤销、传播延迟、队列零窗口、路由回滚时间必须在 Phase C 用真实机器测量并报告分布；本文的所有数字只是预算，不是已实现指标。
 11. **ENROLL bootstrap 安全设计（阻塞）**：当前 BWG3 的 `SpkiResolver` 只接受预先已知的 SPKI，不能直接支持“只有 NetworkRoot pin 的新客户端”。必须独立设计并评审：Core 签名身份的首次验证、客户端 PoP、抗重放、前向保密、WSS/Direct 一致性、无明文/无 TOFU 回退。未完成前 ENROLL 运行时路径保持关闭。

@@ -181,14 +181,15 @@ fn emit(config: &Config, sink: &mut impl Sink) {
     }
 }
 
-/// Edge order per §6.2: `version, endpoint, address, instance, [credential],
-/// [trust], [routing]`.
+/// Edge order per §6.2: `version, endpoint, address, instance,
+/// ws-keepalive-seconds, [credential], [trust], [routing]`.
 fn emit_edge(config: &Config, edge: &Edge, sink: &mut impl Sink) {
     write_string(sink, "endpoint", edge.endpoint.as_str());
     if let Some(address) = edge.address {
         write_string(sink, "address", &format!("{address}/32"));
     }
     write_string(sink, "instance", &config.instance);
+    emit_ws_keepalive(config, sink);
 
     section(sink, "[credential]");
     write_protected(sink, "private", edge.credential.expose());
@@ -200,10 +201,12 @@ fn emit_edge(config: &Config, edge: &Edge, sink: &mut impl Sink) {
     emit_routing(&config.routing, sink);
 }
 
-/// Core order per §6.2: `version, instance, [node], [trust], [[listen]]
-/// (direct→wss), [addressing], [routing], [enrollment], [limits]`.
+/// Core order per §6.2: `version, instance, ws-keepalive-seconds, [node],
+/// [trust], [[listen]] (direct→wss), [addressing], [routing], [enrollment],
+/// [limits]`.
 fn emit_core(config: &Config, core: &Core, sink: &mut impl Sink) {
     write_string(sink, "instance", &config.instance);
+    emit_ws_keepalive(config, sink);
 
     section(sink, "[node]");
     write_string(sink, "role", "core");
@@ -243,6 +246,15 @@ fn emit_core(config: &Config, core: &Core, sink: &mut impl Sink) {
     write_scalar(sink, "sessions", core.limits.sessions);
     write_scalar(sink, "streams-per-session", core.limits.streams_per_session);
     write_scalar(sink, "buffer-bytes", core.limits.buffer_bytes);
+}
+
+/// Emit the effective WSS keepalive policy exactly when this document has local
+/// WSS streams. A Direct-only Edge has none, so it writes no key at all and
+/// keeps its original shape; Core always has the policy (outbound WSS).
+fn emit_ws_keepalive(config: &Config, sink: &mut impl Sink) {
+    if let Some(interval) = config.ws_keepalive {
+        write_scalar(sink, "ws-keepalive-seconds", interval.seconds());
+    }
 }
 
 fn emit_trust(trust: &Trust, sink: &mut impl Sink) {

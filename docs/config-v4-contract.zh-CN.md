@@ -1,11 +1,8 @@
-# Boreas v4 自包含配置与迁移契约（Phase A）
+# Boreas v4 自包含配置契约（Phase A）
 
-状态：**契约草案，供随后 Rust 实现使用。** 基线 `8bde51f5`（GitHub main）。
-本文档是本阶段唯一新增文件；没有修改其他文件，没有提交、推送、联网，也没有在本地
-编译、运行 `cargo check` / `test` / `clippy` / `fmt`，没有启动任何节点。
-本文档中没有任何“已实现 / 已验证 / 已运行”的断言：所有示例都是**结构示意**，
-所有占位符（如 `"<core-private-credential>"`）都**不是**任何密钥或密码编码格式。
-Phase A 不定义、不猜测、不自造秘密语法。
+状态：**配置契约，启动与运行时接线分阶段实施。** 基线 `8bde51f5`（GitHub main）。
+实现和验证进度见 [实施记录](engineering/boreas-next-implementation.zh-CN.md)。以下示例
+是结构示意；占位符（如 `"<core-private-credential>"`）不是任何密钥或密码编码格式。
 
 ---
 
@@ -84,10 +81,10 @@ Windows：路径型读取见 §7.3（默认拒绝）；不推断 ACL。
 | `boreas /etc/boreas/core/`（v4 目录，Core） | 新入口，合并 |
 | `boreas x.toml` 缺 `version` | `E_VERSION_MISSING` |
 | `boreas x.toml`（`version = "4"` / `4.0`） | `E_VERSION_NOT_INTEGER`（只接受 TOML 整数） |
-| `boreas x.toml`（`version = 1/2/3`） | `E_VERSION_LEGACY`：v1/v2 用 `config-migrate`，v3 用 `node run`，Phase G 后可走迁移评审 |
+| `boreas x.toml`（`version = 1/2/3`） | `E_VERSION_LEGACY`；需使用原生 v4 配置，不转换旧文档 |
 | `boreas x.toml`（`5` 等） | `E_VERSION_UNSUPPORTED` |
 | `boreas config-check v4.toml` | 拒绝，提示改 `boreas config check` |
-| `boreas config check v3.toml` | `E_VERSION_LEGACY`，提示 v3 用 `node run` |
+| `boreas config check v3.toml` | `E_VERSION_LEGACY` |
 | `boreas node run --config v4.toml` | 拒绝（不得新增 v4 分支） |
 | `boreas config-migrate v4.toml` | 拒绝（源必须是 v1/v2） |
 | `boreas config check v4.toml --config x` | `E_ENTRY_EXTRA_ARGUMENT` |
@@ -125,8 +122,8 @@ root-pin = "<opaque-public-pin>"
 policy = "<opaque-public-policy>"
 ```
 
-静态 Edge 的唯一功能差异是增加一行 `address = "10.20.1.8/32"`；WSS Edge 的唯一差异是把
-`endpoint` 换成 `wss://core.example.com/<path>`，其余逐字节相同。
+静态 Edge 的唯一功能差异是增加一行 `address = "10.20.1.8/32"`；使用默认保活时，把
+`endpoint` 换成 `wss://core.example.com/<path>` 就能切换成 WSS，其余不变。
 **没有 `transport` 字段**（出现即 `E_UNKNOWN_FIELD`，提示传输由 scheme 决定）。
 
 ### 2.2 Edge 字段
@@ -137,6 +134,7 @@ policy = "<opaque-public-policy>"
 | `endpoint` | 字符串 | 是 | 只能 `NextEndpoint`（§4），ASCII ≤ 1024 B（与会话契约一致） |
 | `address` | 字符串 | 否 | 规范 `a.b.c.d/32`，主机位为零，IPv4 单地址；出现即静态，缺省即动态 |
 | `instance` | 字符串 | 否 | `[a-z0-9][a-z0-9-]{0,31}`，默认 `default`；**非网络语义**，只用于同机多实例的状态目录隔离（共享组必需时才写），普通 Edge 不必配置 |
+| `ws-keepalive-seconds` | 整数 | 否 | 仅 WSS Edge，`1..=86400`，默认 `125`；Direct Edge 显式设置 ⇒ `E_WS_KEEPALIVE_SCOPE` |
 | `[credential].private` | 字符串 | 是 | 私有凭据（也许是私钥），≤ 32 KiB；§3.3 |
 | `[trust].network` | 字符串 | 是 | 32 个**小写**十六进制（16 字节）；大写即 `E_CANONICAL_FORM` |
 | `[trust].root-pin` | 字符串 | 是 | 单行、≤ 512 B；公共值 |
@@ -164,6 +162,15 @@ accept = ["192.168.10.0/24"]   # 默认空：不接受覆盖网之外的任何�
 Edge 禁止 `[node]`、`[[listen]]`、`[addressing]`、`[enrollment]`、`[limits]`
 （`E_ROLE_SECTION_FORBIDDEN`），以及 `materials`、`state-dir`、`bootstrap`、`selection`、
 `recovery`、`neighbors`、`[tun]`、`[dns]`、`listen.kind`（`E_UNKNOWN_FIELD`）。
+
+### 2.4 可选 WSS 空闲保活（Core 与 WSS Edge）
+
+把 `ws-keepalive-seconds = 30` 写在第一个表（如 `[credential]` 或 `[node]`）之前。
+这是本机在 WSS 发送方向空闲后发出 WebSocket Ping 的间隔，单位秒；不是 Pong 超时、TCP
+keepalive 或 Boreas 租约续期。两端可分别设置，无需协商。Core 的 WSS 入站和出站共用
+这个值，即使只监听 Direct，Core 仍可主动拨号 WSS。Direct 连接不受影响。
+省略为 `125`；`0`、负数或大于 `86400` ⇒ `E_RANGE`，非整数 ⇒ `E_TYPE_MISMATCH`。
+例如 WSS 经反向代理时，可设为短于该代理的空闲超时。
 
 ---
 
@@ -224,6 +231,7 @@ schema、同一合并器、同一校验结果。
 |---|---|---|---|
 | `version` | 整数 | 是 | 精确 `4` |
 | `instance` | 字符串 | 否 | 同 §2.2 |
+| `ws-keepalive-seconds` | 整数 | 否 | 本机所有 WSS 入站/出站的空闲 Ping 间隔，`1..=86400`，默认 `125`；见 §2.4 |
 | `[node].role` | 字符串 | 是 | 精确小写 `core` |
 | `[node].private` | 字符串 | 是 | ≤ 32 KiB；§3.3 |
 | `[node].root-grant` | 字符串 | 是 | 签名授权 ≤ 16 KiB；§3.3 |
@@ -379,10 +387,12 @@ wildcard/multicast/broadcast/port 0”。
 
 ### 6.2 规范形式（唯一拼写）
 
-- 段序固定：Edge `version, endpoint, address, instance, [credential], [trust], [routing]`；
-  Core `version, instance, [node], [trust], [[listen]](direct→wss), [addressing],
+- 段序固定：Edge `version, endpoint, address, instance, ws-keepalive-seconds, [credential], [trust], [routing]`；
+  Core `version, instance, ws-keepalive-seconds, [node], [trust], [[listen]](direct→wss), [addressing],
   [routing], [enrollment], [limits]`。
 - 段内键序 = schema 声明序；缺省值**展开写出**（写全与省略等价）。
+- Core 和 WSS Edge 写出有效的保活值，省略与显式 `125` 的规范文档和摘要一致；
+  Direct Edge 不写出此字段。
 - 空数组 `[]`；数组按声明顺序，不排序（去重是校验，不是规范化）。
 - 字符串一律基本字符串 `"…"`，转义仅 `\"`、`\\`、`\n`、`\t`、`\u00XX`（其余控制字符）；
   多行 PEM 以 `\n` 转义输出，内容逐字节保真；不用内联表。
@@ -562,7 +572,7 @@ stdout 恰好一行 `sha256:<64 hex>` + `\n`；exit 0。失败 exit 2、stdout �
 
 | 属于配置 | 绝不属于配置 |
 |---|---|
-| version、endpoint/listen、内联凭据与签名授权、trust、地址意图、路由意图、enrollment 开关、资源上限 | 状态路径、materials 目录、TUN 名/MTU、邻居图、邀请/撤销账本、status/LSA/catalog、租约、会话、Attachment、计数器 |
+| version、endpoint/listen、WSS 保活间隔、内联凭据与签名授权、trust、地址意图、路由意图、enrollment 开关、资源上限 | 状态路径、materials 目录、TUN 名/MTU、邻居图、邀请/撤销账本、status/LSA/catalog、租约、会话、Attachment、计数器 |
 
 ### 10.2 派生状态位置（用户不配置）
 
@@ -606,22 +616,13 @@ Linux 运行时根：/var/lib/boreas/v4/<network:32hex-lower>/<role>/<instance>/
 | `[limits].*` | 可，仅对新会话生效（存量不回收） |
 | `[enrollment].enabled` + `enrollment-grant` | 可，整体成功或整体失败 |
 | `[addressing].static` | 可（Phase D 后） |
-| `endpoint`、`[[listen]]`（地址/传输/证书）、`[node].private`、三个 grant、`[trust].*`、Edge `address`、`[node].role`、`instance` | **必须重启**（`E_RELOAD_NONRELOADABLE`，列字段路径） |
+| `endpoint`、`[[listen]]`（地址/传输/证书）、`ws-keepalive-seconds`、`[node].private`、三个 grant、`[trust].*`、Edge `address`、`[node].role`、`instance` | **必须重启**（`E_RELOAD_NONRELOADABLE`，列字段路径） |
 
 `config_hash` 相同 ⇒ 空操作成功（`changed:false`，不触碰运行时）；不同且只涉及“必须重启”
 字段 ⇒ 拒绝并提示重启，**不**应用其余部分。因为摘要包含秘密字节，同长度换钥同样会被发现；
 但换钥依然不可在线生效。
 
-### 11.3 候选与不自动启用
-
-- 待审配置写入私有目录（`$XDG_CONFIG_HOME/boreas/candidates` 或 `$HOME/.config/boreas/candidates`，
-  0700、create-new、0600、file+dir `fsync`、绝不覆盖，模式沿用 `config::save_candidate_bytes`）。
-- 首行固定哨兵 `# CANDIDATE ONLY: not installed, not activated, not verified`：运行时启动路径
-  检测到即 `E_CANDIDATE_MARKER` 拒绝；`config check` 接受并置 `"candidate": true`。
-- 明说不承诺：哨兵是防误装提示，不是安全控制（能写文件的人可以删掉它）。真正的控制是迁移
-  工具不写 `/etc`、不动服务、不写状态、不激活、不联网。
-
-### 11.4 不承诺的能力
+### 11.3 不承诺的能力
 
 1. 零停机 listener 重绑；2. 在线换凭据/换信任根；3. 状态目录迁移或复用旧账本；
 4. reload 失败后自动回滚到上一份文档（旧文档不保留）；5. 用 `check` 证明密钥/签名有效；
@@ -645,48 +646,14 @@ A 级可做的验收条目（含提案验收矩阵里与配置相关者）：单
 不安全权限/不可信属主/不安全祖先被拒（Linux 完整，Windows 默认拒绝）；`check`/`show`/`digest`
 对单文件与目录同结果；脱敏、日志、错误不含秘密或长度；分片语义变更后摘要变化、无效 reload
 不中断旧配置且无半新半旧；静态 Edge 与动态 Edge 只差一行 `address`、Direct↔WSS 只改
-`endpoint` 且其余逐字节相同。真实握手、验签、地址分配、双向流量、撤销生效属 B/C。
+`endpoint` 且其余逐字节相同（未显式配置 WSS 保活）。真实握手、验签、地址分配、双向流量、撤销生效属 B/C。
 
 ---
 
-## 13. 阶段 G：迁移工具（只读、不激活、三分类）
+## 13. 破坏性版本边界
 
-命令语义（名称实现时定稿）：`boreas config migrate review <old> [--out <candidate>]`。
-
-### 13.1 只读边界
-
-- 可读：旧 v1/v2/v3 配置、旧 materials 中的**公共**签名原件（`*.signed`、`roots.cbor`、
-  `*.der`、`network-policy.tbs` 等）、文件系统元数据。
-- **禁止打开**任何 `*.key`（含 `identity.key`、`identity.ed25519.key`、`core.*.key`、
-  `outer.key`、`ia.*.key`、`root.*.key`、`status.*.key`）：不读字节、不算哈希。可用
-  “key 文件不可读而迁移仍成功”的测试证明。
-- 不解码私钥、不产生签名、不生成密钥、不联网、不解析邀请、不把状态目录当权威。
-
-### 13.2 三分类
-
-| 对象 | 处置 |
-|---|---|
-| `net_id`、overlay 前缀、NodeID 槽位/VIP/generation、长期身份公钥/指纹 | **保留为声明**（公共断言，需独立核对；不构成权限；身份需在新网络下重签） |
-| CoreOperational / StatusSigner / EdgeAccessRevoker / Enrollment 授权 | **必须重签**（作用域绑定新网络、新密钥、新 generation） |
-| 节点私钥、WSS 私钥、NetworkRoot 私钥 | **不迁移**（不读、不复制、不转存） |
-| v3 materials 布局、v3 state 账本 | **不迁移 / 不导入**（旧状态不得当作新 Session/Attachment/租约） |
-| `bootstrap`/`recovery`/`[[neighbors]]`/`listen.kind`/六端口形态 | **不迁移**（拓扑由签名对象生成） |
-| `hop-only`/`pq1024`/`allow_edges`/`[dns]`/路由/IPv6/`edge_direct`/`default_route` | **拒绝并说明**（沿用 `migration::candidate_toml` 的既有分类） |
-| 运行中 Session/Attachment/Lease/随机数/会话密钥 | **不迁移、不复用** |
-
-### 13.3 输出
-
-stdout 一份 JSON 评审报告：
-`{"source_version":3,"preserved":[…],"resign":[…],"not_migratable":[…],"refused_features":[…],
-"candidate":null,"applied":false,"activated":false,"verified":false,"notes":[…]}`。
-`--out` 写候选模板（§11.3）：秘密字段为空 ⇒ 必然不通过 `config check`（设计意图：候选
-永不可启动）。绝不写 `/etc`、绝不覆盖、绝不调用 `systemctl`/`service`、绝不写状态。
-报告与候选都不含旧文档原文、绝对路径、key 文件内容或长度。
-
-### 13.4 不承诺
-
-不承诺新旧在线互通、不承诺材料/状态自动转换、不承诺身份连续性、不承诺候选可用；
-回退由运维保留旧二进制与旧配置手动完成。
+v4 不提供旧版配置或材料的审查、转换或导入命令，也不复用旧版运行状态。正式部署使用
+原生 v4 TOML、凭据和签名授权；不允许连接旧节点、线协议降级或回退到旧六端口旁路。
 
 ---
 
@@ -706,8 +673,8 @@ stdout 一份 JSON 评审报告：
 | `config/v4/redact.rs` | 同 | `show --redacted`（秘密/授权空串，无摘要） |
 | `config/v4/diag.rs` | 同 | 错误 → `{code,path,shard,line,column,message,hint}`；**唯一**接触 `toml::de::Error` 的模块（§8） |
 | `config/v4/plan.rs` | 同 | `RuntimePlan`（可打印视图、派生状态位置、传输/地址模式、capabilities）；Phase A 只定义类型与纯函数 |
-| `config/v4/run.rs` | 同 | `boreas <path>` 启动前段：加载 → 哨兵 → `RuntimePlan` → 明确 `E_RUNTIME_NOT_WIRED` 结束（Phase A 不启动任何东西） |
-| `config/v4/cli.rs` | 同 | `config check/show/digest`、`config migrate review` 的参数与 JSON |
+| `config/v4/run.rs` | 同 | `boreas <path>` 启动前段：加载 → `RuntimePlan` → 明确 `E_RUNTIME_NOT_WIRED` 结束（Phase A 不启动任何东西） |
+| `config/v4/cli.rs` | 同 | `config check/show/digest` 的参数与 JSON |
 | `config/v4/{tests,source_tests,canary_tests}.rs` | 同 | §15；内联 `#[cfg(test)] mod`，不加集成测试目录 |
 | `crates/boreas-cli/src/main.rs` | 单一 owner（建议 lead） | 三处：`config` 入保留字表；`run_with_columns` 前插“路径形状 → v4”分支；`help_text()` 增两行。不改既有分支 |
 
@@ -723,9 +690,10 @@ stdout 一份 JSON 评审报告：
 | 测试 | 断言要点 |
 |---|---|
 | `v4_edge_dynamic_and_static_differ_only_by_address` | 规范文档只差 `address`；`address_mode` 为 `dynamic`/`static` |
-| `v4_transport_is_derived_and_transport_key_rejected` | `transport = "direct"` ⇒ `E_UNKNOWN_FIELD`；只改 `endpoint` 其余逐字节相同 |
+| `v4_transport_is_derived_and_transport_key_rejected` | `transport = "direct"` ⇒ `E_UNKNOWN_FIELD`；不设置 WSS 保活时，两种传输的原始输入只改 `endpoint` |
 | `v4_core_single_and_dual_entry` | 1/2 个 listener 通过；0/3 个、同传输重复 ⇒ 对应码 |
 | `v4_core_listener_field_scope_and_pairing` | `direct` 带证书链、`wss` 缺私钥、只给一半 ⇒ `E_LISTENER_FIELD_SCOPE`/`E_LISTENER_CREDENTIAL_PAIR` |
+| WSS 保活配置 | 缺省与显式 `125` 等价；`1`/`86400` 接受；非整数、越界、Direct Edge 显式设置均拒绝；非默认值改变摘要 |
 | `v4_core_requires_revocation_grant` | 缺 `revocation-grant` ⇒ 拒绝；`capabilities.revocation` 恒 `true`；`enrollment.enabled` 时缺 grant ⇒ 拒绝，`false` 时带 grant ⇒ `E_UNUSED_SECRET` |
 | `v4_edge_routing_defaults_are_empty_not_all` | 无 `[routing]` ⇒ `accept` 空、`accept-overlay=false`；`allow-default=true` ⇒ `E_DEFAULT_ROUTE_UNSUPPORTED`（SSH/管理网风险） |
 | `v4_unknown_and_deleted_concepts_rejected_with_path` | `materials`/`[tun]`/`[[neighbors]]`/`[dns]`/`listen.kind` 各自给路径与提示 |
@@ -749,7 +717,6 @@ stdout 一份 JSON 评审报告：
 | `v4_entry_accepts_path_shapes_only` | 保留字优先；`./status` 与 `status` 分流；`foo` 不 stat；`.`/`C:`/UNC 拒绝；多参拒绝 |
 | `v4_version_matrix_is_bidirectional` | v3 文档给新入口 ⇒ 拒绝；v4 给 `config-check`/`node run`/`migrate` ⇒ 拒绝 |
 | `v4_directory_representation_requires_core` | Edge 目录 ⇒ `E_DIR_EDGE_SINGLE_FILE` |
-| `v4_candidate_marker_blocks_runtime_but_not_check` | 哨兵：`run` 拒绝、`check` 通过且 `candidate:true` |
 | `v4_reload_invalid_keeps_previous` | 无效 reload ⇒ 旧配置仍生效、无部分应用、状态 `config_rejected` |
 | `v4_reload_nonreloadable_lists_fields` | 改 `endpoint`/`[trust]`/私钥/等长换钥 ⇒ `E_RELOAD_NONRELOADABLE`，列字段与“需重启” |
 | `v4_hash_backend_unavailable_is_explicit` | 无后端 ⇒ `config_hash:null`、`digest` exit 2、无替代算法 |
@@ -797,8 +764,7 @@ stdout 一份 JSON 评审报告：
 | P0 | `config/v4` 纯函数层：`model` + `schema` + `merge` + `canonical` + `diag` | P0 上 | A 级语义测试（无 I/O） |
 | P1 | `config/v4/source`：fd 纪律、祖先下钻、变化证据、平台默认拒绝 | 纯函数层 | A 级文件安全测试 |
 | P1 | `main.rs` 接线 + `config/v4/cli`（check/show/digest） | 上两项 | 入口矩阵测试 |
-| P2 | reload 状态机桩 + 候选哨兵 | P1 | reload/哨兵测试 |
-| P2 | Phase G 只读 review + 候选模板 | P1 | 迁移报告测试、key 不打开测试 |
+| P2 | reload 状态机 | P1 | reload 测试 |
 | P3 | 默认构建摘要后端评估（D1） | P1 | 决定记录 |
 | P3 | Windows 秘密机密性（D5） | source | 解除默认拒绝的证据 |
 | P4 | `RuntimePlan` → 运行时接线（Phase D）+ supervisor 新配对（D4） | P1–P3 | C 级验收 |
@@ -816,10 +782,8 @@ stdout 一份 JSON 评审报告：
 | `main::run_config_check`、`migration::run_cli` | 只认 1/2/3 | 不动 |
 | `config::MAX_CONFIG_BYTES` | 64 KiB | v4 每成员 64 KiB、总量 256 KiB |
 | `config::Config::read_file_inner`、`config::open_no_follow` | fd 优先、`O_NOFOLLOW`、mode/owner | 借其策略；v4 追加祖先下钻与读后证据 |
-| `config::save_candidate_bytes` / `save_candidate_at_root` | 私有目录逐级 `openat`、0700、create-new、fsync | v4 目录检查与 Phase G 候选复用该模式 |
 | `config::v3::validate_locator` | 接受 wss query、拒 fragment | 不改；v4 用 `NextEndpoint`（更严） |
 | `config::v3::load_runtime_config` | 版本探测 + fd 检查 | v4 另写（版本集合不同） |
-| `config::migration::candidate_toml` | 既有 lossy 拒绝分类 | Phase G 沿用其语义分类 |
 | `node_v3::run` | `node run --config` | 不动；Phase D 删除 |
 | `node::run`（`node_v3` 的 feature+target 门） | Linux + openssl 才编入 | v4 运行时模块同门 |
 | `config::state::STATE_SCHEMA` | `boreas-node-state-v3` | 不复用；新配对见 D4 |
@@ -837,10 +801,11 @@ stdout 一份 JSON 评审报告：
 |---|---|
 | 入口 | `E_ENTRY_UNKNOWN_COMMAND`、`E_ENTRY_PATH_AMBIGUOUS`、`E_ENTRY_EXTRA_ARGUMENT` |
 | 版本 | `E_VERSION_MISSING`、`E_VERSION_NOT_INTEGER`、`E_VERSION_UNSUPPORTED`、`E_VERSION_LEGACY` |
-| schema | `E_UNKNOWN_FIELD`、`E_DUPLICATE_KEY`、`E_MISSING_FIELD`、`E_RANGE`、`E_ENUM`、`E_CANONICAL_FORM` |
+| schema | `E_UNKNOWN_FIELD`、`E_DUPLICATE_KEY`、`E_MISSING_FIELD`、`E_RANGE`、`E_TYPE_MISMATCH`、`E_ENUM`、`E_CANONICAL_FORM` |
 | 角色 | `E_ROLE_AMBIGUOUS`、`E_ROLE_SECTION_FORBIDDEN` |
 | 秘密/授权 | `E_SECRET_EMPTY`、`E_SECRET_TOO_LONG`、`E_SECRET_NUL`、`E_UNUSED_SECRET` |
 | 定位符 | `E_ENDPOINT_UNSUPPORTED_SCHEME`、`E_ENDPOINT_INVALID_DIRECT`、`E_ENDPOINT_INVALID_WSS`、`E_ENDPOINT_ADVERTISE_MISMATCH`（映射 `NextEndpoint` 的 `UnsupportedScheme`/`InvalidDirect`/`InvalidWss`，只附加位置） |
+| WSS 保活 | `E_WS_KEEPALIVE_SCOPE`：Direct Edge 显式设置 WSS 保活 |
 | 监听 | `E_CORE_LISTENER_COUNT`、`E_CORE_LISTENER_DUPLICATE_TRANSPORT`、`E_CORE_LISTENER_BIND_DUPLICATE`、`E_LISTENER_BIND`、`E_LISTENER_FIELD_SCOPE`、`E_LISTENER_CREDENTIAL_PAIR` |
 | 地址 | `E_ADDRESS_NOT_HOST32`、`E_POOL_NOT_CANONICAL`、`E_POOL_OVERLAP`、`E_STATIC_IN_POOL`、`E_STATIC_DUPLICATE` |
 | 路由 | `E_ROUTE_PREFIX`、`E_DEFAULT_ROUTE_UNSUPPORTED` |
@@ -848,7 +813,7 @@ stdout 一份 JSON 评审报告：
 | 文档边界 | `E_DOC_TOO_LARGE`、`E_SHARD_TOO_LARGE`、`E_SHARD_COUNT`、`E_SHARD_EMPTY`、`E_SHARD_NAME`、`E_SHARD_KIND` |
 | 文件 | `E_FILE_READ`、`E_FILE_NOT_REGULAR`、`E_FILE_SYMLINK`、`E_FILE_PERMISSIONS`、`E_FILE_OWNER`、`E_FILE_LINK_COUNT`、`E_ANCESTOR_UNSAFE`、`E_FILE_CHANGED_DURING_READ` |
 | 平台/输出 | `E_PLATFORM_RUNTIME_UNSUPPORTED`、`E_PLATFORM_SECRET_CONFIDENTIALITY_UNVERIFIED`、`E_HASH_UNAVAILABLE`、`E_REDACTED_REQUIRED` |
-| 生命周期 | `E_RELOAD_NONRELOADABLE`、`E_RELOAD_REJECTED_KEEPING_OLD`、`E_CANDIDATE_MARKER`、`E_DIR_EDGE_SINGLE_FILE`、`E_RUNTIME_NOT_WIRED` |
+| 生命周期 | `E_RELOAD_NONRELOADABLE`、`E_RELOAD_REJECTED_KEEPING_OLD`、`E_DIR_EDGE_SINGLE_FILE`、`E_RUNTIME_NOT_WIRED` |
 
 ---
 

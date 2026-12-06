@@ -1,0 +1,619 @@
+//! Loopback evidence for the v4 outer-transport seam.
+//!
+//! These tests are authored for CI and are not run locally. They use only the
+//! loopback interface and the crate's existing `cfg(test)` plaintext outer-TLS
+//! fixture (`TestOnlyPlaintextOuter`), which performs **no TLS**. The WSS cases
+//! therefore prove the adapter's wiring — class decision, real RFC 6455
+//! upgrade, path gate, redirect refusal, deadline handling — and are not
+//! evidence that outer TLS or certificate verification works. They never touch
+//! a public network, a CDN, or a real certificate.
+
+use std::{
+    io::{self, Read, Write},
+    net::{SocketAddr, TcpListener, TcpStream},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use crate::{
+    TunnelError,
+    stream::Duplex,
+    tls::{OuterTlsConnector, TestOnlyPlaintextOuter},
+    ws::{WsError, WsKeepaliveInterval},
+    ws_endpoint::{SystemWsEndpointResolver, WsEndpoint},
+};
+
+use super::*;
+
+/// RFC 6455 handshake constant, duplicated locally so the raw test peer stays
+/// independent of the production encoder it is checking.
+const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+fn deadline_in(seconds: u64) -> Instant {
+    deadline_after(Duration::from_secs(seconds)).expect("budget")
+}
+
+fn loopback() -> (TcpListener, SocketAddr) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let address = listener.local_addr().expect("local addr");
+    (listener, address)
+}
+
+fn read_exact_within(stream: &mut dyn Read, expected: &[u8]) {
+    let mut buffer = vec![0u8; expected.len()];
+    stream.read_exact(&mut buffer).expect("read");
+    assert_eq!(buffer, expected, "byte order or pre-consumption differs");
+}
+
+/// Read until EOF without treating a reset as failure. A timeout is a real
+/// failure: it means the peer kept the socket open, which some cases falsify.
+fn drain_until_eof(stream: &mut TcpStream) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 512];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => return bytes,
+            Ok(count) => bytes.extend_from_slice(&chunk[..count]),
+            Err(error) if error.kind() == io::ErrorKind::ConnectionReset => return bytes,
+            Err(error) => panic!("unexpected transport state: {error:?}"),
+        }
+    }
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let second = chunk.get(1).copied().unwrap_or(0);
+        let third = chunk.get(2).copied().unwrap_or(0);
+        let value = (u32::from(chunk[0]) << 16) | (u32::from(second) << 8) | u32::from(third);
+        out.push(char::from(ALPHABET[((value >> 18) & 0x3f) as usize]));
+        out.push(char::from(ALPHABET[((value >> 12) & 0x3f) as usize]));
+        out.push(if chunk.len() > 1 {
+            char::from(ALPHABET[((value >> 6) & 0x3f) as usize])
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            char::from(ALPHABET[(value & 0x3f) as usize])
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn accept_key(key: &str) -> String {
+    let mut material = key.as_bytes().to_vec();
+    material.extend_from_slice(WS_GUID.as_bytes());
+    base64(&crate::sha1::sha1(&material))
+}
+
+fn read_head(tcp: &mut TcpStream, limit: usize) -> String {
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        assert!(head.len() < limit, "raw peer HTTP head exceeded the bound");
+        if tcp.read(&mut byte).expect("read head") == 0 {
+            break;
+        }
+        head.push(byte[0]);
+    }
+    String::from_utf8(head).expect("ascii head")
+}
+
+fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
+    })
+}
+
+/// One RFC 6455 frame `(opcode, masked, payload length)`. The raw peer only
+/// needs to see keepalive control frames, so payload bytes are discarded.
+fn read_frame(tcp: &mut TcpStream) -> io::Result<(u8, bool, usize)> {
+    let mut head = [0u8; 2];
+    tcp.read_exact(&mut head)?;
+    let opcode = head[0] & 0x0f;
+    let masked = head[1] & 0x80 != 0;
+    let mut length = usize::from(head[1] & 0x7f);
+    if length == 126 {
+        let mut extended = [0u8; 2];
+        tcp.read_exact(&mut extended)?;
+        length = usize::from(u16::from_be_bytes(extended));
+    } else if length == 127 {
+        let mut extended = [0u8; 8];
+        tcp.read_exact(&mut extended)?;
+        length = u64::from_be_bytes(extended) as usize;
+    }
+    if masked {
+        let mut mask = [0u8; 4];
+        tcp.read_exact(&mut mask)?;
+    }
+    let mut payload = vec![0u8; length];
+    tcp.read_exact(&mut payload)?;
+    Ok((opcode, masked, length))
+}
+
+/// Wait up to `budget` for the first frame. `None` means the peer stayed silent
+/// (or closed), which two cases below assert deliberately.
+fn frame_within(tcp: &mut TcpStream, budget: Duration) -> Option<(u8, bool, usize)> {
+    let until = Instant::now() + budget;
+    let left = until
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(1));
+    tcp.set_read_timeout(Some(left)).expect("timeout");
+    match read_frame(tcp) {
+        Ok(frame) => Some(frame),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::UnexpectedEof
+            ) =>
+        {
+            None
+        }
+        Err(error) => panic!("raw frame read failed: {error:?}"),
+    }
+}
+
+#[derive(Default)]
+struct CountingDialer {
+    calls: AtomicUsize,
+}
+
+impl TransportDialer for CountingDialer {
+    fn dial(&self, address: SocketAddr, deadline: Instant) -> io::Result<TcpStream> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        SystemDialer.dial(address, deadline)
+    }
+}
+
+/// Outer TLS that refuses, as a build without a reviewed backend does.
+struct RefusingOuter;
+
+impl OuterTlsConnector for RefusingOuter {
+    fn connect(&self, _tcp: TcpStream, _server_name: &str) -> Result<Box<dyn Duplex>, TunnelError> {
+        Err(TunnelError::Unsupported("no outer TLS backend"))
+    }
+}
+
+#[test]
+fn direct_loopback_hands_over_the_peer_first_byte_and_echoes() {
+    let (listener, address) = loopback();
+    let server = thread::spawn(move || {
+        let (mut tcp, _) = listener.accept().expect("accept");
+        tcp.write_all(b"BWG3").expect("write magic-shaped bytes");
+        let mut echo = [0u8; 4];
+        tcp.read_exact(&mut echo).expect("read echo");
+        echo
+    });
+
+    // A short budget: if any layer consumed the peer's opening bytes without
+    // surfacing them, this read dies on the deadline instead of passing.
+    let session = dial_direct(&SystemDialer, address, deadline_in(2)).expect("dial");
+    assert_eq!(session.class(), NextTransport::Direct);
+    assert_eq!(
+        session.keepalive(),
+        None,
+        "Direct has no protocol keepalive"
+    );
+    let mut stream = session.into_stream();
+    read_exact_within(&mut stream, b"BWG3");
+    stream.write_all(b"pong").expect("write");
+    stream.flush().expect("flush");
+    assert_eq!(&server.join().expect("server"), b"pong");
+}
+
+#[test]
+fn direct_ingress_hands_back_the_same_first_byte() {
+    let (listener, address) = loopback();
+    let server = thread::spawn(move || {
+        let (tcp, _) = listener.accept().expect("accept");
+        let session = DirectIngress::new()
+            .accept(tcp, deadline_in(5))
+            .expect("accept direct");
+        assert_eq!(session.class(), NextTransport::Direct);
+        assert_eq!(session.keepalive(), None);
+        let mut stream = session.into_stream();
+        let mut opening = [0u8; 4];
+        stream.read_exact(&mut opening).expect("read opening");
+        opening
+    });
+
+    let mut client = TcpStream::connect(address).expect("connect");
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("timeout");
+    client.write_all(b"HWv1").expect("write");
+    assert_eq!(&server.join().expect("server"), b"HWv1");
+}
+
+#[test]
+fn direct_dial_reports_a_connect_failure_as_a_dial_error() {
+    let (listener, address) = loopback();
+    drop(listener); // nothing listens on that port any more
+    let error = dial_direct(&SystemDialer, address, deadline_in(5)).err();
+    assert!(
+        matches!(error, Some(NextTransportError::Dial(_))),
+        "expected Dial(..), got {error:?}"
+    );
+}
+
+#[test]
+fn expired_deadline_fails_before_any_dial_and_budget_overflow_is_explicit() {
+    let dialer = CountingDialer::default();
+    let address: SocketAddr = "127.0.0.1:9".parse().expect("address");
+    assert_eq!(
+        dial_direct(&dialer, address, Instant::now()).err(),
+        Some(NextTransportError::Deadline)
+    );
+    assert_eq!(
+        dialer.calls.load(Ordering::Relaxed),
+        0,
+        "a deadline check must precede the dial"
+    );
+    assert_eq!(
+        deadline_after(Duration::MAX).err(),
+        Some(NextTransportError::BudgetOverflow)
+    );
+}
+
+#[test]
+fn wss_dial_refuses_plaintext_ws_and_opens_no_socket() {
+    let dialer = CountingDialer::default();
+    for locator in ["ws://core.example/tunnel", "http://core.example/tunnel"] {
+        let endpoint = WsEndpoint::parse(locator).expect("url");
+        assert_eq!(
+            dial_wss(
+                &dialer,
+                &SystemWsEndpointResolver,
+                &endpoint,
+                &TestOnlyPlaintextOuter,
+                WsKeepaliveInterval::default(),
+                deadline_in(5)
+            )
+            .err(),
+            Some(NextTransportError::ClassMismatch),
+            "{locator}"
+        );
+    }
+    assert_eq!(
+        dialer.calls.load(Ordering::Relaxed),
+        0,
+        "a class downgrade must not even resolve or dial"
+    );
+}
+
+#[test]
+fn wss_wiring_over_loopback_plaintext_outer_fixture() {
+    let (listener, address) = loopback();
+    let server = thread::spawn(move || {
+        let (tcp, _) = listener.accept().expect("accept");
+        let session = WssIngress::new("/tunnel", WsKeepaliveInterval::default())
+            .expect("path")
+            .accept(tcp, &TestOnlyPlaintextOuter, deadline_in(5))
+            .expect("accept wss");
+        assert_eq!(session.class(), NextTransport::Wss);
+        assert_eq!(
+            session.keepalive(),
+            Some(WsKeepaliveInterval::default()),
+            "the listener's own configured interval is reported back"
+        );
+        let mut stream = session.into_stream();
+        let mut request = [0u8; 4];
+        stream.read_exact(&mut request).expect("read request");
+        stream.write_all(b"back").expect("write");
+        stream.flush().expect("flush");
+        request
+    });
+
+    let endpoint = WsEndpoint::parse("wss://core.example/tunnel")
+        .expect("url")
+        .with_overrides(Some(address), None, None)
+        .expect("overrides");
+    let session = dial_wss(
+        &SystemDialer,
+        &SystemWsEndpointResolver,
+        &endpoint,
+        &TestOnlyPlaintextOuter,
+        WsKeepaliveInterval::default(),
+        deadline_in(5),
+    )
+    .expect("wss dial");
+    assert_eq!(session.class(), NextTransport::Wss);
+    assert_eq!(session.keepalive(), Some(WsKeepaliveInterval::default()));
+    let mut stream = session.into_stream();
+    stream.write_all(b"ping").expect("write");
+    stream.flush().expect("flush");
+    read_exact_within(&mut stream, b"back");
+    assert_eq!(&server.join().expect("server"), b"ping");
+}
+
+#[test]
+fn wss_dial_refuses_a_3xx_without_a_second_dial() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let address = listener.local_addr().expect("addr");
+    let server = thread::spawn(move || {
+        let (mut tcp, _) = listener.accept().expect("accept");
+        tcp.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            if tcp.read(&mut byte).expect("read") == 0 {
+                break;
+            }
+            head.push(byte[0]);
+        }
+        tcp.write_all(
+            b"HTTP/1.1 302 Found\r\nLocation: wss://core.example/elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .expect("write redirect");
+        tcp.flush().expect("flush");
+        drop(tcp);
+        head
+    });
+
+    let endpoint = WsEndpoint::parse("wss://core.example/tunnel")
+        .expect("url")
+        .with_overrides(Some(address), None, None)
+        .expect("overrides");
+    let dialer = CountingDialer::default();
+    assert_eq!(
+        dial_wss(
+            &dialer,
+            &SystemWsEndpointResolver,
+            &endpoint,
+            &TestOnlyPlaintextOuter,
+            WsKeepaliveInterval::default(),
+            deadline_in(5)
+        )
+        .err(),
+        Some(NextTransportError::RedirectRefused)
+    );
+    assert_eq!(
+        dialer.calls.load(Ordering::Relaxed),
+        1,
+        "a redirect must be terminal, not a route change"
+    );
+    let request = String::from_utf8(server.join().expect("server")).expect("ascii");
+    assert!(request.starts_with("GET /tunnel HTTP/1.1\r\n"), "{request}");
+    assert!(request.contains("\r\nHost: core.example\r\n"), "{request}");
+}
+
+#[test]
+fn wss_ingress_rejects_a_wrong_path_before_switching_protocols() {
+    let (listener, address) = loopback();
+    let server = thread::spawn(move || {
+        let (tcp, _) = listener.accept().expect("accept");
+        WssIngress::new("/tunnel", WsKeepaliveInterval::default())
+            .expect("path")
+            .accept(tcp, &TestOnlyPlaintextOuter, deadline_in(5))
+            .err()
+    });
+
+    let mut client = TcpStream::connect(address).expect("connect");
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("timeout");
+    client
+        .write_all(
+            b"GET /other HTTP/1.1\r\nHost: core.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        )
+        .expect("write upgrade");
+    let answer = drain_until_eof(&mut client);
+
+    assert_eq!(
+        server.join().expect("server"),
+        Some(NextTransportError::Upgrade(WsError::InvalidTarget))
+    );
+    assert!(
+        !answer.windows(9).any(|window| window == b"101 Switc"),
+        "a wrong path must never receive 101: {answer:?}"
+    );
+}
+
+#[test]
+fn wss_ingress_rejects_invalid_configured_paths() {
+    for bad in ["", "tunnel", "/bad path", "/trail#fragment"] {
+        assert_eq!(
+            WssIngress::new(bad, WsKeepaliveInterval::default()).err(),
+            Some(NextTransportError::InvalidPath),
+            "{bad:?}"
+        );
+    }
+    assert_eq!(
+        WssIngress::new("/", WsKeepaliveInterval::default())
+            .expect("root")
+            .path(),
+        "/"
+    );
+}
+
+#[test]
+fn wss_ingress_stores_the_explicit_keepalive_interval() {
+    let short = WsKeepaliveInterval::new(30).expect("interval");
+    let ingress = WssIngress::new("/tunnel", short).expect("ingress");
+    assert_eq!(ingress.keepalive(), short);
+    assert_ne!(ingress.keepalive(), WsKeepaliveInterval::default());
+    assert_eq!(WsKeepaliveInterval::default().seconds(), 125);
+    // There is no "off" spelling: zero seconds is refused before it reaches the
+    // listener, so a v4 WSS link always carries a bounded interval.
+    assert!(WsKeepaliveInterval::new(0).is_err());
+}
+
+#[test]
+fn wss_dial_without_outer_tls_sends_no_upgrade_request() {
+    let (listener, address) = loopback();
+    let server = thread::spawn(move || {
+        let (mut tcp, _) = listener.accept().expect("accept");
+        tcp.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        drain_until_eof(&mut tcp)
+    });
+
+    let endpoint = WsEndpoint::parse("wss://core.example/tunnel")
+        .expect("url")
+        .with_overrides(Some(address), None, None)
+        .expect("overrides");
+    assert!(matches!(
+        dial_wss(
+            &SystemDialer,
+            &SystemWsEndpointResolver,
+            &endpoint,
+            &RefusingOuter,
+            WsKeepaliveInterval::default(),
+            deadline_in(5),
+        ),
+        Err(NextTransportError::OuterTls(_))
+    ));
+    assert!(
+        server.join().expect("server").is_empty(),
+        "a failed outer TLS must not fall back to a plaintext upgrade"
+    );
+}
+
+/// The configured interval must reach the client's `WsStream` unchanged. A
+/// silent transport default (125 s) would emit nothing inside the 1 s case, so
+/// this test fails if the parameter is ignored.
+#[test]
+fn wss_dial_applies_the_configured_keepalive_interval() {
+    for (interval, ping_expected) in [
+        (WsKeepaliveInterval::new(1).expect("interval"), true),
+        (WsKeepaliveInterval::new(86_400).expect("interval"), false),
+    ] {
+        let seen = Arc::new(AtomicBool::new(false));
+        let peer_seen = Arc::clone(&seen);
+        let (listener, address) = loopback();
+        let peer = thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().expect("accept");
+            tcp.set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("timeout");
+            let head = read_head(&mut tcp, 8192);
+            assert!(head.starts_with("GET /tunnel HTTP/1.1\r\n"), "{head}");
+            let key = header(&head, "sec-websocket-key").expect("client key");
+            let accept = accept_key(key);
+            tcp.write_all(
+                format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
+                     Connection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .expect("write 101");
+            tcp.flush().expect("flush");
+            let budget = Duration::from_millis(if ping_expected { 3000 } else { 1400 });
+            let frame = frame_within(&mut tcp, budget);
+            peer_seen.store(true, Ordering::Release);
+            frame
+        });
+
+        let endpoint = WsEndpoint::parse("wss://core.example/tunnel")
+            .expect("url")
+            .with_overrides(Some(address), None, None)
+            .expect("overrides");
+        let session = dial_wss(
+            &SystemDialer,
+            &SystemWsEndpointResolver,
+            &endpoint,
+            &TestOnlyPlaintextOuter,
+            interval,
+            deadline_in(10),
+        )
+        .expect("wss dial");
+        assert_eq!(
+            session.keepalive(),
+            Some(interval),
+            "the dialer's own configured interval is reported back"
+        );
+        let mut stream = session.into_stream();
+        // Documented order: the keepalive has no timer thread, so the owner
+        // clears the handshake deadline, enables progress, and then drives
+        // `progress_io`; only that call can emit the bounded Ping.
+        stream.clear_handshake_deadline().expect("clear deadline");
+        assert!(stream.enable_progress().expect("enable progress"));
+        let until = Instant::now() + Duration::from_millis(if ping_expected { 2000 } else { 1600 });
+        while Instant::now() < until && !seen.load(Ordering::Acquire) {
+            if stream.progress_io().is_err() {
+                break; // peer already closed after the observation
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        let frame = peer.join().expect("peer");
+        if ping_expected {
+            assert_eq!(
+                frame.map(|(opcode, masked, _)| (opcode, masked)),
+                Some((0x9, true)),
+                "the 1 s client policy must emit a masked Ping"
+            );
+        } else {
+            assert_eq!(frame, None, "the 86400 s policy must stay silent");
+        }
+    }
+}
+
+/// The same policy must reach the *server's* `WsStream`, not only the dialer.
+#[test]
+fn wss_ingress_applies_the_configured_keepalive_interval() {
+    let interval = WsKeepaliveInterval::new(1).expect("interval");
+    let seen = Arc::new(AtomicBool::new(false));
+    let server_seen = Arc::clone(&seen);
+    let (listener, address) = loopback();
+    let server = thread::spawn(move || {
+        let (tcp, _) = listener.accept().expect("accept");
+        let session = WssIngress::new("/tunnel", interval)
+            .expect("ingress")
+            .accept(tcp, &TestOnlyPlaintextOuter, deadline_in(10))
+            .expect("accept");
+        assert_eq!(session.class(), NextTransport::Wss);
+        assert_eq!(session.keepalive(), Some(interval));
+        let mut stream = session.into_stream();
+        stream.clear_handshake_deadline().expect("clear deadline");
+        assert!(stream.enable_progress().expect("enable progress"));
+        let until = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < until && !server_seen.load(Ordering::Acquire) {
+            if stream.progress_io().is_err() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    });
+
+    let mut peer = TcpStream::connect(address).expect("connect");
+    peer.set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("timeout");
+    let key = "dGhlIHNhbXBsZSBub25jZQ==";
+    peer.write_all(
+        format!(
+            "GET /tunnel HTTP/1.1\r\nHost: core.example\r\nUpgrade: websocket\r\n\
+             Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .expect("write upgrade");
+    peer.flush().expect("flush");
+    let head = read_head(&mut peer, 8192);
+    assert!(head.starts_with("HTTP/1.1 101 "), "{head}");
+    let expected = accept_key(key);
+    assert_eq!(
+        header(&head, "sec-websocket-accept"),
+        Some(expected.as_str())
+    );
+
+    let frame = frame_within(&mut peer, Duration::from_secs(3));
+    seen.store(true, Ordering::Release);
+    drop(peer);
+    server.join().expect("server");
+    assert_eq!(
+        frame.map(|(opcode, masked, _)| (opcode, masked)),
+        Some((0x9, false)),
+        "the 1 s listener policy must emit an unmasked server Ping"
+    );
+}

@@ -5,8 +5,6 @@ mod canonical;
 mod cli;
 mod load;
 mod merge;
-#[cfg(test)]
-mod migrate;
 mod model;
 mod schema;
 mod source;
@@ -82,4 +80,47 @@ policy = "policy-fixture"
         ),
         Err(load::LoadError::EdgeDirectory)
     ));
+}
+
+#[cfg(test)]
+#[test]
+fn core_file_passes_validated_keepalive_to_wss_ingress() {
+    use boreas_tunnel::next_endpoint::NextEndpoint;
+    use boreas_tunnel::next_transport::WssIngress;
+
+    let core = r#"
+version = 4
+ws-keepalive-seconds = 30
+[node]
+role = "core"
+private = "private-fixture"
+root-grant = "operational-fixture"
+revocation-grant = "revocation-fixture"
+[trust]
+network = "00112233445566778899aabbccddeeff"
+root-pin = "trust-fixture"
+policy = "policy-fixture"
+[[listen]]
+transport = "wss"
+address = "0.0.0.0:443"
+advertise = "wss://core.example.test/tunnel"
+certificate-chain = "certificate-fixture"
+private-key = "tls-key-fixture"
+"#;
+    let config = load::validate(
+        source::Shape::SingleFile,
+        &[merge::Part::new(0, "<single>", core)],
+    )
+    .unwrap();
+    let model::Body::Core(core) = config.body else {
+        panic!("expected Core config");
+    };
+    let endpoint: NextEndpoint = core.listeners[0].advertise.as_str().parse().unwrap();
+    let ingress = WssIngress::new(
+        endpoint.wss_url().unwrap().path(),
+        config.ws_keepalive.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ingress.path(), "/tunnel");
+    assert_eq!(ingress.keepalive().seconds(), 30);
 }
