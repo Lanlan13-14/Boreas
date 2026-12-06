@@ -9,11 +9,12 @@
 //! authenticate the exact transaction on the bound live channel. The static
 //! path can use the same authorization check without enabling DHCP.
 //!
-//! No implementation of either boundary, signed dynamic lease, ADDRESS wire
-//! protocol, pool-grant verification, route installation or multi-Core fencing
-//! is claimed here. In particular, do not advertise this module as a running
-//! DHCP service. A caller must verify the configured disjoint Core-owned pool
-//! against its NetworkRoot-authorized policy before constructing `Pool`.
+//! Candidate file storage, root-signed pool directory, lease signatures and
+//! ADDRESS message codec exist separately. They are not wired to a running
+//! DHCP service. In particular an independently durable distributed checkpoint,
+//! live authority, route/queue fencing, protocol dispatch and node propagation
+//! are still required. A caller must verify the configured disjoint Core-owned
+//! pool against current NetworkRoot-authorized policy before constructing `Pool`.
 
 #![forbid(unsafe_code)]
 
@@ -89,6 +90,8 @@ impl Pool {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Snapshot {
     pub pool: Pool,
+    /// Pool-wide trusted UTC watermark, including read-only authorization checks.
+    pub clock_floor: LeaseTime,
     pub rows: Vec<LeaseRecord>,
 }
 
@@ -103,7 +106,11 @@ impl Snapshot {
             .iter()
             .map(|a| AddressLease::new(pool.context, *a, now).record())
             .collect();
-        Self { pool, rows }
+        Self {
+            pool,
+            clock_floor: now,
+            rows,
+        }
     }
 }
 
@@ -138,6 +145,8 @@ pub enum Operation {
         ack: LeaseAck,
     },
     Renew(LeaseBinding),
+    /// Sign only an exact committed lease after the live channel is checked.
+    Issue(LeaseBinding),
     Release(LeaseBinding),
     Route(LeaseBinding),
 }
@@ -260,7 +269,13 @@ impl<S: DurableStore, A: LiveAuthority> Allocator<S, A> {
         if image.pool != expected {
             return Err(Error::PoolChanged);
         }
-        if image.rows.len() != expected.addresses.len() {
+        if image.rows.len() != expected.addresses.len()
+            || now < image.clock_floor
+            || image
+                .rows
+                .iter()
+                .any(|row| row.observed > image.clock_floor)
+        {
             return Err(Error::MissingOrInvalidState);
         }
         let mut rows = Vec::with_capacity(image.rows.len());
@@ -272,8 +287,10 @@ impl<S: DurableStore, A: LiveAuthority> Allocator<S, A> {
                 return Err(Error::MissingOrInvalidState);
             }
             if let Some(live) = record.live
-                && ((!matches!(live.phase, crate::next_lease::LeasePhase::Quarantined { .. })
-                    && !sessions.insert(*live.binding.session_id().as_bytes()))
+                && ((!matches!(
+                    live.phase,
+                    crate::next_lease::LeasePhase::Quarantined { .. }
+                ) && !sessions.insert(*live.binding.session_id().as_bytes()))
                     || !ids.insert(*live.binding.lease_id().as_bytes())
                     || !nonces.insert(*live.request.as_bytes())
                     || live.binding.session_id().as_bytes() == &[0; 16]
@@ -289,6 +306,7 @@ impl<S: DurableStore, A: LiveAuthority> Allocator<S, A> {
         }
         let recovered = Snapshot {
             pool: expected.clone(),
+            clock_floor: now,
             rows: rows.iter().map(AddressLease::record).collect(),
         };
         store.commit(&recovered).map_err(|_| Error::Storage)?;
@@ -310,7 +328,18 @@ impl<S: DurableStore, A: LiveAuthority> Allocator<S, A> {
             self.poisoned = true;
             return Err(Error::Lease(LeaseError::ClockWentBackwards));
         }
-        self.clock_floor = now;
+        if now > self.clock_floor {
+            let image = Snapshot {
+                pool: self.pool.clone(),
+                clock_floor: now,
+                rows: self.rows.iter().map(AddressLease::record).collect(),
+            };
+            if self.store.commit(&image).is_err() {
+                self.poisoned = true;
+                return Err(Error::Storage);
+            }
+            self.clock_floor = now;
+        }
         Ok(())
     }
 
@@ -346,6 +375,7 @@ impl<S: DurableStore, A: LiveAuthority> Allocator<S, A> {
             .store
             .commit(&Snapshot {
                 pool: self.pool.clone(),
+                clock_floor: self.clock_floor,
                 rows: records,
             })
             .is_err()
@@ -438,6 +468,44 @@ impl<S: DurableStore, A: LiveAuthority> Allocator<S, A> {
         let outcome =
             self.transact(i, |m| m.commit(AllocationRequest::new(binding, nonce), now))?;
         Ok((binding, outcome))
+    }
+
+    /// Issue a certificate only from the currently committed durable row. Its
+    /// signed window ends at the ACK deadline for an initial assignment; it is
+    /// never a routing permit. Post-ACK advertisement requires a separate proof
+    /// and live data-plane gating. The directory must already be current.
+    pub fn issue_certificate(
+        &mut self,
+        access: &VerifiedInitialAccess,
+        attachment: &VerifiedAttachmentGrant,
+        directory: &crate::next_address_directory::VerifiedDirectory,
+        signer: &crate::next_dynamic_lease::LeaseSigner,
+        binding: LeaseBinding,
+        now: LeaseTime,
+    ) -> Result<crate::next_dynamic_lease::SignedLease, Error> {
+        let session = self.check(access, attachment, Operation::Issue(binding), now)?;
+        let i = self.exact(session, binding)?;
+        let expires = match self.rows[i].state() {
+            LeaseState::Committed { ack_deadline, .. } => ack_deadline,
+            LeaseState::Active { expires, .. } => expires,
+            _ => return Err(Error::InvalidRequest),
+        };
+        let expires = expires
+            .micros()
+            .min(access.validity().1)
+            .min(attachment.validity().1)
+            .min(directory.validity().1)
+            .min(signer.deadline());
+        signer
+            .sign(
+                directory,
+                attachment,
+                binding,
+                now.micros(),
+                expires,
+                now.micros(),
+            )
+            .map_err(|_| Error::Unauthorized)
     }
 
     pub fn acknowledge(

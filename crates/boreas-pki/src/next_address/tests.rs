@@ -19,7 +19,12 @@ impl DurableStore for MemoryStore {
 }
 struct Deny;
 impl LiveAuthority for Deny {
-    fn check(&mut self, _: &VerifiedAttachmentGrant, _: Operation, _: LeaseTime) -> Result<(), AuthorityRejected> {
+    fn check(
+        &mut self,
+        _: &VerifiedAttachmentGrant,
+        _: Operation,
+        _: LeaseTime,
+    ) -> Result<(), AuthorityRejected> {
         Err(AuthorityRejected)
     }
 }
@@ -136,6 +141,7 @@ fn crash_recovery_never_restores_old_session_and_preserves_epoch() {
         )
         .unwrap();
     s.image.as_mut().unwrap().rows[0] = machine.record();
+    s.image.as_mut().unwrap().clock_floor = time(2);
     let mut allocator = Allocator::recover(s, Deny, pool(), time(3)).unwrap();
     assert!(matches!(
         allocator.state(addr(1)).unwrap(),
@@ -202,17 +208,31 @@ fn recovery_rejects_duplicate_nonce_across_different_sessions() {
             context().epoch(),
             LeaseEpoch::new(1).unwrap(),
         );
-        machine.commit(AllocationRequest::new(binding, RequestNonce::from_bytes([6; 16])), time(2)).unwrap();
+        machine
+            .commit(
+                AllocationRequest::new(binding, RequestNonce::from_bytes([6; 16])),
+                time(2),
+            )
+            .unwrap();
         store.image.as_mut().unwrap().rows[i] = machine.record();
     }
-    assert!(matches!(Allocator::recover(store, Deny, pool(), time(3)), Err(Error::MissingOrInvalidState)));
+    assert!(matches!(
+        Allocator::recover(store, Deny, pool(), time(3)),
+        Err(Error::MissingOrInvalidState)
+    ));
 }
 
 #[test]
 fn pool_clock_rollback_is_latched_across_different_addresses() {
     let mut allocator = Allocator::recover(store(), Deny, pool(), time(2)).unwrap();
-    assert_eq!(allocator.tick(addr(1), time(10)).unwrap(), TickOutcome::Unchanged);
-    assert_eq!(allocator.tick(addr(2), time(9)), Err(Error::Lease(LeaseError::ClockWentBackwards)));
+    assert_eq!(
+        allocator.tick(addr(1), time(10)).unwrap(),
+        TickOutcome::Unchanged
+    );
+    assert_eq!(
+        allocator.tick(addr(2), time(9)),
+        Err(Error::Lease(LeaseError::ClockWentBackwards))
+    );
     assert_eq!(allocator.tick(addr(1), time(11)), Err(Error::Poisoned));
     assert_eq!(allocator.state(addr(1)), Err(Error::Poisoned));
 }
@@ -232,8 +252,17 @@ struct Gate {
     allow: bool,
 }
 impl LiveAuthority for Gate {
-    fn check(&mut self, _: &VerifiedAttachmentGrant, _: Operation, _: LeaseTime) -> Result<(), AuthorityRejected> {
-        if self.allow { Ok(()) } else { Err(AuthorityRejected) }
+    fn check(
+        &mut self,
+        _: &VerifiedAttachmentGrant,
+        _: Operation,
+        _: LeaseTime,
+    ) -> Result<(), AuthorityRejected> {
+        if self.allow {
+            Ok(())
+        } else {
+            Err(AuthorityRejected)
+        }
     }
 }
 fn signed_pool() -> Pool {
@@ -360,9 +389,17 @@ fn another_session_cannot_reuse_a_live_allocation_nonce() {
         allocator.pool.context.epoch(),
         LeaseEpoch::new(1).unwrap(),
     );
-    allocator.rows[0].commit(AllocationRequest::new(other, nonce), time(1501)).unwrap();
+    allocator.rows[0]
+        .commit(AllocationRequest::new(other, nonce), time(1501))
+        .unwrap();
     assert_eq!(
-        allocator.allocate(&access, &attachment, nonce, LeaseId::from_bytes([14; 16]), time(1502)),
+        allocator.allocate(
+            &access,
+            &attachment,
+            nonce,
+            LeaseId::from_bytes([14; 16]),
+            time(1502)
+        ),
         Err(Error::Duplicate)
     );
     assert_eq!(allocator.state(addr(2)).unwrap(), LeaseState::Free);
@@ -460,5 +497,42 @@ fn authenticated_allocate_retry_ack_renew_revoke_and_recovery() {
     assert!(matches!(
         recovered.state(binding.address()),
         Ok(LeaseState::Quarantined { .. })
+    ));
+}
+
+#[test]
+fn read_only_time_watermark_is_durable_across_restart() {
+    let p = signed_pool();
+    let initial = MemoryStore {
+        image: Some(Snapshot::initial(p.clone(), time(2))),
+        fail: false,
+    };
+    let mut a = Allocator::recover(initial, Deny, p.clone(), time(2)).unwrap();
+    // A rejected request must not allow wall-clock rollback to revive authority.
+    let (access, attachment) =
+        crate::next_attach::tests::address_test_tokens(AccessCapabilities::EDGE_ALLOWED);
+    assert_eq!(
+        a.allocate(
+            &access,
+            &attachment,
+            RequestNonce::from_bytes([1; 16]),
+            LeaseId::from_bytes([2; 16]),
+            time(1500)
+        ),
+        Err(Error::Unauthorized)
+    );
+    let image = a.store.image.clone().unwrap();
+    assert_eq!(image.clock_floor, time(1500));
+    assert!(matches!(
+        Allocator::recover(
+            MemoryStore {
+                image: Some(image),
+                fail: false
+            },
+            Deny,
+            p,
+            time(1499)
+        ),
+        Err(Error::MissingOrInvalidState)
     ));
 }

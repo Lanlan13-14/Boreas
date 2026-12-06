@@ -664,3 +664,140 @@ pub(crate) fn address_test_tokens(
     let attachment = verify(&f, &signed, &expected, f.binding, None, NOW).unwrap();
     (access, attachment)
 }
+
+#[test]
+fn dynamic_lease_dual_signatures_bind_session_directory_and_expiry() {
+    use crate::next_address_directory::{Directory, Range};
+    use crate::next_dynamic_lease::{LeaseSigner, SignedLease};
+    use crate::next_lease::{
+        AllocatorEpoch, CoreId, LeaseAddress, LeaseBinding, LeaseEpoch, LeaseId,
+        SessionId as LeaseSession,
+    };
+    let f = fixture();
+    let grant = grant(f.binding, ATTACH_EPOCH, 10_000);
+    let signed_attachment = signer(&f).sign(&grant, NOW).unwrap();
+    let attachment = verify(&f, &signed_attachment, &expectation(), f.binding, None, NOW).unwrap();
+    let d = Directory {
+        net: NET,
+        policy_digest: f.policy.policy_digest(),
+        sequence: 1,
+        not_before: 1200,
+        expires: 10000,
+        ranges: vec![Range {
+            core: CORE,
+            allocator_epoch: 1,
+            first: 0x0a140101,
+            last: 0x0a140102,
+        }],
+        static_reservations: vec![],
+    };
+    let raw = d.encode().unwrap();
+    let mut message = crate::next_address_directory::DOMAIN.to_vec();
+    message.extend_from_slice(&raw);
+    let directory = crate::next_address_directory::verify(
+        &raw,
+        &sign(&f.root.ed, &message),
+        &sign(&f.root.pq, &message),
+        &f.pin,
+        &f.policy,
+        1,
+        openssl_sha256(&raw),
+        NOW,
+    )
+    .unwrap();
+    let lease_signer = LeaseSigner::new(
+        f.core.clone(),
+        &f.core_ed.private_key_to_der().unwrap(),
+        &f.core_pq.private_key_to_der().unwrap(),
+    )
+    .unwrap();
+    let binding = LeaseBinding::new(
+        LeaseId::from_bytes([7; 16]),
+        LeaseSession::from_bytes(attachment.session_id().as_bytes()),
+        LeaseAddress::new(std::net::Ipv4Addr::new(10, 20, 1, 1)).unwrap(),
+        CoreId::new(CORE).unwrap(),
+        AllocatorEpoch::new(1).unwrap(),
+        LeaseEpoch::new(1).unwrap(),
+    );
+    let cert = lease_signer
+        .sign(&directory, &attachment, binding, NOW, NOW + 10, NOW)
+        .unwrap();
+    let decoded = SignedLease::decode(&cert.encode().unwrap()).unwrap();
+    assert!(
+        crate::next_dynamic_lease::verify(
+            &decoded,
+            &f.core,
+            &directory,
+            &attachment,
+            binding,
+            NOW,
+            NOW + 10,
+            NOW
+        )
+        .is_ok()
+    );
+    assert!(
+        crate::next_dynamic_lease::verify(
+            &decoded,
+            &f.core,
+            &directory,
+            &attachment,
+            binding,
+            NOW,
+            NOW + 11,
+            NOW
+        )
+        .is_err()
+    );
+    let other = LeaseBinding::new(
+        binding.lease_id(),
+        LeaseSession::from_bytes([9; 16]),
+        binding.address(),
+        binding.allocator(),
+        binding.allocator_epoch(),
+        binding.lease_epoch(),
+    );
+    assert!(
+        crate::next_dynamic_lease::verify(
+            &decoded,
+            &f.core,
+            &directory,
+            &attachment,
+            other,
+            NOW,
+            NOW + 10,
+            NOW
+        )
+        .is_err()
+    );
+    let mut bad = decoded.clone();
+    bad.ed25519[0] ^= 1;
+    assert!(
+        crate::next_dynamic_lease::verify(
+            &bad,
+            &f.core,
+            &directory,
+            &attachment,
+            binding,
+            NOW,
+            NOW + 10,
+            NOW
+        )
+        .is_err()
+    );
+    let mut bad = decoded;
+    bad.mldsa65[0] ^= 1;
+    assert!(
+        crate::next_dynamic_lease::verify(
+            &bad,
+            &f.core,
+            &directory,
+            &attachment,
+            binding,
+            NOW,
+            NOW + 10,
+            NOW
+        )
+        .is_err()
+    );
+}
