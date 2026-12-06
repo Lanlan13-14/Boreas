@@ -58,7 +58,8 @@ def main():
     (baseline / test_path).write_bytes((ROOT / test_path).read_bytes())
     with (baseline / relative).open("a") as target:
         target.write("\n#[cfg(test)]\nmod backpressure_tests;\n")
-    run(["git", "diff", "--binary"], cwd=baseline, capture=True).stdout
+    (EVIDENCE / "baseline-test-only.patch").write_text(
+        run(["git", "diff", "--binary"], cwd=baseline, capture=True).stdout)
     old = build(baseline)
     candidate = build(ROOT)
     regression = "full_worker_parks_without_losing_capacity_wake_or_reverse_progress"

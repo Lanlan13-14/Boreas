@@ -73,6 +73,10 @@ jobs:
           restore-keys: |
             owner-cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-
             v3-runtime-cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-
+      - name: Normalize formatting for strict Clippy (archive only, no source rewrite)
+        run: |
+          cargo fmt --all
+          git diff --binary > evidence/rustfmt.patch
       - name: Default workspace regression
         run: cargo test --workspace --locked 2>&1 | tee evidence/default-tests.log
       - name: Backend security and state-machine regression
