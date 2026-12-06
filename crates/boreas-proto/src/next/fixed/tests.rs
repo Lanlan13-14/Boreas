@@ -547,7 +547,8 @@ fn error_codes_remain_raw_u16_without_registry_validation() {
 
 #[test]
 fn arbitrary_payloads_never_panic() {
-    let parsers: [fn(&[u8]) -> Result<(), FixedError>; 7] = [
+    type ParsePayload = fn(&[u8]) -> Result<(), FixedError>;
+    let parsers: [ParsePayload; 7] = [
         |payload| StreamWindow::parse(payload).map(|_| ()),
         |payload| ConnWindow::parse(payload).map(|_| ()),
         |payload| StreamFin::parse(payload).map(|_| ()),

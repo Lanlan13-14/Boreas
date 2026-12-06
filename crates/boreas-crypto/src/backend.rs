@@ -8,6 +8,8 @@
 //! perform the exact `net_id` / role / NodeID / generation checks required by
 //! the plan.  A completed handshake alone is not application authorization.
 
+pub mod next_channel;
+
 use std::io::{self, Read, Write};
 use std::path::Path;
 

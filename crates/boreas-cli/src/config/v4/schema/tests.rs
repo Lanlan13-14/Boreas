@@ -655,7 +655,7 @@ fn unknown_fields_never_echo_key_names_or_values() {
         .replace("[trust]", "bogus-key = 1\n\n[trust]");
     let error = rejected(&source);
     assert_eq!(error.code, ErrorCode::UnknownField);
-    assert_eq!(error.path.to_string(), "*");
+    assert_eq!(error.path.to_string(), "credential.*");
     let text = error.to_string();
     assert!(!text.contains("bogus"));
     assert!(!text.contains("CANARY"));
