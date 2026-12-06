@@ -108,7 +108,7 @@ fn statement(policy: &VerifiedNetworkContext) -> InitialAccessStatement {
     }
 }
 
-fn expected() -> ExpectedInitialAccess {
+fn expected_access() -> ExpectedInitialAccess {
     ExpectedInitialAccess {
         net_id: NET,
         device_id: DEVICE,
@@ -200,7 +200,7 @@ fn real_root_dual_signature_round_trip_exposes_only_verified_facts() {
         &fixture.raw,
         &fixture.ed25519_signature,
         &fixture.mldsa65_signature,
-        expected(),
+        expected_access(),
         NOW,
     )
     .expect("verify initial access");
@@ -313,7 +313,7 @@ fn real_root_dual_signature_round_trip_exposes_only_verified_facts() {
 fn expected_subject_target_epoch_and_network_mismatches_fail() {
     let fixture = fixture();
 
-    let mut expected = expected();
+    let mut expected = expected_access();
     expected.device_id = DEVICE + 1;
     assert_eq!(
         verify(
@@ -327,7 +327,7 @@ fn expected_subject_target_epoch_and_network_mismatches_fail() {
         Err(Error::WrongDevice)
     );
 
-    let mut expected = expected();
+    let mut expected = expected_access();
     expected.identity_generation = DEVICE_GEN + 1;
     assert_eq!(
         verify(
@@ -341,7 +341,7 @@ fn expected_subject_target_epoch_and_network_mismatches_fail() {
         Err(Error::WrongIdentityGeneration)
     );
 
-    let mut expected = expected();
+    let mut expected = expected_access();
     expected.access_epoch = INITIAL_ACCESS_EPOCH + 1;
     assert_eq!(
         verify(
@@ -355,7 +355,7 @@ fn expected_subject_target_epoch_and_network_mismatches_fail() {
         Err(Error::WrongAccessEpoch)
     );
 
-    let mut expected = expected();
+    let mut expected = expected_access();
     expected.target_core_id = CORE + 1;
     assert_eq!(
         verify(
@@ -369,7 +369,7 @@ fn expected_subject_target_epoch_and_network_mismatches_fail() {
         Err(Error::WrongTargetCore)
     );
 
-    let mut expected = expected();
+    let mut expected = expected_access();
     expected.target_core_generation = CORE_GEN + 1;
     assert_eq!(
         verify(
@@ -383,7 +383,7 @@ fn expected_subject_target_epoch_and_network_mismatches_fail() {
         Err(Error::WrongTargetGeneration)
     );
 
-    let mut expected = expected();
+    let mut expected = expected_access();
     expected.net_id = OTHER_NET;
     assert_eq!(
         verify(
@@ -401,7 +401,7 @@ fn expected_subject_target_epoch_and_network_mismatches_fail() {
 #[test]
 fn initial_only_kind_and_epoch_cannot_be_reauthorization() {
     let fixture = fixture();
-    let mut expected = expected();
+    let mut expected = expected_access();
     expected.access_epoch = 2;
     let (raw, ed, pq) = signed_mutation(&fixture, 31, &2u64.to_be_bytes());
     assert_eq!(
@@ -411,13 +411,13 @@ fn initial_only_kind_and_epoch_cannot_be_reauthorization() {
 
     let (raw, ed, pq) = signed_mutation(&fixture, 3, &[2]);
     assert_eq!(
-        verify(&fixture, &raw, &ed, &pq, expected.clone(), NOW),
+        verify(&fixture, &raw, &ed, &pq, expected_access(), NOW),
         Err(Error::UnsupportedKind)
     );
 
     let (raw, ed, pq) = signed_mutation(&fixture, 4, &[2]);
     assert_eq!(
-        verify(&fixture, &raw, &ed, &pq, expected, NOW),
+        verify(&fixture, &raw, &ed, &pq, expected_access(), NOW),
         Err(Error::UnsupportedSubject)
     );
 }
@@ -435,7 +435,7 @@ fn forbidden_unknown_and_empty_capabilities_fail_closed() {
     ] {
         let (raw, ed, pq) = signed_mutation(&fixture, 48, &[bits]);
         assert_eq!(
-            verify(&fixture, &raw, &ed, &pq, expected(), NOW),
+            verify(&fixture, &raw, &ed, &pq, expected_access(), NOW),
             Err(error),
             "bitmap {bits:#010b}"
         );
@@ -473,7 +473,7 @@ fn forbidden_unknown_and_empty_capabilities_fail_closed() {
     only_address.capabilities = AccessCapabilities::ADDRESS;
     let raw = only_address.encode_tbs().expect("address-only TBS");
     let (ed, pq) = signed(&fixture.root, &raw);
-    let verified = verify(&fixture, &raw, &ed, &pq, expected(), NOW).expect("address-only");
+    let verified = verify(&fixture, &raw, &ed, &pq, expected_access(), NOW).expect("address-only");
     assert!(verified.grants(AccessCapabilities::ADDRESS));
     assert!(!verified.grants(AccessCapabilities::ATTACH));
     assert!(!verified.grants(AccessCapabilities::BUSINESS));
@@ -496,7 +496,7 @@ fn network_policy_root_and_time_bindings_are_enforced() {
     other_network.net_id = OTHER_NET;
     let raw = other_network.encode_tbs().expect("other network TBS");
     let (ed, pq) = signed(&fixture.root, &raw);
-    let mut expected = expected;
+    let mut expected = expected_access();
     expected.net_id = OTHER_NET;
     assert_eq!(
         verify(&fixture, &raw, &ed, &pq, expected, NOW),
@@ -508,7 +508,7 @@ fn network_policy_root_and_time_bindings_are_enforced() {
     let raw = other_policy.encode_tbs().expect("other policy TBS");
     let (ed, pq) = signed(&fixture.root, &raw);
     assert_eq!(
-        verify(&fixture, &raw, &ed, &pq, expected, NOW),
+        verify(&fixture, &raw, &ed, &pq, expected_access(), NOW),
         Err(Error::WrongPolicyDigest)
     );
 
@@ -522,7 +522,7 @@ fn network_policy_root_and_time_bindings_are_enforced() {
             mldsa65_signature: &fixture.mldsa65_signature,
             root: &fixture.pin,
             policy: &other_policy,
-            expected: expected,
+            expected: expected_access(),
             now_us: NOW,
         }),
         Err(Error::WrongRootFingerprint)
@@ -534,7 +534,7 @@ fn network_policy_root_and_time_bindings_are_enforced() {
             mldsa65_signature: &fixture.mldsa65_signature,
             root: &other_pin,
             policy: &fixture.policy,
-            expected: expected,
+            expected: expected_access(),
             now_us: NOW,
         }),
         Err(Error::WrongRootFingerprint)
@@ -555,7 +555,7 @@ fn network_policy_root_and_time_bindings_are_enforced() {
             mldsa65_signature: &fixture.mldsa65_signature,
             root: &fixture.pin,
             policy: &other_net_policy,
-            expected: expected,
+            expected: expected_access(),
             now_us: NOW,
         }),
         Err(Error::WrongNetwork)
@@ -567,7 +567,7 @@ fn network_policy_root_and_time_bindings_are_enforced() {
             &fixture.raw,
             &fixture.ed25519_signature,
             &fixture.mldsa65_signature,
-            expected,
+            expected_access(),
             ACCESS_NOT_BEFORE - 1
         ),
         Err(Error::NotYetValid)
@@ -578,7 +578,7 @@ fn network_policy_root_and_time_bindings_are_enforced() {
             &fixture.raw,
             &fixture.ed25519_signature,
             &fixture.mldsa65_signature,
-            expected,
+            expected_access(),
             ACCESS_EXPIRES
         ),
         Err(Error::Expired)
@@ -589,7 +589,7 @@ fn network_policy_root_and_time_bindings_are_enforced() {
             &fixture.raw,
             &fixture.ed25519_signature,
             &fixture.mldsa65_signature,
-            expected,
+            expected_access(),
             POLICY_EXPIRES
         ),
         Err(Error::Expired)
@@ -601,11 +601,11 @@ fn network_policy_root_and_time_bindings_are_enforced() {
     let raw = outlives_policy.encode_tbs().expect("policy-window TBS");
     let (ed, pq) = signed(&fixture.root, &raw);
     assert_eq!(
-        verify(&fixture, &raw, &ed, &pq, expected, 800),
+        verify(&fixture, &raw, &ed, &pq, expected_access(), 800),
         Err(Error::StalePolicy)
     );
     assert_eq!(
-        verify(&fixture, &raw, &ed, &pq, expected, 25_000),
+        verify(&fixture, &raw, &ed, &pq, expected_access(), 25_000),
         Err(Error::StalePolicy)
     );
 }
@@ -622,7 +622,7 @@ fn signature_domain_and_root_key_failures_are_rejected() {
             &fixture.raw,
             &bad_ed,
             &fixture.mldsa65_signature,
-            expected(),
+            expected_access(),
             NOW
         ),
         Err(Error::InvalidEdSignature)
@@ -636,7 +636,7 @@ fn signature_domain_and_root_key_failures_are_rejected() {
             &fixture.raw,
             &fixture.ed25519_signature,
             &bad_pq,
-            expected(),
+            expected_access(),
             NOW
         ),
         Err(Error::InvalidMlDsaSignature)
@@ -648,7 +648,7 @@ fn signature_domain_and_root_key_failures_are_rejected() {
             &fixture.raw,
             &fixture.ed25519_signature[..0],
             &fixture.mldsa65_signature,
-            expected(),
+            expected_access(),
             NOW
         ),
         Err(Error::MissingSignature)
@@ -659,7 +659,7 @@ fn signature_domain_and_root_key_failures_are_rejected() {
             &fixture.raw,
             &fixture.ed25519_signature,
             &fixture.mldsa65_signature[..0],
-            expected(),
+            expected_access(),
             NOW
         ),
         Err(Error::MissingSignature)
@@ -670,7 +670,7 @@ fn signature_domain_and_root_key_failures_are_rejected() {
             &fixture.raw,
             &fixture.ed25519_signature[..fixture.ed25519_signature.len() - 1],
             &fixture.mldsa65_signature,
-            expected(),
+            expected_access(),
             NOW
         ),
         Err(Error::InvalidSignatureLength)
@@ -681,7 +681,7 @@ fn signature_domain_and_root_key_failures_are_rejected() {
             &fixture.raw,
             &fixture.ed25519_signature,
             &fixture.mldsa65_signature[..fixture.mldsa65_signature.len() - 1],
-            expected(),
+            expected_access(),
             NOW
         ),
         Err(Error::InvalidSignatureLength)
@@ -690,7 +690,7 @@ fn signature_domain_and_root_key_failures_are_rejected() {
     let other = root_keys(91);
     let (ed, pq) = signed(&other, &fixture.raw);
     assert_eq!(
-        verify(&fixture, &fixture.raw, &ed, &pq, expected(), NOW),
+        verify(&fixture, &fixture.raw, &ed, &pq, expected_access(), NOW),
         Err(Error::InvalidEdSignature)
     );
 
@@ -699,7 +699,7 @@ fn signature_domain_and_root_key_failures_are_rejected() {
     let ed = sign(&fixture.root.ed, &cross_domain);
     let pq = sign(&fixture.root.pq, &cross_domain);
     assert_eq!(
-        verify(&fixture, &fixture.raw, &ed, &pq, expected(), NOW),
+        verify(&fixture, &fixture.raw, &ed, &pq, expected_access(), NOW),
         Err(Error::InvalidEdSignature)
     );
 
@@ -743,7 +743,7 @@ fn fixed_shape_rejects_wrong_constants_zero_fields_and_trailing_data() {
 
     let (raw, ed, pq) = signed_mutation(&fixture, 97, &[1; 16]);
     assert_eq!(
-        verify(&fixture, &raw, &ed, &pq, expected(), NOW),
+        verify(&fixture, &raw, &ed, &pq, expected_access(), NOW),
         Err(Error::InvalidAuthorityRef)
     );
 
@@ -772,7 +772,7 @@ fn fixed_shape_rejects_wrong_constants_zero_fields_and_trailing_data() {
     for (offset, bytes, error) in cases {
         let (raw, ed, pq) = signed_mutation(&fixture, offset, bytes);
         assert_eq!(
-            verify(&fixture, &raw, &ed, &pq, expected(), NOW),
+            verify(&fixture, &raw, &ed, &pq, expected_access(), NOW),
             Err(error),
             "offset {offset}"
         );
