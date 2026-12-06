@@ -592,6 +592,16 @@ fn drive_attach(use_wss: bool) {
         std::thread::sleep(Duration::from_millis(5));
     }
 
+    // Even a responsive transport cannot extend signed attachment/permit
+    // lifetimes. The boundary is exclusive on both peers.
+    let expires = edge_attached.grant.validity().1.min(edge_attached.permit.validity().1);
+    assert!(matches!(edge_session.poll(expires, now), Err(AttachError::Expired)));
+    assert!(matches!(core_session.poll(expires), Err(AttachError::Expired)));
+    assert!(matches!(edge_session.poll(real_tls::NOW_US, now), Err(AttachError::Expired)));
+    assert!(matches!(core_session.poll(real_tls::NOW_US), Err(AttachError::Expired)));
+    assert!(edge_session.attached().is_none());
+    assert!(core_session.committed().is_none());
+
     // The recorders accept idempotent exact re-delivery and reject the same key
     // with different signed bytes.
     let mut core_probe = CoreRecorder(Arc::new(Mutex::new(CoreRecord::default())));

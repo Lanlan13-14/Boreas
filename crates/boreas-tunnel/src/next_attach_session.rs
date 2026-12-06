@@ -1204,6 +1204,19 @@ pub enum AttachServerOutcome {
     },
 }
 
+fn check_attached_validity(
+    grant: &VerifiedAttachmentGrant,
+    permit: &VerifiedStaticUsePermit,
+    now_us: u64,
+) -> Result<(), AttachError> {
+    let (grant_start, grant_end) = grant.validity();
+    let (permit_start, permit_end) = permit.validity();
+    if now_us < grant_start || now_us >= grant_end || now_us < permit_start || now_us >= permit_end {
+        return Err(AttachError::Expired);
+    }
+    Ok(())
+}
+
 /// Edge-side bounded ATTACH driver. It owns the `SessionIo` and never exposes
 /// its private type.
 pub struct EdgeAttachSession {
@@ -1212,12 +1225,26 @@ pub struct EdgeAttachSession {
     client: AttachClient,
     ingest: Box<dyn EdgeAttachIngest>,
     attached: Option<EdgeAttached>,
+    expired: bool,
 }
 
 impl EdgeAttachSession {
     /// Poll one frame. `Attached` is emitted only after durable ingest and
     /// admission installation. After that, frames are returned unchanged.
     pub fn poll(&mut self, now_us: u64, now: MonoTime) -> Result<EdgeAttachEvent, AttachError> {
+        if self.expired {
+            return Err(AttachError::Expired);
+        }
+        if let Some(attached) = &self.attached
+            && (check_attached_validity(&attached.grant, &attached.permit, now_us).is_err()
+                || !self.client.initial_access.is_valid_at(now_us)
+                || !self.client.core.is_valid_at(now_us)
+                || !matches!(self.dispatch.policy().guard().attachment_state(now), crate::next_admission::State::Current(_))
+                || !matches!(self.dispatch.policy().guard().address_state(now), crate::next_admission::State::Current(_)))
+        {
+            self.expired = true;
+            return Err(AttachError::Expired);
+        }
         let frame = self.io.poll_frame().map_err(|_| AttachError::Io)?;
         // STREAM_OPEN must be flushed before STREAM_DATA. A busy writer is
         // retried on later turns without duplicating either frame.
@@ -1253,7 +1280,7 @@ impl EdgeAttachSession {
     }
 
     pub fn attached(&self) -> Option<&EdgeAttached> {
-        self.attached.as_ref()
+        if self.expired { None } else { self.attached.as_ref() }
     }
 
     /// Read-only admission state after `Attached`.
@@ -1283,12 +1310,26 @@ pub struct CoreAttachSession {
     pending: Option<(FrameHeader, Vec<u8>, CoreAttached)>,
     flushing: Option<CoreAttached>,
     committed: Option<CoreAttached>,
+    expired: bool,
 }
 
 impl CoreAttachSession {
     /// Poll one frame. The response is queued only after the durable commit;
     /// `Committed` is emitted only after the response has been flushed.
     pub fn poll(&mut self, now_us: u64) -> Result<CoreAttachEvent, AttachError> {
+        if self.expired {
+            return Err(AttachError::Expired);
+        }
+        if let Some(attached) = self.committed.as_ref()
+            .or(self.flushing.as_ref())
+            .or_else(|| self.pending.as_ref().map(|(_, _, attached)| attached))
+            && (check_attached_validity(&attached.grant, &attached.permit, now_us).is_err()
+                || !self.server.initial_access.is_valid_at(now_us)
+                || !self.server.core.is_valid_at(now_us))
+        {
+            self.expired = true;
+            return Err(AttachError::Expired);
+        }
         if self.flushing.is_some() {
             if !self.io.flush_queued().map_err(|_| AttachError::Io)? {
                 return Ok(CoreAttachEvent::Idle);
@@ -1343,7 +1384,7 @@ impl CoreAttachSession {
     }
 
     pub fn committed(&self) -> Option<&CoreAttached> {
-        self.committed.as_ref()
+        if self.expired { None } else { self.committed.as_ref() }
     }
 }
 
@@ -1419,6 +1460,7 @@ pub fn attach_edge(
         client,
         ingest,
         attached: None,
+        expired: false,
     })
 }
 
@@ -1455,6 +1497,7 @@ pub fn attach_core(
         pending: None,
         flushing: None,
         committed: None,
+        expired: false,
     })
 }
 
