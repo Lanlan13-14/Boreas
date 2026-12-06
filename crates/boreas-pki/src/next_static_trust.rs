@@ -559,15 +559,15 @@ pub fn verify_static_assignment(
     if statement.address[0] != overlay[0] || statement.address[1] != overlay[1] {
         return Err(StaticTrustError::AddressOutsideOverlay);
     }
-    if let Some(subject) = input.expected.subject {
-        if statement.subject != subject {
-            return Err(StaticTrustError::WrongSubject);
-        }
+    if let Some(subject) = input.expected.subject
+        && statement.subject != subject
+    {
+        return Err(StaticTrustError::WrongSubject);
     }
-    if let Some(anchor) = input.expected.anchor {
-        if statement.anchor != anchor {
-            return Err(StaticTrustError::WrongAnchor);
-        }
+    if let Some(anchor) = input.expected.anchor
+        && statement.anchor != anchor
+    {
+        return Err(StaticTrustError::WrongAnchor);
     }
     if input.now_us < statement.not_before || input.now_us >= statement.expires {
         return Err(StaticTrustError::InvalidValidity);
