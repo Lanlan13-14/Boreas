@@ -302,7 +302,8 @@ fn own_error_messages_are_static_and_secret_free() {
 // Real named-inner sign/verify vertical.
 // ---------------------------------------------------------------------------
 
-const LOCAL_TARGET: u16 = 0x0204;
+// Core 4's canonical node ID is ((4 - 1) << 8) | 1.
+const LOCAL_TARGET: u16 = 0x0301;
 const REQUEST_ID: u64 = 0x1234_5678;
 const REQUEST_KEY: [u8; 16] = [0x66; 16];
 const CLIENT_NONCE: [u8; 32] = [0x91; 32];
