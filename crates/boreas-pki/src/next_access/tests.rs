@@ -411,13 +411,13 @@ fn initial_only_kind_and_epoch_cannot_be_reauthorization() {
 
     let (raw, ed, pq) = signed_mutation(&fixture, 3, &[2]);
     assert_eq!(
-        verify(&fixture, &raw, &ed, &pq, expected(), NOW),
+        verify(&fixture, &raw, &ed, &pq, expected.clone(), NOW),
         Err(Error::UnsupportedKind)
     );
 
     let (raw, ed, pq) = signed_mutation(&fixture, 4, &[2]);
     assert_eq!(
-        verify(&fixture, &raw, &ed, &pq, expected(), NOW),
+        verify(&fixture, &raw, &ed, &pq, expected, NOW),
         Err(Error::UnsupportedSubject)
     );
 }
@@ -496,7 +496,7 @@ fn network_policy_root_and_time_bindings_are_enforced() {
     other_network.net_id = OTHER_NET;
     let raw = other_network.encode_tbs().expect("other network TBS");
     let (ed, pq) = signed(&fixture.root, &raw);
-    let mut expected = expected();
+    let mut expected = expected;
     expected.net_id = OTHER_NET;
     assert_eq!(
         verify(&fixture, &raw, &ed, &pq, expected, NOW),
@@ -508,7 +508,7 @@ fn network_policy_root_and_time_bindings_are_enforced() {
     let raw = other_policy.encode_tbs().expect("other policy TBS");
     let (ed, pq) = signed(&fixture.root, &raw);
     assert_eq!(
-        verify(&fixture, &raw, &ed, &pq, expected(), NOW),
+        verify(&fixture, &raw, &ed, &pq, expected, NOW),
         Err(Error::WrongPolicyDigest)
     );
 
@@ -522,7 +522,7 @@ fn network_policy_root_and_time_bindings_are_enforced() {
             mldsa65_signature: &fixture.mldsa65_signature,
             root: &fixture.pin,
             policy: &other_policy,
-            expected: expected(),
+            expected: expected,
             now_us: NOW,
         }),
         Err(Error::WrongRootFingerprint)
@@ -534,7 +534,7 @@ fn network_policy_root_and_time_bindings_are_enforced() {
             mldsa65_signature: &fixture.mldsa65_signature,
             root: &other_pin,
             policy: &fixture.policy,
-            expected: expected(),
+            expected: expected,
             now_us: NOW,
         }),
         Err(Error::WrongRootFingerprint)
@@ -555,7 +555,7 @@ fn network_policy_root_and_time_bindings_are_enforced() {
             mldsa65_signature: &fixture.mldsa65_signature,
             root: &fixture.pin,
             policy: &other_net_policy,
-            expected: expected(),
+            expected: expected,
             now_us: NOW,
         }),
         Err(Error::WrongNetwork)
@@ -567,7 +567,7 @@ fn network_policy_root_and_time_bindings_are_enforced() {
             &fixture.raw,
             &fixture.ed25519_signature,
             &fixture.mldsa65_signature,
-            expected(),
+            expected,
             ACCESS_NOT_BEFORE - 1
         ),
         Err(Error::NotYetValid)
@@ -578,7 +578,7 @@ fn network_policy_root_and_time_bindings_are_enforced() {
             &fixture.raw,
             &fixture.ed25519_signature,
             &fixture.mldsa65_signature,
-            expected(),
+            expected,
             ACCESS_EXPIRES
         ),
         Err(Error::Expired)
@@ -589,7 +589,7 @@ fn network_policy_root_and_time_bindings_are_enforced() {
             &fixture.raw,
             &fixture.ed25519_signature,
             &fixture.mldsa65_signature,
-            expected(),
+            expected,
             POLICY_EXPIRES
         ),
         Err(Error::Expired)
@@ -601,11 +601,11 @@ fn network_policy_root_and_time_bindings_are_enforced() {
     let raw = outlives_policy.encode_tbs().expect("policy-window TBS");
     let (ed, pq) = signed(&fixture.root, &raw);
     assert_eq!(
-        verify(&fixture, &raw, &ed, &pq, expected(), 800),
+        verify(&fixture, &raw, &ed, &pq, expected, 800),
         Err(Error::StalePolicy)
     );
     assert_eq!(
-        verify(&fixture, &raw, &ed, &pq, expected(), 25_000),
+        verify(&fixture, &raw, &ed, &pq, expected, 25_000),
         Err(Error::StalePolicy)
     );
 }

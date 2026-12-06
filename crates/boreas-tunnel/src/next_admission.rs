@@ -87,6 +87,21 @@ impl MonoTime {
     pub const fn from_millis(millis: u64) -> Self {
         Self(millis)
     }
+
+    #[must_use]
+    pub const fn millis(self) -> u64 {
+        self.0
+    }
+
+    /// Advance this reading by a whole number of milliseconds, refusing to
+    /// wrap instead of producing a deadline in the past.
+    #[must_use]
+    pub const fn checked_add_millis(self, millis: u64) -> Option<Self> {
+        match self.0.checked_add(millis) {
+            Some(sum) => Some(Self(sum)),
+            None => None,
+        }
+    }
 }
 
 macro_rules! epoch {

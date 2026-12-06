@@ -229,6 +229,15 @@ fn mldsa_key(seed: u8) -> PKey<Private> {
         .expect("in-process ML-DSA-65 key")
 }
 
+/// A fresh Ed25519 + ML-DSA-65 pair for one operational key holder. The
+/// Ed25519 key is generated, so only the ML-DSA seed is reproducible.
+fn operational_keys(seed: u8) -> (PKey<Private>, PKey<Private>) {
+    (
+        PKey::generate_ed25519().expect("in-process operational Ed25519 key"),
+        mldsa_key(seed),
+    )
+}
+
 fn verified_policy(keys: &RootKeys, pin: &NetworkRootPin) -> boreas_pki::VerifiedNetworkContext {
     let candidate = NetworkPolicyCandidate {
         net_id: NET_ID,
@@ -593,7 +602,7 @@ pub(super) fn material() -> Material {
 
     let core_leaf = LeafMaterial::new(&core_key, &core_certificate);
     let core_hop = core_hop_token(&keys, &pin, &policy, &core_leaf.spki_der);
-    let (core_operational_ed, core_operational_pq) = pair(0x81);
+    let (core_operational_ed, core_operational_pq) = operational_keys(0x81);
     let core_operational = core_operational_token(
         &keys,
         &pin,

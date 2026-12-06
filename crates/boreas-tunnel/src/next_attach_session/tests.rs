@@ -428,8 +428,8 @@ fn hello_pair(
 
 fn drive_attach(use_wss: bool) {
     let material = real_tls::material();
-    let edge_client = material.edge_client().expect("Edge named client");
-    let core_acceptor = material.core_acceptor().expect("Core named acceptor");
+    let edge_client = material.edge_client();
+    let core_acceptor = material.core_acceptor();
     let (edge, core) = if use_wss {
         real_tls::wss_pair(&edge_client, &core_acceptor)
     } else {
