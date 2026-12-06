@@ -64,6 +64,9 @@ impl Message {
                 address,
                 correlation,
             } => {
+                if *correlation == [0; 16] {
+                    return Err(Error);
+                }
                 b.push(3);
                 binding(&mut b, lease, *epoch, session, address)?;
                 b.extend_from_slice(correlation);
@@ -202,6 +205,17 @@ mod tests {
             assert!(Message::decode(&extra).is_err());
         }
         assert!(Message::Allocate { nonce: [0; 16] }.encode().is_err());
+        assert!(
+            Message::Ack {
+                lease: [1; 16],
+                epoch: 1,
+                session: [2; 16],
+                address: [10, 1, 1, 1],
+                correlation: [0; 16],
+            }
+            .encode()
+            .is_err()
+        );
         assert!(
             Message::Assign {
                 certificate: vec![1; MAX_MESSAGE]
