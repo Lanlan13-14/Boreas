@@ -48,10 +48,12 @@ fn dummy_response() -> AttachResponse {
 fn negotiated_frame_sizes_must_fit_both_attach_directions() {
     let response = u32::try_from(ATTACH_RESPONSE_LEN).unwrap();
     let request = u32::try_from(ATTACH_REQUEST_LEN).unwrap();
-    assert_eq!(validate_attach_frame_sizes(response, request), Ok(()));
-    assert_eq!(validate_attach_frame_sizes(response - 1, request), Err(AttachError::FrameLimit));
-    assert_eq!(validate_attach_frame_sizes(response, request - 1), Err(AttachError::FrameLimit));
-    assert_eq!(validate_attach_frame_sizes(4096, 4096), Err(AttachError::FrameLimit));
+    assert_eq!(validate_attach_frame_sizes(response, request, response, request), Ok(()));
+    assert_eq!(validate_attach_frame_sizes(response - 1, request, response, request), Err(AttachError::FrameLimit));
+    assert_eq!(validate_attach_frame_sizes(response, request - 1, response, request), Err(AttachError::FrameLimit));
+    assert_eq!(validate_attach_frame_sizes(response, request, response - 1, request), Err(AttachError::FrameLimit));
+    assert_eq!(validate_attach_frame_sizes(response, request, response, request - 1), Err(AttachError::FrameLimit));
+    assert_eq!(validate_attach_frame_sizes(4096, 4096, 4096, 4096), Err(AttachError::FrameLimit));
 }
 
 #[test]
@@ -365,14 +367,24 @@ fn hello_pair(
     edge: VerifiedNamedInner,
     core: VerifiedNamedInner,
 ) -> (VerifiedHelloExchange, VerifiedHelloExchange) {
+    hello_pair_for_class(edge, core, Lane::Attach)
+}
+
+fn hello_pair_for_class(
+    edge: VerifiedNamedInner,
+    core: VerifiedNamedInner,
+    class: Lane,
+) -> (VerifiedHelloExchange, VerifiedHelloExchange) {
     let peer = edge.peer();
     let net = peer.net_id();
+    let mut lanes = [0; 8];
+    lanes[usize::from(class.code() - 1)] = 16_384;
     let limits = Limits::new(
         16_384,
         16_384,
         4,
         16_384,
-        LaneCeilings::from_array([16_384, 0, 0, 0, 0, 0, 0, 0]),
+        LaneCeilings::from_array(lanes),
     )
     .expect("HELLO limits");
     let hello = Hello::new(HelloFields {
@@ -384,7 +396,7 @@ fn hello_pair(
         mode: Mode::Device,
         capabilities: 0,
         limits,
-        classes: 1,
+        classes: 1 << (class.code() - 1),
         conn_epoch: 7,
     })
     .expect("HELLO");
@@ -414,7 +426,7 @@ fn hello_pair(
                         net_id: net,
                         transport_id: [0x55; 16],
                         limits,
-                        granted_classes: 1,
+                        granted_classes: 1 << (class.code() - 1),
                         conn_epoch: received.conn_epoch(),
                         server_time: real_tls::NOW_US,
                     })
@@ -433,6 +445,15 @@ fn hello_pair(
         .expect("Edge verified HELLO_ACK");
         (client, server.join().expect("HELLO server thread"))
     })
+}
+
+#[test]
+fn authenticated_public_only_hello_never_enables_attach() {
+    let material = real_tls::material();
+    let (edge, core) = real_tls::pair(&material.edge_client(), &material.core_acceptor());
+    let (edge, core) = hello_pair_for_class(edge.unwrap(), core.unwrap(), Lane::Public);
+    assert_eq!(validate_attach_frame_limits(&edge), Err(AttachError::FrameLimit));
+    assert_eq!(validate_attach_frame_limits(&core), Err(AttachError::FrameLimit));
 }
 
 fn drive_attach(use_wss: bool, rollback: bool) {

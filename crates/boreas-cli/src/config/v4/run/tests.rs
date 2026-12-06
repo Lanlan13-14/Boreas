@@ -378,6 +378,7 @@ fn hello_limits_match_the_class_bitmap_exactly() {
         }
     }
     assert_eq!(mask, EDGE_CLASSES);
+    assert!(usize::try_from(lanes[3]).unwrap() >= boreas_tunnel::next_attach_session::ATTACH_RESPONSE_LEN);
     assert!(limits.lanes().total() <= u64::from(limits.conn_window()));
 }
 

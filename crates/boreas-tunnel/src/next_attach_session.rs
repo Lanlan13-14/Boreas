@@ -1432,14 +1432,25 @@ pub enum CoreAttachEvent {
 /// The current ATTACH exchange sends each signed object bundle in one frame.
 /// Check both directions before opening or durably committing anything.
 fn validate_attach_frame_limits(exchange: &VerifiedHelloExchange) -> Result<(), AttachError> {
+    let class = Lane::Attach.code();
+    let attach_mask = 1u16 << (class - 1);
+    if exchange.hello().classes() & attach_mask == 0
+        || exchange.ack().granted_classes() & attach_mask == 0
+    {
+        return Err(AttachError::FrameLimit);
+    }
     validate_attach_frame_sizes(
         exchange.hello_limits().max_frame(),
         exchange.ack_limits().max_frame(),
+        exchange.hello_limits().lanes().ceiling(class).unwrap_or(0),
+        exchange.ack_limits().lanes().ceiling(class).unwrap_or(0),
     )
 }
 
-fn validate_attach_frame_sizes(hello_max: u32, ack_max: u32) -> Result<(), AttachError> {
-    if (hello_max as usize) < ATTACH_RESPONSE_LEN || (ack_max as usize) < ATTACH_REQUEST_LEN {
+fn validate_attach_frame_sizes(hello_max: u32, ack_max: u32, hello_lane: u32, ack_lane: u32) -> Result<(), AttachError> {
+    if (hello_max as usize) < ATTACH_RESPONSE_LEN || (ack_max as usize) < ATTACH_REQUEST_LEN
+        || (hello_lane as usize) < ATTACH_RESPONSE_LEN || (ack_lane as usize) < ATTACH_REQUEST_LEN
+    {
         return Err(AttachError::FrameLimit);
     }
     Ok(())

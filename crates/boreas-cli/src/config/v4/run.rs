@@ -1030,10 +1030,14 @@ mod native {
     /// the class bitmap by construction.
     fn limits_for(classes: u16) -> Result<Limits, RunError> {
         let lanes: [u32; 8] = std::array::from_fn(|index| {
-            if classes & (1u16 << index) != 0 {
-                HELLO_LANE_CEILING
-            } else {
+            if classes & (1u16 << index) == 0 {
                 0
+            } else if index == 3 {
+                // The signed ATTACH response is ~7 KiB; a 4 KiB receive
+                // window would make a conforming peer refuse it.
+                8_192
+            } else {
+                HELLO_LANE_CEILING
             }
         });
         Limits::new(
