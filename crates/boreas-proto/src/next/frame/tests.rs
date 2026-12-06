@@ -5,7 +5,7 @@
 
 use super::*;
 
-const ALL_KINDS: [FrameKind; 13] = FrameKind::ALL;
+const ALL_KINDS: [FrameKind; 14] = FrameKind::ALL;
 
 /// Raw header builder for malformed-input tests. Production code cannot build
 /// an unvalidated header.
@@ -69,6 +69,7 @@ fn frame_kind_registry_is_complete_and_ordered() {
         (FrameKind::GoAway, 0x0B),
         (FrameKind::Ping, 0x0C),
         (FrameKind::Pong, 0x0D),
+        (FrameKind::ConnCredit, 0x0E),
     ];
     assert_eq!(expected.len(), ALL_KINDS.len());
     for (index, (kind, code)) in expected.into_iter().enumerate() {
@@ -78,7 +79,7 @@ fn frame_kind_registry_is_complete_and_ordered() {
         assert!(kind.min_payload_len() <= kind.max_payload_len());
         assert!(kind.max_payload_len() <= MAX_FRAME_PAYLOAD);
     }
-    for unknown in [0x00_u8, 0x0E, 0x0F, 0x10, 0x80, 0xFF] {
+    for unknown in [0x00_u8, 0x0F, 0x10, 0x80, 0xFF] {
         assert_eq!(
             FrameKind::try_from(unknown),
             Err(FrameError::UnknownFrameType)
@@ -141,6 +142,29 @@ fn known_header_vectors_roundtrip() {
     assert_eq!(frame.payload(), &body[..]);
     decoder.finish().expect("clean boundary");
 
+    let conn_credit: [u8; HEADER_LEN] = [
+        0x42, 0x4E, 0x58, 0x01, 0x01, 0x0E, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x0C,
+    ];
+    let header = FrameHeader::parse(&conn_credit).expect("known CONN_CREDIT header");
+    assert_eq!(header.kind(), FrameKind::ConnCredit);
+    assert_eq!(header.stream_id(), 0);
+    assert_eq!(header.payload_len(), 12);
+    assert_eq!(header.encode(), conn_credit);
+    let credit_body = [
+        0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x00,
+    ];
+    let mut conn_credit_wire = conn_credit.to_vec();
+    conn_credit_wire.extend_from_slice(&credit_body);
+    let mut decoder = Decoder::new();
+    let pushed = decoder
+        .push(&conn_credit_wire)
+        .expect("known CONN_CREDIT frame");
+    assert_eq!(pushed.consumed(), conn_credit_wire.len());
+    let frame = pushed.into_frame().expect("complete frame");
+    assert_eq!(frame.payload(), &credit_body[..]);
+    decoder.finish().expect("clean boundary");
+
     let mut v3 = [0u8; HEADER_LEN];
     v3[0] = 3;
     v3[1] = 1;
@@ -148,6 +172,28 @@ fn known_header_vectors_roundtrip() {
         FrameHeader::parse(&v3).expect_err("v3 header must not parse"),
         FrameError::BadMagic
     );
+}
+
+#[test]
+fn conn_credit_and_conn_window_envelopes_are_distinct() {
+    let credit = FrameHeader::parse(&raw_header(0x0E, 0, 0, 12)).expect("CONN_CREDIT envelope");
+    assert_eq!(credit.kind(), FrameKind::ConnCredit);
+    assert_eq!(credit.stream_id(), 0);
+    assert_eq!(credit.payload_len(), 12);
+    assert!(!FrameKind::ConnCredit.requires_stream_id());
+    assert_eq!(
+        credit,
+        FrameHeader::new(FrameKind::ConnCredit, 0, 12).expect("valid")
+    );
+
+    let conn_window =
+        FrameHeader::parse(&raw_header(0x0A, 0, 0, 4)).expect("legacy CONN_WINDOW envelope");
+    assert_eq!(conn_window.kind(), FrameKind::ConnWindow);
+    assert_eq!(conn_window.stream_id(), 0);
+    assert_eq!(conn_window.payload_len(), 4);
+    assert!(!FrameKind::ConnWindow.requires_stream_id());
+    assert_eq!(FrameKind::ConnWindow.min_payload_len(), 4);
+    assert_eq!(FrameKind::ConnWindow.max_payload_len(), 4);
 }
 
 #[test]
@@ -284,7 +330,7 @@ fn every_header_field_is_validated() {
             FrameError::UnsupportedVersion
         );
     }
-    for frame_type in [0_u8, 0x0E, 0x0F, 0x10, 0xFF] {
+    for frame_type in [0_u8, 0x0F, 0x10, 0xFF] {
         let bytes = raw_header(frame_type, 0, 0, 1);
         assert_eq!(
             FrameHeader::parse(&bytes).expect_err("unknown type"),
@@ -319,7 +365,7 @@ fn every_header_field_is_validated() {
 
 #[test]
 fn validation_order_is_magic_version_type_flags_stream_length() {
-    let mut bytes = raw_header(0x0E, 0x0001, MAX_STREAM_ID + 1, MAX_FRAME_PAYLOAD + 1);
+    let mut bytes = raw_header(0x0F, 0x0001, MAX_STREAM_ID + 1, MAX_FRAME_PAYLOAD + 1);
     bytes[0] = 0x03;
     assert_eq!(
         FrameHeader::parse(&bytes).expect_err("magic first"),
@@ -359,7 +405,7 @@ fn validation_order_is_magic_version_type_flags_stream_length() {
 }
 
 #[test]
-fn all_13_kinds_decode_at_every_split_boundary() {
+fn all_registered_kinds_decode_at_every_split_boundary() {
     for kind in ALL_KINDS {
         let payload = payload_for(kind, kind.min_payload_len());
         let wire = frame_wire(kind, stream_for(kind), &payload);
@@ -634,7 +680,8 @@ fn eof_distinguishes_clean_boundary_from_truncation_and_poisons() {
 #[test]
 fn framing_failures_poison_and_discard_buffers() {
     let bad_headers = [
-        raw_header(0x0E, 0, 0, 1),
+        raw_header(0x0F, 0, 0, 1),
+        raw_header(FrameKind::ConnCredit.code(), 0, 0, 11),
         {
             let mut bytes = raw_header(FrameKind::Ping.code(), 0, 0, 8);
             bytes[4] = 2;

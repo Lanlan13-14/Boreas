@@ -3,14 +3,14 @@
 //!
 //! The wire format follows the frame-layout chapter of
 //! `docs/protocol/boreas-next-session.md`: a 16-byte big-endian header with
-//! magic `BNX\x01`, `version = 1`, one of the registered `0x01..=0x0D` frame
+//! magic `BNX\x01`, `version = 1`, one of the registered `0x01..=0x0E` frame
 //! types, zero flags, a 32-bit stream ID, and a 32-bit payload length.
 //!
 //! This module stops at framing:
 //!
-//! * Payload bodies are opaque bytes. No CBOR, window increment, reset code,
-//!   GOAWAY body, or PING value is interpreted here; those schemas belong to
-//!   later layers.
+//! * Payload bodies are opaque bytes. No CBOR, window increment, lane-credit
+//!   body, reset code, GOAWAY body, or PING value is interpreted here; those
+//!   schemas belong to later layers (`lane_credit` owns the `0x0E` body).
 //! * The codec only enforces the per-type "connection frame has stream ID 0 /
 //!   stream frame has a non-zero stream ID" rule. It does not infer stream
 //!   parity, ownership, open/closed state, or dispatch legality. Those require
@@ -94,11 +94,18 @@ pub enum FrameKind {
     Ping,
     /// `0x0D`, stream 0, exactly 8 payload bytes.
     Pong,
+    /// `0x0E`, stream 0, exactly 12 payload bytes.
+    ///
+    /// The body is `lane` (1 byte, `1..=8`), three zero reserved bytes, and a
+    /// cumulative `u64` release watermark; see the `lane_credit` module. This
+    /// framing layer treats the body as opaque and only enforces the length
+    /// and stream-ID rules.
+    ConnCredit,
 }
 
 impl FrameKind {
     /// All registered kinds in wire order.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Hello,
         Self::HelloAck,
         Self::Auth,
@@ -112,6 +119,7 @@ impl FrameKind {
         Self::GoAway,
         Self::Ping,
         Self::Pong,
+        Self::ConnCredit,
     ];
 
     /// Wire value of this frame type.
@@ -131,6 +139,7 @@ impl FrameKind {
             Self::GoAway => 0x0B,
             Self::Ping => 0x0C,
             Self::Pong => 0x0D,
+            Self::ConnCredit => 0x0E,
         }
     }
 
@@ -149,6 +158,7 @@ impl FrameKind {
             Self::StreamRst => 2,
             Self::GoAway => 14,
             Self::Ping | Self::Pong => 8,
+            Self::ConnCredit => 12,
         }
     }
 
@@ -166,6 +176,7 @@ impl FrameKind {
             Self::StreamRst => 2,
             Self::GoAway => 14,
             Self::Ping | Self::Pong => 8,
+            Self::ConnCredit => 12,
         }
     }
 
@@ -202,6 +213,7 @@ impl TryFrom<u8> for FrameKind {
             0x0B => Ok(Self::GoAway),
             0x0C => Ok(Self::Ping),
             0x0D => Ok(Self::Pong),
+            0x0E => Ok(Self::ConnCredit),
             _ => Err(FrameError::UnknownFrameType),
         }
     }
