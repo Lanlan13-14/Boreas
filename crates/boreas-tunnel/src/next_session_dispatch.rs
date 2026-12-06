@@ -367,9 +367,8 @@ impl SessionDispatch {
     /// for inbound opens.
     ///
     /// The caller supplies the exact `STREAM_OPEN` body it will encode. The
-    /// mux allocates the identifier first; a policy refusal rolls that
-    /// allocation back, so a refused local open leaves no stream, no policy
-    /// request, and no leaked identifier-side request entry. A commit
+    /// policy checks the next identifier before mux allocation, so a refusal
+    /// does not skip an identifier the peer expects. A commit
     /// refusal after mux acceptance is an internal invariant failure and
     /// poisons the wrapper.
     pub fn open_local(
@@ -381,6 +380,14 @@ impl SessionDispatch {
         let lane = Lane::from_code(body.class()).ok_or(DispatchError::LocalOpenRefused(
             PolicyError::UnsupportedClass,
         ))?;
+        // Admission must precede allocation: the peer requires consecutive IDs
+        // and cannot observe a locally refused OPEN. Burning one here would make
+        // the next successfully transmitted OPEN a protocol error.
+        let candidate = self.mux.next_local_id().ok_or(DispatchError::Driver(
+            DriverError::Stream(crate::next_stream::StreamError::StreamIdExhausted),
+        ))?;
+        let permit = self.policy.admit_open(candidate, body, now)
+            .map_err(DispatchError::LocalOpenRefused)?;
         let id = match self.mux.open_local(lane) {
             Ok(id) => id,
             Err(error) => {
@@ -390,19 +397,26 @@ impl SessionDispatch {
                 return Err(DispatchError::Driver(error));
             }
         };
-        let permit = match self.policy.admit_open(id, body, now) {
-            Ok(permit) => permit,
-            Err(error) => {
-                let _ = self.mux.reset_local(id);
-                return Err(DispatchError::LocalOpenRefused(error));
-            }
-        };
+        if id != candidate {
+            self.fail();
+            return Err(DispatchError::UntrackedStream);
+        }
         if let Err(error) = self.policy.observe_commit(permit, now) {
             let _ = self.mux.reset_local(id);
             self.fail();
             return Err(DispatchError::CommitRefused(error));
         }
         Ok(id)
+    }
+
+    /// Check both directional state and the complete current authorization.
+    /// Call again immediately before emitting each queued DATA frame.
+    pub fn recheck_outbound(&self, id: StreamId, now: MonoTime) -> Result<Lane, PolicyError> {
+        use crate::next_stream::StreamState;
+        if !matches!(self.mux.stream_state(id), Some(StreamState::Open | StreamState::HalfClosedRemote)) {
+            return Err(PolicyError::UnknownStream);
+        }
+        self.policy.recheck_data(id, now)
     }
 
     /// Feed one input slice and resolve at most one frame.

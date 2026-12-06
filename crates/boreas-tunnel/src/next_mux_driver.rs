@@ -522,6 +522,18 @@ impl MuxDriver {
         self.streams.next_peer_id()
     }
 
+    /// Next local identifier, before allocation.
+    #[must_use]
+    pub fn next_local_id(&self) -> Option<StreamId> {
+        self.streams.next_local_id()
+    }
+
+    /// Current live directional state.
+    #[must_use]
+    pub fn stream_state(&self, id: StreamId) -> Option<crate::next_stream::StreamState> {
+        self.streams.state(id)
+    }
+
     /// Highest inbound identifier actually accepted.
     #[must_use]
     pub const fn last_accepted_peer_id(&self) -> u32 {

@@ -17,7 +17,7 @@ use crate::{
 
 use super::{VerifiedNamedInner, real_tls_tests};
 
-fn exchange_pair(
+pub(crate) fn exchange_pair(
     edge: VerifiedNamedInner,
     core: VerifiedNamedInner,
 ) -> (VerifiedHelloExchange, VerifiedHelloExchange) {

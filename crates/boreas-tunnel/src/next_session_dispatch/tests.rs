@@ -589,3 +589,23 @@ fn partial_input_buffers_without_resolving_or_touching_policy() {
     assert_eq!(lane, Lane::Public);
     assert_eq!(dispatch.policy().active_len(), 1);
 }
+
+#[test]
+fn local_refusal_does_not_skip_wire_identifier_and_outbound_is_rechecked() {
+    let mut sender = attached_edge_dispatch();
+    // Wrong target is refused before local stream allocation.
+    let invalid = open_body(Lane::Business, TARGET + 1, 1,
+        CapabilitySet::BUSINESS.bits(), address_bytes(7), 0, [0; 16]);
+    assert!(sender.open_local(invalid, t(12)).is_err());
+    let id = sender.open_local(business_open(), t(12)).unwrap();
+    assert_eq!(id, sid(1));
+    // Receiver is the responder to the sender's initiator.
+    let mut receiver = SessionDispatch::new(Role::Responder, 4,
+        guard(device_class(), edge_caps(), 10_000), target()).unwrap();
+    receiver.guard_mut().install_attachment(receipt(1, 5_000), t(10)).unwrap();
+    receiver.guard_mut().install_address(static_proof(1, reference(7), 5_000), t(11)).unwrap();
+    expect_accepted(push_ok(&mut receiver, &open_bytes(id.raw(), business_open()), t(12)));
+    assert_eq!(sender.recheck_outbound(id, t(12)), Ok(Lane::Business));
+    sender.guard_mut().revoke(t(13));
+    assert_eq!(sender.recheck_outbound(id, t(13)), Err(PolicyError::Admission(AdmissionError::Revoked)));
+}
