@@ -21,6 +21,10 @@ pub mod enrollment;
 /// It requires OpenSSL 3.5+ for the ML-DSA provider and is therefore feature-gated.
 #[cfg(feature = "openssl-backend")]
 pub mod management;
+pub mod next_enroll;
+pub mod next_lease;
+pub mod next_revoke_index;
+pub mod next_static;
 #[cfg(feature = "openssl-backend")]
 pub mod node_directory;
 #[cfg(all(feature = "openssl-backend", target_os = "linux"))]

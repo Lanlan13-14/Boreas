@@ -70,6 +70,7 @@ pub mod mesh_relay;
 pub mod mesh_route;
 pub mod next_credit;
 pub mod next_endpoint;
+pub mod next_stream;
 #[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
 pub mod node_runtime;
 pub mod packet_path;

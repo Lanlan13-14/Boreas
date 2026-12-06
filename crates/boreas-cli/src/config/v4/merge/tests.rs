@@ -18,10 +18,7 @@ fn shards(input: &[(&str, &str)]) -> Result<Table, Error> {
         .iter()
         .enumerate()
         .map(|(index, pair)| {
-            let slot = match u8::try_from(index) {
-                Ok(slot) => slot,
-                Err(_) => u8::MAX,
-            };
+            let slot = u8::try_from(index).unwrap_or(u8::MAX);
             Part::new(slot, pair.0, pair.1)
         })
         .collect();
@@ -196,13 +193,13 @@ fn tables_may_be_defined_by_disjoint_subpaths() {
         ("b.toml", "[outer.other]\nright = 2\n"),
     ]));
     assert_eq!(
-        table_at(&table_at(&nested, "outer"), "inner")
+        table_at(table_at(&nested, "outer"), "inner")
             .get("left")
             .and_then(Value::as_integer),
         Some(1)
     );
     assert_eq!(
-        table_at(&table_at(&nested, "outer"), "other")
+        table_at(table_at(&nested, "outer"), "other")
             .get("right")
             .and_then(Value::as_integer),
         Some(2)
@@ -355,7 +352,7 @@ fn dotted_keys_use_the_same_logical_leaf_paths_as_tables() {
         ("a.toml", "outer.inner.left = 1\n"),
         ("b.toml", "[outer.inner]\nright = 2\n"),
     ]));
-    let inner = table_at(&table_at(&mixed_table, "outer"), "inner");
+    let inner = table_at(table_at(&mixed_table, "outer"), "inner");
     assert_eq!(inner.get("left").and_then(Value::as_integer), Some(1));
     assert_eq!(inner.get("right").and_then(Value::as_integer), Some(2));
 
@@ -430,10 +427,7 @@ fn budgets_are_enforced_before_parsing_and_cover_single_and_multi_input() {
         .iter()
         .enumerate()
         .map(|(slot, name)| {
-            let slot = match u8::try_from(slot) {
-                Ok(slot) => slot,
-                Err(_) => u8::MAX,
-            };
+            let slot = u8::try_from(slot).unwrap_or(u8::MAX);
             part(slot, name, &exact_member)
         })
         .collect();
@@ -448,10 +442,7 @@ fn budgets_are_enforced_before_parsing_and_cover_single_and_multi_input() {
         .iter()
         .enumerate()
         .map(|(slot, name)| {
-            let slot = match u8::try_from(slot) {
-                Ok(slot) => slot,
-                Err(_) => u8::MAX,
-            };
+            let slot = u8::try_from(slot).unwrap_or(u8::MAX);
             part(slot, name, " ")
         })
         .collect();

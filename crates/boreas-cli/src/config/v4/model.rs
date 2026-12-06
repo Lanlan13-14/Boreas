@@ -240,7 +240,7 @@ impl NetworkId {
     }
 
     /// Lowercase hex, the only accepted document spelling.
-    pub fn to_hex(&self) -> String {
+    pub fn to_hex(self) -> String {
         const DIGITS: &[u8; 16] = b"0123456789abcdef";
         let mut out = String::with_capacity(32);
         for byte in self.0 {

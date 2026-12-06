@@ -10,6 +10,7 @@ pub mod icmp;
 pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
+pub mod next_route_plan;
 pub mod queue;
 pub mod route_audit;
 pub mod virtio;

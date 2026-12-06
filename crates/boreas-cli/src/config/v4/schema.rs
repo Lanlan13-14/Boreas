@@ -281,7 +281,13 @@ impl ConfigError {
 
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.code.as_str(), self.path)
+        write!(
+            f,
+            "{}: {}: {}",
+            self.code.as_str(),
+            self.path,
+            self.code.message()
+        )
     }
 }
 
