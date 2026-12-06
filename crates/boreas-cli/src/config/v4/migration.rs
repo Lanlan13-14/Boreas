@@ -363,7 +363,7 @@ fn verify_candidate(path: &Path, identity_path: &Path) -> Result<String, &'stati
     }
     let digest = canonical::config_digest(&config).ok_or("E_HASH_UNAVAILABLE")?;
     Ok(format!(
-        "{{\"candidate_digest\":\"sha256:{}\",\"digest_scope\":\"local-sensitive\",\"v4_policy_access_checked\":true,\"local_key_certificate_checked\":true,\"peer_statement_checked_on_handshake\":false,\"legacy_identity_verified\":false,\"legacy_key_ownership_verified\":false,\"revocation_reconciled\":false,\"runtime_started\":false}}",
+        "{{\"candidate_digest\":\"sha256:{}\",\"digest_scope\":\"local-sensitive\",\"v4_policy_access_checked\":true,\"local_key_pair_checked\":true,\"certificate_chain_verified\":false,\"peer_statement_checked_on_handshake\":false,\"legacy_identity_verified\":false,\"legacy_key_ownership_verified\":false,\"revocation_reconciled\":false,\"runtime_started\":false}}",
         hex(&digest)
     ))
 }
