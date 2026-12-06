@@ -114,12 +114,26 @@ fn real_named_direct_session_pumps_heartbeat_and_both_frame_directions() {
     let mut delivered = [false; 2];
     while Instant::now() < deadline {
         if let Some(frame) = edge.poll_frame().expect("Edge I/O") {
+            eprintln!(
+                "direct Edge received {}: {:?}",
+                frame.header().stream_id(),
+                frame.header().kind()
+            );
             assert!(!delivered[0]);
             assert_eq!(frame.header().stream_id(), 2);
             assert_eq!(frame.payload(), b"core");
             delivered[0] = true;
         }
         if let Some(frame) = core.poll_frame().expect("Core I/O") {
+            eprintln!(
+                "direct Core received {}: {:?}",
+                frame.header().stream_id(),
+                frame.header().kind()
+            );
+            if delivered[1] {
+                eprintln!("edge transport stats: {:?}", edge.inner_stats());
+                eprintln!("core transport stats: {:?}", core.inner_stats());
+            }
             assert!(!delivered[1]);
             assert_eq!(frame.header().stream_id(), 1);
             assert_eq!(frame.payload(), b"edge");
