@@ -68,6 +68,8 @@
 - `4344275`：[快速检查](https://github.com/Lanlan13-14/Boreas/actions/runs/47617087843) 的 Linux 与 Windows Rust 测试步骤成功，两个 Clippy 步骤失败，不能把该检查点标为全绿。[OpenSSL 集成作业](https://github.com/Lanlan13-14/Boreas/actions/runs/47617090477/job/145979606202) 明确记录 `next_channel_exporter_matches_on_both_ends_and_binds_context_and_connection ... ok`；CLI 步骤仍因 Clippy 失败，单个探针不能替代整项验收。探针未校验 NetworkRoot 或目标 Core，未完成匿名/入网。
 - `8f3fbd4`：[Linux TUN](https://github.com/Lanlan13-14/Boreas/actions/runs/47622296680) 和 [原生设备矩阵](https://github.com/Lanlan13-14/Boreas/actions/runs/47622296688) 通过；两平台工作区检查发现了测试夹具和流 ID 的 lint 问题。`5245892` 的[工作区复测](https://github.com/Lanlan13-14/Boreas/actions/runs/47622604639) 中，Linux、Windows Rust 测试、锁文件与工具作业均成功；Clippy 仅剩迁移测试中四个常量断言的检查，待下一提交验证。
 
-目前没有新版完整运行时、真实业务吞吐或预发行证据。
+- `220fdcf`：[工作区检查](https://github.com/Lanlan13-14/Boreas/actions/runs/47628612782) 的 Linux、Windows 单测以及锁文件和工具检查通过；两平台 Clippy 未通过。随后修正了这些告警，并新增 WSS 写入在 `WouldBlock` 后重试不重复发帧的回归用例，等待同一候选复测。
+
+目前没有新版完整运行时、真实业务吞吐或预发行证据。Direct 心跳调度已接到帧级测试，但仍需由真实会话驱动消费；Core 接受 Edge 的内层认证目前只可使用测试夹具，不能作为生产接入。
 
 [`rust-tls` 工作流](../../.github/workflows/rust-tls.yml) 已为同仓库的非草稿 `work/boreas-next` → `main` PR 接入基线的六个功能用例及 Direct/WSS/GSO/高延迟验收；汇总必须看到各项实际成功。静态检查了触发条件及其 shell 脚本，未运行 GitHub Actions。该接线只加上现有功能的合并前回归门，不能代替尚未实现的 v4 验收矩阵。

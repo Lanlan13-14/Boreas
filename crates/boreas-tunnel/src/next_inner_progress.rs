@@ -15,9 +15,13 @@
 //!    cannot carry one, and a failed activation never enables progress.
 //! 2. **Idle liveness.** [`InnerProgress::drive_outer`] is the only place this
 //!    module asks the outer `Box<dyn Duplex>` for progress. For WSS that is the
-//!    existing `WsStream` path that reads/flushes the transport and queues the
+//!    existing `WsStream` path that pumps/flushes the transport and queues the
 //!    bounded Ping/Pong control slot. The wrapper never writes an outer frame
 //!    itself, so a partially acknowledged WebSocket frame cannot be clobbered.
+//!    [`InnerProgress::pump_idle`] additionally performs one real plaintext
+//!    read so peer Pings are consumed rather than left in the socket; bytes it
+//!    receives are retained up to [`MAX_RETAINED_INPUT`] for the next normal
+//!    read.
 //! 3. **Plaintext reads without terminal `WANT_*`.** [`InnerProgress::read_plaintext`]
 //!    calls the backend's non-blocking `read_plaintext`, which maps both
 //!    `WANT_READ` and `WANT_WRITE` to `WouldBlock`. That condition is reported
@@ -29,12 +33,16 @@
 //!    slice (same allocation, pointer, length and contents) until the backend
 //!    acknowledges bytes with `Ok(n)`. Only then does the offset advance.
 //!    New plaintext goes to a separate queue, so appending cannot reallocate
-//!    or rewrite the slice already retained by OpenSSL.
+//!    or rewrite the slice already retained by OpenSSL. While that retry is
+//!    outstanding, no unrelated plaintext read is issued on the same stream.
 //! 5. **Real heartbeat deadline only.** [`InnerProgress::next_wake`] returns the
 //!    outer transport's `next_wss_heartbeat_wake` value, unmodified. It does not
 //!    invent a timer from write timestamps and does not return "now" merely
 //!    because output is backed up. Direct has no WSS hook; its mux
 //!    `PING`/`PONG` liveness belongs to the session layer.
+//!    A WSS Pong deadline failure from the outer `WsStream` is mapped to the
+//!    distinct terminal [`InnerProgressError::WssHeartbeatTimeout`]; every
+//!    other outer protocol failure is [`InnerProgressError::OuterProtocol`].
 //!
 //! # Trust boundary
 //!
@@ -50,14 +58,16 @@
 //!
 //! * This is a candidate slice gated on `openssl-inner-tls`, the same feature
 //!   that provides the reviewed backend and the named-inner token.
-//! * It does not read application bytes into an internal buffer: reads always
-//!   use the caller's slice. The only retained buffer is the bounded plaintext
-//!   write queue ([`MAX_RETAINED_PLAINTEXT`]).
+//! * Normal reads always use the caller's slice. The only retained buffers are
+//!   the bounded plaintext write queue ([`MAX_RETAINED_PLAINTEXT`]) and the
+//!   bounded idle-read prefix ([`MAX_RETAINED_INPUT`]); neither is a general
+//!   prefetch cache.
 //! * It does not decide authentication, attachment, address ownership, stream
 //!   admission, frame validity or close semantics.
 //! * An `Ok(0)` / `UnexpectedEof` read is reported as [`ReadOutcome::Closed`].
 //!   The caller must treat the connection as ended and must not reopen it on
-//!   the same stream.
+//!   the same stream. Plaintext already retained from idle reads is still
+//!   deliverable once, in order, before the closed state is final.
 //! * A timeout returned by `wait_progress` is a normal wake-up, not a failure.
 
 #![cfg(feature = "openssl-inner-tls")]
@@ -83,6 +93,7 @@ use crate::{
     next_inner_named::{VerifiedNamedInner, VerifiedNamedPeer},
     next_transport::WssHeartbeatActivation,
     stream::{Duplex, ProgressIo},
+    ws::WsError,
 };
 
 /// Hard bound on plaintext retained for retry after `WouldBlock`.
@@ -91,6 +102,16 @@ use crate::{
 /// once this is reached; the caller then waits for write progress instead of
 /// growing memory without bound.
 pub(crate) const MAX_RETAINED_PLAINTEXT: usize = 64 * 1024;
+
+/// Hard bound on plaintext retained from an idle read.
+///
+/// The owner must consume retained bytes before more idle reads are accepted.
+/// This keeps "keep the WSS read path alive" from becoming an unbounded
+/// application-byte prefetch.
+pub(crate) const MAX_RETAINED_INPUT: usize = 64 * 1024;
+
+/// One idle read's stack scratch size. This is not a retained buffer.
+const IDLE_READ_BYTES: usize = 4 * 1024;
 
 /// Largest plaintext byte count moved through `write_plaintext` in one flush
 /// call. Bounds one event-loop step even when the queue is full.
@@ -103,8 +124,8 @@ const MAX_WRITE_ROUNDS_PER_STEP: usize = 16;
 /// carries no TLS state change, so retrying the same slice is safe.
 const MAX_INTERRUPTED_RETRIES: usize = 8;
 
-/// Longest accepted idle wait. A caller may use a shorter cap; a longer one is
-/// clamped by the transport's own heartbeat handling, not silently accepted.
+/// Longest idle wait this wrapper forwards. A longer caller cap is clamped to
+/// this value; the transport still applies its own heartbeat cap underneath.
 pub(crate) const MAX_PROGRESS_WAIT: Duration = Duration::from_secs(60);
 
 /// Lifecycle of one wrapper instance.
@@ -144,11 +165,11 @@ pub(crate) enum InnerProgressError {
     RecordLayer,
     /// The outer WebSocket/transport layer reported a fatal protocol error.
     OuterProtocol,
+    /// The v4 WSS Pong deadline elapsed. The connection is terminal.
+    WssHeartbeatTimeout,
     /// Non-fatal transport error kind.
     Transport(io::ErrorKind),
-    /// The outer transport cannot report readiness.
-    WaitUnsupported,
-    /// The requested wait was zero or longer than [`MAX_PROGRESS_WAIT`].
+    /// The requested wait was zero.
     InvalidTimeout,
     /// WSS requires an activation and Direct must not carry one.
     ActivationMismatch,
@@ -169,9 +190,9 @@ impl InnerProgressError {
             Self::WriteZero => "TLS write returned zero for non-empty plaintext",
             Self::RecordLayer => "inner TLS record layer failed",
             Self::OuterProtocol => "outer transport protocol failed",
+            Self::WssHeartbeatTimeout => "WSS heartbeat Pong deadline elapsed",
             Self::Transport(_) => "outer transport operation failed",
-            Self::WaitUnsupported => "outer transport cannot wait for readiness",
-            Self::InvalidTimeout => "progress wait is zero or exceeds the bound",
+            Self::InvalidTimeout => "progress wait is zero",
             Self::ActivationMismatch => "heartbeat activation does not match the transport class",
             Self::InvalidProgress => "TLS write acknowledged more bytes than were queued",
         }
@@ -204,6 +225,33 @@ pub(crate) enum ReadOutcome {
     Closed,
 }
 
+/// Result of one idle read attempt that keeps the WSS read path alive.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum IdlePump {
+    /// Plaintext was read from the backend and retained for the next
+    /// [`InnerProgress::read_plaintext`].
+    Retained {
+        /// Newly retained plaintext bytes.
+        bytes: usize,
+        /// Whether the outer progress step moved bytes or frames.
+        advanced: bool,
+    },
+    /// No plaintext yet. `write_interest` carries the outer output condition.
+    Idle {
+        /// Whether outer transport output should be waited on as well.
+        write_interest: bool,
+        /// Whether the outer progress step moved bytes or frames.
+        advanced: bool,
+    },
+    /// The retained-input bound is reached; consume it before reading more.
+    Backpressured {
+        /// Whether the outer progress step moved bytes or frames.
+        advanced: bool,
+    },
+    /// The verified TLS stream ended.
+    Closed,
+}
+
 /// One bounded outer-progress step.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct OuterProgress {
@@ -225,7 +273,8 @@ pub(crate) struct FlushOutcome {
     pub ended: bool,
     /// The caller's operation deadline was reached before more writes.
     pub deadline_reached: bool,
-    /// A terminal failure observed after some bytes were acknowledged.
+    /// A non-success condition observed after some bytes were acknowledged.
+    /// `Timeout` leaves the wrapper reusable; every other value is terminal.
     pub failure: Option<InnerProgressError>,
     /// Outer readiness observed before the writes.
     pub outer: ProgressIo,
@@ -252,6 +301,10 @@ pub(crate) struct InnerProgressStats {
     pub read_bytes: u64,
     /// Reads that returned `WouldBlock`.
     pub read_would_block: u64,
+    /// Idle read attempts that retained bytes.
+    pub idle_reads: u64,
+    /// Plaintext bytes retained by idle reads.
+    pub idle_read_bytes: u64,
     /// `write_plaintext` calls that acknowledged bytes.
     pub write_calls: u64,
     /// Plaintext bytes acknowledged by the backend.
@@ -280,6 +333,7 @@ pub(crate) struct InnerProgress<T = EstablishedStream<Box<dyn Duplex>>> {
     activation: Option<WssHeartbeatActivation>,
     heartbeat_applied: bool,
     facts: Option<VerifiedFacts>,
+    inbound: VecDeque<u8>,
     outbound: VecDeque<Vec<u8>>,
     active: Option<ActiveWrite>,
     stats: InnerProgressStats,
@@ -384,7 +438,9 @@ impl InnerProgress<EstablishedStream<Box<dyn Duplex>>> {
     /// must be called by the owner before any read, write, wait or heartbeat
     /// query has effect. A WSS token requires `Some(activation)`; a Direct
     /// token requires `None`. The mismatch is refused rather than silently
-    /// ignored, and the verified stream is dropped on refusal.
+    /// ignored, and the verified stream is dropped on refusal. The activation
+    /// must have been built by the same post-auth coordinator for this exact
+    /// connection; this type cannot recover the local role to re-check it.
     pub(crate) fn from_verified_named(
         verified: VerifiedNamedInner,
         activation: Option<WssHeartbeatActivation>,
@@ -426,6 +482,7 @@ impl<T> InnerProgress<T> {
             activation,
             heartbeat_applied: false,
             facts,
+            inbound: VecDeque::new(),
             outbound: VecDeque::new(),
             active: None,
             stats: InnerProgressStats::default(),
@@ -477,6 +534,11 @@ impl<T> InnerProgress<T> {
             .as_ref()
             .map_or(0, |active| active.bytes.len() - active.off);
         queued.saturating_add(active)
+    }
+
+    /// Plaintext bytes retained from idle reads and not yet delivered.
+    pub(crate) fn retained_input_len(&self) -> usize {
+        self.inbound.len()
     }
 
     /// Whether the last TLS write is waiting on transport writability.
@@ -554,6 +616,7 @@ impl<T> InnerProgress<T> {
 
     fn mark_failed(&mut self) {
         self.phase = Phase::Failed;
+        self.inbound.clear();
         self.active = None;
         self.outbound.clear();
     }
@@ -567,10 +630,24 @@ impl<T> InnerProgress<T> {
             io::ErrorKind::TimedOut => InnerProgressError::Timeout,
             io::ErrorKind::InvalidData => {
                 self.mark_failed();
-                InnerProgressError::OuterProtocol
+                classify_outer_protocol(&error)
             }
             kind => InnerProgressError::Transport(kind),
         }
+    }
+}
+
+/// Distinguish the reviewed v4 heartbeat timeout from other WSS errors.
+fn classify_outer_protocol(error: &io::Error) -> InnerProgressError {
+    if matches!(
+        error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<WsError>()),
+        Some(WsError::HeartbeatTimeout)
+    ) {
+        InnerProgressError::WssHeartbeatTimeout
+    } else {
+        InnerProgressError::OuterProtocol
     }
 }
 
@@ -582,7 +659,7 @@ impl<T: PlaintextIo> InnerProgress<T> {
 
     /// Whether outer buffered bytes or decrypted TLS bytes can be read.
     pub(crate) fn has_buffered_input(&self) -> bool {
-        self.io.has_buffered_input()
+        !self.inbound.is_empty() || self.io.has_buffered_input()
     }
 
     /// Clear the spent handshake deadline, apply the typed WSS role activation
@@ -659,13 +736,24 @@ impl<T: PlaintextIo> InnerProgress<T> {
     /// This is the idle liveness step: for WSS it lets `WsStream` pump its
     /// current frame, send the bounded Ping/Pong control slot, and flush the
     /// transport. It never calls the outer `Write::write`, so an already
-    /// partially acknowledged WebSocket frame is preserved.
+    /// partially acknowledged WebSocket frame is preserved. While a TLS
+    /// plaintext write is outstanding this is a deliberate no-op: only the
+    /// exact-slice retry may resume its outer frame.
     pub(crate) fn drive_outer(
         &mut self,
         deadline: Option<Instant>,
     ) -> Result<OuterProgress, InnerProgressError> {
         self.ensure_active()?;
         Self::check_deadline(deadline)?;
+
+        if self.active.is_some() {
+            // The exact plaintext write retry owns the current outer frame.
+            // Running progress here could complete that frame before the
+            // backend observes success, which is exactly the duplicate-frame
+            // hazard the WSS writer avoids. `flush_plaintext` is the only
+            // resume path until the active slice is acknowledged.
+            return Ok(OuterProgress::default());
+        }
 
         let progress = match self.io.progress_io() {
             Ok(progress) => progress,
@@ -685,7 +773,7 @@ impl<T: PlaintextIo> InnerProgress<T> {
                 io::ErrorKind::Unsupported => false,
                 io::ErrorKind::InvalidData => {
                     self.mark_failed();
-                    return Err(InnerProgressError::OuterProtocol);
+                    return Err(classify_outer_protocol(&error));
                 }
                 kind => return Err(InnerProgressError::Transport(kind)),
             },
@@ -709,17 +797,39 @@ impl<T: PlaintextIo> InnerProgress<T> {
         out: &mut [u8],
         deadline: Option<Instant>,
     ) -> Result<ReadOutcome, InnerProgressError> {
+        if self.phase == Phase::Closed {
+            // A peer close may follow its final plaintext. Deliver retained
+            // bytes once, then report the closed state on the next call.
+            if !out.is_empty() && !self.inbound.is_empty() {
+                return Ok(self.drain_inbound(out));
+            }
+            return Ok(ReadOutcome::Closed);
+        }
         self.ensure_active()?;
         Self::check_deadline(deadline)?;
-        let outer = self.drive_outer(deadline)?;
 
         if out.is_empty() {
+            let outer = self.drive_outer(deadline)?;
             return Ok(ReadOutcome::Idle {
                 write_interest: self.needs_write(),
                 advanced: outer.progress.advanced,
             });
         }
 
+        if !self.inbound.is_empty() {
+            return Ok(self.drain_inbound(out));
+        }
+
+        let outer = self.drive_outer(deadline)?;
+        if self.active.is_some() {
+            // A retained TLS write is waiting for the exact same slice to be
+            // retried. Do not issue an unrelated SSL_read in between; report
+            // write interest and let the owner call `flush_plaintext` first.
+            return Ok(ReadOutcome::Idle {
+                write_interest: true,
+                advanced: outer.progress.advanced,
+            });
+        }
         let mut interrupted = 0;
         loop {
             match self.io.read_plaintext(out) {
@@ -756,6 +866,110 @@ impl<T: PlaintextIo> InnerProgress<T> {
                     io::ErrorKind::UnexpectedEof => {
                         self.mark_closed();
                         return Ok(ReadOutcome::Closed);
+                    }
+                    _ => {
+                        self.mark_failed();
+                        return Err(InnerProgressError::RecordLayer);
+                    }
+                },
+            }
+        }
+    }
+
+    fn drain_inbound(&mut self, out: &mut [u8]) -> ReadOutcome {
+        let take = self.inbound.len().min(out.len());
+        let mut filled = 0;
+        while filled < take {
+            let Some(byte) = self.inbound.pop_front() else {
+                break;
+            };
+            out[filled] = byte;
+            filled += 1;
+        }
+        self.stats.read_calls = self.stats.read_calls.saturating_add(1);
+        self.stats.read_bytes = self
+            .stats
+            .read_bytes
+            .saturating_add(u64::try_from(filled).unwrap_or(u64::MAX));
+        ReadOutcome::Data(filled)
+    }
+
+    /// Read the outer WSS path while idle and retain bounded plaintext.
+    ///
+    /// This is the operation that answers a peer WebSocket `Ping` and keeps
+    /// inbound TLS records flowing when the application has no read budget
+    /// ready. The outer progress step sends queued `Pong`/`Ping`/flush work;
+    /// then one bounded plaintext read is attempted. Any bytes are retained for
+    /// [`Self::read_plaintext`] up to [`MAX_RETAINED_INPUT`]. Once that bound is
+    /// reached the wrapper stops reading rather than dropping or unboundedly
+    /// prefetching stream bytes.
+    pub(crate) fn pump_idle(
+        &mut self,
+        deadline: Option<Instant>,
+    ) -> Result<IdlePump, InnerProgressError> {
+        self.ensure_active()?;
+        Self::check_deadline(deadline)?;
+        let outer = self.drive_outer(deadline)?;
+
+        if self.active.is_some() {
+            // Never interleave an idle SSL_read with a retained write retry.
+            return Ok(IdlePump::Idle {
+                write_interest: true,
+                advanced: outer.progress.advanced,
+            });
+        }
+
+        let room = MAX_RETAINED_INPUT.saturating_sub(self.inbound.len());
+        if room == 0 {
+            return Ok(IdlePump::Backpressured {
+                advanced: outer.progress.advanced,
+            });
+        }
+        let len = IDLE_READ_BYTES.min(room);
+        let mut scratch = [0u8; IDLE_READ_BYTES];
+        let mut interrupted = 0;
+        loop {
+            match self.io.read_plaintext(&mut scratch[..len]) {
+                Ok(0) => {
+                    self.mark_closed();
+                    return Ok(IdlePump::Closed);
+                }
+                Ok(count) if count > len => {
+                    self.mark_failed();
+                    return Err(InnerProgressError::InvalidProgress);
+                }
+                Ok(count) => {
+                    self.inbound.extend(scratch[..count].iter().copied());
+                    self.stats.idle_reads = self.stats.idle_reads.saturating_add(1);
+                    self.stats.idle_read_bytes = self
+                        .stats
+                        .idle_read_bytes
+                        .saturating_add(u64::try_from(count).unwrap_or(u64::MAX));
+                    return Ok(IdlePump::Retained {
+                        bytes: count,
+                        advanced: outer.progress.advanced,
+                    });
+                }
+                Err(error) => match error.kind() {
+                    io::ErrorKind::WouldBlock => {
+                        return Ok(IdlePump::Idle {
+                            write_interest: self.needs_write(),
+                            advanced: outer.progress.advanced,
+                        });
+                    }
+                    io::ErrorKind::Interrupted if interrupted < MAX_INTERRUPTED_RETRIES => {
+                        interrupted += 1;
+                    }
+                    io::ErrorKind::Interrupted => {
+                        return Ok(IdlePump::Idle {
+                            write_interest: self.needs_write(),
+                            advanced: outer.progress.advanced,
+                        });
+                    }
+                    io::ErrorKind::TimedOut => return Err(InnerProgressError::Timeout),
+                    io::ErrorKind::UnexpectedEof => {
+                        self.mark_closed();
+                        return Ok(IdlePump::Closed);
                     }
                     _ => {
                         self.mark_failed();
@@ -882,9 +1096,10 @@ impl<T: PlaintextIo> InnerProgress<T> {
         write: bool,
     ) -> Result<WaitOutcome, InnerProgressError> {
         self.ensure_active()?;
-        if timeout.is_zero() || timeout > MAX_PROGRESS_WAIT {
+        if timeout.is_zero() {
             return Err(InnerProgressError::InvalidTimeout);
         }
+        let timeout = timeout.min(MAX_PROGRESS_WAIT);
         let write = write || self.needs_write();
         match self.io.wait_progress(timeout, write) {
             Ok(()) => Ok(WaitOutcome::Ready),

@@ -271,7 +271,8 @@ impl<T: Read + Write> WsStream<T> {
     /// ordinary read path still answers every peer Ping with a matching Pong
     /// (client mask parity is supplied by the frame encoder).
     pub fn with_v4_heartbeat(mut self) -> Self {
-        self.v4_heartbeat = Some(Heartbeat::new(self.v4_clock.now()));
+        let now = self.v4_clock.now();
+        self.v4_heartbeat = Some(Heartbeat::new(now));
         self
     }
 
@@ -290,13 +291,11 @@ impl<T: Read + Write> WsStream<T> {
     pub fn v4_heartbeat_configured(&self) -> bool {
         self.v4_heartbeat
             .as_ref()
-            .is_some_and(|heartbeat| heartbeat.is_configured())
+            .is_some_and(Heartbeat::is_configured)
     }
 
     pub fn v4_heartbeat_active(&self) -> bool {
-        self.v4_heartbeat
-            .as_ref()
-            .is_some_and(|heartbeat| heartbeat.is_active())
+        self.v4_heartbeat.as_ref().is_some_and(Heartbeat::is_active)
     }
 
     /// Next instant `progress_io` should run for the heartbeat. `None` before
@@ -311,9 +310,7 @@ impl<T: Read + Write> WsStream<T> {
         if !self.progress_enabled {
             return None;
         }
-        let Some(heartbeat) = self.v4_heartbeat.as_ref() else {
-            return None;
-        };
+        let heartbeat = self.v4_heartbeat.as_ref()?;
         if self.close_sent || self.close_received || self.control_close_pending() {
             return None;
         }
@@ -354,9 +351,7 @@ impl<T: Read + Write> WsStream<T> {
         if self.close_sent || self.close_received || self.control_close_pending() {
             return Ok(());
         }
-        heartbeat
-            .check_timeout(now)
-            .map_err(|error| WsError::from(error))?;
+        heartbeat.check_timeout(now).map_err(WsError::from)?;
         if !self.progress_enabled || !self.can_queue_control() {
             return Ok(());
         }
@@ -365,7 +360,7 @@ impl<T: Read + Write> WsStream<T> {
             .as_mut()
             .expect("v4 heartbeat checked above")
             .poll_ping(now)
-            .map_err(|error| WsError::from(error))?;
+            .map_err(WsError::from)?;
         if let Some(sequence) = sequence {
             self.queue_control(OpCode::Ping, sequence.to_be_bytes().to_vec())?;
         }

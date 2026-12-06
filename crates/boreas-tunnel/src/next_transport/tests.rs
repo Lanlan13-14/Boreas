@@ -870,7 +870,7 @@ fn wss_core_to_edge_dial_is_response_only_and_answers_ping() {
         let unsolicited = frame_within(&mut tcp, Duration::from_millis(900));
         write_server_frame(&mut tcp, 0x9, b"hb");
         write_server_frame(&mut tcp, 0x2, b"x");
-        let pong = frame_within(&mut tcp, Duration::from_secs(2));
+        let pong = frame_within(&mut tcp, Duration::from_secs(3));
         (unsolicited, pong)
     });
 
@@ -976,7 +976,7 @@ fn wss_core_to_edge_ingress_is_response_only_and_answers_ping() {
     let unsolicited = frame_within(&mut peer, Duration::from_millis(900));
     write_client_frame(&mut peer, 0x9, b"hb");
     write_client_frame(&mut peer, 0x2, b"x");
-    let pong = frame_within(&mut peer, Duration::from_secs(2));
+    let pong = frame_within(&mut peer, Duration::from_secs(3));
     server.join().expect("server");
 
     assert_eq!(

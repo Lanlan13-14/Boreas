@@ -17,7 +17,13 @@
 //! OpenSSL fixture remains the OpenSSL CI job's responsibility; these tests pin
 //! the wrapper's scheduling, retry and fail-closed rules.
 
-use std::{cell::RefCell, collections::VecDeque, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::VecDeque,
+    io,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 use crate::{
     next_transport::{SessionRole, WssHeartbeatActivation},
@@ -65,6 +71,7 @@ struct WriteCall {
 struct ModelState {
     read_steps: VecDeque<ReadStep>,
     read_pending: Vec<u8>,
+    read_calls: u64,
     write_steps: VecDeque<WriteStep>,
     write_calls: Vec<WriteCall>,
     last_blocked: Option<WriteCall>,
@@ -74,9 +81,11 @@ struct ModelState {
     progress_calls: u64,
     flush_calls: u64,
     enable_reply: bool,
+    activation_reply: bool,
     activation_applied: bool,
     order: Vec<&'static str>,
     heartbeat: Option<Instant>,
+    heartbeat_timeout: bool,
     outer_pending: bool,
     outer_writes: u64,
 }
@@ -90,6 +99,7 @@ impl Model {
     fn new() -> (Self, Rc<RefCell<ModelState>>) {
         let state = Rc::new(RefCell::new(ModelState {
             enable_reply: true,
+            activation_reply: true,
             ..ModelState::default()
         }));
         (
@@ -104,6 +114,7 @@ impl Model {
 impl PlaintextIo for Model {
     fn read_plaintext(&mut self, out: &mut [u8]) -> io::Result<usize> {
         let mut state = self.state.borrow_mut();
+        state.read_calls += 1;
         if !state.read_pending.is_empty() {
             let take = state.read_pending.len().min(out.len());
             out[..take].copy_from_slice(&state.read_pending[..take]);
@@ -181,7 +192,11 @@ impl PlaintextIo for Model {
         let mut state = self.state.borrow_mut();
         state.order.push("activation");
         state.activation_applied = true;
-        Ok(())
+        if state.activation_reply {
+            Ok(())
+        } else {
+            Err(io::ErrorKind::InvalidInput.into())
+        }
     }
 
     fn enable_progress(&mut self) -> io::Result<bool> {
@@ -191,7 +206,14 @@ impl PlaintextIo for Model {
     }
 
     fn progress_io(&mut self) -> io::Result<ProgressIo> {
-        self.state.borrow_mut().progress_calls += 1;
+        let mut state = self.state.borrow_mut();
+        state.progress_calls += 1;
+        if state.heartbeat_timeout {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                WsError::HeartbeatTimeout,
+            ));
+        }
         Ok(ProgressIo {
             advanced: false,
             read: true,
@@ -321,6 +343,25 @@ fn wss_progress_refusal_after_activation_never_revives() {
         Err(InnerProgressError::Poisoned)
     );
     assert_eq!(progress.next_wake(Instant::now()), None);
+}
+
+#[test]
+fn failed_role_activation_never_enables_or_schedules() {
+    let (model, state) = Model::new();
+    state.borrow_mut().activation_reply = false;
+    let mut progress = wss(model);
+    assert_eq!(
+        progress.enable(),
+        Err(InnerProgressError::ActivationMismatch)
+    );
+    assert_eq!(progress.phase(), Phase::Failed);
+    assert_eq!(state.borrow().order, vec!["clear", "activation"]);
+    assert!(!state.borrow().order.contains(&"enable"));
+    assert_eq!(progress.next_wake(Instant::now()), None);
+    assert_eq!(
+        progress.read_plaintext(&mut [0u8; 1], None),
+        Err(InnerProgressError::Poisoned)
+    );
 }
 
 #[test]
@@ -699,4 +740,190 @@ fn write_eof_marks_closed_and_preserves_the_acknowledged_count() {
     assert!(outcome.ended);
     assert_eq!(progress.phase(), Phase::Closed);
     assert_eq!(progress.retained_len(), 0);
+}
+
+#[test]
+fn idle_pump_reads_retains_and_delivers_without_a_second_backend_read() {
+    let (model, state) = Model::new();
+    state
+        .borrow_mut()
+        .read_steps
+        .push_back(ReadStep::Data(vec![9, 8, 7]));
+    let mut progress = wss(model);
+    progress.enable().expect("enable");
+
+    assert_eq!(
+        progress.pump_idle(None),
+        Ok(IdlePump::Retained {
+            bytes: 3,
+            advanced: false
+        })
+    );
+    assert_eq!(progress.retained_input_len(), 3);
+    assert!(progress.has_buffered_input());
+    assert_eq!(state.borrow().read_calls, 1);
+
+    let mut out = [0u8; 3];
+    assert_eq!(
+        progress.read_plaintext(&mut out, None),
+        Ok(ReadOutcome::Data(3))
+    );
+    assert_eq!(out, [9, 8, 7]);
+    assert_eq!(progress.retained_input_len(), 0);
+    assert!(!progress.has_buffered_input());
+    assert_eq!(
+        state.borrow().read_calls,
+        1,
+        "retained bytes are delivered before another backend read"
+    );
+}
+
+#[test]
+fn idle_pump_stops_at_the_retained_input_bound() {
+    let (model, state) = Model::new();
+    for _ in 0..(MAX_RETAINED_INPUT / IDLE_READ_BYTES) {
+        state
+            .borrow_mut()
+            .read_steps
+            .push_back(ReadStep::Data(vec![0xAB; IDLE_READ_BYTES]));
+    }
+    let mut progress = wss(model);
+    progress.enable().expect("enable");
+
+    for _ in 0..(MAX_RETAINED_INPUT / IDLE_READ_BYTES) {
+        assert!(matches!(
+            progress.pump_idle(None),
+            Ok(IdlePump::Retained { .. })
+        ));
+    }
+    assert_eq!(progress.retained_input_len(), MAX_RETAINED_INPUT);
+    assert_eq!(
+        progress.pump_idle(None),
+        Ok(IdlePump::Backpressured { advanced: false })
+    );
+    assert_eq!(
+        state.borrow().read_calls,
+        (MAX_RETAINED_INPUT / IDLE_READ_BYTES) as u64,
+        "no backend read occurs while the retained bound is full"
+    );
+}
+
+#[test]
+fn idle_pump_would_block_is_a_normal_wake() {
+    let (model, state) = Model::new();
+    let mut progress = wss(model);
+    progress.enable().expect("enable");
+
+    assert_eq!(
+        progress.pump_idle(None),
+        Ok(IdlePump::Idle {
+            write_interest: false,
+            advanced: false
+        })
+    );
+    assert!(state.borrow().progress_calls >= 1);
+    assert!(!progress.needs_write());
+}
+
+#[test]
+fn close_preserves_already_retained_final_plaintext() {
+    let (model, state) = Model::new();
+    state
+        .borrow_mut()
+        .read_steps
+        .push_back(ReadStep::Data(vec![4, 5]));
+    state.borrow_mut().read_steps.push_back(ReadStep::Eof);
+    let mut progress = direct(model);
+    progress.enable().expect("enable");
+
+    assert_eq!(
+        progress.pump_idle(None),
+        Ok(IdlePump::Retained {
+            bytes: 2,
+            advanced: false
+        })
+    );
+    assert_eq!(progress.pump_idle(None), Ok(IdlePump::Closed));
+    assert_eq!(progress.phase(), Phase::Closed);
+    assert_eq!(progress.retained_input_len(), 2);
+
+    let mut out = [0u8; 2];
+    assert_eq!(
+        progress.read_plaintext(&mut out, None),
+        Ok(ReadOutcome::Data(2))
+    );
+    assert_eq!(out, [4, 5]);
+    assert_eq!(
+        progress.read_plaintext(&mut out, None),
+        Ok(ReadOutcome::Closed)
+    );
+}
+
+#[test]
+fn retained_write_is_retried_before_any_unrelated_read() {
+    let (model, state) = Model::new();
+    state
+        .borrow_mut()
+        .write_steps
+        .push_back(WriteStep::WouldBlock);
+    state
+        .borrow_mut()
+        .write_steps
+        .push_back(WriteStep::Accept(3));
+    state
+        .borrow_mut()
+        .read_steps
+        .push_back(ReadStep::Data(vec![1]));
+    let mut progress = direct(model);
+    progress.enable().expect("enable");
+    assert_eq!(progress.queue_plaintext(b"abc"), Ok(3));
+
+    let blocked = progress.flush_plaintext(None).expect("flush");
+    assert!(blocked.blocked);
+    let read_calls = state.borrow().read_calls;
+    let progress_calls = state.borrow().progress_calls;
+    assert!(matches!(
+        progress.read_plaintext(&mut [0u8; 1], None),
+        Ok(ReadOutcome::Idle {
+            write_interest: true,
+            advanced: _
+        })
+    ));
+    assert_eq!(
+        state.borrow().read_calls,
+        read_calls,
+        "no SSL_read is issued while the exact write slice is outstanding"
+    );
+    assert_eq!(
+        state.borrow().progress_calls,
+        progress_calls,
+        "outer progress is not used to resume the outstanding TLS write"
+    );
+
+    let retried = progress.flush_plaintext(None).expect("retry flush");
+    assert_eq!(retried.wrote, 3);
+    assert_eq!(state.borrow().retry_violations, 0);
+    assert_eq!(
+        progress.read_plaintext(&mut [0u8; 1], None),
+        Ok(ReadOutcome::Data(1))
+    );
+}
+
+#[test]
+fn wss_heartbeat_timeout_is_terminal_and_distinct() {
+    let (model, state) = Model::new();
+    let mut progress = wss(model);
+    progress.enable().expect("enable");
+    state.borrow_mut().heartbeat_timeout = true;
+
+    assert_eq!(
+        progress.drive_outer(None),
+        Err(InnerProgressError::WssHeartbeatTimeout)
+    );
+    assert_eq!(progress.phase(), Phase::Failed);
+    assert_eq!(
+        progress.read_plaintext(&mut [0u8; 1], None),
+        Err(InnerProgressError::Poisoned)
+    );
+    assert_eq!(progress.next_wake(Instant::now()), None);
 }
