@@ -1212,3 +1212,131 @@ fn dynamic_certificate_is_persisted_before_publication_and_replayed_exactly() {
     drop(a);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn address_dispatch_real_signatures_fence_and_durable_replay() {
+    use crate::next_access::{AccessCapabilities, VerifiedInitialAccess};
+    use crate::next_address::{Allocator, AuthorityRejected, Snapshot};
+    use crate::next_address_directory::{Directory, Range, VerifiedDirectory};
+    use crate::next_address_dispatch::dispatch;
+    use crate::next_address_fence::{self, Statement, VerifiedFence};
+    use crate::next_address_live::{AddressAuthority, CurrentState};
+    use crate::next_address_store::{FileStore, LocalCheckpoint};
+    use crate::next_dynamic_lease::LeaseSigner;
+    use crate::next_lease::{CoreId, LeaseDuration, LeaseTime};
+    use crate::next_revocation_log::RevocationLog;
+    use crate::next_revoke_fence::FenceIndex;
+    use boreas_proto::next_revocation::{Body, EventBody, Operation as RevokeOperation, Statement as RevokeStatement, Subject};
+    use boreas_proto::next::address::Message;
+    use std::os::unix::fs::MetadataExt;
+
+    // This gate is deliberately test-only. Production needs a real linearizable
+    // reconciliation/channel/attachment/control-plane adapter and shared gate.
+    struct Gate { allowed: bool }
+    impl CurrentState for Gate {
+        fn check_current(&mut self, _: &VerifiedInitialAccess, _: &VerifiedAttachmentGrant,
+            _: &Message, _: &VerifiedDirectory, _: &VerifiedFence, _: LeaseTime)
+            -> Result<(), AuthorityRejected> {
+            if self.allowed { Ok(()) } else { Err(AuthorityRejected) }
+        }
+    }
+    let f = fixture();
+    let (access, attachment) = address_tokens_from(&f, AccessCapabilities::EDGE_ALLOWED);
+    let d = Directory { net: NET, policy_digest: f.policy.policy_digest(), sequence: 1,
+        not_before: 1200, expires: 10000, ranges: vec![Range { core: CORE,
+            allocator_epoch: 1, first: 0x0a140101, last: 0x0a140102 }],
+        static_reservations: vec![] };
+    let raw = d.encode().unwrap();
+    let mut msg = crate::next_address_directory::DOMAIN.to_vec(); msg.extend_from_slice(&raw);
+    let directory = crate::next_address_directory::verify(&raw, &sign(&f.root.ed, &msg),
+        &sign(&f.root.pq, &msg), &f.pin, &f.policy, 1, openssl_sha256(&raw), NOW).unwrap();
+    let span = |n| LeaseDuration::from_micros(n).unwrap();
+    let pool = directory.pool(CoreId::new(CORE).unwrap(), span(10), span(100), span(20), span(40)).unwrap();
+    let statement = Statement { net: NET, directory_hash: directory.hash(), directory_sequence: 1,
+        core: CORE, core_generation: attachment.target_core_generation(), allocator_epoch: 1,
+        incarnation: [42; 16], sequence: 3, not_before: 1200, expires: 10000 };
+    let raw = statement.encode().unwrap();
+    assert_eq!(Statement::decode(&raw).unwrap(), statement);
+    let mut input = next_address_fence::DOMAIN.to_vec(); input.extend_from_slice(&raw);
+    let ed = sign(&f.root.ed, &input); let pq = sign(&f.root.pq, &input);
+    let digest = openssl_sha256(&raw);
+    let generation = attachment.target_core_generation();
+    let fence = next_address_fence::verify(&raw, &ed, &pq, &f.pin, &directory, &pool, 3, digest, generation, NOW).unwrap();
+    assert!(next_address_fence::verify(&raw, &ed, &pq, &f.pin, &directory, &pool, 4, digest, generation, NOW).is_err());
+    assert!(next_address_fence::verify(&raw, &ed, &pq, &f.pin, &directory, &pool, 3, [0; 32], generation, NOW).is_err());
+    assert!(next_address_fence::verify(&raw, &ed, &pq, &f.pin, &directory, &pool, 3, digest, generation, 10000).is_err());
+    let mut bad = pq.clone(); bad[0] ^= 1;
+    assert!(next_address_fence::verify(&raw, &ed, &bad, &f.pin, &directory, &pool, 3, digest, generation, NOW).is_err());
+    let mut bad = ed.clone(); bad[0] ^= 1;
+    assert!(next_address_fence::verify(&raw, &bad, &pq, &f.pin, &directory, &pool, 3, digest, generation, NOW).is_err());
+    let signer = LeaseSigner::new(f.core.clone(), &f.core_ed.private_key_to_der().unwrap(),
+        &f.core_pq.private_key_to_der().unwrap()).unwrap();
+    let dir = std::env::temp_dir().join(format!("boreas-address-dispatch-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    std::fs::create_dir(&dir).unwrap();
+    let owner = std::fs::metadata(&dir).unwrap().uid();
+    let revlog = std::cell::RefCell::new(RevocationLog::create(&dir.join("revoke"), owner, NET, CORE, generation, b"test").unwrap());
+    let revocations = std::cell::RefCell::new(FenceIndex::new(NET).unwrap());
+    let cp = LocalCheckpoint::create(&dir.join("checkpoint"), owner).unwrap();
+    let path = dir.join("leases");
+    let store = FileStore::create(&path, owner, cp, &Snapshot::initial(pool.clone(), LeaseTime::from_micros(NOW))).unwrap();
+    let gate = std::cell::RefCell::new(Gate { allowed: true });
+    let authority = AddressAuthority::new(&access, &attachment, &directory, &fence, &pool, &revlog, &revocations, &gate);
+    let mut alloc = Allocator::recover(store, authority, pool.clone(), LeaseTime::from_micros(NOW)).unwrap();
+    let request = Message::Allocate { nonce: [7; 16] };
+    let first = dispatch(&mut alloc, &access, &attachment, &directory, &signer, request.clone(), span(20), LeaseTime::from_micros(NOW)).unwrap().unwrap();
+    let second = dispatch(&mut alloc, &access, &attachment, &directory, &signer, request, span(20), LeaseTime::from_micros(NOW + 1)).unwrap().unwrap();
+    assert_eq!(first, second);
+    let Message::Assign { certificate } = first else { panic!("expected ASSIGN") };
+    assert!(std::fs::read(&path).unwrap().windows(certificate.len()).any(|v| v == certificate));
+    let signed = crate::next_dynamic_lease::SignedLease::decode(&certificate).unwrap();
+    let t = &signed.tbs;
+    let lease = t[106..122].try_into().unwrap(); let epoch = u64::from_be_bytes(t[122..130].try_into().unwrap());
+    let session = t[130..146].try_into().unwrap(); let address = t[146..150].try_into().unwrap();
+    let ack = Message::Ack { lease, epoch, session, address, correlation: [9; 16] };
+    assert!(dispatch(&mut alloc, &access, &attachment, &directory, &signer, ack.clone(), span(20), LeaseTime::from_micros(NOW + 2)).unwrap().is_none());
+    assert!(dispatch(&mut alloc, &access, &attachment, &directory, &signer, ack, span(20), LeaseTime::from_micros(NOW + 2)).unwrap().is_none());
+    let renew = Message::Renew { lease, epoch, session, address };
+    let renewed = dispatch(&mut alloc, &access, &attachment, &directory, &signer, renew.clone(), span(20), LeaseTime::from_micros(NOW + 3)).unwrap();
+    assert_eq!(renewed, dispatch(&mut alloc, &access, &attachment, &directory, &signer, renew, span(20), LeaseTime::from_micros(NOW + 4)).unwrap());
+    let Message::Assign { certificate: renewed_cert } = renewed.unwrap() else { panic!("expected renewal") };
+    assert!(std::fs::read(&path).unwrap().windows(renewed_cert.len()).any(|v| v == renewed_cert));
+    let release = Message::Release { lease, epoch: epoch + 1, session, address };
+    gate.borrow_mut().allowed = false;
+    assert!(dispatch(&mut alloc, &access, &attachment, &directory, &signer, release.clone(), span(20), LeaseTime::from_micros(NOW + 5)).is_err());
+    gate.borrow_mut().allowed = true;
+    assert!(dispatch(&mut alloc, &access, &attachment, &directory, &signer, release, span(20), LeaseTime::from_micros(NOW + 5)).unwrap().is_none());
+    // Replacing the independent checkpoint's locked inode immediately poisons
+    // the allocator, even at the same timestamp and for a denied request.
+    let lock = dir.join("checkpoint.lock");
+    std::fs::rename(&lock, dir.join("old-lock")).unwrap();
+    std::fs::write(&lock, b"").unwrap();
+    let denied = Message::Allocate { nonce: [8; 16] };
+    assert!(dispatch(&mut alloc, &access, &attachment, &directory, &signer, denied.clone(), span(20), LeaseTime::from_micros(NOW + 5)).is_err());
+    assert!(dispatch(&mut alloc, &access, &attachment, &directory, &signer, denied, span(20), LeaseTime::from_micros(NOW + 5)).is_err());
+    drop(alloc);
+    let mut denied_index = FenceIndex::new(NET).unwrap();
+    let event = RevokeStatement { net_id: NET, issuer_core: CORE, issuer_key_id: vec![2; 16],
+        issuer_generation: generation, issuer_authorization_epoch: 1,
+        subject: Subject::Device { device_id: attachment.device_id(), identity_generation: attachment.identity_generation() },
+        seq: 1, not_before: 1, expires: 10000, previous_object_hash: None,
+        body: Body::Event(EventBody { event_id: [3; 16], operation: RevokeOperation::RevokeIdentity,
+            identity_generation: attachment.identity_generation(), revoked_access_epoch: None,
+            previous_authorization_hash: None, reason: 0, session_subject_hash: None }) };
+    denied_index.apply([4; 32], &event).unwrap();
+    let denied_index = std::cell::RefCell::new(denied_index);
+    // Simulated replay of a committed revocation into the deny index; the log
+    // itself must be verified/reconciled by the real current-state adapter.
+    std::fs::remove_file(&lock).unwrap();
+    std::fs::rename(dir.join("old-lock"), &lock).unwrap();
+    let cp = LocalCheckpoint::open(&dir.join("checkpoint"), owner).unwrap();
+    let store = FileStore::open(&path, owner, cp).unwrap();
+    let authority = AddressAuthority::new(&access, &attachment, &directory, &fence, &pool, &revlog, &denied_index, &gate);
+    let mut alloc = Allocator::recover(store, authority, pool, LeaseTime::from_micros(NOW + 6)).unwrap();
+    assert!(dispatch(&mut alloc, &access, &attachment, &directory, &signer,
+        Message::Allocate { nonce: [10; 16] }, span(20), LeaseTime::from_micros(NOW + 6)).is_err());
+    assert!(dispatch(&mut alloc, &access, &attachment, &directory, &signer,
+        Message::Allocate { nonce: [11; 16] }, span(20), LeaseTime::from_micros(NOW + 5)).is_err());
+    drop(alloc); drop(revlog); std::fs::remove_dir_all(dir).unwrap();
+}

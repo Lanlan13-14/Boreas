@@ -33,6 +33,15 @@ pub mod next_address;
 /// NetworkRoot-signed, globally disjoint dynamic address directory.
 #[cfg(feature = "openssl-backend")]
 pub mod next_address_directory;
+/// Root-signed allocator incarnation; not by itself a distributed lock.
+#[cfg(feature = "openssl-backend")]
+pub mod next_address_fence;
+/// Per-operation live authorization integration with the durable revocation log.
+#[cfg(all(feature = "openssl-backend", target_os = "linux"))]
+pub mod next_address_live;
+/// Bounded ADDRESS framing and authenticated transaction dispatch.
+#[cfg(all(feature = "openssl-backend", target_os = "linux"))]
+pub mod next_address_dispatch;
 /// Linux allocator journal with an independently anchored monotonic checkpoint.
 #[cfg(all(feature = "openssl-backend", target_os = "linux"))]
 pub mod next_address_store;
