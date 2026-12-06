@@ -34,6 +34,8 @@
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
+use boreas_tunnel::ws::WsKeepaliveInterval;
+
 /// Maximum bytes of an inline private credential or node private value.
 ///
 /// Aligned with the existing v3 reader bound for `identity.key` so the same
@@ -359,6 +361,15 @@ pub struct Config {
     pub role: Role,
     /// Derived state directory component; non-network semantics.
     pub instance: String,
+    /// Effective WebSocket keepalive policy for every local WSS stream.
+    ///
+    /// `Some` means this document has (or, for Core, can open) WSS streams, so
+    /// the interval applies to all of them, including Core outbound sessions.
+    /// `None` is reserved for a Direct-only Edge: it has no local WSS stream,
+    /// and an explicitly supplied setting is refused instead of being kept as
+    /// an inert value. A Core document is always `Some`, because its outbound
+    /// WSS paths use the policy even when both listeners are Direct.
+    pub ws_keepalive: Option<WsKeepaliveInterval>,
     pub trust: Trust,
     pub routing: Routing,
     pub body: Body,

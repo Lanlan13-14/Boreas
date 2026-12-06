@@ -21,6 +21,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use boreas_tunnel::next_endpoint::{
     MAX_NEXT_ENDPOINT_BYTES, NextEndpoint, NextEndpointError, NextTransport,
 };
+use boreas_tunnel::ws::WsKeepaliveInterval;
 use toml::{Table, Value};
 
 use super::model::{
@@ -65,6 +66,7 @@ pub enum ErrorCode {
     ListenerBindOverlapUnproven,
     ListenerFieldScope,
     ListenerCredentialPair,
+    WsKeepaliveScope,
     AddressNotHost32,
     AddressInvalid,
     PoolNotCanonical,
@@ -110,6 +112,7 @@ impl ErrorCode {
             Self::ListenerBindOverlapUnproven => "E_CORE_LISTENER_BIND_OVERLAP_UNPROVEN",
             Self::ListenerFieldScope => "E_LISTENER_FIELD_SCOPE",
             Self::ListenerCredentialPair => "E_LISTENER_CREDENTIAL_PAIR",
+            Self::WsKeepaliveScope => "E_WS_KEEPALIVE_SCOPE",
             Self::AddressNotHost32 => "E_ADDRESS_NOT_HOST32",
             Self::AddressInvalid => "E_ADDRESS_INVALID",
             Self::PoolNotCanonical => "E_POOL_NOT_CANONICAL",
@@ -170,6 +173,10 @@ impl ErrorCode {
             Self::ListenerFieldScope => "field belongs to the other transport",
             Self::ListenerCredentialPair => {
                 "certificate-chain and private-key must both be present or both absent"
+            }
+            Self::WsKeepaliveScope => {
+                "ws-keepalive-seconds is only effective for a document with a local WSS stream; \
+                 a Direct-only Edge has none"
             }
             Self::AddressNotHost32 => "static address must be a single host address with /32",
             Self::AddressInvalid => "address is not a valid host address",
@@ -314,6 +321,7 @@ const EDGE_KEYS: &[&str] = &[
     "instance",
     "endpoint",
     "address",
+    "ws-keepalive-seconds",
     "credential",
     "trust",
     "routing",
@@ -321,6 +329,7 @@ const EDGE_KEYS: &[&str] = &[
 const CORE_KEYS: &[&str] = &[
     "version",
     "instance",
+    "ws-keepalive-seconds",
     "node",
     "trust",
     "listen",
@@ -410,6 +419,18 @@ fn parse_edge_document(table: &Table) -> Result<Config, ConfigError> {
 
     let instance = instance(table)?;
     let endpoint = endpoint_field(table, "endpoint", top("endpoint"))?;
+    let requested_keepalive = parse_ws_keepalive(table, top("ws-keepalive-seconds"))?;
+    let ws_keepalive = match (endpoint.kind(), requested_keepalive) {
+        (EndpointKind::Wss, None) => Some(WsKeepaliveInterval::default()),
+        (EndpointKind::Wss, Some(interval)) => Some(interval),
+        (EndpointKind::Direct, None) => None,
+        (EndpointKind::Direct, Some(_)) => {
+            return Err(fail(
+                ErrorCode::WsKeepaliveScope,
+                top("ws-keepalive-seconds"),
+            ));
+        }
+    };
     let address = match table.get("address") {
         None => None,
         Some(value) => Some(static_host(
@@ -438,6 +459,7 @@ fn parse_edge_document(table: &Table) -> Result<Config, ConfigError> {
             address,
             credential: private,
         }),
+        ws_keepalive,
     })
 }
 
@@ -454,6 +476,12 @@ fn parse_core_document(table: &Table) -> Result<Config, ConfigError> {
     reject_unknown(table, CORE_KEYS, "")?;
 
     let instance = instance(table)?;
+    // A Core always uses the policy: its outbound WSS streams exist even when
+    // every listener is Direct, so an omitted value means the default interval.
+    let ws_keepalive = match parse_ws_keepalive(table, top("ws-keepalive-seconds"))? {
+        Some(interval) => interval,
+        None => WsKeepaliveInterval::default(),
+    };
     let node = required_table(table, "node", top("node"))?;
     reject_unknown(node, NODE_KEYS, "node")?;
     let role = string_at(
@@ -513,6 +541,7 @@ fn parse_core_document(table: &Table) -> Result<Config, ConfigError> {
             enrollment,
             limits,
         }),
+        ws_keepalive: Some(ws_keepalive),
     })
 }
 
@@ -539,6 +568,26 @@ fn instance_valid(raw: &str) -> bool {
     bytes
         .iter()
         .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
+}
+
+/// Parse the optional top-level `ws-keepalive-seconds`.
+///
+/// The accepted range (1..=86400) and the default are owned by
+/// [`WsKeepaliveInterval`]; this function only rejects negatives before the
+/// unsigned conversion and attaches the schema path. A non-integer value is a
+/// type mismatch, never a silently ignored setting.
+fn parse_ws_keepalive(
+    table: &Table,
+    path: FieldPath,
+) -> Result<Option<WsKeepaliveInterval>, ConfigError> {
+    let value = match optional_integer(table, "ws-keepalive-seconds", path)? {
+        None => return Ok(None),
+        Some(value) => value,
+    };
+    let seconds = u64::try_from(value).map_err(|_| fail(ErrorCode::Range, path))?;
+    WsKeepaliveInterval::new(seconds)
+        .map(Some)
+        .map_err(|_| fail(ErrorCode::Range, path))
 }
 
 fn trust(table: &Table) -> Result<Trust, ConfigError> {

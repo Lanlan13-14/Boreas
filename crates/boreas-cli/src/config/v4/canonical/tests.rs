@@ -33,6 +33,21 @@ fn quoted(value: &str) -> String {
     out
 }
 
+/// [`CORE_WSS`] with the only WSS listener replaced by a Direct one. The
+/// outbound keepalive policy is still effective, so this document must render it.
+fn direct_core_source() -> String {
+    CORE_WSS.replace(
+        "transport = \"wss\"\n\
+         address = \"0.0.0.0:443\"\n\
+         advertise = \"wss://core.example.com/\"\n\
+         certificate-chain = \"certificate-chain-canary\"\n\
+         private-key = \"private-key-canary\"",
+        "transport = \"direct\"\n\
+         address = \"0.0.0.0:7443\"\n\
+         advertise = \"direct://203.0.113.10:7443\"",
+    )
+}
+
 const EDGE: &str = r#"
 version = 4
 endpoint = "wss://edge.example.com/"
@@ -57,6 +72,7 @@ const EDGE_REDACTED: &str = r#"# REDACTED v4: secret fields emptied; this file i
 version = 4
 endpoint = "wss://edge.example.com/"
 instance = "alpha"
+ws-keepalive-seconds = 125
 
 [credential]
 private = ""
@@ -121,6 +137,7 @@ const CORE_WSS_REDACTED: &str = r#"# REDACTED v4: secret fields emptied; this fi
 # opaque blobs (root-pin, policy, certificate-chain) are emptied too: their slots are unparsed and may hold a misplaced credential
 version = 4
 instance = "default"
+ws-keepalive-seconds = 125
 
 [node]
 role = "core"
@@ -216,6 +233,7 @@ const CORE_DUAL_REDACTED: &str = r#"# REDACTED v4: secret fields emptied; this f
 # opaque blobs (root-pin, policy, certificate-chain) are emptied too: their slots are unparsed and may hold a misplaced credential
 version = 4
 instance = "core-a"
+ws-keepalive-seconds = 125
 
 [node]
 role = "core"
@@ -312,6 +330,57 @@ fn core_dual_entry_orders_listeners_direct_then_wss() {
         None => panic!("wss listener must be rendered"),
     };
     assert!(direct < wss);
+}
+
+#[test]
+fn keepalive_is_rendered_only_for_documents_with_local_wss_streams() {
+    let wss_document = redacted_toml(&parse(EDGE));
+    assert!(wss_document.contains("instance = \"alpha\"\nws-keepalive-seconds = 125\n"));
+
+    let direct_edge = EDGE.replace("wss://edge.example.com/", "direct://203.0.113.10:7443");
+    let direct_document = redacted_toml(&parse(&direct_edge));
+    assert!(!direct_document.contains("ws-keepalive-seconds"));
+
+    // Core keeps the policy even when its own listeners are Direct-only: the
+    // interval applies to Core outbound WSS streams.
+    let core_document = redacted_toml(&parse(&direct_core_source()));
+    assert!(core_document.contains("instance = \"default\"\nws-keepalive-seconds = 125\n"));
+}
+
+#[test]
+fn omitted_and_explicit_default_keepalive_render_identically() {
+    let explicit_edge = EDGE.replace(
+        "instance = \"alpha\"",
+        "instance = \"alpha\"\nws-keepalive-seconds = 125",
+    );
+    assert_eq!(
+        redacted_toml(&parse(EDGE)),
+        redacted_toml(&parse(&explicit_edge))
+    );
+
+    let explicit_core =
+        direct_core_source().replace("version = 4", "version = 4\nws-keepalive-seconds = 125");
+    assert_eq!(
+        redacted_toml(&parse(&direct_core_source())),
+        redacted_toml(&parse(&explicit_core))
+    );
+}
+
+#[test]
+fn nondefault_keepalive_is_rendered_in_place() {
+    let edge = EDGE.replace(
+        "instance = \"alpha\"",
+        "instance = \"alpha\"\nws-keepalive-seconds = 30",
+    );
+    let document = redacted_toml(&parse(&edge));
+    assert!(document.contains("instance = \"alpha\"\nws-keepalive-seconds = 30\n"));
+    assert_ne!(document, redacted_toml(&parse(EDGE)));
+
+    let core =
+        direct_core_source().replace("version = 4", "version = 4\nws-keepalive-seconds = 30");
+    let core_document = redacted_toml(&parse(&core));
+    assert!(core_document.contains("instance = \"default\"\nws-keepalive-seconds = 30\n"));
+    assert_ne!(core_document, redacted_toml(&parse(&direct_core_source())));
 }
 
 #[test]
@@ -419,7 +488,7 @@ fn hex(digest: [u8; 32]) -> String {
 /// Known-answer vector: SHA-256 over the canonical bytes of [`EDGE`] with the
 /// real secret and opaque bytes present (no header, LF line endings).
 #[cfg(feature = "openssl-inner-tls")]
-const EDGE_DIGEST: &str = "7677a1fe200ca540b676ad094b2b520b0774f140db0e1d93003627a66c9949c2";
+const EDGE_DIGEST: &str = "ae239705824cc240b0101d4bcbda2bd041dbc0dec18343a11a759e1ba0e4b0b9";
 
 #[cfg(feature = "openssl-inner-tls")]
 #[test]
@@ -486,4 +555,35 @@ fn digest_preserves_declared_array_order() {
         "accept = [\"10.20.0.0/16\", \"192.168.10.0/24\"]",
     ));
     assert_ne!(config_digest(&canonical), config_digest(&reversed));
+}
+
+#[cfg(feature = "openssl-inner-tls")]
+#[test]
+fn digest_tracks_the_effective_keepalive_policy() {
+    let default_edge = match config_digest(&parse(EDGE)) {
+        Some(digest) => digest,
+        None => panic!("digest must be available with the backend feature"),
+    };
+    let explicit_default = parse(&EDGE.replace(
+        "instance = \"alpha\"",
+        "instance = \"alpha\"\nws-keepalive-seconds = 125",
+    ));
+    assert_eq!(config_digest(&explicit_default), Some(default_edge));
+
+    let nondefault = parse(&EDGE.replace(
+        "instance = \"alpha\"",
+        "instance = \"alpha\"\nws-keepalive-seconds = 30",
+    ));
+    assert_ne!(config_digest(&nondefault), Some(default_edge));
+
+    // A Direct-only Core has the same outbound policy surface: non-default must
+    // change the digest there too.
+    let core_default = match config_digest(&parse(&direct_core_source())) {
+        Some(digest) => digest,
+        None => panic!("digest must be available with the backend feature"),
+    };
+    let core_nondefault = parse(
+        &direct_core_source().replace("version = 4", "version = 4\nws-keepalive-seconds = 30"),
+    );
+    assert_ne!(config_digest(&core_nondefault), Some(core_default));
 }

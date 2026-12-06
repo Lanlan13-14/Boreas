@@ -75,6 +75,7 @@ pub mod next_endpoint;
 pub mod next_mux_driver;
 pub mod next_mux_queue;
 pub mod next_stream;
+pub mod next_transport;
 #[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
 pub mod node_runtime;
 pub mod packet_path;

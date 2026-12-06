@@ -5,6 +5,7 @@
 
 pub mod fixed;
 pub mod frame;
+pub mod hello;
 pub mod lane_credit;
 pub mod open;
 

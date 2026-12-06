@@ -101,6 +101,14 @@ fn wss_listener(transport: &str, address: &str, advertise: &str) -> String {
     )
 }
 
+fn keepalive_seconds(config: &model::Config) -> Option<u64> {
+    config.ws_keepalive.map(|interval| interval.seconds())
+}
+
+fn wss_edge_source() -> String {
+    EDGE.replace("direct://203.0.113.10:7443", "wss://core.example.com/")
+}
+
 #[test]
 fn edge_dynamic_minimal_is_accepted() {
     let config = accepted(EDGE);
@@ -213,6 +221,74 @@ fn core_wss_only_is_accepted_with_inline_material() {
     assert_eq!(listener.advertise.as_str(), "wss://core.example.com/");
     let tls = listener.tls.as_ref().expect("wss listener carries tls");
     assert_eq!(tls.certificate_chain.as_str(), "fixture-certificate-chain");
+}
+
+#[test]
+fn ws_keepalive_defaults_where_the_document_has_wss_streams() {
+    // A Direct-only Edge has no local WSS stream, so it has no policy value.
+    assert_eq!(keepalive_seconds(&accepted(EDGE)), None);
+
+    // A WSS Edge applies the default to its stream.
+    assert_eq!(keepalive_seconds(&accepted(&wss_edge_source())), Some(125));
+
+    // A Core always has the policy: outbound WSS streams exist even when every
+    // listener is Direct.
+    assert_eq!(keepalive_seconds(&accepted(CORE_DIRECT)), Some(125));
+    assert_eq!(keepalive_seconds(&accepted(CORE_WSS)), Some(125));
+}
+
+#[test]
+fn ws_keepalive_accepts_the_bounds_and_a_nondefault_value() {
+    for seconds in [1u64, 30, 86_400] {
+        let edge = wss_edge_source().replace(
+            "version = 4",
+            &format!("version = 4\nws-keepalive-seconds = {seconds}"),
+        );
+        assert_eq!(keepalive_seconds(&accepted(&edge)), Some(seconds));
+
+        let core = CORE_DIRECT.replace(
+            "version = 4",
+            &format!("version = 4\nws-keepalive-seconds = {seconds}"),
+        );
+        assert_eq!(keepalive_seconds(&accepted(&core)), Some(seconds));
+    }
+}
+
+#[test]
+fn ws_keepalive_bounds_are_owned_by_the_ws_type() {
+    for value in ["0", "86401", "-1", "-86400"] {
+        let edge = wss_edge_source().replace(
+            "version = 4",
+            &format!("version = 4\nws-keepalive-seconds = {value}"),
+        );
+        let error = rejected(&edge);
+        assert_eq!(error.code, ErrorCode::Range, "value {value}");
+        assert_eq!(error.path.to_string(), "ws-keepalive-seconds");
+    }
+
+    let core = CORE_DIRECT.replace("version = 4", "version = 4\nws-keepalive-seconds = 0");
+    assert_eq!(rejected(&core).code, ErrorCode::Range);
+}
+
+#[test]
+fn ws_keepalive_type_mismatch_is_reported_at_the_top_level_path() {
+    for literal in ["\"125\"", "125.0", "true"] {
+        let edge = wss_edge_source().replace(
+            "version = 4",
+            &format!("version = 4\nws-keepalive-seconds = {literal}"),
+        );
+        let error = rejected(&edge);
+        assert_eq!(error.code, ErrorCode::TypeMismatch, "literal {literal}");
+        assert_eq!(error.path.to_string(), "ws-keepalive-seconds");
+    }
+}
+
+#[test]
+fn direct_edge_refuses_an_explicit_keepalive_instead_of_ignoring_it() {
+    let source = EDGE.replace("version = 4", "version = 4\nws-keepalive-seconds = 125");
+    let error = rejected(&source);
+    assert_eq!(error.code, ErrorCode::WsKeepaliveScope);
+    assert_eq!(error.path.to_string(), "ws-keepalive-seconds");
 }
 
 #[test]
