@@ -974,8 +974,7 @@ mod native {
     }
 
     fn nonzero_epoch() -> Result<u64, RunError> {
-        let bytes = csprng::random_array::<8>().map_err(|_| RunError::Entropy)?;
-        Ok(u64::from_be_bytes(bytes) | 1)
+        Ok(u64::from_be_bytes(random_nonzero()?))
     }
 
     fn local_limits(classes: u16) -> Result<Limits, RunError> {
@@ -1348,20 +1347,22 @@ mod native {
         }
     }
 
-    fn random16() -> Result<[u8; 16], RunError> {
-        let mut bytes = csprng::random_array::<16>().map_err(|_| RunError::Entropy)?;
-        if bytes == [0; 16] {
-            bytes[0] = 1;
+    fn random_nonzero<const N: usize>() -> Result<[u8; N], RunError> {
+        for _ in 0..8 {
+            let bytes = csprng::random_array::<N>().map_err(|_| RunError::Entropy)?;
+            if bytes != [0; N] {
+                return Ok(bytes);
+            }
         }
-        Ok(bytes)
+        Err(RunError::Entropy)
+    }
+
+    fn random16() -> Result<[u8; 16], RunError> {
+        random_nonzero()
     }
 
     fn random32() -> Result<[u8; 32], RunError> {
-        let mut bytes = csprng::random_array::<32>().map_err(|_| RunError::Entropy)?;
-        if bytes == [0; 32] {
-            bytes[0] = 1;
-        }
-        Ok(bytes)
+        random_nonzero()
     }
 
     /// The Edge persists both exact signed objects before installing admission
