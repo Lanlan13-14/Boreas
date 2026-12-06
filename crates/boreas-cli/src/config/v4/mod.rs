@@ -9,6 +9,7 @@ mod load;
 #[cfg(feature = "openssl-inner-tls")]
 mod material;
 mod merge;
+mod migration;
 mod model;
 mod plan;
 pub(crate) mod run;
