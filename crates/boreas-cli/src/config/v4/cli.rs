@@ -1,0 +1,190 @@
+//! Operator commands for shape validation, redacted preview, and local hash.
+//! User-controlled strings from inputs never enter the JSON diagnostics.
+
+use std::{fmt::Write, path::Path};
+
+use super::{
+    canonical::{config_digest, redacted_toml},
+    load::{LoadError, Loaded, load},
+    model::Role,
+    source::Shape,
+};
+
+const USAGE: &str = "boreas config check <path>\n\
+                     boreas config show <path> --redacted\n\
+                     boreas config digest <path>\n\n\
+                     Offline v4 configuration tools; no signature verification or node startup.\n\
+                     Check and digest can include a local-sensitive fingerprint: do not publish it.";
+
+#[derive(Clone, Copy)]
+enum Command {
+    Check,
+    Show,
+    Digest,
+}
+
+pub(crate) fn run(args: &[String]) -> (u8, String, String) {
+    let (command, file) = match args {
+        [flag] if matches!(flag.as_str(), "--help" | "-h") => {
+            return (0, USAGE.into(), String::new());
+        }
+        [action, file] if action == "check" => (Command::Check, file),
+        [action, file, flag] if action == "show" && flag == "--redacted" => (Command::Show, file),
+        [action, file] if action == "digest" => (Command::Digest, file),
+        _ => return (2, String::new(), format!("E_CONFIG_USAGE\n{USAGE}")),
+    };
+    if file.is_empty() || file.starts_with('-') || file.chars().any(char::is_control) {
+        return fail(command, "E_ENTRY_PATH_AMBIGUOUS");
+    }
+    let loaded = match load(Path::new(file)) {
+        Ok(loaded) => loaded,
+        Err(error) => return fail_load(command, &error),
+    };
+    let result = match command {
+        Command::Check => check(&loaded),
+        Command::Show => redacted_toml(&loaded.config),
+        Command::Digest => match config_digest(&loaded.config) {
+            Some(digest) => hex_digest(digest),
+            None => return fail(command, "E_HASH_UNAVAILABLE"),
+        },
+    };
+    (0, result, String::new())
+}
+
+fn check(loaded: &Loaded) -> String {
+    let role = match loaded.config.role {
+        Role::Edge => "edge",
+        Role::Core => "core",
+    };
+    let shape = match loaded.shape {
+        Shape::Directory => "directory",
+        Shape::SingleFile => "single-file",
+    };
+    let (hash, backend) = match config_digest(&loaded.config) {
+        Some(digest) => (format!("\"{}\"", hex_digest(digest)), "sha256"),
+        None => ("null".into(), "unavailable"),
+    };
+    format!(
+        concat!(
+            "{{\"schema\":\"boreas-config-v4\",\"version\":4,\"role\":\"{}\",",
+            "\"representation\":\"{}\",\"shard_count\":{},\"ignored_entries\":{},",
+            "\"config_hash\":{},\"hash_backend\":\"{}\",",
+            "\"config_hash_scope\":\"local-sensitive-do-not-publish\",",
+            "\"verified_signatures\":false,\"runtime_started\":false,\"ready\":null,",
+            "\"not_verified\":[\"credential-encoding\",\"signature\",\"grant-scope\",",
+            "\"policy-authorization\",\"runtime\"]}}",
+        ),
+        role, shape, loaded.shards, loaded.ignored_entries, hash, backend,
+    )
+}
+
+fn hex_digest(digest: [u8; 32]) -> String {
+    let mut text = String::with_capacity(71);
+    text.push_str("sha256:");
+    for byte in digest {
+        let _ = write!(text, "{byte:02x}");
+    }
+    text
+}
+
+fn fail(command: Command, code: &'static str) -> (u8, String, String) {
+    if matches!(command, Command::Check) {
+        return (
+            2,
+            format!("{{\"errors\":[{{\"code\":\"{code}\"}}]}}"),
+            String::new(),
+        );
+    }
+    (2, String::new(), code.into())
+}
+
+fn fail_load(command: Command, error: &LoadError) -> (u8, String, String) {
+    if !matches!(command, Command::Check) {
+        return (2, String::new(), error.to_string());
+    }
+    match error {
+        LoadError::Source(error) => fail(command, error.code()),
+        LoadError::Merge(error) => {
+            fn number_or_null(value: Option<impl ToString>) -> String {
+                value.map_or_else(|| "null".into(), |value| value.to_string())
+            }
+            (
+                2,
+                format!(
+                    "{{\"errors\":[{{\"code\":\"{}\",\"shard\":{},\"first_shard\":{},\"line\":{},\"column\":{}}}]}}",
+                    error.code_str(),
+                    number_or_null(error.shard()),
+                    number_or_null(error.first_shard()),
+                    number_or_null(error.line()),
+                    number_or_null(error.column()),
+                ),
+                String::new(),
+            )
+        }
+        LoadError::Schema(error) => (
+            2,
+            format!(
+                "{{\"errors\":[{{\"code\":\"{}\",\"path\":\"{}\"}}]}}",
+                error.code.as_str(),
+                error.path,
+            ),
+            String::new(),
+        ),
+        LoadError::EdgeDirectory => fail(command, "E_DIR_EDGE_SINGLE_FILE"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call(args: &[&str]) -> (u8, String, String) {
+        let args = args.iter().copied().map(String::from).collect::<Vec<_>>();
+        run(&args)
+    }
+
+    #[test]
+    fn show_requires_explicit_redaction_before_reading() {
+        let (status, stdout, stderr) = call(&["show", "CANARY-SECRET"]);
+        assert_eq!(status, 2);
+        assert!(stdout.is_empty());
+        assert!(stderr.contains("E_CONFIG_USAGE"));
+        assert!(!stderr.contains("CANARY-SECRET"));
+    }
+
+    #[test]
+    fn check_path_errors_are_json_and_do_not_echo_input() {
+        let (status, stdout, stderr) = call(&["check", "-CANARY-SECRET"]);
+        assert_eq!(status, 2);
+        assert_eq!(stdout, r#"{"errors":[{"code":"E_ENTRY_PATH_AMBIGUOUS"}]}"#);
+        assert!(stderr.is_empty());
+    }
+
+    #[test]
+    fn check_marks_unverified_signatures_and_runtime() {
+        use super::super::{load::validate, merge::Part};
+
+        let file = r#"
+version = 4
+endpoint = "direct://192.0.2.7:7443"
+[credential]
+private = "CANARY-SECRET"
+[trust]
+network = "00112233445566778899aabbccddeeff"
+root-pin = "fixture-pin"
+policy = "fixture-policy"
+"#;
+        let shape = Shape::SingleFile;
+        let config = validate(shape, &[Part::new(0, "<single>", file)]).unwrap();
+        let stdout = check(&Loaded {
+            config,
+            shape,
+            shards: 1,
+            ignored_entries: 0,
+        });
+        assert!(!stdout.contains("CANARY-SECRET"));
+        assert!(stdout.contains(r#""verified_signatures":false"#));
+        assert!(stdout.contains(r#""runtime_started":false"#));
+        assert!(stdout.contains(r#""ready":null"#));
+    }
+}

@@ -34,6 +34,7 @@ pub mod migration;
 )]
 pub mod state;
 pub mod v3;
+pub mod v4;
 use boreas_pki::OverlayPrefix;
 use serde::Deserialize;
 use std::fmt;

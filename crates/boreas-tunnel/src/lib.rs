@@ -68,6 +68,8 @@ pub mod mesh_probe;
 pub mod mesh_relay;
 #[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
 pub mod mesh_route;
+pub mod next_credit;
+pub mod next_endpoint;
 #[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
 pub mod node_runtime;
 pub mod packet_path;

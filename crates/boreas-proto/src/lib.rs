@@ -8,6 +8,7 @@ pub mod dns_service_policy;
 pub mod h1h2;
 pub mod messages;
 pub mod network_policy;
+pub mod next;
 pub mod node_control;
 pub mod node_directory;
 pub mod objects;
