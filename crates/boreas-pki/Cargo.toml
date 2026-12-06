@@ -13,6 +13,7 @@ default = []
 # (the CI rust-tls workflow pins 4.1.1); the default workspace build stays backend-free.
 openssl-backend = [
     "dep:openssl",
+    "dep:libc",
     "dep:boreas-crypto",
     "boreas-crypto/openssl-backend",
 ]
@@ -26,4 +27,4 @@ openssl = { version = "=0.10.82", optional = true }
 subtle = "2.6"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-libc = "0.2"
+libc = { version = "0.2", optional = true }
