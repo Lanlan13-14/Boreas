@@ -1,0 +1,101 @@
+name: 'Perf / bounded owner backpressure and CPU'
+on:
+  push:
+    branches: ['perf/dataplane-startup-20261206']
+    paths: ['crates/**', 'tools/release/owner_backpressure*', '.github/workflows/owner-backpressure.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: owner-backpressure-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      OPENSSL_SHA256: cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62
+      OPENSSL_VERSION_TRIPLE: 4.1.1
+      OPENSSL_PRERELEASE: ''
+      OPENSSL_VERSION: 4.1.1
+      OPENSSL_PREFIX: ${{ github.workspace }}/.rust-tls-openssl
+      OPENSSL_DIR: ${{ github.workspace }}/.rust-tls-openssl
+      OPENSSL_CONF: ${{ github.workspace }}/.rust-tls-openssl/ssl/openssl.cnf
+      OPENSSL_STATIC: '1'
+      OPENSSL_NO_VENDOR: '1'
+      BOREAS_OPENSSL_BIN: ${{ github.workspace }}/.rust-tls-openssl/bin/openssl
+      BOREAS_REQUIRE_TLS_TESTS: '1'
+      CARGO_BUILD_JOBS: '2'
+      BASELINE: c4cac6bfc9ce4d09632801e6209a2dd7f579904b
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable snapshot
+        with:
+          components: rustfmt, clippy
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: openssl
+        with:
+          path: |
+            .rust-tls-openssl
+            openssl-src
+          key: v3-verified-openssl-411-cb6a1080-no-quic-cms-siv-v1
+      - name: Install real-device measurement tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y build-essential perl pkg-config iproute2 iputils-ping ripgrep iperf3 nginx
+          sudo modprobe tun
+          mkdir -p evidence
+          { uname -a; lscpu; rustc -Vv; } > evidence/host.txt
+          git rev-parse HEAD > evidence/candidate-sha.txt
+          printf '%s\n' "$BASELINE" > evidence/baseline-sha.txt
+      - name: Build reviewed backend only on cache miss
+        if: steps.openssl.outputs.cache-hit != 'true'
+        run: |
+          bash tools/dependencies/fetch-openssl.sh openssl-src
+          cd openssl-src
+          ./Configure linux-x86_64 no-quic no-cms no-siv no-shared no-tests --prefix="$OPENSSL_PREFIX" --openssldir="$OPENSSL_PREFIX/ssl"
+          make -j2
+          make install_sw
+          mkdir -p "$OPENSSL_PREFIX/ssl"
+          printf '%s\n' 'openssl_conf = openssl_init' '[openssl_init]' 'providers = provider_sect' '[provider_sect]' 'default = default_sect' '[default_sect]' 'activate = 1' > "$OPENSSL_CONF"
+      - name: Verify exact reviewed native backend
+        run: bash tools/dependencies/verify-openssl-build.sh openssl-src "$OPENSSL_PREFIX" evidence/openssl-runtime.txt evidence/openssl-build.txt
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: owner-cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            owner-cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-
+            v3-runtime-cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-
+      - name: Default workspace regression
+        run: cargo test --workspace --locked 2>&1 | tee evidence/default-tests.log
+      - name: Backend security and state-machine regression
+        run: |
+          set -euo pipefail
+          cargo test --locked -p boreas-crypto -p boreas-pki -p boreas-tunnel -p boreas-cli --features boreas-tunnel/openssl-inner-tls,boreas-cli/openssl-inner-tls -- --test-threads=2 2>&1 | tee evidence/backend-tests.log
+          cargo clippy --locked -p boreas-tunnel -p boreas-cli --all-targets --features openssl-inner-tls -- -D warnings
+      - name: Identical real-descriptor baseline/candidate CPU comparison and negative control
+        run: python3 tools/release/owner_backpressure_compare.py
+      - name: Build candidate production node
+        run: cargo build --release --locked -p boreas-cli --features openssl-inner-tls
+      - name: Real nonroot three-Core thin-Edge lifecycle and throughput
+        run: |
+          TEST_BIN=$(cargo test --locked -p boreas-tunnel --features openssl-inner-tls --test mesh_probe_live --no-run --message-format=json | python3 -c 'import json,sys; print(next(j["executable"] for line in sys.stdin if (j:=json.loads(line)).get("reason")=="compiler-artifact" and j.get("executable")))')
+          for mode in direct cdn; do
+            unset BOREAS_NODE_CDN
+            if test "$mode" = cdn; then export BOREAS_NODE_CDN=1; fi
+            sudo --preserve-env=GITHUB_ACTIONS,BOREAS_OPENSSL_BIN,OPENSSL_CONF,BOREAS_NODE_CDN env BOREAS_NODE_PERFGATE=1 BOREAS_NODE_BINARY="$PWD/target/release/boreas" "$TEST_BIN" --ignored --exact node_process::node_v3_process_thin_edge_lifecycle_and_perf_gate --nocapture 2>&1 | tee "evidence/node-$mode.log"
+          done
+      - name: Preserve every result
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: owner-backpressure-${{ github.run_id }}-${{ github.run_attempt }}
+          path: evidence/
+          retention-days: 14

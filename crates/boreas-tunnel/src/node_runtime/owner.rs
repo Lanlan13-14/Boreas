@@ -360,16 +360,40 @@ impl RuntimeOwner {
         self.admit();
         let mut advanced = false;
         for _ in 0..DISPATCH_QUANTUM {
-            let packet=if let Some((route,packet))=self.outbound_pending.take(){if !self.dispatcher.route_current(route){self.counters.retired_pending=self.counters.retired_pending.saturating_add(1);continue;}packet}else{
-                let Some(packet)=self.tun.try_read_packet().map_err(OwnerError::Tun)? else{break;};
-                self.counters.tun_read=self.counters.tun_read.saturating_add(1);packet
+            let packet = if let Some((route, packet)) = self.outbound_pending.take() {
+                if !self.dispatcher.route_current(route) {
+                    self.counters.retired_pending = self.counters.retired_pending.saturating_add(1);
+                    advanced = true;
+                    continue;
+                }
+                packet
+            } else {
+                let Some(packet) = self.tun.try_read_packet().map_err(OwnerError::Tun)? else {
+                    break;
+                };
+                self.counters.tun_read = self.counters.tun_read.saturating_add(1);
+                advanced = true;
+                packet
             };
-            advanced=true;
-            match self.dispatcher.dispatch_retained(packet){
-                Ok(())=>(),
-                Err((DispatchError::QueueFull,packet))=>{if let Ok(route)=self.dispatcher.route_for_packet(&packet){self.outbound_pending=Some((route,packet));}self.counters.queue_full=self.counters.queue_full.saturating_add(1);break;}
-                Err((DispatchError::NoRoute|DispatchError::Closed,_))=>self.counters.no_route=self.counters.no_route.saturating_add(1),
-                Err(_)=>self.counters.denied=self.counters.denied.saturating_add(1),
+            match self.dispatcher.dispatch_retained(packet) {
+                Ok(()) => advanced = true,
+                Err((DispatchError::QueueFull, packet)) => {
+                    if let Ok(route) = self.dispatcher.route_for_packet(&packet) {
+                        self.outbound_pending = Some((route, packet));
+                    }
+                    self.counters.queue_full = self.counters.queue_full.saturating_add(1);
+                    // Retrying the same retained datagram is not progress.
+                    // The worker notifies the owner when channel space opens.
+                    break;
+                }
+                Err((DispatchError::NoRoute | DispatchError::Closed, _)) => {
+                    self.counters.no_route = self.counters.no_route.saturating_add(1);
+                    advanced = true;
+                }
+                Err(_) => {
+                    self.counters.denied = self.counters.denied.saturating_add(1);
+                    advanced = true;
+                }
             }
         }
         for _ in 0..DISPATCH_QUANTUM {
@@ -413,7 +437,10 @@ impl RuntimeOwner {
         let mut fds = [
             libc::pollfd {
                 fd: self.tun.as_raw_fd(),
-                events: libc::POLLIN
+                // A retained outbound packet blocks further TUN reads. Keep
+                // POLLOUT for reverse delivery, but wait for channel capacity
+                // rather than waking on host packets we cannot consume.
+                events: (if self.outbound_pending.is_none() { libc::POLLIN } else { 0 })
                     | if self.pending.is_some() {
                         libc::POLLOUT
                     } else {
@@ -527,6 +554,9 @@ mod handle_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod backpressure_tests;
 
 #[cfg(test)]
 mod submit_race_tests {
