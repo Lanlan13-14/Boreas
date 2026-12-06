@@ -605,10 +605,12 @@ fn report_is_sorted_deduplicated_and_never_claims_side_effects() {
         assert!(entries.windows(2).all(|pair| pair[0] <= pair[1]));
     }
     assert!(report.notes.windows(2).all(|pair| pair[0] <= pair[1]));
-    assert!(!ReviewReport::APPLIED);
-    assert!(!ReviewReport::ACTIVATED);
-    assert!(!ReviewReport::VERIFIED);
-    assert!(!ReviewReport::CANDIDATE_RENDERED);
+    const {
+        assert!(!ReviewReport::APPLIED);
+        assert!(!ReviewReport::ACTIVATED);
+        assert!(!ReviewReport::VERIFIED);
+        assert!(!ReviewReport::CANDIDATE_RENDERED);
+    }
     assert!(report.notes.contains(&ReviewNote::CandidateNotRendered));
     assert!(report.notes.contains(&ReviewNote::NoRuntimeStarted));
     assert!(

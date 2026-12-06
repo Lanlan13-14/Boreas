@@ -7,7 +7,7 @@
 | 阶段 | 集成边界 | 当前状态 |
 |---|---|---|
 | A 契约 | 协议帧/会话、配置与迁移、接入生命周期、验收四份契约交叉审核 | 草案交叉审核中，尚未封定 |
-| B 传输 | 先落独立 v4 wire codec 与有界流状态机；再接 Direct/WSS 并在同一套驱动测试混合流 | 固定帧头、逐帧 decoder 和七种定长载荷已实现；流控账本实现中；运行时未接线 |
+| B 传输 | 先落独立 v4 wire codec 与有界流状态机；再接 Direct/WSS 并在同一套驱动测试混合流 | 帧编解码、流控账本、流状态与调度队列已接测试；实际运行时未接线 |
 | C 服务 | 接入 PUBLIC/CONTROL/ATTACH/ADDRESS/ENROLL/BUSINESS/REVOKE；接通实际 Core–Core/Edge–Core 调用并移除 v4 的旧端口依赖 | 撤销事件内存索引已接测试；未接持久日志、验签、传播、ACK 或实时断流 |
 | D 身份、地址、启动 | 令配置 schema 和身份/地址对象可分别验证；验签、撤销同步、接入、地址所有权就绪后才能进入数据面 | 已接只读配置子命令；静态唯一性与动态租约状态机已接测试；签发、持久化、运行时及启动入口未接线 |
 | E 系统网络 | 将事务式路由管理接入正常启动路径；验证权限、冲突、回滚、退出、重启和数据面 ACL | 只读路由规划器已接测试；未安装系统路由、未接运行时 |
@@ -38,6 +38,8 @@
 
 [流控审查](../protocol/boreas-next-credit-review.zh-CN.md) 建议按流类型分开连接额度，禁止跨池借用。先实现固定容量的独立发送/接收账本：构造时预留容量，运行中只按类型返还已消费或已明确丢弃的字节，使用累计数抵御重复更新。这个账本不决定 `0x0E` 注册、握手协商、流生命周期或性能默认值。现有高延迟 CI 的 `200` 是单程延迟、约 400 ms RTT；候选 192 KiB 窗口仅有纸面上界，未过真实吞吐或内存验收。
 
+目前 [`CONN_CREDIT`](../../crates/boreas-proto/src/next/lane_credit.rs) 已能按流类传递累计释放水位，[调度队列](../../crates/boreas-tunnel/src/next_mux_queue.rs) 则按字节和帧数隔离限额。撤销与连接控制的额度不能被业务抢占；暂不可写的队首不会在同一轮反复被选择。若已经开始写帧却未完整提交，队列永久停止后续选择，调用方须关闭该连接，避免把下一帧插进未完成帧。
+
 撤销[内存索引](../../crates/boreas-pki/src/next_revoke_index.rs) 可对已验证事件分类，区分有缺口的高水位、重复、冲突和新事件。接线时必须在同一受控事务内预检、持久记录并应用；如持久化后应用失败，冻结对应接入并重放重建，不得重复写、丢弃记录或发送成功 ACK。索引满即拒绝，不丢弃尚未被可信检查点覆盖的历史；没有缺口只代表本地索引连续，不证明全网撤销已同步。
 
 [路由规划器](../../crates/boreas-tun/src/next_route_plan.rs) 只对调用方已授权且明确接受的 IPv4 前缀生成建议，不安装默认路由，不将 `advertise` 当作本机转发，也不会删除同一网络另一实例拥有的路由。执行层仍须提供完整受保护网段、对比实时系统路由与实际所有权，并原子处理替换；纯规划结果不证明操作系统已生效。
@@ -64,6 +66,7 @@
 
 - `26fdba1`：Linux TUN、互操作、依赖工作流成功；[快速检查](https://github.com/Lanlan13-14/Boreas/actions/runs/47616367496) 发现测试中的类型复杂度与未知字段路径断言，未通过。
 - `4344275`：[快速检查](https://github.com/Lanlan13-14/Boreas/actions/runs/47617087843) 的 Linux 与 Windows Rust 测试步骤成功，两个 Clippy 步骤失败，不能把该检查点标为全绿。[OpenSSL 集成作业](https://github.com/Lanlan13-14/Boreas/actions/runs/47617090477/job/145979606202) 明确记录 `next_channel_exporter_matches_on_both_ends_and_binds_context_and_connection ... ok`；CLI 步骤仍因 Clippy 失败，单个探针不能替代整项验收。探针未校验 NetworkRoot 或目标 Core，未完成匿名/入网。
+- `8f3fbd4`：[Linux TUN](https://github.com/Lanlan13-14/Boreas/actions/runs/47622296680) 和 [原生设备矩阵](https://github.com/Lanlan13-14/Boreas/actions/runs/47622296688) 通过；两平台工作区检查发现了测试夹具和流 ID 的 lint 问题。`5245892` 的[工作区复测](https://github.com/Lanlan13-14/Boreas/actions/runs/47622604639) 中，Linux、Windows Rust 测试、锁文件与工具作业均成功；Clippy 仅剩迁移测试中四个常量断言的检查，待下一提交验证。
 
 目前没有新版完整运行时、真实业务吞吐或预发行证据。
 
