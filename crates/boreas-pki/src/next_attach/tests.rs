@@ -1333,7 +1333,7 @@ fn address_dispatch_real_signatures_fence_and_durable_replay() {
     let cp = LocalCheckpoint::open(&dir.join("checkpoint"), owner).unwrap();
     let store = FileStore::open(&path, owner, cp).unwrap();
     let authority = AddressAuthority::new(&access, &attachment, &directory, &fence, &pool, &revlog, &denied_index, &gate);
-    let mut alloc = Allocator::recover(store, authority, pool, LeaseTime::from_micros(NOW + 6)).unwrap();
+    let mut alloc = Allocator::recover(store, authority, pool.clone(), LeaseTime::from_micros(NOW + 6)).unwrap();
     assert!(dispatch(&mut alloc, &access, &attachment, &directory, &signer,
         Message::Allocate { nonce: [10; 16] }, span(20), LeaseTime::from_micros(NOW + 6)).is_err());
     assert!(dispatch(&mut alloc, &access, &attachment, &directory, &signer,
