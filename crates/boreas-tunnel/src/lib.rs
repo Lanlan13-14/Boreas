@@ -91,7 +91,7 @@ pub mod next_mux_driver;
 pub mod next_mux_queue;
 #[cfg(any(test, feature = "openssl-inner-tls"))]
 pub mod next_session_dispatch;
-#[cfg(any(test, feature = "openssl-inner-tls"))]
+#[cfg(feature = "openssl-inner-tls")]
 pub mod next_session_io;
 #[cfg(any(test, feature = "openssl-inner-tls"))]
 pub mod next_session_policy;

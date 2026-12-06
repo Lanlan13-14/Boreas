@@ -33,8 +33,6 @@
 //! that can turn a handoff result into a value accepted by step 9, so a caller
 //! cannot skip the real attach session by constructing a permit locally.
 
-use std::path::Path;
-
 /// Usage text for the single accepted runtime shape.
 pub(crate) const USAGE: &str = "usage: boreas <config>";
 
