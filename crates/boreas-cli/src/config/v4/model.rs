@@ -406,6 +406,10 @@ pub struct Edge {
     /// `Some` means static, `None` means dynamic. Exactly the one-line difference.
     pub address: Option<Ipv4Addr>,
     pub credential: Secret,
+    /// Optional peer-role leaf certificate PEM, bounded like other certificates.
+    ///
+    /// The named-hop assembly requires it; the structural schema only bounds it.
+    pub certificate: Option<PublicBlob>,
 }
 
 /// Public trust material.
@@ -420,6 +424,10 @@ pub struct Trust {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Core {
     pub private: Secret,
+    /// Optional peer-role leaf certificate PEM, bounded like other certificates.
+    ///
+    /// The named-hop assembly requires it; the structural schema only bounds it.
+    pub certificate: Option<PublicBlob>,
     pub root_grant: Grant,
     /// Every Core must be able to revoke any Edge, so this is mandatory.
     pub revocation_grant: Grant,

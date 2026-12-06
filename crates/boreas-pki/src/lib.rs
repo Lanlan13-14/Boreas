@@ -43,6 +43,9 @@ pub mod next_lease;
 pub mod next_revoke_grant;
 pub mod next_revoke_index;
 pub mod next_static;
+/// Root-signed v4 static address assignments for the native permit ledger.
+#[cfg(feature = "openssl-backend")]
+pub mod next_static_trust;
 #[cfg(feature = "openssl-backend")]
 pub mod node_directory;
 /// Offline authority separation, `roots.cbor` verification, ML-DSA-65 X.509 issuance,

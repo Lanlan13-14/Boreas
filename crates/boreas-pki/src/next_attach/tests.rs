@@ -1,0 +1,592 @@
+use boreas_proto::{network_policy::NetworkPolicyCandidate, objects::MldsaParameterSet};
+use openssl::{
+    pkey::{KeyType, PKey, Private},
+    sha::sha256 as openssl_sha256,
+    sign::Signer,
+};
+
+use super::*;
+use crate::{
+    VerifiedNetworkContext,
+    next_core_trust::{
+        CoreHopAuthority, CoreHopStatement, CoreHopVerification, ExpectedCoreHop,
+        SIGNING_DOMAIN as CORE_HOP_DOMAIN, VerifiedCoreHopKey, verify_core_hop_key_binding,
+    },
+    root_authorization::{NetworkRootPin, Purpose, RootAuthorizationCandidate, Scope},
+    verify_network_policy,
+};
+
+const NET: [u8; 16] = [0x42; 16];
+const CORE: u8 = 2;
+const CORE_GEN: u64 = 11;
+const DEVICE: u16 = 7;
+const DEVICE_GEN: u64 = 13;
+const ACCESS_EPOCH: u64 = 4;
+const ATTACH_EPOCH: u64 = 9;
+const NOW: u64 = 1_500;
+const ROOT_NOT_BEFORE: u64 = 1_000;
+const ROOT_EXPIRES: u64 = 20_000;
+
+struct RootKeys {
+    ed: PKey<Private>,
+    pq: PKey<Private>,
+}
+
+fn pair(seed: u8) -> (PKey<Private>, PKey<Private>) {
+    (
+        PKey::generate_ed25519().expect("Ed25519 key"),
+        PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[seed; 32])
+            .expect("ML-DSA-65 key"),
+    )
+}
+
+fn root_keys() -> RootKeys {
+    let (ed, pq) = pair(3);
+    RootKeys { ed, pq }
+}
+
+fn pin(root: &RootKeys) -> NetworkRootPin {
+    NetworkRootPin::provisioned(
+        NET,
+        root.ed.public_key_to_der().expect("root Ed SPKI"),
+        MldsaParameterSet::Mldsa65,
+        root.pq.public_key_to_der().expect("root PQ SPKI"),
+    )
+    .expect("root pin")
+}
+
+fn sign(key: &PKey<Private>, message: &[u8]) -> Vec<u8> {
+    let mut signer = Signer::new_without_digest(key).expect("signer");
+    signer.sign_oneshot_to_vec(message).expect("sign")
+}
+
+fn policy(root: &RootKeys, pin: &NetworkRootPin) -> VerifiedNetworkContext {
+    let candidate = NetworkPolicyCandidate {
+        net_id: NET,
+        root_key_fingerprint: pin.fingerprint().expect("fingerprint"),
+        overlay_base: [10, 20, 0, 0],
+        version: 1,
+        seq: 1,
+        issued_at: ROOT_NOT_BEFORE,
+        expires: ROOT_EXPIRES,
+    };
+    let raw = candidate.encode_tbs().expect("policy TBS");
+    let message = NetworkPolicyCandidate::signature_input(&raw).expect("policy signing input");
+    let ed = sign(&root.ed, &message);
+    let pq = sign(&root.pq, &message);
+    verify_network_policy(&raw, &ed, &pq, pin, NET, NOW)
+        .expect("verify policy")
+        .require_default_runtime()
+        .expect("default policy")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn authorization(
+    root: &RootKeys,
+    core_id: u8,
+    core_ed: &PKey<Private>,
+    core_pq: &PKey<Private>,
+) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let candidate = RootAuthorizationCandidate {
+        net_id: NET,
+        issuer_key_id: b"core-operational".to_vec(),
+        issuer_generation: 1,
+        purpose: Purpose::CoreOperational,
+        ed25519_public_key_der: core_ed.public_key_to_der().expect("core Ed SPKI"),
+        mldsa_parameter_set: MldsaParameterSet::Mldsa65,
+        mldsa_public_key_der: core_pq.public_key_to_der().expect("core PQ SPKI"),
+        scope: Scope::CoreOperational { core_id },
+        not_before: ROOT_NOT_BEFORE,
+        expires: ROOT_EXPIRES,
+        chain_depth: 1,
+        may_delegate: false,
+    };
+    let raw = candidate.encode_candidate().expect("authorization TBS");
+    let mut message = b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE\0".to_vec();
+    message.extend_from_slice(&raw);
+    (raw, sign(&root.ed, &message), sign(&root.pq, &message))
+}
+
+fn hop(
+    root: &RootKeys,
+    pin: &NetworkRootPin,
+    policy: &VerifiedNetworkContext,
+    core_pq: &PKey<Private>,
+) -> VerifiedCoreHopKey {
+    let peer_spki = core_pq.public_key_to_der().expect("hop SPKI");
+    let statement = CoreHopStatement {
+        net_id: NET,
+        core_id: CORE,
+        identity_generation: CORE_GEN,
+        authority: CoreHopAuthority::NetworkRoot,
+        authority_ref: [0; 16],
+        hop_spki_sha256: openssl_sha256(&peer_spki),
+        network_policy_digest: policy.policy_digest(),
+        not_before: ROOT_NOT_BEFORE,
+        expires: ROOT_EXPIRES,
+    };
+    let raw = statement.encode_tbs().expect("hop TBS");
+    let mut message = CORE_HOP_DOMAIN.to_vec();
+    message.extend_from_slice(&raw);
+    let ed = sign(&root.ed, &message);
+    let pq = sign(&root.pq, &message);
+    verify_core_hop_key_binding(&CoreHopVerification {
+        statement: &raw,
+        ed25519_signature: &ed,
+        mldsa65_signature: &pq,
+        root: pin,
+        expected_core: ExpectedCoreHop::new(CORE, CORE_GEN).expect("expected core"),
+        policy,
+        verified_peer_spki_der: &peer_spki,
+        now_us: NOW,
+    })
+    .expect("verified Core hop")
+}
+
+struct Fixture {
+    root: RootKeys,
+    pin: NetworkRootPin,
+    policy: VerifiedNetworkContext,
+    core_ed: PKey<Private>,
+    core_pq: PKey<Private>,
+    core: VerifiedCoreOperational,
+    binding: ChannelBinding,
+}
+
+fn fixture() -> Fixture {
+    let root = root_keys();
+    let pin = pin(&root);
+    let policy = policy(&root, &pin);
+    let (core_ed, core_pq) = pair(21);
+    let hop = hop(&root, &pin, &policy, &core_pq);
+    let (raw, ed, pq) = authorization(&root, CORE, &core_ed, &core_pq);
+    let core = verify_core_operational(&raw, &ed, &pq, &pin, &hop, NOW).expect("core auth");
+    Fixture {
+        root,
+        pin,
+        policy,
+        core_ed,
+        core_pq,
+        core,
+        binding: ChannelBinding::for_test([0x5a; 32]),
+    }
+}
+
+fn signer(fixture: &Fixture) -> CoreAttachmentSigner {
+    CoreAttachmentSigner::new(
+        fixture.core.clone(),
+        fixture.binding,
+        &fixture
+            .core_ed
+            .private_key_to_der()
+            .expect("core Ed private DER"),
+        &fixture
+            .core_pq
+            .private_key_to_der()
+            .expect("core PQ private DER"),
+    )
+    .expect("core signer")
+}
+
+fn grant(binding: ChannelBinding, attach_epoch: u64, expires: u64) -> AttachmentGrant {
+    AttachmentGrant::new(
+        binding,
+        NET,
+        [0x11; 16],
+        DEVICE,
+        DEVICE_GEN,
+        ACCESS_EPOCH,
+        attach_epoch,
+        CORE,
+        CORE_GEN,
+        [0x21; 32],
+        [0x22; 32],
+        1_400,
+        expires,
+    )
+    .expect("grant")
+}
+
+fn expectation() -> AttachmentExpectation {
+    AttachmentExpectation {
+        net_id: NET,
+        device_id: DEVICE,
+        identity_generation: DEVICE_GEN,
+        access_epoch: ACCESS_EPOCH,
+        target_core_id: CORE,
+        target_core_generation: CORE_GEN,
+        client_nonce: [0x21; 32],
+        server_nonce: [0x22; 32],
+    }
+}
+
+fn verify(
+    fixture: &Fixture,
+    signed: &SignedAttachmentGrant,
+    expected: &AttachmentExpectation,
+    binding: ChannelBinding,
+    previous: Option<u64>,
+    now_us: u64,
+) -> Result<VerifiedAttachmentGrant, Error> {
+    verify_attachment_grant(&AttachmentGrantVerification {
+        signed,
+        core: &fixture.core,
+        binding,
+        expected,
+        previous_attach_epoch: previous,
+        now_us,
+    })
+}
+
+#[test]
+fn real_root_authorization_and_core_signature_round_trip() {
+    let fixture = fixture();
+    assert_eq!(fixture.core.core_id(), CORE);
+    assert_eq!(fixture.core.identity_generation(), CORE_GEN);
+    assert_eq!(fixture.core.policy_digest(), fixture.policy.policy_digest());
+    let signer = signer(&fixture);
+    let grant = grant(fixture.binding, ATTACH_EPOCH, 10_000);
+    let signed = signer.sign(&grant, NOW).expect("sign grant");
+    assert_eq!(signed.tbs().len(), ATTACHMENT_TBS_LEN);
+    assert_eq!(signed.tbs()[1], OBJECT_TYPE_ATTACHMENT_GRANT);
+
+    let verified = verify(
+        &fixture,
+        &signed,
+        &expectation(),
+        fixture.binding,
+        None,
+        NOW,
+    )
+    .expect("verify grant");
+    assert_eq!(verified.device_id(), DEVICE);
+    assert_eq!(verified.identity_generation(), DEVICE_GEN);
+    assert_eq!(verified.attach_epoch(), ATTACH_EPOCH);
+    assert_eq!(verified.target_core_id(), CORE);
+    assert_eq!(verified.target_core_generation(), CORE_GEN);
+    assert_eq!(verified.session_id(), grant.session_id());
+    assert_eq!(
+        verified.attachment_facts().session_id,
+        verified.session_id().as_bytes()
+    );
+    assert_eq!(verified.attachment_facts().subject, verified.subject_hash());
+}
+
+#[test]
+fn attach_epoch_is_strictly_monotonic_and_replay_is_rejected() {
+    let fixture = fixture();
+    let signer = signer(&fixture);
+    let signed = signer
+        .sign(&grant(fixture.binding, ATTACH_EPOCH, 10_000), NOW)
+        .expect("sign");
+    let verified = verify(
+        &fixture,
+        &signed,
+        &expectation(),
+        fixture.binding,
+        None,
+        NOW,
+    )
+    .expect("first accept");
+    assert_eq!(
+        verify(
+            &fixture,
+            &signed,
+            &expectation(),
+            fixture.binding,
+            Some(verified.attach_epoch()),
+            NOW
+        ),
+        Err(Error::StaleAttachEpoch)
+    );
+    assert_eq!(
+        verify(
+            &fixture,
+            &signed,
+            &expectation(),
+            fixture.binding,
+            Some(verified.attach_epoch() - 1),
+            NOW
+        )
+        .map(|value| value.attach_epoch()),
+        Ok(ATTACH_EPOCH)
+    );
+}
+
+#[test]
+fn session_binding_device_access_target_and_nonce_mismatches_fail() {
+    let fixture = fixture();
+    let mut expected = expectation();
+
+    expected.device_id = DEVICE + 1;
+    assert_eq!(
+        verify(
+            &fixture,
+            &signer(&fixture)
+                .sign(&grant(fixture.binding, ATTACH_EPOCH, 10_000), NOW)
+                .unwrap(),
+            &expected,
+            fixture.binding,
+            None,
+            NOW
+        ),
+        Err(Error::DeviceMismatch)
+    );
+
+    expected = expectation();
+    expected.identity_generation += 1;
+    assert_eq!(
+        verify(
+            &fixture,
+            &signer(&fixture)
+                .sign(&grant(fixture.binding, ATTACH_EPOCH, 10_000), NOW)
+                .unwrap(),
+            &expected,
+            fixture.binding,
+            None,
+            NOW
+        ),
+        Err(Error::GenerationMismatch)
+    );
+
+    expected = expectation();
+    expected.access_epoch += 1;
+    assert_eq!(
+        verify(
+            &fixture,
+            &signer(&fixture)
+                .sign(&grant(fixture.binding, ATTACH_EPOCH, 10_000), NOW)
+                .unwrap(),
+            &expected,
+            fixture.binding,
+            None,
+            NOW
+        ),
+        Err(Error::AccessEpochMismatch)
+    );
+
+    expected = expectation();
+    expected.target_core_id += 1;
+    assert_eq!(
+        verify(
+            &fixture,
+            &signer(&fixture)
+                .sign(&grant(fixture.binding, ATTACH_EPOCH, 10_000), NOW)
+                .unwrap(),
+            &expected,
+            fixture.binding,
+            None,
+            NOW
+        ),
+        Err(Error::TargetCoreMismatch)
+    );
+
+    expected = expectation();
+    expected.target_core_generation += 1;
+    assert_eq!(
+        verify(
+            &fixture,
+            &signer(&fixture)
+                .sign(&grant(fixture.binding, ATTACH_EPOCH, 10_000), NOW)
+                .unwrap(),
+            &expected,
+            fixture.binding,
+            None,
+            NOW
+        ),
+        Err(Error::TargetGenerationMismatch)
+    );
+
+    expected = expectation();
+    expected.client_nonce[0] ^= 1;
+    assert_eq!(
+        verify(
+            &fixture,
+            &signer(&fixture)
+                .sign(&grant(fixture.binding, ATTACH_EPOCH, 10_000), NOW)
+                .unwrap(),
+            &expected,
+            fixture.binding,
+            None,
+            NOW
+        ),
+        Err(Error::NonceMismatch)
+    );
+
+    // A grant signed over another exporter binding cannot be replayed here.
+    let other_binding = ChannelBinding::for_test([0x99; 32]);
+    let other_signer = CoreAttachmentSigner::new(
+        fixture.core.clone(),
+        other_binding,
+        &fixture.core_ed.private_key_to_der().unwrap(),
+        &fixture.core_pq.private_key_to_der().unwrap(),
+    )
+    .unwrap();
+    let signed = other_signer
+        .sign(&grant(other_binding, ATTACH_EPOCH, 10_000), NOW)
+        .unwrap();
+    assert_eq!(
+        verify(
+            &fixture,
+            &signed,
+            &expectation(),
+            fixture.binding,
+            None,
+            NOW
+        ),
+        Err(Error::SessionMismatch)
+    );
+}
+
+#[test]
+fn validity_is_half_open_and_not_yet_valid_is_rejected() {
+    let fixture = fixture();
+    let signer = signer(&fixture);
+
+    let expired_grant = grant(fixture.binding, ATTACH_EPOCH, NOW);
+    let signed = signer
+        .sign(&expired_grant, NOW - 1)
+        .expect("sign before expiry");
+    assert_eq!(
+        verify(
+            &fixture,
+            &signed,
+            &expectation(),
+            fixture.binding,
+            None,
+            NOW
+        ),
+        Err(Error::Expired)
+    );
+
+    let future = AttachmentGrant::new(
+        fixture.binding,
+        NET,
+        [0x11; 16],
+        DEVICE,
+        DEVICE_GEN,
+        ACCESS_EPOCH,
+        ATTACH_EPOCH + 1,
+        CORE,
+        CORE_GEN,
+        [0x21; 32],
+        [0x22; 32],
+        NOW + 1,
+        10_000,
+    )
+    .expect("future grant");
+    assert_eq!(signer.sign(&future, NOW), Err(Error::NotYetValid));
+}
+
+#[test]
+fn wrong_signature_and_wrong_runtime_key_fail() {
+    let fixture = fixture();
+    let signer = signer(&fixture);
+    let signed = signer
+        .sign(&grant(fixture.binding, ATTACH_EPOCH, 10_000), NOW)
+        .unwrap();
+
+    let mut bad_ed = signed.ed25519_signature().to_vec();
+    bad_ed[0] ^= 1;
+    let tampered = SignedAttachmentGrant::from_parts(
+        signed.tbs().to_vec(),
+        bad_ed,
+        signed.mldsa65_signature().to_vec(),
+    );
+    assert_eq!(
+        verify(
+            &fixture,
+            &tampered,
+            &expectation(),
+            fixture.binding,
+            None,
+            NOW
+        ),
+        Err(Error::InvalidEdSignature)
+    );
+
+    let mut bad_pq = signed.mldsa65_signature().to_vec();
+    bad_pq[0] ^= 1;
+    let tampered = SignedAttachmentGrant::from_parts(
+        signed.tbs().to_vec(),
+        signed.ed25519_signature().to_vec(),
+        bad_pq,
+    );
+    assert_eq!(
+        verify(
+            &fixture,
+            &tampered,
+            &expectation(),
+            fixture.binding,
+            None,
+            NOW
+        ),
+        Err(Error::InvalidMlDsaSignature)
+    );
+
+    // The NetworkRoot key is not a runtime delegated Core key.
+    assert_eq!(
+        CoreAttachmentSigner::new(
+            fixture.core.clone(),
+            fixture.binding,
+            &fixture.root.ed.private_key_to_der().unwrap(),
+            &fixture.root.pq.private_key_to_der().unwrap(),
+        )
+        .err(),
+        Some(Error::KeyMismatch)
+    );
+}
+
+#[test]
+fn root_authorization_scope_and_hop_key_binding_are_enforced() {
+    let fixture = fixture();
+    let policy = policy(&fixture.root, &fixture.pin);
+    let hop = hop(&fixture.root, &fixture.pin, &policy, &fixture.core_pq);
+
+    let (raw, ed, pq) = authorization(&fixture.root, CORE + 1, &fixture.core_ed, &fixture.core_pq);
+    assert_eq!(
+        verify_core_operational(&raw, &ed, &pq, &fixture.pin, &hop, NOW).err(),
+        Some(Error::WrongScope)
+    );
+
+    let (other_ed, other_pq) = pair(31);
+    let (raw, ed, pq) = authorization(&fixture.root, CORE, &other_ed, &other_pq);
+    assert_eq!(
+        verify_core_operational(&raw, &ed, &pq, &fixture.pin, &hop, NOW).err(),
+        Some(Error::WrongHopKey)
+    );
+}
+
+#[test]
+fn malformed_grants_and_zero_fields_fail_closed() {
+    let binding = ChannelBinding::for_test([0x5a; 32]);
+    let mut bad = grant(binding, ATTACH_EPOCH, 10_000);
+    bad.device_id = 0;
+    assert_eq!(bad.encode_tbs().err(), Some(Error::ZeroDevice));
+
+    let mut bad = grant(binding, ATTACH_EPOCH, 10_000);
+    bad.client_nonce = bad.server_nonce;
+    assert_eq!(bad.encode_tbs().err(), Some(Error::InvalidNonces));
+
+    let mut bad = grant(binding, ATTACH_EPOCH, 10_000);
+    bad.target_core_id = 0;
+    assert_eq!(bad.encode_tbs().err(), Some(Error::InvalidTargetCore));
+
+    let mut bad = grant(binding, ATTACH_EPOCH, 10_000);
+    bad.not_before = 0;
+    assert_eq!(bad.encode_tbs().err(), Some(Error::InvalidValidity));
+
+    assert_eq!(
+        AttachmentGrant::decode_tbs(&[0u8; ATTACHMENT_TBS_LEN - 1]).err(),
+        Some(Error::InvalidGrant)
+    );
+
+    let mut wrong_type = grant(binding, ATTACH_EPOCH, 10_000)
+        .encode_tbs()
+        .expect("TBS");
+    wrong_type[1] = 3;
+    assert_eq!(
+        AttachmentGrant::decode_tbs(&wrong_type).err(),
+        Some(Error::InvalidGrant)
+    );
+}

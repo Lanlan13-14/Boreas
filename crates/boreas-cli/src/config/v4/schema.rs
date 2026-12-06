@@ -332,6 +332,7 @@ const EDGE_KEYS: &[&str] = &[
     "credential",
     "trust",
     "routing",
+    "hop",
 ];
 const CORE_KEYS: &[&str] = &[
     "version",
@@ -345,12 +346,14 @@ const CORE_KEYS: &[&str] = &[
     "routing",
     "enrollment",
     "limits",
+    "hop",
 ];
-const CREDENTIAL_KEYS: &[&str] = &["private"];
+const CREDENTIAL_KEYS: &[&str] = &["private", "certificate"];
 const TRUST_KEYS: &[&str] = &["network", "root-pin", "policy"];
 const NODE_KEYS: &[&str] = &[
     "role",
     "private",
+    "certificate",
     "root-grant",
     "revocation-grant",
     "enrollment-grant",
@@ -424,6 +427,9 @@ fn parse_edge_document(table: &Table) -> Result<Config, ConfigError> {
         return Err(fail(ErrorCode::RoleForbiddenSection, top("limits")));
     }
     reject_unknown(table, EDGE_KEYS, "")?;
+    if let Some(value) = table.get("hop") {
+        let _ = table_at(value, top("hop"))?;
+    }
 
     let instance = instance(table)?;
     let endpoint = endpoint_field(table, "endpoint", top("endpoint"))?;
@@ -472,6 +478,12 @@ fn parse_edge_document(table: &Table) -> Result<Config, ConfigError> {
         child("credential", "private"),
         PRIVATE_CREDENTIAL_MAX,
     )?;
+    let certificate = optional_public_blob(
+        credential,
+        "certificate",
+        child("credential", "certificate"),
+        TLS_CERTIFICATE_CHAIN_MAX,
+    )?;
     let trust = trust(table)?;
     let routing = routing(table)?;
 
@@ -484,6 +496,7 @@ fn parse_edge_document(table: &Table) -> Result<Config, ConfigError> {
             endpoint,
             address,
             credential: private,
+            certificate,
         }),
         wss_ping_interval,
         direct_ping_interval,
@@ -501,6 +514,9 @@ fn parse_core_document(table: &Table) -> Result<Config, ConfigError> {
         return Err(fail(ErrorCode::RoleForbiddenSection, top("credential")));
     }
     reject_unknown(table, CORE_KEYS, "")?;
+    if let Some(value) = table.get("hop") {
+        let _ = table_at(value, top("hop"))?;
+    }
 
     let instance = instance(table)?;
     // A Core can dial either transport, so both local policies are always
@@ -531,6 +547,12 @@ fn parse_core_document(table: &Table) -> Result<Config, ConfigError> {
         "private",
         child("node", "private"),
         PRIVATE_CREDENTIAL_MAX,
+    )?;
+    let certificate = optional_public_blob(
+        node,
+        "certificate",
+        child("node", "certificate"),
+        TLS_CERTIFICATE_CHAIN_MAX,
     )?;
     let root_grant = grant_field(node, "root-grant", child("node", "root-grant"))?;
     let revocation_grant =
@@ -568,6 +590,7 @@ fn parse_core_document(table: &Table) -> Result<Config, ConfigError> {
         routing,
         body: Body::Core(Core {
             private,
+            certificate,
             root_grant,
             revocation_grant,
             enrollment_grant,
@@ -1139,6 +1162,23 @@ fn public_blob_field(
 ) -> Result<PublicBlob, ConfigError> {
     let raw = string_at(require(table, key, path)?, path)?;
     public_blob_value(raw, path, max, single_line)
+}
+
+fn optional_public_blob(
+    table: &Table,
+    key: &str,
+    path: FieldPath,
+    max: usize,
+) -> Result<Option<PublicBlob>, ConfigError> {
+    match table.get(key) {
+        None => Ok(None),
+        Some(value) => Ok(Some(public_blob_value(
+            string_at(value, path)?,
+            path,
+            max,
+            false,
+        )?)),
+    }
 }
 
 fn public_blob_value(
