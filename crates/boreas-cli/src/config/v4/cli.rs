@@ -14,8 +14,9 @@ const USAGE: &str = "boreas config check <path>\n\
                      boreas config show <path> --redacted\n\
                      boreas config digest <path>\n\
                      boreas config legacy-review <v1-v3-file> [--identity <local.signed>]\n\
-                     boreas config legacy-candidate <v1-v3-file> --identity <local.signed> --template <v4-file> --confirm REVIEW-ONLY\n\n\
-                     Offline v4 configuration tools; no signature verification or node startup.\n\
+                     boreas config legacy-candidate <v1-v3-file> --identity <local.signed> --template <v4-file> --confirm REVIEW-ONLY\n\
+                     boreas config legacy-verify <candidate.toml> --identity <local.signed>\n\n\
+                     Offline tools; check/show/digest do not verify signatures or start a node.\n\
                      Check and digest can include a local-sensitive fingerprint: do not publish it.";
 
 #[derive(Clone, Copy)]
@@ -28,7 +29,7 @@ enum Command {
 pub(crate) fn run(args: &[String]) -> (u8, String, String) {
     if args
         .first()
-        .is_some_and(|action| matches!(action.as_str(), "legacy-review" | "legacy-candidate"))
+        .is_some_and(|action| matches!(action.as_str(), "legacy-review" | "legacy-candidate" | "legacy-verify"))
     {
         return super::migration::run(args);
     }

@@ -55,10 +55,18 @@ boreas config legacy-candidate /secure/old.toml \
 `${XDG_CONFIG_HOME:-$HOME/.config}/boreas/candidates/` 下全新 `0600` 文件，JSON 只返回
 生成的 basename，不输出模板、密钥或授权内容。选定的配置根须绝对路径、存在、为有效用户
 所有且目录链安全；保存使用独占创建与 fsync，不覆盖任何文件。候选本身包含模板的秘密，
-应按密钥保护；不要公开或上传。目录视图模板、超过旧候选存储上限 64 KiB 的输出均拒绝。
+应按密钥保护；不要公开或上传。目录视图模板以及超过 v4 单文件上限 256 KiB 的输出均拒绝。
 为防止契约示例中的占位签名混入，模板任何位置（包括注释）含 `<` 或 `>` 都会保守拒绝；
 移除无关注释后重试。这不构成签名真实性证明。
 保存只是生成文件，不安装、不启动、不重载；人工误运行候选仍可能启动，文件头不是执行锁。
+
+签发方完成 v4 材料签发后，可在 Linux/OpenSSL 构建上执行：
+
+```sh
+boreas config legacy-verify /secure/signed-candidate.toml --identity /secure/local.signed
+```
+
+此命令校验 v4 当前网络策略、根授权、初始接入、静态分配及本地证书私钥等已有校验器能验证的部分，输出本机敏感的规范配置摘要；不检查旧身份签名或旧私钥归属，不替代对端握手、撤销对账或业务验收。签发后应重新比对人工审核的候选与摘要；它不签名、不激活。无 OpenSSL 后端时明确返回不可验证。
 
 生成前会检查旧配置声明的 state-dir 与当前 v4 派生路径
 `/var/lib/boreas/v4/<network>/<core|edge>/<instance>` 在路径语法上不相交；若相交则返回

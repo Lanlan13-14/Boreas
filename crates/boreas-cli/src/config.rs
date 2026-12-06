@@ -1117,7 +1117,30 @@ fn save_candidate_bytes(bytes: &str) -> Result<String, ConfigError> {
 }
 
 #[cfg(target_os = "linux")]
+fn save_v4_candidate_bytes(bytes: &str) -> Result<String, ConfigError> {
+    let root = if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        let path = PathBuf::from(xdg);
+        if !path.is_absolute() {
+            return Err(ConfigError::CandidateHomeUnavailable);
+        }
+        path
+    } else {
+        let home = PathBuf::from(std::env::var_os("HOME").ok_or(ConfigError::CandidateHomeUnavailable)?);
+        if !home.is_absolute() {
+            return Err(ConfigError::CandidateHomeUnavailable);
+        }
+        home.join(".config")
+    };
+    save_candidate_at_root_bounded(bytes, &root, v4::merge::MAX_SINGLE_FILE_BYTES)
+}
+
+#[cfg(target_os = "linux")]
 fn save_candidate_at_root(bytes: &str, root: &Path) -> Result<String, ConfigError> {
+    save_candidate_at_root_bounded(bytes, root, MAX_CONFIG_BYTES)
+}
+
+#[cfg(target_os = "linux")]
+fn save_candidate_at_root_bounded(bytes: &str, root: &Path, max_bytes: usize) -> Result<String, ConfigError> {
     if !root.is_absolute() {
         return Err(ConfigError::CandidateHomeUnavailable);
     }
@@ -1130,7 +1153,7 @@ fn save_candidate_at_root(bytes: &str, root: &Path) -> Result<String, ConfigErro
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    if bytes.len() > MAX_CONFIG_BYTES {
+    if bytes.len() > max_bytes {
         return Err(ConfigError::TooLarge);
     }
     let uid = unsafe { libc::geteuid() };
@@ -1271,6 +1294,11 @@ fn save_candidate_at_root(bytes: &str, root: &Path) -> Result<String, ConfigErro
 
 #[cfg(not(target_os = "linux"))]
 fn save_candidate_bytes(_bytes: &str) -> Result<String, ConfigError> {
+    Err(ConfigError::CandidateSaveUnsupported)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn save_v4_candidate_bytes(_bytes: &str) -> Result<String, ConfigError> {
     Err(ConfigError::CandidateSaveUnsupported)
 }
 

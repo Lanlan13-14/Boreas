@@ -8,7 +8,7 @@ mod linux_net;
 mod load;
 #[cfg(feature = "openssl-inner-tls")]
 mod material;
-mod merge;
+pub(super) mod merge;
 mod migration;
 mod model;
 mod plan;
