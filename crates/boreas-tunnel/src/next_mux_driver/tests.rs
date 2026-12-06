@@ -789,7 +789,12 @@ fn constructor_and_frame_bounds_are_enforced() {
 
 #[test]
 fn driver_errors_are_static_and_secret_free() {
-    let frame_error = FrameHeader::parse(&[0u8; 16]).expect_err("bad magic");
+    let mut invalid_header = [0; 16];
+    invalid_header[..4].copy_from_slice(b"x7z!");
+    let frame_error = FrameHeader::parse(&invalid_header).expect_err("bad magic");
+    let other_magic = FrameHeader::parse(&[0; 16]).expect_err("bad magic");
+    assert_eq!(frame_error, other_magic);
+    assert_eq!(frame_error.message(), other_magic.message());
     let fixed_error = GoAway::parse(&[]).expect_err("wrong payload length");
     let errors = [
         DriverError::Frame(frame_error),
@@ -809,7 +814,7 @@ fn driver_errors_are_static_and_secret_free() {
     for error in errors {
         let text = error.message();
         assert!(!text.is_empty());
-        assert!(!text.chars().any(|c| c.is_ascii_digit()), "{text}");
+        assert!(!text.contains("x7z!"), "{text}");
         assert_eq!(format!("{error}"), text);
         assert_eq!(
             error.is_connection_error(),

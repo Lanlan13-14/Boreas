@@ -25,6 +25,12 @@ pub mod next_enroll;
 pub mod next_lease;
 pub mod next_revoke_index;
 pub mod next_static;
+/// Versioned v4 Core hop key-binding statement verification. It consumes an
+/// independently provisioned NetworkRoot pin, a verified network policy, and a
+/// backend-verified peer SPKI; it does not perform TLS chain verification or
+/// sign statements.
+#[cfg(feature = "openssl-backend")]
+pub mod next_core_trust;
 #[cfg(feature = "openssl-backend")]
 pub mod node_directory;
 #[cfg(all(feature = "openssl-backend", target_os = "linux"))]
