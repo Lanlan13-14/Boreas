@@ -294,6 +294,17 @@ impl SessionIo {
         Ok(())
     }
 
+    /// Advance queued output without consuming an inbound application frame.
+    pub(crate) fn flush_queued(&mut self) -> Result<bool, SessionIoError> {
+        self.ensure_live()?;
+        let result = self.drive_output(Instant::now());
+        if result.is_err() {
+            self.failed = true;
+        }
+        result?;
+        Ok(self.output.is_none())
+    }
+
     fn drive_output(&mut self, now: Instant) -> Result<(), SessionIoError> {
         let Some(outbound) = &self.output else {
             return Ok(());

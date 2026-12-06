@@ -50,7 +50,7 @@
 //!
 //! # Reusable API
 //!
-//! `pub(super)` helpers so the session/HELLO slice can drive the same verified
+//! `pub(crate)` helpers so the session/HELLO slice can drive the same verified
 //! transport without duplicating trust material:
 //!
 //! * [`material`] / [`Material::edge_client`] / [`Material::core_acceptor`];
@@ -129,7 +129,7 @@ use crate::ws_endpoint::{SystemWsEndpointResolver, WsEndpoint};
 /// time bases are deliberately independent.
 const NET_ID: [u8; 16] = [0x4e; 16];
 const WINDOW_START_US: u64 = 900_000;
-pub(super) const NOW_US: u64 = 1_000_000;
+pub(crate) const NOW_US: u64 = 1_000_000;
 const WINDOW_END_US: u64 = 1_100_000;
 
 const CORE_ID: u8 = 4;
@@ -542,7 +542,7 @@ impl LeafMaterial {
 // Complete fixture material.
 // ---------------------------------------------------------------------------
 
-pub(super) struct Material {
+pub(crate) struct Material {
     keys: RootKeys,
     anchor: AuthorizedTrustAnchor,
     policy: boreas_pki::VerifiedNetworkContext,
@@ -558,7 +558,7 @@ pub(super) struct Material {
     static_assignment: VerifiedStaticAssignment,
 }
 
-pub(super) fn material() -> Material {
+pub(crate) fn material() -> Material {
     let keys = RootKeys::generate(7);
     let pin = keys.pin();
     let policy = verified_policy(&keys, &pin);
@@ -631,19 +631,19 @@ impl Material {
         ExpectedNamedEdgeHop::new(EDGE_DEVICE_ID, EDGE_GENERATION).expect("expected Edge")
     }
 
-    pub(super) fn verified_initial_access(&self) -> VerifiedInitialAccess {
+    pub(crate) fn verified_initial_access(&self) -> VerifiedInitialAccess {
         self.initial_access.clone()
     }
 
-    pub(super) fn verified_static_assignment(&self) -> VerifiedStaticAssignment {
+    pub(crate) fn verified_static_assignment(&self) -> VerifiedStaticAssignment {
         self.static_assignment.clone()
     }
 
-    pub(super) fn verified_core_operational(&self) -> VerifiedCoreOperational {
+    pub(crate) fn verified_core_operational(&self) -> VerifiedCoreOperational {
         self.core_operational.clone()
     }
 
-    pub(super) fn attachment_signer(&self, binding: ChannelBinding) -> CoreAttachmentSigner {
+    pub(crate) fn attachment_signer(&self, binding: ChannelBinding) -> CoreAttachmentSigner {
         CoreAttachmentSigner::new(
             self.core_operational.clone(),
             binding,
@@ -659,7 +659,7 @@ impl Material {
         .expect("attachment signer")
     }
 
-    pub(super) fn static_permit_signer(&self) -> CoreStaticPermitSigner {
+    pub(crate) fn static_permit_signer(&self) -> CoreStaticPermitSigner {
         CoreStaticPermitSigner::new(
             self.core_operational.clone(),
             &self
@@ -712,7 +712,7 @@ impl Material {
         EdgeHopEvidence::new(&raw, &ed_sig, &pq_sig).expect("named Edge evidence")
     }
 
-    pub(super) fn edge_client(&self) -> NamedEdgeClient {
+    pub(crate) fn edge_client(&self) -> NamedEdgeClient {
         NamedEdgeClient::new(
             &self.edge.certificate_pem,
             &self.edge.private_key_pem,
@@ -724,7 +724,7 @@ impl Material {
         .expect("named Edge client")
     }
 
-    pub(super) fn core_acceptor(&self) -> NamedCoreAcceptor {
+    pub(crate) fn core_acceptor(&self) -> NamedCoreAcceptor {
         self.core_acceptor_with(
             self.expected_edge(),
             self.edge_evidence(EDGE_DEVICE_ID, &self.edge.spki_der, EDGE_SIGNING_DOMAIN),
@@ -756,7 +756,7 @@ impl Material {
 /// Dial and accept one real Direct loopback connection, then run both named
 /// authorization paths concurrently. The TCP connect completes before
 /// `accept()`, so neither side can hang waiting for the other to appear.
-pub(super) fn pair(
+pub(crate) fn pair(
     client: &NamedEdgeClient,
     acceptor: &NamedCoreAcceptor,
 ) -> (
@@ -861,7 +861,7 @@ fn bounded_accept(listener: &TcpListener) -> std::net::TcpStream {
 
 /// Dial and accept one real WSS connection (outer TLS 1.3 + HTTP upgrade over
 /// loopback), then run both named authorization paths concurrently.
-pub(super) fn wss_pair(
+pub(crate) fn wss_pair(
     client: &NamedEdgeClient,
     acceptor: &NamedCoreAcceptor,
 ) -> (

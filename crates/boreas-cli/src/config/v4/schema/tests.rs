@@ -455,7 +455,7 @@ fn hop_is_an_optional_string_integer_table() {
     assert_eq!(error.code, ErrorCode::TypeMismatch);
     assert_eq!(error.path.to_string(), "hop");
 
-    let not_table = EDGE.replace("[trust]", "hop = \"not-a-table\"\n[trust]");
+    let not_table = EDGE.replacen("[credential]", "hop = \"not-a-table\"\n[credential]", 1);
     let error = rejected(&not_table);
     assert_eq!(error.code, ErrorCode::TypeMismatch);
     assert_eq!(error.path.to_string(), "hop");

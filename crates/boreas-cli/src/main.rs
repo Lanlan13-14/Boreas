@@ -392,7 +392,7 @@ fn run_with_columns(
         // The only runtime command shape is one configuration path. The path
         // grammar is checked before any filesystem access, so an unknown bare
         // word remains an unknown subcommand and is never stat'ed here.
-        Some(_) if config::v4::run::path_argument(&args).is_some() => config::v4::run::start(&args),
+        Some(_) if config::v4::run::path_argument(args).is_some() => config::v4::run::start(args),
         Some(command) => (
             2,
             String::new(),

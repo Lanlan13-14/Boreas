@@ -1,7 +1,7 @@
-//! Unit tests for the native v4 startup grammar, gates and secure state root.
-//!
-//! These never open a real network socket and never need a root-owned
-//! production path. Process-level namespace/TUN fixtures remain in CI.
+// Unit tests for the native v4 startup grammar, gates and secure state root.
+//
+// These never open a real network socket and never need a root-owned
+// production path. Process-level namespace/TUN fixtures remain in CI.
 
 use std::{
     fs,

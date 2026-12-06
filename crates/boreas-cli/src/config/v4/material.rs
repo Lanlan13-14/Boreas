@@ -394,6 +394,16 @@ impl Material {
         }
         let static_assignment = StaticAssignmentBytes::parse_optional(hop)?;
 
+        type ParsedBindings = (
+            LocalIdentity,
+            Option<OperationalGrantBytes>,
+            Option<CoreOperationalBytes>,
+            Option<RevocationGrantBytes>,
+            Option<NamedEdgeHopStatement>,
+            Option<EdgeHopBytes>,
+            Option<[u8; 4]>,
+            Option<StaticAssignmentBytes>,
+        );
         let (
             local,
             operational,
@@ -403,16 +413,7 @@ impl Material {
             edge_hop,
             static_address,
             static_assignment,
-        ): (
-            LocalIdentity,
-            Option<OperationalGrantBytes>,
-            Option<CoreOperationalBytes>,
-            Option<RevocationGrantBytes>,
-            Option<NamedEdgeHopStatement>,
-            Option<EdgeHopBytes>,
-            Option<[u8; 4]>,
-            Option<StaticAssignmentBytes>,
-        ) = match (&config.body, role) {
+        ): ParsedBindings = match (&config.body, role) {
             (Body::Edge(edge), Role::Edge) => {
                 let static_address = edge.address.map(|address| address.octets());
                 match (static_address, static_assignment.as_ref()) {
@@ -526,7 +527,7 @@ impl Material {
         let static_assignment = self.verify_static(&policy, now_us)?;
 
         match self.role {
-            Role::Edge => Ok(ProvisionedMaterial::Edge(ProvisionedEdge {
+            Role::Edge => Ok(ProvisionedMaterial::Edge(Box::new(ProvisionedEdge {
                 anchor,
                 policy,
                 local: self.local.clone(),
@@ -539,7 +540,7 @@ impl Material {
                     .ok_or(MaterialError::OperationalGrant)?,
                 access,
                 static_assignment,
-            })),
+            }))),
             Role::Core => {
                 let core_spki = core_leaf_spki(&self.local.certificate_pem)?;
                 let core_hop = verify_core_hop_key_binding(&CoreHopVerification {
@@ -600,7 +601,7 @@ impl Material {
                 let expected_edge = self.expected_edge;
                 let static_assignment =
                     static_assignment.ok_or(MaterialError::StaticAssignmentMissing)?;
-                Ok(ProvisionedMaterial::Core(ProvisionedCore {
+                Ok(ProvisionedMaterial::Core(Box::new(ProvisionedCore {
                     anchor,
                     policy,
                     local: self.local.clone(),
@@ -616,7 +617,7 @@ impl Material {
                     revocation: ProvisionedRevocationAuthority {
                         scope: verified_revocation,
                     },
-                }))
+                })))
             }
         }
     }
@@ -684,8 +685,8 @@ impl fmt::Debug for Material {
 /// Role-scoped, cryptographically provisioned material.
 #[derive(Debug)]
 pub enum ProvisionedMaterial {
-    Edge(ProvisionedEdge),
-    Core(ProvisionedCore),
+    Edge(Box<ProvisionedEdge>),
+    Core(Box<ProvisionedCore>),
 }
 
 impl ProvisionedMaterial {
@@ -1321,7 +1322,7 @@ fn parse_pem(value: &str, max: usize, kind: PemKind) -> Result<Vec<u8>, Material
 /// Strict canonical standard Base64 with `=` padding and no whitespace.
 fn decode_base64(value: &str, max_decoded: usize) -> Result<Vec<u8>, MaterialError> {
     let bytes = value.as_bytes();
-    if bytes.is_empty() || bytes.len() % 4 != 0 {
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
         return Err(MaterialError::InvalidBase64);
     }
     if bytes.len() / 4 * 3 > max_decoded.saturating_add(2) {
@@ -1329,7 +1330,7 @@ fn decode_base64(value: &str, max_decoded: usize) -> Result<Vec<u8>, MaterialErr
     }
     let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
     let chunks = bytes.len() / 4;
-    for (index, chunk) in bytes.chunks_exact(4).enumerate() {
+    for (index, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
         let last = index + 1 == chunks;
         let a = base64_value(chunk[0]).ok_or(MaterialError::InvalidBase64)?;
         let b = base64_value(chunk[1]).ok_or(MaterialError::InvalidBase64)?;
@@ -1396,7 +1397,7 @@ fn decode_hex_array<const N: usize>(value: &str) -> Result<[u8; N], MaterialErro
     }
     let bytes = value.as_bytes();
     let mut out = [0u8; N];
-    for (index, pair) in bytes.chunks_exact(2).enumerate() {
+    for (index, pair) in bytes.as_chunks::<2>().0.iter().enumerate() {
         let high = hex_value(pair[0])?;
         let low = hex_value(pair[1])?;
         out[index] = (high << 4) | low;

@@ -980,7 +980,7 @@ impl AttachServer {
             id,
             header,
             body,
-            attached,
+            attached: Box::new(attached),
         })
     }
 
@@ -1192,7 +1192,7 @@ pub enum AttachServerOutcome {
         id: StreamId,
         header: FrameHeader,
         body: Vec<u8>,
-        attached: CoreAttached,
+        attached: Box<CoreAttached>,
     },
     Fin {
         id: StreamId,
@@ -1218,7 +1218,16 @@ impl EdgeAttachSession {
     /// Poll one frame. `Attached` is emitted only after durable ingest and
     /// admission installation. After that, frames are returned unchanged.
     pub fn poll(&mut self, now_us: u64, now: MonoTime) -> Result<EdgeAttachEvent, AttachError> {
-        let Some(frame) = self.io.poll_frame().map_err(|_| AttachError::Io)? else {
+        let frame = self.io.poll_frame().map_err(|_| AttachError::Io)?;
+        // STREAM_OPEN must be flushed before STREAM_DATA. A busy writer is
+        // retried on later turns without duplicating either frame.
+        if !self.client.sent {
+            let (header, body) = self.client.request_frame()?;
+            if self.io.queue_frame(header, &body).map_err(|_| AttachError::Io)? {
+                self.client.mark_sent();
+            }
+        }
+        let Some(frame) = frame else {
             return Ok(EdgeAttachEvent::Idle);
         };
         if self.attached.is_some() {
@@ -1232,7 +1241,7 @@ impl EdgeAttachSession {
             now_us,
         )?;
         self.attached = Some(attached.clone());
-        Ok(EdgeAttachEvent::Attached(attached))
+        Ok(EdgeAttachEvent::Attached(Box::new(attached)))
     }
 
     pub fn next_wake(&self, now: Instant) -> Option<Instant> {
@@ -1263,7 +1272,7 @@ impl EdgeAttachSession {
 #[non_exhaustive]
 pub enum EdgeAttachEvent {
     Idle,
-    Attached(EdgeAttached),
+    Attached(Box<EdgeAttached>),
     Frame(Frame),
 }
 
@@ -1272,13 +1281,22 @@ pub struct CoreAttachSession {
     io: SessionIo,
     server: AttachServer,
     pending: Option<(FrameHeader, Vec<u8>, CoreAttached)>,
+    flushing: Option<CoreAttached>,
     committed: Option<CoreAttached>,
 }
 
 impl CoreAttachSession {
     /// Poll one frame. The response is queued only after the durable commit;
-    /// `Committed` is emitted after that response is accepted by the writer.
+    /// `Committed` is emitted only after the response has been flushed.
     pub fn poll(&mut self, now_us: u64) -> Result<CoreAttachEvent, AttachError> {
+        if self.flushing.is_some() {
+            if !self.io.flush_queued().map_err(|_| AttachError::Io)? {
+                return Ok(CoreAttachEvent::Idle);
+            }
+            let attached = self.flushing.take().ok_or(AttachError::WrongState)?;
+            self.committed = Some(attached.clone());
+            return Ok(CoreAttachEvent::Committed(Box::new(attached)));
+        }
         if let Some((header, body, attached)) = self.pending.take() {
             match self
                 .io
@@ -1286,11 +1304,12 @@ impl CoreAttachSession {
                 .map_err(|_| AttachError::Io)?
             {
                 true => {
-                    self.committed = Some(attached.clone());
-                    return Ok(CoreAttachEvent::Committed(attached));
+                    self.flushing = Some(attached);
+                    return self.poll(now_us);
                 }
                 false => {
                     self.pending = Some((header, body, attached));
+                    self.io.flush_queued().map_err(|_| AttachError::Io)?;
                     return Ok(CoreAttachEvent::Idle);
                 }
             }
@@ -1309,7 +1328,7 @@ impl CoreAttachSession {
                 attached,
                 ..
             } => {
-                self.pending = Some((header, body, attached));
+                self.pending = Some((header, body, *attached));
                 self.poll(now_us)
             }
             AttachServerOutcome::Fin { id, outcome } => Ok(CoreAttachEvent::Fin { id, outcome }),
@@ -1334,7 +1353,7 @@ impl CoreAttachSession {
 pub enum CoreAttachEvent {
     Idle,
     OpenAccepted { id: StreamId },
-    Committed(CoreAttached),
+    Committed(Box<CoreAttached>),
     Frame(Frame),
     Fin { id: StreamId, outcome: FinOutcome },
     Reset { id: StreamId, outcome: ResetOutcome },
@@ -1372,12 +1391,11 @@ pub fn attach_edge(
         now,
     )?;
     let mut io = SessionIo::new(exchange, keepalive).map_err(|_| AttachError::Io)?;
-    let (header, body) = client.request_frame()?;
-    if !io.queue_frame(header, &body).map_err(|_| AttachError::Io)? {
+    let open = client.signed_open();
+    let header = open.header(client.stream_id().raw()).map_err(|_| AttachError::InvalidRequest)?;
+    if !io.queue_frame(header, &open.encode()).map_err(|_| AttachError::Io)? {
         return Err(AttachError::Busy);
     }
-    let mut client = client;
-    client.mark_sent();
     Ok(EdgeAttachSession {
         io,
         dispatch,
@@ -1417,6 +1435,7 @@ pub fn attach_core(
         io,
         server,
         pending: None,
+        flushing: None,
         committed: None,
     })
 }

@@ -1336,14 +1336,15 @@ mod tests {
         let accept = thread::spawn(move || listener.accept().expect("accept"));
         let tcp = TcpStream::connect(address).expect("connect");
         configure(&tcp, Some(Duration::from_millis(250))).expect("configure");
-        assert_eq!(
+        // Kernel timer ticks may round socket timeouts upward (e.g. 250ms
+        // becomes 252ms). Still reject an unset or substantially wrong value.
+        for timeout in [
             tcp.read_timeout().expect("read timeout"),
-            Some(Duration::from_millis(250))
-        );
-        assert_eq!(
             tcp.write_timeout().expect("write timeout"),
-            Some(Duration::from_millis(250))
-        );
+        ] {
+            let timeout = timeout.expect("timeout installed");
+            assert!((Duration::from_millis(250)..=Duration::from_millis(270)).contains(&timeout));
+        }
         configure(&tcp, None).expect("clear");
         assert_eq!(tcp.read_timeout().expect("read timeout"), None);
         assert_eq!(tcp.write_timeout().expect("write timeout"), None);

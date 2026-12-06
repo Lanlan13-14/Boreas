@@ -323,7 +323,7 @@ fn emit_hop(config: &Config, sink: &mut impl Sink) {
     section(sink, "[hop]");
     for key in HOP_KEY_ORDER {
         if let Some(value) = hop.get(*key) {
-            write_hop_entry(sink, *key, value);
+            write_hop_entry(sink, key, value);
         }
     }
     let mut unknown: Vec<(&String, &Value)> = hop
