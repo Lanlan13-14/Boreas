@@ -399,7 +399,7 @@ impl<S: DurableStore, A: LiveAuthority> Allocator<S, A> {
                     let outcome = self.transact(i, |m| m.commit(request, now))?;
                     return Ok((live.binding, outcome));
                 }
-                if live.binding.lease_id() == lease_id {
+                if live.binding.lease_id() == lease_id || live.request == nonce {
                     return Err(Error::Duplicate);
                 }
             }

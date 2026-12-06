@@ -318,6 +318,28 @@ fn real_access_and_attachment_are_required_on_both_branches() {
 }
 
 #[test]
+fn another_session_cannot_reuse_a_live_allocation_nonce() {
+    let (access, attachment) =
+        crate::next_attach::tests::address_test_tokens(AccessCapabilities::EDGE_ALLOWED);
+    let mut allocator = signed_allocator();
+    let nonce = RequestNonce::from_bytes([11; 16]);
+    let other = LeaseBinding::new(
+        LeaseId::from_bytes([12; 16]),
+        SessionId::from_bytes([13; 16]),
+        addr(1),
+        allocator.pool.context.core(),
+        allocator.pool.context.epoch(),
+        LeaseEpoch::new(1).unwrap(),
+    );
+    allocator.rows[0].commit(AllocationRequest::new(other, nonce), time(1501)).unwrap();
+    assert_eq!(
+        allocator.allocate(&access, &attachment, nonce, LeaseId::from_bytes([14; 16]), time(1502)),
+        Err(Error::Duplicate)
+    );
+    assert_eq!(allocator.state(addr(2)).unwrap(), LeaseState::Free);
+}
+
+#[test]
 fn authenticated_allocate_retry_ack_renew_revoke_and_recovery() {
     use crate::next_lease::AckCorrelation;
     let (access, attachment) =
