@@ -12,6 +12,7 @@
 - `docs/protocol/boreas-next-session.md` §2–§5、§12（以下称“会话契约”）；
 - `docs/protocol/boreas-next-lifecycle.zh-CN.md` §2、§5、§8（以下称“生命周期契约”）；
 - `crates/boreas-crypto/src/backend.rs`、`crates/boreas-crypto/tests/openssl_mtls_handshake.rs`；
+- 本次新增的 test-only `crates/boreas-crypto/src/backend/next_channel.rs`（仅 exporter seam）；
 - `crates/boreas-tunnel/src/tls.rs`、`crates/boreas-tunnel/src/openssl_inner_tls.rs`；
 - 基线 PKI/证书代码、v4 配置模型、`Cargo.toml`/`Cargo.lock` 与 `rust-tls` 构建选项。
 
@@ -44,10 +45,13 @@
    - 当前客户端配置没有目标 Core 字段；`HELLO.target_core` 只在服务端校验“是不是我”，
      不能证明“是不是客户端想要的那个 Core”。
 4. **BID-2 只能由真正的跨端 exporter（或等价的已评审 transcript）关闭。**
-   现有 `PqWgStream` 不保存/不暴露握手 transcript；`backend.rs` 没有任何 exporter 调用。
+   现有 `PqWgStream` 不保存/不暴露握手 transcript；审查时 `backend.rs` 没有任何 exporter 调用。
    不能用 hash、nonce、`transport_id` 或“双方各自本地 secret”代替。TLS exporter 是标准
-   RFC 8446 接口，但 `openssl 0.10.82` 是否提供安全封装 **TO VERIFY**；若只能走
-   `openssl-sys` FFI，需要单独的安全评审。
+   RFC 8446 接口；2026-12-06 lead 已查证 docs.rs 的
+   [`SslRef::export_keying_material`](https://docs.rs/openssl/0.10.82/openssl/ssl/struct.SslRef.html#method.export_keying_material)
+   存在安全封装 `(out: &mut [u8], label: &str, context: Option<&[u8]>) -> Result<(), ErrorStack>`。
+   这解决了“API 是否存在”的未知，不等于本仓库已编译/已跑通；本次只新增 test-only
+   `backend/next_channel.rs`，BID-2 仍保持 open，直到真实测试与运行时接入。
 5. **建议分两步：先做不开放 runtime 的 seam 与样机，再决定是否让 class C 也改用 TLS。**
    若目标是真正的“一种内层通道”，class C 也必须迁移；这会改变 v4 首字节、v3/v4 判别、
    P12/N1 负例与性能基线，不能悄悄做。若只让 A/B 用 TLS，则仍是两种内层通道，必须显式选择、
@@ -89,12 +93,13 @@
 | 全链每张证书必须是 ML-DSA-65 SPKI + ML-DSA-65 签名 OID；链总长 ≤ 4 | `backend.rs:598-642` |
 | 握手完成后才创建 `EstablishedStream`；`verify_result==OK` 才返回 | `backend.rs:783-821` |
 | 协商事实由 `validate_negotiated` 再检查；`resumed` 用 `SSL_session_reused` 读，`zero_rtt` 固定 false | `backend.rs:823-868` |
-| **没有 exporter**：全仓库 `export_keying_material`/exporter/`SSL_export` 搜索无实现；只有文档提到“需要 exporter” | `docs/protocol/boreas-next-session.md:270,738,897`；`docs/engineering/boreas-next-implementation.zh-CN.md:31` |
+| **审查时没有 exporter**：全仓库 `export_keying_material`/exporter/`SSL_export` 搜索无实现；只有文档提到“需要 exporter”。本次新增的 `backend/next_channel.rs` 只是 test-only seam | `docs/protocol/boreas-next-session.md:270,738,897`；`docs/engineering/boreas-next-implementation.zh-CN.md:31`；`crates/boreas-crypto/src/backend/next_channel.rs` |
 | **没有“服务器认证、客户端无证书”模式**：客户端构造要求本地证书+私钥；服务端验证模式固定要求客户端证书 | `backend.rs:64-71,128-176,565-570` |
 
-**关键判断**：这个 backend 是“严格 mTLS 握手引擎”，不是“BID-1 通道”。它没有 Root 授权
-映射，没有目标 Core 绑定，没有匿名/enrollment 主体，没有 exporter，也没有接入
-`InnerTlsConnector/Acceptor`。它可以被复用，但不能被当成已完成。
+**关键判断**：这个 backend 是“严格 mTLS 握手引擎”，不是“BID-1 通道”。审查时它没有
+Root 授权映射，没有目标 Core 绑定，没有匿名/enrollment 主体，没有 exporter，也没有接入
+`InnerTlsConnector/Acceptor`；本次只新增了 test-only exporter seam，不改变这个判断。
+它可以被复用，但不能被当成已完成。
 
 **既有 backend 的三项“已知但未在本机读 API”**（不是 BID-1 新引入，仍须在评审记录中保留）：
 
@@ -102,8 +107,10 @@
    一个组，握手成功即只能是该组”的约束论证（`backend.rs:516-520`），不是 wire 读数。
 2. `set_sigalgs_list("mldsa65")` 只约束 `CertificateVerify`，不设置
    `signature_algorithms_cert`；当前实现对验证链逐张检查 SPKI/签名 OID 来补（`backend.rs:611-642`）。
-3. `SSL_session_reused` 通过 `openssl-sys` FFI 读取（`backend.rs:854-868`）；同理，exporter
-   若没有安全封装也只能走同一种 FFI 模式。以上三项的第三方接口/行为均 **TO VERIFY**，
+3. `SSL_session_reused` 通过 `openssl-sys` FFI 读取（`backend.rs:854-868`）。exporter 不在
+   这个 FFI 类别：2026-12-06 docs.rs 查证 0.10.82 有安全
+   [`SslRef::export_keying_material`](https://docs.rs/openssl/0.10.82/openssl/ssl/struct.SslRef.html#method.export_keying_material)；
+   本次 `backend/next_channel.rs` 使用该安全方法。前两项的第三方接口/行为仍 **TO VERIFY**，
    不能因为“测试里有断言”就当成 wire 级独立证据。
 
 ### 1.3 测试/PoC 证据：有真实握手，但没有覆盖 BID-1 的关键负例
@@ -198,7 +205,7 @@ TLS，至少需要“共享本地 TLS 身份”或允许 `direct` listener 带�
 | G1 | 服务端固定 `PEER` + `FAIL_IF_NO_PEER_CERT` | 匿名/无证书 enrollment 客户端无法完成握手 | `backend.rs:565-570` |
 | G2 | 客户端构造要求本地证书+私钥+信任锚 | 无长期凭据客户端不能只做“服务器认证” | `backend.rs:64-71,128-176,644-713` |
 | G3 | 信任锚是调用方给的任意 PEM；没有 root 绑定；服务端只 `set_certificate` 叶证书，未加 IA 中间证书 | 只给 root pin 的客户端无法验证；给的 IA 证书也未被检查是否 root 授权；root 作 anchor 时客户端拿不到 IA 中间证书 | `backend.rs:54-71,550-570,576-581`；`provisioning.rs:1032-1098` |
-| G4 | 没有 exporter | BID-2 不能关闭；`session_id` 无跨端来源 | 全仓库搜索；`session.md:270,897` |
+| G4 | 审查时没有 exporter；本次只有 test-only seam | BID-2 仍不能关闭；`session_id` 无运行时跨端来源 | 全仓库搜索；`session.md:270,897`；`backend/next_channel.rs` |
 | G5 | 没有目标 Core 绑定 | 客户端可能被同一网络的另一个合法 Core 接走；`HELLO` 只是声明 | `session.md:200-233`；`config/v4/model.rs:369-384` |
 | G6 | 主体只有 `PeerIdentity`/`NodeRole` | 不能表达 Anonymous、EnrollPending、Group；Group 也没有 `GroupCredential` 对象 | `tls.rs:48-56`；`boreas-proto/src/objects.rs` 无 Group 主体 |
 | G7 | Direct listener 禁止证书材料 | Direct 不能直接使用现有 TLS backend | `config/v4/schema.rs:856-881` |
@@ -335,11 +342,13 @@ class 由准入层根据证书与已验签对象决定；class 一旦确定不�
   32 字节值。双方 nonce 由生命周期契约 §5.3 的 `session_id` 另行绑定，**不能**把 nonce
   当成 exporter 的替代品，也不必强行塞进握手上下文。**不能用 hash、nonce、
   `transport_id`、单侧 secret 代替**；没有 exporter 就不开放依赖绑定的场景。
-- **TO VERIFY**：`openssl 0.10.82` 是否暴露安全封装 `export_keying_material`。本机仓库没有
-  该调用；`docs/research/phase0-tls-backend-interop-2026-11-15.md` 也只逐项列了 groups/
-  sigalgs/tickets/0-RTT，没有列 exporter。若没有，唯一可接受路径是 `openssl-sys` 的
-  `SSL_export_keying_material` FFI，并沿用 `backend.rs` 里 `SSL_session_reused` 的
-  `ForeignTypeRef::as_ptr` 安全论证；这需要单独评审，不得自造 KDF。
+- **API 查证更新（2026-12-06）**：lead 查证
+  [`SslRef::export_keying_material`](https://docs.rs/openssl/0.10.82/openssl/ssl/struct.SslRef.html#method.export_keying_material)
+  在锁定版本 0.10.82 存在，签名是
+  `(out: &mut [u8], label: &str, context: Option<&[u8]>) -> Result<(), ErrorStack>`。
+  因此不再需要 `openssl-sys` FFI 的假设；本次新增的 `backend/next_channel.rs` 正是用这个
+  安全 API 做的 test-only 样机。**仍未编译/运行**；若 CI 编译失败，以 CI 为准，不得改回
+  自造 KDF/FFI。
 
 ### 2.7 0-RTT 与票据：正反条件
 
@@ -405,9 +414,16 @@ root/policy/endpoint”的配置下成立，那就是**PKI/引导格式的硬冲
 5. 在 exporter 可用前，依赖 `channel_binding` 的 `AttachmentGrant`/`SessionBinding` 场景
    保持“未接通”；不得用“双方 nonce + 各自本地 secret”凑一个值。
 
-**TO VERIFY**：`openssl` 0.10.82 的安全 API 是否有 `export_keying_material`。本机仓库没有
-该调用；若只能 FFI，必须把 FFI 限制在 `backend.rs` 的既有模式内，并加 ADR/负例。没有
-这一项，BID-2 不能关闭。
+**API 查证更新（2026-12-06）**：lead 查证
+[`SslRef::export_keying_material`](https://docs.rs/openssl/0.10.82/openssl/ssl/struct.SslRef.html#method.export_keying_material)
+在 0.10.82 存在安全封装（签名同上）。本次新增的 test-only `backend/next_channel.rs`
+只证明类型边界和调用形状，**没有编译/运行**，也没有接到任何 runtime；BID-2 仍需真实
+CI 正例（两端相等、不同 context/不同连接不复用）和负例后才能关闭。
+
+本次新增的测试入口是
+`next_channel_exporter_matches_on_both_ends_and_binds_context_and_connection`
+（`crates/boreas-crypto/tests/openssl_mtls_handshake.rs`）：它只测 exporter 的跨端一致、
+固定 context 变化和跨连接不复用，不是 root/target 认证测试；本地未运行。
 
 ---
 
@@ -471,7 +487,7 @@ handshake flight 推过 `initcwnd=10`。BID-1 若为了 root 链而发送 root �
 | Seam | 位置 | 内容 | 验收 | 运行时门 |
 |---|---|---|---|---|
 | S1 信任与客户端证书模式 | `boreas-crypto/src/backend.rs` | 增加 anchor-only 构造、`ClientAuth::{Required,Optional,None}` 服务端模式、客户端无本地证书模式；保留固定 profile | 构造期负例；无证书服务端认证正例；有证书仍走全链检查 | feature `openssl-backend` 默认关 |
-| S2 exporter | `backend.rs` + `EstablishedStream` | 增加 32 字节 exporter 方法（安全 API 或 FFI），固定 label/context | 两端相等、错误 label/context 不等、失败关闭；TO VERIFY API | 默认关；无 exporter 时 `channel_binding` 场景不开放 |
+| S2 exporter | `backend.rs` + `EstablishedStream` | 增加 32 字节 exporter 方法（安全 API），固定 label/context；本次已落 test-only seam | 两端相等、错误 label/context 不等、失败关闭；API 文档已查证，编译/行为待 CI | 默认关；无运行时 exporter 时 `channel_binding` 场景不开放 |
 | S3 Root/IA 链 | `boreas-pki` + `boreas-crypto` | 生成/发布 root 的 X.509 CA 证书，**并由 root 重签 IA 证书**（当前 IA 自签）使其成为中间证书；服务端加 IA 中间证书（`add_extra_chain_cert`）；或明确“客户端预置 IA 证书”路径并做 SPKI 绑定 | root→IA→叶链正例；错 IA/错 root/过期/角色越权负例 | 只做离线材料；不改生产 CA 状态 |
 | S4 目标绑定 | `boreas-pki` + `boreas-tunnel` | 从 config 或 root/目录签名的 `CoreEndpointSet` 得到期望 `(net_id,node_id,generation)`；与 `NodeIdentity` 比对 | 目标错/世代旧/重定向到另一合法 Core 均拒绝 | 只在准入层；不接 CLI |
 | S5 主体模型 | `boreas-proto` + `boreas-tunnel` | v4 `AuthenticatedSubject::{Anonymous,EnrollPending,Device,Group,Core}`；GroupCredential/`VerifiedGroupIdentity` | 五种主体映射；Group 不写成 node；Anonymous 不进 `PeerIdentity` | 新类型默认不导出运行时 |
@@ -546,7 +562,7 @@ handshake flight 推过 `initcwnd=10`。BID-1 若为了 root 链而发送 root �
 | P1 root-only 引导 | 只给 root pin + policy + endpoint，客户端验证 Core | root 证书作 anchor、root 签发的 IA 中间证书、IA 签发的叶链成立；IA SPKI 与 root 授权一致；目标 NodeIdentity/role/世代正确；无预置 IA 证书 | 若必须预置 IA 证书，则“只给 root/policy/endpoint”不成立；需要 root CA 证书 + root 重签 IA，或改引导格式 |
 | P2 匿名服务器认证 | 无客户端证书完成 TLS，只开 PUBLIC/EVENT | 握手成功；无 `PeerIdentity`；ENROLL/ATTACH 等被 RST | 若必须客户端证书，G1/G2 未解决 |
 | P3 enrollment | 服务端认证 + 邀请 secret + claim key PoP + exporter | 一次性成功；统一失败码；成功后关闭并重连；新连接走 C | 若无法证明 claim key 或不安全地接受自签证书，B 不能开放 |
-| P4 exporter | 两端 exporter 相等并进 `session_id` | 正例相等；错 label/context 不等；无 hash/nonce 替代 | 若 API 不可用，BID-2 保持关闭；需 FFI 评审 |
+| P4 exporter | 两端 exporter 相等并进 `session_id` | 正例相等；错 label/context 不等；无 hash/nonce 替代 | API 文档已查证；若 CI 编译或行为失败，BID-2 保持关闭，不得改用自造 KDF/FFI |
 | P5 class 区分 | 无证书/可信证书/claim 证书三条路径 | 无证书不能开 ENROLL；可信证书不能走 B；claim 证书不能走 C；A→B 升级被拒 | 若无法区分，A/B 必须分 TLS context（ALPN/SNI），不能共用同一准入 |
 | P6 0-RTT/票据 | 旧 ticket/early data 尝试 | 不恢复、不接受 early data；`resumed/zero_rtt` 均 false | 若 OpenSSL 仍发 ticket/接受 early data，需改配置或重审 |
 | P7 目标重定向 | 同一网络另一个合法 Core 接管 locator | 目标不匹配即失败 | 若只验证“网络内任意 Core”，target binding 未成立，文档必须降级表述 |
@@ -583,8 +599,9 @@ P3/P8（决定 enrollment/group 能否同通道）→ P7/P10（目标/外层）�
 - **BID-1 不关闭。** 方向（一个固定 TLS 1.3 profile 作为 hop 内层）在密码学上可行，
   但当前 backend/配置/PKI 还缺 G1–G10；在 P1–P5 样机通过前，A/B 运行时保持关闭，
   class C 保持 BWG3（或另开迁移评审）。
-- **BID-2 不关闭。** 没有 exporter 就没有合法 `channel_binding`；不得用 hash/nonce/
-  `transport_id` 代替。先做 S2+P4，再谈 `AttachmentGrant`/`SessionBinding` 接通。
+- **BID-2 不关闭。** 本次只新增 test-only exporter seam；没有运行时 exporter 就没有合法
+  `channel_binding`。不得用 hash/nonce/`transport_id` 代替。先做 S2+P4 的 CI 正反例，
+  再谈 `AttachmentGrant`/`SessionBinding` 接通。
 - **不允许的捷径**：明文应用通道、TOFU 未知 SPKI、WSS 外层证书当 Core 身份、自造
   KEX/KDF/AEAD、把签名当加密、扫描规避、为跑通关闭证书链/`CertificateVerify`/pin/
   目标/角色检查、保留 v3 回退。

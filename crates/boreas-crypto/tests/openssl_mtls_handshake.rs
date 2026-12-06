@@ -101,6 +101,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use boreas_crypto::backend::{
     BackendError, DriveState, EstablishedStream, OpenSslAcceptor, OpenSslConnector, PemIdentity,
 };
+use boreas_crypto::backend::next_channel::{export_next_channel, ExporterContext};
 use boreas_crypto::{
     Aead, HybridGroup, IdentitySignature, NegotiatedParameters, Policy, Suite, TlsVersion,
     WsByteStream,
@@ -1037,6 +1038,44 @@ fn rust_to_rust_mutual_tls13_handshake_and_plaintext_roundtrip() {
         seen_aeads.len(),
         1,
         "Rust<->Rust AEAD must be stable across identical handshakes, saw {seen_aeads:?}"
+    );
+}
+
+/// The test-only exporter seam must be a cross-end, context-bound, per-connection
+/// value.  It is not a root/target verification test and does not authorize a
+/// Boreas session; it only proves the native TLS exporter wiring.
+#[test]
+fn next_channel_exporter_matches_on_both_ends_and_binds_context_and_connection() {
+    let Some(pki) = TestPki::create("next-channel-exporter") else {
+        return;
+    };
+    let context_a = ExporterContext::new([0x42; 16], 0x0101, 7);
+    let context_b = ExporterContext::new([0x42; 16], 0x0102, 7);
+
+    let (client_result, server_result) = run_mtls(&pki.client_identity(), &pki.server_identity());
+    let (client, _) = client_result.expect("client mTLS handshake");
+    let (server, _) = server_result.expect("server mTLS handshake");
+
+    let client_a = export_next_channel(&client, context_a).expect("client exporter A");
+    let server_a = export_next_channel(&server, context_a).expect("server exporter A");
+    assert!(
+        client_a.expose_for_comparison() == server_a.expose_for_comparison(),
+        "both ends must derive the same exporter for the same context"
+    );
+
+    let client_b = export_next_channel(&client, context_b).expect("client exporter B");
+    assert!(
+        client_a.expose_for_comparison() != client_b.expose_for_comparison(),
+        "different fixed context must change the exporter"
+    );
+
+    let (client2_result, server2_result) = run_mtls(&pki.client_identity(), &pki.server_identity());
+    let (client2, _) = client2_result.expect("second client mTLS handshake");
+    let _ = server2_result.expect("second server mTLS handshake");
+    let client2_a = export_next_channel(&client2, context_a).expect("second client exporter A");
+    assert!(
+        client_a.expose_for_comparison() != client2_a.expose_for_comparison(),
+        "a fresh connection must not reuse the previous exporter"
     );
 }
 
