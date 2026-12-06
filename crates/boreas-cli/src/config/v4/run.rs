@@ -259,7 +259,11 @@ mod native {
         }
         let install_now_us = time_not_before(trusted_now_us()?, now_us)?;
         let applied = apply_after_attach(&mut outcome, &config, install_now_us, &store)?;
-        Ok(outcome.report(&config, applied))
+        // ATTACH and network setup are only milestones: this path has no
+        // business owner to keep either guard alive after returning. Never
+        // report a successfully started node while dropping both here.
+        let _summary = outcome.report(&config, applied);
+        Err(RunError::RuntimeNotReady)
     }
 
     /// Role and milestone gate. Every refusal is static and starts no socket.
@@ -1580,6 +1584,7 @@ mod native {
         Load(LoadError),
         Time,
         RoleMismatch,
+        RuntimeNotReady,
         DynamicEdgeUnsupported,
         EnrollmentUnsupported,
         MultiListenerUnsupported,
@@ -1622,6 +1627,7 @@ mod native {
                 Self::Load(_) => "E_RUNTIME_CONFIG",
                 Self::Time => "E_RUNTIME_TIME",
                 Self::RoleMismatch => "E_RUNTIME_ROLE_BODY_MISMATCH",
+                Self::RuntimeNotReady => "E_RUNTIME_NOT_WIRED",
                 Self::DynamicEdgeUnsupported => "E_RUNTIME_DYNAMIC_UNSUPPORTED",
                 Self::EnrollmentUnsupported => "E_RUNTIME_ENROLLMENT_UNSUPPORTED",
                 Self::MultiListenerUnsupported => "E_RUNTIME_MULTI_LISTENER_UNSUPPORTED",
@@ -1680,6 +1686,7 @@ mod native {
                 Self::LinuxNet(error) => fmt::Display::fmt(error, formatter),
                 Self::Time => formatter.write_str("trusted wall clock is unavailable"),
                 Self::RoleMismatch => formatter.write_str("configuration role and body disagree"),
+                Self::RuntimeNotReady => formatter.write_str("business runtime and revocation are not wired; no node was started"),
                 Self::DynamicEdgeUnsupported => {
                     formatter.write_str("dynamic Edge address allocation is not implemented")
                 }

@@ -158,6 +158,7 @@ impl AckSigner for LocalAckSigner<'_> {
 /// Verify a receiver-specific ACK. Caller must independently authorize the hop
 /// key for CoreOperational ACKs and check current signer status, current
 /// generation, authenticated network and expected receiver before calling.
+#[allow(clippy::too_many_arguments, reason = "each expected identity and authorization fact is independently supplied")]
 pub fn verify(
     raw: &[u8],
     expected_digest: [u8; 32],
