@@ -175,11 +175,21 @@ impl SessionBridge {
         if self.dispatch.recheck_outbound(id, now) != Ok(lane) {
             self.failed = true; return Err(BridgeError::Authorization);
         }
-        let available = self.credit.outbound_available(lane).map_err(|_| BridgeError::Credit)? as usize;
+        let available = match self.credit.outbound_available(lane) {
+            Ok(available) => available as usize,
+            Err(_) => {
+                self.failed = true;
+                return Err(BridgeError::Credit);
+            }
+        };
         let n = bytes.len().min(self.max_out_frame).min(available);
         if n == 0 { return Err(BridgeError::Busy); }
         let serial = self.next_serial;
-        self.next_serial = self.next_serial.checked_add(1).ok_or(BridgeError::Closed)?;
+        let Some(next_serial) = self.next_serial.checked_add(1) else {
+            self.failed = true;
+            return Err(BridgeError::Closed);
+        };
+        self.next_serial = next_serial;
         let mut item = Self::out(FrameKind::StreamData, id.raw(), bytes[..n].to_vec(), Kind::Data, Some(id))?;
         item.serial = serial;
         let reservation = match self.credit.enqueue_data(&mut self.queue, lane, n as u32, item) {
@@ -204,7 +214,13 @@ impl SessionBridge {
         let Some(front) = s.inbound.front_mut() else { return if s.remote_fin { Ok(0) } else { Err(BridgeError::Busy) }; };
         if self.dispatch.policy().recheck_data(id, now).is_err() { self.failed = true; return Err(BridgeError::Authorization); }
         let n = out.len().min(front.bytes.len() - front.offset);
-        let watermark = self.credit.consume_inbound(&mut front.lease, n as u32).map_err(|_| BridgeError::Credit)?;
+        let watermark = match self.credit.consume_inbound(&mut front.lease, n as u32) {
+            Ok(watermark) => watermark,
+            Err(_) => {
+                self.failed = true;
+                return Err(BridgeError::Credit);
+            }
+        };
         let lane = s.lane;
         out[..n].copy_from_slice(&front.bytes[front.offset..front.offset + n]);
         front.offset += n;
@@ -224,7 +240,10 @@ impl SessionBridge {
         let s = self.streams.get(&id).ok_or(BridgeError::Closed)?;
         if !s.open_written || s.local_fin || !s.inbound.is_empty() { return Err(BridgeError::Busy); }
         let lane = s.lane;
-        self.dispatch.recheck_outbound(id, now).map_err(|_| BridgeError::Authorization)?;
+        if self.dispatch.recheck_outbound(id, now).is_err() {
+            self.failed = true;
+            return Err(BridgeError::Authorization);
+        }
         let item = Self::out(FrameKind::StreamFin, id.raw(), Vec::new(), Kind::Fin, Some(id))?;
         self.enqueue(Class::Lane(lane), item)?;
         self.streams.get_mut(&id).ok_or(BridgeError::Closed)?.local_fin = true;
@@ -537,8 +556,12 @@ mod tests {
         }
         assert!(opened3);
         while !a.streams.get(&s3).unwrap().open_written && Instant::now() < deadline { a.poll(now).unwrap(); b.poll(now).unwrap(); }
+        // Queue data while authorized, then revoke before any write turn.
+        // It must not reach the peer or be treated as recoverable backpressure.
+        assert_eq!(a.write(s3, b"pending", now).unwrap(), 7);
         a.guard_mut().revoke(MonoTime::from_millis(11));
-        assert_eq!(a.write(s3, b"denied", MonoTime::from_millis(11)), Err(BridgeError::Authorization));
+        assert_eq!(a.poll(MonoTime::from_millis(11)).unwrap_err(), BridgeError::Authorization);
+        assert_eq!(a.write(s3, b"denied", MonoTime::from_millis(11)), Err(BridgeError::Closed));
     }
     #[test] fn direct_authenticated_multistream() { exercise(false); }
     #[test] fn wss_authenticated_multistream() { exercise(true); }
