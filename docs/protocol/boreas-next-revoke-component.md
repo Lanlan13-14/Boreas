@@ -1,6 +1,6 @@
 # Next 撤销组件集成边界（草案，未启用运行时）
 
-本组件不是完成的 Core–Core 撤销功能。事件与 ACK 字节布局、签名域及 `issuer_key_id = SHA256(hop SPKI DER)[0..16]` 为此分支提出的**临时格式**，必须先由协议评审冻结，不能假定与未来 v4 互通。grant 当前仅绑定 ML-DSA-65 Hop key，组件以该 key 对事件/ACK 单签；这不等同于已证明该 key 拥有独立 CoreOperational 权限。ACK signer 的 `operational_authorized` 只是调用方断言，不是密码学权限证明；集成之前必须通过受信策略另行授权，并评审是否需要独立双签操作密钥。grant 本身仍由 NetworkRoot 双签。禁止把上面假设当成已完成授权设计。
+本组件不是完成的 Core–Core 撤销功能，默认构建不启用，只有明确打开 `experimental-next-revocation` 才可编译测试。其事件/ACK 字节布局和 `BOREAS-V4-*` 单签域与生命周期契约的 `BOREAS-NEXT-REVOKE` 对象类型、封装及 Ed25519 + ML-DSA-65 双签要求**不一致**，不得互通或用于生产。`issuer_key_id = SHA256(hop SPKI DER)[0..16]` 亦为候选方案。grant 当前仅绑定 ML-DSA-65 Hop key；ACK signer 的 `operational_authorized` 只是调用方断言，不是 CoreOperational 的密码学权限证明。正式实现必须按已核准契约重做签名、权限绑定与互通向量，不得把这些候选调用当成最终授权。grant 本身仍由 NetworkRoot 双签。
 
 ## 接口与调用顺序
 
@@ -18,9 +18,9 @@
 这些组件尚未接入生产运行时。项目正式集成验收使用工作流固定的 OpenSSL 4.1.1（参照 `.github/workflows/rust-tls.yml`）；受控 Linux 测试可运行以下命令，测试通过不等于多 Core 撤销验收通过：
 
 ```sh
-cargo test --locked -p boreas-pki --features openssl-backend next_revoke
-cargo test --locked -p boreas-pki --features openssl-backend
-cargo clippy --locked -p boreas-pki --features openssl-backend --all-targets
+cargo test --locked -p boreas-pki --features experimental-next-revocation next_revoke
+cargo test --locked -p boreas-pki --features experimental-next-revocation
+cargo clippy --locked -p boreas-pki --features experimental-next-revocation --all-targets -- -D warnings
 ```
 
 现有测试覆盖真实 ML-DSA 正负例、签名域、ACK 绑定、逆序与本地 GAP、重复精确 ACK、重启重放 fence、首 ACK 签名失败恢复、冲突、独占锁、半写/污染锁及缺失日志。还需在 CI 故障注入每个写/fsync/门禁崩溃点，验证文件系统语义、真实同时到达竞争、每种目标/操作、撤销后静态/动态地址、队列 dequeue、路由残留、reauth 未引用冲突、历史承诺、跨 Core 会话与逐成员 ACK，并测量真实 p50/p99/max；这些均未运行/未声明达标。

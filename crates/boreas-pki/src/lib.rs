@@ -44,18 +44,18 @@ pub mod next_enroll;
 #[cfg(feature = "openssl-backend")]
 pub mod next_address;
 pub mod next_lease;
-/// Receiver-specific revocation ACK signatures; not a network-wide receipt.
-#[cfg(all(feature = "openssl-backend", target_os = "linux"))]
+/// Experimental candidate ACK format; not the frozen lifecycle contract.
+#[cfg(all(feature = "experimental-next-revocation", target_os = "linux"))]
 pub mod next_revoke_ack;
-/// Provisional signed revocation events, requiring authenticated current trust.
-#[cfg(feature = "openssl-backend")]
+/// Experimental candidate event format; never enabled by the production backend.
+#[cfg(feature = "experimental-next-revocation")]
 pub mod next_revoke_event;
 /// Independently verified v4 EdgeAccessRevoker authority scope.
 #[cfg(feature = "openssl-backend")]
 pub mod next_revoke_grant;
 pub mod next_revoke_index;
-/// Linux durable revocation commits; callers must implement the enforcement gate.
-#[cfg(all(feature = "openssl-backend", target_os = "linux"))]
+/// Experimental Linux revocation log; not a production enforcement gate.
+#[cfg(all(feature = "experimental-next-revocation", target_os = "linux"))]
 pub mod next_revoke_log;
 pub mod next_static;
 /// Core-signed v4 StaticUsePermit issuance and independent verification.

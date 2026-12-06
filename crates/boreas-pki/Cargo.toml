@@ -17,6 +17,9 @@ openssl-backend = [
     "dep:boreas-crypto",
     "boreas-crypto/openssl-backend",
 ]
+# Candidate wire format is not the reviewed lifecycle contract. Never enable
+# this for production until signing authority and byte format are reconciled.
+experimental-next-revocation = ["openssl-backend"]
 
 [dependencies]
 boreas-proto = { path = "../boreas-proto" }
