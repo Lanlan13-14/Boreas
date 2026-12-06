@@ -1,7 +1,7 @@
 //! Unified node lifecycle: one real TUN owner plus an independently owned
 //! control thread. It does not require a business route at startup. No control
 //! locks, disk reads or handshakes are performed in a packet turn.
-use std::{io,sync::atomic::{AtomicBool,Ordering},thread,time::Duration};
+use std::{io,sync::atomic::{AtomicBool,Ordering},time::Duration};
 use super::{control_owner::ControlThread,owner::{RuntimeOwner,RuntimeHandle,OwnerCounters}};
 pub struct NodeOwner{packets:RuntimeOwner,control:ControlThread,business:Option<super::business::BusinessThread>,closed:bool}
 impl NodeOwner{
@@ -23,8 +23,13 @@ impl NodeOwner{
         if !self.control.is_running(){let _=self.shutdown();return Err(io::Error::other("node control owner stopped"));}
         match self.packets.tick(){Ok(progress)=>Ok(progress),Err(_)=>{let _=self.shutdown();Err(io::Error::other("node packet owner failed"))}}
     }
+    /// Call only after a no-progress tick. Real TUN and channel readiness wake
+    /// immediately; the existing 10 ms cap bounds control/stop rechecks.
+    pub fn wait(&self, maximum: Duration) -> io::Result<()> {
+        self.packets.wait(maximum).map_err(|_| io::Error::other("node packet wait failed"))
+    }
     pub fn run_until(&mut self,stop:&AtomicBool)->io::Result<OwnerCounters>{
-        let outcome=(||{while !stop.load(Ordering::Acquire){if !self.tick()?{thread::park_timeout(Duration::from_millis(1));}}Ok(self.counters())})();
+        let outcome=(||{while !stop.load(Ordering::Acquire){if !self.tick()?{self.wait(Duration::from_millis(10))?;}}Ok(self.counters())})();
         let teardown=self.shutdown();match(outcome,teardown){(Ok(counters),Ok(()))=>Ok(counters),(Err(e),_)|(_,Err(e))=>Err(e)}
     }
     /// Retire all business before control teardown. Packet threads do not hold

@@ -231,6 +231,9 @@ impl Dispatcher {
         })
     }
 
+    pub(crate) fn waker(&self) -> Wake {
+        self.wake.clone()
+    }
     pub(crate) fn wake_fd(&self) -> std::os::fd::RawFd {
         self.wake.fd()
     }

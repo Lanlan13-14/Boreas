@@ -4,6 +4,8 @@ use boreas_proto::node_directory::{Member,Membership};
 use std::{process::{Child,Command,Stdio},os::unix::fs::{DirBuilderExt,PermissionsExt}};
 #[path="node_verified.rs"]
 mod node_verified;
+#[path="node_screen.rs"]
+mod node_screen;
 use node_verified::VerifiedProcess;
 struct Processes{children:Vec<Child>,names:Vec<String>,bridge:String,logs:Vec<PathBuf>}
 impl Drop for Processes{fn drop(&mut self){if std::thread::panicking(){for path in &self.logs{let text=fs::read_to_string(path).unwrap_or_default();let lines=text.lines().collect::<Vec<_>>();eprintln!("{}: {}",path.display(),lines[lines.len().saturating_sub(100)..].join("\n"));}}for c in &mut self.children{let _=Command::new("kill").args(["-TERM",&c.id().to_string()]).status();}for c in &mut self.children{let _=c.wait();}for n in &self.names{let _=Command::new("ip").args(["netns","del",n]).status();let _=fs::remove_dir_all(PathBuf::from("/etc/netns").join(n));}let _=Command::new("ip").args(["link","del",&self.bridge]).status();}}
@@ -64,6 +66,10 @@ fn node_v3_process_thin_edge_lifecycle_and_perf_gate(){
  }
  for vip in ["10.20.1.1","10.20.2.1","10.20.3.1"]{let deadline=Instant::now()+Duration::from_secs(45);loop{let result=Command::new("ip").args(["netns","exec",&running.names[3],"ping","-c","3","-W","2",vip]).status().unwrap();if result.success(){break;}for child in &mut running.children[..4]{assert!(child.try_wait().unwrap().is_none(),"node exited during data-plane convergence");}assert!(Instant::now()<deadline,"thin Edge -> {vip}");thread::sleep(Duration::from_millis(200));}}
  if let Some(v)=&verified{assert!(v.confirmed(),"actual node readiness must confirm sealed candidate");v.reject_bad_signatures();let original=v.active();assert!(Command::new("kill").args(["-TERM",&running.children[3].id().to_string()]).status().unwrap().success());assert!(running.children[3].wait().unwrap().success());v.stage_failure();let restart=|running:&mut Processes|{let log=fs::OpenOptions::new().append(true).open(&logs[3]).unwrap();let mut c=Command::new("ip");c.args(["netns","exec",&running.names[3],"setpriv","--reuid",uid,"--regid",gid,"--clear-groups","--bounding-set=-all","--no-new-privs"]);v.configure(&mut c);running.children[3]=c.stdout(Stdio::from(log.try_clone().unwrap())).stderr(log).spawn().unwrap();};restart(&mut running);let deadline=Instant::now()+Duration::from_secs(65);loop{assert!(running.children[3].try_wait().unwrap().is_none(),"verified rollback supervisor exited");let ok=Command::new("ip").args(["netns","exec",&running.names[3],"ping","-c","1","-W","1","10.20.1.1"]).stdout(Stdio::null()).status().unwrap().success();if v.active()==original&&ok{break;}assert!(Instant::now()<deadline,"failed signed candidate must restore real node");thread::sleep(Duration::from_millis(200));}assert!(fs::read_to_string(&logs[3]).unwrap().contains("restarting retained verified release"));assert!(Command::new("kill").args(["-TERM",&running.children[3].id().to_string()]).status().unwrap().success());assert!(running.children[3].wait().unwrap().success());v.stage_upgrade();restart(&mut running);let deadline=Instant::now()+Duration::from_secs(65);loop{assert!(running.children[3].try_wait().unwrap().is_none());if v.confirmed()&&v.active().starts_with("release-3-"){break;}assert!(Instant::now()<deadline,"new authentic release failed readiness");thread::sleep(Duration::from_millis(200));}eprintln!("VERIFIED_NODE_LIFECYCLE sealed_ready dual_signature_rejection retained_rollback newer_release_confirmed");return;}
+ if std::env::var_os("BOREAS_NODE_SCREEN").is_some() {
+  node_screen::run(&running.names, &running.children, &deploy);
+  return;
+ }
  if std::env::var_os("BOREAS_NODE_PERFGATE").is_some(){
   eprintln!("CPU {}",String::from_utf8_lossy(&Command::new("lscpu").output().unwrap().stdout));
   for core in 0..3{for reverse in [false,true]{let mut samples=Vec::new();for repetition in 0..3{
