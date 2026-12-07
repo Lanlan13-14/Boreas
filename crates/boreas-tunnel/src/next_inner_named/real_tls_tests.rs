@@ -623,6 +623,9 @@ pub(crate) fn material() -> Material {
 }
 
 impl Material {
+    pub(crate) fn e2e_keys(&self) -> (&[u8], &[u8], boreas_pki::VerifiedNetworkContext) {
+        (&self.edge.private_key_pem, &self.core.private_key_pem, self.policy)
+    }
     fn expected_core(&self) -> ExpectedCoreHop {
         ExpectedCoreHop::new(CORE_ID, CORE_GENERATION).expect("expected Core")
     }

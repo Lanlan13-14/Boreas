@@ -1,0 +1,451 @@
+use super::*;
+use crate::{
+    next_admission::{
+        AddressEpoch, AddressMode, AddressProof, AddressRef, AttachEpoch, AttachmentReceipt,
+        AuthEpoch, CapabilitySet, Class, VerifiedChannel,
+    },
+    next_business_crypto::{BusinessCrypto, HandshakeError},
+    next_business_packet::{BusinessPackets, Direction, PacketAuthority},
+    next_hello_exchange::HelloExchangeBounds,
+    next_hello_policy::{CoreTarget, EndpointRole, HelloPolicy, NetworkId},
+    next_inner_named::{VerifiedNamedInner, real_tls_tests},
+    tls::{PeerIdentity, PeerIdentityExtractor},
+};
+use boreas_crypto::{NodeRole, pq_wg::PqWgIdentity};
+use boreas_proto::next::{
+    hello::{Hello, HelloAck, HelloAckFields, HelloFields, LaneCeilings, Limits, Mode, TargetCore},
+    open::StreamOpenFields,
+};
+use boreas_tun::{PacketIo, VirtualTun, inspect_packet};
+use std::{
+    net::{IpAddr, Ipv4Addr},
+    num::{NonZeroU16, NonZeroU64},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+};
+
+struct Keys(Vec<(Vec<u8>, PeerIdentity)>);
+impl PeerIdentityExtractor for Keys {
+    fn extract(&self, _: &[u8]) -> Option<PeerIdentity> {
+        None
+    }
+    fn resolve_spki_hash(&self, hash: &[u8; 32]) -> Option<(Vec<u8>, PeerIdentity)> {
+        self.0
+            .iter()
+            .find(|(key, _)| openssl::sha::sha256(key) == *hash)
+            .cloned()
+    }
+}
+fn exchange(
+    edge: VerifiedNamedInner,
+    core: VerifiedNamedInner,
+) -> (VerifiedHelloExchange, VerifiedHelloExchange) {
+    let peer = edge.peer();
+    let net = peer.net_id();
+    let limits = Limits::new(
+        36864,
+        4096,
+        8,
+        4096,
+        LaneCeilings::from_array([4096, 0, 0, 0, 0, 32768, 0, 0]),
+    )
+    .unwrap();
+    let hello = Hello::new(HelloFields {
+        version_min: 1,
+        version_max: 1,
+        net_id: net,
+        target_core: TargetCore::new(peer.node_id(), peer.identity_generation()).unwrap(),
+        mode: Mode::Device,
+        capabilities: 0,
+        limits,
+        classes: 33,
+        conn_epoch: 7,
+    })
+    .unwrap();
+    let policy = |role| {
+        HelloPolicy::new(
+            role,
+            NetworkId::from_local(net).unwrap(),
+            CoreTarget::from_local(peer.node_id(), peer.identity_generation()).unwrap(),
+            0,
+            limits,
+        )
+    };
+    let bounds =
+        HelloExchangeBounds::from_budget(Duration::from_secs(15), Duration::from_secs(5)).unwrap();
+    thread::scope(|scope| {
+        let server = scope.spawn(|| {
+            VerifiedHelloExchange::core_accept(
+                core,
+                policy(EndpointRole::Core),
+                limits,
+                bounds,
+                |received, _| {
+                    Ok(HelloAck::new(HelloAckFields {
+                        version: 1,
+                        net_id: net,
+                        transport_id: [0x55; 16],
+                        limits,
+                        granted_classes: 33,
+                        conn_epoch: received.conn_epoch(),
+                        server_time: real_tls_tests::NOW_US,
+                    })
+                    .unwrap())
+                },
+            )
+            .unwrap()
+        });
+        let client = VerifiedHelloExchange::edge_initiate(
+            edge,
+            hello,
+            policy(EndpointRole::Edge),
+            limits,
+            bounds,
+        )
+        .unwrap();
+        (client, server.join().unwrap())
+    })
+}
+fn guard(edge: PeerIdentity) -> AdmissionGuard {
+    let epoch = AuthEpoch::from_raw(1).unwrap();
+    let until = MonoTime::from_millis(300_000);
+    let now = MonoTime::from_millis(1);
+    let channel = VerifiedChannel::from_verified_access(
+        Class::Device {
+            node_id: NonZeroU16::new(edge.node_id).unwrap(),
+            generation: NonZeroU64::new(edge.identity_generation).unwrap(),
+        },
+        epoch,
+        CapabilitySet::from_bits(7).unwrap(),
+        until,
+    )
+    .unwrap();
+    let mut guard = AdmissionGuard::new(channel);
+    guard
+        .install_attachment(
+            AttachmentReceipt {
+                auth_epoch: epoch,
+                attach_epoch: AttachEpoch::from_raw(1).unwrap(),
+                valid_until: until,
+            },
+            now,
+        )
+        .unwrap();
+    guard
+        .install_address(
+            AddressProof {
+                mode: AddressMode::Static,
+                auth_epoch: epoch,
+                attach_epoch: AttachEpoch::from_raw(1).unwrap(),
+                epoch: AddressEpoch::from_raw(1).unwrap(),
+                address_ref: AddressRef::from_bytes([7; 16]).unwrap(),
+                valid_until: until,
+            },
+            now,
+        )
+        .unwrap();
+    guard
+}
+fn request(target: u16) -> StreamOpen {
+    StreamOpen::new(StreamOpenFields {
+        class: Lane::Business.code(),
+        request_id: 0,
+        auth_epoch: 1,
+        target_core: target,
+        capability: CapabilitySet::BUSINESS.bits(),
+        address_ref: [7; 16],
+        idempotency_key: [0; 16],
+    })
+}
+struct Allow {
+    local: Ipv4Addr,
+    peer: Ipv4Addr,
+    live: Arc<AtomicBool>,
+}
+impl PacketAuthority for Allow {
+    fn current(&self, _: PeerIdentity, _: PeerIdentity) -> bool {
+        self.live.load(Ordering::SeqCst)
+    }
+    fn authorize(&self, _: PeerIdentity, _: PeerIdentity, d: Direction, bytes: &[u8]) -> bool {
+        let Ok(p) = inspect_packet(bytes) else {
+            return false;
+        };
+        let (src, dst) = if d == Direction::ToPeer {
+            (self.local, self.peer)
+        } else {
+            (self.peer, self.local)
+        };
+        p.source == IpAddr::V4(src) && p.destination == IpAddr::V4(dst) && p.protocol == 17
+    }
+}
+fn packet(src: [u8; 4], dst: [u8; 4], body: &[u8]) -> Vec<u8> {
+    let mut b = vec![0u8; 20 + body.len()];
+    b[0] = 0x45;
+    let len = (b.len() as u16).to_be_bytes();
+    b[2..4].copy_from_slice(&len);
+    b[8] = 64;
+    b[9] = 17;
+    b[12..16].copy_from_slice(&src);
+    b[16..20].copy_from_slice(&dst);
+    b[20..].copy_from_slice(body);
+    let mut sum = 0u32;
+    for word in b[..20].chunks_exact(2) {
+        sum += u16::from_be_bytes([word[0], word[1]]) as u32;
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    b[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+    b
+}
+
+#[test]
+fn real_pq_two_business_streams_packets_bad_identity_revocation_and_tun_boundary() {
+    let material = real_tls_tests::material();
+    let (edge_inner, core_inner) =
+        real_tls_tests::pair(&material.edge_client(), &material.core_acceptor());
+    let edge_inner = edge_inner.unwrap();
+    let core_inner = core_inner.unwrap();
+    let core_id = edge_inner.peer().identity();
+    let edge_id = core_inner.peer().identity();
+    assert_eq!(
+        (edge_id.role, core_id.role),
+        (NodeRole::Edge, NodeRole::Core)
+    );
+    let (edge_pem, core_pem, policy) = material.e2e_keys();
+    let edge_key = PqWgIdentity::from_private_key_pem(edge_pem).unwrap();
+    let core_key = PqWgIdentity::from_private_key_pem(core_pem).unwrap();
+    let keys: Arc<dyn PeerIdentityExtractor> = Arc::new(Keys(vec![
+        (edge_key.public_spki().to_vec(), edge_id),
+        (core_key.public_spki().to_vec(), core_id),
+    ]));
+    let edge_crypto =
+        Arc::new(BusinessCrypto::new(edge_key.clone(), edge_id, core_id, keys.clone()).unwrap());
+    let core_crypto =
+        Arc::new(BusinessCrypto::new(core_key.clone(), core_id, edge_id, keys.clone()).unwrap());
+    let wrong = PeerIdentity::policy_bound(
+        edge_id.net_id,
+        edge_id.node_id + 1,
+        edge_id.identity_generation,
+        NodeRole::Edge,
+        policy,
+    )
+    .unwrap();
+    assert!(matches!(
+        BusinessCrypto::new(edge_key, wrong, core_id, keys.clone()),
+        Err(HandshakeError::Identity)
+    ));
+    let bad_core = Arc::new(BusinessCrypto::new(core_key, core_id, wrong, keys).unwrap());
+    let (edge, core) = exchange(edge_inner, core_inner);
+    let target = LocalCoreTarget::from_verified(core_id.node_id).unwrap();
+    let mut a = BusinessSession::new(
+        edge,
+        guard(edge_id),
+        target,
+        WsKeepaliveInterval::new(1).unwrap(),
+        1,
+        2,
+    )
+    .unwrap();
+    let mut b = BusinessSession::new(
+        core,
+        guard(edge_id),
+        target,
+        WsKeepaliveInterval::new(1).unwrap(),
+        1,
+        2,
+    )
+    .unwrap();
+    let now = MonoTime::from_millis(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let ids = [
+        a.open(request(core_id.node_id), now).unwrap(),
+        a.open(request(core_id.node_id), now).unwrap(),
+    ];
+    let mut client = Vec::new();
+    let (tx, rx) = mpsc::channel();
+    for id in ids {
+        let pipe = a.adopt(id, deadline).unwrap();
+        let c = edge_crypto.clone();
+        let tx = tx.clone();
+        client.push(thread::spawn(move || {
+            tx.send((id, c.connect(pipe))).unwrap();
+        }));
+    }
+    let mut servers = Vec::new();
+    let (stx, srx) = mpsc::channel();
+    while servers.len() < 2 && Instant::now() < deadline {
+        a.poll(now).unwrap();
+        if let Some(SessionEvent::Open {
+            id,
+            lane: Lane::Business,
+        }) = b.poll(now).unwrap()
+        {
+            let pipe = b.adopt(id, deadline).unwrap();
+            let c = core_crypto.clone();
+            let tx = stx.clone();
+            servers.push(thread::spawn(move || {
+                tx.send((id, c.accept(pipe))).unwrap();
+            }));
+        }
+        thread::yield_now();
+    }
+    assert_eq!(servers.len(), 2);
+    let mut ac = Vec::new();
+    let mut bc = Vec::new();
+    while (ac.len() < 2 || bc.len() < 2) && Instant::now() < deadline {
+        a.poll(now).unwrap();
+        b.poll(now).unwrap();
+        while let Ok((id, v)) = rx.try_recv() {
+            ac.push((id, v.unwrap()));
+        }
+        while let Ok((id, v)) = srx.try_recv() {
+            bc.push((id, v.unwrap()));
+        }
+        thread::yield_now();
+    }
+    assert_eq!((ac.len(), bc.len()), (2, 2));
+    for t in client.into_iter().chain(servers) {
+        t.join().unwrap();
+    }
+    // Exercise the same E2E stream in both directions through bounded TUN
+    // queues, then revoke while another outbound packet is queued.
+    let (first, ca) = ac.pop().unwrap();
+    let pos = bc.iter().position(|(id, _)| *id == first).unwrap();
+    let (_, cb) = bc.swap_remove(pos);
+    let (ta, ha) = VirtualTun::try_pair(4, 4, 1500).unwrap();
+    let (tb, hb) = VirtualTun::try_pair(4, 4, 1500).unwrap();
+    let live = Arc::new(AtomicBool::new(true));
+    let pa = BusinessPackets::new(
+        ca,
+        Allow {
+            local: Ipv4Addr::new(10, 1, 0, 2),
+            peer: Ipv4Addr::new(10, 1, 0, 1),
+            live: live.clone(),
+        },
+        1500,
+    )
+    .unwrap();
+    let pb = BusinessPackets::new(
+        cb,
+        Allow {
+            local: Ipv4Addr::new(10, 1, 0, 1),
+            peer: Ipv4Addr::new(10, 1, 0, 2),
+            live: live.clone(),
+        },
+        1500,
+    )
+    .unwrap();
+    let mut oa = crate::next_business_tun::BusinessTun::new(ta.clone(), 1500).unwrap();
+    let mut ob = crate::next_business_tun::BusinessTun::new(tb.clone(), 1500).unwrap();
+    oa.install(Ipv4Addr::new(10, 1, 0, 1), pa).unwrap();
+    ob.install(Ipv4Addr::new(10, 1, 0, 2), pb).unwrap();
+    let x = packet([10, 1, 0, 2], [10, 1, 0, 1], b"edge packet");
+    let y = packet([10, 1, 0, 1], [10, 1, 0, 2], b"core packet");
+    ta.inject(&x).unwrap();
+    tb.inject(&y).unwrap();
+    let (mut got_x, mut got_y) = (None, None);
+    while Instant::now() < deadline && (got_x.is_none() || got_y.is_none()) {
+        a.poll(now).unwrap();
+        b.poll(now).unwrap();
+        oa.tick().unwrap();
+        ob.tick().unwrap();
+        if got_x.is_none() {
+            got_x = hb.read_packet().unwrap();
+        }
+        if got_y.is_none() {
+            got_y = ha.read_packet().unwrap();
+        }
+        thread::yield_now();
+    }
+    assert_eq!(got_x, Some(x.clone()));
+    assert_eq!(got_y, Some(y));
+    for _ in 0..64 {
+        a.poll(now).unwrap();
+        b.poll(now).unwrap();
+        thread::yield_now();
+    }
+    ta.inject(&x).unwrap();
+    live.store(false, Ordering::SeqCst);
+    oa.tick().unwrap();
+    ob.tick().unwrap();
+    assert_eq!(oa.route_count(), 0);
+    assert_eq!(ob.route_count(), 0);
+    assert!(hb.read_packet().unwrap().is_none());
+    // Retiring the pair is deliberately postponed until after the bad identity
+    // stream is established, so the scheduler observes worker drop normally.
+    // A third independently authenticated PQ handshake uses a wrong expected
+    // identity; signed key confirmation succeeds but endpoint binding fails.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let bad = a.open(request(core_id.node_id), now).unwrap();
+    let pipe = a.adopt(bad, deadline).unwrap();
+    let (badtx, badrx) = mpsc::channel();
+    let ec = edge_crypto.clone();
+    let bad_client = thread::spawn(move || {
+        let _ = badtx.send(ec.connect(pipe));
+    });
+    let (bt, br) = mpsc::channel();
+    let mut bad_server = None;
+    while Instant::now() < deadline && bad_server.is_none() {
+        a.poll(now).unwrap();
+        if let Some(SessionEvent::Open {
+            id,
+            lane: Lane::Business,
+        }) = b.poll(now).unwrap()
+        {
+            let pipe = b.adopt(id, deadline).unwrap();
+            let c = bad_core.clone();
+            let tx = bt.clone();
+            bad_server = Some(thread::spawn(move || {
+                let _ = tx.send(c.accept(pipe));
+            }));
+        }
+        thread::yield_now();
+    }
+    let mut rejected = false;
+    while Instant::now() < deadline && !rejected {
+        if let Ok(result) = br.try_recv() {
+            assert!(matches!(result, Err(HandshakeError::Identity)));
+            rejected = true;
+            break;
+        }
+        let _ = a.poll(now);
+        let _ = b.poll(now);
+        thread::yield_now();
+    }
+    assert!(rejected);
+    a.guard().revoke(MonoTime::from_millis(11));
+    assert!(matches!(
+        a.poll(MonoTime::from_millis(11)),
+        Err(SessionError::Authorization | SessionError::Closed)
+    ));
+    assert!(ac[0].1.fence().is_closed());
+    a.shutdown();
+    b.shutdown();
+    bad_client.join().unwrap();
+    bad_server.unwrap().join().unwrap();
+    // Dropping a session fences *both* established streams immediately.
+    let (tun, host) = VirtualTun::try_pair(4, 4, 1500).unwrap();
+    let l = Arc::new(AtomicBool::new(true));
+    let mut path = BusinessPackets::new(
+        ac.pop().unwrap().1,
+        Allow {
+            local: Ipv4Addr::new(10, 1, 0, 2),
+            peer: Ipv4Addr::new(10, 1, 0, 1),
+            live: l,
+        },
+        1500,
+    );
+    assert!(
+        path.is_err(),
+        "closed session must not authorize construction"
+    );
+    let p = packet([10, 1, 0, 1], [10, 1, 0, 2], b"secret");
+    assert!(host.read_packet().unwrap().is_none());
+    assert!(tun.inject(&p).is_ok());
+    let _ = (&mut path, badrx, bc);
+}
