@@ -223,16 +223,21 @@ mod native {
         use boreas_tunnel::next_hello_exchange::HelloExchangeError;
         use boreas_tunnel::next_inner_named::NamedInnerError;
         use boreas_tunnel::next_transport::NextTransportError;
+        fn transient_io(kind: io::ErrorKind) -> bool {
+            matches!(kind, io::ErrorKind::TimedOut | io::ErrorKind::ConnectionRefused
+                | io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof
+                | io::ErrorKind::AddrNotAvailable | io::ErrorKind::NotConnected
+                | io::ErrorKind::NotFound | io::ErrorKind::WouldBlock)
+        }
         match error {
-            RunError::Dial(NextTransportError::Deadline | NextTransportError::Dial(_)
-                | NextTransportError::Resolve(_)) => true,
+            RunError::Dial(NextTransportError::Deadline) => true,
+            RunError::Dial(NextTransportError::Dial(kind) | NextTransportError::Resolve(kind)
+                | NextTransportError::Io(kind)) => transient_io(*kind),
             RunError::Named(NamedInnerError::Transport | NamedInnerError::Deadline) => true,
             RunError::Hello(HelloExchangeError::Deadline | HelloExchangeError::Closed
                 | HelloExchangeError::WriteZero) => true,
-            RunError::Hello(HelloExchangeError::Io(kind)) => matches!(kind,
-                io::ErrorKind::TimedOut | io::ErrorKind::ConnectionReset
-                    | io::ErrorKind::ConnectionAborted | io::ErrorKind::BrokenPipe
-                    | io::ErrorKind::UnexpectedEof),
+            RunError::Hello(HelloExchangeError::Io(kind)) => transient_io(*kind),
             _ => false,
         }
     }
