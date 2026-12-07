@@ -137,7 +137,7 @@ impl SessionBridge {
             || self.in_flight.as_ref().is_some_and(|item| item.id == Some(id))
             || self.streams.get(&id).is_some_and(|s| !s.open_written || (s.local_fin && !s.fin_written))
     }
-    fn live(&self) -> Result<(), BridgeError> { if self.failed { Err(BridgeError::Closed) } else { Ok(()) } }
+    pub(crate) fn live(&self) -> Result<(), BridgeError> { if self.failed { Err(BridgeError::Closed) } else { Ok(()) } }
     fn allowed(&self, lane: Lane) -> bool { self.granted & (1u16 << (lane.code() - 1)) != 0 }
     fn out(kind: FrameKind, id: u32, body: Vec<u8>, tag: Kind, stream: Option<StreamId>) -> Result<Out, BridgeError> {
         let header = FrameHeader::new(kind, id, body.len() as u32).map_err(|_| BridgeError::Protocol)?;
@@ -175,6 +175,10 @@ impl SessionBridge {
         if self.dispatch.recheck_outbound(id, now) != Ok(lane) {
             self.failed = true; return Err(BridgeError::Authorization);
         }
+        if self.credit.outbound_reserved(lane) > MAX_DIRECTION_CREDIT || self.credit.is_poisoned() {
+            self.failed = true;
+            return Err(BridgeError::Credit);
+        }
         let available = match self.credit.outbound_available(lane) {
             Ok(available) => available as usize,
             Err(_) => {
@@ -194,11 +198,17 @@ impl SessionBridge {
         item.serial = serial;
         let reservation = match self.credit.enqueue_data(&mut self.queue, lane, n as u32, item) {
             Ok(reservation) => reservation,
-            Err(error) if error.is_connection_error() => {
-                self.failed = true;
-                return Err(BridgeError::Credit);
+            Err(error) => {
+                let fatal = error.is_connection_error();
+                // The queue did not take ownership; discard the returned frame
+                // only after extracting the intact item from the error.
+                drop(error.into_item());
+                if fatal {
+                    self.failed = true;
+                    return Err(BridgeError::Credit);
+                }
+                return Err(BridgeError::Busy);
             }
-            Err(_) => return Err(BridgeError::Busy),
         };
         self.reservations.insert(serial, Reservation { id, value: reservation });
         Ok(n)
@@ -213,7 +223,16 @@ impl SessionBridge {
         let s = self.streams.get_mut(&id).ok_or(BridgeError::Closed)?;
         let Some(front) = s.inbound.front_mut() else { return if s.remote_fin { Ok(0) } else { Err(BridgeError::Busy) }; };
         if self.dispatch.policy().recheck_data(id, now).is_err() { self.failed = true; return Err(BridgeError::Authorization); }
+        if front.offset > front.bytes.len() || front.lease.lane() != s.lane
+            || usize::try_from(front.lease.accepted()).ok() != Some(front.bytes.len())
+            || usize::try_from(front.lease.remaining()).ok() != Some(front.bytes.len() - front.offset)
+            || front.lease.is_empty()
+        {
+            self.failed = true;
+            return Err(BridgeError::Credit);
+        }
         let n = out.len().min(front.bytes.len() - front.offset);
+        let expected = self.credit.inbound_released(s.lane).checked_add(n as u64).ok_or(BridgeError::Credit)?;
         let watermark = match self.credit.consume_inbound(&mut front.lease, n as u32) {
             Ok(watermark) => watermark,
             Err(_) => {
@@ -221,6 +240,10 @@ impl SessionBridge {
                 return Err(BridgeError::Credit);
             }
         };
+        if watermark != expected || self.credit.is_poisoned() || (front.offset + n == front.bytes.len()) != front.lease.is_empty() {
+            self.failed = true;
+            return Err(BridgeError::Credit);
+        }
         let lane = s.lane;
         out[..n].copy_from_slice(&front.bytes[front.offset..front.offset + n]);
         front.offset += n;
@@ -280,6 +303,15 @@ impl SessionBridge {
 
     fn drop_stream(&mut self, id: StreamId) -> Result<(), BridgeError> {
         if self.in_flight.as_ref().is_some_and(|out| out.id == Some(id)) {
+            // Once queued to SessionIo a frame may have been partially written.
+            // Conservatively charge it and poison its credit ledger; never
+            // return those bytes as if they had not reached the peer.
+            if let Some(out) = self.in_flight.take()
+                && out.kind == Kind::Data
+                && let Some(reservation) = self.reservations.remove(&out.serial)
+            {
+                let _ = self.credit.abort_outbound(reservation.value, OutboundWriteState::Started);
+            }
             self.failed = true;
             return Err(BridgeError::Closed);
         }
@@ -392,7 +424,21 @@ impl SessionBridge {
                 let lane = notice.class();
                 let s = self.streams.get_mut(&id).ok_or(BridgeError::Protocol)?;
                 if s.lane != lane { return Err(BridgeError::Protocol); }
-                let lease = self.credit.accept_inbound(lane, &notice).map_err(|_| BridgeError::Credit)?;
+                let lease = match self.credit.accept_inbound(lane, &notice) {
+                    Ok(lease) => lease,
+                    Err(error) => {
+                        // Peer violations and local invariant failures both
+                        // terminate the generation, but retain the distinction.
+                        return Err(if error.is_connection_error() {
+                            BridgeError::Credit
+                        } else {
+                            BridgeError::Protocol
+                        });
+                    }
+                };
+                if u64::from(self.credit.inbound_remaining(lane).map_err(|_| BridgeError::Credit)?) > MAX_DIRECTION_CREDIT {
+                    return Err(BridgeError::Credit);
+                }
                 s.inbound.push_back(Received { bytes: notice.into_payload(), offset: 0, lease });
                 self.inbound_frames += 1;
                 Ok(Some(Event::DataReady { id }))
@@ -417,7 +463,13 @@ impl SessionBridge {
                 Ok(Some(Event::Reset { id, code }))
             }
             DispatchEvent::ConnCredit(credit) => {
-                self.credit.apply_conn_credit(credit).map_err(|_| BridgeError::Credit)?;
+                let outcome = self.credit.apply_conn_credit(credit).map_err(|_| BridgeError::Credit)?;
+                if outcome.watermark() > self.credit.outbound_sent(outcome.lane())
+                    || (!outcome.is_stale() && outcome.watermark() != credit.released_total())
+                    || self.credit.is_poisoned()
+                {
+                    return Err(BridgeError::Credit);
+                }
                 Ok(None)
             }
             DispatchEvent::GoAway { .. } => Err(BridgeError::Closed),
@@ -447,7 +499,15 @@ impl SessionBridge {
         match item.kind {
             Kind::Data => {
                 let r = self.reservations.remove(&item.serial).ok_or(BridgeError::Credit)?;
-                self.credit.mark_sent(r.value).map_err(|_| BridgeError::Credit)?;
+                if Some(r.id) != item.id || self.streams.get(&r.id).map(|s| s.lane) != Some(r.value.lane())
+                    || usize::try_from(r.value.payload_bytes()).ok() != Some(item.body.len())
+                {
+                    return Err(BridgeError::Credit);
+                }
+                let previous = self.credit.outbound_sent(r.value.lane());
+                let expected = previous.checked_add(u64::from(r.value.payload_bytes())).ok_or(BridgeError::Credit)?;
+                let actual = self.credit.mark_sent(r.value).map_err(|_| BridgeError::Credit)?;
+                if actual != expected || self.credit.is_poisoned() { return Err(BridgeError::Credit); }
             }
             Kind::Open => {
                 if let Some(s) = item.id.and_then(|id| self.streams.get_mut(&id)) { s.open_written = true; }

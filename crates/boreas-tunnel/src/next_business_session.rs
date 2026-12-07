@@ -29,6 +29,13 @@ pub struct BusinessSession {
     failed: bool,
 }
 impl BusinessSession {
+    /// Address transactions use this same serialized owner; this does not
+    /// confer address authority or bypass admission/credit rechecks.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn bridge_for_address(&mut self) -> &mut SessionBridge {
+        &mut self.bridge
+    }
+
     pub fn new(
         exchange: VerifiedHelloExchange,
         guard: AdmissionGuard,

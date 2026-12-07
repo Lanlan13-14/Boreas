@@ -88,8 +88,6 @@ mod next_io_credit;
 #[cfg(feature = "openssl-inner-tls")]
 mod next_session_bridge;
 #[cfg(feature = "openssl-inner-tls")]
-mod next_business_stream;
-#[cfg(feature = "openssl-inner-tls")]
 pub mod next_business_pipe;
 #[cfg(feature = "openssl-inner-tls")]
 pub mod next_business_session;
@@ -100,7 +98,7 @@ pub mod next_business_packet;
 #[cfg(feature = "openssl-inner-tls")]
 pub mod next_business_tun;
 #[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
-mod next_address_stream;
+pub mod next_address_stream;
 pub mod next_link_retry;
 pub mod next_link_owner;
 #[cfg(feature = "openssl-inner-tls")]
