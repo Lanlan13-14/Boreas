@@ -179,9 +179,61 @@ mod native {
     const CORE_CLASSES: u16 = 0x00E5;
 
     pub(super) fn start(path: &str) -> (u8, String, String) {
-        match run_path(Path::new(path)) {
+        match run_with_retry(Path::new(path)) {
             Ok(summary) => (0, summary, String::new()),
             Err(error) => (2, String::new(), error.render()),
+        }
+    }
+
+    /// Only outbound Edges retry transient establishment failures. Each turn
+    /// reloads and revalidates config/material and drops all previous resources;
+    /// authority failures and ambiguous post-ATTACH I/O remain terminal.
+    fn run_with_retry(path: &Path) -> Result<String, RunError> {
+        use boreas_tunnel::next_link_retry::{JitterSample, ReconnectPolicy};
+        let mut utc_floor = trusted_now_us()?;
+        let mut retry_round = 0u32;
+        loop {
+            let now = time_not_before(trusted_now_us()?, utc_floor)?;
+            utc_floor = now;
+            let role = load::load(path).map_err(RunError::Load)?.config.role;
+            match run_path(path) {
+                Err(error) if role == Role::Edge && retryable_establishment(&error) => {
+                    let mut sample = None;
+                    for _ in 0..16 {
+                        let bytes = csprng::random_array::<2>().map_err(|_| RunError::Entropy)?;
+                        let value = u16::from_be_bytes(bytes);
+                        if value < 65_065 {
+                            sample = JitterSample::new(value % 1001);
+                            break;
+                        }
+                    }
+                    let sample = sample.ok_or(RunError::Entropy)?;
+                    let delay = ReconnectPolicy::DEFAULT.delay(retry_round, sample);
+                    retry_round = retry_round.saturating_add(1);
+                    std::thread::sleep(delay);
+                }
+                result => return result,
+            }
+        }
+    }
+
+    /// Security, protocol, revocation, state and ambiguous transport failures
+    /// are intentionally terminal; never turn a trust failure into a retry.
+    fn retryable_establishment(error: &RunError) -> bool {
+        use boreas_tunnel::next_hello_exchange::HelloExchangeError;
+        use boreas_tunnel::next_inner_named::NamedInnerError;
+        use boreas_tunnel::next_transport::NextTransportError;
+        match error {
+            RunError::Dial(NextTransportError::Deadline | NextTransportError::Dial(_)
+                | NextTransportError::Resolve(_)) => true,
+            RunError::Named(NamedInnerError::Transport | NamedInnerError::Deadline) => true,
+            RunError::Hello(HelloExchangeError::Deadline | HelloExchangeError::Closed
+                | HelloExchangeError::WriteZero) => true,
+            RunError::Hello(HelloExchangeError::Io(kind)) => matches!(kind,
+                io::ErrorKind::TimedOut | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::UnexpectedEof),
+            _ => false,
         }
     }
 

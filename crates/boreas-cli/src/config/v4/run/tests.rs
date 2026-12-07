@@ -14,7 +14,7 @@ use super::super::super::model::Config;
 use super::super::super::{load, merge, source};
 use super::{
     DEFAULT_STREAMS_PER_SESSION, DurableStore, EDGE_CLASSES, HELLO_CONN_WINDOW, HELLO_MAX_FRAME,
-    RunError, StateRoot, gate, limits_for, revocation_reconciled, time_not_before, transport_name,
+    RunError, StateRoot, gate, limits_for, retryable_establishment, revocation_reconciled, time_not_before, transport_name,
 };
 use boreas_tunnel::next_endpoint::NextTransport;
 
@@ -150,6 +150,22 @@ fn runtime_must_not_claim_success_without_data_plane() {
     assert!(!revocation_reconciled(&config_from(&core_text(false, false))));
     assert_eq!(RunError::RuntimeNotReady.code(), "E_RUNTIME_NOT_WIRED");
     assert!(RunError::RuntimeNotReady.to_string().contains("no node was started"));
+}
+
+#[test]
+fn retry_is_limited_to_transient_pre_attach_failures() {
+    use boreas_tunnel::next_hello_exchange::HelloExchangeError as Hello;
+    use boreas_tunnel::next_inner_named::NamedInnerError as Named;
+    use boreas_tunnel::next_transport::NextTransportError as Transport;
+    assert!(retryable_establishment(&RunError::Dial(Transport::Dial(std::io::ErrorKind::ConnectionRefused))));
+    assert!(retryable_establishment(&RunError::Named(Named::Deadline)));
+    assert!(retryable_establishment(&RunError::Hello(Hello::Closed)));
+    assert!(!retryable_establishment(&RunError::Dial(Transport::RedirectRefused)));
+    assert!(!retryable_establishment(&RunError::Named(Named::CoreBinding)));
+    assert!(!retryable_establishment(&RunError::Hello(Hello::Io(std::io::ErrorKind::InvalidData))));
+    assert!(!retryable_establishment(&RunError::Attach(super::AttachError::Io)));
+    assert!(!retryable_establishment(&RunError::RuntimeNotReady));
+    assert!(!retryable_establishment(&RunError::DurableConflict));
 }
 
 #[test]
