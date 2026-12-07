@@ -151,10 +151,10 @@ impl<A: PacketAuthority> BusinessPackets<A> {
                 Err(_) => return self.fail(PacketError::Tun),
             }
         }
-        if let Some((frame, _)) = self.tx.as_ref() {
-            if !self.authorized(Direction::ToPeer, &frame[2..]) {
-                return self.fail(PacketError::Authorization);
-            }
+        if let Some((frame, _)) = self.tx.as_ref()
+            && !self.authorized(Direction::ToPeer, &frame[2..])
+        {
+            return self.fail(PacketError::Authorization);
         }
         if let Some((frame, offset)) = self.tx.as_mut()
             && *offset < frame.len()

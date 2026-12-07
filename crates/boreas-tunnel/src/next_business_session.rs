@@ -109,12 +109,12 @@ impl BusinessSession {
     }
     fn poll_inner(&mut self, now: MonoTime) -> Result<Option<Event>, BridgeError> {
         let event = self.bridge.poll(now)?;
-        if let Some(Event::Fin { id } | Event::Reset { id, .. }) = event.as_ref() {
-            if let Some(owner) = self.workers.remove(id) {
-                drop(owner);
-                if matches!(&event, Some(Event::Fin { .. })) {
-                    self.bridge.reset(*id, self.reset_code)?;
-                }
+        if let Some(Event::Fin { id } | Event::Reset { id, .. }) = event.as_ref()
+            && let Some(owner) = self.workers.remove(id)
+        {
+            drop(owner);
+            if matches!(&event, Some(Event::Fin { .. })) {
+                self.bridge.reset(*id, self.reset_code)?;
             }
         }
         let ids: Vec<_> = self.workers.keys().copied().collect();

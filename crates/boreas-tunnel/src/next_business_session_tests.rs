@@ -193,8 +193,8 @@ fn packet(src: [u8; 4], dst: [u8; 4], body: &[u8]) -> Vec<u8> {
     b[16..20].copy_from_slice(&dst);
     b[20..].copy_from_slice(body);
     let mut sum = 0u32;
-    for word in b[..20].chunks_exact(2) {
-        sum += u16::from_be_bytes([word[0], word[1]]) as u32;
+    for word in b[..20].as_chunks::<2>().0 {
+        sum += u16::from_be_bytes(*word) as u32;
     }
     while sum >> 16 != 0 {
         sum = (sum & 0xffff) + (sum >> 16);

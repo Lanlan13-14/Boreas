@@ -158,6 +158,9 @@ fn retry_is_limited_to_transient_pre_attach_failures() {
     use boreas_tunnel::next_inner_named::NamedInnerError as Named;
     use boreas_tunnel::next_transport::NextTransportError as Transport;
     assert!(retryable_establishment(&RunError::Dial(Transport::Dial(std::io::ErrorKind::ConnectionRefused))));
+    assert!(retryable_establishment(&RunError::Dial(Transport::Io(std::io::ErrorKind::ConnectionReset))));
+    assert!(!retryable_establishment(&RunError::Dial(Transport::Dial(std::io::ErrorKind::PermissionDenied))));
+    assert!(!retryable_establishment(&RunError::Dial(Transport::Io(std::io::ErrorKind::InvalidData))));
     assert!(retryable_establishment(&RunError::Named(Named::Deadline)));
     assert!(retryable_establishment(&RunError::Hello(Hello::Closed)));
     assert!(!retryable_establishment(&RunError::Dial(Transport::RedirectRefused)));
