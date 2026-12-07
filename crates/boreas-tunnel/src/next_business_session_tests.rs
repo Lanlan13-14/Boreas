@@ -47,11 +47,11 @@ fn exchange(
     let peer = edge.peer();
     let net = peer.net_id();
     let limits = Limits::new(
-        36864,
+        40960,
         4096,
         8,
         4096,
-        LaneCeilings::from_array([4096, 0, 0, 0, 0, 32768, 0, 0]),
+        LaneCeilings::from_array([4096, 0, 0, 0, 4096, 32768, 0, 0]),
     )
     .unwrap();
     let hello = Hello::new(HelloFields {
@@ -62,7 +62,7 @@ fn exchange(
         mode: Mode::Device,
         capabilities: 0,
         limits,
-        classes: 33,
+        classes: 49,
         conn_epoch: 7,
     })
     .unwrap();
@@ -90,7 +90,7 @@ fn exchange(
                         net_id: net,
                         transport_id: [0x55; 16],
                         limits,
-                        granted_classes: 33,
+                        granted_classes: 49,
                         conn_epoch: received.conn_epoch(),
                         server_time: real_tls_tests::NOW_US,
                     })
@@ -201,6 +201,71 @@ fn packet(src: [u8; 4], dst: [u8; 4], body: &[u8]) -> Vec<u8> {
     }
     b[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
     b
+}
+
+#[test]
+fn address_stream_over_authenticated_business_session_waits_for_flush() {
+    use crate::next_address_stream::AddressStream;
+    use boreas_proto::next::address::Message;
+    let material = real_tls_tests::material();
+    let (edge_inner, core_inner) = real_tls_tests::pair(&material.edge_client(), &material.core_acceptor());
+    let edge_inner = edge_inner.unwrap();
+    let core_inner = core_inner.unwrap();
+    let core_id = edge_inner.peer().identity();
+    let edge_id = core_inner.peer().identity();
+    let (edge, core) = exchange(edge_inner, core_inner);
+    let target = LocalCoreTarget::from_verified(core_id.node_id).unwrap();
+    let interval = WsKeepaliveInterval::new(1).unwrap();
+    let mut a = BusinessSession::new(edge, guard(edge_id), target, interval, 1, 2).unwrap();
+    let mut b = BusinessSession::new(core, guard(edge_id), target, interval, 1, 2).unwrap();
+    let now = MonoTime::from_millis(10);
+    let request = StreamOpen::new(StreamOpenFields { class: Lane::Address.code(), request_id: 1,
+        auth_epoch: 1, target_core: core_id.node_id, capability: CapabilitySet::ADDRESS.bits(),
+        address_ref: [0; 16], idempotency_key: [5; 16] });
+    let id = a.open(request, now).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut accepted = false;
+    while !accepted && Instant::now() < deadline {
+        a.poll(now).unwrap();
+        accepted = matches!(b.poll(now).unwrap(), Some(SessionEvent::Open { id: received, lane: Lane::Address }) if received == id);
+    }
+    assert!(accepted);
+    let epoch = Instant::now();
+    let mut sender = AddressStream::new(&mut a, id, epoch).unwrap();
+    let mut receiver = AddressStream::new(&mut b, id, epoch).unwrap();
+    let message = Message::Allocate { nonce: [7; 16] };
+    sender.enqueue(&message).unwrap();
+    // OPEN must reach the lower transport before stream data can be queued.
+    loop {
+        match sender.write(&mut a) {
+            Ok(false) => break,
+            Err(BridgeError::Busy) => { a.poll(now).unwrap(); b.poll(now).unwrap(); }
+            result => panic!("unexpected initial address write: {result:?}"),
+        }
+        assert!(Instant::now() < deadline);
+    }
+    assert_eq!(sender.enqueue(&message), Err(BridgeError::Busy));
+    let mut queued = false;
+    let mut got = None;
+    while Instant::now() < deadline && got.is_none() {
+        match sender.write(&mut a) {
+            Ok(done) => queued |= done,
+            Err(BridgeError::Busy) => (),
+            Err(e) => panic!("address write failed: {e:?}"),
+        }
+        a.poll(now).unwrap(); b.poll(now).unwrap();
+        match receiver.read(&mut b) {
+            Ok(message) => got = message,
+            Err(BridgeError::Busy) => (),
+            Err(e) => panic!("address read failed: {e:?}"),
+        }
+    }
+    while !queued && Instant::now() < deadline {
+        a.poll(now).unwrap(); b.poll(now).unwrap();
+        queued = sender.write(&mut a).unwrap();
+    }
+    assert_eq!(got, Some(message));
+    assert!(queued);
 }
 
 #[test]

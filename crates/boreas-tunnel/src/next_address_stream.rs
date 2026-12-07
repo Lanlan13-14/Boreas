@@ -6,27 +6,32 @@ use std::time::Instant;
 use boreas_proto::next::address::Message;
 use boreas_pki::next_address_dispatch::{frame, Framer};
 use crate::{next_admission::MonoTime, next_credit::Lane,
-    next_session_bridge::{BridgeError, SessionBridge}, next_stream::StreamId};
+    next_session_bridge::BridgeError, next_stream::StreamId};
 
-pub(crate) struct AddressStream {
+pub struct AddressStream {
     id: StreamId,
     epoch: Instant,
     framer: Framer,
     // Bounded to one maximum-sized frame. No unbounded output queue.
     output: Option<(Vec<u8>, usize)>,
+    // Once bytes enter SessionBridge they still require actual transport flush.
+    flushing: bool,
 }
 impl AddressStream {
-    pub(crate) fn new(session: &SessionBridge, id: StreamId, epoch: Instant)
+    pub fn new(session: &mut crate::next_business_session::BusinessSession, id: StreamId, epoch: Instant)
         -> Result<Self, BridgeError> {
-        if session.lane(id) != Some(Lane::Address) { return Err(BridgeError::Authorization); }
-        Ok(Self { id, epoch, framer: Framer::default(), output: None })
+        let bridge = session.bridge_for_address();
+        bridge.live()?;
+        if bridge.lane(id) != Some(Lane::Address) { return Err(BridgeError::Authorization); }
+        Ok(Self { id, epoch, framer: Framer::default(), output: None, flushing: false })
     }
     fn now(&self) -> MonoTime {
         MonoTime::from_millis(u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX))
     }
     /// Consume only the current bounded frame, never bytes from the next one.
     /// SessionBridge enforces the authenticated lane and consumption credit.
-    pub(crate) fn read(&mut self, session: &mut SessionBridge) -> Result<Option<Message>, BridgeError> {
+    pub fn read(&mut self, session: &mut crate::next_business_session::BusinessSession) -> Result<Option<Message>, BridgeError> {
+        let session = session.bridge_for_address();
         if session.lane(self.id) != Some(Lane::Address) { return Err(BridgeError::Authorization); }
         let needed = self.framer.needed();
         if needed == 0 || needed > boreas_proto::next::address::MAX_MESSAGE {
@@ -42,20 +47,32 @@ impl AddressStream {
         if consumed != n { return Err(BridgeError::Protocol); }
         Ok(message)
     }
-    pub(crate) fn enqueue(&mut self, message: &Message) -> Result<(), BridgeError> {
-        if self.output.is_some() { return Err(BridgeError::Busy); }
+    pub fn enqueue(&mut self, message: &Message) -> Result<(), BridgeError> {
+        if self.output.is_some() || self.flushing { return Err(BridgeError::Busy); }
         self.output = Some((frame(message).map_err(|_| BridgeError::Protocol)?, 0));
         Ok(())
     }
-    /// Before every call the owner must recheck the same serialized current
-    /// authority; Bridge rechecks lane admission but does not know lease state.
-    pub(crate) fn write(&mut self, session: &mut SessionBridge) -> Result<bool, BridgeError> {
+    /// Returns true only after the complete message reached the lower transport.
+    /// Before every call the owner must hold and recheck the same serialized
+    /// current authority; Bridge does not itself know current lease state.
+    pub fn write(&mut self, session: &mut crate::next_business_session::BusinessSession) -> Result<bool, BridgeError> {
+        let session = session.bridge_for_address();
+        session.live()?;
         if session.lane(self.id) != Some(Lane::Address) { return Err(BridgeError::Authorization); }
+        if self.flushing {
+            if session.pending_output(self.id) { return Ok(false); }
+            self.flushing = false;
+            return Ok(true);
+        }
         let now = self.now();
         let Some((bytes, offset)) = self.output.as_mut() else { return Ok(true); };
         let n = session.write(self.id, &bytes[*offset..], now)?;
         if n == 0 { return Err(BridgeError::Busy); }
         *offset += n;
-        if *offset == bytes.len() { self.output = None; Ok(true) } else { Ok(false) }
+        if *offset == bytes.len() {
+            self.output = None;
+            self.flushing = true;
+        }
+        Ok(false)
     }
 }
