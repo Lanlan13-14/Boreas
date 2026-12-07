@@ -35,12 +35,12 @@ const CONTROL_BYTES: u64 = 16 * 1024;
 const CONTROL_FRAMES: u64 = 128;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum BridgeError {
+pub enum BridgeError {
     Configuration, Io, Protocol, Authorization, Credit, Closed, Busy,
 }
 
 #[derive(Debug)]
-pub(crate) enum Event {
+pub enum Event {
     Open { id: StreamId, lane: Lane },
     DataReady { id: StreamId },
     Fin { id: StreamId },
