@@ -59,6 +59,21 @@ fn key_binding(
     ev::verify_key_binding(&raw, &a, &b, &ed, &pq, scope, &f.pin, &f.policy, NOW).unwrap()
 }
 #[test]
+fn operational_revocation_signing_requires_exact_bound_private_keys() {
+    let f = fixture();
+    let scope = verify_fixture(&f, NOW).unwrap();
+    let keys = root_keys(19);
+    let trusted = key_binding(&f, &scope, &keys);
+    let ed = keys.ed.private_key_to_der().unwrap();
+    let pq = keys.pq.private_key_to_der().unwrap();
+    let event = ev::sign_current(&statement(), &trusted, &ed, &pq, NOW, GENERATION, EPOCH).unwrap();
+    assert_eq!(event.statement(), &statement());
+    assert!(ev::verify_current(event.raw(), &trusted, NOW, GENERATION, EPOCH).is_ok());
+    let wrong = root_keys(20).ed.private_key_to_der().unwrap();
+    assert!(ev::sign_current(&statement(), &trusted, &wrong, &pq, NOW, GENERATION, EPOCH).is_err());
+    assert!(ev::sign_current(&statement(), &trusted, &ed, &pq, NOW, GENERATION, EPOCH + 1).is_err());
+}
+#[test]
 fn lifecycle_event_requires_root_bound_independent_dual_signatures_and_scope() {
     let f = fixture();
     let scope = verify_fixture(&f, NOW).unwrap();
@@ -462,6 +477,39 @@ mod durable {
         assert!(owner.begin(CORE_ID,NOW).is_err());owner.freeze();
         assert_eq!(owner.state(),State::Frozen);assert!(owner.readiness(NOW,Instant::now(),&[],&NoGrants).is_err());
         drop(owner);fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn operational_reconcile_response_uses_both_exact_authorized_keys() {
+        use crate::next_reconcile::Coordinator;
+        use boreas_proto::next_reconcile as rw;
+        use openssl::sign::Verifier;
+        let f = fixture();
+        let keys = root_keys(23);
+        let (grant, membership) = ack_trust(&f, &keys);
+        let (dir, uid) = setup();
+        let path = dir.join("log");
+        drop(log::RevocationLog::create(&path, uid, NET_ID, CORE_ID, GENERATION, b"local-core").unwrap());
+        let mut fence = Fence(crate::next_revoke_fence::FenceIndex::new(NET_ID).unwrap());
+        let mut owner = Coordinator::open(&path, uid, CORE_ID, GENERATION, [9;32], b"local-core",
+            membership.clone(), f.policy, NOW, &mut fence, |_,_| Err(bad()), |_,_| Err(bad())).unwrap();
+        let request = rw::Request { net: NET_ID, membership: membership.hash(), peer: CORE_ID,
+            generation: GENERATION, nonce: [42;32], entries: vec![] }.encode().unwrap();
+        let ed = keys.ed.private_key_to_der().unwrap();
+        let pq = keys.pq.private_key_to_der().unwrap();
+        let response = rw::SignedResponse::decode(&owner.signed_response_for(&request, NOW, &grant, &ed, &pq).unwrap()).unwrap();
+        let body = rw::Response::decode(&response.tbs).unwrap();
+        assert_eq!(body.request_hash, sha256(&request));
+        assert_eq!(body.peer, CORE_ID);
+        let input = body.signing_input().unwrap();
+        assert!(Verifier::new_without_digest(&keys.ed).unwrap().verify_oneshot(&response.ed, &input).unwrap());
+        assert!(Verifier::new_without_digest(&keys.pq).unwrap().verify_oneshot(&response.pq, &input).unwrap());
+        let wrong = root_keys(24).ed.private_key_to_der().unwrap();
+        assert!(owner.signed_response_for(&request, NOW, &grant, &wrong, &pq).is_err());
+        let mut trailing = request.clone(); trailing.push(0);
+        assert!(owner.signed_response_for(&trailing, NOW, &grant, &ed, &pq).is_err());
+        assert!(owner.signed_response_for(&request, NOW + 100, &grant, &ed, &pq).is_err());
+        drop(owner);
+        fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn multi_core_missing_peer_and_unsigned_directory_fail_closed() {

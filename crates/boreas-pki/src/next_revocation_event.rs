@@ -21,7 +21,7 @@ use boreas_proto::next_revocation::{self as wire, Body, Operation, Statement};
 use openssl::{
     pkey::{KeyType, PKey},
     sha::sha256,
-    sign::Verifier,
+    sign::{Signer, Verifier},
 };
 
 pub const KEY_BINDING_DOMAIN: &[u8] = b"BOREAS-NEXT-REVOCATION-KEY-BINDING\0";
@@ -174,6 +174,38 @@ impl VerifiedEvent {
     pub(crate) fn replay_only(&self) -> bool {
         self.replay_only
     }
+}
+
+/// Sign one formal event with the exact root-bound revoker key pair and verify
+/// the resulting envelope before returning it. The caller must first durably
+/// reserve the namespace sequence and exact TBS, and independently establish
+/// current, non-revoked authority under the admission gate. This function does
+/// not reserve a sequence, commit the event, fence, or publish it.
+pub fn sign_current(
+    statement: &Statement,
+    keys: &VerifiedRevokerKeys,
+    ed_der: &[u8],
+    pq_der: &[u8],
+    now: u64,
+    current_generation: u64,
+    current_epoch: u64,
+) -> Result<VerifiedEvent, Error> {
+    let ed = PKey::private_key_from_der(ed_der).map_err(|_| Error::Unauthorized)?;
+    let pq = PKey::private_key_from_der(pq_der).map_err(|_| Error::Unauthorized)?;
+    if !ed.is_a(KeyType::ED25519) || !pq.is_a(KeyType::ML_DSA_65)
+        || ed.public_key_to_der().map_err(|_| Error::Backend)? != keys.ed
+        || pq.public_key_to_der().map_err(|_| Error::Backend)? != keys.pq
+    {
+        return Err(Error::Unauthorized);
+    }
+    let tbs = statement.encode().map_err(|_| Error::Encoding)?;
+    let input = wire::signature_input(&tbs).map_err(|_| Error::Encoding)?;
+    let ed25519 = Signer::new_without_digest(&ed)
+        .and_then(|mut s| s.sign_oneshot_to_vec(&input)).map_err(|_| Error::Backend)?;
+    let mldsa65 = Signer::new_without_digest(&pq)
+        .and_then(|mut s| s.sign_oneshot_to_vec(&input)).map_err(|_| Error::Backend)?;
+    let raw = wire::Envelope { tbs, ed25519, mldsa65 }.encode().map_err(|_| Error::Encoding)?;
+    verify_current(&raw, keys, now, current_generation, current_epoch)
 }
 
 /// Reverify an already locally committed envelope after restart, even when the

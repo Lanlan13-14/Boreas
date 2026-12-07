@@ -18,7 +18,7 @@ use openssl::{
     pkey::{KeyType, PKey},
     rand::rand_bytes,
     sha::sha256,
-    sign::Verifier,
+    sign::{Signer, Verifier},
 };
 use std::{collections::BTreeMap, io, path::Path, time::Instant};
 
@@ -292,6 +292,66 @@ impl Coordinator {
         round.grant_until = end;
         round.grant_hash = grant_hash(&grant);
         Ok(())
+    }
+    /// Return bounded, ordered namespace pull cursors for an accepted summary.
+    /// A cursor is `(namespace, next_sequence, advertised_high)`. The peer and
+    /// its current authority must be revalidated by the channel owner before
+    /// every pull; a signed summary is not a historical inclusion proof.
+    pub fn missing(&mut self, peer: u8, now: u64) -> io::Result<Vec<(Namespace, u64, u64)>> {
+        self.live(now)?;
+        let round = self.rounds.get(&peer).ok_or_else(bad)?;
+        if now >= round.grant_until {
+            return Err(bad());
+        }
+        let response = round.response.as_ref().ok_or_else(bad)?;
+        let mut missing = Vec::new();
+        for entry in &response.entries {
+            let high = self.log.reconciliation_high(key(entry.namespace))?;
+            if high < entry.high {
+                missing.push((entry.namespace, high.checked_add(1).ok_or_else(bad)?, entry.high));
+            }
+        }
+        Ok(missing)
+    }
+    /// Sign a response using the exact root-authorized CoreOperational key pair.
+    /// The caller must authenticate the requester's actual Core channel and
+    /// independently check this grant is still current and not revoked. This
+    /// method supplies neither a channel proof nor anti-rollback authority.
+    pub fn signed_response_for(
+        &mut self,
+        request: &[u8],
+        now: u64,
+        grant: &VerifiedIssuerAuthorization,
+        ed_der: &[u8],
+        pq_der: &[u8],
+    ) -> io::Result<Vec<u8>> {
+        self.live(now)?;
+        let record = grant.issuer_record();
+        let (start, end) = grant.validity();
+        if grant.net_id() != self.policy.net_id()
+            || grant.root_fingerprint() != self.policy.root_key_fingerprint()
+            || record.authority != (Authority::CoreOperationalKey { core_id: self.local })
+            || record.scope != crate::management::IssuerScope::default()
+            || now < start || now >= end
+        {
+            return Err(bad());
+        }
+        let ed = PKey::private_key_from_der(ed_der).map_err(|_| bad())?;
+        let pq = PKey::private_key_from_der(pq_der).map_err(|_| bad())?;
+        if !ed.is_a(KeyType::ED25519) || !pq.is_a(KeyType::ML_DSA_65)
+            || ed.public_key_to_der().map_err(|_| bad())? != record.ed25519_public_key_der
+            || pq.public_key_to_der().map_err(|_| bad())? != record.mldsa_public_key_der
+        {
+            return Err(bad());
+        }
+        let response = self.response_for(request, now)?;
+        let input = response.signing_input().map_err(|_| bad())?;
+        let ed_sig = Signer::new_without_digest(&ed)
+            .and_then(|mut s| s.sign_oneshot_to_vec(&input)).map_err(|_| bad())?;
+        let pq_sig = Signer::new_without_digest(&pq)
+            .and_then(|mut s| s.sign_oneshot_to_vec(&input)).map_err(|_| bad())?;
+        wire::SignedResponse { tbs: response.encode().map_err(|_| bad())?, ed: ed_sig, pq: pq_sig }
+            .encode().map_err(|_| bad())
     }
     /// Import one next missing current-authorized event explicitly referenced by a
     /// signed peer summary. Historical/retired key events cannot enter here.
