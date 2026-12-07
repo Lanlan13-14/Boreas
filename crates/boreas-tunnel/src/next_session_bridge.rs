@@ -345,6 +345,23 @@ impl SessionBridge {
             // preferable to a permanent bidirectional head-of-line deadlock.
             return Err(BridgeError::Credit);
         }
+        // A remote FIN would remove the policy entry when our FIN has already
+        // reached the wire. Keep the decoded FIN in the bounded input slot until
+        // previously admitted bytes have been consumed, rather than dropping
+        // their authorization context or rejecting a legal crossing FIN.
+        if self.pending_input.as_ref().is_some_and(|frame| {
+            if frame.header().kind() != FrameKind::StreamFin {
+                return false;
+            }
+            let Ok(id) = StreamId::from_wire(frame.header().stream_id()) else {
+                return false;
+            };
+            self.streams.get(&id).is_some_and(|stream| {
+                stream.fin_written && !stream.fin_deferred && !stream.inbound.is_empty()
+            })
+        }) {
+            return Ok(None);
+        }
         let Some(frame) = self.pending_input.take() else { return Ok(None); };
         let mut wire = Vec::with_capacity(16 + frame.payload().len());
         wire.extend_from_slice(&frame.header().encode());
@@ -548,6 +565,56 @@ mod tests {
             reset_seen = matches!(a.poll(now).unwrap(), Some(Event::Reset { id, code: 42 }) if id == s2);
         }
         assert!(reset_seen);
+
+        // Local FIN can reach the wire before the opposite DATA/FIN arrives.
+        // Retain that FIN until the already admitted DATA has been consumed;
+        // otherwise the dispatcher closes its policy while bytes are pending.
+        let crossing = a.open(open(core_node), now).unwrap();
+        let mut crossing_open = false;
+        while !crossing_open && Instant::now() < deadline {
+            a.poll(now).unwrap();
+            crossing_open = matches!(b.poll(now).unwrap(), Some(Event::Open { id, .. }) if id == crossing);
+        }
+        assert!(crossing_open);
+        while !a.streams.get(&crossing).unwrap().open_written && Instant::now() < deadline {
+            a.poll(now).unwrap(); b.poll(now).unwrap();
+        }
+        a.finish(crossing, now).unwrap();
+        let mut peer_saw_fin = false;
+        while !peer_saw_fin && Instant::now() < deadline {
+            a.poll(now).unwrap();
+            peer_saw_fin = matches!(b.poll(now).unwrap(), Some(Event::Fin { id }) if id == crossing);
+        }
+        assert!(peer_saw_fin);
+        assert!(a.streams.get(&crossing).unwrap().fin_written);
+        assert_eq!(b.write(crossing, b"crossing", now).unwrap(), 8);
+        b.finish(crossing, now).unwrap();
+        let mut data_ready = false;
+        while Instant::now() < deadline {
+            if matches!(a.poll(now).unwrap(), Some(Event::DataReady { id }) if id == crossing) {
+                data_ready = true;
+            }
+            b.poll(now).unwrap();
+            if data_ready && a.streams.get(&crossing).unwrap().fin_written
+                && a.pending_input.as_ref().is_some_and(|frame|
+                    frame.header().kind() == FrameKind::StreamFin && frame.header().stream_id() == crossing.raw())
+            {
+                break;
+            }
+        }
+        assert!(data_ready);
+        assert!(a.pending_input.as_ref().is_some_and(|frame|
+            frame.header().kind() == FrameKind::StreamFin && frame.header().stream_id() == crossing.raw()));
+        let mut buf = [0; 8];
+        assert_eq!(a.read(crossing, &mut buf, now).unwrap(), 8);
+        assert_eq!(&buf, b"crossing");
+        let mut crossing_fin = false;
+        while !crossing_fin && Instant::now() < deadline {
+            crossing_fin = matches!(a.poll(now).unwrap(), Some(Event::Fin { id }) if id == crossing);
+            b.poll(now).unwrap();
+        }
+        assert!(crossing_fin);
+
         let s3 = a.open(open(core_node), now).unwrap();
         let mut opened3 = false;
         while Instant::now() < deadline {
