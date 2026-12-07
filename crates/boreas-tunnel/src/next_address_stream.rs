@@ -24,17 +24,23 @@ impl AddressStream {
     fn now(&self) -> MonoTime {
         MonoTime::from_millis(u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX))
     }
-    /// At most one byte is consumed per call so a completed message never hides
-    /// following messages; SessionBridge enforces the authenticated lane and credit.
+    /// Consume only the current bounded frame, never bytes from the next one.
+    /// SessionBridge enforces the authenticated lane and consumption credit.
     pub(crate) fn read(&mut self, session: &mut SessionBridge) -> Result<Option<Message>, BridgeError> {
         if session.lane(self.id) != Some(Lane::Address) { return Err(BridgeError::Authorization); }
-        let mut byte = [0u8; 1];
-        let n = session.read(self.id, &mut byte, self.now())?;
+        let needed = self.framer.needed();
+        if needed == 0 || needed > boreas_proto::next::address::MAX_MESSAGE {
+            return Err(BridgeError::Protocol);
+        }
+        let mut bytes = [0u8; 1024];
+        let n = session.read(self.id, &mut bytes[..needed.min(1024)], self.now())?;
         if n == 0 {
             self.framer.finish().map_err(|_| BridgeError::Protocol)?;
             return Err(BridgeError::Closed);
         }
-        self.framer.push(&byte).map(|(_, m)| m).map_err(|_| BridgeError::Protocol)
+        let (consumed, message) = self.framer.push(&bytes[..n]).map_err(|_| BridgeError::Protocol)?;
+        if consumed != n { return Err(BridgeError::Protocol); }
+        Ok(message)
     }
     pub(crate) fn enqueue(&mut self, message: &Message) -> Result<(), BridgeError> {
         if self.output.is_some() { return Err(BridgeError::Busy); }

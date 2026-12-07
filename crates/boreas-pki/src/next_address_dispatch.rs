@@ -24,6 +24,18 @@ use crate::{
 #[derive(Default)]
 pub struct Framer { prefix: [u8; 2], prefix_len: usize, len: usize, body: Vec<u8>, failed: bool }
 impl Framer {
+    /// Maximum bytes that can be consumed without crossing a message boundary.
+    /// Returns zero only after a terminal parse failure.
+    pub fn needed(&self) -> usize {
+        if self.failed { 0 } else if self.prefix_len < 2 {
+            2 - self.prefix_len
+        } else if self.len == 0 {
+            usize::from(u16::from_be_bytes(self.prefix))
+        } else {
+            self.len.saturating_sub(self.body.len())
+        }
+    }
+
     pub fn push(&mut self, input: &[u8]) -> Result<(usize, Option<Message>), Error> {
         if self.failed { return Err(Error::InvalidRequest); }
         let mut used = 0;
@@ -146,6 +158,14 @@ mod tests {
     fn framing_is_bounded_and_incremental() {
         let message = Message::Allocate { nonce: [1; 16] };
         let raw = frame(&message).unwrap();
+        let mut bounded = Framer::default();
+        assert_eq!(bounded.needed(), 2);
+        assert_eq!(bounded.push(&raw[..1]).unwrap(), (1, None));
+        assert_eq!(bounded.needed(), 1);
+        assert_eq!(bounded.push(&raw[1..2]).unwrap(), (1, None));
+        assert_eq!(bounded.needed(), raw.len() - 2);
+        assert_eq!(bounded.push(&raw[2..]).unwrap(), (raw.len() - 2, Some(message.clone())));
+        assert_eq!(bounded.needed(), 2);
         for split in 0..raw.len() {
             let mut f = Framer::default();
             assert_eq!(f.push(&raw[..split]).unwrap(), (split, None));
