@@ -14,11 +14,11 @@ use crate::{
     next_admission::{AdmissionGuard, MonoTime},
     next_credit::{Lane, LaneLimits, LANE_COUNT},
     next_hello_exchange::VerifiedHelloExchange,
-    next_hello_policy::EndpointRole,
     next_io_credit::{InboundLease, IoCredit, OutboundReservation, OutboundWriteState},
     next_mux_queue::{Budget, Class, MuxQueue, QueueConfig},
     next_session_dispatch::{DispatchEvent, SessionDispatch},
-    next_session_io::SessionIo,
+    next_session_io::{SessionIo, SessionIoError},
+    next_inner_progress::InnerProgressError,
     next_session_policy::LocalCoreTarget,
     next_stream::{FinOutcome, Refusal, ResetOutcome, Role, StreamId},
     ws::WsKeepaliveInterval,
@@ -37,6 +37,28 @@ const CONTROL_FRAMES: u64 = 128;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BridgeError {
     Configuration, Io, Protocol, Authorization, Credit, Closed, Busy,
+    /// Verified transport ended; the lifecycle owner must still fence and
+    /// retire all old resources before considering a fresh connection.
+    TransportLost,
+    /// A matched connection heartbeat expired, not a protocol failure.
+    HeartbeatTimeout,
+}
+
+pub(crate) fn classify_session_io(error: SessionIoError) -> BridgeError {
+    match error {
+        SessionIoError::HeartbeatTimeout => BridgeError::HeartbeatTimeout,
+        SessionIoError::Closed | SessionIoError::ReadDeadline | SessionIoError::WriteDeadline => BridgeError::TransportLost,
+        SessionIoError::Transport(InnerProgressError::Closed | InnerProgressError::Deadline
+            | InnerProgressError::Timeout | InnerProgressError::WriteZero) => BridgeError::TransportLost,
+        SessionIoError::Transport(InnerProgressError::Transport(
+            std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::NotConnected | std::io::ErrorKind::TimedOut)) => BridgeError::TransportLost,
+        SessionIoError::Frame(_) | SessionIoError::UnexpectedFrame
+            | SessionIoError::DirectControl(_)
+            | SessionIoError::Transport(InnerProgressError::RecordLayer | InnerProgressError::OuterProtocol) => BridgeError::Protocol,
+        _ => BridgeError::Io,
+    }
 }
 
 #[derive(Debug)]
@@ -62,6 +84,25 @@ struct Stream {
 enum Kind { Open, Data, Fin, Reset, Credit }
 struct Out { header: FrameHeader, body: Vec<u8>, kind: Kind, id: Option<StreamId>, serial: u64 }
 struct Reservation { id: StreamId, value: OutboundReservation }
+
+/// An indivisible handoff from a trusted, serialized attachment owner.
+///
+/// The owner MUST supply these exact objects from the same verified exchange,
+/// and retain any external buffers until preflight succeeds. In particular it
+/// must not have an untransferred returned Frame, queued FIN/RST/OPEN, write
+/// completion, worker, lease, reservation, or pending credit outside this
+/// bundle. `pending_credit` contains the latest unsent cumulative release per
+/// lane. This is an ownership contract, not proof of authentication or a way
+/// to manufacture authority. Partial state cannot be reconstructed here.
+///
+/// Keep the original owner on a failed preflight; this type intentionally has
+/// no Clone. Buffered undecoded bytes and heartbeats stay inside the same IO.
+pub(crate) struct BridgeHandoff {
+    pub(crate) io: SessionIo,
+    pub(crate) dispatch: SessionDispatch,
+    pub(crate) credit: IoCredit,
+    pub(crate) pending_credit: [Option<u64>; LANE_COUNT],
+}
 
 /// All operations are serialized by the owner. No handle can bypass rechecks.
 pub(crate) struct SessionBridge {
@@ -89,9 +130,10 @@ impl SessionBridge {
     pub(crate) fn new(exchange: VerifiedHelloExchange, guard: AdmissionGuard,
         target: LocalCoreTarget, keepalive: WsKeepaliveInterval, refusal_code: u16)
         -> Result<Self, BridgeError> {
-        let (role, inbound, outbound) = match exchange.local_role() {
-            EndpointRole::Edge => (Role::Initiator, exchange.hello_limits(), exchange.ack_limits()),
-            EndpointRole::Core => (Role::Responder, exchange.ack_limits(), exchange.hello_limits()),
+        let (role, inbound, outbound) = if exchange.is_initiator() {
+            (Role::Initiator, exchange.hello_limits(), exchange.ack_limits())
+        } else {
+            (Role::Responder, exchange.ack_limits(), exchange.hello_limits())
         };
         let core_node = boreas_pki::node_id(exchange.target_core().core_id(), 1,
             boreas_pki::NodeRole::Core).map_err(|_| BridgeError::Configuration)?;
@@ -101,33 +143,108 @@ impl SessionBridge {
         if role == Role::Responder {
             match guard.class() {
                 crate::next_admission::Class::Device { node_id, generation }
-                    if node_id.get() == exchange.peer().node_id()
+                    if exchange.peer().role() == boreas_crypto::NodeRole::Edge
+                        && node_id.get() == exchange.peer().node_id()
+                        && generation.get() == exchange.peer().identity_generation() => {},
+                crate::next_admission::Class::Core { core_id, generation }
+                    if exchange.peer().role() == boreas_crypto::NodeRole::Core
+                        && exchange.peer().core_id() == Some(core_id.get())
                         && generation.get() == exchange.peer().identity_generation() => {},
                 _ => return Err(BridgeError::Authorization),
             }
         }
-        let granted = exchange.ack().granted_classes();
         let cap = inbound.max_streams().min(outbound.max_streams()).min(64) as u8;
-        let max_out_frame = outbound.max_frame() as usize;
         let out_limits = LaneLimits::new(outbound.lanes().as_array());
         let in_limits = LaneLimits::new(inbound.lanes().as_array());
         if out_limits.total() > MAX_DIRECTION_CREDIT || in_limits.total() > MAX_DIRECTION_CREDIT {
             return Err(BridgeError::Configuration);
         }
-        let credit = IoCredit::new(out_limits, in_limits).map_err(|_| BridgeError::Configuration)?;
+        let mut io = SessionIo::new(exchange, keepalive).map_err(|_| BridgeError::Io)?;
+        io.enable_credit().map_err(|_| BridgeError::Configuration)?;
         let dispatch = SessionDispatch::new(role, cap, guard, target).map_err(|_| BridgeError::Configuration)?;
+        let credit = io.take_credit().map_err(|_| BridgeError::Configuration)?;
+        Self::from_handoff(BridgeHandoff { io, dispatch, credit,
+            pending_credit: [None; LANE_COUNT] }, refusal_code)
+            .map_err(|(error, _)| error)
+    }
+
+    /// Validate by reference BEFORE an attachment owner extracts its fields.
+    /// A trusted owner must additionally verify the ownership contract documented
+    /// on `BridgeHandoff`; it must keep servicing the peer while waiting.
+    pub(crate) fn handoff_ready(io: &SessionIo, dispatch: &SessionDispatch,
+        credit: &IoCredit, pending_credit: &[Option<u64>; LANE_COUNT]) -> Result<(), BridgeError> {
+        if io.is_failed() || !io.credit_was_taken() || dispatch.is_failed()
+            || dispatch.mux_failed() || credit.is_poisoned() {
+            return Err(BridgeError::Closed);
+        }
+        if io.has_untracked_output() || dispatch.active_streams() != 0
+            || dispatch.policy().active_len() != 0 || dispatch.pending_id().is_some()
+            || dispatch.buffered_len() != 0 || credit.has_outstanding_inbound()
+            || Lane::ALL.into_iter().any(|lane| credit.outbound_reserved(lane) != 0) {
+            return Err(BridgeError::Busy);
+        }
+        let inbound = io.inbound_limits();
+        let outbound = io.outbound_limits();
+        let cap = inbound.max_streams().min(outbound.max_streams()).min(64) as u8;
+        if dispatch.role() != io.local_role() || dispatch.max_concurrent() > cap
+            || dispatch.policy().local_target().node_id() != io.target_core_node()
+            || LaneLimits::new(outbound.lanes().as_array()).total() > MAX_DIRECTION_CREDIT
+            || LaneLimits::new(inbound.lanes().as_array()).total() > MAX_DIRECTION_CREDIT {
+            return Err(BridgeError::Configuration);
+        }
+        if !matches!(dispatch.policy().guard().status(), crate::next_admission::AdmissionStatus::Live) {
+            return Err(BridgeError::Authorization);
+        }
+        if io.local_role() == Role::Responder {
+            let (peer_id, peer_generation) = io.peer_identity();
+            match dispatch.policy().guard().class() {
+                crate::next_admission::Class::Device { node_id, generation }
+                    if io.peer_role() == boreas_crypto::NodeRole::Edge
+                        && node_id.get() == peer_id && generation.get() == peer_generation => {},
+                crate::next_admission::Class::Core { core_id, generation }
+                    if io.peer_role() == boreas_crypto::NodeRole::Core
+                        && io.peer_core() == Some(core_id.get())
+                        && generation.get() == peer_generation => {},
+                _ => return Err(BridgeError::Authorization),
+            }
+        }
+        for lane in Lane::ALL {
+            let index = usize::from(lane.code() - 1);
+            if pending_credit[index].is_some_and(|watermark|
+                watermark != credit.inbound_released(lane)
+                    || inbound.lanes().ceiling(lane.code()).unwrap_or(0) == 0) {
+                return Err(BridgeError::Credit);
+            }
+        }
+        Ok(())
+    }
+
+    /// Non-discarding transfer. An error returns every supplied object intact.
+    /// No wait for peer CONN_CREDIT: sent-but-unacknowledged credit remains in
+    /// the very same ledger and will be applied by `poll` after the transfer.
+    pub(crate) fn from_handoff(handoff: BridgeHandoff, refusal_code: u16)
+        -> Result<Self, (BridgeError, Box<BridgeHandoff>)> {
+        if let Err(error) = Self::handoff_ready(&handoff.io, &handoff.dispatch,
+            &handoff.credit, &handoff.pending_credit) {
+            return Err((error, Box::new(handoff)));
+        }
         let lanes = [Budget::new(LANE_QUEUE_BYTES, LANE_QUEUE_FRAMES); LANE_COUNT];
         let round = [Budget::new(64 * 1024, 8); LANE_COUNT];
         let control = Budget::new(CONTROL_BYTES, CONTROL_FRAMES);
-        let config = QueueConfig::new(
+        let config = match QueueConfig::new(
             Budget::new(CONTROL_BYTES + LANE_QUEUE_BYTES * LANE_COUNT as u64,
                 CONTROL_FRAMES + LANE_QUEUE_FRAMES * LANE_COUNT as u64),
             control, lanes, round, Budget::new(CONTROL_BYTES, 16),
-        ).map_err(|_| BridgeError::Configuration)?;
-        let io = SessionIo::new(exchange, keepalive).map_err(|_| BridgeError::Io)?;
+        ) {
+            Ok(config) => config,
+            Err(_) => return Err((BridgeError::Configuration, Box::new(handoff))),
+        };
+        let BridgeHandoff { io, dispatch, credit, pending_credit } = handoff;
+        let granted = io.granted_classes();
+        let max_out_frame = io.outbound_limits().max_frame() as usize;
         Ok(Self { io, dispatch, credit, queue: MuxQueue::new(config), streams: BTreeMap::new(),
             reservations: BTreeMap::new(), in_flight: None, pending_input: None,
-            credit_pending: [None; LANE_COUNT], next_serial: 1, inbound_frames: 0, max_out_frame, granted, refusal_code, failed: false })
+            credit_pending: pending_credit, next_serial: 1, inbound_frames: 0, max_out_frame, granted, refusal_code, failed: false })
     }
 
     pub(crate) fn guard_mut(&mut self) -> &mut AdmissionGuard { self.dispatch.guard_mut() }
@@ -365,9 +482,9 @@ impl SessionBridge {
         // decoded frame until that write has settled. A fast peer may send
         // credit before our lower transport reports its final flush.
         if self.pending_input.is_none() {
-            self.pending_input = self.io.poll_frame().map_err(|_| BridgeError::Io)?;
+            self.pending_input = self.io.poll_frame().map_err(classify_session_io)?;
         } else {
-            let _ = self.io.flush_queued().map_err(|_| BridgeError::Io)?;
+            let _ = self.io.flush_queued().map_err(classify_session_io)?;
         }
         self.settle_output()?;
         if self.in_flight.is_some() { return Ok(None); }
@@ -484,7 +601,7 @@ impl SessionBridge {
             let id = item.id.ok_or(BridgeError::Protocol)?;
             self.dispatch.recheck_outbound(id, now).map_err(|_| BridgeError::Authorization)?;
         }
-        if !self.io.queue_frame(item.header, &item.body).map_err(|_| BridgeError::Io)? { return Ok(()); }
+        if !self.io.queue_frame(item.header, &item.body).map_err(classify_session_io)? { return Ok(()); }
         // SessionIo owns a bounded, retained copy, and permits only one write.
         // The item leaves MuxQueue but remains in this owner's in-flight slot;
         // credit is *not* charged until the lower transport is fully flushed.
@@ -494,7 +611,7 @@ impl SessionBridge {
     }
 
     fn settle_output(&mut self) -> Result<(), BridgeError> {
-        if self.in_flight.is_none() || !self.io.flush_queued().map_err(|_| BridgeError::Io)? { return Ok(()); }
+        if self.in_flight.is_none() || !self.io.flush_queued().map_err(classify_session_io)? { return Ok(()); }
         let item = self.in_flight.take().ok_or(BridgeError::Protocol)?;
         match item.kind {
             Kind::Data => {
@@ -530,7 +647,7 @@ impl SessionBridge {
 
     pub(crate) fn wait(&mut self, duration: Duration) -> Result<(), BridgeError> {
         self.live()?;
-        self.io.wait(duration).map_err(|_| BridgeError::Io)?;
+        self.io.wait(duration).map_err(classify_session_io)?;
         Ok(())
     }
 }
@@ -543,12 +660,220 @@ mod tests {
         next_inner_named::{real_tls_tests, session_tls_tests}};
     use std::{num::{NonZeroU16, NonZeroU64}, time::Instant};
 
+    #[test]
+    fn reconnect_errors_do_not_promote_protocol_failures() {
+        use std::io::ErrorKind;
+        assert_eq!(classify_session_io(SessionIoError::Closed), BridgeError::TransportLost);
+        assert_eq!(classify_session_io(SessionIoError::HeartbeatTimeout), BridgeError::HeartbeatTimeout);
+        assert_eq!(classify_session_io(SessionIoError::Transport(InnerProgressError::Transport(ErrorKind::ConnectionReset))), BridgeError::TransportLost);
+        assert_eq!(classify_session_io(SessionIoError::Transport(InnerProgressError::Transport(ErrorKind::PermissionDenied))), BridgeError::Io);
+        assert_eq!(classify_session_io(SessionIoError::Transport(InnerProgressError::RecordLayer)), BridgeError::Protocol);
+        assert_eq!(classify_session_io(SessionIoError::Transport(InnerProgressError::OuterProtocol)), BridgeError::Protocol);
+        assert_eq!(classify_session_io(SessionIoError::UnexpectedFrame), BridgeError::Protocol);
+        assert_eq!(classify_session_io(SessionIoError::Poisoned), BridgeError::Io);
+    }
+
     fn guard(id: u16, generation: u64) -> AdmissionGuard {
         let channel = VerifiedChannel::from_verified_access(
             Subject::Device { node_id: NonZeroU16::new(id).unwrap(), generation: NonZeroU64::new(generation).unwrap() },
             AuthEpoch::from_raw(1).unwrap(), CapabilitySet::NONE, MonoTime::from_millis(100_000)).unwrap();
         AdmissionGuard::new(channel)
     }
+    fn handoff_fixture() -> (BridgeHandoff, u16) {
+        let material = real_tls_tests::material();
+        let (edge, core) = real_tls_tests::pair(&material.edge_client(), &material.core_acceptor());
+        let (edge, core) = session_tls_tests::exchange_pair(edge.unwrap(), core.unwrap());
+        let peer = core.peer();
+        let target_node = edge.peer().node_id();
+        let target = LocalCoreTarget::from_verified(target_node).unwrap();
+        let cap = edge.hello_limits().max_streams().min(edge.ack_limits().max_streams()).min(64) as u8;
+        let dispatch = SessionDispatch::new(Role::Initiator, cap,
+            guard(peer.node_id(), peer.identity_generation()), target).unwrap();
+        let mut io = SessionIo::new(edge, WsKeepaliveInterval::new(1).unwrap()).unwrap();
+        io.enable_credit().unwrap();
+        let credit = io.take_credit().unwrap();
+        (BridgeHandoff { io, dispatch, credit, pending_credit: [None; LANE_COUNT] }, target_node)
+    }
+
+    #[test]
+    fn handoff_refusal_keeps_stream_and_watermark_until_it_is_closed() {
+        let (mut handoff, target) = handoff_fixture();
+        let now = MonoTime::from_millis(10);
+        let id = handoff.dispatch.open_local(open(target), now).unwrap();
+        assert_eq!(id.raw(), 1);
+        let (error, mut handoff) = match SessionBridge::from_handoff(handoff, 1) {
+            Ok(_) => panic!("live stream must prevent handoff"),
+            Err(result) => result,
+        };
+        assert_eq!(error, BridgeError::Busy);
+        assert_eq!(handoff.dispatch.active_streams(), 1);
+        // This test deliberately closes the old stream; production must first
+        // settle actual FIN/RST on the wire, never silently reset it.
+        assert_eq!(handoff.dispatch.reset_local(id), Some(Lane::Public));
+        assert_eq!(handoff.dispatch.next_local_id().unwrap().raw(), 3);
+        let bridge = SessionBridge::from_handoff(*handoff, 1).ok().unwrap();
+        assert_eq!(bridge.dispatch.next_local_id().unwrap().raw(), 3);
+        assert_eq!(bridge.dispatch.active_streams(), 0);
+    }
+
+    #[test]
+    fn ordinary_output_blocks_handoff_without_losing_io() {
+        let (mut handoff, _) = handoff_fixture();
+        let header = FrameHeader::new(FrameKind::StreamFin, 1, 0).unwrap();
+        assert!(handoff.io.queue_frame(header, &[]).unwrap());
+        let (error, handoff) = match SessionBridge::from_handoff(handoff, 1) {
+            Ok(_) => panic!("ordinary output must settle first"), Err(result) => result,
+        };
+        assert_eq!(error, BridgeError::Busy);
+        assert!(handoff.io.has_untracked_output());
+    }
+
+    #[test]
+    fn handoff_refuses_partial_dispatch_without_losing_it() {
+        let (mut handoff, _) = handoff_fixture();
+        let credit = ConnCredit::new(LaneId::new(Lane::Public.code()).unwrap(), 0);
+        let mut wire = credit.header().unwrap().encode().to_vec();
+        wire.extend_from_slice(&credit.encode());
+        assert!(handoff.dispatch.push(&wire[..1], MonoTime::from_millis(10)).unwrap().event().is_none());
+        let (error, mut handoff) = match SessionBridge::from_handoff(handoff, 1) {
+            Ok(_) => panic!("partial decoder must prevent handoff"), Err(result) => result,
+        };
+        assert_eq!(error, BridgeError::Busy);
+        let step = handoff.dispatch.push(&wire[1..], MonoTime::from_millis(10)).unwrap();
+        match step.into_event().unwrap() {
+            DispatchEvent::ConnCredit(update) => { handoff.credit.apply_conn_credit(update).unwrap(); },
+            _ => panic!("expected credit"),
+        }
+        assert!(SessionBridge::from_handoff(*handoff, 1).is_ok());
+    }
+
+    #[test]
+    fn handoff_keeps_sent_credit_and_accepts_later_ack() {
+        let (mut handoff, _) = handoff_fixture();
+        let available = handoff.credit.outbound_available(Lane::Public).unwrap();
+        let lanes = [Budget::new(LANE_QUEUE_BYTES, LANE_QUEUE_FRAMES); LANE_COUNT];
+        let config = QueueConfig::new(
+            Budget::new(CONTROL_BYTES + LANE_QUEUE_BYTES * LANE_COUNT as u64,
+                CONTROL_FRAMES + LANE_QUEUE_FRAMES * LANE_COUNT as u64),
+            Budget::new(CONTROL_BYTES, CONTROL_FRAMES), lanes,
+            [Budget::new(64 * 1024, 8); LANE_COUNT], Budget::new(CONTROL_BYTES, 16),
+        ).unwrap();
+        let mut queue = MuxQueue::new(config);
+        let token = handoff.credit.enqueue_data(&mut queue, Lane::Public, 5, ()).unwrap();
+        let (error, mut handoff) = match SessionBridge::from_handoff(handoff, 1) {
+            Ok(_) => panic!("reservation must prevent handoff"), Err(result) => result,
+        };
+        assert_eq!(error, BridgeError::Busy);
+        assert_eq!(handoff.credit.outbound_reserved(Lane::Public), 5);
+        let mut selected = queue.select_next().unwrap();
+        selected.begin_write();
+        selected.commit();
+        handoff.credit.mark_sent(token).unwrap();
+        let mut bridge = SessionBridge::from_handoff(*handoff, 1).ok().unwrap();
+        assert_eq!(bridge.credit.outbound_sent(Lane::Public), 5);
+        assert_eq!(bridge.credit.outbound_available(Lane::Public).unwrap(), available - 5);
+        let ack = ConnCredit::new(LaneId::new(Lane::Public.code()).unwrap(), 5);
+        bridge.credit.apply_conn_credit(ack).unwrap();
+        assert_eq!(bridge.credit.outbound_available(Lane::Public).unwrap(), available);
+    }
+
+    #[test]
+    fn pending_release_and_lease_survive_failed_handoff() {
+        use crate::next_mux_driver::{DriverEvent, MuxDriver};
+        let (mut handoff, _) = handoff_fixture();
+        let mut mux = MuxDriver::new(Role::Initiator, 4).unwrap();
+        let open_body = open(1).encode();
+        let mut open_wire = FrameHeader::new(FrameKind::StreamOpen, 2, open_body.len() as u32).unwrap().encode().to_vec();
+        open_wire.extend_from_slice(&open_body);
+        assert!(matches!(mux.push(&open_wire).unwrap().into_event(), Some(DriverEvent::Open(_))));
+        mux.admit_pending(StreamId::from_wire(2).unwrap(), Lane::Public).unwrap();
+        let mut wire = FrameHeader::new(FrameKind::StreamData, 2, 5).unwrap().encode().to_vec();
+        wire.extend_from_slice(b"hello");
+        let notice = match mux.push(&wire).unwrap().into_event().unwrap() {
+            DriverEvent::Data(notice) => notice, _ => panic!("expected data"),
+        };
+        let mut lease = handoff.credit.accept_inbound(Lane::Public, &notice).unwrap();
+        let (error, mut handoff) = match SessionBridge::from_handoff(handoff, 1) {
+            Ok(_) => panic!("unreleased lease must prevent handoff"), Err(result) => result,
+        };
+        assert_eq!(error, BridgeError::Busy);
+        assert_eq!(lease.remaining(), 5);
+        let released = handoff.credit.consume_inbound(&mut lease, 5).unwrap();
+        handoff.pending_credit[usize::from(Lane::Public.code() - 1)] = Some(released);
+        let bridge = SessionBridge::from_handoff(*handoff, 1).ok().unwrap();
+        assert_eq!(bridge.credit.inbound_released(Lane::Public), 5);
+        assert_eq!(bridge.credit_pending[usize::from(Lane::Public.code() - 1)], Some(5));
+    }
+
+    #[test]
+    fn handoff_rejects_unearned_pending_credit_without_discarding_bundle() {
+        let (mut handoff, _) = handoff_fixture();
+        handoff.pending_credit[0] = Some(1);
+        let (error, mut handoff) = match SessionBridge::from_handoff(handoff, 1) {
+            Ok(_) => panic!("unearned release"), Err(result) => result,
+        };
+        assert_eq!(error, BridgeError::Credit);
+        assert_eq!(handoff.pending_credit[0], Some(1));
+        handoff.pending_credit[0] = None;
+        assert!(SessionBridge::from_handoff(*handoff, 1).is_ok());
+    }
+
+    #[test]
+    fn transferred_ledger_keeps_real_sent_watermark() {
+        let limits = LaneLimits::new([4096, 0, 0, 0, 0, 0, 0, 0]);
+        let mut credit = IoCredit::new(limits, limits).unwrap();
+        let lanes = [Budget::new(LANE_QUEUE_BYTES, LANE_QUEUE_FRAMES); LANE_COUNT];
+        let config = QueueConfig::new(
+            Budget::new(CONTROL_BYTES + LANE_QUEUE_BYTES * LANE_COUNT as u64,
+                CONTROL_FRAMES + LANE_QUEUE_FRAMES * LANE_COUNT as u64),
+            Budget::new(CONTROL_BYTES, CONTROL_FRAMES), lanes,
+            [Budget::new(64 * 1024, 8); LANE_COUNT], Budget::new(CONTROL_BYTES, 16),
+        ).unwrap();
+        let mut queue = MuxQueue::new(config);
+        let reservation = credit.enqueue_data(&mut queue, Lane::Public, 5, ()).unwrap();
+        assert_eq!(credit.outbound_reserved(Lane::Public), 5);
+        let mut selected = queue.select_next().unwrap();
+        selected.begin_write();
+        let () = selected.commit();
+        assert_eq!(credit.mark_sent(reservation).unwrap(), 5);
+        let mut moved = credit;
+        assert_eq!(moved.outbound_sent(Lane::Public), 5);
+        assert_eq!(moved.outbound_available(Lane::Public).unwrap(), 4091);
+        let update = ConnCredit::new(LaneId::new(Lane::Public.code()).unwrap(), 5);
+        assert!(moved.apply_conn_credit(update).is_ok());
+        assert_eq!(moved.outbound_available(Lane::Public).unwrap(), 4096);
+        let beyond = ConnCredit::new(LaneId::new(Lane::Public.code()).unwrap(), 6);
+        assert!(moved.apply_conn_credit(beyond).is_err());
+    }
+
+    #[test]
+    fn uninitialized_credit_cannot_follow_a_sent_frame() {
+        let material = real_tls_tests::material();
+        let (edge, core) = real_tls_tests::pair(&material.edge_client(), &material.core_acceptor());
+        let (edge, _core) = session_tls_tests::exchange_pair(edge.unwrap(), core.unwrap());
+        let mut io = SessionIo::new(edge, WsKeepaliveInterval::new(1).unwrap()).unwrap();
+        let header = FrameHeader::new(FrameKind::StreamData, 1, 1).unwrap();
+        assert!(io.queue_frame(header, b"x").unwrap());
+        assert!(io.enable_credit().is_err());
+        assert!(io.take_credit().is_err());
+    }
+
+    #[test]
+    fn credit_initialization_and_transfer_are_one_shot() {
+        let material = real_tls_tests::material();
+        let (edge, core) = real_tls_tests::pair(&material.edge_client(), &material.core_acceptor());
+        let (edge, _core) = session_tls_tests::exchange_pair(edge.unwrap(), core.unwrap());
+        let mut io = SessionIo::new(edge, WsKeepaliveInterval::new(1).unwrap()).unwrap();
+        let inbound = io.inbound_limits();
+        let outbound = io.outbound_limits();
+        io.enable_credit().unwrap();
+        let credit = io.take_credit().unwrap();
+        assert_eq!(credit.inbound_remaining(Lane::Public).unwrap(), inbound.lanes().ceiling(1).unwrap());
+        assert_eq!(credit.outbound_available(Lane::Public).unwrap(), outbound.lanes().ceiling(1).unwrap());
+        assert!(io.take_credit().is_err());
+        assert!(io.enable_credit().is_err());
+    }
+
     fn open(target: u16) -> StreamOpen {
         StreamOpen::new(StreamOpenFields { class: Lane::Public.code(), request_id: 0, auth_epoch: 1,
             target_core: target, capability: 0, address_ref: [0; 16], idempotency_key: [0; 16] })

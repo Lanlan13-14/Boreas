@@ -15,6 +15,10 @@ impl LinkSession for Session {
     fn run(&mut self, _: &AtomicBool) -> SessionLoss {
         self.loss
     }
+    fn retire(&mut self) -> Result<(), RetirementError> {
+        self.live.set(false);
+        Ok(())
+    }
 }
 struct Connector {
     calls: usize,
@@ -82,4 +86,25 @@ fn already_cancelled_never_dials() {
         OwnerExit::Cancelled
     );
     assert_eq!(connector.calls, 0);
+}
+
+#[test]
+fn failed_retirement_never_reconnects() {
+    struct BadSession;
+    impl LinkSession for BadSession {
+        fn run(&mut self, _: &AtomicBool) -> SessionLoss { SessionLoss::Transport }
+        fn retire(&mut self) -> Result<(), RetirementError> { Err(RetirementError) }
+    }
+    struct BadConnector { attempts: usize }
+    impl LinkConnector for BadConnector {
+        type Candidate = ();
+        type Session = BadSession;
+        fn dial(&mut self, _: &AtomicBool) -> Result<(), AttemptFailure> { self.attempts += 1; Ok(()) }
+        fn authenticate(&mut self, _: (), _: &AtomicBool) -> Result<BadSession, AttemptFailure> { Ok(BadSession) }
+        fn jitter(&mut self) -> Option<JitterSample> { panic!("must not retry") }
+    }
+    let mut connector = BadConnector { attempts: 0 };
+    let config = LinkConfig::new(LinkRole::Dialer, None).unwrap();
+    assert_eq!(run_outbound(&mut connector, config, ReconnectPolicy::DEFAULT, &AtomicBool::new(false)), OwnerExit::RetirementFailed);
+    assert_eq!(connector.attempts, 1);
 }

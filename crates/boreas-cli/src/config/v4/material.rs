@@ -32,7 +32,22 @@
 //! * PEM is exactly one bounded `CERTIFICATE` or `PRIVATE KEY` block; private
 //!   key bytes are never rendered by `Debug`.
 //!
-//! No old key names, aliases, migration or fallback parser exists.
+//! The Edge `[hop]` contains `edge-hop`, `edge-hop-ed25519` and
+//! `edge-hop-mldsa65`: the root-signed local identity proof is checked against
+//! the actual configured certificate SPKI before constructing the client. Its
+//! validity bounds the runtime, but it is not a revocation-status proof.
+//!
+//! No old key names, aliases, migration or fallback parser exists. A Core may
+//! additionally supply all five `[hop]` fields `membership`, `local-identity`,
+//! `identity-authority`, `identity-authority-ed25519`, and
+//! `identity-authority-mldsa65`. The first three are canonical padded standard
+//! base64 of the signed membership envelope, signed NodeIdentity envelope, and
+//! root IdentityAuthority authorization candidate respectively. The remaining
+//! two are lowercase hexadecimal root signatures over the candidate. Leaving
+//! all five absent preserves existing configurations, but cannot make the
+//! revocation gate ready. Any partial or invalid set is rejected.
+//! Verification here is not durable anti-rollback, revocation status, or peer
+//! reconciliation; consumers must independently enforce all three.
 
 #![cfg(feature = "openssl-inner-tls")]
 #![forbid(unsafe_code)]
@@ -45,6 +60,7 @@ use std::fmt;
 
 use boreas_pki::{
     MAX_HOME_CORE_ID, NetworkRootPin, VerifiedNetworkContext,
+    management::ManagementTrust,
     next_access::{
         ExpectedInitialAccess, INITIAL_ACCESS_EPOCH, INITIAL_ACCESS_TBS_LEN,
         InitialAccessVerification, VerifiedInitialAccess, verify_initial_access,
@@ -57,7 +73,8 @@ use boreas_pki::{
         CORE_HOP_TBS_LEN, CoreHopStatement, CoreHopVerification, ExpectedCoreHop,
         VerifiedCoreHopKey, verify_core_hop_key_binding,
     },
-    next_edge_trust::{ExpectedNamedEdgeHop, NAMED_EDGE_HOP_TBS_LEN, NamedEdgeHopStatement},
+    next_edge_trust::{ExpectedNamedEdgeHop, NAMED_EDGE_HOP_TBS_LEN, NamedEdgeHopStatement,
+        NamedEdgeHopVerification, VerifiedNamedEdgeHop, verify_named_edge_hop_binding},
     next_revoke_grant::{
         EDGE_ACCESS_REVOKER_GRANT_TBS_LEN, ExpectedRevokerCore, RevokeGrantStatement,
         RevokeGrantVerification, VerifiedEdgeAccessRevokeScope, verify_edge_access_revoker_grant,
@@ -67,9 +84,12 @@ use boreas_pki::{
         Anchor, DeviceSubject, ExpectedStaticAssignment, STATIC_ASSIGNMENT_TBS_LEN,
         StaticAssignmentVerification, VerifiedStaticAssignment, verify_static_assignment,
     },
+    node_directory::{VerifiedMembership, verify_membership},
     provisioning::RootsBundle,
+    root_authorization::{VerifiedIssuerAuthorization, verify_raw as verify_root_authorization},
     verify_network_policy,
 };
+use boreas_proto::objects::{MldsaParameterSet, NodeRole, ObjectBody};
 use boreas_tunnel::next_inner_named::{
     AuthorizedTrustAnchor, CoreHopEvidence, EdgeHopEvidence, NamedCoreAcceptor, NamedEdgeClient,
     NamedInnerError,
@@ -113,6 +133,9 @@ const EDGE_HOP_KEYS: &[&str] = &[
     "access-mldsa65",
     "edge-device-id",
     "edge-identity-generation",
+    "edge-hop",
+    "edge-hop-ed25519",
+    "edge-hop-mldsa65",
     "core-operational",
     "operational-ed25519",
     "operational-mldsa65",
@@ -137,6 +160,11 @@ const CORE_HOP_KEYS: &[&str] = &[
     "operational-mldsa65",
     "revocation-ed25519",
     "revocation-mldsa65",
+    "membership",
+    "local-identity",
+    "identity-authority",
+    "identity-authority-ed25519",
+    "identity-authority-mldsa65",
     "edge-device-id",
     "edge-identity-generation",
     "edge-hop",
@@ -175,6 +203,7 @@ pub enum MaterialError {
     Access,
     OperationalGrant,
     RevocationAuthority,
+    ReconciliationMaterial,
     StaticAssignment,
     StaticAssignmentMissing,
     StaticAssignmentUnexpected,
@@ -231,6 +260,9 @@ impl fmt::Display for MaterialError {
             Self::OperationalGrant => formatter.write_str("core operational grant is invalid"),
             Self::RevocationAuthority => {
                 formatter.write_str("edge access revocation authority is invalid")
+            }
+            Self::ReconciliationMaterial => {
+                formatter.write_str("local identity or root-signed membership material is invalid")
             }
             Self::StaticAssignment => formatter.write_str("static assignment is invalid"),
             Self::StaticAssignmentMissing => {
@@ -293,6 +325,7 @@ pub struct Material {
     operational: Option<OperationalGrantBytes>,
     core_operational: Option<CoreOperationalBytes>,
     revocation: Option<RevocationGrantBytes>,
+    reconciliation: Option<ReconciliationBytes>,
     edge_statement: Option<NamedEdgeHopStatement>,
     edge_hop: Option<EdgeHopBytes>,
     static_address: Option<[u8; 4]>,
@@ -393,6 +426,11 @@ impl Material {
             return Err(MaterialError::EdgeEvidence);
         }
         let static_assignment = StaticAssignmentBytes::parse_optional(hop)?;
+        let reconciliation = if role == Role::Core {
+            ReconciliationBytes::parse_optional(hop)?
+        } else {
+            None
+        };
 
         type ParsedBindings = (
             LocalIdentity,
@@ -421,13 +459,14 @@ impl Material {
                     (None, Some(_)) => return Err(MaterialError::StaticAssignmentUnexpected),
                     (Some(_), None) => return Err(MaterialError::StaticAssignmentMissing),
                 }
+                let (edge_statement, edge_hop) = parse_edge_hop(hop, network, core_id, expected_edge)?;
                 (
                     local_identity(edge)?,
                     None,
                     Some(CoreOperationalBytes::parse_edge(hop)?),
                     None,
-                    None,
-                    None,
+                    Some(edge_statement),
+                    Some(edge_hop),
                     static_address,
                     static_assignment,
                 )
@@ -476,6 +515,7 @@ impl Material {
             operational,
             core_operational,
             revocation,
+            reconciliation,
             edge_statement,
             edge_hop,
             static_address,
@@ -527,7 +567,11 @@ impl Material {
         let static_assignment = self.verify_static(&policy, now_us)?;
 
         match self.role {
-            Role::Edge => Ok(ProvisionedMaterial::Edge(Box::new(ProvisionedEdge {
+            Role::Edge => {
+                let edge = self.edge_hop.as_ref().ok_or(MaterialError::EdgeEvidence)?;
+                let local_hop = verify_local_edge_hop(edge, &self.local, &self.root_pin,
+                    &policy, self.expected_edge, self.expected_core, now_us)?;
+                Ok(ProvisionedMaterial::Edge(Box::new(ProvisionedEdge {
                 anchor,
                 policy,
                 local: self.local.clone(),
@@ -539,8 +583,10 @@ impl Material {
                     .clone()
                     .ok_or(MaterialError::OperationalGrant)?,
                 access,
+                local_hop,
                 static_assignment,
-            }))),
+            })))
+            },
             Role::Core => {
                 let core_spki = core_leaf_spki(&self.local.certificate_pem)?;
                 let core_hop = verify_core_hop_key_binding(&CoreHopVerification {
@@ -568,6 +614,29 @@ impl Material {
                     now_us,
                 )
                 .map_err(|_| MaterialError::OperationalGrant)?;
+
+                let operational_authorization = verify_root_authorization(
+                    &operational.raw,
+                    &operational.ed25519,
+                    &operational.mldsa65[..],
+                    &self.root_pin,
+                    self.network,
+                    now_us,
+                )
+                .map_err(|_| MaterialError::OperationalGrant)?;
+                let reconciliation = self
+                    .reconciliation
+                    .as_ref()
+                    .map(|bytes| {
+                        bytes.verify(
+                            &self.root_pin,
+                            &policy,
+                            self.expected_core,
+                            &self.local,
+                            now_us,
+                        )
+                    })
+                    .transpose()?;
 
                 let revocation = self
                     .revocation
@@ -609,6 +678,9 @@ impl Material {
                     expected_edge,
                     edge_hop: edge.clone(),
                     core_hop,
+                    root_pin: self.root_pin.clone(),
+                    reconciliation,
+                    operational_authorization,
                     access,
                     static_assignment,
                     operational: ProvisionedOperationalGrant {
@@ -730,6 +802,7 @@ pub struct ProvisionedEdge {
     root_pin: NetworkRootPin,
     core_operational: CoreOperationalBytes,
     access: VerifiedInitialAccess,
+    local_hop: VerifiedNamedEdgeHop,
     static_assignment: Option<VerifiedStaticAssignment>,
 }
 
@@ -759,6 +832,10 @@ impl ProvisionedEdge {
 
     pub fn expected_core(&self) -> ExpectedCoreHop {
         self.expected_core
+    }
+
+    pub fn local_hop_validity(&self) -> (u64, u64) {
+        self.local_hop.validity()
     }
 
     pub fn initial_access(&self) -> &VerifiedInitialAccess {
@@ -813,6 +890,9 @@ pub struct ProvisionedCore {
     expected_edge: ExpectedNamedEdgeHop,
     edge_hop: EdgeHopBytes,
     core_hop: VerifiedCoreHopKey,
+    root_pin: NetworkRootPin,
+    reconciliation: Option<ProvisionedReconciliation>,
+    operational_authorization: VerifiedIssuerAuthorization,
     access: VerifiedInitialAccess,
     static_assignment: VerifiedStaticAssignment,
     operational: ProvisionedOperationalGrant,
@@ -838,6 +918,26 @@ impl ProvisionedCore {
             evidence,
         )
         .map_err(MaterialError::NamedHop)
+    }
+
+    /// Root keys whose fingerprint was matched against the configured pin and
+    /// used to verify the network policy and Core grants.
+    pub fn network_root_pin(&self) -> &NetworkRootPin {
+        &self.root_pin
+    }
+
+    /// The exact root-verified operational authorization, additionally bound
+    /// to the Core hop by `verify_core_operational` during provisioning.
+    /// Its validity is not proof of current non-revocation.
+    pub fn operational_authorization(&self) -> &VerifiedIssuerAuthorization {
+        &self.operational_authorization
+    }
+
+    /// Authenticated startup inputs, if the optional complete material set was
+    /// configured. The caller MUST recheck expiry, identity/authority status and
+    /// durable membership/identity rollback before using these for admission.
+    pub fn reconciliation_material(&self) -> Option<&ProvisionedReconciliation> {
+        self.reconciliation.as_ref()
     }
 
     pub fn core_hop(&self) -> &VerifiedCoreHopKey {
@@ -870,6 +970,57 @@ impl ProvisionedCore {
 
     pub fn expected_edge(&self) -> ExpectedNamedEdgeHop {
         self.expected_edge
+    }
+
+    /// Construct a one-use ACK signer from the exact verified CoreOperational
+    /// grant and existing local private keys. The caller must first consult a
+    /// rollback-resistant authority/status source for the *current* epoch,
+    /// membership and identity, and keep the gate serialized through signing.
+    /// This helper cannot attest that the supplied epoch or residual is current.
+    #[cfg(target_os = "linux")]
+    pub fn revocation_ack_signer(
+        &self,
+        authorization_epoch: u64,
+        now_us: u64,
+        expires: u64,
+        residual_digest: [u8; 32],
+    ) -> Result<boreas_pki::next_revocation_ack_signer::OperationalAckSigner, MaterialError> {
+        let data = self
+            .reconciliation
+            .as_ref()
+            .ok_or(MaterialError::ReconciliationMaterial)?;
+        let (hop_start, hop_end) = self.core_hop.validity();
+        if now_us < data.identity.object().issued_at
+            || now_us >= data.identity.valid_until()
+            || expires > data.identity.valid_until()
+            || now_us < hop_start
+            || now_us >= hop_end
+            || expires > hop_end
+        {
+            return Err(MaterialError::ReconciliationMaterial);
+        }
+        let ed_pem = self
+            .local
+            .operational_ed25519_private_pem
+            .as_ref()
+            .ok_or(MaterialError::LocalIdentity)?;
+        let ed_der = private_key_der(ed_pem)?;
+        let pq_der = private_key_der(&self.local.private_key_pem)?;
+        boreas_pki::next_revocation_ack_signer::OperationalAckSigner::new(
+            self.operational_authorization.clone(),
+            data.membership.clone(),
+            self.policy,
+            self.own_core.core_id(),
+            self.own_core.identity_generation(),
+            data.identity.object_id(),
+            authorization_epoch,
+            now_us,
+            expires,
+            residual_digest,
+            &ed_der,
+            &pq_der,
+        )
+        .map_err(|_| MaterialError::RevocationAuthority)
     }
 
     /// Bind both provisioned Core private keys to the verified operational grant.
@@ -957,6 +1108,161 @@ pub struct ProvisionedRevocationAuthority {
 impl ProvisionedRevocationAuthority {
     pub fn scope(&self) -> VerifiedEdgeAccessRevokeScope {
         self.scope
+    }
+}
+
+/// Authenticated local Core identity and root-signed membership. The identity
+/// object id is SHA-256 of its exact signed TBS, NOT a certificate/SPKI hash.
+/// These values establish authenticity at provisioning time only: the caller
+/// must enforce durable anti-rollback and current revocation/status separately.
+#[derive(Debug)]
+pub struct ProvisionedReconciliation {
+    membership: VerifiedMembership,
+    identity: boreas_pki::management::VerifiedObject,
+    identity_authorization: VerifiedIssuerAuthorization,
+}
+
+impl ProvisionedReconciliation {
+    pub fn membership(&self) -> &VerifiedMembership {
+        &self.membership
+    }
+    pub fn identity_hash(&self) -> [u8; 32] {
+        self.identity.object_id()
+    }
+    pub fn identity(&self) -> &boreas_pki::management::VerifiedObject {
+        &self.identity
+    }
+    pub fn identity_authorization(&self) -> &VerifiedIssuerAuthorization {
+        &self.identity_authorization
+    }
+}
+
+/// Optional, all-or-nothing public input set. Missing all fields preserves old
+/// configs, but yields no reconciliation material and must never open a gate.
+struct ReconciliationBytes {
+    membership: Vec<u8>,
+    identity: Vec<u8>,
+    identity_authority: Vec<u8>,
+    identity_authority_ed25519: [u8; ED25519_SIGNATURE_LEN],
+    identity_authority_mldsa65: Box<[u8; MLDSA65_SIGNATURE_LEN]>,
+}
+
+impl ReconciliationBytes {
+    fn parse_optional(hop: &Table) -> Result<Option<Self>, MaterialError> {
+        const KEYS: &[&str] = &[
+            "membership",
+            "local-identity",
+            "identity-authority",
+            "identity-authority-ed25519",
+            "identity-authority-mldsa65",
+        ];
+        let present = KEYS.iter().filter(|key| hop.contains_key(**key)).count();
+        if present == 0 {
+            return Ok(None);
+        }
+        if present != KEYS.len() {
+            return Err(MaterialError::MissingHopField);
+        }
+        Ok(Some(Self {
+            membership: decode_base64(required_str(hop, "membership")?, 12 * 1024)?,
+            identity: decode_base64(required_str(hop, "local-identity")?, 16 * 1024)?,
+            identity_authority: decode_base64(required_str(hop, "identity-authority")?, 16 * 1024)?,
+            identity_authority_ed25519: decode_hex_array(required_str(
+                hop,
+                "identity-authority-ed25519",
+            )?)?,
+            identity_authority_mldsa65: decode_hex_box(required_str(
+                hop,
+                "identity-authority-mldsa65",
+            )?)?,
+        }))
+    }
+
+    fn verify(
+        &self,
+        root: &NetworkRootPin,
+        policy: &VerifiedNetworkContext,
+        core: ExpectedCoreHop,
+        local: &LocalIdentity,
+        now: u64,
+    ) -> Result<ProvisionedReconciliation, MaterialError> {
+        let membership = verify_membership(&self.membership, root, policy, now)
+            .map_err(|_| MaterialError::ReconciliationMaterial)?;
+        let identity_authorization = verify_root_authorization(
+            &self.identity_authority,
+            &self.identity_authority_ed25519,
+            &self.identity_authority_mldsa65[..],
+            root,
+            policy.net_id(),
+            now,
+        )
+        .map_err(|_| MaterialError::ReconciliationMaterial)?;
+        if identity_authorization.issuer_record().authority
+            != boreas_pki::Authority::IdentityAuthority
+        {
+            return Err(MaterialError::ReconciliationMaterial);
+        }
+        let mut trust = ManagementTrust::new(policy.net_id());
+        trust
+            .add_verified_issuer(&identity_authorization)
+            .map_err(|_| MaterialError::ReconciliationMaterial)?;
+        trust
+            .verify_and_authorize(&self.identity, now)
+            .map_err(|_| MaterialError::ReconciliationMaterial)?;
+        // Revalidation also requires the issuer to be delegated by this policy's
+        // root and the exact object to occupy the current in-memory replay slot.
+        // This transient slot is NOT a durable anti-rollback check.
+        let identity = trust
+            .revalidate_node_identity(&self.identity, policy, now)
+            .map_err(|_| MaterialError::ReconciliationMaterial)?;
+        let ObjectBody::NodeIdentity(node) = &identity.object().body else {
+            return Err(MaterialError::ReconciliationMaterial);
+        };
+        let expected_node_id = ((u16::from(core.core_id()) - 1) << 8) | 1;
+        if node.net_id != policy.net_id()
+            || node.role != NodeRole::Core
+            || node.node_id != expected_node_id
+            || node.home_core_id != core.core_id()
+            || node.identity_generation != core.identity_generation()
+            || node.mldsa_parameter_set != MldsaParameterSet::Mldsa65
+            || !membership.permits(
+                core.core_id(),
+                core.identity_generation(),
+                identity.object_id(),
+            )
+        {
+            return Err(MaterialError::ReconciliationMaterial);
+        }
+        // A membership entry and a certificate with the same numeric ID are
+        // insufficient: bind the signed identity's ML-DSA key to the verified
+        // local hop certificate and prove the configured private key matches.
+        let cert = X509::from_pem(&local.certificate_pem)
+            .map_err(|_| MaterialError::ReconciliationMaterial)?;
+        let cert_key = cert
+            .public_key()
+            .map_err(|_| MaterialError::ReconciliationMaterial)?;
+        let private = PKey::private_key_from_pem(&local.private_key_pem)
+            .map_err(|_| MaterialError::ReconciliationMaterial)?;
+        if !cert_key.is_a(openssl::pkey::KeyType::ML_DSA_65)
+            || !private.is_a(openssl::pkey::KeyType::ML_DSA_65)
+            || cert_key
+                .raw_public_key()
+                .map_err(|_| MaterialError::ReconciliationMaterial)?
+                != node.identity_pub_mldsa
+            || private
+                .public_key_to_der()
+                .map_err(|_| MaterialError::ReconciliationMaterial)?
+                != cert_key
+                    .public_key_to_der()
+                    .map_err(|_| MaterialError::ReconciliationMaterial)?
+        {
+            return Err(MaterialError::ReconciliationMaterial);
+        }
+        Ok(ProvisionedReconciliation {
+            membership,
+            identity,
+            identity_authorization,
+        })
     }
 }
 
@@ -1133,6 +1439,21 @@ fn private_key_der(private_key_pem: &[u8]) -> Result<Vec<u8>, MaterialError> {
         PKey::private_key_from_pem(private_key_pem).map_err(|_| MaterialError::LocalIdentity)?;
     key.private_key_to_der()
         .map_err(|_| MaterialError::LocalIdentity)
+}
+
+fn verify_local_edge_hop(
+    edge: &EdgeHopBytes, local: &LocalIdentity, root: &NetworkRootPin,
+    policy: &VerifiedNetworkContext, expected: ExpectedNamedEdgeHop,
+    core: ExpectedCoreHop, now_us: u64,
+) -> Result<VerifiedNamedEdgeHop, MaterialError> {
+    let spki = core_leaf_spki(&local.certificate_pem)?;
+    let proof = verify_named_edge_hop_binding(&NamedEdgeHopVerification {
+        statement: &edge.statement, ed25519_signature: &edge.ed25519,
+        mldsa65_signature: &edge.mldsa65[..], root, expected_edge: expected,
+        policy, verified_peer_spki_der: &spki, now_us,
+    }).map_err(|_| MaterialError::EdgeEvidence)?;
+    if proof.home_core_id() != core.core_id() { return Err(MaterialError::EdgeEvidence); }
+    Ok(proof)
 }
 
 fn parse_expected_edge(hop: &Table) -> Result<ExpectedNamedEdgeHop, MaterialError> {
@@ -1417,5 +1738,8 @@ fn hex_value(byte: u8) -> Result<u8, MaterialError> {
     }
 }
 
+#[cfg(test)]
+#[path = "material/reconciliation_tests.rs"]
+mod reconciliation_tests;
 #[cfg(test)]
 mod tests;

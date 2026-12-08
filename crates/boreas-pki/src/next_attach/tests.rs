@@ -735,7 +735,27 @@ fn dynamic_lease_dual_signatures_bind_session_directory_and_expiry() {
         cert.encode().unwrap().len(),
         crate::next_dynamic_lease::ENVELOPE_LEN
     );
-    let decoded = SignedLease::decode(&cert.encode().unwrap()).unwrap();
+    let raw_cert = cert.encode().unwrap();
+    let decoded = SignedLease::decode(&raw_cert).unwrap();
+    let accepted = crate::next_dynamic_lease::verify_envelope(
+        &raw_cert, &f.core, &directory, &attachment, NOW,
+    ).unwrap();
+    assert_eq!(accepted.binding(), binding);
+    assert_eq!((accepted.issued(), accepted.expires()), (NOW, NOW + 10));
+    assert!(crate::next_dynamic_lease::verify_envelope(
+        &raw_cert, &f.core, &directory, &attachment, NOW + 10,
+    ).is_err());
+    assert!(crate::next_dynamic_lease::verify_envelope(
+        &raw_cert[..raw_cert.len() - 1], &f.core, &directory, &attachment, NOW,
+    ).is_err());
+    for offset in [89, 106, 130, 146, crate::next_dynamic_lease::TBS_LEN,
+        crate::next_dynamic_lease::TBS_LEN + 64] {
+        let mut tampered = raw_cert.clone();
+        tampered[offset] ^= 1;
+        assert!(crate::next_dynamic_lease::verify_envelope(
+            &tampered, &f.core, &directory, &attachment, NOW,
+        ).is_err());
+    }
     assert!(
         crate::next_dynamic_lease::verify(
             &decoded,
@@ -1049,7 +1069,7 @@ fn dynamic_certificate_is_persisted_before_publication_and_replayed_exactly() {
         &attachment,
         binding,
         NOW,
-        NOW + 10,
+        NOW + 100,
         NOW + 1,
     )
     .unwrap();
@@ -1061,8 +1081,8 @@ fn dynamic_certificate_is_persisted_before_publication_and_replayed_exactly() {
             &attachment,
             binding,
             NOW,
-            NOW + 10,
-            NOW + 10
+            NOW + 100,
+            NOW + 100
         )
         .is_err()
     );
@@ -1081,7 +1101,7 @@ fn dynamic_certificate_is_persisted_before_publication_and_replayed_exactly() {
                 &attachment,
                 binding,
                 NOW,
-                NOW + 10,
+                NOW + 100,
                 NOW + 1
             )
             .is_err()
@@ -1117,16 +1137,27 @@ fn dynamic_certificate_is_persisted_before_publication_and_replayed_exactly() {
         )
         .unwrap()
     );
-    // The same ACK remains idempotent during the active lease; the original
-    // assignment certificate itself must not be reissued after its deadline.
-    a.acknowledge(
+    // The signed lease remains valid after the ACK deadline, but ACTIVE
+    // cannot outlive the signed lease even when the row expires later.
+    assert!(a.acknowledge(
         &access,
         &attachment,
         binding,
         ack,
-        LeaseTime::from_micros(NOW + 10),
-    )
-    .unwrap();
+        LeaseTime::from_micros(NOW + 100),
+    ).is_err());
+    assert!(!a.routable(
+        &access,
+        &attachment,
+        binding,
+        LeaseTime::from_micros(NOW + 100),
+    ).unwrap());
+    assert!(a.renew(
+        &access,
+        &attachment,
+        binding,
+        LeaseTime::from_micros(NOW + 100),
+    ).is_err());
     assert!(
         a.issue_certificate(
             &access,
@@ -1134,7 +1165,7 @@ fn dynamic_certificate_is_persisted_before_publication_and_replayed_exactly() {
             &directory,
             &signer,
             binding,
-            LeaseTime::from_micros(NOW + 10)
+            LeaseTime::from_micros(NOW + 100)
         )
         .is_err()
     );
@@ -1148,7 +1179,7 @@ fn dynamic_certificate_is_persisted_before_publication_and_replayed_exactly() {
             &access,
             &attachment,
             binding,
-            LeaseTime::from_micros(NOW + 10)
+            LeaseTime::from_micros(NOW + 100)
         )
         .is_err()
     );
@@ -1157,7 +1188,7 @@ fn dynamic_certificate_is_persisted_before_publication_and_replayed_exactly() {
             &access,
             &attachment,
             binding,
-            LeaseTime::from_micros(NOW + 10)
+            LeaseTime::from_micros(NOW + 100)
         )
         .is_err()
     );
@@ -1166,7 +1197,7 @@ fn dynamic_certificate_is_persisted_before_publication_and_replayed_exactly() {
     std::fs::rename(dir.join("detached-lock"), &lock).unwrap();
     let cp = LocalCheckpoint::open(&cp_path, owner).unwrap();
     let store = FileStore::open(&path, owner, cp).unwrap();
-    let mut a = Allocator::recover(store, Gate, pool, LeaseTime::from_micros(NOW + 11)).unwrap();
+    let mut a = Allocator::recover(store, Gate, pool, LeaseTime::from_micros(NOW + 101)).unwrap();
     assert!(
         a.issue_certificate(
             &access,
@@ -1174,7 +1205,7 @@ fn dynamic_certificate_is_persisted_before_publication_and_replayed_exactly() {
             &directory,
             &signer,
             binding,
-            LeaseTime::from_micros(NOW + 11)
+            LeaseTime::from_micros(NOW + 101)
         )
         .is_err()
     );
@@ -1184,7 +1215,7 @@ fn dynamic_certificate_is_persisted_before_publication_and_replayed_exactly() {
             &attachment,
             nonce,
             id,
-            LeaseTime::from_micros(NOW + 11)
+            LeaseTime::from_micros(NOW + 101)
         )
         .is_err()
     );
@@ -1194,10 +1225,10 @@ fn dynamic_certificate_is_persisted_before_publication_and_replayed_exactly() {
         crate::next_lease::CleanupItem::SendQueueDrained,
         crate::next_lease::CleanupItem::AckWindowClosed,
     ] {
-        a.confirm_cleanup(binding, item, LeaseTime::from_micros(NOW + 31))
+        a.confirm_cleanup(binding, item, LeaseTime::from_micros(NOW + 121))
             .unwrap();
     }
-    a.tick(binding.address(), LeaseTime::from_micros(NOW + 31))
+    a.tick(binding.address(), LeaseTime::from_micros(NOW + 121))
         .unwrap();
     assert!(
         a.allocate_request(
@@ -1205,7 +1236,7 @@ fn dynamic_certificate_is_persisted_before_publication_and_replayed_exactly() {
             &attachment,
             nonce,
             LeaseId::from_bytes([9; 16]),
-            LeaseTime::from_micros(NOW + 31)
+            LeaseTime::from_micros(NOW + 121)
         )
         .is_err()
     );
@@ -1339,4 +1370,270 @@ fn address_dispatch_real_signatures_fence_and_durable_replay() {
     assert!(dispatch(&mut alloc, &access, &attachment, &directory, &signer,
         Message::Allocate { nonce: [11; 16] }, span(20), LeaseTime::from_micros(NOW + 5)).is_err());
     drop(alloc); drop(revlog); std::fs::remove_dir_all(dir).unwrap();
+}
+
+// These tests exercise the production AddressAuthority rather than a permissive
+// LiveAuthority. The gate models only the runtime-owned CurrentState decision;
+// it is not an implementation suitable for production.
+#[cfg(target_os = "linux")]
+mod current_lease_regressions {
+    use super::*;
+    use boreas_proto::next::address::Message;
+    use crate::next_access::{AccessCapabilities, VerifiedInitialAccess};
+    use crate::next_address::{Allocator, AuthorityRejected, Error, Snapshot};
+    use crate::next_address_directory::{Directory, Range, VerifiedDirectory};
+    use crate::next_address_fence::{self, Statement, VerifiedFence};
+    use crate::next_address_live::{AddressAuthority, CurrentState};
+    use crate::next_address_persist::current_lease;
+    use crate::next_address_store::{FileStore, LocalCheckpoint};
+    use crate::next_dynamic_lease::LeaseSigner;
+    use crate::next_lease::{
+        AckCorrelation, CoreId, LeaseAck, LeaseBinding, LeaseDuration, LeaseId,
+        LeaseTime, RequestNonce,
+    };
+    use crate::next_revocation_log::RevocationLog;
+    use crate::next_revoke_fence::FenceIndex;
+    use std::cell::RefCell;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
+
+    struct Gate {
+        allowed: bool,
+        calls: usize,
+    }
+
+    impl CurrentState for Gate {
+        fn check_current(
+            &mut self,
+            _: &VerifiedInitialAccess,
+            _: &VerifiedAttachmentGrant,
+            _: &Message,
+            _: &VerifiedDirectory,
+            _: &VerifiedFence,
+            _: LeaseTime,
+        ) -> Result<(), AuthorityRejected> {
+            self.calls += 1;
+            if self.allowed { Ok(()) } else { Err(AuthorityRejected) }
+        }
+        fn check_route(&mut self, _: &VerifiedInitialAccess, _: &VerifiedAttachmentGrant,
+            _: LeaseBinding, _: &VerifiedDirectory, _: &VerifiedFence, _: LeaseTime)
+            -> Result<(), AuthorityRejected> {
+            self.calls += 1;
+            if self.allowed { Ok(()) } else { Err(AuthorityRejected) }
+        }
+    }
+
+    type TestAllocator<'a> = Allocator<FileStore<LocalCheckpoint>, AddressAuthority<'a, Gate>>;
+
+    // Recovery is performed only on the initial empty image: recovery of a
+    // live session intentionally quarantines it, rather than replaying a lease.
+    fn with_fixture(
+        issue: bool,
+        test: impl FnOnce(
+            &mut TestAllocator<'_>, &VerifiedInitialAccess, &VerifiedAttachmentGrant,
+            &VerifiedDirectory, &LeaseSigner, LeaseBinding, &RefCell<Gate>, &Path,
+            &Path, &VerifiedCoreOperational,
+        ),
+    ) {
+        let f = fixture();
+        let (access, attachment) = address_tokens_from(&f, AccessCapabilities::EDGE_ALLOWED);
+        let d = Directory {
+            net: NET, policy_digest: f.policy.policy_digest(), sequence: 1,
+            not_before: 1200, expires: 10000,
+            ranges: vec![Range { core: CORE, allocator_epoch: 1,
+                first: 0x0a140101, last: 0x0a140102 }],
+            static_reservations: vec![],
+        };
+        let raw = d.encode().unwrap();
+        let mut input = crate::next_address_directory::DOMAIN.to_vec();
+        input.extend_from_slice(&raw);
+        let directory = crate::next_address_directory::verify(
+            &raw, &sign(&f.root.ed, &input), &sign(&f.root.pq, &input),
+            &f.pin, &f.policy, 1, openssl_sha256(&raw), NOW,
+        ).unwrap();
+        let span = |n| LeaseDuration::from_micros(n).unwrap();
+        let pool = directory.pool(CoreId::new(CORE).unwrap(), span(10), span(100), span(20), span(40)).unwrap();
+        let statement = Statement {
+            net: NET, directory_hash: directory.hash(), directory_sequence: 1,
+            core: CORE, core_generation: attachment.target_core_generation(), allocator_epoch: 1,
+            incarnation: [42; 16], sequence: 3, not_before: 1200, expires: 10000,
+        };
+        let raw = statement.encode().unwrap();
+        let mut input = next_address_fence::DOMAIN.to_vec();
+        input.extend_from_slice(&raw);
+        let fence = next_address_fence::verify(
+            &raw, &sign(&f.root.ed, &input), &sign(&f.root.pq, &input),
+            &f.pin, &directory, &pool, 3, openssl_sha256(&raw),
+            attachment.target_core_generation(), NOW,
+        ).unwrap();
+        let signer = LeaseSigner::new(f.core.clone(), &f.core_ed.private_key_to_der().unwrap(),
+            &f.core_pq.private_key_to_der().unwrap()).unwrap();
+        let dir = std::env::temp_dir().join(format!("boreas-current-lease-{}-{}",
+            std::process::id(), std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&dir).unwrap();
+        let owner = std::fs::metadata(&dir).unwrap().uid();
+        let revlog = RefCell::new(RevocationLog::create(&dir.join("revoke"), owner, NET, CORE,
+            attachment.target_core_generation(), b"test").unwrap());
+        let revocations = RefCell::new(FenceIndex::new(NET).unwrap());
+        let cp_path = dir.join("checkpoint");
+        let cp = LocalCheckpoint::create(&cp_path, owner).unwrap();
+        let path = dir.join("leases");
+        let store = FileStore::create(&path, owner, cp,
+            &Snapshot::initial(pool.clone(), LeaseTime::from_micros(NOW))).unwrap();
+        let gate = RefCell::new(Gate { allowed: true, calls: 0 });
+        let authority = AddressAuthority::new(&access, &attachment, &directory, &fence,
+            &pool, &revlog, &revocations, &gate);
+        let mut allocator = Allocator::recover(store, authority, pool.clone(), LeaseTime::from_micros(NOW)).unwrap();
+        // current_lease is a generic helper, not dispatch. It cannot bind an
+        // authenticated request itself; bind one here to test the allowed path.
+        allocator.authority_mut().bind_request(Message::Allocate { nonce: [7; 16] });
+        let (binding, _) = allocator.allocate(&access, &attachment,
+            RequestNonce::from_bytes([7; 16]), LeaseId::from_bytes([8; 16]),
+            LeaseTime::from_micros(NOW)).unwrap();
+        if issue {
+            allocator.issue_certificate(&access, &attachment, &directory, &signer,
+                binding, LeaseTime::from_micros(NOW)).unwrap();
+        }
+        test(&mut allocator, &access, &attachment, &directory, &signer, binding,
+            &gate, &path, &cp_path, &f.core);
+        drop(allocator);
+        drop(revlog);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn current_lease_returns_exact_persisted_signed_certificate() {
+        with_fixture(true, |a, access, attachment, directory, signer, binding, _, path, _, core| {
+            let before = std::fs::read(path).unwrap();
+            let current = current_lease(a, access, attachment, directory, signer, binding,
+                LeaseTime::from_micros(NOW)).unwrap();
+            let encoded = current.certificate.encode().unwrap();
+            assert_eq!(current.binding, binding);
+            assert!(before.windows(encoded.len()).any(|window| window == encoded));
+            assert_eq!(std::fs::read(path).unwrap(), before);
+            crate::next_dynamic_lease::verify(&current.certificate, core, directory, attachment,
+                binding, NOW, NOW + 100, NOW).unwrap();
+            let again = current_lease(a, access, attachment, directory, signer, binding,
+                LeaseTime::from_micros(NOW)).unwrap();
+            assert_eq!(again.certificate.encode().unwrap(), encoded);
+        });
+    }
+
+    #[test]
+    fn current_lease_denies_stale_clock_and_poisons_allocator() {
+        with_fixture(true, |a, access, attachment, directory, signer, binding, _, _, _, _| {
+            assert_eq!(current_lease(a, access, attachment, directory, signer, binding,
+                LeaseTime::from_micros(NOW - 1)).unwrap_err(),
+                Error::Lease(crate::next_lease::LeaseError::ClockWentBackwards));
+            assert_eq!(current_lease(a, access, attachment, directory, signer, binding,
+                LeaseTime::from_micros(NOW)).unwrap_err(), Error::Poisoned);
+        });
+    }
+
+    #[test]
+    fn current_lease_denies_expired_assignment_certificate_after_ack() {
+        with_fixture(true, |a, access, attachment, directory, signer, binding, _, _, _, _| {
+            let ack = LeaseAck::new(binding.lease_id(), binding.lease_epoch(), binding.session_id(),
+                binding.address(), AckCorrelation::from_bytes([9; 16]));
+            a.authority_mut().bind_request(Message::Ack {
+                lease: *binding.lease_id().as_bytes(), epoch: binding.lease_epoch().value(),
+                session: *binding.session_id().as_bytes(), address: binding.address().address().octets(),
+                correlation: [9; 16],
+            });
+            a.acknowledge(access, attachment, binding, ack, LeaseTime::from_micros(NOW + 1)).unwrap();
+            a.authority_mut().bind_request(Message::Allocate { nonce: [7; 16] });
+            // The ACK makes the row active beyond the original signed window;
+            // it must not extend the certificate's signed expiry.
+            current_lease(a, access, attachment, directory, signer, binding,
+                LeaseTime::from_micros(NOW + 99)).unwrap();
+            assert!(a.routable(access, attachment, binding, LeaseTime::from_micros(NOW + 99)).unwrap());
+            assert!(!a.routable(access, attachment, binding, LeaseTime::from_micros(NOW + 100)).unwrap());
+            a.authority_mut().bind_request(Message::Renew { lease: *binding.lease_id().as_bytes(),
+                epoch: binding.lease_epoch().value(), session: *binding.session_id().as_bytes(),
+                address: binding.address().address().octets() });
+            assert_eq!(a.renew(access, attachment, binding, LeaseTime::from_micros(NOW + 100)), Err(Error::InvalidRequest));
+            a.authority_mut().bind_request(Message::Allocate { nonce: [7; 16] });
+            assert!(current_lease(a, access, attachment, directory, signer, binding,
+                LeaseTime::from_micros(NOW + 100)).is_err());
+        });
+    }
+
+    #[test]
+    fn live_route_denies_revoked_or_missing_current_authority() {
+        with_fixture(true, |a, access, attachment, _directory, _signer, binding, gate, _, _, _| {
+            let ack = LeaseAck::new(binding.lease_id(), binding.lease_epoch(), binding.session_id(),
+                binding.address(), AckCorrelation::from_bytes([9; 16]));
+            a.authority_mut().bind_request(Message::Ack {
+                lease: *binding.lease_id().as_bytes(), epoch: binding.lease_epoch().value(),
+                session: *binding.session_id().as_bytes(), address: binding.address().address().octets(),
+                correlation: [9; 16],
+            });
+            a.acknowledge(access, attachment, binding, ack, LeaseTime::from_micros(NOW + 1)).unwrap();
+            a.authority_mut().clear_request();
+            assert!(a.routable(access, attachment, binding, LeaseTime::from_micros(NOW + 2)).unwrap());
+            gate.borrow_mut().allowed = false;
+            assert_eq!(a.routable(access, attachment, binding, LeaseTime::from_micros(NOW + 3)), Err(Error::Unauthorized));
+        });
+    }
+
+    #[test]
+    fn current_lease_denies_unauthorized_current_state() {
+        with_fixture(true, |a, access, attachment, directory, signer, binding, gate, path, _, _| {
+            let before = std::fs::read(path).unwrap();
+            let calls = gate.borrow().calls;
+            gate.borrow_mut().allowed = false;
+            assert_eq!(current_lease(a, access, attachment, directory, signer, binding,
+                LeaseTime::from_micros(NOW)).unwrap_err(), Error::Unauthorized);
+            assert_eq!(gate.borrow().calls, calls + 1);
+            assert_eq!(std::fs::read(path).unwrap(), before);
+            gate.borrow_mut().allowed = true;
+            current_lease(a, access, attachment, directory, signer, binding,
+                LeaseTime::from_micros(NOW)).unwrap();
+        });
+    }
+
+    #[test]
+    fn current_lease_denies_missing_request_context() {
+        with_fixture(true, |a, access, attachment, directory, signer, binding, gate, _, _, _| {
+            let calls = gate.borrow().calls;
+            a.authority_mut().clear_request();
+            assert_eq!(current_lease(a, access, attachment, directory, signer, binding,
+                LeaseTime::from_micros(NOW)).unwrap_err(), Error::Unauthorized);
+            assert_eq!(gate.borrow().calls, calls);
+        });
+    }
+
+    #[test]
+    fn current_lease_denies_lost_store_fence_and_poisons_allocator() {
+        with_fixture(true, |a, access, attachment, directory, signer, binding, _, _, cp, _| {
+            let lock = cp.with_extension("lock");
+            let old_lock = cp.with_extension("old-lock");
+            std::fs::rename(&lock, &old_lock).unwrap();
+            std::fs::write(&lock, b"").unwrap();
+            assert_eq!(current_lease(a, access, attachment, directory, signer, binding,
+                LeaseTime::from_micros(NOW)).unwrap_err(), Error::Storage);
+            assert_eq!(current_lease(a, access, attachment, directory, signer, binding,
+                LeaseTime::from_micros(NOW)).unwrap_err(), Error::Poisoned);
+            std::fs::remove_file(&lock).unwrap();
+            std::fs::rename(&old_lock, &lock).unwrap();
+        });
+    }
+
+    #[test]
+    fn current_lease_denies_unsigned_row_without_signing() {
+        with_fixture(false, |a, access, attachment, directory, signer, binding, _, path, _, _| {
+            let before = std::fs::read(path).unwrap();
+            assert_eq!(current_lease(a, access, attachment, directory, signer, binding,
+                LeaseTime::from_micros(NOW)).unwrap_err(), Error::NotFound);
+            assert_eq!(std::fs::read(path).unwrap(), before);
+            // Explicit issuance is a different operation, and proves the row
+            // remains usable rather than merely failing due to bad setup.
+            let issued = a.issue_certificate(access, attachment, directory, signer, binding,
+                LeaseTime::from_micros(NOW)).unwrap().encode().unwrap();
+            let found = current_lease(a, access, attachment, directory, signer, binding,
+                LeaseTime::from_micros(NOW)).unwrap().certificate.encode().unwrap();
+            assert_eq!(found, issued);
+        });
+    }
 }

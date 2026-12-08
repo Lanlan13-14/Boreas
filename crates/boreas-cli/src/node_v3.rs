@@ -191,7 +191,8 @@ fn publication(config:&NodeConfig,roots:&RootsBundle,policy:VerifiedNetworkConte
  let pair=|prefix:&str|->Result<Option<SigningKeyPair>,String>{
   let ed=format!("{prefix}.ed25519.key");let pq=format!("{prefix}.mldsa65.key");
   let a=super::material_present(&config.materials.join(&ed))?;let b=super::material_present(&config.materials.join(&pq))?;
-  if !a&&!b{return Ok(None);}if a!=b{return Err("incomplete restricted online signing pair".into());}
+  if !a&&!b{return Ok(None);}
+  if a!=b{return Err("incomplete restricted online signing pair".into());}
   Ok(Some((openssl::pkey::PKey::private_key_from_der(&read(&config.materials,&ed,8192)?).map_err(fail)?,openssl::pkey::PKey::private_key_from_der(&read(&config.materials,&pq,32768)?).map_err(fail)?)))
  };
  for name in ["root.ed25519.key","root.mldsa65.key","ia.ed25519.key","ia.mldsa65.key"] {if super::material_present(&config.materials.join(name))?{return Err("offline root/IA key must not be installed in node materials".into());}}

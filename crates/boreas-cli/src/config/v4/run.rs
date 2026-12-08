@@ -5,7 +5,14 @@
 //! no old daemon, v3 converter, material directory, environment-derived
 //! configuration or anonymous default is reachable from here.
 //!
-//! This milestone admits exactly:
+//! **Production startup remains closed:** the real revocation-reconciliation
+//! authority owner is not wired; the session driver also refuses unsupported
+//! BUSINESS events rather than forwarding without packet/E2E authorization.
+//! Component tests do not open this gate.
+//! The code below describes the currently implemented narrow candidate path,
+//! not a claim that a usable node can be started.
+//!
+//! This milestone admits at the structural gate:
 //!
 //! * a Linux build with `openssl-inner-tls`;
 //! * one named static Edge (`[edge].address` present), or one Core listener
@@ -121,6 +128,7 @@ mod native {
             CoreAttached, EdgeAttachEvent, EdgeAttachIngest, EdgeAttachIngestRequest,
             EdgeAttachInput, EdgeAttachSession, EdgeAttached,
         },
+        next_business_session::{BusinessSession, SessionError},
         next_endpoint::NextTransport,
         next_hello_exchange::{HelloExchangeBounds, VerifiedHelloExchange},
         next_hello_policy::{CoreTarget, EndpointRole, HelloPolicy, NetworkId},
@@ -189,32 +197,37 @@ mod native {
     /// reloads and revalidates config/material and drops all previous resources;
     /// authority failures and ambiguous post-ATTACH I/O remain terminal.
     fn run_with_retry(path: &Path) -> Result<String, RunError> {
-        use boreas_tunnel::next_link_retry::{JitterSample, ReconnectPolicy};
         let mut utc_floor = trusted_now_us()?;
         let mut retry_round = 0u32;
         loop {
             let now = time_not_before(trusted_now_us()?, utc_floor)?;
             utc_floor = now;
             let role = load::load(path).map_err(RunError::Load)?.config.role;
-            match run_path(path) {
+            match run_path(path, &mut utc_floor) {
                 Err(error) if role == Role::Edge && retryable_establishment(&error) => {
-                    let mut sample = None;
-                    for _ in 0..16 {
-                        let bytes = csprng::random_array::<2>().map_err(|_| RunError::Entropy)?;
-                        let value = u16::from_be_bytes(bytes);
-                        if value < 65_065 {
-                            sample = JitterSample::new(value % 1001);
-                            break;
-                        }
-                    }
-                    let sample = sample.ok_or(RunError::Entropy)?;
-                    let delay = ReconnectPolicy::DEFAULT.delay(retry_round, sample);
-                    retry_round = retry_round.saturating_add(1);
-                    std::thread::sleep(delay);
+                    retry_wait(&mut retry_round)?;
                 }
                 result => return result,
             }
         }
+    }
+
+    fn retry_wait(retry_round: &mut u32) -> Result<(), RunError> {
+        use boreas_tunnel::next_link_retry::{JitterSample, ReconnectPolicy};
+        let mut sample = None;
+        for _ in 0..16 {
+            let bytes = csprng::random_array::<2>().map_err(|_| RunError::Entropy)?;
+            let value = u16::from_be_bytes(bytes);
+            if value < 65_065 {
+                sample = JitterSample::new(value % 1001);
+                break;
+            }
+        }
+        let sample = sample.ok_or(RunError::Entropy)?;
+        let delay = ReconnectPolicy::DEFAULT.delay(*retry_round, sample);
+        *retry_round = retry_round.saturating_add(1);
+        std::thread::sleep(delay);
+        Ok(())
     }
 
     /// Security, protocol, revocation, state and ambiguous transport failures
@@ -234,7 +247,7 @@ mod native {
             RunError::Dial(NextTransportError::Deadline) => true,
             RunError::Dial(NextTransportError::Dial(kind) | NextTransportError::Resolve(kind)
                 | NextTransportError::Io(kind)) => transient_io(*kind),
-            RunError::Named(NamedInnerError::Transport | NamedInnerError::Deadline) => true,
+            RunError::Named(NamedInnerError::Deadline) => true,
             RunError::Hello(HelloExchangeError::Deadline | HelloExchangeError::Closed
                 | HelloExchangeError::WriteZero) => true,
             RunError::Hello(HelloExchangeError::Io(kind)) => transient_io(*kind),
@@ -242,7 +255,7 @@ mod native {
         }
     }
 
-    fn run_path(path: &Path) -> Result<String, RunError> {
+    fn run_path(path: &Path, utc_floor: &mut u64) -> Result<String, RunError> {
         let loaded = load::load(path).map_err(RunError::Load)?;
         let config = loaded.config;
         gate(&config)?;
@@ -252,7 +265,7 @@ mod native {
         if !revocation_reconciled(&config) {
             return Err(RunError::RuntimeNotReady);
         }
-        let now_us = trusted_now_us()?;
+        let now_us = observe_time(utc_floor)?;
 
         let material =
             super::super::material::Material::from_config(&config).map_err(RunError::Material)?;
@@ -273,10 +286,10 @@ mod native {
                 super::super::material::ProvisionedMaterial::Edge(provisioned),
             ) => {
                 let client = provisioned.edge_client().map_err(RunError::Material)?;
-                let (inner, class) = dial_edge(plan.outgoing(), &client, now_us)?;
+                let (inner, class) = dial_edge(plan.outgoing(), &client, utc_floor)?;
                 let keepalive = plan.outgoing().ping_interval();
                 let (exchange, core_hop) = edge_hello(inner, &config, provisioned)?;
-                let attach_now = time_not_before(trusted_now_us()?, now_us)?;
+                observe_time(utc_floor)?;
                 attach_edge(
                     exchange,
                     core_hop,
@@ -286,7 +299,7 @@ mod native {
                     class,
                     keepalive,
                     &store,
-                    attach_now,
+                    utc_floor,
                 )?
             }
             (
@@ -295,14 +308,14 @@ mod native {
                 super::super::material::ProvisionedMaterial::Core(provisioned),
             ) => {
                 let acceptor = provisioned.core_acceptor().map_err(RunError::Material)?;
-                let (inner, class) = accept_core(plan, &acceptor, now_us)?;
+                let (inner, class) = accept_core(plan, &acceptor, utc_floor)?;
                 let keepalive = match class {
                     NextTransport::Direct => plan.direct_ping_interval(),
                     NextTransport::Wss => plan.wss_ping_interval(),
                 };
-                let hello_now = time_not_before(trusted_now_us()?, now_us)?;
+                let hello_now = observe_time(utc_floor)?;
                 let exchange = core_hello(inner, &config, core, provisioned, hello_now)?;
-                let attach_now = time_not_before(trusted_now_us()?, hello_now)?;
+                observe_time(utc_floor)?;
                 attach_core(
                     exchange,
                     &config,
@@ -311,7 +324,7 @@ mod native {
                     class,
                     keepalive,
                     &store,
-                    attach_now,
+                    utc_floor,
                 )?
             }
             _ => return Err(RunError::RoleMismatch),
@@ -320,43 +333,118 @@ mod native {
         if !outcome._session.is_present() {
             return Err(RunError::Permit);
         }
-        let install_now_us = time_not_before(trusted_now_us()?, now_us)?;
+        let install_now_us = observe_at_least(utc_floor, outcome.utc_floor)?;
+        time_before_expiry(install_now_us, outcome.trusted_until_us)?;
         let applied = apply_after_attach(&mut outcome, &config, install_now_us, &store)?;
         let _summary = outcome.report(&config, applied);
         // The guard and session remain owned for the whole pump. Until a
         // business dispatcher with E2E/ACL/revocation is wired, any business
         // frame is terminal rather than forwarded without authorization.
-        drive_live(&mut outcome, now_us)
+        drive_live(outcome, utc_floor, install_now_us)
     }
 
-    /// Drive both transports' real SessionIo and heartbeat after ATTACH. No
-    /// application bytes escape this owner until the missing authenticated
-    /// business dispatcher is connected. Drop of `outcome` rolls back routes
-    /// and closes the connection on every exit.
-    fn drive_live(outcome: &mut AttachedSession, mut time_floor: u64) -> Result<String, RunError> {
+    fn time_before_expiry(now: u64, expires: u64) -> Result<(), RunError> {
+        if now >= expires { return Err(RunError::AttachExpiry); }
+        Ok(())
+    }
+
+    fn is_attach_fin(frame: &boreas_proto::next::frame::Frame, stream: u32) -> bool {
+        frame.header().kind() == boreas_proto::next::frame::FrameKind::StreamFin
+            && frame.header().stream_id() == stream
+    }
+
+    fn is_core_attach_fin(
+        id: boreas_tunnel::next_stream::StreamId,
+        outcome: boreas_tunnel::next_stream::FinOutcome,
+        attach: Option<boreas_tunnel::next_stream::StreamId>,
+    ) -> bool {
+        attach == Some(id)
+            && matches!(outcome, boreas_tunnel::next_stream::FinOutcome::HalfClosedRemote
+                | boreas_tunnel::next_stream::FinOutcome::Closed)
+    }
+
+    /// Complete bilateral FIN and transfer the original transport, dispatch and
+    /// credit ledger. Unsupported post-ATTACH frames fail closed; no business
+    /// packets may escape without the missing production authority owner.
+    fn drive_live(mut outcome: AttachedSession, utc_floor: &mut u64, time_floor: u64) -> Result<String, RunError> {
+        let result = handoff_and_drive(&mut outcome, utc_floor, time_floor);
+        outcome.retire()?;
+        result
+    }
+
+    fn handoff_and_drive(outcome: &mut AttachedSession, utc_floor: &mut u64, time_floor: u64) -> Result<String, RunError> {
         let started = outcome.started;
-        loop {
-            let now_us = time_not_before(trusted_now_us()?, time_floor)?;
-            time_floor = now_us;
-            let idle = match &mut outcome._session {
-                LiveAttach::Edge(session) => match session.poll(now_us, MonoTime::from_millis(elapsed_millis(started))) {
-                    Ok(EdgeAttachEvent::Idle) => true,
-                    Ok(_) => return Err(RunError::RuntimeNotReady),
-                    Err(error) => return Err(RunError::Attach(error)),
+        match &mut outcome._session {
+            LiveAttach::Edge(session) => session.finish_attach().map_err(RunError::Attach)?,
+            LiveAttach::Core(session) => session.finish_attach().map_err(RunError::Attach)?,
+            LiveAttach::Handoff => return Err(RunError::RuntimeNotReady),
+        }
+        let deadline = Instant::now().checked_add(ATTACH_DRIVE_BUDGET).ok_or(RunError::Deadline)?;
+        let mut business: BusinessSession = loop {
+            let now_us = observe_at_least(utc_floor, time_floor)?;
+            time_before_expiry(now_us, outcome.trusted_until_us)?;
+            let now = MonoTime::from_millis(elapsed_millis(started));
+            let previous = std::mem::replace(&mut outcome._session, LiveAttach::Handoff);
+            outcome._session = match previous {
+                LiveAttach::Edge(session) => match (*session).into_business_session(now_us, now, 1, 2) {
+                    Ok(session) => break session,
+                    Err((SessionError::Busy, session)) => LiveAttach::Edge(session),
+                    Err((error, session)) => {
+                        drop(session);
+                        return Err(RunError::Business(error));
+                    }
                 },
-                LiveAttach::Core(session) => match session.poll(now_us) {
-                    Ok(CoreAttachEvent::Idle) => true,
-                    Ok(_) => return Err(RunError::RuntimeNotReady),
-                    Err(error) => return Err(RunError::Attach(error)),
+                LiveAttach::Core(session) => match session.into_business_session(now_us, now, 1, 2) {
+                    Ok(session) => break session,
+                    Err((SessionError::Busy, session)) => LiveAttach::Core(session),
+                    Err((error, session)) => {
+                        drop(session);
+                        return Err(RunError::Business(error));
+                    }
                 },
+                LiveAttach::Handoff => return Err(RunError::RuntimeNotReady),
             };
+            let idle = match &mut outcome._session {
+                LiveAttach::Edge(session) => match session.poll(now_us, now) {
+                    Ok(EdgeAttachEvent::Idle) => true,
+                    Ok(EdgeAttachEvent::Frame(frame)) if is_attach_fin(&frame, session.stream_id().raw()) => true,
+                    Ok(_) => return Err(RunError::RuntimeNotReady),
+                    Err(error) => return Err(RunError::Attach(error)),
+                },
+                LiveAttach::Core(session) => match session.poll(now_us, now) {
+                    Ok(CoreAttachEvent::Idle) => true,
+                    Ok(CoreAttachEvent::Fin { id, outcome }) if is_core_attach_fin(id, outcome, session.stream_id()) => true,
+                    Ok(_) => return Err(RunError::RuntimeNotReady),
+                    Err(error) => return Err(RunError::Attach(error)),
+                },
+                LiveAttach::Handoff => return Err(RunError::RuntimeNotReady),
+            };
+            if Instant::now() >= deadline { return Err(RunError::AttachTimeout); }
             if idle {
                 let wake = match &outcome._session {
                     LiveAttach::Edge(session) => session.next_wake(Instant::now()),
                     LiveAttach::Core(session) => session.next_wake(Instant::now()),
+                    LiveAttach::Handoff => return Err(RunError::RuntimeNotReady),
                 };
                 sleep_attach_wake(wake);
             }
+        };
+        let result = drive_business(&mut business, outcome, utc_floor, time_floor);
+        business.shutdown();
+        drop(business);
+        result
+    }
+
+    fn drive_business(business: &mut BusinessSession, outcome: &AttachedSession,
+        utc_floor: &mut u64, time_floor: u64) -> Result<String, RunError> {
+        loop {
+            let now_us = observe_at_least(utc_floor, time_floor)?;
+            time_before_expiry(now_us, outcome.trusted_until_us)?;
+            if business.poll(MonoTime::from_millis(elapsed_millis(outcome.started)))
+                .map_err(RunError::Business)?.is_some() {
+                return Err(RunError::RuntimeNotReady);
+            }
+            business.wait(ATTACH_IDLE_CAP).map_err(RunError::Business)?;
         }
     }
 
@@ -394,6 +482,20 @@ mod native {
             .duration_since(UNIX_EPOCH)
             .map_err(|_| RunError::Time)?;
         u64::try_from(elapsed.as_micros()).map_err(|_| RunError::Time)
+    }
+
+    fn advance_time(floor: &mut u64, now: u64, minimum: u64) -> Result<u64, RunError> {
+        let now = time_not_before(now, (*floor).max(minimum))?;
+        *floor = now;
+        Ok(now)
+    }
+
+    fn observe_at_least(floor: &mut u64, minimum: u64) -> Result<u64, RunError> {
+        advance_time(floor, trusted_now_us()?, minimum)
+    }
+
+    fn observe_time(floor: &mut u64) -> Result<u64, RunError> {
+        observe_at_least(floor, 0)
     }
 
     fn time_not_before(now: u64, floor: u64) -> Result<u64, RunError> {
@@ -657,7 +759,7 @@ mod native {
                 libc::openat(
                     dir_fd,
                     name_c.as_ptr(),
-                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
                 )
             };
             if fd < 0 {
@@ -668,7 +770,7 @@ mod native {
                 return Err(RunError::DurableIo);
             }
             // SAFETY: `fd` is owned by this function after a successful open.
-            let mut file = unsafe { File::from_raw_fd(fd) };
+            let file = unsafe { File::from_raw_fd(fd) };
             let meta = file.metadata().map_err(|_| RunError::DurableIo)?;
             // SAFETY: `geteuid` is a pure getter.
             let euid = unsafe { libc::geteuid() };
@@ -680,9 +782,12 @@ mod native {
             {
                 return Err(RunError::DurableShape);
             }
-            let mut out = Vec::new();
-            file.read_to_end(&mut out)
+            let metadata_len = usize::try_from(meta.len()).map_err(|_| RunError::DurableShape)?;
+            let mut out = Vec::with_capacity(metadata_len.min(max));
+            file.take(u64::try_from(max).map_err(|_| RunError::DurableShape)?.saturating_add(1))
+                .read_to_end(&mut out)
                 .map_err(|_| RunError::DurableIo)?;
+            if out.len() > max { return Err(RunError::DurableShape); }
             Ok(Some(out))
         }
 
@@ -703,7 +808,12 @@ mod native {
             idempotency_key: [u8; 16],
             payload: &[u8],
         ) -> Result<(), RunError> {
-            let mut record = Vec::with_capacity(8 + 16 + 4 + payload.len());
+            const HEADER: usize = 8 + 16 + 4;
+            if payload.len() > MAX_DURABLE_RECORD - HEADER {
+                return Err(RunError::DurableShape);
+            }
+            let _guard = self.transaction.lock().map_err(|_| RunError::DurableIo)?;
+            let mut record = Vec::with_capacity(HEADER + payload.len());
             record.extend_from_slice(b"BRV4ATT\0");
             record.extend_from_slice(&idempotency_key);
             record.extend_from_slice(
@@ -881,7 +991,7 @@ mod native {
     fn dial_edge(
         egress: &Egress,
         client: &NamedEdgeClient,
-        now_us: u64,
+        utc_floor: &mut u64,
     ) -> Result<(VerifiedNamedInner, NextTransport), RunError> {
         let deadline = Instant::now()
             .checked_add(START_BUDGET)
@@ -909,28 +1019,31 @@ mod native {
         let class = transport.class();
         // Dialling can take seconds; stale pre-dial time must not extend a
         // signed identity's validity during the actual handshake.
-        let handshake_now = time_not_before(trusted_now_us()?, now_us)?;
+        let handshake_now = observe_time(utc_floor)?;
         let inner = client.connect(transport, handshake_now).map_err(RunError::Named)?;
         Ok((inner, class))
     }
 
-    /// One Core listener accept path, exactly one configured listener.
+    /// Bind every configured ingress before accepting on either one. The
+    /// listener lifetime is currently limited to this single-session driver;
+    /// the production gate still rejects multiple listeners until the runtime
+    /// can keep all sockets alive while serving concurrent sessions.
     fn accept_core(
         plan: &super::super::plan::CorePlan<'_>,
         acceptor: &NamedCoreAcceptor,
-        now_us: u64,
+        utc_floor: &mut u64,
     ) -> Result<(VerifiedNamedInner, NextTransport), RunError> {
-        let ingress = plan
-            .ingress()
-            .first()
-            .ok_or(RunError::MultiListenerUnsupported)?;
-        let bind = ingress.bind();
-        let listener = TcpListener::bind(bind).map_err(|_| RunError::Bind)?;
-        listener.set_nonblocking(true).map_err(|_| RunError::Bind)?;
+        let listeners: Vec<TcpListener> = plan.ingress().iter().map(|ingress| {
+            let listener = TcpListener::bind(ingress.bind()).map_err(|_| RunError::Bind)?;
+            listener.set_nonblocking(true).map_err(|_| RunError::Bind)?;
+            Ok(listener)
+        }).collect::<Result<_, RunError>>()?;
+        if listeners.is_empty() { return Err(RunError::MultiListenerUnsupported); }
         let deadline = Instant::now()
             .checked_add(ACCEPT_BUDGET)
             .ok_or(RunError::Deadline)?;
-        let tcp = accept_bounded(&listener, deadline)?;
+        let (index, tcp) = accept_bounded(&listeners, deadline)?;
+        let ingress = &plan.ingress()[index];
         let (class, transport) = match ingress {
             CoreIngress::Direct { ingress, .. } => (
                 NextTransport::Direct,
@@ -953,29 +1066,29 @@ mod native {
         };
         // The accept deadline may be much longer than an authorization's
         // remaining validity, so do not authenticate against bind-time UTC.
-        let handshake_now = time_not_before(trusted_now_us()?, now_us)?;
+        let handshake_now = observe_time(utc_floor)?;
         let inner = acceptor
             .accept(transport, handshake_now)
             .map_err(RunError::Named)?;
         Ok((inner, class))
     }
 
-    fn accept_bounded(listener: &TcpListener, deadline: Instant) -> Result<TcpStream, RunError> {
+    fn accept_bounded(listeners: &[TcpListener], deadline: Instant) -> Result<(usize, TcpStream), RunError> {
+        if listeners.is_empty() { return Err(RunError::Bind); }
         loop {
-            match listener.accept() {
-                Ok((tcp, _peer)) => {
-                    tcp.set_nonblocking(false).map_err(|_| RunError::Bind)?;
-                    return Ok(tcp);
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    if Instant::now() >= deadline {
-                        return Err(RunError::AcceptTimeout);
+            if Instant::now() >= deadline { return Err(RunError::AcceptTimeout); }
+            for (index, listener) in listeners.iter().enumerate() {
+                match listener.accept() {
+                    Ok((tcp, _peer)) => {
+                        if Instant::now() >= deadline { return Err(RunError::AcceptTimeout); }
+                        tcp.set_nonblocking(false).map_err(|_| RunError::Bind)?;
+                        return Ok((index, tcp));
                     }
-                    std::thread::sleep(Duration::from_millis(20));
+                    Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
+                    Err(_) => return Err(RunError::Bind),
                 }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(_) => return Err(RunError::Bind),
             }
+            std::thread::sleep(Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now())));
         }
     }
 
@@ -1118,12 +1231,15 @@ mod native {
         _session: LiveAttach,
         _network: Option<LinuxNetGuard>,
         started: Instant,
+        trusted_until_us: u64,
+        utc_floor: u64,
     }
 
     // These own the live connection until the runtime is stopped.
     enum LiveAttach {
         Edge(Box<EdgeAttachSession>),
         Core(Box<CoreAttachSession>),
+        Handoff,
     }
 
     impl LiveAttach {
@@ -1131,6 +1247,7 @@ mod native {
             match self {
                 Self::Edge(session) => session.attached().is_some(),
                 Self::Core(session) => session.committed().is_some(),
+                Self::Handoff => false,
             }
         }
     }
@@ -1143,7 +1260,9 @@ mod native {
             committed: AttachCommitted,
             session: LiveAttach,
             started: Instant,
+            clock: (u64, u64),
         ) -> Self {
+            let (trusted_until_us, utc_floor) = clock;
             Self {
                 permit,
                 grant,
@@ -1152,11 +1271,25 @@ mod native {
                 _session: session,
                 _network: None,
                 started,
+                trusted_until_us,
+                utc_floor,
             }
         }
 
         fn install_network(&mut self, guard: LinuxNetGuard) {
             self._network = Some(guard);
+        }
+
+        /// Stop the authenticated transport before removing generation-owned
+        /// network objects. Failure must prevent a successor from publishing.
+        fn retire(&mut self) -> Result<(), RunError> {
+            let transport = std::mem::replace(&mut self._session, LiveAttach::Handoff);
+            drop(transport);
+            if let Some(network) = &mut self._network
+                && !network.shutdown().is_clean() {
+                return Err(RunError::NetworkCleanup);
+            }
+            Ok(())
         }
 
         fn report(&self, config: &Config, applied: Applied) -> String {
@@ -1205,7 +1338,7 @@ mod native {
         class: NextTransport,
         keepalive: WsKeepaliveInterval,
         store: &DurableStore,
-        now_us: u64,
+        utc_floor: &mut u64,
     ) -> Result<AttachedSession, RunError> {
         let initial_access = provisioned.initial_access().clone();
         if initial_access.net_id() != config.trust.network.octets() {
@@ -1221,6 +1354,8 @@ mod native {
         if assignment.address().octets() != configured_address.octets() {
             return Err(RunError::AttachMaterial);
         }
+        let started = Instant::now();
+        let now_us = observe_time(utc_floor)?;
         let core = provisioned
             .verify_core_operational(&core_hop, now_us)
             .map_err(RunError::Material)?;
@@ -1234,11 +1369,14 @@ mod native {
             AuthEpoch::from_raw(initial_access.auth_epoch()).ok_or(RunError::AdmissionInput)?;
         let granted = CapabilitySet::from_bits(u32::from(initial_access.capabilities().bits()))
             .map_err(RunError::Admission)?;
+        let trusted_until_us = initial_access.expires().min(exchange.policy().validity().1)
+            .min(exchange.anchor_validity().1).min(provisioned.local_hop_validity().1)
+            .min(core.authorization_validity().1).min(core.hop_validity().1);
         let channel = VerifiedChannel::from_verified_access(
             device_class,
             auth_epoch,
             granted,
-            admission_expiry(&initial_access, now_us)?,
+            admission_expiry(trusted_until_us, now_us)?,
         )
         .map_err(RunError::Admission)?;
         let admission = AdmissionGuard::new(channel);
@@ -1269,7 +1407,6 @@ mod native {
             previous_permit,
         };
 
-        let started = Instant::now();
         let mut session = boreas_tunnel::next_attach_session::attach_edge(
             exchange,
             keepalive,
@@ -1282,7 +1419,8 @@ mod native {
             Box::new(store.fork()?),
         )
         .map_err(RunError::Attach)?;
-        let attached = drive_edge(&mut session, now_us, started)?;
+        let (attached, observed_utc) = drive_edge(&mut session, utc_floor, started)?;
+        let trusted_until_us = trusted_until_us.min(attached.grant.validity().1).min(attached.permit.validity().1);
         Ok(AttachedSession::new(
             attached.permit,
             attached.grant,
@@ -1290,6 +1428,7 @@ mod native {
             attached.committed,
             LiveAttach::Edge(Box::new(session)),
             started,
+            (trusted_until_us, observed_utc),
         ))
     }
 
@@ -1303,7 +1442,7 @@ mod native {
         class: NextTransport,
         keepalive: WsKeepaliveInterval,
         store: &DurableStore,
-        now_us: u64,
+        utc_floor: &mut u64,
     ) -> Result<AttachedSession, RunError> {
         let initial_access = provisioned.initial_access().clone();
         let assignment = provisioned.static_assignment().clone();
@@ -1328,7 +1467,29 @@ mod native {
         if previous_permit.is_some() {
             return Err(RunError::Ledger(boreas_pki::next_static::Error::AddressFenced));
         }
+        // Sample UTC after starting the monotonic origin; this makes the
+        // conversion conservative even if trusted_now_us takes time.
+        let started = Instant::now();
+        let now_us = observe_time(utc_floor)?;
+        // The guard represents the verified Edge peer, not the local Core.
+        // Never extend any signed authorization/policy validity window.
+        let edge_hop_expiry = exchange.verified_edge_hop().ok_or(RunError::AdmissionInput)?.validity().1;
+        let expires = initial_access.expires().min(exchange.policy().validity().1).min(exchange.anchor_validity().1)
+            .min(edge_hop_expiry).min(core.authorization_validity().1).min(core.hop_validity().1);
+        let remaining_ms = expires.checked_sub(now_us).ok_or(RunError::AttachExpiry)? / 1_000;
+        if remaining_ms == 0 { return Err(RunError::AttachExpiry); }
+        let peer_class = Class::Device {
+            node_id: NonZeroU16::new(initial_access.device_id()).ok_or(RunError::AdmissionInput)?,
+            generation: NonZeroU64::new(initial_access.identity_generation()).ok_or(RunError::AdmissionInput)?,
+        };
+        let admission = AdmissionGuard::new(VerifiedChannel::from_verified_access(
+            peer_class,
+            AuthEpoch::from_raw(initial_access.auth_epoch()).ok_or(RunError::AdmissionInput)?,
+            CapabilitySet::from_bits(u32::from(initial_access.capabilities().bits())).map_err(RunError::Admission)?,
+            MonoTime::from_millis(remaining_ms),
+        ).map_err(RunError::Admission)?);
         let input = CoreAttachInput {
+            admission,
             initial_access,
             assignment,
             core,
@@ -1340,16 +1501,17 @@ mod native {
             previous_permit,
         };
 
-        let started = Instant::now();
         let mut session = boreas_tunnel::next_attach_session::attach_core(
             exchange,
             keepalive,
             input,
             Box::new(store.fork()?),
             now_us,
+            MonoTime::from_millis(0),
         )
         .map_err(RunError::Attach)?;
-        let attached = drive_core(&mut session, now_us, started)?;
+        let (attached, observed_utc) = drive_core(&mut session, utc_floor, started)?;
+        let trusted_until_us = expires.min(attached.grant.validity().1).min(attached.permit.validity().1);
         Ok(AttachedSession::new(
             attached.permit,
             attached.grant,
@@ -1357,24 +1519,23 @@ mod native {
             attached.committed,
             LiveAttach::Core(Box::new(session)),
             started,
+            (trusted_until_us, observed_utc),
         ))
     }
 
     fn drive_edge(
         session: &mut EdgeAttachSession,
-        base_now_us: u64,
+        utc_floor: &mut u64,
         started: Instant,
-    ) -> Result<EdgeAttached, RunError> {
+    ) -> Result<(EdgeAttached, u64), RunError> {
         let deadline = started
             .checked_add(ATTACH_DRIVE_BUDGET)
             .ok_or(RunError::Deadline)?;
-        let mut time_floor = base_now_us;
         loop {
-            let now_us = time_not_before(trusted_now_us()?, time_floor)?;
-            time_floor = now_us;
+            let now_us = observe_time(utc_floor)?;
             let mono = MonoTime::from_millis(elapsed_millis(started));
             match session.poll(now_us, mono) {
-                Ok(EdgeAttachEvent::Attached(attached)) => return Ok(*attached),
+                Ok(EdgeAttachEvent::Attached(attached)) => return Ok((*attached, now_us)),
                 Ok(EdgeAttachEvent::Idle) => sleep_attach_wake(session.next_wake(Instant::now())),
                 Ok(_) => {}
                 Err(error) => return Err(RunError::Attach(error)),
@@ -1387,18 +1548,16 @@ mod native {
 
     fn drive_core(
         session: &mut CoreAttachSession,
-        base_now_us: u64,
+        utc_floor: &mut u64,
         started: Instant,
-    ) -> Result<CoreAttached, RunError> {
+    ) -> Result<(CoreAttached, u64), RunError> {
         let deadline = started
             .checked_add(ATTACH_DRIVE_BUDGET)
             .ok_or(RunError::Deadline)?;
-        let mut time_floor = base_now_us;
         loop {
-            let now_us = time_not_before(trusted_now_us()?, time_floor)?;
-            time_floor = now_us;
-            match session.poll(now_us) {
-                Ok(CoreAttachEvent::Committed(attached)) => return Ok(*attached),
+            let now_us = observe_time(utc_floor)?;
+            match session.poll(now_us, MonoTime::from_millis(elapsed_millis(started))) {
+                Ok(CoreAttachEvent::Committed(attached)) => return Ok((*attached, now_us)),
                 Ok(CoreAttachEvent::Idle) => sleep_attach_wake(session.next_wake(Instant::now())),
                 Ok(_) => {}
                 Err(error) => return Err(RunError::Attach(error)),
@@ -1421,11 +1580,7 @@ mod native {
         u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
-    fn admission_expiry(
-        initial_access: &VerifiedInitialAccess,
-        now_us: u64,
-    ) -> Result<MonoTime, RunError> {
-        let (_, expires) = initial_access.validity();
+    fn admission_expiry(expires: u64, now_us: u64) -> Result<MonoTime, RunError> {
         if expires <= now_us {
             return Err(RunError::AttachExpiry);
         }
@@ -1725,10 +1880,12 @@ mod native {
         Admission(boreas_tunnel::next_admission::AdmissionError),
         Ledger(boreas_pki::next_static::Error),
         Attach(AttachError),
+        Business(SessionError),
         AttachExpiry,
         AttachTimeout,
         Permit,
         LinuxNet(super::super::linux_net::LinuxNetFailure),
+        NetworkCleanup,
         RouteAuthorityUnavailable,
     }
 
@@ -1768,10 +1925,12 @@ mod native {
                 Self::Admission(_) => "E_RUNTIME_ADMISSION",
                 Self::Ledger(_) => "E_RUNTIME_LEDGER",
                 Self::Attach(_) => "E_RUNTIME_ATTACH",
+                Self::Business(_) => "E_RUNTIME_BUSINESS",
                 Self::AttachExpiry => "E_RUNTIME_ATTACH_EXPIRY",
                 Self::AttachTimeout => "E_RUNTIME_ATTACH_TIMEOUT",
                 Self::Permit => "E_RUNTIME_PERMIT",
                 Self::LinuxNet(_) => "E_RUNTIME_LINUX_NET",
+                Self::NetworkCleanup => "E_RUNTIME_NETWORK_CLEANUP",
                 Self::RouteAuthorityUnavailable => "E_RUNTIME_ROUTE_AUTHORITY",
             }
         }
@@ -1794,7 +1953,9 @@ mod native {
                 Self::Admission(error) => fmt::Display::fmt(error, formatter),
                 Self::Ledger(error) => fmt::Display::fmt(error, formatter),
                 Self::Attach(error) => fmt::Display::fmt(error, formatter),
+                Self::Business(error) => write!(formatter, "business session failed: {error:?}"),
                 Self::LinuxNet(error) => fmt::Display::fmt(error, formatter),
+                Self::NetworkCleanup => formatter.write_str("previous network generation could not be fully retired"),
                 Self::Time => formatter.write_str("trusted wall clock is unavailable"),
                 Self::RoleMismatch => formatter.write_str("configuration role and body disagree"),
                 Self::RuntimeNotReady => formatter.write_str("business runtime and revocation are not wired; no node was started"),

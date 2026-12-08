@@ -45,6 +45,12 @@ pub mod next_address_dispatch;
 /// Linux allocator journal with an independently anchored monotonic checkpoint.
 #[cfg(all(feature = "openssl-backend", target_os = "linux"))]
 pub mod next_address_store;
+/// Signed lease persistence and distribution over the existing allocator snapshot.
+#[cfg(all(feature = "openssl-backend", target_os = "linux"))]
+pub mod next_address_persist;
+/// Durable anti-rollback checkpoint for verified reconciliation membership.
+#[cfg(all(feature = "openssl-backend", target_os = "linux"))]
+pub mod next_reconcile_checkpoint;
 /// Native v4 signed AttachmentGrant issuance and verification.
 #[cfg(feature = "openssl-backend")]
 pub mod next_attach;
@@ -89,6 +95,10 @@ pub mod next_revocation_ack_signer;
 /// Bounded startup reconciliation over the verified lifecycle ledger.
 #[cfg(all(feature = "openssl-backend", target_os = "linux"))]
 pub mod next_reconcile;
+/// Loads one durable ledger, commits a currently verified event, and reports
+/// whether that reconciliation is current. It does not open the CLI gate.
+#[cfg(all(feature = "openssl-backend", target_os = "linux"))]
+pub mod next_revocation_runtime;
 /// Experimental Linux revocation log; not a production enforcement gate.
 #[cfg(all(feature = "experimental-next-revocation", target_os = "linux"))]
 pub mod next_revoke_log;

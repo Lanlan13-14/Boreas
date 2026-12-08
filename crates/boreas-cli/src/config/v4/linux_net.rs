@@ -205,6 +205,15 @@ impl LinuxCleanupReport {
     }
 }
 
+/// Records a single cleanup attempt, including failure, for all future calls.
+#[derive(Default)]
+struct CleanupOnce(Option<LinuxCleanupReport>);
+impl CleanupOnce {
+    fn run(&mut self, cleanup: impl FnOnce() -> LinuxCleanupReport) -> LinuxCleanupReport {
+        self.0.get_or_insert_with(cleanup).clone()
+    }
+}
+
 /// Typed failure returned after all safe cleanup has been attempted.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LinuxNetFailure {
@@ -242,7 +251,7 @@ pub struct LinuxNetGuard {
     address: Ipv4Addr,
     address_owned: bool,
     installed_routes: usize,
-    cleaned: bool,
+    cleanup: CleanupOnce,
 }
 
 impl LinuxNetGuard {
@@ -274,37 +283,33 @@ impl LinuxNetGuard {
     /// first in reverse creation order and then the address. Foreign routes and
     /// a pre-existing matching address are never removed.
     pub fn shutdown(&mut self) -> LinuxCleanupReport {
-        if self.cleaned {
-            return LinuxCleanupReport::default();
-        }
-
-        let mut report = self.adapter.cleanup_created();
-        if self.address_owned {
-            let _ = self
-                .adapter
-                .runner
-                .delete_address(self.address, &self.adapter.tun_name);
-            match self.adapter.runner.read_addresses() {
-                Ok(addresses) => {
-                    let still_present = addresses.iter().any(|address| {
-                        address.ifname == self.adapter.tun_name
-                            && address.address == self.address
-                            && address.prefix_len == 32
-                    });
-                    report.address_removed = !still_present;
-                    report.address_failed = still_present;
+        let adapter = &mut self.adapter;
+        let address = self.address;
+        let address_owned = self.address_owned;
+        self.cleanup.run(|| {
+            let mut report = adapter.cleanup_created();
+            if address_owned {
+                let _ = adapter.runner.delete_address(address, &adapter.tun_name);
+                match adapter.runner.read_addresses() {
+                    Ok(addresses) => {
+                        let still_present = addresses.iter().any(|item| {
+                            item.ifname == adapter.tun_name && item.address == address
+                                && item.prefix_len == 32
+                        });
+                        report.address_removed = !still_present;
+                        report.address_failed = still_present;
+                    }
+                    Err(_) => report.address_failed = true,
                 }
-                Err(_) => report.address_failed = true,
             }
-        }
-        self.cleaned = true;
-        report
+            report
+        })
     }
 }
 
 impl Drop for LinuxNetGuard {
     fn drop(&mut self) {
-        if !self.cleaned {
+        if self.cleanup.0.is_none() {
             let _ = self.shutdown();
         }
     }
@@ -341,7 +346,7 @@ pub fn apply_static_network(
         address: accepted.address,
         address_owned: false,
         installed_routes: 0,
-        cleaned: false,
+        cleanup: CleanupOnce::default(),
     };
 
     let snapshot = match guard.adapter.observe_routes() {
@@ -1346,6 +1351,19 @@ mod tests {
             accept: accept.to_vec(),
             advertise: advertise.to_vec(),
         }
+    }
+
+    #[test]
+    fn failed_cleanup_result_is_not_lost_on_repeated_shutdown() {
+        let mut once = CleanupOnce::default();
+        let failed = LinuxCleanupReport { address_failed: true, ..Default::default() };
+        assert_eq!(once.run(|| failed.clone()), failed);
+        let repeated = once.run(|| panic!("cleanup must not run twice"));
+        assert_eq!(repeated, failed);
+        assert!(!repeated.is_clean());
+        let mut clean = CleanupOnce::default();
+        assert!(clean.run(LinuxCleanupReport::default).is_clean());
+        assert!(clean.run(|| panic!("cleanup must not run twice")).is_clean());
     }
 
     #[test]

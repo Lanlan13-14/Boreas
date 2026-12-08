@@ -446,7 +446,10 @@ fn encode(image: &Snapshot, seq: u64) -> Result<Vec<u8>, StoreError> {
                     crate::next_dynamic_lease::SignedLease::decode(raw).map_err(|_| StoreError)?;
                 let live = row.live.ok_or(StoreError)?;
                 let limit = match live.phase {
-                    LeasePhase::Committed { ack_deadline } => ack_deadline.micros(),
+                    LeasePhase::Committed { ack_deadline } => ack_deadline.micros()
+                        .checked_sub(c.ack_timeout().micros())
+                        .and_then(|committed| committed.checked_add(c.lease_ttl().micros()))
+                        .ok_or(StoreError)?,
                     LeasePhase::Active { expires } => expires.micros(),
                     LeasePhase::Quarantined { .. } => return Err(StoreError),
                 };
@@ -973,11 +976,10 @@ impl Checkpoint for LocalCheckpoint {
     }
     fn compare_advance(&mut self, old: Option<Head>, new: Head) -> Result<(), StoreError> {
         let result = (|| {
-            if self.validate()? != old
-                || new.sequence
-                    != old
-                        .map_or(Some(1), |h| h.sequence.checked_add(1))
-                        .ok_or(StoreError)?
+            // Snapshots advance by revisions; append-only logs use byte offsets.
+            // In either case the previous head must match and progress is strict.
+            if self.validate()? != old || new.sequence == 0
+                || old.is_some_and(|prior| new.sequence <= prior.sequence)
             {
                 return Err(StoreError);
             }
@@ -1032,6 +1034,29 @@ mod local_tests {
             owner,
             Snapshot::initial(pool, LeaseTime::from_micros(1)),
         )
+    }
+    #[test]
+    fn local_checkpoint_accepts_monotone_ledger_offsets_but_not_forks() {
+        let (dir, owner, _) = setup();
+        let path = dir.join("ledger-anchor");
+        let mut cp = LocalCheckpoint::create(&path, owner).unwrap();
+        let initial = Head { sequence: 65, digest: [1; 32] };
+        let appended = Head { sequence: 512, digest: [2; 32] };
+        cp.compare_advance(None, initial).unwrap();
+        cp.compare_advance(Some(initial), appended).unwrap();
+        drop(cp);
+        let mut cp = LocalCheckpoint::open(&path, owner).unwrap();
+        assert_eq!(cp.current().unwrap(), Some(appended));
+        assert!(cp.compare_advance(Some(appended), Head { sequence: 512, digest: [3; 32] }).is_err());
+        assert!(cp.current().is_err());
+        drop(cp);
+        let mut cp = LocalCheckpoint::open(&path, owner).unwrap();
+        assert!(cp.compare_advance(Some(initial), Head { sequence: 1024, digest: [4; 32] }).is_err());
+        drop(cp);
+        let mut cp = LocalCheckpoint::open(&path, owner).unwrap();
+        assert!(cp.compare_advance(Some(appended), initial).is_err());
+        drop(cp);
+        fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn real_local_checkpoint_fences_and_rejects_partial_rollback() {

@@ -8,13 +8,15 @@ fn nofollow()->i32{0o100000}
 #[cfg(not(any(target_arch="arm",target_arch="aarch64")))]
 fn nofollow()->i32{0o400000}
 fn open(path:&Path,owner:u32)->io::Result<File>{let f=OpenOptions::new().read(true).write(true).create(true).mode(0o600).custom_flags(nofollow()|0x800|0x80000).open(path)?;let m=f.metadata()?;if !m.is_file()||m.uid()!=owner||m.mode()&0o077!=0||m.nlink()!=1{return Err(invalid());}Ok(f)}
-fn parent(path:&Path,owner:u32)->io::Result<()>{if !path.is_absolute(){return Err(invalid());}let mut p=std::path::PathBuf::new();for c in path.parent().ok_or_else(invalid)?.components(){if !matches!(c,Component::RootDir|Component::Normal(_)){return Err(invalid());}p.push(c.as_os_str());let m=fs::symlink_metadata(&p)?;if m.file_type().is_symlink()||!m.is_dir(){return Err(invalid());}if p!=Path::new("/tmp")&&p!=Path::new("/var/tmp")&&(m.uid()!=0&&m.uid()!=owner||m.mode()&0o022!=0){return Err(invalid());}}let m=fs::metadata(path.parent().ok_or_else(invalid)?)?;if m.uid()!=owner||m.mode()&0o077!=0{return Err(invalid());}Ok(())}
+fn parent(path:&Path,owner:u32)->io::Result<()>{if !path.is_absolute(){return Err(invalid());}let mut p=std::path::PathBuf::new();for c in path.parent().ok_or_else(invalid)?.components(){if !matches!(c,Component::RootDir|Component::Normal(_)){return Err(invalid());}p.push(c.as_os_str());let m=fs::symlink_metadata(&p)?;if m.file_type().is_symlink()||!m.is_dir(){return Err(invalid());}
+if p!=Path::new("/tmp")&&p!=Path::new("/var/tmp")&&(m.uid()!=0&&m.uid()!=owner||m.mode()&0o022!=0){return Err(invalid());}}let m=fs::metadata(path.parent().ok_or_else(invalid)?)?;if m.uid()!=owner||m.mode()&0o077!=0{return Err(invalid());}Ok(())}
 pub struct Journal{file:File,lock:File,path:PathBuf,header:Vec<u8>,owner:u32,last_version:Option<(u64,u64)>,compact_at:usize,pub seq:u64,pub utc:u64,pub last:Option<Vec<u8>>,bytes:usize,blocked:bool,pending:bool}
 impl Journal{
  pub fn open(path:&Path,owner:u32,binding:&[u8])->io::Result<Self>{
   parent(path,owner)?;
   let mut name=path.as_os_str().to_os_string();name.push(".lock");let lock=open(Path::new(&name),owner)?;lock.try_lock().map_err(|_|invalid())?;
-  let marker=lock.metadata()?.len();if marker>1{return Err(invalid());}if marker==1{let mut b=[0];lock.read_exact_at(&mut b,0)?;if b!=*b"1"{return Err(invalid());}}
+  let marker=lock.metadata()?.len();if marker>1{return Err(invalid());}
+  if marker==1{let mut b=[0];lock.read_exact_at(&mut b,0)?;if b!=*b"1"{return Err(invalid());}}
   let exists=fs::symlink_metadata(path).is_ok();if marker==1&&!exists{return Err(invalid());}let mut file=open(path,owner)?;let mut header=MAGIC.to_vec();header.extend_from_slice(&openssl::sha::sha256(binding));
   if !exists{file.write_all(&header)?;file.sync_all()?;let mut l=&lock;l.write_all(b"1")?;lock.sync_all()?;File::open(path.parent().ok_or_else(invalid)?)?.sync_all()?;}
   file.seek(SeekFrom::Start(0))?;let mut raw=Vec::new();(&file).take((MAX+1)as u64).read_to_end(&mut raw)?;if raw.len()>MAX||!raw.starts_with(&header){return Err(invalid());}
@@ -26,7 +28,9 @@ impl Journal{
  }
  pub fn block(&mut self)->io::Result<()>{self.blocked=true;self.lock.write_all_at(b"2",0)?;self.lock.sync_all()}
  fn append(&mut self,tag:u8,seq:u64,utc:u64,payload:&[u8])->io::Result<()>{
-  if self.blocked||payload.len()>16*1024{return Err(invalid());}if self.bytes+53+payload.len()>self.compact_at{self.compact()?;}if self.bytes+53+payload.len()>MAX{return Err(invalid());}let mut raw=vec![tag];raw.extend_from_slice(&seq.to_be_bytes());raw.extend_from_slice(&utc.to_be_bytes());raw.extend_from_slice(&(payload.len()as u32).to_be_bytes());raw.extend_from_slice(payload);let hash=openssl::sha::sha256(&raw);raw.extend_from_slice(&hash);
+  if self.blocked||payload.len()>16*1024{return Err(invalid());}
+  if self.bytes+53+payload.len()>self.compact_at{self.compact()?;}
+  if self.bytes+53+payload.len()>MAX{return Err(invalid());}let mut raw=vec![tag];raw.extend_from_slice(&seq.to_be_bytes());raw.extend_from_slice(&utc.to_be_bytes());raw.extend_from_slice(&(payload.len()as u32).to_be_bytes());raw.extend_from_slice(payload);let hash=openssl::sha::sha256(&raw);raw.extend_from_slice(&hash);
   self.blocked=true;self.lock.write_all_at(b"2",0)?;self.lock.sync_all()?;self.file.write_all(&raw)?;self.file.sync_all()?;self.lock.write_all_at(b"1",0)?;self.lock.sync_all()?;self.bytes+=raw.len();self.blocked=false;Ok(())
  }
  fn compact(&mut self)->io::Result<()>{

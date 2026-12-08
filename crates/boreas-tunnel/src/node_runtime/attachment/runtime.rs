@@ -71,7 +71,8 @@ impl AttachmentRuntime{
   }
   let mut progress=false;
   if let Some(worker)=self.worker.take(){worker.cancel.cancel();let success=worker.join.join().map_err(|_|io::Error::other("attachment worker panic"))?;if !success{self.failed_target=Some(self.targets[worker.slot].peer.node_id);self.cursor=(worker.slot+1)%self.targets.len().max(1);self.next=Instant::now()+Duration::from_secs(1);}else{self.failed_target=None;self.next=self.owner.lock().map_err(|_|io::Error::other("attachment owner poisoned"))?.next_due().unwrap_or_else(Instant::now);}progress=true;}
-  let mono=Instant::now();if mono>=self.next{self.discover()?;}if self.targets.is_empty()||mono<self.next{return Ok(progress);}
+  let mono=Instant::now();if mono>=self.next{self.discover()?;}
+  if self.targets.is_empty()||mono<self.next{return Ok(progress);}
   let target=self.targets[self.cursor].clone();let owner=self.owner.clone();let authority=self.authority.clone();let inner=self.inner.clone();let outer=self.outer.clone();let admission=self.admission.clone();
   let Ok(handshake)=admission.reserve_handshake()else{self.next=mono+Duration::from_millis(100);return Ok(progress);};let Ok(bytes)=admission.reserve_bytes(128*1024)else{self.next=mono+Duration::from_millis(100);return Ok(progress);};
   let cancel=Arc::new(SocketCancellation::default());let registry=cancel.clone();let slot=self.cursor;

@@ -6,7 +6,7 @@
 use crate::{
     next_address_directory::VerifiedDirectory,
     next_attach::{VerifiedAttachmentGrant, VerifiedCoreOperational},
-    next_lease::{LeaseAddress, LeaseBinding},
+    next_lease::{AllocatorEpoch, CoreId, LeaseAddress, LeaseBinding, LeaseEpoch, LeaseId, SessionId},
 };
 use openssl::{
     pkey::{KeyType, PKey, Private},
@@ -241,6 +241,45 @@ pub fn verify(
     }
     Ok(())
 }
+/// Signature-checked certificate fields. This token is not an ACK result,
+/// proof of durable ownership, or permission to install a route. The caller
+/// must separately serialize current authority, allocator state and publication.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VerifiedLease {
+    binding: LeaseBinding,
+    issued: u64,
+    expires: u64,
+}
+impl VerifiedLease {
+    pub fn binding(&self) -> LeaseBinding { self.binding }
+    pub fn issued(&self) -> u64 { self.issued }
+    pub fn expires(&self) -> u64 { self.expires }
+}
+
+/// Decode an ASSIGN envelope and authenticate its exact binding with both
+/// operational signatures and independently verified directory/attachment.
+/// Never use unverified TBS fields to publish, and do not treat successful
+/// validation as an ACK or as evidence of current revocation/fence state.
+pub fn verify_envelope(
+    raw: &[u8], core: &VerifiedCoreOperational, directory: &VerifiedDirectory,
+    attachment: &VerifiedAttachmentGrant, now: u64,
+) -> Result<VerifiedLease, Error> {
+    let signed = SignedLease::decode(raw)?;
+    let t = &signed.tbs;
+    // TBS_LEN is fixed by SignedLease::decode; offsets follow body() above.
+    let core_id = CoreId::new(t[89]).ok_or(Error)?;
+    let allocator_epoch = AllocatorEpoch::new(u64::from_be_bytes(t[98..106].try_into().map_err(|_| Error)?)).ok_or(Error)?;
+    let lease_id = LeaseId::from_bytes(t[106..122].try_into().map_err(|_| Error)?);
+    let lease_epoch = LeaseEpoch::new(u64::from_be_bytes(t[122..130].try_into().map_err(|_| Error)?)).ok_or(Error)?;
+    let session = SessionId::from_bytes(t[130..146].try_into().map_err(|_| Error)?);
+    let address = address(t[146..150].try_into().map_err(|_| Error)?)?;
+    let binding = LeaseBinding::new(lease_id, session, address, core_id, allocator_epoch, lease_epoch);
+    let issued = u64::from_be_bytes(t[ISSUED_OFFSET..EXPIRES_OFFSET].try_into().map_err(|_| Error)?);
+    let expires = u64::from_be_bytes(t[EXPIRES_OFFSET..TBS_LEN].try_into().map_err(|_| Error)?);
+    verify(&signed, core, directory, attachment, binding, issued, expires, now)?;
+    Ok(VerifiedLease { binding, issued, expires })
+}
+
 /// Convenience for rejecting malformed addresses before constructing bindings.
 pub fn address(octets: [u8; 4]) -> Result<LeaseAddress, Error> {
     LeaseAddress::new(std::net::Ipv4Addr::from(octets)).map_err(|_| Error)

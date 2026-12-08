@@ -104,7 +104,8 @@ pub fn load_runtime_config(path:&Path,capabilities:RuntimeCapabilities)->Result<
     #[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;options.custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK|libc::O_CLOEXEC);}
     let file=options.open(path).map_err(|_|"configuration could not be read")?;let metadata=file.metadata().map_err(|_|"configuration could not be read")?;
     if !metadata.is_file()||metadata.len()==0||metadata.len()>MAX_CONFIG_BYTES as u64{return Err("invalid configuration file".into());}
-    #[cfg(unix)]{use std::os::unix::fs::MetadataExt;let uid=unsafe{libc::geteuid()};if metadata.mode()&0o077!=0{return Err("configuration is group- or world-accessible; use 0600".into());}if(metadata.uid()!=uid&&metadata.uid()!=0)||metadata.nlink()!=1{return Err("unsafe configuration file owner or link count".into());}}
+    #[cfg(unix)]{use std::os::unix::fs::MetadataExt;let uid=unsafe{libc::geteuid()};if metadata.mode()&0o077!=0{return Err("configuration is group- or world-accessible; use 0600".into());}
+    if(metadata.uid()!=uid&&metadata.uid()!=0)||metadata.nlink()!=1{return Err("unsafe configuration file owner or link count".into());}}
     let mut bytes=Vec::new();file.take(MAX_CONFIG_BYTES as u64+1).read_to_end(&mut bytes).map_err(|_|"cannot read configuration")?;
     let text=std::str::from_utf8(&bytes).map_err(|_|"configuration must be UTF-8")?;parse_runtime_config(text,capabilities)
 }

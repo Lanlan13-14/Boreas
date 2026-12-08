@@ -162,11 +162,12 @@ impl BusinessPipeOwner {
         Ok(progressed)
     }
     pub fn close(&self) {
-        if let Ok(mut state) = self.shared.state.lock() {
-            state.closed = true;
-            state.to_owner.clear();
-            state.to_worker.clear();
-        }
+        // Recover poisoned state only to fence and erase queued bytes.
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.closed = true;
+        state.to_owner.clear();
+        state.to_worker.clear();
+        drop(state);
         self.shared.changed.notify_all();
     }
     pub fn is_closed(&self) -> bool {
@@ -206,11 +207,12 @@ impl BusinessPipe {
         Ok(())
     }
     fn close(&self) {
-        if let Ok(mut state) = self.shared.state.lock() {
-            state.closed = true;
-            state.to_owner.clear();
-            state.to_worker.clear();
-        }
+        // Recover poisoned state only to fence and erase queued bytes.
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.closed = true;
+        state.to_owner.clear();
+        state.to_worker.clear();
+        drop(state);
         self.shared.changed.notify_all();
     }
 }
@@ -331,5 +333,36 @@ impl Write for BusinessPipe {
                 .map_err(|_| io::ErrorKind::BrokenPipe)?
                 .0;
         }
+    }
+}
+
+#[cfg(test)]
+mod close_tests {
+    use super::*;
+
+    #[test]
+    fn poisoned_owner_lock_is_still_fenced_and_cleared() {
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State { to_owner: VecDeque::new(), to_worker: VecDeque::new(),
+                accepted: 0, drained: 0, flushed: 0, closed: false, blocking: false,
+                deadline: Instant::now() + std::time::Duration::from_secs(5) }),
+            changed: Condvar::new(),
+        });
+        let owner = BusinessPipeOwner { shared, id: StreamId::from_wire(1).unwrap() };
+        {
+            let mut state = owner.shared.state.lock().unwrap();
+            state.to_owner.extend([1, 2]);
+            state.to_worker.extend([3, 4]);
+        }
+        let shared = Arc::clone(&owner.shared);
+        let _ = std::thread::spawn(move || {
+            let _guard = shared.state.lock().unwrap();
+            panic!("poison lock");
+        }).join();
+        owner.close();
+        let state = match owner.shared.state.lock() { Err(poison) => poison.into_inner(), Ok(_) => panic!("lock should be poisoned") };
+        assert!(state.closed);
+        assert!(state.to_owner.is_empty());
+        assert!(state.to_worker.is_empty());
     }
 }

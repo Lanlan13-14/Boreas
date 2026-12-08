@@ -141,6 +141,11 @@ policy = "<opaque-public-policy>"
 | `[trust].root-pin` | 字符串 | 是 | 单行、≤ 512 B；公共值 |
 | `[trust].policy` | 字符串 | 是 | ≤ 32 KiB，可多行；公共签名对象，`check` 只验边界不验签名 |
 
+当前原生实现的命名身份材料另要求 `[hop]` 中包含 `edge-hop`、
+`edge-hop-ed25519`、`edge-hop-mldsa65`：根双签声明必须绑定本机
+`[credential].certificate` 的公钥和设备身份；有效期参与会话期限计算。
+这只是材料验证，不表示撤销对账或节点数据面已经就绪。
+
 ### 2.3 可选 `[routing]` 本机意图（Edge 也有）
 
 ```toml

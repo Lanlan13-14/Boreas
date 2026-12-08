@@ -95,10 +95,14 @@ pub mod next_business_session;
 pub mod next_business_crypto;
 #[cfg(feature = "openssl-inner-tls")]
 pub mod next_business_packet;
+#[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
+pub mod next_business_authority;
 #[cfg(feature = "openssl-inner-tls")]
 pub mod next_business_tun;
 #[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
 pub mod next_address_stream;
+#[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
+pub mod next_reconcile_stream;
 pub mod next_link_retry;
 pub mod next_link_owner;
 #[cfg(feature = "openssl-inner-tls")]

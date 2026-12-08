@@ -463,11 +463,16 @@ mod durable {
         assert!(Coordinator::open(&path,uid,CORE_ID,GENERATION,[8;32],b"local-core",membership.clone(),f.policy,NOW,&mut fence,verify,check).is_err());
         assert!(Coordinator::open(&path,uid,CORE_ID,GENERATION,[9;32],b"local-core",membership.clone(),f.policy,NOW,&mut fence,|_,_|Err(bad()),check).is_err());
         let mut owner=Coordinator::open(&path,uid,CORE_ID,GENERATION,[9;32],b"local-core",membership.clone(),f.policy,NOW,&mut fence,verify,check).unwrap();
+        assert!(owner.matches_context(&f.policy,&membership,CORE_ID,GENERATION,[9;32],NOW));
+        assert!(!owner.matches_context(&f.policy,&membership,CORE_ID,GENERATION,[8;32],NOW));
+        assert!(!owner.matches_context(&f.policy,&membership,CORE_ID,GENERATION+1,[9;32],NOW));
         assert_eq!(fence.0.generation(),1);
         assert_eq!(owner.readiness(NOW,Instant::now(),&[],&NoGrants).unwrap(),State::ReadySingleCore);
         assert_eq!(owner.readiness(NOW+1,Instant::now(),&[],&NoGrants).unwrap(),State::ReadySingleCore);
+        assert!(!owner.matches_context(&f.policy,&membership,CORE_ID,GENERATION,[9;32],NOW));
         assert!(owner.readiness(NOW,Instant::now(),&[],&NoGrants).is_err());
         assert_eq!(owner.state(),State::Frozen);
+        assert!(!owner.matches_context(&f.policy,&membership,CORE_ID,GENERATION,[9;32],NOW));
         drop(owner);
         let mut fence=Fence(crate::next_revoke_fence::FenceIndex::new(NET_ID).unwrap());
         let mut owner=Coordinator::open(&path,uid,CORE_ID,GENERATION,[9;32],b"local-core",membership.clone(),f.policy,NOW,&mut fence,verify,check).unwrap();
@@ -606,6 +611,8 @@ mod durable {
         .unwrap();
         assert_eq!(fence.0.generation(), 1);
         let digest = *verified.candidate().digest.as_bytes();
+        assert!(journal.local_gap_or_conflict());
+        assert_eq!(journal.pending_acks().unwrap(), vec![digest]);
         let first = journal
             .retry_ack(digest, &mut fence, &mut SignAck(&ack_keys), &mut check)
             .unwrap();
@@ -613,6 +620,8 @@ mod durable {
             .retry_ack(digest, &mut fence, &mut Fails, &mut check)
             .unwrap();
         assert_eq!(first, second);
+        assert!(journal.pending_acks().unwrap().is_empty());
+        assert!(!journal.local_gap_or_conflict());
         drop(journal);
         fs::remove_dir_all(dir).unwrap();
     }

@@ -171,6 +171,12 @@ impl IoCredit {
         self.inbound.released(lane)
     }
 
+    /// Whether all accepted bytes have been explicitly consumed or discarded.
+    /// A ledger alone cannot transfer the owners of outstanding leases.
+    pub(crate) fn has_outstanding_inbound(&self) -> bool {
+        Lane::ALL.into_iter().any(|lane| self.inbound.received(lane) != self.inbound.released(lane))
+    }
+
     /// Payload bytes reserved by enqueued-but-not-yet-written frames.
     #[must_use]
     pub const fn outbound_reserved(&self, lane: Lane) -> u64 {
@@ -739,3 +745,23 @@ impl<T> OutboundError<T> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod transfer_tests {
+    use super::*;
+    use crate::next_credit::LaneLimits;
+
+    #[test]
+    fn moving_ledger_preserves_identity_and_directional_limits() {
+        let outbound = LaneLimits::new([8, 0, 0, 0, 0, 0, 0, 0]);
+        let inbound = LaneLimits::new([4, 0, 0, 0, 0, 0, 0, 0]);
+        let ledger = IoCredit::new(outbound, inbound).unwrap();
+        let identity = ledger.ledger_id;
+        let moved = ledger;
+        assert_eq!(moved.ledger_id, identity);
+        assert_eq!(moved.outbound_available(Lane::Public).unwrap(), 8);
+        assert_eq!(moved.inbound_remaining(Lane::Public).unwrap(), 4);
+        assert!(!moved.has_outstanding_inbound());
+        assert!(moved.outbound_available(Lane::Business).is_err());
+    }
+}

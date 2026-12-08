@@ -31,6 +31,15 @@ pub trait CurrentState {
         attachment: &VerifiedAttachmentGrant, request: &Message,
         directory: &VerifiedDirectory, fence: &VerifiedFence, now: LeaseTime)
         -> Result<(), AuthorityRejected>;
+
+    /// Recheck an exact route without manufacturing an ADDRESS request.
+    /// The implementation must hold the shared gate through actual I/O.
+    fn check_route(&mut self, _access: &VerifiedInitialAccess,
+        _attachment: &VerifiedAttachmentGrant, _binding: LeaseBinding,
+        _directory: &VerifiedDirectory, _fence: &VerifiedFence, _now: LeaseTime)
+        -> Result<(), AuthorityRejected> {
+        Err(AuthorityRejected)
+    }
 }
 
 /// Concrete verification of signed bindings and current deny index, composed
@@ -90,7 +99,8 @@ fn matches_operation(message: &Message, op: Operation) -> bool {
 impl<C: CurrentState> LiveAuthority for AddressAuthority<'_, C> {
     fn check(&mut self, attachment: &VerifiedAttachmentGrant, op: Operation, now: LeaseTime)
         -> Result<(), AuthorityRejected> {
-        let request = self.request.as_ref().ok_or(AuthorityRejected)?;
+        let route = if let Operation::Route(binding) = op { Some(binding) } else { None };
+        let request = if route.is_some() { None } else { Some(self.request.as_ref().ok_or(AuthorityRejected)?) };
         let log = self.revocation_log.try_borrow().map_err(|_| AuthorityRejected)?;
         let revocations = self.revocations.try_borrow().map_err(|_| AuthorityRejected)?;
         let a = self.attachment;
@@ -124,14 +134,24 @@ impl<C: CurrentState> LiveAuthority for AddressAuthority<'_, C> {
             || now.micros() >= self.directory.validity().1
             || self.pool.addresses().iter().any(|addr| !self.directory.owns(f.core, f.allocator_epoch, *addr))
             || log.local_gap_or_conflict()
-            || !matches_operation(request, op)
+            || request.is_some_and(|request| !matches_operation(request, op))
+            || route.is_some_and(|binding| {
+                *binding.session_id().as_bytes() != a.session_id().as_bytes()
+                    || binding.allocator() != c.core()
+                    || binding.allocator_epoch() != c.epoch()
+                    || !self.pool.addresses().contains(&binding.address())
+            })
         { return Err(AuthorityRejected); }
         let principal = Principal::Device { id: a.device_id(), generation: a.identity_generation() };
         revocations.check(&principal, a.session_id().as_bytes(), a.access_epoch(), &[])
             .map_err(|_| AuthorityRejected)?;
         drop(revocations);
         drop(log);
-        self.current.try_borrow_mut().map_err(|_| AuthorityRejected)?
-            .check_current(self.access, a, request, self.directory, self.fence, now)
+        let mut current = self.current.try_borrow_mut().map_err(|_| AuthorityRejected)?;
+        match (route, request) {
+            (Some(binding), None) => current.check_route(self.access, a, binding, self.directory, self.fence, now),
+            (None, Some(request)) => current.check_current(self.access, a, request, self.directory, self.fence, now),
+            _ => Err(AuthorityRejected),
+        }
     }
 }
