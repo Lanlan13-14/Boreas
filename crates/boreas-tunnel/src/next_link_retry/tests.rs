@@ -845,3 +845,28 @@ fn role_change_is_fatal_and_interval_is_read_only_after_authentication() {
     // The current interval is used, not the value cached from the old session.
     assert_eq!(ping_interval, Some(ms(10_000)));
 }
+
+#[test]
+fn exhausted_generations_stop_instead_of_reusing_the_last_identifier() {
+    let dial = config(LinkRole::Dialer, None);
+    let mut owner = LinkLifecycle::new(LinkRole::Dialer, policy(1_000, 30_000));
+    owner.generation = u64::MAX - 1;
+    let last = start_dialer(&mut owner, &dial);
+    assert_eq!(last.get(), u64::MAX);
+    let now = Instant::now();
+    let Decision::Reconnecting { retry_at, .. } = owner.on_attempt_failed(
+        last, AttemptFailure::Transport, &dial, now, JitterSample::ZERO,
+    ) else { panic!("expected backoff") };
+    assert_eq!(owner.on_timer(&dial, retry_at), Decision::Stopped {
+        reason: StopReason::GenerationExhausted, dropped: None,
+    });
+    assert_eq!(owner.on_timer(&dial, retry_at), Decision::Ignored(Ignored::WrongPhase));
+
+    let accept = config(LinkRole::Acceptor, None);
+    let mut inbound = LinkLifecycle::new(LinkRole::Acceptor, policy(1_000, 30_000));
+    inbound.generation = u64::MAX;
+    assert!(matches!(inbound.start(&accept), Decision::AwaitInbound { .. }));
+    assert_eq!(inbound.on_inbound(&accept), Decision::Stopped {
+        reason: StopReason::GenerationExhausted, dropped: None,
+    });
+}

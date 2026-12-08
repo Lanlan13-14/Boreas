@@ -7,7 +7,7 @@ use crate::{
     next_business_pipe::{BusinessPipe, BusinessPipeOwner},
     next_credit::Lane,
     next_hello_exchange::VerifiedHelloExchange,
-    next_session_bridge::{BridgeError, Event, SessionBridge},
+    next_session_bridge::{BridgeError, BridgeHandoff, Event, SessionBridge},
     next_session_policy::LocalCoreTarget,
     next_stream::StreamId,
     ws::WsKeepaliveInterval,
@@ -27,13 +27,15 @@ pub struct BusinessSession {
     workers: BTreeMap<StreamId, BusinessPipeOwner>,
     reset_code: u16,
     failed: bool,
+    mono_floor: MonoTime,
 }
 impl BusinessSession {
     /// Address transactions use this same serialized owner; this does not
     /// confer address authority or bypass admission/credit rechecks.
     #[cfg(target_os = "linux")]
-    pub(crate) fn bridge_for_address(&mut self) -> &mut SessionBridge {
-        &mut self.bridge
+    pub(crate) fn bridge_for_address(&mut self, now: MonoTime) -> Result<&mut SessionBridge, SessionError> {
+        self.check_time(now)?;
+        Ok(&mut self.bridge)
     }
 
     pub fn new(
@@ -49,15 +51,36 @@ impl BusinessSession {
             workers: BTreeMap::new(),
             reset_code,
             failed: false,
+            mono_floor: MonoTime::from_millis(0),
         })
     }
+    /// Adopt the attachment owner's exact serialized transport, dispatch and
+    /// ledger after its external buffers have quiesced. On failure the entire
+    /// bundle is returned for continued pumping; it is never silently dropped.
+    /// The lifecycle owner still supplies revocations and current authorization.
+    pub(crate) fn from_handoff(handoff: BridgeHandoff, refusal_code: u16, reset_code: u16, mono_floor: MonoTime)
+        -> Result<Self, (BridgeError, Box<BridgeHandoff>)> {
+        let bridge = SessionBridge::from_handoff(handoff, refusal_code)?;
+        Ok(Self { bridge, workers: BTreeMap::new(), reset_code, failed: false, mono_floor })
+    }
+
+    fn check_time(&mut self, now: MonoTime) -> Result<(), SessionError> {
+        if self.failed { return Err(BridgeError::Closed); }
+        if now < self.mono_floor || now >= self.bridge.guard_mut().expires_at()
+            || !matches!(self.bridge.guard_mut().status(), crate::next_admission::AdmissionStatus::Live) {
+            self.failed = true;
+            self.workers.clear();
+            return Err(BridgeError::Authorization);
+        }
+        self.mono_floor = now;
+        Ok(())
+    }
+
     pub fn guard(&mut self) -> &mut AdmissionGuard {
         self.bridge.guard_mut()
     }
     pub fn open(&mut self, request: StreamOpen, now: MonoTime) -> Result<StreamId, SessionError> {
-        if self.failed {
-            return Err(BridgeError::Closed);
-        }
+        self.check_time(now)?;
         self.bridge.open(request, now)
     }
     /// Adopt an already admitted BUSINESS stream exactly once. The caller
@@ -79,17 +102,7 @@ impl BusinessSession {
     /// events are returned to the caller; they are never discarded. On FIN/RST
     /// the associated worker is fenced, even if encrypted bytes remain queued.
     pub fn poll(&mut self, now: MonoTime) -> Result<Option<SessionEvent>, SessionError> {
-        if self.failed {
-            return Err(BridgeError::Closed);
-        }
-        if !matches!(
-            self.bridge.guard_mut().status(),
-            crate::next_admission::AdmissionStatus::Live
-        ) {
-            self.failed = true;
-            self.workers.clear();
-            return Err(BridgeError::Authorization);
-        }
+        self.check_time(now)?;
         if !self.workers.is_empty() {
             use crate::next_admission::{Class, State};
             let guard = self.bridge.guard_mut();
@@ -116,6 +129,14 @@ impl BusinessSession {
     }
     fn poll_inner(&mut self, now: MonoTime) -> Result<Option<Event>, BridgeError> {
         let event = self.bridge.poll(now)?;
+        // Give control events to the owner before pumping queued BUSINESS
+        // bytes; the owner may need to commit a revocation first.
+        let worker_event = match event.as_ref() {
+            Some(Event::DataReady { id } | Event::Fin { id } | Event::Reset { id, .. }) =>
+                self.workers.contains_key(id),
+            _ => false,
+        };
+        if event.is_some() && !worker_event { return Ok(event); }
         if let Some(Event::Fin { id } | Event::Reset { id, .. }) = event.as_ref()
             && let Some(owner) = self.workers.remove(id)
         {
@@ -153,8 +174,8 @@ impl BusinessSession {
         out: &mut [u8],
         now: MonoTime,
     ) -> Result<usize, SessionError> {
-        if self.failed
-            || self.workers.contains_key(&id)
+        self.check_time(now)?;
+        if self.workers.contains_key(&id)
             || self.bridge.lane(id) == Some(Lane::Business)
         {
             return Err(BridgeError::Authorization);
@@ -167,8 +188,8 @@ impl BusinessSession {
         data: &[u8],
         now: MonoTime,
     ) -> Result<usize, SessionError> {
-        if self.failed
-            || self.workers.contains_key(&id)
+        self.check_time(now)?;
+        if self.workers.contains_key(&id)
             || self.bridge.lane(id) == Some(Lane::Business)
         {
             return Err(BridgeError::Authorization);
@@ -180,6 +201,7 @@ impl BusinessSession {
         self.bridge.reset(id, code)
     }
     pub fn finish(&mut self, id: StreamId, now: MonoTime) -> Result<(), SessionError> {
+        self.check_time(now)?;
         if self.workers.contains_key(&id) {
             return Err(BridgeError::Busy);
         }
@@ -189,7 +211,13 @@ impl BusinessSession {
         self.bridge.reap(id)
     }
     pub fn wait(&mut self, duration: Duration) -> Result<(), SessionError> {
-        self.bridge.wait(duration)
+        if self.failed { return Err(BridgeError::Closed); }
+        let result = self.bridge.wait(duration);
+        if result.is_err() {
+            self.failed = true;
+            self.workers.clear();
+        }
+        result
     }
     pub fn shutdown(&mut self) {
         self.failed = true;

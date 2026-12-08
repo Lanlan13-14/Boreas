@@ -640,7 +640,8 @@ impl<S: DurableStore, A: LiveAuthority> Allocator<S, A> {
     }
 
     /// Issue a certificate only from the currently committed durable row. Its
-    /// signed window ends at the ACK deadline for an initial assignment; it is
+    /// initial signed window is bounded by the durable commit time plus the
+    /// configured lease TTL, independently of the shorter ACK deadline. It is
     /// never a routing permit. The exact double-signed envelope is persisted
     /// before return; retries return the same bytes or fail closed. Restart
     /// quarantines old sessions instead of replaying into a new live session.
@@ -659,19 +660,55 @@ impl<S: DurableStore, A: LiveAuthority> Allocator<S, A> {
         binding: LeaseBinding,
         now: LeaseTime,
     ) -> Result<crate::next_dynamic_lease::SignedLease, Error> {
+        self.certificate(access, attachment, directory, signer, binding, now, true)
+    }
+
+    /// Return only an existing committed certificate, with the same live
+    /// authorization, clock, signatures and fence checks as issuance.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn existing_certificate(
+        &mut self,
+        access: &VerifiedInitialAccess,
+        attachment: &VerifiedAttachmentGrant,
+        directory: &crate::next_address_directory::VerifiedDirectory,
+        signer: &crate::next_dynamic_lease::LeaseSigner,
+        binding: LeaseBinding,
+        now: LeaseTime,
+    ) -> Result<crate::next_dynamic_lease::SignedLease, Error> {
+        self.certificate(access, attachment, directory, signer, binding, now, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn certificate(
+        &mut self,
+        access: &VerifiedInitialAccess,
+        attachment: &VerifiedAttachmentGrant,
+        directory: &crate::next_address_directory::VerifiedDirectory,
+        signer: &crate::next_dynamic_lease::LeaseSigner,
+        binding: LeaseBinding,
+        now: LeaseTime,
+        issue_if_missing: bool,
+    ) -> Result<crate::next_dynamic_lease::SignedLease, Error> {
         let session = self.check(access, attachment, Operation::Issue(binding), now)?;
         let i = self.exact(session, binding)?;
+        if !issue_if_missing && self.certificates[i].is_none() {
+            return Err(Error::NotFound);
+        }
         let expires = match self.rows[i].state() {
-            LeaseState::Committed { ack_deadline, .. } => ack_deadline,
-            LeaseState::Active { expires, acknowledged: false, .. } => expires,
-            // An ACKed lease cannot gain a fresh certificate from an ALLOCATE
-            // retry after the original signed assignment window expires.
+            LeaseState::Committed { ack_deadline, .. } => {
+                if now >= ack_deadline { return Err(Error::InvalidRequest); }
+                ack_deadline.micros()
+                    .checked_sub(self.pool.context.ack_timeout().micros())
+                    .and_then(|committed| committed.checked_add(self.pool.context.lease_ttl().micros()))
+                    .ok_or(Error::MissingOrInvalidState)?
+            },
+            LeaseState::Active { expires, acknowledged: false, .. } => expires.micros(),
+            // Never issue a fresh certificate for an already confirmed row.
             LeaseState::Active { expires, acknowledged: true, .. }
-                if self.certificates[i].is_some() => expires,
+                if self.certificates[i].is_some() => expires.micros(),
             _ => return Err(Error::InvalidRequest),
         };
         let expires = expires
-            .micros()
             .min(access.validity().1)
             .min(attachment.validity().1)
             .min(directory.validity().1)
@@ -728,6 +765,18 @@ impl<S: DurableStore, A: LiveAuthority> Allocator<S, A> {
         Ok(signed)
     }
 
+    fn certificate_valid_at(&self, i: usize, now: LeaseTime) -> Result<bool, Error> {
+        let raw = self.certificates[i].as_ref().ok_or(Error::InvalidRequest)?;
+        let signed = crate::next_dynamic_lease::SignedLease::decode(raw)
+            .map_err(|_| Error::MissingOrInvalidState)?;
+        use crate::next_dynamic_lease::{EXPIRES_OFFSET, ISSUED_OFFSET, TBS_LEN};
+        let issued = u64::from_be_bytes(signed.tbs[ISSUED_OFFSET..EXPIRES_OFFSET]
+            .try_into().map_err(|_| Error::MissingOrInvalidState)?);
+        let expires = u64::from_be_bytes(signed.tbs[EXPIRES_OFFSET..TBS_LEN]
+            .try_into().map_err(|_| Error::MissingOrInvalidState)?);
+        Ok(issued <= now.micros() && now.micros() < expires)
+    }
+
     pub fn acknowledge(
         &mut self,
         access: &VerifiedInitialAccess,
@@ -746,22 +795,7 @@ impl<S: DurableStore, A: LiveAuthority> Allocator<S, A> {
         if ack.correlation().as_bytes() == &[0; 16] {
             return Err(Error::InvalidRequest);
         }
-        let raw = self.certificates[i].as_ref().ok_or(Error::InvalidRequest)?;
-        let signed = crate::next_dynamic_lease::SignedLease::decode(raw)
-            .map_err(|_| Error::MissingOrInvalidState)?;
-        use crate::next_dynamic_lease::{EXPIRES_OFFSET, ISSUED_OFFSET, TBS_LEN};
-        let issued = u64::from_be_bytes(
-            signed.tbs[ISSUED_OFFSET..EXPIRES_OFFSET]
-                .try_into()
-                .map_err(|_| Error::MissingOrInvalidState)?,
-        );
-        let expires = u64::from_be_bytes(
-            signed.tbs[EXPIRES_OFFSET..TBS_LEN]
-                .try_into()
-                .map_err(|_| Error::MissingOrInvalidState)?,
-        );
-        let already_active = matches!(self.rows[i].state(), LeaseState::Active { acknowledged: true, expires, .. } if now < expires);
-        if now.micros() < issued || (now.micros() >= expires && !already_active) {
+        if !self.certificate_valid_at(i, now)? {
             return Err(Error::InvalidRequest);
         }
         self.transact(i, |m| m.acknowledge(ack, now))
@@ -796,7 +830,7 @@ impl<S: DurableStore, A: LiveAuthority> Allocator<S, A> {
             return Ok((binding, expires));
         }
         self.exact(session, old)?;
-        if !self.rows[i].is_routable_at(now) {
+        if !self.rows[i].is_routable_at(now) || !self.certificate_valid_at(i, now)? {
             return Err(Error::InvalidRequest);
         }
         let next = old.lease_epoch().successor().ok_or(Error::InvalidRequest)?;
@@ -837,7 +871,7 @@ impl<S: DurableStore, A: LiveAuthority> Allocator<S, A> {
     ) -> Result<bool, Error> {
         let session = self.check(access, attachment, Operation::Route(binding), now)?;
         let i = self.exact(session, binding)?;
-        let routable = self.rows[i].is_routable_at(now);
+        let routable = self.rows[i].is_routable_at(now) && self.certificate_valid_at(i, now)?;
         if self.store.verify_fence().is_err() {
             self.poisoned = true;
             return Err(Error::Storage);

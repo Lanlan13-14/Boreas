@@ -218,19 +218,19 @@ fn address_stream_over_authenticated_business_session_waits_for_flush() {
     let interval = WsKeepaliveInterval::new(1).unwrap();
     let mut a = BusinessSession::new(edge, guard(edge_id), target, interval, 1, 2).unwrap();
     let mut b = BusinessSession::new(core, guard(edge_id), target, interval, 1, 2).unwrap();
-    let now = MonoTime::from_millis(10);
+    let epoch = Instant::now();
+    let now = || MonoTime::from_millis(u64::try_from(epoch.elapsed().as_millis()).unwrap());
     let request = StreamOpen::new(StreamOpenFields { class: Lane::Address.code(), request_id: 1,
         auth_epoch: 1, target_core: core_id.node_id, capability: CapabilitySet::ADDRESS.bits(),
         address_ref: [0; 16], idempotency_key: [5; 16] });
-    let id = a.open(request, now).unwrap();
+    let id = a.open(request, now()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut accepted = false;
     while !accepted && Instant::now() < deadline {
-        a.poll(now).unwrap();
-        accepted = matches!(b.poll(now).unwrap(), Some(SessionEvent::Open { id: received, lane: Lane::Address }) if received == id);
+        a.poll(now()).unwrap();
+        accepted = matches!(b.poll(now()).unwrap(), Some(SessionEvent::Open { id: received, lane: Lane::Address }) if received == id);
     }
     assert!(accepted);
-    let epoch = Instant::now();
     let mut sender = AddressStream::new(&mut a, id, epoch).unwrap();
     let mut receiver = AddressStream::new(&mut b, id, epoch).unwrap();
     let message = Message::Allocate { nonce: [7; 16] };
@@ -239,7 +239,7 @@ fn address_stream_over_authenticated_business_session_waits_for_flush() {
     loop {
         match sender.write(&mut a) {
             Ok(false) => break,
-            Err(BridgeError::Busy) => { a.poll(now).unwrap(); b.poll(now).unwrap(); }
+            Err(BridgeError::Busy) => { a.poll(now()).unwrap(); b.poll(now()).unwrap(); }
             result => panic!("unexpected initial address write: {result:?}"),
         }
         assert!(Instant::now() < deadline);
@@ -253,7 +253,7 @@ fn address_stream_over_authenticated_business_session_waits_for_flush() {
             Err(BridgeError::Busy) => (),
             Err(e) => panic!("address write failed: {e:?}"),
         }
-        a.poll(now).unwrap(); b.poll(now).unwrap();
+        a.poll(now()).unwrap(); b.poll(now()).unwrap();
         match receiver.read(&mut b) {
             Ok(message) => got = message,
             Err(BridgeError::Busy) => (),
@@ -261,11 +261,15 @@ fn address_stream_over_authenticated_business_session_waits_for_flush() {
         }
     }
     while !queued && Instant::now() < deadline {
-        a.poll(now).unwrap(); b.poll(now).unwrap();
+        a.poll(now()).unwrap(); b.poll(now()).unwrap();
         queued = sender.write(&mut a).unwrap();
     }
     assert_eq!(got, Some(message));
     assert!(queued);
+    let future = MonoTime::from_millis(now().millis() + 1_000);
+    a.poll(future).unwrap();
+    assert!(matches!(sender.write(&mut a), Err(BridgeError::Authorization)));
+    assert!(matches!(a.poll(future), Err(BridgeError::Closed)));
 }
 
 #[test]
@@ -513,4 +517,58 @@ fn real_pq_two_business_streams_packets_bad_identity_revocation_and_tun_boundary
     assert!(host.read_packet().unwrap().is_none());
     assert!(tun.inject(&p).is_ok());
     let _ = (&mut path, badrx, bc);
+}
+
+#[test]
+fn idle_business_session_expires_at_channel_deadline() {
+    let material = real_tls_tests::material();
+    let (edge, core) = real_tls_tests::pair(&material.edge_client(), &material.core_acceptor());
+    let edge = edge.unwrap();
+    let core = core.unwrap();
+    let target = LocalCoreTarget::from_verified(edge.peer().identity().node_id).unwrap();
+    let edge_id = core.peer().identity();
+    let (edge, _core) = exchange(edge, core);
+    let mut session = BusinessSession::new(
+        edge, guard(edge_id), target, WsKeepaliveInterval::new(1).unwrap(), 1, 2,
+    ).unwrap();
+    assert!(matches!(session.poll(MonoTime::from_millis(300_000)), Err(SessionError::Authorization)));
+    assert!(matches!(session.poll(MonoTime::from_millis(300_001)), Err(SessionError::Closed)));
+}
+
+#[test]
+fn business_session_fails_closed_on_monotonic_rollback() {
+    let material = real_tls_tests::material();
+    let (edge, core) = real_tls_tests::pair(&material.edge_client(), &material.core_acceptor());
+    let edge = edge.unwrap();
+    let core = core.unwrap();
+    let target = LocalCoreTarget::from_verified(edge.peer().identity().node_id).unwrap();
+    let edge_id = core.peer().identity();
+    let (edge, _core) = exchange(edge, core);
+    let mut session = BusinessSession::new(
+        edge, guard(edge_id), target, WsKeepaliveInterval::new(1).unwrap(), 1, 2,
+    ).unwrap();
+    session.poll(MonoTime::from_millis(100)).unwrap();
+    assert!(matches!(session.poll(MonoTime::from_millis(99)), Err(SessionError::Authorization)));
+    assert!(matches!(session.poll(MonoTime::from_millis(100)), Err(SessionError::Closed)));
+}
+
+#[test]
+fn session_expiry_closes_adopted_worker_pipe() {
+    let material = real_tls_tests::material();
+    let (edge, core) = real_tls_tests::pair(&material.edge_client(), &material.core_acceptor());
+    let edge = edge.unwrap();
+    let core = core.unwrap();
+    let target = LocalCoreTarget::from_verified(edge.peer().identity().node_id).unwrap();
+    let edge_id = core.peer().identity();
+    let (edge, _core) = exchange(edge, core);
+    let target_id = target.node_id();
+    let mut session = BusinessSession::new(
+        edge, guard(edge_id), target, WsKeepaliveInterval::new(1).unwrap(), 1, 2,
+    ).unwrap();
+    let id = session.open(request(target_id), MonoTime::from_millis(0)).unwrap();
+    let pipe = session.adopt(id, Instant::now() + Duration::from_secs(5)).unwrap();
+    assert!(!pipe.is_closed());
+    assert!(matches!(session.poll(MonoTime::from_millis(300_000)), Err(SessionError::Authorization)));
+    assert!(pipe.is_closed());
+    assert!(matches!(session.wait(Duration::from_millis(1)), Err(SessionError::Closed)));
 }

@@ -647,6 +647,11 @@ impl RevocationLog {
         if seq == 0 || seq > self.reconciliation_high(ns)? { return Err(bad()); }
         Ok(self.events.get(&(ns, seq)).ok_or_else(bad)?.raw().to_vec())
     }
+    /// Head committed by the fsynced append chain; it requires an independent anchor.
+    pub fn checkpoint_head(&self) -> crate::next_address_store::Head {
+        crate::next_address_store::Head { sequence: self.bytes, digest: self.head }
+    }
+
     /// Local missing ranges in a previously observed namespace. An unknown
     /// namespace is not evidence of completeness: membership is external.
     pub fn gaps(
@@ -665,10 +670,16 @@ impl RevocationLog {
                 .map(|s| s.conflicted).unwrap_or(true)
         })
     }
-    /// A local gap is sufficient to deny readiness; no local gap is NOT proof
-    /// that other members have no newer events. Reconciliation is separate.
+    /// A missing durable ACK denies readiness until recovery re-fences and signs it.
+    pub fn pending_acks(&self) -> io::Result<Vec<[u8; 32]>> {
+        if self.frozen { return Err(bad()); }
+        Ok(self.commits.iter()
+            .filter_map(|(key, (digest, _))| (!self.acks.contains_key(key)).then_some(*digest))
+            .collect())
+    }
+    /// A local gap or missing ACK denies readiness; absence alone is not network completeness.
     pub fn local_gap_or_conflict(&self) -> bool {
-        if self.frozen {
+        if self.frozen || self.commits.keys().any(|key| !self.acks.contains_key(key)) {
             return true;
         }
         self.commits.keys().any(|(namespace, _)| {

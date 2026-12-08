@@ -91,6 +91,14 @@ pub struct Coordinator {
     clock_floor: u64,
 }
 impl Coordinator {
+    /// Check that a transport uses the exact local identity, signed directory,
+    /// and policy for which this coordinator replayed its durable log.
+    pub fn matches_context(&mut self, policy: &VerifiedNetworkContext, membership: &VerifiedMembership,
+        local: u8, generation: u64, identity_hash: [u8; 32], now: u64) -> bool {
+        self.live(now).is_ok() && &self.policy == policy && self.membership.hash() == membership.hash()
+            && self.local == local && self.membership.permits(local, generation, identity_hash)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn open<F, V, C>(
         path: &Path,

@@ -63,6 +63,7 @@ pub struct CorePeer<'a> {
 #[cfg(target_os = "linux")]
 impl CorePeer<'_> {
     pub fn identity(&self) -> &crate::management::VerifiedObject { &self.identity }
+    pub fn policy(&self) -> &VerifiedNetworkContext { &self.policy }
     pub fn endpoints(&self) -> &VerifiedEndpoints { self.endpoints }
     pub fn core_id(&self) -> u8 { self.endpoints.body.core }
     pub fn node_id(&self) -> u16 { ((u16::from(self.core_id()) - 1) << 8) | 1 }

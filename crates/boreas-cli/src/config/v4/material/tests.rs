@@ -194,6 +194,10 @@ fn edge_hop_table(roots: &RootsBundle) -> Table {
     insert_string(&mut hop, "core-operational", &base64(&[4, 5, 6]));
     insert_string(&mut hop, "operational-ed25519", &hex(&[0u8; 64]));
     insert_string(&mut hop, "operational-mldsa65", &hex(&[0u8; 3309]));
+    let edge_hop = edge_hop_statement().encode_tbs().expect("edge hop TBS");
+    insert_string(&mut hop, "edge-hop", &base64(&edge_hop));
+    insert_string(&mut hop, "edge-hop-ed25519", &hex(&[0u8; 64]));
+    insert_string(&mut hop, "edge-hop-mldsa65", &hex(&[0u8; 3309]));
     hop
 }
 
@@ -369,7 +373,7 @@ fn role_scoped_hop_keys_are_strict() {
         .as_table()
         .expect("table")
         .clone();
-    insert_string(&mut hop, "edge-hop", "not-valid-for-edge");
+    insert_string(&mut hop, "unexpected-edge-field", "not-valid-for-edge");
     table.insert("hop".to_owned(), Value::Table(hop));
     let config = schema::parse_document(&table).expect("edge schema");
     assert_eq!(

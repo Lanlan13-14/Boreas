@@ -400,6 +400,8 @@ pub enum StopReason {
     NonRetryable,
     /// A live configuration snapshot named a different direction.
     Configuration,
+    /// No unique correlation generation remains; a reused value is unsafe.
+    GenerationExhausted,
     /// The caller proactively terminated the link.
     Proactive(Termination),
 }
@@ -609,7 +611,9 @@ impl LinkLifecycle {
         }
         match self.role {
             LinkRole::Dialer => {
-                let generation = self.next_generation();
+                let Some(generation) = self.next_generation() else {
+                    return self.stop_exhausted();
+                };
                 self.state = LinkState::Dialing { generation };
                 Decision::Dial { generation }
             }
@@ -656,7 +660,9 @@ impl LinkLifecycle {
         }
         match self.state {
             LinkState::WaitingInbound => {
-                let generation = self.next_generation();
+                let Some(generation) = self.next_generation() else {
+                    return self.stop_exhausted();
+                };
                 self.state = LinkState::Authenticating {
                     generation,
                     inbound: true,
@@ -824,7 +830,9 @@ impl LinkLifecycle {
                 if now < until {
                     return Decision::Ignored(Ignored::NotDue);
                 }
-                let generation = self.next_generation();
+                let Some(generation) = self.next_generation() else {
+                    return self.stop_exhausted();
+                };
                 self.state = LinkState::Dialing { generation };
                 Decision::Dial { generation }
             }
@@ -865,12 +873,16 @@ impl LinkLifecycle {
         }
     }
 
-    fn next_generation(&mut self) -> Generation {
-        // Reaching u64::MAX would require an infeasible number of attempts;
-        // saturation keeps the state machine panic-free at that unreachable
-        // boundary.
-        self.generation = self.generation.saturating_add(1);
-        Generation(self.generation)
+    fn next_generation(&mut self) -> Option<Generation> {
+        self.generation = self.generation.checked_add(1)?;
+        Some(Generation(self.generation))
+    }
+
+    fn stop_exhausted(&mut self) -> Decision {
+        let dropped = self.state.live_generation();
+        let reason = StopReason::GenerationExhausted;
+        self.state = LinkState::Stopped { reason };
+        Decision::Stopped { reason, dropped }
     }
 
     fn reject_config_change(&mut self, current: &LinkConfig) -> Option<Decision> {

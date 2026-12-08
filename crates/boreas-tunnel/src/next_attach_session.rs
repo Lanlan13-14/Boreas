@@ -37,9 +37,14 @@
 //!
 //! AUTH frames, v3 objects, a runtime entry point, routing/TUN installation,
 //! retry policy, wire error codes, timers, and a durable journal. `GOAWAY`,
-//! `PING`/`PONG`, `CONN_CREDIT` and non-ATTACH streams are outside this
-//! bootstrap. The caller maps [`AttachError`] to the session's RST/GOAWAY
-//! policy.
+//! non-ATTACH stream processing is outside this bootstrap. ATTACH payloads and
+//! cumulative `CONN_CREDIT` are accounted by a private, single-owner ledger;
+//! arbitrary post-ATTACH DATA is rejected, not misrepresented as accounted.
+//! Edge can transfer the original transport, dispatch, credit ledger and
+//! pending release watermark together to the business session after bilateral
+//! ATTACH FIN and a quiet-state preflight. Core transfers the same objects.
+//! The lifecycle owner must continuously supply trusted time and revocations.
+//! The caller maps [`AttachError`] to the session's RST/GOAWAY policy.
 
 #![cfg(feature = "openssl-inner-tls")]
 #![forbid(unsafe_code)]
@@ -63,6 +68,7 @@ use boreas_pki::{
 };
 use boreas_proto::next::{
     Frame, FrameHeader, FrameKind,
+    lane_credit::{ConnCredit, LaneId},
     open::{OpenError, StreamOpen, StreamOpenFields},
 };
 
@@ -72,11 +78,16 @@ use crate::{
         AddressEpoch, AddressMode, AddressProof, AddressRef, AdmissionError, AdmissionGuard,
         AttachEpoch, AttachmentReceipt, AuthEpoch, CapabilitySet, MonoTime,
     },
-    next_credit::Lane,
+    next_business_session::BusinessSession,
+    next_credit::{Lane, LANE_COUNT},
     next_hello_exchange::VerifiedHelloExchange,
     next_hello_policy::EndpointRole,
     next_inner_named::VerifiedNamedPeer,
-    next_session_dispatch::{DispatchError, SessionDispatch},
+    next_io_credit::{InboundLease, IoCredit, OutboundReservation, OutboundWriteState},
+    next_mux_driver::{DataNotice, DriverEvent, MuxDriver},
+    next_mux_queue::{Budget, MuxQueue, QueueConfig},
+    next_session_bridge::{classify_session_io, BridgeError, BridgeHandoff, SessionBridge},
+    next_session_dispatch::{DispatchError, DispatchEvent, SessionDispatch},
     next_session_io::SessionIo,
     next_session_policy::LocalCoreTarget,
     next_stream::{FinOutcome, Refusal, ResetOutcome, Role, StreamError, StreamId, StreamLedger},
@@ -540,6 +551,10 @@ pub struct EdgeAttachInput {
 
 /// Verified inputs for a Core attachment.
 pub struct CoreAttachInput {
+    /// The verified peer's existing guard, constructed from independently
+    /// verified channel/access evidence and a trusted monotonic deadline.
+    /// It must not contain attachment or address state from another session.
+    pub admission: AdmissionGuard,
     pub initial_access: VerifiedInitialAccess,
     pub assignment: VerifiedStaticAssignment,
     pub core: VerifiedCoreOperational,
@@ -893,11 +908,15 @@ impl AttachServer {
         frame: Frame,
         now_us: u64,
     ) -> Result<AttachServerOutcome, AttachError> {
+        self.on_frame_ref(&frame, now_us)
+    }
+
+    fn on_frame_ref(&mut self, frame: &Frame, now_us: u64) -> Result<AttachServerOutcome, AttachError> {
         match frame.header().kind() {
-            FrameKind::StreamOpen => self.on_open(&frame, now_us),
-            FrameKind::StreamData => self.on_data(&frame, now_us),
-            FrameKind::StreamFin => self.on_fin(&frame),
-            FrameKind::StreamRst => self.on_reset(&frame),
+            FrameKind::StreamOpen => self.on_open(frame, now_us),
+            FrameKind::StreamData => self.on_data(frame, now_us),
+            FrameKind::StreamFin => self.on_fin(frame),
+            FrameKind::StreamRst => self.on_reset(frame),
             _ => Err(AttachError::UnexpectedFrame),
         }
     }
@@ -1163,6 +1182,7 @@ impl AttachServer {
 
     fn on_fin(&mut self, frame: &Frame) -> Result<AttachServerOutcome, AttachError> {
         let id = StreamId::from_wire(frame.header().stream_id()).map_err(AttachError::Stream)?;
+        if self.stream != Some(id) { return Err(AttachError::WrongStream); }
         let outcome = self.streams.on_peer_fin(id).map_err(AttachError::Stream)?;
         if outcome == FinOutcome::Closed {
             self.state = ServerState::Closed;
@@ -1172,6 +1192,7 @@ impl AttachServer {
 
     fn on_reset(&mut self, frame: &Frame) -> Result<AttachServerOutcome, AttachError> {
         let id = StreamId::from_wire(frame.header().stream_id()).map_err(AttachError::Stream)?;
+        if self.stream != Some(id) { return Err(AttachError::WrongStream); }
         let outcome = self
             .streams
             .on_peer_reset(id)
@@ -1217,14 +1238,223 @@ fn check_attached_validity(
     Ok(())
 }
 
+// One ledger, taken once from SessionIo. The mirror mux only classifies the
+// already-authorized ATTACH stream; it is not an authorization source and is
+// never usable for other streams. All errors terminate this session owner.
+struct AttachCredit {
+    ledger: IoCredit,
+    mux: MuxDriver,
+    queue: MuxQueue<()>,
+    outbound: Option<OutboundReservation>,
+    release: Option<u64>,
+}
+
+impl AttachCredit {
+    fn new(io: &mut SessionIo, role: Role) -> Result<Self, AttachError> {
+        io.enable_credit().map_err(|_| AttachError::Io)?;
+        let ledger = io.take_credit().map_err(|_| AttachError::Io)?;
+        let mut lanes = [Budget::ZERO; 8];
+        // Only one bounded ATTACH frame is ever queued at a time.
+        let budget = Budget::new(16 + ATTACH_RESPONSE_LEN.max(ATTACH_REQUEST_LEN) as u64, 1);
+        lanes[usize::from(Lane::Attach.code()) - 1] = budget;
+        let config = QueueConfig::new(budget, Budget::ZERO, lanes, lanes, Budget::ZERO)
+            .map_err(|_| AttachError::Io)?;
+        Ok(Self { ledger, mux: MuxDriver::new(role, 1).map_err(|_| AttachError::Io)?,
+            queue: MuxQueue::new(config), outbound: None, release: None })
+    }
+
+    fn edge_open(&mut self, id: StreamId) -> Result<(), AttachError> {
+        if self.mux.open_local(Lane::Attach).map_err(|_| AttachError::Io)? != id {
+            return Err(AttachError::WrongStream);
+        }
+        Ok(())
+    }
+
+    fn core_open(&mut self, frame: &Frame, id: StreamId) -> Result<(), AttachError> {
+        match self.classify(frame)? {
+            DriverEvent::Open(notice) if notice.id() == id => {},
+            _ => return Err(AttachError::UnexpectedFrame),
+        }
+        match self.mux.admit_pending(id, Lane::Attach).map_err(|_| AttachError::Io)? {
+            crate::next_stream::PeerOpen::Accepted { .. } => Ok(()),
+            _ => Err(AttachError::WrongState),
+        }
+    }
+
+    fn classify(&mut self, frame: &Frame) -> Result<DriverEvent, AttachError> {
+        let mut wire = frame.header().encode().to_vec();
+        wire.extend_from_slice(frame.payload());
+        let step = self.mux.push(&wire).map_err(|_| AttachError::Io)?;
+        if step.consumed() != wire.len() { return Err(AttachError::Io); }
+        step.into_event().ok_or(AttachError::Io)
+    }
+
+    fn data(&mut self, frame: &Frame, id: StreamId) -> Result<DataNotice, AttachError> {
+        if frame.header().stream_id() != id.raw() { return Err(AttachError::WrongStream); }
+        match self.classify(frame)? {
+            DriverEvent::Data(notice) if notice.id() == id && notice.class() == Lane::Attach => Ok(notice),
+            _ => Err(AttachError::DataWithoutContext),
+        }
+    }
+
+    fn apply(&mut self, frame: &Frame) -> Result<(), AttachError> {
+        let credit = ConnCredit::parse_frame(frame).map_err(|_| AttachError::UnexpectedFrame)?;
+        // This bootstrap has emitted only ATTACH data, not other lanes.
+        if credit.lane().code() != Lane::Attach.code() { return Err(AttachError::UnexpectedFrame); }
+        self.ledger.apply_conn_credit(credit).map_err(|_| AttachError::Io)?;
+        Ok(())
+    }
+
+    fn accept(&mut self, notice: &DataNotice) -> Result<InboundLease, AttachError> {
+        self.ledger.accept_inbound(Lane::Attach, notice).map_err(|_| AttachError::Io)
+    }
+
+    fn consume(&mut self, mut lease: InboundLease) -> Result<(), AttachError> {
+        let amount = lease.remaining();
+        let watermark = self.ledger.consume_inbound(&mut lease, amount).map_err(|_| AttachError::Io)?;
+        self.release = Some(watermark);
+        Ok(())
+    }
+
+    // Drive any earlier write to completion before inspecting a peer watermark.
+    // A failed/partial write is terminal and conservatively aborts its token.
+    fn flush(&mut self, io: &mut SessionIo) -> Result<bool, AttachError> {
+        let done = match io.flush_queued() {
+            Ok(done) => done,
+            Err(error) => {
+                if let Some(token) = self.outbound.take() {
+                    let _ = self.ledger.abort_outbound(token, OutboundWriteState::Started);
+                }
+                return Err(classify_attach_io(error));
+            }
+        };
+        if !done { return Ok(false); }
+        if let Some(token) = self.outbound.take() {
+            self.ledger.mark_sent(token).map_err(|_| AttachError::Io)?;
+        }
+        if let Some(watermark) = self.release {
+            let credit = ConnCredit::new(LaneId::new(Lane::Attach.code()).ok_or(AttachError::Io)?, watermark);
+            let header = credit.header().map_err(|_| AttachError::Io)?;
+            if !io.queue_frame(header, &credit.encode()).map_err(classify_attach_io)? {
+                return Ok(false);
+            }
+            self.release = None;
+            return self.flush(io);
+        }
+        Ok(true)
+    }
+
+    fn send_data(&mut self, io: &mut SessionIo, header: FrameHeader, body: &[u8]) -> Result<bool, AttachError> {
+        if self.outbound.is_some() { return Err(AttachError::WrongState); }
+        let token = self.ledger.enqueue_data(&mut self.queue, Lane::Attach, header.payload_len(), ())
+            .map_err(|_| AttachError::Io)?;
+        let queued = match io.queue_frame(header, body) {
+            Ok(queued) => queued,
+            Err(error) => {
+                let _ = self.ledger.abort_outbound(token, OutboundWriteState::Started);
+                return Err(classify_attach_io(error));
+            }
+        };
+        let mut selected = self.queue.select_next().ok_or(AttachError::Io)?;
+        if queued {
+            selected.begin_write();
+            selected.commit();
+            self.outbound = Some(token);
+        } else {
+            selected.discard().map_err(|_| AttachError::Io)?;
+            self.ledger.abort_outbound(token, OutboundWriteState::NotStarted).map_err(|_| AttachError::Io)?;
+        }
+        Ok(queued)
+    }
+}
+
+/// Progress of the local ATTACH FIN. `Sent` means the complete frame was
+/// flushed through the outer transport; it is not a peer acknowledgement.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AttachFinStatus {
+    NotRequested,
+    Pending,
+    Queued,
+    Sent,
+    /// The peer reset the stream before its FIN could be queued.
+    Reset,
+}
+
+struct AttachFin {
+    status: AttachFinStatus,
+    remote_fin: bool,
+    reset: bool,
+}
+
+impl AttachFin {
+    fn new() -> Self {
+        Self { status: AttachFinStatus::NotRequested, remote_fin: false, reset: false }
+    }
+
+    fn request(&mut self) -> Result<(), AttachError> {
+        if self.reset { return Err(AttachError::WrongState); }
+        if self.status == AttachFinStatus::NotRequested {
+            self.status = AttachFinStatus::Pending;
+        }
+        Ok(())
+    }
+
+    fn flushed(&mut self) {
+        if self.status == AttachFinStatus::Queued { self.status = AttachFinStatus::Sent; }
+    }
+
+    fn remote_fin(&mut self, outcome: FinOutcome) {
+        if matches!(outcome, FinOutcome::HalfClosedRemote | FinOutcome::Closed) {
+            self.remote_fin = true;
+        }
+    }
+
+    fn remote_reset(&mut self, outcome: ResetOutcome) {
+        if matches!(outcome, ResetOutcome::Applied { .. }) {
+            self.reset = true;
+            if matches!(self.status, AttachFinStatus::NotRequested | AttachFinStatus::Pending) {
+                self.status = AttachFinStatus::Reset;
+            }
+        }
+    }
+
+    fn complete(&self) -> bool {
+        !self.reset && self.remote_fin && self.status == AttachFinStatus::Sent
+    }
+}
+
+// Called only after earlier DATA and release credits have flushed. A busy
+// writer leaves the request pending; no partial write or ledger is discarded.
+fn queue_attach_fin(
+    io: &mut SessionIo,
+    credit: &mut AttachCredit,
+    fin: &mut AttachFin,
+    id: StreamId,
+) -> Result<Option<crate::next_stream::LocalClose>, AttachError> {
+    if fin.status != AttachFinStatus::Pending { return Ok(None); }
+    if !matches!(credit.mux.stream_state(id), Some(crate::next_stream::StreamState::Open | crate::next_stream::StreamState::HalfClosedRemote)) {
+        return Err(AttachError::WrongState);
+    }
+    let header = FrameHeader::new(FrameKind::StreamFin, id.raw(), 0).map_err(|_| AttachError::Io)?;
+    if !io.queue_frame(header, &[]).map_err(classify_attach_io)? { return Ok(None); }
+    fin.status = AttachFinStatus::Queued;
+    let close = credit.mux.fin_local(id).ok_or(AttachError::WrongState)?;
+    Ok(Some(close))
+}
+
 /// Edge-side bounded ATTACH driver. It owns the `SessionIo` and never exposes
 /// its private type.
 pub struct EdgeAttachSession {
     io: SessionIo,
+    credit: AttachCredit,
     dispatch: SessionDispatch,
     client: AttachClient,
     ingest: Box<dyn EdgeAttachIngest>,
     attached: Option<EdgeAttached>,
+    fin: AttachFin,
+    // Passthrough frames have no way back into either dispatch or the bridge.
+    // Once returned, this bootstrap cannot prove a lossless handoff.
+    handoff_blocked: bool,
     expired: bool,
     utc_floor: u64,
     mono_floor: MonoTime,
@@ -1234,6 +1464,12 @@ impl EdgeAttachSession {
     /// Poll one frame. `Attached` is emitted only after durable ingest and
     /// admission installation. After that, frames are returned unchanged.
     pub fn poll(&mut self, now_us: u64, now: MonoTime) -> Result<EdgeAttachEvent, AttachError> {
+        let result = self.poll_inner(now_us, now);
+        if result.is_err() { self.expired = true; }
+        result
+    }
+
+    fn poll_inner(&mut self, now_us: u64, now: MonoTime) -> Result<EdgeAttachEvent, AttachError> {
         if self.expired {
             return Err(AttachError::Expired);
         }
@@ -1253,21 +1489,76 @@ impl EdgeAttachSession {
             self.expired = true;
             return Err(AttachError::Expired);
         }
-        let frame = self.io.poll_frame().map_err(|_| AttachError::Io)?;
-        // STREAM_OPEN must be flushed before STREAM_DATA. A busy writer is
-        // retried on later turns without duplicating either frame.
+        if !self.credit.flush(&mut self.io)? { return Ok(EdgeAttachEvent::Idle); }
+        self.fin.flushed();
+        if self.fin.status == AttachFinStatus::Pending {
+            if let Some(close) = queue_attach_fin(&mut self.io, &mut self.credit, &mut self.fin, self.client.stream)?
+                && self.dispatch.fin_local(self.client.stream) != Some(close)
+            {
+                return Err(AttachError::WrongState);
+            }
+            return Ok(EdgeAttachEvent::Idle);
+        }
         if !self.client.sent {
+            // Preserve the original open authorization and recheck it before DATA.
+            if self.dispatch.recheck_outbound(self.client.stream, now) != Ok(Lane::Attach) {
+                return Err(AttachError::WrongState);
+            }
             let (header, body) = self.client.request_frame()?;
-            if self.io.queue_frame(header, &body).map_err(|_| AttachError::Io)? {
+            if self.credit.send_data(&mut self.io, header, &body)? {
                 self.client.mark_sent();
             }
+            return Ok(EdgeAttachEvent::Idle);
         }
-        let Some(frame) = frame else {
+        let Some(frame) = self.io.poll_frame().map_err(classify_attach_io)? else {
             return Ok(EdgeAttachEvent::Idle);
         };
-        if self.attached.is_some() {
+        if frame.header().kind() == FrameKind::ConnCredit {
+            self.credit.apply(&frame)?;
+            return Ok(EdgeAttachEvent::Idle);
+        }
+        if frame.header().stream_id() == self.client.stream.raw()
+            && matches!(frame.header().kind(), FrameKind::StreamFin | FrameKind::StreamRst)
+        {
+            // Compare both ledgers' actual outcomes; do not treat a reset as FIN.
+            let mirror = self.credit.classify(&frame)?;
+            let mut wire = frame.header().encode().to_vec();
+            wire.extend_from_slice(frame.payload());
+            let step = self.dispatch.push(&wire, now).map_err(AttachError::Dispatch)?;
+            if step.consumed() != wire.len() { return Err(AttachError::Io); }
+            match (mirror, step.into_event()) {
+                (DriverEvent::Fin { id, outcome }, Some(DispatchEvent::Fin { id: other, outcome: other_outcome }))
+                    if id == other && outcome == other_outcome => {
+                        // An ignored terminal FIN is returned but was not a
+                        // part of the bilateral close represented to the bridge.
+                        if matches!(outcome, FinOutcome::Ignored) { self.handoff_blocked = true; }
+                        self.fin.remote_fin(outcome);
+                    }
+                (DriverEvent::Reset { id, outcome, .. }, Some(DispatchEvent::Reset { id: other, outcome: other_outcome, .. }))
+                    if id == other && outcome == other_outcome => {
+                        if matches!(outcome, ResetOutcome::Ignored) { self.handoff_blocked = true; }
+                        self.fin.remote_reset(outcome);
+                        if matches!(outcome, ResetOutcome::Applied { .. }) && self.attached.is_none() {
+                            self.expired = true;
+                        }
+                    }
+                _ => return Err(AttachError::WrongState),
+            }
             return Ok(EdgeAttachEvent::Frame(frame));
         }
+        if self.attached.is_some() {
+            // This owner has no authorization/lease owner for arbitrary DATA.
+            if frame.header().kind() == FrameKind::StreamData { return Err(AttachError::UnexpectedFrame); }
+            // No corresponding state was installed in dispatch. The caller
+            // receives the frame but cannot transfer its ownership back here.
+            self.handoff_blocked = true;
+            return Ok(EdgeAttachEvent::Frame(frame));
+        }
+        if self.dispatch.policy().recheck_data(self.client.stream, now) != Ok(Lane::Attach) {
+            return Err(AttachError::WrongState);
+        }
+        let notice = self.credit.data(&frame, self.client.stream)?;
+        let lease = self.credit.accept(&notice)?;
         let attached = self.client.accept_response(
             &frame,
             self.dispatch.guard_mut(),
@@ -1275,6 +1566,7 @@ impl EdgeAttachSession {
             now,
             now_us,
         )?;
+        self.credit.consume(lease)?;
         self.attached = Some(attached.clone());
         Ok(EdgeAttachEvent::Attached(Box::new(attached)))
     }
@@ -1305,10 +1597,81 @@ impl EdgeAttachSession {
         self.expired = true;
     }
 
-    /// Finish the local ATTACH stream after `Attached`.
-    pub fn finish_attach(&mut self) -> Option<crate::next_stream::LocalClose> {
-        self.dispatch.fin_local(self.client.stream)
+    /// Request a FIN after successful ingest. The request is idempotent;
+    /// `poll` queues it behind DATA and release credit, then flushes it.
+    /// This is not evidence that the frame has been sent.
+    pub fn finish_attach(&mut self) -> Result<(), AttachError> {
+        if self.expired || self.attached.is_none() { return Err(AttachError::WrongState); }
+        self.fin.request()
     }
+
+    /// Local wire progress, distinct from the peer's FIN.
+    pub fn fin_status(&self) -> AttachFinStatus { self.fin.status }
+
+    /// Transfer the same authenticated session and admission state to the
+    /// business owner. Both actual ATTACH FINs must have completed and every
+    /// bootstrap-owned write, lease and classified frame must be accounted for.
+    /// No peer credit acknowledgement is required: the sent totals stay in the
+    /// moved ledger, and an unsent release watermark moves with it.
+    ///
+    /// Failure returns the *entire* original owner unchanged. `Busy` can be
+    /// retried after polling both peers; `Protocol` means this bootstrap already
+    /// returned a non-ATTACH frame which cannot be reinserted. The caller must
+    /// supply current, nondecreasing UTC and monotonic times and continue to
+    /// deliver revocations and refresh attachment/address evidence afterwards.
+    /// This operation does not create any new authorization.
+    pub fn into_business_session(
+        self, now_us: u64, now: MonoTime, refusal_code: u16, reset_code: u16,
+    ) -> Result<BusinessSession, (crate::next_business_session::SessionError, Box<Self>)> {
+        if self.expired { return Err((BridgeError::Closed, Box::new(self))); }
+        if now_us < self.utc_floor || now < self.mono_floor {
+            return Err((BridgeError::Authorization, Box::new(self)));
+        }
+        let Some(attached) = self.attached.as_ref() else {
+            return Err((BridgeError::Busy, Box::new(self)));
+        };
+        if check_attached_validity(&attached.grant, &attached.permit, now_us).is_err()
+            || !self.client.initial_access.is_valid_at(now_us)
+            || !self.client.core.is_valid_at(now_us)
+            || !matches!(self.dispatch.policy().guard().attachment_state(now), crate::next_admission::State::Current(_))
+            || !matches!(self.dispatch.policy().guard().address_state(now), crate::next_admission::State::Current(_)) {
+            return Err((BridgeError::Authorization, Box::new(self)));
+        }
+        if self.handoff_blocked { return Err((BridgeError::Protocol, Box::new(self))); }
+        if self.fin.reset || self.credit.mux.is_failed() || self.credit.queue.write_interrupted() {
+            return Err((BridgeError::Closed, Box::new(self)));
+        }
+        if !self.fin.complete() || self.credit.outbound.is_some()
+            || !self.credit.queue.is_empty() || self.credit.mux.active_streams() != 0
+            || self.credit.mux.pending_id().is_some() || self.credit.mux.buffered_len() != 0 {
+            return Err((BridgeError::Busy, Box::new(self)));
+        }
+        let mut pending_credit = [None; LANE_COUNT];
+        pending_credit[usize::from(Lane::Attach.code() - 1)] = self.credit.release;
+        if let Err(error) = SessionBridge::handoff_ready(
+            &self.io, &self.dispatch, &self.credit.ledger, &pending_credit,
+        ) {
+            return Err((error, Box::new(self)));
+        }
+
+        let Self { io, credit, dispatch, client, ingest, attached, fin,
+            handoff_blocked, expired, utc_floor, mono_floor } = self;
+        let AttachCredit { ledger, mux, queue, outbound, release: _ } = credit;
+        let handoff = BridgeHandoff { io, dispatch, credit: ledger, pending_credit };
+        match BusinessSession::from_handoff(handoff, refusal_code, reset_code, now) {
+            Ok(session) => Ok(session),
+            Err((error, handoff)) => {
+                let BridgeHandoff { io, dispatch, credit: ledger, pending_credit } = *handoff;
+                let release = pending_credit[usize::from(Lane::Attach.code() - 1)];
+                Err((error, Box::new(Self { io, dispatch,
+                    credit: AttachCredit { ledger, mux, queue, outbound, release },
+                    client, ingest, attached, fin, handoff_blocked, expired, utc_floor, mono_floor })))
+            }
+        }
+    }
+
+    /// Both FINs have completed (and no reset or session failure occurred).
+    pub fn attach_stream_closed(&self) -> bool { !self.expired && self.fin.complete() }
 }
 
 /// One Edge-side event.
@@ -1323,10 +1686,17 @@ pub enum EdgeAttachEvent {
 /// Core-side bounded ATTACH driver.
 pub struct CoreAttachSession {
     io: SessionIo,
+    credit: AttachCredit,
+    // The actual session mux and policy from the first peer OPEN onward.
+    dispatch: SessionDispatch,
+    handoff_blocked: bool,
+    policy_expiry_us: u64,
+    mono_floor: MonoTime,
     server: AttachServer,
     pending: Option<(FrameHeader, Vec<u8>, CoreAttached)>,
     flushing: Option<CoreAttached>,
     committed: Option<CoreAttached>,
+    fin: AttachFin,
     expired: bool,
     utc_floor: u64,
 }
@@ -1334,15 +1704,27 @@ pub struct CoreAttachSession {
 impl CoreAttachSession {
     /// Poll one frame. The response is queued only after the durable commit;
     /// `Committed` is emitted only after the response has been flushed.
-    pub fn poll(&mut self, now_us: u64) -> Result<CoreAttachEvent, AttachError> {
+    pub fn poll(&mut self, now_us: u64, now: MonoTime) -> Result<CoreAttachEvent, AttachError> {
+        let result = self.poll_inner(now_us, now);
+        if result.is_err() { self.expired = true; }
+        result
+    }
+
+    fn poll_inner(&mut self, now_us: u64, now: MonoTime) -> Result<CoreAttachEvent, AttachError> {
         if self.expired {
             return Err(AttachError::Expired);
         }
-        if now_us < self.utc_floor {
+        if now_us < self.utc_floor || now < self.mono_floor
+            || now_us >= self.policy_expiry_us
+            || !self.server.initial_access.is_valid_at(now_us)
+            || !self.server.core.is_valid_at(now_us)
+            || now >= self.dispatch.policy().guard().expires_at()
+            || !matches!(self.dispatch.policy().guard().status(), crate::next_admission::AdmissionStatus::Live) {
             self.expired = true;
             return Err(AttachError::Expired);
         }
         self.utc_floor = now_us;
+        self.mono_floor = now;
         if let Some(attached) = self.committed.as_ref()
             .or(self.flushing.as_ref())
             .or_else(|| self.pending.as_ref().map(|(_, _, attached)| attached))
@@ -1353,52 +1735,124 @@ impl CoreAttachSession {
             self.expired = true;
             return Err(AttachError::Expired);
         }
-        if self.flushing.is_some() {
-            if !self.io.flush_queued().map_err(|_| AttachError::Io)? {
-                return Ok(CoreAttachEvent::Idle);
+        // DATA may already be queued/partially written: revocation or expiry
+        // must terminate, not allow the response to finish under stale policy.
+        if self.flushing.is_some() || self.pending.is_some() {
+            let id = self.server.stream.ok_or(AttachError::WrongState)?;
+            if self.dispatch.recheck_outbound(id, now) != Ok(Lane::Attach) {
+                return Err(AttachError::AccessMismatch);
             }
-            let attached = self.flushing.take().ok_or(AttachError::WrongState)?;
+        }
+        if !self.credit.flush(&mut self.io)? { return Ok(CoreAttachEvent::Idle); }
+        self.fin.flushed();
+        if self.fin.status == AttachFinStatus::Pending {
+            let id = self.server.stream.ok_or(AttachError::WrongState)?;
+            if let Some(close) = queue_attach_fin(&mut self.io, &mut self.credit, &mut self.fin, id)? {
+                if self.server.streams.fin_local(id) != Some(close)
+                    || self.dispatch.fin_local(id) != Some(close) {
+                    return Err(AttachError::WrongState);
+                }
+                if matches!(close, crate::next_stream::LocalClose::Closed) {
+                    self.server.state = ServerState::Closed;
+                }
+            }
+            return Ok(CoreAttachEvent::Idle);
+        }
+        if let Some(attached) = self.flushing.take() {
             self.committed = Some(attached.clone());
             return Ok(CoreAttachEvent::Committed(Box::new(attached)));
         }
         if let Some((header, body, attached)) = self.pending.take() {
-            match self
-                .io
-                .queue_frame(header, &body)
-                .map_err(|_| AttachError::Io)?
-            {
-                true => {
-                    self.flushing = Some(attached);
-                    return self.poll(now_us);
-                }
-                false => {
-                    self.pending = Some((header, body, attached));
-                    self.io.flush_queued().map_err(|_| AttachError::Io)?;
-                    return Ok(CoreAttachEvent::Idle);
-                }
+            if self.credit.send_data(&mut self.io, header, &body)? {
+                self.flushing = Some(attached);
+            } else {
+                self.pending = Some((header, body, attached));
             }
+            return Ok(CoreAttachEvent::Idle);
         }
-        let Some(frame) = self.io.poll_frame().map_err(|_| AttachError::Io)? else {
+        let Some(frame) = self.io.poll_frame().map_err(classify_attach_io)? else {
             return Ok(CoreAttachEvent::Idle);
         };
-        if self.committed.is_some() {
+        if frame.header().kind() == FrameKind::ConnCredit {
+            self.credit.apply(&frame)?;
+            return Ok(CoreAttachEvent::Idle);
+        }
+        let is_attach = self.server.stream.is_some_and(|id| id.raw() == frame.header().stream_id());
+        if self.committed.is_some() && !is_attach {
+            if frame.header().kind() == FrameKind::StreamData { return Err(AttachError::UnexpectedFrame); }
+            self.handoff_blocked = true;
             return Ok(CoreAttachEvent::Frame(frame));
         }
-        match self.server.on_frame(frame, now_us)? {
-            AttachServerOutcome::OpenAccepted { id } => Ok(CoreAttachEvent::OpenAccepted { id }),
-            AttachServerOutcome::Response {
-                header,
-                body,
-                attached,
-                ..
-            } => {
+        // No frame may enter the private server without being classified by
+        // the actual session dispatch first. It retains the spent peer IDs.
+        let mut wire = frame.header().encode().to_vec();
+        wire.extend_from_slice(frame.payload());
+        let step = self.dispatch.push(&wire, now).map_err(AttachError::Dispatch)?;
+        if step.consumed() != wire.len() { return Err(AttachError::Io); }
+        let event = step.into_event().ok_or(AttachError::UnexpectedFrame)?;
+        let mut lease = None;
+        let mut lifecycle = None;
+        if frame.header().kind() == FrameKind::StreamData {
+            let id = self.server.stream.ok_or(AttachError::WrongState)?;
+            let notice = self.credit.data(&frame, id)?;
+            match &event {
+                DispatchEvent::Data(actual) if actual.id() == id && actual.class() == Lane::Attach
+                    && actual.bytes() == notice.bytes() => {},
+                _ => return Err(AttachError::DataWithoutContext),
+            }
+            lease = Some(self.credit.accept(&notice)?);
+        } else if is_attach && matches!(frame.header().kind(), FrameKind::StreamFin | FrameKind::StreamRst) {
+            lifecycle = Some(self.credit.classify(&frame)?);
+        }
+        // The original server remains the sole authorization and durable-commit owner.
+        let outcome = self.server.on_frame_ref(&frame, now_us)?;
+        if let Some(lease) = lease { self.credit.consume(lease)?; }
+        match outcome {
+            AttachServerOutcome::OpenAccepted { id } => {
+                if !matches!(event, DispatchEvent::OpenAccepted { id: actual, lane: Lane::Attach } if actual == id) {
+                    return Err(AttachError::WrongState);
+                }
+                self.credit.core_open(&frame, id)?;
+                Ok(CoreAttachEvent::OpenAccepted { id })
+            }
+            AttachServerOutcome::Response { header, body, attached, .. } => {
+                // The signed objects were verified and the durable adapter
+                // committed before the server returned this outcome. Install
+                // only those exact facts on this session's peer guard.
+                let grant = &attached.grant;
+                let permit = &attached.permit;
+                let auth_epoch = AuthEpoch::from_raw(grant.access_epoch()).ok_or(AttachError::AccessMismatch)?;
+                let attach_epoch = AttachEpoch::from_raw(grant.attach_epoch()).ok_or(AttachError::EpochReplay)?;
+                let receipt = AttachmentReceipt { auth_epoch, attach_epoch,
+                    valid_until: mono_deadline(now, now_us, grant.validity().1)? };
+                let address = AddressProof { mode: AddressMode::Static, auth_epoch, attach_epoch,
+                    epoch: AddressEpoch::from_raw(permit.permit_seq()).ok_or(AttachError::InvalidResponse)?,
+                    address_ref: AddressRef::from_bytes(permit.assignment_id()).ok_or(AttachError::InvalidResponse)?,
+                    valid_until: mono_deadline(now, now_us, permit.validity().1)? };
+                self.dispatch.guard_mut().install_attachment(receipt, now).map_err(AttachError::Admission)?;
+                self.dispatch.guard_mut().install_address(address, now).map_err(AttachError::Admission)?;
                 self.pending = Some((header, body, *attached));
-                self.poll(now_us)
+                Ok(CoreAttachEvent::Idle)
             }
-            AttachServerOutcome::Fin { id, outcome } => Ok(CoreAttachEvent::Fin { id, outcome }),
+            AttachServerOutcome::Fin { id, outcome } => {
+                if !matches!(event, DispatchEvent::Fin { id: actual, outcome: actual_outcome } if id == actual && outcome == actual_outcome)
+                    || !matches!(lifecycle, Some(DriverEvent::Fin { id: other, outcome: other_outcome }) if id == other && outcome == other_outcome) {
+                    return Err(AttachError::WrongState);
+                }
+                self.fin.remote_fin(outcome);
+                Ok(CoreAttachEvent::Fin { id, outcome })
+            }
             AttachServerOutcome::Reset { id, outcome } => {
+                if !matches!(event, DispatchEvent::Reset { id: actual, outcome: actual_outcome, .. } if id == actual && outcome == actual_outcome)
+                    || !matches!(lifecycle, Some(DriverEvent::Reset { id: other, outcome: other_outcome, .. }) if id == other && outcome == other_outcome) {
+                    return Err(AttachError::WrongState);
+                }
+                self.fin.remote_reset(outcome);
+                if matches!(outcome, ResetOutcome::Applied { .. }) && self.committed.is_none() {
+                    self.expired = true;
+                }
                 Ok(CoreAttachEvent::Reset { id, outcome })
-            }
+            },
         }
     }
 
@@ -1406,15 +1860,90 @@ impl CoreAttachSession {
         self.io.next_wake(now)
     }
 
+    /// Stream selected by the authenticated ATTACH exchange, if it has opened.
+    pub fn stream_id(&self) -> Option<StreamId> {
+        self.server.stream
+    }
+
     pub fn committed(&self) -> Option<&CoreAttached> {
         if self.expired { None } else { self.committed.as_ref() }
     }
 
+    /// Request a FIN after the committed response was completely flushed.
+    /// Repeated requests are idempotent; `poll` performs the actual I/O.
+    pub fn finish_attach(&mut self) -> Result<(), AttachError> {
+        if self.expired || self.committed.is_none() { return Err(AttachError::WrongState); }
+        self.fin.request()
+    }
+
+    /// Local wire progress, distinct from the peer's FIN.
+    pub fn fin_status(&self) -> AttachFinStatus { self.fin.status }
+
+    /// Both FINs have completed (and no reset or session failure occurred).
+    pub fn attach_stream_closed(&self) -> bool { !self.expired && self.fin.complete() }
+
     /// Apply an independently verified, durable revocation/fence decision.
     /// The owner must immediately drop the session and its data-plane state;
     /// this method does not authenticate or persist the decision itself.
-    pub fn terminate_authorization(&mut self) {
+    pub fn terminate_authorization(&mut self, now: MonoTime) {
+        self.dispatch.guard_mut().revoke(now);
         self.expired = true;
+    }
+
+    /// Transfer the original IO, dispatch (including peer stream-id history),
+    /// and credit ledger. Returned frames cannot be reinserted: if any was
+    /// exposed, transfer fails closed. Busy returns this owner unchanged.
+    /// Trusted nondecreasing UTC/monotonic time and revocation/fence delivery
+    /// remain the caller's responsibility after transfer. This grants no packet
+    /// or E2E authority.
+    pub fn into_business_session(
+        self: Box<Self>, now_us: u64, now: MonoTime, refusal_code: u16, reset_code: u16,
+    ) -> Result<BusinessSession, (crate::next_business_session::SessionError, Box<Self>)> {
+        let mut owner = self;
+        if owner.expired { return Err((BridgeError::Closed, owner)); }
+        if now_us < owner.utc_floor || now < owner.mono_floor || now_us >= owner.policy_expiry_us {
+            owner.expired = true;
+            return Err((BridgeError::Authorization, owner));
+        }
+        owner.utc_floor = now_us;
+        owner.mono_floor = now;
+        let Some(attached) = owner.committed.as_ref() else {
+            return Err((BridgeError::Busy, owner));
+        };
+        if check_attached_validity(&attached.grant, &attached.permit, now_us).is_err()
+            || !owner.server.initial_access.is_valid_at(now_us)
+            || !owner.server.core.is_valid_at(now_us)
+            || !matches!(owner.dispatch.policy().guard().attachment_state(now), crate::next_admission::State::Current(_))
+            || !matches!(owner.dispatch.policy().guard().address_state(now), crate::next_admission::State::Current(_)) {
+            owner.expired = true;
+            return Err((BridgeError::Authorization, owner));
+        }
+        if owner.handoff_blocked { return Err((BridgeError::Protocol, owner)); }
+        if !owner.fin.complete() || owner.pending.is_some() || owner.flushing.is_some()
+            || owner.server.state != ServerState::Closed || owner.credit.outbound.is_some()
+            || !owner.credit.queue.is_empty() || owner.credit.queue.write_interrupted()
+            || owner.credit.mux.is_failed() || owner.credit.mux.active_streams() != 0
+            || owner.credit.mux.pending_id().is_some() || owner.credit.mux.buffered_len() != 0 {
+            return Err((BridgeError::Busy, owner));
+        }
+        let mut pending_credit = [None; LANE_COUNT];
+        pending_credit[usize::from(Lane::Attach.code() - 1)] = owner.credit.release;
+        if let Err(error) = SessionBridge::handoff_ready(&owner.io, &owner.dispatch, &owner.credit.ledger, &pending_credit) {
+            return Err((error, owner));
+        }
+        let Self { io, credit, dispatch, handoff_blocked, policy_expiry_us, mono_floor,
+            server, pending, flushing, committed, fin, expired, utc_floor } = *owner;
+        let AttachCredit { ledger, mux, queue, outbound, release } = credit;
+        let handoff = BridgeHandoff { io, dispatch, credit: ledger, pending_credit };
+        match BusinessSession::from_handoff(handoff, refusal_code, reset_code, now) {
+            Ok(session) => Ok(session),
+            Err((error, handoff)) => {
+                let BridgeHandoff { io, dispatch, credit: ledger, pending_credit: _ } = *handoff;
+                Err((error, Box::new(Self { io, dispatch, credit: AttachCredit { ledger, mux, queue, outbound, release },
+                    handoff_blocked, policy_expiry_us, mono_floor, server, pending, flushing,
+                    committed, fin, expired, utc_floor })))
+            }
+        }
     }
 }
 
@@ -1558,6 +2087,15 @@ pub fn attach_edge(
         now_us,
     )?;
     validate_edge_guard(&input.initial_access, &input.admission)?;
+    let bound_us = exchange.policy().validity().1.min(exchange.anchor_validity().1).min(input.initial_access.expires())
+        .min(input.core.authorization_validity().1).min(input.core.hop_validity().1);
+    let bound = mono_deadline(now, now_us, bound_us)?;
+    if input.admission.expires_at() <= now || input.admission.expires_at() > bound
+        || !matches!(input.admission.status(), crate::next_admission::AdmissionStatus::Live)
+        || !matches!(input.admission.attachment_state(now), crate::next_admission::State::None)
+        || !matches!(input.admission.address_state(now), crate::next_admission::State::None) {
+        return Err(AttachError::AccessMismatch);
+    }
     let binding = ChannelBinding::from_exporter(exchange.channel_binding());
     let mut dispatch =
         SessionDispatch::new(Role::Initiator, 4, input.admission, input.local_target)
@@ -1577,17 +2115,22 @@ pub fn attach_edge(
         now,
     )?;
     let mut io = SessionIo::new(exchange, keepalive).map_err(|_| AttachError::Io)?;
+    let mut credit = AttachCredit::new(&mut io, Role::Initiator)?;
+    credit.edge_open(client.stream_id())?;
     let open = client.signed_open();
     let header = open.header(client.stream_id().raw()).map_err(|_| AttachError::InvalidRequest)?;
-    if !io.queue_frame(header, &open.encode()).map_err(|_| AttachError::Io)? {
+    if !io.queue_frame(header, &open.encode()).map_err(classify_attach_io)? {
         return Err(AttachError::Busy);
     }
     Ok(EdgeAttachSession {
         io,
+        credit,
         dispatch,
         client,
         ingest,
         attached: None,
+        fin: AttachFin::new(),
+        handoff_blocked: false,
         expired: false,
         utc_floor: now_us,
         mono_floor: now,
@@ -1602,6 +2145,7 @@ pub fn attach_core(
     input: CoreAttachInput,
     commit: Box<dyn CoreAttachCommit>,
     now_us: u64,
+    now: MonoTime,
 ) -> Result<CoreAttachSession, AttachError> {
     validate_attach_frame_limits(&exchange)?;
     validate_exchange_authority(
@@ -1612,9 +2156,27 @@ pub fn attach_core(
         input.local_target,
         now_us,
     )?;
+    validate_edge_guard(&input.initial_access, &input.admission)?;
+    let policy_expiry_us = exchange.policy().validity().1;
+    // Never stretch caller-provided evidence: only accept a fresh peer guard
+    // whose deadline is no later than all independently verified bounds.
+    let edge_hop_expiry = exchange.verified_edge_hop().ok_or(AttachError::PeerMismatch)?.validity().1;
+    let bound_us = policy_expiry_us.min(exchange.anchor_validity().1).min(edge_hop_expiry).min(input.initial_access.expires())
+        .min(input.core.authorization_validity().1).min(input.core.hop_validity().1);
+    let bound = mono_deadline(now, now_us, bound_us)?;
+    if input.admission.expires_at() <= now || input.admission.expires_at() > bound
+        || !matches!(input.admission.status(), crate::next_admission::AdmissionStatus::Live)
+        || !matches!(input.admission.attachment_state(now), crate::next_admission::State::None)
+        || !matches!(input.admission.address_state(now), crate::next_admission::State::None) {
+        return Err(AttachError::AccessMismatch);
+    }
+    let cap = exchange.hello_limits().max_streams().min(exchange.ack_limits().max_streams()).min(64) as u8;
+    let dispatch = SessionDispatch::new(Role::Responder, cap, input.admission, input.local_target)
+        .map_err(AttachError::Dispatch)?;
     let binding = ChannelBinding::from_exporter(exchange.channel_binding());
     let peer = exchange.peer();
-    let io = SessionIo::new(exchange, keepalive).map_err(|_| AttachError::Io)?;
+    let mut io = SessionIo::new(exchange, keepalive).map_err(|_| AttachError::Io)?;
+    let credit = AttachCredit::new(&mut io, Role::Responder)?;
     let server = AttachServer::new(
         peer,
         input.initial_access,
@@ -1631,10 +2193,16 @@ pub fn attach_core(
     )?;
     Ok(CoreAttachSession {
         io,
+        credit,
+        dispatch,
+        handoff_blocked: false,
+        policy_expiry_us,
+        mono_floor: now,
         server,
         pending: None,
         flushing: None,
         committed: None,
+        fin: AttachFin::new(),
         expired: false,
         utc_floor: now_us,
     })
@@ -1729,6 +2297,10 @@ fn mono_deadline(now: MonoTime, now_us: u64, expires_us: u64) -> Result<MonoTime
 #[non_exhaustive]
 pub enum AttachError {
     Io,
+    /// Transient transport loss, distinct from protocol and authority errors.
+    TransportLost,
+    HeartbeatTimeout,
+    Protocol,
     Busy,
     NotSent,
     AlreadyAttached,
@@ -1761,6 +2333,15 @@ pub enum AttachError {
     Commit(AttachCommitError),
 }
 
+fn classify_attach_io(error: crate::next_session_io::SessionIoError) -> AttachError {
+    match classify_session_io(error) {
+        BridgeError::TransportLost => AttachError::TransportLost,
+        BridgeError::HeartbeatTimeout => AttachError::HeartbeatTimeout,
+        BridgeError::Protocol => AttachError::Protocol,
+        _ => AttachError::Io,
+    }
+}
+
 impl AttachError {
     #[must_use]
     pub const fn is_connection_error(self) -> bool {
@@ -1774,6 +2355,9 @@ impl AttachError {
     pub const fn message(self) -> &'static str {
         match self {
             Self::Io => "attach transport failed",
+            Self::TransportLost => "attach transport disconnected",
+            Self::HeartbeatTimeout => "attach heartbeat timed out",
+            Self::Protocol => "attach transport protocol failed",
             Self::Busy => "attach writer is busy",
             Self::NotSent => "attach request was not sent",
             Self::AlreadyAttached => "attach response was already accepted",

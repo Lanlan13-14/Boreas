@@ -11,31 +11,35 @@
 //!
 //! # Direction and native scope
 //!
-//! Only the native v4 named-Edge path is implemented:
+//! Native v4 named Edge and Core initiators are supported:
 //!
 //! | function | verified peer | local role | wire order |
 //! |---|---|---|---|
 //! | [`VerifiedHelloExchange::edge_initiate`] | `Core` | `Edge` | send `HELLO`, receive `HELLO_ACK` |
 //! | [`VerifiedHelloExchange::core_accept`] | `Edge` | `Core` | receive `HELLO`, send `HELLO_ACK` |
+//! | [`VerifiedHelloExchange::core_initiate`] | `Core` | `Core` | send `HELLO`, receive `HELLO_ACK` |
+//! | [`VerifiedHelloExchange::core_accept_core`] | `Core` | `Core` | receive `HELLO`, send `HELLO_ACK` |
 //!
 //! The local role is stored when the exchange is constructed and is never
 //! inferred from a peer field. The verified peer role is read only from
 //! [`VerifiedNamedPeer`], never from `HELLO.mode`. `AUTH`/`AUTH_RESULT` are not
 //! registered or sent here; any other frame type is refused before its payload
-//! is read.
+//! is read. TLS binds the exchange to a fresh authenticated channel, but an
+//! epoch echo is not a durable replay cache: callers must enforce cross-session
+//! epoch currency and current revocation and policy before admitting operations.
 //!
 //! # Local declaration binding
 //!
 //! The outgoing `HELLO` is supplied by the trusted caller, but before it is
 //! written this module binds it to the verified inner facts:
 //!
-//! * `mode == Device` (the named inner path proves a named Edge, not a group);
+//! * `mode == Device` for Edge or `mode == Core` for Core;
 //! * `net_id` equals the verified network policy id;
 //! * `target_core.node_id` and `identity_generation` equal the verified Core
 //!   peer learned from the inner channel;
 //! * the version range covers v4 and `conn_epoch != 0`;
-//! * `classes` is inside the Edge class set and `limits.lanes` is exactly the
-//!   class bitmap;
+//! * `classes` is inside the initiator role's allowed set and `limits.lanes` is
+//!   exactly the class bitmap;
 //! * every advertised limit fits the caller-supplied configured ceiling.
 //!
 //! A caller error cannot make this module send a declaration for a different
@@ -299,7 +303,10 @@ impl VerifiedHelloExchange {
     ) -> Result<Self, HelloExchangeError> {
         let local_role = EndpointRole::Edge;
         let verified_peer = verified_peer_role(&inner)?;
-        if verified_peer != PeerRole::Core {
+        if !inner.is_initiator()
+            || inner.local_role() != NodeRole::Edge
+            || verified_peer != PeerRole::Core
+        {
             return Err(HelloExchangeError::PeerRoleUnsupported);
         }
         let network_id = inner.policy().net_id();
@@ -317,6 +324,88 @@ impl VerifiedHelloExchange {
             inner,
             local_role,
             hello: outgoing_hello,
+            ack,
+        })
+    }
+
+    /// Core initiator: verify the Core declaration and ACK against the
+    /// root-authenticated target and the caller's Core HELLO policy.
+    pub fn core_initiate(
+        mut inner: VerifiedNamedInner,
+        outgoing_hello: Hello,
+        policy: HelloPolicy,
+        local_limits: Limits,
+        bounds: HelloExchangeBounds,
+    ) -> Result<Self, HelloExchangeError> {
+        if !inner.is_initiator()
+            || inner.local_role() != NodeRole::Core
+            || verified_peer_role(&inner)? != PeerRole::Core
+        {
+            return Err(HelloExchangeError::PeerRoleUnsupported);
+        }
+        let target = inner.target_core();
+        let target_node = node_id(target.core_id(), 1, PkiNodeRole::Core)
+            .map_err(|_| HelloExchangeError::CoreTarget)?;
+        let peer = inner.peer();
+        if peer.node_id() != target_node
+            || peer.identity_generation() != target.identity_generation()
+        {
+            return Err(HelloExchangeError::CoreTarget);
+        }
+        let context = ExchangeContext {
+            policy,
+            network_id: inner.policy().net_id(),
+            target_node,
+            target_generation: target.identity_generation(),
+            local_limits,
+            bounds,
+        };
+        let ack = run_core_initiator(inner.established_mut(), &outgoing_hello, context)?;
+        Ok(Self {
+            inner,
+            local_role: EndpointRole::Core,
+            hello: outgoing_hello,
+            ack,
+        })
+    }
+
+    /// Core acceptor: only an independently verified Core peer may use this
+    /// path; local grants are selected by the supplied builder as for Edge.
+    pub fn core_accept_core<F>(
+        mut inner: VerifiedNamedInner,
+        policy: HelloPolicy,
+        local_limits: Limits,
+        bounds: HelloExchangeBounds,
+        build_ack: F,
+    ) -> Result<Self, HelloExchangeError>
+    where
+        F: FnOnce(&Hello, VerifiedNamedPeer) -> Result<HelloAck, HelloExchangeError>,
+    {
+        if inner.is_initiator()
+            || inner.local_role() != NodeRole::Core
+            || verified_peer_role(&inner)? != PeerRole::Core
+        {
+            return Err(HelloExchangeError::PeerRoleUnsupported);
+        }
+        let target = inner.target_core();
+        let target_node = node_id(target.core_id(), 1, PkiNodeRole::Core)
+            .map_err(|_| HelloExchangeError::CoreTarget)?;
+        let peer = inner.peer();
+        let context = ExchangeContext {
+            policy,
+            network_id: inner.policy().net_id(),
+            target_node,
+            target_generation: target.identity_generation(),
+            local_limits,
+            bounds,
+        };
+        let (hello, ack) = run_core(inner.established_mut(), context, PeerRole::Core, |hello| {
+            build_ack(hello, peer)
+        })?;
+        Ok(Self {
+            inner,
+            local_role: EndpointRole::Core,
+            hello,
             ack,
         })
     }
@@ -340,7 +429,10 @@ impl VerifiedHelloExchange {
     {
         let local_role = EndpointRole::Core;
         let verified_peer = verified_peer_role(&inner)?;
-        if verified_peer != PeerRole::EdgeDevice {
+        if inner.is_initiator()
+            || inner.local_role() != NodeRole::Core
+            || verified_peer != PeerRole::EdgeDevice
+        {
             return Err(HelloExchangeError::PeerRoleUnsupported);
         }
         let network_id = inner.policy().net_id();
@@ -373,6 +465,12 @@ impl VerifiedHelloExchange {
     #[must_use]
     pub const fn local_role(&self) -> EndpointRole {
         self.local_role
+    }
+
+    /// The direction of this authenticated transport, independent of node role.
+    #[must_use]
+    pub const fn is_initiator(&self) -> bool {
+        self.inner.is_initiator()
     }
 
     /// Consume the exchange and return the same verified named inner token.
@@ -411,6 +509,30 @@ impl VerifiedHelloExchange {
     #[must_use]
     pub fn peer(&self) -> VerifiedNamedPeer {
         self.inner.peer()
+    }
+
+    /// Root-verified Core hop proof, when the named peer is a Core.
+    #[must_use]
+    pub fn verified_core_hop(&self) -> Option<&boreas_pki::next_core_trust::VerifiedCoreHopKey> {
+        self.inner.verified_core_hop()
+    }
+
+    /// Root-verified named Edge hop proof, when the peer is an Edge.
+    #[must_use]
+    pub fn verified_edge_hop(&self) -> Option<&boreas_pki::next_edge_trust::VerifiedNamedEdgeHop> {
+        self.inner.verified_edge_hop()
+    }
+
+    /// Root-verified local Core hop proof for a Core-to-Core connection.
+    #[must_use]
+    pub fn local_core_hop(&self) -> Option<&boreas_pki::next_core_trust::VerifiedCoreHopKey> {
+        self.inner.local_core_hop()
+    }
+
+    /// Root-authorized identity authority validity for this channel.
+    #[must_use]
+    pub const fn anchor_validity(&self) -> (u64, u64) {
+        self.inner.anchor_validity()
     }
 
     /// Negotiated inner-TLS facts.
@@ -473,6 +595,43 @@ fn run_edge<S: Duplex + ?Sized>(
         context.target_generation,
         context.local_limits,
     )?;
+    write_hello(stream, hello, context.bounds)?;
+    let ack = read_ack(stream, context.bounds)?;
+    context
+        .policy
+        .validate_ack(
+            hello,
+            &ack,
+            &VerifiedPeer::from_preverified_role(PeerRole::Core),
+        )
+        .map_err(HelloExchangeError::Policy)?;
+    if ack.net_id() != context.network_id {
+        return Err(HelloExchangeError::LocalAck);
+    }
+    stream.clear_handshake_deadline().map_err(map_io)?;
+    Ok(ack)
+}
+
+/// Core initiator wire order. Validate the declaration locally with the same
+/// Core policy used on receipt; this checks policy role, mode, capabilities,
+/// classes, limits, network and exact target before any bytes are sent.
+fn run_core_initiator<S: Duplex + ?Sized>(
+    stream: &mut S,
+    hello: &Hello,
+    context: ExchangeContext,
+) -> Result<HelloAck, HelloExchangeError> {
+    context
+        .policy
+        .validate_hello(hello, &VerifiedPeer::from_preverified_role(PeerRole::Core))
+        .map_err(HelloExchangeError::Policy)?;
+    let target = hello.target_core();
+    if hello.net_id() != context.network_id
+        || target.node_id() != context.target_node
+        || target.identity_generation() != context.target_generation
+        || !limits_within(hello.limits(), context.local_limits)
+    {
+        return Err(HelloExchangeError::LocalHello);
+    }
     write_hello(stream, hello, context.bounds)?;
     let ack = read_ack(stream, context.bounds)?;
     context

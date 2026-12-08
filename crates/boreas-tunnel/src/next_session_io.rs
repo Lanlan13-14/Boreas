@@ -14,6 +14,7 @@ use boreas_proto::next::{
     Decoder, Frame, FrameError, FrameHeader, FrameKind,
     fixed::{Ping, Pong},
     frame::HEADER_LEN,
+    hello::Limits,
 };
 
 use crate::{
@@ -21,7 +22,10 @@ use crate::{
     next_endpoint::NextTransport,
     next_hello_exchange::VerifiedHelloExchange,
     next_hello_policy::EndpointRole,
+    next_credit::LaneLimits,
+    next_io_credit::IoCredit,
     next_inner_progress::{InnerProgress, InnerProgressError, ReadOutcome, WaitOutcome},
+    next_stream::Role,
     next_transport::{SessionRole, WssHeartbeatActivation},
     ws::{WsKeepaliveInterval, heartbeat::HeartbeatError},
 };
@@ -88,6 +92,19 @@ pub(crate) struct SessionIo {
     output: Option<Outbound>,
     inbound_max_data: u32,
     outbound_max_data: u32,
+    // These are taken from the actual exchange, never synthesized at handoff.
+    inbound_limits: Limits,
+    outbound_limits: Limits,
+    granted_classes: u16,
+    local_role: Role,
+    target_core_node: u16,
+    peer_node: u16,
+    peer_generation: u64,
+    peer_role: NodeRole,
+    peer_core: Option<u8>,
+    credit: Option<IoCredit>,
+    credit_initialized: bool,
+    unaccounted_frame: bool,
     direct_stats: DirectControlStats,
     failed: bool,
 }
@@ -97,19 +114,26 @@ impl SessionIo {
         exchange: VerifiedHelloExchange,
         local_interval: WsKeepaliveInterval,
     ) -> Result<Self, SessionIoError> {
-        let (local_role, inbound_max_data, outbound_max_data) = match exchange.local_role() {
-            EndpointRole::Edge => (
-                SessionRole::Edge,
-                exchange.hello_limits().max_frame(),
-                exchange.ack_limits().max_frame(),
-            ),
-            EndpointRole::Core => (
-                SessionRole::Core,
-                exchange.ack_limits().max_frame(),
-                exchange.hello_limits().max_frame(),
-            ),
+        let local_role = match exchange.local_role() {
+            EndpointRole::Edge => SessionRole::Edge,
+            EndpointRole::Core => SessionRole::Core,
         };
-        let peer_role = match exchange.peer().role() {
+        let (inbound_limits, outbound_limits) = if exchange.is_initiator() {
+            (exchange.hello_limits(), exchange.ack_limits())
+        } else {
+            (exchange.ack_limits(), exchange.hello_limits())
+        };
+        let inbound_max_data = inbound_limits.max_frame();
+        let outbound_max_data = outbound_limits.max_frame();
+        let granted_classes = exchange.ack().granted_classes();
+        let mux_role = if exchange.is_initiator() { Role::Initiator } else { Role::Responder };
+        let target_core_node = boreas_pki::node_id(exchange.target_core().core_id(), 1,
+            boreas_pki::NodeRole::Core).map_err(|_| SessionIoError::UnsupportedPeer)?;
+        let peer_node = exchange.peer().node_id();
+        let peer_generation = exchange.peer().identity_generation();
+        let authenticated_peer_role = exchange.peer().role();
+        let peer_core = exchange.peer().core_id();
+        let peer_role = match authenticated_peer_role {
             NodeRole::Edge => SessionRole::Edge,
             NodeRole::Core => SessionRole::Core,
             NodeRole::EnrollmentService => return Err(SessionIoError::UnsupportedPeer),
@@ -142,10 +166,63 @@ impl SessionIo {
             output: None,
             inbound_max_data,
             outbound_max_data,
+            inbound_limits,
+            outbound_limits,
+            granted_classes,
+            local_role: mux_role,
+            target_core_node,
+            peer_node,
+            peer_generation,
+            peer_role: authenticated_peer_role,
+            peer_core,
+            credit: None,
+            credit_initialized: false,
+            unaccounted_frame: false,
             direct_stats: DirectControlStats::default(),
             failed: false,
         })
     }
+
+    /// Install the sole credit ledger from the actual HELLO/ACK ceilings.
+    /// Initialization is one-shot, including after a bridge has taken it.
+    pub(crate) fn enable_credit(&mut self) -> Result<(), SessionIoError> {
+        self.ensure_live()?;
+        if self.credit_initialized || self.unaccounted_frame {
+            return Err(SessionIoError::Poisoned);
+        }
+        let outbound = LaneLimits::new(self.outbound_limits.lanes().as_array());
+        let inbound = LaneLimits::new(self.inbound_limits.lanes().as_array());
+        self.credit = Some(IoCredit::new(outbound, inbound).map_err(|_| SessionIoError::Poisoned)?);
+        self.credit_initialized = true;
+        Ok(())
+    }
+
+    pub(crate) fn take_credit(&mut self) -> Result<IoCredit, SessionIoError> {
+        self.ensure_live()?;
+        self.credit.take().ok_or(SessionIoError::Poisoned)
+    }
+
+    /// A bridge cannot account for an ordinary queued frame whose completion
+    /// token is not transferred. Direct heartbeats remain owned by SessionIo.
+    pub(crate) fn has_untracked_output(&self) -> bool {
+        self.output.as_ref().is_some_and(|out| out.control.is_none())
+    }
+
+    /// Sticky evidence that ordinary traffic has crossed this IO. This forbids
+    /// late ledger initialization; it does not certify that an external owner
+    /// has or has not accounted for an individual frame.
+    pub(crate) fn has_unaccounted_frame(&self) -> bool { self.unaccounted_frame }
+
+    pub(crate) fn inbound_limits(&self) -> Limits { self.inbound_limits }
+    pub(crate) fn outbound_limits(&self) -> Limits { self.outbound_limits }
+    pub(crate) fn granted_classes(&self) -> u16 { self.granted_classes }
+    pub(crate) fn local_role(&self) -> Role { self.local_role }
+    pub(crate) fn target_core_node(&self) -> u16 { self.target_core_node }
+    pub(crate) fn peer_identity(&self) -> (u16, u64) { (self.peer_node, self.peer_generation) }
+    pub(crate) fn peer_role(&self) -> NodeRole { self.peer_role }
+    pub(crate) fn peer_core(&self) -> Option<u8> { self.peer_core }
+    pub(crate) fn is_failed(&self) -> bool { self.failed }
+    pub(crate) fn credit_was_taken(&self) -> bool { self.credit_initialized && self.credit.is_none() }
 
     /// Queue one ordinary frame from the policy owner. A busy writer returns
     /// `false`; control frames have their own bounded slot and priority.
@@ -184,6 +261,7 @@ impl SessionIo {
         encoded.extend_from_slice(&header.encode());
         encoded.extend_from_slice(body);
         self.queue_encoded(&encoded, None, now)?;
+        self.unaccounted_frame = true;
         Ok(true)
     }
 
@@ -228,6 +306,9 @@ impl SessionIo {
             return Ok(None);
         };
         self.read_deadline = None;
+        if !matches!(frame.header().kind(), FrameKind::Ping | FrameKind::Pong) {
+            self.unaccounted_frame = true;
+        }
         match frame.header().kind() {
             FrameKind::Ping => {
                 let direct = self

@@ -8,11 +8,10 @@
 //!
 //! # Direction of this slice
 //!
-//! Only one direction is implemented: a **named Edge dials a Core**, and the
-//! Core accepts that named Edge. It is deliberately not a general role matrix.
-//! Core–Core may reuse the same private-constructor token and the same
-//! [`VerifiedNamedInner`] shape later; it must add its own peer verification,
-//! not relabel an Edge as a Core.
+//! Named Edge -> Core and named Core -> Core are supported. The Core path
+//! verifies a distinct root-signed Core hop binding for each endpoint. The
+//! caller must independently provide current expected generations and policy;
+//! signed validity alone does not prove revocation or anti-rollback state.
 //!
 //! # What each side proves
 //!
@@ -42,6 +41,14 @@
 //! is accepted only by the Core's named-Edge verification; a Core credential
 //! presented as the dialing key must be rejected there, never relabelled as an
 //! Edge.
+//!
+//! **Core initiator and acceptor.** Each additionally checks its own CoreHop
+//! evidence against its configured local leaf SPKI, its expected CoreID and
+//! generation, the same root, policy digest, validity and issuer scope. Each
+//! verifies the remote Core against the SPKI in the completed mutual TLS
+//! handshake and an independently supplied expected Core identity. TLS
+//! CertificateVerify supplies channel freshness; the signed binding is a
+//! reusable long-term credential, not a replay cache.
 //!
 //! **Server ([`NamedCoreAcceptor`], the Core).** Independently provisioned Edge
 //! evidence is verified only against the key from the completed strict mTLS
@@ -142,7 +149,7 @@ use boreas_pki::next_core_trust::{
     VerifiedCoreHopKey, verify_core_hop_key_binding,
 };
 use boreas_pki::next_edge_trust::{
-    ExpectedNamedEdgeHop, NAMED_EDGE_HOP_TBS_LEN, NamedEdgeHopVerification,
+    ExpectedNamedEdgeHop, NAMED_EDGE_HOP_TBS_LEN, NamedEdgeHopVerification, VerifiedNamedEdgeHop,
     verify_named_edge_hop_binding,
 };
 use boreas_pki::provisioning::RootsBundle;
@@ -545,12 +552,21 @@ pub struct VerifiedNamedInner {
     target_core: ExpectedCoreHop,
     policy: VerifiedNetworkContext,
     class: NextTransport,
-    /// Present on the dialing Edge: the verified peer Core hop token.
+    /// Verified peer Core hop token, absent when the peer is an Edge.
     verified_core_hop: Option<VerifiedCoreHopKey>,
+    verified_edge_hop: Option<VerifiedNamedEdgeHop>,
+    /// Verified local Core hop token for a Core-to-Core connection.
+    local_core_hop: Option<VerifiedCoreHopKey>,
+    anchor_validity: (u64, u64),
+    local_role: NodeRole,
+    initiator: bool,
 }
 
 impl VerifiedNamedInner {
-    #[allow(clippy::too_many_arguments, reason = "all verified channel facts must remain bound")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "all verified channel facts must remain bound"
+    )]
     fn new(
         established: EstablishedStream<Box<dyn Duplex>>,
         peer: VerifiedNamedPeer,
@@ -560,6 +576,11 @@ impl VerifiedNamedInner {
         policy: VerifiedNetworkContext,
         class: NextTransport,
         verified_core_hop: Option<VerifiedCoreHopKey>,
+        verified_edge_hop: Option<VerifiedNamedEdgeHop>,
+        local_core_hop: Option<VerifiedCoreHopKey>,
+        anchor_validity: (u64, u64),
+        local_role: NodeRole,
+        initiator: bool,
     ) -> Self {
         Self {
             established,
@@ -570,14 +591,49 @@ impl VerifiedNamedInner {
             policy,
             class,
             verified_core_hop,
+            verified_edge_hop,
+            local_core_hop,
+            anchor_validity,
+            local_role,
+            initiator,
         }
     }
 
-    /// On the dialing Edge, the peer Core hop binding verified during the
-    /// named handshake. `None` on a Core that accepted an Edge.
+    /// The verified peer Core hop token on either Core-peer path; `None` when
+    /// the peer is an Edge.
     #[must_use]
     pub fn verified_core_hop(&self) -> Option<&VerifiedCoreHopKey> {
         self.verified_core_hop.as_ref()
+    }
+
+    /// Root-verified named Edge hop token when the peer is an Edge.
+    #[must_use]
+    pub fn verified_edge_hop(&self) -> Option<&VerifiedNamedEdgeHop> {
+        self.verified_edge_hop.as_ref()
+    }
+
+    /// Local Core hop proof verified against the actual local key and root.
+    #[must_use]
+    pub fn local_core_hop(&self) -> Option<&VerifiedCoreHopKey> {
+        self.local_core_hop.as_ref()
+    }
+
+    /// Root-authorized identity authority validity for this channel.
+    #[must_use]
+    pub const fn anchor_validity(&self) -> (u64, u64) {
+        self.anchor_validity
+    }
+
+    /// Local role fixed by the authenticated constructor, never by HELLO.
+    #[must_use]
+    pub const fn local_role(&self) -> NodeRole {
+        self.local_role
+    }
+
+    /// True only for a verified TLS connector, false for an acceptor.
+    #[must_use]
+    pub const fn is_initiator(&self) -> bool {
+        self.initiator
     }
 
     /// Verified peer facts.
@@ -673,6 +729,14 @@ pub struct NamedEdgeClient {
     policy: VerifiedNetworkContext,
     expected_core: ExpectedCoreHop,
     evidence: CoreHopEvidence,
+    local_core: Option<LocalCoreEvidence>,
+}
+
+/// Root-signed local Core identity, checked against the local TLS leaf.
+struct LocalCoreEvidence {
+    expected: ExpectedCoreHop,
+    evidence: CoreHopEvidence,
+    spki: Vec<u8>,
 }
 
 impl NamedEdgeClient {
@@ -705,7 +769,41 @@ impl NamedEdgeClient {
             policy,
             expected_core,
             evidence,
+            local_core: None,
         })
+    }
+
+    /// Build a Core initiator using the same strict connector as an Edge.
+    /// Both expected identities and the verified policy must come from current,
+    /// independent local state, not from a peer or a locator. Local evidence
+    /// must bind the exact local certificate key and is rechecked at connect.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_core(
+        local_certificate_pem: &[u8],
+        local_private_key_pem: &[u8],
+        anchor: AuthorizedTrustAnchor,
+        policy: VerifiedNetworkContext,
+        local_core: ExpectedCoreHop,
+        local_evidence: CoreHopEvidence,
+        expected_core: ExpectedCoreHop,
+        evidence: CoreHopEvidence,
+    ) -> Result<Self, NamedInnerError> {
+        let spki = single_ml_dsa_spki(local_certificate_pem)
+            .map_err(|_| NamedInnerError::LocalIdentity)?;
+        let mut client = Self::new(
+            local_certificate_pem,
+            local_private_key_pem,
+            anchor,
+            policy,
+            expected_core,
+            evidence,
+        )?;
+        client.local_core = Some(LocalCoreEvidence {
+            expected: local_core,
+            evidence: local_evidence,
+            spki,
+        });
+        Ok(client)
     }
 
     /// Run the strict handshake and authorize the expected Core.
@@ -735,6 +833,9 @@ impl NamedEdgeClient {
         require_profile(negotiated)?;
         require_policy_time(&self.policy, now_us)?;
         self.anchor.require_valid(now_us)?;
+        let local_core_hop = self.local_core.as_ref().map(|local| verify_core_evidence(
+            &self.anchor, &self.policy, local.expected, &local.evidence, &local.spki, now_us,
+        )).transpose()?;
 
         let peer_spki = verified_peer_spki(&established)?;
         let verified = verify_core_hop_key_binding(&CoreHopVerification {
@@ -792,6 +893,15 @@ impl NamedEdgeClient {
             self.policy,
             class,
             Some(verified),
+            None,
+            local_core_hop,
+            self.anchor.validity(),
+            if self.local_core.is_some() {
+                NodeRole::Core
+            } else {
+                NodeRole::Edge
+            },
+            true,
         ))
     }
 }
@@ -805,8 +915,13 @@ pub struct NamedCoreAcceptor {
     anchor: AuthorizedTrustAnchor,
     policy: VerifiedNetworkContext,
     own_core: ExpectedCoreHop,
-    expected_edge: ExpectedNamedEdgeHop,
-    evidence: EdgeHopEvidence,
+    peer: ExpectedNamedPeer,
+    local_core: Option<LocalCoreEvidence>,
+}
+
+enum ExpectedNamedPeer {
+    Edge(ExpectedNamedEdgeHop, EdgeHopEvidence),
+    Core(ExpectedCoreHop, CoreHopEvidence),
 }
 
 impl NamedCoreAcceptor {
@@ -834,8 +949,45 @@ impl NamedCoreAcceptor {
             anchor,
             policy,
             own_core,
-            expected_edge,
-            evidence,
+            peer: ExpectedNamedPeer::Edge(expected_edge, evidence),
+            local_core: None,
+        })
+    }
+
+    /// Build a Core acceptor for one independently expected Core peer.
+    /// The local target and peer generation must be current trusted inputs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_core(
+        local_certificate_pem: &[u8],
+        local_private_key_pem: &[u8],
+        anchor: AuthorizedTrustAnchor,
+        policy: VerifiedNetworkContext,
+        own_core: ExpectedCoreHop,
+        own_evidence: CoreHopEvidence,
+        expected_peer: ExpectedCoreHop,
+        peer_evidence: CoreHopEvidence,
+    ) -> Result<Self, NamedInnerError> {
+        let spki = single_ml_dsa_spki(local_certificate_pem)
+            .map_err(|_| NamedInnerError::LocalIdentity)?;
+        let identity = local_identity(
+            local_certificate_pem,
+            local_private_key_pem,
+            &anchor,
+            &policy,
+        )?;
+        let acceptor = OpenSslAcceptor::from_pem_identity(&identity, Policy::production_default())
+            .map_err(|_| NamedInnerError::LocalIdentity)?;
+        Ok(Self {
+            acceptor,
+            anchor,
+            policy,
+            own_core,
+            peer: ExpectedNamedPeer::Core(expected_peer, peer_evidence),
+            local_core: Some(LocalCoreEvidence {
+                expected: own_core,
+                evidence: own_evidence,
+                spki,
+            }),
         })
     }
 
@@ -864,38 +1016,71 @@ impl NamedCoreAcceptor {
         require_policy_time(&self.policy, now_us)?;
         self.anchor.require_valid(now_us)?;
 
+        let local_core_hop = self.local_core.as_ref().map(|local| verify_core_evidence(
+            &self.anchor, &self.policy, local.expected, &local.evidence, &local.spki, now_us,
+        )).transpose()?;
         let peer_spki = verified_peer_spki(&established)?;
-        let verified = verify_named_edge_hop_binding(&NamedEdgeHopVerification {
-            statement: &self.evidence.statement,
-            ed25519_signature: &self.evidence.ed25519_signature,
-            mldsa65_signature: self.evidence.mldsa65_signature.as_slice(),
-            root: &self.anchor.root,
-            expected_edge: self.expected_edge,
-            policy: &self.policy,
-            verified_peer_spki_der: &peer_spki,
-            now_us,
-        })
-        .map_err(|_| NamedInnerError::EdgeBinding)?;
-        if verified.root_fingerprint() != self.anchor.root_fingerprint {
-            return Err(NamedInnerError::TrustAnchor);
-        }
-        if !scope_covers(
-            &self.anchor.issuer,
-            PkiNodeRole::Edge,
-            verified.home_core_id(),
-        ) {
-            return Err(NamedInnerError::EdgeScope);
-        }
-
-        let peer_identity = PeerIdentity::policy_bound(
-            verified.net_id(),
-            verified.device_id(),
-            verified.identity_generation(),
-            NodeRole::Edge,
-            self.policy,
-        )
-        .ok_or(NamedInnerError::Policy)?;
-        let peer = VerifiedNamedPeer::new(peer_identity, verified.hop_spki_sha256());
+        let (peer, verified_core_hop, verified_edge_hop) = match &self.peer {
+            ExpectedNamedPeer::Edge(expected_edge, evidence) => {
+                let verified = verify_named_edge_hop_binding(&NamedEdgeHopVerification {
+                    statement: &evidence.statement,
+                    ed25519_signature: &evidence.ed25519_signature,
+                    mldsa65_signature: evidence.mldsa65_signature.as_slice(),
+                    root: &self.anchor.root,
+                    expected_edge: *expected_edge,
+                    policy: &self.policy,
+                    verified_peer_spki_der: &peer_spki,
+                    now_us,
+                })
+                .map_err(|_| NamedInnerError::EdgeBinding)?;
+                if verified.root_fingerprint() != self.anchor.root_fingerprint {
+                    return Err(NamedInnerError::TrustAnchor);
+                }
+                if !scope_covers(
+                    &self.anchor.issuer,
+                    PkiNodeRole::Edge,
+                    verified.home_core_id(),
+                ) {
+                    return Err(NamedInnerError::EdgeScope);
+                }
+                let identity = PeerIdentity::policy_bound(
+                    verified.net_id(),
+                    verified.device_id(),
+                    verified.identity_generation(),
+                    NodeRole::Edge,
+                    self.policy,
+                )
+                .ok_or(NamedInnerError::Policy)?;
+                (
+                    VerifiedNamedPeer::new(identity, verified.hop_spki_sha256()),
+                    None,
+                    Some(verified),
+                )
+            }
+            ExpectedNamedPeer::Core(expected, evidence) => {
+                let verified = verify_core_evidence(
+                    &self.anchor,
+                    &self.policy,
+                    *expected,
+                    evidence,
+                    &peer_spki,
+                    now_us,
+                )?;
+                let identity = PeerIdentity::policy_bound(
+                    verified.net_id(),
+                    core_node_id(verified.core_id())?,
+                    verified.identity_generation(),
+                    NodeRole::Core,
+                    self.policy,
+                )
+                .ok_or(NamedInnerError::Policy)?;
+                (
+                    VerifiedNamedPeer::new(identity, verified.hop_spki_sha256()),
+                    Some(verified),
+                    None,
+                )
+            }
+        };
 
         let exporter = export_next_channel(
             &established,
@@ -917,9 +1102,49 @@ impl NamedCoreAcceptor {
             self.own_core,
             self.policy,
             class,
-            None,
+            verified_core_hop,
+            verified_edge_hop,
+            local_core_hop,
+            self.anchor.validity(),
+            NodeRole::Core,
+            false,
         ))
     }
+}
+
+/// Check a Core binding against an independently obtained local or peer SPKI.
+fn verify_core_evidence(
+    anchor: &AuthorizedTrustAnchor,
+    policy: &VerifiedNetworkContext,
+    expected: ExpectedCoreHop,
+    evidence: &CoreHopEvidence,
+    spki: &[u8],
+    now_us: u64,
+) -> Result<VerifiedCoreHopKey, NamedInnerError> {
+    let verified = verify_core_hop_key_binding(&CoreHopVerification {
+        statement: evidence.statement(),
+        ed25519_signature: evidence.ed25519_signature(),
+        mldsa65_signature: evidence.mldsa65_signature(),
+        root: &anchor.root,
+        expected_core: expected,
+        policy,
+        verified_peer_spki_der: spki,
+        now_us,
+    })
+    .map_err(|_| NamedInnerError::CoreBinding)?;
+    if verified.net_id() != policy.net_id() {
+        return Err(NamedInnerError::Policy);
+    }
+    if verified.root_fingerprint() != anchor.root_fingerprint {
+        return Err(NamedInnerError::TrustAnchor);
+    }
+    if verified.authority() != CoreHopAuthority::NetworkRoot {
+        return Err(NamedInnerError::CoreBinding);
+    }
+    if !scope_covers(&anchor.issuer, PkiNodeRole::Core, verified.core_id()) {
+        return Err(NamedInnerError::CoreScope);
+    }
+    Ok(verified)
 }
 
 fn require_profile(negotiated: NegotiatedParameters) -> Result<(), NamedInnerError> {
@@ -1055,3 +1280,653 @@ pub(crate) mod real_tls_tests;
 pub(crate) mod session_tls_tests;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod core_core_tests {
+    //! In-process, root-signed Core-to-Core mTLS and HELLO vectors.
+    use super::real_tls_tests;
+    use super::{
+        AuthorizedTrustAnchor, CoreHopEvidence, NamedCoreAcceptor, NamedEdgeClient, NamedInnerError,
+    };
+    use crate::next_hello_exchange::{HelloExchangeBounds, VerifiedHelloExchange};
+    use crate::next_hello_policy::{CoreTarget, EndpointRole, HelloPolicy, NetworkId};
+    use boreas_crypto::NodeRole;
+    use boreas_pki::next_core_trust::{
+        CoreHopAuthority, CoreHopStatement, ExpectedCoreHop, SIGNING_DOMAIN,
+    };
+    use boreas_pki::provisioning::{RootsBundle, SignedRootAuthorization};
+    use boreas_pki::root_authorization::{
+        MAX_CHAIN_DEPTH, NetworkRootPin, Purpose, RootAuthorizationCandidate, Scope,
+    };
+    use boreas_pki::{NodeRole as PkiNodeRole, verify_network_policy};
+    use boreas_proto::network_policy::NetworkPolicyCandidate;
+    use boreas_proto::next::hello::{
+        Hello, HelloAck, HelloAckFields, HelloFields, LaneCeilings, Limits, Mode, TargetCore,
+    };
+    use boreas_proto::objects::MldsaParameterSet;
+    use openssl::asn1::Asn1Time;
+    use openssl::bn::BigNum;
+    use openssl::hash::MessageDigest;
+    use openssl::pkey::{KeyType, PKey, Private};
+    use openssl::sign::Signer;
+    use openssl::x509::extension::{
+        BasicConstraints, ExtendedKeyUsage, KeyUsage, SubjectAlternativeName,
+    };
+    use openssl::x509::{X509, X509Name, X509NameBuilder};
+    use std::time::Duration;
+
+    const NET_ID: [u8; 16] = [0x4e; 16];
+    const WINDOW_START_US: u64 = 900_000;
+    const NOW_US: u64 = 1_000_000;
+    const WINDOW_END_US: u64 = 1_100_000;
+    const CORE_ID: u8 = 4;
+    const CORE2_ID: u8 = 5;
+    const GEN1: u64 = 3;
+    const GEN2: u64 = 9;
+    const ROOT_AUTHORIZATION_DOMAIN: &[u8] = b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE\0";
+    struct RootKeys {
+        ed: PKey<Private>,
+        pq: PKey<Private>,
+    }
+
+    impl RootKeys {
+        fn generate(seed: u8) -> Self {
+            Self {
+                ed: PKey::generate_ed25519().expect("in-process Ed25519 root key"),
+                pq: mldsa_key(seed),
+            }
+        }
+
+        fn pin(&self) -> NetworkRootPin {
+            NetworkRootPin::provisioned(
+                NET_ID,
+                self.ed.public_key_to_der().expect("root Ed25519 SPKI"),
+                MldsaParameterSet::Mldsa65,
+                self.pq.public_key_to_der().expect("root ML-DSA-65 SPKI"),
+            )
+            .expect("NetworkRoot pin")
+        }
+
+        fn bundle(&self, ia_certificate: &X509, ia_ed: &PKey<Private>) -> RootsBundle {
+            let candidate = RootAuthorizationCandidate {
+                net_id: NET_ID,
+                issuer_key_id: b"boreas-test-ia".to_vec(),
+                issuer_generation: 1,
+                purpose: Purpose::Identity,
+                ed25519_public_key_der: ia_ed.public_key_to_der().expect("IA Ed25519 SPKI"),
+                mldsa_parameter_set: MldsaParameterSet::Mldsa65,
+                mldsa_public_key_der: ia_certificate
+                    .public_key()
+                    .expect("IA public key")
+                    .public_key_to_der()
+                    .expect("IA SPKI"),
+                scope: Scope::Identity {
+                    roles: vec![PkiNodeRole::Edge, PkiNodeRole::Core],
+                    home_cores: vec![CORE_ID, CORE2_ID],
+                },
+                not_before: WINDOW_START_US,
+                expires: WINDOW_END_US,
+                chain_depth: MAX_CHAIN_DEPTH,
+                may_delegate: false,
+            };
+            let raw = candidate.encode_candidate().expect("root authorization");
+            let (ed_sig, pq_sig) = self.sign_domain(ROOT_AUTHORIZATION_DOMAIN, &raw);
+            RootsBundle {
+                net_id: NET_ID,
+                root_ed25519_pub_der: self.ed.public_key_to_der().expect("root Ed25519 SPKI"),
+                root_mldsa65_pub_der: self.pq.public_key_to_der().expect("root ML-DSA-65 SPKI"),
+                authorizations: vec![SignedRootAuthorization {
+                    raw_candidate: raw,
+                    ed25519_signature: ed_sig,
+                    mldsa_signature: pq_sig,
+                }],
+            }
+        }
+
+        /// Both mandatory root signatures over `domain || message`.
+        fn sign_domain(&self, domain: &[u8], message: &[u8]) -> (Vec<u8>, Vec<u8>) {
+            let mut signed = Vec::with_capacity(domain.len() + message.len());
+            signed.extend_from_slice(domain);
+            signed.extend_from_slice(message);
+            (sign(&self.ed, &signed), sign(&self.pq, &signed))
+        }
+    }
+
+    fn sign(key: &PKey<Private>, message: &[u8]) -> Vec<u8> {
+        let mut signer = Signer::new_without_digest(key).expect("ML-DSA/Ed25519 signer");
+        signer
+            .sign_oneshot_to_vec(message)
+            .expect("in-process signature")
+    }
+
+    fn mldsa_key(seed: u8) -> PKey<Private> {
+        PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[seed; 32])
+            .expect("in-process ML-DSA-65 key")
+    }
+
+    fn verified_policy(
+        keys: &RootKeys,
+        pin: &NetworkRootPin,
+    ) -> boreas_pki::VerifiedNetworkContext {
+        let candidate = NetworkPolicyCandidate {
+            net_id: NET_ID,
+            root_key_fingerprint: pin.fingerprint().expect("root pin fingerprint"),
+            overlay_base: [10, 20, 0, 0],
+            version: 1,
+            seq: 1,
+            issued_at: WINDOW_START_US,
+            expires: WINDOW_END_US,
+        };
+        let raw = candidate.encode_tbs().expect("network policy TBS");
+        let message = NetworkPolicyCandidate::signature_input(&raw).expect("policy signing input");
+        let (ed_sig, pq_sig) = (sign(&keys.ed, &message), sign(&keys.pq, &message));
+        verify_network_policy(&raw, &ed_sig, &pq_sig, pin, NET_ID, NOW_US)
+            .expect("root-signed policy")
+            .require_default_runtime()
+            .expect("default v4 runtime policy")
+    }
+
+    fn x509_name(cn: &str) -> X509Name {
+        let mut name = X509NameBuilder::new().expect("X509Name");
+        name.append_entry_by_text("CN", cn).expect("CN");
+        name.build()
+    }
+
+    fn serial(value: u32) -> openssl::asn1::Asn1Integer {
+        BigNum::from_u32(value)
+            .expect("serial BigNum")
+            .to_asn1_integer()
+            .expect("serial Asn1Integer")
+    }
+
+    /// Self-signed ML-DSA-65 IdentityAuthority CA. This is the pre-provisioned
+    /// "path A" certificate; its SPKI is separately matched to the root grant by
+    /// `AuthorizedTrustAnchor::provision`.
+    fn ca_certificate(key: &PKey<Private>, cn: &str, digest: MessageDigest) -> X509 {
+        let subject = x509_name(cn);
+        let mut builder = X509::builder().expect("CA X509Builder");
+        builder.set_version(2).expect("CA version");
+        builder
+            .set_serial_number(&serial(0x1000))
+            .expect("CA serial");
+        builder.set_subject_name(&subject).expect("CA subject");
+        builder.set_issuer_name(&subject).expect("CA issuer");
+        builder.set_pubkey(key).expect("CA pubkey");
+        builder
+            .set_not_before(&Asn1Time::days_from_now(0).expect("CA not_before"))
+            .expect("CA not_before");
+        builder
+            .set_not_after(&Asn1Time::days_from_now(2).expect("CA not_after"))
+            .expect("CA not_after");
+        builder
+            .append_extension(
+                BasicConstraints::new()
+                    .critical()
+                    .ca()
+                    .pathlen(0)
+                    .build()
+                    .expect("CA basic constraints"),
+            )
+            .expect("CA basic constraints");
+        builder
+            .append_extension(
+                KeyUsage::new()
+                    .critical()
+                    .key_cert_sign()
+                    .crl_sign()
+                    .build()
+                    .expect("CA key usage"),
+            )
+            .expect("CA key usage");
+        builder.sign(key, digest).expect("CA signature");
+        builder.build()
+    }
+
+    fn leaf_certificate(
+        key: &PKey<Private>,
+        ca: &openssl::x509::X509Ref,
+        ca_key: &PKey<Private>,
+        cn: &str,
+        serial_value: u32,
+        digest: MessageDigest,
+    ) -> X509 {
+        let subject = x509_name(cn);
+        let mut builder = X509::builder().expect("leaf X509Builder");
+        builder.set_version(2).expect("leaf version");
+        builder
+            .set_serial_number(&serial(serial_value))
+            .expect("leaf serial");
+        builder.set_subject_name(&subject).expect("leaf subject");
+        builder
+            .set_issuer_name(ca.subject_name())
+            .expect("leaf issuer");
+        builder.set_pubkey(key).expect("leaf pubkey");
+        builder
+            .set_not_before(&Asn1Time::days_from_now(0).expect("leaf not_before"))
+            .expect("leaf not_before");
+        builder
+            .set_not_after(&Asn1Time::days_from_now(2).expect("leaf not_after"))
+            .expect("leaf not_after");
+        builder
+            .append_extension(
+                BasicConstraints::new()
+                    .critical()
+                    .build()
+                    .expect("leaf basic constraints"),
+            )
+            .expect("leaf basic constraints");
+        builder
+            .append_extension(
+                KeyUsage::new()
+                    .critical()
+                    .digital_signature()
+                    .build()
+                    .expect("leaf key usage"),
+            )
+            .expect("leaf key usage");
+        builder
+            .append_extension(
+                ExtendedKeyUsage::new()
+                    .client_auth()
+                    .server_auth()
+                    .build()
+                    .expect("leaf extended key usage"),
+            )
+            .expect("leaf extended key usage");
+        builder
+            .append_extension(
+                SubjectAlternativeName::new()
+                    .dns(cn)
+                    .build(&builder.x509v3_context(Some(ca), None))
+                    .expect("leaf SAN"),
+            )
+            .expect("leaf SAN");
+        builder.sign(ca_key, digest).expect("leaf signature");
+        builder.build()
+    }
+
+    struct LeafMaterial {
+        certificate_pem: Vec<u8>,
+        private_key_pem: Vec<u8>,
+        spki_der: Vec<u8>,
+    }
+
+    impl LeafMaterial {
+        fn new(key: &PKey<Private>, certificate: &X509) -> Self {
+            Self {
+                certificate_pem: certificate.to_pem().expect("leaf certificate PEM"),
+                private_key_pem: key
+                    .private_key_to_pem_pkcs8()
+                    .expect("leaf private key PEM"),
+                spki_der: key.public_key_to_der().expect("leaf SPKI"),
+            }
+        }
+    }
+
+    struct Fixture {
+        keys: RootKeys,
+        anchor: AuthorizedTrustAnchor,
+        policy: boreas_pki::VerifiedNetworkContext,
+        client: LeafMaterial,
+        server: LeafMaterial,
+    }
+    impl Fixture {
+        fn new() -> Self {
+            let keys = RootKeys::generate(7);
+            let policy = verified_policy(&keys, &keys.pin());
+            let ia = mldsa_key(0x51);
+            let ia_ed = PKey::generate_ed25519().unwrap();
+            let ca = ca_certificate(&ia, "test IA", MessageDigest::null());
+            let roots = keys.bundle(&ca, &ia_ed);
+            let anchor =
+                AuthorizedTrustAnchor::provision(&roots, policy, &ca.to_pem().unwrap(), NOW_US)
+                    .unwrap();
+            let key1 = mldsa_key(0x61);
+            let key2 = mldsa_key(0x71);
+            let cert1 = leaf_certificate(&key1, &ca, &ia, "core4", 0x2004, MessageDigest::null());
+            let cert2 = leaf_certificate(&key2, &ca, &ia, "core5", 0x2005, MessageDigest::null());
+            Self {
+                keys,
+                anchor,
+                policy,
+                client: LeafMaterial::new(&key1, &cert1),
+                server: LeafMaterial::new(&key2, &cert2),
+            }
+        }
+        fn expected(id: u8, generation: u64) -> ExpectedCoreHop {
+            ExpectedCoreHop::new(id, generation).unwrap()
+        }
+        fn evidence(
+            &self,
+            id: u8,
+            generation: u64,
+            leaf: &LeafMaterial,
+            digest: [u8; 32],
+        ) -> CoreHopEvidence {
+            let raw = CoreHopStatement {
+                net_id: NET_ID,
+                core_id: id,
+                identity_generation: generation,
+                authority: CoreHopAuthority::NetworkRoot,
+                authority_ref: [0; 16],
+                hop_spki_sha256: openssl::sha::sha256(&leaf.spki_der),
+                network_policy_digest: digest,
+                not_before: WINDOW_START_US,
+                expires: WINDOW_END_US,
+            }
+            .encode_tbs()
+            .unwrap();
+            let (ed, pq) = self.keys.sign_domain(SIGNING_DOMAIN, &raw);
+            CoreHopEvidence::new(&raw, &ed, &pq).unwrap()
+        }
+        fn ev1(&self) -> CoreHopEvidence {
+            self.evidence(CORE_ID, GEN1, &self.client, self.policy.policy_digest())
+        }
+        fn ev2(&self) -> CoreHopEvidence {
+            self.evidence(CORE2_ID, GEN2, &self.server, self.policy.policy_digest())
+        }
+        fn client_with(
+            &self,
+            local: CoreHopEvidence,
+            target: ExpectedCoreHop,
+            remote: CoreHopEvidence,
+        ) -> NamedEdgeClient {
+            NamedEdgeClient::new_core(
+                &self.client.certificate_pem,
+                &self.client.private_key_pem,
+                self.anchor.clone(),
+                self.policy,
+                Self::expected(CORE_ID, GEN1),
+                local,
+                target,
+                remote,
+            )
+            .unwrap()
+        }
+        fn client(&self) -> NamedEdgeClient {
+            self.client_with(self.ev1(), Self::expected(CORE2_ID, GEN2), self.ev2())
+        }
+        fn server_with(
+            &self,
+            expected: ExpectedCoreHop,
+            remote: CoreHopEvidence,
+        ) -> NamedCoreAcceptor {
+            NamedCoreAcceptor::new_core(
+                &self.server.certificate_pem,
+                &self.server.private_key_pem,
+                self.anchor.clone(),
+                self.policy,
+                Self::expected(CORE2_ID, GEN2),
+                self.ev2(),
+                expected,
+                remote,
+            )
+            .unwrap()
+        }
+        fn server(&self) -> NamedCoreAcceptor {
+            self.server_with(Self::expected(CORE_ID, GEN1), self.ev1())
+        }
+    }
+    fn limits() -> Limits {
+        Limits::new(
+            4096,
+            4096,
+            4,
+            4096,
+            LaneCeilings::from_array([4096, 0, 0, 0, 0, 0, 0, 0]),
+        )
+        .unwrap()
+    }
+    fn hello(node: u16, generation: u64, mode: Mode) -> Hello {
+        Hello::new(HelloFields {
+            version_min: 1,
+            version_max: 1,
+            net_id: NET_ID,
+            target_core: TargetCore::new(node, generation).unwrap(),
+            mode,
+            capabilities: 0,
+            limits: limits(),
+            classes: 1,
+            conn_epoch: 7,
+        })
+        .unwrap()
+    }
+    fn hello_policy(node: u16, generation: u64, role: EndpointRole) -> HelloPolicy {
+        HelloPolicy::new(
+            role,
+            NetworkId::from_local(NET_ID).unwrap(),
+            CoreTarget::from_local(node, generation).unwrap(),
+            0,
+            limits(),
+        )
+    }
+    fn bounds() -> HelloExchangeBounds {
+        HelloExchangeBounds::from_budget(Duration::from_secs(10), Duration::from_secs(3)).unwrap()
+    }
+
+    #[test]
+    fn real_core_to_core_tls_and_hello_binds_both_peers_and_target() {
+        let fixture = Fixture::new();
+        let (client, server) = real_tls_tests::pair(&fixture.client(), &fixture.server());
+        let client = client.unwrap();
+        let server = server.unwrap();
+        assert_eq!(client.local_role(), NodeRole::Core);
+        assert_eq!(server.local_role(), NodeRole::Core);
+        assert_eq!(client.peer().core_id(), Some(CORE2_ID));
+        assert_eq!(client.peer().identity_generation(), GEN2);
+        assert_eq!(server.peer().core_id(), Some(CORE_ID));
+        assert_eq!(server.peer().identity_generation(), GEN1);
+        assert!(client.verified_core_hop().is_some());
+        assert!(server.verified_core_hop().is_some());
+        assert_eq!(
+            client.channel_binding().expose_for_comparison(),
+            server.channel_binding().expose_for_comparison()
+        );
+        let node = client.peer().node_id();
+        std::thread::scope(|scope| {
+            let responder = scope.spawn(|| {
+                VerifiedHelloExchange::core_accept_core(
+                    server,
+                    hello_policy(node, GEN2, EndpointRole::Core),
+                    limits(),
+                    bounds(),
+                    |msg, peer| {
+                        assert_eq!(peer.core_id(), Some(CORE_ID));
+                        Ok(HelloAck::new(HelloAckFields {
+                            version: 1,
+                            net_id: NET_ID,
+                            transport_id: [3; 16],
+                            limits: limits(),
+                            granted_classes: 1,
+                            conn_epoch: msg.conn_epoch(),
+                            server_time: NOW_US,
+                        })
+                        .unwrap())
+                    },
+                )
+                .unwrap()
+            });
+            let initiator = VerifiedHelloExchange::core_initiate(
+                client,
+                hello(node, GEN2, Mode::Core),
+                hello_policy(node, GEN2, EndpointRole::Core),
+                limits(),
+                bounds(),
+            )
+            .unwrap();
+            let responder = responder.join().unwrap();
+            assert_eq!(initiator.local_role(), EndpointRole::Core);
+            assert_eq!(responder.local_role(), EndpointRole::Core);
+            let initiator_hop = initiator.verified_core_hop().unwrap();
+            let responder_hop = responder.verified_core_hop().unwrap();
+            assert_eq!(initiator.local_core_hop().unwrap().core_id(), CORE_ID);
+            assert_eq!(responder.local_core_hop().unwrap().core_id(), CORE2_ID);
+            assert_eq!((initiator_hop.core_id(), initiator_hop.identity_generation()), (CORE2_ID, GEN2));
+            assert_eq!((responder_hop.core_id(), responder_hop.identity_generation()), (CORE_ID, GEN1));
+            assert!(initiator_hop.validity().0 <= NOW_US && NOW_US < initiator_hop.validity().1);
+            assert!(responder_hop.validity().0 <= NOW_US && NOW_US < responder_hop.validity().1);
+            assert_eq!(
+                initiator.channel_binding().expose_for_comparison(),
+                responder.channel_binding().expose_for_comparison()
+            );
+        });
+    }
+
+    #[test]
+    fn core_mtls_rejects_wrong_remote_generation_key_and_policy() {
+        let f = Fixture::new();
+        for (expected, evidence) in [
+            (Fixture::expected(CORE_ID, GEN1 + 1), f.ev1()),
+            (
+                Fixture::expected(CORE_ID, GEN1),
+                f.evidence(CORE_ID, GEN1, &f.server, f.policy.policy_digest()),
+            ),
+            (
+                Fixture::expected(CORE_ID, GEN1),
+                f.evidence(CORE_ID, GEN1, &f.client, [7; 32]),
+            ),
+        ] {
+            let (_, server) = real_tls_tests::pair(&f.client(), &f.server_with(expected, evidence));
+            assert_eq!(server.err(), Some(NamedInnerError::CoreBinding));
+        }
+    }
+
+    #[test]
+    fn core_mtls_rejects_wrong_local_key_and_target_generation() {
+        let f = Fixture::new();
+        let bad_local = f.evidence(CORE_ID, GEN1, &f.server, f.policy.policy_digest());
+        let (client, _) = real_tls_tests::pair(
+            &f.client_with(bad_local, Fixture::expected(CORE2_ID, GEN2), f.ev2()),
+            &f.server(),
+        );
+        assert_eq!(client.err(), Some(NamedInnerError::CoreBinding));
+        let (client, _) = real_tls_tests::pair(
+            &f.client_with(f.ev1(), Fixture::expected(CORE2_ID, GEN2 + 1), f.ev2()),
+            &f.server(),
+        );
+        assert_eq!(client.err(), Some(NamedInnerError::CoreBinding));
+    }
+
+    #[test]
+    fn core_hello_rejects_edge_mode_wrong_target_and_wrong_local_role_before_io() {
+        let f = Fixture::new();
+        for (mode, generation, role) in [
+            (Mode::Device, GEN2, EndpointRole::Core),
+            (Mode::Core, GEN2 + 1, EndpointRole::Core),
+            (Mode::Core, GEN2, EndpointRole::Edge),
+        ] {
+            let (client, _server) = real_tls_tests::pair(&f.client(), &f.server());
+            let client = client.unwrap();
+            let node = client.peer().node_id();
+            assert!(
+                VerifiedHelloExchange::core_initiate(
+                    client,
+                    hello(node, generation, mode),
+                    hello_policy(node, generation, role),
+                    limits(),
+                    bounds()
+                )
+                .is_err()
+            );
+        }
+        let (client, _server) = real_tls_tests::pair(&f.client(), &f.server());
+        let client = client.unwrap();
+        let node = client.peer().node_id();
+        assert!(
+            VerifiedHelloExchange::edge_initiate(
+                client,
+                hello(node, GEN2, Mode::Device),
+                hello_policy(node, GEN2, EndpointRole::Edge),
+                limits(),
+                bounds()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn core_mtls_rejects_bad_root_signature_and_wrong_local_responder() {
+        let f = Fixture::new();
+        let statement = CoreHopStatement {
+            net_id: NET_ID,
+            core_id: CORE_ID,
+            identity_generation: GEN1,
+            authority: CoreHopAuthority::NetworkRoot,
+            authority_ref: [0; 16],
+            hop_spki_sha256: openssl::sha::sha256(&f.client.spki_der),
+            network_policy_digest: f.policy.policy_digest(),
+            not_before: WINDOW_START_US,
+            expires: WINDOW_END_US,
+        }
+        .encode_tbs()
+        .unwrap();
+        let (mut ed, pq) = f.keys.sign_domain(SIGNING_DOMAIN, &statement);
+        ed[0] ^= 1;
+        let invalid = CoreHopEvidence::new(&statement, &ed, &pq).unwrap();
+        let (_, server) = real_tls_tests::pair(
+            &f.client(),
+            &f.server_with(Fixture::expected(CORE_ID, GEN1), invalid),
+        );
+        assert_eq!(server.err(), Some(NamedInnerError::CoreBinding));
+
+        let wrong_own = f.evidence(CORE2_ID, GEN2, &f.client, f.policy.policy_digest());
+        let server = NamedCoreAcceptor::new_core(
+            &f.server.certificate_pem,
+            &f.server.private_key_pem,
+            f.anchor.clone(),
+            f.policy,
+            Fixture::expected(CORE2_ID, GEN2),
+            wrong_own,
+            Fixture::expected(CORE_ID, GEN1),
+            f.ev1(),
+        )
+        .unwrap();
+        let (_, result) = real_tls_tests::pair(&f.client(), &server);
+        assert_eq!(result.err(), Some(NamedInnerError::CoreBinding));
+    }
+
+    #[test]
+    fn real_core_to_core_wss_keeps_peer_identity_and_binding() {
+        let f = Fixture::new();
+        let (client, server) = real_tls_tests::wss_pair(&f.client(), &f.server());
+        let client = client.unwrap();
+        let server = server.unwrap();
+        assert_eq!(client.peer().core_id(), Some(CORE2_ID));
+        assert_eq!(server.peer().core_id(), Some(CORE_ID));
+        assert_eq!(
+            client.channel_binding().expose_for_comparison(),
+            server.channel_binding().expose_for_comparison()
+        );
+    }
+
+    #[test]
+    fn core_hello_rejects_reversed_tls_direction() {
+        let f = Fixture::new();
+        let (_client, server) = real_tls_tests::pair(&f.client(), &f.server());
+        let server = server.unwrap();
+        let node = server.peer().node_id();
+        assert!(
+            VerifiedHelloExchange::core_initiate(
+                server,
+                hello(node, GEN1, Mode::Core),
+                hello_policy(node, GEN1, EndpointRole::Core),
+                limits(),
+                bounds()
+            )
+            .is_err()
+        );
+        let (client, _server) = real_tls_tests::pair(&f.client(), &f.server());
+        let client = client.unwrap();
+        let node = client.peer().node_id();
+        assert!(
+            VerifiedHelloExchange::core_accept_core(
+                client,
+                hello_policy(node, GEN2, EndpointRole::Core),
+                limits(),
+                bounds(),
+                |_, _| unreachable!()
+            )
+            .is_err()
+        );
+    }
+}
