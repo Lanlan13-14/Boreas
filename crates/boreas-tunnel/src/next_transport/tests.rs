@@ -4,7 +4,7 @@
 //! loopback interface and the crate's existing `cfg(test)` plaintext outer-TLS
 //! fixture (`TestOnlyPlaintextOuter`), which performs **no TLS**. The WSS cases
 //! therefore prove the adapter's wiring — class decision, real RFC 6455
-//! upgrade, path gate, redirect refusal, deadline handling — and are not
+//! upgrade, path gate, bounded redirect following, deadline handling — and are not
 //! evidence that outer TLS or certificate verification works. They never touch
 //! a public network, a CDN, or a real certificate.
 
@@ -24,7 +24,7 @@ use crate::{
     stream::Duplex,
     tls::{OuterTlsConnector, TestOnlyPlaintextOuter},
     ws::{WsError, WsKeepaliveInterval},
-    ws_endpoint::{SystemWsEndpointResolver, WsEndpoint},
+    ws_endpoint::{SystemWsEndpointResolver, WsEndpoint, WsEndpointError},
 };
 
 use super::*;
@@ -428,56 +428,149 @@ fn wss_wiring_over_loopback_plaintext_outer_fixture() {
     assert_eq!(&server.join().expect("server"), b"ping");
 }
 
-#[test]
-fn wss_dial_refuses_a_3xx_without_a_second_dial() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let address = listener.local_addr().expect("addr");
+/// Serve two upgrades on the pinned loopback route. The first answers `302` to
+/// a same-origin path; the second completes the handshake and echoes one byte.
+fn redirect_then_upgrade(
+    location: &'static str,
+) -> (SocketAddr, Arc<AtomicUsize>, thread::JoinHandle<String>) {
+    let (listener, address) = loopback();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
     let server = thread::spawn(move || {
-        let (mut tcp, _) = listener.accept().expect("accept");
-        tcp.set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("timeout");
-        let mut head = Vec::new();
-        let mut byte = [0u8; 1];
-        while !head.ends_with(b"\r\n\r\n") {
-            if tcp.read(&mut byte).expect("read") == 0 {
-                break;
+        let mut requests = String::new();
+        for round in 0..2 {
+            let (mut tcp, _) = listener.accept().expect("accept");
+            tcp.set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("timeout");
+            let request = read_head(&mut tcp, 16 * 1024);
+            requests.push_str(&request);
+            seen.fetch_add(1, Ordering::Relaxed);
+            if round == 0 {
+                let response = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                tcp.write_all(response.as_bytes()).expect("write redirect");
+                tcp.flush().expect("flush");
+                drop(tcp);
+                continue;
             }
-            head.push(byte[0]);
+            let key = header(&request, "Sec-WebSocket-Key")
+                .expect("client key")
+                .to_owned();
+            let response = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+                accept_key(&key)
+            );
+            tcp.write_all(response.as_bytes()).expect("write upgrade");
+            tcp.flush().expect("flush");
+            if read_frame(&mut tcp).is_ok() {
+                let _ = write_server_frame(&mut tcp, 0x2, b"y");
+            }
+            drop(tcp);
+            break;
         }
-        tcp.write_all(
-            b"HTTP/1.1 302 Found\r\nLocation: wss://core.example/elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        )
-        .expect("write redirect");
-        tcp.flush().expect("flush");
-        drop(tcp);
-        head
+        // A rejected redirect stops after the first request: the client has
+        // already returned, and no second accept may block this thread.
+        drop(listener);
+        requests
     });
+    (address, calls, server)
+}
 
+#[test]
+fn wss_dial_follows_a_same_origin_redirect_with_the_pinned_route() {
+    let (address, calls, server) = redirect_then_upgrade("/moved");
+    let endpoint = WsEndpoint::parse("wss://core.example/tunnel")
+        .expect("url")
+        .with_overrides(Some(address), Some("core.example"), Some("core.example"))
+        .expect("overrides");
+    let mut session = dial_wss(
+        &SystemDialer,
+        &SystemWsEndpointResolver,
+        &endpoint,
+        &TestOnlyPlaintextOuter,
+        WsKeepaliveInterval::default(),
+        deadline_in(5),
+    )
+    .expect("redirected wss dial");
+    assert_eq!(session.class(), NextTransport::Wss);
+    let stream = session.into_stream();
+    let mut stream = stream;
+    stream.write_all(b"x").expect("client data");
+    stream.flush().expect("flush");
+    assert_eq!(
+        read_byte_within(&mut stream, Duration::from_secs(5)),
+        Some(b'y')
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    let requests = server.join().expect("server");
+    assert!(
+        requests.starts_with("GET /tunnel HTTP/1.1\r\n"),
+        "{requests}"
+    );
+    assert!(
+        requests.contains("\r\nHost: core.example\r\n"),
+        "{requests}"
+    );
+    assert!(requests.contains("GET /moved HTTP/1.1\r\n"), "{requests}");
+    let moved = requests.find("GET /moved").expect("second request");
+    assert!(
+        requests[moved..].contains("\r\nHost: core.example\r\n"),
+        "{requests}"
+    );
+}
+
+#[test]
+fn wss_dial_rejects_a_downgrade_and_a_loop_without_further_dials() {
+    // wss -> ws is refused by the shared URL policy; the second listener is
+    // never contacted because the redirect is rejected before any redial.
+    let (address, calls, server) = redirect_then_upgrade("ws://core.example/moved");
     let endpoint = WsEndpoint::parse("wss://core.example/tunnel")
         .expect("url")
         .with_overrides(Some(address), None, None)
         .expect("overrides");
-    let dialer = CountingDialer::default();
+    let error = dial_wss(
+        &SystemDialer,
+        &SystemWsEndpointResolver,
+        &endpoint,
+        &TestOnlyPlaintextOuter,
+        WsKeepaliveInterval::default(),
+        deadline_in(5),
+    )
+    .err()
+    .expect("downgrade must fail");
     assert_eq!(
-        dial_wss(
-            &dialer,
-            &SystemWsEndpointResolver,
-            &endpoint,
-            &TestOnlyPlaintextOuter,
-            WsKeepaliveInterval::default(),
-            deadline_in(5)
-        )
-        .err(),
-        Some(NextTransportError::RedirectRefused)
+        error,
+        NextTransportError::Redirect(WsEndpointError::InsecureRedirect)
     );
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    let _ = server.join();
+
+    let (address, calls, server) = redirect_then_upgrade("/tunnel");
+    let endpoint = WsEndpoint::parse("wss://core.example/tunnel")
+        .expect("url")
+        .with_overrides(Some(address), None, None)
+        .expect("overrides");
+    let error = dial_wss(
+        &SystemDialer,
+        &SystemWsEndpointResolver,
+        &endpoint,
+        &TestOnlyPlaintextOuter,
+        WsKeepaliveInterval::default(),
+        deadline_in(5),
+    )
+    .err()
+    .expect("redirect loop must fail");
     assert_eq!(
-        dialer.calls.load(Ordering::Relaxed),
-        1,
-        "a redirect must be terminal, not a route change"
+        error,
+        NextTransportError::Redirect(WsEndpointError::RedirectLoop)
     );
-    let request = String::from_utf8(server.join().expect("server")).expect("ascii");
-    assert!(request.starts_with("GET /tunnel HTTP/1.1\r\n"), "{request}");
-    assert!(request.contains("\r\nHost: core.example\r\n"), "{request}");
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    drop(
+        server
+            .join()
+            .expect_err("loop server stopped after one request"),
+    );
 }
 
 #[test]
