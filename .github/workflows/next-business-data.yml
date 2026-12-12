@@ -1,0 +1,100 @@
+name: 'Checks / Next business data plane'
+
+on:
+  workflow_dispatch: {}
+  push:
+    branches: [candidate/data]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/boreas-tunnel/**'
+      - 'crates/boreas-pki/**'
+      - '.github/workflows/next-business-data.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: next-business-data-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  components:
+    name: Signed ACL, same-session PQ packets and bounded fences
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      CARGO_INCREMENTAL: '0'
+      OPENSSL_VERSION: 4.1.1
+      OPENSSL_PREFIX: ${{ github.workspace }}/.next-business-openssl
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify candidate identity
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable snapshot
+        with:
+          components: rustfmt, clippy
+      - name: Install native build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y build-essential perl curl ca-certificates pkg-config
+      - name: Build fixed OpenSSL with ML-DSA and ML-KEM
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 3 --output openssl.tar.gz \
+            "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz"
+          printf '%s  %s\n' \
+            'cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62' openssl.tar.gz \
+            | sha256sum --check
+          tar -xzf openssl.tar.gz
+          cd "openssl-${OPENSSL_VERSION}"
+          ./Configure linux-x86_64 no-quic no-cms no-siv no-shared no-tests \
+            --prefix="${OPENSSL_PREFIX}" --openssldir="${OPENSSL_PREFIX}/ssl"
+          make -j"$(nproc)"
+          make install_sw
+      - name: Clippy exact data-plane crates
+        env:
+          OPENSSL_DIR: ${{ github.workspace }}/.next-business-openssl
+          OPENSSL_STATIC: '1'
+        run: |
+          cargo clippy --locked -p boreas-tunnel --features openssl-inner-tls \
+            --all-targets -- -D warnings
+          cargo clippy --locked -p boreas-pki --features openssl-backend \
+            --all-targets -- -D warnings
+      - name: Test signed authority and same-connection packet data
+        env:
+          OPENSSL_DIR: ${{ github.workspace }}/.next-business-openssl
+          OPENSSL_STATIC: '1'
+        run: |
+          set -euo pipefail
+          cargo test --locked -p boreas-tunnel --features openssl-inner-tls \
+            next_business_ -- --test-threads=4 --show-output 2>&1 | tee next-business.log
+          cargo test --locked -p boreas-tunnel --features openssl-inner-tls \
+            next_authority_gate:: -- --test-threads=4 --show-output 2>&1 | tee -a next-business.log
+          cargo test --locked -p boreas-tunnel --features openssl-inner-tls \
+            next_bounded_ingress:: -- --test-threads=4 --show-output 2>&1 | tee -a next-business.log
+          for test in \
+            'next_business_authority::signed_tests::real_dual_signed_evidence_allows_only_exact_acl_and_atomic_action' \
+            'next_business_authority::signed_tests::signed_bindings_and_empty_acl_fail_closed' \
+            'next_business_session::tests::real_pq_two_business_streams_packets_bad_identity_revocation_and_tun_boundary'; do
+            grep -Fx "test $test ... ok" next-business.log
+          done
+      - name: Record exact test totals
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import re
+          log = pathlib.Path('next-business.log').read_text()
+          totals = []
+          for line in log.splitlines():
+              match = re.fullmatch(r'test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored;.*', line)
+              if match:
+                  totals.append(tuple(map(int, match.groups())))
+          if len(totals) != 3 or any(failed or ignored for _, failed, ignored in totals):
+              raise SystemExit(f'unexpected test totals: {totals}')
+          print(f'next_business={totals[0][0]}, authority_gate={totals[1][0]}, bounded_ingress={totals[2][0]}, failed=0, ignored=0')
+          PY

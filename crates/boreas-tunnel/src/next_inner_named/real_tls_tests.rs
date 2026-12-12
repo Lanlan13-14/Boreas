@@ -313,16 +313,18 @@ fn core_operational_token(
         .expect("verified Core operational")
 }
 
-fn initial_access_token(
+fn initial_access_token_for(
     keys: &RootKeys,
     pin: &NetworkRootPin,
     policy: &boreas_pki::VerifiedNetworkContext,
+    device_id: u16,
+    identity_generation: u64,
 ) -> VerifiedInitialAccess {
     let statement = InitialAccessStatement {
         net_id: NET_ID,
         device: DeviceSubject {
-            device_id: EDGE_DEVICE_ID,
-            identity_generation: EDGE_GENERATION,
+            device_id,
+            identity_generation,
         },
         access_epoch: INITIAL_ACCESS_EPOCH,
         target_core_id: CORE_ID,
@@ -342,8 +344,8 @@ fn initial_access_token(
         policy,
         expected: ExpectedInitialAccess {
             net_id: NET_ID,
-            device_id: EDGE_DEVICE_ID,
-            identity_generation: EDGE_GENERATION,
+            device_id,
+            identity_generation,
             access_epoch: INITIAL_ACCESS_EPOCH,
             target_core_id: CORE_ID,
             target_core_generation: CORE_GENERATION,
@@ -353,14 +355,18 @@ fn initial_access_token(
     .expect("verified InitialAccess")
 }
 
-fn static_assignment_token(
+fn static_assignment_token_for(
     keys: &RootKeys,
     pin: &NetworkRootPin,
     policy: &boreas_pki::VerifiedNetworkContext,
+    device_id: u16,
+    identity_generation: u64,
+    address: [u8; 4],
+    assignment_id: [u8; 16],
 ) -> VerifiedStaticAssignment {
     let subject = DeviceSubject {
-        device_id: EDGE_DEVICE_ID,
-        identity_generation: EDGE_GENERATION,
+        device_id,
+        identity_generation,
     };
     let anchor = Anchor {
         core_id: CORE_ID,
@@ -368,8 +374,8 @@ fn static_assignment_token(
     };
     let statement = StaticAssignmentStatement {
         net_id: NET_ID,
-        assignment_id: [0x91; 16],
-        address: [10, 20, 2, 5],
+        assignment_id,
+        address,
         prefix_len: 32,
         subject,
         assignment_epoch: 1,
@@ -605,8 +611,17 @@ pub(crate) fn material() -> Material {
         &core_operational_ed,
         &core_operational_pq,
     );
-    let initial_access = initial_access_token(&keys, &pin, &policy);
-    let static_assignment = static_assignment_token(&keys, &pin, &policy);
+    let initial_access =
+        initial_access_token_for(&keys, &pin, &policy, EDGE_DEVICE_ID, EDGE_GENERATION);
+    let static_assignment = static_assignment_token_for(
+        &keys,
+        &pin,
+        &policy,
+        EDGE_DEVICE_ID,
+        EDGE_GENERATION,
+        [10, 20, 2, 5],
+        [0x91; 16],
+    );
 
     Material {
         keys,
@@ -624,7 +639,11 @@ pub(crate) fn material() -> Material {
 
 impl Material {
     pub(crate) fn e2e_keys(&self) -> (&[u8], &[u8], boreas_pki::VerifiedNetworkContext) {
-        (&self.edge.private_key_pem, &self.core.private_key_pem, self.policy)
+        (
+            &self.edge.private_key_pem,
+            &self.core.private_key_pem,
+            self.policy,
+        )
     }
     fn expected_core(&self) -> ExpectedCoreHop {
         ExpectedCoreHop::new(CORE_ID, CORE_GENERATION).expect("expected Core")
@@ -640,6 +659,23 @@ impl Material {
 
     pub(crate) fn verified_static_assignment(&self) -> VerifiedStaticAssignment {
         self.static_assignment.clone()
+    }
+
+    /// Independent root-signed evidence for a second Edge. This is test-only
+    /// issuance: production still has to authenticate, persist and reconcile it.
+    pub(crate) fn second_edge_evidence(&self) -> (VerifiedInitialAccess, VerifiedStaticAssignment) {
+        let access =
+            initial_access_token_for(&self.keys, &self.keys.pin(), &self.policy, 0x0303, 8);
+        let assignment = static_assignment_token_for(
+            &self.keys,
+            &self.keys.pin(),
+            &self.policy,
+            0x0303,
+            8,
+            [10, 20, 2, 6],
+            [0x92; 16],
+        );
+        (access, assignment)
     }
 
     pub(crate) fn verified_core_operational(&self) -> VerifiedCoreOperational {
