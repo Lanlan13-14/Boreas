@@ -304,24 +304,43 @@ pub mod static_recovery {
         }
     }
 
-    /// Consume a disconnected attached session and its generation-scoped
-    /// resources before returning the replay barrier. `resources` MUST own all
-    /// forwarding handles, queues, workers, routes and TUN activity; its Drop
-    /// must synchronously close/fence and join or otherwise quiesce them. No
-    /// cloned handle may bypass that fence. Dropping a socket is NOT authority
-    /// evidence for releasing the old static permit.
-    ///
-    /// This function does not detect loss: call it only after the real session
-    /// owner detects authenticated-generation loss or terminal revocation.
-    pub fn retire<R>(session: EdgeAttachSession, resources: R) -> Result<PriorGeneration, RecoveryError> {
+    /// Own all remaining paths after transport closure. Fence and join workers,
+    /// remove owned network objects and verify absence. Uncertainty is fatal.
+    pub trait GenerationResources {
+        fn shutdown_verified(self) -> Result<(), super::RetirementError>;
+    }
+
+    /// Single-use local cleanup barrier, never proof of remote isolation.
+    pub struct Retired(PriorGeneration);
+
+    /// Only retryable transport loss can lead to recovery. Even terminal loss
+    /// and missing attachment require synchronous cleanup.
+    pub fn retire<R: GenerationResources>(
+        session: EdgeAttachSession,
+        resources: R,
+        loss: super::SessionLoss,
+    ) -> Result<Retired, RecoveryError> {
         let prior = PriorGeneration::capture(&session);
-        drop(resources);
         drop(session);
-        prior.ok_or(RecoveryError::MissingAttachment)
+        finish_retirement(prior, resources, loss.is_retryable())
+    }
+
+    fn finish_retirement(
+        prior: Option<PriorGeneration>,
+        resources: impl GenerationResources,
+        retryable: bool,
+    ) -> Result<Retired, RecoveryError> {
+        resources.shutdown_verified().map_err(|_| RecoveryError::CleanupFailed)?;
+        if !retryable {
+            return Err(RecoveryError::TerminalLoss);
+        }
+        prior.map(Retired).ok_or(RecoveryError::MissingAttachment)
     }
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub enum RecoveryError {
+        CleanupFailed,
+        TerminalLoss,
         MissingAttachment,
         StaleOrWrongEvidence,
         RevocationNotCurrent,
@@ -354,12 +373,12 @@ pub mod static_recovery {
     /// the original target only; groups, DHCP, Core failover and reauthorization
     /// are not implemented and must fail closed elsewhere.
     pub fn verify_successor<G: CurrentPeerGrant>(
-        prior: &PriorGeneration,
+        retired: Retired,
         session: &EdgeAttachSession,
         current: &mut Current<'_, G>,
     ) -> Result<(), RecoveryError> {
         let e = session.attached().ok_or(RecoveryError::MissingAttachment)?;
-        check_evidence(prior, e, current)?;
+        check_evidence(&retired.0, e, current)?;
         match current.revocation.current(current.now_us, current.instant, current.peers, current.peer_grants) {
             Ok(true) => {},
             _ => return Err(RecoveryError::RevocationNotCurrent),
@@ -461,7 +480,44 @@ pub mod static_recovery {
     }
     #[cfg(test)]
     mod tests {
-        use super::{PriorGeneration, within};
+        use super::{GenerationResources, PriorGeneration, RecoveryError, finish_retirement, within};
+        use crate::next_link_owner::RetirementError;
+        use std::os::unix::net::UnixStream;
+
+        struct Path(UnixStream);
+        impl GenerationResources for Path {
+            fn shutdown_verified(self) -> Result<(), RetirementError> {
+                self.0.shutdown(std::net::Shutdown::Both).map_err(|_| RetirementError)
+            }
+        }
+
+        #[test]
+        fn cleanup_fences_cloned_socket_even_on_terminal_paths() {
+            use std::io::Read;
+            for (attached, retryable, error) in [
+                (true, true, None),
+                (false, true, Some(RecoveryError::MissingAttachment)),
+                (true, false, Some(RecoveryError::TerminalLoss)),
+            ] {
+                let (socket, mut peer) = UnixStream::pair().unwrap();
+                let clone = socket.try_clone().unwrap();
+                peer.set_nonblocking(true).unwrap();
+                let result = finish_retirement(attached.then(previous), Path(socket), retryable);
+                assert_eq!(result.err(), error);
+                assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+                drop(clone);
+            }
+        }
+
+        #[test]
+        fn uncertain_cleanup_never_yields_recovery_barrier() {
+            struct Uncertain;
+            impl GenerationResources for Uncertain {
+                fn shutdown_verified(self) -> Result<(), RetirementError> { Err(RetirementError) }
+            }
+            assert!(matches!(finish_retirement(Some(previous()), Uncertain, true),
+                Err(RecoveryError::CleanupFailed)));
+        }
 
         #[test]
         fn signed_validity_is_half_open() {
