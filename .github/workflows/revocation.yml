@@ -2,6 +2,13 @@ name: 'Next / Revocation components'
 
 on:
   workflow_dispatch:
+  push:
+    branches: [candidate/revoke]
+    paths:
+      - 'crates/boreas-pki/**'
+      - 'crates/boreas-tunnel/**'
+      - 'crates/boreas-cli/**'
+      - '.github/workflows/revocation.yml'
 
 permissions:
   contents: read
