@@ -14,7 +14,7 @@ use crate::{
     next_address_live::{AddressAuthority, CurrentState},
     next_attach::VerifiedAttachmentGrant,
     next_dynamic_lease::LeaseSigner,
-    next_lease::{AckCorrelation, LeaseAck, LeaseAddress, LeaseBinding, LeaseDuration,
+    next_lease::{LeaseAddress, LeaseBinding, LeaseDuration,
         LeaseEpoch, LeaseId, LeaseTime, SessionId},
 };
 
@@ -83,14 +83,42 @@ pub fn frame(message: &Message) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
-/// Responses for ACK and RELEASE are intentionally absent: the experimental
-/// codec has no ACK-result message. RENEW returns the next signed ASSIGN.
+/// Signed ACK receives a channel-authenticated result only after durable commit.
+/// RELEASE has no response; RENEW returns the next signed ASSIGN. This legacy
+/// entry point rejects every ACK; use `dispatch_verified` for device-signed ACK.
 /// Error/partial write means close/reset the stream; don't invent success.
 #[allow(clippy::too_many_arguments)]
 pub fn dispatch<P: Checkpoint, C: CurrentState>(
     allocator: &mut Allocator<FileStore<P>, AddressAuthority<'_, C>>,
     access: &VerifiedInitialAccess, attachment: &VerifiedAttachmentGrant,
     directory: &VerifiedDirectory, signer: &LeaseSigner, message: Message,
+    release_hold: LeaseDuration, now: LeaseTime,
+) -> Result<Option<Message>, Error> {
+    dispatch_inner(allocator, access, attachment, directory, signer, None,
+        message, release_hold, now)
+}
+
+/// Requires independently root-verified identity AND the request-bound live
+/// authority. The caller holds one serialized revocation/current-state gate
+/// through verification, durable commit and publication of the result.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_verified<P: Checkpoint, C: CurrentState>(
+    allocator: &mut Allocator<FileStore<P>, AddressAuthority<'_, C>>,
+    access: &VerifiedInitialAccess, attachment: &VerifiedAttachmentGrant,
+    directory: &VerifiedDirectory, signer: &LeaseSigner,
+    identity: &crate::next_device_identity::VerifiedDeviceIdentity, message: Message,
+    release_hold: LeaseDuration, now: LeaseTime,
+) -> Result<Option<Message>, Error> {
+    dispatch_inner(allocator, access, attachment, directory, signer, Some(identity),
+        message, release_hold, now)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_inner<P: Checkpoint, C: CurrentState>(
+    allocator: &mut Allocator<FileStore<P>, AddressAuthority<'_, C>>,
+    access: &VerifiedInitialAccess, attachment: &VerifiedAttachmentGrant,
+    directory: &VerifiedDirectory, signer: &LeaseSigner,
+    identity: Option<&crate::next_device_identity::VerifiedDeviceIdentity>, message: Message,
     release_hold: LeaseDuration, now: LeaseTime,
 ) -> Result<Option<Message>, Error> {
     // Decode/encode exact canonical messages even for direct callers. The clock
@@ -125,12 +153,29 @@ pub fn dispatch<P: Checkpoint, C: CurrentState>(
                     &message, LeaseId::from_bytes(random), now)?;
                 Ok(Some(response))
             }
-            Message::Ack { lease, epoch, session, address, correlation } => {
+            Message::Ack { .. } => Err(Error::Unauthorized),
+            Message::SignedAck { lease, epoch, session, address, correlation,
+                tbs, ed25519, mldsa65 } => {
+                let identity = identity.ok_or(Error::Unauthorized)?;
                 let b = binding(*lease, *epoch, *session, *address)?;
-                let ack = LeaseAck::new(b.lease_id(), b.lease_epoch(), b.session_id(), b.address(),
-                    AckCorrelation::from_bytes(*correlation));
-                allocator.acknowledge(access, attachment, b, ack, now)?;
-                Ok(None)
+                // This is the exact durable certificate, not an ACK-provided
+                // cert. Issue=false prevents an unsigned row being created.
+                let certificate = allocator.existing_certificate(access, attachment,
+                    directory, signer, b, now)?.encode().map_err(|_| Error::InvalidRequest)?;
+                let expected = crate::next_device_lease_ack::AckBody::from_certificate(
+                    &certificate, signer.verified_core(), directory, attachment,
+                    *correlation, now.micros()).map_err(|_| Error::Unauthorized)?;
+                let envelope = boreas_proto::next_device_lease_ack::Envelope {
+                    tbs: tbs.clone(), ed25519: ed25519.clone(), mldsa65: mldsa65.clone(),
+                };
+                let verified = crate::next_device_lease_ack::verify_identity(&envelope, &expected,
+                    identity, attachment, now.micros()).map_err(|_| Error::Unauthorized)?;
+                allocator.acknowledge(access, attachment, b, &verified, now)?;
+                let expires = u64::from_be_bytes(certificate[crate::next_dynamic_lease::EXPIRES_OFFSET
+                    ..crate::next_dynamic_lease::TBS_LEN].try_into().map_err(|_| Error::InvalidRequest)?);
+                Ok(Some(Message::AckResult { lease: *lease, epoch: *epoch, session: *session,
+                    address: *address, correlation: *correlation,
+                    certificate_hash: openssl::sha::sha256(&certificate), expires }))
             }
             Message::Renew { lease, epoch, session, address } => {
                 let old = binding(*lease, *epoch, *session, *address)?;
@@ -144,7 +189,7 @@ pub fn dispatch<P: Checkpoint, C: CurrentState>(
                 allocator.release(access, attachment, b, release_hold, now)?;
                 Ok(None)
             }
-            Message::Assign { .. } => Err(Error::InvalidRequest),
+            Message::Assign { .. } | Message::AckResult { .. } => Err(Error::InvalidRequest),
         }
     })();
     allocator.authority_mut().clear_request();

@@ -172,6 +172,109 @@ fn fixture() -> Fixture {
     }
 }
 
+pub(crate) struct DeviceFixture {
+    pub(crate) identity: crate::next_device_identity::VerifiedDeviceIdentity,
+    pub(crate) ed: PKey<Private>,
+    pub(crate) pq: PKey<Private>,
+    pub(crate) other: crate::next_device_identity::VerifiedDeviceIdentity,
+}
+
+/// Test-only real root -> IdentityAuthority -> DeviceIdentity chain.
+pub(crate) fn device_identity(f: &Fixture) -> DeviceFixture {
+    let (ia_ed, ia_pq) = pair(50);
+    let (dev_ed, dev_pq) = pair(51);
+    let ia = RootAuthorizationCandidate {
+        net_id: NET, issuer_key_id: vec![50], issuer_generation: 1,
+        purpose: Purpose::Identity,
+        ed25519_public_key_der: ia_ed.public_key_to_der().unwrap(),
+        mldsa_parameter_set: MldsaParameterSet::Mldsa65,
+        mldsa_public_key_der: ia_pq.public_key_to_der().unwrap(),
+        scope: Scope::Identity { roles: vec![crate::NodeRole::Edge], home_cores: vec![CORE] },
+        not_before: ROOT_NOT_BEFORE, expires: ROOT_EXPIRES, chain_depth: 1,
+        may_delegate: false,
+    };
+    let raw = ia.encode_candidate().unwrap();
+    let mut input = b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE\0".to_vec();
+    input.extend_from_slice(&raw);
+    let grant = crate::root_authorization::verify_raw(&raw, &sign(&f.root.ed, &input),
+        &sign(&f.root.pq, &input), &f.pin, NET, NOW).unwrap();
+    let statement = boreas_proto::next_device_identity::DeviceIdentity {
+        net_id: NET, issuer_key_id: vec![50], issuer_generation: 1,
+        issuer_authorization_epoch: 1, device_id: DEVICE,
+        identity_generation: DEVICE_GEN, seq: 1, not_before: ROOT_NOT_BEFORE,
+        expires: ROOT_EXPIRES, previous_object_hash: None, home_core_id: CORE,
+        ed25519_pub: dev_ed.raw_public_key().unwrap().try_into().unwrap(),
+        mldsa_pub: dev_pq.raw_public_key().unwrap(), policy_epoch: 1, scope: vec![],
+    };
+    let expected = crate::next_device_identity::ExpectedDevice {
+        device_id: DEVICE, home_core_id: CORE, identity_generation: DEVICE_GEN,
+        policy_epoch: 1, issuer_epoch: 1,
+    };
+    let identity_raw = crate::next_device_identity::issue(&statement, &grant, &f.policy,
+        expected, NOW, &ia_ed.private_key_to_der().unwrap(),
+        &ia_pq.private_key_to_der().unwrap()).unwrap();
+    let identity = crate::next_device_identity::verify(&identity_raw, &grant, &f.policy,
+        expected, NOW).unwrap();
+    // A second valid root/IA-signed identity demonstrates that signature
+    // validity alone does not authorize the expected attachment's keys.
+    let (other_ed, other_pq) = pair(52);
+    let mut statement = statement;
+    statement.seq = 2;
+    statement.ed25519_pub = other_ed.raw_public_key().unwrap().try_into().unwrap();
+    statement.mldsa_pub = other_pq.raw_public_key().unwrap();
+    let other_raw = crate::next_device_identity::issue(&statement, &grant, &f.policy,
+        expected, NOW, &ia_ed.private_key_to_der().unwrap(),
+        &ia_pq.private_key_to_der().unwrap()).unwrap();
+    let other = crate::next_device_identity::verify(&other_raw, &grant, &f.policy,
+        expected, NOW).unwrap();
+    DeviceFixture { identity, ed: dev_ed, pq: dev_pq, other }
+}
+
+pub(crate) struct AckFixture {
+    pub(crate) identity: crate::next_device_identity::VerifiedDeviceIdentity,
+    pub(crate) other: crate::next_device_identity::VerifiedDeviceIdentity,
+    pub(crate) device_ed: PKey<Private>,
+    pub(crate) device_pq: PKey<Private>,
+    pub(crate) core: VerifiedCoreOperational,
+    pub(crate) directory: crate::next_address_directory::VerifiedDirectory,
+    pub(crate) attachment: VerifiedAttachmentGrant,
+    pub(crate) binding: crate::next_lease::LeaseBinding,
+    pub(crate) certificate: Vec<u8>,
+}
+
+pub(crate) fn ack_fixture() -> AckFixture {
+    let f = fixture();
+    let (_, attachment) = address_tokens_from(&f, crate::next_access::AccessCapabilities::EDGE_ALLOWED);
+    let device = device_identity(&f);
+    let d = crate::next_address_directory::Directory {
+        net: NET, policy_digest: f.policy.policy_digest(), sequence: 1,
+        not_before: 1200, expires: 10000,
+        ranges: vec![crate::next_address_directory::Range {
+            core: CORE, allocator_epoch: 1, first: 0x0a140101, last: 0x0a140102,
+        }], static_reservations: vec![],
+    };
+    let raw = d.encode().unwrap();
+    let mut input = crate::next_address_directory::DOMAIN.to_vec();
+    input.extend_from_slice(&raw);
+    let directory = crate::next_address_directory::verify(&raw, &sign(&f.root.ed, &input),
+        &sign(&f.root.pq, &input), &f.pin, &f.policy, 1, openssl_sha256(&raw), NOW).unwrap();
+    let address = crate::next_lease::LeaseAddress::new(std::net::Ipv4Addr::new(10, 20, 1, 1)).unwrap();
+    let binding = crate::next_lease::LeaseBinding::new(
+        crate::next_lease::LeaseId::from_bytes([0x71; 16]),
+        crate::next_lease::SessionId::from_bytes(attachment.session_id().as_bytes()),
+        address, crate::next_lease::CoreId::new(CORE).unwrap(),
+        crate::next_lease::AllocatorEpoch::new(1).unwrap(),
+        crate::next_lease::LeaseEpoch::new(1).unwrap(),
+    );
+    let signer = crate::next_dynamic_lease::LeaseSigner::new(f.core.clone(),
+        &f.core_ed.private_key_to_der().unwrap(), &f.core_pq.private_key_to_der().unwrap()).unwrap();
+    let certificate = signer.sign(&directory, &attachment, binding, NOW, NOW + 100, NOW)
+        .unwrap().encode().unwrap();
+    AckFixture { identity: device.identity, other: device.other,
+        device_ed: device.ed, device_pq: device.pq, core: f.core, directory,
+        attachment, binding, certificate }
+}
+
 fn signer(fixture: &Fixture) -> CoreAttachmentSigner {
     CoreAttachmentSigner::new(
         fixture.core.clone(),
@@ -1021,7 +1124,7 @@ fn dynamic_certificate_is_persisted_before_publication_and_replayed_exactly() {
         AckCorrelation::from_bytes([4; 16]),
     );
     assert!(
-        a.acknowledge(
+        a.acknowledge_for_test(
             &access,
             &attachment,
             binding,
@@ -1120,7 +1223,7 @@ fn dynamic_certificate_is_persisted_before_publication_and_replayed_exactly() {
         binding.address(),
         AckCorrelation::from_bytes([4; 16]),
     );
-    a.acknowledge(
+    a.acknowledge_for_test(
         &access,
         &attachment,
         binding,
@@ -1139,7 +1242,7 @@ fn dynamic_certificate_is_persisted_before_publication_and_replayed_exactly() {
     );
     // The signed lease remains valid after the ACK deadline, but ACTIVE
     // cannot outlive the signed lease even when the row expires later.
-    assert!(a.acknowledge(
+    assert!(a.acknowledge_for_test(
         &access,
         &attachment,
         binding,
@@ -1541,7 +1644,7 @@ mod current_lease_regressions {
                 session: *binding.session_id().as_bytes(), address: binding.address().address().octets(),
                 correlation: [9; 16],
             });
-            a.acknowledge(access, attachment, binding, ack, LeaseTime::from_micros(NOW + 1)).unwrap();
+            a.acknowledge_for_test(access, attachment, binding, ack, LeaseTime::from_micros(NOW + 1)).unwrap();
             a.authority_mut().bind_request(Message::Allocate { nonce: [7; 16] });
             // The ACK makes the row active beyond the original signed window;
             // it must not extend the certificate's signed expiry.
@@ -1569,7 +1672,7 @@ mod current_lease_regressions {
                 session: *binding.session_id().as_bytes(), address: binding.address().address().octets(),
                 correlation: [9; 16],
             });
-            a.acknowledge(access, attachment, binding, ack, LeaseTime::from_micros(NOW + 1)).unwrap();
+            a.acknowledge_for_test(access, attachment, binding, ack, LeaseTime::from_micros(NOW + 1)).unwrap();
             a.authority_mut().clear_request();
             assert!(a.routable(access, attachment, binding, LeaseTime::from_micros(NOW + 2)).unwrap());
             gate.borrow_mut().allowed = false;

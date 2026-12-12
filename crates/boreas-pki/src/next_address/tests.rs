@@ -491,7 +491,7 @@ fn authenticated_allocate_retry_ack_renew_revoke_and_recovery() {
         AckCorrelation::from_bytes([4; 16]),
     );
     assert!(
-        a.acknowledge(&access, &attachment, binding, wrong_ack, time(1502))
+        a.acknowledge_for_test(&access, &attachment, binding, wrong_ack, time(1502))
             .is_err()
     );
     let ack = LeaseAck::new(
@@ -502,7 +502,7 @@ fn authenticated_allocate_retry_ack_renew_revoke_and_recovery() {
         AckCorrelation::from_bytes([4; 16]),
     );
     assert_eq!(
-        a.acknowledge(&access, &attachment, binding, ack, time(1502)),
+        a.acknowledge_for_test(&access, &attachment, binding, ack, time(1502)),
         Err(Error::InvalidRequest)
     );
     // MemoryStore exercises the lease state machine only; real signatures and
@@ -511,7 +511,7 @@ fn authenticated_allocate_retry_ack_renew_revoke_and_recovery() {
     placeholder[crate::next_dynamic_lease::EXPIRES_OFFSET..crate::next_dynamic_lease::TBS_LEN]
         .copy_from_slice(&1600u64.to_be_bytes());
     a.certificates[0] = Some(placeholder);
-    a.acknowledge(&access, &attachment, binding, ack, time(1502))
+    a.acknowledge_for_test(&access, &attachment, binding, ack, time(1502))
         .unwrap();
     assert!(
         a.routable(&access, &attachment, binding, time(1502))
