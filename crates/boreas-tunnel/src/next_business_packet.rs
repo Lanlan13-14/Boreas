@@ -21,6 +21,11 @@ pub enum Direction {
 /// A fresh decision, with source/destination ownership and ACL evaluated from
 /// the exact bytes. Implementations must consult current trusted evidence; a
 /// route, certificate, or cached boolean by itself is never sufficient.
+///
+/// `with_authorized` keeps the same lock used for revocation and policy updates
+/// held across both the check and the immediate nonblocking action. The action
+/// runs exactly once on success and never on denial. Downstream queued ciphertext
+/// must additionally be fenced by the session owner before it reaches the wire.
 pub trait PacketAuthority {
     fn current(&self, local: PeerIdentity, peer: PeerIdentity) -> bool;
     fn authorize(
@@ -30,6 +35,14 @@ pub trait PacketAuthority {
         direction: Direction,
         packet: &[u8],
     ) -> bool;
+    fn with_authorized<R>(
+        &self,
+        local: PeerIdentity,
+        peer: PeerIdentity,
+        direction: Direction,
+        packet: &[u8],
+        action: impl FnOnce() -> R,
+    ) -> Option<R>;
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PacketError {
@@ -123,6 +136,31 @@ impl<A: PacketAuthority> BusinessPackets<A> {
         }
         self.authority.authorize(c.local, c.peer, direction, packet)
     }
+    /// Execute a bounded packet operation while the lifecycle owner's authority
+    /// lock is held. The session owner separately fences downstream ciphertext.
+    pub(crate) fn with_authorized<R>(
+        &self,
+        direction: Direction,
+        packet: &[u8],
+        action: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let c = self.crypto.as_ref()?;
+        if c.stream.get_ref().is_closed() || packet.len() > self.mtu {
+            return None;
+        }
+        let info = inspect_packet(packet).ok()?;
+        if info.version != IpVersion::V4
+            || !matches!(
+                (info.source, info.destination),
+                (IpAddr::V4(_), IpAddr::V4(_))
+            )
+            || info.fragment.is_some()
+        {
+            return None;
+        }
+        self.authority
+            .with_authorized(c.local, c.peer, direction, packet, action)
+    }
     /// Bounded turn: at most one host packet and one inbound packet. Never
     /// call from the sole TUN owner; use that owner's bounded packet endpoints.
     pub fn tick<P: PacketIo + ?Sized>(&mut self, tun: &P) -> Result<bool, PacketError> {
@@ -159,20 +197,23 @@ impl<A: PacketAuthority> BusinessPackets<A> {
         if let Some((frame, offset)) = self.tx.as_mut()
             && *offset < frame.len()
         {
-            match self
-                .crypto
-                .as_mut()
-                .expect("live")
-                .stream
-                .write(&frame[*offset..])
-            {
-                Ok(0) => return self.fail(PacketError::Transport),
-                Ok(n) => {
+            let crypto = self.crypto.as_mut().expect("live");
+            let result = self.authority.with_authorized(
+                crypto.local,
+                crypto.peer,
+                Direction::ToPeer,
+                &frame[2..],
+                || crypto.stream.write(&frame[*offset..]),
+            );
+            match result {
+                None => return self.fail(PacketError::Authorization),
+                Some(Ok(0)) => return self.fail(PacketError::Transport),
+                Some(Ok(n)) => {
                     *offset += n;
                     progressed = true;
                 }
-                Err(e) if transient(&e) => (),
-                Err(_) => return self.fail(PacketError::Transport),
+                Some(Err(e)) if transient(&e) => (),
+                Some(Err(_)) => return self.fail(PacketError::Transport),
             }
         }
         // Keep exact plaintext until the AEAD record and underlying pipe have
@@ -189,13 +230,22 @@ impl<A: PacketAuthority> BusinessPackets<A> {
             {
                 return self.fail(PacketError::Authorization);
             }
-            match self.crypto.as_mut().expect("live").stream.flush() {
-                Ok(()) => {
+            let frame = &self.tx.as_ref().expect("complete frame").0;
+            let crypto = self.crypto.as_mut().expect("live");
+            match self.authority.with_authorized(
+                crypto.local,
+                crypto.peer,
+                Direction::ToPeer,
+                &frame[2..],
+                || crypto.stream.flush(),
+            ) {
+                None => return self.fail(PacketError::Authorization),
+                Some(Ok(())) => {
                     self.tx = None;
                     progressed = true;
                 }
-                Err(e) if transient(&e) => (),
-                Err(_) => return self.fail(PacketError::Transport),
+                Some(Err(e)) if transient(&e) => (),
+                Some(Err(_)) => return self.fail(PacketError::Transport),
             }
         }
         if self.delivery.is_none() {
@@ -242,13 +292,14 @@ impl<A: PacketAuthority> BusinessPackets<A> {
             if !self.authorized(Direction::FromPeer, packet) {
                 return self.fail(PacketError::Authorization);
             }
-            match tun.write_packet(packet) {
-                Ok(()) => {
+            match self.with_authorized(Direction::FromPeer, packet, || tun.write_packet(packet)) {
+                None => return self.fail(PacketError::Authorization),
+                Some(Ok(())) => {
                     self.delivery = None;
                     progressed = true;
                 }
-                Err(TunError::QueueFull) => (),
-                Err(_) => return self.fail(PacketError::Tun),
+                Some(Err(TunError::QueueFull)) => (),
+                Some(Err(_)) => return self.fail(PacketError::Tun),
             }
         }
         Ok(progressed)
