@@ -150,18 +150,35 @@ impl Fixture {
 }
 #[test]
 fn stable_identity_tbs_golden_vectors() {
-    let f = Fixture::new();
-    let raw = f.statement.encode().unwrap();
+    // Fixed codec inputs, independent of the cryptographic fixture.
+    let statement = wire::DeviceIdentity {
+        net_id: [0x31; 16],
+        issuer_key_id: vec![3],
+        issuer_generation: 7,
+        issuer_authorization_epoch: 4,
+        device_id: 2,
+        identity_generation: 8,
+        seq: 1,
+        not_before: 120,
+        expires: 800,
+        previous_object_hash: None,
+        home_core_id: 1,
+        ed25519_pub: [0x33; 32],
+        mldsa_pub: vec![0x44; 1952],
+        policy_epoch: 5,
+        scope: vec![1, 2, 3],
+    };
+    let raw = statement.encode().unwrap();
     assert_eq!(raw, include_bytes!("vectors/device_identity_initial.cbor"));
-    assert_eq!(wire::DeviceIdentity::decode(&raw).unwrap(), f.statement);
+    assert_eq!(wire::DeviceIdentity::decode(&raw).unwrap(), statement);
     let previous = [0x5a; 32];
-    let mut chained = f.statement.clone();
+    let mut chained = statement.clone();
     chained.previous_object_hash = Some(previous);
     chained.seq = 2;
     let raw = chained.encode().unwrap();
     assert_eq!(raw, include_bytes!("vectors/device_identity_chained.cbor"));
     assert_eq!(wire::DeviceIdentity::decode(&raw).unwrap(), chained);
-    assert_ne!(wire::signature_input(&raw).unwrap(), wire::signature_input(&f.statement.encode().unwrap()).unwrap());
+    assert_ne!(wire::signature_input(&raw).unwrap(), wire::signature_input(&statement.encode().unwrap()).unwrap());
 }
 
 #[test]
