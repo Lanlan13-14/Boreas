@@ -14,7 +14,9 @@ use super::super::super::model::Config;
 use super::super::super::{load, merge, source};
 use super::{
     DEFAULT_STREAMS_PER_SESSION, DurableStore, EDGE_CLASSES, HELLO_CONN_WINDOW, HELLO_MAX_FRAME,
-    RunError, StateRoot, accept_bounded, admission_expiry, advance_time, gate, is_attach_fin, is_core_attach_fin, limits_for, retryable_establishment, revocation_reconciled, time_before_expiry, time_not_before, transport_name,
+    RunError, StateRoot, accept_bounded, admission_expiry, advance_time, gate, is_attach_fin,
+    is_core_attach_fin, limits_for, retryable_establishment, time_before_expiry, time_not_before,
+    transport_name,
 };
 use boreas_tunnel::next_endpoint::NextTransport;
 
@@ -153,8 +155,9 @@ fn startup_clock_must_never_recede_below_its_trusted_floor() {
 
 #[test]
 fn runtime_must_not_claim_success_without_data_plane() {
-    assert!(!revocation_reconciled(&edge_config(false)));
-    assert!(!revocation_reconciled(&config_from(&core_text(false, false))));
+    assert!(RevocationFence::unavailable()
+        .check(Action::Startup)
+        .is_err());
     assert_eq!(RunError::RuntimeNotReady.code(), "E_RUNTIME_NOT_WIRED");
     assert!(RunError::RuntimeNotReady.to_string().contains("no node was started"));
 }
