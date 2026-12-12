@@ -29,7 +29,6 @@ fn pin_manifest<C: Checkpoint>(checkpoint: &mut C, head: Head, provision: bool) 
     match old {
         None if provision => checkpoint.compare_advance(None, head).map_err(|_| bad())?,
         Some(previous) if !provision && previous == head => (),
-        Some(previous) if !provision && head.sequence > previous.sequence => checkpoint.compare_advance(Some(previous), head).map_err(|_| bad())?,
         _ => return Err(bad()),
     }
     if checkpoint.current().map_err(|_| bad())? != Some(head) { return Err(bad()); }
