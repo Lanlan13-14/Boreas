@@ -448,11 +448,11 @@ mod native {
         }
     }
 
-    /// This milestone has no authenticated peer roster or committed-revocation
-    /// replay to check. Structural TOML or a local gap-free index is not proof
-    /// that the mandatory network reconciliation succeeded.
+    /// This hook must be fed live authority and multi-Core reconciliation evidence.
+    /// No such production provider is configured yet, so current state always denies.
     fn revocation_reconciled(_config: &Config) -> bool {
-        false
+        super::super::revocation_fence::RevocationFence::unavailable()
+            .check(super::super::revocation_fence::Action::Startup).is_ok()
     }
 
     /// Role and milestone gate. Every refusal is static and starts no socket.

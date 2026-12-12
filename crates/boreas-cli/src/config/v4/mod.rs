@@ -13,6 +13,7 @@ pub(super) mod merge;
 mod migration;
 mod model;
 mod plan;
+mod revocation_fence;
 pub(crate) mod run;
 mod schema;
 mod source;
