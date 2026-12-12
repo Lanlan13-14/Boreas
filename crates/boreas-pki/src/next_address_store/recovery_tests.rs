@@ -73,7 +73,7 @@ fn round_trip(active: bool) {
     let live = loaded.rows[0].live.unwrap();
     if active {
         assert!(matches!(live.phase, LeasePhase::Active { .. }));
-        assert_eq!(live.ack.correlation().copied(), Some(AckCorrelation::from_bytes([0x91; 16])));
+        assert_eq!(live.ack.correlation(), Some(AckCorrelation::from_bytes([0x91; 16])));
     } else {
         assert!(matches!(live.phase, LeasePhase::Committed { .. }));
         assert_eq!(live.ack, AckRecord::Unconfirmed);

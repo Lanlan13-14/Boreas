@@ -1,48 +1,115 @@
-# DeviceIdentity candidate implementation and integration boundary
+# DeviceIdentity / signed ADDRESS candidate increment
 
-**Status note:** The initial design and blocker list below predate the 2026-12-08 integration update at the end of this document. Read the update for what was subsequently connected; all remaining deployment blockers there still apply.
+## Scope and non-claims
 
-The lifecycle document registers the identity domain and framing but does **not** assign numeric CBOR map keys, role tags, exact public-key wire encoding, or a signature-envelope representation. This implementation proposes the following bounded candidate, matching the common assignments already used by `next_revocation`; peer interoperability requires protocol review and frozen vectors before deployment. It must not be presented as a frozen specification.
+This branch is a **development candidate, not production dynamic addressing and
+not a frozen interoperability profile**. It adds independently testable pieces:
+root-delegated DeviceIdentity, a self-describing dual-signed device lease ACK,
+strict ADDRESS messages, and real durable allocator snapshots. It does not
+install an interface address or route, enroll a device, or open the CLI startup
+revocation gate.
 
-* TBS: deterministic CBOR map integer keys 0 net, 1 type=1, 2 profile=1, 3 issuer key ID, 4 issuer generation, 5 issuer authorization epoch, 6 Device subject, 7 seq, 8 not-before, 9 expires, optional 10 previous hash, 11 body, 12 empty extension array. Device subject is `{0:1, 1:device_id, 2:generation}`. Body keys 0..7 are `device_id, home_core_id, role=1(Edge), raw Ed25519[32], raw ML-DSA-65[1952], identity_generation, policy_epoch, scope`; both copies of device id and generation must match. Unknown extensions are all rejected. TBS is at most 4096 bytes. Envelope `{0:TBS, 1:Ed signature[64], 2:ML-DSA-65 signature[3309]}` is at most 8192 bytes. Input is `BOREAS-NEXT-IDENTITY\0 || 0001 || 01 || u64be(len(TBS)) || TBS`. Parsing checks size, deterministic encoding, keys and exact re-encoding before crypto.
-* `verify` consumes root-verified `VerifiedIssuerAuthorization` and `VerifiedNetworkContext` from the same independent root. The IA's signed role and home-Core scope, exact issuer ID/generation, both real signatures, network, expected device and generation, externally authenticated current policy and issuer epochs, and validity are checked. The identity window is contained in the issuer window; actual use is further bounded by the policy window. `policy_epoch` is supplied independently, not assumed to equal policy sequence. Raw identity keys come exclusively from the signed statement, never the hop key.
-* `issue` is a constrained signing primitive: it checks the signing private keys match the root-authorized IA and reverifies the signed result. The caller must authenticate enrollment, enforce ACL/scope and PoP, reserve generation/sequence durably, and ensure current signer status **before calling**. It is not an enrollment service.
-* `provision_local` verifies the returned identity and matches both device-local private keys; it does not generate keys or write files. `VerifiedDeviceIdentity` exposes signed fields, both-key verification over a caller-supplied protocol transcript, and the signed PQ SPKI. It does not invent an ACK domain. `device_identity_business_key` derives a policy-bound business peer plus exact signed SPKI for a resolver, but it does not install that resolver or prove current authorization.
+`revocation_reconciled` remains fail-closed. A valid signature proves only the
+signed object/key binding. It is not possession by itself, current access,
+freshness, revocation reconciliation, an Attachment, an address claim or a
+forwarding permit. No module accepts a peer-provided DeviceIdentity public key
+as a substitute for NetworkRoot verification.
 
-## Required deployment blockers
+## Candidate wire encodings
 
-1. Root authorization candidate has no authenticated authorization epoch or signer-status history, and current identity generation/policy epoch are external inputs. A caller must use independently authenticated, rollback-resistant current state under the same check/use gate; supplying values copied from the statement is insecure. This slice does not implement durable monotonic generation/sequence, equivocation detection, revocation reconciliation or a trusted clock.
-2. The existing root identity scope describes roles and home Cores but not all lifecycle group/ACL constraints. Body `scope` is opaque; its authorization/interpretation is not implemented. Issuer grant/current policy distribution and replacement need authenticated anti-rollback.
-3. Existing ACK structures/receivers cover Core operational acknowledgements, not a complete device lease-ACK protocol. No existing ACK domain was repurposed or invented. Connect the verified identity to the actual standardized device-ACK verifier, transcript, session/lease binding, freshness and durable state when specified.
-4. Existing config/material/runtime does not load or persist these new identity objects and keys, nor is enrollment or device key generation integrated. Secure atomic provisioning, private key protection, both-key PoP, restricted signing and crash recovery are required. No automatic fallback to hop credentials is permitted.
-5. Business resolver wiring and real handshake/packet admission, continuous live identity/revocation rechecks and gate-through-I/O are not completed here. Static signature validation is not possession, an Attachment, access authorization, an address claim, ACL, or forwarding permission.
-6. Numeric profile, raw-key format, limits and scope semantics require owner approval, version freeze, cross-implementation vectors and interoperability testing. `previous_object_hash` is signed but its history is not verified.
+The lifecycle registers identity framing but does not assign all numeric CBOR
+keys or this ACK's wire schema. These choices require review and version freeze
+before cross-implementation deployment.
+
+* `boreas-proto::next_device_identity` uses deterministic CBOR. The outer map
+  binds network, type/profile, IA key ID/generation, independently expected IA
+  authorization epoch, Device subject, sequence, half-open validity, optional
+  previous hash, body and empty extensions. The body binds device ID/generation,
+  home Core, Edge role, raw Ed25519[32], raw ML-DSA-65[1952], policy epoch and
+  opaque scope. TBS <= 4096 bytes; envelope <= 8192 bytes. Signature input is
+  `BOREAS-NEXT-IDENTITY\0 || u16be(1) || 01 || u64be(tbs_len) || tbs`.
+* `boreas-proto::next_device_lease_ack` is a separate candidate profile. Its
+  canonical 210-byte, 13-entry CBOR map binds network, policy digest, subject,
+  Attachment, allocator Core and generation, allocator epoch, lease ID/epoch,
+  session, IPv4 address, correlation nonce and SHA-256 of the exact signed lease
+  envelope. The signature input uses `BOREAS-V4-DEVICE-LEASE-ACK\0`, version 1,
+  local object type 1 and `u64be(tbs_len)`. Both signatures cover the same bytes.
+* ADDRESS `SignedAck` tag 7 carries the exact TBS as well as both signatures.
+  Its outer routing fields must equal the signed TBS. `AckResult` tag 6 is only
+  a same-authenticated-channel result after durable ACTIVE commit, not a signed
+  standalone authorization object. Legacy unsigned `Ack` tag 3 remains decodable
+  but is rejected by dispatch and cannot activate a lease.
+
+Fixed byte vectors cover identity with and without a previous-object hash and
+the complete ACK TBS. They are checked against `include_bytes!`, not generated
+by the Rust implementation during the assertion. These are stability vectors,
+not a claim of independent protocol standardization.
+
+## Verification and persistence boundaries
+
+* Identity issuance checks both IA private keys against the independently
+  verified NetworkRoot grant and re-verifies the result. The caller must perform
+  enrollment authentication, both-key PoP, scope/ACL checks, durable generation
+  reservation and current signer checks. `provision_local` binds both locally
+  generated private keys but performs no filesystem I/O.
+* ACK verification reconstructs the expected body from the already persisted,
+  dual-verified lease, current Attachment and directory. It compares exact TBS,
+  checks identity/device generation, policy/root/session/attachment bindings,
+  time and both real device signatures. Only then does it create the private
+  `VerifiedDeviceAck` token accepted by `Allocator::acknowledge`; no public
+  bare-`LeaseAck` production activation path exists.
+* `dispatch_verified` still calls the request-bound `AddressAuthority` for every
+  certificate read and ACK transition. That gate checks the exact request,
+  current deny index, revocation-log local consistency, directory/fence and a
+  caller-provided `CurrentState`. The test `CurrentState` is explicitly a test
+  double. Production must supply an authenticated, reconciled, rollback-safe
+  implementation and serialize its check through commit and actual publication.
+* File-backed tests cover COMMITTED and ACTIVE exact certificate/ACK records,
+  idempotent signed ACK, renewal's new epoch and new signed ACK, release to
+  QUARANTINED, live-gate denial and store/checkpoint failures. Recovery decodes
+  all facts but intentionally quarantines old sessions and drops their live ACK
+  authority; it does not resurrect an old transport as ACTIVE. Persisted ACK
+  labels cannot be silently replaced for the same live binding.
 
 ## Validation
 
-No local build, tests or remote build were run, by request. `rustfmt` parsing and `git diff --check` are non-compiling checks, not type checking. After coordinating a suitable OpenSSL 3.5+ host, from the worktree root run:
+No cargo/rustc is run on the Android working host. The registered `rust-tls`
+workflow has an opt-in `identity_only` dispatch input. Its independent job pins
+OpenSSL 4.1.1, checks out the exact dispatched SHA, runs protocol vector/codec
+tests, all PKI tests with real Ed25519 and ML-DSA-65, strict PKI/proto Clippy,
+and exactly one authenticated same-session ADDRESS stream test. The command
+asserts `running 1 test` and `1 passed`, so zero-test filtering cannot pass.
 
-```sh
-cargo test -p boreas-pki --features openssl-backend next_device_identity::tests -- --nocapture
-cargo test -p boreas-proto
-cargo test -p boreas-tunnel --features openssl-inner-tls next_business
-```
+The authoritative result and test counts are the GitHub Actions logs for the
+final commit, not this design document. Earlier failed/cancelled runs are not
+passing evidence. A green increment does not imply that unrelated pre-existing
+workspace/WS redirect tests or full production acceptance passed.
 
-The five PKI tests construct real Ed25519 and ML-DSA-65 keys/signatures and cover local provisioning and both key swaps; damaged/swapped signatures, changed TBS, wrong signature domain; network/device/generation/policy/issuer epochs, home-Core and time; canonical/bounded parsing; and root signature, foreign pin and same-root issuer scope failures. Additional tests are needed for cross-implementation vectors, sequence/history and revocation, policy replacement races, actual device ACK, persisted provisioning and full business E2E integration.
+## Remaining production work
 
-
-## 2026-12-08 cross-tree integration candidate (not deployment approval)
-
-Changes in `boreas-next-device-identity-1208` manually integrate the **candidate** ACK cryptography from sibling worktree `boreas-next-parallel-address-1208` (`next_device_lease_ack.rs`) and adapt it to require `VerifiedDeviceIdentity`, rather than accepting arbitrary SPKI keys. The address sibling is **not merged**, modified, or claimed tested. Reconcile overlapping `next_address_dispatch.rs`, `next_address_live.rs`, `next/address.rs`, allocator/store, runtime and test changes explicitly when merging; its `AckResult` candidate is reproduced here. The sibling's other changes are not silently imported.
-
-* `[hop]` optional all-or-nothing fields: `device-identity` (canonical standard padded Base64 signed envelope); `device-issuer` (Base64 root authorization candidate); `device-issuer-ed25519` and `device-issuer-mldsa65` (hex root signatures); `device-policy-epoch` and `device-issuer-epoch` (positive integers, independently provisioned current-state inputs). Edge additionally supplies `device-ed25519-file` and `device-mldsa65-file`, paths to local DER private keys; Core must not supply private key paths. Edge provisioning checks both keys match the root-authorized identity. Linux uses the shared fd-first reader: every ancestor is opened without following symlinks and must be owned by root or effective UID with no group/other write; the final object is inspected with `O_PATH` (so FIFO/device opens cannot block or have I/O effects), must be a single-link regular file owned by root or effective UID, exactly mode `0600` including special bits, and 1..8192 bytes. Reopen uses verified procfs and checks inode/metadata before and after the read. World-writable `/tmp` is not accepted even with sticky bit; deploy keys under trusted directories. ACLs, same-owner malicious writers, filesystem/kernel compromise and trusted atomic provisioning remain outside these checks. Paths are public `[hop]` values and may appear in preview; **never place private key contents in `[hop]`**. Device private-key buffers are fixed-size, volatile-cleared with a compiler fence on drop and on read/verification failure; this does not cover OpenSSL-internal copies, memory swapping, dumps or sudden termination.
-* Loading and cryptographic verification are integrated into `Material::provision` for both roles when the fields are present. `ProvisionedEdge/Core::device_identity()` exposes the verified token; Edge's `sign_ack` uses the verified lease body and both local keys. Optional configuration preserves prior startup behavior: it is **not** a policy enforcing identity for all ATTACH traffic. Configured epochs/current generation are operator input, not proof of independently authenticated rollback-resistant current state. An actual live gate is still required.
-* Experimental `SignedAck` tag 7 is bounded to 3439 bytes including both signatures; tag 6 is `AckResult`, channel-authenticated only, after allocator ACK commit. The ACK signature input uses the sibling's separate candidate `BOREAS-V4-DEVICE-LEASE-ACK\0` domain and deterministic 13-field CBOR, binding network, policy, device subject, attachment, target Core/generation, allocator epoch, exact lease/epoch, session, address, correlation and SHA-256 of the exact signed certificate. This is an integration proposal, **not** a lifecycle-registry assignment or frozen interoperability profile. The lifecycle specifies signed ACK semantics but not this wire profile.
-* `dispatch_verified` obtains the already durable exact certificate, checks live request/attachment authorization, verifies both allocator signatures and both device signatures against the same root-verified identity, then invokes durable allocator ACK and returns `AckResult`. Legacy unsigned `Ack` is explicitly rejected by dispatch; `dispatch` without identity also rejects `SignedAck`. Binding and verification do not replace the same serialized current-state/revocation gate across verify, durable commit and actual publication. The returned ACK result is not a signed independent proof, and no route/OS operation is implied.
-* Tests added/extended with actual Ed25519 and ML-DSA-65 signatures: root → IA → device, committed lease → signed ACK → durable/idempotent result; rejection of unsigned, tampered PQ signature and correlation. Separate candidate tests mutate each signed binding and key/signature; wire tests reject truncation and trailing data. Key-file tests cover mode, symlink and oversize. They are written, **not run**.
-
-### Remaining blockers (do not advertise end-to-end production readiness)
-
-The current CLI runtime still rejects dynamic Edge addressing (`DynamicEdgeUnsupported`) and does not construct an ADDRESS owner/allocator, distribute identity to a current-state gate, send client ACK, or consume ACK results. Attachment primary/device proof-of-possession is not wired into existing ATTACH; the present Attachment verifier documents Core signatures only, which does not satisfy lifecycle §5.2's two-party primary + co-sign requirement. The trusted live generation/epoch, issuer status, rollback protection, revocation reconciliation, bounded ACK response handling, routing and serialized check-to-I/O remain cross-module integration work. Group ACK and key generation/atomic enrollment are not implemented. No existing module status is implied by this candidate.
-
-No compilation, local tests, remote builds or cleanup were performed. `git diff --check` passed; `rustfmt --check` parsed the touched sources but reported formatting differences, and is not a type check. After an authorized host with sufficient space and OpenSSL 3.5+ is available, merge/review the sibling tree and run targeted PKI/proto/CLI tests, including failure, replay, restart and actual runtime transport tests, followed by full CI and cross-implementation vectors.
+1. Freeze/review the candidate wire assignments and provide genuinely
+   independent cross-implementation cryptographic vectors/interoperability.
+   The reused dynamic-lease certificate binds the verified Attachment digest,
+   but is not yet the lifecycle's complete explicit AddressLease field profile
+   (including its independent access/attach epoch fields); do not treat its
+   fixed binary layout as that frozen object.
+2. Implement secure key generation, enrollment/PoP, atomic provisioning and
+   protected private-key storage. No CLI material/config identity loading is
+   implemented in this tree. Group identities and group ACK are also absent.
+3. Wire device-primary + Core-co-signed ATTACH. Existing Core-only Attachment
+   verification does not satisfy the lifecycle's complete two-party condition.
+4. Construct the real current-state adapter: authenticated rollback-resistant
+   generation/epoch/policy state, signer status, trusted time, continuous
+   revocation reconciliation and one linearizable revocation/attachment/queue/
+   commit/send fence. Do not convert a local checkpoint or a valid signature
+   into proof of remote freshness.
+5. Connect a production ADDRESS owner to the authenticated stream and allocator;
+   drive the full request/response state machine, durable client ACK-before-send,
+   client restart/replay handling, ACK-result correlation, renewal and release.
+   The byte-stream test alone is not an allocator listener or client runtime.
+6. Install/remove actual addresses/routes and gate TUN/packet queues through
+   current authority. Prove crash cleanup, old-generation isolation, multi-Core
+   fencing and no stale queued I/O before advertising ADDRESS_READY/ACTIVE.
+7. Keep `DynamicEdgeUnsupported` and startup failure closed until those pieces
+   pass the full relevant CI and real-node acceptance. This branch neither
+   merges main nor authorizes a release.
