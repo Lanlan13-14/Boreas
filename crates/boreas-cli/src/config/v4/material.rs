@@ -97,6 +97,9 @@ use boreas_tunnel::next_inner_named::{
 use openssl::{pkey::PKey, x509::X509};
 use toml::{Table, Value};
 
+#[cfg(target_os = "linux")]
+pub(super) mod authority_store;
+
 use super::model::{Body, Config, Core, Edge, Role};
 
 /// Largest encoded `[hop].roots` accepted. The raw bundle itself is bounded by
