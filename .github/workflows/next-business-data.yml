@@ -1,7 +1,15 @@
 name: 'Checks / Next business data plane'
 
 on:
-  workflow_dispatch:
+  workflow_dispatch: {}
+  push:
+    branches: [candidate/data]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/boreas-tunnel/**'
+      - 'crates/boreas-pki/**'
+      - '.github/workflows/next-business-data.yml'
 
 permissions:
   contents: read
