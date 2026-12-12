@@ -247,7 +247,7 @@ fn fixture() -> (AuthorityGate<Evidence>, PeerIdentity, PeerIdentity, Vec<u8>) {
         acl,
     };
     let mut payload = vec![0; 8];
-    payload[..4].copy_from_slice(&forward.source_port.to_be_bytes());
+    payload[..2].copy_from_slice(&forward.source_port.to_be_bytes());
     payload[2..4].copy_from_slice(&forward.destination_port.to_be_bytes());
     payload[4..6].copy_from_slice(&8u16.to_be_bytes());
     let packet = ip_packet(17, &payload, 0, &[]);
@@ -269,8 +269,7 @@ fn fixture() -> (AuthorityGate<Evidence>, PeerIdentity, PeerIdentity, Vec<u8>) {
 #[test]
 fn real_dual_signed_evidence_allows_only_exact_acl_and_atomic_action() {
     let (gate, local, peer, packet) = fixture();
-    let authority = StaticPacketAuthority::new(gate.lease(|_| true).unwrap());
-    assert!(!authority.current(local, peer));
+    assert!(gate.lease(|_| true).is_none());
     assert!(gate.reopen_if(|_| true));
     let authority = StaticPacketAuthority::new(gate.lease(|_| true).unwrap());
     assert!(authority.current(local, peer));
