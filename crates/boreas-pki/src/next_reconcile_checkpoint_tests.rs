@@ -65,7 +65,7 @@ fn verified_monotonic_membership_and_core_survive_restart() {
     let f = Fixture::new(); let p = Paths::new();
     let m1 = f.membership(1, 1); let m2 = f.membership(2, 2);
     let g1 = f.grant(1, 1, 800); let g2 = f.grant(2, 2, 800);
-    let mut s = ReconcileCheckpoint::create(&p.state, p.owner, &f.policy, p.anchor()).unwrap();
+    let mut s = ReconcileCheckpoint::create(&p.state, p.owner, &f.policy, p.anchor(), 100).unwrap();
     s.observe(&f.policy, &m1, &[&g1], 100).unwrap();
     s.observe(&f.policy, &m1, &[&g1], 100).unwrap();
     s.observe(&f.policy, &m2, &[&g2], 100).unwrap();
@@ -79,11 +79,25 @@ fn verified_monotonic_membership_and_core_survive_restart() {
 }
 
 #[test]
+fn trusted_utc_floor_survives_restart_and_rollback_fails_closed() {
+    let f = Fixture::new(); let p = Paths::new();
+    let m = f.membership(1, 1); let g = f.grant(1, 1, 800);
+    let mut s = ReconcileCheckpoint::create(&p.state, p.owner, &f.policy, p.anchor(), 100).unwrap();
+    s.observe(&f.policy, &m, &[&g], 101).unwrap();
+    assert!(s.observe(&f.policy, &m, &[&g], 100).is_err());
+    drop(s);
+    let mut s = ReconcileCheckpoint::open(&p.state, p.owner, &f.policy, p.reopen()).unwrap();
+    assert!(s.observe(&f.policy, &m, &[&g], 100).is_err());
+    s.observe(&f.policy, &m, &[&g], 101).unwrap();
+    s.observe(&f.policy, &m, &[&g], 102).unwrap();
+}
+
+#[test]
 fn equal_version_conflict_is_durably_frozen() {
     for grant_conflict in [false, true] {
         let f = Fixture::new(); let p = Paths::new(); let m = f.membership(1, 1);
         let different = f.membership(1, 2); let g = f.grant(1, 1, 800); let other = f.grant(1, 2, 800);
-        let mut s = ReconcileCheckpoint::create(&p.state, p.owner, &f.policy, p.anchor()).unwrap();
+        let mut s = ReconcileCheckpoint::create(&p.state, p.owner, &f.policy, p.anchor(), 100).unwrap();
         s.observe(&f.policy, &m, &[&g], 100).unwrap();
         assert!(if grant_conflict { s.observe(&f.policy, &m, &[&other], 100) } else { s.observe(&f.policy, &different, &[&g], 100) }.is_err());
         assert!(s.verify_fence().is_err()); drop(s);
@@ -97,7 +111,7 @@ fn equal_version_conflict_is_durably_frozen() {
 fn missing_duplicate_expired_and_wrong_binding_fail_closed() {
     let f = Fixture::new(); let other = Fixture::new(); let p = Paths::new();
     let m = f.membership(1, 1); let g = f.grant(1, 1, 800); let other_g = other.grant(1, 1, 800);
-    let mut s = ReconcileCheckpoint::create(&p.state, p.owner, &f.policy, p.anchor()).unwrap();
+    let mut s = ReconcileCheckpoint::create(&p.state, p.owner, &f.policy, p.anchor(), 100).unwrap();
     assert!(s.observe(&f.policy, &m, &[], 100).is_err());
     assert!(s.observe(&f.policy, &m, &[&g, &g], 100).is_err());
     assert!(s.observe(&f.policy, &m, &[&g], 800).is_err());
@@ -111,7 +125,7 @@ fn missing_duplicate_expired_and_wrong_binding_fail_closed() {
 #[test]
 fn lock_file_mode_tampering_and_missing_state_are_rejected() {
     let f = Fixture::new(); let p = Paths::new();
-    let mut s = ReconcileCheckpoint::create(&p.state, p.owner, &f.policy, p.anchor()).unwrap();
+    let mut s = ReconcileCheckpoint::create(&p.state, p.owner, &f.policy, p.anchor(), 100).unwrap();
     // The independent anchor itself is also exclusively locked.
     assert!(LocalCheckpoint::open(&p.cp, p.owner).is_err());
     fs::set_permissions(&p.state, fs::Permissions::from_mode(0o644)).unwrap();
@@ -125,7 +139,7 @@ fn lock_file_mode_tampering_and_missing_state_are_rejected() {
 #[test]
 fn recovery_requires_exact_anchor_committed_staging() {
     let f = Fixture::new(); let p = Paths::new();
-    let s = ReconcileCheckpoint::create(&p.state, p.owner, &f.policy, p.anchor()).unwrap();
+    let s = ReconcileCheckpoint::create(&p.state, p.owner, &f.policy, p.anchor(), 100).unwrap();
     let mut image = s.image.clone(); let old = s.head;
     image.revision += 1; image.membership = Mark { seq: 2, digest: [7; 32] };
     let bytes = encode(&image); let new = image_head(&bytes).unwrap(); drop(s);
@@ -139,7 +153,7 @@ fn recovery_requires_exact_anchor_committed_staging() {
 #[test]
 fn uncommitted_staging_and_rolled_back_main_fail_closed() {
     let f = Fixture::new(); let p = Paths::new(); let m = f.membership(1, 1); let g = f.grant(1, 1, 800);
-    let mut s = ReconcileCheckpoint::create(&p.state, p.owner, &f.policy, p.anchor()).unwrap();
+    let mut s = ReconcileCheckpoint::create(&p.state, p.owner, &f.policy, p.anchor(), 100).unwrap();
     let old = read(&p.state, p.owner).unwrap(); s.observe(&f.policy, &m, &[&g], 100).unwrap(); drop(s);
     // Restoring an earlier main image is detected by the separately stored anchor.
     fs::write(&p.state, &old).unwrap();
@@ -149,7 +163,7 @@ fn uncommitted_staging_and_rolled_back_main_fail_closed() {
 #[test]
 fn pre_cas_staging_lock_replacement_and_hardlink_fail_closed() {
     let f = Fixture::new(); let p = Paths::new();
-    let mut s = ReconcileCheckpoint::create(&p.state, p.owner, &f.policy, p.anchor()).unwrap();
+    let mut s = ReconcileCheckpoint::create(&p.state, p.owner, &f.policy, p.anchor(), 100).unwrap();
     let mut next = s.image.clone(); next.revision += 1;
     stage(&side(&p.state, ".staging"), p.owner, &encode(&next)).unwrap();
     drop(s);

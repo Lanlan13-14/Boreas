@@ -432,6 +432,78 @@ mod durable {
     impl crate::next_reconcile::CurrentPeerGrant for NoGrants {
         fn current(&self,_:u8,_:u64)->io::Result<ra::VerifiedIssuerAuthorization>{Err(bad())}
     }
+    struct LocalGrant(ra::VerifiedIssuerAuthorization);
+    impl crate::next_reconcile::CurrentPeerGrant for LocalGrant {
+        fn current(&self, core: u8, _: u64) -> io::Result<ra::VerifiedIssuerAuthorization> {
+            if core == CORE_ID { Ok(self.0.clone()) } else { Err(bad()) }
+        }
+    }
+    #[test]
+    fn signed_current_authority_view_rejects_missing_tampered_and_expired_evidence() {
+        use crate::next_address_store::{Checkpoint, Head};
+        use crate::next_address::StoreError;
+        use crate::next_current_authority::{AuthorityView, Entry, Manifest, DOMAIN};
+        use crate::next_reconcile::CurrentPeerGrant;
+        #[derive(Default)]
+        struct Check(Option<Head>);
+        impl Checkpoint for Check {
+            fn current(&mut self) -> Result<Option<Head>, StoreError> { Ok(self.0) }
+            fn compare_advance(&mut self, old: Option<Head>, new: Head) -> Result<(), StoreError> {
+                if self.0 != old { return Err(StoreError); }
+                self.0 = Some(new); Ok(())
+            }
+        }
+        let f = fixture(); let op = root_keys(17); let (grant, _) = ack_trust(&f, &op);
+        let scope = verify_fixture(&f, NOW).unwrap();
+        let keys = key_binding(&f, &scope, &root_keys(19));
+        let manifest = Manifest { net: NET_ID, root: f.pin.fingerprint().unwrap(),
+            policy: f.policy.policy_digest(), sequence: 1, not_before: NOW, expires: NOW + 100,
+            entries: vec![Entry { core: CORE_ID, grant_digest: grant.authority_digest(),
+                revoker: keys.namespace(), revoker_digest: keys.authority_digest() }] };
+        let raw = manifest.encode().unwrap(); let (a, b) = sign_domain(&f.keys, DOMAIN, &raw);
+        assert!(crate::next_current_authority::verify_manifest(&raw, &a, &b, &f.pin, &f.policy, NOW).is_ok());
+        assert!(crate::next_current_authority::verify_manifest(&raw, &a, &b, &f.pin, &f.policy, NOW + 100).is_err());
+        let view = AuthorityView::open(&raw, &a, &b, &f.pin, &f.policy, vec![grant.clone()],
+            vec![keys.clone()], Check::default(), NOW, true).unwrap();
+        assert!(view.current(CORE_ID, NOW).is_ok());
+        assert!(view.revoker(keys.namespace(), NOW).is_ok());
+        let mut wrong = keys.namespace(); wrong.epoch += 1;
+        assert!(view.revoker(wrong, NOW).is_err());
+        assert!(AuthorityView::open(&raw, &a, &b, &f.pin, &f.policy, vec![grant.clone()],
+            vec![], Check::default(), NOW, true).is_err());
+        let mut bad_sig = b.clone(); bad_sig[0] ^= 1;
+        assert!(crate::next_current_authority::verify_manifest(&raw, &a, &bad_sig, &f.pin, &f.policy, NOW).is_err());
+        assert!(AuthorityView::open(&raw, &a, &bad_sig, &f.pin, &f.policy, vec![grant],
+            vec![keys], Check::default(), NOW, true).is_err());
+        assert!(view.current(CORE_ID, NOW + 100).is_err());
+        assert!(view.current(CORE_ID, NOW).is_err());
+    }
+    #[test]
+    fn signed_ledger_replay_is_anchored_with_real_local_checkpoint() {
+        use crate::next_address_store::{Checkpoint, LocalCheckpoint};
+        let f = fixture(); let scope = verify_fixture(&f, NOW).unwrap();
+        let keys = root_keys(19); let trusted = key_binding(&f, &scope, &keys);
+        let raw = signed_event(&statement(), &keys);
+        let event = ev::verify_current(&raw, &trusted, NOW, GENERATION, EPOCH).unwrap();
+        let ack_keys = root_keys(23); let (grant, membership) = ack_trust(&f, &ack_keys);
+        let check = |r: &[u8], d| ack::check_ack_signatures(r, d, CORE_ID, NOW, &grant, &membership, &f.policy).map_err(|_| bad());
+        let verify = |r: &[u8], received| ev::verify_committed(r, &trusted, NOW, received, GENERATION, EPOCH).map_err(|_| bad());
+        let (dir, uid) = setup(); let path = dir.join("log"); let anchor_path = dir.join("anchor");
+        let mut anchor = LocalCheckpoint::create(&anchor_path, uid).unwrap();
+        let mut journal = log::RevocationLog::create(&path, uid, NET_ID, CORE_ID, GENERATION, b"local-core").unwrap();
+        let initial = journal.checkpoint_head(); anchor.compare_advance(None, initial).unwrap();
+        let mut fence = Fence(crate::next_revoke_fence::FenceIndex::new(NET_ID).unwrap());
+        journal.receive(&event, NOW, &mut fence, &mut SignAck(&ack_keys), &mut check.clone()).unwrap();
+        let committed = journal.checkpoint_head(); assert!(committed.sequence > initial.sequence);
+        anchor.compare_advance(Some(initial), committed).unwrap(); drop(journal); drop(anchor);
+        let mut anchor = LocalCheckpoint::open(&anchor_path, uid).unwrap();
+        let mut fence = Fence(crate::next_revoke_fence::FenceIndex::new(NET_ID).unwrap());
+        let journal = log::RevocationLog::open(&path, uid, NET_ID, CORE_ID, GENERATION,
+            b"local-core", &mut fence, verify, check).unwrap();
+        assert_eq!(anchor.current().unwrap(), Some(journal.checkpoint_head()));
+        assert_eq!(fence.0.generation(), 1); assert!(!journal.local_gap_or_conflict());
+        drop(journal); drop(anchor); fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn reconciliation_single_core_requires_verified_directory_and_replay() {
         use crate::next_reconcile::{Coordinator,State};
@@ -467,10 +539,14 @@ mod durable {
         assert!(!owner.matches_context(&f.policy,&membership,CORE_ID,GENERATION,[8;32],NOW));
         assert!(!owner.matches_context(&f.policy,&membership,CORE_ID,GENERATION+1,[9;32],NOW));
         assert_eq!(fence.0.generation(),1);
-        assert_eq!(owner.readiness(NOW,Instant::now(),&[],&NoGrants).unwrap(),State::ReadySingleCore);
-        assert_eq!(owner.readiness(NOW+1,Instant::now(),&[],&NoGrants).unwrap(),State::ReadySingleCore);
-        assert!(!owner.matches_context(&f.policy,&membership,CORE_ID,GENERATION,[9;32],NOW));
+        assert_eq!(owner.log().reconciliation_high(ns).unwrap(),1);
+        assert_eq!(owner.log().reconciliation_checkpoint(ns,1).unwrap(),c);
         assert!(owner.readiness(NOW,Instant::now(),&[],&NoGrants).is_err());
+        let local_grant=LocalGrant(grant.clone());
+        assert_eq!(owner.readiness(NOW,Instant::now(),&[],&local_grant).unwrap(),State::ReadySingleCore);
+        assert_eq!(owner.readiness(NOW+1,Instant::now(),&[],&local_grant).unwrap(),State::ReadySingleCore);
+        assert!(!owner.matches_context(&f.policy,&membership,CORE_ID,GENERATION,[9;32],NOW));
+        assert!(owner.readiness(NOW,Instant::now(),&[],&local_grant).is_err());
         assert_eq!(owner.state(),State::Frozen);
         assert!(!owner.matches_context(&f.policy,&membership,CORE_ID,GENERATION,[9;32],NOW));
         drop(owner);
@@ -534,7 +610,10 @@ mod durable {
         let check=|r:&[u8],d| ack::check_ack_signatures(r,d,CORE_ID,NOW,&grant,&membership,&f.policy).map_err(|_|bad());
         let mut owner=Coordinator::open(&path,uid,CORE_ID,GENERATION,[9;32],b"local-core",membership.clone(),f.policy,NOW,&mut fence,|_,_|Err(bad()),check).unwrap();
         assert_eq!(owner.state(),State::Reconciling);assert!(owner.readiness(NOW,Instant::now(),&[],&NoGrants).is_err());
-        let request=owner.begin(other,NOW).unwrap();let request2=owner.begin(other,NOW).unwrap();
+        let request=owner.begin(other,NOW).unwrap();
+        assert!(owner.begin(other,NOW).is_err());
+        owner.disconnected(other);
+        let request2=owner.begin(other,NOW).unwrap();
         let a=rw::Request::decode(&request).unwrap();let b=rw::Request::decode(&request2).unwrap();
         assert_eq!(a.peer,other);assert_eq!(a.membership,membership.hash());assert_ne!(a.nonce,b.nonce);
         owner.disconnected(other);assert!(owner.readiness(NOW,Instant::now(),&[],&NoGrants).is_err());
@@ -554,7 +633,7 @@ mod durable {
         assert!(log.local_gap_or_conflict());assert_eq!(log.reconciliation_high(event.candidate().namespace).unwrap(),0);drop(log);
         let mut fence=Fence(crate::next_revoke_fence::FenceIndex::new(NET_ID).unwrap());
         let mut owner=Coordinator::open(&path,uid,CORE_ID,GENERATION,[9;32],b"local-core",membership.clone(),f.policy,NOW,&mut fence,verify,check).unwrap();
-        assert!(owner.readiness(NOW,Instant::now(),&[],&NoGrants).is_err());drop(owner);fs::remove_dir_all(dir).unwrap();
+        assert!(owner.readiness(NOW,Instant::now(),&[],&LocalGrant(grant.clone())).is_err());drop(owner);fs::remove_dir_all(dir).unwrap();
     }
     struct Fails;
     impl log::AckSigner for Fails {
@@ -566,6 +645,38 @@ mod durable {
         ) -> io::Result<Vec<u8>> {
             Err(bad())
         }
+    }
+    #[test]
+    fn coordinator_requires_real_ack_recovery_before_single_core_readiness() {
+        use crate::next_reconcile::{Coordinator, State};
+        let f = fixture(); let scope = verify_fixture(&f, NOW).unwrap();
+        let keys = root_keys(19); let trusted = key_binding(&f, &scope, &keys);
+        let verified = ev::verify_current(&signed_event(&statement(), &keys), &trusted,
+            NOW, GENERATION, EPOCH).unwrap();
+        let ack_keys = root_keys(23); let (grant, membership) = ack_trust(&f, &ack_keys);
+        let mut check = |r: &[u8], d| ack::check_ack_signatures(r, d, CORE_ID, NOW,
+            &grant, &membership, &f.policy).map_err(|_| bad());
+        let verify = |r: &[u8], received| ev::verify_committed(r, &trusted, NOW, received,
+            GENERATION, EPOCH).map_err(|_| bad());
+        let (dir, uid) = setup(); let path = dir.join("log");
+        let mut fence = Fence(crate::next_revoke_fence::FenceIndex::new(NET_ID).unwrap());
+        let mut journal = log::RevocationLog::create(&path, uid, NET_ID, CORE_ID,
+            GENERATION, b"local-core").unwrap();
+        assert!(journal.receive(&verified, NOW, &mut fence, &mut Fails, &mut check).is_err());
+        drop(journal);
+        let mut fence = Fence(crate::next_revoke_fence::FenceIndex::new(NET_ID).unwrap());
+        let mut owner = Coordinator::open(&path, uid, CORE_ID, GENERATION, [9;32],
+            b"local-core", membership, f.policy, NOW, &mut fence, verify, &mut check).unwrap();
+        let local = LocalGrant(grant);
+        assert!(owner.readiness(NOW, std::time::Instant::now(), &[], &local).is_err());
+        let digest = *verified.candidate().digest.as_bytes();
+        assert_eq!(owner.pending_acks(NOW).unwrap(), vec![digest]);
+        let first = owner.retry_ack(digest, NOW, &mut fence, &mut SignAck(&ack_keys), &mut check).unwrap();
+        let second = owner.retry_ack(digest, NOW, &mut fence, &mut Fails, &mut check).unwrap();
+        assert_eq!(first, second); assert!(owner.pending_acks(NOW).unwrap().is_empty());
+        assert_eq!(owner.readiness(NOW, std::time::Instant::now(), &[], &local).unwrap(),
+            State::ReadySingleCore);
+        drop(owner); fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn committed_without_ack_is_replayed_then_signed_once() {
