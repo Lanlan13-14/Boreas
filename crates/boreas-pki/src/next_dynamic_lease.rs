@@ -134,6 +134,8 @@ impl LeaseSigner {
         }
         Ok(Self { core, ed, pq })
     }
+    /// Independently root-verified allocator, not a peer-supplied signing key.
+    pub(crate) fn verified_core(&self) -> &VerifiedCoreOperational { &self.core }
     pub(crate) fn deadline(&self) -> u64 {
         self.core
             .authorization_validity()

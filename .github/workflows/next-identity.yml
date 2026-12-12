@@ -1,0 +1,92 @@
+name: 'Next / Device identity and address increment'
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: next-identity-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: '0'
+  OPENSSL_VERSION: 4.1.1
+  OPENSSL_VERSION_TRIPLE: 4.1.1
+  OPENSSL_PRERELEASE: ''
+  OPENSSL_SHA256: cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62
+  OPENSSL_PREFIX: ${{ github.workspace }}/.identity-openssl
+  OPENSSL_CONF: ${{ github.workspace }}/.identity-openssl/ssl/openssl.cnf
+  OPENSSL_NO_VENDOR: '1'
+
+jobs:
+  identity-address:
+    name: Real signatures, stable vectors and durable address state
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify exact candidate checkout
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          components: rustfmt, clippy
+      - name: Install native build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y build-essential perl curl ca-certificates pkg-config
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: .identity-openssl
+          key: next-identity-openssl-4.1.1-static-v1
+      - name: Build pinned OpenSSL when cache is absent
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          OPENSSL_DIR: ${{ github.workspace }}/.identity-openssl
+        run: |
+          set -euo pipefail
+          bash tools/dependencies/fetch-openssl.sh openssl-src
+          cd openssl-src
+          ./Configure linux-x86_64 no-quic no-cms no-siv no-shared no-tests \
+            --prefix="${OPENSSL_PREFIX}" --openssldir="${OPENSSL_PREFIX}/ssl"
+          make -j2
+          make install_sw
+          mkdir -p "${OPENSSL_PREFIX}/ssl"
+          printf '%s\n' 'openssl_conf = openssl_init' '' '[openssl_init]' \
+            'providers = provider_sect' '' '[provider_sect]' 'default = default_sect' \
+            '' '[default_sect]' 'activate = 1' > "${OPENSSL_PREFIX}/ssl/openssl.cnf"
+      - name: Require real ML-DSA-capable backend
+        run: test -x "${OPENSSL_PREFIX}/bin/openssl"
+      - name: Stable protocol vectors and bounded codecs
+        run: |
+          set -o pipefail
+          cargo test --locked -p boreas-proto next_device -- --show-output 2>&1 | tee identity-proto.log
+          cargo test --locked -p boreas-proto next::address -- --show-output 2>&1 | tee -a identity-proto.log
+      - name: Real PKI signatures, ACK and durable recovery
+        env:
+          OPENSSL_DIR: ${{ github.workspace }}/.identity-openssl
+          OPENSSL_STATIC: '1'
+        run: |
+          set -o pipefail
+          cargo test --locked -p boreas-pki --features openssl-backend --all-targets -- --test-threads=2 --show-output 2>&1 | tee identity-pki.log
+      - name: Compile non-test library and strict lint
+        env:
+          OPENSSL_DIR: ${{ github.workspace }}/.identity-openssl
+          OPENSSL_STATIC: '1'
+        run: |
+          set -o pipefail
+          cargo clippy --locked -p boreas-proto -p boreas-pki --features openssl-backend --all-targets -- -D warnings 2>&1 | tee identity-clippy.log
+      - name: Archive exact validation logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: next-identity-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            identity-proto.log
+            identity-pki.log
+            identity-clippy.log
+          if-no-files-found: warn

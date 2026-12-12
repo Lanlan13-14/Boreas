@@ -17,12 +17,24 @@ pub enum Message {
     Assign {
         certificate: Vec<u8>,
     },
+    /// Legacy unsigned ACK is retained for codec compatibility. The secure
+    /// dispatch entry points reject it; it can never activate a lease.
     Ack {
         lease: [u8; 16],
         epoch: u64,
         session: [u8; 16],
         address: [u8; 4],
         correlation: [u8; 16],
+    },
+    /// Channel-authenticated result, emitted only after durable ACTIVE commit.
+    AckResult {
+        lease: [u8; 16], epoch: u64, session: [u8; 16], address: [u8; 4],
+        correlation: [u8; 16], certificate_hash: [u8; 32], expires: u64,
+    },
+    /// Candidate dual-signed device ACK with independently decodable TBS.
+    SignedAck {
+        lease: [u8; 16], epoch: u64, session: [u8; 16], address: [u8; 4],
+        correlation: [u8; 16], tbs: Vec<u8>, ed25519: Vec<u8>, mldsa65: Vec<u8>,
     },
     Renew {
         lease: [u8; 16],
@@ -71,6 +83,34 @@ impl Message {
                 binding(&mut b, lease, *epoch, session, address)?;
                 b.extend_from_slice(correlation);
             }
+            Self::AckResult { lease, epoch, session, address, correlation,
+                certificate_hash, expires } => {
+                if *correlation == [0; 16] || *certificate_hash == [0; 32] || *expires == 0 {
+                    return Err(Error);
+                }
+                b.push(6);
+                binding(&mut b, lease, *epoch, session, address)?;
+                b.extend_from_slice(correlation);
+                b.extend_from_slice(certificate_hash);
+                b.extend_from_slice(&expires.to_be_bytes());
+            }
+            Self::SignedAck { lease, epoch, session, address, correlation,
+                tbs, ed25519, mldsa65 } => {
+                if *correlation == [0; 16]
+                    || tbs.len() != crate::next_device_lease_ack::TBS_LEN
+                    || ed25519.len() != crate::next_device_lease_ack::ED_SIGNATURE_LEN
+                    || mldsa65.len() != crate::next_device_lease_ack::PQ_SIGNATURE_LEN
+                { return Err(Error); }
+                // Decode now, rather than deferring an alternate body encoding
+                // until after a live-authority or persistence operation.
+                crate::next_device_lease_ack::AckBody::decode(tbs).map_err(|_| Error)?;
+                b.push(7);
+                binding(&mut b, lease, *epoch, session, address)?;
+                b.extend_from_slice(correlation);
+                b.extend_from_slice(tbs);
+                b.extend_from_slice(ed25519);
+                b.extend_from_slice(mldsa65);
+            }
             Self::Renew {
                 lease,
                 epoch,
@@ -112,6 +152,30 @@ impl Message {
                 Self::Assign {
                     certificate: raw[8..].to_vec(),
                 }
+            }
+            6 if raw.len() == 106 => Self::AckResult {
+                lease: fixed(6)?,
+                epoch: u64::from_be_bytes(raw[22..30].try_into().map_err(|_| Error)?),
+                session: fixed(30)?, address: raw[46..50].try_into().map_err(|_| Error)?,
+                correlation: fixed(50)?, certificate_hash: raw[66..98].try_into().map_err(|_| Error)?,
+                expires: u64::from_be_bytes(raw[98..106].try_into().map_err(|_| Error)?),
+            },
+            7 if raw.len() == 3649 => {
+                let body = crate::next_device_lease_ack::AckBody::decode(&raw[66..276])
+                    .map_err(|_| Error)?;
+                let lease = fixed(6)?;
+                let epoch = u64::from_be_bytes(raw[22..30].try_into().map_err(|_| Error)?);
+                let session = fixed(30)?;
+                let address = raw[46..50].try_into().map_err(|_| Error)?;
+                let correlation = fixed(50)?;
+                // The outer routing/correlation fields are signed as well as
+                // parsed; disagreeing copies are never normalized or accepted.
+                if body.lease != lease || body.lease_epoch != epoch || body.session != session
+                    || body.address != address || body.nonce != correlation
+                { return Err(Error); }
+                Self::SignedAck { lease, epoch, session, address, correlation,
+                    tbs: raw[66..276].to_vec(), ed25519: raw[276..340].to_vec(),
+                    mldsa65: raw[340..3649].to_vec() }
             }
             tag @ (3..=5) if raw.len() == if tag == 3 { 66 } else { 50 } => {
                 let lease = fixed(6)?;
@@ -167,6 +231,26 @@ fn binding(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn signed_tbs() -> Vec<u8> {
+        crate::next_device_lease_ack::AckBody {
+            network: [1; 16], policy: [2; 32], subject: [3; 32], attachment: [4; 16],
+            core: 2, core_generation: 7, allocator_epoch: 8, lease: [1; 16],
+            lease_epoch: 1, session: [2; 16], address: [10, 1, 1, 1],
+            nonce: [3; 16], certificate_hash: [8; 32],
+        }.encode().unwrap()
+    }
+    #[test]
+    fn signed_ack_outer_fields_must_match_signed_body() {
+        let message = Message::SignedAck { lease: [1; 16], epoch: 1, session: [2; 16],
+            address: [10, 1, 1, 1], correlation: [3; 16], tbs: signed_tbs(),
+            ed25519: vec![4; 64], mldsa65: vec![5; 3309] };
+        let raw = message.encode().unwrap();
+        for offset in [6, 22, 30, 46, 50] {
+            let mut bad = raw.clone(); bad[offset] ^= 1;
+            assert!(Message::decode(&bad).is_err());
+        }
+        assert_eq!(Message::decode(&raw).unwrap(), message);
+    }
     #[test]
     fn bounded_exact_roundtrip_and_reject_noncanonical() {
         let cases = [
@@ -180,6 +264,14 @@ mod tests {
                 session: [2; 16],
                 address: [10, 1, 1, 1],
                 correlation: [3; 16],
+            },
+            Message::AckResult { lease: [1; 16], epoch: 1, session: [2; 16],
+                address: [10, 1, 1, 1], correlation: [3; 16],
+                certificate_hash: [4; 32], expires: 100 },
+            Message::SignedAck {
+                lease: [1; 16], epoch: 1, session: [2; 16], address: [10, 1, 1, 1],
+                correlation: [3; 16], tbs: signed_tbs(), ed25519: vec![4; 64],
+                mldsa65: vec![5; 3309],
             },
             Message::Renew {
                 lease: [1; 16],

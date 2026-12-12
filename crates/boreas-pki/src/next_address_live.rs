@@ -80,11 +80,15 @@ fn matches_operation(message: &Message, op: Operation) -> bool {
     match (message, op) {
         (Message::Allocate { nonce }, Operation::Allocate { nonce: n, .. }) => n.as_bytes() == nonce,
         (Message::Allocate { .. }, Operation::Issue(_)) => true,
-        (Message::Ack { lease, epoch, session, address, correlation },
+        (Message::Ack { .. }, Operation::Acknowledge { .. }) => false,
+        (Message::SignedAck { lease, epoch, session, address, correlation, .. },
          Operation::Acknowledge { binding, ack }) => exact(binding, lease, *epoch, session, address)
             && ack.lease_id() == binding.lease_id() && ack.lease_epoch() == binding.lease_epoch()
             && ack.session_id() == binding.session_id() && ack.address() == binding.address()
             && ack.correlation().as_bytes() == correlation,
+        (Message::SignedAck { lease, epoch, session, address, correlation, .. },
+         Operation::Issue(binding)) => exact(binding, lease, *epoch, session, address)
+            && *correlation != [0; 16],
         (Message::Renew { lease, epoch, session, address }, Operation::Renew(binding)) =>
             exact(binding, lease, *epoch, session, address),
         (Message::Renew { lease, epoch, session, address }, Operation::Issue(binding)) =>

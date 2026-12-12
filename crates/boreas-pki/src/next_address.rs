@@ -777,7 +777,34 @@ impl<S: DurableStore, A: LiveAuthority> Allocator<S, A> {
         Ok(issued <= now.micros() && now.micros() < expires)
     }
 
-    pub fn acknowledge(
+    /// Production activation requires the private token returned only after
+    /// both device signatures and exact TBS are verified. No public method
+    /// accepts a bare LeaseAck, so a valid binding alone cannot skip crypto.
+    pub(crate) fn acknowledge(
+        &mut self,
+        access: &VerifiedInitialAccess,
+        attachment: &VerifiedAttachmentGrant,
+        binding: LeaseBinding,
+        verified: &crate::next_device_lease_ack::VerifiedDeviceAck,
+        now: LeaseTime,
+    ) -> Result<AckOutcome, Error> {
+        self.acknowledge_inner(access, attachment, binding, verified.ack, now)
+    }
+
+    /// Test-only state-machine fixture. Never compiled into a release library.
+    #[cfg(test)]
+    pub(crate) fn acknowledge_for_test(
+        &mut self,
+        access: &VerifiedInitialAccess,
+        attachment: &VerifiedAttachmentGrant,
+        binding: LeaseBinding,
+        ack: LeaseAck,
+        now: LeaseTime,
+    ) -> Result<AckOutcome, Error> {
+        self.acknowledge_inner(access, attachment, binding, ack, now)
+    }
+
+    fn acknowledge_inner(
         &mut self,
         access: &VerifiedInitialAccess,
         attachment: &VerifiedAttachmentGrant,
