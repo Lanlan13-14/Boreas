@@ -453,7 +453,7 @@ impl<P: PacketIo, A: PacketAuthority, F: TransportFence> BusinessRuntime<P, A, F
         Err(error)
     }
 }
-impl<P, A: PacketAuthority, F> Drop for BusinessRuntime<P, A, F> {
+impl<P, A, F> Drop for BusinessRuntime<P, A, F> {
     fn drop(&mut self) {
         if let Some(mut session) = self.session.take() {
             session.shutdown();

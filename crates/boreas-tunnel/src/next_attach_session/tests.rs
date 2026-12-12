@@ -1366,18 +1366,18 @@ fn real_direct_edge_attach_to_business_handoff() { real_edge_handoff(false); }
 #[test]
 fn real_wss_edge_attach_to_business_handoff() { real_edge_handoff(true); }
 
-pub(super) struct RuntimeAttachFixture {
-    pub(super) material: real_tls::Material,
-    pub(super) initial: VerifiedInitialAccess,
-    pub(super) attached: Box<EdgeAttached>,
-    pub(super) edge: BusinessSession,
-    pub(super) core: BusinessSession,
+pub(crate) struct RuntimeAttachFixture {
+    pub(crate) material: real_tls::Material,
+    pub(crate) initial: VerifiedInitialAccess,
+    pub(crate) attached: Box<EdgeAttached>,
+    pub(crate) edge: BusinessSession,
+    pub(crate) core: BusinessSession,
 }
 
 /// Test-only vertical driver: real named TLS, HELLO, signed ATTACH, durable
 /// recorder, bilateral FIN and original-transport handoff. No authority is
 /// manufactured here; its caller still needs peer address/revocation evidence.
-pub(super) fn runtime_attached_pair() -> RuntimeAttachFixture {
+pub(crate) fn runtime_attached_pair() -> RuntimeAttachFixture {
     bilateral_attached_pair(false)
 }
 
