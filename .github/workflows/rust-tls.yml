@@ -3,6 +3,10 @@ name: 'Integration / Linux tunnel'
 on:
   workflow_dispatch:
     inputs:
+      identity_only:
+        description: 'Run only the DeviceIdentity/signed-ACK/durable-address candidate job'
+        type: boolean
+        default: false
       single_circuit_diagnostics:
         description: 'Measure the first second of one and four application flows on one E2E circuit'
         type: boolean
@@ -108,6 +112,7 @@ jobs:
             "$next_pr" "$detail" >> "$GITHUB_STEP_SUMMARY"
   openssl-rust-mtls:
     name: Real Linux tunnel with the pinned OpenSSL security snapshot
+    if: inputs.identity_only != true
     needs: acceptance-scope
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -1049,12 +1054,94 @@ jobs:
           overwrite: true
           retention-days: 14
 
+  identity-candidate:
+    name: Device identity, signed ACK and durable ADDRESS increment
+    if: inputs.identity_only == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: '0'
+      OPENSSL_VERSION: 4.1.1
+      OPENSSL_VERSION_TRIPLE: 4.1.1
+      OPENSSL_PRERELEASE: ''
+      OPENSSL_SHA256: cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62
+      OPENSSL_PREFIX: ${{ github.workspace }}/.identity-openssl
+      OPENSSL_CONF: ${{ github.workspace }}/.identity-openssl/ssl/openssl.cnf
+      OPENSSL_NO_VENDOR: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify exact candidate checkout
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          components: rustfmt, clippy
+      - name: Install native build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y build-essential perl curl ca-certificates pkg-config
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        id: cache
+        with:
+          path: .identity-openssl
+          key: next-identity-openssl-4.1.1-static-v1
+      - name: Build pinned OpenSSL when cache is absent
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          bash tools/dependencies/fetch-openssl.sh openssl-src
+          cd openssl-src
+          ./Configure linux-x86_64 no-quic no-cms no-siv no-shared no-tests \
+            --prefix="${OPENSSL_PREFIX}" --openssldir="${OPENSSL_PREFIX}/ssl"
+          make -j2
+          make install_sw
+          mkdir -p "${OPENSSL_PREFIX}/ssl"
+          printf '%s\n' 'openssl_conf = openssl_init' '' '[openssl_init]' \
+            'providers = provider_sect' '' '[provider_sect]' 'default = default_sect' \
+            '' '[default_sect]' 'activate = 1' > "${OPENSSL_PREFIX}/ssl/openssl.cnf"
+      - name: Stable codecs, real signatures and durable recovery
+        env:
+          OPENSSL_DIR: ${{ github.workspace }}/.identity-openssl
+          OPENSSL_STATIC: '1'
+        run: |
+          set -euo pipefail
+          set -o pipefail
+          cargo test --locked -p boreas-proto next_device -- --show-output 2>&1 | tee identity-proto.log
+          cargo test --locked -p boreas-proto next::address -- --show-output 2>&1 | tee -a identity-proto.log
+          cargo test --locked -p boreas-pki --features openssl-backend --all-targets -- --test-threads=2 --show-output 2>&1 | tee identity-pki.log
+          cargo clippy --locked -p boreas-proto -p boreas-pki --features openssl-backend --all-targets -- -D warnings 2>&1 | tee identity-clippy.log
+      - name: Authenticated same-session ADDRESS stream
+        env:
+          OPENSSL_DIR: ${{ github.workspace }}/.identity-openssl
+          OPENSSL_STATIC: '1'
+        run: |
+          set -euo pipefail
+          set -o pipefail
+          cargo test --locked -p boreas-tunnel --features openssl-inner-tls \
+            next_business_session::tests::address_stream_over_authenticated_business_session_waits_for_flush \
+            -- --exact --show-output 2>&1 | tee identity-stream.log
+          grep -F 'running 1 test' identity-stream.log
+          grep -F 'test result: ok. 1 passed;' identity-stream.log
+      - name: Upload exact increment evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: next-identity-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            identity-proto.log
+            identity-pki.log
+            identity-clippy.log
+            identity-stream.log
+          if-no-files-found: warn
+
   functional-netns:
     name: Functional netns / ${{ matrix.case }}
     needs: [openssl-rust-mtls, acceptance-scope]
     # Build failures still fail the workflow, but a failed mesh compile must
     # not suppress the other fixtures if the verified runtime was uploaded.
-    if: ${{ !cancelled() && needs.openssl-rust-mtls.outputs.runtime_id != '' && github.repository == 'Lanlan13-14/Boreas' && (needs.acceptance-scope.outputs.next_pr == 'true' || ((github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/node-v3-runtime' || github.ref == 'refs/heads/fix/pre10-emergency' || (github.head_ref == 'fix/pre10-emergency' || github.head_ref == 'feat/node-v3-runtime')) || github.ref == 'refs/heads/work/v111-handoff' || github.ref == 'refs/heads/feat/pq-wg-transport' || github.ref == 'refs/heads/fix/ws-keepalive-admission') || (github.ref == 'refs/heads/fix/v111-integration' || github.ref == 'refs/heads/test/v111-integrated-runtime') || github.ref == 'refs/heads/test/v111-dns-public-forwarding' || github.ref == 'refs/heads/test/v111-dns-daemon' || github.ref == 'refs/heads/test/v111-dns-deployment-tcp' || github.ref == 'refs/heads/test/v111-mesh-runtime') }}
+    if: ${{ inputs.identity_only != true && !cancelled() && needs.openssl-rust-mtls.outputs.runtime_id != '' && github.repository == 'Lanlan13-14/Boreas' && (needs.acceptance-scope.outputs.next_pr == 'true' || ((github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/node-v3-runtime' || github.ref == 'refs/heads/fix/pre10-emergency' || (github.head_ref == 'fix/pre10-emergency' || github.head_ref == 'feat/node-v3-runtime')) || github.ref == 'refs/heads/work/v111-handoff' || github.ref == 'refs/heads/feat/pq-wg-transport' || github.ref == 'refs/heads/fix/ws-keepalive-admission') || (github.ref == 'refs/heads/fix/v111-integration' || github.ref == 'refs/heads/test/v111-integrated-runtime') || github.ref == 'refs/heads/test/v111-dns-public-forwarding' || github.ref == 'refs/heads/test/v111-dns-daemon' || github.ref == 'refs/heads/test/v111-dns-deployment-tcp' || github.ref == 'refs/heads/test/v111-mesh-runtime') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
@@ -1246,7 +1333,7 @@ jobs:
   serial-performance:
     name: Isolated serial netns performance
     needs: [openssl-rust-mtls, acceptance-scope]
-    if: ${{ !cancelled() && needs.openssl-rust-mtls.outputs.runtime_id != '' && (needs.acceptance-scope.outputs.next_pr == 'true' || ((github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/node-v3-runtime' || github.ref == 'refs/heads/fix/pre10-emergency' || (github.head_ref == 'fix/pre10-emergency' || github.head_ref == 'feat/node-v3-runtime')) || github.ref == 'refs/heads/work/v111-handoff' || github.ref == 'refs/heads/feat/pq-wg-transport' || github.ref == 'refs/heads/fix/ws-keepalive-admission') || (github.ref == 'refs/heads/fix/v111-integration' || github.ref == 'refs/heads/test/v111-integrated-runtime') || github.ref == 'refs/heads/fix/v111-release-blockers' || (github.repository == 'Lanlan13-14/Boreas' && github.ref == 'refs/heads/test/v111-tcpv4-gso')) }}
+    if: ${{ inputs.identity_only != true && !cancelled() && needs.openssl-rust-mtls.outputs.runtime_id != '' && (needs.acceptance-scope.outputs.next_pr == 'true' || ((github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/node-v3-runtime' || github.ref == 'refs/heads/fix/pre10-emergency' || (github.head_ref == 'fix/pre10-emergency' || github.head_ref == 'feat/node-v3-runtime')) || github.ref == 'refs/heads/work/v111-handoff' || github.ref == 'refs/heads/feat/pq-wg-transport' || github.ref == 'refs/heads/fix/ws-keepalive-admission') || (github.ref == 'refs/heads/fix/v111-integration' || github.ref == 'refs/heads/test/v111-integrated-runtime') || github.ref == 'refs/heads/fix/v111-release-blockers' || (github.repository == 'Lanlan13-14/Boreas' && github.ref == 'refs/heads/test/v111-tcpv4-gso')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     outputs:
