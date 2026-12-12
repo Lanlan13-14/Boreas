@@ -165,7 +165,6 @@ mod tests {
         sha::sha256,
         sign::Signer,
     };
-    use std::fmt::Write as _;
 
     const NET_ID: [u8; 16] = [5; 16];
     const CORE_ID: u8 = 6;
