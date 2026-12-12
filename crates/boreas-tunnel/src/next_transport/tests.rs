@@ -440,9 +440,14 @@ fn redirect_then_upgrade(
         let mut requests = String::new();
         for round in 0..2 {
             let (mut tcp, _) = listener.accept().expect("accept");
+            // A zero-byte wake-up connection (sent by the test after a rejected
+            // redirect) ends the fixture instead of leaving it blocked.
             tcp.set_read_timeout(Some(Duration::from_secs(5)))
                 .expect("timeout");
             let request = read_head(&mut tcp, 16 * 1024);
+            if request.is_empty() {
+                break;
+            }
             requests.push_str(&request);
             seen.fetch_add(1, Ordering::Relaxed);
             if round == 0 {
@@ -475,6 +480,14 @@ fn redirect_then_upgrade(
         requests
     });
     (address, calls, server)
+}
+
+/// A rejected redirect leaves the fixture blocked in `accept` for a second
+/// request that will never come. Connect once and close: the fixture reads an
+/// empty head and exits, so `join` cannot hang the test run.
+fn wake_fixture(address: SocketAddr, server: thread::JoinHandle<String>) {
+    drop(TcpStream::connect(address));
+    server.join().expect("redirect fixture thread");
 }
 
 #[test]
@@ -544,7 +557,7 @@ fn wss_dial_rejects_a_downgrade_and_a_loop_without_further_dials() {
         NextTransportError::Redirect(WsEndpointError::InsecureRedirect)
     );
     assert_eq!(calls.load(Ordering::Relaxed), 1);
-    let _ = server.join();
+    wake_fixture(address, server);
 
     let (address, calls, server) = redirect_then_upgrade("/tunnel");
     let endpoint = WsEndpoint::parse("wss://core.example/tunnel")
@@ -566,11 +579,7 @@ fn wss_dial_rejects_a_downgrade_and_a_loop_without_further_dials() {
         NextTransportError::Redirect(WsEndpointError::RedirectLoop)
     );
     assert_eq!(calls.load(Ordering::Relaxed), 1);
-    drop(
-        server
-            .join()
-            .expect_err("loop server stopped after one request"),
-    );
+    wake_fixture(address, server);
 }
 
 #[test]
