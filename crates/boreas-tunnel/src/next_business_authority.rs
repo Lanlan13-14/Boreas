@@ -528,3 +528,7 @@ mod tests {
         assert!(!invoked.get());
     }
 }
+
+#[cfg(test)]
+#[path = "next_business_authority_tests.rs"]
+mod signed_tests;

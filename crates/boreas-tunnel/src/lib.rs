@@ -120,7 +120,6 @@ pub mod next_session_dispatch;
 pub mod next_session_io;
 #[cfg(any(test, feature = "openssl-inner-tls"))]
 pub mod next_session_policy;
-#[cfg(feature = "openssl-inner-tls")]
 pub mod next_stream;
 pub mod next_transport;
 #[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
