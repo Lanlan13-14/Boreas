@@ -259,10 +259,10 @@ mod native {
         let loaded = load::load(path).map_err(RunError::Load)?;
         let config = loaded.config;
         gate(&config)?;
-        // Until the revocation ledger and peer reconciliation are wired,
-        // accepting even the first ATTACH could authorize a revoked identity.
-        // Derive this decision from the current subsystem, never a CLI switch.
-        if !revocation_reconciled(&config) {
+        // Until a concrete production provider owns live reconciliation, the explicit
+        // unavailable provider denies before any transport or stateful operation.
+        let fence = super::super::revocation_fence::RevocationFence::unavailable();
+        if fence.check(super::super::revocation_fence::Action::Startup).is_err() {
             return Err(RunError::RuntimeNotReady);
         }
         let now_us = observe_time(utc_floor)?;
@@ -446,13 +446,6 @@ mod native {
             }
             business.wait(ATTACH_IDLE_CAP).map_err(RunError::Business)?;
         }
-    }
-
-    /// This hook must be fed live authority and multi-Core reconciliation evidence.
-    /// No such production provider is configured yet, so current state always denies.
-    fn revocation_reconciled(_config: &Config) -> bool {
-        super::super::revocation_fence::RevocationFence::unavailable()
-            .check(super::super::revocation_fence::Action::Startup).is_ok()
     }
 
     /// Role and milestone gate. Every refusal is static and starts no socket.
