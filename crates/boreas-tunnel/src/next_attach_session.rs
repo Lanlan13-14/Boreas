@@ -2417,3 +2417,5 @@ impl Error for AttachError {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::{RuntimeAttachFixture, runtime_attached_pair};

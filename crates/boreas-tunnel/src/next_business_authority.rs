@@ -11,13 +11,13 @@
 //! implementation. Its owner must provide trustworthy time, reconciled revocation
 //! state and durable, fenced ownership, serialize updates and check/use, and
 //! install the real operator ACL. There is no default or permissive provider.
-//! PacketAuthority's boolean API cannot itself hold a gate through a subsequent
-//! transport/TUN write: the surrounding owner must ensure that property or
-//! enforce an equivalent downstream fencing token. Do not deploy this adapter
-//! until that wiring exists and is reviewed.
+//! PacketAuthority's guarded operation keeps the LiveState gate through the
+//! immediate I/O, but the session/transport owner must also fence ciphertext
+//! already queued downstream. Do not deploy until that wiring is reviewed.
 
 use crate::{
     PeerIdentity,
+    next_authority_gate::AuthorityLease,
     next_business_packet::{Direction, PacketAuthority},
 };
 use boreas_crypto::NodeRole;
@@ -80,7 +80,7 @@ impl PacketAcl {
         Some(Self { rules })
     }
 
-    fn allows(&self, packet: &[u8], source: Ipv4Addr, destination: Ipv4Addr) -> bool {
+    pub(crate) fn allows(&self, packet: &[u8], source: Ipv4Addr, destination: Ipv4Addr) -> bool {
         let Some(rule) = packet_rule(packet) else {
             return false;
         };
@@ -115,8 +115,28 @@ pub struct CurrentState<'a> {
 ///
 /// This interface alone cannot enforce the caller's gate across the packet
 /// worker's later irreversible I/O. That integration is an explicit blocker.
+///
+/// `with_current` is a trusted, fail-closed gate. It must decide whether it can
+/// provide a current view *before* invoking the callback, call it at most once,
+/// and return its result unchanged. It must retain the gate until the callback
+/// has returned. A provider that can fail or discover stale state after the
+/// callback must not invoke it, since packet I/O cannot be rolled back.
 pub trait LiveState {
     fn with_current(&self, check: &mut dyn FnMut(&CurrentState<'_>) -> bool) -> bool;
+}
+
+/// The real owner supplies a borrowed view of its actual synchronized state.
+/// This does not establish freshness: the AuthorityLease checker must prove the
+/// durable ledger, membership and reconciliation are current before exposure.
+pub trait CurrentStateSource {
+    fn current_state(&self) -> CurrentState<'_>;
+}
+impl<S: CurrentStateSource> LiveState for AuthorityLease<S> {
+    fn with_current(&self, check: &mut dyn FnMut(&CurrentState<'_>) -> bool) -> bool {
+        // The checker refreshes and validates its time sample under this gate.
+        self.with_state(|state| check(&state.current_state()))
+            .unwrap_or(false)
+    }
 }
 
 /// Concrete PacketAuthority for the narrow static-device case. Inputs are
@@ -178,6 +198,43 @@ impl<S: LiveState> PacketAuthority for StaticPacketAuthority<S> {
         packet: &[u8],
     ) -> bool {
         self.evaluate(local, peer, Some((direction, packet)))
+    }
+    fn with_authorized<R>(
+        &self,
+        local: PeerIdentity,
+        peer: PeerIdentity,
+        direction: Direction,
+        packet: &[u8],
+        action: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let mut action = Some(action);
+        let mut result = None;
+        let mut calls = 0usize;
+        let provider_ok = self.state.with_current(&mut |s| {
+            calls = calls.saturating_add(1);
+            if calls != 1 || !check_state(s, local, peer) {
+                return false;
+            }
+            let local_ip = Ipv4Addr::from(s.local.permit.address());
+            let peer_ip = Ipv4Addr::from(s.peer.permit.address());
+            let (src, dst) = match direction {
+                Direction::ToPeer => (local_ip, peer_ip),
+                Direction::FromPeer => (peer_ip, local_ip),
+            };
+            if !s.acl.allows(packet, src, dst) {
+                return false;
+            }
+            let Some(run) = action.take() else {
+                return false;
+            };
+            result = Some(run());
+            true
+        });
+        if provider_ok && calls == 1 {
+            result
+        } else {
+            None
+        }
     }
 }
 
@@ -345,7 +402,7 @@ fn packet_rule(packet: &[u8]) -> Option<AclRule> {
 mod tests {
     use super::*;
 
-    fn ip_packet(protocol: u8, payload: &[u8], fragment: u16, options: &[u8]) -> Vec<u8> {
+    pub(super) fn ip_packet(protocol: u8, payload: &[u8], fragment: u16, options: &[u8]) -> Vec<u8> {
         assert!(options.len().is_multiple_of(4));
         let header = 20 + options.len();
         let mut p = vec![0u8; header + payload.len()];
@@ -459,6 +516,19 @@ mod tests {
         let p = PeerIdentity::legacy_default([1; 16], 2, 1, NodeRole::Edge);
         let authority = StaticPacketAuthority::new(NoCheck);
         assert!(!authority.current(l, p));
-        assert!(!authority.authorize(l, p, Direction::ToPeer, &ip_packet(17, &udp(), 0, &[])));
+        let invoked = std::cell::Cell::new(false);
+        let result = authority.with_authorized(
+            l,
+            p,
+            Direction::ToPeer,
+            &ip_packet(17, &udp(), 0, &[]),
+            || invoked.set(true),
+        );
+        assert!(result.is_none());
+        assert!(!invoked.get());
     }
 }
+
+#[cfg(test)]
+#[path = "next_business_authority_tests.rs"]
+mod signed_tests;

@@ -25,13 +25,29 @@ impl LinuxTun {
 #[cfg(target_os = "linux")]
 impl PacketIo for LinuxTun {
     fn read_packet(&self) -> Result<Option<Vec<u8>>, TunError> {
-        self.0.try_read_packet().map_err(|_| TunError::QueueClosed)
+        self.0.try_read_packet().map_or_else(
+            |error| match error {
+                boreas_tun::linux::LinuxTunError::Io(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    Ok(None)
+                }
+                _ => Err(TunError::QueueClosed),
+            },
+            Ok,
+        )
     }
     fn write_packet(&self, packet: &[u8]) -> Result<(), TunError> {
         match self.0.write_packet(packet) {
             Ok(()) => Ok(()),
             Err(boreas_tun::linux::LinuxTunError::Io(e))
-                if e.kind() == std::io::ErrorKind::WouldBlock =>
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                ) =>
             {
                 Err(TunError::QueueFull)
             }
@@ -137,11 +153,24 @@ impl<P: PacketIo, A: PacketAuthority> BusinessTun<P, A> {
     /// once. Saturated host queues drop that packet rather than growing memory.
     /// A TUN write returning QueueFull retains the exact complete datagram.
     pub fn tick(&mut self) -> Result<bool, TunOwnerError> {
+        self.tick_with_read(|tun| Some(tun.read_packet()))
+    }
+
+    /// The device read and packet authorization need separate gate scopes: the
+    /// latter acquires the same non-reentrant gate for the eventual packet I/O.
+    pub(crate) fn tick_with_read(
+        &mut self,
+        read: impl FnOnce(&P) -> Option<Result<Option<Vec<u8>>, TunError>>,
+    ) -> Result<bool, TunOwnerError> {
         if self.closed {
             return Err(TunOwnerError::Closed);
         }
         let mut progressed = false;
-        match self.tun.read_packet() {
+        let Some(result) = read(&self.tun) else {
+            self.shutdown();
+            return Err(TunOwnerError::Authorization);
+        };
+        match result {
             Ok(Some(packet)) => {
                 progressed = true;
                 if packet.len() <= self.mtu
@@ -190,13 +219,22 @@ impl<P: PacketIo, A: PacketAuthority> BusinessTun<P, A> {
                     progressed = true;
                     continue;
                 }
-                match self.tun.write_packet(packet) {
-                    Ok(()) => {
+                match lane
+                    .packets
+                    .with_authorized(Direction::FromPeer, packet, || {
+                        self.tun.write_packet(packet)
+                    }) {
+                    None => {
+                        self.routes.remove(&key);
+                        progressed = true;
+                        continue;
+                    }
+                    Some(Ok(())) => {
                         lane.queues.inbound.pop_front();
                         progressed = true;
                     }
-                    Err(TunError::QueueFull) => (),
-                    Err(_) => {
+                    Some(Err(TunError::QueueFull)) => (),
+                    Some(Err(_)) => {
                         self.shutdown();
                         return Err(TunOwnerError::Tun);
                     }
@@ -209,5 +247,89 @@ impl<P: PacketIo, A: PacketAuthority> BusinessTun<P, A> {
 impl<P, A> Drop for BusinessTun<P, A> {
     fn drop(&mut self) {
         self.routes.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::PeerIdentity;
+    use std::cell::{Cell, RefCell};
+
+    struct Deny;
+    impl PacketAuthority for Deny {
+        fn current(&self, _: PeerIdentity, _: PeerIdentity) -> bool {
+            false
+        }
+        fn authorize(&self, _: PeerIdentity, _: PeerIdentity, _: Direction, _: &[u8]) -> bool {
+            false
+        }
+        fn with_authorized<R>(
+            &self,
+            _: PeerIdentity,
+            _: PeerIdentity,
+            _: Direction,
+            _: &[u8],
+            _: impl FnOnce() -> R,
+        ) -> Option<R> {
+            None
+        }
+    }
+    struct Tun {
+        read: RefCell<Option<Result<Option<Vec<u8>>, TunError>>>,
+        writes: Cell<usize>,
+    }
+    impl PacketIo for Tun {
+        fn read_packet(&self) -> Result<Option<Vec<u8>>, TunError> {
+            self.read.borrow_mut().take().unwrap_or(Ok(None))
+        }
+        fn write_packet(&self, _: &[u8]) -> Result<(), TunError> {
+            self.writes.set(self.writes.get() + 1);
+            Ok(())
+        }
+    }
+    fn tun(read: Result<Option<Vec<u8>>, TunError>) -> Tun {
+        Tun {
+            read: RefCell::new(Some(read)),
+            writes: Cell::new(0),
+        }
+    }
+
+    #[test]
+    fn malformed_or_unrouted_packets_are_dropped_without_delivery() {
+        let mut owner: BusinessTun<_, Deny> =
+            BusinessTun::new(tun(Ok(Some(vec![0; 20]))), 1400).unwrap();
+        assert_eq!(owner.tick(), Ok(true));
+        assert_eq!(owner.route_count(), 0);
+        assert_eq!(owner.tun.writes.get(), 0);
+        assert_eq!(owner.tick(), Ok(false));
+    }
+
+    #[test]
+    fn denied_read_guard_never_consumes_tun_and_closes_owner() {
+        let mut owner: BusinessTun<_, Deny> =
+            BusinessTun::new(tun(Ok(Some(vec![1; 20]))), 1400).unwrap();
+        assert_eq!(
+            owner.tick_with_read(|_| None),
+            Err(TunOwnerError::Authorization)
+        );
+        assert!(owner.tun.read.borrow().is_some());
+        assert_eq!(owner.tick(), Err(TunOwnerError::Closed));
+    }
+
+    #[test]
+    fn tun_failure_closes_owner_and_subsequent_ticks_fail() {
+        let mut owner: BusinessTun<_, Deny> =
+            BusinessTun::new(tun(Err(TunError::QueueClosed)), 1400).unwrap();
+        assert_eq!(owner.tick(), Err(TunOwnerError::Tun));
+        assert_eq!(owner.tick(), Err(TunOwnerError::Closed));
+    }
+
+    #[test]
+    fn shutdown_is_idempotent_and_prevents_further_ticks() {
+        let mut owner: BusinessTun<_, Deny> = BusinessTun::new(tun(Ok(None)), 1400).unwrap();
+        owner.shutdown();
+        owner.shutdown();
+        assert_eq!(owner.tick(), Err(TunOwnerError::Closed));
     }
 }

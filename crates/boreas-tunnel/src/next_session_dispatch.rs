@@ -333,9 +333,13 @@ impl SessionDispatch {
 
     /// Read-only mux views used by the production bridge's handoff checks.
     /// They describe the existing connection and never construct a new ledger.
+    #[cfg(any(test, feature = "openssl-inner-tls"))]
     pub(crate) fn role(&self) -> Role { self.mux.role() }
+    #[cfg(any(test, feature = "openssl-inner-tls"))]
     pub(crate) fn max_concurrent(&self) -> u8 { self.mux.max_concurrent() }
+    #[cfg(any(test, feature = "openssl-inner-tls"))]
     pub(crate) fn buffered_len(&self) -> usize { self.mux.buffered_len() }
+    #[cfg(any(test, feature = "openssl-inner-tls"))]
     pub(crate) fn mux_failed(&self) -> bool { self.mux.is_failed() }
     #[cfg(test)]
     pub(crate) fn next_local_id(&self) -> Option<StreamId> { self.mux.next_local_id() }

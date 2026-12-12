@@ -33,7 +33,10 @@ impl BusinessSession {
     /// Address transactions use this same serialized owner; this does not
     /// confer address authority or bypass admission/credit rechecks.
     #[cfg(target_os = "linux")]
-    pub(crate) fn bridge_for_address(&mut self, now: MonoTime) -> Result<&mut SessionBridge, SessionError> {
+    pub(crate) fn bridge_for_address(
+        &mut self,
+        now: MonoTime,
+    ) -> Result<&mut SessionBridge, SessionError> {
         self.check_time(now)?;
         Ok(&mut self.bridge)
     }
@@ -58,16 +61,33 @@ impl BusinessSession {
     /// ledger after its external buffers have quiesced. On failure the entire
     /// bundle is returned for continued pumping; it is never silently dropped.
     /// The lifecycle owner still supplies revocations and current authorization.
-    pub(crate) fn from_handoff(handoff: BridgeHandoff, refusal_code: u16, reset_code: u16, mono_floor: MonoTime)
-        -> Result<Self, (BridgeError, Box<BridgeHandoff>)> {
+    pub(crate) fn from_handoff(
+        handoff: BridgeHandoff,
+        refusal_code: u16,
+        reset_code: u16,
+        mono_floor: MonoTime,
+    ) -> Result<Self, (BridgeError, Box<BridgeHandoff>)> {
         let bridge = SessionBridge::from_handoff(handoff, refusal_code)?;
-        Ok(Self { bridge, workers: BTreeMap::new(), reset_code, failed: false, mono_floor })
+        Ok(Self {
+            bridge,
+            workers: BTreeMap::new(),
+            reset_code,
+            failed: false,
+            mono_floor,
+        })
     }
 
     fn check_time(&mut self, now: MonoTime) -> Result<(), SessionError> {
-        if self.failed { return Err(BridgeError::Closed); }
-        if now < self.mono_floor || now >= self.bridge.guard_mut().expires_at()
-            || !matches!(self.bridge.guard_mut().status(), crate::next_admission::AdmissionStatus::Live) {
+        if self.failed {
+            return Err(BridgeError::Closed);
+        }
+        if now < self.mono_floor
+            || now >= self.bridge.guard_mut().expires_at()
+            || !matches!(
+                self.bridge.guard_mut().status(),
+                crate::next_admission::AdmissionStatus::Live
+            )
+        {
             self.failed = true;
             self.workers.clear();
             return Err(BridgeError::Authorization);
@@ -76,6 +96,9 @@ impl BusinessSession {
         Ok(())
     }
 
+    pub(crate) fn is_business(&self, id: StreamId) -> bool {
+        self.bridge.lane(id) == Some(Lane::Business)
+    }
     pub fn guard(&mut self) -> &mut AdmissionGuard {
         self.bridge.guard_mut()
     }
@@ -132,11 +155,14 @@ impl BusinessSession {
         // Give control events to the owner before pumping queued BUSINESS
         // bytes; the owner may need to commit a revocation first.
         let worker_event = match event.as_ref() {
-            Some(Event::DataReady { id } | Event::Fin { id } | Event::Reset { id, .. }) =>
-                self.workers.contains_key(id),
+            Some(Event::DataReady { id } | Event::Fin { id } | Event::Reset { id, .. }) => {
+                self.workers.contains_key(id)
+            }
             _ => false,
         };
-        if event.is_some() && !worker_event { return Ok(event); }
+        if event.is_some() && !worker_event {
+            return Ok(event);
+        }
         if let Some(Event::Fin { id } | Event::Reset { id, .. }) = event.as_ref()
             && let Some(owner) = self.workers.remove(id)
         {
@@ -175,9 +201,7 @@ impl BusinessSession {
         now: MonoTime,
     ) -> Result<usize, SessionError> {
         self.check_time(now)?;
-        if self.workers.contains_key(&id)
-            || self.bridge.lane(id) == Some(Lane::Business)
-        {
+        if self.workers.contains_key(&id) || self.bridge.lane(id) == Some(Lane::Business) {
             return Err(BridgeError::Authorization);
         }
         self.bridge.read(id, out, now)
@@ -189,9 +213,7 @@ impl BusinessSession {
         now: MonoTime,
     ) -> Result<usize, SessionError> {
         self.check_time(now)?;
-        if self.workers.contains_key(&id)
-            || self.bridge.lane(id) == Some(Lane::Business)
-        {
+        if self.workers.contains_key(&id) || self.bridge.lane(id) == Some(Lane::Business) {
             return Err(BridgeError::Authorization);
         }
         self.bridge.write(id, data, now)
@@ -211,7 +233,9 @@ impl BusinessSession {
         self.bridge.reap(id)
     }
     pub fn wait(&mut self, duration: Duration) -> Result<(), SessionError> {
-        if self.failed { return Err(BridgeError::Closed); }
+        if self.failed {
+            return Err(BridgeError::Closed);
+        }
         let result = self.bridge.wait(duration);
         if result.is_err() {
             self.failed = true;

@@ -1366,7 +1366,22 @@ fn real_direct_edge_attach_to_business_handoff() { real_edge_handoff(false); }
 #[test]
 fn real_wss_edge_attach_to_business_handoff() { real_edge_handoff(true); }
 
-fn real_bilateral_handoff(use_wss: bool) {
+pub(crate) struct RuntimeAttachFixture {
+    pub(crate) material: real_tls::Material,
+    pub(crate) initial: VerifiedInitialAccess,
+    pub(crate) attached: Box<EdgeAttached>,
+    pub(crate) edge: BusinessSession,
+    pub(crate) core: BusinessSession,
+}
+
+/// Test-only vertical driver: real named TLS, HELLO, signed ATTACH, durable
+/// recorder, bilateral FIN and original-transport handoff. No authority is
+/// manufactured here; its caller still needs peer address/revocation evidence.
+pub(crate) fn runtime_attached_pair() -> RuntimeAttachFixture {
+    bilateral_attached_pair(false)
+}
+
+fn bilateral_attached_pair(use_wss: bool) -> RuntimeAttachFixture {
     let material = real_tls::material();
     let (edge, core) = if use_wss {
         real_tls::wss_pair(&material.edge_client(), &material.core_acceptor())
@@ -1462,12 +1477,20 @@ fn real_bilateral_handoff(use_wss: bool) {
     assert_eq!(core.credit.ledger.inbound_released(Lane::Attach), ATTACH_REQUEST_LEN as u64);
     // An unsent, real cumulative watermark moves with the original ledger.
     core.credit.release = Some(ATTACH_REQUEST_LEN as u64);
-    let mut b = match Box::new(core).into_business_session(real_tls::NOW_US, now, 1, 2) {
+    let b = match Box::new(core).into_business_session(real_tls::NOW_US, now, 1, 2) {
         Ok(value) => value, Err((error, _)) => panic!("Core handoff failed: {error:?}"),
     };
-    let mut a = match edge.into_business_session(real_tls::NOW_US, now, 1, 2) {
+    let a = match edge.into_business_session(real_tls::NOW_US, now, 1, 2) {
         Ok(value) => value, Err((error, _)) => panic!("Edge handoff failed: {error:?}"),
     };
+    RuntimeAttachFixture { material, initial, attached, edge: a, core: b }
+}
+
+fn real_bilateral_handoff(use_wss: bool) {
+    let fixture = bilateral_attached_pair(use_wss);
+    let (mut a, mut b, initial, attached) =
+        (fixture.edge, fixture.core, fixture.initial, fixture.attached);
+    let now = MonoTime::from_millis(1);
     assert!(matches!(b.guard().attachment_state(now), State::Current(_)));
     assert!(matches!(b.guard().address_state(now), State::Current(_)));
     let open = StreamOpen::new(StreamOpenFields {

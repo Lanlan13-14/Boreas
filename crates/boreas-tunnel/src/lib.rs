@@ -71,6 +71,7 @@ pub mod mesh_route;
 pub mod next_admission;
 #[cfg(feature = "openssl-inner-tls")]
 pub mod next_attach_session;
+pub mod next_bounded_ingress;
 pub mod next_credit;
 #[cfg(any(test, feature = "openssl-inner-tls"))]
 mod next_direct_heartbeat;
@@ -99,6 +100,10 @@ pub mod next_business_packet;
 pub mod next_business_authority;
 #[cfg(feature = "openssl-inner-tls")]
 pub mod next_business_tun;
+#[cfg(feature = "openssl-inner-tls")]
+pub mod next_business_runtime;
+#[cfg(feature = "openssl-inner-tls")]
+pub mod next_authority_gate;
 #[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
 pub mod next_address_stream;
 #[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
