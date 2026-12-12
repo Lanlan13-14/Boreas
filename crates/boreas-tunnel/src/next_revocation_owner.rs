@@ -237,6 +237,7 @@ impl<C: Checkpoint, K: Cleanup> RevocationOwner<C,K> {
     /// current revoker resolver is called under the gate for this namespace; it
     /// must obtain live rollback-resistant status, not trust the envelope. The
     /// independent signature and scope checks still run in `Runtime::apply`.
+    #[allow(clippy::too_many_arguments)]
     pub fn apply<G: CurrentPeerGrant, R: CurrentRevoker, A: AckSigner, F: FnMut(&[u8],[u8;32])->io::Result<CheckedAckSignatures>>(
         &self, raw: &[u8], namespace: boreas_proto::next_reconcile::Namespace,
         grants: &G, revokers: &R, now: u64, mono: Instant, local: &CorePeer<'_>, signer: &mut A, check_ack: &mut F) -> io::Result<Vec<u8>> {
@@ -598,14 +599,15 @@ mod tests {
     fn local_ack_rechecks_current_grant_even_when_external_checker_accepts_old_key() {
         use boreas_pki::{
             NetworkRootPin, next_revocation_ack_check as ack,
-            node_directory::{self, Member, Membership},
-            node_directory::Envelope as DirectoryEnvelope,
+            node_directory,
             root_authorization::{self, Purpose, RootAuthorizationCandidate, Scope},
             verify_network_policy,
         };
         use boreas_proto::{network_policy::NetworkPolicyCandidate,
             next_revocation::{AckBody, Envelope, FenceState as WireFenceState},
-            node_directory::MEMBERSHIP_TYPE, objects::MldsaParameterSet};
+            node_directory::{Envelope as DirectoryEnvelope, Member, Membership,
+                MEMBERSHIP_TYPE, signature_input as directory_signature_input},
+            objects::MldsaParameterSet};
         use openssl::{pkey::{KeyType, PKey}, sign::Signer};
         let net = [1;16];
         let pair = |seed| (PKey::generate_ed25519().unwrap(),
@@ -641,7 +643,7 @@ mod tests {
             policy: policy.policy_digest(), seq: 1, issued: 1, expires: 100,
             members: vec![Member { core: 1, identity_generation: 1, identity_hash: [8;32] }] };
         let tbs = body.encode().unwrap();
-        let input = node_directory::signature_input(MEMBERSHIP_TYPE, &tbs).unwrap();
+        let input = directory_signature_input(MEMBERSHIP_TYPE, &tbs).unwrap();
         let membership = node_directory::verify_membership(&DirectoryEnvelope {
             kind: MEMBERSHIP_TYPE, tbs, ed: sign(&root.0, &input), pq: sign(&root.1, &input),
         }.encode().unwrap(), &pin, &policy, 1).unwrap();

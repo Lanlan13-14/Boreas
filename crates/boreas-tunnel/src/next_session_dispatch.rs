@@ -341,7 +341,7 @@ impl SessionDispatch {
     pub(crate) fn buffered_len(&self) -> usize { self.mux.buffered_len() }
     #[cfg(feature = "openssl-inner-tls")]
     pub(crate) fn mux_failed(&self) -> bool { self.mux.is_failed() }
-    #[cfg(feature = "openssl-inner-tls")]
+    #[cfg(all(test, feature = "openssl-inner-tls"))]
     pub(crate) fn next_local_id(&self) -> Option<StreamId> { self.mux.next_local_id() }
 
     /// Identifier waiting for a decision. Always `None` after a complete
