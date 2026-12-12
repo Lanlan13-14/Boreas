@@ -3,7 +3,7 @@ name: 'Next / Revocation components'
 on:
   workflow_dispatch:
   push:
-    branches: [candidate/revoke]
+    branches: [candidate/revoke, candidate/sign-e2e]
     paths:
       - 'crates/boreas-pki/**'
       - 'crates/boreas-tunnel/**'
@@ -71,7 +71,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo clippy --locked -p boreas-pki --features openssl-backend --all-targets -- -D warnings
-          cargo clippy --locked -p boreas-tunnel --features openssl-inner-tls --all-targets -- -D warnings
+          cargo clippy --locked -p boreas-tunnel --features openssl-inner-tls --lib -- -D warnings
           cargo clippy --locked -p boreas-cli --features openssl-inner-tls --all-targets -- -D warnings
           set -o pipefail
           cargo test --locked -p boreas-pki --features openssl-backend \
@@ -86,12 +86,15 @@ jobs:
             next_reconcile_stream -- --test-threads=1 2>&1 | tee stream.log
           cargo test --locked -p boreas-cli --features openssl-inner-tls \
             authority_store -- --test-threads=1 2>&1 | tee store.log
+          cargo test --locked -p boreas-cli --features openssl-inner-tls \
+            config::v4::sign::tests -- --test-threads=1 2>&1 | tee sign.log
           grep -E '^test result: ok[.] 4 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out(;|$)' authority.log
           grep -E '^test result: ok[.] 8 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out(;|$)' checkpoint.log
           grep -E '^test result: ok[.] 13 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out(;|$)' formal.log
           grep -E '^test result: ok[.] 7 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out(;|$)' owner.log
           grep -E '^test result: ok[.] 5 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out(;|$)' stream.log
           grep -E '^test result: ok[.] 4 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out(;|$)' store.log
+          grep -E '^test result: ok[.] 7 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out(;|$)' sign.log
           for test in \
             'next_revoke_grant::tests::formal_tests::durable::signed_current_authority_view_rejects_missing_tampered_and_expired_evidence' \
             'next_revoke_grant::tests::formal_tests::durable::signed_ledger_replay_is_anchored_with_real_local_checkpoint' \

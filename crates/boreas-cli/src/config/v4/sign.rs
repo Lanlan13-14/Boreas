@@ -138,28 +138,213 @@ pub(super) fn run(paths: &[String]) -> (u8, String, String) {
 
 #[cfg(test)]
 mod tests {
-    use boreas_proto::next_revocation::*;
-    #[test]
-    fn usage_is_redacted() {
-        assert_eq!(
-            super::run(&["private".into()]),
-            (2, String::new(), "E_SIGN_USAGE".into())
-        );
+    use super::{issue_with, run};
+    use boreas_pki::{
+        NetworkRootPin, VerifiedNetworkContext,
+        next_core_trust::{
+            CoreHopAuthority, CoreHopStatement, CoreHopVerification, ExpectedCoreHop,
+            SIGNING_DOMAIN as CORE_HOP_SIGNING_DOMAIN, verify_core_hop_key_binding,
+        },
+        next_revocation_event::{
+            KEY_BINDING_DOMAIN, KeyBinding, verify_current, verify_key_binding,
+        },
+        next_revoke_grant::{
+            ExpectedRevokerCore, GrantAuthority, RevokeCapabilities, RevokeGrantStatement,
+            RevokeGrantVerification, RevokeScope, SIGNING_DOMAIN as GRANT_SIGNING_DOMAIN,
+            VerifiedEdgeAccessRevokeScope, verify_edge_access_revoker_grant,
+        },
+        verify_network_policy,
+    };
+    use boreas_proto::{
+        network_policy::NetworkPolicyCandidate,
+        next_revocation::{self, *},
+        objects::MldsaParameterSet,
+    };
+    use openssl::{
+        pkey::{KeyType, PKey, Private},
+        sha::sha256,
+        sign::Signer,
+    };
+    use std::fmt::Write as _;
+
+    const NET_ID: [u8; 16] = [5; 16];
+    const CORE_ID: u8 = 6;
+    const GENERATION: u64 = 9;
+    const EPOCH: u64 = 7;
+    const NOW: u64 = 1_000;
+    const END: u64 = NOW + 100;
+
+    struct Keys {
+        ed: PKey<Private>,
+        pq: PKey<Private>,
     }
-    fn event() -> Statement {
+
+    struct Fixture {
+        pin: NetworkRootPin,
+        policy: VerifiedNetworkContext,
+        scope: VerifiedEdgeAccessRevokeScope,
+        hop_window: (u64, u64),
+        binding: Vec<u8>,
+        root_ed_sig: Vec<u8>,
+        root_pq_sig: Vec<u8>,
+        ed_der: Vec<u8>,
+        pq_der: Vec<u8>,
+        raw_event: Vec<u8>,
+    }
+
+    fn keys(seed: u8) -> Keys {
+        Keys {
+            ed: PKey::generate_ed25519().expect("generate Ed25519"),
+            pq: PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[seed; 32])
+                .expect("generate ML-DSA-65"),
+        }
+    }
+
+    fn sign(key: &PKey<Private>, msg: &[u8]) -> Vec<u8> {
+        let mut signer = Signer::new_without_digest(key).expect("signer");
+        signer.sign_oneshot_to_vec(msg).expect("signature")
+    }
+
+    fn sign_domain(keys: &Keys, domain: &[u8], raw: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let mut input = domain.to_vec();
+        input.extend_from_slice(raw);
+        (sign(&keys.ed, &input), sign(&keys.pq, &input))
+    }
+
+    fn policy(keys: &Keys, pin: &NetworkRootPin) -> VerifiedNetworkContext {
+        let candidate = NetworkPolicyCandidate {
+            net_id: NET_ID,
+            root_key_fingerprint: pin.fingerprint().expect("root fingerprint"),
+            overlay_base: [10, 20, 0, 0],
+            version: 1,
+            seq: 1,
+            issued_at: NOW,
+            expires: END,
+        };
+        let raw = candidate.encode_tbs().expect("policy TBS");
+        let input = NetworkPolicyCandidate::signature_input(&raw).expect("policy input");
+        let ed = sign(&keys.ed, &input);
+        let pq = sign(&keys.pq, &input);
+        verify_network_policy(&raw, &ed, &pq, pin, NET_ID, NOW)
+            .expect("verify dual-signed policy")
+            .require_default_runtime()
+            .expect("runtime policy")
+    }
+
+    fn make_fixture() -> Fixture {
+        let root = keys(7);
+        let pin = NetworkRootPin::provisioned(
+            NET_ID,
+            root.ed.public_key_to_der().expect("root Ed SPKI"),
+            MldsaParameterSet::Mldsa65,
+            root.pq.public_key_to_der().expect("root PQ SPKI"),
+        )
+        .expect("provision independent root pin");
+        let policy = policy(&root, &pin);
+
+        let hop = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[9; 32])
+            .expect("generate hop key");
+        let hop_spki = hop.public_key_to_der().expect("hop SPKI");
+        let hop_statement = CoreHopStatement {
+            net_id: NET_ID,
+            core_id: CORE_ID,
+            identity_generation: GENERATION,
+            authority: CoreHopAuthority::NetworkRoot,
+            authority_ref: [0; 16],
+            hop_spki_sha256: sha256(&hop_spki),
+            network_policy_digest: policy.policy_digest(),
+            not_before: NOW,
+            expires: END,
+        };
+        let hop_tbs = hop_statement.encode_tbs().expect("hop TBS");
+        let (hop_ed_sig, hop_pq_sig) = sign_domain(&root, CORE_HOP_SIGNING_DOMAIN, &hop_tbs);
+        let hop_token = verify_core_hop_key_binding(&CoreHopVerification {
+            statement: &hop_tbs,
+            ed25519_signature: &hop_ed_sig,
+            mldsa65_signature: &hop_pq_sig,
+            root: &pin,
+            expected_core: ExpectedCoreHop::new(CORE_ID, GENERATION).expect("expected core"),
+            policy: &policy,
+            verified_peer_spki_der: &hop_spki,
+            now_us: NOW,
+        })
+        .expect("verify real Core hop token");
+
+        let grant = RevokeGrantStatement {
+            net_id: NET_ID,
+            core_id: CORE_ID,
+            core_generation: GENERATION,
+            authority: GrantAuthority::NetworkRoot,
+            authority_ref: [0; 16],
+            core_hop_spki_sha256: sha256(&hop_spki),
+            scope: RevokeScope::AllEdges,
+            capabilities: RevokeCapabilities::ALL,
+            authorization_epoch: EPOCH,
+            network_policy_digest: policy.policy_digest(),
+            not_before: NOW,
+            expires: END,
+        };
+        let grant_tbs = grant.encode_tbs().expect("grant TBS");
+        let (grant_ed_sig, grant_pq_sig) = sign_domain(&root, GRANT_SIGNING_DOMAIN, &grant_tbs);
+        let scope = verify_edge_access_revoker_grant(&RevokeGrantVerification {
+            grant: &grant_tbs,
+            ed25519_signature: &grant_ed_sig,
+            mldsa65_signature: &grant_pq_sig,
+            root: &pin,
+            policy: &policy,
+            expected_core: ExpectedRevokerCore::new(CORE_ID, GENERATION)
+                .expect("expected revoker core"),
+            core_hop: &hop_token,
+            now_us: NOW,
+        })
+        .expect("verify real Core revoker scope");
+
+        let ed = PKey::generate_ed25519().expect("generate event Ed key");
+        let pq = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[11; 32])
+            .expect("generate event ML-DSA key");
+        let ed_der = ed.private_key_to_der().expect("event Ed private DER");
+        let pq_der = pq.private_key_to_der().expect("event PQ private DER");
+        let key_id = [0x42; 16];
+        let binding = KeyBinding {
+            grant_digest: scope.grant_digest(),
+            key_id,
+            ed_spki_hash: sha256(&ed.public_key_to_der().expect("event Ed SPKI")),
+            pq_spki_hash: sha256(&pq.public_key_to_der().expect("event PQ SPKI")),
+            not_before: NOW,
+            expires: END,
+        }
+        .encode()
+        .expect("root key binding");
+        let (root_ed_sig, root_pq_sig) = sign_domain(&root, KEY_BINDING_DOMAIN, &binding);
+        let raw_event = event(key_id, NOW, END).encode().expect("event TBS");
+        Fixture {
+            pin,
+            policy,
+            scope,
+            hop_window: (NOW, END),
+            binding,
+            root_ed_sig,
+            root_pq_sig,
+            ed_der,
+            pq_der,
+            raw_event,
+        }
+    }
+
+    fn event(key_id: [u8; 16], not_before: u64, expires: u64) -> Statement {
         Statement {
-            net_id: [1; 16],
-            issuer_core: 1,
-            issuer_key_id: vec![2; 16],
-            issuer_generation: 3,
-            issuer_authorization_epoch: 4,
+            net_id: NET_ID,
+            issuer_core: CORE_ID,
+            issuer_key_id: key_id.to_vec(),
+            issuer_generation: GENERATION,
+            issuer_authorization_epoch: EPOCH,
             subject: Subject::Device {
                 device_id: 5,
                 identity_generation: 6,
             },
             seq: 7,
-            not_before: 10,
-            expires: 20,
+            not_before,
+            expires,
             previous_object_hash: None,
             body: Body::Event(EventBody {
                 event_id: [8; 16],
@@ -172,29 +357,308 @@ mod tests {
             }),
         }
     }
+
+    fn issue(
+        f: &Fixture,
+        tbs: &[u8],
+        binding: &[u8],
+        root_ed: &[u8],
+        root_pq: &[u8],
+        ed: &[u8],
+        pq: &[u8],
+    ) -> Option<String> {
+        let binary = issue_with(
+            &f.scope,
+            f.hop_window,
+            &f.pin,
+            &f.policy,
+            NOW,
+            tbs,
+            binding,
+            root_ed,
+            root_pq,
+            ed,
+            pq,
+        )?;
+        let mut hex = String::with_capacity(binary.len() * 2);
+        for byte in binary.bytes() {
+            write!(&mut hex, "{byte:02x}").ok()?;
+        }
+        Some(hex)
+    }
+
+    fn decode_hex(input: &str) -> Vec<u8> {
+        assert_eq!(input.len() % 2, 0);
+        input
+            .as_bytes()
+            .chunks_exact(2)
+            .map(|pair| {
+                let digit = |b: u8| match b {
+                    b'0'..=b'9' => b - b'0',
+                    b'a'..=b'f' => b - b'a' + 10,
+                    _ => panic!("non-lowercase hex digit"),
+                };
+                digit(pair[0]) * 16 + digit(pair[1])
+            })
+            .collect()
+    }
+
     #[test]
-    fn only_canonical_events() {
-        let event = event();
-        let mut raw = event.encode().unwrap();
-        assert!(super::event(&raw).is_some());
-        raw.push(0);
-        assert!(super::event(&raw).is_none());
-        assert!(super::event(b"arbitrary").is_none());
-        let mut ack = event.clone();
+    fn usage_is_redacted() {
+        assert_eq!(
+            run(&["private".into()]),
+            (2, String::new(), "E_SIGN_USAGE".into())
+        );
+        assert_eq!(
+            run(&[
+                "-secret".into(),
+                "x".into(),
+                "x".into(),
+                "x".into(),
+                "x".into(),
+                "x".into(),
+                "x".into()
+            ]),
+            (2, String::new(), "E_SIGN_USAGE".into())
+        );
+    }
+
+    #[test]
+    fn issue_with_emits_hex_real_dual_signed_envelope_verified_current() {
+        let f = make_fixture();
+        let hex = issue(
+            &f,
+            &f.raw_event,
+            &f.binding,
+            &f.root_ed_sig,
+            &f.root_pq_sig,
+            &f.ed_der,
+            &f.pq_der,
+        )
+        .expect("real issue_with succeeds");
+        assert!(!hex.is_empty());
+        assert!(
+            hex.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        );
+        let envelope_bytes = decode_hex(&hex);
+        let parsed = next_revocation::Envelope::decode(&envelope_bytes)
+            .expect("decode emitted canonical envelope");
+        assert_eq!(parsed.tbs, f.raw_event);
+        let keys = verify_key_binding(
+            &f.binding,
+            &f.root_ed_sig,
+            &f.root_pq_sig,
+            &PKey::private_key_from_der(&f.ed_der)
+                .unwrap()
+                .public_key_to_der()
+                .unwrap(),
+            &PKey::private_key_from_der(&f.pq_der)
+                .unwrap()
+                .public_key_to_der()
+                .unwrap(),
+            &f.scope,
+            &f.pin,
+            &f.policy,
+            NOW,
+        )
+        .expect("verify actual root binding");
+        let verified = verify_current(&envelope_bytes, &keys, NOW, GENERATION, EPOCH)
+            .expect("verify both real event signatures");
+        assert_eq!(verified.statement(), &event([0x42; 16], NOW, END));
+        assert_eq!(verified.raw(), envelope_bytes);
+    }
+
+    #[test]
+    fn issue_with_rejects_changed_root_signature() {
+        let f = make_fixture();
+        let mut bad_sig = f.root_ed_sig.clone();
+        bad_sig[0] ^= 1;
+        assert!(
+            issue(
+                &f,
+                &f.raw_event,
+                &f.binding,
+                &bad_sig,
+                &f.root_pq_sig,
+                &f.ed_der,
+                &f.pq_der
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn issue_with_rejects_substituted_event_private_key() {
+        let f = make_fixture();
+        let wrong_ed = PKey::generate_ed25519()
+            .unwrap()
+            .private_key_to_der()
+            .unwrap();
+        assert!(
+            issue(
+                &f,
+                &f.raw_event,
+                &f.binding,
+                &f.root_ed_sig,
+                &f.root_pq_sig,
+                &wrong_ed,
+                &f.pq_der
+            )
+            .is_none()
+        );
+        let wrong_pq = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[12; 32])
+            .unwrap()
+            .private_key_to_der()
+            .unwrap();
+        assert!(
+            issue(
+                &f,
+                &f.raw_event,
+                &f.binding,
+                &f.root_ed_sig,
+                &f.root_pq_sig,
+                &f.ed_der,
+                &wrong_pq
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn issue_with_rejects_epoch_mismatch_and_expired_statement() {
+        let f = make_fixture();
+        let mut wrong_epoch = event([0x42; 16], NOW, END);
+        wrong_epoch.issuer_authorization_epoch = EPOCH + 1;
+        let wrong_epoch = wrong_epoch.encode().unwrap();
+        assert!(
+            issue(
+                &f,
+                &wrong_epoch,
+                &f.binding,
+                &f.root_ed_sig,
+                &f.root_pq_sig,
+                &f.ed_der,
+                &f.pq_der,
+            )
+            .is_none()
+        );
+        let expired = event([0x42; 16], NOW - 10, NOW).encode().unwrap();
+        assert!(
+            issue(
+                &f,
+                &expired,
+                &f.binding,
+                &f.root_ed_sig,
+                &f.root_pq_sig,
+                &f.ed_der,
+                &f.pq_der,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn issue_with_rejects_binding_window_and_key_binding_tampering() {
+        let f = make_fixture();
+        let too_early = event([0x42; 16], NOW - 1, END).encode().unwrap();
+        assert!(
+            issue(
+                &f,
+                &too_early,
+                &f.binding,
+                &f.root_ed_sig,
+                &f.root_pq_sig,
+                &f.ed_der,
+                &f.pq_der,
+            )
+            .is_none()
+        );
+        let too_late = event([0x42; 16], NOW, END + 1).encode().unwrap();
+        assert!(
+            issue(
+                &f,
+                &too_late,
+                &f.binding,
+                &f.root_ed_sig,
+                &f.root_pq_sig,
+                &f.ed_der,
+                &f.pq_der,
+            )
+            .is_none()
+        );
+        let mut wrong_binding = f.binding.clone();
+        wrong_binding[33] ^= 1;
+        assert!(
+            issue(
+                &f,
+                &f.raw_event,
+                &wrong_binding,
+                &f.root_ed_sig,
+                &f.root_pq_sig,
+                &f.ed_der,
+                &f.pq_der,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn issue_with_rejects_ack_and_arbitrary_bytes() {
+        let f = make_fixture();
+        let mut ack = event([0x42; 16], NOW, END);
         ack.subject = Subject::Core {
-            core_id: 1,
-            core_generation: 3,
+            core_id: CORE_ID,
+            core_generation: GENERATION,
         };
         ack.body = Body::Ack(AckBody {
             event_digest: [1; 32],
-            receiver_core: 1,
-            receiver_generation: 3,
+            receiver_core: CORE_ID,
+            receiver_generation: GENERATION,
             ledger_epoch: 1,
             fence_state: FenceState::Residual,
-            executed_at: 11,
+            executed_at: NOW,
             residual_digest: [2; 32],
             ack_id: [3; 16],
         });
-        assert!(super::event(&ack.encode().unwrap()).is_none());
+        let ack = ack.encode().unwrap();
+        assert!(
+            issue(
+                &f,
+                &ack,
+                &f.binding,
+                &f.root_ed_sig,
+                &f.root_pq_sig,
+                &f.ed_der,
+                &f.pq_der,
+            )
+            .is_none()
+        );
+        assert!(
+            issue(
+                &f,
+                b"arbitrary bytes are not an event",
+                &f.binding,
+                &f.root_ed_sig,
+                &f.root_pq_sig,
+                &f.ed_der,
+                &f.pq_der,
+            )
+            .is_none()
+        );
+        let mut trailing = f.raw_event.clone();
+        trailing.push(0);
+        assert!(
+            issue(
+                &f,
+                &trailing,
+                &f.binding,
+                &f.root_ed_sig,
+                &f.root_pq_sig,
+                &f.ed_der,
+                &f.pq_der,
+            )
+            .is_none()
+        );
     }
 }
