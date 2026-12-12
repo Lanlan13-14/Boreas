@@ -511,7 +511,7 @@ fn explicit_ws_can_upgrade_to_wss_and_clear_insecure_overrides() {
         let (mut tcp, _) = first.accept().unwrap();
         tcp.set_read_timeout(Some(BUDGET)).unwrap();
         let request = head(&mut tcp);
-        assert!(request.contains("Host: front.test:80\r\n"));
+        assert!(request.contains("Host: front.test\r\n"));
         // No explicit new path: retain the configured tunnel path and query.
         write!(
             tcp,
