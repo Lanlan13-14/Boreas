@@ -1285,9 +1285,9 @@ mod native {
         fn retire(&mut self) -> Result<(), RunError> {
             let transport = std::mem::replace(&mut self._session, LiveAttach::Handoff);
             drop(transport);
-            if let Some(network) = &mut self._network
-                && !network.shutdown().is_clean() {
-                return Err(RunError::NetworkCleanup);
+            use boreas_tunnel::next_link_owner::static_recovery::GenerationResources;
+            if let Some(network) = self._network.take() {
+                network.shutdown_verified().map_err(|_| RunError::NetworkCleanup)?;
             }
             Ok(())
         }
@@ -1312,6 +1312,13 @@ mod native {
                 applied.state,
                 applied.routes,
             )
+        }
+    }
+
+    impl boreas_tunnel::next_link_owner::static_recovery::GenerationResources for LinuxNetGuard {
+        fn shutdown_verified(mut self) -> Result<(), boreas_tunnel::next_link_owner::RetirementError> {
+            self.shutdown().is_clean().then_some(())
+                .ok_or(boreas_tunnel::next_link_owner::RetirementError)
         }
     }
 
