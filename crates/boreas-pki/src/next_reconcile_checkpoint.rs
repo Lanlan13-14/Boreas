@@ -242,10 +242,12 @@ impl<C: Checkpoint> ReconcileCheckpoint<C> {
     /// stale candidate is rejected without changing state. Identical input is
     /// idempotent. This is not a revocation-status or admission proof.
     ///
-    /// Trusted `now` must be monotonic across restarts (or independently fenced);
-    /// signed validity alone cannot supply a rollback-resistant clock. Recheck
-    /// the fence at the publication boundary and serialize status, policy,
-    /// membership and gate changes with the caller's runtime owner.
+    /// `now` must be supplied by the trusted clock. Every successful distinct
+    /// observation durably advances the UTC floor with membership/grants, so a
+    /// later restart cannot accept an earlier time. The independent anchor still
+    /// determines whether whole-storage rollback is detectable. Recheck the fence
+    /// at the publication boundary and serialize status, policy, membership and
+    /// gate changes with the caller's runtime owner.
     pub fn observe(
         &mut self, policy: &VerifiedNetworkContext, membership: &VerifiedMembership,
         grants: &[&VerifiedIssuerAuthorization], now: u64,
