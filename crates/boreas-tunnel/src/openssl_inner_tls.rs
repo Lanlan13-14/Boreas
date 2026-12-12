@@ -662,6 +662,27 @@ impl PeerIdentityExtractor for PkiIdentityExtractor {
 
 // --- outer HTTPS/WSS TLS -----------------------------------------------------
 
+/// Protocol this WebSocket upgrade speaks, in ALPN wire format (length-prefixed).
+const OUTER_ALPN: &[u8] = b"\x08http/1.1";
+
+/// Outer client: TLS 1.3 only, peer verification on, and ALPN offers only
+/// `http/1.1`. Callers add trust roots.
+fn outer_client_builder() -> Result<openssl::ssl::SslConnectorBuilder, TunnelError> {
+    let mut builder = SslConnector::builder(SslMethod::tls_client())
+        .map_err(|_| TunnelError::InnerTls("outer tls context"))?;
+    builder
+        .set_min_proto_version(Some(SslVersion::TLS1_3))
+        .map_err(|_| TunnelError::InnerTls("outer tls version"))?;
+    builder
+        .set_max_proto_version(Some(SslVersion::TLS1_3))
+        .map_err(|_| TunnelError::InnerTls("outer tls version"))?;
+    builder.set_verify(SslVerifyMode::PEER);
+    builder
+        .set_alpn_protos(OUTER_ALPN)
+        .map_err(|_| TunnelError::InnerTls("outer alpn"))?;
+    Ok(builder)
+}
+
 /// Outer TLS client using the platform web-PKI trust store.
 ///
 /// Requires TLS 1.3 (both floor and ceiling) and verifies the chain and server
@@ -672,15 +693,7 @@ pub struct OpenSslOuterTlsConnector {
 
 impl OpenSslOuterTlsConnector {
     pub fn web_pki() -> Result<Self, TunnelError> {
-        let mut builder = SslConnector::builder(SslMethod::tls_client())
-            .map_err(|_| TunnelError::InnerTls("outer tls context"))?;
-        builder
-            .set_min_proto_version(Some(SslVersion::TLS1_3))
-            .map_err(|_| TunnelError::InnerTls("outer tls version"))?;
-        builder
-            .set_max_proto_version(Some(SslVersion::TLS1_3))
-            .map_err(|_| TunnelError::InnerTls("outer tls version"))?;
-        builder.set_verify(SslVerifyMode::PEER);
+        let mut builder = outer_client_builder()?;
         builder
             .set_default_verify_paths()
             .map_err(|_| TunnelError::InnerTls("web pki roots"))?;
@@ -691,15 +704,7 @@ impl OpenSslOuterTlsConnector {
 
     /// Test/private-CA constructor: trusts exactly the supplied PEM roots.
     pub fn with_root_certificates(root_pem: &[u8]) -> Result<Self, TunnelError> {
-        let mut builder = SslConnector::builder(SslMethod::tls_client())
-            .map_err(|_| TunnelError::InnerTls("outer tls context"))?;
-        builder
-            .set_min_proto_version(Some(SslVersion::TLS1_3))
-            .map_err(|_| TunnelError::InnerTls("outer tls version"))?;
-        builder
-            .set_max_proto_version(Some(SslVersion::TLS1_3))
-            .map_err(|_| TunnelError::InnerTls("outer tls version"))?;
-        builder.set_verify(SslVerifyMode::PEER);
+        let mut builder = outer_client_builder()?;
         let roots = X509::stack_from_pem(root_pem)
             .map_err(|_| TunnelError::InnerTls("root certificate"))?;
         if roots.is_empty() {
@@ -722,15 +727,7 @@ impl OpenSslOuterTlsConnector {
     /// CA without requiring manual CA distribution on both ends, while still
     /// accepting an explicitly provisioned private `outer-ca.pem`.
     pub fn with_web_pki_and_roots(root_pem: &[u8]) -> Result<Self, TunnelError> {
-        let mut builder = SslConnector::builder(SslMethod::tls_client())
-            .map_err(|_| TunnelError::InnerTls("outer tls context"))?;
-        builder
-            .set_min_proto_version(Some(SslVersion::TLS1_3))
-            .map_err(|_| TunnelError::InnerTls("outer tls version"))?;
-        builder
-            .set_max_proto_version(Some(SslVersion::TLS1_3))
-            .map_err(|_| TunnelError::InnerTls("outer tls version"))?;
-        builder.set_verify(SslVerifyMode::PEER);
+        let mut builder = outer_client_builder()?;
         builder
             .set_default_verify_paths()
             .map_err(|_| TunnelError::InnerTls("web pki roots"))?;
@@ -823,6 +820,14 @@ impl OpenSslOuterTlsAcceptor {
         builder
             .set_max_proto_version(Some(SslVersion::TLS1_3))
             .map_err(|_| TunnelError::InnerTls("outer tls version"))?;
+        // Select http/1.1 when the client offers it. If the client offers only
+        // other protocols (for example h2), complete the handshake without ALPN
+        // instead of sending a fatal alert. The upgrade is HTTP/1.1 in either
+        // case, so this keeps the widest client compatibility.
+        builder.set_alpn_select_callback(|_ssl, client| {
+            openssl::ssl::select_next_proto(OUTER_ALPN, client)
+                .ok_or(openssl::ssl::AlpnError::NOACK)
+        });
         Ok(builder)
     }
 }

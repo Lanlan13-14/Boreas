@@ -107,7 +107,7 @@ fn origin_changes_clear_all_overrides_and_never_restore_them() {
         .unwrap();
     let same = endpoint.redirected("/other").unwrap();
     assert_eq!(same.dial_address(), Some(address));
-    assert_eq!(same.ws_host(), "front.test:443");
+    assert_eq!(same.ws_host(), "front.test");
     assert_eq!(same.tls_name(), "tls.test");
     for location in [
         "https://second.test:9443/new",
@@ -160,4 +160,29 @@ fn expired_resolution_never_starts_or_returns_an_address() {
             .unwrap(),
         vec!["[::1]:443".parse::<SocketAddr>().unwrap()]
     );
+}
+
+#[test]
+fn canonical_authority_omits_only_the_default_port_for_the_scheme() {
+    let wss = WsScheme::Wss;
+    assert_eq!(canonical_authority("front.test:443", wss).unwrap(), "front.test");
+    assert_eq!(canonical_authority("front.test", wss).unwrap(), "front.test");
+    assert_eq!(canonical_authority("front.test:8443", wss).unwrap(), "front.test:8443");
+    assert_eq!(canonical_authority("front.test:80", wss).unwrap(), "front.test:80");
+    assert_eq!(canonical_authority("front.test:80", WsScheme::Ws).unwrap(), "front.test");
+    assert_eq!(canonical_authority("[::1]:443", wss).unwrap(), "[::1]");
+    assert_eq!(canonical_authority("[::1]:8443", wss).unwrap(), "[::1]:8443");
+    assert_eq!(canonical_authority("FRONT.test.:443", wss).unwrap(), "front.test");
+    assert!(canonical_authority("front.test:0", wss).is_err());
+    assert!(canonical_authority("user@front.test:443", wss).is_err());
+}
+
+#[test]
+fn override_host_and_url_authority_agree_so_endpoint_matching_is_exact() {
+    let endpoint = WsEndpoint::parse("wss://front.test/tunnel")
+        .unwrap()
+        .with_overrides(None, Some("front.test:443"), None)
+        .unwrap();
+    assert_eq!(endpoint.ws_host(), "front.test");
+    assert_eq!(endpoint.ws_host(), endpoint.url().authority());
 }

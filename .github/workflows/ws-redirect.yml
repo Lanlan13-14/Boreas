@@ -73,3 +73,12 @@ jobs:
           test "$(grep -c '^test ws_redirect::.* \.\.\. ok$' ws-redirect-tests.log)" -eq 12
           printf '### A2 WS redirect security\n\nValidated commit: `%s`\n\n12 real TLS/WS integration regressions passed; URL/runtime unit suites and all-target clippy passed.\n' \
             "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+      - name: Real outer TLS ALPN negotiation with raw OpenSSL clients
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p boreas-tunnel --features openssl-inner-tls \
+            --test outer_tls_alpn -- --test-threads=1 --show-output 2>&1 | tee outer-tls-alpn.log
+          test "$(grep -cE '^test (outer_tls_alpn::)?[a-z0-9_]+ \.\.\. ok$' outer-tls-alpn.log)" -eq 5
+          printf '### Outer WSS ALPN\n\n5 real TLS handshakes against raw OpenSSL clients passed: http/1.1 selection, h2-only offer without ALPN, no-ALPN client, and byte exchange.\n' \
+            >> "$GITHUB_STEP_SUMMARY"
