@@ -469,7 +469,7 @@ fn redirect_then_upgrade(
             tcp.write_all(response.as_bytes()).expect("write upgrade");
             tcp.flush().expect("flush");
             if read_frame(&mut tcp).is_ok() {
-                let _ = write_server_frame(&mut tcp, 0x2, b"y");
+                write_server_frame(&mut tcp, 0x2, b"y");
             }
             drop(tcp);
             break;
@@ -497,7 +497,7 @@ fn wss_dial_follows_a_same_origin_redirect_with_the_pinned_route() {
         .expect("url")
         .with_overrides(Some(address), Some("core.example"), Some("core.example"))
         .expect("overrides");
-    let mut session = dial_wss(
+    let session = dial_wss(
         &SystemDialer,
         &SystemWsEndpointResolver,
         &endpoint,
@@ -550,8 +550,7 @@ fn wss_dial_rejects_a_downgrade_and_a_loop_without_further_dials() {
         WsKeepaliveInterval::default(),
         deadline_in(5),
     )
-    .err()
-    .expect("downgrade must fail");
+    .expect_err("downgrade must fail");
     assert_eq!(
         error,
         NextTransportError::Redirect(WsEndpointError::InsecureRedirect)
@@ -572,8 +571,7 @@ fn wss_dial_rejects_a_downgrade_and_a_loop_without_further_dials() {
         WsKeepaliveInterval::default(),
         deadline_in(5),
     )
-    .err()
-    .expect("redirect loop must fail");
+    .expect_err("redirect loop must fail");
     assert_eq!(
         error,
         NextTransportError::Redirect(WsEndpointError::RedirectLoop)
