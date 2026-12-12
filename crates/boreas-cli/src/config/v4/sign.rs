@@ -367,7 +367,7 @@ mod tests {
         ed: &[u8],
         pq: &[u8],
     ) -> Option<String> {
-        let binary = issue_with(
+        issue_with(
             &f.scope,
             f.hop_window,
             &f.pin,
@@ -379,19 +379,16 @@ mod tests {
             root_pq,
             ed,
             pq,
-        )?;
-        let mut hex = String::with_capacity(binary.len() * 2);
-        for byte in binary.bytes() {
-            write!(&mut hex, "{byte:02x}").ok()?;
-        }
-        Some(hex)
+        )
     }
 
     fn decode_hex(input: &str) -> Vec<u8> {
         assert_eq!(input.len() % 2, 0);
         input
             .as_bytes()
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| {
                 let digit = |b: u8| match b {
                     b'0'..=b'9' => b - b'0',
