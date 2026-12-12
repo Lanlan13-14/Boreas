@@ -52,7 +52,8 @@ fn checkpoint_requires_provisioning_and_rejects_rollback_equivocation() {
     pin_manifest(&mut cp, a, false).unwrap();
     assert!(pin_manifest(&mut cp, Head { sequence: 2, digest: [3;32] }, false).is_err());
     assert!(pin_manifest(&mut cp, Head { sequence: 1, digest: [4;32] }, false).is_err());
-    pin_manifest(&mut cp, b, false).unwrap();
+    assert!(pin_manifest(&mut cp, b, false).is_err());
+    assert_eq!(cp.head, Some(a));
     assert!(pin_manifest(&mut cp, a, false).is_err());
     cp.fail = true; assert!(pin_manifest(&mut cp, b, false).is_err());
 }

@@ -1,0 +1,102 @@
+name: 'Next / Revocation components'
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: next-revocation-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  revocation:
+    name: Real OpenSSL authority, ledger and owner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Verify the dispatched commit
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Install OpenSSL build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y build-essential perl pkg-config
+      - name: Cache the pinned OpenSSL build
+        id: openssl-cache
+        uses: actions/cache@v5
+        with:
+          path: .revocation-openssl
+          key: revocation-openssl-4.1.1-linux-x86_64-v1
+      - name: Build the pinned OpenSSL backend
+        if: steps.openssl-cache.outputs.cache-hit != 'true'
+        env:
+          OPENSSL_SHA256: cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62
+          OPENSSL_VERSION_TRIPLE: 4.1.1
+          OPENSSL_PRERELEASE: ''
+          OPENSSL_VERSION: 4.1.1
+          OPENSSL_PREFIX: ${{ github.workspace }}/.revocation-openssl
+        run: |
+          set -euo pipefail
+          bash tools/dependencies/fetch-openssl.sh openssl-src
+          cd openssl-src
+          ./Configure linux-x86_64 no-quic no-cms no-siv no-shared no-tests \
+            --prefix="$OPENSSL_PREFIX" --openssldir="$OPENSSL_PREFIX/ssl"
+          make -j"$(nproc)"
+          make install_sw
+          mkdir -p "$OPENSSL_PREFIX/ssl"
+          printf '%s\n' 'openssl_conf = openssl_init' '' '[openssl_init]' \
+            'providers = provider_sect' '' '[provider_sect]' 'default = default_sect' '' \
+            '[default_sect]' 'activate = 1' > "$OPENSSL_PREFIX/ssl/openssl.cnf"
+      - name: Strict checks and nonzero real revocation tests
+        env:
+          OPENSSL_DIR: ${{ github.workspace }}/.revocation-openssl
+          OPENSSL_CONF: ${{ github.workspace }}/.revocation-openssl/ssl/openssl.cnf
+          OPENSSL_STATIC: '1'
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target-revocation
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo clippy --locked -p boreas-pki --features openssl-backend --all-targets -- -D warnings
+          cargo clippy --locked -p boreas-tunnel --features openssl-inner-tls --all-targets -- -D warnings
+          cargo clippy --locked -p boreas-cli --features openssl-inner-tls --all-targets -- -D warnings
+          set -o pipefail
+          cargo test --locked -p boreas-pki --features openssl-backend \
+            next_current_authority -- --test-threads=1 2>&1 | tee authority.log
+          cargo test --locked -p boreas-pki --features openssl-backend \
+            next_reconcile_checkpoint -- --test-threads=1 2>&1 | tee checkpoint.log
+          cargo test --locked -p boreas-pki --features openssl-backend \
+            next_revoke_grant::formal_tests -- --test-threads=1 2>&1 | tee formal.log
+          cargo test --locked -p boreas-tunnel --features openssl-inner-tls \
+            next_revocation_owner -- --test-threads=1 2>&1 | tee owner.log
+          cargo test --locked -p boreas-tunnel --features openssl-inner-tls \
+            next_reconcile_stream -- --test-threads=1 2>&1 | tee stream.log
+          cargo test --locked -p boreas-cli --features openssl-inner-tls \
+            authority_store -- --test-threads=1 2>&1 | tee store.log
+          grep -Fx 'test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out' authority.log
+          grep -Fx 'test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out' checkpoint.log
+          grep -Fx 'test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out' formal.log
+          grep -Fx 'test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out' owner.log
+          grep -Fx 'test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out' stream.log
+          grep -Fx 'test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out' store.log
+          for test in \
+            'next_revoke_grant::formal_tests::durable::signed_current_authority_view_rejects_missing_tampered_and_expired_evidence' \
+            'next_revoke_grant::formal_tests::durable::signed_ledger_replay_is_anchored_with_real_local_checkpoint' \
+            'next_revoke_grant::formal_tests::durable::coordinator_requires_real_ack_recovery_before_single_core_readiness'; do
+            grep -Fx "test $test ... ok" formal.log
+          done
+          grep -Fx 'test next_revocation_owner::tests::local_ack_rechecks_current_grant_even_when_external_checker_accepts_old_key ... ok' owner.log
+          grep -Fx 'test next_reconcile_checkpoint::tests::trusted_utc_floor_survives_restart_and_rollback_fails_closed ... ok' checkpoint.log
+      - name: Upload exact focused logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: next-revocation-logs
+          path: '*.log'
+          if-no-files-found: warn
