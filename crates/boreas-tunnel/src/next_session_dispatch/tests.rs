@@ -625,8 +625,8 @@ fn read_only_mux_views_describe_the_existing_connection_state() {
     assert_eq!(dispatch.buffered_len(), 10);
 
     // A complete frame after the partial prefix is malformed: stream zero
-    // cannot carry DATA. The mux and its wrapper both fail closed.
-    let malformed = data_bytes(0, b"not-a-stream");
+    // cannot be opened. The mux and its wrapper both fail closed.
+    let malformed = open_bytes(0, public_open());
     let error = dispatch.push(&malformed, t(11)).unwrap_err();
     assert!(matches!(error, DispatchError::Driver(_)));
     assert!(dispatch.mux_failed());
