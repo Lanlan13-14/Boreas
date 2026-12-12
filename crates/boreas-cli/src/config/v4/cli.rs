@@ -34,10 +34,12 @@ pub(crate) fn run(args: &[String]) -> (u8, String, String) {
     {
         return super::sign::run(paths);
     }
-    if args
-        .first()
-        .is_some_and(|action| matches!(action.as_str(), "legacy-review" | "legacy-candidate" | "legacy-verify"))
-    {
+    if args.first().is_some_and(|action| {
+        matches!(
+            action.as_str(),
+            "legacy-review" | "legacy-candidate" | "legacy-verify"
+        )
+    }) {
         return super::migration::run(args);
     }
     let (command, file) = match args {

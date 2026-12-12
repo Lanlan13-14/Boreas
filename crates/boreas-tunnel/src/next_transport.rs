@@ -26,8 +26,12 @@
 //!    hand-off performs no probe read at all; the caller sees the peer's first
 //!    byte. No magic, version byte or first-frame inspection happens here, so
 //!    there is no pre-authentication parse of Boreas bytes.
-//! 3. **No redirects, initially.** `301`/`302`/`307`/`308` are refused and no
-//!    second dial is attempted; a redirect is never a route change.
+//! 3. **Redirects are bounded and identity-checked.** `301`/`302`/`307`/`308`
+//!    reuse the URL policy: no `wss` downgrade, no loop, at most five hops, and
+//!    one absolute deadline for the whole attempt. A redirect may change the
+//!    route only through a newly validated URL; it never carries the previous
+//!    origin's dial, Host or TLS-name override, and no authenticated session
+//!    survives it.
 //! 4. **The WSS request path is checked before `101`.** The inbound accept
 //!    reuses the existing bounded HTTP head parser and the configured path; a
 //!    mismatch fails the upgrade instead of answering `101 Switching
@@ -157,7 +161,7 @@ use crate::{
     stream::{DeadlineIo, Duplex},
     tls::{OuterTlsAcceptor, OuterTlsConnector},
     ws::{self, WsError, WsKeepaliveInterval},
-    ws_endpoint::{WsEndpoint, WsEndpointResolver, WsScheme},
+    ws_endpoint::{RedirectChain, WsEndpoint, WsEndpointError, WsEndpointResolver, WsScheme},
 };
 
 /// Per-attempt ceiling on resolved addresses, matching the existing bounded
@@ -176,8 +180,8 @@ pub enum NextTransportError {
     /// The locator/scheme is not the class this adapter implements. Includes
     /// every `ws://`/`http://` plaintext-WebSocket alias.
     ClassMismatch,
-    /// The peer answered `3xx`. v4 does not follow redirects at all.
-    RedirectRefused,
+    /// The upgrade redirect violated the shared URL, downgrade, loop or hop policy.
+    Redirect(WsEndpointError),
     /// The configured inbound path is not a valid upgrade target.
     InvalidPath,
     /// An absolute deadline expired before an operation started.
@@ -200,7 +204,7 @@ impl fmt::Display for NextTransportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ClassMismatch => f.write_str("transport class mismatch"),
-            Self::RedirectRefused => f.write_str("redirect refused"),
+            Self::Redirect(error) => write!(f, "redirect rejected: {error}"),
             Self::InvalidPath => f.write_str("invalid WebSocket path"),
             Self::Deadline => f.write_str("handshake deadline exceeded"),
             Self::BudgetOverflow => f.write_str("handshake budget overflow"),
@@ -511,7 +515,10 @@ pub fn dial_direct(
 /// then the existing bounded HTTP/1.1 WebSocket upgrade.
 ///
 /// `resolver` is only consulted when the endpoint carries no dial override, so
-/// a pinned route is not re-resolved. Redirects are refused, not followed.
+/// a pinned route is not re-resolved. Redirects reuse the bounded URL policy:
+/// at most five hops, never a `wss` downgrade, never a loop, and one absolute
+/// budget for every dial, TLS handshake and upgrade. Dial/Host/TLS overrides
+/// never cross an origin boundary.
 /// `keepalive` is the operator-provisioned local v4 WSS interval. It is stored
 /// for the post-authentication one-shot activation and never defaulted here;
 /// the upgraded `WsStream` itself starts response-only and originates nothing.
@@ -523,57 +530,68 @@ pub fn dial_wss(
     keepalive: WsKeepaliveInterval,
     deadline: Instant,
 ) -> Result<TransportSession, NextTransportError> {
-    // `ws://` and the `http://` alias parse as `WsScheme::Ws`: a plaintext
-    // WebSocket is not a v4 class and must not be reachable from here.
+    // Keep every redirect inside the original establishment budget. Endpoint
+    // routing/name overrides survive only while the URL origin is unchanged.
     if endpoint.url().scheme() != WsScheme::Wss {
         return Err(NextTransportError::ClassMismatch);
     }
-    remaining(deadline)?;
-    let addresses = match endpoint.dial_address() {
-        Some(address) => vec![address],
-        None => resolver
-            .resolve(endpoint.url().host(), endpoint.url().port(), deadline)
-            .map_err(|error| NextTransportError::Resolve(error.kind()))?,
-    };
-    let mut last = io::ErrorKind::NotFound;
-    let mut connected = None;
-    for address in addresses.into_iter().take(MAX_DIAL_ADDRESSES) {
-        match dialer.dial(address, deadline) {
-            Ok(tcp) => {
-                connected = Some(tcp);
-                break;
-            }
-            Err(error) => last = error.kind(),
-        }
-        // A budget consumed by failed attempts is a deadline, not a dial error.
+    let mut endpoint = endpoint.clone();
+    let mut redirects = RedirectChain::new(&endpoint);
+    loop {
         remaining(deadline)?;
-    }
-    let tcp = connected.ok_or(NextTransportError::Dial(last))?;
-
-    remaining(deadline)?;
-    arm_socket_budget(&tcp, deadline)?;
-    let stream = outer
-        .connect(tcp, endpoint.tls_name())
-        .map_err(map_outer_tls)?;
-    remaining(deadline)?;
-    let transport = DeadlineIo::new(stream, deadline, false);
-    // The upgrade runs entirely inside the deadline-armed outer stream, and a
-    // `3xx` is terminal: the socket is dropped below and never redialled.
-    match ws::client_upgrade_until(
-        transport,
-        &endpoint.ws_host(),
-        &endpoint.url().request_target(),
-        deadline,
-    ) {
-        Ok(ws::ClientUpgrade::Established(stream)) => Ok(TransportSession {
-            // v4 mode starts response-only: it answers peer Pings but neither
-            // originates one nor arms a Pong deadline before authentication.
-            stream: Box::new((*stream).with_v4_heartbeat()),
-            class: NextTransport::Wss,
-            keepalive: Some(keepalive),
-        }),
-        Ok(ws::ClientUpgrade::Redirect(_)) => Err(NextTransportError::RedirectRefused),
-        Err(error) => Err(NextTransportError::Upgrade(error)),
+        let addresses = match endpoint.dial_address() {
+            Some(address) => vec![address],
+            None => resolver
+                .resolve(endpoint.url().host(), endpoint.url().port(), deadline)
+                .map_err(|error| NextTransportError::Resolve(error.kind()))?,
+        };
+        remaining(deadline)?;
+        let mut last = io::ErrorKind::NotFound;
+        let mut connected = None;
+        for address in addresses.into_iter().take(MAX_DIAL_ADDRESSES) {
+            remaining(deadline)?;
+            match dialer.dial(address, deadline) {
+                Ok(tcp) => {
+                    connected = Some(tcp);
+                    break;
+                }
+                Err(error) => last = error.kind(),
+            }
+            remaining(deadline)?;
+        }
+        let tcp = connected.ok_or(NextTransportError::Dial(last))?;
+        remaining(deadline)?;
+        arm_socket_budget(&tcp, deadline)?;
+        let stream = outer
+            .connect(tcp, endpoint.tls_name())
+            .map_err(map_outer_tls)?;
+        remaining(deadline)?;
+        let transport = DeadlineIo::new(stream, deadline, false);
+        match ws::client_upgrade_until(
+            transport,
+            &endpoint.ws_host(),
+            &endpoint.url().request_target(),
+            deadline,
+        ) {
+            Ok(ws::ClientUpgrade::Established(stream)) => {
+                remaining(deadline)?;
+                return Ok(TransportSession {
+                    // Unauthenticated connections remain response-only. The
+                    // final transport still carries no Boreas identity claim.
+                    stream: Box::new((*stream).with_v4_heartbeat()),
+                    class: NextTransport::Wss,
+                    keepalive: Some(keepalive),
+                });
+            }
+            Ok(ws::ClientUpgrade::Redirect(location)) => {
+                remaining(deadline)?;
+                endpoint = redirects
+                    .follow(&endpoint, &location)
+                    .map_err(NextTransportError::Redirect)?;
+            }
+            Err(WsError::Timeout) => return Err(NextTransportError::Deadline),
+            Err(error) => return Err(NextTransportError::Upgrade(error)),
+        }
     }
 }
 
