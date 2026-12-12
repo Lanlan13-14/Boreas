@@ -331,16 +331,11 @@ impl SessionDispatch {
         self.mux.active_streams()
     }
 
-    /// These describe the existing mux; they do not construct a new ledger.
-    /// The production handoff consumes the dispatch directly, while these
-    /// read-only views are used by state-transition regression tests.
-    #[cfg(test)]
+    /// Read-only mux views used by the production bridge's handoff checks.
+    /// They describe the existing connection and never construct a new ledger.
     pub(crate) fn role(&self) -> Role { self.mux.role() }
-    #[cfg(test)]
     pub(crate) fn max_concurrent(&self) -> u8 { self.mux.max_concurrent() }
-    #[cfg(test)]
     pub(crate) fn buffered_len(&self) -> usize { self.mux.buffered_len() }
-    #[cfg(test)]
     pub(crate) fn mux_failed(&self) -> bool { self.mux.is_failed() }
     #[cfg(test)]
     pub(crate) fn next_local_id(&self) -> Option<StreamId> { self.mux.next_local_id() }
