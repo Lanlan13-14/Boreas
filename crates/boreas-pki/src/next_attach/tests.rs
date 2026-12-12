@@ -180,7 +180,7 @@ pub(crate) struct DeviceFixture {
 }
 
 /// Test-only real root -> IdentityAuthority -> DeviceIdentity chain.
-pub(crate) fn device_identity(f: &Fixture) -> DeviceFixture {
+fn device_identity(f: &Fixture) -> DeviceFixture {
     let (ia_ed, ia_pq) = pair(50);
     let (dev_ed, dev_pq) = pair(51);
     let ia = RootAuthorizationCandidate {
