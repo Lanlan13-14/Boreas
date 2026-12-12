@@ -15,7 +15,6 @@ mod model;
 mod plan;
 #[cfg(feature = "openssl-inner-tls")]
 mod revocation_fence;
-#[cfg(feature = "openssl-inner-tls")]
 pub(crate) mod run;
 mod schema;
 mod source;
