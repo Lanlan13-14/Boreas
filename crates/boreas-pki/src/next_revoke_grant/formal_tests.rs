@@ -666,8 +666,8 @@ mod durable {
         drop(journal);
         let mut fence = Fence(crate::next_revoke_fence::FenceIndex::new(NET_ID).unwrap());
         let mut owner = Coordinator::open(&path, uid, CORE_ID, GENERATION, [9;32],
-            b"local-core", membership, f.policy, NOW, &mut fence, verify, &mut check).unwrap();
-        let local = LocalGrant(grant);
+            b"local-core", membership.clone(), f.policy, NOW, &mut fence, verify, &mut check).unwrap();
+        let local = LocalGrant(grant.clone());
         assert!(owner.readiness(NOW, std::time::Instant::now(), &[], &local).is_err());
         let digest = *verified.candidate().digest.as_bytes();
         assert_eq!(owner.pending_acks(NOW).unwrap(), vec![digest]);
