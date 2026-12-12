@@ -1,0 +1,91 @@
+name: 'Checks / Next reconnect recovery'
+
+on:
+  workflow_dispatch: {}
+  push:
+    branches: [candidate/reconnect-run]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/boreas-tunnel/**'
+      - 'crates/boreas-pki/**'
+      - 'tools/dependencies/fetch-openssl.sh'
+      - '.github/workflows/next-reconnect.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: next-reconnect-${{ github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  reconnect:
+    name: Real verify_successor recovery checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: '0'
+      OPENSSL_VERSION: 4.1.1
+      OPENSSL_VERSION_TRIPLE: 4.1.1
+      OPENSSL_PRERELEASE: ''
+      OPENSSL_SHA256: cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62
+      OPENSSL_PREFIX: ${{ github.workspace }}/.next-reconnect-openssl
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify candidate identity
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable snapshot
+        with:
+          components: rustfmt, clippy
+      - name: Install native build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y build-essential perl curl ca-certificates pkg-config
+      - name: Cache the pinned OpenSSL build
+        id: openssl-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .next-reconnect-openssl
+          key: next-reconnect-openssl-4.1.1-linux-x86_64-v1
+      - name: Build fixed OpenSSL with ML-DSA and ML-KEM
+        if: steps.openssl-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          bash tools/dependencies/fetch-openssl.sh openssl-src
+          cd openssl-src
+          ./Configure linux-x86_64 no-quic no-cms no-siv no-shared no-tests \
+            --prefix="${OPENSSL_PREFIX}" --openssldir="${OPENSSL_PREFIX}/ssl"
+          make -j"$(nproc)"
+          make install_sw
+      - name: Clippy the tunnel crate with the real OpenSSL inner TLS
+        env:
+          OPENSSL_DIR: ${{ github.workspace }}/.next-reconnect-openssl
+          OPENSSL_STATIC: '1'
+        run: |
+          cargo clippy --locked -p boreas-tunnel --features openssl-inner-tls \
+            --all-targets -- -D warnings
+      - name: Test link-owner recovery against real attach material
+        env:
+          OPENSSL_DIR: ${{ github.workspace }}/.next-reconnect-openssl
+          OPENSSL_STATIC: '1'
+        run: |
+          set -euo pipefail
+          cargo test --locked --lib -p boreas-tunnel --features openssl-inner-tls \
+            next_link_owner:: -- --test-threads=1 --show-output 2>&1 | tee reconnect.log
+      - name: Verify exact test totals
+        run: |
+          set -euo pipefail
+          grep -E '^test result: ok[.] 8 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out(;|$)' reconnect.log
+          test "$(grep -c '^test result:' reconnect.log)" = 1
+      - name: Upload exact focused logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: next-reconnect-logs
+          path: reconnect.log
+          if-no-files-found: warn
