@@ -107,6 +107,8 @@ pub mod next_authority_gate;
 #[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
 pub mod next_address_stream;
 #[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
+pub mod next_address_client;
+#[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
 pub mod next_reconcile_stream;
 /// Serialized replay, admission and irreversible I/O fence (Linux/OpenSSL).
 #[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
