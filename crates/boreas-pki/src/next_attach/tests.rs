@@ -1353,7 +1353,7 @@ fn address_dispatch_real_signatures_fence_and_durable_replay() {
     use crate::next_access::{AccessCapabilities, VerifiedInitialAccess};
     use crate::next_address::{Allocator, AuthorityRejected, Snapshot};
     use crate::next_address_directory::{Directory, Range, VerifiedDirectory};
-    use crate::next_address_dispatch::dispatch;
+    use crate::next_address_dispatch::{dispatch, dispatch_verified};
     use crate::next_address_fence::{self, Statement, VerifiedFence};
     use crate::next_address_live::{AddressAuthority, CurrentState};
     use crate::next_address_store::{FileStore, LocalCheckpoint};
@@ -1372,6 +1372,11 @@ fn address_dispatch_real_signatures_fence_and_durable_replay() {
         fn check_current(&mut self, _: &VerifiedInitialAccess, _: &VerifiedAttachmentGrant,
             _: &Message, _: &VerifiedDirectory, _: &VerifiedFence, _: LeaseTime)
             -> Result<(), AuthorityRejected> {
+            if self.allowed { Ok(()) } else { Err(AuthorityRejected) }
+        }
+        fn check_route(&mut self, _: &VerifiedInitialAccess, _: &VerifiedAttachmentGrant,
+            _: crate::next_lease::LeaseBinding, _: &VerifiedDirectory, _: &VerifiedFence,
+            _: LeaseTime) -> Result<(), AuthorityRejected> {
             if self.allowed { Ok(()) } else { Err(AuthorityRejected) }
         }
     }
@@ -1428,14 +1433,55 @@ fn address_dispatch_real_signatures_fence_and_durable_replay() {
     let t = &signed.tbs;
     let lease = t[106..122].try_into().unwrap(); let epoch = u64::from_be_bytes(t[122..130].try_into().unwrap());
     let session = t[130..146].try_into().unwrap(); let address = t[146..150].try_into().unwrap();
-    let ack = Message::Ack { lease, epoch, session, address, correlation: [9; 16] };
-    assert!(dispatch(&mut alloc, &access, &attachment, &directory, &signer, ack.clone(), span(20), LeaseTime::from_micros(NOW + 2)).unwrap().is_none());
-    assert!(dispatch(&mut alloc, &access, &attachment, &directory, &signer, ack, span(20), LeaseTime::from_micros(NOW + 2)).unwrap().is_none());
+    let unsigned = Message::Ack { lease, epoch, session, address, correlation: [9; 16] };
+    assert!(dispatch(&mut alloc, &access, &attachment, &directory, &signer,
+        unsigned, span(20), LeaseTime::from_micros(NOW + 2)).is_err());
+    let device = device_identity(&f);
+    let body = crate::next_device_lease_ack::AckBody::from_certificate(&certificate,
+        &f.core, &directory, &attachment, [9; 16], NOW + 2).unwrap();
+    let envelope = crate::next_device_lease_ack::sign_for_identity(&body, &device.identity,
+        &attachment, &device.ed.private_key_to_der().unwrap(),
+        &device.pq.private_key_to_der().unwrap(), NOW + 2).unwrap();
+    let ack = body.into_message(envelope.clone());
+    let mut corrupted = ack.clone();
+    if let Message::SignedAck { mldsa65, .. } = &mut corrupted { mldsa65[0] ^= 1; }
+    assert!(dispatch_verified(&mut alloc, &access, &attachment, &directory, &signer,
+        &device.identity, corrupted, span(20), LeaseTime::from_micros(NOW + 2)).is_err());
+    assert!(dispatch_verified(&mut alloc, &access, &attachment, &directory, &signer,
+        &device.other, ack.clone(), span(20), LeaseTime::from_micros(NOW + 2)).is_err());
+    // A cryptographically valid ACK is not a replacement for the live gate.
+    gate.borrow_mut().allowed = false;
+    assert!(dispatch_verified(&mut alloc, &access, &attachment, &directory, &signer,
+        &device.identity, ack.clone(), span(20), LeaseTime::from_micros(NOW + 2)).is_err());
+    gate.borrow_mut().allowed = true;
+    let active = dispatch_verified(&mut alloc, &access, &attachment, &directory, &signer,
+        &device.identity, ack.clone(), span(20), LeaseTime::from_micros(NOW + 2)).unwrap();
+    assert!(matches!(active, Some(Message::AckResult { .. })));
+    // Exact signed retransmission is idempotent and returns the same result.
+    assert_eq!(active, dispatch_verified(&mut alloc, &access, &attachment, &directory,
+        &signer, &device.identity, ack, span(20), LeaseTime::from_micros(NOW + 2)).unwrap());
+    assert!(alloc.routable(&access, &attachment, crate::next_lease::LeaseBinding::new(
+        LeaseId::from_bytes(lease), crate::next_lease::SessionId::from_bytes(session),
+        crate::next_lease::LeaseAddress::new(std::net::Ipv4Addr::from(address)).unwrap(),
+        CoreId::new(CORE).unwrap(), crate::next_lease::AllocatorEpoch::new(1).unwrap(),
+        crate::next_lease::LeaseEpoch::new(epoch).unwrap()),
+        LeaseTime::from_micros(NOW + 2)).unwrap());
     let renew = Message::Renew { lease, epoch, session, address };
     let renewed = dispatch(&mut alloc, &access, &attachment, &directory, &signer, renew.clone(), span(20), LeaseTime::from_micros(NOW + 3)).unwrap();
     assert_eq!(renewed, dispatch(&mut alloc, &access, &attachment, &directory, &signer, renew, span(20), LeaseTime::from_micros(NOW + 4)).unwrap());
     let Message::Assign { certificate: renewed_cert } = renewed.unwrap() else { panic!("expected renewal") };
     assert!(std::fs::read(&path).unwrap().windows(renewed_cert.len()).any(|v| v == renewed_cert));
+    let renewed_body = crate::next_device_lease_ack::AckBody::from_certificate(&renewed_cert,
+        &f.core, &directory, &attachment, [19; 16], NOW + 4).unwrap();
+    assert_eq!(renewed_body.wire().lease_epoch, epoch + 1);
+    let renewed_envelope = crate::next_device_lease_ack::sign_for_identity(&renewed_body,
+        &device.identity, &attachment, &device.ed.private_key_to_der().unwrap(),
+        &device.pq.private_key_to_der().unwrap(), NOW + 4).unwrap();
+    let renewed_ack = renewed_body.into_message(renewed_envelope);
+    let renewed_active = dispatch_verified(&mut alloc, &access, &attachment, &directory,
+        &signer, &device.identity, renewed_ack, span(20), LeaseTime::from_micros(NOW + 4)).unwrap();
+    assert!(matches!(renewed_active, Some(Message::AckResult { epoch: active_epoch, .. })
+        if active_epoch == epoch + 1));
     let release = Message::Release { lease, epoch: epoch + 1, session, address };
     gate.borrow_mut().allowed = false;
     assert!(dispatch(&mut alloc, &access, &attachment, &directory, &signer, release.clone(), span(20), LeaseTime::from_micros(NOW + 5)).is_err());

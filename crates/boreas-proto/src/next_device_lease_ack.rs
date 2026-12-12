@@ -228,10 +228,11 @@ mod tests {
         pair_bytes(&mut wrong_order, 0, &body().encode().unwrap());
         pair_bytes(&mut wrong_order, 2, &[10; 3309]);
         assert!(Envelope::decode(&wrong_order).is_err());
-        let mut body = body().encode().unwrap(); body[0] = 0xbf;
-        assert!(AckBody::decode(&body).is_err());
-        let mut body = body().encode().unwrap(); body[2] = 0x58; body.insert(3, 16);
-        assert!(AckBody::decode(&body).is_err());
+        let mut indefinite = body().encode().unwrap(); indefinite[0] = 0xbf;
+        assert!(AckBody::decode(&indefinite).is_err());
+        let mut nonminimal = body().encode().unwrap();
+        nonminimal[2] = 0x58; nonminimal.insert(3, 16);
+        assert!(AckBody::decode(&nonminimal).is_err());
     }
     #[test]
     fn every_signed_field_changes_canonical_bytes() {

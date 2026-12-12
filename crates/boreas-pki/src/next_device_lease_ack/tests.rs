@@ -26,8 +26,8 @@ fn real_device_dual_signature_and_self_describing_message_round_trip() {
     let message = body.into_message(envelope.clone());
     let bytes = message.encode().unwrap();
     assert_eq!(boreas_proto::next::address::Message::decode(&bytes).unwrap(), message);
-    assert_eq!(envelope.tbs, body.encode().unwrap());
-    assert_eq!(body.certificate_hash, sha256(&f.certificate));
+    assert_eq!(envelope.tbs, body.wire().encode().unwrap());
+    assert_eq!(body.wire().certificate_hash, sha256(&f.certificate));
     let encoded = envelope.encode().unwrap();
     assert_eq!(wire::Envelope::decode(&encoded).unwrap(), envelope);
     assert_eq!(envelope.ed25519.len(), 64);
@@ -50,7 +50,7 @@ fn rejects_each_signature_substitution_and_wrong_signed_input() {
     assert!(verify(&f, &body, &bad).is_err());
     let mut wrong_domain = input.clone();
     wrong_domain[..wire::DOMAIN.len()].copy_from_slice(&vec![b'X'; wire::DOMAIN.len()]);
-    let bad = wire::Envelope { tbs: body.encode().unwrap(),
+    let bad = wire::Envelope { tbs: body.wire().encode().unwrap(),
         ed25519: sign(&f.device_ed, &wrong_domain),
         mldsa65: sign(&f.device_pq, &wrong_domain) };
     assert!(verify(&f, &body, &bad).is_err());
@@ -65,7 +65,7 @@ fn rejects_every_changed_tbs_field_even_when_the_other_signature_is_valid() {
     let (f, body, envelope) = fixture();
     let mut variants = Vec::new();
     macro_rules! changed { ($field:ident, $value:expr) => {{
-        let mut b = body.clone(); b.$field = $value; variants.push(b);
+        let mut b = body.wire().clone(); b.$field = $value; variants.push(AckBody::from(b));
     }}; }
     changed!(network, [9; 16]); changed!(policy, [9; 32]);
     changed!(subject, [9; 32]); changed!(attachment, [9; 16]);
@@ -79,7 +79,7 @@ fn rejects_every_changed_tbs_field_even_when_the_other_signature_is_valid() {
         let input = expected.signature_input().unwrap();
         // Both signatures are valid for a different expected body, but the
         // envelope still authenticates only its own original TBS.
-        let resigned = wire::Envelope { tbs: body.encode().unwrap(),
+        let resigned = wire::Envelope { tbs: body.wire().encode().unwrap(),
             ed25519: sign(&f.device_ed, &input), mldsa65: sign(&f.device_pq, &input) };
         assert!(verify(&f, &expected, &resigned).is_err());
     }
@@ -112,6 +112,8 @@ fn replayed_ack_cannot_bind_a_different_certificate_or_lease_epoch() {
     other_certificate[crate::next_dynamic_lease::TBS_LEN] ^= 1;
     assert!(AckBody::from_certificate(&other_certificate, &f.core, &f.directory,
         &f.attachment, [0x91; 16], 1501).is_err());
-    let other_body = AckBody { certificate_hash: sha256(&other_certificate), ..body };
+    let mut other_wire = body.wire().clone();
+    other_wire.certificate_hash = sha256(&other_certificate);
+    let other_body = AckBody::from(other_wire);
     assert!(verify(&f, &other_body, &envelope).is_err());
 }
