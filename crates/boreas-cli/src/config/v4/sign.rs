@@ -1,8 +1,10 @@
 //! Offline issuance only. Operators must supply current rollback-protected grants
 //! and allocate event sequence numbers externally. No ledger or ACK changes.
 use super::{load::load, material::Material, source::read_binary};
-use boreas_pki::next_revocation_event::{
-    KEY_BINDING_LEN, KeyBinding, sign_current, verify_key_binding,
+use boreas_pki::{
+    NetworkRootPin, VerifiedNetworkContext,
+    next_revocation_event::{KEY_BINDING_LEN, KeyBinding, sign_current, verify_key_binding},
+    next_revoke_grant::VerifiedEdgeAccessRevokeScope,
 };
 use boreas_proto::next_revocation::{Body, ED_SIGNATURE_LEN, MAX_TBS, PQ_SIGNATURE_LEN, Statement};
 use openssl::pkey::PKey;
@@ -17,36 +19,32 @@ fn event(raw: &[u8]) -> Option<Statement> {
     (matches!(&s.body, Body::Event(_)) && s.encode().ok()? == raw).then_some(s)
 }
 
-fn issue(paths: &[String]) -> Option<String> {
-    let [config, tbs, binding, root_ed, root_pq, ed, pq] = paths else {
-        return None;
-    };
-    let read = |p: &String, n| read_binary(Path::new(p), n).ok();
-    let s = event(&read(tbs, MAX_TBS)?)?;
-    let raw = read(binding, KEY_BINDING_LEN)?;
-    let b = KeyBinding::decode(&raw).ok()?;
-    let ed_sig = read(root_ed, ED_SIGNATURE_LEN)?;
-    let pq_sig = read(root_pq, PQ_SIGNATURE_LEN)?;
-    let material = Material::from_config(&load(Path::new(config)).ok()?.config).ok()?;
-    let ed = read(ed, 16384)?;
-    let pq = read(pq, 16384)?;
+/// Pure issuance core: every decision (canonical event, scope/hop/binding
+/// windows, root-signed key binding, private-key binding, signing) is made here
+/// from explicit inputs, with no filesystem access and no clock read.
+#[allow(clippy::too_many_arguments)]
+fn issue_with(
+    scope: &VerifiedEdgeAccessRevokeScope,
+    hop_window: (u64, u64),
+    root: &NetworkRootPin,
+    policy: &VerifiedNetworkContext,
+    now: u64,
+    tbs: &[u8],
+    binding_raw: &[u8],
+    root_ed_sig: &[u8],
+    root_pq_sig: &[u8],
+    ed_der: &[u8],
+    pq_der: &[u8],
+) -> Option<String> {
+    let s = event(tbs)?;
+    let b = KeyBinding::decode(binding_raw).ok()?;
     let public = |der: &[u8]| {
         PKey::private_key_from_der(der)
             .ok()?
             .public_key_to_der()
             .ok()
     };
-    let now = u64::try_from(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .ok()?
-            .as_micros(),
-    )
-    .ok()?;
-    let provisioned = material.provision(now).ok()?;
-    let core = provisioned.as_core()?;
-    let scope = core.revocation_authority().scope();
-    let (start, end) = core.core_hop().validity();
+    let (start, end) = hop_window;
     if s.net_id != scope.net_id()
         || s.issuer_core != scope.core_id()
         || s.issuer_generation != scope.core_generation()
@@ -60,22 +58,22 @@ fn issue(paths: &[String]) -> Option<String> {
         return None;
     }
     let keys = verify_key_binding(
-        &raw,
-        &ed_sig,
-        &pq_sig,
-        &public(&ed)?,
-        &public(&pq)?,
-        &scope,
-        core.network_root_pin(),
-        &core.policy(),
+        binding_raw,
+        root_ed_sig,
+        root_pq_sig,
+        &public(ed_der)?,
+        &public(pq_der)?,
+        scope,
+        root,
+        policy,
         now,
     )
     .ok()?;
     let signed = sign_current(
         &s,
         &keys,
-        &ed,
-        &pq,
+        ed_der,
+        pq_der,
         now,
         scope.core_generation(),
         scope.authorization_epoch(),
@@ -86,6 +84,42 @@ fn issue(paths: &[String]) -> Option<String> {
         write!(out, "{byte:02x}").ok()?;
     }
     Some(out)
+}
+
+fn issue(paths: &[String]) -> Option<String> {
+    let [config, tbs, binding, root_ed, root_pq, ed, pq] = paths else {
+        return None;
+    };
+    let read = |p: &String, n| read_binary(Path::new(p), n).ok();
+    let tbs = read(tbs, MAX_TBS)?;
+    let binding = read(binding, KEY_BINDING_LEN)?;
+    let root_ed_sig = read(root_ed, ED_SIGNATURE_LEN)?;
+    let root_pq_sig = read(root_pq, PQ_SIGNATURE_LEN)?;
+    let material = Material::from_config(&load(Path::new(config)).ok()?.config).ok()?;
+    let ed = read(ed, 16384)?;
+    let pq = read(pq, 16384)?;
+    let now = u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .as_micros(),
+    )
+    .ok()?;
+    let provisioned = material.provision(now).ok()?;
+    let core = provisioned.as_core()?;
+    issue_with(
+        &core.revocation_authority().scope(),
+        core.core_hop().validity(),
+        core.network_root_pin(),
+        &core.policy(),
+        now,
+        &tbs,
+        &binding,
+        &root_ed_sig,
+        &root_pq_sig,
+        &ed,
+        &pq,
+    )
 }
 
 pub(super) fn run(paths: &[String]) -> (u8, String, String) {
