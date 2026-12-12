@@ -95,11 +95,9 @@ impl BoundedIngress {
             match self.listeners[index].accept() {
                 Ok((stream, peer)) => {
                     self.next = (index + 1) % self.listeners.len();
-                    if let Err(error) = stream.set_nonblocking(false) {
-                        // Do not consume a permit unless the complete accepted
-                        // session can be configured successfully.
-                        return Err(error);
-                    }
+                    // A socket configuration failure occurs before permit
+                    // acquisition, so capacity is not consumed.
+                    stream.set_nonblocking(false)?;
                     self.count.fetch_add(1, Ordering::AcqRel);
                     return Ok(Some(Accepted {
                         listener_index: index,
