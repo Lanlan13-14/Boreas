@@ -624,9 +624,10 @@ fn read_only_mux_views_describe_the_existing_connection_state() {
     assert_eq!(step.consumed(), 10);
     assert_eq!(dispatch.buffered_len(), 10);
 
-    // A complete frame after the partial prefix is malformed: stream zero
-    // cannot be opened. The mux and its wrapper both fail closed.
-    let malformed = open_bytes(0, public_open());
+    // Start from a valid encoded OPEN, then corrupt only its wire stream id.
+    // FrameHeader::new intentionally refuses to construct this invalid frame.
+    let mut malformed = open_bytes(2, public_open());
+    malformed[8..12].copy_from_slice(&0u32.to_be_bytes());
     let error = dispatch.push(&malformed, t(11)).unwrap_err();
     assert!(matches!(error, DispatchError::Driver(_)));
     assert!(dispatch.mux_failed());
