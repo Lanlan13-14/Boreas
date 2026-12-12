@@ -79,23 +79,23 @@ jobs:
           cargo test --locked -p boreas-pki --features openssl-backend \
             next_reconcile_checkpoint -- --test-threads=1 2>&1 | tee checkpoint.log
           cargo test --locked -p boreas-pki --features openssl-backend \
-            next_revoke_grant::formal_tests -- --test-threads=1 2>&1 | tee formal.log
+            next_revoke_grant::tests::formal_tests -- --test-threads=1 2>&1 | tee formal.log
           cargo test --locked -p boreas-tunnel --features openssl-inner-tls \
             next_revocation_owner -- --test-threads=1 2>&1 | tee owner.log
           cargo test --locked -p boreas-tunnel --features openssl-inner-tls \
             next_reconcile_stream -- --test-threads=1 2>&1 | tee stream.log
           cargo test --locked -p boreas-cli --features openssl-inner-tls \
             authority_store -- --test-threads=1 2>&1 | tee store.log
-          grep -Fx 'test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out' authority.log
-          grep -Fx 'test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out' checkpoint.log
-          grep -Fx 'test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out' formal.log
-          grep -Fx 'test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out' owner.log
-          grep -Fx 'test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out' stream.log
-          grep -Fx 'test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out' store.log
+          grep -E '^test result: ok[.] 4 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out(;|$)' authority.log
+          grep -E '^test result: ok[.] 8 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out(;|$)' checkpoint.log
+          grep -E '^test result: ok[.] 13 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out(;|$)' formal.log
+          grep -E '^test result: ok[.] 7 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out(;|$)' owner.log
+          grep -E '^test result: ok[.] 5 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out(;|$)' stream.log
+          grep -E '^test result: ok[.] 4 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out(;|$)' store.log
           for test in \
-            'next_revoke_grant::formal_tests::durable::signed_current_authority_view_rejects_missing_tampered_and_expired_evidence' \
-            'next_revoke_grant::formal_tests::durable::signed_ledger_replay_is_anchored_with_real_local_checkpoint' \
-            'next_revoke_grant::formal_tests::durable::coordinator_requires_real_ack_recovery_before_single_core_readiness'; do
+            'next_revoke_grant::tests::formal_tests::durable::signed_current_authority_view_rejects_missing_tampered_and_expired_evidence' \
+            'next_revoke_grant::tests::formal_tests::durable::signed_ledger_replay_is_anchored_with_real_local_checkpoint' \
+            'next_revoke_grant::tests::formal_tests::durable::coordinator_requires_real_ack_recovery_before_single_core_readiness'; do
             grep -Fx "test $test ... ok" formal.log
           done
           grep -Fx 'test next_revocation_owner::tests::local_ack_rechecks_current_grant_even_when_external_checker_accepts_old_key ... ok' owner.log
