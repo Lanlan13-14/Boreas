@@ -10,7 +10,8 @@ use super::{
     source::Shape,
 };
 
-const USAGE: &str = "boreas config check <path>\n\
+const USAGE: &str = "boreas config sign-revocation <core-config> <event.tbs> <binding> <root-ed.sig> <root-pq.sig> <ed.der> <pq.der> (openssl-inner-tls; hex envelope)\n\
+                     boreas config check <path>\n\
                      boreas config show <path> --redacted\n\
                      boreas config digest <path>\n\
                      boreas config legacy-review <v1-v3-file> [--identity <local.signed>]\n\
@@ -27,6 +28,10 @@ enum Command {
 }
 
 pub(crate) fn run(args: &[String]) -> (u8, String, String) {
+    #[cfg(feature = "openssl-inner-tls")]
+    if let [action, paths @ ..] = args {
+        if action == "sign-revocation" { return super::sign::run(paths); }
+    }
     if args
         .first()
         .is_some_and(|action| matches!(action.as_str(), "legacy-review" | "legacy-candidate" | "legacy-verify"))
