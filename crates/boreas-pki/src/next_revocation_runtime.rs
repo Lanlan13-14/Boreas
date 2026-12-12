@@ -25,6 +25,11 @@ pub struct Runtime {
 }
 
 impl Runtime {
+    /// Borrow the replayed log only while the outer admission gate is held.
+    pub fn log(&self) -> &crate::next_revocation_log::RevocationLog {
+        self.coordinator.log()
+    }
+
     /// Validate that the transport's signed context matches the replayed ledger.
     pub fn matches_context(&mut self, policy: &VerifiedNetworkContext, membership: &VerifiedMembership,
         local: u8, generation: u64, identity_hash: [u8; 32], now: u64) -> bool {
@@ -173,6 +178,11 @@ impl Runtime {
         pq_der: &[u8],
     ) -> io::Result<Vec<u8>> {
         self.coordinator.signed_response_for(request, now, grant, ed_der, pq_der)
+    }
+
+    /// Enumerate committed events requiring re-fence and a durable ACK.
+    pub fn pending_acks(&mut self, now: u64) -> io::Result<Vec<[u8; 32]>> {
+        self.coordinator.pending_acks(now)
     }
 
     /// Re-fence a durable event whose ACK was lost before crash or delivery.

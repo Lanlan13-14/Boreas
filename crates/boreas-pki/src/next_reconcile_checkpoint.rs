@@ -41,8 +41,10 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-const MAGIC: &[u8; 8] = b"BRRC\0\0\0\x01";
-const SIZE: usize = 8 + 8 + 16 + 32 + 32 + 1 + 40 + 16 * 40;
+// Version 2 adds the durable trusted-UTC floor. Version 1 is not silently
+// migrated: adopting it requires an explicitly reviewed, fenced transition.
+const MAGIC: &[u8; 8] = b"BRRC\0\0\0\x02";
+const SIZE: usize = 8 + 8 + 16 + 32 + 32 + 1 + 8 + 40 + 16 * 40;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Mark { seq: u64, digest: [u8; 32] }
@@ -51,7 +53,7 @@ impl Mark { const EMPTY: Self = Self { seq: 0, digest: [0; 32] }; }
 struct Image {
     revision: u64,
     net: [u8; 16], root: [u8; 32], policy: [u8; 32],
-    frozen: bool, membership: Mark, cores: [Mark; 16],
+    frozen: bool, clock_floor: u64, membership: Mark, cores: [Mark; 16],
 }
 
 fn bad() -> io::Error { io::Error::other("unsafe reconciliation checkpoint") }
@@ -109,6 +111,7 @@ fn encode(i: &Image) -> Vec<u8> {
     let mut b = Vec::with_capacity(SIZE); b.extend_from_slice(MAGIC);
     b.extend_from_slice(&i.revision.to_be_bytes()); b.extend_from_slice(&i.net);
     b.extend_from_slice(&i.root); b.extend_from_slice(&i.policy); b.push(u8::from(i.frozen));
+    b.extend_from_slice(&i.clock_floor.to_be_bytes());
     for m in std::iter::once(&i.membership).chain(i.cores.iter()) {
         b.extend_from_slice(&m.seq.to_be_bytes()); b.extend_from_slice(&m.digest);
     } b
@@ -124,6 +127,8 @@ fn decode(b: &[u8]) -> io::Result<Image> {
     let revision = u64::from_be_bytes(take(b, &mut pos)?);
     let net = take(b, &mut pos)?; let root = take(b, &mut pos)?; let policy = take(b, &mut pos)?;
     let frozen = match take::<1>(b, &mut pos)?[0] { 0 => false, 1 => true, _ => return Err(bad()) };
+    let clock_floor = u64::from_be_bytes(take(b, &mut pos)?);
+    if clock_floor == 0 || clock_floor > crate::next_core_trust::MAX_TRUSTED_TIME_US { return Err(bad()); }
     let mut marks = [Mark::EMPTY; 17];
     for m in &mut marks {
         m.seq = u64::from_be_bytes(take(b, &mut pos)?); m.digest = take(b, &mut pos)?;
@@ -131,7 +136,7 @@ fn decode(b: &[u8]) -> io::Result<Image> {
     }
     if revision == 0 || net == [0; 16] || root == [0; 32] || policy == [0; 32] { return Err(bad()); }
     let mut cores = [Mark::EMPTY; 16]; cores.copy_from_slice(&marks[1..]);
-    Ok(Image { revision, net, root, policy, frozen, membership: marks[0], cores })
+    Ok(Image { revision, net, root, policy, frozen, clock_floor, membership: marks[0], cores })
 }
 fn image_head(b: &[u8]) -> io::Result<Head> {
     let i = decode(b)?; Ok(Head { sequence: i.revision, digest: sha256(b) })
@@ -150,7 +155,9 @@ pub struct ReconcileCheckpoint<C: Checkpoint> {
 impl<C: Checkpoint> ReconcileCheckpoint<C> {
     /// Explicit, one-time provisioning. Requires a new empty anchor and paths.
     /// Failure may leave durable remnants; do not retry as a fresh install.
-    pub fn create(path: &Path, owner: u32, policy: &VerifiedNetworkContext, mut anchor: C) -> io::Result<Self> {
+    pub fn create(path: &Path, owner: u32, policy: &VerifiedNetworkContext, mut anchor: C,
+        trusted_now: u64) -> io::Result<Self> {
+        if trusted_now == 0 || trusted_now > crate::next_core_trust::MAX_TRUSTED_TIME_US { return Err(bad()); }
         let path = checked_path(path, owner)?;
         if storage(anchor.current())?.is_some() { return Err(bad()); }
         let lock_path = side(&path, ".lock"); let staging = side(&path, ".staging");
@@ -158,7 +165,8 @@ impl<C: Checkpoint> ReconcileCheckpoint<C> {
         let lock = options(true).open(&lock_path)?; check_file(&lock_path, &lock, owner)?;
         lock.try_lock().map_err(|_| bad())?; lock.sync_all()?; sync_parent(&path)?;
         let image = Image { revision: 1, net: policy.net_id(), root: policy.root_key_fingerprint(),
-            policy: policy.policy_digest(), frozen: false, membership: Mark::EMPTY, cores: [Mark::EMPTY; 16] };
+            policy: policy.policy_digest(), frozen: false, clock_floor: trusted_now,
+            membership: Mark::EMPTY, cores: [Mark::EMPTY; 16] };
         let bytes = encode(&image); let head = image_head(&bytes)?;
         stage(&staging, owner, &bytes)?; sync_parent(&path)?;
         storage(anchor.compare_advance(None, head))?;
@@ -244,6 +252,7 @@ impl<C: Checkpoint> ReconcileCheckpoint<C> {
     ) -> io::Result<()> {
         self.validate()?;
         if self.image.frozen || !bound(&self.image, policy)
+            || now < self.image.clock_floor || now > crate::next_core_trust::MAX_TRUSTED_TIME_US
             || membership.check_current(policy, now).is_err() { return Err(bad()); }
         let body = membership.body();
         if grants.len() != body.members.len() { return Err(bad()); }
@@ -278,7 +287,7 @@ impl<C: Checkpoint> ReconcileCheckpoint<C> {
             self.commit(next)?; return Err(bad());
         }
         if stale { return Err(bad()); }
-        let mut next = self.image.clone(); next.membership = member;
+        let mut next = self.image.clone(); next.membership = member; next.clock_floor = now;
         for (old, new) in next.cores.iter_mut().zip(offered) {
             if let Some(new) = new { *old = new; }
         }
@@ -296,7 +305,7 @@ impl<C: Checkpoint> ReconcileCheckpoint<C> {
 
 // Domain-separated digest of every trust-bearing field retained by the opaque
 // root-verification token. Length prefixes prevent ambiguous concatenation.
-fn grant_digest(g: &VerifiedIssuerAuthorization) -> [u8; 32] {
+pub(crate) fn grant_digest(g: &VerifiedIssuerAuthorization) -> [u8; 32] {
     let r = g.issuer_record();
     let mut b = b"BOREAS-RECONCILE-CHECKPOINT-CORE-GRANT\0\x01".to_vec();
     b.extend_from_slice(&g.net_id()); b.extend_from_slice(&g.root_fingerprint());

@@ -48,6 +48,10 @@ pub mod next_address_store;
 /// Signed lease persistence and distribution over the existing allocator snapshot.
 #[cfg(all(feature = "openssl-backend", target_os = "linux"))]
 pub mod next_address_persist;
+/// Root-signed current Core grant and revoker set, pinned by an independent
+/// checkpoint. This is a component, not a latest-view distribution service.
+#[cfg(all(feature = "openssl-backend", target_os = "linux"))]
+pub mod next_current_authority;
 /// Durable anti-rollback checkpoint for verified reconciliation membership.
 #[cfg(all(feature = "openssl-backend", target_os = "linux"))]
 pub mod next_reconcile_checkpoint;

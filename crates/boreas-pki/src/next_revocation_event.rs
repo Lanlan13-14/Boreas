@@ -97,6 +97,37 @@ pub struct VerifiedRevokerKeys {
     policy_window: (u64, u64),
 }
 
+impl VerifiedRevokerKeys {
+    /// Exact replay namespace and root-bound statement digest. These methods
+    /// expose no authority beyond this token and do not prove current status.
+    pub fn namespace(&self) -> boreas_proto::next_reconcile::Namespace {
+        boreas_proto::next_reconcile::Namespace {
+            net: self.scope.net_id(),
+            core: self.scope.core_id(),
+            key: self.binding.key_id,
+            generation: self.scope.core_generation(),
+            epoch: self.scope.authorization_epoch(),
+        }
+    }
+    pub fn authority_digest(&self) -> [u8; 32] {
+        let mut input = b"BOREAS-REVOCATION-AUTHORITY-KEYS\0\x01".to_vec();
+        input.extend_from_slice(&self.scope.grant_digest());
+        input.extend_from_slice(&self.binding.encode().expect("verified key binding"));
+        input.extend_from_slice(&self.scope.root_fingerprint());
+        input.extend_from_slice(&self.scope.network_policy_digest());
+        sha256(&input)
+    }
+    pub fn validity(&self) -> (u64, u64) {
+        (self.binding.not_before, self.binding.expires)
+    }
+    pub fn policy_digest(&self) -> [u8; 32] {
+        self.scope.network_policy_digest()
+    }
+    pub fn root_fingerprint(&self) -> [u8; 32] {
+        self.scope.root_fingerprint()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn verify_key_binding(
     raw: &[u8],

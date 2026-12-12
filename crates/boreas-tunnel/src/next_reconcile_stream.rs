@@ -58,6 +58,10 @@ const MAX_PULLS: usize = 1024;
 const MAX_ROUND: Duration = Duration::from_secs(30);
 
 fn bad() -> io::Error { io::Error::other("reconciliation channel refused") }
+fn round_completed(complete: bool, failed: bool, output_empty: bool, stream_drained: bool) -> bool {
+    complete && !failed && output_empty && stream_drained
+}
+
 fn valid_at(window: (u64, u64), now: u64) -> bool {
     window.0 <= now && now < window.1
 }
@@ -72,6 +76,13 @@ fn cap(kind: u8) -> Option<usize> {
 /// the admission gate is held. `verify_current` still verifies the envelope.
 pub trait CurrentRevoker {
     fn current(&self, namespace: Namespace, utc: u64) -> io::Result<(VerifiedRevokerKeys, u64, u64)>;
+}
+
+impl<C: boreas_pki::next_address_store::Checkpoint> CurrentRevoker
+    for boreas_pki::next_current_authority::AuthorityView<C> {
+    fn current(&self, namespace: Namespace, utc: u64) -> io::Result<(VerifiedRevokerKeys, u64, u64)> {
+        self.revoker(namespace, utc)
+    }
 }
 
 /// Local operational signing keys; public keys are checked against the current
@@ -130,7 +141,7 @@ fn pull_decode(b: &[u8]) -> io::Result<(Namespace, u64)> {
 /// Independently check the directory peer and its exact *current* operational
 /// grant, including the root pin and signature on the endpoints. The membership
 /// and grant provider must themselves be latest, rollback-resistant state.
-fn check_peer(peer: &CorePeer<'_>, membership: &VerifiedMembership, policy: &VerifiedNetworkContext,
+pub(crate) fn check_peer(peer: &CorePeer<'_>, membership: &VerifiedMembership, policy: &VerifiedNetworkContext,
     grants: &impl CurrentPeerGrant, utc: u64, mono: Instant) -> io::Result<()> {
     if peer.policy() != policy { return Err(bad()); }
     peer.check_current(utc, mono).map_err(|_| bad())?;
@@ -163,7 +174,7 @@ pub struct ReconcileSession {
     epoch: Instant, mono_base: MonoTime, last_mono: Instant, last_utc: u64, deadline: Instant, phase: Phase, id: Option<StreamId>,
     framer: Framer, output: Option<(Vec<u8>, usize)>,
     pending: Option<(Namespace, u64)>, offered: Vec<(Namespace,u64)>, pulls: usize,
-    initiator: bool, failed: bool,
+    initiator: bool, failed: bool, imports: u64,
 }
 impl ReconcileSession {
     /// Consume the actual verified HELLO, never an independently supplied pipe.
@@ -223,8 +234,43 @@ impl ReconcileSession {
             peer_identity: peer.identity().object_id(), local_identity: local.identity().object_id(),
             epoch: mono, mono_base, last_mono: mono, last_utc: utc, deadline: mono.checked_add(MAX_ROUND).ok_or_else(bad)?, phase, id,
             framer: Framer::new(), output: None, pending: None, offered: Vec::new(), pulls: 0,
-            initiator, failed: false })
+            initiator, failed: false, imports: 0 })
     }
+    /// Latest instant at which this point-in-time round may be used.
+    pub fn deadline(&self) -> Instant { self.deadline }
+    /// A signed summary alone is not a completed round: the local DONE must
+    /// have left the bridge, and the opposite direction must have received its
+    /// DONE. The owner checks both directions while holding its gate.
+    pub(crate) fn completed(&self) -> bool {
+        round_completed(self.phase == Phase::Complete, self.failed, self.output.is_none(),
+            self.id.is_some_and(|id| !self.bridge.pending_output(id)))
+    }
+    /// Owner-local change detector; not a readiness or authorization proof.
+    pub(crate) fn import_count(&self) -> u64 { self.imports }
+    fn ensure_live(&mut self, now: MonoTime) -> io::Result<()> {
+        if now >= self.bridge.guard_mut().expires_at()
+            || !matches!(self.bridge.guard_mut().status(), crate::next_admission::AdmissionStatus::Live)
+        {
+            return Err(bad());
+        }
+        Ok(())
+    }
+
+    /// Recheck the actual transport-bound grants and monotonic deadline at the
+    /// authorization boundary, not merely on a possibly stale poll result.
+    pub(crate) fn recheck(&mut self, membership: &VerifiedMembership, local: &CorePeer<'_>,
+        peer: &CorePeer<'_>, grants: &impl CurrentPeerGrant, utc: u64, mono: Instant) -> io::Result<()> {
+        if self.failed || mono < self.last_mono || utc < self.last_utc || mono >= self.deadline {
+            return Err(bad());
+        }
+        self.last_mono = mono;
+        self.last_utc = utc;
+        let now = self.elapsed(mono)?;
+        self.ensure_live(now)?;
+        self.authorize(membership, local, peer, grants, utc, mono)
+    }
+
+
     fn queue(&mut self, kind: u8, body: &[u8]) -> io::Result<()> {
         if self.output.is_some() { return Err(bad()); }
         self.output = Some((packet(kind, body)?, 0)); Ok(())
@@ -278,7 +324,8 @@ impl ReconcileSession {
         utc: u64, mono: Instant, fence: &mut F, signer: &mut A, check_ack: &mut C) -> io::Result<bool> {
         if mono < self.last_mono || utc < self.last_utc { return Err(bad()); }
         self.last_mono = mono; self.last_utc = utc;
-        // A signed summary is point-in-time evidence, even after DONE.
+        // A signed summary is a point-in-time observation, not a perpetual
+        // freshness proof. Even a completed round expires and must be replaced.
         if mono >= self.deadline { return Err(bad()); }
         match self.runtime.try_lock() {
             Ok(mut runtime_guard) => {
@@ -384,6 +431,7 @@ impl ReconcileSession {
                     || candidate.seq.raw() != seq { return Err(bad()); }
                 let outcome = { self.runtime.lock().map_err(|_| bad())?.import(self.peer, &event, utc, fence, signer, check_ack)? };
                 if !matches!(outcome, Receive::Ack(_)) { return Err(bad()); }
+                self.imports = self.imports.checked_add(1).ok_or_else(bad)?;
             }
             (Phase::Serving, DONE) if self.pulls > 0 && body == [1] => { self.phase = Phase::Complete; }
             _ => return Err(bad()),

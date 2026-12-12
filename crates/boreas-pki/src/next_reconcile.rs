@@ -145,6 +145,11 @@ impl Coordinator {
             clock_floor: now,
         })
     }
+    /// Borrow the exact replayed log only while the caller holds the outer
+    /// serialization gate. This read-only view is not an admission decision.
+    pub fn log(&self) -> &RevocationLog {
+        &self.log
+    }
     pub fn state(&self) -> State {
         if self.frozen {
             State::Frozen
@@ -177,6 +182,11 @@ impl Coordinator {
     /// OpenSSL, never selected by the remote or reused from persisted responses.
     pub fn begin(&mut self, peer: u8, now: u64) -> io::Result<Vec<u8>> {
         self.live(now)?;
+        // One in-flight challenge per peer. Replacing a round would let an old
+        // transport invalidate or complete a newer transport's challenge.
+        if self.rounds.contains_key(&peer) {
+            return Err(bad());
+        }
         let member = self
             .membership
             .body()
@@ -223,6 +233,9 @@ impl Coordinator {
         mono: Instant,
     ) -> io::Result<()> {
         self.live(utc)?;
+        if peer.policy() != &self.policy {
+            return Err(bad());
+        }
         peer.check_current(utc, mono).map_err(|_| bad())?;
         let id = peer.core_id();
         let grant = grants.current(id, utc)?;
@@ -404,7 +417,13 @@ impl Coordinator {
                 self.freeze();
                 Ok(Receive::Conflict)
             }
-            Ok(v) => Ok(v),
+            Ok(v) => {
+                // An import invalidates every other peer's point-in-time
+                // summary. Keep only the bounded pull round that authorized
+                // this exact next event.
+                self.rounds.retain(|id, _| *id == peer);
+                Ok(v)
+            }
             Err(e) => {
                 self.freeze();
                 Err(e)
@@ -426,6 +445,19 @@ impl Coordinator {
             return Err(bad());
         }
         let members = &self.membership.body().members;
+        // Single-Core operation must not bypass the local Core's independent
+        // current, non-revoked operational authorization.
+        let local = grants.current(self.local, utc)?;
+        let record = local.issuer_record();
+        if local.net_id() != self.policy.net_id()
+            || local.root_fingerprint() != self.policy.root_key_fingerprint()
+            || record.authority != (Authority::CoreOperationalKey { core_id: self.local })
+            || record.scope != crate::management::IssuerScope::default()
+            || utc < local.validity().0
+            || utc >= local.validity().1
+        {
+            return Err(bad());
+        }
         if members.len() == 1 {
             if !peers.is_empty() {
                 return Err(bad());
@@ -437,6 +469,9 @@ impl Coordinator {
         }
         let mut seen = BTreeMap::new();
         for peer in peers {
+            if peer.policy() != &self.policy {
+                return Err(bad());
+            }
             peer.check_current(utc, mono).map_err(|_| bad())?;
             let id = peer.core_id();
             let m = members
@@ -506,6 +541,12 @@ impl Coordinator {
                 Err(error)
             }
         }
+    }
+    /// List durable commits that still require re-fencing and a persisted ACK.
+    /// The caller holds the same serialization gate as admission and mutation.
+    pub fn pending_acks(&mut self, now: u64) -> io::Result<Vec<[u8; 32]>> {
+        self.live(now)?;
+        self.log.pending_acks()
     }
     /// Re-fence and persist a missing ACK after a crash. ACKs do not change
     /// namespace checkpoints; any failure still freezes the gate.
