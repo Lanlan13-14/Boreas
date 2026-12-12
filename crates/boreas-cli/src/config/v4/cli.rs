@@ -29,8 +29,10 @@ enum Command {
 
 pub(crate) fn run(args: &[String]) -> (u8, String, String) {
     #[cfg(feature = "openssl-inner-tls")]
-    if let [action, paths @ ..] = args {
-        if action == "sign-revocation" { return super::sign::run(paths); }
+    if let [action, paths @ ..] = args
+        && action == "sign-revocation"
+    {
+        return super::sign::run(paths);
     }
     if args
         .first()

@@ -26,6 +26,9 @@ jobs:
     env:
       CARGO_INCREMENTAL: '0'
       OPENSSL_VERSION: 4.1.1
+      OPENSSL_VERSION_TRIPLE: 4.1.1
+      OPENSSL_PRERELEASE: ''
+      OPENSSL_SHA256: cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62
       OPENSSL_PREFIX: ${{ github.workspace }}/.next-business-openssl
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -71,11 +74,11 @@ jobs:
           OPENSSL_STATIC: '1'
         run: |
           set -euo pipefail
-          cargo test --locked -p boreas-tunnel --features openssl-inner-tls \
+          cargo test --locked --lib -p boreas-tunnel --features openssl-inner-tls \
             next_business_ -- --test-threads=4 --show-output 2>&1 | tee next-business.log
-          cargo test --locked -p boreas-tunnel --features openssl-inner-tls \
+          cargo test --locked --lib -p boreas-tunnel --features openssl-inner-tls \
             next_authority_gate:: -- --test-threads=4 --show-output 2>&1 | tee -a next-business.log
-          cargo test --locked -p boreas-tunnel --features openssl-inner-tls \
+          cargo test --locked --lib -p boreas-tunnel --features openssl-inner-tls \
             next_bounded_ingress:: -- --test-threads=4 --show-output 2>&1 | tee -a next-business.log
           for test in \
             'next_business_authority::signed_tests::real_dual_signed_evidence_allows_only_exact_acl_and_atomic_action' \
@@ -94,7 +97,7 @@ jobs:
               match = re.fullmatch(r'test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored;.*', line)
               if match:
                   totals.append(tuple(map(int, match.groups())))
-          if len(totals) != 3 or any(failed or ignored for _, failed, ignored in totals):
+          if totals != [(18, 0, 0), (4, 0, 0), (2, 0, 0)]:
               raise SystemExit(f'unexpected test totals: {totals}')
           print(f'next_business={totals[0][0]}, authority_gate={totals[1][0]}, bounded_ingress={totals[2][0]}, failed=0, ignored=0')
           PY
