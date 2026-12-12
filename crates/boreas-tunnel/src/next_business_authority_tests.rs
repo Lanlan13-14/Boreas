@@ -1,8 +1,8 @@
 //! Real dual-signed static-address evidence through the production ACL adapter.
 //!
-//! All objects below are produced by their real verifiers. Test-only channel
-//! bindings and freshly signed fixtures do not appear in production code and do
-//! not establish production revocation freshness or reconciliation.
+//! All objects below are produced by their real verifiers and the channel
+//! binding comes from a real named-TLS session. Freshly signed test fixtures do
+//! not appear in production code or establish production revocation freshness.
 
 use super::*;
 use crate::next_authority_gate::AuthorityGate;
@@ -27,7 +27,7 @@ use std::{
 struct EndpointEvidence {
     access: VerifiedInitialAccess,
     attachment: VerifiedAttachmentGrant,
-    assignment: VerifiedStaticAssignment,
+    permit: VerifiedStaticUsePermit,
 }
 struct Evidence {
     local: EndpointEvidence,
@@ -156,11 +156,17 @@ fn endpoint(
 
 fn fixture() -> (AuthorityGate<Evidence>, PeerIdentity, PeerIdentity, Vec<u8>) {
     let material = material();
+    let access = material.verified_initial_access();
+    let (edge_inner, core_inner) =
+        crate::next_inner_named::real_tls_tests::pair(&material.edge_client(), &material.core_acceptor());
+    let edge_binding = ChannelBinding::from_exporter(edge_inner.unwrap().channel_binding());
+    let core_binding = ChannelBinding::from_exporter(core_inner.unwrap().channel_binding());
+    assert_eq!(edge_binding, core_binding);
     let (_, _, policy) = material.e2e_keys();
     let local_id = PeerIdentity::policy_bound(
-        material.initial_access.net_id(),
-        material.initial_access.device_id(),
-        material.initial_access.identity_generation(),
+        access.net_id(),
+        access.device_id(),
+        access.identity_generation(),
         NodeRole::Edge,
         policy,
     )
@@ -189,17 +195,17 @@ fn fixture() -> (AuthorityGate<Evidence>, PeerIdentity, PeerIdentity, Vec<u8>) {
         &dir.join("revocations"),
         owner,
         net,
-        material.initial_access.target_core_id(),
-        material.initial_access.target_core_generation(),
+        access.target_core_id(),
+        access.target_core_generation(),
         b"real-static-packet-authority-test",
     )
     .unwrap();
     let mut ownership = StaticPermitLedger::new(net).unwrap();
     let local = endpoint(
         &material,
-        material.verified_initial_access(),
+        access,
         material.verified_static_assignment(),
-        ChannelBinding::for_test([0x41; 32]),
+        edge_binding,
         0x31,
         &mut ownership,
         &revocation_log,
@@ -208,7 +214,7 @@ fn fixture() -> (AuthorityGate<Evidence>, PeerIdentity, PeerIdentity, Vec<u8>) {
         &material,
         peer_access,
         peer_assignment,
-        ChannelBinding::for_test([0x42; 32]),
+        core_binding,
         0x41,
         &mut ownership,
         &revocation_log,
