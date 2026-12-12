@@ -304,7 +304,25 @@ impl<C: Checkpoint> DurableStore for FileStore<C> {
                     .rows
                     .iter()
                     .zip(&previous.rows)
-                    .any(|(new, old)| new.observed < old.observed || new.highest < old.highest)
+                    .any(|(new, old)| {
+                        if new.observed < old.observed || new.highest < old.highest {
+                            return true;
+                        }
+                        match (new.live, old.live) {
+                            // An accepted signed ACK label is immutable for its
+                            // exact binding. Quarantine/recovery may erase the
+                            // old label only while changing the live phase to
+                            // Quarantined, never while restoring Committed/Active.
+                            (Some(new), Some(old))
+                                if new.binding == old.binding
+                                    && !matches!(new.phase, LeasePhase::Quarantined { .. }) =>
+                            {
+                                matches!(old.ack, AckRecord::Confirmed(_))
+                                    && new.ack != old.ack
+                            }
+                            _ => false,
+                        }
+                    })
             {
                 return Err(StoreError);
             }
@@ -675,6 +693,8 @@ fn decode(bytes: &[u8]) -> Result<Snapshot, StoreError> {
     Ok(image)
 }
 
+#[cfg(test)]
+mod recovery_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

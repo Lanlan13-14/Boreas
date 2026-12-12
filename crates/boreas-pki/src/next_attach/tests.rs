@@ -1461,7 +1461,7 @@ fn address_dispatch_real_signatures_fence_and_durable_replay() {
     assert_eq!(active, dispatch_verified(&mut alloc, &access, &attachment, &directory,
         &signer, &device.identity, ack, span(20), LeaseTime::from_micros(NOW + 2)).unwrap());
     assert!(alloc.routable(&access, &attachment, crate::next_lease::LeaseBinding::new(
-        LeaseId::from_bytes(lease), crate::next_lease::SessionId::from_bytes(session),
+        crate::next_lease::LeaseId::from_bytes(lease), crate::next_lease::SessionId::from_bytes(session),
         crate::next_lease::LeaseAddress::new(std::net::Ipv4Addr::from(address)).unwrap(),
         CoreId::new(CORE).unwrap(), crate::next_lease::AllocatorEpoch::new(1).unwrap(),
         crate::next_lease::LeaseEpoch::new(epoch).unwrap()),
