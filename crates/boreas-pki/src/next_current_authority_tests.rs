@@ -54,6 +54,8 @@ fn checkpoint_requires_provisioning_and_rejects_rollback_equivocation() {
     assert!(pin_manifest(&mut cp, Head { sequence: 1, digest: [4;32] }, false).is_err());
     assert!(pin_manifest(&mut cp, b, false).is_err());
     assert_eq!(cp.head, Some(a));
-    assert!(pin_manifest(&mut cp, a, false).is_err());
+    // Rejected candidates did not alter the anchor; the exact pinned image is
+    // still safe to reopen. A checkpoint I/O error below remains terminal.
+    pin_manifest(&mut cp, a, false).unwrap();
     cp.fail = true; assert!(pin_manifest(&mut cp, b, false).is_err());
 }
