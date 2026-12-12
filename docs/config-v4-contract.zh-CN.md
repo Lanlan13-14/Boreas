@@ -740,7 +740,7 @@ v4 不复用旧版运行状态，不允许连接旧节点、线协议降级或�
 
 | 依赖 | 状态 | 用途 |
 |---|---|---|
-| `serde`（derive，`=1.0.229`） | 已有 | v4 反序列化 + `deny_unknown_fields` |
+| `serde`（derive，SemVer `1`，精确版本由锁文件固定） | 已有 | v4 反序列化 + `deny_unknown_fields`；不得锁在已撤回版本 |
 | `toml`（`=1.2.1`） | 已有 | 解析、`Value`/表树；错误不打印（§8） |
 | `boreas-tunnel::next_endpoint` | 同仓库新模块 | 定位符语法（无 feature 门） |
 | `libc`（`=0.2.191`，`cfg(unix)`） | 已有 | `openat`/`fstat`/`O_NOFOLLOW`/祖先下钻 |
