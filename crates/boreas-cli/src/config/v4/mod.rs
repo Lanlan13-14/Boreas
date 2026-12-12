@@ -1,5 +1,6 @@
-//! Read-only v4 configuration tools. No credentials are verified and no
-//! runtime is started by this module.
+//! Offline configuration and issuance tools.
+#[cfg(feature = "openssl-inner-tls")]
+mod sign;
 
 mod canonical;
 mod cli;
