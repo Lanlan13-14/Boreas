@@ -1537,7 +1537,7 @@ mod current_lease_regressions {
     use crate::next_address_store::{FileStore, LocalCheckpoint};
     use crate::next_dynamic_lease::LeaseSigner;
     use crate::next_lease::{
-        AckCorrelation, CoreId, LeaseAck, LeaseBinding, LeaseDuration, LeaseId,
+        CoreId, LeaseBinding, LeaseDuration, LeaseId,
         LeaseTime, RequestNonce,
     };
     use crate::next_revocation_log::RevocationLog;
@@ -1581,7 +1581,7 @@ mod current_lease_regressions {
         test: impl FnOnce(
             &mut TestAllocator<'_>, &VerifiedInitialAccess, &VerifiedAttachmentGrant,
             &VerifiedDirectory, &LeaseSigner, LeaseBinding, &RefCell<Gate>, &Path,
-            &Path, &VerifiedCoreOperational,
+            &Path, &Fixture,
         ),
     ) {
         let f = fixture();
@@ -1645,15 +1645,32 @@ mod current_lease_regressions {
                 binding, LeaseTime::from_micros(NOW)).unwrap();
         }
         test(&mut allocator, &access, &attachment, &directory, &signer, binding,
-            &gate, &path, &cp_path, &f.core);
+            &gate, &path, &cp_path, &f);
         drop(allocator);
         drop(revlog);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    fn activate(a: &mut TestAllocator<'_>, access: &VerifiedInitialAccess,
+        attachment: &VerifiedAttachmentGrant, directory: &VerifiedDirectory,
+        signer: &LeaseSigner, binding: LeaseBinding, f: &Fixture) {
+        let now = NOW + 1;
+        let current = current_lease(a, access, attachment, directory, signer, binding,
+            LeaseTime::from_micros(now)).unwrap();
+        let device = device_identity(f);
+        let body = crate::next_device_lease_ack::AckBody::from_certificate(
+            &current.certificate.encode().unwrap(), &f.core, directory, attachment, [9; 16], now).unwrap();
+        let envelope = crate::next_device_lease_ack::sign_for_identity(&body, &device.identity,
+            attachment, &device.ed.private_key_to_der().unwrap(),
+            &device.pq.private_key_to_der().unwrap(), now).unwrap();
+        crate::next_address_dispatch::dispatch_verified(a, access, attachment, directory,
+            signer, &device.identity, body.into_message(envelope),
+            LeaseDuration::from_micros(20).unwrap(), LeaseTime::from_micros(now)).unwrap();
+    }
+
     #[test]
     fn current_lease_returns_exact_persisted_signed_certificate() {
-        with_fixture(true, |a, access, attachment, directory, signer, binding, _, path, _, core| {
+        with_fixture(true, |a, access, attachment, directory, signer, binding, _, path, _, f| {
             let before = std::fs::read(path).unwrap();
             let current = current_lease(a, access, attachment, directory, signer, binding,
                 LeaseTime::from_micros(NOW)).unwrap();
@@ -1661,7 +1678,7 @@ mod current_lease_regressions {
             assert_eq!(current.binding, binding);
             assert!(before.windows(encoded.len()).any(|window| window == encoded));
             assert_eq!(std::fs::read(path).unwrap(), before);
-            crate::next_dynamic_lease::verify(&current.certificate, core, directory, attachment,
+            crate::next_dynamic_lease::verify(&current.certificate, &f.core, directory, attachment,
                 binding, NOW, NOW + 100, NOW).unwrap();
             let again = current_lease(a, access, attachment, directory, signer, binding,
                 LeaseTime::from_micros(NOW)).unwrap();
@@ -1682,15 +1699,8 @@ mod current_lease_regressions {
 
     #[test]
     fn current_lease_denies_expired_assignment_certificate_after_ack() {
-        with_fixture(true, |a, access, attachment, directory, signer, binding, _, _, _, _| {
-            let ack = LeaseAck::new(binding.lease_id(), binding.lease_epoch(), binding.session_id(),
-                binding.address(), AckCorrelation::from_bytes([9; 16]));
-            a.authority_mut().bind_request(Message::Ack {
-                lease: *binding.lease_id().as_bytes(), epoch: binding.lease_epoch().value(),
-                session: *binding.session_id().as_bytes(), address: binding.address().address().octets(),
-                correlation: [9; 16],
-            });
-            a.acknowledge_for_test(access, attachment, binding, ack, LeaseTime::from_micros(NOW + 1)).unwrap();
+        with_fixture(true, |a, access, attachment, directory, signer, binding, _, _, _, f| {
+            activate(a, access, attachment, directory, signer, binding, f);
             a.authority_mut().bind_request(Message::Allocate { nonce: [7; 16] });
             // The ACK makes the row active beyond the original signed window;
             // it must not extend the certificate's signed expiry.
@@ -1710,15 +1720,8 @@ mod current_lease_regressions {
 
     #[test]
     fn live_route_denies_revoked_or_missing_current_authority() {
-        with_fixture(true, |a, access, attachment, _directory, _signer, binding, gate, _, _, _| {
-            let ack = LeaseAck::new(binding.lease_id(), binding.lease_epoch(), binding.session_id(),
-                binding.address(), AckCorrelation::from_bytes([9; 16]));
-            a.authority_mut().bind_request(Message::Ack {
-                lease: *binding.lease_id().as_bytes(), epoch: binding.lease_epoch().value(),
-                session: *binding.session_id().as_bytes(), address: binding.address().address().octets(),
-                correlation: [9; 16],
-            });
-            a.acknowledge_for_test(access, attachment, binding, ack, LeaseTime::from_micros(NOW + 1)).unwrap();
+        with_fixture(true, |a, access, attachment, directory, signer, binding, gate, _, _, f| {
+            activate(a, access, attachment, directory, signer, binding, f);
             a.authority_mut().clear_request();
             assert!(a.routable(access, attachment, binding, LeaseTime::from_micros(NOW + 2)).unwrap());
             gate.borrow_mut().allowed = false;
