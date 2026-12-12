@@ -5,6 +5,7 @@
 //! not appear in production code or establish production revocation freshness.
 
 use super::*;
+use crate::next_business_authority::tests::ip_packet;
 use crate::next_authority_gate::AuthorityGate;
 use crate::next_inner_named::real_tls_tests::{NOW_US, material};
 use boreas_pki::{
@@ -66,7 +67,6 @@ fn endpoint(
     binding: ChannelBinding,
     marker: u8,
     ownership: &mut StaticPermitLedger,
-    revocation_log: &RevocationLog,
 ) -> EndpointEvidence {
     let core = material.verified_core_operational();
     let client_nonce = [marker; 32];
@@ -103,7 +103,6 @@ fn endpoint(
             server_nonce,
         },
         previous_attach_epoch: None,
-        revocation_log,
         now_us: NOW_US,
     })
     .unwrap();
@@ -208,7 +207,6 @@ fn fixture() -> (AuthorityGate<Evidence>, PeerIdentity, PeerIdentity, Vec<u8>) {
         edge_binding,
         0x31,
         &mut ownership,
-        &revocation_log,
     );
     let peer = endpoint(
         &material,
@@ -217,7 +215,6 @@ fn fixture() -> (AuthorityGate<Evidence>, PeerIdentity, PeerIdentity, Vec<u8>) {
         core_binding,
         0x41,
         &mut ownership,
-        &revocation_log,
     );
     let local_ip = Ipv4Addr::from(local.permit.address());
     let peer_ip = Ipv4Addr::from(peer.permit.address());
