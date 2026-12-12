@@ -332,11 +332,15 @@ impl SessionDispatch {
     }
 
     /// These describe the existing mux; they do not construct a new ledger.
+    #[cfg(feature = "openssl-inner-tls")]
     pub(crate) fn role(&self) -> Role { self.mux.role() }
+    #[cfg(feature = "openssl-inner-tls")]
     pub(crate) fn max_concurrent(&self) -> u8 { self.mux.max_concurrent() }
+    #[cfg(feature = "openssl-inner-tls")]
     pub(crate) fn buffered_len(&self) -> usize { self.mux.buffered_len() }
+    #[cfg(feature = "openssl-inner-tls")]
     pub(crate) fn mux_failed(&self) -> bool { self.mux.is_failed() }
-    #[cfg(test)]
+    #[cfg(all(test, feature = "openssl-inner-tls"))]
     pub(crate) fn next_local_id(&self) -> Option<StreamId> { self.mux.next_local_id() }
 
     /// Identifier waiting for a decision. Always `None` after a complete

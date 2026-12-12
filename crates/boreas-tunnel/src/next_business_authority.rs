@@ -402,7 +402,7 @@ fn packet_rule(packet: &[u8]) -> Option<AclRule> {
 mod tests {
     use super::*;
 
-    fn ip_packet(protocol: u8, payload: &[u8], fragment: u16, options: &[u8]) -> Vec<u8> {
+    pub(super) fn ip_packet(protocol: u8, payload: &[u8], fragment: u16, options: &[u8]) -> Vec<u8> {
         assert!(options.len().is_multiple_of(4));
         let header = 20 + options.len();
         let mut p = vec![0u8; header + payload.len()];
