@@ -155,6 +155,7 @@ fn startup_clock_must_never_recede_below_its_trusted_floor() {
 
 #[test]
 fn runtime_must_not_claim_success_without_data_plane() {
+    use super::super::revocation_fence::{Action, RevocationFence};
     assert!(RevocationFence::unavailable()
         .check(Action::Startup)
         .is_err());
