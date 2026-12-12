@@ -30,11 +30,17 @@ impl Endpoint {
             transport: EndpointTransport::Direct }
     }
 
-    pub fn cdn_wss(target: ClientTarget) -> Result<Self, TunnelError> {
+    pub fn cdn_wss(mut target: ClientTarget) -> Result<Self, TunnelError> {
         if target.tls_server_name.is_empty() || target.ws_host.is_empty() {
             return Err(TunnelError::Unsupported("CDN WSS requires an explicit TLS name and Host"));
         }
         crate::ws::validate_path(&target.path)?;
+        // One canonical Host for every comparison: the default wss port is omitted.
+        target.ws_host = crate::ws_endpoint::canonical_authority(
+            &target.ws_host,
+            crate::ws_endpoint::WsScheme::Wss,
+        )
+        .map_err(|_| TunnelError::Unsupported("CDN WSS Host is invalid"))?;
         Ok(Self { target, transport: EndpointTransport::CdnWss })
     }
 

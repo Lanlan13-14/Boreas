@@ -142,8 +142,10 @@ pub const fn runtime_capabilities() -> RuntimeCapabilities {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ClientTarget {
     pub address: SocketAddr,
-    /// `Host` header / outer WebSocket authority. May include a `:port`, which
-    /// is correct for HTTP but must **not** be used as the TLS server name.
+    /// `Host` header / outer WebSocket authority. `Endpoint::cdn_wss` rewrites
+    /// it to the RFC 6455 canonical form: the port is omitted when it is the
+    /// wss default (443). A non-default port is kept. It must **not** be used
+    /// as the TLS server name.
     pub ws_host: String,
     /// Pure DNS host used for outer TLS SNI and certificate verification (no
     /// port, no brackets around a bare host name).

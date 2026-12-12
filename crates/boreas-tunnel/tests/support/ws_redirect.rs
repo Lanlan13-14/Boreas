@@ -197,7 +197,7 @@ fn cross_origin_redirect_reconnects_and_updates_sni_certificate_host_port_and_pa
             let mut tls = tls1.accept(tcp).unwrap();
             let request = head(&mut tls);
             assert!(request.starts_with("GET /explicit/path?old=1 HTTP/1.1\r\n"));
-            assert!(request.contains("\r\nHost: front.test:443\r\n"));
+            assert!(request.contains("\r\nHost: front.test\r\n"));
             write!(tls, "HTTP/1.1 {status} Redirect\r\nLocation: https://localhost:{}/next?q=2\r\nContent-Length: 999999\r\n\r\nignored-body", second_addr.port()).unwrap();
             tls.flush().unwrap();
             // No authentication or business data may reach a redirector.
@@ -329,7 +329,7 @@ fn same_origin_relative_redirect_keeps_overrides_but_reconnects_socket() {
             let mut tls = tls.accept(tcp).unwrap();
             let request = head(&mut tls);
             assert!(request.starts_with(&format!("GET {target} HTTP/1.1\r\n")));
-            assert!(request.contains("\r\nHost: front.test:443\r\n"));
+            assert!(request.contains("\r\nHost: front.test\r\n"));
             keys.push(
                 request
                     .lines()

@@ -39,6 +39,17 @@ never invokes URL redirect handling.
 | `WS_HOST` | HTTP Host authority only (optional port); **not a URL** | URL authority, including non-default port | `ws_host` |
 | `TLS_NAME` | Outer certificate reference identity and DNS SNI; **no scheme, path or port** | URL host | `tls_server_name` |
 
+The Host value is canonicalized at construction, in `Endpoint::cdn_wss` and
+`WsEndpoint::with_overrides`. The port is omitted when it is the scheme default
+(443 for wss, 80 for ws), per RFC 6455 section 4.1; a non-default port is kept.
+`front.test:443` and `front.test` therefore produce the same header and compare
+equal in the endpoint-matching checks. This is the Host authority only; it never
+changes the TLS server name or the dial address.
+
+Outer TLS remains TLS 1.3 only, both directions. The client offers ALPN
+`http/1.1`; the acceptor selects it when offered and otherwise completes the
+handshake without ALPN. ALPN is never required for the upgrade.
+
 An IP TLS identity is checked against an IP SAN, and is not DNS SNI. IPv6 URL
 and Host authorities use brackets (`[::1]:8443`); the TLS identity uses `::1`.
 ASCII DNS names are canonicalized; international names must be supplied as
