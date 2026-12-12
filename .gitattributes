@@ -2,3 +2,5 @@
 crates/boreas-tunnel/assets/*.html -text
 crates/boreas-tunnel/assets/*.head -text
 crates/boreas-tunnel/assets/*.http -text
+# Canonical wire vectors must retain every byte (including whitespace bytes).
+*.cbor binary

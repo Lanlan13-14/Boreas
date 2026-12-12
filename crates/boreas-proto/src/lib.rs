@@ -9,6 +9,10 @@ pub mod h1h2;
 pub mod messages;
 pub mod network_policy;
 pub mod next;
+/// Candidate DeviceIdentity CBOR and dual-signature envelope.
+pub mod next_device_identity;
+/// Candidate self-describing device lease ACK and envelope.
+pub mod next_device_lease_ack;
 pub mod next_revocation;
 pub mod next_reconcile;
 pub mod node_control;

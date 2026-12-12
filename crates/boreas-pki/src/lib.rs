@@ -67,6 +67,12 @@ pub mod next_core_trust;
 /// Candidate Core-signed dynamic lease certificate.
 #[cfg(feature = "openssl-backend")]
 pub mod next_dynamic_lease;
+/// Root-delegated lifecycle DeviceIdentity verification and key provisioning.
+#[cfg(feature = "openssl-backend")]
+pub mod next_device_identity;
+/// Candidate dual-signed device ACK, not a frozen registry.
+#[cfg(feature = "openssl-backend")]
+pub mod next_device_lease_ack;
 /// Versioned v4 named Edge hop-key verification; not an access grant.
 #[cfg(feature = "openssl-backend")]
 pub mod next_edge_trust;

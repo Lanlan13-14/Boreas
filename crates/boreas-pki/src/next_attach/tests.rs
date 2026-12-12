@@ -172,6 +172,109 @@ fn fixture() -> Fixture {
     }
 }
 
+pub(crate) struct DeviceFixture {
+    pub(crate) identity: crate::next_device_identity::VerifiedDeviceIdentity,
+    pub(crate) ed: PKey<Private>,
+    pub(crate) pq: PKey<Private>,
+    pub(crate) other: crate::next_device_identity::VerifiedDeviceIdentity,
+}
+
+/// Test-only real root -> IdentityAuthority -> DeviceIdentity chain.
+fn device_identity(f: &Fixture) -> DeviceFixture {
+    let (ia_ed, ia_pq) = pair(50);
+    let (dev_ed, dev_pq) = pair(51);
+    let ia = RootAuthorizationCandidate {
+        net_id: NET, issuer_key_id: vec![50], issuer_generation: 1,
+        purpose: Purpose::Identity,
+        ed25519_public_key_der: ia_ed.public_key_to_der().unwrap(),
+        mldsa_parameter_set: MldsaParameterSet::Mldsa65,
+        mldsa_public_key_der: ia_pq.public_key_to_der().unwrap(),
+        scope: Scope::Identity { roles: vec![crate::NodeRole::Edge], home_cores: vec![CORE] },
+        not_before: ROOT_NOT_BEFORE, expires: ROOT_EXPIRES, chain_depth: 1,
+        may_delegate: false,
+    };
+    let raw = ia.encode_candidate().unwrap();
+    let mut input = b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE\0".to_vec();
+    input.extend_from_slice(&raw);
+    let grant = crate::root_authorization::verify_raw(&raw, &sign(&f.root.ed, &input),
+        &sign(&f.root.pq, &input), &f.pin, NET, NOW).unwrap();
+    let statement = boreas_proto::next_device_identity::DeviceIdentity {
+        net_id: NET, issuer_key_id: vec![50], issuer_generation: 1,
+        issuer_authorization_epoch: 1, device_id: DEVICE,
+        identity_generation: DEVICE_GEN, seq: 1, not_before: ROOT_NOT_BEFORE,
+        expires: ROOT_EXPIRES, previous_object_hash: None, home_core_id: CORE,
+        ed25519_pub: dev_ed.raw_public_key().unwrap().try_into().unwrap(),
+        mldsa_pub: dev_pq.raw_public_key().unwrap(), policy_epoch: 1, scope: vec![],
+    };
+    let expected = crate::next_device_identity::ExpectedDevice {
+        device_id: DEVICE, home_core_id: CORE, identity_generation: DEVICE_GEN,
+        policy_epoch: 1, issuer_epoch: 1,
+    };
+    let identity_raw = crate::next_device_identity::issue(&statement, &grant, &f.policy,
+        expected, NOW, &ia_ed.private_key_to_der().unwrap(),
+        &ia_pq.private_key_to_der().unwrap()).unwrap();
+    let identity = crate::next_device_identity::verify(&identity_raw, &grant, &f.policy,
+        expected, NOW).unwrap();
+    // A second valid root/IA-signed identity demonstrates that signature
+    // validity alone does not authorize the expected attachment's keys.
+    let (other_ed, other_pq) = pair(52);
+    let mut statement = statement;
+    statement.seq = 2;
+    statement.ed25519_pub = other_ed.raw_public_key().unwrap().try_into().unwrap();
+    statement.mldsa_pub = other_pq.raw_public_key().unwrap();
+    let other_raw = crate::next_device_identity::issue(&statement, &grant, &f.policy,
+        expected, NOW, &ia_ed.private_key_to_der().unwrap(),
+        &ia_pq.private_key_to_der().unwrap()).unwrap();
+    let other = crate::next_device_identity::verify(&other_raw, &grant, &f.policy,
+        expected, NOW).unwrap();
+    DeviceFixture { identity, ed: dev_ed, pq: dev_pq, other }
+}
+
+pub(crate) struct AckFixture {
+    pub(crate) identity: crate::next_device_identity::VerifiedDeviceIdentity,
+    pub(crate) other: crate::next_device_identity::VerifiedDeviceIdentity,
+    pub(crate) device_ed: PKey<Private>,
+    pub(crate) device_pq: PKey<Private>,
+    pub(crate) core: VerifiedCoreOperational,
+    pub(crate) directory: crate::next_address_directory::VerifiedDirectory,
+    pub(crate) attachment: VerifiedAttachmentGrant,
+    pub(crate) binding: crate::next_lease::LeaseBinding,
+    pub(crate) certificate: Vec<u8>,
+}
+
+pub(crate) fn ack_fixture() -> AckFixture {
+    let f = fixture();
+    let (_, attachment) = address_tokens_from(&f, crate::next_access::AccessCapabilities::EDGE_ALLOWED);
+    let device = device_identity(&f);
+    let d = crate::next_address_directory::Directory {
+        net: NET, policy_digest: f.policy.policy_digest(), sequence: 1,
+        not_before: 1200, expires: 10000,
+        ranges: vec![crate::next_address_directory::Range {
+            core: CORE, allocator_epoch: 1, first: 0x0a140101, last: 0x0a140102,
+        }], static_reservations: vec![],
+    };
+    let raw = d.encode().unwrap();
+    let mut input = crate::next_address_directory::DOMAIN.to_vec();
+    input.extend_from_slice(&raw);
+    let directory = crate::next_address_directory::verify(&raw, &sign(&f.root.ed, &input),
+        &sign(&f.root.pq, &input), &f.pin, &f.policy, 1, openssl_sha256(&raw), NOW).unwrap();
+    let address = crate::next_lease::LeaseAddress::new(std::net::Ipv4Addr::new(10, 20, 1, 1)).unwrap();
+    let binding = crate::next_lease::LeaseBinding::new(
+        crate::next_lease::LeaseId::from_bytes([0x71; 16]),
+        crate::next_lease::SessionId::from_bytes(attachment.session_id().as_bytes()),
+        address, crate::next_lease::CoreId::new(CORE).unwrap(),
+        crate::next_lease::AllocatorEpoch::new(1).unwrap(),
+        crate::next_lease::LeaseEpoch::new(1).unwrap(),
+    );
+    let signer = crate::next_dynamic_lease::LeaseSigner::new(f.core.clone(),
+        &f.core_ed.private_key_to_der().unwrap(), &f.core_pq.private_key_to_der().unwrap()).unwrap();
+    let certificate = signer.sign(&directory, &attachment, binding, NOW, NOW + 100, NOW)
+        .unwrap().encode().unwrap();
+    AckFixture { identity: device.identity, other: device.other,
+        device_ed: device.ed, device_pq: device.pq, core: f.core, directory,
+        attachment, binding, certificate }
+}
+
 fn signer(fixture: &Fixture) -> CoreAttachmentSigner {
     CoreAttachmentSigner::new(
         fixture.core.clone(),
@@ -1021,7 +1124,7 @@ fn dynamic_certificate_is_persisted_before_publication_and_replayed_exactly() {
         AckCorrelation::from_bytes([4; 16]),
     );
     assert!(
-        a.acknowledge(
+        a.acknowledge_for_test(
             &access,
             &attachment,
             binding,
@@ -1120,7 +1223,7 @@ fn dynamic_certificate_is_persisted_before_publication_and_replayed_exactly() {
         binding.address(),
         AckCorrelation::from_bytes([4; 16]),
     );
-    a.acknowledge(
+    a.acknowledge_for_test(
         &access,
         &attachment,
         binding,
@@ -1139,7 +1242,7 @@ fn dynamic_certificate_is_persisted_before_publication_and_replayed_exactly() {
     );
     // The signed lease remains valid after the ACK deadline, but ACTIVE
     // cannot outlive the signed lease even when the row expires later.
-    assert!(a.acknowledge(
+    assert!(a.acknowledge_for_test(
         &access,
         &attachment,
         binding,
@@ -1250,7 +1353,7 @@ fn address_dispatch_real_signatures_fence_and_durable_replay() {
     use crate::next_access::{AccessCapabilities, VerifiedInitialAccess};
     use crate::next_address::{Allocator, AuthorityRejected, Snapshot};
     use crate::next_address_directory::{Directory, Range, VerifiedDirectory};
-    use crate::next_address_dispatch::dispatch;
+    use crate::next_address_dispatch::{dispatch, dispatch_verified};
     use crate::next_address_fence::{self, Statement, VerifiedFence};
     use crate::next_address_live::{AddressAuthority, CurrentState};
     use crate::next_address_store::{FileStore, LocalCheckpoint};
@@ -1269,6 +1372,11 @@ fn address_dispatch_real_signatures_fence_and_durable_replay() {
         fn check_current(&mut self, _: &VerifiedInitialAccess, _: &VerifiedAttachmentGrant,
             _: &Message, _: &VerifiedDirectory, _: &VerifiedFence, _: LeaseTime)
             -> Result<(), AuthorityRejected> {
+            if self.allowed { Ok(()) } else { Err(AuthorityRejected) }
+        }
+        fn check_route(&mut self, _: &VerifiedInitialAccess, _: &VerifiedAttachmentGrant,
+            _: crate::next_lease::LeaseBinding, _: &VerifiedDirectory, _: &VerifiedFence,
+            _: LeaseTime) -> Result<(), AuthorityRejected> {
             if self.allowed { Ok(()) } else { Err(AuthorityRejected) }
         }
     }
@@ -1325,14 +1433,55 @@ fn address_dispatch_real_signatures_fence_and_durable_replay() {
     let t = &signed.tbs;
     let lease = t[106..122].try_into().unwrap(); let epoch = u64::from_be_bytes(t[122..130].try_into().unwrap());
     let session = t[130..146].try_into().unwrap(); let address = t[146..150].try_into().unwrap();
-    let ack = Message::Ack { lease, epoch, session, address, correlation: [9; 16] };
-    assert!(dispatch(&mut alloc, &access, &attachment, &directory, &signer, ack.clone(), span(20), LeaseTime::from_micros(NOW + 2)).unwrap().is_none());
-    assert!(dispatch(&mut alloc, &access, &attachment, &directory, &signer, ack, span(20), LeaseTime::from_micros(NOW + 2)).unwrap().is_none());
+    let unsigned = Message::Ack { lease, epoch, session, address, correlation: [9; 16] };
+    assert!(dispatch(&mut alloc, &access, &attachment, &directory, &signer,
+        unsigned, span(20), LeaseTime::from_micros(NOW + 2)).is_err());
+    let device = device_identity(&f);
+    let body = crate::next_device_lease_ack::AckBody::from_certificate(&certificate,
+        &f.core, &directory, &attachment, [9; 16], NOW + 2).unwrap();
+    let envelope = crate::next_device_lease_ack::sign_for_identity(&body, &device.identity,
+        &attachment, &device.ed.private_key_to_der().unwrap(),
+        &device.pq.private_key_to_der().unwrap(), NOW + 2).unwrap();
+    let ack = body.into_message(envelope.clone());
+    let mut corrupted = ack.clone();
+    if let Message::SignedAck { mldsa65, .. } = &mut corrupted { mldsa65[0] ^= 1; }
+    assert!(dispatch_verified(&mut alloc, &access, &attachment, &directory, &signer,
+        &device.identity, corrupted, span(20), LeaseTime::from_micros(NOW + 2)).is_err());
+    assert!(dispatch_verified(&mut alloc, &access, &attachment, &directory, &signer,
+        &device.other, ack.clone(), span(20), LeaseTime::from_micros(NOW + 2)).is_err());
+    // A cryptographically valid ACK is not a replacement for the live gate.
+    gate.borrow_mut().allowed = false;
+    assert!(dispatch_verified(&mut alloc, &access, &attachment, &directory, &signer,
+        &device.identity, ack.clone(), span(20), LeaseTime::from_micros(NOW + 2)).is_err());
+    gate.borrow_mut().allowed = true;
+    let active = dispatch_verified(&mut alloc, &access, &attachment, &directory, &signer,
+        &device.identity, ack.clone(), span(20), LeaseTime::from_micros(NOW + 2)).unwrap();
+    assert!(matches!(active, Some(Message::AckResult { .. })));
+    // Exact signed retransmission is idempotent and returns the same result.
+    assert_eq!(active, dispatch_verified(&mut alloc, &access, &attachment, &directory,
+        &signer, &device.identity, ack, span(20), LeaseTime::from_micros(NOW + 2)).unwrap());
+    assert!(alloc.routable(&access, &attachment, crate::next_lease::LeaseBinding::new(
+        crate::next_lease::LeaseId::from_bytes(lease), crate::next_lease::SessionId::from_bytes(session),
+        crate::next_lease::LeaseAddress::new(std::net::Ipv4Addr::from(address)).unwrap(),
+        CoreId::new(CORE).unwrap(), crate::next_lease::AllocatorEpoch::new(1).unwrap(),
+        crate::next_lease::LeaseEpoch::new(epoch).unwrap()),
+        LeaseTime::from_micros(NOW + 2)).unwrap());
     let renew = Message::Renew { lease, epoch, session, address };
     let renewed = dispatch(&mut alloc, &access, &attachment, &directory, &signer, renew.clone(), span(20), LeaseTime::from_micros(NOW + 3)).unwrap();
     assert_eq!(renewed, dispatch(&mut alloc, &access, &attachment, &directory, &signer, renew, span(20), LeaseTime::from_micros(NOW + 4)).unwrap());
     let Message::Assign { certificate: renewed_cert } = renewed.unwrap() else { panic!("expected renewal") };
     assert!(std::fs::read(&path).unwrap().windows(renewed_cert.len()).any(|v| v == renewed_cert));
+    let renewed_body = crate::next_device_lease_ack::AckBody::from_certificate(&renewed_cert,
+        &f.core, &directory, &attachment, [19; 16], NOW + 4).unwrap();
+    assert_eq!(renewed_body.wire().lease_epoch, epoch + 1);
+    let renewed_envelope = crate::next_device_lease_ack::sign_for_identity(&renewed_body,
+        &device.identity, &attachment, &device.ed.private_key_to_der().unwrap(),
+        &device.pq.private_key_to_der().unwrap(), NOW + 4).unwrap();
+    let renewed_ack = renewed_body.into_message(renewed_envelope);
+    let renewed_active = dispatch_verified(&mut alloc, &access, &attachment, &directory,
+        &signer, &device.identity, renewed_ack, span(20), LeaseTime::from_micros(NOW + 4)).unwrap();
+    assert!(matches!(renewed_active, Some(Message::AckResult { epoch: active_epoch, .. })
+        if active_epoch == epoch + 1));
     let release = Message::Release { lease, epoch: epoch + 1, session, address };
     gate.borrow_mut().allowed = false;
     assert!(dispatch(&mut alloc, &access, &attachment, &directory, &signer, release.clone(), span(20), LeaseTime::from_micros(NOW + 5)).is_err());
@@ -1388,7 +1537,7 @@ mod current_lease_regressions {
     use crate::next_address_store::{FileStore, LocalCheckpoint};
     use crate::next_dynamic_lease::LeaseSigner;
     use crate::next_lease::{
-        AckCorrelation, CoreId, LeaseAck, LeaseBinding, LeaseDuration, LeaseId,
+        CoreId, LeaseBinding, LeaseDuration, LeaseId,
         LeaseTime, RequestNonce,
     };
     use crate::next_revocation_log::RevocationLog;
@@ -1432,7 +1581,7 @@ mod current_lease_regressions {
         test: impl FnOnce(
             &mut TestAllocator<'_>, &VerifiedInitialAccess, &VerifiedAttachmentGrant,
             &VerifiedDirectory, &LeaseSigner, LeaseBinding, &RefCell<Gate>, &Path,
-            &Path, &VerifiedCoreOperational,
+            &Path, &Fixture,
         ),
     ) {
         let f = fixture();
@@ -1496,15 +1645,32 @@ mod current_lease_regressions {
                 binding, LeaseTime::from_micros(NOW)).unwrap();
         }
         test(&mut allocator, &access, &attachment, &directory, &signer, binding,
-            &gate, &path, &cp_path, &f.core);
+            &gate, &path, &cp_path, &f);
         drop(allocator);
         drop(revlog);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    fn activate(a: &mut TestAllocator<'_>, access: &VerifiedInitialAccess,
+        attachment: &VerifiedAttachmentGrant, directory: &VerifiedDirectory,
+        signer: &LeaseSigner, binding: LeaseBinding, f: &Fixture) {
+        let now = NOW + 1;
+        let current = current_lease(a, access, attachment, directory, signer, binding,
+            LeaseTime::from_micros(now)).unwrap();
+        let device = device_identity(f);
+        let body = crate::next_device_lease_ack::AckBody::from_certificate(
+            &current.certificate.encode().unwrap(), &f.core, directory, attachment, [9; 16], now).unwrap();
+        let envelope = crate::next_device_lease_ack::sign_for_identity(&body, &device.identity,
+            attachment, &device.ed.private_key_to_der().unwrap(),
+            &device.pq.private_key_to_der().unwrap(), now).unwrap();
+        crate::next_address_dispatch::dispatch_verified(a, access, attachment, directory,
+            signer, &device.identity, body.into_message(envelope),
+            LeaseDuration::from_micros(20).unwrap(), LeaseTime::from_micros(now)).unwrap();
+    }
+
     #[test]
     fn current_lease_returns_exact_persisted_signed_certificate() {
-        with_fixture(true, |a, access, attachment, directory, signer, binding, _, path, _, core| {
+        with_fixture(true, |a, access, attachment, directory, signer, binding, _, path, _, f| {
             let before = std::fs::read(path).unwrap();
             let current = current_lease(a, access, attachment, directory, signer, binding,
                 LeaseTime::from_micros(NOW)).unwrap();
@@ -1512,7 +1678,7 @@ mod current_lease_regressions {
             assert_eq!(current.binding, binding);
             assert!(before.windows(encoded.len()).any(|window| window == encoded));
             assert_eq!(std::fs::read(path).unwrap(), before);
-            crate::next_dynamic_lease::verify(&current.certificate, core, directory, attachment,
+            crate::next_dynamic_lease::verify(&current.certificate, &f.core, directory, attachment,
                 binding, NOW, NOW + 100, NOW).unwrap();
             let again = current_lease(a, access, attachment, directory, signer, binding,
                 LeaseTime::from_micros(NOW)).unwrap();
@@ -1533,15 +1699,8 @@ mod current_lease_regressions {
 
     #[test]
     fn current_lease_denies_expired_assignment_certificate_after_ack() {
-        with_fixture(true, |a, access, attachment, directory, signer, binding, _, _, _, _| {
-            let ack = LeaseAck::new(binding.lease_id(), binding.lease_epoch(), binding.session_id(),
-                binding.address(), AckCorrelation::from_bytes([9; 16]));
-            a.authority_mut().bind_request(Message::Ack {
-                lease: *binding.lease_id().as_bytes(), epoch: binding.lease_epoch().value(),
-                session: *binding.session_id().as_bytes(), address: binding.address().address().octets(),
-                correlation: [9; 16],
-            });
-            a.acknowledge(access, attachment, binding, ack, LeaseTime::from_micros(NOW + 1)).unwrap();
+        with_fixture(true, |a, access, attachment, directory, signer, binding, _, _, _, f| {
+            activate(a, access, attachment, directory, signer, binding, f);
             a.authority_mut().bind_request(Message::Allocate { nonce: [7; 16] });
             // The ACK makes the row active beyond the original signed window;
             // it must not extend the certificate's signed expiry.
@@ -1561,15 +1720,8 @@ mod current_lease_regressions {
 
     #[test]
     fn live_route_denies_revoked_or_missing_current_authority() {
-        with_fixture(true, |a, access, attachment, _directory, _signer, binding, gate, _, _, _| {
-            let ack = LeaseAck::new(binding.lease_id(), binding.lease_epoch(), binding.session_id(),
-                binding.address(), AckCorrelation::from_bytes([9; 16]));
-            a.authority_mut().bind_request(Message::Ack {
-                lease: *binding.lease_id().as_bytes(), epoch: binding.lease_epoch().value(),
-                session: *binding.session_id().as_bytes(), address: binding.address().address().octets(),
-                correlation: [9; 16],
-            });
-            a.acknowledge(access, attachment, binding, ack, LeaseTime::from_micros(NOW + 1)).unwrap();
+        with_fixture(true, |a, access, attachment, directory, signer, binding, gate, _, _, f| {
+            activate(a, access, attachment, directory, signer, binding, f);
             a.authority_mut().clear_request();
             assert!(a.routable(access, attachment, binding, LeaseTime::from_micros(NOW + 2)).unwrap());
             gate.borrow_mut().allowed = false;
