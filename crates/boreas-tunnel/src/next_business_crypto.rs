@@ -98,6 +98,12 @@ impl BusinessCrypto {
             expected,
         })
     }
+    pub(crate) fn authority_current(
+        &self,
+        authority: &impl crate::next_business_packet::PacketAuthority,
+    ) -> bool {
+        authority.current(self.local, self.expected)
+    }
     /// Execute on a bounded worker, never on the session owner thread.
     pub fn connect(&self, pipe: BusinessPipe) -> Result<VerifiedBusinessCrypto, HandshakeError> {
         let stream = self
