@@ -775,6 +775,7 @@ jobs:
           git switch --detach origin/release
           python3 - "$tag" "$channel" release-manifest.json <<'PY'
           import json
+          import os
           import pathlib
           import sys
           tag, channel, path_text = sys.argv[1:]
@@ -790,7 +791,8 @@ jobs:
           if git diff --cached --quiet; then
             echo "release discovery manifest already points at $tag"
           else
-            git -c user.name=Boreas -c user.email=boreas@local.invalid \
-              commit -m "Update release discovery manifest to $tag"
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git commit -m "Update release discovery manifest to $tag"
             git push origin HEAD:release
           fi

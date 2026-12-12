@@ -205,12 +205,24 @@ impl LinuxCleanupReport {
     }
 }
 
-/// Records a single cleanup attempt, including failure, for all future calls.
+/// Records whether all owned network resources have been verified clean.
+/// Failed cleanup is deliberately not memoized: a later shutdown/Drop attempt
+/// retries only resources that are still tracked as owned.
 #[derive(Default)]
-struct CleanupOnce(Option<LinuxCleanupReport>);
-impl CleanupOnce {
+struct CleanupState {
+    completed_report: Option<LinuxCleanupReport>,
+}
+
+impl CleanupState {
     fn run(&mut self, cleanup: impl FnOnce() -> LinuxCleanupReport) -> LinuxCleanupReport {
-        self.0.get_or_insert_with(cleanup).clone()
+        if let Some(report) = &self.completed_report {
+            return report.clone();
+        }
+        let report = cleanup();
+        if report.is_clean() {
+            self.completed_report = Some(report.clone());
+        }
+        report
     }
 }
 
@@ -251,7 +263,7 @@ pub struct LinuxNetGuard {
     address: Ipv4Addr,
     address_owned: bool,
     installed_routes: usize,
-    cleanup: CleanupOnce,
+    cleanup: CleanupState,
 }
 
 impl LinuxNetGuard {
@@ -309,7 +321,7 @@ impl LinuxNetGuard {
 
 impl Drop for LinuxNetGuard {
     fn drop(&mut self) {
-        if self.cleanup.0.is_none() {
+        if self.cleanup.completed_report.is_none() {
             let _ = self.shutdown();
         }
     }
@@ -346,7 +358,7 @@ pub fn apply_static_network(
         address: accepted.address,
         address_owned: false,
         installed_routes: 0,
-        cleanup: CleanupOnce::default(),
+        cleanup: CleanupState::default(),
     };
 
     let snapshot = match guard.adapter.observe_routes() {
@@ -1354,16 +1366,26 @@ mod tests {
     }
 
     #[test]
-    fn failed_cleanup_result_is_not_lost_on_repeated_shutdown() {
-        let mut once = CleanupOnce::default();
-        let failed = LinuxCleanupReport { address_failed: true, ..Default::default() };
-        assert_eq!(once.run(|| failed.clone()), failed);
-        let repeated = once.run(|| panic!("cleanup must not run twice"));
-        assert_eq!(repeated, failed);
-        assert!(!repeated.is_clean());
-        let mut clean = CleanupOnce::default();
-        assert!(clean.run(LinuxCleanupReport::default).is_clean());
-        assert!(clean.run(|| panic!("cleanup must not run twice")).is_clean());
+    fn failed_cleanup_can_be_retried_and_clean_state_is_idempotent() {
+        let mut state = CleanupState::default();
+        let failed = LinuxCleanupReport {
+            address_failed: true,
+            ..Default::default()
+        };
+        assert_eq!(state.run(|| failed.clone()), failed);
+        assert!(state.completed_report.is_none());
+
+        let cleaned = LinuxCleanupReport {
+            removed_routes: 1,
+            address_removed: true,
+            ..Default::default()
+        };
+        assert_eq!(state.run(|| cleaned.clone()), cleaned);
+        assert!(state.completed_report.is_some());
+        assert_eq!(
+            state.run(|| panic!("verified cleanup must not run twice")),
+            cleaned
+        );
     }
 
     #[test]

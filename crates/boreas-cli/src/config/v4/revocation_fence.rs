@@ -5,7 +5,7 @@
 //! every operation returns unavailable. This adapter intentionally has no
 //! permissive default and does not initialize AuthorityStore or checkpoints.
 
-use std::io;
+use std::{error::Error, fmt, io};
 
 /// Actions sharing one authorization fence in the v4 lifecycle.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -20,10 +20,49 @@ pub enum Action {
 }
 
 /// Evidence supplied only by a trusted, live authority/reconciliation service.
-/// The provider must authenticate current authority, revocation epoch, Core
-/// membership and report synchronization from every required Core on each call.
+/// A provider may report synchronized only after authenticated live Core
+/// reconciliation, durable anti-rollback validation, and atomic resource
+/// fencing are all in place for the requested action. A local signed object,
+/// cached READY result, or successful signature check alone is insufficient.
 pub trait LiveRevocationProvider: Send + Sync {
     fn synchronized(&self, action: Action) -> io::Result<bool>;
+}
+
+/// Why the startup fence did not authorize an operation.
+#[derive(Debug)]
+pub enum FenceError {
+    /// No production reconciliation provider is installed.
+    ProviderUnavailable,
+    /// The provider is installed but could not establish complete readiness.
+    Unsynchronized,
+    /// The provider failed while consulting its authoritative live state.
+    Provider(io::Error),
+}
+
+impl fmt::Display for FenceError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ProviderUnavailable => formatter.write_str(
+                "authenticated live Core reconciliation provider is not installed; durable anti-rollback and atomic resource fencing are unavailable",
+            ),
+            Self::Unsynchronized => formatter.write_str(
+                "authenticated live Core reconciliation did not establish readiness; startup remains fenced",
+            ),
+            Self::Provider(error) => write!(
+                formatter,
+                "live Core revocation reconciliation provider failed; startup remains fenced: {error}",
+            ),
+        }
+    }
+}
+
+impl Error for FenceError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Provider(error) => Some(error),
+            Self::ProviderUnavailable | Self::Unsynchronized => None,
+        }
+    }
 }
 
 /// Fail-closed common fence. An absent provider is always a denial.
@@ -40,12 +79,15 @@ impl RevocationFence {
             provider: Some(provider),
         }
     }
-    pub fn check(&self, action: Action) -> io::Result<()> {
-        match &self.provider {
-            Some(p) if p.synchronized(action)? => Ok(()),
-            _ => Err(io::Error::other(
-                "live multi-Core revocation reconciliation unavailable",
-            )),
+    pub fn check(&self, action: Action) -> Result<(), FenceError> {
+        let provider = self
+            .provider
+            .as_ref()
+            .ok_or(FenceError::ProviderUnavailable)?;
+        match provider.synchronized(action) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(FenceError::Unsynchronized),
+            Err(error) => Err(FenceError::Provider(error)),
         }
     }
 }
@@ -59,22 +101,41 @@ mod tests {
             Ok(self.0)
         }
     }
+    struct Failed;
+    impl LiveRevocationProvider for Failed {
+        fn synchronized(&self, _: Action) -> io::Result<bool> {
+            Err(io::Error::other("test provider failure"))
+        }
+    }
+
     #[test]
-    fn unavailable_and_unsynchronized_are_denied() {
+    fn unavailable_and_unsynchronized_are_distinct_denials() {
         for action in [
             Action::Startup,
             Action::Attach,
             Action::Business,
             Action::Address,
         ] {
-            assert!(RevocationFence::unavailable().check(action).is_err());
-            assert!(
-                RevocationFence::with_provider(Box::new(Status(false)))
-                    .check(action)
-                    .is_err()
-            );
+            assert!(matches!(
+                RevocationFence::unavailable().check(action),
+                Err(FenceError::ProviderUnavailable)
+            ));
+            assert!(matches!(
+                RevocationFence::with_provider(Box::new(Status(false))).check(action),
+                Err(FenceError::Unsynchronized)
+            ));
         }
     }
+
+    #[test]
+    fn provider_errors_are_preserved_as_fail_closed() {
+        let error = RevocationFence::with_provider(Box::new(Failed))
+            .check(Action::Startup)
+            .unwrap_err();
+        assert!(matches!(&error, FenceError::Provider(_)));
+        assert!(error.to_string().contains("test provider failure"));
+    }
+
     #[test]
     fn synchronized_provider_allows_every_fenced_action() {
         let fence = RevocationFence::with_provider(Box::new(Status(true)));

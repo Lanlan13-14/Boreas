@@ -259,12 +259,13 @@ mod native {
         let loaded = load::load(path).map_err(RunError::Load)?;
         let config = loaded.config;
         gate(&config)?;
-        // Until a concrete production provider owns live reconciliation, the explicit
-        // unavailable provider denies before any transport or stateful operation.
+        // No production provider is currently wired. Preserve the fence's
+        // fail-closed reason so operators can distinguish missing integration,
+        // unsynchronized Cores, and a failing authority source.
         let fence = super::super::revocation_fence::RevocationFence::unavailable();
-        if fence.check(super::super::revocation_fence::Action::Startup).is_err() {
-            return Err(RunError::RuntimeNotReady);
-        }
+        fence
+            .check(super::super::revocation_fence::Action::Startup)
+            .map_err(RunError::RevocationFence)?;
         let now_us = observe_time(utc_floor)?;
 
         let material =
@@ -1851,6 +1852,7 @@ mod native {
         Time,
         RoleMismatch,
         RuntimeNotReady,
+        RevocationFence(super::super::revocation_fence::FenceError),
         DynamicEdgeUnsupported,
         EnrollmentUnsupported,
         MultiListenerUnsupported,
@@ -1896,6 +1898,7 @@ mod native {
                 Self::Time => "E_RUNTIME_TIME",
                 Self::RoleMismatch => "E_RUNTIME_ROLE_BODY_MISMATCH",
                 Self::RuntimeNotReady => "E_RUNTIME_NOT_WIRED",
+                Self::RevocationFence(_) => "E_RUNTIME_REVOCATION_RECONCILIATION_UNAVAILABLE",
                 Self::DynamicEdgeUnsupported => "E_RUNTIME_DYNAMIC_UNSUPPORTED",
                 Self::EnrollmentUnsupported => "E_RUNTIME_ENROLLMENT_UNSUPPORTED",
                 Self::MultiListenerUnsupported => "E_RUNTIME_MULTI_LISTENER_UNSUPPORTED",
@@ -1944,6 +1947,7 @@ mod native {
         fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
             match self {
                 Self::Load(error) => fmt::Display::fmt(error, formatter),
+                Self::RevocationFence(error) => fmt::Display::fmt(error, formatter),
                 Self::Material(error) => fmt::Display::fmt(error, formatter),
                 Self::Plan(error) => fmt::Display::fmt(error, formatter),
                 Self::Dial(error) => fmt::Display::fmt(error, formatter),
@@ -1958,7 +1962,7 @@ mod native {
                 Self::NetworkCleanup => formatter.write_str("previous network generation could not be fully retired"),
                 Self::Time => formatter.write_str("trusted wall clock is unavailable"),
                 Self::RoleMismatch => formatter.write_str("configuration role and body disagree"),
-                Self::RuntimeNotReady => formatter.write_str("business runtime and revocation are not wired; no node was started"),
+                Self::RuntimeNotReady => formatter.write_str("business runtime is not wired; no node was started"),
                 Self::DynamicEdgeUnsupported => {
                     formatter.write_str("dynamic Edge address allocation is not implemented")
                 }

@@ -154,13 +154,26 @@ fn startup_clock_must_never_recede_below_its_trusted_floor() {
 }
 
 #[test]
-fn runtime_must_not_claim_success_without_data_plane() {
-    use super::super::super::revocation_fence::{Action, RevocationFence};
-    assert!(RevocationFence::unavailable()
+fn runtime_reports_precise_revocation_fence_failure_without_opening_gate() {
+    use super::super::super::revocation_fence::{Action, FenceError, RevocationFence};
+    let fence_error = RevocationFence::unavailable()
         .check(Action::Startup)
-        .is_err());
-    assert_eq!(RunError::RuntimeNotReady.code(), "E_RUNTIME_NOT_WIRED");
-    assert!(RunError::RuntimeNotReady.to_string().contains("no node was started"));
+        .unwrap_err();
+    assert!(matches!(&fence_error, FenceError::ProviderUnavailable));
+
+    let error = RunError::RevocationFence(fence_error);
+    assert_eq!(
+        error.code(),
+        "E_RUNTIME_REVOCATION_RECONCILIATION_UNAVAILABLE"
+    );
+    let message = error.to_string();
+    assert!(message.contains("authenticated live Core reconciliation provider is not installed"));
+    assert!(message.contains("durable anti-rollback"));
+    assert!(message.contains("atomic resource fencing"));
+
+    let not_ready = RunError::RuntimeNotReady;
+    assert_eq!(not_ready.code(), "E_RUNTIME_NOT_WIRED");
+    assert!(not_ready.to_string().contains("no node was started"));
 }
 
 #[test]
