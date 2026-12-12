@@ -113,7 +113,8 @@ struct State<C: Checkpoint, K: Cleanup> {
     identity: [u8;32],
     poisoned: bool,
     // Independent of individual channels: single-Core operation has none.
-    // Cross-restart rollback still requires an independently durable clock.
+    // ReconcileCheckpoint durably enforces the cross-restart UTC floor; this
+    // field additionally covers operations that do not advance that image.
     clock_floor: u64,
     mono_floor: Option<Instant>,
     // A session cannot escape the gate or outlive this owner. Direction is part
@@ -592,6 +593,81 @@ mod tests {
         assert!(live.fence(&e, 1).is_ok());
         assert_eq!(live.index.generation(), 1);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+    #[test]
+    fn local_ack_rechecks_current_grant_even_when_external_checker_accepts_old_key() {
+        use boreas_pki::{
+            NetworkRootPin, next_revocation_ack_check as ack,
+            node_directory::{self, Member, Membership},
+            node_directory::Envelope as DirectoryEnvelope,
+            root_authorization::{self, Purpose, RootAuthorizationCandidate, Scope},
+            verify_network_policy,
+        };
+        use boreas_proto::{network_policy::NetworkPolicyCandidate,
+            next_revocation::{AckBody, Envelope, FenceState as WireFenceState},
+            node_directory::MEMBERSHIP_TYPE, objects::MldsaParameterSet};
+        use openssl::{pkey::{KeyType, PKey}, sign::Signer};
+        let net = [1;16];
+        let pair = |seed| (PKey::generate_ed25519().unwrap(),
+            PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[seed;32]).unwrap());
+        let sign = |key: &PKey<openssl::pkey::Private>, bytes: &[u8]|
+            Signer::new_without_digest(key).unwrap().sign_oneshot_to_vec(bytes).unwrap();
+        let root = pair(41); let current = pair(42); let old = pair(43);
+        let pin = NetworkRootPin::provisioned(net, root.0.public_key_to_der().unwrap(),
+            MldsaParameterSet::Mldsa65, root.1.public_key_to_der().unwrap()).unwrap();
+        let policy_body = NetworkPolicyCandidate { net_id: net,
+            root_key_fingerprint: pin.fingerprint().unwrap(), overlay_base: [10,20,0,0],
+            version: 1, seq: 1, issued_at: 1, expires: 100 };
+        let tbs = policy_body.encode_tbs().unwrap();
+        let input = NetworkPolicyCandidate::signature_input(&tbs).unwrap();
+        let policy = verify_network_policy(&tbs, &sign(&root.0, &input), &sign(&root.1, &input),
+            &pin, net, 1).unwrap().require_default_runtime().unwrap();
+        let grant = |keys: &(PKey<openssl::pkey::Private>, PKey<openssl::pkey::Private>)| {
+            let candidate = RootAuthorizationCandidate { net_id: net, issuer_key_id: vec![2;16],
+                issuer_generation: 1, purpose: Purpose::CoreOperational,
+                ed25519_public_key_der: keys.0.public_key_to_der().unwrap(),
+                mldsa_parameter_set: MldsaParameterSet::Mldsa65,
+                mldsa_public_key_der: keys.1.public_key_to_der().unwrap(),
+                scope: Scope::CoreOperational { core_id: 1 }, not_before: 1, expires: 100,
+                chain_depth: 1, may_delegate: false };
+            let raw = candidate.encode_candidate().unwrap();
+            let mut input = b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE\0".to_vec();
+            input.extend_from_slice(&raw);
+            root_authorization::verify_raw(&raw, &sign(&root.0, &input), &sign(&root.1, &input),
+                &pin, net, 1).unwrap()
+        };
+        let current_grant = grant(&current); let old_grant = grant(&old);
+        let body = Membership { net, root: policy.root_key_fingerprint(),
+            policy: policy.policy_digest(), seq: 1, issued: 1, expires: 100,
+            members: vec![Member { core: 1, identity_generation: 1, identity_hash: [8;32] }] };
+        let tbs = body.encode().unwrap();
+        let input = node_directory::signature_input(MEMBERSHIP_TYPE, &tbs).unwrap();
+        let membership = node_directory::verify_membership(&DirectoryEnvelope {
+            kind: MEMBERSHIP_TYPE, tbs, ed: sign(&root.0, &input), pq: sign(&root.1, &input),
+        }.encode().unwrap(), &pin, &policy, 1).unwrap();
+        let statement = Statement { net_id: net, issuer_core: 1, issuer_key_id: vec![2;16],
+            issuer_generation: 1, issuer_authorization_epoch: 1,
+            subject: Subject::Core { core_id: 1, core_generation: 1 }, seq: 1,
+            not_before: 1, expires: 100, previous_object_hash: None,
+            body: Body::Ack(AckBody { event_digest: [9;32], receiver_core: 1,
+                receiver_generation: 1, ledger_epoch: 1, fence_state: WireFenceState::Fenced,
+                executed_at: 1, residual_digest: [0;32], ack_id: [7;16] }) };
+        let tbs = statement.encode().unwrap();
+        let input = boreas_proto::next_revocation::signature_input(&tbs).unwrap();
+        let raw = Envelope { tbs, ed25519: sign(&old.0, &input), mldsa65: sign(&old.1, &input) }
+            .encode().unwrap();
+        let mut old_checker = |raw: &[u8], digest| ack::check_ack_signatures(raw, digest, 1, 1,
+            &old_grant, &membership, &policy).map_err(|_| bad());
+        assert!(check_local_ack(&raw, [9;32], 1, &current_grant, &membership, &policy,
+            &mut old_checker).is_err());
+        let mut current_checker = |raw: &[u8], digest| ack::check_ack_signatures(raw, digest, 1, 1,
+            &current_grant, &membership, &policy).map_err(|_| bad());
+        assert!(check_local_ack(&raw, [9;32], 1, &current_grant, &membership, &policy,
+            &mut current_checker).is_err());
+        let signed_current = Envelope { tbs: statement.encode().unwrap(),
+            ed25519: sign(&current.0, &input), mldsa65: sign(&current.1, &input) }.encode().unwrap();
+        assert!(check_local_ack(&signed_current, [9;32], 1, &current_grant, &membership, &policy,
+            &mut current_checker).is_ok());
     }
     #[test]
     fn wrong_network_rejected_before_cleanup() {
