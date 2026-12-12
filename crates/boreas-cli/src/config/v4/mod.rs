@@ -13,6 +13,7 @@ pub(super) mod merge;
 mod migration;
 mod model;
 mod plan;
+#[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
 mod revocation_fence;
 pub(crate) mod run;
 mod schema;
