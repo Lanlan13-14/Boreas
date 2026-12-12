@@ -609,3 +609,26 @@ fn local_refusal_does_not_skip_wire_identifier_and_outbound_is_rechecked() {
     sender.guard_mut().revoke(t(13));
     assert_eq!(sender.recheck_outbound(id, t(13)), Err(PolicyError::Admission(AdmissionError::Revoked)));
 }
+
+#[test]
+fn read_only_mux_views_describe_the_existing_connection_state() {
+    let mut dispatch = device_dispatch(4);
+    assert_eq!(dispatch.role(), Role::Initiator);
+    assert_eq!(dispatch.max_concurrent(), 4);
+    assert_eq!(dispatch.buffered_len(), 0);
+    assert_eq!(dispatch.next_local_id(), Some(sid(1)));
+    assert!(!dispatch.mux_failed());
+
+    let partial = open_bytes(2, public_open());
+    let step = push_ok(&mut dispatch, &partial[..10], t(10));
+    assert_eq!(step.consumed(), 10);
+    assert_eq!(dispatch.buffered_len(), 10);
+
+    // A complete frame after the partial prefix is malformed: stream zero
+    // cannot carry DATA. The mux and its wrapper both fail closed.
+    let malformed = data_bytes(0, b"not-a-stream");
+    let error = dispatch.push(&malformed, t(11)).unwrap_err();
+    assert!(matches!(error, DispatchError::Driver(_)));
+    assert!(dispatch.mux_failed());
+    assert!(dispatch.is_failed());
+}
