@@ -39,7 +39,7 @@ struct ProbePermit(usize);
 impl ProbePermit {
     fn acquire(count: usize) -> io::Result<Self> {
         ACTIVE_PROBES
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 n.checked_add(count)
                     .filter(|next| *next <= MAX_GLOBAL_PROBES)
             })
@@ -382,7 +382,7 @@ where
             for _ in 0..batch.len() {
                 let (index, elapsed, result) = rx
                     .recv()
-                    .map_err(|_| io::Error::new(io::ErrorKind::Other, "dial worker terminated"))?;
+                    .map_err(|_| io::Error::other("dial worker terminated"))?;
                 match result {
                     Ok(stream) if Instant::now() < deadline => {
                         if best.as_ref().is_none_or(

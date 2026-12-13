@@ -45,6 +45,7 @@ pub mod next_address_dispatch;
 /// Linux allocator journal with an independently anchored monotonic checkpoint.
 #[cfg(all(feature = "openssl-backend", target_os = "linux"))]
 pub mod next_address_store;
+#[cfg(all(feature = "openssl-backend", target_os = "linux"))]
 pub mod next_address_remote_fence;
 /// Signed lease persistence and distribution over the existing allocator snapshot.
 #[cfg(all(feature = "openssl-backend", target_os = "linux"))]
