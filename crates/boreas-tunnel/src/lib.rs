@@ -119,6 +119,7 @@ pub mod next_link_owner;
 #[cfg(feature = "openssl-inner-tls")]
 pub mod next_static_recovery;
 pub mod next_mux_driver;
+#[cfg(feature = "openssl-inner-tls")]
 pub mod next_multiplexed_runtime;
 pub mod next_mux_queue;
 #[cfg(any(test, feature = "openssl-inner-tls"))]
