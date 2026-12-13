@@ -105,7 +105,9 @@ impl<A: PacketAuthority> BusinessPackets<A> {
     }
     fn live(&self) -> bool {
         self.crypto.as_ref().is_some_and(|c| {
-            !c.stream.get_ref().is_closed() && self.authority.current(c.local, c.peer)
+            !c.stream.get_ref().is_closed()
+                && c.identities_current()
+                && self.authority.current(c.local, c.peer)
         })
     }
     pub(crate) fn authorized(&self, direction: Direction, packet: &[u8]) -> bool {
@@ -114,6 +116,7 @@ impl<A: PacketAuthority> BusinessPackets<A> {
         };
         if c.stream.get_ref().is_closed()
             || !self.authority.current(c.local, c.peer)
+            || !c.identities_current()
             || packet.len() > self.mtu
         {
             return false;
@@ -145,7 +148,10 @@ impl<A: PacketAuthority> BusinessPackets<A> {
         action: impl FnOnce() -> R,
     ) -> Option<R> {
         let c = self.crypto.as_ref()?;
-        if c.stream.get_ref().is_closed() || packet.len() > self.mtu {
+        if c.stream.get_ref().is_closed()
+            || !c.identities_current()
+            || packet.len() > self.mtu
+        {
             return None;
         }
         let info = inspect_packet(packet).ok()?;

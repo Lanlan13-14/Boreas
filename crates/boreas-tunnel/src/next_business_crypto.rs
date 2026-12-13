@@ -33,6 +33,8 @@ pub struct VerifiedBusinessCrypto {
     pub(crate) stream: PqWgStream<BusinessPipe>,
     pub(crate) local: PeerIdentity,
     pub(crate) peer: PeerIdentity,
+    pub(crate) extractor: Arc<dyn PeerIdentityExtractor>,
+    pub(crate) local_spki: Vec<u8>,
 }
 impl VerifiedBusinessCrypto {
     pub fn local(&self) -> PeerIdentity {
@@ -44,6 +46,17 @@ impl VerifiedBusinessCrypto {
     pub fn fence(&self) -> crate::next_business_pipe::SessionFence {
         self.stream.get_ref().fence()
     }
+
+    pub(crate) fn identities_current(&self) -> bool {
+        let peer_spki = self.stream.peer_spki();
+        self.extractor
+            .resolve_spki_hash(&sha256(&self.local_spki))
+            .is_some_and(|(spki, identity)| spki == self.local_spki && identity == self.local)
+            && self
+                .extractor
+                .resolve_spki_hash(&sha256(peer_spki))
+                .is_some_and(|(spki, identity)| spki == peer_spki && identity == self.peer)
+    }
 }
 
 /// The local signing key and expected peer must both resolve exactly to
@@ -54,6 +67,11 @@ pub struct BusinessCrypto {
     extractor: Arc<dyn PeerIdentityExtractor>,
     local: PeerIdentity,
     expected: PeerIdentity,
+    // Keep the exact local E2E SPKI bound to the verified identity. The
+    // constructor check is only a preflight; the extractor is live and may be
+    // withdrawn while the peer handshake is in progress.
+    local_spki: Vec<u8>,
+    local_spki_hash: [u8; 32],
 }
 impl BusinessCrypto {
     pub fn new(
@@ -75,6 +93,7 @@ impl BusinessCrypto {
         if key != identity.public_spki() || mapped != local {
             return Err(HandshakeError::Identity);
         }
+        let local_spki_hash = *identity.spki_hash();
         let resolver: Arc<dyn PqWgPeerResolver> = Arc::new(Resolver(extractor.clone()));
         let connector = PqWgConnector::new(
             identity.clone(),
@@ -96,16 +115,44 @@ impl BusinessCrypto {
             extractor,
             local,
             expected,
+            local_spki: key,
+            local_spki_hash,
         })
     }
     pub(crate) fn authority_current(
         &self,
         authority: &impl crate::next_business_packet::PacketAuthority,
     ) -> bool {
-        authority.current(self.local, self.expected)
+        self.local_identity_current() && authority.current(self.local, self.expected)
     }
-    /// Execute on a bounded worker, never on the session owner thread.
+
+    /// Re-resolve the local SPKI immediately before admitting an E2E worker.
+    /// A rotated or withdrawn identity cannot continue merely because this
+    /// object was constructed during an earlier admission epoch.
+    pub(crate) fn local_identity_current(&self) -> bool {
+        self.extractor
+            .resolve_spki_hash(&self.local_spki_hash)
+            .is_some_and(|(spki, identity)| spki == self.local_spki && identity == self.local)
+    }
+
+    /// Re-resolve both E2E keys before every packet admission. This catches a
+    /// directory withdrawal or key rotation after the handshake; the signed
+    /// packet authority remains a separate required check.
+    pub(crate) fn identities_current(&self, peer_spki: &[u8]) -> bool {
+        self.local_identity_current()
+            && self
+                .extractor
+                .resolve_spki_hash(&sha256(peer_spki))
+                .is_some_and(|(spki, identity)| spki == peer_spki && identity == self.expected)
+    }
+
+    /// Execute on a bounded worker, never on the session owner thread. The
+    /// local signing key must still be present in the current verified view at
+    /// the exact handshake boundary.
     pub fn connect(&self, pipe: BusinessPipe) -> Result<VerifiedBusinessCrypto, HandshakeError> {
+        if !self.local_identity_current() {
+            return Err(HandshakeError::Identity);
+        }
         let stream = self
             .connector
             .connect(pipe)
@@ -113,6 +160,9 @@ impl BusinessCrypto {
         self.verify(stream)
     }
     pub fn accept(&self, pipe: BusinessPipe) -> Result<VerifiedBusinessCrypto, HandshakeError> {
+        if !self.local_identity_current() {
+            return Err(HandshakeError::Identity);
+        }
         let stream = self
             .acceptor
             .accept(pipe)
@@ -124,6 +174,9 @@ impl BusinessCrypto {
         mut stream: PqWgStream<BusinessPipe>,
     ) -> Result<VerifiedBusinessCrypto, HandshakeError> {
         let spki = stream.peer_spki();
+        if !self.identities_current(spki) {
+            return Err(HandshakeError::Identity);
+        }
         let (key, peer) = self
             .extractor
             .resolve_spki_hash(&sha256(spki))
@@ -145,6 +198,8 @@ impl BusinessCrypto {
             stream,
             local: self.local,
             peer,
+            extractor: self.extractor.clone(),
+            local_spki: self.local_spki.clone(),
         })
     }
 }
