@@ -1402,7 +1402,7 @@ where
             if let Some(report) = outcome.update_report {
                 state.note_update_check(report);
             } else {
-                state.update_offer = None;
+                state.clear_update_offer();
                 state.notice_rows = outcome.rows;
             }
             continue;

@@ -648,10 +648,10 @@ pub(crate) fn run(args: &[String], lang: Lang) -> (u8, String, String) {
     };
     let report = inspect(channel, lang);
     let mut output = vec![format!("Boreas {} / {}", local_build(), channel.key())];
-    output.extend(report.rows);
     if select_checked(&report).is_ok() {
         output.push(localized(lang, "Selectable. Confirm UPDATE <manifest sha256> in the console, or pass --confirm-manifest-sha256 to update --apply. Neither downloads before verification.", "可选择。在控制台确认 UPDATE <清单 sha256>，或给 update --apply 传入 --confirm-manifest-sha256。两者都在验证前不下载。", "可選擇。在主控台確認 UPDATE <清單 sha256>，或給 update --apply 傳入 --confirm-manifest-sha256。兩者都在驗證前不下載。").into());
     }
+    output.extend(report.rows);
     output.push(blocked(lang).into());
     (u8::from(!report.checked), output.join("\n"), String::new())
 }
@@ -837,7 +837,7 @@ mod tests {
             UpdateSelection {
                 channel: Channel::Stable,
                 tag: "v1.2.0".into(),
-                digest
+                digest: digest.clone()
             }
         );
         let pre = report(Channel::Pre, "v1.3.0-pre.2", Status::Newer);

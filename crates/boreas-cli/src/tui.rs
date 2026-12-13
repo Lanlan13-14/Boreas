@@ -827,6 +827,10 @@ impl ConsoleState {
         self.view = ConsoleView::Update;
     }
 
+    pub fn clear_update_offer(&mut self) {
+        self.update_offer = None;
+    }
+
     fn apply_service(&mut self, cmd: &str) -> ConsoleEffect {
         match cmd {
             "1" => ConsoleEffect::ServiceStatus,
