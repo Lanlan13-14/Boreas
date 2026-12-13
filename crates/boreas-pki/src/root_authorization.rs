@@ -251,7 +251,7 @@ impl VerifiedIssuerAuthorization {
     /// verification. It does not assert that this grant is latest or active.
     #[cfg(target_os = "linux")]
     pub fn authority_digest(&self) -> [u8; 32] {
-        crate::next_reconcile_checkpoint::grant_digest(self)
+        crate::v4_reconcile_checkpoint::grant_digest(self)
     }
     pub(crate) fn root_fingerprint(&self) -> [u8; 32] {
         self.root_fingerprint

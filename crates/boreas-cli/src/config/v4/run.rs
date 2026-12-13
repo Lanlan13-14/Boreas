@@ -5,9 +5,11 @@
 //! no old daemon, v3 converter, material directory, environment-derived
 //! configuration or anonymous default is reachable from here.
 //!
-//! **Production startup remains closed:** the real revocation-reconciliation
-//! authority owner is not wired; the session driver also refuses unsupported
-//! BUSINESS events rather than forwarding without packet/E2E authorization.
+//! **Production startup remains closed for more than one Core:** the owner is
+//! opened, but both reconciliation directions stay closed. Operator evidence
+//! has no remote hop statement, so startup does not dial, accept, or poll.
+//! The session driver also refuses unsupported BUSINESS events rather than
+//! forwarding without packet/E2E authorization.
 //! Component tests do not open this gate.
 //! The code below describes the currently implemented narrow candidate path,
 //! not a claim that a usable node can be started.
@@ -15,13 +17,15 @@
 //! This milestone admits at the structural gate:
 //!
 //! * a Linux build with `openssl-inner-tls`;
-//! * one named static Edge (`[edge].address` present), or one Core listener
-//!   with exactly one named Edge enrollment;
-//! * one Direct or WSS transport, one Core listener, one Edge dial.
+//! * one named static Edge (`[edge].address` present), or a Core with one or
+//!   two listeners and enrollment disabled;
+//! * each listener is exactly one transport on its own socket (Direct or WSS).
+//!   Direct and WSS may both be open; they are never sniffed on one socket.
+//!   An Edge still dials exactly one endpoint.
 //!
-//! Dynamic address allocation, group credentials, multiple listeners,
-//! multiple Cores and Core-to-Core startup are refused with static codes. They
-//! are not silently mapped onto anything.
+//! Dynamic address allocation, group credentials, a third listener, two
+//! listeners of the same transport, multiple Cores and Core-to-Core startup
+//! are refused with static codes. They are not silently mapped onto anything.
 //!
 //! # Ordering that is part of the authorization
 //!
@@ -32,7 +36,7 @@
 //! 5. One transport with absolute deadline: bind+accept/ dial.
 //! 6. Named inner TLS (real `NamedEdgeClient` / `NamedCoreAcceptor`).
 //! 7. Bounded `HELLO` / `HELLO_ACK`.
-//! 8. Real `next_attach_session` handoff, which must return both a durable
+//! 8. Real `v4_attach_session` handoff, which must return both a durable
 //!    commit proof and the verified static permit.
 //! 9. TUN / routing only after that permit; refusal and cleanup are explicit.
 //!
@@ -115,7 +119,7 @@ mod native {
         fmt,
         fs::{self, DirBuilder, File, OpenOptions},
         io::{self, Read, Write},
-        net::{Shutdown, TcpListener, TcpStream},
+        net::{Shutdown, SocketAddr, TcpListener, TcpStream},
         num::{NonZeroU16, NonZeroU64},
         os::unix::{
             fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -138,37 +142,37 @@ mod native {
 
     use boreas_pki::{
         NodeRole as PkiNodeRole,
-        next_access::VerifiedInitialAccess,
-        next_attach::{ChannelBinding, SignedAttachmentGrant, VerifiedAttachmentGrant},
-        next_core_trust::VerifiedCoreHopKey,
-        next_static::StaticPermitLedger,
-        next_static_permit::{PermitPosition, SignedStaticUsePermit, VerifiedStaticUsePermit},
-        next_static_trust::VerifiedStaticAssignment,
+        v4_access::VerifiedInitialAccess,
+        v4_attach::{ChannelBinding, SignedAttachmentGrant, VerifiedAttachmentGrant},
+        v4_core_trust::VerifiedCoreHopKey,
+        v4_static::StaticPermitLedger,
+        v4_static_permit::{PermitPosition, SignedStaticUsePermit, VerifiedStaticUsePermit},
+        v4_static_trust::VerifiedStaticAssignment,
     };
-    use boreas_proto::next::hello::{
+    use boreas_proto::v4::hello::{
         HELLO_VERSION, Hello, HelloAck, HelloAckFields, HelloFields, LaneCeilings, Limits, Mode,
         TargetCore,
     };
-    use boreas_tun::next_route_plan::{PlanBoundaries, RoutePlan};
+    use boreas_tun::v4_route_plan::{PlanBoundaries, RoutePlan};
     use boreas_tunnel::{
         csprng,
-        next_admission::{
+        openssl_inner_tls::{OpenSslOuterTlsAcceptor, OpenSslOuterTlsConnector},
+        v4_admission::{
             AdmissionGuard, AuthEpoch, CapabilitySet, Class, MonoTime, VerifiedChannel,
         },
-        next_attach_session::{
+        v4_attach_session::{
             AttachCommitError, AttachCommitted, AttachError, AttachRequest, CoreAttachCommit,
             CoreAttachCommitRequest, CoreAttachEvent, CoreAttachInput, CoreAttachSession,
             CoreAttached, EdgeAttachEvent, EdgeAttachIngest, EdgeAttachIngestRequest,
             EdgeAttachInput, EdgeAttachSession, EdgeAttached,
         },
-        next_business_session::{BusinessSession, SessionError},
-        next_endpoint::NextTransport,
-        next_hello_exchange::{HelloExchangeBounds, VerifiedHelloExchange},
-        next_hello_policy::{CoreTarget, EndpointRole, HelloPolicy, NetworkId},
-        next_inner_named::{NamedCoreAcceptor, NamedEdgeClient, VerifiedNamedInner},
-        next_session_policy::LocalCoreTarget,
-        next_transport::{SystemDialer, dial_direct, dial_wss},
-        openssl_inner_tls::{OpenSslOuterTlsAcceptor, OpenSslOuterTlsConnector},
+        v4_business_session::{BusinessSession, SessionError},
+        v4_endpoint::V4Transport,
+        v4_hello_exchange::{HelloExchangeBounds, VerifiedHelloExchange},
+        v4_hello_policy::{CoreTarget, EndpointRole, HelloPolicy, NetworkId},
+        v4_inner_named::{NamedCoreAcceptor, NamedEdgeClient, VerifiedNamedInner},
+        v4_session_policy::LocalCoreTarget,
+        v4_transport::{SystemDialer, dial_direct, dial_wss},
         ws::WsKeepaliveInterval,
         ws_endpoint::SystemWsEndpointResolver,
     };
@@ -178,7 +182,7 @@ mod native {
         load::{self, LoadError},
         model::{
             Body, Config, Core as CoreBody, DEFAULT_STREAMS_PER_SESSION, Edge as EdgeBody,
-            INSTANCE_MAX, Role,
+            INSTANCE_MAX, Role, Transport,
         },
         plan::{CoreIngress, Egress, PlanError, RuntimePlan},
     };
@@ -230,10 +234,109 @@ mod native {
     const CORE_CLASSES: u16 = 0x00E5;
 
     pub(super) fn start(path: &str) -> (u8, String, String) {
-        // No recovered revocation owner exists before the first socket. The
-        // command therefore stays fenced. A caller that already holds one uses
-        // `start_with_provider`; its check runs again on every retry.
-        finish(run_with_retry(Path::new(path), None))
+        // Core must pass revocation startup before any listener. Edge still
+        // retries with no provider until its own attachment owner exists.
+        finish(start_configured(Path::new(path)))
+    }
+
+    /// Core: reconcile, open the owner, then the startup gate, then listen.
+    /// Edge: unchanged `run_with_retry(path, None)`.
+    fn start_configured(path: &Path) -> Result<String, RunError> {
+        let loaded = load::load(path).map_err(RunError::Load)?;
+        if loaded.config.role != Role::Core {
+            return run_with_retry(path, None);
+        }
+        let mut floor = trusted_now_us()?;
+        let now = observe_time(&mut floor)?;
+        let root = StateRoot::derive(&loaded.config)?;
+        root.ensure()?;
+        let _store = DurableStore::open(&root)?;
+        let evidence = root.path.join("control.toml");
+        let text = std::fs::read_to_string(&evidence).map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                RunError::RevocationStartup(
+                    super::super::revocation_runtime::StartupError::EvidenceMissing,
+                )
+            } else {
+                RunError::RevocationStartup(
+                    super::super::revocation_runtime::StartupError::EvidenceInvalid,
+                )
+            }
+        })?;
+        // The manifest checkpoint is opened here and moved into the owner.
+        // It is not discarded: bootstrap pins the current manifest on it.
+        let manifest = boreas_pki::v4_address_store::LocalCheckpoint::open(
+            &root.path.join("manifest.checkpoint"),
+            current_uid(),
+        )
+        .map_err(|_| {
+            RunError::RevocationStartup(super::super::revocation_runtime::StartupError::Checkpoint)
+        })?;
+        super::super::revocation_runtime::start_reconciliation(&loaded.config, &evidence, now)
+            .map_err(RunError::RevocationStartup)?;
+        let startup = super::super::revocation_runtime::open_core(
+            &loaded.config,
+            &text,
+            &root.path,
+            current_uid(),
+            manifest,
+            core_cleanup(),
+            now,
+        )
+        .map_err(RunError::RevocationStartup)?;
+        // The plan's listeners are the only sockets. Binding records which of
+        // them matches each remote directory locator and does not bind again.
+        // One member continues. More than one stays closed: hop evidence is
+        // not in the operator file, so neither direction is dialed or accepted.
+        let plan = RuntimePlan::new(&loaded.config).map_err(RunError::Plan)?;
+        let core_plan = plan.as_core().ok_or(RunError::RoleMismatch)?;
+        let lifecycle = super::super::revocation_runtime::bind_reconciliation_ingress(
+            &startup,
+            core_plan,
+            now,
+            Instant::now(),
+        )
+        .map_err(RunError::RevocationStartup)?;
+        lifecycle
+            .before_gate()
+            .map_err(RunError::RevocationStartup)?;
+        let provider =
+            super::super::revocation_runtime::LiveCoreProvider::from_check(move |utc, mono| {
+                // startup_gate calls synchronized and accepts only Ok(true).
+                // Every fence check, including the one before the listener,
+                // rebuilds the local CorePeer. A missing proof is an error.
+                super::super::revocation_runtime::startup_gate(&startup, utc, mono)
+                    .map(|_| true)
+                    .map_err(|error| error.io())
+            });
+        // Core never reaches the listener with a missing provider. The fence
+        // inside run_with_retry is this gate.
+        run_with_retry(path, Some(&provider))
+    }
+
+    fn current_uid() -> u32 {
+        // SAFETY: geteuid is a pure getter with no arguments or preconditions.
+        unsafe { libc::geteuid() }
+    }
+
+    fn core_cleanup() -> impl FnMut(
+        &boreas_proto::v4_revocation::Statement,
+        &boreas_pki::v4_revoke_fence::Impact,
+        u64,
+    ) -> io::Result<boreas_pki::v4_revocation_log::FenceState>
+    + Send
+    + 'static {
+        |_statement, impact, generation| {
+            // BUSINESS owns denial of a live session. An empty impact is the
+            // only result this startup cleanup can acknowledge; any principal
+            // or session still fails closed.
+            if impact.principal.is_none() && impact.session.is_none() {
+                let _ = generation;
+                Ok(boreas_pki::v4_revocation_log::FenceState::Fenced)
+            } else {
+                Err(io::Error::other("revocation ledger commit or fence failed"))
+            }
+        }
     }
 
     pub(super) fn start_with_provider(
@@ -263,6 +366,13 @@ mod native {
             let now = time_not_before(trusted_now_us()?, utc_floor)?;
             utc_floor = now;
             let role = load::load(path).map_err(RunError::Load)?.config.role;
+            // A Core listener is reachable only through start_configured, which
+            // always installs the startup gate. None is the Edge path.
+            if role == Role::Core && provider.is_none() {
+                return Err(RunError::RevocationStartup(
+                    super::super::revocation_runtime::StartupError::Unsynchronized,
+                ));
+            }
             let owned = provider.map(|provider| {
                 Box::new(BorrowedProvider(provider))
                     as Box<dyn super::super::revocation_fence::LiveRevocationProvider>
@@ -277,7 +387,7 @@ mod native {
     }
 
     fn retry_wait(retry_round: &mut u32) -> Result<(), RunError> {
-        use boreas_tunnel::next_link_retry::{JitterSample, ReconnectPolicy};
+        use boreas_tunnel::v4_link_retry::{JitterSample, ReconnectPolicy};
         let mut sample = None;
         for _ in 0..16 {
             let bytes = csprng::random_array::<2>().map_err(|_| RunError::Entropy)?;
@@ -297,9 +407,9 @@ mod native {
     /// Security, protocol, revocation, state and ambiguous transport failures
     /// are intentionally terminal; never turn a trust failure into a retry.
     fn retryable_establishment(error: &RunError) -> bool {
-        use boreas_tunnel::next_hello_exchange::HelloExchangeError;
-        use boreas_tunnel::next_inner_named::NamedInnerError;
-        use boreas_tunnel::next_transport::NextTransportError;
+        use boreas_tunnel::v4_hello_exchange::HelloExchangeError;
+        use boreas_tunnel::v4_inner_named::NamedInnerError;
+        use boreas_tunnel::v4_transport::V4TransportError;
         fn transient_io(kind: io::ErrorKind) -> bool {
             matches!(
                 kind,
@@ -316,11 +426,11 @@ mod native {
             )
         }
         match error {
-            RunError::Dial(NextTransportError::Deadline) => true,
+            RunError::Dial(V4TransportError::Deadline) => true,
             RunError::Dial(
-                NextTransportError::Dial(kind)
-                | NextTransportError::Resolve(kind)
-                | NextTransportError::Io(kind),
+                V4TransportError::Dial(kind)
+                | V4TransportError::Resolve(kind)
+                | V4TransportError::Io(kind),
             ) => transient_io(*kind),
             RunError::Named(NamedInnerError::Deadline) => true,
             RunError::Hello(
@@ -395,8 +505,8 @@ mod native {
                 let acceptor = provisioned.core_acceptor().map_err(RunError::Material)?;
                 let (inner, class, handshake_deadline) = accept_core(plan, &acceptor, utc_floor)?;
                 let keepalive = match class {
-                    NextTransport::Direct => plan.direct_ping_interval(),
-                    NextTransport::Wss => plan.wss_ping_interval(),
+                    V4Transport::Direct => plan.direct_ping_interval(),
+                    V4Transport::Wss => plan.wss_ping_interval(),
                 };
                 let hello_now = observe_time(utc_floor)?;
                 let exchange = core_hello(
@@ -442,21 +552,21 @@ mod native {
         Ok(())
     }
 
-    fn is_attach_fin(frame: &boreas_proto::next::frame::Frame, stream: u32) -> bool {
-        frame.header().kind() == boreas_proto::next::frame::FrameKind::StreamFin
+    fn is_attach_fin(frame: &boreas_proto::v4::frame::Frame, stream: u32) -> bool {
+        frame.header().kind() == boreas_proto::v4::frame::FrameKind::StreamFin
             && frame.header().stream_id() == stream
     }
 
     fn is_core_attach_fin(
-        id: boreas_tunnel::next_stream::StreamId,
-        outcome: boreas_tunnel::next_stream::FinOutcome,
-        attach: Option<boreas_tunnel::next_stream::StreamId>,
+        id: boreas_tunnel::v4_stream::StreamId,
+        outcome: boreas_tunnel::v4_stream::FinOutcome,
+        attach: Option<boreas_tunnel::v4_stream::StreamId>,
     ) -> bool {
         attach == Some(id)
             && matches!(
                 outcome,
-                boreas_tunnel::next_stream::FinOutcome::HalfClosedRemote
-                    | boreas_tunnel::next_stream::FinOutcome::Closed
+                boreas_tunnel::v4_stream::FinOutcome::HalfClosedRemote
+                    | boreas_tunnel::v4_stream::FinOutcome::Closed
             )
     }
 
@@ -564,12 +674,18 @@ mod native {
         loop {
             let now_us = observe_at_least(utc_floor, time_floor)?;
             time_before_expiry(now_us, outcome.trusted_until_us)?;
-            if business
+            // Control, enrollment, address and revoke frames have no production
+            // owner in this process: dropping them would hide a revocation or
+            // invent an address. BUSINESS ciphertext is not packet authority.
+            // Both stop the node. Idle is the only continuable outcome.
+            match business
                 .poll(MonoTime::from_millis(elapsed_millis(outcome.started)))
                 .map_err(RunError::Business)?
-                .is_some()
             {
-                return Err(RunError::RuntimeNotReady);
+                None => {}
+                Some(boreas_tunnel::v4_business_session::SessionEvent::Open { lane, .. })
+                    if lane == boreas_tunnel::v4_credit::Lane::Event => {}
+                Some(_) => return Err(RunError::RuntimeNotReady),
             }
             business.wait(ATTACH_IDLE_CAP).map_err(RunError::Business)?;
         }
@@ -594,13 +710,59 @@ mod native {
                 if core.enrollment.enabled {
                     return Err(RunError::EnrollmentUnsupported);
                 }
-                if core.listeners.len() != 1 {
+                // Proposal §2.2 / §4.1: at most two listeners, each socket one
+                // transport. Schema already rejects 0, >2, a repeated
+                // transport and an unproven same-port overlap. Re-check here
+                // so a hand-built config cannot bind two classes to one fd.
+                if core.listeners.is_empty() || core.listeners.len() > 2 {
                     return Err(RunError::MultiListenerUnsupported);
+                }
+                let mut seen_direct = false;
+                let mut seen_wss = false;
+                let mut binds = Vec::with_capacity(core.listeners.len());
+                for listener in &core.listeners {
+                    match listener.transport {
+                        Transport::Direct => {
+                            if seen_direct {
+                                return Err(RunError::ListenerTransport);
+                            }
+                            seen_direct = true;
+                        }
+                        Transport::Wss => {
+                            if seen_wss {
+                                return Err(RunError::ListenerTransport);
+                            }
+                            seen_wss = true;
+                        }
+                    }
+                    let socket = listener.bind.socket();
+                    if binds
+                        .iter()
+                        .any(|previous| sockets_overlap(*previous, socket))
+                    {
+                        return Err(RunError::ListenerTransport);
+                    }
+                    binds.push(socket);
                 }
                 Ok(())
             }
             _ => Err(RunError::RoleMismatch),
         }
+    }
+
+    /// True when two binds are the same socket or cannot be proven disjoint.
+    ///
+    /// This is [`super::super::schema::bind_conflict`], not a second classifier.
+    /// IPv4-mapped forms collapse onto the IPv4 address, and `::ffff:0.0.0.0`
+    /// stays a wildcard: mapping it to `0.0.0.0` and treating equality as the
+    /// only overlap would accept `[::]` together with `::ffff:0.0.0.0` on one
+    /// port. Unspecified overlap is refused rather than probed. Distinct
+    /// specified addresses on one port stay distinct.
+    fn sockets_overlap(left: SocketAddr, right: SocketAddr) -> bool {
+        !matches!(
+            super::super::schema::bind_conflict(left, right),
+            super::super::schema::BindConflict::None
+        )
     }
 
     fn trusted_now_us() -> Result<u64, RunError> {
@@ -1162,7 +1324,7 @@ mod native {
         egress: &Egress,
         client: &NamedEdgeClient,
         utc_floor: &mut u64,
-    ) -> Result<(VerifiedNamedInner, NextTransport), RunError> {
+    ) -> Result<(VerifiedNamedInner, V4Transport), RunError> {
         let deadline = Instant::now()
             .checked_add(START_BUDGET)
             .ok_or(RunError::Deadline)?;
@@ -1199,17 +1361,23 @@ mod native {
     /// Bind every configured ingress, then keep those listeners until one peer
     /// completes named inner TLS or the original accept deadline elapses.
     ///
-    /// An unauthenticated scanner, a failed outer handshake, or a named-peer
-    /// refusal closes only that socket. The listeners stay open and the global
+    /// Each listener is one transport on its own socket. Direct and WSS are
+    /// never accepted from the same fd, and a byte is never sniffed to choose
+    /// a class. An unauthenticated scanner, a failed outer handshake, or a
+    /// named-peer refusal closes only that socket. The listeners stay open and
+    /// the global
     /// deadline is not restarted. Local certificate, key, clock, or listener
     /// failures are terminal: they are not retried and they never grant an
-    /// identity. The structural gate still admits only one listener; this loop
-    /// does not add concurrent sessions or extra threads.
+    /// identity. At most two listeners are admitted; this loop does not add
+    /// concurrent sessions or extra threads.
     fn accept_core(
         plan: &super::super::plan::CorePlan<'_>,
         acceptor: &NamedCoreAcceptor,
         utc_floor: &mut u64,
-    ) -> Result<(VerifiedNamedInner, NextTransport, Instant), RunError> {
+    ) -> Result<(VerifiedNamedInner, V4Transport, Instant), RunError> {
+        if plan.ingress().is_empty() || plan.ingress().len() > 2 {
+            return Err(RunError::MultiListenerUnsupported);
+        }
         let listeners: Vec<TcpListener> = plan
             .ingress()
             .iter()
@@ -1222,23 +1390,26 @@ mod native {
         if listeners.is_empty() {
             return Err(RunError::MultiListenerUnsupported);
         }
-        // Parsed once. A hostile connection must not force PEM reparsing, and
-        // a bad local chain fails before any peer is accepted. Identical WSS
-        // material shares one context through an index, not a second parse.
-        let (outer, outer_index) = prebuild_outer_acceptors(plan.ingress())?;
-        if outer_index.len() != listeners.len()
-            || outer_index
-                .iter()
-                .any(|slot| slot.is_some_and(|index| index >= outer.len()))
-        {
+        // Parsed once, before any peer is accepted. A hostile connection must
+        // not force PEM reparsing, and a bad local chain fails closed. Each
+        // WSS listener gets its own acceptor at its configuration index:
+        // sharing one context by PEM bytes would let a later credential edit
+        // on one entry silently change the other. Direct slots stay `None`.
+        let outer = prebuild_outer_acceptors(plan.ingress())?;
+        if outer.len() != listeners.len() {
             return Err(RunError::HelloProfile);
         }
         let deadline = Instant::now()
             .checked_add(ACCEPT_BUDGET)
             .ok_or(RunError::Deadline)?;
         let mut rejected = 0u32;
+        // Rotating the start index keeps a busy listener from starving the
+        // other. The scan itself is still one pass over every socket, and the
+        // handshake that follows stays on this thread.
+        let mut cursor = 0usize;
         loop {
-            let (index, tcp) = accept_bounded(&listeners, deadline)?;
+            let (index, tcp) = accept_bounded(&listeners, cursor, deadline)?;
+            cursor = index.saturating_add(1);
             let handshake_deadline = handshake_deadline(deadline)?;
             // Outer and inner TLS install a fresh socket timeout on each read.
             // This watchdog keeps the original absolute deadline: one byte does
@@ -1250,19 +1421,17 @@ mod native {
             let admitted = match ingress {
                 CoreIngress::Direct { ingress, .. } => ingress
                     .accept(tcp, handshake_deadline)
-                    .map(|transport| (NextTransport::Direct, transport))
+                    .map(|transport| (V4Transport::Direct, transport))
                     .map_err(RunError::Dial),
                 CoreIngress::Wss { ingress, .. } => {
-                    let slot = outer_index
+                    let tls = outer
                         .get(index)
-                        .copied()
-                        .flatten()
+                        .and_then(Option::as_ref)
                         .ok_or(RunError::HelloProfile)?;
-                    let tls = outer.get(slot).ok_or(RunError::HelloProfile)?;
                     ingress
                         .clone()
                         .accept(tcp, tls, handshake_deadline)
-                        .map(|transport| (NextTransport::Wss, transport))
+                        .map(|transport| (V4Transport::Wss, transport))
                         .map_err(RunError::Dial)
                 }
             };
@@ -1296,38 +1465,33 @@ mod native {
         }
     }
 
-    /// One outer acceptor per distinct WSS chain, built before the accept loop.
-    /// Direct ingress maps to `None`. Matching certificate and key bytes share
-    /// one parsed context; the acceptor type is not `Clone`.
+    /// One outer acceptor per ingress slot, built before the accept loop.
+    /// Direct slots stay `None`. A WSS slot is parsed from that listener's own
+    /// borrowed chain and key. Identical PEM bytes still produce a distinct
+    /// acceptor, so material stays bound to the socket that declared it.
     fn prebuild_outer_acceptors(
         ingress: &[CoreIngress<'_>],
-    ) -> Result<(Vec<OpenSslOuterTlsAcceptor>, Vec<Option<usize>>), RunError> {
-        // Exact chain bytes decide a candidate. The private key is compared
-        // against the still-borrowed config and is not copied into `seen`.
-        let mut seen: Vec<(usize, Vec<u8>)> = Vec::new();
-        let mut acceptors = Vec::new();
-        let mut index = Vec::with_capacity(ingress.len());
-        for (entry_index, entry) in ingress.iter().enumerate() {
+    ) -> Result<Vec<Option<OpenSslOuterTlsAcceptor>>, RunError> {
+        let mut acceptors = Vec::with_capacity(ingress.len());
+        for entry in ingress {
             let Some(tls) = entry.tls() else {
-                index.push(None);
+                if entry.transport() != Transport::Direct {
+                    return Err(RunError::HelloProfile);
+                }
+                acceptors.push(None);
                 continue;
             };
-            let chain = tls.certificate_chain().as_bytes();
-            let key = tls.private_key().as_bytes();
-            if let Some(found) = seen.iter().position(|(prior, prior_chain)| {
-                let prior_tls = ingress[*prior].tls().expect("wss slot");
-                prior_chain == chain && prior_tls.private_key().as_bytes() == key
-            }) {
-                index.push(Some(found));
-                continue;
+            if entry.transport() != Transport::Wss {
+                return Err(RunError::HelloProfile);
             }
-            let acceptor =
-                OpenSslOuterTlsAcceptor::from_pem(chain, key).map_err(RunError::OuterTls)?;
-            seen.push((entry_index, chain.to_vec()));
-            index.push(Some(acceptors.len()));
-            acceptors.push(acceptor);
+            let acceptor = OpenSslOuterTlsAcceptor::from_pem(
+                tls.certificate_chain().as_bytes(),
+                tls.private_key().as_bytes(),
+            )
+            .map_err(RunError::OuterTls)?;
+            acceptors.push(Some(acceptor));
         }
-        Ok((acceptors, index))
+        Ok(acceptors)
     }
 
     /// Short absolute budget for this socket, never past the global deadline.
@@ -1360,13 +1524,13 @@ mod native {
     /// Peer/scanner failures of the outer accept. Local path, budget, and
     /// context failures stay terminal so a bad configuration cannot loop.
     pub(crate) fn peer_ingress_rejection(error: &RunError) -> bool {
-        use boreas_tunnel::next_transport::NextTransportError;
+        use boreas_tunnel::v4_transport::V4TransportError;
         match error {
             RunError::Dial(
-                NextTransportError::Deadline
-                | NextTransportError::Io(_)
-                | NextTransportError::OuterTls(_)
-                | NextTransportError::Upgrade(_),
+                V4TransportError::Deadline
+                | V4TransportError::Io(_)
+                | V4TransportError::OuterTls(_)
+                | V4TransportError::Upgrade(_),
             ) => true,
             _ => false,
         }
@@ -1437,21 +1601,33 @@ mod native {
         }
     }
 
+    /// One non-blocking pass, then a short sleep, until `deadline`.
+    ///
+    /// `start` is the first listener examined. A full queue on listener 0 must
+    /// not hide a peer already waiting on listener 1: each call begins one slot
+    /// later, and every WouldBlock listener is still visited in the same pass.
+    /// The returned socket is taken only while the absolute deadline is still
+    /// in the future; a late accept is closed and reported as a timeout. The
+    /// deadline is never refreshed by a byte or by another listener.
     fn accept_bounded(
         listeners: &[TcpListener],
+        start: usize,
         deadline: Instant,
     ) -> Result<(usize, TcpStream), RunError> {
         if listeners.is_empty() {
             return Err(RunError::Bind);
         }
+        let start = start % listeners.len();
         loop {
             if Instant::now() >= deadline {
                 return Err(RunError::AcceptTimeout);
             }
-            for (index, listener) in listeners.iter().enumerate() {
-                match listener.accept() {
+            for step in 0..listeners.len() {
+                let index = (start + step) % listeners.len();
+                match listeners[index].accept() {
                     Ok((tcp, _peer)) => {
                         if Instant::now() >= deadline {
+                            drop(tcp);
                             return Err(RunError::AcceptTimeout);
                         }
                         tcp.set_nonblocking(false).map_err(|_| RunError::Bind)?;
@@ -1465,9 +1641,12 @@ mod native {
                     Err(_) => return Err(RunError::Bind),
                 }
             }
-            std::thread::sleep(
-                Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now())),
-            );
+            let pause =
+                Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now()));
+            if pause.is_zero() {
+                return Err(RunError::AcceptTimeout);
+            }
+            std::thread::sleep(pause);
         }
     }
 
@@ -1542,22 +1721,21 @@ mod native {
         VerifiedHelloExchange::core_accept(inner, policy, local, bounds, |hello, _peer| {
             let granted = hello.classes() & EDGE_CLASSES;
             if granted == 0 {
-                return Err(boreas_tunnel::next_hello_exchange::HelloExchangeError::AckBuild);
+                return Err(boreas_tunnel::v4_hello_exchange::HelloExchangeError::AckBuild);
             }
             let limits = limits_for(granted)
-                .map_err(|_| boreas_tunnel::next_hello_exchange::HelloExchangeError::AckBuild)?;
+                .map_err(|_| boreas_tunnel::v4_hello_exchange::HelloExchangeError::AckBuild)?;
             HelloAck::new(HelloAckFields {
                 version: HELLO_VERSION,
                 net_id: net,
-                transport_id: csprng::random_array::<16>().map_err(|_| {
-                    boreas_tunnel::next_hello_exchange::HelloExchangeError::AckBuild
-                })?,
+                transport_id: csprng::random_array::<16>()
+                    .map_err(|_| boreas_tunnel::v4_hello_exchange::HelloExchangeError::AckBuild)?,
                 limits,
                 granted_classes: granted,
                 conn_epoch: hello.conn_epoch(),
                 server_time: now_us,
             })
-            .map_err(|_| boreas_tunnel::next_hello_exchange::HelloExchangeError::AckBuild)
+            .map_err(|_| boreas_tunnel::v4_hello_exchange::HelloExchangeError::AckBuild)
         })
         .map_err(RunError::Hello)
     }
@@ -1568,7 +1746,7 @@ mod native {
         let now = Instant::now();
         if now >= handshake_deadline {
             return Err(RunError::Hello(
-                boreas_tunnel::next_hello_exchange::HelloExchangeError::Deadline,
+                boreas_tunnel::v4_hello_exchange::HelloExchangeError::Deadline,
             ));
         }
         let remaining = handshake_deadline
@@ -1576,7 +1754,7 @@ mod native {
             .min(HELLO_BUDGET);
         if remaining < Duration::from_millis(1) {
             return Err(RunError::Hello(
-                boreas_tunnel::next_hello_exchange::HelloExchangeError::Deadline,
+                boreas_tunnel::v4_hello_exchange::HelloExchangeError::Deadline,
             ));
         }
         let per_operation = HELLO_PER_OPERATION.min(remaining);
@@ -1656,7 +1834,7 @@ mod native {
         fn new(
             permit: VerifiedStaticUsePermit,
             grant: VerifiedAttachmentGrant,
-            transport: NextTransport,
+            transport: V4Transport,
             committed: AttachCommitted,
             session: LiveAttach,
             started: Instant,
@@ -1685,7 +1863,7 @@ mod native {
         fn retire(&mut self) -> Result<(), RunError> {
             let transport = std::mem::replace(&mut self._session, LiveAttach::Handoff);
             drop(transport);
-            use boreas_tunnel::next_link_owner::static_recovery::GenerationResources;
+            use boreas_tunnel::v4_link_owner::static_recovery::GenerationResources;
             if let Some(network) = self._network.take() {
                 network
                     .shutdown_verified()
@@ -1717,21 +1895,21 @@ mod native {
         }
     }
 
-    impl boreas_tunnel::next_link_owner::static_recovery::GenerationResources for LinuxNetGuard {
+    impl boreas_tunnel::v4_link_owner::static_recovery::GenerationResources for LinuxNetGuard {
         fn shutdown_verified(
             mut self,
-        ) -> Result<(), boreas_tunnel::next_link_owner::RetirementError> {
+        ) -> Result<(), boreas_tunnel::v4_link_owner::RetirementError> {
             self.shutdown()
                 .is_clean()
                 .then_some(())
-                .ok_or(boreas_tunnel::next_link_owner::RetirementError)
+                .ok_or(boreas_tunnel::v4_link_owner::RetirementError)
         }
     }
 
-    fn transport_name(transport: NextTransport) -> &'static str {
+    fn transport_name(transport: V4Transport) -> &'static str {
         match transport {
-            NextTransport::Direct => "direct",
-            NextTransport::Wss => "wss",
+            V4Transport::Direct => "direct",
+            V4Transport::Wss => "wss",
         }
     }
 
@@ -1748,7 +1926,7 @@ mod native {
         config: &Config,
         edge: &EdgeBody,
         provisioned: &super::super::material::ProvisionedEdge,
-        class: NextTransport,
+        class: V4Transport,
         keepalive: WsKeepaliveInterval,
         store: &DurableStore,
         utc_floor: &mut u64,
@@ -1824,7 +2002,7 @@ mod native {
             previous_permit,
         };
 
-        let mut session = boreas_tunnel::next_attach_session::attach_edge(
+        let mut session = boreas_tunnel::v4_attach_session::attach_edge(
             exchange,
             keepalive,
             input,
@@ -1858,7 +2036,7 @@ mod native {
         config: &Config,
         _core: &CoreBody,
         provisioned: &super::super::material::ProvisionedCore,
-        class: NextTransport,
+        class: V4Transport,
         keepalive: WsKeepaliveInterval,
         store: &DurableStore,
         utc_floor: &mut u64,
@@ -1885,7 +2063,7 @@ mod native {
         // stopped using this address; never issue a second active permit.
         if previous_permit.is_some() {
             return Err(RunError::Ledger(
-                boreas_pki::next_static::Error::AddressFenced,
+                boreas_pki::v4_static::Error::AddressFenced,
             ));
         }
         // Sample UTC after starting the monotonic origin; this makes the
@@ -1938,7 +2116,7 @@ mod native {
             previous_permit,
         };
 
-        let mut session = boreas_tunnel::next_attach_session::attach_core(
+        let mut session = boreas_tunnel::v4_attach_session::attach_core(
             exchange,
             keepalive,
             input,
@@ -2293,10 +2471,14 @@ mod native {
         RoleMismatch,
         RuntimeNotReady,
         RevocationFence(super::super::revocation_fence::FenceError),
+        RevocationStartup(super::super::revocation_runtime::StartupError),
         DynamicEdgeUnsupported,
         EnrollmentUnsupported,
         EnrollmentNotProvisioned,
         MultiListenerUnsupported,
+        /// Two listeners claim one transport, or two binds name one socket.
+        /// Direct and WSS are never multiplexed by sniffing a single fd.
+        ListenerTransport,
         Material(super::super::material::MaterialError),
         Plan(PlanError),
         StateRoot,
@@ -2312,16 +2494,16 @@ mod native {
         Bind,
         AcceptTimeout,
         Deadline,
-        Dial(boreas_tunnel::next_transport::NextTransportError),
+        Dial(boreas_tunnel::v4_transport::V4TransportError),
         OuterTls(boreas_tunnel::TunnelError),
-        Named(boreas_tunnel::next_inner_named::NamedInnerError),
+        Named(boreas_tunnel::v4_inner_named::NamedInnerError),
         NamedCoreHop,
         HelloProfile,
-        Hello(boreas_tunnel::next_hello_exchange::HelloExchangeError),
+        Hello(boreas_tunnel::v4_hello_exchange::HelloExchangeError),
         AttachMaterial,
         AdmissionInput,
-        Admission(boreas_tunnel::next_admission::AdmissionError),
-        Ledger(boreas_pki::next_static::Error),
+        Admission(boreas_tunnel::v4_admission::AdmissionError),
+        Ledger(boreas_pki::v4_static::Error),
         Attach(AttachError),
         Business(SessionError),
         AttachExpiry,
@@ -2340,10 +2522,12 @@ mod native {
                 Self::RoleMismatch => "E_RUNTIME_ROLE_BODY_MISMATCH",
                 Self::RuntimeNotReady => "E_RUNTIME_NOT_WIRED",
                 Self::RevocationFence(_) => "E_RUNTIME_REVOCATION_RECONCILIATION_UNAVAILABLE",
+                Self::RevocationStartup(_) => "E_RUNTIME_REVOCATION_STARTUP",
                 Self::DynamicEdgeUnsupported => "E_RUNTIME_DYNAMIC_UNSUPPORTED",
                 Self::EnrollmentUnsupported => "E_RUNTIME_ENROLLMENT_UNSUPPORTED",
                 Self::EnrollmentNotProvisioned => "E_RUNTIME_ENROLLMENT_NOT_PROVISIONED",
                 Self::MultiListenerUnsupported => "E_RUNTIME_MULTI_LISTENER_UNSUPPORTED",
+                Self::ListenerTransport => "E_RUNTIME_LISTENER_TRANSPORT",
                 Self::Material(_) => "E_RUNTIME_MATERIAL",
                 Self::Plan(_) => "E_RUNTIME_PLAN",
                 Self::StateRoot => "E_RUNTIME_STATE_ROOT",
@@ -2390,6 +2574,7 @@ mod native {
             match self {
                 Self::Load(error) => fmt::Display::fmt(error, formatter),
                 Self::RevocationFence(error) => fmt::Display::fmt(error, formatter),
+                Self::RevocationStartup(error) => formatter.write_str(error.text()),
                 Self::Material(error) => fmt::Display::fmt(error, formatter),
                 Self::Plan(error) => fmt::Display::fmt(error, formatter),
                 Self::Dial(error) => fmt::Display::fmt(error, formatter),
@@ -2418,9 +2603,12 @@ mod native {
                 Self::EnrollmentNotProvisioned => formatter.write_str(
                     "online enrollment policy is present but no live issuer or journal is bound",
                 ),
-                Self::MultiListenerUnsupported => {
-                    formatter.write_str("exactly one Core listener is supported in this milestone")
-                }
+                Self::MultiListenerUnsupported => formatter.write_str(
+                    "a Core listener set must be one or two sockets, each a single transport",
+                ),
+                Self::ListenerTransport => formatter.write_str(
+                    "Direct and WSS cannot share one socket; each listener is one transport",
+                ),
                 Self::StateRoot => formatter.write_str("state root is not the derived path"),
                 Self::StateShape => formatter.write_str("state path is not a real directory"),
                 Self::StateOwner => {

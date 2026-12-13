@@ -13,13 +13,26 @@ use std::{
 use super::super::super::model::Config;
 use super::super::super::{load, merge, source};
 use super::{
-    DIAL_BUDGET, DEFAULT_STREAMS_PER_SESSION, DurableStore, EDGE_CLASSES, HELLO_CONN_WINDOW,
-    HELLO_MAX_FRAME, REJECT_BACKOFF, RunError, StateRoot, accept_bounded, admission_expiry,
-    advance_time, gate, handshake_deadline, is_attach_fin, is_core_attach_fin, limits_for,
-    peer_ingress_rejection, peer_named_rejection, reject_pause, retryable_establishment,
-    time_before_expiry, time_not_before, transport_name,
+    CORE_CLASSES, DIAL_BUDGET, DEFAULT_STREAMS_PER_SESSION, DurableStore, EDGE_CLASSES,
+    HELLO_CONN_WINDOW, HELLO_MAX_FRAME, REJECT_BACKOFF, RunError, StateRoot, accept_bounded,
+    admission_expiry, advance_time, gate, handshake_deadline, is_attach_fin, is_core_attach_fin,
+    limits_for, peer_ingress_rejection, peer_named_rejection, reject_pause, retryable_establishment,
+    sockets_overlap, time_before_expiry, time_not_before, transport_name,
 };
-use boreas_tunnel::next_endpoint::NextTransport;
+use boreas_tunnel::v4_endpoint::V4Transport;
+
+fn load_error_is_bind(text: &str) -> bool {
+    match load::validate(
+        source::Shape::SingleFile,
+        &[merge::Part::new(0, "<test>", text)],
+    ) {
+        Ok(_) => false,
+        Err(error) => {
+            let rendered = error.to_string();
+            rendered.contains("same socket") || rendered.contains("cannot be proven")
+        }
+    }
+}
 
 fn config_from(text: &str) -> Config {
     load::validate(
@@ -179,9 +192,9 @@ fn runtime_reports_precise_revocation_fence_failure_without_opening_gate() {
 
 #[test]
 fn retry_is_limited_to_transient_pre_attach_failures() {
-    use boreas_tunnel::next_hello_exchange::HelloExchangeError as Hello;
-    use boreas_tunnel::next_inner_named::NamedInnerError as Named;
-    use boreas_tunnel::next_transport::NextTransportError as Transport;
+    use boreas_tunnel::v4_hello_exchange::HelloExchangeError as Hello;
+    use boreas_tunnel::v4_inner_named::NamedInnerError as Named;
+    use boreas_tunnel::v4_transport::V4TransportError as Transport;
     assert!(retryable_establishment(&RunError::Dial(Transport::Dial(std::io::ErrorKind::ConnectionRefused))));
     assert!(retryable_establishment(&RunError::Dial(Transport::Io(std::io::ErrorKind::ConnectionReset))));
     assert!(!retryable_establishment(&RunError::Dial(Transport::Dial(std::io::ErrorKind::PermissionDenied))));
@@ -202,35 +215,53 @@ fn retry_is_limited_to_transient_pre_attach_failures() {
     assert!(!retryable_establishment(&RunError::DurableConflict));
 }
 
-#[test]
-fn gate_refuses_dynamic_edge_and_multiple_listeners() {
-    assert!(matches!(
-        gate(&edge_config(true)),
-        Err(RunError::DynamicEdgeUnsupported)
-    ));
-    assert!(gate(&edge_config(false)).is_ok());
+    #[test]
+    fn gate_refuses_dynamic_edge_and_multiple_listeners() {
+        assert!(matches!(
+            gate(&edge_config(true)),
+            Err(RunError::DynamicEdgeUnsupported)
+        ));
+        assert!(gate(&edge_config(false)).is_ok());
 
-    let core = config_from(&core_text(false, false));
-    assert!(gate(&core).is_ok());
-    let core = config_from(&core_text(false, true));
-    assert!(matches!(
-        gate(&core),
-        Err(RunError::MultiListenerUnsupported)
-    ));
-    let core = config_from(&core_text(true, false));
-    assert!(matches!(gate(&core), Err(RunError::EnrollmentUnsupported)));
-    let mut online = core_text(true, false);
-    online.push_str(
-        "mode = \"online\"\nstate = \"enrollment.journal\"\n\
+        let core = config_from(&core_text(false, false));
+        assert!(gate(&core).is_ok());
+        let core = config_from(&core_text(false, true));
+        assert!(
+            gate(&core).is_ok(),
+            "Direct and WSS on distinct sockets are the proposal's two-entry Core"
+        );
+        let mixed = core_text(false, false)
+            .replace("address = \"127.0.0.1:7443\"", "address = \"0.0.0.0:7443\"")
+            + "\
+         [[listen]]\n\
+         transport = \"wss\"\n\
+         address = \"0.0.0.0:7443\"\n\
+         advertise = \"wss://core.example.test/tunnel\"\n\
+         certificate-chain = \"fixture-chain\"\n\
+         private-key = \"fixture-key\"\n";
+        // Schema refuses the unproven same-port overlap before the runtime gate.
+        // The classifier itself is covered by `same_socket_never_shares_a_transport`.
+        assert!(load_error_is_bind(&mixed));
+        // The schema never emits two listeners of one transport. A hand-built
+        // model still has to be refused here, or both sockets would be Direct.
+        let mut doubled = core.clone();
+        if let super::super::super::model::Body::Core(body) = &mut doubled.body {
+            body.listeners.push(body.listeners[0].clone());
+        }
+        assert!(matches!(gate(&doubled), Err(RunError::ListenerTransport)));
+        let core = config_from(&core_text(true, false));
+        assert!(matches!(gate(&core), Err(RunError::EnrollmentUnsupported)));
+        let mut online = core_text(true, false);
+        online.push_str(
+            "mode = \"online\"\nstate = \"enrollment.journal\"\n\
          csr-pop-oid = \"1.3.6.1.4.1.55555.1.1\"\nidentity-ttl-seconds = 3600\n",
-    );
-    let core = config_from(&online);
-    assert!(matches!(
-        gate(&core),
-        Err(RunError::EnrollmentNotProvisioned)
-    ));
-}
-
+        );
+        let core = config_from(&online);
+        assert!(matches!(
+            gate(&core),
+            Err(RunError::EnrollmentNotProvisioned)
+        ));
+    }
 #[test]
 fn state_root_is_derived_from_config_only() {
     let root = TempRoot::new("derive");
@@ -485,28 +516,99 @@ fn durable_store_is_atomic_and_refuses_symlink_target() {
     ));
 }
 
+    #[test]
+    fn hello_limits_match_the_class_bitmap_exactly() {
+        let limits = limits_for(EDGE_CLASSES).expect("edge limits");
+        let lanes = limits.lanes().as_array();
+        assert_eq!(limits.max_streams(), DEFAULT_STREAMS_PER_SESSION);
+        assert_eq!(limits.max_frame(), HELLO_MAX_FRAME);
+        assert_eq!(limits.conn_window(), HELLO_CONN_WINDOW);
+        let mut mask = 0u16;
+        for (index, ceiling) in lanes.iter().enumerate() {
+            if *ceiling != 0 {
+                mask |= 1u16 << index;
+            }
+        }
+        assert_eq!(mask, EDGE_CLASSES);
+        // Direct and WSS share this bitmap. `core_hello` intersects the peer's
+        // classes with EDGE_CLASSES and never consults which listener accepted,
+        // so a second entry cannot drop a stream class the first one carries.
+        let both = limits_for(EDGE_CLASSES | CORE_CLASSES).expect("both");
+        // Lane 0 is in both bitmaps. Lane 7 is Core-only (0x00E5) and must stay
+        // open on whichever listener accepted the peer.
+        assert_eq!(both.lanes().as_array()[0], lanes[0]);
+        assert_ne!(both.lanes().as_array()[7], 0);
+        assert_eq!(lanes[7], 0);
+        assert!(
+            usize::try_from(lanes[3]).unwrap()
+                >= boreas_tunnel::v4_attach_session::ATTACH_RESPONSE_LEN
+        );
+        assert!(limits.lanes().total() <= u64::from(limits.conn_window()));
+    }
 #[test]
-fn hello_limits_match_the_class_bitmap_exactly() {
-    let limits = limits_for(EDGE_CLASSES).expect("edge limits");
-    let lanes = limits.lanes().as_array();
-    assert_eq!(limits.max_streams(), DEFAULT_STREAMS_PER_SESSION);
-    assert_eq!(limits.max_frame(), HELLO_MAX_FRAME);
-    assert_eq!(limits.conn_window(), HELLO_CONN_WINDOW);
-    let mut mask = 0u16;
-    for (index, ceiling) in lanes.iter().enumerate() {
-        if *ceiling != 0 {
-            mask |= 1u16 << index;
+    fn same_socket_never_shares_a_transport() {
+        use std::net::SocketAddr;
+        let parse = |text: &str| text.parse::<SocketAddr>().unwrap();
+        let direct = parse("203.0.113.10:7443");
+        let wss = parse("203.0.113.10:443");
+        let mapped = parse("[::ffff:203.0.113.10]:7443");
+        let wild_v4 = parse("0.0.0.0:7443");
+        let wild_v6 = parse("[::]:7443");
+        let mapped_wild = parse("[::ffff:0.0.0.0]:7443");
+        let other = parse("203.0.113.11:7443");
+        let other_v6 = parse("[2001:db8::1]:7443");
+        assert!(!sockets_overlap(direct, wss));
+        assert!(sockets_overlap(direct, mapped));
+        assert!(sockets_overlap(direct, wild_v4));
+        assert!(sockets_overlap(direct, wild_v6));
+        assert!(sockets_overlap(wild_v4, wild_v6));
+        // `::ffff:0.0.0.0` is unspecified. Equality after mapping it to 0.0.0.0
+        // would call the next pair distinct and let two transports share one port.
+        assert!(sockets_overlap(wild_v6, mapped_wild));
+        assert!(sockets_overlap(wild_v4, mapped_wild));
+        assert!(sockets_overlap(direct, mapped_wild));
+        // A specified address against the mapped spelling of 0.0.0.0 is still one
+        // port with a wildcard. `is_unspecified` is false for that spelling.
+        assert!(sockets_overlap(direct, parse("[::ffff:0.0.0.0]:7443")));
+        assert!(!sockets_overlap(direct, other));
+        assert!(!sockets_overlap(direct, other_v6));
+        assert!(sockets_overlap(direct, direct));
+        assert!(!sockets_overlap(wild_v4, parse("0.0.0.0:443")));
+        let conflict = |left: SocketAddr, right: SocketAddr| {
+            !matches!(
+                super::super::schema::bind_conflict(left, right),
+                super::super::schema::BindConflict::None
+            )
+        };
+        for (left, right) in [
+            (direct, wss),
+            (direct, mapped),
+            (direct, wild_v4),
+            (direct, wild_v6),
+            (wild_v4, wild_v6),
+            (wild_v6, mapped_wild),
+            (wild_v4, mapped_wild),
+            (direct, mapped_wild),
+            (direct, other),
+            (direct, other_v6),
+            (direct, direct),
+            (mapped, mapped_wild),
+            (other_v6, wild_v6),
+            (
+                parse("[::ffff:203.0.113.10]:443"),
+                parse("203.0.113.11:443"),
+            ),
+        ] {
+            assert_eq!(
+                sockets_overlap(left, right),
+                conflict(left, right),
+                "{left} vs {right}"
+            );
         }
     }
-    assert_eq!(mask, EDGE_CLASSES);
-    assert!(usize::try_from(lanes[3]).unwrap() >= boreas_tunnel::next_attach_session::ATTACH_RESPONSE_LEN);
-    assert!(limits.lanes().total() <= u64::from(limits.conn_window()));
-}
-
-#[test]
 fn transport_names_are_stable_and_never_include_a_locator() {
-    assert_eq!(transport_name(NextTransport::Direct), "direct");
-    assert_eq!(transport_name(NextTransport::Wss), "wss");
+    assert_eq!(transport_name(V4Transport::Direct), "direct");
+    assert_eq!(transport_name(V4Transport::Wss), "wss");
 }
 
 #[test]
@@ -522,12 +624,12 @@ fn admission_deadline_never_rounds_past_signed_expiry() {
     assert!(admission_expiry(10_999, 10_000).is_err());
     assert!(admission_expiry(11_000, 10_000).is_ok());
     assert_eq!(admission_expiry(11_999, 10_000).unwrap(),
-               boreas_tunnel::next_admission::MonoTime::from_millis(1));
+               boreas_tunnel::v4_admission::MonoTime::from_millis(1));
 }
 
 #[test]
 fn production_handoff_only_accepts_fin_for_the_attach_stream() {
-    use boreas_proto::next::frame::{Decoder, FrameHeader, FrameKind};
+    use boreas_proto::v4::frame::{Decoder, FrameHeader, FrameKind};
     let decode = |kind, id, payload: &[u8]| {
         let mut bytes = FrameHeader::new(kind, id, payload.len() as u32).unwrap().encode().to_vec();
         bytes.extend_from_slice(payload);
@@ -539,7 +641,7 @@ fn production_handoff_only_accepts_fin_for_the_attach_stream() {
     assert!(is_attach_fin(&fin, 1));
     assert!(!is_attach_fin(&other, 1));
     assert!(!is_attach_fin(&reset, 1));
-    use boreas_tunnel::next_stream::{FinOutcome, StreamId};
+    use boreas_tunnel::v4_stream::{FinOutcome, StreamId};
     let attach = StreamId::from_wire(1).unwrap();
     let other = StreamId::from_wire(3).unwrap();
     assert!(is_core_attach_fin(attach, FinOutcome::HalfClosedRemote, Some(attach)));
@@ -549,24 +651,61 @@ fn production_handoff_only_accepts_fin_for_the_attach_stream() {
     assert!(!is_core_attach_fin(attach, FinOutcome::Ignored, Some(attach)));
 }
 
+    #[test]
+    fn listener_selection_accepts_either_socket_and_enforces_deadline() {
+        use std::{
+            net::{TcpListener, TcpStream},
+            time::{Duration, Instant},
+        };
+        let first = TcpListener::bind("127.0.0.1:0").unwrap();
+        let second = TcpListener::bind("127.0.0.1:0").unwrap();
+        first.set_nonblocking(true).unwrap();
+        second.set_nonblocking(true).unwrap();
+        let listeners = [first, second];
+        let _client = TcpStream::connect(listeners[1].local_addr().unwrap()).unwrap();
+        let (index, _accepted) =
+            accept_bounded(&listeners, 0, Instant::now() + Duration::from_secs(1)).unwrap();
+        assert_eq!(index, 1);
+        let _client = TcpStream::connect(listeners[0].local_addr().unwrap()).unwrap();
+        let (index, _accepted) =
+            accept_bounded(&listeners, 0, Instant::now() + Duration::from_secs(1)).unwrap();
+        assert_eq!(index, 0);
+        assert!(matches!(
+            accept_bounded(&listeners, 0, Instant::now()),
+            Err(RunError::AcceptTimeout)
+        ));
+        assert!(matches!(
+            accept_bounded(&[], 0, Instant::now()),
+            Err(RunError::Bind)
+        ));
+    }
 #[test]
-fn listener_selection_accepts_either_socket_and_enforces_deadline() {
-    use std::{net::{TcpListener, TcpStream}, time::{Duration, Instant}};
-    let first = TcpListener::bind("127.0.0.1:0").unwrap();
-    let second = TcpListener::bind("127.0.0.1:0").unwrap();
-    first.set_nonblocking(true).unwrap();
-    second.set_nonblocking(true).unwrap();
-    let listeners = [first, second];
-    let _client = TcpStream::connect(listeners[1].local_addr().unwrap()).unwrap();
-    let (index, _accepted) = accept_bounded(&listeners, Instant::now() + Duration::from_secs(1)).unwrap();
-    assert_eq!(index, 1);
-    let _client = TcpStream::connect(listeners[0].local_addr().unwrap()).unwrap();
-    let (index, _accepted) = accept_bounded(&listeners, Instant::now() + Duration::from_secs(1)).unwrap();
-    assert_eq!(index, 0);
-    assert!(matches!(accept_bounded(&listeners, Instant::now()), Err(RunError::AcceptTimeout)));
-    assert!(matches!(accept_bounded(&[], Instant::now()), Err(RunError::Bind)));
-}
-
+    fn a_busy_listener_cannot_hide_the_other_socket() {
+        use std::{
+            net::{TcpListener, TcpStream},
+            time::{Duration, Instant},
+        };
+        let first = TcpListener::bind("127.0.0.1:0").unwrap();
+        let second = TcpListener::bind("127.0.0.1:0").unwrap();
+        first.set_nonblocking(true).unwrap();
+        second.set_nonblocking(true).unwrap();
+        let busy = first.local_addr().unwrap();
+        let quiet = second.local_addr().unwrap();
+        // Two queued peers on listener 0, one on listener 1. A scan that always
+        // starts at 0 returns listener 0 twice and never observes listener 1.
+        let _busy_a = TcpStream::connect(busy).unwrap();
+        let _busy_b = TcpStream::connect(busy).unwrap();
+        let _quiet = TcpStream::connect(quiet).unwrap();
+        let listeners = [first, second];
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let (first_index, _) = accept_bounded(&listeners, 0, deadline).unwrap();
+        assert_eq!(first_index, 0);
+        let (second_index, _) = accept_bounded(&listeners, first_index + 1, deadline).unwrap();
+        assert_eq!(
+            second_index, 1,
+            "listener 1 must be served before listener 0's backlog"
+        );
+    }
 #[test]
 fn production_session_deadline_is_exclusive() {
     assert!(time_before_expiry(999, 1000).is_ok());
@@ -576,23 +715,23 @@ fn production_session_deadline_is_exclusive() {
 
 #[test]
 fn unauthenticated_peer_errors_are_not_retried_as_edge_failures() {
-    use boreas_tunnel::next_inner_named::NamedInnerError;
-    use boreas_tunnel::next_transport::NextTransportError;
+    use boreas_tunnel::v4_inner_named::NamedInnerError;
+    use boreas_tunnel::v4_transport::V4TransportError;
     use boreas_tunnel::ws::WsError;
-    let peer = RunError::Dial(NextTransportError::OuterTls("outer accept"));
+    let peer = RunError::Dial(V4TransportError::OuterTls("outer accept"));
     assert!(peer_ingress_rejection(&peer));
     assert!(!retryable_establishment(&peer));
     assert!(peer_ingress_rejection(&RunError::Dial(
-        NextTransportError::Upgrade(WsError::BadUpgrade)
+        V4TransportError::Upgrade(WsError::BadUpgrade)
     )));
     assert!(peer_ingress_rejection(&RunError::Dial(
-        NextTransportError::Deadline
+        V4TransportError::Deadline
     )));
     assert!(!peer_ingress_rejection(&RunError::Dial(
-        NextTransportError::InvalidPath
+        V4TransportError::InvalidPath
     )));
     assert!(!peer_ingress_rejection(&RunError::Dial(
-        NextTransportError::BudgetOverflow
+        V4TransportError::BudgetOverflow
     )));
     assert!(!peer_ingress_rejection(&RunError::HelloProfile));
     assert!(!peer_ingress_rejection(&RunError::Time));

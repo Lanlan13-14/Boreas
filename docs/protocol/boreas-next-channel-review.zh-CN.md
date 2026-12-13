@@ -12,7 +12,7 @@
 - `docs/protocol/boreas-next-session.md` §2–§5、§12（以下称“会话契约”）；
 - `docs/protocol/boreas-next-lifecycle.zh-CN.md` §2、§5、§8（以下称“生命周期契约”）；
 - `crates/boreas-crypto/src/backend.rs`、`crates/boreas-crypto/tests/openssl_mtls_handshake.rs`；
-- 本次新增的 test-only `crates/boreas-crypto/src/backend/next_channel.rs`（仅 exporter seam）；
+- 本次新增的 test-only `crates/boreas-crypto/src/backend/v4_channel.rs`（仅 exporter seam）；
 - `crates/boreas-tunnel/src/tls.rs`、`crates/boreas-tunnel/src/openssl_inner_tls.rs`；
 - 基线 PKI/证书代码、v4 配置模型、`Cargo.toml`/`Cargo.lock` 与 `rust-tls` 构建选项。
 
@@ -51,7 +51,7 @@
    [`SslRef::export_keying_material`](https://docs.rs/openssl/0.10.82/openssl/ssl/struct.SslRef.html#method.export_keying_material)
    存在安全封装 `(out: &mut [u8], label: &str, context: Option<&[u8]>) -> Result<(), ErrorStack>`。
    这解决了“API 是否存在”的未知，不等于本仓库已编译/已跑通；本次只新增 test-only
-   `backend/next_channel.rs`，BID-2 仍保持 open，直到真实测试与运行时接入。
+   `backend/v4_channel.rs`，BID-2 仍保持 open，直到真实测试与运行时接入。
 5. **建议分两步：先做不开放 runtime 的 seam 与样机，再决定是否让 class C 也改用 TLS。**
    若目标是真正的“一种内层通道”，class C 也必须迁移；这会改变 v4 首字节、v3/v4 判别、
    P12/N1 负例与性能基线，不能悄悄做。若只让 A/B 用 TLS，则仍是两种内层通道，必须显式选择、
@@ -93,7 +93,7 @@
 | 全链每张证书必须是 ML-DSA-65 SPKI + ML-DSA-65 签名 OID；链总长 ≤ 4 | `backend.rs:598-642` |
 | 握手完成后才创建 `EstablishedStream`；`verify_result==OK` 才返回 | `backend.rs:783-821` |
 | 协商事实由 `validate_negotiated` 再检查；`resumed` 用 `SSL_session_reused` 读，`zero_rtt` 固定 false | `backend.rs:823-868` |
-| **审查时没有 exporter**：全仓库 `export_keying_material`/exporter/`SSL_export` 搜索无实现；只有文档提到“需要 exporter”。本次新增的 `backend/next_channel.rs` 只是 test-only seam | `docs/protocol/boreas-next-session.md:270,738,897`；`docs/engineering/boreas-next-implementation.zh-CN.md:31`；`crates/boreas-crypto/src/backend/next_channel.rs` |
+| **审查时没有 exporter**：全仓库 `export_keying_material`/exporter/`SSL_export` 搜索无实现；只有文档提到“需要 exporter”。本次新增的 `backend/v4_channel.rs` 只是 test-only seam | `docs/protocol/boreas-next-session.md:270,738,897`；`docs/engineering/boreas-next-implementation.zh-CN.md:31`；`crates/boreas-crypto/src/backend/v4_channel.rs` |
 | **没有“服务器认证、客户端无证书”模式**：客户端构造要求本地证书+私钥；服务端验证模式固定要求客户端证书 | `backend.rs:64-71,128-176,565-570` |
 
 **关键判断**：这个 backend 是“严格 mTLS 握手引擎”，不是“BID-1 通道”。审查时它没有
@@ -110,7 +110,7 @@ Root 授权映射，没有目标 Core 绑定，没有匿名/enrollment 主体，
 3. `SSL_session_reused` 通过 `openssl-sys` FFI 读取（`backend.rs:854-868`）。exporter 不在
    这个 FFI 类别：2026-12-06 docs.rs 查证 0.10.82 有安全
    [`SslRef::export_keying_material`](https://docs.rs/openssl/0.10.82/openssl/ssl/struct.SslRef.html#method.export_keying_material)；
-   本次 `backend/next_channel.rs` 使用该安全方法。前两项的第三方接口/行为仍 **TO VERIFY**，
+   本次 `backend/v4_channel.rs` 使用该安全方法。前两项的第三方接口/行为仍 **TO VERIFY**，
    不能因为“测试里有断言”就当成 wire 级独立证据。
 
 ### 1.3 测试/PoC 证据：有真实握手，但没有覆盖 BID-1 的关键负例
@@ -205,7 +205,7 @@ TLS，至少需要“共享本地 TLS 身份”或允许 `direct` listener 带�
 | G1 | 服务端固定 `PEER` + `FAIL_IF_NO_PEER_CERT` | 匿名/无证书 enrollment 客户端无法完成握手 | `backend.rs:565-570` |
 | G2 | 客户端构造要求本地证书+私钥+信任锚 | 无长期凭据客户端不能只做“服务器认证” | `backend.rs:64-71,128-176,644-713` |
 | G3 | 信任锚是调用方给的任意 PEM；没有 root 绑定；服务端只 `set_certificate` 叶证书，未加 IA 中间证书 | 只给 root pin 的客户端无法验证；给的 IA 证书也未被检查是否 root 授权；root 作 anchor 时客户端拿不到 IA 中间证书 | `backend.rs:54-71,550-570,576-581`；`provisioning.rs:1032-1098` |
-| G4 | 审查时没有 exporter；本次只有 test-only seam | BID-2 仍不能关闭；`session_id` 无运行时跨端来源 | 全仓库搜索；`session.md:270,897`；`backend/next_channel.rs` |
+| G4 | 审查时没有 exporter；本次只有 test-only seam | BID-2 仍不能关闭；`session_id` 无运行时跨端来源 | 全仓库搜索；`session.md:270,897`；`backend/v4_channel.rs` |
 | G5 | 没有目标 Core 绑定 | 客户端可能被同一网络的另一个合法 Core 接走；`HELLO` 只是声明 | `session.md:200-233`；`config/v4/model.rs:369-384` |
 | G6 | 主体只有 `PeerIdentity`/`NodeRole` | 不能表达 Anonymous、EnrollPending、Group；Group 也没有 `GroupCredential` 对象 | `tls.rs:48-56`；`boreas-proto/src/objects.rs` 无 Group 主体 |
 | G7 | Direct listener 禁止证书材料 | Direct 不能直接使用现有 TLS backend | `config/v4/schema.rs:856-881` |
@@ -226,7 +226,7 @@ TLS，至少需要“共享本地 TLS 身份”或允许 `direct` listener 带�
 | `VerifiedNodeIdentity::from_verified_object` | 从 `VerifiedObject` + `VerifiedNetworkContext` 生成带策略绑定的主体 | 没有 unchecked 构造；仍需调用方先做 root→IA→NodeIdentity 验证 |
 | `RootsBundle::verify_all` + `ManagementTrust::add_verified_issuer` | 从 root pin 验证 IA/Status 授权，建立 `ManagementTrust` | 需要新增“从服务端 bundle 构建 client trust”的入口，不能读本地 material 目录 |
 | `verify_material_dir_inner` 的公钥比对顺序 | 叶证书 raw 公钥 == `NodeIdentity.identity_pub_mldsa`；先验签再绑定 | 它绑定本地目录，不能直接当网络准入函数 |
-| `NextEndpoint` | v4 locator 语法；拒绝 query/fragment/userinfo/凭据 | locator 不授予信任，不能替代目标 Core |
+| `V4Endpoint` | v4 locator 语法；拒绝 query/fragment/userinfo/凭据 | locator 不授予信任，不能替代目标 Core |
 | `StatusStore`/`IdentityEpoch`/撤销账本 | 当前世代、撤销、freshness | 握手只证明“谁”；每个操作仍要重新检查授权 |
 | `journal` reserve-before-sign/fsync | enrollment 事务与一次性消费 | 新对象需要自己的域和状态，不复用 v3 文件格式 |
 
@@ -346,7 +346,7 @@ class 由准入层根据证书与已验签对象决定；class 一旦确定不�
   [`SslRef::export_keying_material`](https://docs.rs/openssl/0.10.82/openssl/ssl/struct.SslRef.html#method.export_keying_material)
   在锁定版本 0.10.82 存在，签名是
   `(out: &mut [u8], label: &str, context: Option<&[u8]>) -> Result<(), ErrorStack>`。
-  因此不再需要 `openssl-sys` FFI 的假设；本次新增的 `backend/next_channel.rs` 正是用这个
+  因此不再需要 `openssl-sys` FFI 的假设；本次新增的 `backend/v4_channel.rs` 正是用这个
   安全 API 做的 test-only 样机。**仍未编译/运行**；若 CI 编译失败，以 CI 为准，不得改回
   自造 KDF/FFI。
 
@@ -416,12 +416,12 @@ root/policy/endpoint”的配置下成立，那就是**PKI/引导格式的硬冲
 
 **API 查证更新（2026-12-06）**：lead 查证
 [`SslRef::export_keying_material`](https://docs.rs/openssl/0.10.82/openssl/ssl/struct.SslRef.html#method.export_keying_material)
-在 0.10.82 存在安全封装（签名同上）。本次新增的 test-only `backend/next_channel.rs`
+在 0.10.82 存在安全封装（签名同上）。本次新增的 test-only `backend/v4_channel.rs`
 只证明类型边界和调用形状，**没有编译/运行**，也没有接到任何 runtime；BID-2 仍需真实
 CI 正例（两端相等、不同 context/不同连接不复用）和负例后才能关闭。
 
 本次新增的测试入口是
-`next_channel_exporter_matches_on_both_ends_and_binds_context_and_connection`
+`v4_channel_exporter_matches_on_both_ends_and_binds_context_and_connection`
 （`crates/boreas-crypto/tests/openssl_mtls_handshake.rs`）：它只测 exporter 的跨端一致、
 固定 context 变化和跨连接不复用，不是 root/target 认证测试；本地未运行。
 

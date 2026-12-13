@@ -40,8 +40,8 @@
 use std::{fmt, net::SocketAddr};
 
 use boreas_tunnel::{
-    next_endpoint::{NextEndpoint, NextTransport},
-    next_transport::{DirectIngress, WssIngress},
+    v4_endpoint::{V4Endpoint, V4Transport},
+    v4_transport::{DirectIngress, WssIngress},
     ws::WsKeepaliveInterval,
     ws_endpoint::WsEndpoint,
 };
@@ -132,9 +132,14 @@ impl<'a> RuntimePlan<'a> {
 
 /// Core transport startup plan.
 ///
-/// Both values are the exact validated local policy. They become schedulable
-/// only after the runtime has authenticated a Core-to-Core session; an Edge
-/// peer must be answered but never receives the Core's initiating interval.
+/// One or two listeners, each exactly one transport on its own socket.
+/// Proposal §4.1: either listener, once enabled, is a full-service entry.
+/// Stream class is chosen after the transport session exists; this plan must
+/// not attach a service-specific port or drop a class because the other
+/// transport is absent. Both ping values are the exact validated local policy.
+/// They become schedulable only after the runtime has authenticated a
+/// Core-to-Core session; an Edge peer must be answered but never receives the
+/// Core's initiating interval.
 #[derive(Debug)]
 pub struct CorePlan<'a> {
     ingress: Vec<CoreIngress<'a>>,
@@ -214,7 +219,7 @@ impl<'a> CorePlan<'a> {
     /// local policy for the selected transport; it becomes active only after
     /// the runtime verifies the Core-to-Core role pair. This method neither
     /// schedules nor negotiates anything.
-    pub fn egress(&self, authorized_core: &NextEndpoint) -> Result<Egress, PlanError> {
+    pub fn egress(&self, authorized_core: &V4Endpoint) -> Result<Egress, PlanError> {
         egress_from(
             authorized_core,
             Some(self.direct_ping_interval),
@@ -402,12 +407,12 @@ impl Egress {
 }
 
 /// Reparse a canonical model locator and confirm its recorded kind still
-/// matches. `NextEndpoint` remains the only locator grammar.
-fn parse_locator(endpoint: &Endpoint) -> Result<NextEndpoint, PlanError> {
-    let parsed: NextEndpoint = endpoint.as_str().parse().map_err(|_| PlanError::Locator)?;
+/// matches. `V4Endpoint` remains the only locator grammar.
+fn parse_locator(endpoint: &Endpoint) -> Result<V4Endpoint, PlanError> {
+    let parsed: V4Endpoint = endpoint.as_str().parse().map_err(|_| PlanError::Locator)?;
     let expected = match endpoint.kind() {
-        EndpointKind::Direct => NextTransport::Direct,
-        EndpointKind::Wss => NextTransport::Wss,
+        EndpointKind::Direct => V4Transport::Direct,
+        EndpointKind::Wss => V4Transport::Wss,
     };
     if parsed.transport() != expected {
         return Err(PlanError::Locator);
@@ -419,20 +424,20 @@ fn parse_locator(endpoint: &Endpoint) -> Result<NextEndpoint, PlanError> {
 /// transport. A missing interval is an error, never a default and never a
 /// fallback to the other transport's value.
 fn egress_from(
-    locator: &NextEndpoint,
+    locator: &V4Endpoint,
     direct_ping_interval: Option<WsKeepaliveInterval>,
     wss_ping_interval: Option<WsKeepaliveInterval>,
 ) -> Result<Egress, PlanError> {
     match locator.transport() {
-        NextTransport::Direct => Ok(Egress::Direct {
+        V4Transport::Direct => Ok(Egress::Direct {
             address: locator.direct_address().ok_or(PlanError::Locator)?,
             ping_interval: direct_ping_interval.ok_or(PlanError::PingIntervalMissing)?,
         }),
-        NextTransport::Wss => {
+        V4Transport::Wss => {
             let ping_interval = wss_ping_interval.ok_or(PlanError::PingIntervalMissing)?;
             let url = locator.wss_url().ok_or(PlanError::Locator)?.clone();
             // No dial-address, Host or TLS-name override: the canonical
-            // `NextEndpoint` URL is the whole WSS target.
+            // `V4Endpoint` URL is the whole WSS target.
             Ok(Egress::Wss {
                 endpoint: WsEndpoint::new(url),
                 ping_interval,

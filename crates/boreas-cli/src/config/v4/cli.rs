@@ -5,7 +5,7 @@ use std::{fmt::Write, path::Path};
 
 use super::{
     canonical::{config_digest, redacted_toml},
-    load::{LoadError, Loaded, load},
+    load::{load, LoadError, Loaded},
     model::Role,
     source::Shape,
 };
@@ -17,6 +17,9 @@ const USAGE: &str = "boreas config sign-revocation <core-config> <event.tbs> <bi
                      boreas config legacy-review <v1-v3-file> [--identity <local.signed>]\n\
                      boreas config legacy-candidate <v1-v3-file> --identity <local.signed> --template <v4-file> --confirm REVIEW-ONLY\n\
                      boreas config legacy-verify <candidate.toml> --identity <local.signed>\n\n\
+                     check/show/digest accept native v4 only. v1 and v2 stay on\n\
+                     `boreas config-check` / `config-migrate`; those reject version = 3.\n\
+                     legacy-* reviews a v1-v3 file and never installs version-v3.\n\
                      Offline tools; check/show/digest do not verify signatures or start a node.\n\
                      Check and digest can include a local-sensitive fingerprint: do not publish it.";
 
@@ -34,10 +37,12 @@ pub(crate) fn run(args: &[String]) -> (u8, String, String) {
     {
         return super::sign::run(paths);
     }
-    if args
-        .first()
-        .is_some_and(|action| matches!(action.as_str(), "legacy-review" | "legacy-candidate" | "legacy-verify"))
-    {
+    if args.first().is_some_and(|action| {
+        matches!(
+            action.as_str(),
+            "legacy-review" | "legacy-candidate" | "legacy-verify"
+        )
+    }) {
         return super::migration::run(args);
     }
     let (command, file) = match args {

@@ -41,7 +41,7 @@ impl AttachmentRuntime{
     let ws=WsEndpoint::parse(&url).map_err(|_|io::Error::other("attachment URL"))?;
     let addresses=SystemWsEndpointResolver.resolve(ws.url().host(),ws.url().port(),Instant::now()+Duration::from_secs(1)).map_err(|_|io::Error::other("attachment DNS"))?;
     let Some(address)=addresses.first().copied()else{continue;};
-    Endpoint::cdn_wss(crate::ClientTarget{address,ws_host:ws.ws_host(),tls_server_name:ws.tls_name().into(),path:ws.url().request_target()})?.with_addresses(addresses).map_err(|_|io::Error::other("attachment endpoint"))?
+    Endpoint::cdn_wss(crate::ClientTarget{address,ws_host:ws.ws_host(),tls_server_name:ws.tls_name().into(),path:ws.url().request_target()}).map_err(|_|io::Error::other("attachment endpoint"))?.with_addresses(addresses).map_err(|_|io::Error::other("attachment endpoint"))?
    };
    let unchanged=self.targets.iter().any(|t|t.peer==peer&&super::endpoint_matches(&t.endpoint,&url)&&t.prelude_url.as_ref()==Some(&prelude)&&t.grant.issuer_record()==grant.issuer_record());
    if !unchanged{let _=self.add(AttachmentTarget{peer,endpoint,grant,prelude_url:Some(prelude)});}

@@ -1,9 +1,9 @@
 # Boreas Next：连接信用返还的归属问题与 B3 候选方案
 
 **状态：候选 / 未接线 / 未冻结 / 未运行。** 基线 `8bde51f5`。协议文本、`0x0A`/B1a/B1b/B1c
-与任何 wire 定义**未改**；代码侧只新增纯算法账本 `crates/boreas-tunnel/src/next_credit.rs`、
-`crates/boreas-tunnel/src/next_credit/tests.rs`，以及 `crates/boreas-tunnel/src/lib.rs` 的一行
-`pub mod next_credit;`。**没有**编译、`cargo check/test/clippy`、运行、联网、提交或推送。文中所有数字都是**闭式算术上界**（窗口 / RTT），不是吞吐实测，也不是
+与任何 wire 定义**未改**；代码侧只新增纯算法账本 `crates/boreas-tunnel/src/v4_credit.rs`、
+`crates/boreas-tunnel/src/v4_credit/tests.rs`，以及 `crates/boreas-tunnel/src/lib.rs` 的一行
+`pub mod v4_credit;`。**没有**编译、`cargo check/test/clippy`、运行、联网、提交或推送。文中所有数字都是**闭式算术上界**（窗口 / RTT），不是吞吐实测，也不是
 任何门禁的通过证据。凡标 `[事实]` 的句子可在基线源码或已有文档中逐行核对；标 `[缺口]`
 的是当前契约**未**定义、本文只给出候选裁决方式的性质；标 `[待决]` 的必须由某一方负责人裁定。
 
@@ -22,7 +22,7 @@
 
 | # | 结论 | 证据类型 |
 |---:|---|---|
-| 1 | 冲突是**结构性的**：`CONN_WINDOW` 载荷固定 4 字节、只有 `increment: u32`，没有池/类标识 | `[事实]` `crates/boreas-proto/src/next/fixed.rs:167-220`、`docs/protocol/boreas-next-session.md:309,359` |
+| 1 | 冲突是**结构性的**：`CONN_WINDOW` 载荷固定 4 字节、只有 `increment: u32`，没有池/类标识 | `[事实]` `crates/boreas-proto/src/v4/fixed.rs:167-220`、`docs/protocol/boreas-next-session.md:309,359` |
 | 2 | 因此"还哪个池"只能来自**帧内显式标签**，或来自**删除共享池**使问题不存在；不能来自 TCP 到达顺序、也不能靠两端各自推算 | 本文 §2.3 |
 | 3 | **选定方案 B**：lane 严格等于 `STREAM_OPEN.class`，每个 lane 有不可变 ceiling；新增 `CONN_CREDIT(0x0E)` 携带 `lane + 累计水位`；`CONN_WINDOW(0x0A)` 在 v4 **未注册**（沿用 `AUTH` 的"结构合法、协议层拒绝"先例，§4.1） | 本文 §3、§4 |
 | 4 | 安全性的关键不是"信标签"，而是每条 lane 的 `occupancy ≤ C`（接收）与 `sent − released_seen ≤ C`（发送）：错标/重复/陈旧的释放通知**最多只能在本 lane ceiling 内移动额度**，越界即连接级错误，无法造成跨池或内存越界 | 本文 §4.3、§5.1 |
@@ -30,11 +30,11 @@
 | 6 | 单流 16 KiB 在任何一种 200 ms 读法下都到不了 3 Mbps（0.33–0.66 Mbps）；128 KiB 连接窗口在 RTT≈400 ms 时只有 **2.62 Mbps < 3 Mbps**。要过 3 Mbps 门，`BUSINESS` lane 与单流 ceiling 都需 ≥150 000 B | `[计算]` 本文 §6.2 |
 | 7 | 但**不需要** 12.5 MB：12.5 MB 只属于"500 Mbps @ 200 ms RTT"这个**没有任何 CI 门覆盖**的场景。把 `BUSINESS` lane 设为 192 KiB 可同时满足 500 Mbps@RTT≤1 ms 与 3 Mbps@RTT=400 ms | `[计算]` 本文 §6.3 |
 | 8 | 代价是单连接最坏内存从 §7.6 的 288 KiB 升到 **512–528 KiB**（双向合计），约 3.56–3.67× 基线 144 KiB；且 `BUSINESS` ceiling 远大于旧"连接队列上限 128 KiB"，因此 §8.2 的**单条聚合上限必须改成按类独立上限**，否则"高优先流出队独立"不成立 | `[计算]`+`[缺口]` 本文 §7 |
-| 9 | B3 用例已写成纯单元测试（`next_credit/tests.rs`），但**未运行**；所有吞吐数字都是上界推算，`[未运行]` | 本文 §8、§9 |
+| 9 | B3 用例已写成纯单元测试（`v4_credit/tests.rs`），但**未运行**；所有吞吐数字都是上界推算，`[未运行]` | 本文 §8、§9 |
 | 10 | 最初 B3a 只做**固定 initial capacity + `released_total`**：initial 在构造时一次性承诺，之后唯一更新值是 `released_total <= sent`；**不做**预增授予、动态参数或 wire 分配，`192 KiB`/`512 KiB` 均不是账本常量 | 本文 §0.1、§4.1 |
 
 **推荐（recommendation）**：采纳方案 B，并把 §10 的 DD-1…DD-11 交给对应负责人；在
-DD-1（帧号）与 DD-3（内存预算）闭合之前，`next_credit.rs` 不写入"已可上线"的实现，也不接任何
+DD-1（帧号）与 DD-3（内存预算）闭合之前，`v4_credit.rs` 不写入"已可上线"的实现，也不接任何
 wire 帧。
 
 ### 0.1 本轮修订：B3a 收窄为"固定 initial capacity + `released_total`"
@@ -54,11 +54,11 @@ B3a 取第一行：**initial capacity 在构造时一次性承诺并计入全局
 
 **已落地（纯算法，未接线、未冻结）**：
 
-- [`next_credit.rs`](../../crates/boreas-tunnel/src/next_credit.rs)：`Lane`（8 类，typed）、
+- [`v4_credit.rs`](../../crates/boreas-tunnel/src/v4_credit.rs)：`Lane`（8 类，typed）、
   `LaneLimits`、`SenderCredit`、`ReceiverCredit`、`CreditError`。
-- [`next_credit/tests.rs`](../../crates/boreas-tunnel/src/next_credit/tests.rs)：交错双向、跨 lane
+- [`v4_credit/tests.rs`](../../crates/boreas-tunnel/src/v4_credit/tests.rs)：交错双向、跨 lane
   隔离、容量、越界/陈旧、零额、极值、伪随机对账。
-- 仅在 `crates/boreas-tunnel/src/lib.rs` 增加一行 `pub mod next_credit;`。
+- 仅在 `crates/boreas-tunnel/src/lib.rs` 增加一行 `pub mod v4_credit;`。
 
 **边界声明**：这套 `fixed initial / released_total` 账本是**最初独立核心账本**，它**不**标记
 wire 冻结，也**不**标记 e2e 冻结，且**没有**实现 `0x0E`；`0x0A`、B1a/B1b/B1c 与协议文本一律
@@ -73,7 +73,7 @@ wire 冻结，也**不**标记 e2e 冻结，且**没有**实现 `0x0E`；`0x0A`�
 ### 1.1 `CONN_WINDOW` 只有 4 字节增量
 
 `[事实]` `ConnWindow` 的载荷是 `increment: u32`，`PAYLOAD_LEN = 4`，校验只有
-"非零且 ≤ 2^31-1"（`crates/boreas-proto/src/next/fixed.rs:102-110,167-220`）；注册表行
+"非零且 ≤ 2^31-1"（`crates/boreas-proto/src/v4/fixed.rs:102-110,167-220`）；注册表行
 `0x0A | CONN_WINDOW | 0 | 已建立 | 4`（`boreas-next-session.md:309`），载荷说明同样只有
 `increment`（同文件 `:359`）。**没有任何位可以表达"这 8 KiB 是哪个池的"。**
 
@@ -434,7 +434,7 @@ DD-7 待决项。这不是把配置读法当成测量，而是说明：**两种�
   必须在 CLI/文档里写明，不能靠"再多开几条流凑吞吐"（§7.7 第 4 条已禁止）。
 - **B3a 没有"延迟预算"**：initial capacity 在构造时**全额**承诺，`release` 是唯一回流路径，
   因此上面的算例是**保守**的（一开始就能跑满 lane），不需要任何"先小后大"的授予阶段。
-  下面这套 deferred 机制只是**未来候选**（DD-11），不属于 B3a，也不在 `next_credit.rs` 里：
+  下面这套 deferred 机制只是**未来候选**（DD-11），不属于 B3a，也不在 `v4_credit.rs` 里：
   `HELLO` 时按 ceiling 计入 `CommittedCredit`，但初始只承诺 16 KiB/流；接收端在
   "`available == 0` 且有数据待发"事件上用 `Ping` RTT ρ 与近期消费速率 r 把额度抬到
   `min(C, max(w, r×ρ×1.25))`，并按 `grow_cap = C − 16 KiB × (活跃流数 − 1)` 限制单流增速、
@@ -500,10 +500,10 @@ ADDRESS/EVENT/REVOKE` 的 ceiling 一分未动，`REVOKE` 的独立性因此仍�
 
 ---
 
-## 8. B3 单元正反例（B3a 部分已写成 `next_credit/tests.rs`，`[未运行]`）
+## 8. B3 单元正反例（B3a 部分已写成 `v4_credit/tests.rs`，`[未运行]`）
 
 下表保留"设计与断言"的完整清单；其中 P1–P14、N1–N13 的核心已落到
-[`next_credit/tests.rs`](../../crates/boreas-tunnel/src/next_credit/tests.rs)，需要 `next_stream.rs`
+[`v4_credit/tests.rs`](../../crates/boreas-tunnel/src/v4_credit/tests.rs)，需要 `v4_stream.rs`
 或 wire 层的 P11/P12/P14 与 N5/N8 仍只是设计。**全部未运行**：本环境不编译、不跑测试。
 
 ### 8.1 正例
@@ -590,11 +590,11 @@ ADDRESS/EVENT/REVOKE` 的 ceiling 一分未动，`REVOKE` 的独立性因此仍�
 ## 11. 明确未做的事
 
 - 协议文本、`0x0A`、B1a/B1b/B1c、工作流、`Cargo.*`、`docs/engineering/*` 一律未改；代码只新增
-  `crates/boreas-tunnel/src/next_credit.rs`、`crates/boreas-tunnel/src/next_credit/tests.rs`，并在
-  `crates/boreas-tunnel/src/lib.rs` 加一行 `pub mod next_credit;`。没有改任何既有模块的行为。
+  `crates/boreas-tunnel/src/v4_credit.rs`、`crates/boreas-tunnel/src/v4_credit/tests.rs`，并在
+  `crates/boreas-tunnel/src/lib.rs` 加一行 `pub mod v4_credit;`。没有改任何既有模块的行为。
 - 没有编译、`cargo check/test/clippy`、`rustfmt`、运行、联网、提交、推送、派发 CI；测试是
   **写好的静态文本**，不是运行结果。
-- 没有实现 `0x0E`，也没有把账本接到会话、流或运行时；`next_credit` 目前只有单元测试可见。
+- 没有实现 `0x0E`，也没有把账本接到会话、流或运行时；`v4_credit` 目前只有单元测试可见。
 - 没有实测吞吐、延迟、RSS、丢包；**本文所有带宽数字都是 `W/RTT` 的闭式上界**，不能当作
   任何门禁的证据，也不能反推实现质量。
 - 没有声称 `REVOKE` 在满载/丢包下具备亚 RTT 保证；单 TCP 连接的 HOL 依旧存在（§8.5）。
@@ -606,8 +606,8 @@ ADDRESS/EVENT/REVOKE` 的 ceiling 一分未动，`REVOKE` 的独立性因此仍�
 
 | 事实 | 位置 |
 |---|---|
-| `CONN_WINDOW` 4 字节、无标签 | `crates/boreas-proto/src/next/fixed.rs:167-220`；`docs/protocol/boreas-next-session.md:309,359` |
-| 帧注册表 13 个类型、`flags` 必须 0 | `crates/boreas-proto/src/next/frame.rs:44-115` |
+| `CONN_WINDOW` 4 字节、无标签 | `crates/boreas-proto/src/v4/fixed.rs:167-220`；`docs/protocol/boreas-next-session.md:309,359` |
+| 帧注册表 13 个类型、`flags` 必须 0 | `crates/boreas-proto/src/v4/frame.rs:44-115` |
 | 单方向连接窗口 + 每流窗口账本 | `crates/boreas-tunnel/src/h2credit.rs:30-37,180-183,219-254,256-334` |
 | 保留池/通用池与 `R + G == W` | `docs/protocol/boreas-next-session.md:480-503` |
 | 窗口参数与返还规则 | 同 `:505-521` |
@@ -622,4 +622,4 @@ ADDRESS/EVENT/REVOKE` 的 ceiling 一分未动，`REVOKE` 的独立性因此仍�
 | 500 Mbps 门（16 格、同机 netns） | `docs/engineering/pre10-performance-merge-gate.md:9-16,25-28` |
 | 高延迟档 200 ms 单程 / 3 Mbps | `.github/workflows/performance.yml:71,78-105` |
 | A9 之前不得自造控制面阈值 | `docs/engineering/boreas-next-validation.zh-CN.md:75-77` |
-| 已落地的纯算法账本（B3a） | `crates/boreas-tunnel/src/next_credit.rs`、`crates/boreas-tunnel/src/next_credit/tests.rs`；`crates/boreas-tunnel/src/lib.rs` 的 `pub mod next_credit;` |
+| 已落地的纯算法账本（B3a） | `crates/boreas-tunnel/src/v4_credit.rs`、`crates/boreas-tunnel/src/v4_credit/tests.rs`；`crates/boreas-tunnel/src/lib.rs` 的 `pub mod v4_credit;` |

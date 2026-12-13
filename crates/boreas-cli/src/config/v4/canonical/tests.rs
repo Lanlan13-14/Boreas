@@ -397,7 +397,7 @@ fn operational_ed25519_private_is_redacted_after_private() {
 fn hop_is_emitted_after_trust_in_stable_key_order() {
     let source = EDGE.replace(
         "[trust]",
-        "[hop]\nzzz = \"z\"\naaa = 1\nedge-hop = \"z\"\nroots = \"r\"\ncore-id = 4\n[trust]",
+        "[hop]\nedge-hop = \"z\"\nroots = \"r\"\ncore-id = 4\n[trust]",
     );
     let document = redacted_toml(&parse(&source));
     let trust = document.find("[trust]").expect("trust");

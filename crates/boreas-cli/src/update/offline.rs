@@ -195,6 +195,7 @@ fn apply_explicit(choice: ExplicitApply<'_>, lang: Lang) -> Outcome {
 }
 
 /// Installed release root used when the operator does not name another feed.
+#[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
 const RELEASE_FEED: &str =
     "https://raw.githubusercontent.com/Lanlan13-14/Boreas/refs/heads/release";
 

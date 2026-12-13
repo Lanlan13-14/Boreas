@@ -8,11 +8,11 @@
 
 ## 主树已包含
 
-- ATTACH Edge/Core 在真实认证连接上完成双向 FIN 并向 `BusinessSession` 交接原有 transport、dispatch、信用账本及累计水位。交接有静默条件；时间倒退、过期和错误失败关闭。相关：`crates/boreas-tunnel/src/next_attach_session.rs`、`next_session_bridge.rs`、`next_business_session.rs`。
-- 真实 Core–Core 命名 TLS/HELLO 和受限撤销对账流组件：`next_inner_named.rs`、`next_hello_exchange.rs`、`next_reconcile_stream.rs`。对账流是组件，尚无生产双向持续调度。
+- ATTACH Edge/Core 在真实认证连接上完成双向 FIN 并向 `BusinessSession` 交接原有 transport、dispatch、信用账本及累计水位。交接有静默条件；时间倒退、过期和错误失败关闭。相关：`crates/boreas-tunnel/src/v4_attach_session.rs`、`v4_session_bridge.rs`、`v4_business_session.rs`。
+- 真实 Core–Core 命名 TLS/HELLO 和受限撤销对账流组件：`v4_inner_named.rs`、`v4_hello_exchange.rs`、`v4_reconcile_stream.rs`。对账流是组件，尚无生产双向持续调度。
 - 已验证本地 Edge Hop 身份及签名窗口；接入至业务阶段保留可信 UTC/单调时间底线及最短授权期限。`crates/boreas-cli/src/config/v4/material.rs`、`run.rs`。
-- 撤销日志恢复、检查点、ACK 缺失拒绝、日志偏移锚定及可核验上下文组件：`crates/boreas-pki/src/next_revocation_runtime.rs`、`next_reconcile_checkpoint.rs`、`next_revocation_log.rs`。本地 checkpoint 不证明最新性，也无法检测整盘/VM 回滚。
-- 动态租约证书持久与双签验封、证书 TTL 和 ACK deadline 分离、实时路由调用方检查接口：`next_address*.rs`、`next_dynamic_lease.rs`。没有真实设备签名 ACK 生产流程。
+- 撤销日志恢复、检查点、ACK 缺失拒绝、日志偏移锚定及可核验上下文组件：`crates/boreas-pki/src/v4_revocation_runtime.rs`、`v4_reconcile_checkpoint.rs`、`v4_revocation_log.rs`。本地 checkpoint 不证明最新性，也无法检测整盘/VM 回滚。
+- 动态租约证书持久与双签验封、证书 TTL 和 ACK deadline 分离、实时路由调用方检查接口：`v4_address*.rs`、`v4_dynamic_lease.rs`。没有真实设备签名 ACK 生产流程。
 - 状态文件加锁、目录 fd 相对读取/写入、FIFO 非阻塞拒绝、有界数据分配、原子接入快照及失败清理；链接丢失/协议/授权错误分类，建立前保守退避及退役接口。实际接入后自动重连未接线。
 - 基线数个文件只调整分行，修复当前工具链 `clippy::possible_missing_else`；没有改变这些判断的语义。
 

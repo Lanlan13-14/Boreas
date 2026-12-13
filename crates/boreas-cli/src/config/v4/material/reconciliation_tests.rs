@@ -265,7 +265,7 @@ fn optional_set_is_complete_and_bounded() {
 
 #[test]
 fn local_edge_proof_binds_both_root_signatures_certificate_and_expiry() {
-    use boreas_pki::next_edge_trust::{EdgeHopAuthority, SIGNING_DOMAIN};
+    use boreas_pki::v4_edge_trust::{EdgeHopAuthority, SIGNING_DOMAIN};
     use openssl::sha::sha256;
     let root = pair(11);
     let pin = NetworkRootPin::provisioned(NET, root.0.public_key_to_der().unwrap(),

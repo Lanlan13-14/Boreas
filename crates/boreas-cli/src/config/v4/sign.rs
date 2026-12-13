@@ -3,10 +3,10 @@
 use super::{load::load, material::Material, source::read_binary};
 use boreas_pki::{
     NetworkRootPin, VerifiedNetworkContext,
-    next_revocation_event::{KEY_BINDING_LEN, KeyBinding, sign_current, verify_key_binding},
-    next_revoke_grant::VerifiedEdgeAccessRevokeScope,
+    v4_revocation_event::{KEY_BINDING_LEN, KeyBinding, sign_current, verify_key_binding},
+    v4_revoke_grant::VerifiedEdgeAccessRevokeScope,
 };
-use boreas_proto::next_revocation::{Body, ED_SIGNATURE_LEN, MAX_TBS, PQ_SIGNATURE_LEN, Statement};
+use boreas_proto::v4_revocation::{Body, ED_SIGNATURE_LEN, MAX_TBS, PQ_SIGNATURE_LEN, Statement};
 use openssl::pkey::PKey;
 use std::{
     fmt::Write,
@@ -141,14 +141,14 @@ mod tests {
     use super::{issue_with, run};
     use boreas_pki::{
         NetworkRootPin, VerifiedNetworkContext,
-        next_core_trust::{
+        v4_core_trust::{
             CoreHopAuthority, CoreHopStatement, CoreHopVerification, ExpectedCoreHop,
             SIGNING_DOMAIN as CORE_HOP_SIGNING_DOMAIN, verify_core_hop_key_binding,
         },
-        next_revocation_event::{
+        v4_revocation_event::{
             KEY_BINDING_DOMAIN, KeyBinding, verify_current, verify_key_binding,
         },
-        next_revoke_grant::{
+        v4_revoke_grant::{
             ExpectedRevokerCore, GrantAuthority, RevokeCapabilities, RevokeGrantStatement,
             RevokeGrantVerification, RevokeScope, SIGNING_DOMAIN as GRANT_SIGNING_DOMAIN,
             VerifiedEdgeAccessRevokeScope, verify_edge_access_revoker_grant,
@@ -157,7 +157,7 @@ mod tests {
     };
     use boreas_proto::{
         network_policy::NetworkPolicyCandidate,
-        next_revocation::{self, *},
+        v4_revocation::{self, *},
         objects::MldsaParameterSet,
     };
     use openssl::{
@@ -438,7 +438,7 @@ mod tests {
                 .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
         );
         let envelope_bytes = decode_hex(&hex);
-        let parsed = next_revocation::Envelope::decode(&envelope_bytes)
+        let parsed = v4_revocation::Envelope::decode(&envelope_bytes)
             .expect("decode emitted canonical envelope");
         assert_eq!(parsed.tbs, f.raw_event);
         let keys = verify_key_binding(

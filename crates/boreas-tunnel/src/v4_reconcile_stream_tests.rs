@@ -1,0 +1,316 @@
+use super::*;
+
+fn namespace() -> Namespace {
+    Namespace {
+        net: [1; 16],
+        core: 2,
+        key: [3; 16],
+        generation: 4,
+        epoch: 5,
+    }
+}
+
+fn feed(f: &mut Framer, mut bytes: &[u8], step: usize) -> io::Result<Vec<(u8, Vec<u8>)>> {
+    let mut output = Vec::new();
+    while !bytes.is_empty() {
+        let count = bytes.len().min(step).min(f.need());
+        if let Some(msg) = f.push(&bytes[..count])? {
+            output.push(msg);
+        }
+        bytes = &bytes[count..];
+    }
+    Ok(output)
+}
+
+#[test]
+fn fragmented_and_coalesced_messages_never_cross_boundaries() {
+    let a = packet(REQUEST, &[9; 97]).unwrap();
+    let b = packet(EVENT, &[4; 32]).unwrap();
+    let data = [a, b].concat();
+    for chunk in [1, 2, 4, 5, 13, 4096] {
+        let mut f = Framer::new();
+        let out = feed(&mut f, &data, chunk).unwrap();
+        assert_eq!(out, vec![(REQUEST, vec![9; 97]), (EVENT, vec![4; 32])]);
+        assert_eq!(f.need(), HEADER);
+    }
+}
+
+#[test]
+fn invalid_header_fails_before_body_allocation() {
+    for h in [
+        [0, 0, 0, 0, 1],
+        [REQUEST, 0, 0, 0, 0],
+        [DONE, 0, 0, 0, 2],
+        [EVENT, 0xff, 0xff, 0xff, 0xff],
+    ] {
+        let mut f = Framer::new();
+        assert!(f.push(&h).is_err());
+        assert_eq!(f.body.capacity(), 0);
+    }
+    assert!(packet(REQUEST, &[]).is_err());
+    assert!(packet(EVENT, &vec![0; v4_revocation::MAX_ENVELOPE + 1]).is_err());
+    assert!(packet(DONE, &[1, 2]).is_err());
+}
+
+#[test]
+fn pull_canonical_and_bounded() {
+    let n = namespace();
+    let bytes = pull_encode(n, u64::MAX).unwrap();
+    assert_eq!(bytes.len(), PULL_LEN);
+    assert_eq!(pull_decode(&bytes).unwrap(), (n, u64::MAX));
+    for len in 0..PULL_LEN {
+        assert!(pull_decode(&bytes[..len]).is_err());
+    }
+    let mut wrong = bytes.clone();
+    wrong[64] = 1;
+    assert!(pull_decode(&wrong).is_err());
+    let mut wrong = bytes.clone();
+    wrong[16] = 0;
+    assert!(pull_decode(&wrong).is_err());
+    assert!(pull_encode(n, 0).is_err());
+    let mut extended = bytes;
+    extended.push(0);
+    assert!(pull_decode(&extended).is_err());
+}
+
+#[test]
+fn frame_reader_will_not_read_past_one_message_part() {
+    let mut f = Framer::new();
+    assert!(f.push(&[REQUEST, 0, 0, 0, 1, 99]).is_err());
+    assert!(f.push(&[]).is_err());
+    assert!(f.push(&[REQUEST, 0, 0, 0, 1]).unwrap().is_none());
+    assert_eq!(f.need(), 1);
+    assert_eq!(f.push(&[42]).unwrap(), Some((REQUEST, vec![42])));
+}
+
+#[test]
+fn signed_authority_windows_are_half_open() {
+    assert!(!valid_at((100, 200), 99));
+    assert!(valid_at((100, 200), 100));
+    assert!(valid_at((100, 200), 199));
+    assert!(!valid_at((100, 200), 200));
+    assert!(!valid_at((100, 100), 100));
+}
+
+fn binding(namespace: Namespace, seq: u64, digest: [u8; 32]) -> AckBinding {
+    AckBinding {
+        sender: namespace.core,
+        receiver: namespace.core,
+        digest,
+        namespace,
+        seq,
+        generation: namespace.generation,
+        issuer_generation: namespace.generation,
+        epoch: namespace.epoch,
+        grant: (100, 200),
+        now: 150,
+    }
+}
+
+fn statement(binding: &AckBinding) -> v4_revocation::Statement {
+    v4_revocation::Statement {
+        net_id: binding.namespace.net,
+        issuer_core: binding.sender,
+        issuer_key_id: binding.namespace.key.to_vec(),
+        issuer_generation: binding.generation,
+        issuer_authorization_epoch: binding.epoch,
+        subject: v4_revocation::Subject::Core {
+            core_id: binding.receiver,
+            core_generation: binding.generation,
+        },
+        seq: binding.seq,
+        not_before: binding.grant.0,
+        expires: binding.grant.1,
+        previous_object_hash: None,
+        body: v4_revocation::Body::Ack(v4_revocation::AckBody {
+            event_digest: binding.digest,
+            receiver_core: binding.receiver,
+            receiver_generation: binding.generation,
+            ledger_epoch: binding.epoch,
+            fence_state: v4_revocation::FenceState::Fenced,
+            executed_at: binding.now,
+            residual_digest: [0; 32],
+            ack_id: [1; 16],
+        }),
+    }
+}
+
+/// Round-trip through the real canonical codec, so a hand-built value that the
+/// wire would reject never counts as a held binding.
+fn decoded(binding: &AckBinding) -> v4_revocation::Statement {
+    v4_revocation::Statement::decode(&statement(binding).encode().expect("canonical ack"))
+        .expect("canonical ack")
+}
+
+#[test]
+fn invalid_ack_binding_does_not_hold() {
+    let expected = binding(namespace(), 7, [9; 32]);
+    assert!(ack_binding_holds(&decoded(&expected), &expected));
+
+    let mut wrong_sender = expected;
+    wrong_sender.sender = 3;
+    assert!(!ack_binding_holds(&decoded(&wrong_sender), &expected));
+
+    let mut wrong_receiver = expected;
+    wrong_receiver.receiver = 3;
+    assert!(!ack_binding_holds(&decoded(&wrong_receiver), &expected));
+
+    let mut wrong_generation = expected;
+    wrong_generation.generation = expected.generation + 1;
+    assert!(!ack_binding_holds(&decoded(&wrong_generation), &expected));
+
+    let mut wrong_issuer = expected;
+    wrong_issuer.issuer_generation = expected.issuer_generation + 1;
+    assert!(!ack_binding_holds(&decoded(&wrong_issuer), &expected));
+
+    let mut wrong_epoch = expected;
+    wrong_epoch.epoch = expected.epoch + 1;
+    wrong_epoch.namespace.epoch = wrong_epoch.epoch;
+    assert!(!ack_binding_holds(&decoded(&wrong_epoch), &expected));
+
+    let mut wrong_seq = expected;
+    wrong_seq.seq = 8;
+    assert!(!ack_binding_holds(&decoded(&wrong_seq), &expected));
+
+    let mut wrong_digest = expected;
+    wrong_digest.digest = [8; 32];
+    assert!(!ack_binding_holds(&decoded(&wrong_digest), &expected));
+
+    let mut zero_digest = expected;
+    zero_digest.digest = [0; 32];
+    assert!(statement(&zero_digest).encode().is_err());
+    assert!(!ack_binding_holds(&statement(&zero_digest), &zero_digest));
+}
+
+#[test]
+fn stale_or_revoked_grant_rejects_ack_binding() {
+    let expected = binding(namespace(), 7, [9; 32]);
+    let signed = decoded(&expected);
+
+    let mut before = expected;
+    before.now = expected.grant.0 - 1;
+    assert!(!ack_binding_holds(&signed, &before));
+
+    let mut at_expiry = expected;
+    at_expiry.now = expected.grant.1;
+    assert!(!ack_binding_holds(&signed, &at_expiry));
+
+    let mut revoked = expected;
+    revoked.grant = (expected.grant.0, expected.grant.0);
+    assert!(!ack_binding_holds(&signed, &revoked));
+
+    let mut outside = expected;
+    outside.grant = (expected.now + 1, expected.now + 2);
+    assert!(!ack_binding_holds(&signed, &outside));
+}
+
+fn view(exchange: &AckExchange) -> (Option<[u8; 32]>, Option<[u8; 32]>, bool, Option<Vec<u8>>) {
+    (
+        exchange.pending.map(|item| item.0),
+        exchange.confirmed,
+        exchange.serving.is_some(),
+        exchange.next_record.clone(),
+    )
+}
+
+/// Same order as `accept_ack_receipt`: the live grant window is checked before
+/// the exchange is touched, so a stale or revoked grant cannot clear the wait.
+fn take_receipt(
+    exchange: &mut AckExchange,
+    body: &[u8],
+    grant: (u64, u64),
+    now: u64,
+) -> io::Result<()> {
+    let Some(digest) = body.try_into().ok().filter(|d: &[u8; 32]| *d != [0; 32]) else {
+        return Err(bad());
+    };
+    if !valid_at(grant, now) {
+        return Err(bad());
+    }
+    exchange.commit_receipt(digest)
+}
+
+#[test]
+fn duplicate_ack_is_idempotent_and_conflict_has_no_side_effect() {
+    let namespace = namespace();
+    let digest = [9; 32];
+    let expected = binding(namespace, 7, digest);
+    let mut exchange = AckExchange::new();
+    exchange.pending = Some((digest, std::time::Instant::now()));
+    exchange.serving = Some((digest, namespace, 7, std::time::Instant::now()));
+    let before = view(&exchange);
+
+    for body in [vec![4; 32], vec![0; 32], vec![9; 31], vec![9; 33]] {
+        assert!(take_receipt(&mut exchange, &body, expected.grant, expected.now).is_err());
+        assert_eq!(view(&exchange), before);
+    }
+    assert!(take_receipt(&mut exchange, &digest, expected.grant, expected.grant.1).is_err());
+    assert!(take_receipt(&mut exchange, &digest, (150, 150), expected.now).is_err());
+    assert_eq!(view(&exchange), before);
+
+    assert!(take_receipt(&mut exchange, &digest, expected.grant, expected.now).is_ok());
+    let accepted = view(&exchange);
+    assert_eq!(accepted.0, None);
+    assert_eq!(accepted.1, Some(digest));
+    assert!(accepted.2);
+    assert!(accepted.3.is_none());
+    assert!(take_receipt(&mut exchange, &digest, expected.grant, expected.now).is_ok());
+    assert_eq!(view(&exchange), accepted);
+
+    assert!(take_receipt(&mut exchange, &[4; 32], expected.grant, expected.now).is_err());
+    assert_eq!(view(&exchange), accepted);
+
+    let record = packet(ACKED, &digest).unwrap();
+    let body = {
+        let mut bytes = digest.to_vec();
+        bytes.extend_from_slice(&[1, 2, 3]);
+        bytes
+    };
+    assert!(exchange.commit_peer(&body, record.clone()).is_ok());
+    assert_eq!(exchange.next_record.as_deref(), Some(record.as_slice()));
+    assert!(exchange.serving.is_none());
+    let stored = view(&exchange);
+    assert!(exchange.commit_peer(&body, record).is_ok());
+    assert_eq!(view(&exchange), stored);
+
+    let mut conflict = body.clone();
+    conflict[0] ^= 1;
+    assert!(exchange.commit_peer(&conflict, vec![9]).is_err());
+    assert_eq!(view(&exchange), stored);
+    assert!(exchange.serving.is_none());
+    assert!(exchange.pending.is_none());
+}
+
+#[test]
+fn conflicting_peer_ack_writes_no_record() {
+    let namespace = namespace();
+    let digest = [9; 32];
+    let expected = binding(namespace, 7, digest);
+    let mut exchange = AckExchange::new();
+    exchange.serving = Some((digest, namespace, 7, std::time::Instant::now()));
+    let before = view(&exchange);
+
+    let mut wrong_sender = expected;
+    wrong_sender.sender = expected.sender.wrapping_add(1);
+    let bound = ack_binding_holds(&decoded(&wrong_sender), &expected);
+    if bound {
+        exchange
+            .commit_peer(&[1], vec![2])
+            .expect("a bound ack may be stored");
+    }
+    assert!(!bound);
+    assert_eq!(view(&exchange), before);
+    assert!(exchange.next_record.is_none());
+    assert!(exchange.serving.is_some());
+
+    let mut wrong_epoch = expected;
+    wrong_epoch.epoch = expected.epoch + 1;
+    wrong_epoch.namespace.epoch = wrong_epoch.epoch;
+    assert!(!ack_binding_holds(&decoded(&wrong_epoch), &expected));
+    assert_eq!(view(&exchange), before);
+
+    let mut revoked = expected;
+    revoked.grant = (expected.now, expected.now);
+    assert!(!ack_binding_holds(&decoded(&expected), &revoked));
+    assert_eq!(view(&exchange), before);
+}

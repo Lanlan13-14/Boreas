@@ -1,6 +1,6 @@
 # 撤销启动对账组件（候选实现）
 
-`next_reconcile` 是候选 wire profile，不是已协商冻结协议。它只对经过重放的正式 lifecycle `RevocationLog` 工作；不使用实验性 `next_revoke_log`。启动必须调用 `Coordinator::open`：它检验根双签 `VerifiedMembership`、本机身份与目录匹配，然后打开现有账本、重新验证所有事件/ACK，并同步重建 fence；不能丢失账本后自动创建空账本。建账是可信运维的独立步骤。
+`v4_reconcile` 是候选 wire profile，不是已协商冻结协议。它只对经过重放的正式 lifecycle `RevocationLog` 工作；不使用实验性 `v4_revoke_log`。启动必须调用 `Coordinator::open`：它检验根双签 `VerifiedMembership`、本机身份与目录匹配，然后打开现有账本、重新验证所有事件/ACK，并同步重建 fence；不能丢失账本后自动创建空账本。建账是可信运维的独立步骤。
 
 每个目录中的其他 Core 必须独立发起带随机 nonce 的挑战。响应签名覆盖请求摘要、成员身份及完整命名空间集合。命名空间按网络、签发 Core、签名 key ID、代际和授权 epoch 区分；摘要是该命名空间中序号和事件 TBS 摘要的域分离 SHA-256 前缀链，不依赖本机日志记录顺序或 ACK。通过重叠前缀对比检测分叉；较新的事件必须逐个经当前权威验证、持久提交并同步 fence，最终与对端高水位摘要一致。任一缺口、不可达成员、过期成员/授权、错误签名或冲突都不能允许 READY；冲突会冻结。目录必须恰好只包含当前 Core 才可返回 READY_SINGLE_CORE。远端空摘要不是本地完整性的独立证据，必须由认证对端签名、绑定新鲜挑战并逐个对账。
 
@@ -16,8 +16,8 @@
 建议 CI（OpenSSL 3.5+，ML-DSA-65 可用）：
 
 ```sh
-cargo test -p boreas-proto next_reconcile
-cargo test -p boreas-pki --features openssl-backend next_revoke_grant::tests::formal_tests
+cargo test -p boreas-proto v4_reconcile
+cargo test -p boreas-pki --features openssl-backend v4_revoke_grant::tests::formal_tests
 cargo test -p boreas-pki --features openssl-backend
 cargo test --workspace
 ```

@@ -75,15 +75,15 @@ jobs:
           cargo clippy --locked -p boreas-cli --features openssl-inner-tls --all-targets -- -D warnings
           set -o pipefail
           cargo test --locked -p boreas-pki --features openssl-backend \
-            next_current_authority -- --test-threads=1 2>&1 | tee authority.log
+            v4_current_authority -- --test-threads=1 2>&1 | tee authority.log
           cargo test --locked -p boreas-pki --features openssl-backend \
-            next_reconcile_checkpoint -- --test-threads=1 2>&1 | tee checkpoint.log
+            v4_reconcile_checkpoint -- --test-threads=1 2>&1 | tee checkpoint.log
           cargo test --locked -p boreas-pki --features openssl-backend \
-            next_revoke_grant::tests::formal_tests -- --test-threads=1 2>&1 | tee formal.log
+            v4_revoke_grant::tests::formal_tests -- --test-threads=1 2>&1 | tee formal.log
           cargo test --locked -p boreas-tunnel --features openssl-inner-tls \
-            next_revocation_owner -- --test-threads=1 2>&1 | tee owner.log
+            v4_revocation_owner -- --test-threads=1 2>&1 | tee owner.log
           cargo test --locked -p boreas-tunnel --features openssl-inner-tls \
-            next_reconcile_stream -- --test-threads=1 2>&1 | tee stream.log
+            v4_reconcile_stream -- --test-threads=1 2>&1 | tee stream.log
           cargo test --locked -p boreas-cli --features openssl-inner-tls \
             authority_store -- --test-threads=1 2>&1 | tee store.log
           cargo test --locked -p boreas-cli --features openssl-inner-tls \
@@ -96,13 +96,13 @@ jobs:
           grep -E '^test result: ok[.] 4 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out(;|$)' store.log
           grep -E '^test result: ok[.] 7 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out(;|$)' sign.log
           for test in \
-            'next_revoke_grant::tests::formal_tests::durable::signed_current_authority_view_rejects_missing_tampered_and_expired_evidence' \
-            'next_revoke_grant::tests::formal_tests::durable::signed_ledger_replay_is_anchored_with_real_local_checkpoint' \
-            'next_revoke_grant::tests::formal_tests::durable::coordinator_requires_real_ack_recovery_before_single_core_readiness'; do
+            'v4_revoke_grant::tests::formal_tests::durable::signed_current_authority_view_rejects_missing_tampered_and_expired_evidence' \
+            'v4_revoke_grant::tests::formal_tests::durable::signed_ledger_replay_is_anchored_with_real_local_checkpoint' \
+            'v4_revoke_grant::tests::formal_tests::durable::coordinator_requires_real_ack_recovery_before_single_core_readiness'; do
             grep -Fx "test $test ... ok" formal.log
           done
-          grep -Fx 'test next_revocation_owner::tests::local_ack_rechecks_current_grant_even_when_external_checker_accepts_old_key ... ok' owner.log
-          grep -Fx 'test next_reconcile_checkpoint::tests::trusted_utc_floor_survives_restart_and_rollback_fails_closed ... ok' checkpoint.log
+          grep -Fx 'test v4_revocation_owner::tests::local_ack_rechecks_current_grant_even_when_external_checker_accepts_old_key ... ok' owner.log
+          grep -Fx 'test v4_reconcile_checkpoint::tests::trusted_utc_floor_survives_restart_and_rollback_fails_closed ... ok' checkpoint.log
       - name: Upload exact focused logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

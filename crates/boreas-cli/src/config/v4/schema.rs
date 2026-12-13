@@ -11,15 +11,15 @@
 //! this module, so a parser snippet cannot leak an inline private key.
 //!
 //! Locator acceptance is delegated to
-//! `boreas_tunnel::next_endpoint::NextEndpoint`; this module only maps its three
+//! `boreas_tunnel::v4_endpoint::V4Endpoint`; this module only maps its three
 //! public error classes and adds a schema path. Bind addresses are a separate
 //! type and never go through the locator grammar.
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-use boreas_tunnel::next_endpoint::{
-    MAX_NEXT_ENDPOINT_BYTES, NextEndpoint, NextEndpointError, NextTransport,
+use boreas_tunnel::v4_endpoint::{
+    MAX_V4_ENDPOINT_BYTES, V4Endpoint, V4EndpointError, V4Transport,
 };
 use boreas_tunnel::ws::WsKeepaliveInterval;
 use toml::{Table, Value};
@@ -1112,6 +1112,8 @@ fn listeners(table: &Table) -> Result<Vec<Listener>, ConfigError> {
             if left.transport == right.transport {
                 return Err(fail(ErrorCode::ListenerDuplicateTransport, path));
             }
+            // Same classifier the runtime `gate` re-checks. A hand-built model
+            // must not be able to bind a pair this function already refused.
             match bind_conflict(left.bind.socket(), right.bind.socket()) {
                 BindConflict::None => {}
                 BindConflict::Duplicate => {
@@ -1189,7 +1191,7 @@ fn listener(entry: &Value, index: u16) -> Result<Listener, ConfigError> {
     })
 }
 
-enum BindConflict {
+pub(crate) enum BindConflict {
     None,
     Duplicate,
     Unproven,
@@ -1201,20 +1203,33 @@ enum BindConflict {
 /// addresses may be distinct, but a wildcard on either side of the same port can
 /// overlap across families on dual-stack hosts (`[::]` accepting IPv4-mapped
 /// sockets), so "cannot prove disjoint" is refused.
-fn bind_conflict(left: SocketAddr, right: SocketAddr) -> BindConflict {
+///
+/// `::ffff:0.0.0.0` is unspecified, not a specified IPv4 address: mapping it to
+/// `0.0.0.0` and then comparing equality would hide a wildcard-versus-wildcard
+/// or wildcard-versus-specified pair. The runtime gate calls this same function.
+pub(crate) fn bind_conflict(left: SocketAddr, right: SocketAddr) -> BindConflict {
     if left == right {
         return BindConflict::Duplicate;
     }
     if left.port() != right.port() {
         return BindConflict::None;
     }
-    if let (Some(left_v4), Some(right_v4)) = (normalized_v4(left.ip()), normalized_v4(right.ip()))
+    let left_v4 = normalized_v4(left.ip());
+    let right_v4 = normalized_v4(right.ip());
+    // `::ffff:0.0.0.0` normalizes to 0.0.0.0 but `IpAddr::is_unspecified` is
+    // false for it. Unspecified is classified before mapped-address equality,
+    // so this spelling is not accepted beside a real address on the same port.
+    if left_v4.is_some_and(|address| address.is_unspecified())
+        || right_v4.is_some_and(|address| address.is_unspecified())
+        || ip_is_unspecified(left.ip())
+        || ip_is_unspecified(right.ip())
+    {
+        return BindConflict::Unproven;
+    }
+    if let (Some(left_v4), Some(right_v4)) = (left_v4, right_v4)
         && left_v4 == right_v4
     {
         return BindConflict::Duplicate;
-    }
-    if ip_is_unspecified(left.ip()) || ip_is_unspecified(right.ip()) {
-        return BindConflict::Unproven;
     }
     BindConflict::None
 }
@@ -1276,14 +1291,14 @@ fn endpoint_field(table: &Table, key: &str, path: FieldPath) -> Result<Endpoint,
 }
 
 fn endpoint_value(raw: &str, path: FieldPath) -> Result<Endpoint, ConfigError> {
-    if raw.is_empty() || raw.len() > MAX_NEXT_ENDPOINT_BYTES || !raw.is_ascii() {
+    if raw.is_empty() || raw.len() > MAX_V4_ENDPOINT_BYTES || !raw.is_ascii() {
         return Err(fail(ErrorCode::CanonicalForm, path));
     }
-    match raw.parse::<NextEndpoint>() {
+    match raw.parse::<V4Endpoint>() {
         Ok(locator) => {
             let kind = match locator.transport() {
-                NextTransport::Direct => EndpointKind::Direct,
-                NextTransport::Wss => EndpointKind::Wss,
+                V4Transport::Direct => EndpointKind::Direct,
+                V4Transport::Wss => EndpointKind::Wss,
             };
             Ok(Endpoint::from_checked(locator.to_string(), kind))
         }
@@ -1293,11 +1308,11 @@ fn endpoint_value(raw: &str, path: FieldPath) -> Result<Endpoint, ConfigError> {
 
 /// One-to-one mapping of the locator module's public error enumeration. An added
 /// variant must fail to compile here rather than silently fall into a default.
-fn map_locator_error(error: NextEndpointError) -> ErrorCode {
+fn map_locator_error(error: V4EndpointError) -> ErrorCode {
     match error {
-        NextEndpointError::UnsupportedScheme => ErrorCode::EndpointUnsupportedScheme,
-        NextEndpointError::InvalidDirect => ErrorCode::EndpointInvalidDirect,
-        NextEndpointError::InvalidWss => ErrorCode::EndpointInvalidWss,
+        V4EndpointError::UnsupportedScheme => ErrorCode::EndpointUnsupportedScheme,
+        V4EndpointError::InvalidDirect => ErrorCode::EndpointInvalidDirect,
+        V4EndpointError::InvalidWss => ErrorCode::EndpointInvalidWss,
     }
 }
 

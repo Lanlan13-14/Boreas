@@ -7,7 +7,7 @@
 use super::super::model::{Config, Role, Transport};
 use super::super::schema::parse_document;
 use super::{PlanError, RuntimePlan};
-use boreas_tunnel::next_endpoint::NextEndpoint;
+use boreas_tunnel::v4_endpoint::V4Endpoint;
 use boreas_tunnel::ws::WsKeepaliveInterval;
 use toml::Table;
 
@@ -165,7 +165,7 @@ fn core_direct_ingress_keeps_both_local_intervals_for_core_to_core_egress() {
     assert_eq!(core.direct_ping_interval().seconds(), 120);
     assert_eq!(core.wss_ping_interval().seconds(), 120);
 
-    let authorized_direct: NextEndpoint = "direct://198.51.100.9:7443".parse().unwrap();
+    let authorized_direct: V4Endpoint = "direct://198.51.100.9:7443".parse().unwrap();
     let egress = core.egress(&authorized_direct).expect("Direct egress");
     assert_eq!(egress.transport(), Transport::Direct);
     assert_eq!(
@@ -177,7 +177,7 @@ fn core_direct_ingress_keeps_both_local_intervals_for_core_to_core_egress() {
 
     // A Direct-only ingress does not remove the local WSS policy for
     // Core-to-Core egress.
-    let authorized_wss: NextEndpoint = "wss://peer.example:8443/core".parse().unwrap();
+    let authorized_wss: V4Endpoint = "wss://peer.example:8443/core".parse().unwrap();
     let egress = core.egress(&authorized_wss).expect("WSS egress");
     assert_eq!(egress.transport(), Transport::Wss);
     assert_eq!(egress.ping_interval().seconds(), 120);
@@ -217,7 +217,7 @@ fn core_wss_ingress_keeps_configured_interval_and_redacts_borrowed_tls() {
 
     // WSS egress uses the WSS value; Direct egress keeps the independent
     // Direct value. Neither reads the peer or the other transport.
-    let authorized_wss: NextEndpoint = "wss://peer.example/core".parse().unwrap();
+    let authorized_wss: V4Endpoint = "wss://peer.example/core".parse().unwrap();
     assert_eq!(
         core.egress(&authorized_wss)
             .expect("WSS egress")
@@ -225,7 +225,7 @@ fn core_wss_ingress_keeps_configured_interval_and_redacts_borrowed_tls() {
             .seconds(),
         30
     );
-    let authorized_direct: NextEndpoint = "direct://198.51.100.9:7443".parse().unwrap();
+    let authorized_direct: V4Endpoint = "direct://198.51.100.9:7443".parse().unwrap();
     assert_eq!(
         core.egress(&authorized_direct)
             .expect("Direct egress")
@@ -251,7 +251,7 @@ fn core_dual_listeners_keep_declared_order_and_both_intervals() {
     );
     assert_eq!(core.direct_ping_interval().seconds(), 45);
     assert_eq!(core.wss_ping_interval().seconds(), 30);
-    let direct: NextEndpoint = "direct://198.51.100.9:7443".parse().unwrap();
+    let direct: V4Endpoint = "direct://198.51.100.9:7443".parse().unwrap();
     assert_eq!(
         core.egress(&direct)
             .expect("Direct egress")
@@ -259,7 +259,7 @@ fn core_dual_listeners_keep_declared_order_and_both_intervals() {
             .seconds(),
         45
     );
-    let wss: NextEndpoint = "wss://peer.example/core".parse().unwrap();
+    let wss: V4Endpoint = "wss://peer.example/core".parse().unwrap();
     assert_eq!(
         core.egress(&wss)
             .expect("WSS egress")

@@ -600,11 +600,6 @@ pub(crate) fn inspect(channel: Channel, lang: Lang) -> CheckReport {
     }
 }
 
-pub(crate) fn check(channel: Channel, lang: Lang) -> (bool, Vec<String>) {
-    let report = inspect(channel, lang);
-    (report.checked, report.rows)
-}
-
 pub(crate) fn blocked(lang: Lang) -> &'static str {
     localized(
         lang,

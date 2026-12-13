@@ -20,11 +20,11 @@
 
 遵照禁止本机编译、远程连接的要求，本次未执行 Cargo、测试或远程 CI。仅执行 `rustfmt --edition 2024`（语法解析/格式化）及 `git diff --check`；两者不验证类型或行为。
 
-新增候选测试 `next_business_session::tests::real_pq_two_business_streams_packets_bad_identity_revocation_and_tun_boundary` 使用真实 loopback named mTLS 和真正 PQ E2E，在两个 BUSINESS 流握手，覆盖一个流上的双向 VirtualTun、错误预期身份、撤销及会话释放。测试尚未运行，不能宣称通过；其 `Keys`/`Allow` 仅为夹具，不验证生产证书身份、签名地址、ACL 或撤销持久化。待授权构建环境使用 Rust 1.100 和支持 ML-DSA/ML-KEM 的 OpenSSL 3.6+ 执行：
+新增候选测试 `v4_business_session::tests::real_pq_two_business_streams_packets_bad_identity_revocation_and_tun_boundary` 使用真实 loopback named mTLS 和真正 PQ E2E，在两个 BUSINESS 流握手，覆盖一个流上的双向 VirtualTun、错误预期身份、撤销及会话释放。测试尚未运行，不能宣称通过；其 `Keys`/`Allow` 仅为夹具，不验证生产证书身份、签名地址、ACL 或撤销持久化。待授权构建环境使用 Rust 1.100 和支持 ML-DSA/ML-KEM 的 OpenSSL 3.6+ 执行：
 
 ```sh
-cargo test -p boreas-tunnel --features openssl-inner-tls next_business_session::tests::real_pq_two_business_streams_packets_bad_identity_revocation_and_tun_boundary -- --nocapture
-cargo test -p boreas-tunnel --features openssl-inner-tls next_session_bridge::tests -- --nocapture
+cargo test -p boreas-tunnel --features openssl-inner-tls v4_business_session::tests::real_pq_two_business_streams_packets_bad_identity_revocation_and_tun_boundary -- --nocapture
+cargo test -p boreas-tunnel --features openssl-inner-tls v4_session_bridge::tests -- --nocapture
 cargo test -p boreas-tunnel --features openssl-inner-tls
 ```
 

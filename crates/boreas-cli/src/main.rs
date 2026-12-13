@@ -863,6 +863,7 @@ impl ConsoleIo {
             ConsoleEffect::ServiceStart => self.service("start"),
             ConsoleEffect::ServiceStop => self.service("stop"),
             ConsoleEffect::CheckConfig => self.config_check(),
+            ConsoleEffect::Doctor => ConsoleOutcome::rows(vec![doctor_json()]),
             ConsoleEffect::CheckUpdate(channel) => {
                 let report = update::inspect(channel, lang);
                 ConsoleOutcome {
@@ -897,14 +898,30 @@ impl ConsoleIo {
                         .filter(|line| !line.is_empty())
                         .map(str::to_string),
                 );
-                if rows.is_empty() {
+                if code == 0 {
+                    let confirmed = rows.iter().any(|row| {
+                        row.starts_with("Confirmed ") || row.starts_with("Already running ")
+                    });
+                    if !confirmed {
+                        rows.insert(
+                            0,
+                            update::localized(
+                                lang,
+                                "Installer exited 0 without its readiness confirmation. Not reported as installed.",
+                                "安装器退出码为 0，但没有就绪确认。不报告为已安装。",
+                                "安裝器結束碼為 0，但沒有就緒確認。不報告為已安裝。",
+                            )
+                            .into(),
+                        );
+                    }
+                } else if rows.is_empty() {
                     rows.push(format!(
                         "{} {code}",
                         update::localized(
                             lang,
-                            "Verified helper returned no message; exit",
-                            "已验证安装程序没有消息；退出码",
-                            "已驗證安裝程式沒有訊息；結束碼"
+                            "Verified installer failed before confirmation; exit",
+                            "已验证安装器在确认前失败；退出码",
+                            "已驗證安裝器在確認前失敗；結束碼"
                         )
                     ));
                 }
@@ -1673,11 +1690,12 @@ fn help_text() -> String {
      \x20 boreas daemon serve|connect --config <path> --material-dir <dir> ...\n\
      \x20                          real pq768 E2E + Linux TUN daemon (openssl-inner-tls)\n\
      \x20 boreas ctl status [--socket <path>] [--config <path>]\n\n\
-     config-check parses one TOML file (`version = 1` legacy or `version = 2`),\n\
-     validates static policy and prints redacted JSON. config-migrate prints the\n\
-     canonical version = 2 document for a legacy file and never rewrites it.\n\
-     Neither starts a daemon, opens sockets, loads key or trust-anchor contents,\n\
-     or establishes TLS.\n\n\
+     config-check and config-migrate understand legacy v1 (`version = 1`) and\n\
+     canonical v2 (`version = 2`) only. They reject `version = 3` and do not\n\
+     read native v4. Use `boreas config` for v4, including read-only\n\
+     legacy-review of a v1-v3 file. config-migrate prints v2 and never rewrites\n\
+     the file. Neither command starts a daemon, opens sockets, loads key or\n\
+     trust-anchor contents, or establishes TLS.\n\n\
      No production daemon, TUN data plane, or control socket is implemented.\n"
         .to_string();
     #[cfg(not(feature = "openssl-inner-tls"))]

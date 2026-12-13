@@ -15,7 +15,7 @@
 //! state file. Without `--create` the process opens the existing file and
 //! serves until stdin closes or the process is signalled.
 
-use boreas_pki::next_address_store::fence_server::{FenceServer, FenceState};
+use boreas_pki::v4_address_store::fence_server::{FenceServer, FenceState};
 use std::env;
 use std::io::{self, Read};
 use std::path::PathBuf;

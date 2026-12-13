@@ -8,12 +8,12 @@ export PATH
 
 fail() { printf 'install-verified-unit: %s\n' "$*" >&2; exit 1; }
 [ "$(id -u)" = 0 ] || fail 'administrator required to install the unit (the service never runs as root)'
-profile=legacy
-if [ "${1-}" = --node-v3 ]; then profile=v3; shift; fi
-[ "$#" -eq 1 ] || fail 'usage: install-verified-unit.sh [--node-v3] <independently-trusted-installed-supervisor>'
+if [ "${1-}" = --node-v3 ]; then
+  fail 'rejected: --node-v3 is not a current verified-release profile'
+fi
+[ "$#" -eq 1 ] || fail 'usage: install-verified-unit.sh <independently-trusted-installed-supervisor>'
 launcher=boreas-service
 template=boreas.verified.service
-if [ "$profile" = v3 ]; then launcher=boreas-node-v3-service; template=boreas-node-v3.service; fi
 case "$1" in /*) ;; *) fail 'trusted supervisor path must be absolute' ;; esac
 if [ ! -f "$1" ] || [ -L "$1" ] || [ ! -x "$1" ]; then
   fail 'trusted supervisor must be a regular executable'

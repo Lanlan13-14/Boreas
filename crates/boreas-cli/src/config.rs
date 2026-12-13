@@ -1117,7 +1117,7 @@ fn save_candidate_bytes(bytes: &str) -> Result<String, ConfigError> {
 }
 
 #[cfg(target_os = "linux")]
-fn save_v4_candidate_bytes(bytes: &str) -> Result<String, ConfigError> {
+pub(crate) fn save_v4_candidate_bytes(bytes: &str) -> Result<String, ConfigError> {
     let root = if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
         let path = PathBuf::from(xdg);
         if !path.is_absolute() {

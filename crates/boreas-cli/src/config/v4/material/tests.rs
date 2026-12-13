@@ -13,11 +13,11 @@ use super::super::{
 };
 use super::*;
 use boreas_pki::{
-    next_access::{AccessCapabilities, InitialAccessStatement},
-    next_core_trust::{CoreHopAuthority, CoreHopStatement},
-    next_edge_trust::{EdgeHopAuthority, NamedEdgeHopStatement},
-    next_revoke_grant::{GrantAuthority, RevokeCapabilities, RevokeGrantStatement, RevokeScope},
-    next_static_trust::{
+    v4_access::{AccessCapabilities, InitialAccessStatement},
+    v4_core_trust::{CoreHopAuthority, CoreHopStatement},
+    v4_edge_trust::{EdgeHopAuthority, NamedEdgeHopStatement},
+    v4_revoke_grant::{GrantAuthority, RevokeCapabilities, RevokeGrantStatement, RevokeScope},
+    v4_static_trust::{
         Anchor, DeviceSubject, StaticAssignmentAuthority, StaticAssignmentStatement,
     },
     provisioning::{RootsBundle, SignedRootAuthorization},

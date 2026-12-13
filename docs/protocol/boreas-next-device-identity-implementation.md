@@ -21,14 +21,14 @@ The lifecycle registers identity framing but does not assign all numeric CBOR
 keys or this ACK's wire schema. These choices require review and version freeze
 before cross-implementation deployment.
 
-* `boreas-proto::next_device_identity` uses deterministic CBOR. The outer map
+* `boreas-proto::v4_device_identity` uses deterministic CBOR. The outer map
   binds network, type/profile, IA key ID/generation, independently expected IA
   authorization epoch, Device subject, sequence, half-open validity, optional
   previous hash, body and empty extensions. The body binds device ID/generation,
   home Core, Edge role, raw Ed25519[32], raw ML-DSA-65[1952], policy epoch and
   opaque scope. TBS <= 4096 bytes; envelope <= 8192 bytes. Signature input is
   `BOREAS-NEXT-IDENTITY\0 || u16be(1) || 01 || u64be(tbs_len) || tbs`.
-* `boreas-proto::next_device_lease_ack` is a separate candidate profile. Its
+* `boreas-proto::v4_device_lease_ack` is a separate candidate profile. Its
   canonical 210-byte, 13-entry CBOR map binds network, policy digest, subject,
   Attachment, allocator Core and generation, allocator epoch, lease ID/epoch,
   session, IPv4 address, correlation nonce and SHA-256 of the exact signed lease

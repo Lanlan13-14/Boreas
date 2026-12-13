@@ -9,7 +9,7 @@
 
 use std::{fs::{self, File, OpenOptions}, io::{self, Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt}, path::{Component, Path, PathBuf}};
-use boreas_pki::{next_address_store::{Checkpoint, Head}, next_current_authority::Manifest};
+use boreas_pki::{v4_address_store::{Checkpoint, Head}, v4_current_authority::Manifest};
 use openssl::sha::sha256;
 
 const MAGIC: &[u8; 8] = b"BRAB\0\0\0\x01";
@@ -18,7 +18,7 @@ const PQ_LEN: usize = 3309;
 const MAX_MANIFEST: usize = 4096;
 const MAX_BUNDLE: u64 = (8 + 4 + MAX_MANIFEST + ED_LEN + PQ_LEN) as u64;
 fn bad() -> io::Error { io::Error::other("authority bundle unavailable or ambiguous") }
-fn storage<T>(r: Result<T, boreas_pki::next_address::StoreError>) -> io::Result<T> { r.map_err(|_| bad()) }
+fn storage<T>(r: Result<T, boreas_pki::v4_address::StoreError>) -> io::Result<T> { r.map_err(|_| bad()) }
 fn side(p: &Path, suffix: &str) -> PathBuf {
     let mut s = p.as_os_str().to_os_string(); s.push(suffix); s.into()
 }
@@ -83,7 +83,7 @@ impl Bundle {
     /// independently verified grants and revoker keys.
     pub fn verify(&self, root: &boreas_pki::NetworkRootPin,
         policy: &boreas_pki::VerifiedNetworkContext, now: u64) -> io::Result<()> {
-        boreas_pki::next_current_authority::verify_manifest(
+        boreas_pki::v4_current_authority::verify_manifest(
             &self.manifest, &self.ed, &self.pq, root, policy, now).map(|_| ())
     }
     fn encode(&self) -> io::Result<Vec<u8>> {

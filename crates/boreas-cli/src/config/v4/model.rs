@@ -14,7 +14,7 @@
 //! layer must hash, never print.
 //!
 //! Locators ([`Endpoint`]) keep the canonical `Display` output of
-//! `boreas_tunnel::next_endpoint::NextEndpoint` plus its kind. Re-parsing that
+//! `boreas_tunnel::v4_endpoint::V4Endpoint` plus its kind. Re-parsing that
 //! canonical string is deterministic, so this module does not bake in any other
 //! property of the locator type (no `Debug`, `Clone`, `Ord` assumptions on it).
 //!
@@ -133,7 +133,7 @@ pub enum EndpointKind {
     Wss,
 }
 
-/// A locator that `NextEndpoint` accepted, kept in canonical spelling.
+/// A locator that `V4Endpoint` accepted, kept in canonical spelling.
 #[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct Endpoint {
     canonical: String,
@@ -145,7 +145,7 @@ impl Endpoint {
         Self { canonical, kind }
     }
 
-    /// Canonical spelling produced by `NextEndpoint`'s `Display`.
+    /// Canonical spelling produced by `V4Endpoint`'s `Display`.
     pub fn as_str(&self) -> &str {
         &self.canonical
     }

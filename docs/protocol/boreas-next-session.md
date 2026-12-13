@@ -322,7 +322,7 @@ HELLO_ACK
 
 ### 5.3 固定类载荷字节布局（后续 schema 层，不属于 B1a）
 
-本节定义的是**载荷层**，不是信封层。B1a 只实现信封（§5.1–5.2），其可写范围是 `src/next.rs` + `src/next/frame.rs` + 其测试；定长载荷的编解码属于后续条目 **B1c**（§14），本节先固定字节布局作为其验收依据。**B1a 落地不等于本节冻结**：布局仍可能随 BID-1 与评审调整。
+本节定义的是**载荷层**，不是信封层。B1a 只实现信封（§5.1–5.2），其可写范围是 `src/v4.rs` + `src/v4/frame.rs` + 其测试；定长载荷的编解码属于后续条目 **B1c**（§14），本节先固定字节布局作为其验收依据。**B1a 落地不等于本节冻结**：布局仍可能随 BID-1 与评审调整。
 
 全部大端定宽。偏移相对于**载荷起点**（即头之后第 0 字节）。
 
@@ -715,7 +715,7 @@ struct SessionGuard {
 6. **序列单调**：`seq` 按 `(net_id, core)` 单调；回退即整份作废（不取较大者）。
 7. **时间窗**：`issued ≤ now < expires`，时钟偏移 ≤ 300 s，`expires - issued ≤ 7 d`。
 8. **locator 结构**：1..=8，`(transport,url)` 不重复，按该键排序。
-9. **locator 语法**：`direct://` 必须是数值 `SocketAddr`，端口非 0、非 unspecified、非 multicast；`wss://` 必须是主机名或合法 IPv6 字面量 + 可选非 0 端口 + 可选路径，**无** query/fragment/userinfo，ASCII，总长 ≤ 1024。该解析器由 `next_endpoint::NextEndpoint` 提供（负责人实现），本契约只消费。
+9. **locator 语法**：`direct://` 必须是数值 `SocketAddr`，端口非 0、非 unspecified、非 multicast；`wss://` 必须是主机名或合法 IPv6 字面量 + 可选非 0 端口 + 可选路径，**无** query/fragment/userinfo，ASCII，总长 ≤ 1024。该解析器由 `v4_endpoint::V4Endpoint` 提供（负责人实现），本契约只消费。
 10. **能力位**：未知位置位 → 整份作废，不忽略。
 11. `priority`/`region`/`capacity` 只参与排序，不参与授权。
 
@@ -782,7 +782,7 @@ struct SessionGuard {
 | 7 | `crates/boreas-proto/src/messages.rs:446-457` | `SessionParams`；注释明确 `connection_instance` 不是秘密/nonce/MAC | “关联值≠认证值”的区分 | `SessionHello/Accept` 语义替换为 HELLO/ACK |
 | 8 | `messages.rs:914-934,1862-1868` | `SignedObject`，Ed25519+ML-DSA 双签必需，长度 64 / 3309 | 管理对象签名封装与 AND 规则 | 其上的握手语义不可复用 |
 | 9 | `node_directory.rs:15-19,43-57` | `Service`、`Locator`、`Endpoints`、`Envelope`、域分离 `signature_input` | 规范编码（重编码比对）、域分离、时间窗 | `Service` 维度改 `transport`；需 capability/priority；新 type 号 |
-| 10 | `node_directory.rs:34-42,65` | `validate_url` 允许 `wss://…?x=1` | `direct://` 数值地址基本校验 | **不能**用于 v4 locator（须拒 query/fragment/userinfo）→ 用 `NextEndpoint` |
+| 10 | `node_directory.rs:34-42,65` | `validate_url` 允许 `wss://…?x=1` | `direct://` 数值地址基本校验 | **不能**用于 v4 locator（须拒 query/fragment/userinfo）→ 用 `V4Endpoint` |
 | 11 | `crates/boreas-tunnel/src/session.rs:53-121` | `SessionPolicy` + `validate()`：零网络/零世代、MTU 区间、role allow-list | 本地策略的失败关闭形状与检查项清单 | 字段绑定 v3 会话语义；v4 用 `SessionGuard` |
 | 12 | `session.rs:126-186` | `authorize_hello`：net_id、source/destination、role、path_role、suite、MTU、capabilities | 检查项集合（§4.4 逐条对应） | 输入换成 HELLO/ACK；`path_role`/`Dir` 在 v4 消失 |
 | 13 | `session.rs:38-45,203-396` | 帧缓冲上限、`MAX_PENDING_*`、poison、部分写失败即永久失败、部分帧 30 s | 成帧失败关闭、poison、写游标、deadline 纪律 | 单流假设；v4 需多流 demux，不能直接套 `FrameIo` |
@@ -802,7 +802,7 @@ struct SessionGuard {
 | 27 | `crates/boreas-tunnel/src/circuit.rs:291,356` / `relay.rs:101,546` | 电路 reset、`CircuitState`、`Direction` | RST 的“立即中止且不可复用”参照 | 电路 ≠ 流；FIN/窗口不在这里 |
 | 28 | `crates/boreas-tunnel/src/error.rs:22-136` | `SessionReject`/`CircuitReject`/`TunnelError`，只带静态原因 | 失败关闭的错误分类风格 | 无线上编码；v4 需 §6.4 数值注册表 |
 | 29 | `crates/boreas-tunnel/src/socket_cancellation.rs:22-62` | latch 取消、shutdown 最新 socket、取消后拒绝新 socket | 硬取消整体 | 无 |
-| 30 | `crates/boreas-tunnel/src/ws_endpoint.rs:11-13,63-107,313-415` | `WsUrl` 解析、同源重定向、`MAX_WS_REDIRECTS=5` | WSS URL 与重定向策略 | 允许 query；`NextEndpoint` 更严格 |
+| 30 | `crates/boreas-tunnel/src/ws_endpoint.rs:11-13,63-107,313-415` | `WsUrl` 解析、同源重定向、`MAX_WS_REDIRECTS=5` | WSS URL 与重定向策略 | 允许 query；`V4Endpoint` 更严格 |
 | 31 | `crates/boreas-tunnel/src/failover.rs:285,822-857` | `select_path`、`dial_role`、`reverse_dial_allowed` | 端点选择与 Core–Core 反向拨号决策 | 输入改 `CoreEndpointSet`；决策≠授权；**不是** Core→Edge |
 | 32 | `node_runtime/ingress.rs:24-48` | `ConnectionGuard::is_current()`、`IngressHandler`、cancel-all-before-join | epoch 守卫与关闭顺序 | 连接级；v4 需连接+流两级 |
 | 33 | `node_runtime/identity.rs:50-86` | `LiveIdentities`、`IdentityEpoch`（capture/current） | 世代捕获与失效判定 | 无 |
@@ -827,15 +827,15 @@ struct SessionGuard {
 | 步 | 新增/修改 | 依赖 | 完成判据（可静态审查） |
 |---|---|---|---|
 | **B0** | 无代码 | — | BID-1 给出首选方向并完成独立评审，或明确本阶段只做 class C（本文默认后者：A/B 运行时关闭） |
-| **B1a** | `crates/boreas-proto/src/next.rs`、`next/frame.rs`、`next/frame/tests.rs`（由 `next-frame-codec` 负责） | 无 | **单一** magic `BNX\x01`；16 字节头；13 个类型号全部结构合法（含 `AUTH` 1..=4096、`AUTH_RESULT` 1..=256）；`STREAM_OPEN` 1..=8192；`STREAM_DATA` 1..=16384（空载荷非法）；定长类型区间 4/0/2/14/8/8；不推断奇偶、不解析载荷、不查状态；切分/合并/超长/未知类型/非零 flags 负例 |
-| **B1b** | `crates/boreas-proto/src/next/handshake.rs` | B1a | `HELLO`/`HELLO_ACK` 的确定性 CBOR 精确布局、字段上限、规范重编码比对；本阶段单独排期 |
-| **B1c** | `crates/boreas-proto/src/next/fixed.rs`（由 `next-frame-codec` 负责） | B1a | §5.3 中**与状态无关**的定长载荷：`STREAM_WINDOW`/`CONN_WINDOW` 4（增量 `1..=0x7FFF_FFFF`）、`STREAM_FIN` 0、`STREAM_RST` 2（码为裸 `u16`）、`GOAWAY` 14（`last_stream_id 0..=0x7FFF_FFFF`）、`PING`/`PONG` 8（不透明）。不做码表合法性、不做累计窗口、不做 `PONG` 回显校验 |
-| **B1d** | `crates/boreas-proto/src/next/open.rs`（名称待定，后续排期） | B1c | `STREAM_OPEN` 恰好 56：`reserved == 0` 为结构校验；`class` 按 §5.3 的分工表当**不透明 `u8`**，取值合法性留给会话层 |
-| **B2** | `crates/boreas-tunnel/src/next_transport.rs` | B1a | `TransportSession` 只能由 Direct 或 WSS 两条既有路径产生；类型上无法构造“未认证的 TransportSession”；复用 `DeadlineIo`；内层通道类型由配置显式选择，**无嗅探 preflight**、无明文分支 |
-| **B3** | `next_credit.rs`、`next_stream.rs` | B1a | `R + G == W` 断言；窗口余额增减与“消费后归还”；保留池不被 BUSINESS 侵占；REVOKE 仍受流数与队列上限 |
+| **B1a** | `crates/boreas-proto/src/v4.rs`、`next/frame.rs`、`next/frame/tests.rs`（由 `next-frame-codec` 负责） | 无 | **单一** magic `BNX\x01`；16 字节头；13 个类型号全部结构合法（含 `AUTH` 1..=4096、`AUTH_RESULT` 1..=256）；`STREAM_OPEN` 1..=8192；`STREAM_DATA` 1..=16384（空载荷非法）；定长类型区间 4/0/2/14/8/8；不推断奇偶、不解析载荷、不查状态；切分/合并/超长/未知类型/非零 flags 负例 |
+| **B1b** | `crates/boreas-proto/src/v4/handshake.rs` | B1a | `HELLO`/`HELLO_ACK` 的确定性 CBOR 精确布局、字段上限、规范重编码比对；本阶段单独排期 |
+| **B1c** | `crates/boreas-proto/src/v4/fixed.rs`（由 `next-frame-codec` 负责） | B1a | §5.3 中**与状态无关**的定长载荷：`STREAM_WINDOW`/`CONN_WINDOW` 4（增量 `1..=0x7FFF_FFFF`）、`STREAM_FIN` 0、`STREAM_RST` 2（码为裸 `u16`）、`GOAWAY` 14（`last_stream_id 0..=0x7FFF_FFFF`）、`PING`/`PONG` 8（不透明）。不做码表合法性、不做累计窗口、不做 `PONG` 回显校验 |
+| **B1d** | `crates/boreas-proto/src/v4/open.rs`（名称待定，后续排期） | B1c | `STREAM_OPEN` 恰好 56：`reserved == 0` 为结构校验；`class` 按 §5.3 的分工表当**不透明 `u8`**，取值合法性留给会话层 |
+| **B2** | `crates/boreas-tunnel/src/v4_transport.rs` | B1a | `TransportSession` 只能由 Direct 或 WSS 两条既有路径产生；类型上无法构造“未认证的 TransportSession”；复用 `DeadlineIo`；内层通道类型由配置显式选择，**无嗅探 preflight**、无明文分支 |
+| **B3** | `v4_credit.rs`、`v4_stream.rs` | B1a | `R + G == W` 断言；窗口余额增减与“消费后归还”；保留池不被 BUSINESS 侵占；REVOKE 仍受流数与队列上限 |
 | **B4** | `next_mux.rs` | B2,B3 | 单 I/O 线程 + 有界队列；轮次预算而非 `read()` 分片；控制优先；FIN/RST/GOAWAY 与 §6.3 竞态；无忙等 |
 | **B5** | `next_handshake.rs`、`next_guard.rs` | B2,B4 | `HELLO` 十项比对；三种 class 判定（A/B 运行时关闭）；Core–Core 无 ATTACH；epoch 失效五步；取消顺序 |
-| **B6** | `next_endpoint.rs`（负责人）、`next_endpoint_set.rs` | B1a | 严格 locator 解析；`CoreEndpointSet` 十一项验证；失败整份作废 |
+| **B6** | `v4_endpoint.rs`（负责人）、`v4_endpoint_set.rs` | B1a | 严格 locator 解析；`CoreEndpointSet` 十一项验证；失败整份作废 |
 | **B7** | `crates/boreas-cli/src/node_v4.rs`、`config/v4.rs` | B5,B6 | 两个监听类即可启动；一个只用于自检的 echo 流类；**不迁移任何业务服务**；不做伪启动 |
 | **B8** | `.github/workflows/next-mux.yml` | B1–B7 | §15 正反例全部有对应 job；产物含候选 SHA |
 
@@ -919,7 +919,7 @@ struct SessionGuard {
 | **D-AUTH** | 本阶段不定义 `AUTH` 签名，`0x03/0x04` 结构合法但未注册 | 应用层证明留给后续评审 | 负责人确认 §4.1 的推理成立；后续评审再决定是否启用 |
 | D1 | Direct 不加**外层** TLS（§2.3） | 已按事实确定 | 内层通道类型仍可能由 BID-1 调整（例如改为内层 TLS 1.3），那是内层而非外层，不改变本条 |
 | D2 | `resource.rs` 无匿名池 | 匿名洪泛可能挤占认证槽 | Phase B 内新增 `anonymous_global`/`anonymous_bytes_global` |
-| D3 | `validate_url` 接受 query | 不能用于 v4 locator | 采用 `NextEndpoint`，不改旧函数（保 v3 向量） |
+| D3 | `validate_url` 接受 query | 不能用于 v4 locator | 采用 `V4Endpoint`，不改旧函数（保 v3 向量） |
 | D4 | `Endpoints` 的 `Service` 维度与 8 上限 | 原地改会破坏候选向量 | 新建 `CoreEndpointSet` 类型 |
 | D5 | 每连接 288 KiB ≈ 现状 144 KiB 的 2.05 倍 | 资源门槛无实测 | Phase B 末补真实 RSS/PSS；之前不得声称满足 |
 | D8 | 默认窗口在 200 ms 下只有个位数 Mbit/s，与 500 Mbps 档差约两个数量级（§7.7） | 默认值不能当性能档；放大窗口与内存预算直接冲突（约 43×） | 必须做窗口量测后由资源与性能门槛共同裁定；本文不擅自放大 |

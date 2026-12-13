@@ -1,6 +1,12 @@
 //! Real two-node E2E + Linux TUN daemon runtime (`boreas daemon serve|connect`,
 //! plus `boreas ctl status`, master plan §1.1 / §3.4 / §4.1–§4.4 / §10.4–§10.5).
 //!
+//! Retained on purpose. Proposal §§4/13/15 replace this with `boreas <config>`
+//! only after one v4 listener (Direct *or* WSS) carries every stream class and
+//! a real Core–Edge acceptance exists. Deleting `serve`/`connect` first would
+//! drop the only live two-process path. v4 startup still fail-closes without a
+//! reconciled revocation owner and a PacketAuthority, so this module stays.
+//!
 //! Default builds have no OpenSSL 3.6+ ML-DSA backend and fail closed (`exit 2`).
 //! With `openssl-inner-tls` on Linux, `daemon` runs the full point-to-point stack:
 //! - Step 1: Validates `config.toml` and verifies the mounted `roots.cbor` trust

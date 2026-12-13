@@ -148,7 +148,7 @@ fn edge_static_differs_only_by_address() {
 
 #[test]
 fn edge_wss_root_path_is_accepted_and_canonicalized() {
-    // Owned by NextEndpoint: `wss://host` canonicalizes to `wss://host/`.
+    // Owned by V4Endpoint: `wss://host` canonicalizes to `wss://host/`.
     let source = EDGE.replace("direct://203.0.113.10:7443", "wss://core.example.com/");
     let config = accepted(&source);
     let endpoint = &edge(&config).endpoint;
@@ -700,8 +700,8 @@ fn locator_rejections_are_classified_into_three_classes() {
 }
 
 #[test]
-fn locator_canonical_forms_are_owned_by_next_endpoint() {
-    // These assertions describe NextEndpoint's canonicalization rules. A failure
+fn locator_canonical_forms_are_owned_by_v4_endpoint() {
+    // These assertions describe V4Endpoint's canonicalization rules. A failure
     // here is a locator-module change, not a schema change.
     let wss = accepted(&EDGE.replace("direct://203.0.113.10:7443", "wss://core.example.com"));
     assert_eq!(edge(&wss).endpoint.as_str(), "wss://core.example.com/");

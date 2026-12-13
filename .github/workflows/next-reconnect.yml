@@ -76,7 +76,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked --lib -p boreas-tunnel --features openssl-inner-tls \
-            next_link_owner:: -- --test-threads=1 --show-output 2>&1 | tee reconnect.log
+            v4_link_owner:: -- --test-threads=1 --show-output 2>&1 | tee reconnect.log
       - name: Verify exact test totals
         run: |
           set -euo pipefail

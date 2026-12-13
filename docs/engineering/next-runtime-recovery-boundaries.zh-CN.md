@@ -4,13 +4,13 @@
 
 ## 拨号资源所有者
 
-`boreas_tunnel::next_link_owner::run_outbound` 执行现有 `next_link_retry` 状态机：原目标、指数退避与抖动、超时重连、终态安全失败、取消以及重连之前销毁旧 session。对接方实现 `LinkConnector::dial` 和 `authenticate`，每次都必须使用新的 named TLS、HELLO、channel binding、撤销对账、ATTACH、地址许可、身份及 E2E 密钥；`LinkSession::run` 负责驱动 SessionIo、网络设备、严格双向包处理和各类授权，并要求在每个操作及等待时有界响应取消。`Session` 的 Drop 必须关闭连接、流、心跳计时器、TUN/路由和队列。安全错误、过期、撤销、地址隔离缺失一律不得归类为可重试传输错误。实现须自行提供加密安全随机抖动。此接口尚未对接 `run.rs`，Core 的持续监听也尚未实现。
+`boreas_tunnel::v4_link_owner::run_outbound` 执行现有 `v4_link_retry` 状态机：原目标、指数退避与抖动、超时重连、终态安全失败、取消以及重连之前销毁旧 session。对接方实现 `LinkConnector::dial` 和 `authenticate`，每次都必须使用新的 named TLS、HELLO、channel binding、撤销对账、ATTACH、地址许可、身份及 E2E 密钥；`LinkSession::run` 负责驱动 SessionIo、网络设备、严格双向包处理和各类授权，并要求在每个操作及等待时有界响应取消。`Session` 的 Drop 必须关闭连接、流、心跳计时器、TUN/路由和队列。安全错误、过期、撤销、地址隔离缺失一律不得归类为可重试传输错误。实现须自行提供加密安全随机抖动。此接口尚未对接 `run.rs`，Core 的持续监听也尚未实现。
 
 `run.rs::drive_live` 仅在上述现有启动前置门被真实满足后维持已附着连接和心跳，遇到未经业务授权的任何帧立即失败，不转发。其 Edge 端沿用 ATTACH 的单调时间基准。它并非数据面，不应把存活等同于业务成功。
 
 ## 静态地址恢复
 
-`next_static_recovery::restore_reusable_static_ledger` 由地址权威调用；它需要已经从持久签名记录重新验证的旧 assignment、grant 和 permit、已认证并持久提交的精确结束证据和精确复用隔离证据。必须在唯一地址权威事务内与撤销和新签发串行化；函数仅检查对象一致性和账本精确匹配，不能证明证据真实性、可信状态是否过期、全网隔离或已持久化。旧连接断开、进程退出、本地超时均不构成复用凭据。失败不返回账本。恢复账本必须与 `CoreAttachInput.previous_permit` / `previous_attach_epoch` 的同一持久快照原子绑定，随后用于同一签发事务，不可多实例并发。已更正新会话 acquisition 的 predecessor：它不是同会话 renewal；位置仍由签名校验和持久提交严格推进。
+`v4_static_recovery::restore_reusable_static_ledger` 由地址权威调用；它需要已经从持久签名记录重新验证的旧 assignment、grant 和 permit、已认证并持久提交的精确结束证据和精确复用隔离证据。必须在唯一地址权威事务内与撤销和新签发串行化；函数仅检查对象一致性和账本精确匹配，不能证明证据真实性、可信状态是否过期、全网隔离或已持久化。旧连接断开、进程退出、本地超时均不构成复用凭据。失败不返回账本。恢复账本必须与 `CoreAttachInput.previous_permit` / `previous_attach_epoch` 的同一持久快照原子绑定，随后用于同一签发事务，不可多实例并发。已更正新会话 acquisition 的 predecessor：它不是同会话 renewal；位置仍由签名校验和持久提交严格推进。
 
 现有 CLI `attach_core` 依旧对存在旧许可 fail-closed：尚缺签名持久记录反序列化、历史验签、撤销对账、真实隔离事件以及崩溃安全的权威事务，不能仅因为函数存在就删除该 fence。无法证明隔离时允许保持不可重连，不允许重复发放。
 

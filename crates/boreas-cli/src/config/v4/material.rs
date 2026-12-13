@@ -61,26 +61,26 @@ use std::fmt;
 use boreas_pki::{
     MAX_HOME_CORE_ID, NetworkRootPin, VerifiedNetworkContext,
     management::ManagementTrust,
-    next_access::{
+    v4_access::{
         ExpectedInitialAccess, INITIAL_ACCESS_EPOCH, INITIAL_ACCESS_TBS_LEN,
         InitialAccessVerification, VerifiedInitialAccess, verify_initial_access,
     },
-    next_attach::{
+    v4_attach::{
         ChannelBinding, CoreAttachmentSigner, VerifiedCoreOperational,
         verify_core_operational as verify_core_operational_grant,
     },
-    next_core_trust::{
+    v4_core_trust::{
         CORE_HOP_TBS_LEN, CoreHopStatement, CoreHopVerification, ExpectedCoreHop,
         VerifiedCoreHopKey, verify_core_hop_key_binding,
     },
-    next_edge_trust::{ExpectedNamedEdgeHop, NAMED_EDGE_HOP_TBS_LEN, NamedEdgeHopStatement,
+    v4_edge_trust::{ExpectedNamedEdgeHop, NAMED_EDGE_HOP_TBS_LEN, NamedEdgeHopStatement,
         NamedEdgeHopVerification, VerifiedNamedEdgeHop, verify_named_edge_hop_binding},
-    next_revoke_grant::{
+    v4_revoke_grant::{
         EDGE_ACCESS_REVOKER_GRANT_TBS_LEN, ExpectedRevokerCore, RevokeGrantStatement,
         RevokeGrantVerification, VerifiedEdgeAccessRevokeScope, verify_edge_access_revoker_grant,
     },
-    next_static_permit::CoreStaticPermitSigner,
-    next_static_trust::{
+    v4_static_permit::CoreStaticPermitSigner,
+    v4_static_trust::{
         Anchor, DeviceSubject, ExpectedStaticAssignment, STATIC_ASSIGNMENT_TBS_LEN,
         StaticAssignmentVerification, VerifiedStaticAssignment, verify_static_assignment,
     },
@@ -90,7 +90,7 @@ use boreas_pki::{
     verify_network_policy,
 };
 use boreas_proto::objects::{MldsaParameterSet, NodeRole, ObjectBody};
-use boreas_tunnel::next_inner_named::{
+use boreas_tunnel::v4_inner_named::{
     AuthorizedTrustAnchor, CoreHopEvidence, EdgeHopEvidence, NamedCoreAcceptor, NamedEdgeClient,
     NamedInnerError,
 };
@@ -151,6 +151,8 @@ pub enum MaterialError {
     OperationalGrant,
     RevocationAuthority,
     ReconciliationMaterial,
+    ControlEvidenceMissing,
+    ControlEvidenceInvalid,
     StaticAssignment,
     StaticAssignmentMissing,
     StaticAssignmentUnexpected,
@@ -211,6 +213,12 @@ impl fmt::Display for MaterialError {
             Self::ReconciliationMaterial => {
                 formatter.write_str("local identity or root-signed membership material is invalid")
             }
+            Self::ControlEvidenceMissing => formatter.write_str(
+                "operator control evidence is absent; current authority, status, endpoints or external fence material was not supplied",
+            ),
+            Self::ControlEvidenceInvalid => formatter.write_str(
+                "operator control evidence is present but not the exact signed schema",
+            ),
             Self::StaticAssignment => formatter.write_str("static assignment is invalid"),
             Self::StaticAssignmentMissing => {
                 formatter.write_str("static assignment material is required")
@@ -626,6 +634,7 @@ impl Material {
                     own_core: self.expected_core,
                     expected_edge,
                     edge_hop: edge.clone(),
+                    core_hop_bytes: self.core_hop.clone(),
                     core_hop,
                     root_pin: self.root_pin.clone(),
                     reconciliation,
@@ -844,6 +853,7 @@ pub struct ProvisionedCore {
     own_core: ExpectedCoreHop,
     expected_edge: ExpectedNamedEdgeHop,
     edge_hop: EdgeHopBytes,
+    core_hop_bytes: CoreHopBytes,
     core_hop: VerifiedCoreHopKey,
     root_pin: NetworkRootPin,
     reconciliation: Option<ProvisionedReconciliation>,
@@ -919,6 +929,39 @@ impl ProvisionedCore {
         self.policy
     }
 
+    /// Local certificate PEM already matched to the operational ML-DSA key.
+    pub fn local_certificate_pem(&self) -> &[u8] {
+        &self.local.certificate_pem
+    }
+
+    /// Local ML-DSA private key PEM. Callers must not log it.
+    pub fn local_private_key_pem(&self) -> &[u8] {
+        &self.local.private_key_pem
+    }
+
+    /// Ed25519 operational private key PEM, when the config supplied one.
+    pub fn operational_ed25519_private_pem(&self) -> Option<&[u8]> {
+        self.local
+            .operational_ed25519_private_pem
+            .as_deref()
+            .map(Vec::as_slice)
+    }
+
+    /// Trust anchor already checked against the configured root pin.
+    pub fn trust_anchor(&self) -> &AuthorizedTrustAnchor {
+        &self.anchor
+    }
+
+    /// Exact hop statement and root signatures used to verify `core_hop`.
+    pub fn core_hop_evidence(&self) -> Result<CoreHopEvidence, MaterialError> {
+        CoreHopEvidence::new(
+            &self.core_hop_bytes.statement,
+            &self.core_hop_bytes.ed25519,
+            &self.core_hop_bytes.mldsa65[..],
+        )
+        .map_err(MaterialError::NamedHop)
+    }
+
     pub fn own_core(&self) -> ExpectedCoreHop {
         self.own_core
     }
@@ -939,7 +982,7 @@ impl ProvisionedCore {
         now_us: u64,
         expires: u64,
         residual_digest: [u8; 32],
-    ) -> Result<boreas_pki::next_revocation_ack_signer::OperationalAckSigner, MaterialError> {
+    ) -> Result<boreas_pki::v4_revocation_ack_signer::OperationalAckSigner, MaterialError> {
         let data = self
             .reconciliation
             .as_ref()
@@ -961,7 +1004,7 @@ impl ProvisionedCore {
             .ok_or(MaterialError::LocalIdentity)?;
         let ed_der = private_key_der(ed_pem)?;
         let pq_der = private_key_der(&self.local.private_key_pem)?;
-        boreas_pki::next_revocation_ack_signer::OperationalAckSigner::new(
+        boreas_pki::v4_revocation_ack_signer::OperationalAckSigner::new(
             self.operational_authorization.clone(),
             data.membership.clone(),
             self.policy,
@@ -1036,7 +1079,7 @@ impl fmt::Debug for ProvisionedCore {
 
 /// A verified CoreOperational root grant.
 ///
-/// The token is produced only by `next_attach::verify_core_operational` against
+/// The token is produced only by `v4_attach::verify_core_operational` against
 /// the independently provisioned root pin and the verified Core hop key. It is
 /// not an access revocation authority and is not a substitute for
 /// `[node].revocation-grant`.
@@ -1700,3 +1743,7 @@ fn hex_value(byte: u8) -> Result<u8, MaterialError> {
 mod reconciliation_tests;
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
+#[path = "material/control_evidence.rs"]
+pub(in crate::config::v4) mod control_evidence;

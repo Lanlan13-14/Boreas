@@ -131,7 +131,7 @@ policy = "<opaque-public-policy>"
 | 字段 | 类型 | 必选 | 规则 |
 |---|---|---|---|
 | `version` | 整数 | 是 | 精确 `4` |
-| `endpoint` | 字符串 | 是 | 只能 `NextEndpoint`（§4），ASCII ≤ 1024 B（与会话契约一致） |
+| `endpoint` | 字符串 | 是 | 只能 `V4Endpoint`（§4），ASCII ≤ 1024 B（与会话契约一致） |
 | `address` | 字符串 | 否 | 规范 `a.b.c.d/32`，主机位为零，IPv4 单地址；出现即静态，缺省即动态 |
 | `instance` | 字符串 | 否 | `[a-z0-9][a-z0-9-]{0,31}`，默认 `default`；**非网络语义**，只用于同机多实例的状态目录隔离（共享组必需时才写），普通 Edge 不必配置 |
 | `direct-ping-interval-seconds` | 整数 | 否 | Direct Edge 主动向 Core 发送 Ping 的间隔，`1..=86400`，默认 `120`；WSS Edge 显式设置 ⇒ `E_DIRECT_KEEPALIVE_SCOPE` |
@@ -184,6 +184,18 @@ Edge 禁止 `[node]`、`[[listen]]`、`[addressing]`、`[enrollment]`、`[limits
 ---
 
 ## 3. Core：严格单/双入口与内联凭据/信任
+
+> 与《Boreas Next 架构改进方案》冲突时以提案为准。提案 §2.2、§4.1、§16.1、§18：
+> 一台 Core 最多两个监听入口，每个 socket 只承担一种传输；可以只开 Direct、只开
+> WSS，或两者同时开在**不同** socket 上。禁止在同一 TCP 端口嗅探 Direct 与 TLS/WSS。
+> 运行时 `gate` 接受 1 或 2 个 listener，并再次拒绝同传输重复与同一 socket。
+> 同一 socket 的判定与 schema 的 bind overlap 是同一个分类器：IPv4-mapped
+> （`::ffff:a.b.c.d`）视作对应 IPv4；`0.0.0.0`、`[::]` 与 `::ffff:0.0.0.0` 都是
+> 未指定地址，同端口任一端未指定即拒绝。不同的已指定地址即使同端口也是两个 socket。
+> 每个 WSS 入口使用自己声明的证书与私钥，不与另一个入口共用 acceptor。
+> Direct 与 WSS 进入同一个 named acceptor、HELLO、ATTACH 与业务路径，class 不按入口删减。
+> 任一已启用入口都必须承载全部 stream class（提案 §0.2、§4.4、§16.1）；
+> 只开一个入口时不得缺能力，开两个入口时能力相同，不按服务再拆端口。
 
 ### 3.1 形态
 
@@ -251,7 +263,7 @@ schema、同一合并器、同一校验结果。
 | `[[listen]]` 数量 | 数组表 | 是 | 1 或 2；0 或 >2 ⇒ `E_CORE_LISTENER_COUNT` |
 | `[[listen]].transport` | 字符串 | 是 | 精确 `direct` 或 `wss`；每种至多一个（`E_CORE_LISTENER_DUPLICATE_TRANSPORT`） |
 | `[[listen]].address` | 字符串 | 是 | 绑定地址：`SocketAddr` 字面量，允许 `0.0.0.0` / `[::]`，端口 1..=65535；两个 listener 不得绑定同一 socket（`E_CORE_LISTENER_BIND_DUPLICATE`） |
-| `[[listen]].advertise` | 字符串 | 是 | 恰好一个 `NextEndpoint`；不得 wildcard/multicast；scheme 必须等于 `transport`（`E_ENDPOINT_ADVERTISE_MISMATCH`） |
+| `[[listen]].advertise` | 字符串 | 是 | 恰好一个 `V4Endpoint`；不得 wildcard/multicast；scheme 必须等于 `transport`（`E_ENDPOINT_ADVERTISE_MISMATCH`） |
 | `[[listen]].random-path` | 布尔 | 否 | 仅 `wss`，**默认 `false`**；见 §4.3 |
 | `[[listen]].fallback-page` | 布尔 | 否 | 仅 `wss`，默认 `false` |
 | `[[listen]].certificate-chain` | 字符串 | 条件 | `wss` 必选，≤ 64 KiB（`MAX_CERTIFICATE_PEM_BYTES`），公共值；`direct` 出现即 `E_LISTENER_FIELD_SCOPE` |
@@ -302,10 +314,10 @@ Core 禁止 `endpoint`、`address`、`[credential]`（`E_ROLE_SECTION_FORBIDDEN`
 
 ---
 
-## 4. 定位符：只有 `NextEndpoint`
+## 4. 定位符：只有 `V4Endpoint`
 
 `endpoint`、`[[listen]].advertise`、（后续）邀请与 `EndpointSet` 共用
-`boreas_tunnel::next_endpoint::NextEndpoint`（lead 并行实现，会话契约亦只消费它）。
+`boreas_tunnel::v4_endpoint::V4Endpoint`（lead 并行实现，会话契约亦只消费它）。
 配置层**不得**复制 scheme 解析，不得用字符串前缀判断绕过。范围仅限 endpoint/advertise：
 v3 的 `validate_locator` 与绑定地址校验都不改。
 
@@ -329,7 +341,7 @@ v3 的 `validate_locator` 与绑定地址校验都不改。
 ### 4.2 绑定地址不是定位符
 
 `[[listen]].address` 允许 wildcard，由配置层自己的 `BindAddr` 校验（`SocketAddr` 字面量、
-端口非 0），错误码 `E_LISTENER_BIND`。`NextEndpoint` 不要为 bind 放宽“永不接受
+端口非 0），错误码 `E_LISTENER_BIND`。`V4Endpoint` 不要为 bind 放宽“永不接受
 wildcard/multicast/broadcast/port 0”。
 
 ### 4.3 `random-path`：不是基础能力，也不是“抗扫描”手段
@@ -346,7 +358,7 @@ wildcard/multicast/broadcast/port 0”。
 
 `config::v3::validate_locator` 目前接受 `wss://…?query` 且只拒绝 fragment。v4 更严
 （query 与 fragment 都拒绝），这是新 schema 的收紧；v3 语料与测试不动，也不要求
-`next_endpoint` 去兼容 v3。
+`v4_endpoint` 去兼容 v3。
 
 ---
 
@@ -507,7 +519,7 @@ Windows 上，v4 文档必然含秘密字段，而我们无法验证 NTFS ACL、
    用**我们自己的**字节扫描算 `(line, column)`（1-based）与区间长度；不可用则只给类别与
    `line: null`，不猜行、不退化成打印原文。
 3. 语义错误（缺失/范围/枚举/跨字段）全部由我们自己的校验器产出，附字段路径与建议；
-   `NextEndpoint` 只给三枚举类别，位置由配置侧附加。
+   `V4Endpoint` 只给三枚举类别，位置由配置侧附加。
 4. 由测试强制：非法文档（拼错键、类型错、行内语法错）各嵌入唯一哨兵串，断言
    stdout/stderr/JSON 都不出现哨兵及其前 8 字符。
 5. 同一禁令适用于 `config_hash` 之外的一切输出：不写原始分片字节、不写行上下文、不写片段。
@@ -647,7 +659,7 @@ Linux 运行时根：/var/lib/boreas/v4/<network:32hex-lower>/<role>/<instance>/
 |---|---|---|
 | A 结构 | 解析、合并、规范化、摘要、脱敏、endpoint 语法、字段范围、跨字段、文件/目录 fd 安全、CLI 退出码与 JSON 形状 | **可实现可测**（§15） |
 | B 凭据/信任 | 能否解码、公钥是否匹配签名身份、grant 作用域、root-pin 是否签发了 policy、pool/前缀是否被策略授权 | 不属于本阶段；`check` 恒 `verified_signatures:false` |
-| C 运行 | bind 两个入口、TUN、路由事务、Attachment、E2E 双向流量、撤销延迟分布、重启对账 | 不属于本阶段 |
+| C 运行 | 每个 socket 一种传输地 bind 一个或两个入口、TUN、路由事务、Attachment、E2E 双向流量、撤销延迟分布、重启对账 | 结构上 1/2 listener 已进入 `gate`；生产 ATTACH→BUSINESS 仍因缺少双边撤销对账与 PacketAuthority 而 fail-closed，不宣称双向流量已验收 |
 
 A 级可做的验收条目（含提案验收矩阵里与配置相关者）：单 `core.toml` 与目录拆分同规范文档
 同摘要；仅 Direct / 仅 WSS / 双入口三形态；重复字段/重复表/非法数组扩展/未知字段/缺文件/
@@ -674,7 +686,7 @@ v4 不复用旧版运行状态，不允许连接旧节点、线协议降级或�
 
 | 文件 | 归属 | 内容 |
 |---|---|---|
-| `crates/boreas-tunnel/src/next_endpoint.rs`（+ `lib.rs` 一行 `pub mod`） | **lead（进行中）** | `NextEndpoint` 唯一语法与三枚举错误（§4） |
+| `crates/boreas-tunnel/src/v4_endpoint.rs`（+ `lib.rs` 一行 `pub mod`） | **lead（进行中）** | `V4Endpoint` 唯一语法与三枚举错误（§4） |
 | `config/v4/mod.rs` | 实现者 | `load(path, PlatformCaps) -> Result<Loaded, V4Error>`、`Loaded { config, shards, canonical, digest, capabilities }`、模块编排、错误码表 |
 | `config/v4/model.rs` | 同 | `EdgeDoc`/`CoreDoc`/`Listen`/`Addressing`/`Routing`/`Enrollment`/`Limits`；`Secret`（手写 `Debug`、无 `Serialize`）；`Grant`（同上，类别不同）；`BindAddr` |
 | `config/v4/source.rs` | 同 | §7 的 fd 纪律、祖先下钻、成员枚举、读后证据比对；Linux 完整版 + `cfg(not(linux))` 的**默认拒绝**版（仅留纯内存解析给测试） |
@@ -690,7 +702,7 @@ v4 不复用旧版运行状态，不允许连接旧节点、线协议降级或�
 | `crates/boreas-cli/src/main.rs` | 单一 owner（建议 lead） | 三处：`config` 入保留字表；`run_with_columns` 前插“路径形状 → v4”分支；`help_text()` 增两行。不改既有分支 |
 
 禁止清单：v4→v3 字段桥接；`if v4 fails { try v3 }`；在 `config.rs`/`config/v3.rs` 增加
-`version = 4`；复制 `NextEndpoint` 判定；复用 `v3::validate_locator` 处理 v4 定位符；
+`version = 4`；复制 `V4Endpoint` 判定；复用 `v3::validate_locator` 处理 v4 定位符；
 给 v4 加 `--listen`/`--port`/`--transport`/`--material-dir`/`--state-dir`；让 v4 产生六端口、
 `listener.kind` 或 `[[neighbors]]` 的内部表示；把 grant 当私钥或把私钥当 grant 命名。
 
@@ -742,7 +754,7 @@ v4 不复用旧版运行状态，不允许连接旧节点、线协议降级或�
 |---|---|---|
 | `serde`（derive，SemVer `1`，精确版本由锁文件固定） | 已有 | v4 反序列化 + `deny_unknown_fields`；不得锁在已撤回版本 |
 | `toml`（`=1.2.1`） | 已有 | 解析、`Value`/表树；错误不打印（§8） |
-| `boreas-tunnel::next_endpoint` | 同仓库新模块 | 定位符语法（无 feature 门） |
+| `boreas-tunnel::v4_endpoint` | 同仓库新模块 | 定位符语法（无 feature 门） |
 | `libc`（`=0.2.191`，`cfg(unix)`） | 已有 | `openat`/`fstat`/`O_NOFOLLOW`/祖先下钻 |
 | `openssl`（可选，`openssl-inner-tls`） | 已有 | `config_hash` 的 SHA-256（`openssl::sha::sha256`） |
 | 新增 crate | **0** | 预期不产生 `Cargo.lock` 变更；默认构建摘要后端见 D1 |
@@ -771,7 +783,7 @@ v4 不复用旧版运行状态，不允许连接旧节点、线协议降级或�
 
 | 优先 | 工作块 | 依赖 | 产出 |
 |---|---|---|---|
-| P0 | `next_endpoint`（lead，进行中） | — | 三枚举错误、规范 `Display`、`Eq/Hash` |
+| P0 | `v4_endpoint`（lead，进行中） | — | 三枚举错误、规范 `Display`、`Eq/Hash` |
 | P0 | `config/v4` 纯函数层：`model` + `schema` + `merge` + `canonical` + `diag` | P0 上 | A 级语义测试（无 I/O） |
 | P1 | `config/v4/source`：fd 纪律、祖先下钻、变化证据、平台默认拒绝 | 纯函数层 | A 级文件安全测试 |
 | P1 | `main.rs` 接线 + `config/v4/cli`（check/show/digest） | 上两项 | 入口矩阵测试 |
@@ -793,13 +805,13 @@ v4 不复用旧版运行状态，不允许连接旧节点、线协议降级或�
 | `main::run_config_check`、`migration::run_cli` | 只认 1/2/3 | 不动 |
 | `config::MAX_CONFIG_BYTES` | 64 KiB | v4 每成员 64 KiB、总量 256 KiB |
 | `config::Config::read_file_inner`、`config::open_no_follow` | fd 优先、`O_NOFOLLOW`、mode/owner | 借其策略；v4 追加祖先下钻与读后证据 |
-| `config::v3::validate_locator` | 接受 wss query、拒 fragment | 不改；v4 用 `NextEndpoint`（更严） |
+| `config::v3::validate_locator` | 接受 wss query、拒 fragment | 不改；v4 用 `V4Endpoint`（更严） |
 | `config::v3::load_runtime_config` | 版本探测 + fd 检查 | v4 另写（版本集合不同） |
 | `node_v3::run` | `node run --config` | 不动；Phase D 删除 |
 | `node::run`（`node_v3` 的 feature+target 门） | Linux + openssl 才编入 | v4 运行时模块同门 |
 | `config::state::STATE_SCHEMA` | `boreas-node-state-v3` | 不复用；新配对见 D4 |
 | `boreas_crypto::backend::MAX_PRIVATE_KEY_PEM_BYTES` / `MAX_CERTIFICATE_PEM_BYTES` | 16 KiB / 64 KiB | 直接作为 WSS 私钥/证书链的配置上限 |
-| `boreas_tunnel::ws_endpoint::WsUrl` | 现有 WSS 解析 | `NextEndpoint` 的行为基线 |
+| `boreas_tunnel::ws_endpoint::WsUrl` | 现有 WSS 解析 | `V4Endpoint` 的行为基线 |
 | `docs/protocol/boreas-next-session.md` | 64 并发流、128 KiB 连接窗口、16 KiB 流窗口、16 KiB 帧、locator ≤1024 | `[limits]` 与 endpoint 长度的唯一依据 |
 | `docs/config-v3.md`、`docs/config/README.md` | v3 文档；已承认末级 symlink 缺口 | v4 沿用 fail-closed 风格并补缺口 |
 | `docs/engineering/platform-support.md` | 五目标 CI 矩阵 | v4 运行时仅 Linux |
@@ -815,7 +827,7 @@ v4 不复用旧版运行状态，不允许连接旧节点、线协议降级或�
 | schema | `E_UNKNOWN_FIELD`、`E_DUPLICATE_KEY`、`E_MISSING_FIELD`、`E_RANGE`、`E_TYPE_MISMATCH`、`E_ENUM`、`E_CANONICAL_FORM` |
 | 角色 | `E_ROLE_AMBIGUOUS`、`E_ROLE_SECTION_FORBIDDEN` |
 | 秘密/授权 | `E_SECRET_EMPTY`、`E_SECRET_TOO_LONG`、`E_SECRET_NUL`、`E_UNUSED_SECRET` |
-| 定位符 | `E_ENDPOINT_UNSUPPORTED_SCHEME`、`E_ENDPOINT_INVALID_DIRECT`、`E_ENDPOINT_INVALID_WSS`、`E_ENDPOINT_ADVERTISE_MISMATCH`（映射 `NextEndpoint` 的 `UnsupportedScheme`/`InvalidDirect`/`InvalidWss`，只附加位置） |
+| 定位符 | `E_ENDPOINT_UNSUPPORTED_SCHEME`、`E_ENDPOINT_INVALID_DIRECT`、`E_ENDPOINT_INVALID_WSS`、`E_ENDPOINT_ADVERTISE_MISMATCH`（映射 `V4Endpoint` 的 `UnsupportedScheme`/`InvalidDirect`/`InvalidWss`，只附加位置） |
 | 保活 | `E_WS_KEEPALIVE_SCOPE`：Direct Edge 显式设置 WSS 保活；`E_DIRECT_KEEPALIVE_SCOPE`：WSS Edge 显式设置 Direct 保活 |
 | 监听 | `E_CORE_LISTENER_COUNT`、`E_CORE_LISTENER_DUPLICATE_TRANSPORT`、`E_CORE_LISTENER_BIND_DUPLICATE`、`E_LISTENER_BIND`、`E_LISTENER_FIELD_SCOPE`、`E_LISTENER_CREDENTIAL_PAIR` |
 | 地址 | `E_ADDRESS_NOT_HOST32`、`E_POOL_NOT_CANONICAL`、`E_POOL_OVERLAP`、`E_STATIC_IN_POOL`、`E_STATIC_DUPLICATE` |

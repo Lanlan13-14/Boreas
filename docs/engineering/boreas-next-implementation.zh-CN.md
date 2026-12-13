@@ -21,9 +21,9 @@
 
 ### 已开始的独立基础组件
 
-配置、邀请和已签名 endpoint 集合共享 [`NextEndpoint`](../../crates/boreas-tunnel/src/next_endpoint.rs) 的离线 locator 解析。仅接受小写 `direct://` 加数字地址/端口或 `wss://` 加主机（可带端口与路径）；不接受明文/HTTPS 别名、URL 用户信息、查询或 fragment。Direct 使用规范化数字套接字；WSS 保留 TLS 所用的 URL 主机身份并复用现有路径规范化。两者均拒绝未指定、广播或组播的字面量地址，以及需要接口 scope 的 IPv6 link-local 地址。解析不建立连接、不解析 DNS、不核验 Core；该类型尚未接到运行时。
+配置、邀请和已签名 endpoint 集合共享 [`V4Endpoint`](../../crates/boreas-tunnel/src/v4_endpoint.rs) 的离线 locator 解析。仅接受小写 `direct://` 加数字地址/端口或 `wss://` 加主机（可带端口与路径）；不接受明文/HTTPS 别名、URL 用户信息、查询或 fragment。Direct 使用规范化数字套接字；WSS 保留 TLS 所用的 URL 主机身份并复用现有路径规范化。两者均拒绝未指定、广播或组播的字面量地址，以及需要接口 scope 的 IPv6 link-local 地址。解析不建立连接、不解析 DNS、不核验 Core；该类型尚未接到运行时。
 
-[`next::frame`](../../crates/boreas-proto/src/next/frame.rs) 在同一专用 16 字节头上校验版本、类型、流 ID 和各类型上限；每次输入最多交付一帧，先验证头再有界分配，截断或损坏后拒绝继续解析。帧对象与解码器的调试输出不打印载荷，测试包含截断、分片、相邻帧、旧版本拒绝和调试脱敏。现有 v3 编解码和向量不变；载荷语义和允许的流仍须由会话层验证。已通过 `rustfmt --check`，测试尚未运行。
+[`v4::frame`](../../crates/boreas-proto/src/v4/frame.rs) 在同一专用 16 字节头上校验版本、类型、流 ID 和各类型上限；每次输入最多交付一帧，先验证头再有界分配，截断或损坏后拒绝继续解析。帧对象与解码器的调试输出不打印载荷，测试包含截断、分片、相邻帧、旧版本拒绝和调试脱敏。现有 v3 编解码和向量不变；载荷语义和允许的流仍须由会话层验证。已通过 `rustfmt --check`，测试尚未运行。
 
 [`boreas config`](../../crates/boreas-cli/src/config/v4/cli.rs) 在 Linux 通过同一只读装配路径提供 v4 的 `check`、`show --redacted`、`digest`。只检查文件边界与配置结构，不做签名/授权校验，不建节点状态或网络对象。无 OpenSSL 后端时摘要明确不可用；非 Linux 尚无等价的安全读取，不读含秘密的路径。脱敏预览不打印私钥、授权或未解码的证书/信任原文，且不是可运行配置。未改变既有 `config-check` 或 v3 启动行为。
 
@@ -39,15 +39,15 @@
 
 [流控审查](../protocol/boreas-next-credit-review.zh-CN.md) 建议按流类型分开连接额度，禁止跨池借用。先实现固定容量的独立发送/接收账本：构造时预留容量，运行中只按类型返还已消费或已明确丢弃的字节，使用累计数抵御重复更新。这个账本不决定 `0x0E` 注册、握手协商、流生命周期或性能默认值。现有高延迟 CI 的 `200` 是单程延迟、约 400 ms RTT；候选 192 KiB 窗口仅有纸面上界，未过真实吞吐或内存验收。
 
-目前 [`CONN_CREDIT`](../../crates/boreas-proto/src/next/lane_credit.rs) 已能按流类传递累计释放水位，[调度队列](../../crates/boreas-tunnel/src/next_mux_queue.rs) 则按字节和帧数隔离限额。撤销与连接控制的额度不能被业务抢占；暂不可写的队首不会在同一轮反复被选择。若已经开始写帧却未完整提交，队列永久停止后续选择，调用方须关闭该连接，避免把下一帧插进未完成帧。
+目前 [`CONN_CREDIT`](../../crates/boreas-proto/src/v4/lane_credit.rs) 已能按流类传递累计释放水位，[调度队列](../../crates/boreas-tunnel/src/v4_mux_queue.rs) 则按字节和帧数隔离限额。撤销与连接控制的额度不能被业务抢占；暂不可写的队首不会在同一轮反复被选择。若已经开始写帧却未完整提交，队列永久停止后续选择，调用方须关闭该连接，避免把下一帧插进未完成帧。
 
-撤销[内存索引](../../crates/boreas-pki/src/next_revoke_index.rs) 可对已验证事件分类，区分有缺口的高水位、重复、冲突和新事件。接线时必须在同一受控事务内预检、持久记录并应用；如持久化后应用失败，冻结对应接入并重放重建，不得重复写、丢弃记录或发送成功 ACK。索引满即拒绝，不丢弃尚未被可信检查点覆盖的历史；没有缺口只代表本地索引连续，不证明全网撤销已同步。
+撤销[内存索引](../../crates/boreas-pki/src/v4_revoke_index.rs) 可对已验证事件分类，区分有缺口的高水位、重复、冲突和新事件。接线时必须在同一受控事务内预检、持久记录并应用；如持久化后应用失败，冻结对应接入并重放重建，不得重复写、丢弃记录或发送成功 ACK。索引满即拒绝，不丢弃尚未被可信检查点覆盖的历史；没有缺口只代表本地索引连续，不证明全网撤销已同步。
 
-[路由规划器](../../crates/boreas-tun/src/next_route_plan.rs) 只对调用方已授权且明确接受的 IPv4 前缀生成建议，不安装默认路由，不将 `advertise` 当作本机转发，也不会删除同一网络另一实例拥有的路由。执行层仍须提供完整受保护网段、对比实时系统路由与实际所有权，并原子处理替换；纯规划结果不证明操作系统已生效。
+[路由规划器](../../crates/boreas-tun/src/v4_route_plan.rs) 只对调用方已授权且明确接受的 IPv4 前缀生成建议，不安装默认路由，不将 `advertise` 当作本机转发，也不会删除同一网络另一实例拥有的路由。执行层仍须提供完整受保护网段、对比实时系统路由与实际所有权，并原子处理替换；纯规划结果不证明操作系统已生效。
 
-[静态地址账本](../../crates/boreas-pki/src/next_static.rs) 在单权威实例内禁止同一地址被同时占用，结束后须显式隔离、核对并放行；[动态租约状态机](../../crates/boreas-pki/src/next_lease.rs) 要求 ACK 才可路由，地址空闲也保留最高序号和分配者。重启时先把旧活动租约移入隔离，旧 ACK 不能解封。两者都不替代持久化、已签名分池、权限检查或跨 Core 一致性验收。
+[静态地址账本](../../crates/boreas-pki/src/v4_static.rs) 在单权威实例内禁止同一地址被同时占用，结束后须显式隔离、核对并放行；[动态租约状态机](../../crates/boreas-pki/src/v4_lease.rs) 要求 ACK 才可路由，地址空闲也保留最高序号和分配者。重启时先把旧活动租约移入隔离，旧 ACK 不能解封。两者都不替代持久化、已签名分池、权限检查或跨 Core 一致性验收。
 
-[入网事务核心](../../crates/boreas-pki/src/next_enroll.rs) 将受信调用方提交的请求、公钥指纹、预留名额和已签发结果关联。邀请到期不再签发新身份，响应丢失只在有限窗口内返回既有结果。是否已验证邀请与 PoP、是否已持久化精确签名字节、是否有单一签发方，以及失败或重启后如何恢复，均须由运行时负责，本模块未实现。
+[入网事务核心](../../crates/boreas-pki/src/v4_enroll.rs) 将受信调用方提交的请求、公钥指纹、预留名额和已签发结果关联。邀请到期不再签发新身份，响应丢失只在有限窗口内返回既有结果。是否已验证邀请与 PoP、是否已持久化精确签名字节、是否有单一签发方，以及失败或重启后如何恢复，均须由运行时负责，本模块未实现。
 
 ## 关键集成检查
 
@@ -67,7 +67,7 @@
 ### 开发检查点（不是发布验收）
 
 - `26fdba1`：Linux TUN、互操作、依赖工作流成功；[快速检查](https://github.com/Lanlan13-14/Boreas/actions/runs/47616367496) 发现测试中的类型复杂度与未知字段路径断言，未通过。
-- `4344275`：[快速检查](https://github.com/Lanlan13-14/Boreas/actions/runs/47617087843) 的 Linux 与 Windows Rust 测试步骤成功，两个 Clippy 步骤失败，不能把该检查点标为全绿。[OpenSSL 集成作业](https://github.com/Lanlan13-14/Boreas/actions/runs/47617090477/job/145979606202) 明确记录 `next_channel_exporter_matches_on_both_ends_and_binds_context_and_connection ... ok`；CLI 步骤仍因 Clippy 失败，单个探针不能替代整项验收。探针未校验 NetworkRoot 或目标 Core，未完成匿名/入网。
+- `4344275`：[快速检查](https://github.com/Lanlan13-14/Boreas/actions/runs/47617087843) 的 Linux 与 Windows Rust 测试步骤成功，两个 Clippy 步骤失败，不能把该检查点标为全绿。[OpenSSL 集成作业](https://github.com/Lanlan13-14/Boreas/actions/runs/47617090477/job/145979606202) 明确记录 `v4_channel_exporter_matches_on_both_ends_and_binds_context_and_connection ... ok`；CLI 步骤仍因 Clippy 失败，单个探针不能替代整项验收。探针未校验 NetworkRoot 或目标 Core，未完成匿名/入网。
 - `8f3fbd4`：[Linux TUN](https://github.com/Lanlan13-14/Boreas/actions/runs/47622296680) 和 [原生设备矩阵](https://github.com/Lanlan13-14/Boreas/actions/runs/47622296688) 通过；两平台工作区检查发现了测试夹具和流 ID 的 lint 问题。`5245892` 的[工作区复测](https://github.com/Lanlan13-14/Boreas/actions/runs/47622604639) 中，Linux、Windows Rust 测试、锁文件与工具作业均成功；Clippy 仅剩迁移测试中四个常量断言的检查，待下一提交验证。
 
 - `220fdcf`：[工作区检查](https://github.com/Lanlan13-14/Boreas/actions/runs/47628612782) 的 Linux、Windows 单测以及锁文件和工具检查通过；两平台 Clippy 未通过。随后修正了这些告警，并新增 WSS 写入在 `WouldBlock` 后重试不重复发帧的回归用例，等待同一候选复测。

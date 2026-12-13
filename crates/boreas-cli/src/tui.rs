@@ -18,9 +18,9 @@
 
 use std::fmt::{Display, Formatter};
 
-use crate::i18n::{Lang, Msg, text};
-use crate::render::{BOX_WIDTH, SecurityMode, display_width};
-use crate::update::{self, Channel, localized};
+use crate::i18n::{text, Lang, Msg};
+use crate::render::{display_width, SecurityMode, BOX_WIDTH};
+use crate::update::{self, localized, Channel};
 
 /// Inner content width of the boxed screen: total minus the two border
 /// columns and one padding space on each side. Same basis as
@@ -326,7 +326,7 @@ fn entry_copy(lang: Lang, index: u8) -> (&'static str, &'static str) {
         (Lang::ZhCn, 2) => ("身份与入网", "查看身份配置 / 入网策略"),
         (Lang::ZhCn, 3) => ("网络连接", "查看本机上行配置"),
         (Lang::ZhCn, 4) => ("路由与 DNS", "查看本地路由和 DNS"),
-        (Lang::ZhCn, 5) => ("诊断工具", "压测与网络探测"),
+        (Lang::ZhCn, 5) => ("本地诊断", "doctor 报告；不运行压测或探针"),
         (Lang::ZhCn, 6) => ("安全状态", "查看策略和撤销状态"),
         (Lang::ZhCn, 7) => ("软件更新", "检查稳定版 / 预览版更新"),
         (Lang::ZhCn, 8) => ("服务与诊断", "管理服务 / 脱敏诊断"),
@@ -335,7 +335,7 @@ fn entry_copy(lang: Lang, index: u8) -> (&'static str, &'static str) {
         (Lang::ZhTw, 2) => ("身分與註冊", "檢視身分設定 / 註冊策略"),
         (Lang::ZhTw, 3) => ("網路連線", "檢視本機上行設定"),
         (Lang::ZhTw, 4) => ("路由與 DNS", "檢視本機路由和 DNS"),
-        (Lang::ZhTw, 5) => ("診斷工具", "壓測與網路探測"),
+        (Lang::ZhTw, 5) => ("本機診斷", "doctor 報告；不執行壓測或探針"),
         (Lang::ZhTw, 6) => ("安全狀態", "檢視策略與撤銷狀態"),
         (Lang::ZhTw, 7) => ("軟體更新", "檢查穩定版 / 預覽版更新"),
         (Lang::ZhTw, 8) => ("服務與診斷", "管理服務 / 脫敏診斷"),
@@ -344,7 +344,7 @@ fn entry_copy(lang: Lang, index: u8) -> (&'static str, &'static str) {
         (Lang::En, 2) => ("Identity & join", "Identity settings / enrollment policy"),
         (Lang::En, 3) => ("Network", "View local uplink settings"),
         (Lang::En, 4) => ("Routes & DNS", "View local routes and DNS"),
-        (Lang::En, 5) => ("Diagnostics", "Load test and network probes"),
+        (Lang::En, 5) => ("Local doctor", "Build report; no bench or probe"),
         (Lang::En, 6) => ("Security status", "View policy and revocation state"),
         (Lang::En, 7) => ("Software update", "Check stable / pre-release updates"),
         (Lang::En, 8) => ("Service & help", "Manage service / redacted diagnostics"),
@@ -358,7 +358,7 @@ fn entry_copy(lang: Lang, index: u8) -> (&'static str, &'static str) {
         (Lang::En, 2) => "Read-only local identity configuration",
         (Lang::En, 3) => "Read-only local uplink configuration",
         (Lang::En, 4) => "Read-only local route and DNS configuration",
-        (Lang::En, 5) => "Not implemented",
+        (Lang::En, 5) => "Local doctor report; no bench or probe is run",
         (Lang::En, 6) => "Read-only policy; no mode change or revocation",
         (Lang::En, 8) => "Service status/start/stop and config wizard",
         (Lang::En, 9) => "Unavailable; no uninstall or lease revocation",
@@ -366,7 +366,7 @@ fn entry_copy(lang: Lang, index: u8) -> (&'static str, &'static str) {
         (Lang::ZhCn, 2) => "只读本地身份配置",
         (Lang::ZhCn, 3) => "只读本地上行配置",
         (Lang::ZhCn, 4) => "只读本地路由和 DNS 配置",
-        (Lang::ZhCn, 5) => "尚未实现",
+        (Lang::ZhCn, 5) => "本地 doctor 报告；不运行压测或探针",
         (Lang::ZhCn, 6) => "只读策略；不改模式或吊销",
         (Lang::ZhCn, 8) => "服务状态、启停及配置向导",
         (Lang::ZhCn, 9) => "不可用；不卸载或撤销租约",
@@ -374,7 +374,7 @@ fn entry_copy(lang: Lang, index: u8) -> (&'static str, &'static str) {
         (Lang::ZhTw, 2) => "唯讀本機身分設定",
         (Lang::ZhTw, 3) => "唯讀本機上行設定",
         (Lang::ZhTw, 4) => "唯讀本機路由和 DNS 設定",
-        (Lang::ZhTw, 5) => "尚未實作",
+        (Lang::ZhTw, 5) => "本機 doctor 報告；不執行壓測或探針",
         (Lang::ZhTw, 6) => "唯讀策略；不改模式或撤銷",
         (Lang::ZhTw, 8) => "服務狀態、啟停及設定精靈",
         (Lang::ZhTw, 9) => "無法使用；不解除安裝或撤銷租約",
@@ -593,6 +593,8 @@ pub enum ConsoleEffect {
     CheckUpdate(Channel),
     /// Run the existing verified installer for one confirmed selection.
     ApplyUpdate(crate::update::UpdateSelection),
+    /// Show the existing local doctor report. It starts no service.
+    Doctor,
     /// Open the endpoint-only config wizard.
     ConfigWizard,
     /// Process a field or exact PREVIEW confirmation.
@@ -733,7 +735,8 @@ impl ConsoleState {
                 self.view = ConsoleView::Service;
                 ConsoleEffect::None
             }
-            _ => self.notice(vec![text(self.lang, Msg::NoticeNotImplemented).to_string()]),
+            5 => ConsoleEffect::Doctor,
+            _ => self.notice(vec![text(self.lang, Msg::NoticeUnknownCommand).to_string()]),
         }
     }
 
@@ -760,11 +763,9 @@ impl ConsoleState {
                     ConsoleEffect::None
                 }
                 _ => {
-                    self.notice_rows = vec![
-                        crate::update::ChoiceError::NothingSelectable
-                            .message(self.lang)
-                            .into(),
-                    ];
+                    self.notice_rows = vec![crate::update::ChoiceError::NothingSelectable
+                        .message(self.lang)
+                        .into()];
                     ConsoleEffect::None
                 }
             },
@@ -1492,12 +1493,12 @@ const ZH_CN_ORACLE: &str = "\
 #[cfg(test)]
 mod tests {
     use super::{
-        BOX_DRAWING, BOX_WIDTH, DangerAction, MENU_LINES, MenuError, MenuModel, ZH_CN_ORACLE,
-        confirm_dangerous, display_width, is_emoji, render_menu,
+        confirm_dangerous, display_width, is_emoji, render_menu, DangerAction, MenuError,
+        MenuModel, BOX_DRAWING, BOX_WIDTH, MENU_LINES, ZH_CN_ORACLE,
     };
     use super::{
-        ConfigWizardStep, ConsoleEffect, ConsoleState, ConsoleView, DETAIL_ROWS, ServiceAction,
-        render_detail, sanitize_line,
+        render_detail, sanitize_line, ConfigWizardStep, ConsoleEffect, ConsoleState, ConsoleView,
+        ServiceAction, DETAIL_ROWS,
     };
     use crate::i18n::Lang;
     use crate::update::Channel;
@@ -1592,7 +1593,7 @@ mod tests {
     fn zh_cn_plan_skeleton_has_current_honest_labels() {
         let rendered = render_menu(&plan_zh()).expect("plan model");
         assert!(rendered.contains("只读本地身份配置"));
-        assert!(rendered.contains("尚未实现"));
+        assert!(rendered.contains("本地 doctor 报告"));
         assert_boxed(&rendered);
     }
 
@@ -1789,12 +1790,10 @@ mod tests {
                     );
                 }
                 state.security_mode = Some(SecurityMode::E2eRequired);
-                assert!(
-                    state
-                        .screen("test")
-                        .unwrap()
-                        .contains("e2e-required (policy)")
-                );
+                assert!(state
+                    .screen("test")
+                    .unwrap()
+                    .contains("e2e-required (policy)"));
                 state.security_mode = None;
                 assert!(state.screen("test").unwrap().contains("unknown"));
             }
@@ -1813,12 +1812,10 @@ mod tests {
         assert!(screen.contains("primary/backup"));
         assert_eq!(state.apply("2"), ConsoleEffect::None);
         assert_eq!(state.view, ConsoleView::Notice);
-        assert!(
-            state
-                .notice_rows
-                .iter()
-                .any(|row| row.contains("requires Linux"))
-        );
+        assert!(state
+            .notice_rows
+            .iter()
+            .any(|row| row.contains("requires Linux")));
         // Neither a guessed save phrase nor arbitrary input can authorize writes.
         state.apply("SAVE");
         assert_eq!(state.view, ConsoleView::Menu);
@@ -1962,9 +1959,7 @@ mod tests {
         }
         let mut state = ConsoleState::new(Lang::En, false);
         state.selected = 5;
-        assert_eq!(state.apply(""), ConsoleEffect::None);
-        assert_eq!(state.view, ConsoleView::Notice);
-        assert!(state.notice_rows[0].contains("Not implemented"));
+        assert_eq!(state.apply(""), ConsoleEffect::Doctor);
     }
 
     #[test]

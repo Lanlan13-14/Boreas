@@ -1,6 +1,6 @@
 use super::*;
-use boreas_pki::{next_address::StoreError, next_current_authority::Entry};
-use boreas_proto::next_reconcile::Namespace;
+use boreas_pki::{v4_address::StoreError, v4_current_authority::Entry};
+use boreas_proto::v4_reconcile::Namespace;
 use std::{os::unix::fs::PermissionsExt, sync::{Arc, Mutex}, time::{SystemTime, UNIX_EPOCH}};
 
 #[derive(Clone, Default)]

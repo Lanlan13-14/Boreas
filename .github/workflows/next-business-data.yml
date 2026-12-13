@@ -75,15 +75,15 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked --lib -p boreas-tunnel --features openssl-inner-tls \
-            next_business_ -- --test-threads=4 --show-output 2>&1 | tee next-business.log
+            v4_business_ -- --test-threads=4 --show-output 2>&1 | tee next-business.log
           cargo test --locked --lib -p boreas-tunnel --features openssl-inner-tls \
-            next_authority_gate:: -- --test-threads=4 --show-output 2>&1 | tee -a next-business.log
+            v4_authority_gate:: -- --test-threads=4 --show-output 2>&1 | tee -a next-business.log
           cargo test --locked --lib -p boreas-tunnel --features openssl-inner-tls \
-            next_bounded_ingress:: -- --test-threads=4 --show-output 2>&1 | tee -a next-business.log
+            v4_bounded_ingress:: -- --test-threads=4 --show-output 2>&1 | tee -a next-business.log
           for test in \
-            'next_business_authority::signed_tests::real_dual_signed_evidence_allows_only_exact_acl_and_atomic_action' \
-            'next_business_authority::signed_tests::signed_bindings_and_empty_acl_fail_closed' \
-            'next_business_session::tests::real_pq_two_business_streams_packets_bad_identity_revocation_and_tun_boundary'; do
+            'v4_business_authority::signed_tests::real_dual_signed_evidence_allows_only_exact_acl_and_atomic_action' \
+            'v4_business_authority::signed_tests::signed_bindings_and_empty_acl_fail_closed' \
+            'v4_business_session::tests::real_pq_two_business_streams_packets_bad_identity_revocation_and_tun_boundary'; do
             grep -Fx "test $test ... ok" next-business.log
           done
       - name: Record exact test totals
@@ -99,5 +99,5 @@ jobs:
                   totals.append(tuple(map(int, match.groups())))
           if totals != [(18, 0, 0), (4, 0, 0), (2, 0, 0)]:
               raise SystemExit(f'unexpected test totals: {totals}')
-          print(f'next_business={totals[0][0]}, authority_gate={totals[1][0]}, bounded_ingress={totals[2][0]}, failed=0, ignored=0')
+          print(f'v4_business={totals[0][0]}, authority_gate={totals[1][0]}, bounded_ingress={totals[2][0]}, failed=0, ignored=0')
           PY

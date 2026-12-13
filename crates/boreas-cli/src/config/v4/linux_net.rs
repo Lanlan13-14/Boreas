@@ -52,16 +52,16 @@ use std::{
 };
 
 use boreas_pki::{
-    next_attach::VerifiedAttachmentGrant, next_static_permit::VerifiedStaticUsePermit,
+    v4_attach::VerifiedAttachmentGrant, v4_static_permit::VerifiedStaticUsePermit,
 };
 use boreas_tun::{
     linux::{LinuxTunDevice, LinuxTunQueue, TunConfig},
-    next_route_apply::{
+    v4_route_apply::{
         AdapterError, AtomicReplaceCapability, AuthenticatedSession, ExactOwnedRoute,
         ExecutionAuthorization, RouteGeneration, RouteInstallSpec, RouteOsAdapter, RouteSnapshot,
         SessionGuard, TransactionFailure, TransactionId, TransactionOutcome, execute_route_plan,
     },
-    next_route_plan::{
+    v4_route_plan::{
         InstalledOwner, InstalledRoute, Removal, RoutePlan, V4Prefix,
     },
 };
@@ -150,7 +150,7 @@ pub enum LinuxNetError {
     OverlayRouteMissing,
     RemovalConflict { prefix: V4Prefix },
     Adapter(AdapterError),
-    Authorization(boreas_tun::next_route_apply::AuthorizationError),
+    Authorization(boreas_tun::v4_route_apply::AuthorizationError),
     Transaction(Box<TransactionFailure>),
 }
 
@@ -1313,7 +1313,7 @@ fn metric_matches(observed: Option<u16>, expected: u16) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use boreas_tun::next_route_plan::{
+    use boreas_tun::v4_route_plan::{
         PlanBoundaries, PlannedRoute, RollbackAction, RouteAuditKey, RouteDirection, RoutePlan,
     };
 
