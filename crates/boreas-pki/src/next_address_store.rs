@@ -17,13 +17,20 @@ use crate::next_address::{
     DurableStore, MAX_POOL_ADDRESSES, MAX_REPLAY_ENTRIES, Pool, ReplayEntry, Snapshot, StoreError,
 };
 use crate::next_lease::*;
+
+#[cfg(feature = "openssl-backend")]
+pub mod fence_server;
 use openssl::sha::sha256;
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     net::Ipv4Addr,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::unix::{
+        fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
+        net::UnixStream,
+    },
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 // Version 1 lacked certificate and replay history and is deliberately rejected;
@@ -41,14 +48,28 @@ pub struct Head {
     pub digest: [u8; 32],
 }
 
-/// Must already hold an exclusive durable fence across all possible writers.
-/// Cross-host deployments need a trusted remote service, never a local lock.
-/// `compare_advance` must durably and atomically change only `old` to `new`,
-/// reject stale owners, and never permit head regression/equivocation. Returning
-/// an error may mean it committed: drop the store and recover under a new fence.
+/// `owner_fencing_token` is acquired from a rollback-resistant, linearizable
+/// authority shared by every possible host. A new owner must receive a strictly
+/// greater persistent token. `compare_advance` atomically checks BOTH token and
+/// head; a stale token can neither read as current nor advance the journal.
+/// Single-host LocalCheckpoint intentionally implements only token 1 under its
+/// exclusive inode lock and is explicitly not valid for multi-host deployment.
 pub trait Checkpoint {
+    /// Obtain the current globally unique, rollback-resistant owner fence. The
+    /// default is deny so pre-fence adapters cannot accidentally be promoted.
+    fn owner_fencing_token(&mut self) -> Result<u64, StoreError> { Err(StoreError) }
     fn current(&mut self) -> Result<Option<Head>, StoreError>;
+    /// Legacy single-host CAS. Kept source-compatible for existing adapters;
+    /// FileStore never uses it for writes after this contract revision.
     fn compare_advance(&mut self, old: Option<Head>, new: Head) -> Result<(), StoreError>;
+    /// Atomically compare token AND old head then durably set new head. Remote
+    /// implementations MUST make this one linearizable operation. Default deny.
+    fn compare_advance_fenced(
+        &mut self,
+        _fencing_token: u64,
+        _old: Option<Head>,
+        _new: Head,
+    ) -> Result<(), StoreError> { Err(StoreError) }
 }
 
 pub struct FileStore<C: Checkpoint> {
@@ -59,6 +80,7 @@ pub struct FileStore<C: Checkpoint> {
     owner: u32,
     head: Head,
     checkpoint: C,
+    fencing_token: u64,
     poisoned: bool,
 }
 
@@ -141,6 +163,9 @@ impl<C: Checkpoint> FileStore<C> {
         let lock = options(true).open(&lp).map_err(|_| StoreError)?;
         check(&lock, owner)?;
         lock.try_lock().map_err(|_| StoreError)?;
+        let fencing_token = checkpoint.owner_fencing_token()?;
+        if fencing_token == 0 || checkpoint.current()?.is_some() { return Err(StoreError); }
+        lock.try_lock().map_err(|_| StoreError)?;
         lock.sync_all().map_err(|_| StoreError)?;
         sync_parent(path)?;
         let bytes = encode(initial, 1)?;
@@ -148,7 +173,7 @@ impl<C: Checkpoint> FileStore<C> {
         let staging = side(path, ".staging");
         write_stage(&staging, owner, &bytes)?;
         sync_parent(path)?;
-        checkpoint.compare_advance(None, h)?;
+        checkpoint.compare_advance_fenced(fencing_token, None, h)?;
         // create_new, not rename, prevents accidental replacement during setup.
         let mut dest = options(true).open(path).map_err(|_| StoreError)?;
         check(&dest, owner)?;
@@ -165,6 +190,7 @@ impl<C: Checkpoint> FileStore<C> {
             owner,
             head: h,
             checkpoint,
+            fencing_token,
             poisoned: false,
         })
     }
@@ -178,6 +204,8 @@ impl<C: Checkpoint> FileStore<C> {
         let lock = options(false).open(&lp).map_err(|_| StoreError)?;
         check(&lock, owner)?;
         lock.try_lock().map_err(|_| StoreError)?;
+        let fencing_token = checkpoint.owner_fencing_token()?;
+        if fencing_token == 0 { return Err(StoreError); }
         let h = checkpoint.current()?.ok_or(StoreError)?;
         let staging = side(path, ".staging");
         let main = match fs::symlink_metadata(path) {
@@ -228,6 +256,7 @@ impl<C: Checkpoint> FileStore<C> {
             owner,
             head: h,
             checkpoint,
+            fencing_token,
             poisoned: false,
         })
     }
@@ -240,7 +269,10 @@ impl<C: Checkpoint> FileStore<C> {
                 .open(&self.lock_path)
                 .map_err(|_| StoreError)?;
             check(&lock_now, self.owner)?;
-            if !same_file(&self.lock, &lock_now)? || self.checkpoint.current()? != Some(self.head) {
+            if self.checkpoint.owner_fencing_token()? != self.fencing_token
+                || !same_file(&self.lock, &lock_now)?
+                || self.checkpoint.current()? != Some(self.head)
+            {
                 return Err(StoreError);
             }
             match fs::symlink_metadata(&self.staging) {
@@ -276,6 +308,10 @@ impl<C: Checkpoint> DurableStore for FileStore<C> {
     }
     fn verify_fence(&mut self) -> Result<(), StoreError> {
         self.validate().map(|_| ())
+    }
+    fn owner_fencing_token(&mut self) -> Result<u64, StoreError> {
+        self.validate()?;
+        Ok(self.fencing_token)
     }
     fn commit(&mut self, image: &Snapshot) -> Result<(), StoreError> {
         let previous = self.load()?;
@@ -331,7 +367,7 @@ impl<C: Checkpoint> DurableStore for FileStore<C> {
             let next = head(&bytes)?;
             write_stage(&self.staging, self.owner, &bytes)?;
             sync_parent(&self.path)?;
-            self.checkpoint.compare_advance(Some(self.head), next)?;
+            self.checkpoint.compare_advance_fenced(self.fencing_token, Some(self.head), next)?;
             fs::rename(&self.staging, &self.path).map_err(|_| StoreError)?;
             sync_parent(&self.path)?;
             if self.checkpoint.current()? != Some(next) {
@@ -707,10 +743,15 @@ mod tests {
     #[derive(Clone, Default)]
     struct TestCheckpoint(Rc<RefCell<Option<Head>>>);
     impl Checkpoint for TestCheckpoint {
+        fn owner_fencing_token(&mut self) -> Result<u64, StoreError> { Ok(1) }
         fn current(&mut self) -> Result<Option<Head>, StoreError> {
             Ok(*self.0.borrow())
         }
         fn compare_advance(&mut self, old: Option<Head>, new: Head) -> Result<(), StoreError> {
+            self.compare_advance_fenced(1, old, new)
+        }
+        fn compare_advance_fenced(&mut self, fencing_token: u64, old: Option<Head>, new: Head) -> Result<(), StoreError> {
+            if fencing_token != 1 { return Err(StoreError); }
             let mut h = self.0.borrow_mut();
             if *h != old {
                 return Err(StoreError);
@@ -874,8 +915,10 @@ mod tests {
 /// Local single-host fencing and durable checkpoint. The directory and all its
 /// ancestors must be private and trusted; neither this directory nor the lease
 /// store may be rolled back, copied to a second host, or restored from backup.
-/// This is not a distributed fence or rollback-resistant hardware. A trusted
-/// external clock with persistent anti-rollback is also required by Allocator.
+/// This is only a single-host inode lock, not a cross-host fence and not
+/// rollback-resistant hardware. `compare_advance_fenced` checks token 1 plus
+/// the previous head under that lock; it does not linearize owners across hosts.
+/// A trusted external clock with persistent anti-rollback is also required.
 /// Provision once with `create`, then reopen with `open`. Never delete remnants
 /// or re-provision after an error. Incomplete writes fail closed.
 pub struct LocalCheckpoint {
@@ -991,18 +1034,24 @@ impl LocalCheckpoint {
     }
 }
 impl Checkpoint for LocalCheckpoint {
+    fn owner_fencing_token(&mut self) -> Result<u64, StoreError> {
+        self.validate()?;
+        Ok(1)
+    }
     fn current(&mut self) -> Result<Option<Head>, StoreError> {
         self.validate()
     }
     fn compare_advance(&mut self, old: Option<Head>, new: Head) -> Result<(), StoreError> {
+        self.compare_advance_fenced(1, old, new)
+    }
+    fn compare_advance_fenced(&mut self, fencing_token: u64, old: Option<Head>, new: Head) -> Result<(), StoreError> {
+        if fencing_token != 1 || self.validate()? != old || new.sequence == 0
+            || old.is_some_and(|prior| new.sequence <= prior.sequence)
+        {
+            self.poisoned = true;
+            return Err(StoreError);
+        }
         let result = (|| {
-            // Snapshots advance by revisions; append-only logs use byte offsets.
-            // In either case the previous head must match and progress is strict.
-            if self.validate()? != old || new.sequence == 0
-                || old.is_some_and(|prior| new.sequence <= prior.sequence)
-            {
-                return Err(StoreError);
-            }
             let stage = side(&self.path, ".staging");
             write_stage(&stage, self.owner, &local_bytes(Some(new)))?;
             sync_parent(&self.path)?;
@@ -1139,5 +1188,364 @@ mod local_tests {
         write_stage(&side(&cp_path, ".staging"), owner, b"partial").unwrap();
         assert!(LocalCheckpoint::open(&cp_path, owner).is_err());
         fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// Client of the Unix-socket fence authority. It pins one acquired token for
+/// the lifetime of the checkpoint and refuses silently renewed ownership.
+pub struct UnixSocketCheckpoint {
+    path: PathBuf,
+    token: Option<u64>,
+}
+
+const FENCE_MAGIC: &[u8; 4] = b"BAFX";
+const FENCE_VERSION: u8 = 1;
+const FENCE_OP_TOKEN: u8 = 1;
+const FENCE_OP_CURRENT: u8 = 2;
+const FENCE_OP_CAS: u8 = 3;
+const FENCE_OP_ACQUIRE: u8 = 4;
+const FENCE_TIMEOUT: Duration = Duration::from_secs(2);
+/// magic(4) + version(1) + op(1) + token(8) + old_present(1) + old head(40) + new head(40).
+const FENCE_REQUEST_LEN: usize = 95;
+/// magic(4) + status(1) + token(8) + present(1) + sequence(8) + digest(32).
+const FENCE_RESPONSE_LEN: usize = 54;
+
+fn put_head(out: &mut [u8], at: usize, head: Head) {
+    out[at..at + 8].copy_from_slice(&head.sequence.to_be_bytes());
+    out[at + 8..at + 40].copy_from_slice(&head.digest);
+}
+
+fn fence_request(op: u8, token: u64, old: Option<Head>, new: Head) -> [u8; FENCE_REQUEST_LEN] {
+    let mut frame = [0u8; FENCE_REQUEST_LEN];
+    frame[..4].copy_from_slice(FENCE_MAGIC);
+    frame[4] = FENCE_VERSION;
+    frame[5] = op;
+    frame[6..14].copy_from_slice(&token.to_be_bytes());
+    if let Some(old) = old {
+        frame[14] = 1;
+        put_head(&mut frame, 15, old);
+    }
+    put_head(&mut frame, 55, new);
+    frame
+}
+
+struct FenceReply {
+    token: u64,
+    head: Option<Head>,
+}
+
+fn parse_fence_reply(buf: &[u8], expect_token: Option<u64>) -> Result<FenceReply, StoreError> {
+    if buf.len() != FENCE_RESPONSE_LEN || &buf[..4] != FENCE_MAGIC || buf[4] != 0 {
+        return Err(StoreError);
+    }
+    let token = u64::from_be_bytes(buf[5..13].try_into().map_err(|_| StoreError)?);
+    if token <= 1 || expect_token.is_some_and(|requested| requested != token) {
+        return Err(StoreError);
+    }
+    let head = match buf[13] {
+        0 => None,
+        1 => {
+            let sequence = u64::from_be_bytes(buf[14..22].try_into().map_err(|_| StoreError)?);
+            if sequence == 0 {
+                return Err(StoreError);
+            }
+            Some(Head {
+                sequence,
+                digest: buf[22..54].try_into().map_err(|_| StoreError)?,
+            })
+        }
+        _ => return Err(StoreError),
+    };
+    Ok(FenceReply { token, head })
+}
+
+fn set_socket_timeouts(stream: &UnixStream) -> Result<(), StoreError> {
+    // std sets SO_RCVTIMEO and SO_SNDTIMEO (struct timeval, 2s). A zero timeout
+    // is rejected by std; 2s is not retried by the caller.
+    stream.set_read_timeout(Some(FENCE_TIMEOUT)).map_err(|_| StoreError)?;
+    stream.set_write_timeout(Some(FENCE_TIMEOUT)).map_err(|_| StoreError)?;
+    Ok(())
+}
+
+impl UnixSocketCheckpoint {
+    /// `path` must be an absolute Unix socket inode, mode 0600, owned by this
+    /// process, and not a symbolic link. The socket is opened with `O_NOFOLLOW`.
+    pub fn open(path: &Path) -> Result<Self, StoreError> {
+        if !path.is_absolute() {
+            return Err(StoreError);
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+            .map_err(|_| StoreError)?;
+        let meta = file.metadata().map_err(|_| StoreError)?;
+        if !meta.file_type().is_socket()
+            || meta.uid() != unsafe { libc::getuid() }
+            || meta.mode() & 0o777 != 0o600
+            || meta.nlink() != 1
+        {
+            return Err(StoreError);
+        }
+        Ok(Self { path: path.into(), token: None })
+    }
+
+    fn exchange(&self, frame: &[u8], expect_token: Option<u64>) -> Result<FenceReply, StoreError> {
+        if frame.len() != FENCE_REQUEST_LEN {
+            return Err(StoreError);
+        }
+        let stream = UnixStream::connect(&self.path).map_err(|_| StoreError)?;
+        set_socket_timeouts(&stream)?;
+        stream.set_nonblocking(false).map_err(|_| StoreError)?;
+        (&stream).write_all(frame).map_err(|_| StoreError)?;
+        stream.shutdown(std::net::Shutdown::Write).map_err(|_| StoreError)?;
+        let mut buf = [0u8; FENCE_RESPONSE_LEN];
+        (&stream).read_exact(&mut buf).map_err(|_| StoreError)?;
+        parse_fence_reply(&buf, expect_token)
+    }
+}
+
+impl Checkpoint for UnixSocketCheckpoint {
+    fn owner_fencing_token(&mut self) -> Result<u64, StoreError> {
+        if let Some(token) = self.token {
+            let reply = self.exchange(
+                &fence_request(FENCE_OP_TOKEN, token, None, Head { sequence: 0, digest: [0; 32] }),
+                Some(token),
+            )?;
+            if reply.head.is_some() { return Err(StoreError); }
+            return Ok(token);
+        }
+        let reply = self.exchange(
+            &fence_request(FENCE_OP_ACQUIRE, 0, None, Head { sequence: 0, digest: [0; 32] }),
+            None,
+        )?;
+        if reply.head.is_some() || reply.token <= 1 { return Err(StoreError); }
+        self.token = Some(reply.token);
+        Ok(reply.token)
+    }
+
+    fn current(&mut self) -> Result<Option<Head>, StoreError> {
+        let token = self.owner_fencing_token()?;
+        Ok(self.exchange(&fence_request(FENCE_OP_CURRENT, token, None, Head {
+            sequence: 0,
+            digest: [0; 32],
+        }), Some(token))?.head)
+    }
+
+    fn compare_advance(&mut self, _old: Option<Head>, _new: Head) -> Result<(), StoreError> {
+        // Cross-host CAS without a fencing token is not this client's contract.
+        Err(StoreError)
+    }
+
+    fn compare_advance_fenced(
+        &mut self,
+        fencing_token: u64,
+        old: Option<Head>,
+        new: Head,
+    ) -> Result<(), StoreError> {
+        if fencing_token <= 1
+            || new.sequence == 0
+            || old.is_some_and(|prior| new.sequence <= prior.sequence)
+        {
+            return Err(StoreError);
+        }
+        let reply = self.exchange(
+            &fence_request(FENCE_OP_CAS, fencing_token, old, new),
+            Some(fencing_token),
+        )?;
+        if reply.head != Some(new) {
+            return Err(StoreError);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod unix_socket_checkpoint_tests {
+    use super::*;
+    use std::os::unix::{
+        fs::PermissionsExt,
+        net::{UnixListener, UnixStream as ServerStream},
+    };
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::thread;
+
+    static SOCK_ID: AtomicU64 = AtomicU64::new(0);
+
+    struct Peer {
+        token: u64,
+        head: Option<Head>,
+    }
+
+    fn read_frame(stream: &mut ServerStream) -> std::io::Result<[u8; FENCE_REQUEST_LEN]> {
+        let mut buf = [0u8; FENCE_REQUEST_LEN];
+        stream.read_exact(&mut buf)?;
+        let mut extra = [0u8; 1];
+        match stream.read(&mut extra) {
+            Ok(0) => Ok(buf),
+            _ => Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "trailing")),
+        }
+    }
+
+    fn write_reply(stream: &mut ServerStream, status: u8, token: u64, head: Option<Head>) -> std::io::Result<()> {
+        let mut buf = [0u8; FENCE_RESPONSE_LEN];
+        buf[..4].copy_from_slice(FENCE_MAGIC);
+        buf[4] = status;
+        buf[5..13].copy_from_slice(&token.to_be_bytes());
+        if let Some(head) = head {
+            buf[13] = 1;
+            buf[14..22].copy_from_slice(&head.sequence.to_be_bytes());
+            buf[22..54].copy_from_slice(&head.digest);
+        }
+        stream.write_all(&buf)
+    }
+
+    fn serve(listener: UnixListener) {
+        thread::spawn(move || {
+            let mut peer = Peer { token: 2, head: None };
+            for incoming in listener.incoming() {
+                let mut stream = match incoming {
+                    Ok(stream) => stream,
+                    Err(_) => break,
+                };
+                let frame = match read_frame(&mut stream) {
+                    Ok(frame) => frame,
+                    Err(_) => {
+                        let _ = write_reply(&mut stream, 1, peer.token, peer.head);
+                        continue;
+                    }
+                };
+                if &frame[..4] != FENCE_MAGIC || frame[4] != FENCE_VERSION {
+                    let _ = write_reply(&mut stream, 1, peer.token, peer.head);
+                    continue;
+                }
+                let request_token = u64::from_be_bytes(frame[6..14].try_into().unwrap());
+                let old = if frame[14] == 1 {
+                    Some(Head {
+                        sequence: u64::from_be_bytes(frame[15..23].try_into().unwrap()),
+                        digest: frame[23..55].try_into().unwrap(),
+                    })
+                } else if frame[14] == 0 {
+                    None
+                } else {
+                    let _ = write_reply(&mut stream, 1, peer.token, peer.head);
+                    continue;
+                };
+                let new = Head {
+                    sequence: u64::from_be_bytes(frame[55..63].try_into().unwrap()),
+                    digest: frame[63..95].try_into().unwrap(),
+                };
+            match frame[5] {
+                    FENCE_OP_TOKEN => {
+                        if request_token != 0 && request_token != peer.token {
+                            let _ = write_reply(&mut stream, 1, peer.token, None);
+                        } else {
+                            let _ = write_reply(&mut stream, 0, peer.token, None);
+                        }
+                    }
+                    FENCE_OP_ACQUIRE => {
+                        if request_token != 0 || old.is_some() || new.sequence != 0 || new.digest != [0; 32] {
+                            let _ = write_reply(&mut stream, 1, peer.token, peer.head);
+                            continue;
+                        }
+                        match peer.token.checked_add(1) {
+                            Some(token) if token > 1 => {
+                                peer.token = token;
+                                let _ = write_reply(&mut stream, 0, peer.token, None);
+                            }
+                            _ => { let _ = write_reply(&mut stream, 1, peer.token, peer.head); }
+                        }
+                    }
+                    FENCE_OP_CURRENT => {
+                        let _ = write_reply(&mut stream, 0, peer.token, peer.head);
+                    }
+                    FENCE_OP_CAS => {
+                        if request_token != peer.token || old != peer.head || new.sequence == 0
+                            || old.is_some_and(|prior| new.sequence <= prior.sequence)
+                        {
+                            let _ = write_reply(&mut stream, 1, peer.token, peer.head);
+                        } else {
+                            peer.head = Some(new);
+                            let _ = write_reply(&mut stream, 0, peer.token, peer.head);
+                        }
+                    }
+                    _ => {
+                        let _ = write_reply(&mut stream, 1, peer.token, peer.head);
+                    }
+                }
+            }
+        });
+    }
+
+    fn socket_path() -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "boreas-fence-{}-{}",
+            std::process::id(),
+            SOCK_ID.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
+    #[test]
+    fn unix_socket_checkpoint_cas_then_current_rejects_stale_token_and_head() {
+        let path = socket_path();
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        serve(listener);
+        let mut client = UnixSocketCheckpoint::open(&path).unwrap();
+        assert_eq!(client.owner_fencing_token().unwrap(), 2);
+        assert_eq!(client.current().unwrap(), None);
+        let first = Head { sequence: 1, digest: [7; 32] };
+        let second = Head { sequence: 2, digest: [8; 32] };
+        client.compare_advance_fenced(2, None, first).unwrap();
+        assert_eq!(client.current().unwrap(), Some(first));
+        assert!(client.compare_advance_fenced(1, Some(first), second).is_err());
+        assert!(client.compare_advance_fenced(3, Some(first), second).is_err());
+        assert_eq!(client.current().unwrap(), Some(first));
+        assert!(client.compare_advance_fenced(2, None, second).is_err());
+        assert!(client.compare_advance_fenced(2, Some(second), Head { sequence: 3, digest: [9; 32] }).is_err());
+        client.compare_advance_fenced(2, Some(first), second).unwrap();
+        assert_eq!(client.current().unwrap(), Some(second));
+        assert!(client.compare_advance(Some(second), Head { sequence: 4, digest: [1; 32] }).is_err());
+        drop(client);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn unix_socket_checkpoint_rejects_single_host_token_and_bad_path() {
+        let path = socket_path();
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        thread::spawn(move || {
+            for incoming in listener.incoming() {
+                let mut stream = match incoming {
+                    Ok(stream) => stream,
+                    Err(_) => break,
+                };
+                if read_frame(&mut stream).is_err() {
+                    continue;
+                }
+                let _ = write_reply(&mut stream, 0, 1, None);
+            }
+        });
+        let mut client = UnixSocketCheckpoint::open(&path).unwrap();
+        assert!(client.owner_fencing_token().is_err());
+        assert!(client.compare_advance_fenced(2, None, Head { sequence: 1, digest: [1; 32] }).is_err());
+        drop(client);
+        let _ = std::fs::remove_file(&path);
+        assert!(UnixSocketCheckpoint::open(Path::new("relative.sock")).is_err());
+        let file = socket_path();
+        std::fs::write(&file, b"not-a-socket").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(UnixSocketCheckpoint::open(&file).is_err());
+        let _ = std::fs::remove_file(&file);
+        let loose = socket_path();
+        let listener = UnixListener::bind(&loose).unwrap();
+        drop(listener);
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(UnixSocketCheckpoint::open(&loose).is_err());
+        let _ = std::fs::remove_file(&loose);
     }
 }

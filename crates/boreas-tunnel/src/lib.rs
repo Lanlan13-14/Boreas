@@ -53,6 +53,7 @@ pub mod dns_replica;
 pub mod dns_runtime;
 pub mod e2e;
 pub mod endpoint;
+mod endpoint_latency;
 pub mod error;
 pub mod failover;
 pub mod h2credit;
@@ -118,6 +119,7 @@ pub mod next_link_owner;
 #[cfg(feature = "openssl-inner-tls")]
 pub mod next_static_recovery;
 pub mod next_mux_driver;
+pub mod next_multiplexed_runtime;
 pub mod next_mux_queue;
 #[cfg(any(test, feature = "openssl-inner-tls"))]
 pub mod next_session_dispatch;

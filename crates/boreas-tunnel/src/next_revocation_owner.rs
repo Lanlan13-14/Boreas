@@ -43,17 +43,28 @@ fn expired_peers(rounds: impl IntoIterator<Item = (u8, Instant)>, now: Instant) 
 // current operational grant so an otherwise-valid ACK by an old key cannot
 // satisfy this transaction.
 fn check_local_ack<F: FnMut(&[u8], [u8; 32]) -> io::Result<CheckedAckSignatures>>(
-    raw: &[u8], digest: [u8; 32], now: u64, grant: &boreas_pki::root_authorization::VerifiedIssuerAuthorization,
-    membership: &VerifiedMembership, policy: &VerifiedNetworkContext, check: &mut F,
+    raw: &[u8], digest: [u8; 32], now: u64, epoch: u64,
+    grant: &boreas_pki::root_authorization::VerifiedIssuerAuthorization,
+    membership: &VerifiedMembership, policy: &VerifiedNetworkContext,
+    check: &mut F,
 ) -> io::Result<CheckedAckSignatures> {
-    let checked = check(raw, digest)?;
-    if checked.raw() != raw { return Err(bad()); }
+    // Current grant/epoch are resolved from the rollback-resistant current
+    // authority immediately before entering this closure. The callback Result
+    // is the live-status decision: Err closes this ACK immediately. Do not
+    // verify, fence, or persist an ACK after it. Ok is only a token for these
+    // exact bytes; signatures, membership and epoch are checked again below.
+    let externally_checked = match check(raw, digest) {
+        Ok(checked) => checked,
+        Err(_) => return Err(bad()),
+    };
+    if externally_checked.raw() != raw { return Err(bad()); }
     let core = match grant.issuer_record().authority {
         boreas_pki::Authority::CoreOperationalKey { core_id } => core_id,
         _ => return Err(bad()),
     };
-    boreas_pki::next_revocation_ack_check::check_ack_signatures(raw, digest, core, now, grant, membership, policy)
-        .map_err(|_| bad())
+    let member = membership.body().members.iter().find(|m| m.core == core).ok_or_else(bad)?;
+    boreas_pki::next_revocation_ack_check::check_ack_current(raw, digest, core,
+        member.identity_generation, epoch, now, grant, membership, policy).map_err(|_| bad())
 }
 
 fn advance_clock(floor: &mut u64, mono_floor: &mut Option<Instant>, utc: u64, mono: Option<Instant>) -> io::Result<()> {
@@ -243,7 +254,8 @@ impl<C: Checkpoint, K: Cleanup> RevocationOwner<C,K> {
         grants: &G, revokers: &R, now: u64, mono: Instant, local: &CorePeer<'_>, signer: &mut A, check_ack: &mut F) -> io::Result<Vec<u8>> {
         self.with_control(now, mono, local, grants, true, |runtime, fence, local_grant, membership, policy| {
             let mut checked_ack = |raw: &[u8], digest: [u8; 32]| {
-                check_local_ack(raw, digest, now, local_grant, membership, policy, check_ack)
+                let current = revokers.current_namespace(local.core_id(), now)?;
+                check_local_ack(raw, digest, now, current.epoch, local_grant, membership, policy, check_ack)
             };
             let (keys, generation, epoch) = revokers.current(namespace, now)?;
             let verified = boreas_pki::next_revocation_event::verify_current(raw, &keys, now, generation, epoch)
@@ -267,13 +279,13 @@ impl<C: Checkpoint, K: Cleanup> RevocationOwner<C,K> {
 
     /// Re-fence each durable commit whose ACK was lost, then persist a newly
     /// verified ACK. No readiness decision is implied by successful recovery.
-    pub fn recover_pending<G: CurrentPeerGrant, A: AckSigner, F: FnMut(&[u8],[u8;32])->io::Result<CheckedAckSignatures>>(
-        &self, now: u64, mono: Instant, local: &CorePeer<'_>, grants: &G, signer: &mut A, check_ack: &mut F) -> io::Result<usize> {
-        // Changing a durable ACK also changes the anchored ledger head. Start
-        // fresh bilateral rounds; no pre-recovery signed snapshot survives.
+    pub fn recover_pending<R: CurrentRevoker, A: AckSigner, F: FnMut(&[u8],[u8;32])->io::Result<CheckedAckSignatures>>(
+        &self, now: u64, mono: Instant, local: &CorePeer<'_>, grants: &impl CurrentPeerGrant,
+        revokers: &R, signer: &mut A, check_ack: &mut F) -> io::Result<usize> {
         self.with_control(now, mono, local, grants, true, |runtime, fence, local_grant, membership, policy| {
             let mut checked_ack = |raw: &[u8], digest: [u8; 32]| {
-                check_local_ack(raw, digest, now, local_grant, membership, policy, check_ack)
+                let current = revokers.current_namespace(local.core_id(), now)?;
+                check_local_ack(raw, digest, now, current.epoch, local_grant, membership, policy, check_ack)
             };
             let mut runtime = runtime.lock().map_err(|_| bad())?;
             let pending = runtime.pending_acks(now)?;
@@ -350,12 +362,16 @@ impl<C: Checkpoint, K: Cleanup> RevocationOwner<C,K> {
         let Some(local_index) = membership.body().members.iter().position(|member| member.core == s.local) else {
             s.poisoned = true; return Err(bad());
         };
+        let local_ack_epoch = match revokers.current_namespace(s.local, utc) {
+            Ok(namespace) => namespace.epoch,
+            Err(_) => { s.poisoned = true; return Err(bad()); }
+        };
         let key = (peer_id, initiator);
         if peer.core_id() != peer_id { return Err(bad()); }
         let (mut session, deadline) = s.sessions.remove(&key).ok_or_else(bad)?;
         let before = session.import_count();
         let mut checked_ack = |raw: &[u8], digest: [u8; 32]| {
-            check_local_ack(raw, digest, utc, &current[local_index], &membership, &policy, check_ack)
+            check_local_ack(raw, digest, utc, local_ack_epoch, &current[local_index], &membership, &policy, check_ack)
         };
         let result = session.poll(&membership, local, peer, grants, revokers, keys,
             utc, mono, &mut s.fence, signer, &mut checked_ack);
@@ -413,6 +429,47 @@ impl<C: Checkpoint, K: Cleanup> RevocationOwner<C,K> {
         for direction in [false, true] { s.sessions.remove(&(peer, direction)); }
         s.runtime.lock().map_err(|_| bad())?.disconnected(peer);
         Ok(())
+    }
+
+    /// Fresh, side-effect-free admission readiness query. The caller supplies
+    /// current authenticated CorePeer proofs obtained from live status/trust
+    /// stores; cached bools or summary tokens are not accepted. Caller must
+    /// hold the runtime's outer lifecycle gate (this owner lock is the same
+    /// gate used by apply/admission/I/O). Reconciliation streams must continue
+    /// to be driven by the transport scheduler; this method does not promote a
+    /// partial round or silently create one.
+    pub fn synchronized<G: CurrentPeerGrant>(&self, utc: u64, mono: Instant,
+        local: &CorePeer<'_>, peers: &[CorePeer<'_>], grants: &G) -> io::Result<bool> {
+        let mut s = self.state.lock().map_err(|_| bad())?;
+        if s.poisoned { return Err(bad()); }
+        s.observe_clock(utc, Some(mono))?;
+        let result = (|| {
+            crate::next_reconcile_stream::check_peer(local, &s.membership, &s.policy, grants, utc, mono)?;
+            if local.core_id() != s.local || local.identity().object_id() != s.identity
+                || local.endpoints().body().identity_generation != s.generation { return Err(bad()); }
+            let current = s.membership.body().members.iter()
+                .map(|m| grants.current(m.core, utc)).collect::<io::Result<Vec<_>>>()?;
+            let refs: Vec<_> = current.iter().collect();
+            s.checkpoint.observe(&s.policy, &s.membership, &refs, utc)?;
+            s.checkpoint.verify_fence()?;
+            s.verify_ledger_anchor()?;
+            s.ensure_live_rounds(mono)?;
+            let mut seen = BTreeSet::new();
+            for peer in peers {
+                crate::next_reconcile_stream::check_peer(peer, &s.membership, &s.policy, grants, utc, mono)?;
+                if !seen.insert(peer.core_id()) { return Err(bad()); }
+                for direction in [false, true] {
+                    s.sessions.get_mut(&(peer.core_id(), direction)).ok_or_else(bad)?
+                        .0.recheck(&s.membership, local, peer, grants, utc, mono)?;
+                }
+            }
+            if !s.runtime.lock().map_err(|_| bad())?.matches_context(&s.policy, &s.membership,
+                s.local, s.generation, s.identity, utc)
+                || !s.runtime.lock().map_err(|_| bad())?.current(utc, mono, peers, grants)? { return Err(bad()); }
+            Ok(())
+        })();
+        if let Err(error) = result { s.poisoned = true; return Err(error); }
+        Ok(true)
     }
 
     /// Execute `operation` only after checking readiness and the exact deny
@@ -660,16 +717,30 @@ mod tests {
             .encode().unwrap();
         let mut old_checker = |raw: &[u8], digest| ack::check_ack_signatures(raw, digest, 1, 1,
             &old_grant, &membership, &policy).map_err(|_| bad());
-        assert!(check_local_ack(&raw, [9;32], 1, &current_grant, &membership, &policy,
+        assert!(check_local_ack(&raw, [9;32], 1, 1, &current_grant, &membership, &policy,
             &mut old_checker).is_err());
         let mut current_checker = |raw: &[u8], digest| ack::check_ack_signatures(raw, digest, 1, 1,
             &current_grant, &membership, &policy).map_err(|_| bad());
-        assert!(check_local_ack(&raw, [9;32], 1, &current_grant, &membership, &policy,
+        assert!(check_local_ack(&raw, [9;32], 1, 1, &current_grant, &membership, &policy,
             &mut current_checker).is_err());
         let signed_current = Envelope { tbs: statement.encode().unwrap(),
             ed25519: sign(&current.0, &input), mldsa65: sign(&current.1, &input) }.encode().unwrap();
-        assert!(check_local_ack(&signed_current, [9;32], 1, &current_grant, &membership, &policy,
+        assert!(check_local_ack(&signed_current, [9;32], 1, 1, &current_grant, &membership, &policy,
             &mut current_checker).is_ok());
+        assert!(check_local_ack(&signed_current, [9;32], 1, 2, &current_grant, &membership, &policy,
+            &mut current_checker).is_err());
+
+        // Even a locally valid, current-key ACK cannot bypass independent live
+        // status authorization. Prove the callback is invoked and rejection is
+        // propagated rather than silently treated as a no-op.
+        let calls = std::cell::Cell::new(0);
+        let mut revoked_status = |_: &[u8], _: [u8;32]| {
+            calls.set(calls.get() + 1);
+            Err(bad())
+        };
+        assert!(check_local_ack(&signed_current, [9;32], 1, 1, &current_grant, &membership, &policy,
+            &mut revoked_status).is_err());
+        assert_eq!(calls.get(), 1);
     }
     #[test]
     fn wrong_network_rejected_before_cleanup() {

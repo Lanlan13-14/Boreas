@@ -142,6 +142,10 @@ impl Snapshot {
 pub trait DurableStore {
     /// Validate size before decoding or allocating. No absence-to-empty fallback.
     fn load(&mut self) -> Result<Snapshot, StoreError>;
+    /// Non-zero token from an independent monotone, globally exclusive owner
+    /// fence. A remote implementation must acquire it before open and reject
+    /// every operation after a newer owner token is issued.
+    fn owner_fencing_token(&mut self) -> Result<u64, StoreError>;
     /// Verify the distributed fence and the authenticated durable head now;
     /// even a repeated timestamp or read-only forwarding check must call this.
     fn verify_fence(&mut self) -> Result<(), StoreError>;
@@ -191,6 +195,18 @@ pub trait LiveAuthority {
         operation: Operation,
         now: LeaseTime,
     ) -> Result<(), AuthorityRejected>;
+
+    /// Bind signing/revalidation inputs to the same verified pool authority
+    /// that created this allocator. The default is deny: generic/test gates do
+    /// not silently bless a caller-supplied directory.
+    fn directory_matches(
+        &self,
+        _directory: &crate::next_address_directory::VerifiedDirectory,
+        _pool: &Pool,
+        _now: LeaseTime,
+    ) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -280,6 +296,7 @@ pub struct Allocator<S: DurableStore, A: LiveAuthority> {
     replay: Vec<ReplayEntry>,
     poisoned: bool,
     clock_floor: LeaseTime,
+    owner_fencing_token: u64,
 }
 
 impl<S: DurableStore, A: LiveAuthority> Allocator<S, A> {
@@ -292,6 +309,8 @@ impl<S: DurableStore, A: LiveAuthority> Allocator<S, A> {
         now: LeaseTime,
     ) -> Result<Self, Error> {
         let image = store.load().map_err(|_| Error::Storage)?;
+        let owner_fencing_token = store.owner_fencing_token().map_err(|_| Error::Storage)?;
+        if owner_fencing_token == 0 { return Err(Error::MissingOrInvalidState); }
         if image.pool != expected {
             return Err(Error::PoolChanged);
         }
@@ -366,6 +385,7 @@ impl<S: DurableStore, A: LiveAuthority> Allocator<S, A> {
             rows,
             poisoned: false,
             clock_floor: now,
+            owner_fencing_token,
         })
     }
 
@@ -383,7 +403,10 @@ impl<S: DurableStore, A: LiveAuthority> Allocator<S, A> {
         if self.poisoned {
             return Err(Error::Poisoned);
         }
-        if self.store.verify_fence().is_err() {
+        if self.owner_fencing_token == 0
+            || self.store.owner_fencing_token().map_err(|_| Error::Storage)? != self.owner_fencing_token
+            || self.store.verify_fence().is_err()
+        {
             self.poisoned = true;
             return Err(Error::Storage);
         }
@@ -399,7 +422,7 @@ impl<S: DurableStore, A: LiveAuthority> Allocator<S, A> {
                 certificates: self.certificates.clone(),
                 replay: self.replay.clone(),
             };
-            if self.store.commit(&image).is_err() {
+            if self.store.commit(&image).is_err() || self.store.verify_fence().is_err() {
                 self.poisoned = true;
                 return Err(Error::Storage);
             }
@@ -462,28 +485,47 @@ impl<S: DurableStore, A: LiveAuthority> Allocator<S, A> {
         {
             certificates[index] = None;
         }
-        if self
-            .store
-            .commit(&Snapshot {
-                pool: self.pool.clone(),
-                clock_floor: self.clock_floor,
-                rows: records,
-                certificates: certificates.clone(),
-                replay: replay.clone(),
-            })
-            .is_err()
-        {
-            self.poisoned = true;
-            return Err(Error::Storage);
-        }
+        self.persist_snapshot(Snapshot {
+            pool: self.pool.clone(),
+            clock_floor: self.clock_floor,
+            rows: records,
+            certificates,
+            replay,
+        })?;
         self.rows[index] = staged;
-        self.certificates = certificates;
-        self.replay = replay;
-        if self.store.verify_fence().is_err() {
+        Ok(result)
+    }
+
+    /// Atomically persist one complete canonical ledger image and verify the
+    /// exclusive allocator fence before allowing its staged state to publish.
+    /// Fence failure poisons and leaves the previous in-memory certificates
+    /// unpublished. The store may already hold the image; recovery is required.
+    fn persist_snapshot(&mut self, mut image: Snapshot) -> Result<(), Error> {
+        if self.poisoned {
+            return Err(Error::Poisoned);
+        }
+        if self.store.commit(&image).is_err() || self.store.verify_fence().is_err() {
             self.poisoned = true;
             return Err(Error::Storage);
         }
-        Ok(result)
+        self.certificates = std::mem::take(&mut image.certificates);
+        self.replay = std::mem::take(&mut image.replay);
+        self.clock_floor = image.clock_floor;
+        Ok(())
+    }
+
+    /// A directory that is not the pool's verified authority is refused before
+    /// any lease bytes are signed or stored. The trait default is deny.
+    fn reject_unbound_directory(
+        &self,
+        directory: &crate::next_address_directory::VerifiedDirectory,
+        now: LeaseTime,
+    ) -> Result<(), Error> {
+        if self.authority.directory_matches(directory, &self.pool, now) {
+            Ok(())
+        } else {
+            Err(Error::Unauthorized)
+        }
     }
     fn index(&self, address: LeaseAddress) -> Result<usize, Error> {
         self.pool
@@ -607,8 +649,11 @@ impl<S: DurableStore, A: LiveAuthority> Allocator<S, A> {
     }
 
     /// Handle a decoded authenticated ALLOCATE and return a canonical ASSIGN.
-    /// The response is constructed only after the binding and exact signatures
-    /// are durable. The caller still owns stream framing and channel gating.
+    /// The committed address row, global replay history, and exact dual-signed
+    /// certificate are one durable snapshot transaction. No response is built
+    /// or exposed until that transaction and the final store-fence check pass.
+    /// The caller still owns stream framing, current-authority serialization,
+    /// and publication/transport fencing.
     #[allow(
         clippy::too_many_arguments,
         reason = "independent live identity, signer, directory and request"
@@ -623,20 +668,283 @@ impl<S: DurableStore, A: LiveAuthority> Allocator<S, A> {
         fresh_id: LeaseId,
         now: LeaseTime,
     ) -> Result<(LeaseBinding, boreas_proto::next::address::Message), Error> {
+        use boreas_proto::next::address::Message;
+
         let nonce = match request {
-            boreas_proto::next::address::Message::Allocate { nonce } => {
-                RequestNonce::from_bytes(*nonce)
-            }
+            Message::Allocate { nonce } => RequestNonce::from_bytes(*nonce),
             _ => return Err(Error::InvalidRequest),
         };
-        let (binding, _) = self.allocate_request(access, attachment, nonce, fresh_id, now)?;
-        let certificate = self
-            .issue_certificate(access, attachment, directory, signer, binding, now)?
-            .encode()
-            .map_err(|_| Error::InvalidRequest)?;
-        let response = boreas_proto::next::address::Message::Assign { certificate };
+        request.encode().map_err(|_| Error::InvalidRequest)?;
+        let session = self.check(
+            access,
+            attachment,
+            Operation::Allocate { nonce, lease_id: fresh_id },
+            now,
+        )?;
+        if nonce.as_bytes() == &[0; 16] || fresh_id.as_bytes() == &[0; 16] {
+            return Err(Error::InvalidRequest);
+        }
+        if !self.authority.directory_matches(directory, &self.pool, now) {
+            return Err(Error::Unauthorized);
+        }
+
+        // Stage, but do not publish, a new row. A retry of the same live
+        // session/nonce reuses its committed binding and never consumes another
+        // address, even though the caller generated a different fresh ID.
+        let mut existing = None;
+        for (index, row) in self.rows.iter().enumerate() {
+            let Some(live) = row.record().live else { continue };
+            if live.binding.session_id() == session {
+                if live.request != nonce {
+                    return Err(Error::Duplicate);
+                }
+                if !self.replay.iter().any(|entry| {
+                    entry.nonce == nonce
+                        && entry.lease_id == live.binding.lease_id()
+                        && entry.initial_epoch == live.binding.lease_epoch()
+                }) {
+                    return Err(Error::Duplicate);
+                }
+                existing = Some((index, live.binding));
+                break;
+            }
+            if live.binding.lease_id() == fresh_id || live.request == nonce {
+                return Err(Error::Duplicate);
+            }
+        }
+
+        let mut staged_row = None;
+        let allocation = if let Some((index, binding)) = existing {
+            (index, binding)
+        } else {
+            if self.replay.len() >= MAX_REPLAY_ENTRIES
+                || self.replay.iter().any(|entry| {
+                    entry.nonce == nonce || entry.lease_id == fresh_id
+                })
+            {
+                return Err(Error::Duplicate);
+            }
+            let index = self.rows.iter().position(AddressLease::is_free).ok_or(Error::Exhausted)?;
+            let epoch = match self.rows[index].highest_allocated() {
+                Some(value) => value.successor().ok_or(Error::InvalidRequest)?,
+                None => LeaseEpoch::new(1).ok_or(Error::InvalidRequest)?,
+            };
+            let binding = LeaseBinding::new(
+                fresh_id,
+                session,
+                self.pool.addresses[index],
+                self.pool.context.core(),
+                self.pool.context.epoch(),
+                epoch,
+            );
+            let mut row = self.rows[index].staged_copy();
+            row.commit(AllocationRequest::new(binding, nonce), now)?;
+            staged_row = Some(row);
+            (index, binding)
+        };
+        let (index, binding) = allocation;
+
+        let state = staged_row.as_ref().map_or_else(
+            || self.rows[index].state(),
+            AddressLease::state,
+        );
+        let lease_limit = match state {
+            LeaseState::Committed { ack_deadline, .. } => {
+                if now >= ack_deadline {
+                    return Err(Error::InvalidRequest);
+                }
+                ack_deadline
+                    .micros()
+                    .checked_sub(self.pool.context.ack_timeout().micros())
+                    .and_then(|committed| committed.checked_add(self.pool.context.lease_ttl().micros()))
+                    .ok_or(Error::MissingOrInvalidState)?
+            }
+            LeaseState::Active { expires, acknowledged: true, .. }
+                if self.certificates[index].is_some() => expires.micros(),
+            _ => return Err(Error::InvalidRequest),
+        };
+        let expires = lease_limit
+            .min(access.validity().1)
+            .min(attachment.validity().1)
+            .min(directory.validity().1)
+            .min(signer.deadline());
+        if now.micros() >= expires {
+            return Err(Error::InvalidRequest);
+        }
+
+        // Re-authorize certificate issuance against this exact authenticated
+        // ALLOCATE request before signing. AddressAuthority rejects a missing,
+        // mismatched, stale, or unbound request and rechecks current state.
+        if self.check(access, attachment, Operation::Issue(binding), now)? != session {
+            return Err(Error::Unauthorized);
+        }
+        let certificate = if let Some(raw) = self.certificates[index].as_ref() {
+            let signed = crate::next_dynamic_lease::SignedLease::decode(raw)
+                .map_err(|_| Error::MissingOrInvalidState)?;
+            signer
+                .verify_stored(&signed, directory, attachment, binding, now.micros(), expires)
+                .map_err(|_| Error::Unauthorized)?;
+            raw.clone()
+        } else {
+            signer
+                .sign(directory, attachment, binding, now.micros(), expires, now.micros())
+                .map_err(|_| Error::Unauthorized)?
+                .encode()
+                .map_err(|_| Error::InvalidRequest)?
+        };
+        let response = Message::Assign { certificate: certificate.clone() };
         response.encode().map_err(|_| Error::InvalidRequest)?;
-        Ok((binding, response))
+
+        let new_allocation = staged_row.is_some();
+        let new_certificate = self.certificates[index].is_none();
+        let result = if new_allocation || new_certificate {
+            let mut rows: Vec<_> = self.rows.iter().map(AddressLease::record).collect();
+            if let Some(row) = staged_row.as_ref() {
+                rows[index] = row.record();
+            }
+            let mut certificates = self.certificates.clone();
+            certificates[index] = Some(certificate.clone());
+            let mut replay = self.replay.clone();
+            if new_allocation {
+                replay.push(ReplayEntry {
+                    nonce,
+                    lease_id: binding.lease_id(),
+                    initial_epoch: binding.lease_epoch(),
+                });
+            }
+            self.persist_snapshot(Snapshot {
+                pool: self.pool.clone(),
+                clock_floor: self.clock_floor,
+                rows,
+                certificates,
+                replay,
+            })?;
+            if let Some(row) = staged_row {
+                self.rows[index] = row;
+            }
+            Message::Assign { certificate }
+        } else {
+            if self.store.verify_fence().is_err() {
+                self.poisoned = true;
+                return Err(Error::Storage);
+            }
+            response
+        };
+        Ok((binding, result))
+    }
+
+    /// Commit a renewed lease and its exact signed ASSIGN envelope atomically.
+    /// Unlike the lower-level `renew` + `issue_certificate` primitives, this
+    /// transaction publishes neither a successor epoch nor its response until
+    /// both the new lease row and signature are in one durable image. A retry
+    /// names the old binding and returns only the exact stored successor.
+    #[allow(clippy::too_many_arguments)]
+    pub fn renew_request(
+        &mut self,
+        access: &VerifiedInitialAccess,
+        attachment: &VerifiedAttachmentGrant,
+        directory: &crate::next_address_directory::VerifiedDirectory,
+        signer: &crate::next_dynamic_lease::LeaseSigner,
+        old: LeaseBinding,
+        now: LeaseTime,
+    ) -> Result<(LeaseBinding, boreas_proto::next::address::Message), Error> {
+        use boreas_proto::next::address::Message;
+
+        let session = self.check(access, attachment, Operation::Renew(old), now)?;
+        if !self.authority.directory_matches(directory, &self.pool, now) {
+            return Err(Error::Unauthorized);
+        }
+        if old.session_id() != session {
+            return Err(Error::Unauthorized);
+        }
+        let index = self.index(old.address())?;
+        let current = self.rows[index].state();
+        let mut staged_row = None;
+        let retrying_successor = match current {
+            LeaseState::Active { binding, expires, acknowledged: false }
+                if old.lease_epoch().successor() == Some(binding.lease_epoch())
+                    && old.lease_id() == binding.lease_id()
+                    && old.session_id() == binding.session_id()
+                    && old.address() == binding.address()
+                    && old.allocator() == binding.allocator()
+                    && old.allocator_epoch() == binding.allocator_epoch()
+                    && now < expires => Some((binding, expires)),
+            _ => None,
+        };
+        let (next, lease_expires) = if let Some(existing) = retrying_successor {
+            existing
+        } else {
+            match current {
+                LeaseState::Active { expires, acknowledged: true, .. }
+                    if self.rows[index].binding() == Some(old)
+                        && now < expires
+                        && self.certificate_valid_at(index, now)? => {
+                    let next_epoch = old.lease_epoch().successor().ok_or(Error::InvalidRequest)?;
+                    let next = LeaseBinding::new(
+                        old.lease_id(), session, old.address(), old.allocator(),
+                        old.allocator_epoch(), next_epoch,
+                    );
+                    let mut staged = self.rows[index].staged_copy();
+                    let expires = staged.renew(next, now)?;
+                    staged_row = Some(staged);
+                    (next, expires)
+                }
+                _ => return Err(Error::InvalidRequest),
+            }
+        };
+        let request_deadline = lease_expires.micros()
+            .min(access.validity().1)
+            .min(attachment.validity().1)
+            .min(directory.validity().1)
+            .min(signer.deadline());
+        if now.micros() >= request_deadline {
+            return Err(Error::InvalidRequest);
+        }
+        if self.check(access, attachment, Operation::Issue(next), now)? != session {
+            return Err(Error::Unauthorized);
+        }
+        let certificate = if staged_row.is_none() {
+            let raw = self.certificates[index].as_ref()
+                .ok_or(Error::MissingOrInvalidState)?;
+            let signed = crate::next_dynamic_lease::SignedLease::decode(raw)
+                .map_err(|_| Error::MissingOrInvalidState)?;
+            signer.verify_stored(
+                &signed, directory, attachment, next, now.micros(), request_deadline,
+            ).map_err(|_| Error::Unauthorized)?;
+            raw.clone()
+        } else {
+            signer.sign(
+                directory, attachment, next, now.micros(), request_deadline, now.micros(),
+            ).map_err(|_| Error::Unauthorized)?
+                .encode().map_err(|_| Error::InvalidRequest)?
+        };
+        let response = Message::Assign { certificate: certificate.clone() };
+        response.encode().map_err(|_| Error::InvalidRequest)?;
+
+        let row_changed = staged_row.is_some();
+        let certificate_changed = self.certificates[index].is_none();
+        if row_changed || certificate_changed {
+            let mut rows: Vec<_> = self.rows.iter().map(AddressLease::record).collect();
+            if let Some(row) = staged_row.as_ref() {
+                rows[index] = row.record();
+            }
+            let mut certificates = self.certificates.clone();
+            certificates[index] = Some(certificate);
+            self.persist_snapshot(Snapshot {
+                pool: self.pool.clone(),
+                clock_floor: self.clock_floor,
+                rows,
+                certificates,
+                replay: self.replay.clone(),
+            })?;
+            if let Some(row) = staged_row {
+                self.rows[index] = row;
+            }
+        } else if self.store.verify_fence().is_err() {
+            self.poisoned = true;
+            return Err(Error::Storage);
+        }
+        Ok((next, response))
     }
 
     /// Issue a certificate only from the currently committed durable row. Its
@@ -691,6 +999,7 @@ impl<S: DurableStore, A: LiveAuthority> Allocator<S, A> {
     ) -> Result<crate::next_dynamic_lease::SignedLease, Error> {
         let session = self.check(access, attachment, Operation::Issue(binding), now)?;
         let i = self.exact(session, binding)?;
+        self.reject_unbound_directory(directory, now)?;
         if !issue_if_missing && self.certificates[i].is_none() {
             return Err(Error::NotFound);
         }
@@ -716,6 +1025,7 @@ impl<S: DurableStore, A: LiveAuthority> Allocator<S, A> {
         if now.micros() >= expires {
             return Err(Error::InvalidRequest);
         }
+        let mut published = None;
         let signed = if let Some(raw) = &self.certificates[i] {
             let signed = crate::next_dynamic_lease::SignedLease::decode(raw)
                 .map_err(|_| Error::MissingOrInvalidState)?;
@@ -741,26 +1051,34 @@ impl<S: DurableStore, A: LiveAuthority> Allocator<S, A> {
                     now.micros(),
                 )
                 .map_err(|_| Error::Unauthorized)?;
-            let mut certificates = self.certificates.clone();
-            certificates[i] = Some(signed.encode().map_err(|_| Error::InvalidRequest)?);
+            let encoded = signed.encode().map_err(|_| Error::InvalidRequest)?;
             let image = Snapshot {
                 pool: self.pool.clone(),
                 clock_floor: self.clock_floor,
                 rows: self.rows.iter().map(AddressLease::record).collect(),
-                certificates: certificates.clone(),
+                certificates: {
+                    let mut certificates = self.certificates.clone();
+                    certificates[i] = Some(encoded);
+                    certificates
+                },
                 replay: self.replay.clone(),
             };
-            if self.store.commit(&image).is_err() {
+            // Commit, then fence. Either failure poisons and leaves the
+            // previous in-memory certificates unpublished.
+            if self.store.commit(&image).is_err() || self.store.verify_fence().is_err() {
                 self.poisoned = true;
                 return Err(Error::Storage);
             }
-            self.certificates = certificates;
+            published = Some(image.certificates);
             signed
         };
         // A stale owner must never publish even after a successful disk commit.
         if self.store.verify_fence().is_err() {
             self.poisoned = true;
             return Err(Error::Storage);
+        }
+        if let Some(certificates) = published {
+            self.certificates = certificates;
         }
         Ok(signed)
     }

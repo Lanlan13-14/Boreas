@@ -59,3 +59,34 @@ fn checkpoint_requires_provisioning_and_rejects_rollback_equivocation() {
     pin_manifest(&mut cp, a, false).unwrap();
     cp.fail = true; assert!(pin_manifest(&mut cp, b, false).is_err());
 }
+
+#[test]
+fn advance_rejects_old_epoch() {
+    let current = sample();
+    let epoch = current.entries[0].revoker.epoch;
+    let digest = current.entries[0].revoker_digest;
+    assert!(reject_old_epoch(None, epoch, digest).is_ok());
+    assert!(reject_old_epoch(Some((epoch, digest)), epoch, digest).is_ok());
+    // A later view must not walk the per-Core epoch backwards.
+    assert!(reject_old_epoch(Some((epoch + 1, digest)), epoch, digest).is_err());
+    assert!(reject_old_epoch(Some((epoch + 1, [7; 32])), epoch, [8; 32]).is_err());
+    // The same advance also refuses an older or repeated manifest sequence
+    // before either value can be pinned.
+    assert!(reject_stale_or_duplicate_sequence(current.sequence, current.sequence - 1).is_err());
+    assert!(reject_stale_or_duplicate_sequence(current.sequence, current.sequence).is_err());
+    assert!(reject_stale_or_duplicate_sequence(current.sequence, current.sequence + 1).is_ok());
+}
+
+#[test]
+fn advance_rejects_identity_mismatch() {
+    let current = sample();
+    let entry = &current.entries[0];
+    assert!(reject_identity_mismatch(entry.core, entry.core, entry.grant_digest, entry.grant_digest).is_ok());
+    assert!(reject_identity_mismatch(entry.core, entry.core, entry.revoker_digest, entry.revoker_digest).is_ok());
+    // Right core, different grant or revoker digest, is a different identity.
+    assert!(reject_identity_mismatch(entry.core, entry.core, entry.grant_digest, [9; 32]).is_err());
+    assert!(reject_identity_mismatch(entry.core, entry.core, entry.revoker_digest, [8; 32]).is_err());
+    // Digest match cannot move the entry onto another core.
+    assert!(reject_identity_mismatch(entry.core, 2, entry.grant_digest, entry.grant_digest).is_err());
+    assert!(reject_identity_mismatch(entry.core, entry.core, [0; 32], [0; 32]).is_err());
+}

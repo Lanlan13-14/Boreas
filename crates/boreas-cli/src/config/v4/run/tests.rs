@@ -13,10 +13,11 @@ use std::{
 use super::super::super::model::Config;
 use super::super::super::{load, merge, source};
 use super::{
-    DEFAULT_STREAMS_PER_SESSION, DurableStore, EDGE_CLASSES, HELLO_CONN_WINDOW, HELLO_MAX_FRAME,
-    RunError, StateRoot, accept_bounded, admission_expiry, advance_time, gate, is_attach_fin,
-    is_core_attach_fin, limits_for, retryable_establishment, time_before_expiry, time_not_before,
-    transport_name,
+    DIAL_BUDGET, DEFAULT_STREAMS_PER_SESSION, DurableStore, EDGE_CLASSES, HELLO_CONN_WINDOW,
+    HELLO_MAX_FRAME, REJECT_BACKOFF, RunError, StateRoot, accept_bounded, admission_expiry,
+    advance_time, gate, handshake_deadline, is_attach_fin, is_core_attach_fin, limits_for,
+    peer_ingress_rejection, peer_named_rejection, reject_pause, retryable_establishment,
+    time_before_expiry, time_not_before, transport_name,
 };
 use boreas_tunnel::next_endpoint::NextTransport;
 
@@ -218,6 +219,16 @@ fn gate_refuses_dynamic_edge_and_multiple_listeners() {
     ));
     let core = config_from(&core_text(true, false));
     assert!(matches!(gate(&core), Err(RunError::EnrollmentUnsupported)));
+    let mut online = core_text(true, false);
+    online.push_str(
+        "mode = \"online\"\nstate = \"enrollment.journal\"\n\
+         csr-pop-oid = \"1.3.6.1.4.1.55555.1.1\"\nidentity-ttl-seconds = 3600\n",
+    );
+    let core = config_from(&online);
+    assert!(matches!(
+        gate(&core),
+        Err(RunError::EnrollmentNotProvisioned)
+    ));
 }
 
 #[test]
@@ -561,4 +572,83 @@ fn production_session_deadline_is_exclusive() {
     assert!(time_before_expiry(999, 1000).is_ok());
     assert!(matches!(time_before_expiry(1000, 1000), Err(RunError::AttachExpiry)));
     assert!(matches!(time_before_expiry(1001, 1000), Err(RunError::AttachExpiry)));
+}
+
+#[test]
+fn unauthenticated_peer_errors_are_not_retried_as_edge_failures() {
+    use boreas_tunnel::next_inner_named::NamedInnerError;
+    use boreas_tunnel::next_transport::NextTransportError;
+    use boreas_tunnel::ws::WsError;
+    let peer = RunError::Dial(NextTransportError::OuterTls("outer accept"));
+    assert!(peer_ingress_rejection(&peer));
+    assert!(!retryable_establishment(&peer));
+    assert!(peer_ingress_rejection(&RunError::Dial(
+        NextTransportError::Upgrade(WsError::BadUpgrade)
+    )));
+    assert!(peer_ingress_rejection(&RunError::Dial(
+        NextTransportError::Deadline
+    )));
+    assert!(!peer_ingress_rejection(&RunError::Dial(
+        NextTransportError::InvalidPath
+    )));
+    assert!(!peer_ingress_rejection(&RunError::Dial(
+        NextTransportError::BudgetOverflow
+    )));
+    assert!(!peer_ingress_rejection(&RunError::HelloProfile));
+    assert!(!peer_ingress_rejection(&RunError::Time));
+    for error in [
+        NamedInnerError::Handshake,
+        NamedInnerError::Deadline,
+        NamedInnerError::Transport,
+        NamedInnerError::PeerKey,
+        NamedInnerError::EdgeBinding,
+        NamedInnerError::Profile,
+    ] {
+        assert!(peer_named_rejection(error), "{error}");
+        assert!(!retryable_establishment(&RunError::Named(error)));
+    }
+    for error in [
+        NamedInnerError::LocalIdentity,
+        NamedInnerError::TrustAnchor,
+        NamedInnerError::Policy,
+        NamedInnerError::Exporter,
+        NamedInnerError::Validity,
+        NamedInnerError::EdgeScope,
+        NamedInnerError::CoreScope,
+    ] {
+        assert!(!peer_named_rejection(error), "{error}");
+        assert!(!retryable_establishment(&RunError::Named(error)));
+    }
+}
+
+#[test]
+fn each_handshake_budget_is_clipped_by_the_global_deadline() {
+    use std::time::{Duration, Instant};
+    let soon = Instant::now() + Duration::from_millis(40);
+    let clipped = handshake_deadline(soon).unwrap();
+    assert!(clipped <= soon);
+    assert!(clipped.saturating_duration_since(Instant::now()) <= DIAL_BUDGET);
+    assert!(matches!(
+        handshake_deadline(Instant::now()),
+        Err(RunError::AcceptTimeout)
+    ));
+    let far = Instant::now() + DIAL_BUDGET + Duration::from_secs(30);
+    let bounded = handshake_deadline(far).unwrap();
+    let left = bounded.saturating_duration_since(Instant::now());
+    assert!(left <= DIAL_BUDGET);
+    assert!(left + Duration::from_millis(50) >= DIAL_BUDGET);
+}
+
+#[test]
+fn rejected_peer_backoff_stays_inside_the_original_deadline() {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_millis(5);
+    let mut rejected = 0u32;
+    let started = Instant::now();
+    reject_pause(&mut rejected, deadline);
+    assert_eq!(rejected, 1);
+    assert!(started.elapsed() <= REJECT_BACKOFF + Duration::from_millis(50));
+    assert!(Instant::now() <= deadline + Duration::from_millis(50));
+    reject_pause(&mut rejected, Instant::now());
+    assert_eq!(rejected, 2);
 }

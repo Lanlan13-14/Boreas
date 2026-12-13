@@ -12,6 +12,9 @@ impl DurableStore for MemoryStore {
     fn load(&mut self) -> Result<Snapshot, StoreError> {
         self.image.clone().ok_or(StoreError)
     }
+    fn owner_fencing_token(&mut self) -> Result<u64, StoreError> {
+        Ok(1)
+    }
     fn verify_fence(&mut self) -> Result<(), StoreError> {
         if self.image.is_some() {
             Ok(())
@@ -297,6 +300,22 @@ impl LiveAuthority for Gate {
         } else {
             Err(AuthorityRejected)
         }
+    }
+    fn directory_matches(
+        &self,
+        directory: &crate::next_address_directory::VerifiedDirectory,
+        pool: &Pool,
+        now: LeaseTime,
+    ) -> bool {
+        let (start, end) = directory.validity();
+        now.micros() >= start
+            && now.micros() < end
+            && pool.addresses().iter().all(|address| {
+                directory.owns(pool.context().core().id(), pool.context().epoch().value(), *address)
+            })
+            && pool.static_reservations().iter().all(|address| {
+                directory.owns(pool.context().core().id(), pool.context().epoch().value(), *address)
+            })
     }
 }
 fn signed_pool() -> Pool {
@@ -600,5 +619,65 @@ fn read_only_time_watermark_is_durable_across_restart() {
             time(1499)
         ),
         Err(Error::MissingOrInvalidState)
+    ));
+}
+
+/// `ack_fixture`'s directory owns 10.20.1.1–10.20.1.2, not this allocator's
+/// 10.1.0.0 addresses. Live authorization still succeeds; issuance must refuse
+/// before any certificate is stored.
+#[test]
+fn mismatched_directory_rejects_certificate_issue() {
+    let (access, attachment) =
+        crate::next_attach::tests::address_test_tokens(AccessCapabilities::EDGE_ALLOWED);
+    let mut allocator = signed_allocator();
+    let (binding, outcome) = allocator
+        .allocate(
+            &access,
+            &attachment,
+            RequestNonce::from_bytes([0x61; 16]),
+            LeaseId::from_bytes([0x71; 16]),
+            time(1501),
+        )
+        .unwrap();
+    assert_eq!(outcome, CommitOutcome::Committed);
+    let foreign = crate::next_attach::tests::ack_fixture();
+    assert!(!foreign.directory.owns(
+        allocator.pool().context().core().id(),
+        allocator.pool().context().epoch().value(),
+        binding.address(),
+    ));
+    assert!(!allocator.authority.directory_matches(
+        &foreign.directory,
+        allocator.pool(),
+        time(1501),
+    ));
+    let signer =
+        crate::next_dynamic_lease::LeaseSigner::unbound_for_test(foreign.core).unwrap();
+    assert_eq!(
+        allocator.issue_certificate(
+            &access,
+            &attachment,
+            &foreign.directory,
+            &signer,
+            binding,
+            time(1501),
+        ),
+        Err(Error::Unauthorized)
+    );
+    assert_eq!(
+        allocator.existing_certificate(
+            &access,
+            &attachment,
+            &foreign.directory,
+            &signer,
+            binding,
+            time(1501),
+        ),
+        Err(Error::Unauthorized)
+    );
+    assert!(allocator.certificates.iter().all(|item| item.is_none()));
+    assert!(matches!(
+        allocator.state(binding.address()),
+        Ok(LeaseState::Committed { .. })
     ));
 }

@@ -67,6 +67,28 @@ pub(crate) fn start(args: &[String]) -> (u8, String, String) {
     }
 }
 
+pub(crate) fn start_with_provider(
+    args: &[String],
+    provider: &dyn revocation_fence::LiveRevocationProvider,
+) -> (u8, String, String) {
+    let Some(path) = path_argument(args) else {
+        return (2, String::new(), format!("E_RUNTIME_USAGE\n{USAGE}"));
+    };
+    #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
+    {
+        native::start_with_provider(path, provider)
+    }
+    #[cfg(not(all(target_os = "linux", feature = "openssl-inner-tls")))]
+    {
+        let _ = (path, provider);
+        (
+            2,
+            String::new(),
+            "E_RUNTIME_PLATFORM_UNSUPPORTED: native v4 startup requires Linux with openssl-inner-tls".into(),
+        )
+    }
+}
+
 /// Decide whether one argument has the v4 configuration path *shape*.
 ///
 /// This is intentionally a grammar check, not a filesystem probe: an unknown
@@ -92,7 +114,7 @@ mod native {
         fmt,
         fs::{self, DirBuilder, File, OpenOptions},
         io::{self, Read, Write},
-        net::{TcpListener, TcpStream},
+        net::{Shutdown, TcpListener, TcpStream},
         num::{NonZeroU16, NonZeroU64},
         os::unix::{
             fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -100,8 +122,18 @@ mod native {
         },
         path::{Path, PathBuf},
         sync::atomic::{AtomicU64, Ordering},
+        sync::mpsc,
+        thread,
         time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     };
+
+    struct BorrowedProvider<'a>(&'a dyn super::super::revocation_fence::LiveRevocationProvider);
+
+    impl super::super::revocation_fence::LiveRevocationProvider for BorrowedProvider<'_> {
+        fn synchronized(&self, action: super::super::revocation_fence::Action) -> io::Result<bool> {
+            self.0.synchronized(action)
+        }
+    }
 
     use boreas_pki::{
         NodeRole as PkiNodeRole,
@@ -158,12 +190,22 @@ mod native {
     /// Bound on one TCP connect/accept and the following named handshake.
     const START_BUDGET: Duration = Duration::from_secs(30);
     /// Bound on one core accept wait. A Core with no Edge exits, it does not
-    /// wait forever outside a service manager.
+    /// wait forever outside a service manager. Rejected peers do not extend it.
     const ACCEPT_BUDGET: Duration = Duration::from_secs(60);
-    /// Bound on one blocking HELLO read/write.
+    /// Absolute ceiling for one unauthenticated ingress attempt: outer TLS,
+    /// upgrade, and named inner TLS. It is never refreshed per byte, and it is
+    /// clipped by whatever remains of `ACCEPT_BUDGET`.
+    const DIAL_BUDGET: Duration = Duration::from_secs(15);
+    /// Bound on one blocking HELLO read/write. The exchange itself also refuses
+    /// work past one absolute deadline; short reads do not grant a new budget.
     const HELLO_BUDGET: Duration = Duration::from_secs(20);
     /// Per-operation socket cap inside the HELLO exchange.
     const HELLO_PER_OPERATION: Duration = Duration::from_secs(5);
+    /// Idle pause after a rejected peer, and the cap on consecutive rejections
+    /// before that pause grows. This is one listener thread, not a worker pool.
+    const REJECT_BACKOFF: Duration = Duration::from_millis(20);
+    const REJECT_BACKOFF_CAP: Duration = Duration::from_millis(250);
+    const REJECT_BACKOFF_AFTER: u32 = 8;
     /// Bound on driving ATTACH to its first Attached/Committed event.
     const ATTACH_DRIVE_BUDGET: Duration = Duration::from_secs(60);
     /// Longest idle wait between ATTACH polls.
@@ -187,7 +229,21 @@ mod native {
     const CORE_CLASSES: u16 = 0x00E5;
 
     pub(super) fn start(path: &str) -> (u8, String, String) {
-        match run_with_retry(Path::new(path)) {
+        // No recovered revocation owner exists before the first socket. The
+        // command therefore stays fenced. A caller that already holds one uses
+        // `start_with_provider`; its check runs again on every retry.
+        finish(run_with_retry(Path::new(path), None))
+    }
+
+    pub(super) fn start_with_provider(
+        path: &str,
+        provider: &dyn super::super::revocation_fence::LiveRevocationProvider,
+    ) -> (u8, String, String) {
+        finish(run_with_retry(Path::new(path), Some(provider)))
+    }
+
+    fn finish(result: Result<String, RunError>) -> (u8, String, String) {
+        match result {
             Ok(summary) => (0, summary, String::new()),
             Err(error) => (2, String::new(), error.render()),
         }
@@ -196,14 +252,21 @@ mod native {
     /// Only outbound Edges retry transient establishment failures. Each turn
     /// reloads and revalidates config/material and drops all previous resources;
     /// authority failures and ambiguous post-ATTACH I/O remain terminal.
-    fn run_with_retry(path: &Path) -> Result<String, RunError> {
+    fn run_with_retry(
+        path: &Path,
+        provider: Option<&dyn super::super::revocation_fence::LiveRevocationProvider>,
+    ) -> Result<String, RunError> {
         let mut utc_floor = trusted_now_us()?;
         let mut retry_round = 0u32;
         loop {
             let now = time_not_before(trusted_now_us()?, utc_floor)?;
             utc_floor = now;
             let role = load::load(path).map_err(RunError::Load)?.config.role;
-            match run_path(path, &mut utc_floor) {
+            let owned = provider.map(|provider| {
+                Box::new(BorrowedProvider(provider))
+                    as Box<dyn super::super::revocation_fence::LiveRevocationProvider>
+            });
+            match run_path(path, &mut utc_floor, owned) {
                 Err(error) if role == Role::Edge && retryable_establishment(&error) => {
                     retry_wait(&mut retry_round)?;
                 }
@@ -237,32 +300,52 @@ mod native {
         use boreas_tunnel::next_inner_named::NamedInnerError;
         use boreas_tunnel::next_transport::NextTransportError;
         fn transient_io(kind: io::ErrorKind) -> bool {
-            matches!(kind, io::ErrorKind::TimedOut | io::ErrorKind::ConnectionRefused
-                | io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
-                | io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof
-                | io::ErrorKind::AddrNotAvailable | io::ErrorKind::NotConnected
-                | io::ErrorKind::NotFound | io::ErrorKind::WouldBlock)
+            matches!(
+                kind,
+                io::ErrorKind::TimedOut
+                    | io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::AddrNotAvailable
+                    | io::ErrorKind::NotConnected
+                    | io::ErrorKind::NotFound
+                    | io::ErrorKind::WouldBlock
+            )
         }
         match error {
             RunError::Dial(NextTransportError::Deadline) => true,
-            RunError::Dial(NextTransportError::Dial(kind) | NextTransportError::Resolve(kind)
-                | NextTransportError::Io(kind)) => transient_io(*kind),
+            RunError::Dial(
+                NextTransportError::Dial(kind)
+                | NextTransportError::Resolve(kind)
+                | NextTransportError::Io(kind),
+            ) => transient_io(*kind),
             RunError::Named(NamedInnerError::Deadline) => true,
-            RunError::Hello(HelloExchangeError::Deadline | HelloExchangeError::Closed
-                | HelloExchangeError::WriteZero) => true,
+            RunError::Hello(
+                HelloExchangeError::Deadline
+                | HelloExchangeError::Closed
+                | HelloExchangeError::WriteZero,
+            ) => true,
             RunError::Hello(HelloExchangeError::Io(kind)) => transient_io(*kind),
             _ => false,
         }
     }
 
-    fn run_path(path: &Path, utc_floor: &mut u64) -> Result<String, RunError> {
+    fn run_path(
+        path: &Path,
+        utc_floor: &mut u64,
+        provider: Option<Box<dyn super::super::revocation_fence::LiveRevocationProvider>>,
+    ) -> Result<String, RunError> {
         let loaded = load::load(path).map_err(RunError::Load)?;
         let config = loaded.config;
         gate(&config)?;
-        // No production provider is currently wired. Preserve the fence's
-        // fail-closed reason so operators can distinguish missing integration,
-        // unsynchronized Cores, and a failing authority source.
-        let fence = super::super::revocation_fence::RevocationFence::unavailable();
+        let fence = match provider {
+            Some(provider) => {
+                super::super::revocation_fence::RevocationFence::with_provider(provider)
+            }
+            None => super::super::revocation_fence::RevocationFence::unavailable(),
+        };
         fence
             .check(super::super::revocation_fence::Action::Startup)
             .map_err(RunError::RevocationFence)?;
@@ -309,13 +392,20 @@ mod native {
                 super::super::material::ProvisionedMaterial::Core(provisioned),
             ) => {
                 let acceptor = provisioned.core_acceptor().map_err(RunError::Material)?;
-                let (inner, class) = accept_core(plan, &acceptor, utc_floor)?;
+                let (inner, class, handshake_deadline) = accept_core(plan, &acceptor, utc_floor)?;
                 let keepalive = match class {
                     NextTransport::Direct => plan.direct_ping_interval(),
                     NextTransport::Wss => plan.wss_ping_interval(),
                 };
                 let hello_now = observe_time(utc_floor)?;
-                let exchange = core_hello(inner, &config, core, provisioned, hello_now)?;
+                let exchange = core_hello(
+                    inner,
+                    &config,
+                    core,
+                    provisioned,
+                    hello_now,
+                    handshake_deadline,
+                )?;
                 observe_time(utc_floor)?;
                 attach_core(
                     exchange,
@@ -345,7 +435,9 @@ mod native {
     }
 
     fn time_before_expiry(now: u64, expires: u64) -> Result<(), RunError> {
-        if now >= expires { return Err(RunError::AttachExpiry); }
+        if now >= expires {
+            return Err(RunError::AttachExpiry);
+        }
         Ok(())
     }
 
@@ -360,42 +452,58 @@ mod native {
         attach: Option<boreas_tunnel::next_stream::StreamId>,
     ) -> bool {
         attach == Some(id)
-            && matches!(outcome, boreas_tunnel::next_stream::FinOutcome::HalfClosedRemote
-                | boreas_tunnel::next_stream::FinOutcome::Closed)
+            && matches!(
+                outcome,
+                boreas_tunnel::next_stream::FinOutcome::HalfClosedRemote
+                    | boreas_tunnel::next_stream::FinOutcome::Closed
+            )
     }
 
     /// Complete bilateral FIN and transfer the original transport, dispatch and
     /// credit ledger. Unsupported post-ATTACH frames fail closed; no business
     /// packets may escape without the missing production authority owner.
-    fn drive_live(mut outcome: AttachedSession, utc_floor: &mut u64, time_floor: u64) -> Result<String, RunError> {
+    fn drive_live(
+        mut outcome: AttachedSession,
+        utc_floor: &mut u64,
+        time_floor: u64,
+    ) -> Result<String, RunError> {
         let result = handoff_and_drive(&mut outcome, utc_floor, time_floor);
         outcome.retire()?;
         result
     }
 
-    fn handoff_and_drive(outcome: &mut AttachedSession, utc_floor: &mut u64, time_floor: u64) -> Result<String, RunError> {
+    fn handoff_and_drive(
+        outcome: &mut AttachedSession,
+        utc_floor: &mut u64,
+        time_floor: u64,
+    ) -> Result<String, RunError> {
         let started = outcome.started;
         match &mut outcome._session {
             LiveAttach::Edge(session) => session.finish_attach().map_err(RunError::Attach)?,
             LiveAttach::Core(session) => session.finish_attach().map_err(RunError::Attach)?,
             LiveAttach::Handoff => return Err(RunError::RuntimeNotReady),
         }
-        let deadline = Instant::now().checked_add(ATTACH_DRIVE_BUDGET).ok_or(RunError::Deadline)?;
+        let deadline = Instant::now()
+            .checked_add(ATTACH_DRIVE_BUDGET)
+            .ok_or(RunError::Deadline)?;
         let mut business: BusinessSession = loop {
             let now_us = observe_at_least(utc_floor, time_floor)?;
             time_before_expiry(now_us, outcome.trusted_until_us)?;
             let now = MonoTime::from_millis(elapsed_millis(started));
             let previous = std::mem::replace(&mut outcome._session, LiveAttach::Handoff);
             outcome._session = match previous {
-                LiveAttach::Edge(session) => match (*session).into_business_session(now_us, now, 1, 2) {
-                    Ok(session) => break session,
-                    Err((SessionError::Busy, session)) => LiveAttach::Edge(session),
-                    Err((error, session)) => {
-                        drop(session);
-                        return Err(RunError::Business(error));
+                LiveAttach::Edge(session) => {
+                    match (*session).into_business_session(now_us, now, 1, 2) {
+                        Ok(session) => break session,
+                        Err((SessionError::Busy, session)) => LiveAttach::Edge(session),
+                        Err((error, session)) => {
+                            drop(session);
+                            return Err(RunError::Business(error));
+                        }
                     }
-                },
-                LiveAttach::Core(session) => match session.into_business_session(now_us, now, 1, 2) {
+                }
+                LiveAttach::Core(session) => match session.into_business_session(now_us, now, 1, 2)
+                {
                     Ok(session) => break session,
                     Err((SessionError::Busy, session)) => LiveAttach::Core(session),
                     Err((error, session)) => {
@@ -408,19 +516,29 @@ mod native {
             let idle = match &mut outcome._session {
                 LiveAttach::Edge(session) => match session.poll(now_us, now) {
                     Ok(EdgeAttachEvent::Idle) => true,
-                    Ok(EdgeAttachEvent::Frame(frame)) if is_attach_fin(&frame, session.stream_id().raw()) => true,
+                    Ok(EdgeAttachEvent::Frame(frame))
+                        if is_attach_fin(&frame, session.stream_id().raw()) =>
+                    {
+                        true
+                    }
                     Ok(_) => return Err(RunError::RuntimeNotReady),
                     Err(error) => return Err(RunError::Attach(error)),
                 },
                 LiveAttach::Core(session) => match session.poll(now_us, now) {
                     Ok(CoreAttachEvent::Idle) => true,
-                    Ok(CoreAttachEvent::Fin { id, outcome }) if is_core_attach_fin(id, outcome, session.stream_id()) => true,
+                    Ok(CoreAttachEvent::Fin { id, outcome })
+                        if is_core_attach_fin(id, outcome, session.stream_id()) =>
+                    {
+                        true
+                    }
                     Ok(_) => return Err(RunError::RuntimeNotReady),
                     Err(error) => return Err(RunError::Attach(error)),
                 },
                 LiveAttach::Handoff => return Err(RunError::RuntimeNotReady),
             };
-            if Instant::now() >= deadline { return Err(RunError::AttachTimeout); }
+            if Instant::now() >= deadline {
+                return Err(RunError::AttachTimeout);
+            }
             if idle {
                 let wake = match &outcome._session {
                     LiveAttach::Edge(session) => session.next_wake(Instant::now()),
@@ -436,13 +554,20 @@ mod native {
         result
     }
 
-    fn drive_business(business: &mut BusinessSession, outcome: &AttachedSession,
-        utc_floor: &mut u64, time_floor: u64) -> Result<String, RunError> {
+    fn drive_business(
+        business: &mut BusinessSession,
+        outcome: &AttachedSession,
+        utc_floor: &mut u64,
+        time_floor: u64,
+    ) -> Result<String, RunError> {
         loop {
             let now_us = observe_at_least(utc_floor, time_floor)?;
             time_before_expiry(now_us, outcome.trusted_until_us)?;
-            if business.poll(MonoTime::from_millis(elapsed_millis(outcome.started)))
-                .map_err(RunError::Business)?.is_some() {
+            if business
+                .poll(MonoTime::from_millis(elapsed_millis(outcome.started)))
+                .map_err(RunError::Business)?
+                .is_some()
+            {
                 return Err(RunError::RuntimeNotReady);
             }
             business.wait(ATTACH_IDLE_CAP).map_err(RunError::Business)?;
@@ -459,6 +584,12 @@ mod native {
                 Ok(())
             }
             (Body::Core(core), Role::Core) => {
+                if core.enrollment.is_online() {
+                    // Policy can be parsed, but this startup owns neither the
+                    // journal nor a verified issuer, so it must not claim the
+                    // service is listening. Callers use the enrollment module.
+                    return Err(RunError::EnrollmentNotProvisioned);
+                }
                 if core.enrollment.enabled {
                     return Err(RunError::EnrollmentUnsupported);
                 }
@@ -645,7 +776,11 @@ mod native {
                 libc::openat(
                     dir.as_raw_fd(),
                     name.as_ptr(),
-                    libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+                    libc::O_RDWR
+                        | libc::O_CREAT
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC
+                        | libc::O_NONBLOCK,
                     0o600,
                 )
             };
@@ -677,7 +812,11 @@ mod native {
         fn fork(&self) -> Result<Self, RunError> {
             let dir = self.dir.try_clone().map_err(|_| RunError::StateIo)?;
             let lock = self._lock.try_clone().map_err(|_| RunError::StateIo)?;
-            Ok(Self { dir, _lock: lock, transaction: self.transaction.clone() })
+            Ok(Self {
+                dir,
+                _lock: lock,
+                transaction: self.transaction.clone(),
+            })
         }
 
         fn write_atomic(&self, name: &str, bytes: &[u8]) -> Result<(), RunError> {
@@ -778,10 +917,16 @@ mod native {
             }
             let metadata_len = usize::try_from(meta.len()).map_err(|_| RunError::DurableShape)?;
             let mut out = Vec::with_capacity(metadata_len.min(max));
-            file.take(u64::try_from(max).map_err(|_| RunError::DurableShape)?.saturating_add(1))
-                .read_to_end(&mut out)
-                .map_err(|_| RunError::DurableIo)?;
-            if out.len() > max { return Err(RunError::DurableShape); }
+            file.take(
+                u64::try_from(max)
+                    .map_err(|_| RunError::DurableShape)?
+                    .saturating_add(1),
+            )
+            .read_to_end(&mut out)
+            .map_err(|_| RunError::DurableIo)?;
+            if out.len() > max {
+                return Err(RunError::DurableShape);
+            }
             Ok(Some(out))
         }
 
@@ -833,7 +978,12 @@ mod native {
             let Some(bytes) = bytes else {
                 // Earlier milestone wrote three independent files. Never guess
                 // which ones survived a crash or silently roll back counters.
-                for name in ["core-attachment", "edge-attachment", "attach-epoch", "permit-position"] {
+                for name in [
+                    "core-attachment",
+                    "edge-attachment",
+                    "attach-epoch",
+                    "permit-position",
+                ] {
                     if self.read_if_present(name, MAX_DURABLE_RECORD)?.is_some() {
                         return Err(RunError::DurableConflict);
                     }
@@ -854,11 +1004,20 @@ mod native {
                 return Err(RunError::DurableShape);
             }
             let _guard = self.transaction.lock().map_err(|_| RunError::DurableIo)?;
-            let next = AttachmentState { key, epoch, position, payload: payload.to_vec() };
+            let next = AttachmentState {
+                key,
+                epoch,
+                position,
+                payload: payload.to_vec(),
+            };
             next.validate()?;
             if let Some(previous) = self.read_attachment_state()? {
                 if previous.key == next.key {
-                    return if previous == next { Ok(()) } else { Err(RunError::DurableConflict) };
+                    return if previous == next {
+                        Ok(())
+                    } else {
+                        Err(RunError::DurableConflict)
+                    };
                 }
                 if next.epoch <= previous.epoch {
                     return Err(RunError::DurableConflict);
@@ -885,7 +1044,6 @@ mod native {
         fn read_permit_position(&self) -> Result<Option<PermitPosition>, RunError> {
             Ok(self.read_attachment_state()?.map(|state| state.position))
         }
-
     }
 
     /// Versioned, length-bounded record. Do not accept partial/trailing data.
@@ -900,7 +1058,8 @@ mod native {
     impl AttachmentState {
         const HEADER: usize = 8 + 16 + 8 + 16 + 8 + 16 + 8 + 4;
         fn validate(&self) -> Result<(), RunError> {
-            if self.key == [0; 16] || self.epoch == 0
+            if self.key == [0; 16]
+                || self.epoch == 0
                 || self.position.assignment_id == [0; 16]
                 || self.position.assignment_epoch == 0
                 || self.position.permit_id == [0; 16]
@@ -928,24 +1087,40 @@ mod native {
             Ok(out)
         }
         fn decode(bytes: &[u8]) -> Result<Self, RunError> {
-            if bytes.len() < Self::HEADER || bytes.len() > MAX_DURABLE_RECORD
-                || &bytes[..8] != b"BNXAT01\0" {
+            if bytes.len() < Self::HEADER
+                || bytes.len() > MAX_DURABLE_RECORD
+                || &bytes[..8] != b"BNXAT01\0"
+            {
                 return Err(RunError::DurableShape);
             }
             let number = |range: std::ops::Range<usize>| -> Result<u64, RunError> {
-                Ok(u64::from_be_bytes(bytes[range].try_into().map_err(|_| RunError::DurableShape)?))
+                Ok(u64::from_be_bytes(
+                    bytes[range]
+                        .try_into()
+                        .map_err(|_| RunError::DurableShape)?,
+                ))
             };
-            let len = u32::from_be_bytes(bytes[80..84].try_into().map_err(|_| RunError::DurableShape)?) as usize;
+            let len = u32::from_be_bytes(
+                bytes[80..84]
+                    .try_into()
+                    .map_err(|_| RunError::DurableShape)?,
+            ) as usize;
             if Self::HEADER.checked_add(len) != Some(bytes.len()) {
                 return Err(RunError::DurableShape);
             }
             let state = Self {
-                key: bytes[8..24].try_into().map_err(|_| RunError::DurableShape)?,
+                key: bytes[8..24]
+                    .try_into()
+                    .map_err(|_| RunError::DurableShape)?,
                 epoch: number(24..32)?,
                 position: PermitPosition {
-                    assignment_id: bytes[32..48].try_into().map_err(|_| RunError::DurableShape)?,
+                    assignment_id: bytes[32..48]
+                        .try_into()
+                        .map_err(|_| RunError::DurableShape)?,
                     assignment_epoch: number(48..56)?,
-                    permit_id: bytes[56..72].try_into().map_err(|_| RunError::DurableShape)?,
+                    permit_id: bytes[56..72]
+                        .try_into()
+                        .map_err(|_| RunError::DurableShape)?,
                     permit_seq: number(72..80)?,
                 },
                 payload: bytes[Self::HEADER..].to_vec(),
@@ -1014,75 +1189,284 @@ mod native {
         // Dialling can take seconds; stale pre-dial time must not extend a
         // signed identity's validity during the actual handshake.
         let handshake_now = observe_time(utc_floor)?;
-        let inner = client.connect(transport, handshake_now).map_err(RunError::Named)?;
-        Ok((inner, class))
-    }
-
-    /// Bind every configured ingress before accepting on either one. The
-    /// listener lifetime is currently limited to this single-session driver;
-    /// the production gate still rejects multiple listeners until the runtime
-    /// can keep all sockets alive while serving concurrent sessions.
-    fn accept_core(
-        plan: &super::super::plan::CorePlan<'_>,
-        acceptor: &NamedCoreAcceptor,
-        utc_floor: &mut u64,
-    ) -> Result<(VerifiedNamedInner, NextTransport), RunError> {
-        let listeners: Vec<TcpListener> = plan.ingress().iter().map(|ingress| {
-            let listener = TcpListener::bind(ingress.bind()).map_err(|_| RunError::Bind)?;
-            listener.set_nonblocking(true).map_err(|_| RunError::Bind)?;
-            Ok(listener)
-        }).collect::<Result<_, RunError>>()?;
-        if listeners.is_empty() { return Err(RunError::MultiListenerUnsupported); }
-        let deadline = Instant::now()
-            .checked_add(ACCEPT_BUDGET)
-            .ok_or(RunError::Deadline)?;
-        let (index, tcp) = accept_bounded(&listeners, deadline)?;
-        let ingress = &plan.ingress()[index];
-        let (class, transport) = match ingress {
-            CoreIngress::Direct { ingress, .. } => (
-                NextTransport::Direct,
-                ingress.accept(tcp, deadline).map_err(RunError::Dial)?,
-            ),
-            CoreIngress::Wss { ingress, tls, .. } => {
-                let acceptor = OpenSslOuterTlsAcceptor::from_pem(
-                    tls.certificate_chain().as_bytes(),
-                    tls.private_key().as_bytes(),
-                )
-                .map_err(RunError::OuterTls)?;
-                (
-                    NextTransport::Wss,
-                    ingress
-                        .clone()
-                        .accept(tcp, &acceptor, deadline)
-                        .map_err(RunError::Dial)?,
-                )
-            }
-        };
-        // The accept deadline may be much longer than an authorization's
-        // remaining validity, so do not authenticate against bind-time UTC.
-        let handshake_now = observe_time(utc_floor)?;
-        let inner = acceptor
-            .accept(transport, handshake_now)
+        let inner = client
+            .connect(transport, handshake_now)
             .map_err(RunError::Named)?;
         Ok((inner, class))
     }
 
-    fn accept_bounded(listeners: &[TcpListener], deadline: Instant) -> Result<(usize, TcpStream), RunError> {
-        if listeners.is_empty() { return Err(RunError::Bind); }
+    /// Bind every configured ingress, then keep those listeners until one peer
+    /// completes named inner TLS or the original accept deadline elapses.
+    ///
+    /// An unauthenticated scanner, a failed outer handshake, or a named-peer
+    /// refusal closes only that socket. The listeners stay open and the global
+    /// deadline is not restarted. Local certificate, key, clock, or listener
+    /// failures are terminal: they are not retried and they never grant an
+    /// identity. The structural gate still admits only one listener; this loop
+    /// does not add concurrent sessions or extra threads.
+    fn accept_core(
+        plan: &super::super::plan::CorePlan<'_>,
+        acceptor: &NamedCoreAcceptor,
+        utc_floor: &mut u64,
+    ) -> Result<(VerifiedNamedInner, NextTransport, Instant), RunError> {
+        let listeners: Vec<TcpListener> = plan
+            .ingress()
+            .iter()
+            .map(|ingress| {
+                let listener = TcpListener::bind(ingress.bind()).map_err(|_| RunError::Bind)?;
+                listener.set_nonblocking(true).map_err(|_| RunError::Bind)?;
+                Ok(listener)
+            })
+            .collect::<Result<_, RunError>>()?;
+        if listeners.is_empty() {
+            return Err(RunError::MultiListenerUnsupported);
+        }
+        // Parsed once. A hostile connection must not force PEM reparsing, and
+        // a bad local chain fails before any peer is accepted. Identical WSS
+        // material shares one context through an index, not a second parse.
+        let (outer, outer_index) = prebuild_outer_acceptors(plan.ingress())?;
+        if outer_index.len() != listeners.len()
+            || outer_index
+                .iter()
+                .any(|slot| slot.is_some_and(|index| index >= outer.len()))
+        {
+            return Err(RunError::HelloProfile);
+        }
+        let deadline = Instant::now()
+            .checked_add(ACCEPT_BUDGET)
+            .ok_or(RunError::Deadline)?;
+        let mut rejected = 0u32;
         loop {
-            if Instant::now() >= deadline { return Err(RunError::AcceptTimeout); }
+            let (index, tcp) = accept_bounded(&listeners, deadline)?;
+            let handshake_deadline = handshake_deadline(deadline)?;
+            // Outer and inner TLS install a fresh socket timeout on each read.
+            // This watchdog keeps the original absolute deadline: one byte does
+            // not buy another `DIAL_BUDGET`, and the thread is joined before
+            // the next attempt. Core HELLO then uses the same deadline, clipped
+            // again by its own absolute read loop.
+            let watch = HandshakeWatch::arm(&tcp, handshake_deadline)?;
+            let ingress = &plan.ingress()[index];
+            let admitted = match ingress {
+                CoreIngress::Direct { ingress, .. } => ingress
+                    .accept(tcp, handshake_deadline)
+                    .map(|transport| (NextTransport::Direct, transport))
+                    .map_err(RunError::Dial),
+                CoreIngress::Wss { ingress, .. } => {
+                    let slot = outer_index
+                        .get(index)
+                        .copied()
+                        .flatten()
+                        .ok_or(RunError::HelloProfile)?;
+                    let tls = outer.get(slot).ok_or(RunError::HelloProfile)?;
+                    ingress
+                        .clone()
+                        .accept(tcp, tls, handshake_deadline)
+                        .map(|transport| (NextTransport::Wss, transport))
+                        .map_err(RunError::Dial)
+                }
+            };
+            let (class, transport) = match admitted {
+                Ok(admitted) => admitted,
+                Err(error) if peer_ingress_rejection(&error) => {
+                    reject_pause(&mut rejected, deadline);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            // The accept deadline may be much longer than an authorization's
+            // remaining validity, so do not authenticate against bind-time UTC.
+            // A rejected peer is not an identity and does not move the floor.
+            let handshake_now = match observe_time(utc_floor) {
+                Ok(now) => now,
+                Err(error) => return Err(error),
+            };
+            match acceptor.accept(transport, handshake_now) {
+                Ok(inner) => {
+                    // HELLO has its own absolute budget. Do not leave this
+                    // attempt's shutdown thread attached to the live socket.
+                    drop(watch);
+                    return Ok((inner, class, handshake_deadline));
+                }
+                Err(error) if peer_named_rejection(error) => {
+                    reject_pause(&mut rejected, deadline);
+                }
+                Err(error) => return Err(RunError::Named(error)),
+            }
+        }
+    }
+
+    /// One outer acceptor per distinct WSS chain, built before the accept loop.
+    /// Direct ingress maps to `None`. Matching certificate and key bytes share
+    /// one parsed context; the acceptor type is not `Clone`.
+    fn prebuild_outer_acceptors(
+        ingress: &[CoreIngress<'_>],
+    ) -> Result<(Vec<OpenSslOuterTlsAcceptor>, Vec<Option<usize>>), RunError> {
+        // Exact chain bytes decide a candidate. The private key is compared
+        // against the still-borrowed config and is not copied into `seen`.
+        let mut seen: Vec<(usize, Vec<u8>)> = Vec::new();
+        let mut acceptors = Vec::new();
+        let mut index = Vec::with_capacity(ingress.len());
+        for (entry_index, entry) in ingress.iter().enumerate() {
+            let Some(tls) = entry.tls() else {
+                index.push(None);
+                continue;
+            };
+            let chain = tls.certificate_chain().as_bytes();
+            let key = tls.private_key().as_bytes();
+            if let Some(found) = seen.iter().position(|(prior, prior_chain)| {
+                let prior_tls = ingress[*prior].tls().expect("wss slot");
+                prior_chain == chain && prior_tls.private_key().as_bytes() == key
+            }) {
+                index.push(Some(found));
+                continue;
+            }
+            let acceptor =
+                OpenSslOuterTlsAcceptor::from_pem(chain, key).map_err(RunError::OuterTls)?;
+            seen.push((entry_index, chain.to_vec()));
+            index.push(Some(acceptors.len()));
+            acceptors.push(acceptor);
+        }
+        Ok((acceptors, index))
+    }
+
+    /// Short absolute budget for this socket, never past the global deadline.
+    pub(crate) fn handshake_deadline(global: Instant) -> Result<Instant, RunError> {
+        let now = Instant::now();
+        if now >= global {
+            return Err(RunError::AcceptTimeout);
+        }
+        let remaining = global.saturating_duration_since(now);
+        if remaining.is_zero() {
+            return Err(RunError::AcceptTimeout);
+        }
+        Ok(now + remaining.min(DIAL_BUDGET))
+    }
+
+    /// Back off only the retry, and only inside the original accept deadline.
+    pub(crate) fn reject_pause(rejected: &mut u32, deadline: Instant) {
+        *rejected = rejected.saturating_add(1);
+        let steps = rejected.saturating_sub(REJECT_BACKOFF_AFTER);
+        let mut pause = REJECT_BACKOFF;
+        for _ in 0..steps.min(4) {
+            pause = pause.saturating_mul(2).min(REJECT_BACKOFF_CAP);
+        }
+        let pause = pause.min(deadline.saturating_duration_since(Instant::now()));
+        if !pause.is_zero() {
+            std::thread::sleep(pause);
+        }
+    }
+
+    /// Peer/scanner failures of the outer accept. Local path, budget, and
+    /// context failures stay terminal so a bad configuration cannot loop.
+    pub(crate) fn peer_ingress_rejection(error: &RunError) -> bool {
+        use boreas_tunnel::next_transport::NextTransportError;
+        match error {
+            RunError::Dial(
+                NextTransportError::Deadline
+                | NextTransportError::Io(_)
+                | NextTransportError::OuterTls(_)
+                | NextTransportError::Upgrade(_),
+            ) => true,
+            _ => false,
+        }
+    }
+
+    /// Named-inner refusals that prove nothing about the peer. Local identity,
+    /// trust-anchor, policy, exporter, and validity failures stop the listener:
+    /// `Validity` is also how the local anchor and policy clock fail, and the
+    /// scope variants stay terminal because a stable local scope mismatch would
+    /// otherwise retry until the accept deadline. No variant grants an identity.
+    pub(crate) fn peer_named_rejection(error: NamedInnerError) -> bool {
+        matches!(
+            error,
+            NamedInnerError::Transport
+                | NamedInnerError::Deadline
+                | NamedInnerError::Handshake
+                | NamedInnerError::Profile
+                | NamedInnerError::PeerKey
+                | NamedInnerError::CoreBinding
+                | NamedInnerError::EdgeBinding
+        )
+    }
+
+    /// Joinable deadline for one accepted socket. Drop always signals and joins,
+    /// so a rejected peer cannot leave a thread behind.
+    struct HandshakeWatch {
+        done: Option<mpsc::Sender<()>>,
+        worker: Option<thread::JoinHandle<()>>,
+    }
+
+    impl HandshakeWatch {
+        fn arm(tcp: &TcpStream, deadline: Instant) -> Result<Self, RunError> {
+            let cancel = tcp.try_clone().map_err(|_| RunError::Bind)?;
+            let budget = deadline
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(1));
+            // One syscall still cannot outlive this attempt. The watchdog is
+            // what keeps a trickle of bytes from refreshing that timeout.
+            tcp.set_read_timeout(Some(budget))
+                .map_err(|_| RunError::Bind)?;
+            tcp.set_write_timeout(Some(budget))
+                .map_err(|_| RunError::Bind)?;
+            let (done, wake) = mpsc::channel();
+            let worker = thread::Builder::new()
+                .name("boreas-v4-handshake".into())
+                .spawn(move || {
+                    let wait = deadline.saturating_duration_since(Instant::now());
+                    if wake.recv_timeout(wait).is_err() {
+                        let _ = cancel.shutdown(Shutdown::Both);
+                    }
+                })
+                .map_err(|_| RunError::Bind)?;
+            Ok(Self {
+                done: Some(done),
+                worker: Some(worker),
+            })
+        }
+    }
+
+    impl Drop for HandshakeWatch {
+        fn drop(&mut self) {
+            if let Some(done) = self.done.take() {
+                let _ = done.send(());
+            }
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+        }
+    }
+
+    fn accept_bounded(
+        listeners: &[TcpListener],
+        deadline: Instant,
+    ) -> Result<(usize, TcpStream), RunError> {
+        if listeners.is_empty() {
+            return Err(RunError::Bind);
+        }
+        loop {
+            if Instant::now() >= deadline {
+                return Err(RunError::AcceptTimeout);
+            }
             for (index, listener) in listeners.iter().enumerate() {
                 match listener.accept() {
                     Ok((tcp, _peer)) => {
-                        if Instant::now() >= deadline { return Err(RunError::AcceptTimeout); }
+                        if Instant::now() >= deadline {
+                            return Err(RunError::AcceptTimeout);
+                        }
                         tcp.set_nonblocking(false).map_err(|_| RunError::Bind)?;
                         return Ok((index, tcp));
                     }
-                    Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                        ) => {}
                     Err(_) => return Err(RunError::Bind),
                 }
             }
-            std::thread::sleep(Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now())));
+            std::thread::sleep(
+                Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now())),
+            );
         }
     }
 
@@ -1139,6 +1523,7 @@ mod native {
         _core: &CoreBody,
         provisioned: &super::super::material::ProvisionedCore,
         now_us: u64,
+        handshake_deadline: Instant,
     ) -> Result<VerifiedHelloExchange, RunError> {
         let net = config.trust.network.octets();
         let own_core = provisioned.own_core();
@@ -1152,8 +1537,7 @@ mod native {
             0,
             local,
         );
-        let bounds = HelloExchangeBounds::from_budget(HELLO_BUDGET, HELLO_PER_OPERATION)
-            .map_err(RunError::Hello)?;
+        let bounds = hello_bounds_within(handshake_deadline)?;
         VerifiedHelloExchange::core_accept(inner, policy, local, bounds, |hello, _peer| {
             let granted = hello.classes() & EDGE_CLASSES;
             if granted == 0 {
@@ -1175,6 +1559,27 @@ mod native {
             .map_err(|_| boreas_tunnel::next_hello_exchange::HelloExchangeError::AckBuild)
         })
         .map_err(RunError::Hello)
+    }
+
+    /// HELLO keeps its own absolute deadline. It cannot outlive the handshake
+    /// budget, and a short read inside the exchange does not start a new one.
+    fn hello_bounds_within(handshake_deadline: Instant) -> Result<HelloExchangeBounds, RunError> {
+        let now = Instant::now();
+        if now >= handshake_deadline {
+            return Err(RunError::Hello(
+                boreas_tunnel::next_hello_exchange::HelloExchangeError::Deadline,
+            ));
+        }
+        let remaining = handshake_deadline
+            .saturating_duration_since(now)
+            .min(HELLO_BUDGET);
+        if remaining < Duration::from_millis(1) {
+            return Err(RunError::Hello(
+                boreas_tunnel::next_hello_exchange::HelloExchangeError::Deadline,
+            ));
+        }
+        let per_operation = HELLO_PER_OPERATION.min(remaining);
+        HelloExchangeBounds::from_budget(remaining, per_operation).map_err(RunError::Hello)
     }
 
     fn core_node_id(core_id: u8) -> Result<u16, RunError> {
@@ -1281,7 +1686,9 @@ mod native {
             drop(transport);
             use boreas_tunnel::next_link_owner::static_recovery::GenerationResources;
             if let Some(network) = self._network.take() {
-                network.shutdown_verified().map_err(|_| RunError::NetworkCleanup)?;
+                network
+                    .shutdown_verified()
+                    .map_err(|_| RunError::NetworkCleanup)?;
             }
             Ok(())
         }
@@ -1310,8 +1717,12 @@ mod native {
     }
 
     impl boreas_tunnel::next_link_owner::static_recovery::GenerationResources for LinuxNetGuard {
-        fn shutdown_verified(mut self) -> Result<(), boreas_tunnel::next_link_owner::RetirementError> {
-            self.shutdown().is_clean().then_some(())
+        fn shutdown_verified(
+            mut self,
+        ) -> Result<(), boreas_tunnel::next_link_owner::RetirementError> {
+            self.shutdown()
+                .is_clean()
+                .then_some(())
                 .ok_or(boreas_tunnel::next_link_owner::RetirementError)
         }
     }
@@ -1370,9 +1781,13 @@ mod native {
             AuthEpoch::from_raw(initial_access.auth_epoch()).ok_or(RunError::AdmissionInput)?;
         let granted = CapabilitySet::from_bits(u32::from(initial_access.capabilities().bits()))
             .map_err(RunError::Admission)?;
-        let trusted_until_us = initial_access.expires().min(exchange.policy().validity().1)
-            .min(exchange.anchor_validity().1).min(provisioned.local_hop_validity().1)
-            .min(core.authorization_validity().1).min(core.hop_validity().1);
+        let trusted_until_us = initial_access
+            .expires()
+            .min(exchange.policy().validity().1)
+            .min(exchange.anchor_validity().1)
+            .min(provisioned.local_hop_validity().1)
+            .min(core.authorization_validity().1)
+            .min(core.hop_validity().1);
         let channel = VerifiedChannel::from_verified_access(
             device_class,
             auth_epoch,
@@ -1421,7 +1836,9 @@ mod native {
         )
         .map_err(RunError::Attach)?;
         let (attached, observed_utc) = drive_edge(&mut session, utc_floor, started)?;
-        let trusted_until_us = trusted_until_us.min(attached.grant.validity().1).min(attached.permit.validity().1);
+        let trusted_until_us = trusted_until_us
+            .min(attached.grant.validity().1)
+            .min(attached.permit.validity().1);
         Ok(AttachedSession::new(
             attached.permit,
             attached.grant,
@@ -1466,7 +1883,9 @@ mod native {
         // A freshly-created ledger cannot prove that an earlier session has
         // stopped using this address; never issue a second active permit.
         if previous_permit.is_some() {
-            return Err(RunError::Ledger(boreas_pki::next_static::Error::AddressFenced));
+            return Err(RunError::Ledger(
+                boreas_pki::next_static::Error::AddressFenced,
+            ));
         }
         // Sample UTC after starting the monotonic origin; this makes the
         // conversion conservative even if trusted_now_us takes time.
@@ -1474,21 +1893,37 @@ mod native {
         let now_us = observe_time(utc_floor)?;
         // The guard represents the verified Edge peer, not the local Core.
         // Never extend any signed authorization/policy validity window.
-        let edge_hop_expiry = exchange.verified_edge_hop().ok_or(RunError::AdmissionInput)?.validity().1;
-        let expires = initial_access.expires().min(exchange.policy().validity().1).min(exchange.anchor_validity().1)
-            .min(edge_hop_expiry).min(core.authorization_validity().1).min(core.hop_validity().1);
+        let edge_hop_expiry = exchange
+            .verified_edge_hop()
+            .ok_or(RunError::AdmissionInput)?
+            .validity()
+            .1;
+        let expires = initial_access
+            .expires()
+            .min(exchange.policy().validity().1)
+            .min(exchange.anchor_validity().1)
+            .min(edge_hop_expiry)
+            .min(core.authorization_validity().1)
+            .min(core.hop_validity().1);
         let remaining_ms = expires.checked_sub(now_us).ok_or(RunError::AttachExpiry)? / 1_000;
-        if remaining_ms == 0 { return Err(RunError::AttachExpiry); }
+        if remaining_ms == 0 {
+            return Err(RunError::AttachExpiry);
+        }
         let peer_class = Class::Device {
             node_id: NonZeroU16::new(initial_access.device_id()).ok_or(RunError::AdmissionInput)?,
-            generation: NonZeroU64::new(initial_access.identity_generation()).ok_or(RunError::AdmissionInput)?,
+            generation: NonZeroU64::new(initial_access.identity_generation())
+                .ok_or(RunError::AdmissionInput)?,
         };
-        let admission = AdmissionGuard::new(VerifiedChannel::from_verified_access(
-            peer_class,
-            AuthEpoch::from_raw(initial_access.auth_epoch()).ok_or(RunError::AdmissionInput)?,
-            CapabilitySet::from_bits(u32::from(initial_access.capabilities().bits())).map_err(RunError::Admission)?,
-            MonoTime::from_millis(remaining_ms),
-        ).map_err(RunError::Admission)?);
+        let admission = AdmissionGuard::new(
+            VerifiedChannel::from_verified_access(
+                peer_class,
+                AuthEpoch::from_raw(initial_access.auth_epoch()).ok_or(RunError::AdmissionInput)?,
+                CapabilitySet::from_bits(u32::from(initial_access.capabilities().bits()))
+                    .map_err(RunError::Admission)?,
+                MonoTime::from_millis(remaining_ms),
+            )
+            .map_err(RunError::Admission)?,
+        );
         let input = CoreAttachInput {
             admission,
             initial_access,
@@ -1512,7 +1947,9 @@ mod native {
         )
         .map_err(RunError::Attach)?;
         let (attached, observed_utc) = drive_core(&mut session, utc_floor, started)?;
-        let trusted_until_us = expires.min(attached.grant.validity().1).min(attached.permit.validity().1);
+        let trusted_until_us = expires
+            .min(attached.grant.validity().1)
+            .min(attached.permit.validity().1);
         Ok(AttachedSession::new(
             attached.permit,
             attached.grant,
@@ -1651,7 +2088,8 @@ mod native {
                 request.verified_permit.attach_epoch(),
                 request.verified_permit.position(),
                 &payload,
-            ).map_err(map_commit)
+            )
+            .map_err(map_commit)
         }
     }
 
@@ -1675,7 +2113,8 @@ mod native {
                 request.verified_permit.attach_epoch(),
                 request.verified_permit.position(),
                 &payload,
-            ).map_err(map_commit)
+            )
+            .map_err(map_commit)
         }
     }
 
@@ -1855,6 +2294,7 @@ mod native {
         RevocationFence(super::super::revocation_fence::FenceError),
         DynamicEdgeUnsupported,
         EnrollmentUnsupported,
+        EnrollmentNotProvisioned,
         MultiListenerUnsupported,
         Material(super::super::material::MaterialError),
         Plan(PlanError),
@@ -1901,6 +2341,7 @@ mod native {
                 Self::RevocationFence(_) => "E_RUNTIME_REVOCATION_RECONCILIATION_UNAVAILABLE",
                 Self::DynamicEdgeUnsupported => "E_RUNTIME_DYNAMIC_UNSUPPORTED",
                 Self::EnrollmentUnsupported => "E_RUNTIME_ENROLLMENT_UNSUPPORTED",
+                Self::EnrollmentNotProvisioned => "E_RUNTIME_ENROLLMENT_NOT_PROVISIONED",
                 Self::MultiListenerUnsupported => "E_RUNTIME_MULTI_LISTENER_UNSUPPORTED",
                 Self::Material(_) => "E_RUNTIME_MATERIAL",
                 Self::Plan(_) => "E_RUNTIME_PLAN",
@@ -1959,16 +2400,23 @@ mod native {
                 Self::Attach(error) => fmt::Display::fmt(error, formatter),
                 Self::Business(error) => write!(formatter, "business session failed: {error:?}"),
                 Self::LinuxNet(error) => fmt::Display::fmt(error, formatter),
-                Self::NetworkCleanup => formatter.write_str("previous network generation could not be fully retired"),
+                Self::NetworkCleanup => {
+                    formatter.write_str("previous network generation could not be fully retired")
+                }
                 Self::Time => formatter.write_str("trusted wall clock is unavailable"),
                 Self::RoleMismatch => formatter.write_str("configuration role and body disagree"),
-                Self::RuntimeNotReady => formatter.write_str("business runtime is not wired; no node was started"),
+                Self::RuntimeNotReady => {
+                    formatter.write_str("business runtime is not wired; no node was started")
+                }
                 Self::DynamicEdgeUnsupported => {
                     formatter.write_str("dynamic Edge address allocation is not implemented")
                 }
                 Self::EnrollmentUnsupported => {
                     formatter.write_str("enrollment is outside this native startup milestone")
                 }
+                Self::EnrollmentNotProvisioned => formatter.write_str(
+                    "online enrollment policy is present but no live issuer or journal is bound",
+                ),
                 Self::MultiListenerUnsupported => {
                     formatter.write_str("exactly one Core listener is supported in this milestone")
                 }

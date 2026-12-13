@@ -419,7 +419,9 @@ impl Material {
                 )
             }
             (Body::Core(core), Role::Core) => {
-                if core.enrollment.enabled {
+                if core.enrollment.is_online() || core.enrollment.enabled {
+                    // Online policy is parsed by schema, but this material slice
+                    // still has no issuer, journal or invite to provision.
                     return Err(MaterialError::EnrollmentUnsupported);
                 }
                 let operational = OperationalGrantBytes::parse(hop, core)?;
@@ -775,6 +777,12 @@ impl ProvisionedEdge {
 
     pub fn policy(&self) -> VerifiedNetworkContext {
         self.policy
+    }
+
+    /// ML-DSA private key PEM already bound to the verified local certificate.
+    /// Callers must not log or persist this value again.
+    pub fn local_private_key_pem(&self) -> &[u8] {
+        &self.local.private_key_pem
     }
 
     pub fn expected_core(&self) -> ExpectedCoreHop {

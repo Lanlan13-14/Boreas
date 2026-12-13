@@ -73,8 +73,57 @@ fn material_present(path: &Path) -> Result<bool, String> {
     }
 }
 
+/// Immutable outer-TLS client context for one material directory.
+///
+/// Built once from optional `outer-ca.pem` plus the platform web PKI. Later
+/// dials clone the `SslConnector` (the underlying `SSL_CTX` is reference
+/// counted) and each clone's `connect` allocates a fresh `Ssl`. Nothing here
+/// stores a live TLS session. An explicit [`Self::reload`] is the only path
+/// that reads the CA again and replaces the context; ordinary dials do not.
+#[cfg(feature = "openssl-inner-tls")]
+#[derive(Clone)]
+pub(crate) struct OuterTlsContext {
+    dir: std::path::PathBuf,
+    connector: std::sync::Arc<boreas_tunnel::OpenSslOuterTlsConnector>,
+}
+
+#[cfg(feature = "openssl-inner-tls")]
+impl OuterTlsContext {
+    /// Read optional CA material and build the context. Absence of
+    /// `outer-ca.pem` keeps platform web-PKI trust; a present but invalid file
+    /// is still rejected. This is the startup constructor, not a dial path.
+    pub(crate) fn load(dir: &Path) -> Result<Self, String> {
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            connector: std::sync::Arc::new(build_outer_connector(dir)?),
+        })
+    }
+
+    /// Explicit config reload: re-read `outer-ca.pem` and replace the context.
+    /// A failed reload leaves the previous context untouched.
+    pub(crate) fn reload(&mut self) -> Result<(), String> {
+        let next = std::sync::Arc::new(build_outer_connector(&self.dir)?);
+        self.connector = next;
+        Ok(())
+    }
+
+    /// Clone the immutable connector for one dial. Does not touch the
+    /// filesystem and does not reuse an `Ssl` session.
+    pub(crate) fn connector(&self) -> boreas_tunnel::OpenSslOuterTlsConnector {
+        (*self.connector).clone()
+    }
+}
+
 #[cfg(feature = "openssl-inner-tls")]
 pub(crate) fn outer_connector(dir: &Path) -> Result<boreas_tunnel::OpenSslOuterTlsConnector, String> {
+    build_outer_connector(dir)
+}
+
+/// One-shot CA read used by startup, by explicit reload, and by the one-shot
+/// `node connect` / `link_client` path. The long-lived v3 factory does not call
+/// this on every dial; it clones [`OuterTlsContext`].
+#[cfg(feature = "openssl-inner-tls")]
+fn build_outer_connector(dir: &Path) -> Result<boreas_tunnel::OpenSslOuterTlsConnector, String> {
     use boreas_tunnel::OpenSslOuterTlsConnector;
     let ca = dir.join("outer-ca.pem");
     if material_present(&ca)? {
@@ -681,6 +730,39 @@ mod tests {
             std::os::unix::fs::symlink("missing-ca.pem", dir.join("outer-ca.pem")).unwrap();
             assert!(outer_connector(&dir).is_err());
         }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "openssl-inner-tls")]
+    #[test]
+    fn outer_context_is_loaded_once_and_reload_rereads_ca() {
+        use super::OuterTlsContext;
+        use std::{fs, sync::atomic::{AtomicU64, Ordering}};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "boreas-outer-reuse-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&dir).unwrap();
+        // Absent CA is the web-PKI configuration and must still build.
+        let ctx = OuterTlsContext::load(&dir).expect("web pki context");
+        let first = ctx.connector();
+        let second = ctx.connector();
+        // Every dial clone keeps PEER verification. Building these connectors
+        // does not read outer-ca.pem again.
+        assert!(first.peer_verification());
+        assert!(second.peer_verification());
+        assert!(ctx.connector().peer_verification());
+        fs::write(dir.join("outer-ca.pem"), b"not a PEM root").unwrap();
+        // A dial clone does not observe the new file. Only reload does, and a
+        // rejected reload keeps the previous verified context.
+        let mut reloaded = ctx.clone();
+        assert!(reloaded.reload().is_err());
+        assert!(reloaded.connector().peer_verification());
+        fs::remove_file(dir.join("outer-ca.pem")).unwrap();
+        reloaded.reload().expect("explicit reload re-reads absence");
+        assert!(reloaded.connector().peer_verification());
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -6,10 +6,14 @@ use std::{cell::RefCell, rc::Rc};
 #[derive(Clone, Default)]
 struct TestCheckpoint(Rc<RefCell<Option<Head>>>);
 impl Checkpoint for TestCheckpoint {
+    fn owner_fencing_token(&mut self) -> Result<u64, StoreError> { Ok(1) }
     fn current(&mut self) -> Result<Option<Head>, StoreError> { Ok(*self.0.borrow()) }
     fn compare_advance(&mut self, old: Option<Head>, new: Head) -> Result<(), StoreError> {
+        self.compare_advance_fenced(1, old, new)
+    }
+    fn compare_advance_fenced(&mut self, token: u64, old: Option<Head>, new: Head) -> Result<(), StoreError> {
         let mut head = self.0.borrow_mut();
-        if *head != old { return Err(StoreError); }
+        if token != 1 || *head != old { return Err(StoreError); }
         *head = Some(new);
         Ok(())
     }

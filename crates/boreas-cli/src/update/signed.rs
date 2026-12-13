@@ -2,7 +2,7 @@
 //! explicit, digest-approved online handoff to the installed offline helper.
 
 mod online;
-pub(super) use online::apply_online;
+pub(super) use online::{apply_online, apply_selected};
 
 use std::fs::{self, OpenOptions};
 use std::io::Read;

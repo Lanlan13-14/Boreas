@@ -128,6 +128,32 @@ pub fn check_ack_signatures(
         raw: raw.to_vec(),
     })
 }
+/// Bind the statically verified ACK to an independently resolved *current*
+/// authorization epoch. Callers must obtain `expected_epoch` from a latest,
+/// rollback-resistant authority under their admission gate; passing an event,
+/// peer, or ACK supplied value defeats this check. Membership and Core grant
+/// binding remain mandatory through `check_ack_signatures`.
+pub fn check_ack_current(
+    raw: &[u8],
+    expected_digest: [u8; 32],
+    expected_core: u8,
+    expected_generation: u64,
+    expected_epoch: u64,
+    now: u64,
+    grant: &VerifiedIssuerAuthorization,
+    membership: &crate::node_directory::VerifiedMembership,
+    policy: &VerifiedNetworkContext,
+) -> Result<CheckedAckSignatures, Error> {
+    if expected_epoch == 0 || expected_generation == 0 { return Err(Error::WrongIdentity); }
+    let checked = check_ack_signatures(raw, expected_digest, expected_core, now, grant, membership, policy)?;
+    let member = membership.body().members.iter().find(|m| m.core == expected_core).ok_or(Error::WrongIdentity)?;
+    if checked.statement().issuer_authorization_epoch != expected_epoch
+        || member.identity_generation != expected_generation
+        || !matches!(checked.statement().subject, boreas_proto::next_revocation::Subject::Core { core_id, core_generation }
+            if core_id == expected_core && core_generation == expected_generation)
+    { return Err(Error::WrongIdentity); }
+    Ok(checked)
+}
 /// Canonical digest of the exact already-validated TBS, not the whole envelope.
 pub fn event_tbs_digest(tbs: &[u8]) -> Result<[u8; 32], Error> {
     let s = Statement::decode(tbs).map_err(|_| Error::Encoding)?;

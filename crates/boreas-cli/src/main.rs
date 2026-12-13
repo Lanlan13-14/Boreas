@@ -53,13 +53,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use config::{Config, NodeRole, RuntimeCapabilities};
-use i18n::{Lang, Msg, lang_from_env, parse_lang, text};
+use i18n::{lang_from_env, parse_lang, text, Lang, Msg};
 use render::{
-    BOX_WIDTH, DaemonState, StatusSnapshot, fits_boxed, render_status, render_status_narrow,
+    fits_boxed, render_status, render_status_narrow, DaemonState, StatusSnapshot, BOX_WIDTH,
 };
 use tui::{
-    ConfigWizardStep, ConsoleEffect, ConsoleState, ConsoleView, DETAIL_ROWS, DangerAction,
-    MenuModel, confirm_dangerous, render_menu, sanitize_line,
+    confirm_dangerous, render_menu, sanitize_line, ConfigWizardStep, ConsoleEffect, ConsoleState,
+    ConsoleView, DangerAction, MenuModel, DETAIL_ROWS,
 };
 
 const IMPLEMENTATION_SCOPE: &str = "Phase 0 policy/config/console-rendering foundation only";
@@ -203,7 +203,11 @@ fn terminal_columns() -> Option<usize> {
 /// Measured columns, but only when stdout really is a terminal: a redirected
 /// stream has no size and must stay on the JSON path.
 fn measured_columns(stdout_tty: bool) -> Option<usize> {
-    if stdout_tty { terminal_columns() } else { None }
+    if stdout_tty {
+        terminal_columns()
+    } else {
+        None
+    }
 }
 
 /// True when argv[0]'s file name is `boreas-easy` (the console symlink of
@@ -803,6 +807,7 @@ struct ConsoleOutcome {
     node: Option<String>,
     mode: Option<render::SecurityMode>,
     endpoints: Option<(String, Option<String>)>,
+    update_report: Option<update::CheckReport>,
 }
 
 impl ConsoleOutcome {
@@ -813,6 +818,7 @@ impl ConsoleOutcome {
             node: None,
             mode: None,
             endpoints: None,
+            update_report: None,
         }
     }
 
@@ -823,6 +829,7 @@ impl ConsoleOutcome {
             node: None,
             mode: None,
             endpoints: None,
+            update_report: None,
         }
     }
 }
@@ -845,6 +852,7 @@ impl ConsoleIo {
                     mode: live.then_some(snapshot.security_mode),
                     node: Some(snapshot.node_name),
                     endpoints: None,
+                    update_report: None,
                 }
             }
             ConsoleEffect::Telemetry => self.telemetry(lang),
@@ -856,7 +864,51 @@ impl ConsoleIo {
             ConsoleEffect::ServiceStop => self.service("stop"),
             ConsoleEffect::CheckConfig => self.config_check(),
             ConsoleEffect::CheckUpdate(channel) => {
-                ConsoleOutcome::rows(update::check(channel, lang).1)
+                let report = update::inspect(channel, lang);
+                ConsoleOutcome {
+                    rows: report.rows.clone(),
+                    live: None,
+                    node: None,
+                    mode: None,
+                    endpoints: None,
+                    update_report: Some(report),
+                }
+            }
+            ConsoleEffect::ApplyUpdate(selection) => {
+                let args = [
+                    "apply".to_string(),
+                    "--apply".to_string(),
+                    "--channel".to_string(),
+                    selection.channel.key().to_string(),
+                    "--tag".to_string(),
+                    selection.tag,
+                    "--confirm-manifest-sha256".to_string(),
+                    selection.digest,
+                ];
+                let (code, out, err) = update::apply(&args, lang);
+                let mut rows = Vec::new();
+                rows.extend(
+                    out.lines()
+                        .filter(|line| !line.is_empty())
+                        .map(str::to_string),
+                );
+                rows.extend(
+                    err.lines()
+                        .filter(|line| !line.is_empty())
+                        .map(str::to_string),
+                );
+                if rows.is_empty() {
+                    rows.push(format!(
+                        "{} {code}",
+                        update::localized(
+                            lang,
+                            "Verified helper returned no message; exit",
+                            "已验证安装程序没有消息；退出码",
+                            "已驗證安裝程式沒有訊息；結束碼"
+                        )
+                    ));
+                }
+                ConsoleOutcome::rows(rows)
             }
             ConsoleEffect::ConfigWizard => self.config_wizard_start(lang),
             ConsoleEffect::ConfigWizardInput(values) => self.config_wizard_preview(values, lang),
@@ -910,6 +962,7 @@ impl ConsoleIo {
                 live: Some(false),
                 mode: None,
                 node: Some(String::new()),
+                update_report: None,
                 endpoints: None,
             };
         }
@@ -967,6 +1020,7 @@ impl ConsoleIo {
             live: Some(live),
             mode: live.then_some(snapshot.security_mode),
             node: Some(snapshot.node_name),
+            update_report: None,
             endpoints: None,
         }
     }
@@ -996,6 +1050,7 @@ impl ConsoleIo {
                 ));
                 ConsoleOutcome {
                     rows,
+                    update_report: None,
                     endpoints: Some((parsed.uplinks.primary, parsed.uplinks.backup)),
                     live: None,
                     node: None,
@@ -1344,7 +1399,16 @@ where
         let is_wizard_save = matches!(step, ConsoleEffect::ConfigWizardSave(_));
         let outcome = perform(step, state.lang);
         if is_update {
-            state.notice_rows = outcome.rows;
+            if let Some(report) = outcome.update_report {
+                state.note_update_check(report);
+            } else {
+                state.update_offer = None;
+                state.notice_rows = outcome.rows;
+            }
+            continue;
+        }
+        if matches!(step, ConsoleEffect::ApplyUpdate(_)) {
+            state.note_update_result(outcome.rows);
             continue;
         }
         if is_wizard_start {
@@ -1652,15 +1716,15 @@ fn doctor_json() -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        ConfigWizardStep, ConsoleEffect, ConsoleIo, ConsoleOutcome, ConsoleState, drive_console,
-        run_console, run_console_with,
+        dispatch, dispatch_with_columns, extract_lang_flag, is_easy_entrypoint, run,
+        run_with_columns, Lang,
     };
     use super::{
-        Lang, dispatch, dispatch_with_columns, extract_lang_flag, is_easy_entrypoint, run,
-        run_with_columns,
+        drive_console, run_console, run_console_with, ConfigWizardStep, ConsoleEffect, ConsoleIo,
+        ConsoleOutcome, ConsoleState,
     };
     use crate::config::RuntimeCapabilities;
-    use crate::render::{self, BOX_WIDTH, display_width};
+    use crate::render::{self, display_width, BOX_WIDTH};
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|s| (*s).into()).collect()
@@ -2399,6 +2463,7 @@ uplinks = ["wss://hub-us-c.example.net"]
                     live: Some(true),
                     node: Some("new".into()),
                     mode: Some(render::SecurityMode::HopOnly),
+                    update_report: None,
                     endpoints: None,
                 }
             } else {
@@ -2407,6 +2472,7 @@ uplinks = ["wss://hub-us-c.example.net"]
                     live: Some(false),
                     node: Some(String::new()),
                     mode: None,
+                    update_report: None,
                     endpoints: None,
                 }
             }
@@ -2780,6 +2846,7 @@ uplinks = ["wss://hub-us-c.example.net"]
                     live: None,
                     node: None,
                     mode: None,
+                    update_report: None,
                     endpoints: Some(("old.example.net:443".into(), None)),
                 },
                 ConsoleEffect::ConfigWizardInput(_) => {
@@ -2801,12 +2868,10 @@ uplinks = ["wss://hub-us-c.example.net"]
                 .count(),
             1
         );
-        assert!(
-            effects
-                .borrow()
-                .iter()
-                .any(|effect| matches!(effect, ConsoleEffect::ConfigWizardInput(_)))
-        );
+        assert!(effects
+            .borrow()
+            .iter()
+            .any(|effect| matches!(effect, ConsoleEffect::ConfigWizardInput(_))));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
         let _ = std::fs::remove_file(&path);
     }
@@ -2917,7 +2982,7 @@ uplinks = ["wss://hub-us-c.example.net"]
             ConsoleOutcome::rows(vec![format!("fixture-{}", channel.key())])
         })
         .unwrap();
-        assert_eq!(effects, [Channel::Stable, Channel::Pre]);
+        assert_eq!(effects, [Channel::Stable, Channel::Stable, Channel::Pre]);
         let out = String::from_utf8(out).unwrap();
         assert!(out.contains("Local build:"));
         assert!(out.contains("Auto-update blocked:"));
@@ -2937,11 +3002,9 @@ uplinks = ["wss://hub-us-c.example.net"]
             panic!("no effect expected")
         })
         .expect("bounded exit");
-        assert!(
-            String::from_utf8(output)
-                .unwrap()
-                .contains("Unknown command")
-        );
+        assert!(String::from_utf8(output)
+            .unwrap()
+            .contains("Unknown command"));
     }
 
     #[test]

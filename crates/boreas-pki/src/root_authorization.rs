@@ -256,7 +256,7 @@ impl VerifiedIssuerAuthorization {
     pub(crate) fn root_fingerprint(&self) -> [u8; 32] {
         self.root_fingerprint
     }
-    pub(crate) fn authority(&self) -> Authority {
+    pub fn authority(&self) -> Authority {
         self.record.authority
     }
     /// Copy the key and scope record, without the grant window or network binding.

@@ -491,10 +491,61 @@ pub struct Routing {
     pub advertise: Vec<Cidr>,
 }
 
-/// Enrollment switch. The grant itself lives in `Core`.
+/// How a Core treats the `[enrollment]` section.
+///
+/// `Disabled` is the only mode that starts the existing attach path. `Online`
+/// names a journal, CSR policy and one-shot identity lifetime, but does not by
+/// itself prove the journal exists, that an invite was provisioned, or that a
+/// listener is running.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum EnrollmentMode {
+    #[default]
+    Disabled,
+    Online,
+}
+
+/// Enrollment policy carried by a Core document.
+///
+/// `enabled` stays the schema switch that must match `node.enrollment-grant`.
+/// Online mode adds the journal path, the existing experimental CSR PoP OID,
+/// and the one-shot identity lifetime. None of those fields open a socket or
+/// sign an identity; [`crate::config::v4::enrollment`] admits requests only
+/// when a caller supplies a live store and a verified issuer.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Enrollment {
     pub enabled: bool,
+    pub mode: EnrollmentMode,
+    /// Relative journal file name. Present only for [`EnrollmentMode::Online`].
+    pub state: Option<String>,
+    /// Dotted CSR PoP OID. Present only for online mode, and only the existing
+    /// experimental OID is later accepted by the service.
+    pub csr_pop_oid: Option<String>,
+    /// One-shot signed-identity lifetime in seconds. Present only for online mode.
+    pub identity_ttl_seconds: Option<u64>,
+}
+
+impl Default for Enrollment {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: EnrollmentMode::Disabled,
+            state: None,
+            csr_pop_oid: None,
+            identity_ttl_seconds: None,
+        }
+    }
+}
+
+impl Enrollment {
+    /// Online policy is internally consistent: enabled, online mode, and every
+    /// online field present. This does not authorize issuance.
+    pub fn is_online(&self) -> bool {
+        self.enabled
+            && self.mode == EnrollmentMode::Online
+            && self.state.is_some()
+            && self.csr_pop_oid.is_some()
+            && self.identity_ttl_seconds.is_some()
+    }
 }
 
 /// Resource limits. Window and frame sizes are owned by the session contract and

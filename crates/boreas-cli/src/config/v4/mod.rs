@@ -4,6 +4,8 @@ mod sign;
 
 mod canonical;
 mod cli;
+#[cfg(feature = "openssl-inner-tls")]
+pub mod enrollment;
 #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
 mod linux_net;
 mod load;
@@ -14,7 +16,9 @@ mod migration;
 mod model;
 mod plan;
 #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
-mod revocation_fence;
+pub(crate) mod revocation_fence;
+#[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
+pub mod revocation_provider;
 pub(crate) mod run;
 mod schema;
 mod source;

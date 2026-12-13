@@ -7,6 +7,11 @@ license = "GPL-3.0-only"
 [lib]
 path = "src/lib.rs"
 
+[[bin]]
+name = "address-fence"
+path = "src/bin/address_fence.rs"
+required-features = ["openssl-backend"]
+
 [features]
 default = []
 # Real ML-DSA/Ed25519 verification and IdentityAuthority signing. Requires OpenSSL 3.5+

@@ -1,7 +1,8 @@
 //! Core reconciliation over the authenticated Next REVOKE stream.
 //!
-//! This is a candidate wire profile, not a registered protocol. Both ends must
-//! run this implementation. Only current-authorized events may be imported;
+//! This is a candidate wire profile, not a registered production protocol.
+//! Both ends of a test or candidate deployment must run this implementation.
+//! Only current-authorized events may be imported;
 //! there is deliberately no historical-key or peer-asserted trust fallback.
 //!
 //! The caller MUST hold the same admission/fence/membership serialization gate
@@ -76,12 +77,19 @@ fn cap(kind: u8) -> Option<usize> {
 /// the admission gate is held. `verify_current` still verifies the envelope.
 pub trait CurrentRevoker {
     fn current(&self, namespace: Namespace, utc: u64) -> io::Result<(VerifiedRevokerKeys, u64, u64)>;
+    /// Return this Core's currently root-authorized namespace. It supplies the
+    /// ACK issuer-authorization epoch; a caller must not infer that epoch from
+    /// the ACK itself or from a long-lived operational key generation.
+    fn current_namespace(&self, core: u8, utc: u64) -> io::Result<Namespace>;
 }
 
 impl<C: boreas_pki::next_address_store::Checkpoint> CurrentRevoker
     for boreas_pki::next_current_authority::AuthorityView<C> {
     fn current(&self, namespace: Namespace, utc: u64) -> io::Result<(VerifiedRevokerKeys, u64, u64)> {
         self.revoker(namespace, utc)
+    }
+    fn current_namespace(&self, core: u8, utc: u64) -> io::Result<Namespace> {
+        self.current_revoker_namespace(core, utc)
     }
 }
 

@@ -83,7 +83,7 @@ impl BootstrapSync {
                         }
                         let endpoint=WsEndpoint::parse(&locator.url)?;
                         let addresses=SystemWsEndpointResolver.resolve(endpoint.url().host(),endpoint.url().port(),deadline)?;
-                        if let Some(address)=addresses.into_iter().next(){selected=Some(Endpoint::cdn_wss(ClientTarget{address,ws_host:endpoint.ws_host(),tls_server_name:endpoint.tls_name().into(),path:endpoint.url().request_target()})?);break;}
+                        if let Some(address)=addresses.first().copied(){selected=Some(Endpoint::cdn_wss(ClientTarget{address,ws_host:endpoint.ws_host(),tls_server_name:endpoint.tls_name().into(),path:endpoint.url().request_target()})?.with_addresses(addresses)?);break;}
                     }
                     if !epoch.is_current()||Instant::now()>=deadline{return Err(TunnelError::Timeout);}
                     let endpoint=selected.ok_or(TunnelError::Poisoned)?;

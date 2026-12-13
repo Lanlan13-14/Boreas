@@ -116,6 +116,12 @@ macro_rules! epoch {
             pub fn from_raw(raw: u64) -> Option<Self> {
                 NonZeroU64::new(raw).map(Self)
             }
+
+            /// The non-zero raw value. This does not invent an epoch.
+            #[must_use]
+            pub const fn raw(self) -> u64 {
+                self.0.get()
+            }
         }
     };
 }

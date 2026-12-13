@@ -68,6 +68,14 @@ fn signed_ack_requires_both_keys_membership_scope_and_freshness() {
     let signed = Envelope { tbs, ed25519: sign(&core_ed, &input), mldsa65: sign(&core_pq, &input) };
     let raw = signed.encode().unwrap();
     assert!(!check_ack_signatures(&raw, [9; 32], 1, 150, &grant, &membership, &policy).unwrap().is_failed());
+    assert!(check_ack_current(&raw, [9; 32], 1, 7, 1, 150, &grant, &membership, &policy).is_ok());
+    // Current epoch and signed Core identity generation are independent inputs;
+    // a correctly signed ACK bound to either stale value must not pass.
+    assert!(check_ack_current(&raw, [9; 32], 1, 7, 2, 150, &grant, &membership, &policy).is_err());
+    assert!(check_ack_current(&raw, [9; 32], 1, 8, 1, 150, &grant, &membership, &policy).is_err());
+    assert!(check_ack_current(&raw, [8; 32], 1, 7, 1, 150, &grant, &membership, &policy).is_err());
+    assert!(check_ack_current(&raw, [9; 32], 2, 7, 1, 150, &grant, &membership, &policy).is_err());
+    assert!(check_ack_current(&raw, [9; 32], 1, 0, 1, 150, &grant, &membership, &policy).is_err());
     assert!(check_ack_signatures(&raw, [8; 32], 1, 150, &grant, &membership, &policy).is_err());
     assert!(check_ack_signatures(&raw, [9; 32], 2, 150, &grant, &membership, &policy).is_err());
     assert!(check_ack_signatures(&raw, [9; 32], 1, 700, &grant, &membership, &policy).is_err());

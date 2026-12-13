@@ -11,11 +11,8 @@ use std::{error::Error, fmt, io};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Action {
     Startup,
-    #[cfg(test)]
     Attach,
-    #[cfg(test)]
     Business,
-    #[cfg(test)]
     Address,
 }
 
@@ -73,7 +70,6 @@ impl RevocationFence {
     pub fn unavailable() -> Self {
         Self { provider: None }
     }
-    #[cfg(test)]
     pub fn with_provider(provider: Box<dyn LiveRevocationProvider>) -> Self {
         Self {
             provider: Some(provider),

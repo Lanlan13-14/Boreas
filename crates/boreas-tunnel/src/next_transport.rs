@@ -450,6 +450,44 @@ impl fmt::Debug for TransportSession {
 /// v4 owner share socket policy with its other listeners.
 pub trait TransportDialer: Send + Sync {
     fn dial(&self, address: SocketAddr, deadline: Instant) -> io::Result<TcpStream>;
+
+    /// Choose one connected TCP socket from `addresses`.
+    ///
+    /// The default keeps every injected or custom dialer on its own `dial`
+    /// implementation, raced with the existing blocking batch helper. A custom
+    /// `dial` cannot be cancelled, so that helper still waits out the current
+    /// batch. [`SystemDialer`] overrides this with the bounded nonblocking
+    /// race. Either path returns a TCP socket only: URL, Host, TLS name and
+    /// the TLS handshake stay with the caller and are not raced here.
+    fn connect_candidates(
+        &self,
+        addresses: &[SocketAddr],
+        deadline: Instant,
+    ) -> io::Result<TcpStream> {
+        crate::endpoint_latency::connect_lowest_latency_with(
+            addresses,
+            deadline,
+            |address, until| self.dial(address, until),
+        )
+    }
+}
+
+/// Select the best successful TCP handshake from bounded resolved addresses.
+/// URL/TLS/Host identity remains owned by the original endpoint; failure sockets
+/// are closed and the winning connected socket is reused for the handshake.
+/// This stops at TCP. The caller performs TLS, if any, on the returned socket.
+pub fn dial_lowest_latency(
+    dialer: &dyn TransportDialer,
+    addresses: &[SocketAddr],
+    deadline: Instant,
+) -> Result<TcpStream, NextTransportError> {
+    dialer.connect_candidates(addresses, deadline).map_err(|error| {
+        if error.kind() == io::ErrorKind::TimedOut {
+            NextTransportError::Deadline
+        } else {
+            NextTransportError::Dial(error.kind())
+        }
+    })
 }
 
 /// `TcpStream::connect_timeout` under the caller's remaining budget.
@@ -462,6 +500,21 @@ impl TransportDialer for SystemDialer {
             .filter(|left| !left.is_zero())
             .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "dial deadline"))?;
         let tcp = TcpStream::connect_timeout(&address, budget)?;
+        tcp.set_nodelay(true)?;
+        Ok(tcp)
+    }
+
+    /// Production multi-address dial. Uses the existing nonblocking race
+    /// (16-address cap, batches of 4, 12 global probes, absolute deadline)
+    /// instead of a blocking closure per candidate. The winner is a plain TCP
+    /// socket with `TCP_NODELAY`; read/write budgets are still installed by
+    /// the caller before any TLS handshake.
+    fn connect_candidates(
+        &self,
+        addresses: &[SocketAddr],
+        deadline: Instant,
+    ) -> io::Result<TcpStream> {
+        let tcp = crate::endpoint_latency::connect_lowest_latency(addresses, deadline)?;
         tcp.set_nodelay(true)?;
         Ok(tcp)
     }
@@ -546,20 +599,7 @@ pub fn dial_wss(
                 .map_err(|error| NextTransportError::Resolve(error.kind()))?,
         };
         remaining(deadline)?;
-        let mut last = io::ErrorKind::NotFound;
-        let mut connected = None;
-        for address in addresses.into_iter().take(MAX_DIAL_ADDRESSES) {
-            remaining(deadline)?;
-            match dialer.dial(address, deadline) {
-                Ok(tcp) => {
-                    connected = Some(tcp);
-                    break;
-                }
-                Err(error) => last = error.kind(),
-            }
-            remaining(deadline)?;
-        }
-        let tcp = connected.ok_or(NextTransportError::Dial(last))?;
+        let tcp = dial_lowest_latency(dialer, &addresses, deadline)?;
         remaining(deadline)?;
         arm_socket_budget(&tcp, deadline)?;
         let stream = outer

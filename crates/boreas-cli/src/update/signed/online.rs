@@ -36,6 +36,7 @@ impl Rejected {
         match self {
             Self::Metadata(error) => error.message(lang),
             Self::Approval => "Manifest SHA-256 does not match operator approval; no artifact requested".into(),
+            Self::Selection => "Signed manifest channel or tag does not match the selected update; no artifact requested".into(),
             Self::ArtifactRequest(issue) => format!("Artifact: {}", issue.message(lang)),
             Self::ArtifactIdentity => "Artifact does not match the signed length and SHA-256".into(),
             Self::ArtifactElf => "Artifact is not a native static ELF".into(),
@@ -50,11 +51,24 @@ struct Bundle {
     artifact: Vec<u8>,
 }
 
+fn selected_asset_matches(candidate: &VerifiedCandidate, channel: super::super::Channel, tag: &str) -> bool {
+    let Ok(asset) = candidate.asset() else { return false };
+    let Some(version) = super::super::Version::tag(tag) else { return false };
+    if !channel.matches(&version) { return false }
+    let marker = format!("-{tag}");
+    let tagged = asset.name().contains(&marker);
+    match channel {
+        super::super::Channel::Stable => !tagged && !asset.name().contains("-v"),
+        super::super::Channel::Pre => tagged,
+    }
+}
+
 fn download(
     feed: &Feed,
     trust: Trust,
     (arch, machine): (&str, Machine),
     approved: &str,
+    selected: Option<(super::super::Channel, &str)>,
     deadline: Instant,
     mut get: impl FnMut(&str, usize, &'static str, Instant) -> Result<Vec<u8>, Issue>,
     mut now: impl FnMut() -> Result<u64, Error>,
@@ -63,6 +77,12 @@ fn download(
         .map_err(Rejected::Metadata)?;
     if manifest_digest(&candidate) != approved {
         return Err(Rejected::Approval);
+    }
+    if let Some((channel, tag)) = selected && !selected_asset_matches(&candidate, channel, tag) {
+        // The digest pin is necessary but not sufficient for an operator who
+        // chose one channel. A signed asset for the other channel, or another
+        // tag, must not reach the artifact request.
+        return Err(Rejected::Selection);
     }
     let asset = candidate.asset().map_err(|_| Rejected::ArtifactIdentity)?;
     let max = usize::try_from(asset.size()).map_err(|_| Rejected::ArtifactIdentity)?;
@@ -148,7 +168,26 @@ fn account(name: &std::ffi::CStr) -> Option<(NonZeroU32, NonZeroU32)> {
     Some((NonZeroU32::new(entry.pw_uid)?, NonZeroU32::new(entry.pw_gid)?))
 }
 
+pub(in crate::update) fn apply_selected(
+    base: &str,
+    approved: &str,
+    channel: super::super::Channel,
+    tag: &str,
+    lang: Lang,
+) -> (u8, String, String) {
+    apply_verified(base, approved, Some((channel, tag)), lang)
+}
+
 pub(in crate::update) fn apply_online(base: &str, approved: &str, lang: Lang) -> (u8, String, String) {
+    apply_verified(base, approved, None, lang)
+}
+
+fn apply_verified(
+    base: &str,
+    approved: &str,
+    selected: Option<(super::super::Channel, &str)>,
+    lang: Lang,
+) -> (u8, String, String) {
     let feed = match Feed::new(base) {
         Ok(feed) => feed,
         Err(error) => return (2, String::new(), error.message(lang)),
@@ -177,7 +216,7 @@ pub(in crate::update) fn apply_online(base: &str, approved: &str, lang: Lang) ->
         return offline::failed("Temporary update spool ancestry is not trusted");
     }
     let deadline = Instant::now() + BUDGET;
-    let bundle = match download(&feed, trust, target, approved, deadline, |url, cap, accept, until| {
+    let bundle = match download(&feed, trust, target, approved, selected, deadline, |url, cap, accept, until| {
         fetch_unprivileged(url, cap, accept, until, uid, gid)
     }, unix_now) {
         Ok(bundle) => bundle,

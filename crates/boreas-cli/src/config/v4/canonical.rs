@@ -57,8 +57,8 @@ use std::fmt::Display;
 use toml::Value;
 
 use super::model::{
-    Addressing, Body, Cidr, Config, Core, Edge, Listener, Routing, StaticAssignment, Transport,
-    Trust,
+    Addressing, Body, Cidr, Config, Core, Edge, EnrollmentMode, Listener, Routing,
+    StaticAssignment, Transport, Trust,
 };
 
 /// Fixed first line required by §9.3 of the contract.
@@ -283,6 +283,12 @@ fn emit_core(config: &Config, core: &Core, sink: &mut impl Sink) {
 
     section(sink, "[enrollment]");
     write_scalar(sink, "enabled", core.enrollment.enabled);
+    if core.enrollment.mode == EnrollmentMode::Online {
+        write_scalar(sink, "mode", "online");
+        write_scalar(sink, "state", core.enrollment.state.as_deref().unwrap_or_default());
+        write_scalar(sink, "csr-pop-oid", core.enrollment.csr_pop_oid.as_deref().unwrap_or_default());
+        write_scalar(sink, "identity-ttl-seconds", core.enrollment.identity_ttl_seconds.unwrap_or_default());
+    }
 
     section(sink, "[limits]");
     write_scalar(sink, "sessions", core.limits.sessions);

@@ -27,8 +27,8 @@ use toml::{Table, Value};
 use super::model::{
     Addressing, BUFFER_BYTES_MAX, BUFFER_BYTES_MIN, BindAddr, Body, Cidr, Config, Core,
     DEFAULT_BUFFER_BYTES, DEFAULT_INSTANCE, DEFAULT_SESSIONS, DEFAULT_STREAMS_PER_SESSION,
-    DEVICE_ID_MAX, DeviceId, Edge, Endpoint, EndpointKind, Enrollment, GRANT_MAX, Grant,
-    INSTANCE_MAX, Limits, Listener, NetworkId, POLICY_MAX, POOL_MAX, PRIVATE_CREDENTIAL_MAX,
+    DEVICE_ID_MAX, DeviceId, Edge, Endpoint, EndpointKind, Enrollment, EnrollmentMode, GRANT_MAX,
+    Grant, INSTANCE_MAX, Limits, Listener, NetworkId, POLICY_MAX, POOL_MAX, PRIVATE_CREDENTIAL_MAX,
     PublicBlob, ROOT_PIN_MAX, ROUTE_PREFIX_MAX, Role, Routing, SESSIONS_MAX, STATIC_MAX,
     STREAMS_PER_SESSION_MAX, Secret, StaticAssignment, TLS_CERTIFICATE_CHAIN_MAX,
     TLS_PRIVATE_KEY_MAX, TlsMaterial, Transport, Trust,
@@ -370,7 +370,13 @@ const LISTENER_KEYS: &[&str] = &[
 ];
 const ADDRESSING_KEYS: &[&str] = &["dynamic", "pool", "static"];
 const ROUTING_KEYS: &[&str] = &["accept-overlay", "accept", "advertise", "allow-default"];
-const ENROLLMENT_KEYS: &[&str] = &["enabled"];
+const ENROLLMENT_KEYS: &[&str] = &[
+    "enabled",
+    "mode",
+    "state",
+    "csr-pop-oid",
+    "identity-ttl-seconds",
+];
 const LIMITS_KEYS: &[&str] = &["sessions", "streams-per-session", "buffer-bytes"];
 
 // `[hop]` is an opaque-to-schema payload only in value encoding, not in its
@@ -830,9 +836,105 @@ fn enrollment(table: &Table) -> Result<Enrollment, ConfigError> {
     };
     let table = table_at(value, top("enrollment"))?;
     reject_unknown(table, ENROLLMENT_KEYS, "enrollment")?;
-    Ok(Enrollment {
-        enabled: optional_bool(table, "enabled", child("enrollment", "enabled"))?,
-    })
+    let enabled = optional_bool(table, "enabled", child("enrollment", "enabled"))?;
+    let mode = enrollment_mode(table)?;
+    let state = optional_string(table, "state", child("enrollment", "state"))?;
+    let csr_pop_oid = optional_string(table, "csr-pop-oid", child("enrollment", "csr-pop-oid"))?;
+    let identity_ttl_seconds = optional_integer(
+        table,
+        "identity-ttl-seconds",
+        child("enrollment", "identity-ttl-seconds"),
+    )?;
+    match (enabled, mode) {
+        (false, EnrollmentMode::Disabled) => {
+            if state.is_some() || csr_pop_oid.is_some() || identity_ttl_seconds.is_some() {
+                return Err(fail(ErrorCode::UnusedSecret, top("enrollment")));
+            }
+            Ok(Enrollment::default())
+        }
+        (true, EnrollmentMode::Online) => {
+            let state = match state {
+                Some(value) if enrollment_state_name_valid(value) => value.to_owned(),
+                _ => return Err(fail(ErrorCode::CanonicalForm, child("enrollment", "state"))),
+            };
+            let csr_pop_oid = match csr_pop_oid {
+                Some(value) if enrollment_oid_valid(value) => value.to_owned(),
+                _ => {
+                    return Err(fail(
+                        ErrorCode::CanonicalForm,
+                        child("enrollment", "csr-pop-oid"),
+                    ));
+                }
+            };
+            let identity_ttl_seconds = match identity_ttl_seconds {
+                Some(value) if (60..=86_400).contains(&value) => u64::try_from(value).unwrap_or(0),
+                _ => {
+                    return Err(fail(
+                        ErrorCode::Range,
+                        child("enrollment", "identity-ttl-seconds"),
+                    ));
+                }
+            };
+            Ok(Enrollment {
+                enabled: true,
+                mode: EnrollmentMode::Online,
+                state: Some(state),
+                csr_pop_oid: Some(csr_pop_oid),
+                identity_ttl_seconds: Some(identity_ttl_seconds),
+            })
+        }
+        (false, EnrollmentMode::Online) => {
+            Err(fail(ErrorCode::EnumValue, child("enrollment", "mode")))
+        }
+        (true, EnrollmentMode::Disabled) => {
+            // `mode` was omitted. Keep the document parseable so startup can
+            // refuse it as enrollment that has no online policy. Online fields
+            // without `mode = "online"` are still rejected.
+            if state.is_some() || csr_pop_oid.is_some() || identity_ttl_seconds.is_some() {
+                return Err(fail(ErrorCode::EnumValue, child("enrollment", "mode")));
+            }
+            Ok(Enrollment {
+                enabled: true,
+                mode: EnrollmentMode::Disabled,
+                state: None,
+                csr_pop_oid: None,
+                identity_ttl_seconds: None,
+            })
+        }
+    }
+}
+
+fn enrollment_mode(table: &Table) -> Result<EnrollmentMode, ConfigError> {
+    match optional_string(table, "mode", child("enrollment", "mode"))? {
+        None => Ok(EnrollmentMode::Disabled),
+        Some("disabled") => Ok(EnrollmentMode::Disabled),
+        Some("online") => Ok(EnrollmentMode::Online),
+        Some(_) => Err(fail(ErrorCode::EnumValue, child("enrollment", "mode"))),
+    }
+}
+
+/// A single relative journal file name. No separator, no parent, no hidden name.
+fn enrollment_state_name_valid(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && bytes[0] != b'.'
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'_' | b'.'))
+        && !raw.contains("..")
+}
+
+/// Dotted numeric OID text. Registration is not checked here.
+fn enrollment_oid_valid(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 128
+        && !raw.starts_with('.')
+        && !raw.ends_with('.')
+        && !raw.contains("..")
+        && raw
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.')
 }
 
 fn limits(table: &Table) -> Result<Limits, ConfigError> {

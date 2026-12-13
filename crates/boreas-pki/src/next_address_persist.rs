@@ -79,8 +79,7 @@ where
     };
     Ok(CurrentLease {
         binding,
-        certificate: SignedLease::decode(&certificate)
-            .map_err(|_| Error::MissingOrInvalidState)?,
+        certificate: SignedLease::decode(&certificate).map_err(|_| Error::MissingOrInvalidState)?,
     })
 }
 
@@ -110,7 +109,10 @@ where
     let (next, _) = allocator.renew(access, attachment, old, now)?;
     let certificate =
         allocator.issue_certificate(access, attachment, directory, signer, next, now)?;
-    Ok(CurrentLease { binding: next, certificate })
+    Ok(CurrentLease {
+        binding: next,
+        certificate,
+    })
 }
 
 /// Release one exact lease and quarantine it for `hold`. No certificate remains.
@@ -154,8 +156,12 @@ where
     S: DurableStore,
     A: LiveAuthority,
 {
-    let certificate = allocator.existing_certificate(access, attachment, directory, signer, binding, now)?;
-    Ok(CurrentLease { binding, certificate })
+    let certificate =
+        allocator.existing_certificate(access, attachment, directory, signer, binding, now)?;
+    Ok(CurrentLease {
+        binding,
+        certificate,
+    })
 }
 
 /// Production store: the existing Linux snapshot file and its checkpoint.
@@ -168,4 +174,40 @@ pub fn open_store<C: Checkpoint>(
     checkpoint: C,
 ) -> Result<LeaseStore<C>, crate::next_address::StoreError> {
     FileStore::open(path, owner, checkpoint)
+}
+
+/// Open the allocator snapshot against the shared cross-host fence.
+///
+/// `fence_socket` is the absolute Unix socket of the single
+/// [`crate::next_address_store::fence_server::FenceServer`] every host uses.
+/// The returned checkpoint acquires one owner token (`> 1`) on the first fence
+/// check and refuses a later token, so this store cannot keep writing after
+/// another process has taken the authority. `LocalCheckpoint` is not accepted
+/// here: its token is always 1 and does not exclude another host.
+pub fn open_fenced_store(
+    path: &std::path::Path,
+    owner: u32,
+    fence_socket: &std::path::Path,
+) -> Result<
+    LeaseStore<crate::next_address_store::UnixSocketCheckpoint>,
+    crate::next_address::StoreError,
+> {
+    let checkpoint = crate::next_address_store::UnixSocketCheckpoint::open(fence_socket)?;
+    FileStore::open(path, owner, checkpoint)
+}
+
+/// Provision the snapshot once, through the same shared fence. The fence must
+/// already have no head. A failed call leaves both files for an operator; it
+/// does not reset the fencing token or re-provision an empty pool.
+pub fn create_fenced_store(
+    path: &std::path::Path,
+    owner: u32,
+    fence_socket: &std::path::Path,
+    initial: &crate::next_address::Snapshot,
+) -> Result<
+    LeaseStore<crate::next_address_store::UnixSocketCheckpoint>,
+    crate::next_address::StoreError,
+> {
+    let checkpoint = crate::next_address_store::UnixSocketCheckpoint::open(fence_socket)?;
+    FileStore::create(path, owner, checkpoint, initial)
 }

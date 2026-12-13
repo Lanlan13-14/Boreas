@@ -16,12 +16,70 @@ fn approved_sha256(hash: &str) -> bool {
 fn online_args(args: &[String]) -> Option<(&str, &str)> {
     match args {
         [mode, flag, hash, feed_flag, base]
-            if mode == "apply" && flag == CONFIRM && approved_sha256(hash) && feed_flag == "--signed-feed" =>
+            if mode == "apply"
+                && flag == CONFIRM
+                && approved_sha256(hash)
+                && feed_flag == "--signed-feed" =>
         {
             Some((hash, base))
         }
         _ => None,
     }
+}
+
+/// `update --apply` names the channel and tag the operator selected.
+///
+/// The optional feed is the same HTTPS base the existing online handoff
+/// accepts. Omitting it keeps the installed release root. This parser never
+/// treats a bare check as approval and never accepts a second channel.
+fn explicit_apply(args: &[String]) -> Option<ExplicitApply> {
+    let rest = match args {
+        [mode, flag, rest @ ..] if mode == "apply" && flag == "--apply" => rest,
+        _ => return None,
+    };
+    let mut channel = None;
+    let mut tag = None;
+    let mut hash = None;
+    let mut feed = None;
+    let mut index = 0;
+    while index < rest.len() {
+        let value = match rest.get(index + 1) {
+            Some(value) if !value.starts_with('-') => value.as_str(),
+            _ => return None,
+        };
+        match rest[index].as_str() {
+            "--channel" if channel.is_none() => channel = super::Channel::parse(value),
+            "--tag" if tag.is_none() && super::Version::tag(value).is_some() => tag = Some(value),
+            "--confirm-manifest-sha256" if hash.is_none() && approved_sha256(value) => {
+                hash = Some(value)
+            }
+            "--signed-feed" if feed.is_none() => feed = Some(value),
+            _ => return None,
+        }
+        if rest[index] == "--channel" && channel.is_none() {
+            return None;
+        }
+        index += 2;
+    }
+    let channel = channel?;
+    let tag = tag?;
+    let parsed = super::Version::tag(tag)?;
+    if !channel.matches(&parsed) {
+        return None;
+    }
+    Some(ExplicitApply {
+        channel,
+        tag,
+        hash,
+        feed,
+    })
+}
+
+struct ExplicitApply<'a> {
+    channel: super::Channel,
+    tag: &'a str,
+    hash: Option<&'a str>,
+    feed: Option<&'a str>,
 }
 
 fn absolute_inputs(args: &[String]) -> bool {
@@ -51,14 +109,94 @@ pub(super) fn run(args: &[String], lang: Lang) -> Outcome {
         #[cfg(not(all(target_os = "linux", feature = "openssl-inner-tls")))]
         {
             let _ = (hash, base, lang);
-            return failed("Online apply requires a Linux build with openssl-inner-tls (OpenSSL 3.5+).");
+            return failed(
+                "Online apply requires a Linux build with openssl-inner-tls (OpenSSL 3.5+).",
+            );
         }
+    }
+    if let Some(choice) = explicit_apply(args) {
+        return apply_explicit(choice, lang);
     }
     if !valid_args(args) {
         return (2, String::new(), USAGE.into());
     }
     run_installed(args)
 }
+
+/// Hand an explicitly confirmed selection to the existing verified apply path.
+///
+/// Missing confirmation, a channel/tag mismatch, or a build that cannot run
+/// the signed handoff stops here. Nothing in this function downloads or
+/// executes a candidate itself.
+fn apply_explicit(choice: ExplicitApply<'_>, lang: Lang) -> Outcome {
+    let Some(hash) = choice.hash else {
+        return (
+            2,
+            String::new(),
+            format!(
+                "{}\n{}",
+                super::ChoiceError::NotConfirmed.message(lang),
+                "Refused before download: --apply requires --confirm-manifest-sha256 of the signed manifest. Update-check output is not approval."
+            ),
+        );
+    };
+    let local = super::build_tag();
+    let Some(candidate) = super::Version::tag(choice.tag) else {
+        return failed(super::ChoiceError::NotAnUpgrade.message(lang));
+    };
+    if !choice.channel.matches(&candidate) {
+        return (
+            2,
+            String::new(),
+            super::ChoiceError::NotTheCheckedRelease
+                .message(lang)
+                .into(),
+        );
+    }
+    match local.and_then(super::Version::tag) {
+        Some(installed) if candidate.precedence(&installed).is_gt() => {}
+        Some(_) => {
+            return (
+                1,
+                String::new(),
+                format!(
+                    "{}\nInstalled build {} is not strictly older than {} on channel {}.",
+                    super::ChoiceError::NotAnUpgrade.message(lang),
+                    local.unwrap_or("unknown"),
+                    choice.tag,
+                    choice.channel.key()
+                ),
+            );
+        }
+        None => {
+            return (
+                1,
+                String::new(),
+                format!(
+                    "Refused: this binary has no packaged release tag ({}); a dev build cannot prove {} is an upgrade. No download was started.",
+                    super::local_build(),
+                    choice.tag
+                ),
+            );
+        }
+    }
+    #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
+    {
+        let base = choice.feed.unwrap_or(RELEASE_FEED);
+        return super::signed::apply_selected(base, hash, choice.channel, choice.tag, lang);
+    }
+    #[cfg(not(all(target_os = "linux", feature = "openssl-inner-tls")))]
+    {
+        let _ = (hash, choice.feed);
+        failed(
+            "Refused before download: signed --apply requires a Linux build with openssl-inner-tls (OpenSSL 3.5+). The installed helper was not started.",
+        )
+    }
+}
+
+/// Installed release root used when the operator does not name another feed.
+const RELEASE_FEED: &str =
+    "https://raw.githubusercontent.com/Lanlan13-14/Boreas/refs/heads/release";
 
 pub(super) fn failed(message: impl Into<String>) -> Outcome {
     (1, String::new(), message.into())
@@ -125,7 +263,8 @@ mod tests {
 
     #[test]
     fn offline_apply_requires_full_approval_and_four_local_files() {
-        let files = ["/spool/manifest", "/spool/boreas", "/spool/ed", "/spool/pq"].map(String::from);
+        let files =
+            ["/spool/manifest", "/spool/boreas", "/spool/ed", "/spool/pq"].map(String::from);
         let mut verify = vec![String::from("verify")];
         verify.extend(files.iter().cloned());
         assert!(valid_args(&verify));
@@ -148,9 +287,73 @@ mod tests {
     }
 
     #[test]
+    fn explicit_apply_refuses_a_missing_or_mismatched_choice_before_download() {
+        let hash = "a".repeat(64);
+        let mut args = ["apply", "--apply", "--channel", "stable", "--tag", "v1.2.0"]
+            .map(String::from)
+            .to_vec();
+        let (_code, out, err) = run(&args, Lang::En);
+        assert!(out.is_empty());
+        assert!(err.contains("Refused before download"));
+        assert!(err.contains("--confirm-manifest-sha256"));
+
+        args.extend(["--confirm-manifest-sha256".into(), hash.clone()]);
+        let (code, out, err) = run(&args, Lang::En);
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.contains("dev build") || err.contains("not strictly older"),
+            "{err}"
+        );
+        assert!(!err.contains("Cannot start"));
+
+        args[3] = "pre".into();
+        let (code, out, err) = run(&args, Lang::En);
+        assert_eq!(code, 2, "stable tag on the pre channel is not a choice");
+        assert!(out.is_empty());
+        assert!(!err.is_empty());
+
+        args[3] = "stable".into();
+        args[5] = "v1.2.0-pre.1".into();
+        assert_eq!(
+            run(&args, Lang::En).0,
+            2,
+            "pre tag cannot be selected as stable"
+        );
+
+        args[5] = "v1.2.0".into();
+        args.extend([
+            "--signed-feed".into(),
+            "https://updates.example.test/release".into(),
+        ]);
+        let (code, err) = {
+            let (code, out, err) = run(&args, Lang::En);
+            assert!(out.is_empty());
+            (code, err)
+        };
+        assert_eq!(code, 1);
+        assert!(
+            err.contains("dev build") || err.contains("not strictly older"),
+            "{err}"
+        );
+
+        args.push("--trust-dir".into());
+        assert_eq!(
+            run(&args, Lang::En).0,
+            2,
+            "operator trust override is not part of --apply"
+        );
+        for phrase in ["update", "UPDATE", "--install"] {
+            assert!(explicit_apply(&[phrase.into()]).is_none());
+        }
+    }
+
+    #[test]
     fn online_apply_requires_explicit_feed_and_full_approval_without_overrides() {
         let base = "https://example.test/release";
-        let mut args = ["apply", CONFIRM, &"a".repeat(64), "--signed-feed", base].map(String::from).to_vec();
+        let mut args = ["apply", CONFIRM, &"a".repeat(64), "--signed-feed", base]
+            .map(String::from)
+            .to_vec();
         assert_eq!(online_args(&args), Some((args[2].as_str(), base)));
         assert!(!valid_args(&args));
         #[cfg(not(all(target_os = "linux", feature = "openssl-inner-tls")))]

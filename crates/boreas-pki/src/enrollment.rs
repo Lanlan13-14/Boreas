@@ -11,12 +11,21 @@
 //! The journal protects transaction consistency/torn writes, not against a malicious local
 //! filesystem administrator or arbitrary journal rewriting.
 //!
+//! `online` is a constrained cryptographic issuance adapter over this store. It is not a
+//! network listener and does not register a new enterprise OID: online CSR proof-of-possession
+//! is accepted only for the existing experimental constant
+//! [`EXPERIMENTAL_ED25519_CSR_POP_OID`]. Callers must still apply the live fail-closed
+//! revocation and current-authority fence before invoking it.
+//!
 //! Durability is platform-scoped: Unix fsyncs the parent directory after creating/removing
 //! journal and lock entries. Windows currently syncs file data only and does not flush
 //! directory entries, so [`EnrollmentStore::directory_entry_durability_guaranteed`] reports
 //! `false` there and the Windows crash-durability gate remains open.
 
 #![forbid(unsafe_code)]
+
+#[cfg(feature = "openssl-backend")]
+pub mod online;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -78,6 +87,14 @@ impl CsrPolicy {
     }
     pub fn ed25519_pop_oid(&self) -> Option<&str> {
         self.ed25519_pop_oid.as_deref()
+    }
+
+    /// Online issuance is allowed only when this policy names
+    /// [`ONLINE_CSR_POP_OID`]. That value is the existing experimental CSR PoP OID,
+    /// not a newly registered enterprise OID. A disabled policy, or any other OID,
+    /// does not permit online issuance.
+    pub fn permits_online_issuance(&self) -> bool {
+        self.ed25519_pop_oid() == ONLINE_CSR_POP_OID
     }
 }
 
@@ -329,6 +346,12 @@ pub enum EnrollmentError {
     CorruptJournal,
     UnsupportedVersion,
     UnsafeStoragePath,
+    /// The online service was closed, or this call raced a close.
+    ServiceClosed,
+    /// Request bytes, lifetime, or policy inputs are outside the online bound.
+    InvalidOnlineInput,
+    /// This raw request is already being admitted by another call.
+    OnlineRequestInFlight,
 }
 impl From<io::Error> for EnrollmentError {
     fn from(e: io::Error) -> Self {
@@ -389,9 +412,10 @@ impl EnrollmentStore {
 
     /// Open with an explicit CSR Ed25519 management-key policy.
     ///
-    /// `CsrPolicy::disabled()` deliberately rejects CSR-based Ed binding; production online
-    /// enrollment must opt in with a formally assigned OID and a reviewed registration design.
-    /// The candidate extension parser is for controlled/offline provisioning evidence first.
+    /// `CsrPolicy::disabled()` rejects CSR-based Ed binding. Online issuance through
+    /// [`online`] opts in only with [`ONLINE_CSR_POP_OID`], which aliases the existing
+    /// experimental constant [`EXPERIMENTAL_ED25519_CSR_POP_OID`]. That is configuration
+    /// of an unregistered candidate OID, not a newly assigned enterprise OID.
     pub fn open_with_csr_policy(
         path: impl AsRef<Path>,
         fence: WriterFence,
@@ -1490,9 +1514,15 @@ impl<'a> Reader<'a> {
             .map_err(|_| EnrollmentError::CorruptJournal)
     }
 }
-/// Candidate, explicitly unregistered OID for offline/controlled Ed25519 PoP evidence.
-/// Production must configure a formally assigned enterprise OID through [`CsrPolicy`].
+/// Candidate, explicitly unregistered OID for Ed25519 CSR proof-of-possession.
+/// This is not a formally assigned enterprise OID. Online issuance uses the same
+/// value through [`ONLINE_CSR_POP_OID`]; it does not introduce another OID.
 pub const EXPERIMENTAL_ED25519_CSR_POP_OID: &str = "1.3.6.1.4.1.55555.1.1";
+
+/// CSR PoP OID accepted by [`online`]. It is [`Some`] of the existing experimental
+/// constant, so a store opened with that policy can issue instead of failing closed
+/// on an empty OID. It is still not a registered enterprise OID.
+pub const ONLINE_CSR_POP_OID: Option<&str> = Some(EXPERIMENTAL_ED25519_CSR_POP_OID);
 #[cfg(feature = "openssl-backend")]
 const ED25519_POP_DOMAIN: &[u8] = b"BOREAS-NODE-ED25519-POP-v1\0";
 #[cfg(feature = "openssl-backend")]

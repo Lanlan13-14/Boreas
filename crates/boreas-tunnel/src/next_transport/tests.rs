@@ -260,6 +260,76 @@ impl OuterTlsConnector for RefusingOuter {
     }
 }
 
+/// Injected dialer: `connect_candidates` must keep using `dial`, including
+/// its blocking behaviour. It must not switch this type onto the system race.
+struct InjectedDialer {
+    dials: AtomicUsize,
+}
+
+impl TransportDialer for InjectedDialer {
+    fn dial(&self, address: SocketAddr, deadline: Instant) -> io::Result<TcpStream> {
+        self.dials.fetch_add(1, Ordering::Relaxed);
+        SystemDialer.dial(address, deadline)
+    }
+}
+
+#[test]
+fn system_dialer_drops_slow_candidate_without_waiting_out_the_batch() {
+    let slow = TcpListener::bind("127.0.0.1:0").unwrap();
+    let slow_addr = slow.local_addr().unwrap();
+    let fast = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fast_addr = fast.local_addr().unwrap();
+    let slow_peer = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(400));
+        slow.accept().map(|_| ())
+    });
+    let fast_peer = thread::spawn(move || fast.accept().map(|_| ()));
+    let started = Instant::now();
+    let selected = SystemDialer
+        .connect_candidates(
+            &[slow_addr, fast_addr],
+            Instant::now() + Duration::from_secs(2),
+        )
+        .expect("system candidate race");
+    let elapsed = started.elapsed();
+    assert_eq!(selected.peer_addr().unwrap(), fast_addr);
+    assert!(
+        selected.nodelay().unwrap(),
+        "the winning TCP socket keeps TCP_NODELAY"
+    );
+    // The nonblocking race closes the loser inside the 25ms settle window.
+    // Waiting out a blocking 400ms `dial` would miss this bound.
+    assert!(
+        elapsed < Duration::from_millis(250),
+        "system race waited {elapsed:?}; loser was not cancelled"
+    );
+    drop(selected);
+    let _ = fast_peer.join();
+    let _ = slow_peer.join();
+}
+
+#[test]
+fn injected_dialer_keeps_its_own_dial_and_does_not_race_tls() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let peer = thread::spawn(move || listener.accept().map(|_| ()));
+    let dialer = InjectedDialer {
+        dials: AtomicUsize::new(0),
+    };
+    let selected = dial_lowest_latency(
+        &dialer,
+        &[address, address],
+        Instant::now() + Duration::from_secs(2),
+    )
+    .expect("injected dial");
+    assert_eq!(selected.peer_addr().unwrap(), address);
+    assert!(selected.nodelay().unwrap());
+    // Duplicate answers collapse to one candidate, then one custom `dial`.
+    assert_eq!(dialer.dials.load(Ordering::Relaxed), 1);
+    drop(selected);
+    let _ = peer.join();
+}
+
 #[test]
 fn direct_loopback_hands_over_the_peer_first_byte_and_echoes() {
     let (listener, address) = loopback();

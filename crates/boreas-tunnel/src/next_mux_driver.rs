@@ -643,6 +643,12 @@ impl MuxDriver {
         }
     }
 
+    /// Stop opening local streams and return the watermark for local GOAWAY.
+    pub fn begin_local_goaway(&mut self) -> Result<u32, DriverError> {
+        self.ensure_usable()?;
+        Ok(self.streams.begin_local_goaway())
+    }
+
     /// Mark the local direction finished. The caller still owns encoding and
     /// writing the `STREAM_FIN`.
     #[must_use]

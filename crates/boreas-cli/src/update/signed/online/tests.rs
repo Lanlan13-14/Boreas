@@ -33,13 +33,25 @@ fn sample(
     size: usize,
     finished_at: u64,
 ) -> (Result<Bundle, Rejected>, usize) {
+    sample_selected(fixture, metadata, approval, None, asset, size, finished_at)
+}
+
+fn sample_selected(
+    fixture: &Fixture,
+    metadata: [Vec<u8>; 3],
+    approval: &str,
+    selected: Option<(crate::update::Channel, &str)>,
+    asset: Result<Vec<u8>, Issue>,
+    size: usize,
+    finished_at: u64,
+) -> (Result<Bundle, Rejected>, usize) {
     let deadline = Instant::now() + BUDGET;
     let mut bodies = metadata.into_iter();
     let mut asset = Some(asset);
     let mut times = [ISSUED, finished_at].into_iter();
     let mut requests = 0;
     let bundle = download(
-        &fixture.feed, fixture.trust(1), (ARCH, Machine::X86_64), approval, deadline,
+        &fixture.feed, fixture.trust(1), (ARCH, Machine::X86_64), approval, selected, deadline,
         |url, max, accept, until| {
             assert_eq!(until, deadline);
             requests += 1;
@@ -111,6 +123,23 @@ fn rejects_redirect_timeout_wrong_size_digest_elf_and_expiry_before_handoff() {
         let size = wrong_elf.len();
         let (result, _) = sample(&fixture, fixture.bodies(&manifest), &approval, Ok(wrong_elf), size, ISSUED);
         assert_eq!(result.unwrap_err(), Rejected::ArtifactElf);
+    }
+}
+
+#[test]
+fn selected_apply_rejects_channel_or_tag_mismatch_before_download() {
+    let fixture = Fixture::new(1);
+    let artifact = elf();
+    let manifest = manifest_for(&artifact);
+    let pre = manifest.replace("\"name\":\"boreas-linux-x86_64\"", "\"name\":\"boreas-linux-x86_64-v1.3.0-pre.2\"");
+    for (body, channel, tag) in [
+        (manifest.clone(), crate::update::Channel::Pre, "v1.3.0-pre.2"),
+        (pre.clone(), crate::update::Channel::Stable, "v1.2.0"),
+    ] {
+        let approval = sha256(body.as_bytes());
+        let (result, requests) = sample_selected(&fixture, fixture.bodies(&body), &approval, Some((channel, tag)), Ok(artifact.clone()), artifact.len(), ISSUED);
+        assert_eq!(result.unwrap_err(), Rejected::Selection);
+        assert_eq!(requests, 3, "artifact must not be requested");
     }
 }
 

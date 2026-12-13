@@ -120,6 +120,19 @@ pub struct LeaseSigner {
     ed: PKey<Private>,
     pq: PKey<Private>,
 }
+#[cfg(test)]
+impl LeaseSigner {
+    /// Not a signing key. Tests use it only to reach a refusal that returns
+    /// before `sign`; production construction stays on `LeaseSigner::new`.
+    pub(crate) fn unbound_for_test(core: VerifiedCoreOperational) -> Result<Self, Error> {
+        let (ed, pq) = core.core_public_keys();
+        Ok(Self {
+            core,
+            ed: PKey::public_key_from_der(ed).map_err(|_| Error)?,
+            pq: PKey::public_key_from_der(pq).map_err(|_| Error)?,
+        })
+    }
+}
 impl LeaseSigner {
     pub fn new(core: VerifiedCoreOperational, ed_der: &[u8], pq_der: &[u8]) -> Result<Self, Error> {
         let ed = PKey::private_key_from_der(ed_der).map_err(|_| Error)?;

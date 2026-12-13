@@ -91,7 +91,15 @@ fn start(config:NodeConfig)->Result<(),String>{
  let limits=Limits{handshakes_global:config.limits.connections,authenticated_global:config.limits.connections,authenticated_per_peer:8,bytes_global:config.limits.buffer_bytes};
  let admission=Admission::new(limits);
  let inner_id=identity.clone();let inner_live=identities.clone();let inner:Arc<InnerFactory>=Arc::new(move||Ok(Box::new(PqWgInnerConnector::new(inner_id.clone(),boreas_crypto::Policy::production_default(),Arc::new(inner_live.clone()))?)));
- let outer_dir=config.materials.clone();let outer:Arc<OuterFactory>=Arc::new(move||super::outer_connector(&outer_dir).map(|c|Box::new(c)as Box<dyn boreas_tunnel::OuterTlsConnector>).map_err(|_|boreas_tunnel::TunnelError::Poisoned));
+ // Startup reads optional outer-ca.pem once. Directory, business and
+ // attachment dials clone that SslConnector; connect() still builds a fresh
+ // Ssl. OuterTlsContext::reload is the only re-read, and it is not invoked
+ // from a dial. A poisoned context fails closed.
+ let outer_tls=Arc::new(std::sync::Mutex::new(super::OuterTlsContext::load(&config.materials)?));
+ let outer:Arc<OuterFactory>=Arc::new(move||{
+  let guard=outer_tls.lock().map_err(|_|boreas_tunnel::TunnelError::Poisoned)?;
+  Ok(Box::new(guard.connector()) as Box<dyn boreas_tunnel::OuterTlsConnector>)
+ });
  let mut bootstrap_sync=boreas_tunnel::node_runtime::bootstrap::BootstrapSync::new(authority.clone(),admission.clone(),outer.clone());
  for locator in &config.bootstrap{bootstrap_sync.add(locator).map_err(fail)?;}
  let sync=DirectorySync::new(authority.clone(),local.peer_identity(),admission.clone(),inner.clone(),outer.clone()).map_err(fail)?;
