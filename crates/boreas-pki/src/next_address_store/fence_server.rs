@@ -547,7 +547,7 @@ impl Drop for FenceServer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::next_address_store::UnixSocketCheckpoint;
+    use crate::next_address_store::{Checkpoint, UnixSocketCheckpoint};
     use std::os::unix::fs::MetadataExt;
     use std::sync::atomic::{AtomicU64, Ordering};
 
