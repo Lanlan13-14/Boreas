@@ -232,7 +232,8 @@ impl<C: Checkpoint> AuthorityView<C> {
             revoker_floor.insert(core, mark);
         }
         let head = Head { sequence: next.sequence, digest: sha256(raw) };
-        if s.checkpoint.compare_advance(Some(s.head), head).is_err() { s.poisoned = true; return Err(bad()); }
+        let previous = s.head;
+        if s.checkpoint.compare_advance(Some(previous), head).is_err() { s.poisoned = true; return Err(bad()); }
         if !matches!(s.checkpoint.current(), Ok(Some(current)) if current == head) { s.poisoned = true; return Err(bad()); }
         s.head = head; s.clock = now; s.manifest = next; s.grants = gs; s.revokers = rs;
         s.grant_floor = grant_floor; s.revoker_floor = revoker_floor;

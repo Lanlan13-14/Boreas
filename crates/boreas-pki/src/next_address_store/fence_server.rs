@@ -19,7 +19,7 @@
 use super::{Head, StoreError};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -266,6 +266,11 @@ fn reply_err(stream: &mut UnixStream, token: u64, head: Option<Head>) {
 }
 
 fn handle(stream: &mut UnixStream, state: &mut FenceState) {
+    if stream.set_read_timeout(Some(REQUEST_DEADLINE)).is_err()
+        || stream.set_write_timeout(Some(REQUEST_DEADLINE)).is_err()
+    {
+        return;
+    }
     let token = state.token();
     let head = state.head();
     let mut frame = [0u8; REQUEST_LEN];
@@ -333,19 +338,35 @@ fn handle(stream: &mut UnixStream, state: &mut FenceState) {
         };
         Head { sequence, digest }
     };
+    let empty_head = old.is_none()
+        && frame[15..55].iter().all(|byte| *byte == 0)
+        && new.sequence == 0
+        && new.digest == [0; 32];
     let response = match frame[5] {
         OP_TOKEN => {
-            if request_token != 0 && request_token != state.token() {
+            if request_token != state.token() || !empty_head {
                 put_reply(1, state.token(), None)
             } else {
                 put_reply(0, state.token(), None)
             }
         }
-        OP_ACQUIRE => match state.acquire() {
-            Ok(issued) => put_reply(0, issued, None),
-            Err(_) => put_reply(1, state.token(), state.head()),
-        },
-        OP_CURRENT => put_reply(0, state.token(), state.head()),
+        OP_ACQUIRE => {
+            if request_token != 0 || !empty_head {
+                put_reply(1, state.token(), state.head())
+            } else {
+                match state.acquire() {
+                    Ok(issued) => put_reply(0, issued, None),
+                    Err(_) => put_reply(1, state.token(), state.head()),
+                }
+            }
+        }
+        OP_CURRENT => {
+            if request_token != state.token() || !empty_head {
+                put_reply(1, state.token(), state.head())
+            } else {
+                put_reply(0, state.token(), state.head())
+            }
+        }
         OP_CAS => match state.cas(request_token, old, new) {
             Ok(()) => put_reply(0, state.token(), state.head()),
             Err(_) => put_reply(1, state.token(), state.head()),
@@ -355,7 +376,27 @@ fn handle(stream: &mut UnixStream, state: &mut FenceState) {
     let _ = stream.write_all(&response);
 }
 
-fn bind_socket(path: &Path, owner: u32) -> Result<UnixListener, StoreError> {
+struct BoundSocket {
+    listener: UnixListener,
+    device: u64,
+    inode: u64,
+}
+
+fn socket_inode(path: &Path) -> Option<(u64, u64)> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+        return None;
+    }
+    Some((meta.dev(), meta.ino()))
+}
+
+fn unlink_if_same_inode(path: &Path, device: u64, inode: u64) {
+    if socket_inode(path) == Some((device, inode)) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn bind_socket(path: &Path, owner: u32) -> Result<BoundSocket, StoreError> {
     if !path.is_absolute() {
         return Err(StoreError);
     }
@@ -363,29 +404,75 @@ fn bind_socket(path: &Path, owner: u32) -> Result<UnixListener, StoreError> {
         return Err(StoreError);
     }
     let listener = UnixListener::bind(path).map_err(|_| StoreError)?;
-    let mut mode = fs::metadata(path).map_err(|_| StoreError)?;
-    if mode.uid() != owner || !mode.file_type().is_socket() {
-        let _ = fs::remove_file(path);
+    let bound = match fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(_) => {
+            let _ = fs::remove_file(path);
+            return Err(StoreError);
+        }
+    };
+    // `local_addr` is the path passed to bind, not a followed symlink. Path
+    // metadata taken immediately after bind must be that socket inode.
+    let listened = match listener.local_addr() {
+        Ok(address) => address,
+        Err(_) => {
+            unlink_if_same_inode(path, bound.dev(), bound.ino());
+            return Err(StoreError);
+        }
+    };
+    let reject = listened.as_pathname() != Some(path)
+        || bound.uid() != owner
+        || !bound.file_type().is_socket();
+    if reject {
+        unlink_if_same_inode(path, bound.dev(), bound.ino());
         return Err(StoreError);
     }
-    let mut perms = mode.permissions();
+    let mut perms = bound.permissions();
     perms.set_mode(0o600);
-    fs::set_permissions(path, perms).map_err(|_| StoreError)?;
-    mode = fs::metadata(path).map_err(|_| StoreError)?;
-    if mode.mode() & 0o777 != 0o600 || mode.uid() != owner || mode.nlink() != 1 {
-        let _ = fs::remove_file(path);
+    if fs::set_permissions(path, perms).is_err() {
+        unlink_if_same_inode(path, bound.dev(), bound.ino());
         return Err(StoreError);
     }
-    listener.set_nonblocking(false).map_err(|_| StoreError)?;
-    Ok(listener)
+    let mode = match fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(_) => {
+            unlink_if_same_inode(path, bound.dev(), bound.ino());
+            return Err(StoreError);
+        }
+    };
+    if mode.dev() != bound.dev()
+        || mode.ino() != bound.ino()
+        || mode.mode() & 0o777 != 0o600
+        || mode.uid() != owner
+        || mode.nlink() != 1
+        || !mode.file_type().is_socket()
+    {
+        unlink_if_same_inode(path, bound.dev(), bound.ino());
+        return Err(StoreError);
+    }
+    Ok(BoundSocket {
+        listener,
+        device: bound.dev(),
+        inode: bound.ino(),
+    })
 }
 
+/// One client exchange. A peer that stalls cannot hold the authority thread
+/// past this deadline, so `Drop` can join.
+const REQUEST_DEADLINE: Duration = Duration::from_secs(2);
+/// Idle `accept` is non-blocking. Stop is observed on this bound even when the
+/// socket path was replaced and a wake connect would hit the wrong inode.
+const ACCEPT_POLL: Duration = Duration::from_millis(20);
+
 /// Listening fence authority. `serve` handles one connection at a time so the
-/// token and head stay linearizable without a second lock. Drop stops the
-/// thread by unlinking the socket and joining it.
+/// token and head stay linearizable without a second lock. Drop sets the stop
+/// flag, connects only when the path is still the bound inode, unlinks that
+/// inode, and joins. Accept polls, so a replaced path cannot stall shutdown.
 pub struct FenceServer {
     path: PathBuf,
-    stop: Option<File>,
+    device: u64,
+    inode: u64,
+    stop: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -395,19 +482,34 @@ impl FenceServer {
     /// exist. One connection is served at a time; a slow client blocks the next
     /// one, which is the linearization order.
     pub fn spawn(socket: &Path, owner: u32, mut state: FenceState) -> Result<Self, StoreError> {
-        let listener = bind_socket(socket, owner)?;
+        let bound = bind_socket(socket, owner)?;
         let path = socket.to_path_buf();
+        let device = bound.device;
+        let inode = bound.inode;
+        let listener = bound.listener;
+        if listener.set_nonblocking(true).is_err() {
+            unlink_if_same_inode(&path, device, inode);
+            return Err(StoreError);
+        }
         let stop = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stop);
         let join = std::thread::spawn(move || {
-            while !flag.load(Ordering::Acquire) {
+            loop {
+                if flag.load(Ordering::Acquire) {
+                    break;
+                }
                 match listener.accept() {
-                    Ok((mut stream, _)) => handle(&mut stream, &mut state),
+                    Ok((mut stream, _)) => {
+                        if flag.load(Ordering::Acquire) {
+                            break;
+                        }
+                        handle(&mut stream, &mut state);
+                    }
                     Err(error)
                         if error.kind() == std::io::ErrorKind::WouldBlock
                             || error.kind() == std::io::ErrorKind::Interrupted =>
                     {
-                        std::thread::sleep(Duration::from_millis(20));
+                        std::thread::sleep(ACCEPT_POLL);
                     }
                     Err(_) => break,
                 }
@@ -415,6 +517,8 @@ impl FenceServer {
         });
         Ok(Self {
             path,
+            device,
+            inode,
             stop,
             join: Some(join),
         })
@@ -428,7 +532,12 @@ impl FenceServer {
 impl Drop for FenceServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        let _ = fs::remove_file(&self.path);
+        // Wake only the inode we bound. A replaced path is not connected, and
+        // the accept loop still observes `stop` within `ACCEPT_POLL`.
+        if socket_inode(&self.path) == Some((self.device, self.inode)) {
+            let _ = UnixStream::connect(&self.path);
+        }
+        unlink_if_same_inode(&self.path, self.device, self.inode);
         if let Some(handle) = self.join.take() {
             let _ = handle.join();
         }

@@ -2264,9 +2264,9 @@ uplinks = ["wss://hub-us-c.example.net"]
     #[test]
     fn menu_frame_requires_a_measured_width_of_77_columns_in_three_languages() {
         for (lang, label, entry) in [
-            (Lang::ZhCn, "[L] 简中", "实时链路遥测"),
-            (Lang::ZhTw, "[L] 繁中", "即時鏈路遙測"),
-            (Lang::En, "[L] EN", "Live Telemetry"),
+            (Lang::ZhCn, "[L] 简中", "链路状态"),
+            (Lang::ZhTw, "[L] 繁中", "鏈路狀態"),
+            (Lang::En, "[L] EN", "Link status"),
         ] {
             let (code, stdout, stderr) = run_with_columns(&args(&["menu"]), lang, true, Some(80));
             assert_eq!(code, 0, "{stderr}");
@@ -2291,7 +2291,7 @@ uplinks = ["wss://hub-us-c.example.net"]
             assert_eq!(code, 0, "{stderr}");
             assert!(!stdout.contains('┌'), "{narrow_width}: {stdout}");
             assert!(!stdout.contains('│'), "{narrow_width}: {stdout}");
-            assert!(stdout.contains("[1] Live Telemetry"), "{narrow_width}");
+            assert!(stdout.contains("[1] Link status"), "{narrow_width}");
             assert!(stdout.lines().count() < 18, "{narrow_width}");
             assert!(!stdout.as_bytes().contains(&0x1B));
         }
@@ -2660,7 +2660,7 @@ uplinks = ["wss://hub-us-c.example.net"]
             assert_eq!(display_width(line), BOX_WIDTH, "{line:?}");
         }
         assert!(painted.contains("BOREAS CONSOLE"));
-        assert!(painted.contains("> [1] Live Telemetry"));
+        assert!(painted.contains("> [1] Link status"));
         assert!(
             !painted.as_bytes().contains(&0x1B),
             "no ANSI, so no DSR/CPR probe can be written"
@@ -2684,7 +2684,7 @@ uplinks = ["wss://hub-us-c.example.net"]
         );
         assert!(!painted.contains('┌'), "{painted}");
         assert!(!painted.contains('│'), "{painted}");
-        assert!(painted.contains("[1] 实时链路遥测"), "{painted}");
+        assert!(painted.contains("[1] 链路状态"), "{painted}");
         assert!(!painted.as_bytes().contains(&0x1B));
 
         // An explicit --narrow needs no notice: the operator asked for it.
@@ -2699,7 +2699,7 @@ uplinks = ["wss://hub-us-c.example.net"]
         // silently replacing every screen with a list.
         let painted = painted_screen(&[], Lang::En, None, b"q\n");
         assert!(painted.contains('┌'), "{painted}");
-        assert!(painted.contains("> [1] Live Telemetry"));
+        assert!(painted.contains("> [1] Link status"));
         assert!(
             painted
                 .lines()
@@ -2716,9 +2716,9 @@ uplinks = ["wss://hub-us-c.example.net"]
         assert!(painted.contains("[L] 简中"), "{painted}");
         assert!(painted.contains("[L] 繁中"), "{painted}");
         assert!(painted.contains("[L] EN"), "{painted}");
-        assert!(painted.contains("实时链路遥测"));
-        assert!(painted.contains("即時鏈路遙測"));
-        assert!(painted.contains("Live Telemetry"));
+        assert!(painted.contains("链路状态"));
+        assert!(painted.contains("鏈路狀態"));
+        assert!(painted.contains("Link status"));
         assert!(!painted.as_bytes().contains(&0x1B));
         for line in painted.lines().take(54) {
             if line.starts_with(['│', '┌', '├', '└']) {
@@ -2962,7 +2962,7 @@ uplinks = ["wss://hub-us-c.example.net"]
 
         let screen = String::from_utf8(out).expect("utf8");
         assert_eq!(screen.matches("BOREAS CONSOLE").count(), 2);
-        assert!(screen.contains("> [2] Identity & DIR"));
+        assert!(screen.contains("> [2] Identity & join"));
         assert!(!screen.as_bytes().contains(&0x1B));
     }
 
@@ -2983,7 +2983,7 @@ uplinks = ["wss://hub-us-c.example.net"]
             ConsoleOutcome::rows(vec![format!("fixture-{}", channel.key())])
         })
         .unwrap();
-        assert_eq!(effects, [Channel::Stable, Channel::Stable, Channel::Pre]);
+        assert_eq!(effects, [Channel::Stable, Channel::Pre]);
         let out = String::from_utf8(out).unwrap();
         assert!(out.contains("Local build:"));
         assert!(out.contains("Auto-update blocked:"));

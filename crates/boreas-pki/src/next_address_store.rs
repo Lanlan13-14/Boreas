@@ -14,8 +14,10 @@
 //! separate from opening; ambiguous failures leave the allocator closed.
 
 use crate::next_address::{
-    DurableStore, MAX_POOL_ADDRESSES, MAX_REPLAY_ENTRIES, Pool, ReplayEntry, Snapshot, StoreError,
+    DurableStore, Pool, ReplayEntry, Snapshot, MAX_POOL_ADDRESSES, MAX_REPLAY_ENTRIES,
 };
+// Public because `Checkpoint` names it. The type itself stays `next_address::StoreError`.
+pub use crate::next_address::StoreError;
 use crate::next_lease::*;
 
 #[cfg(feature = "openssl-backend")]
@@ -57,7 +59,9 @@ pub struct Head {
 pub trait Checkpoint {
     /// Obtain the current globally unique, rollback-resistant owner fence. The
     /// default is deny so pre-fence adapters cannot accidentally be promoted.
-    fn owner_fencing_token(&mut self) -> Result<u64, StoreError> { Err(StoreError) }
+    fn owner_fencing_token(&mut self) -> Result<u64, StoreError> {
+        Err(StoreError)
+    }
     fn current(&mut self) -> Result<Option<Head>, StoreError>;
     /// Legacy single-host CAS. Kept source-compatible for existing adapters;
     /// FileStore never uses it for writes after this contract revision.
@@ -69,7 +73,9 @@ pub trait Checkpoint {
         _fencing_token: u64,
         _old: Option<Head>,
         _new: Head,
-    ) -> Result<(), StoreError> { Err(StoreError) }
+    ) -> Result<(), StoreError> {
+        Err(StoreError)
+    }
 }
 
 pub struct FileStore<C: Checkpoint> {
@@ -164,7 +170,9 @@ impl<C: Checkpoint> FileStore<C> {
         check(&lock, owner)?;
         lock.try_lock().map_err(|_| StoreError)?;
         let fencing_token = checkpoint.owner_fencing_token()?;
-        if fencing_token == 0 || checkpoint.current()?.is_some() { return Err(StoreError); }
+        if fencing_token == 0 || checkpoint.current()?.is_some() {
+            return Err(StoreError);
+        }
         lock.try_lock().map_err(|_| StoreError)?;
         lock.sync_all().map_err(|_| StoreError)?;
         sync_parent(path)?;
@@ -205,7 +213,9 @@ impl<C: Checkpoint> FileStore<C> {
         check(&lock, owner)?;
         lock.try_lock().map_err(|_| StoreError)?;
         let fencing_token = checkpoint.owner_fencing_token()?;
-        if fencing_token == 0 { return Err(StoreError); }
+        if fencing_token == 0 {
+            return Err(StoreError);
+        }
         let h = checkpoint.current()?.ok_or(StoreError)?;
         let staging = side(path, ".staging");
         let main = match fs::symlink_metadata(path) {
@@ -336,29 +346,24 @@ impl<C: Checkpoint> DurableStore for FileStore<C> {
                             && old_cert.is_some()
                             && new_cert != old_cert
                     })
-                || image
-                    .rows
-                    .iter()
-                    .zip(&previous.rows)
-                    .any(|(new, old)| {
-                        if new.observed < old.observed || new.highest < old.highest {
-                            return true;
+                || image.rows.iter().zip(&previous.rows).any(|(new, old)| {
+                    if new.observed < old.observed || new.highest < old.highest {
+                        return true;
+                    }
+                    match (new.live, old.live) {
+                        // An accepted signed ACK label is immutable for its
+                        // exact binding. Quarantine/recovery may erase the
+                        // old label only while changing the live phase to
+                        // Quarantined, never while restoring Committed/Active.
+                        (Some(new), Some(old))
+                            if new.binding == old.binding
+                                && !matches!(new.phase, LeasePhase::Quarantined { .. }) =>
+                        {
+                            matches!(old.ack, AckRecord::Confirmed(_)) && new.ack != old.ack
                         }
-                        match (new.live, old.live) {
-                            // An accepted signed ACK label is immutable for its
-                            // exact binding. Quarantine/recovery may erase the
-                            // old label only while changing the live phase to
-                            // Quarantined, never while restoring Committed/Active.
-                            (Some(new), Some(old))
-                                if new.binding == old.binding
-                                    && !matches!(new.phase, LeasePhase::Quarantined { .. }) =>
-                            {
-                                matches!(old.ack, AckRecord::Confirmed(_))
-                                    && new.ack != old.ack
-                            }
-                            _ => false,
-                        }
-                    })
+                        _ => false,
+                    }
+                })
             {
                 return Err(StoreError);
             }
@@ -367,7 +372,8 @@ impl<C: Checkpoint> DurableStore for FileStore<C> {
             let next = head(&bytes)?;
             write_stage(&self.staging, self.owner, &bytes)?;
             sync_parent(&self.path)?;
-            self.checkpoint.compare_advance_fenced(self.fencing_token, Some(self.head), next)?;
+            self.checkpoint
+                .compare_advance_fenced(self.fencing_token, Some(self.head), next)?;
             fs::rename(&self.staging, &self.path).map_err(|_| StoreError)?;
             sync_parent(&self.path)?;
             if self.checkpoint.current()? != Some(next) {
@@ -500,7 +506,8 @@ fn encode(image: &Snapshot, seq: u64) -> Result<Vec<u8>, StoreError> {
                     crate::next_dynamic_lease::SignedLease::decode(raw).map_err(|_| StoreError)?;
                 let live = row.live.ok_or(StoreError)?;
                 let limit = match live.phase {
-                    LeasePhase::Committed { ack_deadline } => ack_deadline.micros()
+                    LeasePhase::Committed { ack_deadline } => ack_deadline
+                        .micros()
                         .checked_sub(c.ack_timeout().micros())
                         .and_then(|committed| committed.checked_add(c.lease_ttl().micros()))
                         .ok_or(StoreError)?,
@@ -743,15 +750,24 @@ mod tests {
     #[derive(Clone, Default)]
     struct TestCheckpoint(Rc<RefCell<Option<Head>>>);
     impl Checkpoint for TestCheckpoint {
-        fn owner_fencing_token(&mut self) -> Result<u64, StoreError> { Ok(1) }
+        fn owner_fencing_token(&mut self) -> Result<u64, StoreError> {
+            Ok(1)
+        }
         fn current(&mut self) -> Result<Option<Head>, StoreError> {
             Ok(*self.0.borrow())
         }
         fn compare_advance(&mut self, old: Option<Head>, new: Head) -> Result<(), StoreError> {
             self.compare_advance_fenced(1, old, new)
         }
-        fn compare_advance_fenced(&mut self, fencing_token: u64, old: Option<Head>, new: Head) -> Result<(), StoreError> {
-            if fencing_token != 1 { return Err(StoreError); }
+        fn compare_advance_fenced(
+            &mut self,
+            fencing_token: u64,
+            old: Option<Head>,
+            new: Head,
+        ) -> Result<(), StoreError> {
+            if fencing_token != 1 {
+                return Err(StoreError);
+            }
             let mut h = self.0.borrow_mut();
             if *h != old {
                 return Err(StoreError);
@@ -1044,8 +1060,15 @@ impl Checkpoint for LocalCheckpoint {
     fn compare_advance(&mut self, old: Option<Head>, new: Head) -> Result<(), StoreError> {
         self.compare_advance_fenced(1, old, new)
     }
-    fn compare_advance_fenced(&mut self, fencing_token: u64, old: Option<Head>, new: Head) -> Result<(), StoreError> {
-        if fencing_token != 1 || self.validate()? != old || new.sequence == 0
+    fn compare_advance_fenced(
+        &mut self,
+        fencing_token: u64,
+        old: Option<Head>,
+        new: Head,
+    ) -> Result<(), StoreError> {
+        if fencing_token != 1
+            || self.validate()? != old
+            || new.sequence == 0
             || old.is_some_and(|prior| new.sequence <= prior.sequence)
         {
             self.poisoned = true;
@@ -1109,18 +1132,40 @@ mod local_tests {
         let (dir, owner, _) = setup();
         let path = dir.join("ledger-anchor");
         let mut cp = LocalCheckpoint::create(&path, owner).unwrap();
-        let initial = Head { sequence: 65, digest: [1; 32] };
-        let appended = Head { sequence: 512, digest: [2; 32] };
+        let initial = Head {
+            sequence: 65,
+            digest: [1; 32],
+        };
+        let appended = Head {
+            sequence: 512,
+            digest: [2; 32],
+        };
         cp.compare_advance(None, initial).unwrap();
         cp.compare_advance(Some(initial), appended).unwrap();
         drop(cp);
         let mut cp = LocalCheckpoint::open(&path, owner).unwrap();
         assert_eq!(cp.current().unwrap(), Some(appended));
-        assert!(cp.compare_advance(Some(appended), Head { sequence: 512, digest: [3; 32] }).is_err());
+        assert!(cp
+            .compare_advance(
+                Some(appended),
+                Head {
+                    sequence: 512,
+                    digest: [3; 32]
+                }
+            )
+            .is_err());
         assert!(cp.current().is_err());
         drop(cp);
         let mut cp = LocalCheckpoint::open(&path, owner).unwrap();
-        assert!(cp.compare_advance(Some(initial), Head { sequence: 1024, digest: [4; 32] }).is_err());
+        assert!(cp
+            .compare_advance(
+                Some(initial),
+                Head {
+                    sequence: 1024,
+                    digest: [4; 32]
+                }
+            )
+            .is_err());
         drop(cp);
         let mut cp = LocalCheckpoint::open(&path, owner).unwrap();
         assert!(cp.compare_advance(Some(appended), initial).is_err());
@@ -1259,11 +1304,46 @@ fn parse_fence_reply(buf: &[u8], expect_token: Option<u64>) -> Result<FenceReply
     Ok(FenceReply { token, head })
 }
 
+/// Effective credential that owns files this process creates.
+///
+/// `/proc/self` is one procfs magic link. Its target must be a single numeric
+/// pid directory, and that directory's inode must be the object `metadata`
+/// returns for `/proc/self`. The directory owner is the effective uid. Missing
+/// procfs, an extra path component, or an inode mismatch fails closed. This
+/// crate forbids `unsafe`, so `libc::getuid` is not available here.
+fn process_owner_uid() -> Result<u32, StoreError> {
+    let link = fs::read_link("/proc/self").map_err(|_| StoreError)?;
+    let name = link.to_str().ok_or(StoreError)?;
+    let bytes = name.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > 20
+        || bytes[0] == b'0'
+        || !bytes.iter().all(|byte| byte.is_ascii_digit())
+    {
+        return Err(StoreError);
+    }
+    let direct = Path::new("/proc").join(name);
+    let linked = fs::symlink_metadata(&direct).map_err(|_| StoreError)?;
+    let followed = fs::metadata("/proc/self").map_err(|_| StoreError)?;
+    if !linked.is_dir()
+        || linked.file_type().is_symlink()
+        || linked.dev() != followed.dev()
+        || linked.ino() != followed.ino()
+    {
+        return Err(StoreError);
+    }
+    Ok(linked.uid())
+}
+
 fn set_socket_timeouts(stream: &UnixStream) -> Result<(), StoreError> {
     // std sets SO_RCVTIMEO and SO_SNDTIMEO (struct timeval, 2s). A zero timeout
     // is rejected by std; 2s is not retried by the caller.
-    stream.set_read_timeout(Some(FENCE_TIMEOUT)).map_err(|_| StoreError)?;
-    stream.set_write_timeout(Some(FENCE_TIMEOUT)).map_err(|_| StoreError)?;
+    stream
+        .set_read_timeout(Some(FENCE_TIMEOUT))
+        .map_err(|_| StoreError)?;
+    stream
+        .set_write_timeout(Some(FENCE_TIMEOUT))
+        .map_err(|_| StoreError)?;
     Ok(())
 }
 
@@ -1276,19 +1356,21 @@ impl UnixSocketCheckpoint {
         }
         let file = OpenOptions::new()
             .read(true)
-            .write(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(path)
             .map_err(|_| StoreError)?;
         let meta = file.metadata().map_err(|_| StoreError)?;
         if !meta.file_type().is_socket()
-            || meta.uid() != unsafe { libc::getuid() }
+            || meta.uid() != process_owner_uid()?
             || meta.mode() & 0o777 != 0o600
             || meta.nlink() != 1
         {
             return Err(StoreError);
         }
-        Ok(Self { path: path.into(), token: None })
+        Ok(Self {
+            path: path.into(),
+            token: None,
+        })
     }
 
     fn exchange(&self, frame: &[u8], expect_token: Option<u64>) -> Result<FenceReply, StoreError> {
@@ -1299,7 +1381,9 @@ impl UnixSocketCheckpoint {
         set_socket_timeouts(&stream)?;
         stream.set_nonblocking(false).map_err(|_| StoreError)?;
         (&stream).write_all(frame).map_err(|_| StoreError)?;
-        stream.shutdown(std::net::Shutdown::Write).map_err(|_| StoreError)?;
+        stream
+            .shutdown(std::net::Shutdown::Write)
+            .map_err(|_| StoreError)?;
         let mut buf = [0u8; FENCE_RESPONSE_LEN];
         (&stream).read_exact(&mut buf).map_err(|_| StoreError)?;
         parse_fence_reply(&buf, expect_token)
@@ -1310,27 +1394,57 @@ impl Checkpoint for UnixSocketCheckpoint {
     fn owner_fencing_token(&mut self) -> Result<u64, StoreError> {
         if let Some(token) = self.token {
             let reply = self.exchange(
-                &fence_request(FENCE_OP_TOKEN, token, None, Head { sequence: 0, digest: [0; 32] }),
+                &fence_request(
+                    FENCE_OP_TOKEN,
+                    token,
+                    None,
+                    Head {
+                        sequence: 0,
+                        digest: [0; 32],
+                    },
+                ),
                 Some(token),
             )?;
-            if reply.head.is_some() { return Err(StoreError); }
+            if reply.head.is_some() {
+                return Err(StoreError);
+            }
             return Ok(token);
         }
         let reply = self.exchange(
-            &fence_request(FENCE_OP_ACQUIRE, 0, None, Head { sequence: 0, digest: [0; 32] }),
+            &fence_request(
+                FENCE_OP_ACQUIRE,
+                0,
+                None,
+                Head {
+                    sequence: 0,
+                    digest: [0; 32],
+                },
+            ),
             None,
         )?;
-        if reply.head.is_some() || reply.token <= 1 { return Err(StoreError); }
+        if reply.head.is_some() || reply.token <= 1 {
+            return Err(StoreError);
+        }
         self.token = Some(reply.token);
         Ok(reply.token)
     }
 
     fn current(&mut self) -> Result<Option<Head>, StoreError> {
         let token = self.owner_fencing_token()?;
-        Ok(self.exchange(&fence_request(FENCE_OP_CURRENT, token, None, Head {
-            sequence: 0,
-            digest: [0; 32],
-        }), Some(token))?.head)
+        Ok(self
+            .exchange(
+                &fence_request(
+                    FENCE_OP_CURRENT,
+                    token,
+                    None,
+                    Head {
+                        sequence: 0,
+                        digest: [0; 32],
+                    },
+                ),
+                Some(token),
+            )?
+            .head)
     }
 
     fn compare_advance(&mut self, _old: Option<Head>, _new: Head) -> Result<(), StoreError> {
@@ -1384,11 +1498,19 @@ mod unix_socket_checkpoint_tests {
         let mut extra = [0u8; 1];
         match stream.read(&mut extra) {
             Ok(0) => Ok(buf),
-            _ => Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "trailing")),
+            _ => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "trailing",
+            )),
         }
     }
 
-    fn write_reply(stream: &mut ServerStream, status: u8, token: u64, head: Option<Head>) -> std::io::Result<()> {
+    fn write_reply(
+        stream: &mut ServerStream,
+        status: u8,
+        token: u64,
+        head: Option<Head>,
+    ) -> std::io::Result<()> {
         let mut buf = [0u8; FENCE_RESPONSE_LEN];
         buf[..4].copy_from_slice(FENCE_MAGIC);
         buf[4] = status;
@@ -1403,7 +1525,10 @@ mod unix_socket_checkpoint_tests {
 
     fn serve(listener: UnixListener) {
         thread::spawn(move || {
-            let mut peer = Peer { token: 2, head: None };
+            let mut peer = Peer {
+                token: 2,
+                head: None,
+            };
             for incoming in listener.incoming() {
                 let mut stream = match incoming {
                     Ok(stream) => stream,
@@ -1436,7 +1561,7 @@ mod unix_socket_checkpoint_tests {
                     sequence: u64::from_be_bytes(frame[55..63].try_into().unwrap()),
                     digest: frame[63..95].try_into().unwrap(),
                 };
-            match frame[5] {
+                match frame[5] {
                     FENCE_OP_TOKEN => {
                         if request_token != 0 && request_token != peer.token {
                             let _ = write_reply(&mut stream, 1, peer.token, None);
@@ -1445,7 +1570,11 @@ mod unix_socket_checkpoint_tests {
                         }
                     }
                     FENCE_OP_ACQUIRE => {
-                        if request_token != 0 || old.is_some() || new.sequence != 0 || new.digest != [0; 32] {
+                        if request_token != 0
+                            || old.is_some()
+                            || new.sequence != 0
+                            || new.digest != [0; 32]
+                        {
                             let _ = write_reply(&mut stream, 1, peer.token, peer.head);
                             continue;
                         }
@@ -1454,14 +1583,18 @@ mod unix_socket_checkpoint_tests {
                                 peer.token = token;
                                 let _ = write_reply(&mut stream, 0, peer.token, None);
                             }
-                            _ => { let _ = write_reply(&mut stream, 1, peer.token, peer.head); }
+                            _ => {
+                                let _ = write_reply(&mut stream, 1, peer.token, peer.head);
+                            }
                         }
                     }
                     FENCE_OP_CURRENT => {
                         let _ = write_reply(&mut stream, 0, peer.token, peer.head);
                     }
                     FENCE_OP_CAS => {
-                        if request_token != peer.token || old != peer.head || new.sequence == 0
+                        if request_token != peer.token
+                            || old != peer.head
+                            || new.sequence == 0
                             || old.is_some_and(|prior| new.sequence <= prior.sequence)
                         {
                             let _ = write_reply(&mut stream, 1, peer.token, peer.head);
@@ -1496,18 +1629,47 @@ mod unix_socket_checkpoint_tests {
         let mut client = UnixSocketCheckpoint::open(&path).unwrap();
         assert_eq!(client.owner_fencing_token().unwrap(), 2);
         assert_eq!(client.current().unwrap(), None);
-        let first = Head { sequence: 1, digest: [7; 32] };
-        let second = Head { sequence: 2, digest: [8; 32] };
+        let first = Head {
+            sequence: 1,
+            digest: [7; 32],
+        };
+        let second = Head {
+            sequence: 2,
+            digest: [8; 32],
+        };
         client.compare_advance_fenced(2, None, first).unwrap();
         assert_eq!(client.current().unwrap(), Some(first));
-        assert!(client.compare_advance_fenced(1, Some(first), second).is_err());
-        assert!(client.compare_advance_fenced(3, Some(first), second).is_err());
+        assert!(client
+            .compare_advance_fenced(1, Some(first), second)
+            .is_err());
+        assert!(client
+            .compare_advance_fenced(3, Some(first), second)
+            .is_err());
         assert_eq!(client.current().unwrap(), Some(first));
         assert!(client.compare_advance_fenced(2, None, second).is_err());
-        assert!(client.compare_advance_fenced(2, Some(second), Head { sequence: 3, digest: [9; 32] }).is_err());
-        client.compare_advance_fenced(2, Some(first), second).unwrap();
+        assert!(client
+            .compare_advance_fenced(
+                2,
+                Some(second),
+                Head {
+                    sequence: 3,
+                    digest: [9; 32]
+                }
+            )
+            .is_err());
+        client
+            .compare_advance_fenced(2, Some(first), second)
+            .unwrap();
         assert_eq!(client.current().unwrap(), Some(second));
-        assert!(client.compare_advance(Some(second), Head { sequence: 4, digest: [1; 32] }).is_err());
+        assert!(client
+            .compare_advance(
+                Some(second),
+                Head {
+                    sequence: 4,
+                    digest: [1; 32]
+                }
+            )
+            .is_err());
         drop(client);
         let _ = std::fs::remove_file(&path);
     }
@@ -1532,7 +1694,16 @@ mod unix_socket_checkpoint_tests {
         });
         let mut client = UnixSocketCheckpoint::open(&path).unwrap();
         assert!(client.owner_fencing_token().is_err());
-        assert!(client.compare_advance_fenced(2, None, Head { sequence: 1, digest: [1; 32] }).is_err());
+        assert!(client
+            .compare_advance_fenced(
+                2,
+                None,
+                Head {
+                    sequence: 1,
+                    digest: [1; 32]
+                }
+            )
+            .is_err());
         drop(client);
         let _ = std::fs::remove_file(&path);
         assert!(UnixSocketCheckpoint::open(Path::new("relative.sock")).is_err());

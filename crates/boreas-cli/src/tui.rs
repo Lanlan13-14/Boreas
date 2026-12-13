@@ -1604,13 +1604,13 @@ mod tests {
             assert!(rendered.contains("BOREAS CONSOLE"));
         }
         let zh = render_menu(&plan_zh()).unwrap();
-        assert!(zh.contains("实时链路遥测"));
+        assert!(zh.contains("链路状态"));
         assert!(zh.contains("[L] 简中"));
         let tw = render_menu(&plan_tw()).unwrap();
-        assert!(tw.contains("即時鏈路遙測"));
+        assert!(tw.contains("鏈路狀態"));
         assert!(tw.contains("[L] 繁中"));
         let en = render_menu(&plan_en()).unwrap();
-        assert!(en.contains("Live Telemetry"));
+        assert!(en.contains("Link status"));
         assert!(en.contains("[L] EN"));
     }
 
@@ -1619,8 +1619,8 @@ mod tests {
         let mut model = plan_en();
         model.selected = 6;
         let rendered = render_menu(&model).unwrap();
-        assert!(rendered.contains("> [6] Mode & Revoke"));
-        assert!(rendered.contains("  [1] Live Telemetry"));
+        assert!(rendered.contains("> [6] Security status"));
+        assert!(rendered.contains("  [1] Link status"));
         assert!(!rendered.contains("> [1]"));
     }
 
@@ -1635,8 +1635,8 @@ mod tests {
         let lines: Vec<&str> = rendered.split('\n').collect();
         assert_eq!(lines.len(), 10);
         assert!(lines.iter().any(|line| display_width(line) != BOX_WIDTH));
-        assert!(rendered.contains("> [1] 实时链路遥测"));
-        assert!(rendered.contains("[9] 解绑或干净卸载"));
+        assert!(rendered.contains("> [1] 链路状态"));
+        assert!(rendered.contains("[9] 卸载与解绑"));
         assert!(!rendered.as_bytes().contains(&0x1B));
     }
 

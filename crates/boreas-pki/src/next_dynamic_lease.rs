@@ -6,7 +6,9 @@
 use crate::{
     next_address_directory::VerifiedDirectory,
     next_attach::{VerifiedAttachmentGrant, VerifiedCoreOperational},
-    next_lease::{AllocatorEpoch, CoreId, LeaseAddress, LeaseBinding, LeaseEpoch, LeaseId, SessionId},
+    next_lease::{
+        AllocatorEpoch, CoreId, LeaseAddress, LeaseBinding, LeaseEpoch, LeaseId, SessionId,
+    },
 };
 use openssl::{
     pkey::{KeyType, PKey, Private},
@@ -113,12 +115,28 @@ fn body(
     }
     Ok(b)
 }
+/// Signing material. The test-only variant is not a key: public DER is checked
+/// and dropped, and `sign` refuses it before `Signer` is constructed.
+enum OperationalKey {
+    Private(PKey<Private>),
+    #[cfg(test)]
+    Refused,
+}
+
+fn private_key(key: &OperationalKey) -> Result<&PKey<Private>, Error> {
+    match key {
+        OperationalKey::Private(key) => Ok(key),
+        #[cfg(test)]
+        OperationalKey::Refused => Err(Error),
+    }
+}
+
 /// Restricted operational key signer. It does not itself persist or authorize
 /// the allocator transaction. Never expose to untrusted peers as a raw signing oracle.
 pub struct LeaseSigner {
     core: VerifiedCoreOperational,
-    ed: PKey<Private>,
-    pq: PKey<Private>,
+    ed: OperationalKey,
+    pq: OperationalKey,
 }
 #[cfg(test)]
 impl LeaseSigner {
@@ -126,10 +144,15 @@ impl LeaseSigner {
     /// before `sign`; production construction stays on `LeaseSigner::new`.
     pub(crate) fn unbound_for_test(core: VerifiedCoreOperational) -> Result<Self, Error> {
         let (ed, pq) = core.core_public_keys();
+        let ed = PKey::public_key_from_der(ed).map_err(|_| Error)?;
+        let pq = PKey::public_key_from_der(pq).map_err(|_| Error)?;
+        if !ed.is_a(KeyType::ED25519) || !pq.is_a(KeyType::ML_DSA_65) {
+            return Err(Error);
+        }
         Ok(Self {
             core,
-            ed: PKey::public_key_from_der(ed).map_err(|_| Error)?,
-            pq: PKey::public_key_from_der(pq).map_err(|_| Error)?,
+            ed: OperationalKey::Refused,
+            pq: OperationalKey::Refused,
         })
     }
 }
@@ -145,10 +168,16 @@ impl LeaseSigner {
         {
             return Err(Error);
         }
-        Ok(Self { core, ed, pq })
+        Ok(Self {
+            core,
+            ed: OperationalKey::Private(ed),
+            pq: OperationalKey::Private(pq),
+        })
     }
     /// Independently root-verified allocator, not a peer-supplied signing key.
-    pub(crate) fn verified_core(&self) -> &VerifiedCoreOperational { &self.core }
+    pub(crate) fn verified_core(&self) -> &VerifiedCoreOperational {
+        &self.core
+    }
     pub(crate) fn deadline(&self) -> u64 {
         self.core
             .authorization_validity()
@@ -203,10 +232,10 @@ impl LeaseSigner {
         )?;
         let mut msg = DOMAIN.to_vec();
         msg.extend_from_slice(&tbs);
-        let ed25519 = Signer::new_without_digest(&self.ed)
+        let ed25519 = Signer::new_without_digest(private_key(&self.ed)?)
             .and_then(|mut s| s.sign_oneshot_to_vec(&msg))
             .map_err(|_| Error)?;
-        let mldsa65 = Signer::new_without_digest(&self.pq)
+        let mldsa65 = Signer::new_without_digest(private_key(&self.pq)?)
             .and_then(|mut s| s.sign_oneshot_to_vec(&msg))
             .map_err(|_| Error)?;
         Ok(SignedLease {
@@ -266,9 +295,15 @@ pub struct VerifiedLease {
     expires: u64,
 }
 impl VerifiedLease {
-    pub fn binding(&self) -> LeaseBinding { self.binding }
-    pub fn issued(&self) -> u64 { self.issued }
-    pub fn expires(&self) -> u64 { self.expires }
+    pub fn binding(&self) -> LeaseBinding {
+        self.binding
+    }
+    pub fn issued(&self) -> u64 {
+        self.issued
+    }
+    pub fn expires(&self) -> u64 {
+        self.expires
+    }
 }
 
 /// Decode an ASSIGN envelope and authenticate its exact binding with both
@@ -276,23 +311,49 @@ impl VerifiedLease {
 /// Never use unverified TBS fields to publish, and do not treat successful
 /// validation as an ACK or as evidence of current revocation/fence state.
 pub fn verify_envelope(
-    raw: &[u8], core: &VerifiedCoreOperational, directory: &VerifiedDirectory,
-    attachment: &VerifiedAttachmentGrant, now: u64,
+    raw: &[u8],
+    core: &VerifiedCoreOperational,
+    directory: &VerifiedDirectory,
+    attachment: &VerifiedAttachmentGrant,
+    now: u64,
 ) -> Result<VerifiedLease, Error> {
     let signed = SignedLease::decode(raw)?;
     let t = &signed.tbs;
     // TBS_LEN is fixed by SignedLease::decode; offsets follow body() above.
     let core_id = CoreId::new(t[89]).ok_or(Error)?;
-    let allocator_epoch = AllocatorEpoch::new(u64::from_be_bytes(t[98..106].try_into().map_err(|_| Error)?)).ok_or(Error)?;
+    let allocator_epoch = AllocatorEpoch::new(u64::from_be_bytes(
+        t[98..106].try_into().map_err(|_| Error)?,
+    ))
+    .ok_or(Error)?;
     let lease_id = LeaseId::from_bytes(t[106..122].try_into().map_err(|_| Error)?);
-    let lease_epoch = LeaseEpoch::new(u64::from_be_bytes(t[122..130].try_into().map_err(|_| Error)?)).ok_or(Error)?;
+    let lease_epoch = LeaseEpoch::new(u64::from_be_bytes(
+        t[122..130].try_into().map_err(|_| Error)?,
+    ))
+    .ok_or(Error)?;
     let session = SessionId::from_bytes(t[130..146].try_into().map_err(|_| Error)?);
     let address = address(t[146..150].try_into().map_err(|_| Error)?)?;
-    let binding = LeaseBinding::new(lease_id, session, address, core_id, allocator_epoch, lease_epoch);
-    let issued = u64::from_be_bytes(t[ISSUED_OFFSET..EXPIRES_OFFSET].try_into().map_err(|_| Error)?);
+    let binding = LeaseBinding::new(
+        lease_id,
+        session,
+        address,
+        core_id,
+        allocator_epoch,
+        lease_epoch,
+    );
+    let issued = u64::from_be_bytes(
+        t[ISSUED_OFFSET..EXPIRES_OFFSET]
+            .try_into()
+            .map_err(|_| Error)?,
+    );
     let expires = u64::from_be_bytes(t[EXPIRES_OFFSET..TBS_LEN].try_into().map_err(|_| Error)?);
-    verify(&signed, core, directory, attachment, binding, issued, expires, now)?;
-    Ok(VerifiedLease { binding, issued, expires })
+    verify(
+        &signed, core, directory, attachment, binding, issued, expires, now,
+    )?;
+    Ok(VerifiedLease {
+        binding,
+        issued,
+        expires,
+    })
 }
 
 /// Convenience for rejecting malformed addresses before constructing bindings.

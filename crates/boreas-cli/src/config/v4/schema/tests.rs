@@ -449,7 +449,7 @@ fn hop_is_an_optional_string_integer_table() {
 
     let nested = EDGE.replace(
         "[trust]",
-        "[hop]\nroots = \"fixture-roots\"\nnested = [1]\n[trust]",
+        "[hop]\nroots = [1]\n[trust]",
     );
     let error = rejected(&nested);
     assert_eq!(error.code, ErrorCode::TypeMismatch);

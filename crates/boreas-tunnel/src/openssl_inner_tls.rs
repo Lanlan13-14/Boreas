@@ -715,7 +715,6 @@ impl OpenSslOuterTlsConnector {
     /// Peer-verification mode fixed on the immutable context. Tests use it to
     /// see that a clone did not rebuild or weaken the connector. It is not a
     /// live session and not a hostname decision.
-    #[cfg(test)]
     pub fn peer_verification(&self) -> bool {
         self.connector
             .context()

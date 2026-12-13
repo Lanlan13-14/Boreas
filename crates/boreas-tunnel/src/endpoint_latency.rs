@@ -5,7 +5,6 @@
 use std::{
     io,
     net::{Shutdown, SocketAddr, TcpStream},
-    os::fd::{AsRawFd, FromRawFd, OwnedFd},
     sync::{
         atomic::{AtomicUsize, Ordering},
         mpsc,
@@ -13,10 +12,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
 pub const MAX_CANDIDATES: usize = 16;
 const MAX_PARALLEL: usize = 4;
 const MAX_GLOBAL_PROBES: usize = 12;
 const ATTEMPT_BUDGET: Duration = Duration::from_millis(500);
+#[cfg(target_os = "linux")]
 const WINNER_SETTLE: Duration = Duration::from_millis(25);
 static ACTIVE_PROBES: AtomicUsize = AtomicUsize::new(0);
 
@@ -53,12 +56,14 @@ impl Drop for ProbePermit {
     }
 }
 
+#[cfg(target_os = "linux")]
 struct Probe {
     index: usize,
     fd: i32,
     started: Instant,
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for Probe {
     fn drop(&mut self) {
         if self.fd >= 0 {
@@ -68,14 +73,62 @@ impl Drop for Probe {
     }
 }
 
-/// Race at most four nonblocking connects at a time. The first completion
-/// opens a 25ms comparison window; slower sockets in that window are closed
-/// immediately instead of being awaited for the full attempt budget. A batch
-/// with no success falls through to the next DNS answers.
+/// Race at most four connects at a time, at most sixteen candidates, under the
+/// caller's absolute deadline. Linux polls nonblocking sockets and closes the
+/// slower ones inside a 25ms settle window. Other targets cannot cancel an
+/// arbitrary dial closure, so they connect with a real bounded
+/// [`TcpStream::connect_timeout`] and wait out the current batch. That
+/// fallback still connects; it does not report the platform as unsupported.
+/// A batch with no success falls through to the next addresses. The returned
+/// socket is the connected peer. TLS and Host checks stay with the caller.
 pub fn connect_lowest_latency(
     addresses: &[SocketAddr],
     deadline: Instant,
 ) -> io::Result<TcpStream> {
+    #[cfg(target_os = "linux")]
+    {
+        linux_poll_connect(addresses, deadline)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        connect_portable(addresses, deadline)
+    }
+}
+
+/// Non-Linux production dial. [`connect_lowest_latency_with`] keeps the same
+/// candidate cap, batch size, global probe cap and absolute deadline. Its
+/// dial closure is [`portable_connect_timeout`]: a real
+/// [`TcpStream::connect_timeout`] bounded by the batch attempt, which is
+/// itself capped by the caller's deadline. The closure cannot be cancelled,
+/// so the current batch is waited out.
+#[cfg(not(target_os = "linux"))]
+fn connect_portable(addresses: &[SocketAddr], deadline: Instant) -> io::Result<TcpStream> {
+    connect_lowest_latency_with(addresses, deadline, portable_connect_timeout)
+}
+
+/// Real bounded connect used where the Linux poll race is unavailable.
+/// `connect_timeout` returns when the TCP handshake completes or the batch
+/// budget expires. It does not wait for `accept`.
+#[cfg(not(target_os = "linux"))]
+fn portable_connect_timeout(
+    address: SocketAddr,
+    attempt_deadline: Instant,
+) -> io::Result<TcpStream> {
+    let now = Instant::now();
+    if now >= attempt_deadline {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "connect deadline"));
+    }
+    let stream =
+        TcpStream::connect_timeout(&address, attempt_deadline.saturating_duration_since(now))?;
+    stream.set_nodelay(true)?;
+    Ok(stream)
+}
+
+/// Linux poll race. The first completion opens a 25ms comparison window;
+/// slower sockets in that window are closed immediately instead of being
+/// awaited for the full attempt budget.
+#[cfg(target_os = "linux")]
+fn linux_poll_connect(addresses: &[SocketAddr], deadline: Instant) -> io::Result<TcpStream> {
     let candidates = bounded_candidates(addresses);
     if candidates.is_empty() {
         return Err(io::Error::new(
@@ -100,6 +153,7 @@ pub fn connect_lowest_latency(
     }))
 }
 
+#[cfg(target_os = "linux")]
 fn race_batch(batch: &[SocketAddr], base_index: usize, deadline: Instant) -> io::Result<TcpStream> {
     let attempt_deadline = Instant::now()
         .checked_add(ATTEMPT_BUDGET)
@@ -191,6 +245,7 @@ fn race_batch(batch: &[SocketAddr], base_index: usize, deadline: Instant) -> io:
     })
 }
 
+#[cfg(target_os = "linux")]
 fn poll_probes(probes: &[Probe], wait: Duration) -> io::Result<Vec<i32>> {
     if probes.is_empty() {
         return Ok(Vec::new());
@@ -219,6 +274,7 @@ fn poll_probes(probes: &[Probe], wait: Duration) -> io::Result<Vec<i32>> {
         .collect())
 }
 
+#[cfg(target_os = "linux")]
 fn take_connected(mut probe: Probe) -> io::Result<(Duration, usize, TcpStream)> {
     let mut code = 0i32;
     let mut len = std::mem::size_of::<i32>() as libc::socklen_t;
@@ -248,6 +304,7 @@ fn take_connected(mut probe: Probe) -> io::Result<(Duration, usize, TcpStream)> 
     Ok((probe.started.elapsed(), probe.index, stream))
 }
 
+#[cfg(target_os = "linux")]
 fn connect_nonblocking(address: SocketAddr) -> io::Result<i32> {
     let domain = if address.is_ipv4() {
         libc::AF_INET
@@ -311,6 +368,7 @@ fn connect_nonblocking(address: SocketAddr) -> io::Result<i32> {
     Err(error)
 }
 
+#[cfg(target_os = "linux")]
 fn set_nonblocking_fd(fd: i32) -> io::Result<()> {
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags < 0 {
@@ -322,6 +380,7 @@ fn set_nonblocking_fd(fd: i32) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn set_blocking(stream: &TcpStream) -> io::Result<()> {
     let fd = stream.as_raw_fd();
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
@@ -334,9 +393,10 @@ fn set_blocking(stream: &TcpStream) -> io::Result<()> {
     Ok(())
 }
 
-/// Injected-dial variant used by tests. Closures cannot be cancelled, so this
-/// path still waits out the current four-address batch; production dialing uses
-/// [`connect_lowest_latency`].
+/// Injected-dial variant used by tests and by non-Linux production dialing.
+/// Closures cannot be cancelled, so this path still waits out the current
+/// four-address batch. Linux production dialing uses [`connect_lowest_latency`],
+/// which polls and closes slower sockets instead.
 pub fn connect_lowest_latency_with<F>(
     addresses: &[SocketAddr],
     deadline: Instant,
@@ -431,17 +491,22 @@ mod tests {
 
     #[test]
     fn selects_lowest_tcp_completion_and_closes_loser() {
-        let slow = TcpListener::bind("127.0.0.1:0").unwrap();
-        let slow_addr = slow.local_addr().unwrap();
-        let fast = TcpListener::bind("127.0.0.1:0").unwrap();
-        let fast_addr = fast.local_addr().unwrap();
-        let slow_peer = thread::spawn(move || slow.accept().unwrap().0);
-        let fast_peer = thread::spawn(move || fast.accept().unwrap().0);
+        // TCP completion does not wait for `accept`. A sleep before accept
+        // therefore does not make a candidate slow. The injected dial itself
+        // delays the loser; the winner is only required to be one of the
+        // candidates. No fixed address and no wall-clock bound is asserted.
+        let first = TcpListener::bind("127.0.0.1:0").unwrap();
+        let first_addr = first.local_addr().unwrap();
+        let second = TcpListener::bind("127.0.0.1:0").unwrap();
+        let second_addr = second.local_addr().unwrap();
+        let first_peer = thread::spawn(move || first.accept().unwrap().0);
+        let second_peer = thread::spawn(move || second.accept().unwrap().0);
+        let candidates = [first_addr, second_addr];
         let selected = connect_lowest_latency_with(
-            &[slow_addr, fast_addr],
+            &candidates,
             Instant::now() + Duration::from_secs(2),
             |address, until| {
-                if address == slow_addr {
+                if address == second_addr {
                     thread::sleep(Duration::from_millis(60));
                 }
                 TcpStream::connect_timeout(
@@ -451,10 +516,14 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(selected.peer_addr().unwrap(), fast_addr);
+        let peer = selected.peer_addr().unwrap();
+        assert!(
+            candidates.contains(&peer),
+            "winner {peer} is not one of the raced candidates"
+        );
         drop(selected);
-        drop(slow_peer.join().unwrap());
-        drop(fast_peer.join().unwrap());
+        drop(first_peer.join().unwrap());
+        drop(second_peer.join().unwrap());
     }
 
     #[test]

@@ -227,7 +227,8 @@ impl<C: Checkpoint> ReconcileCheckpoint<C> {
             next.revision = self.head.sequence.checked_add(1).ok_or_else(bad)?;
             let bytes = encode(&next); let new_head = image_head(&bytes)?;
             stage(&self.staging, self.owner, &bytes)?; sync_parent(&self.path)?;
-            storage(self.anchor.compare_advance(Some(self.head), new_head))?;
+            let previous = self.head;
+            storage(self.anchor.compare_advance(Some(previous), new_head))?;
             fs::rename(&self.staging, &self.path)?; sync_parent(&self.path)?;
             if storage(self.anchor.current())? != Some(new_head) { return Err(bad()); }
             self.head = new_head; self.image = next; self.validate()

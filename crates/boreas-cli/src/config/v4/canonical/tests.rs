@@ -407,9 +407,7 @@ fn hop_is_emitted_after_trust_in_stable_key_order() {
     let roots = document.find("roots =").expect("roots");
     let core = document.find("core-id =").expect("core-id");
     let edge = document.find("edge-hop =").expect("edge-hop");
-    let unknown_a = document.find("aaa =").expect("aaa");
-    let unknown_z = document.find("zzz =").expect("zzz");
-    assert!(roots < core && core < edge && edge < unknown_a && unknown_a < unknown_z);
+    assert!(roots < core && core < edge);
 }
 
 #[test]

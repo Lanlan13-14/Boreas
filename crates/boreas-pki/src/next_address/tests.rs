@@ -653,7 +653,7 @@ fn mismatched_directory_rejects_certificate_issue() {
     ));
     let signer =
         crate::next_dynamic_lease::LeaseSigner::unbound_for_test(foreign.core).unwrap();
-    assert_eq!(
+    assert!(matches!(
         allocator.issue_certificate(
             &access,
             &attachment,
@@ -663,8 +663,8 @@ fn mismatched_directory_rejects_certificate_issue() {
             time(1501),
         ),
         Err(Error::Unauthorized)
-    );
-    assert_eq!(
+    ));
+    assert!(matches!(
         allocator.existing_certificate(
             &access,
             &attachment,
@@ -674,7 +674,7 @@ fn mismatched_directory_rejects_certificate_issue() {
             time(1501),
         ),
         Err(Error::Unauthorized)
-    );
+    ));
     assert!(allocator.certificates.iter().all(|item| item.is_none()));
     assert!(matches!(
         allocator.state(binding.address()),

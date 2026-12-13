@@ -962,6 +962,9 @@ fn dynamic_certificate_is_persisted_before_publication_and_replayed_exactly() {
         fn load(&mut self) -> Result<Snapshot, crate::next_address::StoreError> {
             self.inner.load()
         }
+        fn owner_fencing_token(&mut self) -> Result<u64, crate::next_address::StoreError> {
+            self.inner.owner_fencing_token()
+        }
         fn verify_fence(&mut self) -> Result<(), crate::next_address::StoreError> {
             self.inner.verify_fence()
         }
