@@ -1397,6 +1397,7 @@ where
         let is_wizard_start = matches!(step, ConsoleEffect::ConfigWizard);
         let is_wizard_preview = matches!(step, ConsoleEffect::ConfigWizardInput(_));
         let is_wizard_save = matches!(step, ConsoleEffect::ConfigWizardSave(_));
+        let is_apply_update = matches!(step, ConsoleEffect::ApplyUpdate(_));
         let outcome = perform(step, state.lang);
         if is_update {
             if let Some(report) = outcome.update_report {
@@ -1407,7 +1408,7 @@ where
             }
             continue;
         }
-        if matches!(step, ConsoleEffect::ApplyUpdate(_)) {
+        if is_apply_update {
             state.note_update_result(outcome.rows);
             continue;
         }
