@@ -1497,6 +1497,8 @@ mod tests {
     };
     use crate::i18n::Lang;
     use crate::update::Channel;
+
+    fn plan_zh() -> MenuModel {
         MenuModel {
             version: "1.11.0".to_string(),
             platform: "linux-arm64".to_string(),
