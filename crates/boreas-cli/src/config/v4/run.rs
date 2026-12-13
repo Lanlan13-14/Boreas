@@ -67,6 +67,7 @@ pub(crate) fn start(args: &[String]) -> (u8, String, String) {
     }
 }
 
+#[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
 pub(crate) fn start_with_provider(
     args: &[String],
     provider: &dyn revocation_fence::LiveRevocationProvider,
