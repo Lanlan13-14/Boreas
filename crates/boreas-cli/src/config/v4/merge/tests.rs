@@ -387,7 +387,30 @@ fn syntax_errors_report_only_safe_categories_and_positions() {
     // Duplicate keys inside one document are owned by the TOML parser; the
     // cross-part duplicate category is not silently widened to cover them.
     let intra_document = expect_err(merge(&[part(0, "core.toml", "x = 1\nx = 2\n")]));
-    assert_eq!(intra_document.code(), ErrorCode::Syntax);
+    assert_eq!(intra_document.code(), ErrorCode::DuplicateKey);
+    assert_eq!(intra_document.code_str(), "E_DUPLICATE_KEY");
+    assert_eq!(intra_document.shard(), Some(0));
+    assert_eq!(intra_document.first_shard(), Some(0));
+    assert_eq!(intra_document.line(), Some(2));
+    assert!(matches!(intra_document.column(), Some(column) if column >= 1));
+}
+
+#[test]
+fn repeated_table_declarations_inside_one_part_are_duplicate_keys() {
+    let duplicate_header = expect_err(merge(&[part(
+        0,
+        "core.toml",
+        "[routing]\naccept-overlay = true\n[routing]\naccept-overlay = false\n",
+    )]));
+    assert_eq!(duplicate_header.code(), ErrorCode::DuplicateKey);
+    assert_eq!(duplicate_header.first_shard(), Some(0));
+
+    let one_part_arrays = merge(&[part(
+        0,
+        "core.toml",
+        "[[listen]]\ntransport = 'direct'\n[[listen]]\ntransport = 'wss'\n",
+    )]);
+    assert!(one_part_arrays.is_ok(), "array tables in one shard are valid");
 }
 
 #[test]

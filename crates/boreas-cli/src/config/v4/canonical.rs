@@ -133,6 +133,29 @@ pub fn config_digest(config: &Config) -> Option<[u8; 32]> {
     None
 }
 
+#[cfg(test)]
+pub(super) fn canonical_toml_for_test(config: &Config) -> String {
+    let mut sink = TestSink { out: String::new() };
+    emit(config, &mut sink);
+    sink.out
+}
+
+#[cfg(test)]
+struct TestSink {
+    out: String,
+}
+
+#[cfg(test)]
+impl Sink for TestSink {
+    fn text(&mut self, text: &str) {
+        self.out.push_str(text);
+    }
+
+    fn protected(&mut self, value: &str) {
+        write_quoted(value, |chunk| self.out.push_str(chunk));
+    }
+}
+
 /// Private output target: formatted text, or one protected value.
 trait Sink {
     /// Emit already canonical, non-secret text verbatim.
@@ -285,9 +308,8 @@ fn emit_trust(trust: &Trust, sink: &mut impl Sink) {
     write_protected(sink, "policy", trust.policy.as_str());
 }
 
-/// Deterministic `[hop]` key order: common fields first, then the Core-only
-/// operational/revocation/named-Edge fields. Unknown string/integer keys are
-/// preserved after these in lexical order, never dropped.
+/// All accepted schema fields (including extensions used by downstream
+/// material consumers) must have a deterministic canonical representation.
 const HOP_KEY_ORDER: &[&str] = &[
     "roots",
     "identity-ca",
@@ -306,6 +328,11 @@ const HOP_KEY_ORDER: &[&str] = &[
     "operational-mldsa65",
     "revocation-ed25519",
     "revocation-mldsa65",
+    "membership",
+    "local-identity",
+    "identity-authority",
+    "identity-authority-ed25519",
+    "identity-authority-mldsa65",
     "edge-device-id",
     "edge-identity-generation",
     "edge-hop",

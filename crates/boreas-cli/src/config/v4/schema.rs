@@ -373,6 +373,67 @@ const ROUTING_KEYS: &[&str] = &["accept-overlay", "accept", "advertise", "allow-
 const ENROLLMENT_KEYS: &[&str] = &["enabled"];
 const LIMITS_KEYS: &[&str] = &["sessions", "streams-per-session", "buffer-bytes"];
 
+// `[hop]` is an opaque-to-schema payload only in value encoding, not in its
+// key space. Keep the structural allowlists here so static check/show/digest
+// reject include/path/override extensions before any runtime material decoder
+// is available. `material` shares these lists for its defensive recheck.
+pub(super) const EDGE_HOP_KEYS: &[&str] = &[
+    "roots",
+    "identity-ca",
+    "policy-ed25519",
+    "policy-mldsa65",
+    "core-id",
+    "core-generation",
+    "core-hop",
+    "core-hop-ed25519",
+    "core-hop-mldsa65",
+    "access",
+    "access-ed25519",
+    "access-mldsa65",
+    "edge-device-id",
+    "edge-identity-generation",
+    "edge-hop",
+    "edge-hop-ed25519",
+    "edge-hop-mldsa65",
+    "core-operational",
+    "operational-ed25519",
+    "operational-mldsa65",
+    "static-assignment",
+    "static-assignment-ed25519",
+    "static-assignment-mldsa65",
+];
+pub(super) const CORE_HOP_KEYS: &[&str] = &[
+    "roots",
+    "identity-ca",
+    "policy-ed25519",
+    "policy-mldsa65",
+    "core-id",
+    "core-generation",
+    "core-hop",
+    "core-hop-ed25519",
+    "core-hop-mldsa65",
+    "access",
+    "access-ed25519",
+    "access-mldsa65",
+    "operational-ed25519",
+    "operational-mldsa65",
+    "revocation-ed25519",
+    "revocation-mldsa65",
+    "membership",
+    "local-identity",
+    "identity-authority",
+    "identity-authority-ed25519",
+    "identity-authority-mldsa65",
+    "edge-device-id",
+    "edge-identity-generation",
+    "edge-hop",
+    "edge-hop-ed25519",
+    "edge-hop-mldsa65",
+    "static-assignment",
+    "static-assignment-ed25519",
+    "static-assignment-mldsa65",
+];
+
 /// Parse one already-merged `version = 4` document.
 ///
 /// The caller owns reading the bytes, enforcing document-size bounds, rejecting
@@ -428,7 +489,7 @@ fn parse_edge_document(table: &Table) -> Result<Config, ConfigError> {
         return Err(fail(ErrorCode::RoleForbiddenSection, top("limits")));
     }
     reject_unknown(table, EDGE_KEYS, "")?;
-    let hop = hop(table)?;
+    let hop = hop(table, Role::Edge)?;
 
     let instance = instance(table)?;
     let endpoint = endpoint_field(table, "endpoint", top("endpoint"))?;
@@ -514,7 +575,7 @@ fn parse_core_document(table: &Table) -> Result<Config, ConfigError> {
         return Err(fail(ErrorCode::RoleForbiddenSection, top("credential")));
     }
     reject_unknown(table, CORE_KEYS, "")?;
-    let hop = hop(table)?;
+    let hop = hop(table, Role::Core)?;
 
     let instance = instance(table)?;
     // A Core can dial either transport, so both local policies are always
@@ -635,13 +696,22 @@ fn instance_valid(raw: &str) -> bool {
         .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
 }
 
-/// Optional public `[hop]` table. Only string and integer leaves are accepted;
-/// any nested table/array/boolean/float is `E_TYPE_MISMATCH` at top `hop`.
-fn hop(table: &Table) -> Result<Option<Table>, ConfigError> {
+/// Optional public `[hop]` table. Keys are role-enumerated; only string and
+/// integer leaves are accepted. This ensures arbitrary unknown fields,
+/// includes, overrides, and external-path directives cannot bypass the
+/// top-level strict schema merely by being nested under `hop`.
+fn hop(table: &Table, role: Role) -> Result<Option<Table>, ConfigError> {
     let Some(value) = table.get("hop") else {
         return Ok(None);
     };
     let hop = table_at(value, top("hop"))?;
+    let allowed = match role {
+        Role::Edge => EDGE_HOP_KEYS,
+        Role::Core => CORE_HOP_KEYS,
+    };
+    if hop.keys().any(|key| !allowed.contains(&key.as_str())) {
+        return Err(fail(ErrorCode::UnknownField, FieldPath::unknown("hop")));
+    }
     if hop
         .iter()
         .any(|(_, value)| !matches!(value, Value::String(_) | Value::Integer(_)))

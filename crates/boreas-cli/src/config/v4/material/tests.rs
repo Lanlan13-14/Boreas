@@ -375,11 +375,12 @@ fn role_scoped_hop_keys_are_strict() {
         .clone();
     insert_string(&mut hop, "unexpected-edge-field", "not-valid-for-edge");
     table.insert("hop".to_owned(), Value::Table(hop));
-    let config = schema::parse_document(&table).expect("edge schema");
+    let structural_error = schema::parse_document(&table).unwrap_err();
     assert_eq!(
-        Material::from_table(&table, &config).unwrap_err(),
-        MaterialError::UnknownHopField
+        structural_error.code,
+        super::super::schema::ErrorCode::UnknownField
     );
+    assert_eq!(structural_error.path.to_string(), "hop.*");
 
     let mut table: Table = toml::from_str(
         r#"

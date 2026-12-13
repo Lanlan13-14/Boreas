@@ -101,6 +101,7 @@ use toml::{Table, Value};
 pub(super) mod authority_store;
 
 use super::model::{Body, Config, Core, Edge, Role};
+use super::schema::{CORE_HOP_KEYS, EDGE_HOP_KEYS};
 
 /// Largest encoded `[hop].roots` accepted. The raw bundle itself is bounded by
 /// `RootsBundle::decode`; this keeps one Edge document inside the v4 member cap.
@@ -120,63 +121,6 @@ const MAX_PRIVATE_KEY_PEM: usize = 16 * 1024;
 const MAX_PEM_LINE: usize = 64;
 const ED25519_SIGNATURE_LEN: usize = 64;
 const MLDSA65_SIGNATURE_LEN: usize = 3309;
-
-const EDGE_HOP_KEYS: &[&str] = &[
-    "roots",
-    "identity-ca",
-    "policy-ed25519",
-    "policy-mldsa65",
-    "core-id",
-    "core-generation",
-    "core-hop",
-    "core-hop-ed25519",
-    "core-hop-mldsa65",
-    "access",
-    "access-ed25519",
-    "access-mldsa65",
-    "edge-device-id",
-    "edge-identity-generation",
-    "edge-hop",
-    "edge-hop-ed25519",
-    "edge-hop-mldsa65",
-    "core-operational",
-    "operational-ed25519",
-    "operational-mldsa65",
-    "static-assignment",
-    "static-assignment-ed25519",
-    "static-assignment-mldsa65",
-];
-const CORE_HOP_KEYS: &[&str] = &[
-    "roots",
-    "identity-ca",
-    "policy-ed25519",
-    "policy-mldsa65",
-    "core-id",
-    "core-generation",
-    "core-hop",
-    "core-hop-ed25519",
-    "core-hop-mldsa65",
-    "access",
-    "access-ed25519",
-    "access-mldsa65",
-    "operational-ed25519",
-    "operational-mldsa65",
-    "revocation-ed25519",
-    "revocation-mldsa65",
-    "membership",
-    "local-identity",
-    "identity-authority",
-    "identity-authority-ed25519",
-    "identity-authority-mldsa65",
-    "edge-device-id",
-    "edge-identity-generation",
-    "edge-hop",
-    "edge-hop-ed25519",
-    "edge-hop-mldsa65",
-    "static-assignment",
-    "static-assignment-ed25519",
-    "static-assignment-mldsa65",
-];
 
 /// Why the `[hop]` material could not be turned into a typed provisioned value.
 ///
@@ -1554,8 +1498,10 @@ fn reject_unknown(hop: &Table, role: Role) -> Result<(), MaterialError> {
         Role::Edge => EDGE_HOP_KEYS,
         Role::Core => CORE_HOP_KEYS,
     };
-    if hop.keys().any(|key| !allowed.contains(&key.as_str())) {
-        return Err(MaterialError::UnknownHopField);
+    for key in hop.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(MaterialError::UnknownHopField);
+        }
     }
     Ok(())
 }

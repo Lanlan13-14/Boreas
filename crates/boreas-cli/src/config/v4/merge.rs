@@ -230,6 +230,21 @@ impl Error {
         }
     }
 
+    fn duplicate(
+        shard: u8,
+        first_shard: u8,
+        line: Option<u32>,
+        column: Option<u32>,
+    ) -> Self {
+        Self {
+            code: ErrorCode::DuplicateKey,
+            shard: Some(shard),
+            first_shard: Some(first_shard),
+            line,
+            column,
+        }
+    }
+
     fn conflict(code: ErrorCode, shard: u8, first_shard: Option<u8>) -> Self {
         Self {
             code,
@@ -322,7 +337,15 @@ pub fn merge(parts: &[Part<'_>]) -> Result<Table, Error> {
         let table = match part.text.parse::<Table>() {
             Ok(table) => table,
             Err(error) => {
-                let (line, column) = span_position(part.text, error.span());
+                let span = error.span();
+                let (line, column) = span_position(part.text, span.clone());
+                // The pinned TOML parser exposes a stable message accessor but
+                // no public error-kind enum. Compare its exact duplicate-key
+                // category without rendering or retaining it; all other parser
+                // errors remain content-free syntax diagnostics.
+                if error.message() == "duplicate key" {
+                    return Err(Error::duplicate(part.slot, part.slot, line, column));
+                }
                 return Err(Error::syntax(part.slot, line, column));
             }
         };

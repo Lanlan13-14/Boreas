@@ -49,11 +49,24 @@ transport = "direct"
 address = "0.0.0.0:7443"
 advertise = "direct://192.0.2.7:7443"
 "#;
-    let single = [node, trust, listener].concat();
+    let hop = r#"
+[hop]
+identity-authority = "authority-candidate"
+identity-authority-ed25519 = "signature-ed"
+identity-authority-mldsa65 = "signature-pq"
+local-identity = "signed-identity"
+membership = "signed-membership"
+operational-ed25519 = "operational-signature"
+operational-mldsa65 = "operational-pq-signature"
+revocation-ed25519 = "revocation-signature"
+revocation-mldsa65 = "revocation-pq-signature"
+"#;
+    let single = [node, trust, listener, hop].concat();
     let single = validate(Shape::SingleFile, &[Part::new(0, "<single>", &single)]).unwrap();
     let merged = validate(
         Shape::Directory,
         &[
+            Part::new(3, "30-hop.toml", hop),
             Part::new(2, "20-listen.toml", listener),
             Part::new(0, "00-node.toml", node),
             Part::new(1, "10-trust.toml", trust),
@@ -61,6 +74,16 @@ advertise = "direct://192.0.2.7:7443"
     )
     .unwrap();
     assert_eq!(single, merged);
+    assert_eq!(
+        canonical::canonical_toml_for_test(&single),
+        canonical::canonical_toml_for_test(&merged),
+        "single-file and split Core must emit byte-identical logical TOML"
+    );
+    assert_eq!(
+        canonical::config_digest(&single),
+        canonical::config_digest(&merged),
+        "the one canonical digest (including unavailable backend) must be layout-independent"
+    );
 }
 
 #[cfg(test)]

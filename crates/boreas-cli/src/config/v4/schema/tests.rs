@@ -1033,6 +1033,41 @@ fn core_rejects_edge_only_fields() {
 }
 
 #[test]
+fn unknown_hop_paths_and_overrides_are_rejected_by_the_static_schema() {
+    let edge = EDGE.replace(
+        "[trust]",
+        "[hop]\ninclude = \"/etc/boreas/override.toml\"\n[trust]",
+    );
+    let error = rejected(&edge);
+    assert_eq!(error.code, ErrorCode::UnknownField);
+    assert_eq!(error.path.to_string(), "hop.*");
+    assert!(!error.to_string().contains("override.toml"));
+
+    let core = CORE_DIRECT.replace(
+        "[trust]",
+        "[hop]\nexternal-path = \"$BOREAS_CONFIG_DIR/next.toml\"\n[trust]",
+    );
+    let error = rejected(&core);
+    assert_eq!(error.code, ErrorCode::UnknownField);
+    assert_eq!(error.path.to_string(), "hop.*");
+    assert!(!error.to_string().contains("BOREAS_CONFIG_DIR"));
+}
+
+#[test]
+fn accepted_hop_key_sets_are_role_specific_and_share_all_supported_fields() {
+    for key in super::EDGE_HOP_KEYS {
+        let source = EDGE.replace("[trust]", &format!("[hop]\n{key} = \"fixture\"\n[trust]"));
+        assert_eq!(accepted(&source).role, Role::Edge, "edge key {key}");
+    }
+    for key in super::CORE_HOP_KEYS {
+        let source = CORE_DIRECT.replace("[trust]", &format!("[hop]\n{key} = \"fixture\"\n[trust]"));
+        assert_eq!(accepted(&source).role, Role::Core, "core key {key}");
+    }
+    assert!(!super::EDGE_HOP_KEYS.contains(&"membership"));
+    assert!(super::CORE_HOP_KEYS.contains(&"membership"));
+}
+
+#[test]
 fn removed_concepts_are_refused_not_ignored() {
     for section in [
         "materials = \"/etc/boreas/materials\"",

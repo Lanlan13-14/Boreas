@@ -4,7 +4,7 @@
 //! socket, or runtime is touched; the only feature-gated dependency is the
 //! reviewed SHA-256 backend used by `config_digest`.
 
-use super::{config_digest, redacted_toml, write_quoted};
+use super::{canonical_toml_for_test, config_digest, redacted_toml, write_quoted};
 use crate::config::v4::model::Config;
 use crate::config::v4::schema::parse_document;
 use toml::Table;
@@ -465,6 +465,47 @@ fn nondefault_ping_intervals_are_rendered_independently() {
 }
 
 #[test]
+fn every_supported_hop_field_is_rendered_and_hashed() {
+    let core_hop = super::super::schema::CORE_HOP_KEYS
+        .iter()
+        .map(|key| format!("{key} = \"fixture-{key}\"\n"))
+        .collect::<String>();
+    let source = CORE_WSS.replace("[trust]", &format!("[hop]\n{core_hop}[trust]"));
+    let config = parse(&source);
+    let canonical = canonical_toml_for_test(&config);
+    for key in super::super::schema::CORE_HOP_KEYS {
+        assert!(
+            canonical.contains(format!("{key} = \"fixture-{key}\"").as_str()),
+            "canonical output dropped Core hop field {key}"
+        );
+    }
+
+    let edge_hop = super::super::schema::EDGE_HOP_KEYS
+        .iter()
+        .map(|key| format!("{key} = \"fixture-{key}\"\n"))
+        .collect::<String>();
+    let edge_source = EDGE.replace("[trust]", &format!("[hop]\n{edge_hop}[trust]"));
+    let edge_config = parse(&edge_source);
+    let edge_canonical = canonical_toml_for_test(&edge_config);
+    for key in super::super::schema::EDGE_HOP_KEYS {
+        assert!(
+            edge_canonical.contains(format!("{key} = \"fixture-{key}\"").as_str()),
+            "canonical output dropped Edge hop field {key}"
+        );
+    }
+
+    let core_before = match config_digest(&config) {
+        Some(digest) => digest,
+        None => return,
+    };
+    let changed = parse(&source.replace(
+        "membership = \"fixture-membership\"",
+        "membership = \"rotated-membership\"",
+    ));
+    assert_ne!(Some(core_before), config_digest(&changed));
+}
+
+#[test]
 fn opaque_canaries_never_appear_in_redacted_output() {
     let document = redacted_toml(&parse(CORE_DUAL));
     for canary in [
@@ -518,6 +559,10 @@ fn equivalent_formatting_and_key_order_render_identically() {
     let canonical = parse(EDGE);
     let reordered = parse(&EDGE_REORDERED.replace('\n', "\r\n"));
     assert_eq!(redacted_toml(&canonical), redacted_toml(&reordered));
+    assert_eq!(
+        super::canonical_toml_for_test(&canonical),
+        super::canonical_toml_for_test(&reordered)
+    );
 }
 
 #[test]
