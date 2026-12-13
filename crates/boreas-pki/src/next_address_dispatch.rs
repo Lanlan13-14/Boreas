@@ -83,10 +83,11 @@ pub fn frame(message: &Message) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
-/// Signed ACK receives a channel-authenticated result only after durable commit.
-/// RELEASE has no response; RENEW returns the next signed ASSIGN. This legacy
-/// entry point rejects every ACK; use `dispatch_verified` for device-signed ACK.
-/// Error/partial write means close/reset the stream; don't invent success.
+/// A device-signed ACK receives a channel-authenticated result only after durable commit.
+/// RELEASE returns a channel-authenticated result after quarantine is durable.
+/// RENEW returns the next signed ASSIGN. This legacy entry point rejects every
+/// unsigned ACK; use `dispatch_verified` for device-signed ACK. Error/partial write
+/// means close/reset the stream; don't invent success.
 #[allow(clippy::too_many_arguments)]
 pub fn dispatch<P: Checkpoint, C: CurrentState>(
     allocator: &mut Allocator<FileStore<P>, AddressAuthority<'_, C>>,
@@ -187,8 +188,10 @@ fn dispatch_inner<P: Checkpoint, C: CurrentState>(
             Message::Release { lease, epoch, session, address } => {
                 let b = binding(*lease, *epoch, *session, *address)?;
                 allocator.release(access, attachment, b, release_hold, now)?;
-                Ok(None)
+                Ok(Some(Message::ReleaseResult { lease: *lease, epoch: *epoch,
+                    session: *session, address: *address }))
             }
+            Message::ReleaseResult { .. } => Err(Error::InvalidRequest),
             Message::Assign { .. } | Message::AckResult { .. } => Err(Error::InvalidRequest),
         }
     })();

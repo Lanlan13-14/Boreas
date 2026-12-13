@@ -48,6 +48,14 @@ pub enum Message {
         session: [u8; 16],
         address: [u8; 4],
     },
+    /// Authenticated success response, emitted only after the Core has durably
+    /// quarantined the exact released lease. It is not proof that cleanup is done.
+    ReleaseResult {
+        lease: [u8; 16],
+        epoch: u64,
+        session: [u8; 16],
+        address: [u8; 4],
+    },
 }
 impl Message {
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
@@ -120,13 +128,9 @@ impl Message {
                 b.push(4);
                 binding(&mut b, lease, *epoch, session, address)?;
             }
-            Self::Release {
-                lease,
-                epoch,
-                session,
-                address,
-            } => {
-                b.push(5);
+            Self::Release { lease, epoch, session, address }
+            | Self::ReleaseResult { lease, epoch, session, address } => {
+                b.push(if matches!(self, Self::Release { .. }) { 5 } else { 8 });
                 binding(&mut b, lease, *epoch, session, address)?;
             }
         }
@@ -177,7 +181,7 @@ impl Message {
                     tbs: raw[66..276].to_vec(), ed25519: raw[276..340].to_vec(),
                     mldsa65: raw[340..3649].to_vec() }
             }
-            tag @ (3..=5) if raw.len() == if tag == 3 { 66 } else { 50 } => {
+    tag @ (3..=5 | 8) if raw.len() == if tag == 3 { 66 } else { 50 } => {
                 let lease = fixed(6)?;
                 let epoch = u64::from_be_bytes(raw[22..30].try_into().map_err(|_| Error)?);
                 let session = fixed(30)?;
@@ -196,12 +200,8 @@ impl Message {
                         session,
                         address,
                     },
-                    _ => Self::Release {
-                        lease,
-                        epoch,
-                        session,
-                        address,
-                    },
+                    5 => Self::Release { lease, epoch, session, address },
+                    _ => Self::ReleaseResult { lease, epoch, session, address },
                 }
             }
             _ => return Err(Error),
@@ -280,10 +280,10 @@ mod tests {
                 address: [10, 1, 1, 1],
             },
             Message::Release {
-                lease: [1; 16],
-                epoch: 2,
-                session: [2; 16],
-                address: [10, 1, 1, 1],
+                lease: [1; 16], epoch: 2, session: [2; 16], address: [10, 1, 1, 1],
+            },
+            Message::ReleaseResult {
+                lease: [1; 16], epoch: 2, session: [2; 16], address: [10, 1, 1, 1],
             },
         ];
         for case in cases {

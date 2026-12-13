@@ -95,7 +95,7 @@ use boreas_pki::provisioning::{RootsBundle, SignedRootAuthorization};
 use boreas_pki::root_authorization::{
     MAX_CHAIN_DEPTH, NetworkRootPin, Purpose, RootAuthorizationCandidate, Scope,
 };
-use boreas_pki::verify_network_policy;
+use boreas_pki::{verify_network_policy, VerifiedNetworkContext};
 use boreas_proto::network_policy::NetworkPolicyCandidate;
 use boreas_proto::objects::MldsaParameterSet;
 use openssl::asn1::Asn1Time;
@@ -676,6 +676,13 @@ impl Material {
             [0x92; 16],
         );
         (access, assignment)
+    }
+
+    pub(crate) fn address_test_evidence(&self, message: &[u8]) -> (NetworkRootPin, VerifiedNetworkContext, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+        let (ed, pq) = self.keys.sign_domain(boreas_pki::next_address_directory::DOMAIN, message);
+        (self.keys.pin(), self.policy.clone(), ed, pq,
+            self.core_operational_ed.private_key_to_der().expect("Core Ed private DER"),
+            self.core_operational_pq.private_key_to_der().expect("Core PQ private DER"))
     }
 
     pub(crate) fn verified_core_operational(&self) -> VerifiedCoreOperational {
