@@ -89,23 +89,23 @@ fn usage_errors_fail_closed() {
         Vec::from(["legacy-verify"])
             .into_iter()
             .map(String::from)
-            .to_vec(),
+            .collect(),
         Vec::from(["legacy-verify", "CANARY-SECRET"])
             .into_iter()
             .map(String::from)
-            .to_vec(),
+            .collect(),
         Vec::from(["legacy-verify", "a", "--identity"])
             .into_iter()
             .map(String::from)
-            .to_vec(),
+            .collect(),
         Vec::from(["legacy-verify", "a", "--other", "b"])
             .into_iter()
             .map(String::from)
-            .to_vec(),
+            .collect(),
         Vec::from(["legacy-verify", "a", "--identity", "b", "c"])
             .into_iter()
             .map(String::from)
-            .to_vec(),
+            .collect(),
         Vec::from([
             "legacy-verify",
             "a",
@@ -118,15 +118,15 @@ fn usage_errors_fail_closed() {
         ])
         .into_iter()
         .map(String::from)
-        .to_vec(),
+        .collect(),
         Vec::from(["legacy-verify", "a", "--identity", "b", "--template", "c"])
             .into_iter()
             .map(String::from)
-            .to_vec(),
+            .collect(),
         Vec::from(["check", "a"])
             .into_iter()
             .map(String::from)
-            .to_vec(),
+            .collect(),
         Vec::<String>::new(),
     ]) {
         let (status, out, err) = run(&args);

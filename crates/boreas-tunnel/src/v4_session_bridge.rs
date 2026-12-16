@@ -84,7 +84,7 @@ pub(crate) fn classify_session_io(error: SessionIoError) -> BridgeError {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Event {
     Open { id: StreamId, lane: Lane },
     DataReady { id: StreamId },

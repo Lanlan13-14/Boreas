@@ -778,7 +778,7 @@ impl<C: Checkpoint, K: Cleanup> RevocationOwner<C, K> {
     /// must be the local ACK digest the stream is about to emit. Any
     /// authorization, membership, session or runtime failure poisons
     /// the owner (fail closed).
-    pub fn note_ack_delivery<C: AckChecker>(
+    pub fn note_ack_delivery<K: AckChecker>(
         &self,
         peer_id: u8,
         digest: [u8; 32],
@@ -787,7 +787,7 @@ impl<C: Checkpoint, K: Cleanup> RevocationOwner<C, K> {
         local: &CorePeer<'_>,
         peer: &CorePeer<'_>,
         grants: &impl CurrentPeerGrant,
-        check_ack: &mut C,
+        check_ack: &mut K,
     ) -> io::Result<()> {
         self.with_peer_gate(peer_id, now, mono, local, peer, grants, true, |runtime| {
             runtime.note_ack_delivery(peer_id, digest, now, check_ack)
@@ -1234,11 +1234,11 @@ impl<C: Checkpoint, K: Cleanup> RevocationOwner<C, K> {
         let mut retired_peers: Vec<u8> = Vec::new();
         if changed {
             if let Some((namespace, new_high)) = session.last_import() {
-                let mut verdicts: Vec<(u8, bool)> = s
+                let verdicts: Vec<(u8, bool)> = s
                     .sessions
                     .iter()
                     .filter(|((peer, _), _)| *peer != peer_id)
-                    .map(|(&(peer, direction), (other, _))| {
+                    .map(|(&(peer, _direction), (other, _))| {
                         (peer, other.survives_import(namespace, new_high))
                     })
                     .collect();
@@ -1408,11 +1408,14 @@ impl<C: Checkpoint, K: Cleanup> RevocationOwner<C, K> {
         // Live pending gate: bounded pending obligations are normal
         // pending, never a poison. `ack_delivery_pending` only reads the
         // durable log; it manufactures no `ACKED` from a tag-6.
-        let delivery_pending = match s.runtime.lock().map(|mut rt| rt.ack_delivery_pending(utc)) {
-            Ok(Ok(pending)) => pending,
-            _ => {
-                s.poisoned = true;
-                return Err(bad());
+        let delivery_pending = {
+            let locked = s.runtime.lock();
+            match locked.map(|mut rt| rt.ack_delivery_pending(utc)) {
+                Ok(Ok(pending)) => pending,
+                _ => {
+                    s.poisoned = true;
+                    return Err(bad());
+                }
             }
         };
         if delivery_pending {
@@ -1472,11 +1475,14 @@ impl<C: Checkpoint, K: Cleanup> RevocationOwner<C, K> {
         // the same pending state must never become a poison here. The
         // scheduler drains peers via `drain_pending_ack_delivery` and
         // retries; nothing is frozen or poisoned by a bounded pending.
-        let delivery_pending = match s.runtime.lock().map(|mut rt| rt.ack_delivery_pending(utc)) {
-            Ok(Ok(pending)) => pending,
-            _ => {
-                s.poisoned = true;
-                return Err(bad());
+        let delivery_pending = {
+            let locked = s.runtime.lock();
+            match locked.map(|mut rt| rt.ack_delivery_pending(utc)) {
+                Ok(Ok(pending)) => pending,
+                _ => {
+                    s.poisoned = true;
+                    return Err(bad());
+                }
             }
         };
         if delivery_pending {

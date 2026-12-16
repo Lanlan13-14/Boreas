@@ -1491,7 +1491,7 @@ fn drive_attached_owners(use_wss: bool) -> AttachedOwners {
 }
 
 fn bilateral_attached_pair(use_wss: bool) -> RuntimeAttachFixture {
-    let AttachedOwners { material, initial, attached, mut edge, mut core } =
+    let AttachedOwners { material, initial, attached, edge, core } =
         drive_attached_owners(use_wss);
     let now = MonoTime::from_millis(1);
     let b = match Box::new(core).into_business_session(real_tls::NOW_US, now, 1, 2) {
@@ -1621,7 +1621,7 @@ fn real_actual_ipv4_is_equal_on_both_peers(use_wss: bool) {
 
     // Both guards report a current static proof for this session.
     assert!(matches!(owners.edge.guard().address_state(now), State::Current(_)));
-    assert!(matches!(owners.core.guard().address_state(now), State::Current(_)));
+    assert!(matches!(owners.core.dispatch.policy().guard().address_state(now), State::Current(_)));
 
     // A seal minted from this exact proof carries the same IPv4 on both sides.
     let edge_seal = edge_seal_with_address(&owners, installed).expect("edge seal");
@@ -1636,9 +1636,9 @@ fn real_actual_ipv4_is_equal_on_both_peers(use_wss: bool) {
 
     // The real handoffs must seal that same IPv4 rather than a fresh value.
     let now = MonoTime::from_millis(1);
-    let mut edge = owners.edge;
-    let mut core = owners.core;
-    let business = match core.into_business_session(real_tls::NOW_US, now, 1, 2) {
+    let edge = owners.edge;
+    let core = owners.core;
+    let business = match Box::new(core).into_business_session(real_tls::NOW_US, now, 1, 2) {
         Ok(value) => value,
         Err((error, _)) => panic!("Core handoff failed: {error:?}"),
     };
@@ -1730,14 +1730,14 @@ fn real_wrong_actual_ipv4_cannot_reach_handoff(use_wss: bool) {
     );
     assert!(matches!(fresh_guard.address_state(now), State::None));
     assert!(matches!(owners.edge.guard().address_state(now), State::Current(_)));
-    assert!(matches!(owners.core.guard().address_state(now), State::Current(_)));
+    assert!(matches!(owners.core.dispatch.policy().guard().address_state(now), State::Current(_)));
     assert!(now < installed.valid_until);
 
     // Finally, the real handoffs of this session carry the permit IPv4, not
     // the rejected candidates, and never derive an address from the ref.
-    let mut edge = owners.edge;
-    let mut core = owners.core;
-    let business = match core.into_business_session(real_tls::NOW_US, now, 1, 2) {
+    let edge = owners.edge;
+    let core = owners.core;
+    let business = match Box::new(core).into_business_session(real_tls::NOW_US, now, 1, 2) {
         Ok(value) => value,
         Err((error, _)) => panic!("Core handoff failed: {error:?}"),
     };
@@ -1828,8 +1828,7 @@ fn real_cross_session_evidence(use_wss: bool) {
 /// The sealed IPv4 must be the assignment/permit address, a group guard is not
 /// a device attachment, and an elapsed trusted UTC instant fails closed.
 fn real_seal_binds_address_class_and_utc(use_wss: bool) {
-    let fixture = bilateral_attached_pair(use_wss);
-    let now = MonoTime::from_millis(1);
+    let mut fixture = bilateral_attached_pair(use_wss);
     let seal = fixture.edge.attachment_evidence().expect("edge seal");
     let octets = seal.assignment().address().octets();
     assert_eq!(seal.permit().address(), octets);
@@ -1860,7 +1859,7 @@ fn real_seal_binds_address_class_and_utc(use_wss: bool) {
     assert!(!seal.poll_authorized(expired));
     assert!(seal.poll_authorized(expired - 1));
     assert!(matches!(fixture.edge.guard().class(), Class::Device { .. }));
-    assert!(matches!(fixture.core.guard().class(), Class::Device { .. }));
+    assert!(matches!(fixture.core.dispatch.policy().guard().class(), Class::Device { .. }));
     let group = AdmissionGuard::new(VerifiedChannel::from_verified_access(
         Class::Group {
             group_id: NonZeroU64::new(1).unwrap(),

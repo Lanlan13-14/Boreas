@@ -421,7 +421,6 @@ impl<P: PacketIo, A: PacketAuthority, F: TransportFence> MultiplexedRuntime<P, A
                 // completed refusal is progress, not a connection failure.
                 if let Some(code) = self.refusal_code(lane) {
                     self.refuse_open(id, code)?;
-                    progress = true;
                     self.reap_finished_controls()?;
                     return Ok(true);
                 }

@@ -48,7 +48,7 @@ use boreas_pki::{
     v4_revocation_runtime::Runtime,
 };
 use boreas_proto::{
-    next::open::StreamOpen,
+    v4::open::StreamOpen,
     v4_reconcile::{self as wire, Namespace},
     v4_revocation,
 };
@@ -1933,6 +1933,7 @@ mod tests_multievent_ack {
 
 #[cfg(test)]
 mod tests_survives_import {
+    use super::tests::namespace;
     use super::*;
 
     fn other_namespace() -> Namespace {

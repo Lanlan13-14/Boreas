@@ -46,7 +46,7 @@ pub(super) fn emit_control(config: &Config, sink: &mut impl Sink) {
 /// Emit one table's entries in canonical order: `key_order` first, then every
 /// remaining key in ascending byte order.
 fn emit_table<'a>(
-    table: &Table,
+    table: &'a Table,
     sink: &mut impl Sink,
     key_order: &[&'a str],
     path: &mut Vec<&'a str>,

@@ -55,7 +55,7 @@ use boreas_pki::{
     v4_access::{AccessCapabilities, VerifiedInitialAccess},
     v4_address_directory::VerifiedDirectory,
     v4_attach::{VerifiedAttachmentGrant, VerifiedCoreOperational},
-    v4_dynamic_lease::{self, verify_envelope},
+    v4_dynamic_lease::verify_envelope,
 };
 use boreas_proto::v4::address::Message;
 
@@ -104,6 +104,7 @@ pub struct Durable {
 /// The client state machine. It holds no storage, no socket, and no authority;
 /// every method takes the authority explicitly so the caller can hold the
 /// revocation/attachment serialization gate across the whole call.
+#[derive(Clone, Debug, PartialEq)]
 pub struct AddressClient {
     phase: Phase,
     binding: Option<Binding>,
@@ -445,7 +446,7 @@ mod tests {
         .unwrap();
         let signed = m.attachment_signer(binding).sign(&grant, NOW_US).unwrap();
         let attachment = verify_attachment_grant(&AttachmentGrantVerification {
-            signed,
+            signed: &signed,
             core: &core,
             binding,
             expected: &AttachmentExpectation {

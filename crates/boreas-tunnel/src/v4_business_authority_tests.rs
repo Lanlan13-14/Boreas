@@ -12,7 +12,7 @@
 //! not appear in production code or establish production revocation freshness.
 
 use super::*;
-use crate::v4_authority_gate::{AuthorityGate, GateError};
+use crate::v4_authority_gate::AuthorityGate;
 use crate::v4_business_authority::tests::ip_packet;
 use crate::v4_inner_named::real_tls_tests::{NOW_US, material};
 use boreas_pki::{
@@ -29,9 +29,7 @@ use std::{
     fs,
     net::Ipv4Addr,
     os::unix::fs::MetadataExt,
-    sync::mpsc,
-    thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 struct EndpointEvidence {

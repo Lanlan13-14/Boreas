@@ -1299,7 +1299,7 @@ fn mixed_peer_set(
     NamedEdgeHopStatement::decode_tbs(&base.edge.1.statement)
         .map_err(|_| NamedInnerError::EdgeBinding)?;
     require_core_candidate_shape(&base.policy, base.own_core, own_evidence)?;
-    let mut seen_core_ids = [false; usize::from(MAX_HOME_CORE_ID) + 1];
+    let mut seen_core_ids = [false; MAX_HOME_CORE_ID as usize + 1];
     let mut cores = Vec::with_capacity(peers.len());
     for (expected, evidence) in peers {
         let statement = require_core_candidate_shape(&base.policy, *expected, evidence)?;

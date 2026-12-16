@@ -1,6 +1,6 @@
 use super::*;
 
-fn namespace() -> Namespace {
+pub(super) fn namespace() -> Namespace {
     Namespace {
         net: [1; 16],
         core: 2,
