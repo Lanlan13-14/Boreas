@@ -1,0 +1,263 @@
+name: 'Next / Core Mesh'
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    branches: [main, 'work/boreas-next']
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/boreas-proto/**'
+      - 'crates/boreas-pki/**'
+      - 'crates/boreas-crypto/**'
+      - 'crates/boreas-tunnel/**'
+      - 'crates/boreas-tun/**'
+      - 'crates/boreas-dns/**'
+      - 'crates/boreas-supervisor/**'
+      - 'crates/boreas-cli/**'
+      - 'tools/dependencies/**'
+      - '.github/workflows/next-core-mesh.yml'
+  # Direct pushes to main / work/boreas-next must run the same gates as PRs:
+  # this branch is advanced by direct push as well as by PR, and without
+  # this trigger a push that skips the PR path gets no mesh coverage at all
+  # (same reason revocation.yml / rust-tls.yml carry a next push trigger).
+  push:
+    branches: [main, 'work/boreas-next']
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/boreas-proto/**'
+      - 'crates/boreas-pki/**'
+      - 'crates/boreas-crypto/**'
+      - 'crates/boreas-tunnel/**'
+      - 'crates/boreas-tun/**'
+      - 'crates/boreas-dns/**'
+      - 'crates/boreas-supervisor/**'
+      - 'crates/boreas-cli/**'
+      - 'tools/dependencies/**'
+      - '.github/workflows/next-core-mesh.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: next-core-mesh-${{ github.ref }}
+  cancel-in-progress: true
+
+# Same reviewed OpenSSL snapshot as .github/workflows/rust-tls.yml so the
+# openssl-backend / openssl-inner-tls package tests below link the same
+# pinned static build. Backend-free jobs need no OpenSSL at all.
+env:
+  OPENSSL_VERSION: 4.1.1
+  OPENSSL_VERSION_TRIPLE: 4.1.1
+  OPENSSL_PRERELEASE: ''
+  OPENSSL_SHA256: cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  # Backend-free package matrix (multi-Core framing, offline/fixed-size
+  # grant-adjacent config, route planning, URL parsing): every package is
+  # tested with its DEFAULT features only, exactly as `cargo test --workspace`
+  # in ci.yml does. No test filters, no per-test greps: a full package run
+  # cannot go false-green from a stale filter name.
+  backend-free-tests:
+    name: 'Backend-free / ${{ matrix.pkg }}'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pkg: boreas-proto
+            args: '-p boreas-proto'
+          - pkg: boreas-pki
+            args: '-p boreas-pki'
+          - pkg: boreas-crypto
+            args: '-p boreas-crypto'
+          - pkg: boreas-tunnel
+            args: '-p boreas-tunnel'
+          - pkg: boreas-tun
+            args: '-p boreas-tun'
+          - pkg: boreas-dns
+            args: '-p boreas-dns'
+          - pkg: boreas-supervisor
+            args: '-p boreas-supervisor'
+          - pkg: boreas-cli
+            args: '-p boreas-cli'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable snapshot
+        with:
+          components: clippy
+      - name: Show what this run validates
+        run: |
+          {
+            echo '### What this checks'
+            echo 'Backend-free full-package test matrix for multi-Core / offline grant / mixed-TLS-adjacent crates (default features only).'
+            echo 'No netns/E2E coverage is claimed here; real tunnel E2E stays in rust-tls.yml.'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Full package tests (default features)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked ${{ matrix.args }} -- --test-threads="$(nproc)"
+
+  # Workspace-wide gates copied verbatim from ci.yml / refresh-lock.yml /
+  # native-device.yml (no new flags invented).
+  checks:
+    name: 'Checks / clippy + check'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable snapshot
+        with:
+          components: rustfmt, clippy
+      - name: Clippy (workspace, backend-free)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Check (workspace)
+        run: cargo check --workspace --all-targets --locked
+      - name: Check (boreas-tun, all targets)
+        run: cargo check -p boreas-tun --all-targets --locked
+
+  # Real-feature matrix: the confirmed openssl feature sets from
+  # crates/boreas-{pki,crypto,tunnel,supervisor,cli,dns}/Cargo.toml,
+  # exercised with the same full-package commands as rust-tls.yml.
+  # Deliberately NOT run: boreas-pki/experimental-v4-revocation (candidate
+  # wire format, commented "never enable for production" in Cargo.toml and
+  # not exercised by any existing workflow) and boreas-tunnel/
+  # record-diagnostics (no existing workflow runs it).
+  openssl-backend:
+    name: 'OpenSSL backend / ${{ matrix.pkg }}'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      OPENSSL_PREFIX: ${{ github.workspace }}/.next-core-mesh-openssl
+      OPENSSL_CONF: ${{ github.workspace }}/.next-core-mesh-openssl/ssl/openssl.cnf
+      OPENSSL_NO_VENDOR: '1'
+      BOREAS_OPENSSL_BIN: ${{ github.workspace }}/.next-core-mesh-openssl/bin/openssl
+      BOREAS_REQUIRE_TLS_TESTS: '1'
+      OPENSSL_DIR: ${{ github.workspace }}/.next-core-mesh-openssl
+      OPENSSL_STATIC: '1'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pkg: boreas-crypto
+            args: '-p boreas-crypto --features openssl-backend'
+          - pkg: boreas-pki
+            args: '-p boreas-pki --features openssl-backend'
+          - pkg: boreas-tunnel
+            args: '-p boreas-tunnel --features openssl-inner-tls'
+          - pkg: boreas-supervisor
+            args: '-p boreas-supervisor --features openssl-backend'
+          - pkg: boreas-cli
+            args: '-p boreas-cli --features openssl-inner-tls'
+          - pkg: boreas-dns
+            args: '-p boreas-dns --features secure-upstream'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable snapshot
+        with:
+          components: rustfmt, clippy
+      - name: Install native build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            build-essential perl curl ca-certificates pkg-config binutils file
+      - name: Build pinned static OpenSSL
+        id: openssl_build
+        timeout-minutes: 35
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash tools/dependencies/fetch-openssl.sh openssl-src
+          cd openssl-src
+          ./Configure linux-x86_64 no-quic no-cms no-siv no-shared no-tests \
+            --prefix="${OPENSSL_PREFIX}" --openssldir="${OPENSSL_PREFIX}/ssl"
+          make -j"$(nproc)"
+          make install_sw
+          mkdir -p "${OPENSSL_PREFIX}/ssl"
+          printf '%s\n' \
+            'openssl_conf = openssl_init' \
+            '' \
+            '[openssl_init]' \
+            'providers = provider_sect' \
+            '' \
+            '[provider_sect]' \
+            'default = default_sect' \
+            '' \
+            '[default_sect]' \
+            'activate = 1' \
+            > "${OPENSSL_PREFIX}/ssl/openssl.cnf"
+          test -s "${OPENSSL_PREFIX}/ssl/openssl.cnf"
+          cd "${GITHUB_WORKSPACE}"
+          bash tools/dependencies/verify-openssl-build.sh \
+            openssl-src "${OPENSSL_PREFIX}" \
+            "${GITHUB_WORKSPACE}/openssl-runtime.txt" \
+            "${GITHUB_WORKSPACE}/openssl-build.txt"
+      - name: Refuse accidental vendored OpenSSL
+        shell: bash
+        run: |
+          set -euo pipefail
+          if grep -R --include='Cargo.toml' -n 'vendored' crates/boreas-crypto; then
+            echo 'crates/boreas-crypto must not enable the vendored OpenSSL feature' >&2
+            exit 1
+          fi
+      - name: Assert expected OpenSSL feature flags exist
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json
+          import subprocess
+          import sys
+
+          metadata = json.loads(
+              subprocess.check_output(
+                  ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+                  text=True,
+              )
+          )
+          expected = {
+              "boreas-crypto": "openssl-backend",
+              "boreas-pki": "openssl-backend",
+              "boreas-tunnel": "openssl-inner-tls",
+              "boreas-supervisor": "openssl-backend",
+              "boreas-cli": "openssl-inner-tls",
+              "boreas-dns": "secure-upstream",
+          }
+          packages = {package["name"]: package for package in metadata["packages"]}
+          missing = []
+          for name, feature in expected.items():
+              package = packages.get(name)
+              if package is None:
+                  missing.append(f"{name} (package missing)")
+              elif feature not in package.get("features", {}):
+                  missing.append(f"{name}:{feature}")
+          if missing:
+              print("missing expected OpenSSL feature(s): " + ", ".join(missing), file=sys.stderr)
+              sys.exit(1)
+          print("expected OpenSSL features present: " + ", ".join(f"{k}:{v}" for k, v in expected.items()))
+          PY
+      - name: Clippy (pki/tunnel/cli with inner-TLS feature)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo clippy --locked -p boreas-pki -p boreas-tunnel -p boreas-cli \
+            --features boreas-cli/openssl-inner-tls --all-targets -- -D warnings
+      - name: Full package tests (real OpenSSL features)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked ${{ matrix.args }} \
+            -- --test-threads="$(nproc)" --show-output

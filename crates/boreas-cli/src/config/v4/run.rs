@@ -5,14 +5,13 @@
 //! no old daemon, v3 converter, material directory, environment-derived
 //! configuration or anonymous default is reachable from here.
 //!
-//! **Production startup remains closed for more than one Core:** the owner is
-//! opened, but both reconciliation directions stay closed. Operator evidence
-//! has no remote hop statement, so startup does not dial, accept, or poll.
-//! The session driver also refuses unsupported BUSINESS events rather than
-//! forwarding without packet/E2E authorization.
-//! Component tests do not open this gate.
-//! The code below describes the currently implemented narrow candidate path,
-//! not a claim that a usable node can be started.
+//! Multi-Core startup now drives the bounded scheduler and shares the
+//! listener; readiness still requires both verified directions, session
+//! revoker binding, durable owner state and the final startup gate. The
+//! session driver also refuses unsupported BUSINESS events rather than
+//! forwarding without packet/E2E authorization. Component tests do not open
+//! this gate. The code below describes the implemented guarded path, not a
+//! claim that a build is production-accepted before CI and E2E evidence exist.
 //!
 //! This milestone admits at the structural gate:
 //!
@@ -22,10 +21,16 @@
 //! * each listener is exactly one transport on its own socket (Direct or WSS).
 //!   Direct and WSS may both be open; they are never sniffed on one socket.
 //!   An Edge still dials exactly one endpoint.
+//! * a multi-Core Core whose verified roster, bilateral session revoker
+//!   bindings and durable reconciliation owner reach the startup gate;
+//!   incomplete reconciliation remains fail-closed.
 //!
-//! Dynamic address allocation, group credentials, a third listener, two
-//! listeners of the same transport, multiple Cores and Core-to-Core startup
+//! Group credentials, a third listener, or two listeners of the same transport
 //! are refused with static codes. They are not silently mapped onto anything.
+//! A dynamic-address Edge is likewise refused, but under its own owner-missing
+//! code: this startup has no production address allocator, live authority, or
+//! ADDRESS stream owner, so it cannot issue or install a real lease and must
+//! not misreport a config/shape refusal as an implemented feature.
 //!
 //! # Ordering that is part of the authorization
 //!
@@ -132,14 +137,6 @@ mod native {
         time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     };
 
-    struct BorrowedProvider<'a>(&'a dyn super::super::revocation_fence::LiveRevocationProvider);
-
-    impl super::super::revocation_fence::LiveRevocationProvider for BorrowedProvider<'_> {
-        fn synchronized(&self, action: super::super::revocation_fence::Action) -> io::Result<bool> {
-            self.0.synchronized(action)
-        }
-    }
-
     use boreas_pki::{
         NodeRole as PkiNodeRole,
         v4_access::VerifiedInitialAccess,
@@ -239,30 +236,27 @@ mod native {
         finish(start_configured(Path::new(path)))
     }
 
-    /// Core: reconcile, open the owner, then the startup gate, then listen.
-    /// Edge: unchanged `run_with_retry(path, None)`.
+    /// Core: reconcile, open the owner, bind the listeners once, drive the
+    /// scheduler to `all_ready`, then the startup gate, then the listener
+    /// loop. The scheduler is not dropped at the end of this function: in the
+    /// multi-member branch it is passed mutably through `run_with_retry` /
+    /// `run_path` / `run_core_accept_turn` and only goes out of scope when
+    /// the run loop itself returns. Edge: unchanged `run_with_retry`.
     fn start_configured(path: &Path) -> Result<String, RunError> {
         let loaded = load::load(path).map_err(RunError::Load)?;
         if loaded.config.role != Role::Core {
-            return run_with_retry(path, None);
+            return run_with_retry(path, None, None, None, None, None);
         }
         let mut floor = trusted_now_us()?;
         let now = observe_time(&mut floor)?;
         let root = StateRoot::derive(&loaded.config)?;
         root.ensure()?;
         let _store = DurableStore::open(&root)?;
-        let evidence = root.path.join("control.toml");
-        let text = std::fs::read_to_string(&evidence).map_err(|error| {
-            if error.kind() == io::ErrorKind::NotFound {
-                RunError::RevocationStartup(
-                    super::super::revocation_runtime::StartupError::EvidenceMissing,
-                )
-            } else {
-                RunError::RevocationStartup(
-                    super::super::revocation_runtime::StartupError::EvidenceInvalid,
-                )
-            }
-        })?;
+        // Control evidence comes from this document's own `[core.control]`
+        // section. There is deliberately no second `control.toml` read: a Core
+        // starts from one self-contained configuration, so an operator cannot
+        // split trust and authorization across two files that disagree.
+        //
         // The manifest checkpoint is opened here and moved into the owner.
         // It is not discarded: bootstrap pins the current manifest on it.
         let manifest = boreas_pki::v4_address_store::LocalCheckpoint::open(
@@ -272,11 +266,10 @@ mod native {
         .map_err(|_| {
             RunError::RevocationStartup(super::super::revocation_runtime::StartupError::Checkpoint)
         })?;
-        super::super::revocation_runtime::start_reconciliation(&loaded.config, &evidence, now)
+        super::super::revocation_runtime::start_reconciliation(&loaded.config, now)
             .map_err(RunError::RevocationStartup)?;
         let startup = super::super::revocation_runtime::open_core(
             &loaded.config,
-            &text,
             &root.path,
             current_uid(),
             manifest,
@@ -284,10 +277,7 @@ mod native {
             now,
         )
         .map_err(RunError::RevocationStartup)?;
-        // The plan's listeners are the only sockets. Binding records which of
-        // them matches each remote directory locator and does not bind again.
-        // One member continues. More than one stays closed: hop evidence is
-        // not in the operator file, so neither direction is dialed or accepted.
+        // The plan's listeners are the only sockets, bound exactly once here.
         let plan = RuntimePlan::new(&loaded.config).map_err(RunError::Plan)?;
         let core_plan = plan.as_core().ok_or(RunError::RoleMismatch)?;
         let lifecycle = super::super::revocation_runtime::bind_reconciliation_ingress(
@@ -297,21 +287,104 @@ mod native {
             Instant::now(),
         )
         .map_err(RunError::RevocationStartup)?;
-        lifecycle
-            .before_gate()
-            .map_err(RunError::RevocationStartup)?;
-        let provider =
-            super::super::revocation_runtime::LiveCoreProvider::from_check(move |utc, mono| {
-                // startup_gate calls synchronized and accepts only Ok(true).
-                // Every fence check, including the one before the listener,
-                // rebuilds the local CorePeer. A missing proof is an error.
+        let listeners = bind_listeners(core_plan)?;
+        // Parsed once, before any peer is accepted.
+        let outer = prebuild_outer_acceptors(core_plan.ingress())?;
+        if outer.len() != listeners.len() {
+            return Err(RunError::HelloProfile);
+        }
+        // Mixed shared entrance on the same listeners: remote tuples come
+        // strictly from this verified startup's retained membership. The
+        // acceptor is built once here and moved into the run loop; it never
+        // names a new socket. The lifecycle gate still refuses while any
+        // remote member exists *until* the scheduler below has installed and
+        // proven both directions `all_ready`.
+        let acceptor = shared_core_acceptor(&startup).map_err(RunError::Material)?;
+        if lifecycle.single_member() {
+            lifecycle
+                .before_gate()
+                .map_err(RunError::RevocationStartup)?;
+            // A single-member directory has no reconciliation slots to poll:
+            // a scheduler built for it would have an empty roster and
+            // `drive_reconciliation_once` would have nothing to drive, so
+            // `None` is the honest continuous-lifecycle value here. The
+            // check below is built in this branch for the same reason
+            // the `else` branch builds its own: the closure captures
+            // `&startup`, so neither borrow may be moved into the other
+            // branch. There is no scheduler here, so nothing here can
+            // move `startup` either. `StartupProvider::Gate` is a local
+            // borrow, not a `Send + Sync` provider, so the closure is
+            // not required to be `Sync` — `CoreStartup`'s cleanup is
+            // only `FnMut + Send`, which cannot prove `Sync` for a
+            // closure capturing `&startup`. The provider gate still
+            // re-proves `synchronized` on every accepted Edge; a `Some`
+            // scheduler is only ever constructed for a multi-member
+            // roster.
+            let check = |utc, mono| {
                 super::super::revocation_runtime::startup_gate(&startup, utc, mono)
                     .map(|_| true)
                     .map_err(|error| error.io())
-            });
-        // Core never reaches the listener with a missing provider. The fence
-        // inside run_with_retry is this gate.
-        run_with_retry(path, Some(&provider))
+            };
+            run_with_retry(
+                path,
+                Some(StartupProvider::Gate(&check)),
+                Some(&acceptor),
+                Some(&listeners),
+                Some(&outer),
+                None,
+            )
+        } else {
+            let mut scheduler = super::super::revocation_runtime::ReconciliationScheduler::new(
+                &startup,
+                core_plan,
+                vec![lifecycle],
+                &outer,
+                &listeners,
+                super::super::revocation_runtime::RECONCILIATION_REFUSAL_CODE,
+            )
+            .map_err(RunError::RevocationStartup)?;
+            let deadline = Instant::now()
+                .checked_add(ACCEPT_BUDGET)
+                .ok_or(RunError::Deadline)?;
+            drive_core_reconciliation(&mut scheduler, deadline)?;
+            let check = |utc, mono| {
+                // startup_gate calls synchronized and accepts only Ok(true).
+                // Every fence check rebuilds the local CorePeer.
+                super::super::revocation_runtime::startup_gate(&startup, utc, mono)
+                    .map(|_| true)
+                    .map_err(|error| error.io())
+            };
+            // Core never reaches the listener with a missing provider. The fence
+            // inside run_with_retry is this gate. The same listeners and outer
+            // acceptors built above are shared with the scheduler and the loop;
+            // nothing binds a second socket.
+            //
+            // Ownership: `startup` is owned by this frame and outlives the
+            // whole `run_with_retry` call. `scheduler` only borrows
+            // `&startup` (plus `&listeners`/`&outer`, which this frame also
+            // owns), and `check` captures `&startup` undetached in its
+            // closure, so the two borrows are both immutable and can coexist
+            // for the duration of the call. `StartupProvider::Gate` only
+            // borrows `check`; it is never sent across a thread boundary,
+            // so no `Send`/`Sync` bound is needed on the closure.
+            // `scheduler` is passed mutably
+            // into the Core run loop and is only dropped when
+            // `run_with_retry` returns; there is no point in the accept
+            // loop where it becomes unreachable. The Edge path never sees
+            // this scheduler: `run_with_retry`/`run_path` forward it only to
+            // the Core branch and to `run_core_accept_turn`, never to an
+            // Edge attach, and no listening socket is re-bound by either
+            // side — both the scheduler and the run loop accept on the one
+            // `listeners` slice bound above.
+            run_with_retry(
+                path,
+                Some(StartupProvider::Gate(&check)),
+                Some(&acceptor),
+                Some(&listeners),
+                Some(&outer),
+                Some(&mut scheduler),
+            )
+        }
     }
 
     fn current_uid() -> u32 {
@@ -343,7 +416,14 @@ mod native {
         path: &str,
         provider: &dyn super::super::revocation_fence::LiveRevocationProvider,
     ) -> (u8, String, String) {
-        finish(run_with_retry(Path::new(path), Some(provider)))
+        finish(run_with_retry(
+            Path::new(path),
+            Some(StartupProvider::Live(provider)),
+            None,
+            None,
+            None,
+            None,
+        ))
     }
 
     fn finish(result: Result<String, RunError>) -> (u8, String, String) {
@@ -353,13 +433,137 @@ mod native {
         }
     }
 
+    /// The continuous reconciliation driver handle the Core run loop needs.
+    ///
+    /// Object-safe on purpose: the concrete `ReconciliationScheduler` carries
+    /// the `Checkpoint`/`Cleanup` parameters of `CoreStartup`, and `F`
+    /// is a closure type the Edge and single-member call sites cannot name,
+    /// so a generic `Option<D>` parameter cannot be inferred from an empty slot there.
+    /// The run loop therefore takes `Option<&mut dyn ReconciliationDriver>`;
+    /// `None` is the no-op value used on every path with no multi-member
+    /// roster to reconcile, which makes those paths behave exactly like the
+    /// previous `park_and_retry_core`-only loop. A multi-member Core
+    /// passes its scheduler behind this trait, and the scheduler is only
+    /// dropped when the run loop returns.
+    trait ReconciliationDriver {
+        fn drive_once(&mut self) -> Result<(), RunError>;
+
+        /// Offer the run loop's already-verified Core entrance to the
+        /// matching reconciliation slot as its responder leg, returning
+        /// `true` only when the peer was adopted. Object-safe (by-value
+        /// `VerifiedHelloExchange`, no generic parameter) so it can ride
+        /// the `Option<&mut dyn ReconciliationDriver>` passing chain that
+        /// the Edge and single-member call sites never type-name.
+        ///
+        /// The default body refuses the offer fail-closed, so a driver
+        /// that cannot adopt peers — and a caller holding `None` — can
+        /// never silently proceed as if a peer were adopted. The Core
+        /// entrance treats any refusal as a terminal error and never
+        /// re-offers, retries or treats the peer as ready. Implementors
+        /// that adopt peers must override this.
+        fn offer_peer_exchange(
+            &mut self,
+            _exchange: VerifiedHelloExchange,
+        ) -> Result<bool, RunError> {
+            Err(RunError::RevocationStartup(
+                super::super::revocation_runtime::StartupError::Transport,
+            ))
+        }
+    }
+
+    impl<C, F> ReconciliationDriver
+        for super::super::revocation_runtime::ReconciliationScheduler<'_, C, F>
+    where
+        C: boreas_pki::v4_address_store::Checkpoint + Send + 'static,
+        F: FnMut(
+                &boreas_proto::v4_revocation::Statement,
+                &boreas_pki::v4_revoke_fence::Impact,
+                u64,
+            ) -> io::Result<boreas_pki::v4_revocation_log::FenceState>
+            + Send
+            + 'static,
+    {
+        fn drive_once(&mut self) -> Result<(), RunError> {
+            // The scheduler has already disconnected/retired/backed-off
+            // every failed slot inside this turn, so only the outer
+            // scheduling error (a dead trusted clock) surfaces, exactly
+            // like `drive_core_reconciliation`.
+            self.drive_reconciliation_once()
+                .map_err(RunError::RevocationStartup)
+        }
+
+        fn offer_peer_exchange(
+            &mut self,
+            exchange: VerifiedHelloExchange,
+        ) -> Result<bool, RunError> {
+            // Forward the run loop's verified entrance to the scheduler,
+            // which adopts it into the one slot whose membership-derived
+            // hop expectation matches the verified peer. `Some(slot)` is
+            // success (`true`); `None` (no slot matched) is an explicit
+            // `false`, not an error to panic on and not success to assume:
+            // the caller fails closed on it and never treats the peer as
+            // ready. A transport/identity error is preserved as
+            // `RevocationStartup`, exactly like `drive_once` preserves the
+            // scheduling error.
+            self.offer_peer_exchange(exchange)
+                .map(|slot| slot.is_some())
+                .map_err(RunError::RevocationStartup)
+        }
+    }
+
+    /// Startup revocation check without a `Send + Sync` boundary.
+    ///
+    /// `CoreStartup`'s cleanup is only `FnMut + Send + 'static`; it does
+    /// not guarantee `Sync`, so a closure capturing `&CoreStartup` cannot
+    /// be installed in a `LiveRevocationProvider` (which is
+    /// `Send + Sync`). `Gate` therefore keeps the check as a plain
+    /// borrowed `Fn` and `Live` keeps a borrowed provider, and neither
+    /// variant requires `Send`, `Sync` or `'static`. Both are only ever
+    /// used on the current thread for the duration of one
+    /// `run_with_retry` call.
+    enum StartupProvider<'a> {
+        Gate(&'a dyn Fn(u64, Instant) -> io::Result<bool>),
+        Live(&'a dyn super::super::revocation_fence::LiveRevocationProvider),
+    }
+
+    impl StartupProvider<'_> {
+        fn check(&self) -> io::Result<bool> {
+            match self {
+                Self::Gate(check) => {
+                    let utc = trusted_now_us().map_err(|_| {
+                        io::Error::other("trusted clock is outside the authorized window")
+                    })?;
+                    check(utc, Instant::now())
+                }
+                Self::Live(provider) => {
+                    provider.synchronized(super::super::revocation_fence::Action::Startup)
+                }
+            }
+        }
+    }
+
     /// Only outbound Edges retry transient establishment failures. Each turn
     /// reloads and revalidates config/material and drops all previous resources;
     /// authority failures and ambiguous post-ATTACH I/O remain terminal.
+    ///
+    /// `scheduler` is the Core-only continuous reconciliation driver. It is
+    /// `None` on every Edge path and on a single-member Core; only a
+    /// multi-member Core passes `Some`. It is forwarded only into the Core
+    /// runner; the Edge runner never sees it, so the Edge behaviour is
+    /// unchanged. It is borrowed mutably by this frame and cleared at the
+    /// end of the call, so the scheduler is never dropped before the run
+    /// loop starts.
     fn run_with_retry(
         path: &Path,
-        provider: Option<&dyn super::super::revocation_fence::LiveRevocationProvider>,
+        provider: Option<StartupProvider<'_>>,
+        acceptor: Option<&NamedCoreAcceptor>,
+        listeners: Option<&[TcpListener]>,
+        outer: Option<&[Option<OpenSslOuterTlsAcceptor>]>,
+        scheduler: Option<&mut dyn ReconciliationDriver>,
     ) -> Result<String, RunError> {
+        // The caller owns the concrete scheduler; this loop only ever
+        // forwards its trait object, so it is reborrowed for every turn.
+        let mut scheduler = scheduler;
         let mut utc_floor = trusted_now_us()?;
         let mut retry_round = 0u32;
         loop {
@@ -373,11 +577,15 @@ mod native {
                     super::super::revocation_runtime::StartupError::Unsynchronized,
                 ));
             }
-            let owned = provider.map(|provider| {
-                Box::new(BorrowedProvider(provider))
-                    as Box<dyn super::super::revocation_fence::LiveRevocationProvider>
-            });
-            match run_path(path, &mut utc_floor, owned) {
+            match run_path(
+                path,
+                &mut utc_floor,
+                provider.as_ref(),
+                acceptor,
+                listeners,
+                outer,
+                scheduler.as_deref_mut(),
+            ) {
                 Err(error) if role == Role::Edge && retryable_establishment(&error) => {
                     retry_wait(&mut retry_round)?;
                 }
@@ -446,20 +654,39 @@ mod native {
     fn run_path(
         path: &Path,
         utc_floor: &mut u64,
-        provider: Option<Box<dyn super::super::revocation_fence::LiveRevocationProvider>>,
+        provider: Option<&StartupProvider<'_>>,
+        acceptor: Option<&NamedCoreAcceptor>,
+        listeners: Option<&[TcpListener]>,
+        outer: Option<&[Option<OpenSslOuterTlsAcceptor>]>,
+        scheduler: Option<&mut dyn ReconciliationDriver>,
     ) -> Result<String, RunError> {
         let loaded = load::load(path).map_err(RunError::Load)?;
         let config = loaded.config;
         gate(&config)?;
-        let fence = match provider {
-            Some(provider) => {
-                super::super::revocation_fence::RevocationFence::with_provider(provider)
+        // Startup gate: identical fail-closed semantics to
+        // `RevocationFence::with_provider(...).check(Action::Startup)` /
+        // `RevocationFence::unavailable().check(...)`, without boxing
+        // anything and without a `Send + Sync` provider boundary.
+        // `None` is `ProviderUnavailable`, `Ok(false)` is
+        // `Unsynchronized`, `Err` is preserved as `Provider(..)`.
+        match provider.map(StartupProvider::check) {
+            Some(Ok(true)) => {}
+            Some(Ok(false)) => {
+                return Err(RunError::RevocationFence(
+                    super::super::revocation_fence::FenceError::Unsynchronized,
+                ));
             }
-            None => super::super::revocation_fence::RevocationFence::unavailable(),
-        };
-        fence
-            .check(super::super::revocation_fence::Action::Startup)
-            .map_err(RunError::RevocationFence)?;
+            Some(Err(error)) => {
+                return Err(RunError::RevocationFence(
+                    super::super::revocation_fence::FenceError::Provider(error),
+                ));
+            }
+            None => {
+                return Err(RunError::RevocationFence(
+                    super::super::revocation_fence::FenceError::ProviderUnavailable,
+                ));
+            }
+        }
         let now_us = observe_time(utc_floor)?;
 
         let material =
@@ -474,64 +701,121 @@ mod native {
         root.ensure()?;
         let store = DurableStore::open(&root)?;
 
-        let mut outcome = match (&config.body, &plan, &provisioned) {
-            (
-                Body::Edge(edge),
-                RuntimePlan::Edge(plan),
-                super::super::material::ProvisionedMaterial::Edge(provisioned),
-            ) => {
-                let client = provisioned.edge_client().map_err(RunError::Material)?;
-                let (inner, class) = dial_edge(plan.outgoing(), &client, utc_floor)?;
-                let keepalive = plan.outgoing().ping_interval();
-                let (exchange, core_hop) = edge_hello(inner, &config, provisioned)?;
-                observe_time(utc_floor)?;
-                attach_edge(
-                    exchange,
-                    core_hop,
-                    &config,
-                    edge,
-                    provisioned,
-                    class,
-                    keepalive,
-                    &store,
-                    utc_floor,
-                )?
-            }
-            (
-                Body::Core(core),
-                RuntimePlan::Core(plan),
-                super::super::material::ProvisionedMaterial::Core(provisioned),
-            ) => {
-                let acceptor = provisioned.core_acceptor().map_err(RunError::Material)?;
-                let (inner, class, handshake_deadline) = accept_core(plan, &acceptor, utc_floor)?;
-                let keepalive = match class {
-                    V4Transport::Direct => plan.direct_ping_interval(),
-                    V4Transport::Wss => plan.wss_ping_interval(),
-                };
-                let hello_now = observe_time(utc_floor)?;
-                let exchange = core_hello(
-                    inner,
-                    &config,
-                    core,
-                    provisioned,
-                    hello_now,
-                    handshake_deadline,
-                )?;
-                observe_time(utc_floor)?;
-                attach_core(
-                    exchange,
-                    &config,
-                    core,
-                    provisioned,
-                    class,
-                    keepalive,
-                    &store,
-                    utc_floor,
-                )?
-            }
-            _ => return Err(RunError::RoleMismatch),
-        };
+        'attach: loop {
+            let mut outcome = match (&config.body, &plan, &provisioned) {
+                (
+                    Body::Edge(edge),
+                    RuntimePlan::Edge(plan),
+                    super::super::material::ProvisionedMaterial::Edge(provisioned),
+                ) => {
+                    let client = provisioned.edge_client().map_err(RunError::Material)?;
+                    let (inner, class) = dial_edge(plan.outgoing(), &client, utc_floor)?;
+                    let keepalive = plan.outgoing().ping_interval();
+                    let (exchange, core_hop) = edge_hello(inner, &config, provisioned)?;
+                    observe_time(utc_floor)?;
+                    attach_edge(
+                        exchange,
+                        core_hop,
+                        &config,
+                        edge,
+                        provisioned,
+                        class,
+                        keepalive,
+                        &store,
+                        utc_floor,
+                    )?
+                }
+                (
+                    Body::Core(core),
+                    RuntimePlan::Core(plan),
+                    super::super::material::ProvisionedMaterial::Core(provisioned),
+                ) => {
+                    // Mixed entrance: the acceptor now admits the named Edge and
+                    // every configured Core member on the same listeners. Which
+                    // peer actually arrived is decided by TLS-verified role below;
+                    // the acceptor's candidate choice is already SPKI-bound.
+                    let acceptor = acceptor.ok_or(RunError::NamedCoreHop)?;
+                    let listeners = listeners.ok_or(RunError::NamedCoreHop)?;
+                    let outer = outer.ok_or(RunError::HelloProfile)?;
+                    let (inner, class, handshake_deadline) = accept_core(
+                        plan,
+                        acceptor,
+                        listeners,
+                        outer,
+                        utc_floor,
+                        scheduler.as_deref_mut(),
+                    )?;
+                    let keepalive = match class {
+                        V4Transport::Direct => plan.direct_ping_interval(),
+                        V4Transport::Wss => plan.wss_ping_interval(),
+                    };
+                    // TLS-verified peer role, before any HELLO bytes: a Core peer
+                    // must never be handed to the Edge attach path, and an Edge
+                    // peer must never be handed to the Core path.
+                    let entrance = classify_peer_role(inner.peer().role());
+                    let hello_now = observe_time(utc_floor)?;
+                    let exchange = core_hello(
+                        inner,
+                        &config,
+                        core,
+                        provisioned,
+                        hello_now,
+                        handshake_deadline,
+                    )?;
+                    observe_time(utc_floor)?;
+                    if entrance == PeerEntrance::Core {
+                        // A Core peer is still never handed to the Edge attach
+                        // path and never consumes this function's provider
+                        // gate. The verified responder exchange is offered to
+                        // the scheduler (see `run_core_accept_turn`) to adopt
+                        // into the matching slot, instead of dropping its
+                        // only leg and then waiting for another connection
+                        // that never comes. This is fail closed and
+                        // non-retrying: `None` (no scheduler, no driver, or
+                        // no matching slot) is an error, never permission to
+                        // mark the peer ready or to silently keep looping,
+                        // and any runtime refusal is a terminal
+                        // `RevocationStartup`, not a retryable drop.
+                        let adopted = match scheduler.as_deref_mut() {
+                            Some(scheduler) => scheduler.offer_peer_exchange(exchange)?,
+                            None => {
+                                return Err(RunError::RevocationStartup(
+                                    super::super::revocation_runtime::StartupError::CorePeerMismatch,
+                                ));
+                            }
+                        };
+                        if !adopted {
+                            return Err(RunError::RevocationStartup(
+                                super::super::revocation_runtime::StartupError::CorePeerMismatch,
+                            ));
+                        }
+                        run_core_accept_turn(
+                            scheduler.as_deref_mut(),
+                            listeners,
+                            outer,
+                            utc_floor,
+                        )?;
+                        continue 'attach;
+                    }
+                    if entrance == PeerEntrance::Unsupported {
+                        return Err(RunError::CorePeerRoleUnsupported);
+                    }
+                    attach_core(
+                        exchange,
+                        &config,
+                        core,
+                        provisioned,
+                        class,
+                        keepalive,
+                        &store,
+                        utc_floor,
+                    )?
+                }
+                _ => return Err(RunError::RoleMismatch),
+            };
 
+            break;
+        }
         if !outcome._session.is_present() {
             return Err(RunError::Permit);
         }
@@ -542,7 +826,9 @@ mod native {
         // The guard and session remain owned for the whole pump. Until a
         // business dispatcher with E2E/ACL/revocation is wired, any business
         // frame is terminal rather than forwarded without authorization.
-        drive_live(outcome, utc_floor, install_now_us)
+        // bounded idle/wait turn inside `drive_live`, so Core peers keep
+        // reconciling while this Edge session is alive.
+        drive_live(outcome, utc_floor, install_now_us, scheduler)
     }
 
     fn time_before_expiry(now: u64, expires: u64) -> Result<(), RunError> {
@@ -570,29 +856,101 @@ mod native {
             )
     }
 
+    /// Typed business prerequisites: *why* the production BUSINESS data
+    /// plane is still closed. No value here is a permission to run and none
+    /// can be built into an authorization: these variants only name the owner
+    /// that does not exist yet, so the fail-close in `drive_live` places is
+    /// diagnosable without weakening it. Kept in `RunError` as a detail
+    /// instead of a competing generic "not ready" so operator evidence
+    /// identifies the exact missing owner.
+    #[derive(Debug)]
+    enum BusinessPrerequisite {
+        /// No `CurrentStateSource`/`LiveState` view exists that binds, under
+        /// one shared gate and on every packet, the ATTACH seal, the static
+        /// permit ledger generation, the revocation log/index, the signed
+        /// ACL and trusted UTC. `PacketAcl` has no production rules here and
+        /// the static permit is not a substitute for the revocation fence.
+        PacketAuthority,
+        /// No live `TransportFence` backed by the same lock that applies
+        /// revocations/ACL/identity changes. The one-shot `RevocationFence`
+        /// startup check must not be reused as per-packet authorization.
+        TransportFence,
+        /// No production E2E identity: `BusinessCrypto::new` needs the local
+        /// `PqWgIdentity`, a verified local/peer `PeerIdentity` and a live
+        /// `PeerIdentityExtractor`. The dispatcher needs a real
+        /// `ControlDispatcher`+`MultiplexedRuntime` for PUBLIC/CONTROL/
+        /// ADDRESS/REVOKE lanes; `SessionEvent::Open` is not authorization.
+        E2eAndDispatcher,
+        /// No TUN packet owner in runtime shape: `LinuxTunSettings` only
+        /// installs address/scope/RouteGrant and `apply_static_network`
+        /// claims the device, so `BusinessTun` has no free endpoint. A
+        /// `RouteGrant`/`RouteOwnership`-bound cleanup owner is also still
+        /// expected by the follow-on slice.
+        TunAndRoute,
+    }
+
     /// Complete bilateral FIN and transfer the original transport, dispatch and
     /// credit ledger. Unsupported post-ATTACH frames fail closed; no business
     /// packets may escape without the missing production authority owner.
+    ///
+    /// `scheduler` is the Core-only reconciliation driver, `None` on every
+    /// Edge path. It is threaded into `handoff_and_drive`/`drive_business` and
+    /// driven once per bounded idle/wait turn there, so a multi-member Core
+    /// keeps polling its peer slots while it serves one admitted Edge. It is
+    /// never a `PacketAuthority`: it cannot authorize a packet, a lane, a
+    /// TUN route or an address.
     fn drive_live(
         mut outcome: AttachedSession,
         utc_floor: &mut u64,
         time_floor: u64,
+        scheduler: Option<&mut dyn ReconciliationDriver>,
     ) -> Result<String, RunError> {
-        let result = handoff_and_drive(&mut outcome, utc_floor, time_floor);
+        let mut scheduler = scheduler;
+        let result = handoff_and_drive(
+            &mut outcome,
+            utc_floor,
+            time_floor,
+            scheduler.as_deref_mut(),
+        );
         outcome.retire()?;
         result
+    }
+
+    /// Drive one bounded reconciliation round, if a scheduler is present.
+    ///
+    /// The `&mut` reborrow lives only inside this call: it is never held
+    /// across the `AttachedSession` borrow or across any sleep, so the session
+    /// pump and the reconciliation scheduler cannot alias each other. The
+    /// scheduler faults only its own slot (disconnect/retire/backoff) and
+    /// reports the outer scheduling error, chained as
+    /// `RunError::RevocationStartup` by the `ReconciliationDriver` impl;
+    /// `None` is the no-op Edge/legacy value and keeps the old behaviour.
+    #[inline]
+    fn drive_scheduler_turn(
+        scheduler: Option<&mut dyn ReconciliationDriver>,
+    ) -> Result<(), RunError> {
+        match scheduler {
+            Some(scheduler) => scheduler.drive_once(),
+            None => Ok(()),
+        }
     }
 
     fn handoff_and_drive(
         outcome: &mut AttachedSession,
         utc_floor: &mut u64,
         time_floor: u64,
+        scheduler: Option<&mut dyn ReconciliationDriver>,
     ) -> Result<String, RunError> {
+        let mut scheduler = scheduler;
         let started = outcome.started;
         match &mut outcome._session {
             LiveAttach::Edge(session) => session.finish_attach().map_err(RunError::Attach)?,
             LiveAttach::Core(session) => session.finish_attach().map_err(RunError::Attach)?,
-            LiveAttach::Handoff => return Err(RunError::RuntimeNotReady),
+            LiveAttach::Handoff => {
+                return Err(missing_business_prerequisite(
+                    BusinessPrerequisite::PacketAuthority,
+                ));
+            }
         }
         let deadline = Instant::now()
             .checked_add(ATTACH_DRIVE_BUDGET)
@@ -622,7 +980,11 @@ mod native {
                         return Err(RunError::Business(error));
                     }
                 },
-                LiveAttach::Handoff => return Err(RunError::RuntimeNotReady),
+                LiveAttach::Handoff => {
+                    return Err(missing_business_prerequisite(
+                        BusinessPrerequisite::TransportFence,
+                    ));
+                }
             };
             let idle = match &mut outcome._session {
                 LiveAttach::Edge(session) => match session.poll(now_us, now) {
@@ -632,7 +994,7 @@ mod native {
                     {
                         true
                     }
-                    Ok(_) => return Err(RunError::RuntimeNotReady),
+                    Ok(_) => return Err(RunError::AttachProtocol),
                     Err(error) => return Err(RunError::Attach(error)),
                 },
                 LiveAttach::Core(session) => match session.poll(now_us, now) {
@@ -642,10 +1004,14 @@ mod native {
                     {
                         true
                     }
-                    Ok(_) => return Err(RunError::RuntimeNotReady),
+                    Ok(_) => return Err(RunError::AttachProtocol),
                     Err(error) => return Err(RunError::Attach(error)),
                 },
-                LiveAttach::Handoff => return Err(RunError::RuntimeNotReady),
+                LiveAttach::Handoff => {
+                    return Err(missing_business_prerequisite(
+                        BusinessPrerequisite::TransportFence,
+                    ));
+                }
             };
             if Instant::now() >= deadline {
                 return Err(RunError::AttachTimeout);
@@ -654,23 +1020,45 @@ mod native {
                 let wake = match &outcome._session {
                     LiveAttach::Edge(session) => session.next_wake(Instant::now()),
                     LiveAttach::Core(session) => session.next_wake(Instant::now()),
-                    LiveAttach::Handoff => return Err(RunError::RuntimeNotReady),
+                    LiveAttach::Handoff => {
+                        return Err(missing_business_prerequisite(
+                            BusinessPrerequisite::TransportFence,
+                        ));
+                    }
                 };
+                // One Core predecessor round per bounded idle turn. The
+                // reborrow dies before the session is polled again and
+                // before `sleep_attach_wake` sleeps, so neither the session
+                // borrow nor the sleep ever observes the scheduler `&mut`.
+                drive_scheduler_turn(scheduler.as_deref_mut())?;
                 sleep_attach_wake(wake);
             }
         };
-        let result = drive_business(&mut business, outcome, utc_floor, time_floor);
+        let result = drive_business(
+            &mut business,
+            outcome,
+            utc_floor,
+            time_floor,
+            scheduler.as_deref_mut(),
+        );
         business.shutdown();
         drop(business);
         result
     }
 
+    /// Long-lived business pump. Only `SessionEvent::Open` on the Event lane
+    /// is continuable; every other frame or lane fails closed. The scheduler
+    /// is driven once per wait turn from the short-scope helper above: it can
+    /// settle Core membership, but it never authorizes the bytes this pump
+    /// keeps refusing.
     fn drive_business(
         business: &mut BusinessSession,
         outcome: &AttachedSession,
         utc_floor: &mut u64,
         time_floor: u64,
+        scheduler: Option<&mut dyn ReconciliationDriver>,
     ) -> Result<String, RunError> {
+        let mut scheduler = scheduler;
         loop {
             let now_us = observe_at_least(utc_floor, time_floor)?;
             time_before_expiry(now_us, outcome.trusted_until_us)?;
@@ -685,10 +1073,51 @@ mod native {
                 None => {}
                 Some(boreas_tunnel::v4_business_session::SessionEvent::Open { lane, .. })
                     if lane == boreas_tunnel::v4_credit::Lane::Event => {}
-                Some(_) => return Err(RunError::RuntimeNotReady),
+                // Any other lane is unowned downstream: `SessionEvent::Open`
+                // is a notification, not authorization, and forwarding its
+                // stream to the dispatcher here would serve BUSINESS bytes
+                // with no PacketAuthority/E2E/ACL check. Name the refusing
+                // cause by the lane class so the follow-on E2eAndDispatcher
+                // owner knows which handler is still unimplemented.
+                Some(boreas_tunnel::v4_business_session::SessionEvent::Open { lane, .. }) => {
+                    return Err(missing_business_prerequisite(
+                        BusinessPrerequisite::E2eAndDispatcher,
+                    ));
+                }
+                Some(
+                    boreas_tunnel::v4_business_session::SessionEvent::DataReady { .. }
+                    | boreas_tunnel::v4_business_session::SessionEvent::Fin { .. }
+                    | boreas_tunnel::v4_business_session::SessionEvent::Reset { .. },
+                ) => return Err(RunError::BusinessProtocol),
             }
+            // Same one-round-per-bounded-wait-turn cadence as the attach
+            // idle turn: the scheduler reborrow ends before
+            // `business.wait` blocks, so no `&mut` spans the session wait.
+            drive_scheduler_turn(scheduler.as_deref_mut())?;
             business.wait(ATTACH_IDLE_CAP).map_err(RunError::Business)?;
         }
+    }
+
+    /// Dynamic-address seam. A dynamic Edge must not be rejected as a
+    /// shape error, nor admitted as if allocation worked: the production
+    /// `ADDRESS` owner, `Allocator`/`LiveAuthority`, and durable lease store
+    /// do not exist in this startup yet, and the attach session still only
+    /// seals a static `AddressProof`. Until all three are installed, the only
+    /// safe outcome is `DynamicAddressOwnerMissing` (fail-closed, before
+    /// any socket). The later owner must bind its answer to the already
+    /// authenticated ATTACH/session, the current authority/lease epoch and
+    /// durable state; `address_ref` is an opaque handle and is never an IPv4,
+    /// and a static permit is never a lease. This gate intentionally performs
+    /// no allocation, no ATTACH request, and no TUN/route install.
+    fn dynamic_address_owner() -> Result<(), RunError> {
+        Err(RunError::DynamicAddressOwnerMissing)
+    }
+
+    /// Single construction point for the typed "business owner not built"
+    /// failure. Must never produce a grant: replacing it with an authorizing
+    /// value would turn every existing fail-close into a permission.
+    fn missing_business_prerequisite(prerequisite: BusinessPrerequisite) -> RunError {
+        RunError::BusinessPrerequisite(prerequisite)
     }
 
     /// Role and milestone gate. Every refusal is static and starts no socket.
@@ -696,7 +1125,7 @@ mod native {
         match (&config.body, config.role) {
             (Body::Edge(edge), Role::Edge) => {
                 if edge.address.is_none() {
-                    return Err(RunError::DynamicEdgeUnsupported);
+                    return dynamic_address_owner();
                 }
                 Ok(())
             }
@@ -1358,23 +1787,14 @@ mod native {
         Ok((inner, class))
     }
 
-    /// Bind every configured ingress, then keep those listeners until one peer
-    /// completes named inner TLS or the original accept deadline elapses.
+    /// Bind every configured ingress exactly once.
     ///
-    /// Each listener is one transport on its own socket. Direct and WSS are
-    /// never accepted from the same fd, and a byte is never sniffed to choose
-    /// a class. An unauthenticated scanner, a failed outer handshake, or a
-    /// named-peer refusal closes only that socket. The listeners stay open and
-    /// the global
-    /// deadline is not restarted. Local certificate, key, clock, or listener
-    /// failures are terminal: they are not retried and they never grant an
-    /// identity. At most two listeners are admitted; this loop does not add
-    /// concurrent sessions or extra threads.
-    fn accept_core(
+    /// `start_configured` calls this, then shares the same listeners with the
+    /// reconciliation scheduler and with `accept_core` below; there is only
+    /// ever one bind per configured socket.
+    fn bind_listeners(
         plan: &super::super::plan::CorePlan<'_>,
-        acceptor: &NamedCoreAcceptor,
-        utc_floor: &mut u64,
-    ) -> Result<(VerifiedNamedInner, V4Transport, Instant), RunError> {
+    ) -> Result<Vec<TcpListener>, RunError> {
         if plan.ingress().is_empty() || plan.ingress().len() > 2 {
             return Err(RunError::MultiListenerUnsupported);
         }
@@ -1390,12 +1810,44 @@ mod native {
         if listeners.is_empty() {
             return Err(RunError::MultiListenerUnsupported);
         }
-        // Parsed once, before any peer is accepted. A hostile connection must
-        // not force PEM reparsing, and a bad local chain fails closed. Each
-        // WSS listener gets its own acceptor at its configuration index:
-        // sharing one context by PEM bytes would let a later credential edit
-        // on one entry silently change the other. Direct slots stay `None`.
-        let outer = prebuild_outer_acceptors(plan.ingress())?;
+        Ok(listeners)
+    }
+
+    /// Accept one peer on the already-bound shared listeners.
+    ///
+    /// Each listener is one transport on its own socket. Direct and WSS are
+    /// never accepted from the same fd, and a byte is never sniffed to choose
+    /// a class. An unauthenticated scanner, a failed outer handshake, or a
+    /// named-peer refusal closes only that socket. The listeners stay open and
+    /// the global deadline is not restarted. Local certificate, key, clock, or
+    /// listener failures are terminal: they are not retried and they never
+    /// grant an identity. At most two listeners are admitted; this loop does
+    /// not add concurrent sessions.
+    ///
+    /// The listeners and outer acceptors are borrowed, never re-bound, so the
+    /// reconciliation scheduler and this accept loop can share them for the
+    /// whole node lifetime.
+    ///
+    /// Idle yielding: when a scan finds no queued connection, one bounded
+    /// scheduler turn is driven before the next scan, so a multi-member
+    /// Core keeps reconciling its peer slots while it waits for an Edge.
+    /// `None` (a single-member Core) keeps the plain 20ms sleep. The turn
+    /// has no budget input: a due slot can block up to the scheduler's 15s
+    /// per-leg deadline (per due slot, not per turn), so the wall clock may
+    /// overrun the accept deadline by one turn — but the absolute deadline
+    /// is rechecked after the turn returns, a late socket is closed, and
+    /// `AcceptTimeout` is returned; the 60s budget is never extended.
+    fn accept_core(
+        plan: &super::super::plan::CorePlan<'_>,
+        acceptor: &NamedCoreAcceptor,
+        listeners: &[TcpListener],
+        outer: &[Option<OpenSslOuterTlsAcceptor>],
+        utc_floor: &mut u64,
+        scheduler: Option<&mut dyn ReconciliationDriver>,
+    ) -> Result<(VerifiedNamedInner, V4Transport, Instant), RunError> {
+        if listeners.is_empty() || listeners.len() > 2 || listeners.len() != plan.ingress().len() {
+            return Err(RunError::MultiListenerUnsupported);
+        }
         if outer.len() != listeners.len() {
             return Err(RunError::HelloProfile);
         }
@@ -1407,8 +1859,37 @@ mod native {
         // other. The scan itself is still one pass over every socket, and the
         // handshake that follows stays on this thread.
         let mut cursor = 0usize;
+        let mut scheduler = scheduler;
         loop {
-            let (index, tcp) = accept_bounded(&listeners, cursor, deadline)?;
+            let (index, tcp) = match accept_scan(&listeners, cursor) {
+                Ok(found) => found,
+                Err(AcceptScan::Idle) => {
+                    // No queued connection this pass: yield one bounded
+                    // scheduler turn, then recheck the clock. The absolute
+                    // deadline is recomputed from `Instant::now()` after
+                    // the turn returns, never preserved across it, so a
+                    // 15s leg cannot extend the 60s accept budget; the
+                    // next scan also drops a socket accepted after the
+                    // deadline as a timeout. Without a scheduler there is
+                    // nothing to drive, so keep the plain 20ms sleep.
+                    if let Some(driver) = scheduler.as_deref_mut() {
+                        driver.drive_once()?;
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(RunError::AcceptTimeout);
+                    }
+                    std::thread::sleep(
+                        Duration::from_millis(20)
+                            .min(deadline.saturating_duration_since(Instant::now())),
+                    );
+                    continue;
+                }
+                Err(AcceptScan::Bind) => return Err(RunError::Bind),
+            };
+            if Instant::now() >= deadline {
+                drop(tcp);
+                return Err(RunError::AcceptTimeout);
+            }
             cursor = index.saturating_add(1);
             let handshake_deadline = handshake_deadline(deadline)?;
             // Outer and inner TLS install a fresh socket timeout on each read.
@@ -1492,6 +1973,113 @@ mod native {
             acceptors.push(Some(acceptor));
         }
         Ok(acceptors)
+    }
+
+    /// Verified role of a peer arriving on the shared Direct/WSS entrance.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum PeerEntrance {
+        Edge,
+        Core,
+        Unsupported,
+    }
+
+    /// Route a TLS-verified role before any HELLO bytes. Only `Edge` reaches
+    /// `attach_core`, only `Core` reaches `drive_core_reconciliation`; any
+    /// other role (e.g. enrollment) is never attached.
+    fn classify_peer_role(role: boreas_crypto::NodeRole) -> PeerEntrance {
+        match role {
+            boreas_crypto::NodeRole::Edge => PeerEntrance::Edge,
+            boreas_crypto::NodeRole::Core => PeerEntrance::Core,
+            _ => PeerEntrance::Unsupported,
+        }
+    }
+
+    /// Yield one bounded turn of the shared listeners after a Core peer was
+    /// served and dropped. The scheduler already owns its own accept budget;
+    /// this only avoids a busy spin when Core peers retry quickly.
+    fn park_and_retry_core(
+        _listeners: &[TcpListener],
+        _outer: &[Option<OpenSslOuterTlsAcceptor>],
+        utc_floor: &mut u64,
+    ) -> Result<(), RunError> {
+        let _ = observe_time(utc_floor)?;
+        std::thread::sleep(Duration::from_millis(50));
+        Ok(())
+    }
+
+    /// One bounded Core-accept turn: drive the reconciliation queue now that
+    /// the accepted Core peer has been closed, then park on the shared
+    /// listeners so the next `'attach` iteration re-runs from the top.
+    ///
+    /// `drive_reconciliation_once` is the scheduler's own bounded turn: a
+    /// not-yet-installed slot blocks up to its 15s per-leg deadline, and a
+    /// slot failure is turned into `Ok(())` by the scheduler itself after
+    /// disconnecting, retiring and backing that slot off (never counted
+    /// ready). So `drive_once` propagates only the outer scheduling error
+    /// (a dead trusted clock), exactly like `drive_core_reconciliation`;
+    /// the enclosing loop's provider startup gate re-proves `synchronized`
+    /// on the next accepted Edge. `park_and_retry_core` still bounds the
+    /// backoff sleep with the shared `utc_floor`.
+    fn run_core_accept_turn(
+        scheduler: Option<&mut dyn ReconciliationDriver>,
+        listeners: &[TcpListener],
+        outer: &[Option<OpenSslOuterTlsAcceptor>],
+        utc_floor: &mut u64,
+    ) -> Result<(), RunError> {
+        if let Some(scheduler) = scheduler {
+            scheduler.drive_once()?;
+        }
+        park_and_retry_core(listeners, outer, utc_floor)
+    }
+
+    /// Drive the reconciliation scheduler in this thread until it reports
+    /// `all_ready` or the deadline elapses.
+    ///
+    /// The listeners were bound once by `bind_listeners` and are shared here
+    /// with the scheduler and with `accept_core`; nothing re-binds. One slot
+    /// failure closes only that slot (the scheduler retires it and schedules
+    /// a backoff reconnect); the loop turns until `all_ready` or the accept
+    /// budget, then returns the real owner-derived refusal. An empty roster
+    /// is a single-member directory: no pairs exist to prove, so the `before_gate`
+    /// check upstream already passed it.
+    ///
+    /// The scheduler's `drive_reconciliation_once` already blocks up to the
+    /// scheduler's own 15s per-leg deadline, so this loop must not pre-sleep
+    /// a full pause on top of it: `pause_turn` with a deadline of `now`
+    /// computes a zero wait, which keeps the startup-phase turn responsive
+    /// without changing the bounded-deadline contract either side relies on.
+    fn drive_core_reconciliation<C, F>(
+        scheduler: &mut super::super::revocation_runtime::ReconciliationScheduler<'_, C, F>,
+        deadline: Instant,
+    ) -> Result<(), RunError>
+    where
+        C: boreas_pki::v4_address_store::Checkpoint + Send + 'static,
+        F: FnMut(
+                &boreas_proto::v4_revocation::Statement,
+                &boreas_pki::v4_revoke_fence::Impact,
+                u64,
+            ) -> io::Result<boreas_pki::v4_revocation_log::FenceState>
+            + Send
+            + 'static,
+    {
+        loop {
+            if scheduler.all_ready() {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(RunError::RevocationStartup(
+                    super::super::revocation_runtime::StartupError::Unsynchronized,
+                ));
+            }
+            scheduler
+                .drive_reconciliation_once()
+                .map_err(RunError::RevocationStartup)?;
+            // `deadline = now` is intentional: `drive_reconciliation_once`
+            // already blocks up to the scheduler's 15s per-leg bound, and
+            // `pause_turn` with a zero budget is a no-op. Pre-sleeping here
+            // would only delay the next bounded turn.
+            super::super::revocation_runtime::pause_turn(Instant::now());
+        }
     }
 
     /// Short absolute budget for this socket, never past the global deadline.
@@ -1609,6 +2197,10 @@ mod native {
     /// The returned socket is taken only while the absolute deadline is still
     /// in the future; a late accept is closed and reported as a timeout. The
     /// deadline is never refreshed by a byte or by another listener.
+    ///
+    /// Kept as the scheduler-free loop for callers with no driver; the Core
+    /// accept loop uses [`accept_scan`] so it can yield a scheduler turn
+    /// between passes instead of sleeping.
     fn accept_bounded(
         listeners: &[TcpListener],
         start: usize,
@@ -1622,24 +2214,16 @@ mod native {
             if Instant::now() >= deadline {
                 return Err(RunError::AcceptTimeout);
             }
-            for step in 0..listeners.len() {
-                let index = (start + step) % listeners.len();
-                match listeners[index].accept() {
-                    Ok((tcp, _peer)) => {
-                        if Instant::now() >= deadline {
-                            drop(tcp);
-                            return Err(RunError::AcceptTimeout);
-                        }
-                        tcp.set_nonblocking(false).map_err(|_| RunError::Bind)?;
-                        return Ok((index, tcp));
+            match accept_scan(listeners, start) {
+                Ok(found) => {
+                    if Instant::now() >= deadline {
+                        drop(found.1);
+                        return Err(RunError::AcceptTimeout);
                     }
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                        ) => {}
-                    Err(_) => return Err(RunError::Bind),
+                    return Ok(found);
                 }
+                Err(AcceptScan::Idle) => {}
+                Err(AcceptScan::Bind) => return Err(RunError::Bind),
             }
             let pause =
                 Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now()));
@@ -1648,6 +2232,49 @@ mod native {
             }
             std::thread::sleep(pause);
         }
+    }
+
+    /// Why one non-blocking scan did not deliver a socket.
+    enum AcceptScan {
+        /// Every listener was `WouldBlock`/`Interrupted`: the queue is idle,
+        /// so the caller may yield a scheduler turn before scanning again.
+        Idle,
+        /// A listener failed for a non-transient reason: terminal bind error.
+        Bind,
+    }
+
+    /// One non-blocking pass over every listener, starting at `start`.
+    ///
+    /// Never sleeps and never blocks the caller: `Ok` means a socket was
+    /// taken (already switched to blocking mode), `Idle` means all
+    /// listeners are empty this pass, `Bind` means a terminal listener
+    /// error. The caller owns the absolute deadline and the idle sleep or
+    /// scheduler yield between passes, which is exactly what lets
+    /// `accept_core` drive the reconciliation scheduler while idle.
+    fn accept_scan(
+        listeners: &[TcpListener],
+        start: usize,
+    ) -> Result<(usize, TcpStream), AcceptScan> {
+        if listeners.is_empty() {
+            return Err(AcceptScan::Bind);
+        }
+        let start = start % listeners.len();
+        for step in 0..listeners.len() {
+            let index = (start + step) % listeners.len();
+            match listeners[index].accept() {
+                Ok((tcp, _peer)) => {
+                    tcp.set_nonblocking(false).map_err(|_| AcceptScan::Bind)?;
+                    return Ok((index, tcp));
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(_) => return Err(AcceptScan::Bind),
+            }
+        }
+        Err(AcceptScan::Idle)
     }
 
     /// Edge `HELLO` is built from the verified Core target and the same local
@@ -1718,26 +2345,56 @@ mod native {
             local,
         );
         let bounds = hello_bounds_within(handshake_deadline)?;
-        VerifiedHelloExchange::core_accept(inner, policy, local, bounds, |hello, _peer| {
-            let granted = hello.classes() & EDGE_CLASSES;
-            if granted == 0 {
-                return Err(boreas_tunnel::v4_hello_exchange::HelloExchangeError::AckBuild);
-            }
-            let limits = limits_for(granted)
-                .map_err(|_| boreas_tunnel::v4_hello_exchange::HelloExchangeError::AckBuild)?;
-            HelloAck::new(HelloAckFields {
-                version: HELLO_VERSION,
-                net_id: net,
-                transport_id: csprng::random_array::<16>()
-                    .map_err(|_| boreas_tunnel::v4_hello_exchange::HelloExchangeError::AckBuild)?,
-                limits,
-                granted_classes: granted,
-                conn_epoch: hello.conn_epoch(),
-                server_time: now_us,
+        // The same HELLO/ACK shape runs for both shared-entrance roles; the
+        // constructor is the typed fork. `core_accept_core` additionally
+        // requires `verified_core_hop` and a Core peer role, so a Core peer
+        // can never complete through the Edge-only path by mistake.
+        let is_core_peer = inner.peer().role() == boreas_crypto::NodeRole::Core;
+        if is_core_peer {
+            VerifiedHelloExchange::core_accept_core(inner, policy, local, bounds, |hello, _peer| {
+                let granted = hello.classes() & CORE_CLASSES;
+                if granted == 0 {
+                    return Err(boreas_tunnel::v4_hello_exchange::HelloExchangeError::AckBuild);
+                }
+                let limits = limits_for(granted)
+                    .map_err(|_| boreas_tunnel::v4_hello_exchange::HelloExchangeError::AckBuild)?;
+                HelloAck::new(HelloAckFields {
+                    version: HELLO_VERSION,
+                    net_id: net,
+                    transport_id: csprng::random_array::<16>().map_err(|_| {
+                        boreas_tunnel::v4_hello_exchange::HelloExchangeError::AckBuild
+                    })?,
+                    limits,
+                    granted_classes: granted,
+                    conn_epoch: hello.conn_epoch(),
+                    server_time: now_us,
+                })
+                .map_err(|_| boreas_tunnel::v4_hello_exchange::HelloExchangeError::AckBuild)
             })
-            .map_err(|_| boreas_tunnel::v4_hello_exchange::HelloExchangeError::AckBuild)
-        })
-        .map_err(RunError::Hello)
+            .map_err(RunError::Hello)
+        } else {
+            VerifiedHelloExchange::core_accept(inner, policy, local, bounds, |hello, _peer| {
+                let granted = hello.classes() & EDGE_CLASSES;
+                if granted == 0 {
+                    return Err(boreas_tunnel::v4_hello_exchange::HelloExchangeError::AckBuild);
+                }
+                let limits = limits_for(granted)
+                    .map_err(|_| boreas_tunnel::v4_hello_exchange::HelloExchangeError::AckBuild)?;
+                HelloAck::new(HelloAckFields {
+                    version: HELLO_VERSION,
+                    net_id: net,
+                    transport_id: csprng::random_array::<16>().map_err(|_| {
+                        boreas_tunnel::v4_hello_exchange::HelloExchangeError::AckBuild
+                    })?,
+                    limits,
+                    granted_classes: granted,
+                    conn_epoch: hello.conn_epoch(),
+                    server_time: now_us,
+                })
+                .map_err(|_| boreas_tunnel::v4_hello_exchange::HelloExchangeError::AckBuild)
+            })
+            .map_err(RunError::Hello)
+        }
     }
 
     /// HELLO keeps its own absolute deadline. It cannot outlive the handshake
@@ -1940,7 +2597,9 @@ mod native {
             .cloned()
             .ok_or(RunError::AttachMaterial)?;
         let Some(configured_address) = edge.address else {
-            return Err(RunError::DynamicEdgeUnsupported);
+            // Unreachable through `gate`, but fail-closed if this function is
+            // ever reached directly: never derive an IPv4 from `address_ref`.
+            return dynamic_address_owner();
         };
         if assignment.address().octets() != configured_address.octets() {
             return Err(RunError::AttachMaterial);
@@ -2379,7 +3038,9 @@ mod native {
         match (&config.body, config.role) {
             (Body::Edge(edge), Role::Edge) => {
                 let Some(address) = edge.address else {
-                    return Err(RunError::DynamicEdgeUnsupported);
+                    // A static permit can never cover a dynamic lease; reject
+                    // instead of relabelling the permit as a dynamic lease.
+                    return dynamic_address_owner();
                 };
                 if permit.address() != address.octets() {
                     return Err(RunError::Permit);
@@ -2469,10 +3130,21 @@ mod native {
         Load(LoadError),
         Time,
         RoleMismatch,
-        RuntimeNotReady,
+        /// The production BUSINESS owner does not exist yet. This is not a
+        /// permission: it only names the missing prerequisite so the
+        /// fail-close is diagnosable, while `drive_live` still ends the node.
+        BusinessPrerequisite(BusinessPrerequisite),
+        /// A post-ATTACH ATTACH-stream frame that is neither the expected
+        /// bilateral FIN nor Idle. It is a protocol violation, not a missing
+        /// owner, and must stay terminal rather than being drained.
+        AttachProtocol,
+        /// A BUSINESS-session event that is not Idle and not an Event-lane
+        /// self-open. It is a protocol violation once no business owner is
+        /// driving; accepting it would forward un-authorized stream state.
+        BusinessProtocol,
         RevocationFence(super::super::revocation_fence::FenceError),
         RevocationStartup(super::super::revocation_runtime::StartupError),
-        DynamicEdgeUnsupported,
+        DynamicAddressOwnerMissing,
         EnrollmentUnsupported,
         EnrollmentNotProvisioned,
         MultiListenerUnsupported,
@@ -2498,6 +3170,9 @@ mod native {
         OuterTls(boreas_tunnel::TunnelError),
         Named(boreas_tunnel::v4_inner_named::NamedInnerError),
         NamedCoreHop,
+        /// A shared-entrance peer whose TLS-verified role is neither the named
+        /// Edge nor a configured Core member. Fail-closed: never attach.
+        CorePeerRoleUnsupported,
         HelloProfile,
         Hello(boreas_tunnel::v4_hello_exchange::HelloExchangeError),
         AttachMaterial,
@@ -2514,16 +3189,90 @@ mod native {
         RouteAuthorityUnavailable,
     }
 
+    /// Build the mixed shared-entrance acceptor for the existing Core
+    /// listeners, from one verified startup only.
+    ///
+    /// Remote tuples come strictly from `startup.prepared()`: every retained
+    /// remote index contributes exactly one `(ExpectedCoreHop,
+    /// CoreHopEvidence)` pair. The hop is the membership expectation of that
+    /// member (`ExpectedRemoteHop::expected_core_hop`), and the evidence is
+    /// `remote_hop_evidence(index)` of the same index. There is no cross-array
+    /// indexing, no locator-derived identity, and no invented evidence: a
+    /// missing membership member, a missing evidence slot, a duplicate
+    /// CoreID, or a count mismatch is a fail-closed `MaterialError`.
+    fn shared_core_acceptor(
+        startup: &super::super::revocation_runtime::CoreStartup<
+            boreas_pki::v4_address_store::LocalCheckpoint,
+            impl FnMut(
+                &boreas_proto::v4_revocation::Statement,
+                &boreas_pki::v4_revoke_fence::Impact,
+                u64,
+            ) -> io::Result<boreas_pki::v4_revocation_log::FenceState>
+            + Send
+            + 'static,
+        >,
+    ) -> Result<NamedCoreAcceptor, super::super::material::MaterialError> {
+        use super::super::material::MaterialError;
+        use boreas_tunnel::v4_inner_named::CoreHopEvidence;
+        let prepared = startup.prepared();
+        let core = prepared.core();
+        let count = prepared.remote_peer_count();
+        let members = &prepared.membership().body().members;
+        let mut peers: Vec<(boreas_pki::v4_core_trust::ExpectedCoreHop, CoreHopEvidence)> =
+            Vec::with_capacity(count);
+        let mut seen: Vec<u8> = Vec::with_capacity(count);
+        // remote index -> membership member, via the retained signed hop
+        // itself: the root-signed statement names its CoreID, so the member
+        // is located by CoreID in the verified membership. No position in
+        // any other array and no locator supplies the identity.
+        for index in 0..count {
+            let evidence = prepared
+                .remote_hop_evidence(index)
+                .ok_or(MaterialError::ControlEvidenceMissing)?
+                .clone();
+            let signed = prepared
+                .remote_signed_hop(index)
+                .ok_or(MaterialError::ControlEvidenceMissing)?;
+            let core_id = signed.core_id();
+            if core_id == core.own_core().core_id() || seen.contains(&core_id) {
+                return Err(MaterialError::ControlEvidenceInvalid);
+            }
+            let member_index = members
+                .iter()
+                .position(|member| member.core == core_id)
+                .ok_or(MaterialError::ControlEvidenceMissing)?;
+            let hop =
+                super::super::revocation_runtime::expected_remote_hop_at(prepared, member_index)
+                    .ok_or(MaterialError::ControlEvidenceMissing)?;
+            if hop.core_id() != core_id || hop.identity_generation() != signed.identity_generation()
+            {
+                return Err(MaterialError::ControlEvidenceInvalid);
+            }
+            seen.push(core_id);
+            peers.push((
+                hop.expected_core_hop()
+                    .map_err(|_| MaterialError::ControlEvidenceInvalid)?,
+                evidence,
+            ));
+        }
+        if peers.len() != count || seen.len() != count {
+            return Err(MaterialError::ControlEvidenceInvalid);
+        }
+        core.shared_core_acceptor(peers)
+    }
+
     impl RunError {
         fn code(&self) -> &'static str {
             match self {
                 Self::Load(_) => "E_RUNTIME_CONFIG",
                 Self::Time => "E_RUNTIME_TIME",
                 Self::RoleMismatch => "E_RUNTIME_ROLE_BODY_MISMATCH",
-                Self::RuntimeNotReady => "E_RUNTIME_NOT_WIRED",
+                Self::BusinessPrerequisite(_) => "E_RUNTIME_BUSINESS_PREREQUISITE",
+                Self::AttachProtocol => "E_RUNTIME_ATTACH_PROTOCOL",
+                Self::BusinessProtocol => "E_RUNTIME_BUSINESS_PROTOCOL",
                 Self::RevocationFence(_) => "E_RUNTIME_REVOCATION_RECONCILIATION_UNAVAILABLE",
                 Self::RevocationStartup(_) => "E_RUNTIME_REVOCATION_STARTUP",
-                Self::DynamicEdgeUnsupported => "E_RUNTIME_DYNAMIC_UNSUPPORTED",
+                Self::DynamicAddressOwnerMissing => "E_RUNTIME_DYNAMIC_OWNER_MISSING",
                 Self::EnrollmentUnsupported => "E_RUNTIME_ENROLLMENT_UNSUPPORTED",
                 Self::EnrollmentNotProvisioned => "E_RUNTIME_ENROLLMENT_NOT_PROVISIONED",
                 Self::MultiListenerUnsupported => "E_RUNTIME_MULTI_LISTENER_UNSUPPORTED",
@@ -2547,6 +3296,7 @@ mod native {
                 Self::OuterTls(_) => "E_RUNTIME_OUTER_TLS",
                 Self::Named(_) => "E_RUNTIME_NAMED_INNER",
                 Self::NamedCoreHop => "E_RUNTIME_NAMED_CORE_HOP",
+                Self::CorePeerRoleUnsupported => "E_RUNTIME_CORE_PEER_ROLE",
                 Self::HelloProfile => "E_RUNTIME_HELLO_PROFILE",
                 Self::Hello(_) => "E_RUNTIME_HELLO",
                 Self::AttachMaterial => "E_RUNTIME_ATTACH_MATERIAL",
@@ -2591,12 +3341,29 @@ mod native {
                 }
                 Self::Time => formatter.write_str("trusted wall clock is unavailable"),
                 Self::RoleMismatch => formatter.write_str("configuration role and body disagree"),
-                Self::RuntimeNotReady => {
-                    formatter.write_str("business runtime is not wired; no node was started")
+                Self::BusinessPrerequisite(prerequisite) => {
+                    let name = match prerequisite {
+                        BusinessPrerequisite::PacketAuthority => "packet authority",
+                        BusinessPrerequisite::TransportFence => "transport fence",
+                        BusinessPrerequisite::E2eAndDispatcher => {
+                            "E2E identity and control dispatcher"
+                        }
+                        BusinessPrerequisite::TunAndRoute => "TUN packet and route owner",
+                    };
+                    write!(
+                        formatter,
+                        "business data plane is not running: the production {name} owner is not installed; no packet was forwarded and no node was started"
+                    )
                 }
-                Self::DynamicEdgeUnsupported => {
-                    formatter.write_str("dynamic Edge address allocation is not implemented")
-                }
+                Self::AttachProtocol => formatter.write_str(
+                    "post-ATTACH ATTACH-stream frame violated the bilateral FIN protocol",
+                ),
+                Self::BusinessProtocol => formatter.write_str(
+                    "post-ATTACH business session event violated the session protocol",
+                ),
+                Self::DynamicAddressOwnerMissing => formatter.write_str(
+                    "dynamic Edge has no production ADDRESS/allocator owner; address request, confirmation and install are not wired and no node was started",
+                ),
                 Self::EnrollmentUnsupported => {
                     formatter.write_str("enrollment is outside this native startup milestone")
                 }
@@ -2636,6 +3403,9 @@ mod native {
                 Self::NamedCoreHop => {
                     formatter.write_str("named inner session lacks its verified Core hop token")
                 }
+                Self::CorePeerRoleUnsupported => formatter.write_str(
+                    "shared-entrance peer role is neither the named Edge nor a configured member Core",
+                ),
                 Self::AttachMaterial => {
                     formatter.write_str("verified static attachment material is unavailable")
                 }

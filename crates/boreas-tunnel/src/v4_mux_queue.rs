@@ -532,6 +532,8 @@ pub struct MuxQueue<T> {
     frames_used: u64,
     round_bytes: [u64; CLASS_COUNT],
     round_frames: [u64; CLASS_COUNT],
+    round_work_bytes: u64,
+    round_work_frames: u64,
     blocked: [bool; CLASS_COUNT],
     write_interrupted: bool,
     round_active: bool,
@@ -551,6 +553,8 @@ impl<T> MuxQueue<T> {
             frames_used: 0,
             round_bytes: [0; CLASS_COUNT],
             round_frames: [0; CLASS_COUNT],
+            round_work_bytes: 0,
+            round_work_frames: 0,
             blocked: [false; CLASS_COUNT],
             write_interrupted: false,
             round_active: false,
@@ -610,6 +614,8 @@ impl<T> MuxQueue<T> {
         }
         self.round_bytes = [0; CLASS_COUNT];
         self.round_frames = [0; CLASS_COUNT];
+        self.round_work_bytes = 0;
+        self.round_work_frames = 0;
         self.blocked = [false; CLASS_COUNT];
         self.round_active = true;
     }
@@ -641,13 +647,13 @@ impl<T> MuxQueue<T> {
                 return None;
             }
         };
-        let bytes = match self.queues[class.index()].front() {
-            Some(entry) => entry.bytes,
-            None => {
-                self.round_active = false;
-                return None;
-            }
-        };
+        // `pick_class` only returns a class that `class_ready` confirmed has a
+        // front entry, and the immutable borrow below cannot change the queue
+        // in between, so this lookup is infallible by construction.
+        let bytes = self.queues[class.index()]
+            .front()
+            .map(|entry| entry.bytes)
+            .unwrap_or(0);
         Some(Selected {
             queue: self,
             class,
@@ -727,6 +733,8 @@ impl<T> MuxQueue<T> {
         self.frames_used = 0;
         self.round_bytes = [0; CLASS_COUNT];
         self.round_frames = [0; CLASS_COUNT];
+        self.round_work_bytes = 0;
+        self.round_work_frames = 0;
         self.blocked = [false; CLASS_COUNT];
         self.round_active = false;
         self.cursor = 0;
@@ -766,15 +774,13 @@ impl<T> MuxQueue<T> {
 
     /// Work already charged in the current round across all classes, including
     /// sent frames and discarded stale items.
+    ///
+    /// This is a cached sum of the per-class round counters, updated at the
+    /// single [`Selected::charge_round`] write site and cleared wherever the
+    /// per-class counters are cleared, so it cannot diverge from them.
     #[must_use]
-    pub fn round_work(&self) -> Budget {
-        let mut bytes = 0u64;
-        let mut frames = 0u64;
-        for (class_bytes, class_frames) in self.round_bytes.iter().zip(self.round_frames.iter()) {
-            bytes = bytes.saturating_add(*class_bytes);
-            frames = frames.saturating_add(*class_frames);
-        }
-        Budget::new(bytes, frames)
+    pub const fn round_work(&self) -> Budget {
+        Budget::new(self.round_work_bytes, self.round_work_frames)
     }
 
     fn check_enqueue(&self, class: Class, bytes: u64) -> Result<Admission, QueueError> {
@@ -1016,6 +1022,8 @@ impl<'a, T> Selected<'a, T> {
             .expect("round frame quota was checked before selection");
         self.queue.round_bytes[index] = next_bytes;
         self.queue.round_frames[index] = next_frames;
+        self.queue.round_work_bytes += bytes;
+        self.queue.round_work_frames += 1;
     }
 
     fn take_entry(&mut self) -> Entry<T> {

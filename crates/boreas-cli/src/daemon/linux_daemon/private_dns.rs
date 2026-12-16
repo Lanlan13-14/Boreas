@@ -58,21 +58,30 @@ impl PublicUpstream {
         }
         let bytes = read_bounded_regular(file, 8192, "public DNS upstream config")
             .map_err(|e| format!("daemon: {e}"))?;
-        let text = std::str::from_utf8(&bytes).map_err(|_| "daemon: public DNS config is not UTF-8")?;
-        let settings: UpstreamFile = toml::from_str(text)
-            .map_err(|_| "daemon: invalid public DNS upstream config")?;
+        let text =
+            std::str::from_utf8(&bytes).map_err(|_| "daemon: public DNS config is not UTF-8")?;
+        let settings: UpstreamFile =
+            toml::from_str(text).map_err(|_| "daemon: invalid public DNS upstream config")?;
         let transport = match (settings.transport, settings.path) {
             (Transport::Doh, Some(path)) => SecureTransport::Https { path },
             (Transport::TlsTcp, None) => SecureTransport::TlsTcp,
             _ => return Err("daemon: specify path for DoH only".into()),
         };
-        if settings.exclude_suffixes.len() > 32 || settings.exclude_suffixes.iter().any(|s| {
-            s.is_empty() || s.len() > 253 || !s.split('.').all(|label| {
-                !label.is_empty() && label.len() <= 63 && label.bytes().all(|b| {
-                    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_')
-                })
+        if settings.exclude_suffixes.len() > 32
+            || settings.exclude_suffixes.iter().any(|s| {
+                s.is_empty()
+                    || s.len() > 253
+                    || !s.split('.').all(|label| {
+                        !label.is_empty()
+                            && label.len() <= 63
+                            && label.bytes().all(|b| {
+                                b.is_ascii_lowercase()
+                                    || b.is_ascii_digit()
+                                    || matches!(b, b'-' | b'_')
+                            })
+                    })
             })
-        }) {
+        {
             return Err("daemon: invalid public DNS exclusion suffix list".into());
         }
         if !settings.ca_file.is_absolute() {
@@ -82,7 +91,10 @@ impl PublicUpstream {
             .map_err(|e| format!("daemon: {e}"))?;
         let upstream = SecureUpstream::new(settings.endpoint, settings.tls_name, &ca, transport)
             .map_err(|e| format!("daemon: {e}"))?;
-        Ok(Self { upstream: Arc::new(upstream), excluded: settings.exclude_suffixes })
+        Ok(Self {
+            upstream: Arc::new(upstream),
+            excluded: settings.exclude_suffixes,
+        })
     }
 
     pub(super) fn bind(
@@ -110,7 +122,12 @@ impl PublicUpstream {
             }
             !lease.retired.load(Ordering::Acquire)
         });
-        PublicForward { upstream: Arc::clone(&self.upstream), excluded: self.excluded.clone(), deadline, current }
+        PublicForward {
+            upstream: Arc::clone(&self.upstream),
+            excluded: self.excluded.clone(),
+            deadline,
+            current,
+        }
     }
 }
 
@@ -214,14 +231,21 @@ impl PinnedDns {
             return Err("daemon: configured quarantine suffix differs from signed DNS zone".into());
         }
         require_replica(&service, &network, core, now)?;
-        if public && !service.has_grant_at(
-            &network,
-            core.net_id,
-            DnsSubject { node_id: core.node_id, identity_generation: core.identity_generation },
-            Capability::PublicForward,
-            now,
-        ) {
-            return Err("daemon: this Core generation lacks a current DNS PublicForward grant".into());
+        if public
+            && !service.has_grant_at(
+                &network,
+                core.net_id,
+                DnsSubject {
+                    node_id: core.node_id,
+                    identity_generation: core.identity_generation,
+                },
+                Capability::PublicForward,
+                now,
+            )
+        {
+            return Err(
+                "daemon: this Core generation lacks a current DNS PublicForward grant".into(),
+            );
         }
         let until_utc = authority
             .freshness()

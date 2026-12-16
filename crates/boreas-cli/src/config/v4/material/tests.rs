@@ -13,6 +13,7 @@ use super::super::{
 };
 use super::*;
 use boreas_pki::{
+    provisioning::{RootsBundle, SignedRootAuthorization},
     v4_access::{AccessCapabilities, InitialAccessStatement},
     v4_core_trust::{CoreHopAuthority, CoreHopStatement},
     v4_edge_trust::{EdgeHopAuthority, NamedEdgeHopStatement},
@@ -20,7 +21,6 @@ use boreas_pki::{
     v4_static_trust::{
         Anchor, DeviceSubject, StaticAssignmentAuthority, StaticAssignmentStatement,
     },
-    provisioning::{RootsBundle, SignedRootAuthorization},
 };
 use openssl::{
     base64::encode_block,

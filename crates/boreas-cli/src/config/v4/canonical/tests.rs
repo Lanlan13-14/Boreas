@@ -385,11 +385,8 @@ fn operational_ed25519_private_is_redacted_after_private() {
         "private = \"node-private-canary\"\noperational-ed25519-private = \"op-private-canary\"",
     );
     let document = redacted_toml(&parse(&core_source));
-    assert!(
-        document.contains(
-            "[node]\nrole = \"core\"\nprivate = \"\"\noperational-ed25519-private = \"\"\n"
-        )
-    );
+    assert!(document
+        .contains("[node]\nrole = \"core\"\nprivate = \"\"\noperational-ed25519-private = \"\"\n"));
     assert!(!document.contains("op-private-canary"));
 }
 
@@ -638,12 +635,242 @@ fn digest_ignores_formatting_comments_and_key_order() {
     assert_eq!(hex(reordered), EDGE_DIGEST);
 }
 
+/// Nested `[core.control]` fixture: every string leaf is a canary, nested at
+/// every depth the schema's verbatim storage allows (array of tables, inline
+/// table, table value, integer and boolean leaves).
+fn control_source(manifest: &str, reverse: bool) -> String {
+    let mut entries = vec![
+        "manifest = \"manifest-canary\"".to_string(),
+        format!("manifest-ed25519 = \"{manifest}\""),
+        "manifest-mldsa65 = \"mldsa-canary\"".to_string(),
+        "grants = [\n  { grant = \"grant-canary\", ed25519 = \"ed-canary\", mldsa65 = \"pq-canary\" },\n  { grant = \"grant-two-canary\", ed25519 = \"ed-two-canary\", mldsa65 = \"pq-two-canary\" },\n]".to_string(),
+        "status = { snapshot = \"status-canary\", ed25519 = \"status-ed-canary\", mldsa65 = \"status-pq-canary\" }".to_string(),
+        "peer-hops = [\n  { statement = \"hop-one-canary\", ed25519 = \"hop-ed-one-canary\", mldsa65 = \"hop-pq-one-canary\" },\n  { statement = \"hop-two-canary\", ed25519 = \"hop-ed-two-canary\", mldsa65 = \"hop-pq-two-canary\" },\n]".to_string(),
+        "peers = [{ identity = \"peer-canary\", endpoints = \"endpoints-canary\" }, { identity = \"peer-two-canary\", endpoints = \"endpoints-two-canary\" }]".to_string(),
+        "fence = { kind = \"remote\", token = 7, sequence = 3, digest = \"digest-canary\" }".to_string(),
+    ];
+    if reverse {
+        entries.reverse();
+    }
+    direct_core_source().replace(
+        "[trust]",
+        &format!("[core.control]\n{}\n[trust]", entries.join("\n")),
+    )
+}
+
+#[test]
+fn control_key_reorder_renders_identically_and_keeps_exact_strings() {
+    let left = parse(&control_source("sig-one", false));
+    let right = parse(&control_source("sig-one", true));
+    assert_eq!(
+        canonical_toml_for_test(&left),
+        canonical_toml_for_test(&right)
+    );
+    assert_eq!(redacted_toml(&left), redacted_toml(&right));
+
+    // Digest and test sinks keep the exact canonical escaped strings.
+    let canonical = canonical_toml_for_test(&left);
+    assert_eq!(canonical.matches("[core.control]").count(), 1);
+    assert!(canonical.contains("\n[core.control]\nmanifest = \"manifest-canary\"\n"));
+    assert!(canonical.contains("manifest-ed25519 = \"sig-one\"\n"));
+    assert!(canonical.contains("grant = \"grant-canary\""));
+    assert!(canonical.contains("ed25519 = \"status-ed-canary\""));
+    assert!(canonical.contains("token = 7\n"));
+    // Nested tables are emitted as sub-sections keyed by their canonical path,
+    // never by duplicating the parent header.
+    assert!(canonical.contains("[[core.control.grants]]\n"));
+    assert!(canonical.contains("[core.control.fence]\n"));
+    assert!(!canonical.contains("[core.control.core.control]"));
+    assert!(!canonical.contains("[core.control.status] ="));
+    // `peer-hops` is a tenth top-level key in schema order: between `status`
+    // and `peers`, rendered as an array of tables in declared order.
+    assert_eq!(canonical.matches("[[core.control.peer-hops]]\n").count(), 2);
+    assert!(canonical.contains("statement = \"hop-one-canary\"\n"));
+    assert!(canonical.contains("statement = \"hop-two-canary\"\n"));
+    assert!(canonical.contains("[[core.control.peers]]\n"));
+    let order = |key: &str| {
+        canonical
+            .find(key)
+            .unwrap_or_else(|| panic!("canonical output must contain {key}"))
+    };
+    assert!(
+        order("[core.control.status]\n") < order("[[core.control.peer-hops]]\n")
+            && order("[[core.control.peer-hops]]\n") < order("[[core.control.peers]]\n")
+            && order("[[core.control.peers]]\n") < order("[core.control.fence]\n"),
+        "peer-hops must be emitted between status and peers"
+    );
+}
+
+#[test]
+fn control_key_set_is_exactly_ten_schema_keys() {
+    let canonical = canonical_toml_for_test(&parse(&control_source("sig-one", false)));
+    let table: Table = toml::from_str(&canonical).expect("canonical output parses");
+    let control = table
+        .get("core")
+        .and_then(|core| core.get("control"))
+        .and_then(toml::Value::as_table)
+        .expect("core.control must be present");
+    let mut keys: Vec<&str> = control.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "fence",
+            "grants",
+            "key-bindings",
+            "manifest",
+            "manifest-ed25519",
+            "manifest-mldsa65",
+            "peer-hops",
+            "peers",
+            "revokers",
+            "status",
+        ]
+    );
+    assert_eq!(keys.len(), 10);
+}
+
+#[test]
+fn peer_hops_array_order_and_pairing_are_preserved_not_normalized() {
+    // Declared order is meaning (positional pairing with `peers`), so the
+    // canonical writer must not sort the array and a reorder must move the
+    // digest rather than be normalized away.
+    let left = parse(&control_source("sig-one", false));
+    let canonical = canonical_toml_for_test(&left);
+    assert!(canonical.contains("statement = \"hop-one-canary\"\n"));
+    assert!(canonical.find("hop-one-canary") < canonical.find("hop-two-canary"));
+    let swapped = control_source("sig-one", false)
+        .replace("hop-one-canary", "hop-TMP")
+        .replace("hop-two-canary", "hop-one-canary")
+        .replace("hop-TMP", "hop-two-canary");
+    assert_ne!(canonical_toml_for_test(&parse(&swapped)), canonical);
+    #[cfg(feature = "openssl-inner-tls")]
+    assert_ne!(config_digest(&parse(&swapped)), config_digest(&left));
+}
+
+#[test]
+fn control_canaries_never_appear_in_redacted_output() {
+    let document = redacted_toml(&parse(&control_source("sig-canary", false)));
+    assert!(document.contains("\n[core.control]\n"));
+    assert_eq!(document.matches("[core.control]").count(), 1);
+    assert!(document.contains("manifest = \"\"\n"));
+    assert!(document.contains("manifest-ed25519 = \"\"\n"));
+    for canary in [
+        "manifest-canary",
+        "sig-canary",
+        "mldsa-canary",
+        "grant-canary",
+        "ed-canary",
+        "pq-canary",
+        "grant-two-canary",
+        "ed-two-canary",
+        "pq-two-canary",
+        "status-canary",
+        "status-ed-canary",
+        "status-pq-canary",
+        "hop-one-canary",
+        "hop-ed-one-canary",
+        "hop-pq-one-canary",
+        "hop-two-canary",
+        "hop-ed-two-canary",
+        "hop-pq-two-canary",
+        "peer-canary",
+        "peer-two-canary",
+        "endpoints-canary",
+        "endpoints-two-canary",
+        "digest-canary",
+    ] {
+        assert!(
+            !document.contains(canary),
+            "redacted output leaked {canary}"
+        );
+    }
+    // Non-string leaves stay visible and the structure stays re-parseable.
+    assert!(document.contains("token = 7\n"));
+    let table: Table = match toml::from_str(&document) {
+        Ok(table) => table,
+        Err(_) => panic!("redacted output must stay valid TOML structure"),
+    };
+    let control = table
+        .get("core")
+        .and_then(|core| core.get("control"))
+        .and_then(toml::Value::as_table)
+        .expect("core.control must survive redaction");
+    assert_eq!(
+        control.get("manifest"),
+        Some(&toml::Value::String(String::new()))
+    );
+}
+
+#[cfg(feature = "openssl-inner-tls")]
+#[test]
+fn digest_changes_when_control_content_changes() {
+    let base = match config_digest(&parse(&control_source("sig-one", false))) {
+        Some(digest) => digest,
+        None => panic!("digest must be available with the backend feature"),
+    };
+    // A nested leaf change, an array-element change and an integer change must
+    // each move the digest; redaction hides all of them.
+    for changed in [
+        control_source("sig-two", false),
+        control_source("sig-one", false).replace("grant-canary", "grant-ROTATED"),
+        control_source("sig-one", false).replace("hop-one-canary", "hop-ROTATED"),
+        control_source("sig-one", false).replace("token = 7", "token = 8"),
+    ] {
+        let config = parse(&changed);
+        assert_ne!(config_digest(&config), Some(base));
+    }
+    let reordered = parse(&control_source("sig-one", true));
+    assert_eq!(config_digest(&reordered), Some(base));
+}
+
+#[cfg(feature = "openssl-inner-tls")]
+#[test]
+fn control_digest_and_redaction_cover_nested_tables_and_arrays_of_tables() {
+    let source = control_source("sig-canary", false);
+    let reordered = control_source("sig-canary", true);
+    let left = parse(&source);
+    let right = parse(&reordered);
+    assert_eq!(
+        canonical_toml_for_test(&left),
+        canonical_toml_for_test(&right)
+    );
+    assert_eq!(redacted_toml(&left), redacted_toml(&right));
+    let digest = config_digest(&left).expect("openssl digest backend");
+    assert_eq!(config_digest(&right), Some(digest));
+
+    // Nested tables and AoT headers remain valid TOML and are never duplicated.
+    let canonical = canonical_toml_for_test(&left);
+    let section_count = canonical.matches("\n[core.control]\n").count();
+    assert_eq!(section_count, 1);
+    assert_eq!(canonical.matches("[[core.control.grants]]").count(), 2);
+    assert!(canonical.contains("[core.control.status]\n"));
+    assert!(canonical.contains("[core.control.fence]\n"));
+    let document = redacted_toml(&left);
+    for canary in [
+        "manifest-canary",
+        "sig-canary",
+        "grant-canary",
+        "ed-canary",
+        "pq-canary",
+        "status-canary",
+        "peer-canary",
+        "digest-canary",
+    ] {
+        assert!(
+            !document.contains(canary),
+            "redacted output leaked {canary}"
+        );
+    }
+    let parsed: Table = toml::from_str(&document).expect("canonical output parses");
+    assert!(parsed.get("core").is_some());
+}
+
 #[cfg(feature = "openssl-inner-tls")]
 #[test]
 fn digest_distinguishes_same_length_secret_bytes() {
     let left = parse(EDGE);
     let right = parse(&EDGE.replace("canary-credential-not-a-key", "canary-credential-not-a-KEY"));
-    // Redaction hides the difference; the digest must not.
     assert_eq!(redacted_toml(&left), redacted_toml(&right));
     assert_ne!(config_digest(&left), config_digest(&right));
 }

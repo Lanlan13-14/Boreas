@@ -14,12 +14,10 @@ const USAGE: &str = "boreas config sign-revocation <core-config> <event.tbs> <bi
                      boreas config check <path>\n\
                      boreas config show <path> --redacted\n\
                      boreas config digest <path>\n\
-                     boreas config legacy-review <v1-v3-file> [--identity <local.signed>]\n\
-                     boreas config legacy-candidate <v1-v3-file> --identity <local.signed> --template <v4-file> --confirm REVIEW-ONLY\n\
                      boreas config legacy-verify <candidate.toml> --identity <local.signed>\n\n\
-                     check/show/digest accept native v4 only. v1 and v2 stay on\n\
-                     `boreas config-check` / `config-migrate`; those reject version = 3.\n\
-                     legacy-* reviews a v1-v3 file and never installs version-v3.\n\
+                     check/show/digest accept native v4 only. v1/v2/v3 parse/review/candidate\n\
+                     tools are retired from this v4 entry point. legacy-verify accepts only an\n\
+                     independently reviewed v4 candidate and does not parse legacy sources.\n\
                      Offline tools; check/show/digest do not verify signatures or start a node.\n\
                      Check and digest can include a local-sensitive fingerprint: do not publish it.";
 
@@ -37,13 +35,14 @@ pub(crate) fn run(args: &[String]) -> (u8, String, String) {
     {
         return super::sign::run(paths);
     }
-    if args.first().is_some_and(|action| {
-        matches!(
-            action.as_str(),
-            "legacy-review" | "legacy-candidate" | "legacy-verify"
-        )
-    }) {
+    if args.first().is_some_and(|action| action == "legacy-verify") {
         return super::migration::run(args);
+    }
+    if args
+        .first()
+        .is_some_and(|action| matches!(action.as_str(), "legacy-review" | "legacy-candidate"))
+    {
+        return (2, String::new(), "E_LEGACY_PARSER_UNAVAILABLE".into());
     }
     let (command, file) = match args {
         [flag] if matches!(flag.as_str(), "--help" | "-h") => {
@@ -179,6 +178,28 @@ mod tests {
         assert_eq!(status, 2);
         assert_eq!(stdout, r#"{"errors":[{"code":"E_ENTRY_PATH_AMBIGUOUS"}]}"#);
         assert!(stderr.is_empty());
+    }
+
+    #[test]
+    fn retired_legacy_review_commands_fail_without_reading_path() {
+        for command in ["legacy-review", "legacy-candidate"] {
+            let (status, stdout, stderr) = call(&[command, "/missing/CANARY-SECRET.toml"]);
+            assert_eq!(status, 2);
+            assert!(stdout.is_empty());
+            assert_eq!(stderr, "E_LEGACY_PARSER_UNAVAILABLE");
+            assert!(!stderr.contains("CANARY-SECRET"));
+        }
+    }
+
+    #[test]
+    fn help_does_not_advertise_retired_legacy_parser_commands() {
+        let (status, stdout, stderr) = call(&["--help"]);
+        assert_eq!(status, 0);
+        assert!(stderr.is_empty());
+        assert!(stdout.contains("legacy-verify"));
+        assert!(!stdout.contains("legacy-review"));
+        assert!(!stdout.contains("legacy-candidate"));
+        assert!(stdout.contains("retired from this v4 entry point"));
     }
 
     #[test]

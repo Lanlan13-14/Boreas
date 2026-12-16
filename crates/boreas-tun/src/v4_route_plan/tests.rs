@@ -275,25 +275,19 @@ fn adds_intent_with_composite_audit_key() {
     assert_eq!(plan.additions[0].owner_core, 1);
     assert_eq!(plan.additions[0].route_epoch, 5);
     assert_eq!(plan.additions[0].ownership_id, OWNERSHIP_ID);
-    assert_eq!(
-        plan.rollback,
-        vec![RollbackAction::RemoveCreated {
-            audit_key: expected_key,
-        }]
-    );
+    assert_eq!(plan.rollback, vec![RollbackAction::RemoveCreated {
+        audit_key: expected_key,
+    }]);
     assert!(plan.removals.is_empty());
     assert!(plan.unchanged.is_empty());
     assert!(plan.rejected.is_empty());
-    assert_eq!(
-        plan.boundaries,
-        super::PlanBoundaries {
-            os_snapshot_comparison_required: true,
-            authorization_recheck_required: true,
-            cookie_match_required: true,
-            protected_prefix_completeness_required: true,
-            parent_prefix_authorization_implied: false,
-        }
-    );
+    assert_eq!(plan.boundaries, super::PlanBoundaries {
+        os_snapshot_comparison_required: true,
+        authorization_recheck_required: true,
+        cookie_match_required: true,
+        protected_prefix_completeness_required: true,
+        parent_prefix_authorization_implied: false,
+    });
 }
 
 #[test]
@@ -441,12 +435,9 @@ fn caller_supplied_management_is_protected() {
         kind: ProtectedKind::Management,
     }];
 
-    assert_only_rejection(
-        &plan(&input),
-        RejectionReason::ProtectedPrefix {
-            kind: ProtectedKind::Management,
-        },
-    );
+    assert_only_rejection(&plan(&input), RejectionReason::ProtectedPrefix {
+        kind: ProtectedKind::Management,
+    });
 }
 
 #[test]
@@ -458,12 +449,9 @@ fn caller_supplied_lan_is_protected() {
         kind: ProtectedKind::Lan,
     }];
 
-    assert_only_rejection(
-        &plan(&input),
-        RejectionReason::ProtectedPrefix {
-            kind: ProtectedKind::Lan,
-        },
-    );
+    assert_only_rejection(&plan(&input), RejectionReason::ProtectedPrefix {
+        kind: ProtectedKind::Lan,
+    });
 }
 
 #[test]
@@ -776,20 +764,18 @@ fn invalid_session_or_address_denies_adds_and_cleans_owned_routes() {
     session_invalid.existing_routes = vec![owned_route(prefix, 5)];
     let session_plan = plan(&session_invalid);
     assert!(session_plan.additions.is_empty());
-    assert_eq!(
-        removal_reasons(&session_plan),
-        vec![RemovalReason::AccessWithdrawn]
-    );
+    assert_eq!(removal_reasons(&session_plan), vec![
+        RemovalReason::AccessWithdrawn
+    ]);
 
     let mut address_invalid = input_for(prefix);
     address_invalid.address.valid = false;
     address_invalid.existing_routes = vec![owned_route(prefix, 5)];
     let address_plan = plan(&address_invalid);
     assert!(address_plan.additions.is_empty());
-    assert_eq!(
-        removal_reasons(&address_plan),
-        vec![RemovalReason::AddressWithdrawn]
-    );
+    assert_eq!(removal_reasons(&address_plan), vec![
+        RemovalReason::AddressWithdrawn
+    ]);
 }
 
 #[test]
@@ -804,10 +790,9 @@ fn protected_conflict_removes_only_owned_route() {
 
     let plan = plan(&input);
     assert!(plan.additions.is_empty());
-    assert_eq!(
-        removal_reasons(&plan),
-        vec![RemovalReason::ProtectedConflict]
-    );
+    assert_eq!(removal_reasons(&plan), vec![
+        RemovalReason::ProtectedConflict
+    ]);
 }
 
 #[test]
@@ -818,13 +803,10 @@ fn direction_conflict_and_mismatch_are_rejected() {
 
     let both_plan = plan(&both);
     assert!(both_plan.additions.is_empty());
-    assert_eq!(
-        reasons(&both_plan),
-        vec![
-            RejectionReason::DirectionConflict,
-            RejectionReason::DirectionConflict,
-        ]
-    );
+    assert_eq!(reasons(&both_plan), vec![
+        RejectionReason::DirectionConflict,
+        RejectionReason::DirectionConflict,
+    ]);
 
     let mut mismatch = input_for(prefix);
     mismatch.grants = vec![grant_for(

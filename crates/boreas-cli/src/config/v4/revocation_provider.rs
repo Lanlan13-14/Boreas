@@ -35,9 +35,7 @@ impl LiveRevocationProvider for LiveOwnerProvider {
         // one live check. The owner returns `Ok(true)` or `Err`; pass `Err`
         // through unchanged and never turn it into `Ok(true)`.
         match action {
-            Action::Startup | Action::Attach | Action::Business | Action::Address => {
-                (self.check)()
-            }
+            Action::Startup | Action::Attach | Action::Business | Action::Address => (self.check)(),
         }
     }
 }
@@ -49,10 +47,7 @@ mod tests {
     #[test]
     fn ready_check_authorizes_startup() {
         let provider = LiveOwnerProvider::new(|| Ok(true));
-        assert!(matches!(
-            provider.synchronized(Action::Startup),
-            Ok(true)
-        ));
+        assert!(matches!(provider.synchronized(Action::Startup), Ok(true)));
     }
 
     #[test]

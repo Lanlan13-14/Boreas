@@ -145,7 +145,11 @@ pub(crate) fn verify_and_record_policy_material(
     PolicyRuntimeError,
 > {
     let (token, pin, tbs) = verify_policy_material(
-        inputs, state_path, configured_state_dir, expected_net_id, expected_root_fingerprint,
+        inputs,
+        state_path,
+        configured_state_dir,
+        expected_net_id,
+        expected_root_fingerprint,
     )?;
     let _store = record_default_policy(state_path, trusted_owner_uid, &token, &tbs)?;
     Ok((token, pin))
@@ -159,16 +163,28 @@ pub(crate) fn record_default_policy(
     tbs: &[u8],
 ) -> Result<boreas_pki::network_policy_store::NetworkPolicyStore, PolicyRuntimeError> {
     use boreas_pki::network_policy_store::NetworkPolicyStore;
-    token.require_default_runtime().map_err(|_| PolicyRuntimeError::UnsupportedPrefix)?;
+    token
+        .require_default_runtime()
+        .map_err(|_| PolicyRuntimeError::UnsupportedPrefix)?;
     let mut store = NetworkPolicyStore::open(
-        state_path, token.net_id(), token.root_key_fingerprint(), trusted_owner_uid,
-    ).map_err(|e| PolicyRuntimeError::Store(e.to_string()))?;
-    store.commit(token, tbs).map_err(|e| PolicyRuntimeError::Store(e.to_string()))?;
+        state_path,
+        token.net_id(),
+        token.root_key_fingerprint(),
+        trusted_owner_uid,
+    )
+    .map_err(|e| PolicyRuntimeError::Store(e.to_string()))?;
+    store
+        .commit(token, tbs)
+        .map_err(|e| PolicyRuntimeError::Store(e.to_string()))?;
     Ok(store)
 }
 
 #[cfg(feature = "openssl-inner-tls")]
-type VerifiedPolicyMaterial = (boreas_pki::VerifiedNetworkPolicy, boreas_pki::NetworkRootPin, Vec<u8>);
+type VerifiedPolicyMaterial = (
+    boreas_pki::VerifiedNetworkPolicy,
+    boreas_pki::NetworkRootPin,
+    Vec<u8>,
+);
 
 #[cfg(feature = "openssl-inner-tls")]
 pub(crate) fn verify_policy_material(

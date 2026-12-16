@@ -117,10 +117,14 @@ pub(super) mod linux {
         let (rest, transport, tls_name) = match rest.iter().position(|arg| arg == "--transport") {
             None => (rest, super::super::OuterTransport::Direct, None),
             Some(i) => {
-                let transport = super::super::OuterTransport::parse(rest.get(i + 1).ok_or("missing transport")?)?;
+                let transport = super::super::OuterTransport::parse(
+                    rest.get(i + 1).ok_or("missing transport")?,
+                )?;
                 let name = match &rest[i + 2..] {
                     [] => None,
-                    [flag, name] if flag == "--tls-name" && super::super::valid_tls_name(name) => Some(name.as_str()),
+                    [flag, name] if flag == "--tls-name" && super::super::valid_tls_name(name) => {
+                        Some(name.as_str())
+                    }
                     _ => return Err("invalid CDN TLS name arguments".into()),
                 };
                 (&rest[..i], transport, name)
@@ -193,9 +197,15 @@ pub(super) mod linux {
         status
             .accept_signed_snapshot(&snapshot, now, Instant::now())
             .map_err(|e| format!("mesh signed status rejected: {e:?}"))?;
-        for (class, name, max) in std::iter::once((None, "identity-revocation.signed", MAX_IDENTITY_REVOCATION_BYTES))
-            .chain(SCOPED_REVOCATION_MAILBOXES.map(|(class, name)| (Some(class), name, MAX_SCOPED_REVOCATION_BYTES)))
-        {
+        for (class, name, max) in std::iter::once((
+            None,
+            "identity-revocation.signed",
+            MAX_IDENTITY_REVOCATION_BYTES,
+        ))
+        .chain(
+            SCOPED_REVOCATION_MAILBOXES
+                .map(|(class, name)| (Some(class), name, MAX_SCOPED_REVOCATION_BYTES)),
+        ) {
             match OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
@@ -251,9 +261,12 @@ pub(super) mod linux {
                 let target = match transport {
                     super::super::OuterTransport::Direct => Endpoint::direct(address),
                     super::super::OuterTransport::Wss => Endpoint::cdn_wss(ClientTarget {
-                        address, ws_host: tls_name.unwrap_or_default().into(),
-                        tls_server_name: tls_name.unwrap_or_default().into(), path: "/tunnel".into(),
-                    }).map_err(|_| "invalid CDN endpoint")?,
+                        address,
+                        ws_host: tls_name.unwrap_or_default().into(),
+                        tls_server_name: tls_name.unwrap_or_default().into(),
+                        path: "/tunnel".into(),
+                    })
+                    .map_err(|_| "invalid CDN endpoint")?,
                 };
                 peers.push((target, read(Path::new(&group[0]), MAX_SIGNED_OBJECT_BYTES)?));
             }
@@ -268,9 +281,16 @@ pub(super) mod linux {
                 let ca_path = mat.join("outer-ca.pem");
                 match std::fs::symlink_metadata(&ca_path) {
                     Ok(_) => OpenSslOuterTlsConnector::with_web_pki_and_roots(
-                        &read(&ca_path, 64 * 1024).map_err(|_| boreas_tunnel::TunnelError::Unsupported("invalid CDN CA"))?),
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => OpenSslOuterTlsConnector::web_pki(),
-                    Err(_) => Err(boreas_tunnel::TunnelError::Unsupported("cannot inspect CDN CA")),
+                        &read(&ca_path, 64 * 1024).map_err(|_| {
+                            boreas_tunnel::TunnelError::Unsupported("invalid CDN CA")
+                        })?,
+                    ),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        OpenSslOuterTlsConnector::web_pki()
+                    }
+                    Err(_) => Err(boreas_tunnel::TunnelError::Unsupported(
+                        "cannot inspect CDN CA",
+                    )),
                 }
             })
         } else {
@@ -279,9 +299,16 @@ pub(super) mod linux {
                 .parse::<std::net::SocketAddr>()
                 .map_err(|_| "invalid Core listen endpoint")?;
             let outer = if transport == super::super::OuterTransport::Wss {
-                Some(OpenSslOuterTlsAcceptor::from_pem_files(mat.join("outer.pem"), mat.join("outer.key"))
-                    .map_err(|_| "invalid CDN origin TLS credential")?)
-            } else { None };
+                Some(
+                    OpenSslOuterTlsAcceptor::from_pem_files(
+                        mat.join("outer.pem"),
+                        mat.join("outer.key"),
+                    )
+                    .map_err(|_| "invalid CDN origin TLS credential")?,
+                )
+            } else {
+                None
+            };
             let ingress = match outer.as_ref() {
                 Some(outer) => Ingress::CdnOrigin(outer),
                 None => Ingress::Direct,

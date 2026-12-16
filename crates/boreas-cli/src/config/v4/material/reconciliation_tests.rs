@@ -16,7 +16,7 @@ use openssl::{
     hash::MessageDigest,
     pkey::{KeyType, PKey, Private},
     sign::Signer,
-    x509::{X509, X509NameBuilder},
+    x509::{X509NameBuilder, X509},
 };
 
 const NET: [u8; 16] = [0x71; 16];
@@ -221,17 +221,16 @@ fn verifies_real_identity_membership_and_fails_closed() {
 #[test]
 fn rejects_wrong_identity_generation_key_and_signature() {
     let mut f = Fixture::new();
-    assert!(
-        f.input
-            .verify(
-                &f.pin,
-                &f.policy,
-                ExpectedCoreHop::new(1, 2).unwrap(),
-                &f.local,
-                150
-            )
-            .is_err()
-    );
+    assert!(f
+        .input
+        .verify(
+            &f.pin,
+            &f.policy,
+            ExpectedCoreHop::new(1, 2).unwrap(),
+            &f.local,
+            150
+        )
+        .is_err());
     f.local.private_key_pem = pair(8).1.private_key_to_pem_pkcs8().unwrap();
     assert!(f.verify(150).is_err());
     let mut f = Fixture::new();
@@ -268,36 +267,90 @@ fn local_edge_proof_binds_both_root_signatures_certificate_and_expiry() {
     use boreas_pki::v4_edge_trust::{EdgeHopAuthority, SIGNING_DOMAIN};
     use openssl::sha::sha256;
     let root = pair(11);
-    let pin = NetworkRootPin::provisioned(NET, root.0.public_key_to_der().unwrap(),
-        MldsaParameterSet::Mldsa65, root.1.public_key_to_der().unwrap()).unwrap();
-    let p = NetworkPolicyCandidate { net_id: NET, root_key_fingerprint: pin.fingerprint().unwrap(),
-        overlay_base: [10,20,0,0], version: 1, seq: 1, issued_at: 100, expires: 10_000 };
+    let pin = NetworkRootPin::provisioned(
+        NET,
+        root.0.public_key_to_der().unwrap(),
+        MldsaParameterSet::Mldsa65,
+        root.1.public_key_to_der().unwrap(),
+    )
+    .unwrap();
+    let p = NetworkPolicyCandidate {
+        net_id: NET,
+        root_key_fingerprint: pin.fingerprint().unwrap(),
+        overlay_base: [10, 20, 0, 0],
+        version: 1,
+        seq: 1,
+        issued_at: 100,
+        expires: 10_000,
+    };
     let raw = p.encode_tbs().unwrap();
     let message = NetworkPolicyCandidate::signature_input(&raw).unwrap();
-    let policy = verify_network_policy(&raw, &sign(&root.0, &message), &sign(&root.1, &message),
-        &pin, NET, 100).unwrap().require_default_runtime().unwrap();
+    let policy = verify_network_policy(
+        &raw,
+        &sign(&root.0, &message),
+        &sign(&root.1, &message),
+        &pin,
+        NET,
+        100,
+    )
+    .unwrap()
+    .require_default_runtime()
+    .unwrap();
     let key = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[15; 32]).unwrap();
-    let local = LocalIdentity { certificate_pem: cert(&key), private_key_pem: vec![], operational_ed25519_private_pem: None };
-    let statement = NamedEdgeHopStatement { net_id: NET, device_id: 7, home_core_id: 1,
-        identity_generation: 3, authority: EdgeHopAuthority::NetworkRoot, authority_ref: [0;16],
+    let local = LocalIdentity {
+        certificate_pem: cert(&key),
+        private_key_pem: vec![],
+        operational_ed25519_private_pem: None,
+    };
+    let statement = NamedEdgeHopStatement {
+        net_id: NET,
+        device_id: 7,
+        home_core_id: 1,
+        identity_generation: 3,
+        authority: EdgeHopAuthority::NetworkRoot,
+        authority_ref: [0; 16],
         hop_spki_sha256: sha256(&key.public_key_to_der().unwrap()),
-        network_policy_digest: policy.policy_digest(), not_before: 100, expires: 800 };
+        network_policy_digest: policy.policy_digest(),
+        not_before: 100,
+        expires: 800,
+    };
     let raw = statement.encode_tbs().unwrap();
-    let mut message = SIGNING_DOMAIN.to_vec(); message.extend_from_slice(&raw);
-    let edge = EdgeHopBytes { statement: raw.try_into().unwrap(), ed25519: sign(&root.0, &message).try_into().unwrap(),
-        mldsa65: sign(&root.1, &message).into_boxed_slice().try_into().unwrap() };
+    let mut message = SIGNING_DOMAIN.to_vec();
+    message.extend_from_slice(&raw);
+    let edge = EdgeHopBytes {
+        statement: raw.try_into().unwrap(),
+        ed25519: sign(&root.0, &message).try_into().unwrap(),
+        mldsa65: sign(&root.1, &message)
+            .into_boxed_slice()
+            .try_into()
+            .unwrap(),
+    };
     let expected = ExpectedNamedEdgeHop::new(7, 3).unwrap();
     let core = ExpectedCoreHop::new(1, 1).unwrap();
     let proof = verify_local_edge_hop(&edge, &local, &pin, &policy, expected, core, 100).unwrap();
     assert_eq!(proof.validity(), (100, 800));
     assert!(verify_local_edge_hop(&edge, &local, &pin, &policy, expected, core, 800).is_err());
-    assert!(verify_local_edge_hop(&edge, &local, &pin, &policy, expected,
-        ExpectedCoreHop::new(2, 1).unwrap(), 100).is_err());
+    assert!(verify_local_edge_hop(
+        &edge,
+        &local,
+        &pin,
+        &policy,
+        expected,
+        ExpectedCoreHop::new(2, 1).unwrap(),
+        100
+    )
+    .is_err());
     let wrong_key = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[16; 32]).unwrap();
-    let wrong = LocalIdentity { certificate_pem: cert(&wrong_key), private_key_pem: vec![], operational_ed25519_private_pem: None };
+    let wrong = LocalIdentity {
+        certificate_pem: cert(&wrong_key),
+        private_key_pem: vec![],
+        operational_ed25519_private_pem: None,
+    };
     assert!(verify_local_edge_hop(&edge, &wrong, &pin, &policy, expected, core, 100).is_err());
-    let mut tampered = edge.clone(); tampered.ed25519[0] ^= 1;
+    let mut tampered = edge.clone();
+    tampered.ed25519[0] ^= 1;
     assert!(verify_local_edge_hop(&tampered, &local, &pin, &policy, expected, core, 100).is_err());
-    let mut tampered = edge; tampered.mldsa65[0] ^= 1;
+    let mut tampered = edge;
+    tampered.mldsa65[0] ^= 1;
     assert!(verify_local_edge_hop(&tampered, &local, &pin, &policy, expected, core, 100).is_err());
 }

@@ -1,12 +1,19 @@
 //! Real dual-signed static-address evidence through the production ACL adapter.
 //!
+//! Unit source-ACL coverage only. Every view below sets `attachment: None`:
+//! this fixture owns no sealed ATTACH session, so nothing here exercises the
+//! seal cross-check (`local_matches_seal` / the seal branch of
+//! `expected_addresses`), and no test constructs a real
+//! `AttachmentEvidenceSeal`. The seal path is fail-closed by construction and
+//! still has no direct test.
+//!
 //! All objects below are produced by their real verifiers and the channel
 //! binding comes from a real named-TLS session. Freshly signed test fixtures do
 //! not appear in production code or establish production revocation freshness.
 
 use super::*;
-use crate::v4_business_authority::tests::ip_packet;
 use crate::v4_authority_gate::{AuthorityGate, GateError};
+use crate::v4_business_authority::tests::ip_packet;
 use crate::v4_inner_named::real_tls_tests::{NOW_US, material};
 use boreas_pki::{
     v4_attach::{
@@ -60,6 +67,10 @@ impl CurrentStateSource for Evidence {
             revocations: &self.revocations,
             revocation_log: &self.revocation_log,
             acl: &self.acl,
+            // Unit source-ACL only: this fixture owns no ATTACH session, so no
+            // seal is cross-checked here. The exact-source and ACL checks
+            // still apply; `None` relaxes nothing else.
+            attachment: None,
         })
     }
 }
@@ -91,7 +102,10 @@ fn endpoint(
         NOW_US + 10_000,
     )
     .unwrap();
-    let signed = material.attachment_signer(binding).sign(&grant, NOW_US).unwrap();
+    let signed = material
+        .attachment_signer(binding)
+        .sign(&grant, NOW_US)
+        .unwrap();
     let attachment = verify_attachment_grant(&AttachmentGrantVerification {
         signed: &signed,
         core: &core,
@@ -114,20 +128,23 @@ fn endpoint(
         .register_assignment(&assignment.to_ledger_assignment())
         .unwrap();
     let acquisition = ownership
-        .acquire(&attachment.attachment_facts(), &boreas_pki::v4_static::PermitRequest {
-            address: assignment.address(),
-            assignment_id: assignment.assignment_id(),
-            assignment_epoch: assignment.assignment_epoch(),
-            permit_id: [marker + 2; 16],
-            permit_seq: 1,
-            identity_generation: access.identity_generation(),
-            access_epoch: access.auth_epoch(),
-            attach_epoch: 1,
-            session_id: attachment.session_id().as_bytes(),
-            instance_id: None,
-            anchor_generation: access.target_core_generation(),
-            predecessor_permit_seq: None,
-        })
+        .acquire(
+            &attachment.attachment_facts(),
+            &boreas_pki::v4_static::PermitRequest {
+                address: assignment.address(),
+                assignment_id: assignment.assignment_id(),
+                assignment_epoch: assignment.assignment_epoch(),
+                permit_id: [marker + 2; 16],
+                permit_seq: 1,
+                identity_generation: access.identity_generation(),
+                access_epoch: access.auth_epoch(),
+                attach_epoch: 1,
+                session_id: attachment.session_id().as_bytes(),
+                instance_id: None,
+                anchor_generation: access.target_core_generation(),
+                predecessor_permit_seq: None,
+            },
+        )
         .unwrap();
     let signed = material
         .static_permit_signer()
@@ -160,8 +177,10 @@ fn endpoint(
 fn fixture() -> (AuthorityGate<Evidence>, PeerIdentity, PeerIdentity, Vec<u8>) {
     let material = material();
     let access = material.verified_initial_access();
-    let (edge_inner, core_inner) =
-        crate::v4_inner_named::real_tls_tests::pair(&material.edge_client(), &material.core_acceptor());
+    let (edge_inner, core_inner) = crate::v4_inner_named::real_tls_tests::pair(
+        &material.edge_client(),
+        &material.core_acceptor(),
+    );
     let edge_binding = ChannelBinding::from_exporter(edge_inner.unwrap().channel_binding());
     let core_binding = ChannelBinding::from_exporter(core_inner.unwrap().channel_binding());
     assert_eq!(edge_binding, core_binding);
@@ -270,6 +289,9 @@ fn fixture() -> (AuthorityGate<Evidence>, PeerIdentity, PeerIdentity, Vec<u8>) {
     (AuthorityGate::new(state), local_id, peer_id, packet)
 }
 
+/// Unit source-ACL check (no seal): the exact ACL pair is allowed and the
+/// guarded action runs exactly once under the same gate; a later ACL update
+/// denying all is observed immediately.
 #[test]
 fn real_dual_signed_evidence_allows_only_exact_acl_and_atomic_action() {
     let (gate, local, peer, packet) = fixture();
@@ -305,6 +327,8 @@ fn real_dual_signed_evidence_allows_only_exact_acl_and_atomic_action() {
     assert_eq!(calls, 1);
 }
 
+/// Unit source-ACL check (no seal): a wrong peer identity and an empty ACL
+/// both fail closed.
 #[test]
 fn signed_bindings_and_empty_acl_fail_closed() {
     let (gate, local, peer, packet) = fixture();
@@ -327,4 +351,48 @@ fn signed_bindings_and_empty_acl_fail_closed() {
     assert!(gate.reopen_if(|_| true));
     let authority = StaticPacketAuthority::new(gate.lease(|_| true).unwrap());
     assert!(!authority.authorize(local, peer, Direction::ToPeer, &packet));
+}
+
+/// Unit source-ACL check (no seal): the packet's own source address must be
+/// the exact IPv4 of the signed permit for that direction. An otherwise
+/// identical packet whose header names a different source is refused even
+/// though the ACL contains a rule for the permit pair, and the reverse
+/// direction cannot borrow the permit.
+#[test]
+fn packet_source_must_equal_the_exact_permit_address() {
+    let (gate, local, peer, packet) = fixture();
+    assert!(gate.reopen_if(|_| true));
+    let authority = StaticPacketAuthority::new(gate.lease(|_| true).unwrap());
+    assert!(authority.authorize(local, peer, Direction::ToPeer, &packet));
+    // A spoofed source that is not the local permit address. The ACL rule
+    // still names the exact permit pair, so only the source comparison in
+    // `packet_rule`/`PacketAcl::allows` can deny this.
+    let mut spoofed = packet.clone();
+    spoofed[12] = 10;
+    spoofed[13] = 200;
+    spoofed[14] = 0;
+    spoofed[15] = 9;
+    spoofed[10..12].fill(0);
+    let mut sum = 0u32;
+    for pair in spoofed[..20].as_chunks::<2>().0 {
+        sum += u32::from(u16::from_be_bytes(*pair));
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    spoofed[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+    assert!(!authority.authorize(local, peer, Direction::ToPeer, &spoofed));
+    // The forward packet's header source is the local permit, so claiming it
+    // arrived from the peer is refused: FromPeer requires the peer permit as
+    // the source.
+    assert!(!authority.authorize(local, peer, Direction::FromPeer, &packet));
+    let mut invoked = false;
+    assert_eq!(
+        authority.with_authorized(local, peer, Direction::ToPeer, &spoofed, || {
+            invoked = true;
+            1
+        }),
+        None
+    );
+    assert!(!invoked);
 }

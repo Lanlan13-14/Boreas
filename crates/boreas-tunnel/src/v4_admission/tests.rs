@@ -104,6 +104,7 @@ fn proof(
     attach_raw: u64,
     proof_epoch: u64,
     address_ref: AddressRef,
+    address: [u8; 4],
     until: u64,
 ) -> AddressProof {
     AddressProof {
@@ -113,15 +114,37 @@ fn proof(
         epoch: address_epoch(proof_epoch),
         address_ref,
         valid_until: t(until),
+        address,
     }
 }
 
+/// The default IPv4 every helper proof covers. It is deliberately unrelated to
+/// the reference tag: `address_ref` is an opaque handle, so the two values must
+/// be able to move independently.
+const ADDRESS: [u8; 4] = [10, 40, 0, 7];
+
 fn static_proof(attach_raw: u64, address_ref: AddressRef, until: u64) -> AddressProof {
-    proof(AddressMode::Static, 1, attach_raw, 1, address_ref, until)
+    proof(
+        AddressMode::Static,
+        1,
+        attach_raw,
+        1,
+        address_ref,
+        ADDRESS,
+        until,
+    )
 }
 
 fn dynamic_proof(attach_raw: u64, address_ref: AddressRef, until: u64) -> AddressProof {
-    proof(AddressMode::Dynamic, 1, attach_raw, 2, address_ref, until)
+    proof(
+        AddressMode::Dynamic,
+        1,
+        attach_raw,
+        2,
+        address_ref,
+        ADDRESS,
+        until,
+    )
 }
 
 fn relay(until: u64) -> RelayGrant {
@@ -502,6 +525,7 @@ fn identity_attachment_address_and_capability_are_orthogonal() {
         State::Current(AddressView {
             mode: AddressMode::Static,
             address_ref: reference(7),
+            address: ADDRESS,
             epoch: address_epoch(1),
             expires_at: t(5_000),
         })
@@ -565,16 +589,16 @@ fn address_proofs_name_their_attachment_and_cannot_be_late_or_stale() {
     );
 
     // The proof's auth epoch must still be current.
-    let wrong_auth = proof(AddressMode::Static, 2, 1, 3, reference(7), 5_000);
+    let wrong_auth = proof(AddressMode::Static, 2, 1, 3, reference(7), ADDRESS, 5_000);
     assert_eq!(
         edge.install_address(wrong_auth, t(14)),
         Err(AdmissionError::EpochChanged)
     );
 
     // A higher proof epoch within the same attachment replaces the old one.
-    let second = proof(AddressMode::Static, 1, 1, 2, reference(8), 5_000);
+    let second = proof(AddressMode::Static, 1, 1, 2, reference(8), ADDRESS, 5_000);
     assert_eq!(edge.install_address(second, t(15)), Ok(()));
-    let back = proof(AddressMode::Static, 1, 1, 1, reference(9), 5_000);
+    let back = proof(AddressMode::Static, 1, 1, 1, reference(9), ADDRESS, 5_000);
     assert_eq!(
         edge.install_address(back, t(16)),
         Err(AdmissionError::StaleAddressProof)
@@ -590,6 +614,241 @@ fn address_proofs_name_their_attachment_and_cannot_be_late_or_stale() {
     assert_eq!(edge.address_state(t(18)), State::Stale);
     let current = static_proof(2, reference(7), 6_000);
     assert_eq!(edge.install_address(current, t(19)), Ok(()));
+}
+
+#[test]
+fn same_reference_with_a_different_ipv4_is_not_an_equivalent_proof() {
+    let mut edge = guard(device_class(), edge_caps());
+    edge.install_attachment(receipt(1, 5_000), t(10)).unwrap();
+
+    let first = static_proof(1, reference(7), 5_000);
+    assert_eq!(edge.install_address(first, t(11)), Ok(()));
+    assert_eq!(edge.address_source(t(11)), Some(ADDRESS));
+
+    // Byte-identical reinstall is the only idempotent case.
+    assert_eq!(edge.install_address(first, t(12)), Ok(()));
+
+    // Same reference, same epochs, same expiry, different IPv4: the reference
+    // alone is not the authorization, so this is a replacement, and a
+    // non-advancing proof epoch cannot replace anything.
+    let mut moved = static_proof(1, reference(7), 5_000);
+    moved.address = [10, 40, 0, 8];
+    assert_eq!(
+        edge.install_address(moved, t(13)),
+        Err(AdmissionError::StaleAddressProof)
+    );
+    // The refused proof installed nothing: the view still reports the first IP.
+    assert_eq!(
+        edge.address_state(t(13)),
+        State::Current(AddressView {
+            mode: AddressMode::Static,
+            address_ref: reference(7),
+            address: ADDRESS,
+            epoch: address_epoch(1),
+            expires_at: t(5_000),
+        })
+    );
+    assert_eq!(edge.address_source(t(13)), Some(ADDRESS));
+
+    // The same holds for a dynamic lease: same reference and epoch, different
+    // IPv4, is not an idempotent reinstall.
+    let mut leased = guard(device_class(), edge_caps());
+    leased.install_attachment(receipt(1, 5_000), t(10)).unwrap();
+    let lease = dynamic_proof(1, reference(7), 5_000);
+    assert_eq!(leased.install_address(lease, t(11)), Ok(()));
+    let mut moved_lease = lease;
+    moved_lease.address = [10, 40, 0, 9];
+    assert_eq!(
+        leased.install_address(moved_lease, t(12)),
+        Err(AdmissionError::StaleAddressProof)
+    );
+    assert_eq!(leased.address_source(t(12)), Some(ADDRESS));
+
+    // A forward-moving proof epoch may move the IP under the same reference.
+    let renewed = proof(
+        AddressMode::Static,
+        1,
+        1,
+        2,
+        reference(7),
+        [10, 40, 0, 8],
+        5_000,
+    );
+    assert_eq!(edge.install_address(renewed, t(14)), Ok(()));
+    assert_eq!(edge.address_source(t(14)), Some([10, 40, 0, 8]));
+
+    // Rolling the IP back under an older epoch is stale, not "the same ref".
+    let mut rolled_back = proof(AddressMode::Static, 1, 1, 3, reference(7), ADDRESS, 5_000);
+    assert_eq!(edge.install_address(rolled_back, t(15)), Ok(()));
+    rolled_back.epoch = address_epoch(2);
+    rolled_back.address = [10, 40, 0, 9];
+    assert_eq!(
+        edge.install_address(rolled_back, t(16)),
+        Err(AdmissionError::StaleAddressProof)
+    );
+    assert_eq!(edge.address_source(t(16)), Some(ADDRESS));
+
+    // Lanes still compare the reference, which never became an IPv4.
+    let next = proof(
+        AddressMode::Static,
+        1,
+        1,
+        4,
+        reference(7),
+        [10, 40, 0, 8],
+        5_000,
+    );
+    assert_eq!(edge.install_address(next, t(17)), Ok(()));
+    assert_eq!(
+        edge.admit_open(
+            &request(Lane::Business, CapabilitySet::BUSINESS, Some(reference(7))),
+            t(18)
+        ),
+        Ok(())
+    );
+    assert_eq!(edge.address_source(t(18)), Some([10, 40, 0, 8]));
+}
+
+#[test]
+fn address_view_carries_the_ipv4_and_never_derives_it_from_the_reference() {
+    // The proof's IPv4 is independent of the reference bytes; the guard must
+    // report the proof field, not a reinterpretation of `address_ref`.
+    let mut edge = guard(device_class(), edge_caps());
+    edge.install_attachment(receipt(1, 5_000), t(10)).unwrap();
+    assert_eq!(edge.address_source(t(10)), None);
+    assert_eq!(edge.address_state(t(10)), State::None);
+
+    let installed = static_proof(1, reference(7), 5_000);
+    // The reference carries its tag in the last byte and knows nothing about
+    // the IPv4, so an implementation that reused reference bytes as an address
+    // would report `0.0.0.0` rather than the permitted address.
+    assert_eq!(installed.address_ref.as_bytes()[15], 7);
+    assert_eq!(installed.address_ref.as_bytes()[..4], [0, 0, 0, 0]);
+    assert_eq!(edge.install_address(installed, t(11)), Ok(()));
+
+    let current = edge.address_state(t(11));
+    let State::Current(view) = current else {
+        panic!("a current address must expose a view");
+    };
+    assert_eq!(view.address, [10, 40, 0, 7]);
+    assert_eq!(view.address, installed.address);
+    assert_eq!(edge.address_source(t(11)), Some(view.address));
+
+    // Expiry, a new attachment and revocation each withdraw the address.
+    assert_eq!(edge.address_source(t(5_000)), None);
+    edge.install_attachment(receipt(2, 6_000), t(20)).unwrap();
+    assert_eq!(edge.address_source(t(20)), None);
+    assert_eq!(edge.address_state(t(20)), State::Stale);
+    edge.install_address(static_proof(2, reference(7), 6_000), t(21))
+        .unwrap();
+    assert_eq!(edge.address_source(t(21)), Some(ADDRESS));
+    edge.revoke(t(22));
+    assert_eq!(edge.address_source(t(22)), None);
+}
+
+#[test]
+fn proof_ipv4_must_be_usable_for_its_address_mode() {
+    // Static permits may pin private and even link-local space.
+    for allowed in [[10, 40, 0, 7], [192, 168, 1, 1], [172, 16, 0, 1], [
+        169, 254, 1, 1,
+    ]] {
+        assert!(AddressMode::Static.permits(allowed), "static {allowed:?}");
+    }
+    // Dynamic leases must be unicast host addresses a pool would hand out.
+    for allowed in [[10, 40, 0, 7], [100, 64, 0, 1], [203, 0, 113, 9]] {
+        assert!(AddressMode::Dynamic.permits(allowed), "dynamic {allowed:?}");
+    }
+    assert!(!AddressMode::Dynamic.permits([169, 254, 1, 1]));
+
+    // Neither mode accepts a non-host address.
+    for refused in [
+        [0, 0, 0, 0],
+        [0, 1, 2, 3],
+        [127, 0, 0, 1],
+        [127, 255, 255, 255],
+        [224, 0, 0, 1],
+        [239, 1, 1, 1],
+        [240, 0, 0, 1],
+        [255, 255, 255, 255],
+    ] {
+        assert!(!AddressMode::Static.permits(refused), "static {refused:?}");
+        assert!(
+            !AddressMode::Dynamic.permits(refused),
+            "dynamic {refused:?}"
+        );
+    }
+
+    // An unauthorized IPv4 is refused at install and installs nothing.
+    let mut edge = guard(device_class(), edge_caps());
+    edge.install_attachment(receipt(1, 5_000), t(10)).unwrap();
+    for invalid in [[0, 0, 0, 0], [127, 0, 0, 1], [255, 255, 255, 255]] {
+        let mut bad = static_proof(1, reference(7), 5_000);
+        bad.address = invalid;
+        assert_eq!(
+            edge.install_address(bad, t(11)),
+            Err(AdmissionError::AddressInvalid),
+            "{invalid:?}"
+        );
+    }
+    let mut link_local = dynamic_proof(1, reference(7), 5_000);
+    link_local.address = [169, 254, 9, 9];
+    assert_eq!(
+        edge.install_address(link_local, t(11)),
+        Err(AdmissionError::AddressInvalid)
+    );
+    assert_eq!(edge.address_state(t(11)), State::None);
+    assert_eq!(edge.address_source(t(11)), None);
+
+    // A dynamic lease is held to the same host-address rule at install: every
+    // non-host class is refused for both modes, not only for static permits.
+    let mut leased = guard(device_class(), edge_caps());
+    leased.install_attachment(receipt(1, 5_000), t(10)).unwrap();
+    for invalid in [
+        [0, 0, 0, 0],
+        [0, 1, 2, 3],
+        [127, 0, 0, 1],
+        [224, 0, 0, 1],
+        [240, 0, 0, 1],
+        [255, 255, 255, 255],
+    ] {
+        let mut bad = dynamic_proof(1, reference(7), 5_000);
+        bad.address = invalid;
+        assert_eq!(
+            leased.install_address(bad, t(11)),
+            Err(AdmissionError::AddressInvalid),
+            "dynamic {invalid:?}"
+        );
+    }
+    assert_eq!(leased.address_state(t(11)), State::None);
+    assert_eq!(leased.address_source(t(11)), None);
+
+    // A static permit may pin link-local, and that exact signed address is what
+    // the view and the source lookup expose.
+    let mut pinned = guard(device_class(), edge_caps());
+    pinned.install_attachment(receipt(1, 5_000), t(10)).unwrap();
+    let mut link_local_static = static_proof(1, reference(7), 5_000);
+    link_local_static.address = [169, 254, 9, 9];
+    assert_eq!(pinned.install_address(link_local_static, t(11)), Ok(()));
+    assert_eq!(pinned.address_source(t(11)), Some([169, 254, 9, 9]));
+
+    // No proof means no `BUSINESS` authorization, even though the attachment
+    // is current.
+    assert_eq!(
+        edge.admit_open(
+            &request(Lane::Business, CapabilitySet::BUSINESS, Some(reference(7))),
+            t(12)
+        ),
+        Err(AdmissionError::AddressRequired)
+    );
+
+    // A valid proof for the same reference then installs and rechecks.
+    assert_eq!(
+        edge.install_address(static_proof(1, reference(7), 5_000), t(13)),
+        Ok(())
+    );
+    let business = request(Lane::Business, CapabilitySet::BUSINESS, Some(reference(7)));
+    assert_eq!(edge.recheck(&business, t(14)), Ok(()));
+    assert!(AddressMode::Static.permits(edge.address_source(t(14)).unwrap()));
 }
 
 #[test]

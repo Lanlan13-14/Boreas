@@ -5,11 +5,11 @@
 
 use super::*;
 use crate::{
+    tls::{PeerIdentity, PeerIdentityExtractor},
     v4_attach_session::{RuntimeAttachFixture, runtime_attached_pair},
     v4_business_authority::PacketAcl,
     v4_business_packet::Direction,
     v4_session_policy::LocalCoreTarget,
-    tls::{PeerIdentity, PeerIdentityExtractor},
 };
 use boreas_crypto::{NodeRole, pq_wg::PqWgIdentity};
 use boreas_proto::v4::open::StreamOpenFields;
@@ -68,6 +68,13 @@ struct Closed;
 impl TransportFence for Closed {
     fn with_live<R>(&self, _: impl FnOnce() -> R) -> Option<R> {
         None
+    }
+}
+
+struct Live;
+impl TransportFence for Live {
+    fn with_live<R>(&self, f: impl FnOnce() -> R) -> Option<R> {
+        Some(f())
     }
 }
 
@@ -168,6 +175,66 @@ fn attached_runtime_refuses_closed_authority_without_starting_a_business_worker(
         Err(RuntimeError::Authorization)
     );
     assert!(runtime.pending.is_none() && runtime.stream.is_none());
+}
+
+#[test]
+fn sealed_runtime_requires_trusted_utc_without_poisoning_on_missing_utc() {
+    let fixture = runtime_attached_pair();
+    let (crypto, gate) = setup(&fixture, true);
+    let (tun, _) = VirtualTun::try_pair(2, 2, 1400).unwrap();
+    assert!(gate.reopen_if(|_| true));
+    let lease = gate.lease(|_| true).unwrap();
+    let mut runtime = BusinessRuntime::new(
+        fixture.edge,
+        tun,
+        TestAuthority { lease },
+        Live,
+        Arc::new(crypto),
+        Ipv4Addr::new(10, 20, 2, 6),
+        1400,
+    )
+    .unwrap();
+    let now = MonoTime::from_millis(2);
+    let deadline = Instant::now() + Duration::from_secs(5);
+
+    // Old APIs have no trusted UTC. They refuse before polling and leave the
+    // sealed session intact so the trusted owner can use the authorized path.
+    assert_eq!(
+        runtime.tick(now, deadline),
+        Err(RuntimeError::Authorization)
+    );
+    assert_eq!(
+        runtime.tick_with_events(now, deadline),
+        Err(RuntimeError::Authorization)
+    );
+    assert!(!runtime.failed);
+    assert!(
+        runtime
+            .session
+            .as_ref()
+            .is_some_and(BusinessSession::is_sealed)
+    );
+
+    // An untrusted out-of-window timestamp is also a pure refusal.
+    assert_eq!(
+        runtime.tick_authorized(now, 0, deadline),
+        Err(RuntimeError::Authorization)
+    );
+    assert!(!runtime.failed);
+    assert!(
+        runtime
+            .session
+            .as_ref()
+            .is_some_and(BusinessSession::is_sealed)
+    );
+
+    // The same live session accepts a trusted timestamp in every signed window.
+    let result = runtime.tick_authorized(now, real_tls_tests::NOW_US, deadline);
+    assert!(
+        result.is_ok(),
+        "trusted UTC should not be poisoned: {result:?}"
+    );
+    assert!(!runtime.failed);
 }
 
 #[test]

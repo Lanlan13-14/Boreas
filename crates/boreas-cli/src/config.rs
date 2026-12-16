@@ -1125,7 +1125,8 @@ pub(crate) fn save_v4_candidate_bytes(bytes: &str) -> Result<String, ConfigError
         }
         path
     } else {
-        let home = PathBuf::from(std::env::var_os("HOME").ok_or(ConfigError::CandidateHomeUnavailable)?);
+        let home =
+            PathBuf::from(std::env::var_os("HOME").ok_or(ConfigError::CandidateHomeUnavailable)?);
         if !home.is_absolute() {
             return Err(ConfigError::CandidateHomeUnavailable);
         }
@@ -1140,7 +1141,11 @@ fn save_candidate_at_root(bytes: &str, root: &Path) -> Result<String, ConfigErro
 }
 
 #[cfg(target_os = "linux")]
-fn save_candidate_at_root_bounded(bytes: &str, root: &Path, max_bytes: usize) -> Result<String, ConfigError> {
+fn save_candidate_at_root_bounded(
+    bytes: &str,
+    root: &Path,
+    max_bytes: usize,
+) -> Result<String, ConfigError> {
     if !root.is_absolute() {
         return Err(ConfigError::CandidateHomeUnavailable);
     }

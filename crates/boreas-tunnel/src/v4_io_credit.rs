@@ -183,15 +183,25 @@ impl IoCredit {
         self.reserved[lane_index(lane)]
     }
 
+    /// Whether any payload byte is still held against the lane by an
+    /// enqueued-but-not-yet-written frame.
+    #[must_use]
+    pub const fn has_outbound_reserved(&self, lane: Lane) -> bool {
+        self.reserved[lane_index(lane)] != 0
+    }
+
     /// Effective outbound sender credit still available on the lane, excluding
     /// reservations.
     pub fn outbound_available(&self, lane: Lane) -> Result<u32, CreditError> {
-        let available = u64::from(self.outbound.available(lane)?);
+        let available = self.outbound.available(lane)?;
         let held = self.reserved[lane_index(lane)];
-        if held > available {
+        // Fail-closed cross-check kept as-is: `available` already fit a `u32`, so
+        // bounding `held` against `u64::from(available)` makes the downward cast
+        // exact. The old `try_from(available - held)` converted twice.
+        if held > u64::from(available) {
             return Err(CreditError::Overflow);
         }
-        u32::try_from(available - held).map_err(|_| CreditError::Overflow)
+        Ok(available - held as u32)
     }
 
     /// Inbound receive credit still advertised as available on the lane.
@@ -217,9 +227,13 @@ impl IoCredit {
             return Err(IoCreditError::UnknownLane);
         };
         let seen = self.outbound.released_seen(lane);
-        match self.outbound.acknowledge(lane, credit.released_total()) {
+        let total = credit.released_total();
+        // Classify stale exactly as `acknowledge` defines it; the comparison is
+        // recomputed identically from `total`/`seen`, never cached across calls.
+        let stale = total <= seen;
+        match self.outbound.acknowledge(lane, total) {
             Ok(watermark) => {
-                if credit.released_total() <= seen {
+                if stale {
                     Ok(ConnCreditOutcome::Stale { lane, watermark })
                 } else {
                     Ok(ConnCreditOutcome::Applied { lane, watermark })
@@ -256,11 +270,10 @@ impl IoCredit {
             self.poisoned = true;
             return Err(IoCreditError::EmptyData);
         }
-        let Ok(declared) = usize::try_from(bytes) else {
-            self.poisoned = true;
-            return Err(IoCreditError::PayloadLengthMismatch);
-        };
-        if declared != notice.payload().len() {
+        // Compare in the wire integer's domain: usize does not implement
+        // From<u32> on every target, and truncating the payload length could
+        // hide a malformed notice. A length outside u32 is a mismatch too.
+        if u32::try_from(notice.payload().len()).ok() != Some(bytes) {
             self.poisoned = true;
             return Err(IoCreditError::PayloadLengthMismatch);
         }

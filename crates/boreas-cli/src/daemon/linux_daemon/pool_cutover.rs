@@ -22,16 +22,31 @@ pub(super) struct Plan {
 
 impl Plan {
     pub(super) fn parse(text: &str, action: CutoverAction) -> Result<Self, String> {
-        let invalid = || "daemon: --pool-cutover expects SOURCE_SEQ:SOURCE_POLICY_SHA256:TARGET_POLICY_SHA256:CORE_SOURCE_SHA256:EDGE_SOURCE_SHA256:MIN_STATUS_SEQ:ROOT_FINGERPRINT:LOCAL_STATUS_STATE_SHA256".to_string();
+        let invalid = || {
+            "daemon: --pool-cutover expects SOURCE_SEQ:SOURCE_POLICY_SHA256:TARGET_POLICY_SHA256:CORE_SOURCE_SHA256:EDGE_SOURCE_SHA256:MIN_STATUS_SEQ:ROOT_FINGERPRINT:LOCAL_STATUS_STATE_SHA256".to_string()
+        };
         let fields: Vec<_> = text.split(':').take(9).collect();
-        let [seq, source, target, core, edge, status, root, original_status_state] = fields.as_slice() else {
+        let [
+            seq,
+            source,
+            target,
+            core,
+            edge,
+            status,
+            root,
+            original_status_state,
+        ] = fields.as_slice()
+        else {
             return Err(invalid());
         };
         let number = |s: &str| {
             if s.is_empty() || !s.bytes().all(|c| c.is_ascii_digit()) {
                 return Err(invalid());
             }
-            s.parse::<u64>().ok().filter(|n| *n != 0).ok_or_else(invalid)
+            s.parse::<u64>()
+                .ok()
+                .filter(|n| *n != 0)
+                .ok_or_else(invalid)
         };
         let digest = |s: &str| {
             if s.len() != 64 || !s.bytes().all(|c| c.is_ascii_hexdigit()) {
@@ -61,18 +76,29 @@ impl Plan {
         config: &Config,
         mode: Mode,
     ) -> Result<BoundPlan, String> {
-        if config.paths.roots.len() != 1 || config.uplinks.backup.is_some()
-            || config.uplinks.paths != 1 || config.uplinks.probe_paths != 0 || config.dns.is_some()
+        if config.paths.roots.len() != 1
+            || config.uplinks.backup.is_some()
+            || config.uplinks.paths != 1
+            || config.uplinks.probe_paths != 0
+            || config.dns.is_some()
             || config.limits != crate::config::LimitsConfig::default()
         {
             return Err("daemon: pool cutover requires one root bundle, one direct path, and no DNS, standby or routing options".into());
         }
         let local = &material.bundle.local;
-        let peer = material.bundle.peer.as_ref().ok_or("daemon: migration peer missing")?;
+        let peer = material
+            .bundle
+            .peer
+            .as_ref()
+            .ok_or("daemon: migration peer missing")?;
         let (source, target) = if mode == Mode::Serve {
-            ([&material.local_source, &material.peer_source], [local, peer])
+            ([&material.local_source, &material.peer_source], [
+                local, peer,
+            ])
         } else {
-            ([&material.peer_source, &material.local_source], [peer, local])
+            ([&material.peer_source, &material.local_source], [
+                peer, local,
+            ])
         };
         let (ObjectBody::NodeIdentity(core), ObjectBody::NodeIdentity(edge)) =
             (&target[0].object().body, &target[1].object().body)
@@ -83,15 +109,19 @@ impl Plan {
         let local_body = if mode == Mode::Serve { core } else { edge };
         if core.role != NodeRole::Core
             || edge.role != NodeRole::Edge
-            || !matches!((config.identity.role, local_body.role),
-                (CfgRole::Core, NodeRole::Core) | (CfgRole::Edge, NodeRole::Edge))
+            || !matches!(
+                (config.identity.role, local_body.role),
+                (CfgRole::Core, NodeRole::Core) | (CfgRole::Edge, NodeRole::Edge)
+            )
             || local_body.node_id != config.identity.node_id
             || local_body.identity_generation != config.identity.identity_generation
             || config.network.overlay_prefix.base() != policy.overlay_base()
             || policy.policy_digest() != self.target_policy
             || source.map(VerifiedObject::object_id) != self.source_identities
         {
-            return Err("daemon: migration material does not match the approved pair and policy".into());
+            return Err(
+                "daemon: migration material does not match the approved pair and policy".into(),
+            );
         }
         let source_slot = |object: &VerifiedObject| {
             let ObjectBody::NodeIdentity(body) = &object.object().body else {

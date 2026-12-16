@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use super::{Error, InspectedPacket, MAX_IP_PACKET, PacketIo};
+use super::{Error, InspectedPacket, MAX_IP_PACKET, PacketIo, PacketRead};
 use crate::{gso::GsoError, virtio::VIRTIO_HDR_LEN};
 
 mod gso_limits;
@@ -494,6 +494,17 @@ impl PacketIo for LinuxTunQueue {
     }
     fn write_packet(&self, p: &[u8]) -> Result<(), Error> {
         LinuxTunQueue::write_packet(self, p).map_err(queue_error)
+    }
+
+    fn read_for_forwarding<'buf>(
+        &self,
+        scratch: &'buf mut [u8],
+    ) -> Result<Option<PacketRead<'buf>>, Error> {
+        // Reuse the structural validation already done at `inspect_at_mtu`;
+        // the forwarding owner still decides MTU, source and authorization.
+        LinuxTunQueue::try_read_inspected_into(self, scratch)
+            .map(|packet| packet.map(PacketRead::Inspected))
+            .map_err(queue_error)
     }
 
     fn write_inspected_packet(&self, p: InspectedPacket<'_>) -> Result<(), Error> {

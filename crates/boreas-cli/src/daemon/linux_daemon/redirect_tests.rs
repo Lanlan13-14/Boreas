@@ -34,31 +34,24 @@ fn fixture() -> (Temp, StandbyConfig, LinkServer) {
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
     let now = now_utc_us().unwrap();
     let ca = dir.join("ca");
-    init_ca_dir(
-        &ca,
-        &CaInitParams {
-            net_id: NET,
-            issuer_generation: 1,
-            now_us: now,
-            validity_days: 1,
-        },
-    )
+    init_ca_dir(&ca, &CaInitParams {
+        net_id: NET,
+        issuer_generation: 1,
+        now_us: now,
+        validity_days: 1,
+    })
     .unwrap();
     for (name, role, octet) in [("core", PkiRole::Core, 1), ("edge", PkiRole::Edge, 2)] {
-        issue_node_dir(
-            &ca,
-            &dir.join(name),
-            &NodeIssueParams {
-                role,
-                home_core_id: 1,
-                vip_octet: octet,
-                identity_generation: 1,
-                now_us: now,
-                validity_hours: 1,
-                outer_san_dns: Some("localhost".into()),
-                outer_ca_issued: false,
-            },
-        )
+        issue_node_dir(&ca, &dir.join(name), &NodeIssueParams {
+            role,
+            home_core_id: 1,
+            vip_octet: octet,
+            identity_generation: 1,
+            now_us: now,
+            validity_hours: 1,
+            outer_san_dns: Some("localhost".into()),
+            outer_ca_issued: false,
+        })
         .unwrap();
     }
     let edge = dir.join("edge");

@@ -31,6 +31,29 @@
 //! revoked, that the generation is current, or that the policy is the latest.
 //! Those remain separate admission checks.
 //!
+//! # Two verification entry points
+//!
+//! * [`verify_core_hop_statement`] authenticates the statement against the
+//!   pinned root and the expected network/policy/Core/generation/time, and
+//!   returns a [`RootSignedCoreHop`]. It takes no peer key, so it needs no TLS
+//!   session and a caller cannot feed it a declared hash or a synthetic SPKI.
+//!   This is what a startup path may use to check a provisioned statement
+//!   before any connection exists. A [`RootSignedCoreHop`] proves only that
+//!   the pinned root signed these exact bytes (items 1-4 and 6 above); it
+//!   carries **no TLS authentication**, its hop-SPKI hash is a root-signed
+//!   claim rather than an observed peer key, and it must not be used for
+//!   admission or as a substitute for [`VerifiedCoreHopKey`].
+//! * [`verify_core_hop_key_binding`] runs exactly the same statement
+//!   verification and only then compares the statement's hop-SPKI hash with
+//!   the SHA-256 of the real SPKI DER taken from the chain-verified TLS peer
+//!   (item 5). Only this function returns a [`VerifiedCoreHopKey`], and it
+//!   never derives the peer SPKI from the statement or from a
+//!   caller-supplied hash.
+//!
+//! Both functions share one check order and one error mapping, so a statement
+//! that one rejects before the signature step is rejected by the other with
+//! the same error.
+//!
 //! # Trust inputs
 //!
 //! * [`NetworkRootPin`] is independently provisioned public key material. It is
@@ -178,9 +201,10 @@ pub enum CoreHopAuthority {
 
 /// A decoded v4 Core hop key-binding statement.
 ///
-/// This is untrusted input. Only [`verify_core_hop_key_binding`] returns a
-/// [`VerifiedCoreHopKey`]. The fields are public so an offline issuer can build
-/// the TBS, but building or encoding a statement grants no trust: the
+/// This is untrusted input. Only [`verify_core_hop_statement`] returns a
+/// [`RootSignedCoreHop`], and only [`verify_core_hop_key_binding`] returns a
+/// [`VerifiedCoreHopKey`]. The fields are public so an offline issuer can
+/// build the TBS, but building or encoding a statement grants no trust: the
 /// NetworkRoot signature is the only trust source.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CoreHopStatement {
@@ -208,7 +232,8 @@ impl CoreHopStatement {
     /// Validate the statement shape without checking any trust input.
     ///
     /// This is not authorization: it only proves the fields are in range and the
-    /// fixed-layout invariants hold. Only [`verify_core_hop_key_binding`] returns
+    /// fixed-layout invariants hold. Only [`verify_core_hop_statement`] returns
+    /// a [`RootSignedCoreHop`], and only [`verify_core_hop_key_binding`] returns
     /// a [`VerifiedCoreHopKey`].
     pub fn validate(&self) -> Result<(), CoreHopTrustError> {
         if self.net_id == [0; 16] {
@@ -263,8 +288,9 @@ impl CoreHopStatement {
     ///
     /// There is no compatibility path: wrong length, schema version, statement
     /// type, usage, authority, or field value fails closed. The returned
-    /// statement is still untrusted until [`verify_core_hop_key_binding`]
-    /// verifies both root signatures and the external bindings.
+    /// statement is still untrusted until [`verify_core_hop_statement`] verifies
+    /// both root signatures and the external bindings; the TLS peer key is
+    /// bound only by [`verify_core_hop_key_binding`].
     pub fn decode_tbs(raw: &[u8]) -> Result<Self, CoreHopTrustError> {
         if raw.len() != CORE_HOP_TBS_LEN {
             return Err(CoreHopTrustError::InvalidLength);
@@ -340,10 +366,13 @@ impl ExpectedCoreHop {
 
 /// A verified Core hop key binding.
 ///
-/// Private fields and no public constructor make this token originate only from
-/// [`verify_core_hop_key_binding`]. It proves the root-signed binding and the
+/// Private fields and no public constructor make this token originate only
+/// from [`verify_core_hop_key_binding`], which constructs it only after both
+/// root signatures verify *and* the SHA-256 of the real chain-verified TLS
+/// peer SPKI equals the signed hash. It proves the root-signed binding and the
 /// exact peer SPKI hash; it is not traffic authorization and does not replace
-/// the TLS chain or the admission layer's revocation/status checks.
+/// the TLS chain or the admission layer's revocation/status checks. A
+/// [`RootSignedCoreHop`] alone can never be turned into this token.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VerifiedCoreHopKey {
     net_id: [u8; 16],
@@ -399,14 +428,96 @@ impl VerifiedCoreHopKey {
     }
 }
 
-/// Inputs to one Core hop key-binding verification.
+/// A root-authenticated v4 Core hop key-binding statement.
 ///
-/// Every reference must outlive the call. The trust inputs are deliberately
-/// typed: [`NetworkRootPin`] is the independently provisioned public-key pin,
-/// and [`VerifiedNetworkContext`] has no public constructor. A caller cannot
-/// substitute a raw key blob or an arbitrary policy digest for either.
+/// Private fields and no public constructor make this token originate only
+/// from [`verify_core_hop_statement`]. It proves exactly this: the exact
+/// canonical statement bytes were signed by the independently pinned
+/// NetworkRoot with both Ed25519 and ML-DSA-65, and the statement names the
+/// caller's expected network, CoreID, identity generation, and verified policy
+/// digest, with the statement and the policy valid at the trusted `now_us`.
+///
+/// # This is not a TLS-authenticated key binding
+///
+/// A [`RootSignedCoreHop`] carries **no TLS authentication**. No peer key took
+/// part in its verification, so [`RootSignedCoreHop::hop_spki_sha256`] is only
+/// a root-signed *claim* about which hop key a Core is provisioned with; it
+/// says nothing about who is on the other end of a connection. In particular:
+///
+/// * it must **not** be used for admission, traffic authorization, attach, or
+///   any decision that a peer is the expected Core;
+/// * it is **not** a substitute for [`VerifiedCoreHopKey`], and there is no
+///   conversion from one to the other. A [`VerifiedCoreHopKey`] exists only
+///   after the hash of a real chain-verified TLS peer SPKI matched the signed
+///   hash through [`verify_core_hop_key_binding`];
+/// * a caller must not derive a peer SPKI, a pin, or a "verified" hop key from
+///   its hop-SPKI hash. A hash is not key material and cannot authenticate a
+///   peer;
+/// * it does not show that the Core is not revoked or that the generation is
+///   current.
+///
+/// It is suited to startup-time checks of a provisioned statement, such as
+/// "is this statement really signed by our pinned root, for our network and
+/// expected Core, and unexpired", before any TLS session exists. Every use at
+/// connection time must go through [`verify_core_hop_key_binding`] instead.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RootSignedCoreHop {
+    statement: CoreHopStatement,
+    root_fingerprint: [u8; 32],
+}
+
+impl RootSignedCoreHop {
+    /// The network id the pinned root signed.
+    pub fn net_id(&self) -> [u8; 16] {
+        self.statement.net_id
+    }
+
+    /// The CoreID the pinned root signed, equal to the caller's expected CoreID.
+    pub fn core_id(&self) -> u8 {
+        self.statement.core_id
+    }
+
+    /// The identity generation the pinned root signed, equal to the caller's
+    /// expected generation.
+    pub fn identity_generation(&self) -> u64 {
+        self.statement.identity_generation
+    }
+
+    /// The **root-signed claim** of the hop key's SPKI SHA-256.
+    ///
+    /// No peer key was compared to produce this value. See the type
+    /// documentation: this is not an authenticated peer key hash.
+    pub fn hop_spki_sha256(&self) -> [u8; 32] {
+        self.statement.hop_spki_sha256
+    }
+
+    /// The bound network-policy digest, equal to the verified policy's digest.
+    pub fn network_policy_digest(&self) -> [u8; 32] {
+        self.statement.network_policy_digest
+    }
+
+    /// The statement validity window `[not_before, expires)`.
+    pub fn validity(&self) -> (u64, u64) {
+        (self.statement.not_before, self.statement.expires)
+    }
+
+    /// The independently provisioned root pin fingerprint that signed it.
+    pub fn root_fingerprint(&self) -> [u8; 32] {
+        self.root_fingerprint
+    }
+}
+
+/// Inputs to one root-only Core hop statement verification.
+///
+/// This is the TLS-free half of [`CoreHopVerification`]: the same statement
+/// bytes, signatures, pin, expected Core, verified policy, and trusted time,
+/// with no peer key. There is deliberately no field for a hop-SPKI hash or a
+/// peer SPKI, so a caller cannot authenticate a statement against a declared
+/// hash. Every reference must outlive the call. The trust inputs are
+/// deliberately typed: [`NetworkRootPin`] is the independently provisioned
+/// public-key pin, and [`VerifiedNetworkContext`] has no public constructor.
 #[derive(Debug)]
-pub struct CoreHopVerification<'a> {
+pub struct CoreHopStatementVerification<'a> {
     /// Exact canonical 125-byte statement TBS, as received.
     pub statement: &'a [u8],
     /// Ed25519 signature over `SIGNING_DOMAIN || statement`.
@@ -419,23 +530,24 @@ pub struct CoreHopVerification<'a> {
     pub expected_core: ExpectedCoreHop,
     /// Network policy verified against the same pin and a trusted `now`.
     pub policy: &'a VerifiedNetworkContext,
-    /// SPKI DER of the peer key from the chain-verified TLS handshake.
-    pub verified_peer_spki_der: &'a [u8],
     /// Trusted UTC microseconds.
     pub now_us: u64,
 }
 
-/// Verify one v4 Core hop key-binding statement.
+/// Verify one v4 Core hop key-binding statement against the pinned root only.
 ///
-/// The order is deliberate: exact shape, then the independently expected
-/// network/policy/Core/time bindings, then both root signatures, then the peer
-/// SPKI hash. Only a root-signed statement can reach the peer-key comparison.
+/// This is the TLS-free statement check. The order is the first part of
+/// [`verify_core_hop_key_binding`], unchanged: exact shape, then the
+/// independently expected network/policy/Core/time bindings, then both root
+/// signatures. There is no peer-key step, so the result carries no TLS
+/// authentication; see [`RootSignedCoreHop`] for what may and may not be done
+/// with it.
 ///
 /// `now_us` is trusted UTC microseconds supplied by the caller. It is not a
 /// local monotonic clock and is not clamped.
-pub fn verify_core_hop_key_binding(
-    input: &CoreHopVerification,
-) -> Result<VerifiedCoreHopKey, CoreHopTrustError> {
+pub fn verify_core_hop_statement(
+    input: &CoreHopStatementVerification,
+) -> Result<RootSignedCoreHop, CoreHopTrustError> {
     let statement = CoreHopStatement::decode_tbs(input.statement)?;
     let root_fingerprint = input
         .root
@@ -473,11 +585,73 @@ pub fn verify_core_hop_key_binding(
         input.mldsa65_signature,
     )?;
 
+    Ok(RootSignedCoreHop {
+        statement,
+        root_fingerprint,
+    })
+}
+
+/// Inputs to one Core hop key-binding verification.
+///
+/// Every reference must outlive the call. The trust inputs are deliberately
+/// typed: [`NetworkRootPin`] is the independently provisioned public-key pin,
+/// and [`VerifiedNetworkContext`] has no public constructor. A caller cannot
+/// substitute a raw key blob or an arbitrary policy digest for either.
+#[derive(Debug)]
+pub struct CoreHopVerification<'a> {
+    /// Exact canonical 125-byte statement TBS, as received.
+    pub statement: &'a [u8],
+    /// Ed25519 signature over `SIGNING_DOMAIN || statement`.
+    pub ed25519_signature: &'a [u8],
+    /// ML-DSA-65 signature over `SIGNING_DOMAIN || statement`.
+    pub mldsa65_signature: &'a [u8],
+    /// Independently provisioned NetworkRoot public-key pin.
+    pub root: &'a NetworkRootPin,
+    /// Independently expected Core target.
+    pub expected_core: ExpectedCoreHop,
+    /// Network policy verified against the same pin and a trusted `now`.
+    pub policy: &'a VerifiedNetworkContext,
+    /// SPKI DER of the peer key from the chain-verified TLS handshake.
+    pub verified_peer_spki_der: &'a [u8],
+    /// Trusted UTC microseconds.
+    pub now_us: u64,
+}
+
+/// Verify one v4 Core hop key-binding statement and bind it to the real peer.
+///
+/// The order is deliberate: exact shape, then the independently expected
+/// network/policy/Core/time bindings, then both root signatures, then the peer
+/// SPKI hash. Only a root-signed statement can reach the peer-key comparison.
+///
+/// The first steps are [`verify_core_hop_statement`], called with the same
+/// inputs, so the statement checks and their error order are identical. The
+/// resulting [`RootSignedCoreHop`] is then promoted to a
+/// [`VerifiedCoreHopKey`] only if the SHA-256 of `verified_peer_spki_der`
+/// equals the signed hop-SPKI hash. The peer SPKI comes solely from that
+/// argument; it is never taken from the statement, from a caller-supplied
+/// hash, or from the token.
+///
+/// `now_us` is trusted UTC microseconds supplied by the caller. It is not a
+/// local monotonic clock and is not clamped.
+pub fn verify_core_hop_key_binding(
+    input: &CoreHopVerification,
+) -> Result<VerifiedCoreHopKey, CoreHopTrustError> {
+    let root_signed = verify_core_hop_statement(&CoreHopStatementVerification {
+        statement: input.statement,
+        ed25519_signature: input.ed25519_signature,
+        mldsa65_signature: input.mldsa65_signature,
+        root: input.root,
+        expected_core: input.expected_core,
+        policy: input.policy,
+        now_us: input.now_us,
+    })?;
+
     let peer_spki_sha256 = verified_peer_spki_sha256(input.verified_peer_spki_der)?;
-    if peer_spki_sha256 != statement.hop_spki_sha256 {
+    if peer_spki_sha256 != root_signed.statement.hop_spki_sha256 {
         return Err(CoreHopTrustError::WrongHopKey);
     }
 
+    let statement = root_signed.statement;
     Ok(VerifiedCoreHopKey {
         net_id: statement.net_id,
         core_id: statement.core_id,
@@ -487,7 +661,7 @@ pub fn verify_core_hop_key_binding(
         network_policy_digest: statement.network_policy_digest,
         not_before: statement.not_before,
         expires: statement.expires,
-        root_fingerprint,
+        root_fingerprint: root_signed.root_fingerprint,
     })
 }
 
@@ -598,9 +772,12 @@ fn verified_peer_spki_sha256(spki_der: &[u8]) -> Result<[u8; 32], CoreHopTrustEr
         .map_err(|_| CoreHopTrustError::Backend)
 }
 
-/// Stable failure classes of the Core hop key-binding verifier.
+/// Stable failure classes of the Core hop statement and key-binding verifiers.
 ///
 /// These are local diagnostics. They do not define a wire error frame.
+/// [`verify_core_hop_statement`] never returns [`CoreHopTrustError::InvalidPeerKey`]
+/// or [`CoreHopTrustError::WrongHopKey`]; those belong to the peer-key step of
+/// [`verify_core_hop_key_binding`] only.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CoreHopTrustError {
     /// The statement is not exactly [`CORE_HOP_TBS_LEN`] bytes.

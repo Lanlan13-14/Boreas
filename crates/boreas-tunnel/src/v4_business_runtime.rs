@@ -70,7 +70,48 @@ pub struct BusinessRuntime<P, A, F> {
     failed: bool,
 }
 impl<P: PacketIo, A: PacketAuthority, F: TransportFence> BusinessRuntime<P, A, F> {
+    /// Compatibility constructor for owners without trusted UTC. A sealed
+    /// session is still accepted here, but it can then only fail closed:
+    /// [`Self::initiate`] refuses it before OPEN and [`Self::tick`]/[`Self::tick_with_events`]
+    /// pass zero, so no worker or packet is ever authorized by it. Owners of a
+    /// sealed session must use [`Self::new_authorized`], [`Self::initiate_authorized`]
+    /// and [`Self::tick_authorized`] with a real `now_us`.
     pub fn new(
+        session: BusinessSession,
+        tun: P,
+        authority: A,
+        fence: F,
+        crypto: Arc<BusinessCrypto>,
+        destination: Ipv4Addr,
+        mtu: usize,
+    ) -> Result<Self, RuntimeError> {
+        Self::build(session, tun, authority, fence, crypto, destination, mtu)
+    }
+
+    /// [`Self::new`] with trusted UTC `now_us` for a sealed session. The
+    /// session must be current at `now_us` before any worker can start; the
+    /// value is kept and revalidated by [`Self::tick_authorized`] on every
+    /// turn, so a runtime built here is never authorized by zero.
+    pub fn new_authorized(
+        session: BusinessSession,
+        tun: P,
+        authority: A,
+        fence: F,
+        crypto: Arc<BusinessCrypto>,
+        destination: Ipv4Addr,
+        mtu: usize,
+        now_us: u64,
+    ) -> Result<Self, RuntimeError> {
+        if session
+            .attachment_evidence()
+            .is_some_and(|seal| !seal.poll_authorized(now_us))
+        {
+            return Err(RuntimeError::Authorization);
+        }
+        Self::build(session, tun, authority, fence, crypto, destination, mtu)
+    }
+
+    fn build(
         session: BusinessSession,
         tun: P,
         authority: A,
@@ -101,11 +142,37 @@ impl<P: PacketIo, A: PacketAuthority, F: TransportFence> BusinessRuntime<P, A, F
     }
 
     /// Initiate exactly one stream over the original ATTACH connection.
+    /// Compatibility entry without trusted UTC: a sealed session is refused
+    /// before OPEN, without touching the transport, because this signature
+    /// cannot prove the seal current. Use [`Self::initiate_authorized`].
     pub fn initiate(
         &mut self,
         request: StreamOpen,
         now: MonoTime,
         deadline: Instant,
+    ) -> Result<(), RuntimeError> {
+        self.initiate_inner(request, now, deadline, None)
+    }
+
+    /// [`Self::initiate`] at trusted UTC `now_us`. A sealed session whose
+    /// windows do not contain `now_us` is refused with `Authorization` and no
+    /// OPEN is sent; the refusal is pure, so a corrected `now_us` may retry.
+    pub fn initiate_authorized(
+        &mut self,
+        request: StreamOpen,
+        now: MonoTime,
+        deadline: Instant,
+        now_us: u64,
+    ) -> Result<(), RuntimeError> {
+        self.initiate_inner(request, now, deadline, Some(now_us))
+    }
+
+    fn initiate_inner(
+        &mut self,
+        request: StreamOpen,
+        now: MonoTime,
+        deadline: Instant,
+        now_us: Option<u64>,
     ) -> Result<(), RuntimeError> {
         if self.failed
             || self.control_outstanding
@@ -120,6 +187,9 @@ impl<P: PacketIo, A: PacketAuthority, F: TransportFence> BusinessRuntime<P, A, F
             .is_some_and(|a| self.crypto.authority_current(a))
         {
             return self.fail(RuntimeError::Authorization);
+        }
+        if !self.seal_current(now_us) {
+            return Err(RuntimeError::Authorization);
         }
         let instant = Instant::now();
         if deadline <= instant
@@ -137,10 +207,25 @@ impl<P: PacketIo, A: PacketAuthority, F: TransportFence> BusinessRuntime<P, A, F
             Some(Err(e)) => return self.fail(RuntimeError::Session(e)),
             None => return self.fail(RuntimeError::Authorization),
         };
-        if let Err(e) = self.begin(id, deadline, true) {
+        if let Err(e) = self.begin_inner(id, deadline, true, now, now_us) {
             return self.fail(e);
         }
         Ok(())
+    }
+
+    /// Pure sealed-window predicate; never mutates the session or transport.
+    /// `None` means the caller has no trusted UTC: then only an unsealed
+    /// session is admissible. `Some(0)` is a real instant and fails any seal
+    /// that does not open at zero.
+    fn seal_current(&self, now_us: Option<u64>) -> bool {
+        let Some(seal) = self
+            .session
+            .as_ref()
+            .and_then(BusinessSession::attachment_evidence)
+        else {
+            return true;
+        };
+        now_us.is_some_and(|now_us| seal.poll_authorized(now_us))
     }
 
     fn begin(
@@ -148,6 +233,23 @@ impl<P: PacketIo, A: PacketAuthority, F: TransportFence> BusinessRuntime<P, A, F
         id: StreamId,
         deadline: Instant,
         initiator: bool,
+        now: MonoTime,
+        now_us: u64,
+    ) -> Result<(), RuntimeError> {
+        self.begin_inner(id, deadline, initiator, now, Some(now_us))
+    }
+
+    /// Admit the E2E worker only under a current authority and, for a sealed
+    /// session, only while the seal contains trusted UTC `now_us`. The
+    /// session's own `adopt_authorized` is the enforcing recheck under the
+    /// fence; this predicate only keeps the refusal pure beforehand.
+    fn begin_inner(
+        &mut self,
+        id: StreamId,
+        deadline: Instant,
+        initiator: bool,
+        now: MonoTime,
+        now_us: Option<u64>,
     ) -> Result<(), RuntimeError> {
         if self.stream.is_some() {
             return Err(RuntimeError::Protocol);
@@ -159,6 +261,9 @@ impl<P: PacketIo, A: PacketAuthority, F: TransportFence> BusinessRuntime<P, A, F
         {
             return Err(RuntimeError::Authorization);
         }
+        if !self.seal_current(now_us) {
+            return Err(RuntimeError::Authorization);
+        }
         let instant = Instant::now();
         if deadline <= instant
             || deadline.saturating_duration_since(instant) > Duration::from_secs(30)
@@ -166,10 +271,13 @@ impl<P: PacketIo, A: PacketAuthority, F: TransportFence> BusinessRuntime<P, A, F
             return Err(RuntimeError::Deadline);
         }
         let pipe = match self.fence.with_live(|| {
-            self.session
-                .as_mut()
-                .expect("live session")
-                .adopt(id, deadline)
+            let session = self.session.as_mut().expect("live session");
+            match now_us {
+                // The enforcing UTC recheck happens inside the session, under
+                // the same fence and monotonic floor as every later poll.
+                Some(now_us) => session.adopt_authorized(id, deadline, now, now_us),
+                None => session.adopt(id, deadline),
+            }
         }) {
             Some(Ok(pipe)) => pipe,
             Some(Err(e)) => return Err(RuntimeError::Session(e)),
@@ -205,7 +313,7 @@ impl<P: PacketIo, A: PacketAuthority, F: TransportFence> BusinessRuntime<P, A, F
         now: MonoTime,
         handshake_deadline: Instant,
     ) -> Result<bool, RuntimeError> {
-        let (progress, event) = self.tick_authorized(now, 0, handshake_deadline)?;
+        let (progress, event) = self.tick_entry(now, None, handshake_deadline)?;
         if event.is_some() {
             return self.fail(RuntimeError::Protocol);
         }
@@ -222,27 +330,42 @@ impl<P: PacketIo, A: PacketAuthority, F: TransportFence> BusinessRuntime<P, A, F
         now: MonoTime,
         handshake_deadline: Instant,
     ) -> Result<(bool, Option<SessionEvent>), RuntimeError> {
-        self.tick_authorized(now, 0, handshake_deadline)
+        self.tick_entry(now, None, handshake_deadline)
     }
 
     /// One bounded turn at a trusted UTC instant.
     ///
     /// `now_us` is trusted UTC microseconds in the signed-object domain. It is
     /// not derived from `now`. A runtime whose session carries an attachment
-    /// seal must use this entry: [`Self::tick`] and [`Self::tick_with_events`]
-    /// pass zero and therefore cannot prove a sealed window current.
+    /// [`Self::tick_authorized`] supplies trusted UTC for sealed sessions.
+    /// Both compatibility ticks reject a sealed session before polling, so a
+    /// wrong entry point cannot poison it or advance its transport.
     pub fn tick_authorized(
         &mut self,
         now: MonoTime,
         now_us: u64,
         handshake_deadline: Instant,
     ) -> Result<(bool, Option<SessionEvent>), RuntimeError> {
+        self.tick_entry(now, Some(now_us), handshake_deadline)
+    }
+
+    /// Shared entry that rejects sealed sessions without trusted UTC before
+    /// transport IO. A corrected authorized call can retry without poisoning.
+    fn tick_entry(
+        &mut self,
+        now: MonoTime,
+        now_us: Option<u64>,
+        handshake_deadline: Instant,
+    ) -> Result<(bool, Option<SessionEvent>), RuntimeError> {
         if self.failed || self.control_outstanding {
             return Err(RuntimeError::Protocol);
         }
-        match self.tick_inner(now, now_us, handshake_deadline) {
+        if !self.seal_current(now_us) {
+            return Err(RuntimeError::Authorization);
+        }
+        match self.tick_inner(now, now_us.unwrap_or(0), handshake_deadline) {
             Ok(result) => Ok(result),
-            Err(e) => self.fail(e),
+            Err(error) => self.fail(error),
         }
     }
 
@@ -268,7 +391,7 @@ impl<P: PacketIo, A: PacketAuthority, F: TransportFence> BusinessRuntime<P, A, F
             Some(SessionEvent::Open {
                 id,
                 lane: Lane::Business,
-            }) => self.begin(id, deadline, false)?,
+            }) => self.begin(id, deadline, false, now, now_us)?,
             Some(SessionEvent::DataReady { id }) if self.stream == Some(id) => (),
             Some(SessionEvent::Fin { id } | SessionEvent::Reset { id, .. })
                 if self.stream == Some(id) =>

@@ -356,6 +356,15 @@ impl fmt::Display for BindAddr {
     }
 }
 
+/// Upper bound for the encoded `[core.control]` evidence table.
+///
+/// Mirrors the previous external-evidence file ceiling
+/// (`revocation_runtime::MAX_EVIDENCE`) so a document that fit the separate
+/// `control.toml` still fits after the section moves inside the Core document.
+/// The structural schema only enforces the bound; the semantic decoder in
+/// `material::control_evidence` applies the per-object limits.
+pub const CORE_CONTROL_MAX: usize = 1024 * 1024;
+
 /// One parsed `version = 4` document.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
@@ -387,8 +396,59 @@ pub struct Config {
     /// structural schema. It contains no private key; `material.rs` interprets
     /// and rejects unknown/role-invalid fields.
     pub hop: Option<Table>,
+    /// Public `[core.control]` control evidence, present only for a Core.
+    ///
+    /// This is the self-contained replacement for the previously separate
+    /// `control.toml` runtime read: the same single document that carries
+    /// `[node]`/`[trust]` also carries the public trust and authorized evidence
+    /// the revocation runtime consumes. Values are stored verbatim after
+    /// bounding and shape checks; no signature is verified here and no private
+    /// key is ever read from this table (signing keys live in `[node]` only).
+    pub control: Option<ControlEvidence>,
     pub routing: Routing,
     pub body: Body,
+}
+
+/// Public control evidence block of a Core document.
+///
+/// `canonical` is the exact `[core.control]` TOML table as merged from the
+/// document; `encoded_len` is its deterministic encoded size, used only to
+/// enforce [`CORE_CONTROL_MAX`]. The semantic decoder
+/// (`material::control_evidence`) re-checks every nested key so an unknown or
+/// duplicated evidence object is refused rather than ignored.
+#[derive(Clone, PartialEq)]
+pub struct ControlEvidence {
+    canonical: Table,
+    encoded_len: usize,
+}
+
+impl fmt::Debug for ControlEvidence {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ControlEvidence")
+            .field("table", &"<redacted>")
+            .field("encoded_len", &self.encoded_len)
+            .finish()
+    }
+}
+
+impl ControlEvidence {
+    pub(crate) fn from_table(canonical: Table, encoded_len: usize) -> Self {
+        Self {
+            canonical,
+            encoded_len,
+        }
+    }
+
+    /// Exact merged table, with the document's key spelling preserved.
+    pub fn table(&self) -> &Table {
+        &self.canonical
+    }
+
+    /// Encoded size that [`CORE_CONTROL_MAX`] bounds.
+    pub fn encoded_len(&self) -> usize {
+        self.encoded_len
+    }
 }
 
 /// Role-specific body.

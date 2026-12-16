@@ -192,15 +192,12 @@ fn cmd_init_ca(args: &[String]) -> Result<(), String> {
         Some(id) => id,
         None => random_net_id()?,
     };
-    let summary = init_ca_dir(
-        &ca_dir,
-        &CaInitParams {
-            net_id,
-            issuer_generation: generation,
-            now_us: now_utc_us()?,
-            validity_days,
-        },
-    )
+    let summary = init_ca_dir(&ca_dir, &CaInitParams {
+        net_id,
+        issuer_generation: generation,
+        now_us: now_utc_us()?,
+        validity_days,
+    })
     .map_err(|e| format!("pki init-ca failed: {e}"))?;
 
     println!(
@@ -282,20 +279,16 @@ fn cmd_issue_node(args: &[String]) -> Result<(), String> {
     let vip_octet =
         vip_octet.ok_or_else(|| "pki issue-node: `--vip-octet` is required".to_string())?;
 
-    let summary = issue_node_dir(
-        &ca_dir,
-        &out_dir,
-        &NodeIssueParams {
-            role,
-            home_core_id,
-            vip_octet,
-            identity_generation: generation,
-            now_us: now_utc_us()?,
-            validity_hours,
-            outer_san_dns,
-            outer_ca_issued: args.iter().any(|a| a == "--outer-ca-issued"),
-        },
-    )
+    let summary = issue_node_dir(&ca_dir, &out_dir, &NodeIssueParams {
+        role,
+        home_core_id,
+        vip_octet,
+        identity_generation: generation,
+        now_us: now_utc_us()?,
+        validity_hours,
+        outer_san_dns,
+        outer_ca_issued: args.iter().any(|a| a == "--outer-ca-issued"),
+    })
     .map_err(|e| format!("pki issue-node failed: {e}"))?;
 
     let role_str = match summary.role {
@@ -757,52 +750,40 @@ mod verify_policy_cli_tests {
         let pq_key = dir.join(format!("{suffix}.pq.key"));
         let ed_pub = dir.join(format!("{suffix}.ed.der"));
         let pq_pub = dir.join(format!("{suffix}.pq.der"));
-        openssl(
-            dir,
-            &[
-                "genpkey",
-                "-algorithm",
-                "ED25519",
-                "-out",
-                ed_key.to_str().unwrap(),
-            ],
-        );
-        openssl(
-            dir,
-            &[
-                "genpkey",
-                "-algorithm",
-                "ML-DSA-65",
-                "-out",
-                pq_key.to_str().unwrap(),
-            ],
-        );
-        openssl(
-            dir,
-            &[
-                "pkey",
-                "-in",
-                ed_key.to_str().unwrap(),
-                "-pubout",
-                "-outform",
-                "DER",
-                "-out",
-                ed_pub.to_str().unwrap(),
-            ],
-        );
-        openssl(
-            dir,
-            &[
-                "pkey",
-                "-in",
-                pq_key.to_str().unwrap(),
-                "-pubout",
-                "-outform",
-                "DER",
-                "-out",
-                pq_pub.to_str().unwrap(),
-            ],
-        );
+        openssl(dir, &[
+            "genpkey",
+            "-algorithm",
+            "ED25519",
+            "-out",
+            ed_key.to_str().unwrap(),
+        ]);
+        openssl(dir, &[
+            "genpkey",
+            "-algorithm",
+            "ML-DSA-65",
+            "-out",
+            pq_key.to_str().unwrap(),
+        ]);
+        openssl(dir, &[
+            "pkey",
+            "-in",
+            ed_key.to_str().unwrap(),
+            "-pubout",
+            "-outform",
+            "DER",
+            "-out",
+            ed_pub.to_str().unwrap(),
+        ]);
+        openssl(dir, &[
+            "pkey",
+            "-in",
+            pq_key.to_str().unwrap(),
+            "-pubout",
+            "-outform",
+            "DER",
+            "-out",
+            pq_pub.to_str().unwrap(),
+        ]);
         (
             ed_key,
             pq_key,
@@ -823,20 +804,17 @@ mod verify_policy_cli_tests {
         let pq_sig_path = dir.join(format!("{suffix}.pq.sig"));
         fs::write(&input_path, input).unwrap();
         for (key, sig) in [(&keys.0, &ed_sig_path), (&keys.1, &pq_sig_path)] {
-            openssl(
-                dir,
-                &[
-                    "pkeyutl",
-                    "-sign",
-                    "-rawin",
-                    "-inkey",
-                    key.to_str().unwrap(),
-                    "-in",
-                    input_path.to_str().unwrap(),
-                    "-out",
-                    sig.to_str().unwrap(),
-                ],
-            );
+            openssl(dir, &[
+                "pkeyutl",
+                "-sign",
+                "-rawin",
+                "-inkey",
+                key.to_str().unwrap(),
+                "-in",
+                input_path.to_str().unwrap(),
+                "-out",
+                sig.to_str().unwrap(),
+            ]);
         }
         (
             fs::read(ed_sig_path).unwrap(),
@@ -1040,11 +1018,12 @@ mod verify_policy_cli_tests {
         // Same sequence and prefix, but a different valid expiry produces a distinct signed TBS.
         let conflicting = candidate(7, now.saturating_add(90_000_000));
         assert!(
-            run_candidate(
-                &conflicting,
-                "equiv-second",
-                &["--expect-seq", "7", "--expect-hash", &hash_hex]
-            )
+            run_candidate(&conflicting, "equiv-second", &[
+                "--expect-seq",
+                "7",
+                "--expect-hash",
+                &hash_hex
+            ])
             .unwrap_err()
             .contains("Equivocation")
         );
@@ -1058,11 +1037,12 @@ mod verify_policy_cli_tests {
         drop(frozen);
         let higher = candidate(8, now.saturating_add(120_000_000));
         assert!(
-            run_candidate(
-                &higher,
-                "equiv-higher",
-                &["--expect-seq", "7", "--expect-hash", &hash_hex]
-            )
+            run_candidate(&higher, "equiv-higher", &[
+                "--expect-seq",
+                "7",
+                "--expect-hash",
+                &hash_hex
+            ])
             .is_err(),
             "a higher sequence must not clear the persisted freeze"
         );
@@ -1070,11 +1050,12 @@ mod verify_policy_cli_tests {
         // A stale expected watermark must not initialize a deleted state file.
         fs::remove_file(&state).unwrap();
         assert!(
-            run_candidate(
-                &first,
-                "equiv-deleted-state",
-                &["--expect-seq", "7", "--expect-hash", &hash_hex]
-            )
+            run_candidate(&first, "equiv-deleted-state", &[
+                "--expect-seq",
+                "7",
+                "--expect-hash",
+                &hash_hex
+            ])
             .is_err()
         );
         assert!(
@@ -1145,20 +1126,22 @@ mod verify_policy_cli_tests {
         drop(store);
         let hash_hex = boreas_pki::provisioning::hex_encode(&hash);
         assert!(
-            run_candidate(
-                &first,
-                "record-duplicate",
-                &["--expect-seq", "4", "--expect-hash", &hash_hex]
-            )
+            run_candidate(&first, "record-duplicate", &[
+                "--expect-seq",
+                "4",
+                "--expect-hash",
+                &hash_hex
+            ])
             .is_ok()
         );
         let higher = candidate(5, now.saturating_sub(30_000_000), [10, 20, 0, 0], 1);
         assert!(
-            run_candidate(
-                &higher,
-                "record-higher",
-                &["--expect-seq", "4", "--expect-hash", &hash_hex]
-            )
+            run_candidate(&higher, "record-higher", &[
+                "--expect-seq",
+                "4",
+                "--expect-hash",
+                &hash_hex
+            ])
             .is_ok()
         );
         let higher_hash = boreas_pki::provisioning::hex_encode(
@@ -1169,20 +1152,22 @@ mod verify_policy_cli_tests {
         );
         let lower = candidate(3, now.saturating_sub(20_000_000), [10, 20, 0, 0], 1);
         assert!(
-            run_candidate(
-                &lower,
-                "record-lower",
-                &["--expect-seq", "5", "--expect-hash", &higher_hash]
-            )
+            run_candidate(&lower, "record-lower", &[
+                "--expect-seq",
+                "5",
+                "--expect-hash",
+                &higher_hash
+            ])
             .is_err()
         );
         let conflict = candidate(6, now.saturating_sub(10_000_000), [10, 21, 0, 0], 1);
         assert!(
-            run_candidate(
-                &conflict,
-                "record-conflict",
-                &["--expect-seq", "5", "--expect-hash", &higher_hash]
-            )
+            run_candidate(&conflict, "record-conflict", &[
+                "--expect-seq",
+                "5",
+                "--expect-hash",
+                &higher_hash
+            ])
             .is_err()
         );
         assert!(run_candidate(&higher, "record-missing-expect", &[]).is_err());

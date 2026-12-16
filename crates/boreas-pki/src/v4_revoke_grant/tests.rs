@@ -8,6 +8,8 @@
 
 #[path = "formal_tests.rs"]
 mod formal_tests;
+#[path = "offline_tests.rs"]
+mod offline_tests;
 
 use super::*;
 
@@ -19,11 +21,12 @@ use openssl::{
 
 use crate::{
     network_policy::{VerifiedNetworkContext, verify_network_policy},
-    v4_core_trust::{
-        CoreHopAuthority, CoreHopStatement, CoreHopVerification, ExpectedCoreHop,
-        SIGNING_DOMAIN as CORE_HOP_SIGNING_DOMAIN, verify_core_hop_key_binding,
-    },
     root_authorization::NetworkRootPin,
+    v4_core_trust::{
+        CoreHopAuthority, CoreHopStatement, CoreHopStatementVerification, CoreHopVerification,
+        ExpectedCoreHop, RootSignedCoreHop, SIGNING_DOMAIN as CORE_HOP_SIGNING_DOMAIN,
+        verify_core_hop_key_binding, verify_core_hop_statement,
+    },
 };
 
 const NET_ID: [u8; 16] = [5; 16];
@@ -159,6 +162,45 @@ fn core_hop_token(
     .expect("verify Core hop token")
 }
 
+/// A root-signed hop statement for the expected Core, produced by the real
+/// TLS-free verifier. No peer SPKI is supplied anywhere.
+#[allow(clippy::too_many_arguments)]
+fn root_signed_hop(
+    keys: &RootKeys,
+    pin: &NetworkRootPin,
+    policy: &VerifiedNetworkContext,
+    hop_spki: &[u8],
+    core_id: u8,
+    generation: u64,
+    not_before: u64,
+    expires: u64,
+    now: u64,
+) -> RootSignedCoreHop {
+    let statement = CoreHopStatement {
+        net_id: NET_ID,
+        core_id,
+        identity_generation: generation,
+        authority: CoreHopAuthority::NetworkRoot,
+        authority_ref: [0; 16],
+        hop_spki_sha256: sha256(hop_spki),
+        network_policy_digest: policy.policy_digest(),
+        not_before,
+        expires,
+    };
+    let raw = statement.encode_tbs().expect("hop TBS");
+    let (ed, pq) = sign_domain(keys, CORE_HOP_SIGNING_DOMAIN, &raw);
+    verify_core_hop_statement(&CoreHopStatementVerification {
+        statement: &raw,
+        ed25519_signature: &ed,
+        mldsa65_signature: &pq,
+        root: pin,
+        expected_core: ExpectedCoreHop::new(core_id, generation).expect("expected hop core"),
+        policy,
+        now_us: now,
+    })
+    .expect("verify root-signed hop statement")
+}
+
 fn grant_statement(
     policy: &VerifiedNetworkContext,
     hop_spki: &[u8],
@@ -190,6 +232,10 @@ struct Fixture {
     policy: VerifiedNetworkContext,
     hop_spki: Vec<u8>,
     hop: VerifiedCoreHopKey,
+    /// The same hop statement, verified root-only with no peer key. Its window
+    /// equals the policy window so the offline verifier's own time gate can be
+    /// exercised independently through `now`.
+    signed_hop: RootSignedCoreHop,
     statement: RevokeGrantStatement,
     raw: Vec<u8>,
     ed_sig: Vec<u8>,
@@ -232,6 +278,17 @@ fn fixture_with_windows(
         policy_expires,
         policy_not_before,
     );
+    let signed_hop = root_signed_hop(
+        &keys,
+        &pin,
+        &policy,
+        &hop_spki,
+        CORE_ID,
+        GENERATION,
+        policy_not_before,
+        policy_expires,
+        policy_not_before,
+    );
     let statement = grant_statement(
         &policy,
         &hop_spki,
@@ -249,6 +306,7 @@ fn fixture_with_windows(
         policy,
         hop_spki,
         hop,
+        signed_hop,
         statement,
         raw,
         ed_sig,

@@ -61,6 +61,10 @@ use super::model::{
     StaticAssignment, Transport, Trust,
 };
 
+#[path = "canonical/control.rs"]
+mod control;
+use control::emit_control;
+
 /// Fixed first line required by §9.3 of the contract.
 const REDACTED_HEADER: &str =
     "# REDACTED v4: secret fields emptied; this file is not a loadable configuration";
@@ -81,6 +85,9 @@ const REDACTED_BLOB_NOTE: &str = "# opaque blobs (root-pin, policy, certificate-
 /// * every secret, signed grant, TLS private key and opaque blob is written as
 ///   `""`; structured fields are written in their one canonical spelling;
 /// * the public `[hop]` table's string/integer leaves are preserved verbatim;
+/// * the public `[core.control]` block is emitted in canonical key order, with
+///   every string leaf at every depth (arrays and nested tables included)
+///   treated as protected in redacted output;
 /// * arrays keep their declared order (deduplication is validation, not
 ///   normalization);
 /// * lines end with LF, the file ends with exactly one LF, and there is no BOM
@@ -261,6 +268,7 @@ fn emit_core(config: &Config, core: &Core, sink: &mut impl Sink) {
     emit_trust(&config.trust, sink);
 
     emit_hop(config, sink);
+    emit_control(config, sink);
 
     // One listener per transport, direct before wss regardless of input order.
     // Filtering (not `find`) keeps an invalid hand-built duplicate visible
@@ -285,9 +293,21 @@ fn emit_core(config: &Config, core: &Core, sink: &mut impl Sink) {
     write_scalar(sink, "enabled", core.enrollment.enabled);
     if core.enrollment.mode == EnrollmentMode::Online {
         write_scalar(sink, "mode", "online");
-        write_scalar(sink, "state", core.enrollment.state.as_deref().unwrap_or_default());
-        write_scalar(sink, "csr-pop-oid", core.enrollment.csr_pop_oid.as_deref().unwrap_or_default());
-        write_scalar(sink, "identity-ttl-seconds", core.enrollment.identity_ttl_seconds.unwrap_or_default());
+        write_scalar(
+            sink,
+            "state",
+            core.enrollment.state.as_deref().unwrap_or_default(),
+        );
+        write_scalar(
+            sink,
+            "csr-pop-oid",
+            core.enrollment.csr_pop_oid.as_deref().unwrap_or_default(),
+        );
+        write_scalar(
+            sink,
+            "identity-ttl-seconds",
+            core.enrollment.identity_ttl_seconds.unwrap_or_default(),
+        );
     }
 
     section(sink, "[limits]");
@@ -434,6 +454,18 @@ fn emit_listener(listener: &Listener, sink: &mut impl Sink) {
         write_protected(sink, "certificate-chain", tls.certificate_chain.as_str());
         write_protected(sink, "private-key", tls.private_key.expose());
     }
+}
+
+pub(super) fn write_section(sink: &mut impl Sink, path: &[&str], array_table: bool) {
+    sink.text("\n");
+    sink.text(if array_table { "[[" } else { "[" });
+    for (index, component) in path.iter().enumerate() {
+        if index != 0 {
+            sink.text(".");
+        }
+        write_hop_key(sink, component);
+    }
+    sink.text(if array_table { "]]\n" } else { "]\n" });
 }
 
 fn section(sink: &mut impl Sink, header: &str) {

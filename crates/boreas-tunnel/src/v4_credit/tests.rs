@@ -452,6 +452,91 @@ fn pseudo_random_interleavings_keep_both_ledgers_reconciled() {
     }
 }
 
+/// Lock the field-level arithmetic the hot paths rely on, independently of
+/// the higher-level scenarios: `available`/`remaining` must always agree
+/// with `capacity − in_flight`/`capacity − occupancy`, and a release must
+/// never let the released watermark pass `received`.
+#[test]
+fn available_and_remaining_never_wrap_on_partial_fill() {
+    let plan = limits([10, 0, 0, 0, 0, 25, 0, 0]);
+    let total = plan.total();
+    let mut sender = SenderCredit::new(plan, total).unwrap();
+    let mut receiver = ReceiverCredit::new(plan, total).unwrap();
+
+    for (lane, capacity) in [(Lane::Public, 10u32), (Lane::Business, 25u32)] {
+        assert_eq!(sender.available(lane), Ok(capacity));
+        assert_eq!(receiver.remaining(lane), Ok(capacity));
+        assert_eq!(sender.in_flight(lane), 0);
+        assert_eq!(receiver.occupancy(lane), 0);
+    }
+
+    assert_eq!(sender.charge(Lane::Public, 7), Ok(7));
+    assert_eq!(receiver.account(Lane::Public, 7), Ok(7));
+    assert_eq!(sender.available(Lane::Public), Ok(3));
+    assert_eq!(receiver.remaining(Lane::Public), Ok(3));
+    assert_eq!(
+        u64::from(sender.available(Lane::Public).unwrap()) + sender.in_flight(Lane::Public),
+        10
+    );
+
+    // Partial release restores exactly the released amount.
+    assert_eq!(receiver.release(Lane::Public, 4), Ok(4));
+    assert_eq!(sender.acknowledge(Lane::Public, 4), Ok(4));
+    assert_eq!(sender.available(Lane::Public), Ok(7));
+    assert_eq!(receiver.remaining(Lane::Public), Ok(7));
+    assert_eq!(sender.in_flight(Lane::Public), 3);
+    assert_eq!(receiver.occupancy(Lane::Public), 3);
+
+    // Fill to the cap on both sides; one byte more must be refused with the
+    // same error variant as before, and state must not move.
+    assert_eq!(sender.charge(Lane::Public, 7), Ok(14));
+    assert_eq!(receiver.account(Lane::Public, 7), Ok(14));
+    assert_eq!(sender.available(Lane::Public), Ok(0));
+    assert_eq!(receiver.remaining(Lane::Public), Ok(0));
+    assert_eq!(
+        sender.charge(Lane::Public, 1),
+        Err(CreditError::CapacityExceeded)
+    );
+    assert_eq!(
+        receiver.account(Lane::Public, 1),
+        Err(CreditError::CapacityExceeded)
+    );
+    assert_eq!(sender.sent(Lane::Public), 14);
+    assert_eq!(receiver.received(Lane::Public), 14);
+
+    // Releasing everything exactly empties both ledgers.
+    assert_eq!(receiver.release(Lane::Public, 10), Ok(14));
+    assert_eq!(sender.acknowledge(Lane::Public, 14), Ok(14));
+    assert_eq!(sender.in_flight(Lane::Public), 0);
+    assert_eq!(receiver.occupancy(Lane::Public), 0);
+    assert_eq!(sender.available(Lane::Public), Ok(10));
+    assert_eq!(receiver.remaining(Lane::Public), Ok(10));
+}
+
+/// `release` returning the cumulative watermark is what a future
+/// `CONN_CREDIT` candidate advertises; pin that it grows strictly with
+/// each accepted release and stops exactly at `received`.
+#[test]
+fn repeated_release_returns_strictly_growing_watermark_up_to_received() {
+    let plan = limits([0, 0, 0, 0, 0, 64, 0, 0]);
+    let mut receiver = ReceiverCredit::new(plan, plan.total()).unwrap();
+    assert_eq!(receiver.account(Lane::Business, 64), Ok(64));
+
+    let mut previous = receiver.released(Lane::Business);
+    assert_eq!(previous, 0);
+    for amount in [1u32, 2, 4, 8, 16, 33] {
+        let next = receiver.release(Lane::Business, amount).unwrap();
+        assert!(next > previous, "watermark must grow: {next} > {previous}");
+        assert_eq!(next, receiver.released(Lane::Business));
+        assert!(next <= receiver.received(Lane::Business));
+        assert_eq!(receiver.occupancy(Lane::Business), 64 - next);
+        previous = next;
+    }
+    assert_eq!(previous, 64);
+    assert_eq!(receiver.occupancy(Lane::Business), 0);
+    assert_eq!(receiver.remaining(Lane::Business), Ok(64));
+}
+
 /// Deterministic 64-bit LCG; the tests only need repeatable interleavings.
 fn next_u32(state: &mut u64) -> u32 {
     *state = state

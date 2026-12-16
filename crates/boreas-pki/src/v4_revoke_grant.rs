@@ -68,7 +68,16 @@
 //!   grant's `core_hop_spki_sha256` must equal its `hop_spki_sha256`, and the
 //!   token must name the same network, Core and generation as the grant. This is
 //!   what makes the grant bind the *actual* Core hop key instead of a digest the
-//!   grant supplies for itself.
+//!   grant supplies for itself. This input is used only by
+//!   [`verify_edge_access_revoker_grant`].
+//! * [`RootSignedCoreHop`] is the TLS-free hop token used only by
+//!   [`verify_offline_current_revoker_grant`]. It proves both NetworkRoot
+//!   signatures cover the hop statement and that the statement names the
+//!   expected network, Core, generation and policy. Its `hop_spki_sha256` is a
+//!   root-signed *claim*, not an observed peer key; checking the grant against
+//!   it only proves the two root-signed statements agree on the claimed hash.
+//!   It has no public constructor, so a caller cannot substitute a self-chosen
+//!   digest — but it also cannot, and must not, stand in for a session peer.
 //!
 //! # Validity
 //!
@@ -109,6 +118,55 @@
 //! policy domains, so a signature valid for any of those cannot be replayed
 //! here. A future grant version must use a new domain, not reuse this one.
 //!
+//! # Two verification entry points and the trust tier of each
+//!
+//! * [`verify_edge_access_revoker_grant`] is the **session** verifier. It takes
+//!   a [`VerifiedCoreHopKey`], which exists only after the SHA-256 of a real
+//!   chain-verified TLS peer SPKI matched the root-signed hop hash. The scope
+//!   it returns therefore binds the grant to the *actual session peer*.
+//! * [`verify_offline_current_revoker_grant`] is the **offline metadata**
+//!   verifier. It takes a [`RootSignedCoreHop`] — an opaque token proving only
+//!   that both NetworkRoot signatures cover the Core hop statement — and needs
+//!   no TLS session, so a startup `AuthorityView` can model the current
+//!   revoker/grant of every Core named in a manifest *before* any Core-Core
+//!   session exists. Its hop hash is a root-signed *claim*, never an observed
+//!   peer key. See the trust-tier section below.
+//!
+//! Both run the same checks in the same order and return the same
+//! [`RevokeGrantError`] for the same bytes; they differ only in which hop
+//! token supplies the hop hash, and in the type of scope they return.
+//!
+//! # Trust tiers: offline metadata is not a session peer
+//!
+//! A [`VerifiedOfflineRevokerGrant`] belongs to a strictly lower trust tier
+//! than a [`VerifiedEdgeAccessRevokeScope`]. It states: *"our pinned root
+//! signed, for our network, expected Core, generation and policy, a grant and a
+//! hop statement that agree with each other on the hop hash, both valid now."*
+//! It is the right input for modelling the **offline current authority /
+//! revocation metadata** of a Core (which epoch/capabilities a Core is
+//! provisioned with, whether its grant has expired, which hop key hash the
+//! root says it should present).
+//!
+//! It is **not** a statement about any connection. Because
+//! [`RootSignedCoreHop::hop_spki_sha256`] was never compared to a peer key:
+//!
+//! * it must **not** be used for TLS admission, HELLO/identity acceptance,
+//!   attach, traffic authorization, or any decision that a peer *is* that Core;
+//! * it must **not** be used to accept a `RevocationEvent`, a revocation ACK, or
+//!   any message from a peer — those require the session tier;
+//! * it must not be turned into a pin, a peer SPKI, or a
+//!   [`VerifiedCoreHopKey`]; there is deliberately no conversion, and
+//!   [`VerifiedOfflineRevokerGrant::binds_core_hop`] accepts only a
+//!   [`RootSignedCoreHop`], so it cannot even be compared against a session
+//!   token by accident;
+//! * it does not show that the Core is unrevoked or that the generation is
+//!   current; that is the caller's authority model.
+//!
+//! When the Core-Core TLS session is later established, the caller must run
+//! [`verify_edge_access_revoker_grant`] with the resulting
+//! [`VerifiedCoreHopKey`] before any session-tier use. The offline result may
+//! be used to *select* which grant bytes to verify, never to *skip* that step.
+//!
 //! # What remains outside this verifier
 //!
 //! The revocation path still needs the event verifier (signature, scope, epoch,
@@ -125,8 +183,10 @@ use std::fmt;
 use crate::{
     MAX_HOME_CORE_ID,
     network_policy::VerifiedNetworkContext,
-    v4_core_trust::{RootSignatureError, VerifiedCoreHopKey, verify_root_signatures},
     root_authorization::NetworkRootPin,
+    v4_core_trust::{
+        RootSignatureError, RootSignedCoreHop, VerifiedCoreHopKey, verify_root_signatures,
+    },
 };
 
 pub use crate::v4_core_trust::MAX_TRUSTED_TIME_US;
@@ -490,22 +550,46 @@ impl VerifiedEdgeAccessRevokeScope {
     ///
     /// This is a comparison helper for a caller that verifies the grant and the
     /// hop at different times; it makes no new trust decision and reads no clock.
+    /// It accepts only a session-tier [`VerifiedCoreHopKey`]; a
+    /// [`RootSignedCoreHop`] is a different trust tier and is refused by the
+    /// type system on purpose.
     pub fn binds_core_hop(&self, hop: &VerifiedCoreHopKey) -> bool {
         hop.net_id() == self.net_id
             && hop.core_id() == self.core_id
             && hop.identity_generation() == self.core_generation
             && hop.hop_spki_sha256() == self.core_hop_spki_sha256
     }
+
+    /// Private constructor shared with the offline verifier's body.
+    fn from_fields(fields: VerifiedGrantFields) -> Self {
+        Self {
+            net_id: fields.net_id,
+            core_id: fields.core_id,
+            core_generation: fields.core_generation,
+            core_hop_spki_sha256: fields.core_hop_spki_sha256,
+            authorization_epoch: fields.authorization_epoch,
+            capabilities: fields.capabilities,
+            network_policy_digest: fields.network_policy_digest,
+            not_before: fields.not_before,
+            expires: fields.expires,
+            root_fingerprint: fields.root_fingerprint,
+            grant_digest: fields.grant_digest,
+        }
+    }
 }
 
-/// Inputs to one `EdgeAccessRevoker` grant verification.
+/// Inputs to one **session-tier** `EdgeAccessRevoker` grant verification.
 ///
 /// Every reference must outlive the call. The trust inputs are deliberately
 /// typed: [`NetworkRootPin`] is the independently provisioned public-key pin,
 /// [`VerifiedNetworkContext`] has no public constructor, and
 /// [`VerifiedCoreHopKey`] has no public constructor, so a caller cannot
 /// substitute a raw key blob, an arbitrary policy digest, or a self-chosen hop
-/// digest for any of them.
+/// digest for any of them. Because a [`VerifiedCoreHopKey`] exists only after a
+/// real TLS peer SPKI matched the signed hash, this struct cannot be built
+/// before a session exists; for the pre-session, offline-metadata check use
+/// [`OfflineRevokerGrantVerification`] instead, whose result is a different,
+/// lower trust tier.
 #[derive(Debug)]
 pub struct RevokeGrantVerification<'a> {
     /// Exact canonical 135-byte grant TBS, as received.
@@ -526,73 +610,144 @@ pub struct RevokeGrantVerification<'a> {
     pub now_us: u64,
 }
 
-/// Verify one v4 `EdgeAccessRevoker` authority grant.
+/// The independently-bound values of a hop token that both verifiers compare
+/// the grant against.
 ///
-/// The order is deliberate: exact shape, then the independent
-/// network/policy/Core/time bindings, then the Core hop binding, then both root
-/// signatures. Only a root-signed grant can reach the returned scope.
-///
-/// `now_us` is trusted UTC microseconds supplied by the caller. It is not a
-/// local monotonic clock and is not clamped.
-pub fn verify_edge_access_revoker_grant(
-    input: &RevokeGrantVerification<'_>,
-) -> Result<VerifiedEdgeAccessRevokeScope, RevokeGrantError> {
-    let grant = RevokeGrantStatement::decode_tbs(input.grant)?;
-    let root_fingerprint = input
-        .root
-        .fingerprint()
-        .map_err(|_| RevokeGrantError::Backend)?;
+/// This is a private, internal view. It exists so that
+/// [`verify_edge_access_revoker_grant`] and [`verify_offline_current_revoker_grant`]
+/// run exactly the same comparisons in exactly the same order; it is not a
+/// trust input and cannot be constructed outside this module.
+struct HopBinding {
+    net_id: [u8; 16],
+    core_id: u8,
+    core_generation: u64,
+    hop_spki_sha256: [u8; 32],
+    network_policy_digest: [u8; 32],
+    /// The hop statement's own validity window, when the tier requires it to be
+    /// re-checked at the grant's `now_us`. `None` for the session tier, whose
+    /// verifier semantics are unchanged and never had this check.
+    validity: Option<(u64, u64)>,
+}
 
-    if input.root.net_id() != input.policy.net_id() || grant.net_id != input.policy.net_id() {
+impl HopBinding {
+    /// The session tier: a key binding whose hash was matched to a real TLS
+    /// peer SPKI.
+    fn session(hop: &VerifiedCoreHopKey) -> Self {
+        Self {
+            net_id: hop.net_id(),
+            core_id: hop.core_id(),
+            core_generation: hop.identity_generation(),
+            hop_spki_sha256: hop.hop_spki_sha256(),
+            network_policy_digest: hop.network_policy_digest(),
+            validity: None,
+        }
+    }
+
+    /// The offline tier: a root-signed statement whose hash is only a claim.
+    /// Its window is re-checked because the token may have been produced at an
+    /// earlier `now_us` than the grant check.
+    fn root_signed(hop: &RootSignedCoreHop) -> Self {
+        Self {
+            net_id: hop.net_id(),
+            core_id: hop.core_id(),
+            core_generation: hop.identity_generation(),
+            hop_spki_sha256: hop.hop_spki_sha256(),
+            network_policy_digest: hop.network_policy_digest(),
+            validity: Some(hop.validity()),
+        }
+    }
+}
+
+/// The verified fields shared by both trust tiers.
+struct VerifiedGrantFields {
+    net_id: [u8; 16],
+    core_id: u8,
+    core_generation: u64,
+    core_hop_spki_sha256: [u8; 32],
+    authorization_epoch: u64,
+    capabilities: RevokeCapabilities,
+    network_policy_digest: [u8; 32],
+    not_before: u64,
+    expires: u64,
+    root_fingerprint: [u8; 32],
+    grant_digest: [u8; 32],
+}
+
+/// Shared body of both verifiers. The check order is fixed and identical:
+/// exact shape, then the independent network/policy/Core/time bindings, then
+/// the hop-token binding, then both root signatures.
+fn verify_grant_against_hop(
+    raw_grant: &[u8],
+    ed25519_signature: &[u8],
+    mldsa65_signature: &[u8],
+    root: &NetworkRootPin,
+    policy: &VerifiedNetworkContext,
+    expected_core: ExpectedRevokerCore,
+    hop: HopBinding,
+    now_us: u64,
+) -> Result<VerifiedGrantFields, RevokeGrantError> {
+    let grant = RevokeGrantStatement::decode_tbs(raw_grant)?;
+    let root_fingerprint = root.fingerprint().map_err(|_| RevokeGrantError::Backend)?;
+
+    if root.net_id() != policy.net_id() || grant.net_id != policy.net_id() {
         return Err(RevokeGrantError::WrongNetwork);
     }
-    if root_fingerprint != input.policy.root_key_fingerprint() {
+    if root_fingerprint != policy.root_key_fingerprint() {
         return Err(RevokeGrantError::WrongRootFingerprint);
     }
-    if grant.network_policy_digest != input.policy.policy_digest() {
+    if grant.network_policy_digest != policy.policy_digest() {
         return Err(RevokeGrantError::WrongPolicyDigest);
     }
-    if grant.core_id != input.expected_core.core_id() {
+    if grant.core_id != expected_core.core_id() {
         return Err(RevokeGrantError::WrongCore);
     }
-    if grant.core_generation != input.expected_core.core_generation() {
+    if grant.core_generation != expected_core.core_generation() {
         return Err(RevokeGrantError::WrongGeneration);
     }
 
-    // The grant must name the Core that actually presented the verified hop key.
-    if input.core_hop.net_id() != grant.net_id {
+    // The grant must name the same Core, generation, policy and hop hash as the
+    // hop token. For the session tier the hash is an observed peer key; for the
+    // offline tier it is a root-signed claim (see the module documentation).
+    if hop.net_id != grant.net_id {
         return Err(RevokeGrantError::WrongNetwork);
     }
-    if input.core_hop.core_id() != grant.core_id {
+    if hop.core_id != grant.core_id {
         return Err(RevokeGrantError::WrongCore);
     }
-    if input.core_hop.identity_generation() != grant.core_generation {
+    if hop.core_generation != grant.core_generation {
         return Err(RevokeGrantError::WrongGeneration);
     }
-    if input.core_hop.network_policy_digest() != input.policy.policy_digest() {
+    if hop.network_policy_digest != policy.policy_digest() {
         return Err(RevokeGrantError::WrongPolicyDigest);
     }
-    if input.core_hop.hop_spki_sha256() != grant.core_hop_spki_sha256 {
+    if hop.hop_spki_sha256 != grant.core_hop_spki_sha256 {
         return Err(RevokeGrantError::WrongCoreHopKey);
     }
 
-    if input.now_us < grant.not_before || input.now_us >= grant.expires {
+    if now_us < grant.not_before || now_us >= grant.expires {
         return Err(RevokeGrantError::InvalidValidity);
     }
-    let (policy_not_before, policy_expires) = input.policy.validity();
-    if input.now_us < policy_not_before || input.now_us >= policy_expires {
+    let (policy_not_before, policy_expires) = policy.validity();
+    if now_us < policy_not_before || now_us >= policy_expires {
         return Err(RevokeGrantError::StalePolicy);
+    }
+    // Offline tier only: the root-signed hop statement must still be valid at
+    // this `now_us`. The session tier leaves this `None` and never reaches it.
+    if let Some((hop_not_before, hop_expires)) = hop.validity {
+        if now_us < hop_not_before || now_us >= hop_expires {
+            return Err(RevokeGrantError::StaleCoreHopStatement);
+        }
     }
 
     verify_root_signatures(
-        input.root,
+        root,
         SIGNING_DOMAIN,
-        input.grant,
-        input.ed25519_signature,
-        input.mldsa65_signature,
+        raw_grant,
+        ed25519_signature,
+        mldsa65_signature,
     )?;
 
-    Ok(VerifiedEdgeAccessRevokeScope {
+    Ok(VerifiedGrantFields {
         net_id: grant.net_id,
         core_id: grant.core_id,
         core_generation: grant.core_generation,
@@ -603,8 +758,258 @@ pub fn verify_edge_access_revoker_grant(
         not_before: grant.not_before,
         expires: grant.expires,
         root_fingerprint,
-        grant_digest: openssl::sha::sha256(input.grant),
+        grant_digest: openssl::sha::sha256(raw_grant),
     })
+}
+
+/// Verify one v4 `EdgeAccessRevoker` authority grant against a **session** peer.
+///
+/// The order is deliberate: exact shape, then the independent
+/// network/policy/Core/time bindings, then the Core hop binding, then both root
+/// signatures. Only a root-signed grant can reach the returned scope.
+///
+/// `now_us` is trusted UTC microseconds supplied by the caller. It is not a
+/// local monotonic clock and is not clamped.
+pub fn verify_edge_access_revoker_grant(
+    input: &RevokeGrantVerification<'_>,
+) -> Result<VerifiedEdgeAccessRevokeScope, RevokeGrantError> {
+    let fields = verify_grant_against_hop(
+        input.grant,
+        input.ed25519_signature,
+        input.mldsa65_signature,
+        input.root,
+        input.policy,
+        input.expected_core,
+        HopBinding::session(input.core_hop),
+        input.now_us,
+    )?;
+    Ok(VerifiedEdgeAccessRevokeScope::from_fields(fields))
+}
+
+/// An `EdgeAccessRevoker` grant verified against a **root-signed claim**, for
+/// offline current-authority / revocation-metadata modelling only.
+///
+/// Private fields and no public constructor make this token originate only from
+/// [`verify_offline_current_revoker_grant`]. It is a *distinct type* from
+/// [`VerifiedEdgeAccessRevokeScope`] on purpose: no API that needs a session
+/// binding accepts it, and there is no conversion between the two.
+///
+/// # This is not a session peer
+///
+/// No TLS peer key took part. The hop hash inside is the value both root
+/// signatures *claim* this Core is provisioned with, never an observed key:
+///
+/// * do **not** use it for TLS admission, HELLO/identity acceptance, attach,
+///   traffic authorization, or any decision that a peer *is* this Core;
+/// * do **not** use it to accept a `RevocationEvent`, an ACK, or any message
+///   from a peer;
+/// * do **not** derive a pin or a peer SPKI from its hop hash, and do not
+///   treat it as a [`VerifiedCoreHopKey`];
+/// * it does not show that the Core is unrevoked or that the generation or
+///   epoch is current — that is the caller's authority model.
+///
+/// It is suited to a startup `AuthorityView` that must know, before any
+/// Core-Core session exists, which epoch and capabilities each Core in a
+/// manifest is provisioned with and whether its grant is still valid. Once the
+/// Core-Core TLS session is established, run
+/// [`verify_edge_access_revoker_grant`] with the real [`VerifiedCoreHopKey`]
+/// before any session-tier use; this token may select which grant bytes to
+/// verify, never replace that step.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VerifiedOfflineRevokerGrant {
+    net_id: [u8; 16],
+    core_id: u8,
+    core_generation: u64,
+    /// The root-signed *claim* of the hop hash; not an observed peer key.
+    claimed_core_hop_spki_sha256: [u8; 32],
+    authorization_epoch: u64,
+    capabilities: RevokeCapabilities,
+    network_policy_digest: [u8; 32],
+    not_before: u64,
+    expires: u64,
+    root_fingerprint: [u8; 32],
+    grant_digest: [u8; 32],
+}
+
+impl VerifiedOfflineRevokerGrant {
+    /// The verified network id.
+    pub fn net_id(&self) -> [u8; 16] {
+        self.net_id
+    }
+
+    /// The CoreID the grant names, equal to the caller's expected CoreID.
+    pub fn core_id(&self) -> u8 {
+        self.core_id
+    }
+
+    /// The Core generation the grant names, equal to the caller's expected one.
+    pub fn core_generation(&self) -> u64 {
+        self.core_generation
+    }
+
+    /// The hop-SPKI SHA-256 that **both root-signed statements claim**.
+    ///
+    /// This is a signed claim, not an authenticated peer key hash. It must not
+    /// be used as a pin, as a peer SPKI, or for any admission decision.
+    pub fn claimed_core_hop_spki_sha256(&self) -> [u8; 32] {
+        self.claimed_core_hop_spki_sha256
+    }
+
+    /// The authorized revocation epoch the root signed.
+    pub fn authorization_epoch(&self) -> u64 {
+        self.authorization_epoch
+    }
+
+    /// The authorized capabilities the root signed.
+    pub fn capabilities(&self) -> RevokeCapabilities {
+        self.capabilities
+    }
+
+    /// The authorized scope; version 1 has only `ALL_EDGES`.
+    pub fn scope(&self) -> RevokeScope {
+        RevokeScope::AllEdges
+    }
+
+    /// The bound network-policy digest.
+    pub fn network_policy_digest(&self) -> [u8; 32] {
+        self.network_policy_digest
+    }
+
+    /// The grant validity window `[not_before, expires)`.
+    pub fn validity(&self) -> (u64, u64) {
+        (self.not_before, self.expires)
+    }
+
+    /// SHA-256 of the exact root-signed grant TBS, for key-binding statements.
+    pub fn grant_digest(&self) -> [u8; 32] {
+        self.grant_digest
+    }
+
+    /// The independently provisioned root pin fingerprint that signed it.
+    pub fn root_fingerprint(&self) -> [u8; 32] {
+        self.root_fingerprint
+    }
+
+    /// Whether this grant names the same Core, generation, network and claimed
+    /// hop hash as the root-signed hop statement it was verified against, or
+    /// another one checked later with the same `now`.
+    ///
+    /// This accepts only a [`RootSignedCoreHop`]. It is a pure comparison: it
+    /// makes no new trust decision, reads no clock, and still proves nothing
+    /// about any connection.
+    pub fn binds_root_signed_hop(&self, hop: &RootSignedCoreHop) -> bool {
+        hop.net_id() == self.net_id
+            && hop.core_id() == self.core_id
+            && hop.identity_generation() == self.core_generation
+            && hop.hop_spki_sha256() == self.claimed_core_hop_spki_sha256
+            && hop.network_policy_digest() == self.network_policy_digest
+    }
+
+    fn from_fields(fields: VerifiedGrantFields) -> Self {
+        Self {
+            net_id: fields.net_id,
+            core_id: fields.core_id,
+            core_generation: fields.core_generation,
+            claimed_core_hop_spki_sha256: fields.core_hop_spki_sha256,
+            authorization_epoch: fields.authorization_epoch,
+            capabilities: fields.capabilities,
+            network_policy_digest: fields.network_policy_digest,
+            not_before: fields.not_before,
+            expires: fields.expires,
+            root_fingerprint: fields.root_fingerprint,
+            grant_digest: fields.grant_digest,
+        }
+    }
+}
+
+/// Inputs to one **offline** `EdgeAccessRevoker` grant verification.
+///
+/// This is the TLS-free counterpart of [`RevokeGrantVerification`]: the same
+/// grant bytes, signatures, pin, policy, expected Core and trusted time, with
+/// [`RootSignedCoreHop`] in place of [`VerifiedCoreHopKey`]. There is
+/// deliberately no field for a peer SPKI or a session hop key, so a caller
+/// cannot present this verifier's result as session-authenticated, and a
+/// [`VerifiedCoreHopKey`] cannot be passed where the offline tier is meant.
+///
+/// Use it only to model offline current authority / revocation metadata. It is
+/// not an admission or HELLO identity check; see
+/// [`VerifiedOfflineRevokerGrant`].
+#[derive(Debug)]
+pub struct OfflineRevokerGrantVerification<'a> {
+    /// Exact canonical 135-byte grant TBS, as received.
+    pub grant: &'a [u8],
+    /// Ed25519 signature over `SIGNING_DOMAIN || grant`.
+    pub ed25519_signature: &'a [u8],
+    /// ML-DSA-65 signature over `SIGNING_DOMAIN || grant`.
+    pub mldsa65_signature: &'a [u8],
+    /// Independently provisioned NetworkRoot public-key pin.
+    pub root: &'a NetworkRootPin,
+    /// Network policy verified against the same pin and a trusted `now`.
+    pub policy: &'a VerifiedNetworkContext,
+    /// Independently expected Core target.
+    pub expected_core: ExpectedRevokerCore,
+    /// Root-signed Core hop statement for the expected Core. Its hop hash is a
+    /// signed claim, not an observed peer key.
+    pub signed_hop: &'a RootSignedCoreHop,
+    /// Trusted UTC microseconds.
+    pub now_us: u64,
+}
+
+/// Verify one v4 `EdgeAccessRevoker` authority grant for **offline metadata**
+/// against a root-signed hop claim.
+///
+/// This is the startup-time counterpart of [`verify_edge_access_revoker_grant`]
+/// and exists to break the boot cycle: an `AuthorityView` must check the
+/// current revoker/grant of every Core in a manifest *before* any Core-Core
+/// TLS session exists, so no [`VerifiedCoreHopKey`] is available yet. It runs
+/// exactly the same checks in the same order and returns the same
+/// [`RevokeGrantError`] for the same bytes:
+///
+/// 1. exact canonical grant shape;
+/// 2. pin, policy and grant name one network, and the policy was verified
+///    against this pin;
+/// 3. the grant binds the verified policy digest;
+/// 4. the grant names the expected CoreID and generation;
+/// 5. the hop token names the same network, Core, generation and policy as the
+///    grant, and `grant.core_hop_spki_sha256 == signed_hop.hop_spki_sha256()`;
+/// 6. the grant and the policy are valid at the trusted `now_us`;
+/// 7. both NetworkRoot signatures verify over `SIGNING_DOMAIN || grant`.
+///
+/// Step 5 only proves the two root-signed statements *agree* on the claimed
+/// hop hash. The result carries **no TLS authentication** and is not a session
+/// peer; see [`VerifiedOfflineRevokerGrant`] for what it may and may not be
+/// used for. Before any session-tier use, re-verify the grant with
+/// [`verify_edge_access_revoker_grant`] and the real [`VerifiedCoreHopKey`].
+///
+/// `now_us` is trusted UTC microseconds supplied by the caller. It is not a
+/// local monotonic clock and is not clamped.
+pub fn verify_offline_current_revoker_grant(
+    input: &OfflineRevokerGrantVerification<'_>,
+) -> Result<VerifiedOfflineRevokerGrant, RevokeGrantError> {
+    // The hop token is opaque and has no public constructor, so its network,
+    // Core, generation and policy digest were already checked against its own
+    // pin and policy when it was produced. They are compared again here so the
+    // grant, *this* policy and the hop token all agree even if the caller
+    // verified the hop against a different policy or pin.
+    let fields = verify_grant_against_hop(
+        input.grant,
+        input.ed25519_signature,
+        input.mldsa65_signature,
+        input.root,
+        input.policy,
+        input.expected_core,
+        HopBinding::root_signed(input.signed_hop),
+        input.now_us,
+    )?;
+
+    // Both root-signed statements must come from the same pinned root. The hop
+    // token's fingerprint was fixed when it was produced; if that was a
+    // different root, the two statements are not about the same trust domain.
+    if input.signed_hop.root_fingerprint() != fields.root_fingerprint {
+        return Err(RevokeGrantError::WrongRootFingerprint);
+    }
+
+    Ok(VerifiedOfflineRevokerGrant::from_fields(fields))
 }
 
 impl From<RootSignatureError> for RevokeGrantError {
@@ -671,6 +1076,9 @@ pub enum RevokeGrantError {
     WrongCoreHopKey,
     /// The verified policy is not valid at the caller's trusted time.
     StalePolicy,
+    /// Offline tier only: the root-signed hop statement is not valid at the
+    /// caller's trusted time (it may have been verified at an earlier `now`).
+    StaleCoreHopStatement,
     /// The pinned root key is malformed or not the required algorithm.
     InvalidRootKey,
     /// One or both mandatory signatures are absent.

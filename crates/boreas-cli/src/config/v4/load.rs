@@ -63,3 +63,35 @@ pub(super) fn validate(
     }
     Ok(config)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{validate, LoadError};
+    use crate::config::v4::{merge, model, source};
+
+    /// Minimal direct Edge body: no `[node]` ⇒ `Role::Edge` (contract §2.1).
+    const EDGE_BODY: &str = "version = 4\nendpoint = \"direct://203.0.113.10:7443\"\n[credential]\nprivate = \"private-fixture\"\n[trust]\nnetwork = \"00112233445566778899aabbccddeeff\"\nroot-pin = \"trust-fixture\"\npolicy = \"policy-fixture\"\n";
+
+    #[test]
+    fn edge_written_as_directory_shards_is_refused_once_and_not_overwritten() {
+        // Single file is the only legal Edge artifact (contract §1.3, §6.1).
+        let single = validate(
+            source::Shape::SingleFile,
+            &[merge::Part::new(0, "<single>", EDGE_BODY)],
+        );
+        assert!(matches!(
+            single,
+            Ok(config) if config.role == model::Role::Edge
+        ));
+
+        // The same logical document split into one directory shard is
+        // refused by the role guard, not merged or applied. The guard runs
+        // after merge+schema on the Directory shape only; a Core config in
+        // the same shape remains legal (covered by `mod.rs` tests).
+        let split = validate(
+            source::Shape::Directory,
+            &[merge::Part::new(0, "edge.toml", EDGE_BODY)],
+        );
+        assert!(matches!(split, Err(LoadError::EdgeDirectory)));
+    }
+}

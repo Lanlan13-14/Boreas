@@ -1381,7 +1381,17 @@ pub(crate) fn runtime_attached_pair() -> RuntimeAttachFixture {
     bilateral_attached_pair(false)
 }
 
-fn bilateral_attached_pair(use_wss: bool) -> RuntimeAttachFixture {
+/// One real ATTACH exchange driven to `Attached` on both peers but stopped
+/// immediately before either owner hands its transport to BUSINESS.
+pub(crate) struct AttachedOwners {
+    material: real_tls::Material,
+    initial: VerifiedInitialAccess,
+    attached: Box<EdgeAttached>,
+    edge: EdgeAttachSession,
+    core: CoreAttachSession,
+}
+
+fn drive_attached_owners(use_wss: bool) -> AttachedOwners {
     let material = real_tls::material();
     let (edge, core) = if use_wss {
         real_tls::wss_pair(&material.edge_client(), &material.core_acceptor())
@@ -1477,6 +1487,13 @@ fn bilateral_attached_pair(use_wss: bool) -> RuntimeAttachFixture {
     assert_eq!(core.credit.ledger.inbound_released(Lane::Attach), ATTACH_REQUEST_LEN as u64);
     // An unsent, real cumulative watermark moves with the original ledger.
     core.credit.release = Some(ATTACH_REQUEST_LEN as u64);
+    AttachedOwners { material, initial, attached, edge, core }
+}
+
+fn bilateral_attached_pair(use_wss: bool) -> RuntimeAttachFixture {
+    let AttachedOwners { material, initial, attached, mut edge, mut core } =
+        drive_attached_owners(use_wss);
+    let now = MonoTime::from_millis(1);
     let b = match Box::new(core).into_business_session(real_tls::NOW_US, now, 1, 2) {
         Ok(value) => value, Err((error, _)) => panic!("Core handoff failed: {error:?}"),
     };
@@ -1516,11 +1533,234 @@ fn real_bilateral_handoff(use_wss: bool) {
     assert!(matches!(a.poll_authorized(MonoTime::from_millis(0), real_tls::NOW_US), Err(BridgeError::Authorization)));
 }
 
+/// Mint a seal from this Edge owner exactly as its handoff would, but with a
+/// caller-supplied address proof. Used to prove the seal refuses an installed
+/// proof whose actual IPv4 disagrees with the verified permit/assignment.
+fn edge_seal_with_address(
+    owners: &AttachedOwners,
+    proof: AddressProof,
+) -> Result<AttachmentEvidenceSeal, AttachError> {
+    seal_attachment_evidence(
+        owners.edge.exchange_peer,
+        owners.edge.exchange_binding,
+        VerifiedHopEvidence::Core(owners.edge.verified_core_hop.clone()),
+        &owners.attached.grant,
+        &owners.attached.permit,
+        &owners.attached.assignment,
+        proof,
+        owners.edge.dispatch.policy().guard(),
+        &owners.edge.client.initial_access,
+        &owners.edge.client.core,
+        owners.edge.policy_validity,
+        real_tls::NOW_US,
+    )
+}
+
+/// Mint from the Edge owner with an explicit guard, so a non-Device class can
+/// be held to the same sealing rules.
+fn edge_seal_with_guard(
+    owners: &AttachedOwners,
+    guard: &AdmissionGuard,
+    proof: AddressProof,
+) -> Result<AttachmentEvidenceSeal, AttachError> {
+    seal_attachment_evidence(
+        owners.edge.exchange_peer,
+        owners.edge.exchange_binding,
+        VerifiedHopEvidence::Core(owners.edge.verified_core_hop.clone()),
+        &owners.attached.grant,
+        &owners.attached.permit,
+        &owners.attached.assignment,
+        proof,
+        guard,
+        &owners.edge.client.initial_access,
+        &owners.edge.client.core,
+        owners.edge.policy_validity,
+        real_tls::NOW_US,
+    )
+}
+
+/// The same, from the Core owner of the same session, so the Core-side seal is
+/// held to the identical actual-IPv4 comparison.
+fn core_seal_with_address(
+    owners: &AttachedOwners,
+    proof: AddressProof,
+) -> Result<AttachmentEvidenceSeal, AttachError> {
+    let edge_hop = owners.core.verified_edge_hop.clone().expect("verified Edge hop");
+    seal_attachment_evidence(
+        owners.core.exchange_peer,
+        owners.core.exchange_binding,
+        VerifiedHopEvidence::Edge(edge_hop),
+        &owners.attached.grant,
+        &owners.attached.permit,
+        &owners.core.server.assignment,
+        proof,
+        owners.core.dispatch.policy().guard(),
+        &owners.core.server.initial_access,
+        &owners.core.server.core,
+        owners.core.policy_validity,
+        real_tls::NOW_US,
+    )
+}
+
+/// Both peers install and seal the same actual IPv4, and that IPv4 is the one
+/// in the verified permit and static assignment rather than a placeholder,
+/// a reference-derived value or the second Edge's address.
+fn real_actual_ipv4_is_equal_on_both_peers(use_wss: bool) {
+    let owners = drive_attached_owners(use_wss);
+    let now = MonoTime::from_millis(1);
+    let installed = owners.attached.address;
+    let assignment_octets = owners.material.verified_static_assignment().address().octets();
+    assert_eq!(installed.address, owners.attached.permit.address());
+    assert_eq!(installed.address, assignment_octets);
+    assert_ne!(installed.address, [0, 0, 0, 0]);
+    assert_ne!(installed.address, [255, 255, 255, 255]);
+    // The fixture issues a second, distinct Edge address; the proof must not
+    // be that one, so equality below is not just a shared constant.
+    let (_, second_assignment) = owners.material.second_edge_evidence();
+    assert_ne!(installed.address, second_assignment.address().octets());
+
+    // Both guards report a current static proof for this session.
+    assert!(matches!(owners.edge.guard().address_state(now), State::Current(_)));
+    assert!(matches!(owners.core.guard().address_state(now), State::Current(_)));
+
+    // A seal minted from this exact proof carries the same IPv4 on both sides.
+    let edge_seal = edge_seal_with_address(&owners, installed).expect("edge seal");
+    let core_seal = core_seal_with_address(&owners, installed).expect("core seal");
+    assert_eq!(edge_seal.address().address, installed.address);
+    assert_eq!(core_seal.address().address, installed.address);
+    assert_eq!(edge_seal.address().address, core_seal.address().address);
+    assert_eq!(edge_seal.address(), core_seal.address());
+    assert_eq!(edge_seal.grant().session_id(), core_seal.grant().session_id());
+    assert!(edge_seal.poll_authorized(real_tls::NOW_US));
+    assert!(core_seal.poll_authorized(real_tls::NOW_US));
+
+    // The real handoffs must seal that same IPv4 rather than a fresh value.
+    let now = MonoTime::from_millis(1);
+    let mut edge = owners.edge;
+    let mut core = owners.core;
+    let business = match core.into_business_session(real_tls::NOW_US, now, 1, 2) {
+        Ok(value) => value,
+        Err((error, _)) => panic!("Core handoff failed: {error:?}"),
+    };
+    let core_seal = business.attachment_evidence().expect("core seal").clone();
+    let business = match edge.into_business_session(real_tls::NOW_US, now, 1, 2) {
+        Ok(value) => value,
+        Err((error, _)) => panic!("Edge handoff failed: {error:?}"),
+    };
+    let edge_seal = business.attachment_evidence().expect("edge seal").clone();
+    assert_eq!(edge_seal.address().address, installed.address);
+    assert_eq!(core_seal.address().address, installed.address);
+    assert_eq!(edge_seal.address(), core_seal.address());
+}
+
+/// Evidence that names a different IPv4 than the verified permit cannot reach
+/// the handoff: the seal refuses it, and a guard holding it would not be the
+/// proof this session actually installed.
+fn real_wrong_actual_ipv4_cannot_reach_handoff(use_wss: bool) {
+    let owners = drive_attached_owners(use_wss);
+    let now = MonoTime::from_millis(1);
+    let installed = owners.attached.address;
+    let permit_octets = owners.attached.permit.address();
+    assert_eq!(installed.address, permit_octets);
+
+    // Every modification of just the IPv4 bytes must fail closed, on both the
+    // Edge and the Core minting path.
+    let mut candidates = Vec::new();
+    let mut flip = |bytes: [u8; 4], candidates: &mut Vec<[u8; 4]>| {
+        if bytes != installed.address && bytes != [0, 0, 0, 0] {
+            candidates.push(bytes);
+        }
+    };
+    for octet in 0..4 {
+        let mut wrong = installed.address;
+        wrong[octet] ^= 0xff;
+        flip(wrong, &mut candidates);
+        let mut wrong = installed.address;
+        wrong[octet] = wrong[octet].wrapping_add(1);
+        flip(wrong, &mut candidates);
+    }
+    flip([0, 0, 0, 0], &mut candidates);
+    flip([255, 255, 255, 255], &mut candidates);
+    // A neighbouring address of the same assignment prefix must be refused too.
+    let mut neighbour = installed.address;
+    neighbour[3] = neighbour[3].wrapping_add(1);
+    flip(neighbour, &mut candidates);
+    let neighbour = neighbour;
+    // The second Edge's genuine, separately signed address is still wrong here.
+    let (_, second_assignment) = owners.material.second_edge_evidence();
+    flip(second_assignment.address().octets(), &mut candidates);
+    assert!(!candidates.is_empty());
+
+    for wrong in candidates {
+        let mut proof = installed;
+        proof.address = wrong;
+        assert_ne!(proof.address, permit_octets);
+        assert_eq!(edge_seal_with_address(&owners, proof), Err(AttachError::AccessMismatch));
+        assert_eq!(core_seal_with_address(&owners, proof), Err(AttachError::AccessMismatch));
+        // The rest of the proof is untouched, so the refusal is caused only by
+        // the actual IPv4 and not by an epoch, reference or deadline change.
+        assert_eq!(proof.epoch, installed.epoch);
+        assert_eq!(proof.address_ref, installed.address_ref);
+        assert_eq!(proof.valid_until, installed.valid_until);
+    }
+
+    // The unmodified proof still mints on both peers, so the check above
+    // rejects tampering rather than every proof.
+    assert!(edge_seal_with_address(&owners, installed).is_ok());
+    assert!(core_seal_with_address(&owners, installed).is_ok());
+
+    // A guard that never installed this session's proof has no current address
+    // at all, so a wrong proof cannot be substituted by installing it on a
+    // fresh guard: admission requires the attachment it binds first.
+    let mut fresh_guard = AdmissionGuard::new(VerifiedChannel::from_verified_access(
+        Class::Device {
+            node_id: NonZeroU16::new(owners.initial.device_id()).unwrap(),
+            generation: NonZeroU64::new(owners.initial.identity_generation()).unwrap(),
+        },
+        AuthEpoch::from_raw(owners.initial.auth_epoch()).unwrap(),
+        CapabilitySet::from_bits(u32::from(owners.initial.capabilities().bits())).unwrap(),
+        MonoTime::from_millis((owners.initial.expires() - real_tls::NOW_US) / 1_000),
+    ).unwrap());
+    let mut wrong = installed;
+    wrong.address = neighbour;
+    assert_eq!(
+        fresh_guard.install_address(wrong, now),
+        Err(AdmissionError::AttachmentRequired),
+        "an address proof cannot be installed without the attachment it binds",
+    );
+    assert!(matches!(fresh_guard.address_state(now), State::None));
+    assert!(matches!(owners.edge.guard().address_state(now), State::Current(_)));
+    assert!(matches!(owners.core.guard().address_state(now), State::Current(_)));
+    assert!(now < installed.valid_until);
+
+    // Finally, the real handoffs of this session carry the permit IPv4, not
+    // the rejected candidates, and never derive an address from the ref.
+    let mut edge = owners.edge;
+    let mut core = owners.core;
+    let business = match core.into_business_session(real_tls::NOW_US, now, 1, 2) {
+        Ok(value) => value,
+        Err((error, _)) => panic!("Core handoff failed: {error:?}"),
+    };
+    let core_seal = business.attachment_evidence().expect("core seal").clone();
+    let business = match edge.into_business_session(real_tls::NOW_US, now, 1, 2) {
+        Ok(value) => value,
+        Err((error, _)) => panic!("Edge handoff failed: {error:?}"),
+    };
+    let edge_seal = business.attachment_evidence().expect("edge seal").clone();
+    assert_eq!(edge_seal.address().address, permit_octets);
+    assert_eq!(core_seal.address().address, permit_octets);
+    // The reference stays opaque: its leading bytes are not the IPv4 and no
+    // seal may reconstruct the address from it.
+    assert_ne!(installed.address_ref.as_bytes()[..4], permit_octets[..]);
+}
+
 fn assert_seal(seal: &AttachmentEvidenceSeal, attached: &EdgeAttached) {
     assert_eq!(seal.grant(), &attached.grant);
     assert_eq!(seal.permit(), &attached.permit);
     assert_eq!(seal.assignment(), &attached.assignment);
     assert_eq!(seal.address(), attached.address);
+    assert_eq!(seal.address().address, seal.permit().address());
+    assert_eq!(seal.address().address, seal.assignment().address().octets());
     // Debug must name the redaction and must not inline the exporter bytes.
     let rendered = format!("{seal:?}");
     assert!(rendered.contains("channel_binding: \"<redacted>\""));
@@ -1647,6 +1887,64 @@ fn real_wss_seal_rejects_elapsed_utc_and_binds_device_address() {
 }
 
 #[test]
+fn real_direct_seal_carries_the_permit_ipv4_on_both_peers() {
+    real_actual_ipv4_is_equal_on_both_peers(false);
+}
+#[test]
+fn real_wss_seal_carries_the_permit_ipv4_on_both_peers() {
+    real_actual_ipv4_is_equal_on_both_peers(true);
+}
+
+#[test]
+fn real_direct_wrong_proof_ipv4_cannot_reach_handoff() {
+    real_wrong_actual_ipv4_cannot_reach_handoff(false);
+}
+#[test]
+fn real_wss_wrong_proof_ipv4_cannot_reach_handoff() {
+    real_wrong_actual_ipv4_cannot_reach_handoff(true);
+}
+
+/// A shared group is a different subject from a static device assignment, so
+/// the seal stays fail-closed for it instead of reusing this device evidence.
+#[test]
+fn real_group_class_guard_cannot_seal_a_device_attachment() {
+    let owners = drive_attached_owners(false);
+    let now = MonoTime::from_millis(1);
+    let installed = owners.attached.address;
+    let mut group = AdmissionGuard::new(VerifiedChannel::from_verified_access(
+        Class::Group {
+            group_id: NonZeroU64::new(1).unwrap(),
+            generation: NonZeroU64::new(1).unwrap(),
+        },
+        installed.auth_epoch,
+        CapabilitySet::from_bits(u32::from(owners.initial.capabilities().bits())).unwrap(),
+        MonoTime::from_millis((owners.initial.expires() - real_tls::NOW_US) / 1_000),
+    ).unwrap());
+    assert!(matches!(group.class(), Class::Group { .. }));
+    // Admission itself accepts an edge group, so the refusal below is the
+    // seal's subject check and not an install-time shortcut.
+    group
+        .install_attachment(
+            AttachmentReceipt {
+                auth_epoch: installed.auth_epoch,
+                attach_epoch: installed.attach_epoch,
+                valid_until: installed.valid_until,
+            },
+            now,
+        )
+        .unwrap();
+    group.install_address(installed, now).unwrap();
+    assert!(matches!(group.address_state(now), State::Current(_)));
+    assert_eq!(
+        edge_seal_with_guard(&owners, &group, installed),
+        Err(AttachError::PeerMismatch),
+    );
+    // The same proof under this session's real Device guard still seals.
+    assert!(edge_seal_with_guard(&owners, owners.edge.guard(), installed).is_ok());
+    assert!(matches!(owners.edge.guard().class(), Class::Device { .. }));
+}
+
+#[test]
 fn real_direct_cross_session_evidence_cannot_be_synthesized() { real_cross_session_evidence(false); }
 #[test]
 fn real_wss_cross_session_evidence_cannot_be_synthesized() { real_cross_session_evidence(true); }
@@ -1701,4 +1999,110 @@ fn attach_transport_loss_is_not_protocol_or_authorization_failure() {
     assert_eq!(classify_attach_io(SessionIoError::Transport(InnerProgressError::Transport(ErrorKind::ConnectionReset))), AttachError::TransportLost);
     assert_eq!(classify_attach_io(SessionIoError::Transport(InnerProgressError::RecordLayer)), AttachError::Protocol);
     assert_eq!(classify_attach_io(SessionIoError::Transport(InnerProgressError::Transport(ErrorKind::PermissionDenied))), AttachError::Io);
+}
+
+/// The address evidence branch is static-only: a dynamic proof and a proof
+/// naming any other IPv4, reference or epoch cannot be sealed through the
+/// static constructor, and the ATTACH inputs carry no dynamic evidence at all.
+#[test]
+fn static_address_evidence_rejects_dynamic_and_mismatched_proofs() {
+    let owners = drive_attached_owners(false);
+    let installed = owners.attached.address;
+    let permit = &owners.attached.permit;
+    let assignment = &owners.attached.assignment;
+
+    // The genuine static proof seals as the Static branch, carrying the
+    // permit ticket and the exact permit IPv4.
+    let evidence = AddressEvidence::from_static_proof(installed, permit, assignment)
+        .expect("genuine static proof seals");
+    assert!(evidence.is_static());
+    assert_eq!(evidence.proof(), installed);
+    assert_eq!(evidence.address(), permit.address());
+    assert_eq!(evidence.permit_ticket(), Some((permit.permit_id(), permit.permit_seq())));
+    assert!(!attach_input_is_dynamic());
+
+    // Flipping only the mode tag must fail: a static permit may not be
+    // relabelled as a dynamic lease.
+    let mut dynamic = installed;
+    dynamic.mode = AddressMode::Dynamic;
+    assert_eq!(
+        AddressEvidence::from_static_proof(dynamic, permit, assignment),
+        Err(AttachError::AccessMismatch),
+    );
+
+    // A neighbouring IPv4 under the same reference/epoch is refused.
+    let mut wrong_ip = installed;
+    wrong_ip.address[3] = wrong_ip.address[3].wrapping_add(1);
+    assert_eq!(
+        AddressEvidence::from_static_proof(wrong_ip, permit, assignment),
+        Err(AttachError::AccessMismatch),
+    );
+
+    // A reference that does not name this assignment is refused, even when
+    // the IPv4 is the permit's.
+    let mut wrong_ref = installed;
+    wrong_ref.address_ref = AddressRef::from_bytes([0x77; 16]).unwrap();
+    assert_eq!(
+        AddressEvidence::from_static_proof(wrong_ref, permit, assignment),
+        Err(AttachError::AccessMismatch),
+    );
+
+    // An address epoch that is not the permit sequence is refused.
+    let mut wrong_epoch = installed;
+    wrong_epoch.epoch = AddressEpoch::from_raw(permit.permit_seq() + 1).unwrap();
+    assert_eq!(
+        AddressEvidence::from_static_proof(wrong_epoch, permit, assignment),
+        Err(AttachError::AccessMismatch),
+    );
+
+    // Dynamic requests get an explicit refusal, never a static attachment.
+    let refused = DynamicAddressNotAvailable;
+    assert_eq!(
+        refused.to_string(),
+        "dynamic address evidence is not available on the ATTACH path"
+    );
+    assert_eq!(
+        AttachError::DynamicAddressNotAvailable.message(),
+        "dynamic address evidence is not available on the static attach path"
+    );
+}
+
+/// The seal records the Static branch and stays bound to the installed
+/// address bytes, epoch and session even after the guard's proof goes stale.
+#[test]
+fn seal_records_static_branch_and_follows_guard_address_state() {
+    let owners = drive_attached_owners(false);
+    let installed = owners.attached.address;
+    let seal = edge_seal_with_address(&owners, installed).expect("edge seal");
+    let evidence = seal.address_evidence();
+    assert!(evidence.is_static());
+    assert_eq!(evidence.proof(), seal.address());
+    assert_eq!(evidence.address(), seal.address().address);
+    assert_eq!(
+        evidence.permit_ticket(),
+        Some((seal.permit().permit_id(), seal.permit().permit_seq())),
+    );
+    assert_eq!(seal.address().epoch, AddressEpoch::from_raw(seal.permit().permit_seq()).unwrap());
+    assert_eq!(seal.address().address_ref.as_bytes(), seal.permit().assignment_id());
+    assert_eq!(seal.address().address, seal.permit().address());
+    assert_eq!(seal.address().address, seal.assignment().address().octets());
+    assert_eq!(seal.grant().session_id(), owners.attached.grant.session_id());
+
+    // The guard's current view must name the same IPv4/epoch/reference as the
+    // seal; once the monotonic deadline passes, neither the guard nor the
+    // seal's own validity may be presented as current.
+    let now = MonoTime::from_millis(1);
+    match owners.edge.guard().address_state(now) {
+        State::Current(view) => {
+            assert_eq!(view.mode, AddressMode::Static);
+            assert_eq!(view.address, seal.address().address);
+            assert_eq!(view.epoch, seal.address().epoch);
+            assert_eq!(view.address_ref, seal.address().address_ref);
+            assert_eq!(view.expires_at, seal.address().valid_until);
+        }
+        other => panic!("seal address must be current in the guard: {other:?}"),
+    }
+    let stale = installed.valid_until;
+    assert!(matches!(owners.edge.guard().address_state(stale), State::Stale));
+    assert!(stale >= seal.address().valid_until);
 }

@@ -2,11 +2,11 @@
 //! and allocate event sequence numbers externally. No ledger or ACK changes.
 use super::{load::load, material::Material, source::read_binary};
 use boreas_pki::{
-    NetworkRootPin, VerifiedNetworkContext,
-    v4_revocation_event::{KEY_BINDING_LEN, KeyBinding, sign_current, verify_key_binding},
+    v4_revocation_event::{sign_current, verify_key_binding, KeyBinding, KEY_BINDING_LEN},
     v4_revoke_grant::VerifiedEdgeAccessRevokeScope,
+    NetworkRootPin, VerifiedNetworkContext,
 };
-use boreas_proto::v4_revocation::{Body, ED_SIGNATURE_LEN, MAX_TBS, PQ_SIGNATURE_LEN, Statement};
+use boreas_proto::v4_revocation::{Body, Statement, ED_SIGNATURE_LEN, MAX_TBS, PQ_SIGNATURE_LEN};
 use openssl::pkey::PKey;
 use std::{
     fmt::Write,
@@ -140,25 +140,22 @@ pub(super) fn run(paths: &[String]) -> (u8, String, String) {
 mod tests {
     use super::{issue_with, run};
     use boreas_pki::{
-        NetworkRootPin, VerifiedNetworkContext,
         v4_core_trust::{
-            CoreHopAuthority, CoreHopStatement, CoreHopVerification, ExpectedCoreHop,
-            SIGNING_DOMAIN as CORE_HOP_SIGNING_DOMAIN, verify_core_hop_key_binding,
+            verify_core_hop_key_binding, CoreHopAuthority, CoreHopStatement, CoreHopVerification,
+            ExpectedCoreHop, SIGNING_DOMAIN as CORE_HOP_SIGNING_DOMAIN,
         },
-        v4_revocation_event::{
-            KEY_BINDING_DOMAIN, KeyBinding, verify_current, verify_key_binding,
-        },
+        v4_revocation_event::{verify_current, verify_key_binding, KeyBinding, KEY_BINDING_DOMAIN},
         v4_revoke_grant::{
-            ExpectedRevokerCore, GrantAuthority, RevokeCapabilities, RevokeGrantStatement,
-            RevokeGrantVerification, RevokeScope, SIGNING_DOMAIN as GRANT_SIGNING_DOMAIN,
-            VerifiedEdgeAccessRevokeScope, verify_edge_access_revoker_grant,
+            verify_edge_access_revoker_grant, ExpectedRevokerCore, GrantAuthority,
+            RevokeCapabilities, RevokeGrantStatement, RevokeGrantVerification, RevokeScope,
+            VerifiedEdgeAccessRevokeScope, SIGNING_DOMAIN as GRANT_SIGNING_DOMAIN,
         },
-        verify_network_policy,
+        verify_network_policy, NetworkRootPin, VerifiedNetworkContext,
     };
     use boreas_proto::{
         network_policy::NetworkPolicyCandidate,
-        v4_revocation::{self, *},
         objects::MldsaParameterSet,
+        v4_revocation::{self, *},
     };
     use openssl::{
         pkey::{KeyType, PKey, Private},
@@ -433,10 +430,9 @@ mod tests {
         )
         .expect("real issue_with succeeds");
         assert!(!hex.is_empty());
-        assert!(
-            hex.bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-        );
+        assert!(hex
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
         let envelope_bytes = decode_hex(&hex);
         let parsed = v4_revocation::Envelope::decode(&envelope_bytes)
             .expect("decode emitted canonical envelope");
@@ -470,18 +466,16 @@ mod tests {
         let f = make_fixture();
         let mut bad_sig = f.root_ed_sig.clone();
         bad_sig[0] ^= 1;
-        assert!(
-            issue(
-                &f,
-                &f.raw_event,
-                &f.binding,
-                &bad_sig,
-                &f.root_pq_sig,
-                &f.ed_der,
-                &f.pq_der
-            )
-            .is_none()
-        );
+        assert!(issue(
+            &f,
+            &f.raw_event,
+            &f.binding,
+            &bad_sig,
+            &f.root_pq_sig,
+            &f.ed_der,
+            &f.pq_der
+        )
+        .is_none());
     }
 
     #[test]
@@ -491,34 +485,30 @@ mod tests {
             .unwrap()
             .private_key_to_der()
             .unwrap();
-        assert!(
-            issue(
-                &f,
-                &f.raw_event,
-                &f.binding,
-                &f.root_ed_sig,
-                &f.root_pq_sig,
-                &wrong_ed,
-                &f.pq_der
-            )
-            .is_none()
-        );
+        assert!(issue(
+            &f,
+            &f.raw_event,
+            &f.binding,
+            &f.root_ed_sig,
+            &f.root_pq_sig,
+            &wrong_ed,
+            &f.pq_der
+        )
+        .is_none());
         let wrong_pq = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[12; 32])
             .unwrap()
             .private_key_to_der()
             .unwrap();
-        assert!(
-            issue(
-                &f,
-                &f.raw_event,
-                &f.binding,
-                &f.root_ed_sig,
-                &f.root_pq_sig,
-                &f.ed_der,
-                &wrong_pq
-            )
-            .is_none()
-        );
+        assert!(issue(
+            &f,
+            &f.raw_event,
+            &f.binding,
+            &f.root_ed_sig,
+            &f.root_pq_sig,
+            &f.ed_der,
+            &wrong_pq
+        )
+        .is_none());
     }
 
     #[test]
@@ -527,76 +517,66 @@ mod tests {
         let mut wrong_epoch = event([0x42; 16], NOW, END);
         wrong_epoch.issuer_authorization_epoch = EPOCH + 1;
         let wrong_epoch = wrong_epoch.encode().unwrap();
-        assert!(
-            issue(
-                &f,
-                &wrong_epoch,
-                &f.binding,
-                &f.root_ed_sig,
-                &f.root_pq_sig,
-                &f.ed_der,
-                &f.pq_der,
-            )
-            .is_none()
-        );
+        assert!(issue(
+            &f,
+            &wrong_epoch,
+            &f.binding,
+            &f.root_ed_sig,
+            &f.root_pq_sig,
+            &f.ed_der,
+            &f.pq_der,
+        )
+        .is_none());
         let expired = event([0x42; 16], NOW - 10, NOW).encode().unwrap();
-        assert!(
-            issue(
-                &f,
-                &expired,
-                &f.binding,
-                &f.root_ed_sig,
-                &f.root_pq_sig,
-                &f.ed_der,
-                &f.pq_der,
-            )
-            .is_none()
-        );
+        assert!(issue(
+            &f,
+            &expired,
+            &f.binding,
+            &f.root_ed_sig,
+            &f.root_pq_sig,
+            &f.ed_der,
+            &f.pq_der,
+        )
+        .is_none());
     }
 
     #[test]
     fn issue_with_rejects_binding_window_and_key_binding_tampering() {
         let f = make_fixture();
         let too_early = event([0x42; 16], NOW - 1, END).encode().unwrap();
-        assert!(
-            issue(
-                &f,
-                &too_early,
-                &f.binding,
-                &f.root_ed_sig,
-                &f.root_pq_sig,
-                &f.ed_der,
-                &f.pq_der,
-            )
-            .is_none()
-        );
+        assert!(issue(
+            &f,
+            &too_early,
+            &f.binding,
+            &f.root_ed_sig,
+            &f.root_pq_sig,
+            &f.ed_der,
+            &f.pq_der,
+        )
+        .is_none());
         let too_late = event([0x42; 16], NOW, END + 1).encode().unwrap();
-        assert!(
-            issue(
-                &f,
-                &too_late,
-                &f.binding,
-                &f.root_ed_sig,
-                &f.root_pq_sig,
-                &f.ed_der,
-                &f.pq_der,
-            )
-            .is_none()
-        );
+        assert!(issue(
+            &f,
+            &too_late,
+            &f.binding,
+            &f.root_ed_sig,
+            &f.root_pq_sig,
+            &f.ed_der,
+            &f.pq_der,
+        )
+        .is_none());
         let mut wrong_binding = f.binding.clone();
         wrong_binding[33] ^= 1;
-        assert!(
-            issue(
-                &f,
-                &f.raw_event,
-                &wrong_binding,
-                &f.root_ed_sig,
-                &f.root_pq_sig,
-                &f.ed_der,
-                &f.pq_der,
-            )
-            .is_none()
-        );
+        assert!(issue(
+            &f,
+            &f.raw_event,
+            &wrong_binding,
+            &f.root_ed_sig,
+            &f.root_pq_sig,
+            &f.ed_der,
+            &f.pq_der,
+        )
+        .is_none());
     }
 
     #[test]
@@ -618,43 +598,37 @@ mod tests {
             ack_id: [3; 16],
         });
         let ack = ack.encode().unwrap();
-        assert!(
-            issue(
-                &f,
-                &ack,
-                &f.binding,
-                &f.root_ed_sig,
-                &f.root_pq_sig,
-                &f.ed_der,
-                &f.pq_der,
-            )
-            .is_none()
-        );
-        assert!(
-            issue(
-                &f,
-                b"arbitrary bytes are not an event",
-                &f.binding,
-                &f.root_ed_sig,
-                &f.root_pq_sig,
-                &f.ed_der,
-                &f.pq_der,
-            )
-            .is_none()
-        );
+        assert!(issue(
+            &f,
+            &ack,
+            &f.binding,
+            &f.root_ed_sig,
+            &f.root_pq_sig,
+            &f.ed_der,
+            &f.pq_der,
+        )
+        .is_none());
+        assert!(issue(
+            &f,
+            b"arbitrary bytes are not an event",
+            &f.binding,
+            &f.root_ed_sig,
+            &f.root_pq_sig,
+            &f.ed_der,
+            &f.pq_der,
+        )
+        .is_none());
         let mut trailing = f.raw_event.clone();
         trailing.push(0);
-        assert!(
-            issue(
-                &f,
-                &trailing,
-                &f.binding,
-                &f.root_ed_sig,
-                &f.root_pq_sig,
-                &f.ed_der,
-                &f.pq_der,
-            )
-            .is_none()
-        );
+        assert!(issue(
+            &f,
+            &trailing,
+            &f.binding,
+            &f.root_ed_sig,
+            &f.root_pq_sig,
+            &f.ed_der,
+            &f.pq_der,
+        )
+        .is_none());
     }
 }

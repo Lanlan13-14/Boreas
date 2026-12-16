@@ -595,11 +595,12 @@ pub fn plan_route_changes(input: &PlanInput) -> Result<RoutePlan, PlanError> {
     }
 
     let existing = existing_by_prefix(input);
-    let both_directions = both_direction_prefixes(&input.intent);
+    let entries = intent_entries(&input.intent);
+    let both_directions = both_direction_prefixes(&entries);
     let mut desired = BTreeMap::new();
-    let mut rejected = Vec::new();
+    let mut rejected = Vec::with_capacity(entries.len());
 
-    for (prefix, direction) in intent_entries(&input.intent) {
+    for (prefix, direction) in entries {
         if both_directions.contains(&prefix) {
             rejected.push(Rejection {
                 prefix,
@@ -622,26 +623,20 @@ pub fn plan_route_changes(input: &PlanInput) -> Result<RoutePlan, PlanError> {
     rejected.sort();
     rejected.dedup();
 
-    let mut additions = Vec::new();
+    let mut additions = Vec::with_capacity(desired.len());
     let mut removals = Vec::new();
     let mut unchanged = Vec::new();
 
     for (prefix, routes) in &existing {
-        let owned: Vec<&OwnedRoute> = routes
-            .iter()
-            .filter_map(|route| match &route.owner {
-                InstalledOwner::Boreas(owned)
-                    if owned.belongs_to(input.network_id, input.instance_id) =>
-                {
-                    Some(owned)
-                }
-                InstalledOwner::Boreas(_) | InstalledOwner::Foreign => None,
-            })
-            .collect();
-
         if let Some(wanted) = desired.get(prefix) {
             let mut exact = false;
-            for old in &owned {
+            for route in routes {
+                let InstalledOwner::Boreas(old) = &route.owner else {
+                    continue;
+                };
+                if !old.belongs_to(input.network_id, input.instance_id) {
+                    continue;
+                }
                 if old.matches(*prefix, wanted) {
                     exact = true;
                 } else {
@@ -673,8 +668,13 @@ pub fn plan_route_changes(input: &PlanInput) -> Result<RoutePlan, PlanError> {
                 continue;
             }
             let reason = removal_reason(rejection);
-            for old in &owned {
-                removals.push(Removal::from_owned(*prefix, old, reason));
+            for route in routes {
+                let InstalledOwner::Boreas(old) = &route.owner else {
+                    continue;
+                };
+                if old.belongs_to(input.network_id, input.instance_id) {
+                    removals.push(Removal::from_owned(*prefix, old, reason));
+                }
             }
         }
     }
@@ -757,12 +757,18 @@ fn intent_entries(intent: &LocalIntent) -> Vec<(V4Prefix, RouteDirection)> {
     entries
 }
 
-fn both_direction_prefixes(intent: &LocalIntent) -> BTreeSet<V4Prefix> {
-    let accept: BTreeSet<_> = intent.accept.iter().copied().collect();
-    intent
-        .advertise
+fn both_direction_prefixes(entries: &[(V4Prefix, RouteDirection)]) -> BTreeSet<V4Prefix> {
+    let accept: BTreeSet<_> = entries
         .iter()
         .copied()
+        .filter(|(_, direction)| *direction == RouteDirection::Accept)
+        .map(|(prefix, _)| prefix)
+        .collect();
+    entries
+        .iter()
+        .copied()
+        .filter(|(_, direction)| *direction == RouteDirection::Advertise)
+        .map(|(prefix, _)| prefix)
         .filter(|prefix| accept.contains(prefix))
         .collect()
 }
@@ -851,13 +857,12 @@ fn evaluate_candidate(
 }
 
 fn protected_conflict(prefix: V4Prefix, protected: &[ProtectedPrefix]) -> Option<ProtectedKind> {
-    let mut kinds: Vec<ProtectedKind> = protected
+    // Deterministic smallest-kind tie-break without allocating a kind list.
+    protected
         .iter()
         .filter(|entry| !entry.prefix.is_default() && entry.prefix.overlaps(prefix))
         .map(|entry| entry.kind)
-        .collect();
-    kinds.sort_unstable();
-    kinds.first().copied()
+        .min()
 }
 
 fn foreign_route_conflict(
@@ -923,6 +928,9 @@ fn select_grant(
         .unwrap_or(0);
     covering.retain(|grant| grant.route_epoch == newest);
 
+    // Deduplicate by identity into representatives; inspect every
+    // representative before classifying the conflict, because an early
+    // break could misclassify a later multi-owner conflict.
     let mut distinct: Vec<&RouteGrant> = Vec::new();
     for grant in covering {
         if !distinct.iter().any(|other| grant_identity_eq(other, grant)) {
@@ -953,29 +961,33 @@ fn select_ownership<'a>(
     grant: &RouteGrant,
     ownerships: &'a [RouteOwnership],
 ) -> Result<&'a RouteOwnership, RejectionReason> {
-    let same_prefix: Vec<&RouteOwnership> = ownerships
-        .iter()
-        .filter(|ownership| ownership.prefix == grant.prefix)
-        .collect();
+    let mut same_prefix: Vec<&RouteOwnership> = Vec::new();
+    let mut any_hash = false;
+    for ownership in ownerships {
+        if ownership.prefix == grant.prefix {
+            same_prefix.push(ownership);
+        }
+        if ownership.ownership_hash == grant.ownership_hash {
+            any_hash = true;
+        }
+    }
 
     if same_prefix.is_empty() {
-        if ownerships
-            .iter()
-            .any(|ownership| ownership.ownership_hash == grant.ownership_hash)
-        {
+        if any_hash {
             return Err(RejectionReason::OwnershipMismatch);
         }
         return Err(RejectionReason::OwnershipMissing);
     }
 
-    let owners: BTreeSet<u8> = same_prefix
+    // All same-prefix owners must agree; report a single conflict without
+    // allocating a BTreeSet of owner cores.
+    let owner = same_prefix[0].owner_core;
+    if same_prefix
         .iter()
-        .map(|ownership| ownership.owner_core)
-        .collect();
-    if owners.len() > 1 {
+        .any(|ownership| ownership.owner_core != owner)
+    {
         return Err(RejectionReason::OwnershipConflict);
     }
-    let owner = same_prefix[0].owner_core;
     if owner != grant.owner_core {
         return Err(
             if same_prefix
@@ -989,28 +1001,25 @@ fn select_ownership<'a>(
         );
     }
 
-    let matching: Vec<&RouteOwnership> = same_prefix
-        .iter()
-        .copied()
-        .filter(|ownership| ownership.ownership_hash == grant.ownership_hash)
-        .collect();
+    let mut matching: Vec<&RouteOwnership> = Vec::new();
+    let mut hash_conflict = false;
+    for ownership in &same_prefix {
+        if ownership.ownership_hash == grant.ownership_hash {
+            matching.push(ownership);
+        } else {
+            hash_conflict = true;
+        }
+    }
     if matching.is_empty() {
         return Err(RejectionReason::OwnershipMismatch);
     }
-
-    let ids: BTreeSet<[u8; 16]> = matching
+    if matching
         .iter()
-        .map(|ownership| ownership.ownership_id)
-        .collect();
-    if ids.len() > 1 {
+        .any(|ownership| ownership.ownership_id != matching[0].ownership_id)
+    {
         return Err(RejectionReason::OwnershipConflict);
     }
-
-    let hashes: BTreeSet<[u8; 32]> = same_prefix
-        .iter()
-        .map(|ownership| ownership.ownership_hash)
-        .collect();
-    if hashes.len() > 1 {
+    if hash_conflict {
         return Err(RejectionReason::OwnershipConflict);
     }
 

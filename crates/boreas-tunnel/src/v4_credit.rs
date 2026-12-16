@@ -184,6 +184,7 @@ impl LaneLimits {
     /// Sum of every lane capacity. Eight `u32` values cannot overflow `u64`.
     #[must_use]
     pub const fn total(self) -> u64 {
+        // `sum` ≤ 8·`u32::MAX` < `u64::MAX`, so no checked overflow is possible.
         let mut sum = 0u64;
         let mut index = 0;
         while index < LANE_COUNT {
@@ -270,6 +271,10 @@ impl SenderCredit {
     }
 
     /// Bytes sent and not yet released: `sent - released_seen`.
+    ///
+    /// Subtracting two already-loaded watermarks is one instruction; callers
+    /// that only need the difference go through [`Self::available`] or
+    /// [`Self::charge`], which load each watermark once instead of twice.
     #[must_use]
     pub fn in_flight(&self, lane: Lane) -> u64 {
         self.sent[lane.index()] - self.released[lane.index()]
@@ -277,13 +282,15 @@ impl SenderCredit {
 
     /// Credit the peer may still be sent on this lane: `capacity - in_flight`.
     pub fn available(&self, lane: Lane) -> Result<u32, CreditError> {
-        let capacity = self.limits.enabled_capacity(lane)?;
-        let in_flight = self.in_flight(lane);
-        let capacity = u64::from(capacity);
+        let capacity = u64::from(self.limits.enabled_capacity(lane)?);
+        let index = lane.index();
+        let in_flight = self.sent[index] - self.released[index];
         if in_flight > capacity {
             return Err(CreditError::Overflow);
         }
-        u32::try_from(capacity - in_flight).map_err(|_| CreditError::Overflow)
+        // `capacity - in_flight` ≤ `capacity` ≤ `u32::MAX` because
+        // `in_flight` ≥ 0, so the downcast cannot fail.
+        Ok((capacity - in_flight) as u32)
     }
 
     /// Charge `amount` bytes that are about to be written on `lane`.
@@ -296,14 +303,19 @@ impl SenderCredit {
         }
         let capacity = u64::from(self.limits.enabled_capacity(lane)?);
         let index = lane.index();
-        let next_in_flight = self
-            .in_flight(lane)
+        // One pass over the two watermarks: `sent` is read once and
+        // `in_flight` folds `released` in, instead of loading `sent` a
+        // second time to compute the new watermark.
+        let released = self.released[index];
+        let sent = self.sent[index];
+        let in_flight = sent - released;
+        let next_in_flight = in_flight
             .checked_add(u64::from(amount))
             .ok_or(CreditError::Overflow)?;
         if next_in_flight > capacity {
             return Err(CreditError::CapacityExceeded);
         }
-        let next_sent = self.sent[index]
+        let next_sent = sent
             .checked_add(u64::from(amount))
             .ok_or(CreditError::Overflow)?;
         self.sent[index] = next_sent;
@@ -388,6 +400,10 @@ impl ReceiverCredit {
     }
 
     /// Bytes accepted and not yet released: `received - released`.
+    ///
+    /// Like [`SenderCredit::in_flight`], this subtracts two already-loaded
+    /// watermarks; callers that only need the difference go through
+    /// [`Self::remaining`] or [`Self::account`], which load each once.
     #[must_use]
     pub fn occupancy(&self, lane: Lane) -> u64 {
         self.received[lane.index()] - self.released[lane.index()]
@@ -396,11 +412,14 @@ impl ReceiverCredit {
     /// Credit still available to the peer on this lane: `capacity - occupancy`.
     pub fn remaining(&self, lane: Lane) -> Result<u32, CreditError> {
         let capacity = u64::from(self.limits.enabled_capacity(lane)?);
-        let occupancy = self.occupancy(lane);
+        let index = lane.index();
+        let occupancy = self.received[index] - self.released[index];
         if occupancy > capacity {
             return Err(CreditError::Overflow);
         }
-        u32::try_from(capacity - occupancy).map_err(|_| CreditError::Overflow)
+        // `capacity - occupancy` ≤ `capacity` ≤ `u32::MAX` because
+        // `occupancy` ≥ 0, so the downcast cannot fail.
+        Ok((capacity - occupancy) as u32)
     }
 
     /// Account `amount` bytes of `DATA` accepted on `lane`.
@@ -413,14 +432,18 @@ impl ReceiverCredit {
         }
         let capacity = u64::from(self.limits.enabled_capacity(lane)?);
         let index = lane.index();
-        let next_occupancy = self
-            .occupancy(lane)
+        // One pass over the two watermarks, mirroring [`SenderCredit::charge`]:
+        // `received` is read once and `occupancy` folds `released` in.
+        let released = self.released[index];
+        let received = self.received[index];
+        let occupancy = received - released;
+        let next_occupancy = occupancy
             .checked_add(u64::from(amount))
             .ok_or(CreditError::Overflow)?;
         if next_occupancy > capacity {
             return Err(CreditError::CapacityExceeded);
         }
-        let next_received = self.received[index]
+        let next_received = received
             .checked_add(u64::from(amount))
             .ok_or(CreditError::Overflow)?;
         self.received[index] = next_received;
@@ -440,13 +463,17 @@ impl ReceiverCredit {
         }
         self.limits.enabled_capacity(lane)?;
         let index = lane.index();
-        let occupancy = self.occupancy(lane);
-        if u64::from(amount) > occupancy {
+        let released = self.released[index];
+        // `received ≥ released` by construction, so `occupancy` cannot
+        // underflow; the bound check below is the over-release rejection.
+        let occupancy = self.received[index] - released;
+        let amount = u64::from(amount);
+        if amount > occupancy {
             return Err(CreditError::ReleaseExceedsHeld);
         }
-        let next = self.released[index]
-            .checked_add(u64::from(amount))
-            .ok_or(CreditError::Overflow)?;
+        // `amount ≤ received − released`, so the new watermark is ≤
+        // `received` and cannot overflow.
+        let next = released + amount;
         self.released[index] = next;
         Ok(next)
     }

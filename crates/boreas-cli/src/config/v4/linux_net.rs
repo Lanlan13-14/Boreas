@@ -51,18 +51,18 @@ use std::{
     sync::Arc,
 };
 
-use boreas_pki::{
-    v4_attach::VerifiedAttachmentGrant, v4_static_permit::VerifiedStaticUsePermit,
-};
+use boreas_pki::{v4_attach::VerifiedAttachmentGrant, v4_static_permit::VerifiedStaticUsePermit};
 use boreas_tun::{
     linux::{LinuxTunDevice, LinuxTunQueue, TunConfig},
     v4_route_apply::{
-        AdapterError, AtomicReplaceCapability, AuthenticatedSession, ExactOwnedRoute,
-        ExecutionAuthorization, RouteGeneration, RouteInstallSpec, RouteOsAdapter, RouteSnapshot,
-        SessionGuard, TransactionFailure, TransactionId, TransactionOutcome, execute_route_plan,
+        execute_route_plan, AdapterError, AtomicReplaceCapability, AuthenticatedSession,
+        ExactOwnedRoute, ExecutionAuthorization, RouteGeneration, RouteInstallSpec, RouteOsAdapter,
+        RouteSnapshot, SessionGuard, TransactionFailure, TransactionId, TransactionOutcome,
     },
     v4_route_plan::{
-        InstalledOwner, InstalledRoute, Removal, RoutePlan, V4Prefix,
+        plan_route_changes, AddressPermit, InstalledOwner, InstalledRoute, LocalIntent, PlanInput,
+        ProtectedPrefix, Removal, RouteGrant, RouteOwnership, RoutePlan, RoutePolicy,
+        SessionAccess, V4Prefix,
     },
 };
 
@@ -128,6 +128,36 @@ pub enum IpOperation {
     LinkUp,
 }
 
+/// One independently verified planning input that must exist before a caller
+/// may build the [`RoutePlan`] handed to [`apply_static_network`].
+///
+/// These are planning inputs, not apply inputs: `apply_static_network` takes
+/// its own fresh OS snapshot, rechecks the permit/attachment generation, and
+/// reauthorizes the exact plan before any mutation. A plan built without them
+/// would be fabricated route authority, so callers must fail closed until
+/// every one of these has a real verified source. The static assignment and
+/// permit carry none of them.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RouteAuthorityPrerequisite {
+    /// Caller-verified, still-valid signed `RouteGrant` evidence covering the
+    /// local `Routing.accept` prefixes, bound to this network and session.
+    VerifiedRouteGrants,
+    /// Caller-verified `RouteOwnership` evidence whose `ownership_hash`
+    /// matches each grant. No hash may be invented by the caller.
+    VerifiedRouteOwnerships,
+    /// The current network policy (policy epoch plus allowlist) and the
+    /// current session/access state, read from the live authority owner on
+    /// every apply, never from a cached plan-time copy.
+    CurrentPolicyAndSessionAccess,
+    /// The caller-proven complete protected-prefix list (management, LAN,
+    /// host, and policy routes). No protected range is implicit.
+    ProtectedPrefixes,
+    /// A pre-planning OS route snapshot used as `PlanInput.existing_routes`,
+    /// so the planner can refuse foreign-route conflicts before any mutation.
+    /// `apply_static_network` still takes a second fresh snapshot at apply.
+    PrePlanningRouteSnapshot,
+}
+
 /// Why the narrow Linux TUN/route application refused or failed.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LinuxNetError {
@@ -135,7 +165,9 @@ pub enum LinuxNetError {
     Tun,
     IpToolMissing,
     IpOutputTooLarge,
-    IpCommand { operation: IpOperation },
+    IpCommand {
+        operation: IpOperation,
+    },
     InvalidPermit,
     AttachmentMismatch,
     InvalidAddress,
@@ -145,13 +177,29 @@ pub enum LinuxNetError {
     DefaultRouteRefused,
     PlanNetworkMismatch,
     PlanInstanceInvalid,
-    IntentNotAuthorized { prefix: V4Prefix },
-    AdvertiseNotAuthorized { prefix: V4Prefix },
+    PlanInputTooLarge,
+    IntentNotAuthorized {
+        prefix: V4Prefix,
+    },
+    AdvertiseNotAuthorized {
+        prefix: V4Prefix,
+    },
     OverlayRouteMissing,
-    RemovalConflict { prefix: V4Prefix },
+    RemovalConflict {
+        prefix: V4Prefix,
+    },
     Adapter(AdapterError),
     Authorization(boreas_tun::v4_route_apply::AuthorizationError),
     Transaction(Box<TransactionFailure>),
+    /// A production caller tried to reach real route apply without the
+    /// independently verified planning inputs in
+    /// [`RouteAuthorityPrerequisite`]. This is fail-close evidence, not a
+    /// Linux/TUN failure: neither the grants nor the ownerships were
+    /// fabricated, and `run.rs` must surface it as a requirement instead of
+    /// passing an empty or hand-built [`RoutePlan`].
+    RouteAuthorityUnavailable {
+        missing: RouteAuthorityPrerequisite,
+    },
 }
 
 impl LinuxNetError {
@@ -170,6 +218,7 @@ impl LinuxNetError {
             Self::InvalidIntent => "E_LINUX_NET_INTENT_INVALID",
             Self::DefaultRouteRefused => "E_LINUX_NET_DEFAULT_ROUTE",
             Self::PlanNetworkMismatch | Self::PlanInstanceInvalid => "E_LINUX_NET_PLAN_OWNER",
+            Self::PlanInputTooLarge => "E_LINUX_NET_PLAN_TOO_LARGE",
             Self::IntentNotAuthorized { .. } => "E_LINUX_NET_INTENT",
             Self::AdvertiseNotAuthorized { .. } => "E_LINUX_NET_ADVERTISE",
             Self::OverlayRouteMissing => "E_LINUX_NET_OVERLAY_MISSING",
@@ -177,6 +226,7 @@ impl LinuxNetError {
             Self::Adapter(_) => "E_LINUX_NET_ADAPTER",
             Self::Authorization(_) => "E_LINUX_NET_AUTH",
             Self::Transaction(_) => "E_LINUX_NET_TRANSACTION",
+            Self::RouteAuthorityUnavailable { .. } => "E_LINUX_NET_ROUTE_AUTHORITY",
         }
     }
 }
@@ -262,7 +312,6 @@ pub struct LinuxNetGuard {
     adapter: IpRouteAdapter,
     address: Ipv4Addr,
     address_owned: bool,
-    installed_routes: usize,
     cleanup: CleanupState,
 }
 
@@ -280,9 +329,11 @@ impl LinuxNetGuard {
     }
 
     /// Number of route objects created by this process and still owned by this
-    /// guard. This is not a count of foreign routes in the table.
+    /// guard. This is the live retention ledger, so a partial cleanup and a
+    /// partial rollback are reflected immediately instead of reporting the
+    /// committed peak. This is not a count of foreign routes in the table.
     pub fn installed_routes(&self) -> usize {
-        self.installed_routes
+        self.adapter.created_count()
     }
 
     /// Move the packet queue to the caller while retaining ownership of the
@@ -305,7 +356,8 @@ impl LinuxNetGuard {
                 match adapter.runner.read_addresses() {
                     Ok(addresses) => {
                         let still_present = addresses.iter().any(|item| {
-                            item.ifname == adapter.tun_name && item.address == address
+                            item.ifname == adapter.tun_name
+                                && item.address == address
                                 && item.prefix_len == 32
                         });
                         report.address_removed = !still_present;
@@ -325,6 +377,90 @@ impl Drop for LinuxNetGuard {
             let _ = self.shutdown();
         }
     }
+}
+
+/// Everything the caller must have independently verified before it may
+/// build the [`RoutePlan`] handed to [`apply_static_network`].
+///
+/// `apply_static_network` takes its own fresh OS snapshot a second time,
+/// rechecks the permit/attachment generation, and reauthorizes the exact
+/// plan before any mutation, so `existing_routes` here is only the
+/// pre-planning snapshot the planner uses for foreign-route refusal; it is
+/// never the apply-time authorization snapshot. No field may be fabricated:
+/// `grants` and `ownerships` must come from signed objects verified with the
+/// network's `ManagementTrust`, and `policy`, `session`, and `address` must
+/// come from the live authority owner on this call.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VerifiedRouteBuildInput {
+    /// The caller's local intent translation: `accept` plus `accept_overlay`
+    /// (from this `Routing`) become `LocalIntent.accept`; `advertise` is
+    /// carried only as a rejected export candidate. A default addition is
+    /// never implied.
+    pub intent: LocalIntent,
+    /// Current network policy allowlist and epoch.
+    pub policy: RoutePolicy,
+    /// Independently verified, still-valid signed grants.
+    pub grants: Vec<RouteGrant>,
+    /// Independently verified ownerships matching those grants.
+    pub ownerships: Vec<RouteOwnership>,
+    /// Current session/access state for this exact session.
+    pub session: SessionAccess,
+    /// Whether this exact `StaticUsePermit` is still valid.
+    pub address: AddressPermit,
+    /// Pre-planning OS route snapshot; see the type doc above.
+    pub existing_routes: Vec<InstalledRoute>,
+    /// Caller-proven complete protected-prefix list.
+    pub protected_prefixes: Vec<ProtectedPrefix>,
+}
+
+/// Fail-close refusal until `run.rs` has a real verified route authority
+/// source. There is no production constructor for these inputs today: the
+/// static assignment/permit carries no signed route grants or ownerships,
+/// and `CurrentState` carries no policy/session snapshot for route planning.
+///
+/// Callers must not replace this with an empty or hand-built [`RoutePlan`];
+/// use [`plan_local_routes`] once every [`VerifiedRouteBuildInput`] field
+/// has a real verified source.
+pub fn route_authority_prerequisite() -> LinuxNetError {
+    LinuxNetError::RouteAuthorityUnavailable {
+        missing: RouteAuthorityPrerequisite::VerifiedRouteGrants,
+    }
+}
+
+/// Pure planning bridge from independently verified inputs to the exact
+/// [`RoutePlan`] consumed by [`apply_static_network`].
+///
+/// This constructs no grant or ownership and performs no snapshot: the
+/// caller supplies all of those, so any missing authority is the caller's
+/// fail-close refusal (see [`route_authority_prerequisite`]), never an
+/// invented default here. `instance_id` is the caller's assignment scope
+/// already validated by [`apply_static_network`]; zero is refused.
+pub fn plan_local_routes(
+    network_id: [u8; 16],
+    instance_id: [u8; 16],
+    input: &VerifiedRouteBuildInput,
+) -> Result<RoutePlan, LinuxNetError> {
+    if network_id == [0; 16] || instance_id == [0; 16] {
+        return Err(LinuxNetError::PlanInstanceInvalid);
+    }
+    plan_route_changes(&PlanInput {
+        network_id,
+        instance_id,
+        intent: input.intent.clone(),
+        policy: input.policy.clone(),
+        grants: input.grants.clone(),
+        ownerships: input.ownerships.clone(),
+        session: input.session.clone(),
+        address: input.address,
+        existing_routes: input.existing_routes.clone(),
+        protected_prefixes: input.protected_prefixes.clone(),
+    })
+    .map_err(|error| match error {
+        boreas_tun::v4_route_plan::PlanError::ZeroInstanceId => LinuxNetError::PlanInstanceInvalid,
+        boreas_tun::v4_route_plan::PlanError::InputTooLarge { .. } => {
+            LinuxNetError::PlanInputTooLarge
+        }
+    })
 }
 
 /// Apply one verified static Edge network transaction.
@@ -635,8 +771,8 @@ fn validate_intent(
         .map(cidr_prefix)
         .collect::<Result<_, _>>()?;
 
-    let permit_host = V4Prefix::new(permit_address, 32)
-        .map_err(|_| LinuxNetError::InvalidIntent)?;
+    let permit_host =
+        V4Prefix::new(permit_address, 32).map_err(|_| LinuxNetError::InvalidIntent)?;
     for route in &plan.additions {
         let prefix = route.audit_key.prefix;
         if prefix.is_default() {
@@ -1339,6 +1475,54 @@ mod tests {
         }
     }
 
+    fn permit_network() -> [u8; 16] {
+        [0x11; 16]
+    }
+
+    fn permit_assignment() -> [u8; 16] {
+        [0x22; 16]
+    }
+
+    fn empty_route_build_input() -> VerifiedRouteBuildInput {
+        VerifiedRouteBuildInput {
+            intent: LocalIntent {
+                accept: Vec::new(),
+                advertise: Vec::new(),
+                allow_default: false,
+            },
+            policy: RoutePolicy {
+                policy_epoch: 9,
+                allowed_prefixes: Vec::new(),
+            },
+            grants: vec![RouteGrant {
+                grant_id: [0x33; 16],
+                prefix: prefix(192, 168, 10, 0, 24),
+                direction: RouteDirection::Accept,
+                owner_core: 1,
+                ownership_hash: [0x55; 32],
+                route_epoch: 5,
+                policy_epoch: 9,
+                metric: 100,
+            }],
+            ownerships: vec![RouteOwnership {
+                ownership_id: [0x44; 16],
+                prefix: prefix(192, 168, 10, 0, 24),
+                owner_core: 1,
+                route_epoch: 5,
+                ownership_hash: [0x55; 32],
+            }],
+            session: SessionAccess {
+                session_valid: true,
+                access_valid: true,
+                access_epoch: 9,
+                allowed_prefixes: Vec::new(),
+            },
+            address: AddressPermit { valid: true },
+            existing_routes: Vec::new(),
+            protected_prefixes: Vec::new(),
+        }
+    }
+
     fn plan_with(additions: Vec<PlannedRoute>) -> RoutePlan {
         let rollback = additions
             .iter()
@@ -1497,6 +1681,77 @@ mod tests {
         assert_eq!(addresses[0].address, Ipv4Addr::new(10, 20, 0, 5));
         assert_eq!(addresses[0].prefix_len, 32);
         assert_eq!(addresses[1].ifname, "lo");
+    }
+
+    #[test]
+    fn route_authority_prerequisite_names_verified_grants() {
+        assert_eq!(
+            route_authority_prerequisite(),
+            LinuxNetError::RouteAuthorityUnavailable {
+                missing: RouteAuthorityPrerequisite::VerifiedRouteGrants,
+            }
+        );
+        assert_eq!(
+            route_authority_prerequisite().code(),
+            "E_LINUX_NET_ROUTE_AUTHORITY"
+        );
+    }
+
+    #[test]
+    fn plan_local_routes_rejects_zero_instance_only() {
+        let input = empty_route_build_input();
+        assert_eq!(input.grants.len(), 1);
+        assert_eq!(
+            plan_local_routes(permit_network(), [0; 16], &input),
+            Err(LinuxNetError::PlanInstanceInvalid)
+        );
+    }
+
+    #[test]
+    fn plan_local_routes_rejects_input_overflow_with_typed_error() {
+        let mut input = empty_route_build_input();
+        input.intent.accept = (0..4100)
+            .map(|third| {
+                Cidr::from_canonical(Ipv4Addr::new(10, 0, (third / 256) as u8, third as u8), 32)
+            })
+            .collect();
+        assert_eq!(
+            plan_local_routes(permit_network(), permit_assignment(), &input),
+            Err(LinuxNetError::PlanInputTooLarge)
+        );
+        assert_eq!(
+            LinuxNetError::PlanInputTooLarge.code(),
+            "E_LINUX_NET_PLAN_TOO_LARGE"
+        );
+    }
+
+    #[test]
+    fn plan_local_routes_maps_empty_verified_input_to_noadd_plan() {
+        let input = empty_route_build_input();
+        let plan = plan_local_routes(permit_network(), permit_assignment(), &input).unwrap();
+        assert!(plan.additions.is_empty());
+        assert!(plan.removals.is_empty());
+        assert!(plan.rejected.is_empty());
+        assert!(plan.rollback.is_empty());
+        assert!(plan.is_noop());
+        assert_eq!(plan.boundaries, PlanBoundaries::after_plan());
+        assert!(plan.additions.iter().all(|route| {
+            input
+                .grants
+                .iter()
+                .any(|grant| grant.grant_id == route.audit_key.grant_id)
+        }));
+    }
+
+    #[test]
+    fn advertised_prefix_stays_rejected_not_installed() {
+        let advertised = prefix(192, 168, 10, 0, 24);
+        let mut input = empty_route_build_input();
+        input.intent.advertise = vec![advertised];
+        let plan = plan_local_routes(permit_network(), permit_assignment(), &input).unwrap();
+        assert!(plan.additions.is_empty());
+        assert!(plan.removals.is_empty());
+        assert!(plan.rejected.iter().any(|item| item.prefix == advertised));
     }
 
     #[test]

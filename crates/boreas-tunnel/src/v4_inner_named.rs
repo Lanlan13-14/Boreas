@@ -13,6 +13,24 @@
 //! caller must independently provide current expected generations and policy;
 //! signed validity alone does not prove revocation or anti-rollback state.
 //!
+//! # Shared listener (one entrance, several named peers)
+//!
+//! A Core does not need a second port or a second certificate to serve Core
+//! peers. [`NamedCoreAcceptor::with_core_peers`] turns an Edge-built acceptor
+//! into one shared entrance for the provisioned named Edge plus up to
+//! [`MAX_SHARED_CORE_PEERS`] independently expected Core peers. The same
+//! listener, local certificate and strict TLS handshake are used for all of
+//! them; no extra port is opened. Which provisioned peer is connecting is
+//! decided only by the SHA-256 of the peer leaf SPKI from the *completed*
+//! chain-verified handshake, compared with the hop hash of each raw statement:
+//! exactly one statement may name that hash, otherwise the connection is
+//! refused. The selected candidate is then verified in full (both root
+//! signatures, expected identity, network, policy digest, real SPKI, issuer
+//! scope and signed validity), the local Core evidence is verified on every
+//! such connection, and no second handshake or ordered trial is ever run. No
+//! HELLO field, locator, DNS name, IP address or certificate name takes part in
+//! the selection, and a selection failure never downgrades to a weaker check.
+//!
 //! # What each side proves
 //!
 //! **Client ([`NamedEdgeClient`], the Edge).** It proves the server is the
@@ -57,6 +75,10 @@
 //! It uses a distinct signing domain and cannot be substituted for Core
 //! evidence. No old `NodeIdentity` fallback, peer assertion, or fixture token
 //! can authorize the handshake. A hop binding is not an access authorization.
+//! The same holds on a shared listener built with
+//! [`NamedCoreAcceptor::with_core_peers`]: the real handshake SPKI selects one
+//! of the provisioned candidates and only that candidate's full verification
+//! can authorize the connection.
 //!
 //! # Pending PKI provisioning/input API
 //!
@@ -146,12 +168,12 @@ use boreas_crypto::{
 use boreas_pki::management::IssuerRecord;
 use boreas_pki::provisioning::RootsBundle;
 use boreas_pki::v4_core_trust::{
-    CORE_HOP_TBS_LEN, CoreHopAuthority, CoreHopVerification, ExpectedCoreHop, MAX_TRUSTED_TIME_US,
-    VerifiedCoreHopKey, verify_core_hop_key_binding,
+    CORE_HOP_TBS_LEN, CoreHopAuthority, CoreHopStatement, CoreHopVerification, ExpectedCoreHop,
+    MAX_TRUSTED_TIME_US, VerifiedCoreHopKey, verify_core_hop_key_binding,
 };
 use boreas_pki::v4_edge_trust::{
-    ExpectedNamedEdgeHop, NAMED_EDGE_HOP_TBS_LEN, NamedEdgeHopVerification, VerifiedNamedEdgeHop,
-    verify_named_edge_hop_binding,
+    ExpectedNamedEdgeHop, NAMED_EDGE_HOP_TBS_LEN, NamedEdgeHopStatement, NamedEdgeHopVerification,
+    VerifiedNamedEdgeHop, verify_named_edge_hop_binding,
 };
 use boreas_pki::{
     Authority, MAX_HOME_CORE_ID, NetworkRootPin, NodeRole as PkiNodeRole, VerifiedNetworkContext,
@@ -247,7 +269,10 @@ impl std::error::Error for NamedInnerError {}
 /// The bytes are untrusted input. This module never derives trust from their
 /// presence, origin or transport; only
 /// [`boreas_pki::v4_core_trust::verify_core_hop_key_binding`] may turn them
-/// into a verified binding, and only after the peer SPKI is known.
+/// into a verified binding, and only after the peer SPKI is known. `Clone` and
+/// `Debug` only copy or describe these raw public bytes; neither creates a
+/// verified token or upgrades trust.
+#[derive(Clone)]
 pub struct CoreHopEvidence {
     statement: Vec<u8>,
     ed25519_signature: Vec<u8>,
@@ -455,6 +480,8 @@ impl fmt::Debug for AuthorizedTrustAnchor {
 
 /// Independently supplied Edge evidence, checked against the mTLS leaf at
 /// acceptance. Owning these bytes is not proof of identity or permission.
+/// `Clone` copies raw public bytes only; it creates no verified token.
+#[derive(Clone)]
 pub struct EdgeHopEvidence {
     statement: [u8; NAMED_EDGE_HOP_TBS_LEN],
     ed25519_signature: [u8; 64],
@@ -928,7 +955,18 @@ impl NamedEdgeClient {
     }
 }
 
-/// Server half: a Core accepting exactly one named Edge.
+/// Server half: a Core accepting named inner connections on one listener.
+///
+/// [`Self::new`] provisions exactly one named Edge and [`Self::new_core`]
+/// exactly one named Core peer; both keep their single-peer behaviour and
+/// refusal classes. [`Self::with_core_peers`] upgrades an Edge-built acceptor
+/// in place into a **shared entrance**: the same listener, local certificate,
+/// port and strict TLS handshake serve the provisioned named Edge and up to
+/// [`MAX_SHARED_CORE_PEERS`] independently expected Core peers. Which
+/// candidate applies is selected only from the chain-verified peer SPKI of the
+/// completed handshake (see the module documentation). There is no second
+/// handshake, no ordered trial of candidates, no fallback to a weaker check,
+/// and no HELLO, locator, DNS or certificate-name input in the selection.
 ///
 /// The provisioned Edge ID and signed evidence are never read from HELLO. The
 /// actual TLS peer must match them before any application frame is consumed.
@@ -939,11 +977,81 @@ pub struct NamedCoreAcceptor {
     own_core: ExpectedCoreHop,
     peer: ExpectedNamedPeer,
     local_core: Option<LocalCoreEvidence>,
+    /// The exact configured local certificate PEM. Retained only so
+    /// [`Self::with_core_peers`] can derive the local hop SPKI from the real
+    /// certificate, exactly as [`Self::new_core`] does. It is never exposed.
+    local_certificate_pem: Vec<u8>,
 }
+
+/// Maximum number of remotely expected Core peers served by one shared
+/// entrance built with [`NamedCoreAcceptor::with_core_peers`].
+pub const MAX_SHARED_CORE_PEERS: usize = 15;
 
 enum ExpectedNamedPeer {
     Edge(ExpectedNamedEdgeHop, EdgeHopEvidence),
     Core(ExpectedCoreHop, CoreHopEvidence),
+    /// Shared entrance: the provisioned named Edge plus independently expected
+    /// Core peers. Only the real handshake SPKI selects exactly one candidate.
+    Mixed {
+        edge: (ExpectedNamedEdgeHop, EdgeHopEvidence),
+        cores: Vec<(ExpectedCoreHop, CoreHopEvidence)>,
+    },
+}
+
+/// The single candidate a shared entrance selected from the real peer SPKI.
+#[derive(Clone, Copy)]
+enum MixedSelection {
+    Edge,
+    Core(usize),
+}
+
+/// Everything a shared-entrance builder needs from the already built Edge
+/// acceptor. Read once, before any field is mutated, so a refused builder
+/// leaves the original acceptor untouched.
+struct MixedBase {
+    edge: (ExpectedNamedEdgeHop, EdgeHopEvidence),
+    own_core: ExpectedCoreHop,
+    policy: VerifiedNetworkContext,
+    local_spki: Vec<u8>,
+}
+
+impl NamedCoreAcceptor {
+    /// Apply [`Self::with_core_peers`] to an Edge-built acceptor in place, and
+    /// report whether the shared entrance was installed.
+    ///
+    /// `Ok(false)` is returned when the acceptor is not an Edge-built one; every
+    /// other refusal is the exact [`NamedInnerError`] the public builder
+    /// returns, and in both cases the acceptor is left exactly as it was.
+    fn apply_core_peers(
+        &mut self,
+        own_evidence: CoreHopEvidence,
+        peers: &[(ExpectedCoreHop, CoreHopEvidence)],
+    ) -> Result<bool, NamedInnerError> {
+        let ExpectedNamedPeer::Edge(expected_edge, edge_evidence) = &self.peer else {
+            return Ok(false);
+        };
+        if self.local_core.is_some() {
+            return Ok(false);
+        }
+        let base = MixedBase {
+            edge: (*expected_edge, edge_evidence.clone()),
+            own_core: self.own_core,
+            policy: self.policy,
+            local_spki: single_ml_dsa_spki(&self.local_certificate_pem)
+                .map_err(|_| NamedInnerError::LocalIdentity)?,
+        };
+        if peers.is_empty() || peers.len() > MAX_SHARED_CORE_PEERS {
+            return Err(NamedInnerError::LocalIdentity);
+        }
+        let mixed = mixed_peer_set(&base, &own_evidence, peers)?;
+        self.local_core = Some(LocalCoreEvidence {
+            expected: base.own_core,
+            evidence: own_evidence,
+            spki: base.local_spki,
+        });
+        self.peer = mixed;
+        Ok(true)
+    }
 }
 
 impl NamedCoreAcceptor {
@@ -973,6 +1081,7 @@ impl NamedCoreAcceptor {
             own_core,
             peer: ExpectedNamedPeer::Edge(expected_edge, evidence),
             local_core: None,
+            local_certificate_pem: local_certificate_pem.to_vec(),
         })
     }
 
@@ -1010,10 +1119,47 @@ impl NamedCoreAcceptor {
                 evidence: own_evidence,
                 spki,
             }),
+            local_certificate_pem: local_certificate_pem.to_vec(),
         })
     }
 
-    /// Run the strict handshake and authorize the named Edge.
+    /// Turn an Edge-built acceptor into one shared Core entrance serving the
+    /// provisioned named Edge **and** several independently expected Core
+    /// peers, on the same listener and without any additional port.
+    ///
+    /// `own_evidence` is the root-signed Core hop evidence of this Core, bound
+    /// to `own_core`; the local hop SPKI is taken from the real configured
+    /// certificate exactly as in [`Self::new_core`], and it is verified on
+    /// every accepted connection. `peers` are `(expected Core, evidence)`
+    /// pairs whose expectations come from current independent local state,
+    /// never from a locator or HELLO.
+    ///
+    /// This is a structural pre-check only: it rejects an empty or oversized
+    /// peer set (`> `[`MAX_SHARED_CORE_PEERS`]), a duplicate CoreID, the local
+    /// Core itself (self loop), and any statement (own or peer) that does not
+    /// decode to a valid v4 Core hop shape or disagrees with the expected
+    /// CoreID/generation, the verified policy's network or policy digest, or
+    /// the signed validity-window shape. The Edge evidence must decode as a
+    /// valid named Edge statement. No root signature is verified here and no
+    /// trust is created: every signature, scope, SPKI and time check still
+    /// runs in [`Self::accept`] against the real handshake key.
+    ///
+    /// The builder may be applied exactly once, and only to an acceptor built
+    /// with [`Self::new`]; a second call or a call on a [`Self::new_core`]
+    /// acceptor is refused with [`NamedInnerError::LocalIdentity`].
+    pub fn with_core_peers(
+        mut self,
+        own_evidence: CoreHopEvidence,
+        peers: Vec<(ExpectedCoreHop, CoreHopEvidence)>,
+    ) -> Result<Self, NamedInnerError> {
+        match self.apply_core_peers(own_evidence, &peers) {
+            Ok(true) => Ok(self),
+            Ok(false) => Err(NamedInnerError::LocalIdentity),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Run the strict handshake once and authorize the provisioned named peer.
     pub fn accept(
         &self,
         transport: TransportSession,
@@ -1038,6 +1184,8 @@ impl NamedCoreAcceptor {
         require_policy_time(&self.policy, now_us)?;
         self.anchor.require_valid(now_us)?;
 
+        // Present for every Core-built and shared-entrance connection; the
+        // local Core identity is proven against the real local leaf key.
         let local_core_hop = self
             .local_core
             .as_ref()
@@ -1055,43 +1203,18 @@ impl NamedCoreAcceptor {
         let peer_spki = verified_peer_spki(&established)?;
         let (peer, verified_core_hop, verified_edge_hop) = match &self.peer {
             ExpectedNamedPeer::Edge(expected_edge, evidence) => {
-                let verified = verify_named_edge_hop_binding(&NamedEdgeHopVerification {
-                    statement: &evidence.statement,
-                    ed25519_signature: &evidence.ed25519_signature,
-                    mldsa65_signature: evidence.mldsa65_signature.as_slice(),
-                    root: &self.anchor.root,
-                    expected_edge: *expected_edge,
-                    policy: &self.policy,
-                    verified_peer_spki_der: &peer_spki,
+                let (peer, verified) = authorize_edge_peer(
+                    &self.anchor,
+                    &self.policy,
+                    *expected_edge,
+                    evidence,
+                    &peer_spki,
                     now_us,
-                })
-                .map_err(|_| NamedInnerError::EdgeBinding)?;
-                if verified.root_fingerprint() != self.anchor.root_fingerprint {
-                    return Err(NamedInnerError::TrustAnchor);
-                }
-                if !scope_covers(
-                    &self.anchor.issuer,
-                    PkiNodeRole::Edge,
-                    verified.home_core_id(),
-                ) {
-                    return Err(NamedInnerError::EdgeScope);
-                }
-                let identity = PeerIdentity::policy_bound(
-                    verified.net_id(),
-                    verified.device_id(),
-                    verified.identity_generation(),
-                    NodeRole::Edge,
-                    self.policy,
-                )
-                .ok_or(NamedInnerError::Policy)?;
-                (
-                    VerifiedNamedPeer::new(identity, verified.hop_spki_sha256()),
-                    None,
-                    Some(verified),
-                )
+                )?;
+                (peer, None, Some(verified))
             }
             ExpectedNamedPeer::Core(expected, evidence) => {
-                let verified = verify_core_evidence(
+                let (peer, verified) = authorize_core_peer(
                     &self.anchor,
                     &self.policy,
                     *expected,
@@ -1099,19 +1222,34 @@ impl NamedCoreAcceptor {
                     &peer_spki,
                     now_us,
                 )?;
-                let identity = PeerIdentity::policy_bound(
-                    verified.net_id(),
-                    core_node_id(verified.core_id())?,
-                    verified.identity_generation(),
-                    NodeRole::Core,
-                    self.policy,
-                )
-                .ok_or(NamedInnerError::Policy)?;
-                (
-                    VerifiedNamedPeer::new(identity, verified.hop_spki_sha256()),
-                    Some(verified),
-                    None,
-                )
+                (peer, Some(verified), None)
+            }
+            ExpectedNamedPeer::Mixed { edge, cores } => {
+                match select_mixed_candidate(edge, cores, sha256(&peer_spki))? {
+                    MixedSelection::Edge => {
+                        let (peer, verified) = authorize_edge_peer(
+                            &self.anchor,
+                            &self.policy,
+                            edge.0,
+                            &edge.1,
+                            &peer_spki,
+                            now_us,
+                        )?;
+                        (peer, None, Some(verified))
+                    }
+                    MixedSelection::Core(index) => {
+                        let (expected, evidence) = &cores[index];
+                        let (peer, verified) = authorize_core_peer(
+                            &self.anchor,
+                            &self.policy,
+                            *expected,
+                            evidence,
+                            &peer_spki,
+                            now_us,
+                        )?;
+                        (peer, Some(verified), None)
+                    }
+                }
             }
         };
 
@@ -1143,6 +1281,162 @@ impl NamedCoreAcceptor {
             false,
         ))
     }
+}
+
+/// Validate every statement of a shared-entrance candidate set and build the
+/// private `Mixed` peer value.
+///
+/// Edge evidence must decode as a named Edge statement. Own and peer Core
+/// statements must decode, agree with the verified policy and their expected
+/// CoreID/generation, and name pairwise distinct CoreIDs other than the local
+/// Core. Nothing here verifies a signature; that happens per connection in
+/// [`NamedCoreAcceptor::accept`] against the real handshake key.
+fn mixed_peer_set(
+    base: &MixedBase,
+    own_evidence: &CoreHopEvidence,
+    peers: &[(ExpectedCoreHop, CoreHopEvidence)],
+) -> Result<ExpectedNamedPeer, NamedInnerError> {
+    NamedEdgeHopStatement::decode_tbs(&base.edge.1.statement)
+        .map_err(|_| NamedInnerError::EdgeBinding)?;
+    require_core_candidate_shape(&base.policy, base.own_core, own_evidence)?;
+    let mut seen_core_ids = [false; usize::from(MAX_HOME_CORE_ID) + 1];
+    let mut cores = Vec::with_capacity(peers.len());
+    for (expected, evidence) in peers {
+        let statement = require_core_candidate_shape(&base.policy, *expected, evidence)?;
+        let core_id = statement.core_id;
+        if core_id == base.own_core.core_id() || seen_core_ids[usize::from(core_id)] {
+            return Err(NamedInnerError::CoreBinding);
+        }
+        seen_core_ids[usize::from(core_id)] = true;
+        cores.push((*expected, evidence.clone()));
+    }
+    Ok(ExpectedNamedPeer::Mixed {
+        edge: base.edge.clone(),
+        cores,
+    })
+}
+
+/// Select exactly one shared-entrance candidate from the real peer SPKI hash.
+///
+/// The raw (still unverified) statement hop hashes are compared with the
+/// SHA-256 of the chain-verified peer SPKI. A statement that does not decode
+/// fails closed. Exactly one statement may name that hash: none means the peer
+/// is not provisioned, more than one is a provisioning conflict; both are
+/// refused with [`NamedInnerError::PeerKey`] without echoing which candidate
+/// was involved. The selected candidate is then fully verified by its own
+/// verifier; nothing here grants trust.
+fn select_mixed_candidate(
+    edge: &(ExpectedNamedEdgeHop, EdgeHopEvidence),
+    cores: &[(ExpectedCoreHop, CoreHopEvidence)],
+    peer_spki_sha256: [u8; 32],
+) -> Result<MixedSelection, NamedInnerError> {
+    let edge_statement = NamedEdgeHopStatement::decode_tbs(&edge.1.statement)
+        .map_err(|_| NamedInnerError::EdgeBinding)?;
+    let mut selected =
+        (edge_statement.hop_spki_sha256 == peer_spki_sha256).then_some(MixedSelection::Edge);
+    for (index, (_, evidence)) in cores.iter().enumerate() {
+        let statement = CoreHopStatement::decode_tbs(evidence.statement())
+            .map_err(|_| NamedInnerError::CoreBinding)?;
+        if statement.hop_spki_sha256 != peer_spki_sha256 {
+            continue;
+        }
+        if selected.is_some() {
+            return Err(NamedInnerError::PeerKey);
+        }
+        selected = Some(MixedSelection::Core(index));
+    }
+    selected.ok_or(NamedInnerError::PeerKey)
+}
+
+/// Structural pre-check of one Core hop statement against local expectations.
+///
+/// Decoding enforces the exact fixed layout, schema/type/usage/authority
+/// bytes, in-range CoreID and generation and the validity-window shape. The
+/// network, policy digest, expected CoreID and expected generation must agree
+/// with independently held local values. Signatures are not checked here.
+fn require_core_candidate_shape(
+    policy: &VerifiedNetworkContext,
+    expected: ExpectedCoreHop,
+    evidence: &CoreHopEvidence,
+) -> Result<CoreHopStatement, NamedInnerError> {
+    let statement = CoreHopStatement::decode_tbs(evidence.statement())
+        .map_err(|_| NamedInnerError::CoreBinding)?;
+    if statement.net_id != policy.net_id() {
+        return Err(NamedInnerError::Policy);
+    }
+    if statement.network_policy_digest != policy.policy_digest() {
+        return Err(NamedInnerError::Policy);
+    }
+    if statement.core_id != expected.core_id()
+        || statement.identity_generation != expected.identity_generation()
+    {
+        return Err(NamedInnerError::CoreBinding);
+    }
+    Ok(statement)
+}
+
+/// Verify the completed handshake key as the one provisioned named Edge.
+fn authorize_edge_peer(
+    anchor: &AuthorizedTrustAnchor,
+    policy: &VerifiedNetworkContext,
+    expected_edge: ExpectedNamedEdgeHop,
+    evidence: &EdgeHopEvidence,
+    peer_spki: &[u8],
+    now_us: u64,
+) -> Result<(VerifiedNamedPeer, VerifiedNamedEdgeHop), NamedInnerError> {
+    let verified = verify_named_edge_hop_binding(&NamedEdgeHopVerification {
+        statement: &evidence.statement,
+        ed25519_signature: &evidence.ed25519_signature,
+        mldsa65_signature: evidence.mldsa65_signature.as_slice(),
+        root: &anchor.root,
+        expected_edge,
+        policy,
+        verified_peer_spki_der: peer_spki,
+        now_us,
+    })
+    .map_err(|_| NamedInnerError::EdgeBinding)?;
+    if verified.root_fingerprint() != anchor.root_fingerprint {
+        return Err(NamedInnerError::TrustAnchor);
+    }
+    if !scope_covers(&anchor.issuer, PkiNodeRole::Edge, verified.home_core_id()) {
+        return Err(NamedInnerError::EdgeScope);
+    }
+    let identity = PeerIdentity::policy_bound(
+        verified.net_id(),
+        verified.device_id(),
+        verified.identity_generation(),
+        NodeRole::Edge,
+        *policy,
+    )
+    .ok_or(NamedInnerError::Policy)?;
+    Ok((
+        VerifiedNamedPeer::new(identity, verified.hop_spki_sha256()),
+        verified,
+    ))
+}
+
+/// Verify the completed handshake key as one independently expected Core.
+fn authorize_core_peer(
+    anchor: &AuthorizedTrustAnchor,
+    policy: &VerifiedNetworkContext,
+    expected: ExpectedCoreHop,
+    evidence: &CoreHopEvidence,
+    peer_spki: &[u8],
+    now_us: u64,
+) -> Result<(VerifiedNamedPeer, VerifiedCoreHopKey), NamedInnerError> {
+    let verified = verify_core_evidence(anchor, policy, expected, evidence, peer_spki, now_us)?;
+    let identity = PeerIdentity::policy_bound(
+        verified.net_id(),
+        core_node_id(verified.core_id())?,
+        verified.identity_generation(),
+        NodeRole::Core,
+        *policy,
+    )
+    .ok_or(NamedInnerError::Policy)?;
+    Ok((
+        VerifiedNamedPeer::new(identity, verified.hop_spki_sha256()),
+        verified,
+    ))
 }
 
 /// Check a Core binding against an independently obtained local or peer SPKI.
@@ -1319,7 +1613,8 @@ mod core_core_tests {
     //! In-process, root-signed Core-to-Core mTLS and HELLO vectors.
     use super::real_tls_tests;
     use super::{
-        AuthorizedTrustAnchor, CoreHopEvidence, NamedCoreAcceptor, NamedEdgeClient, NamedInnerError,
+        AuthorizedTrustAnchor, CoreHopEvidence, EdgeHopEvidence, MAX_SHARED_CORE_PEERS,
+        NamedCoreAcceptor, NamedEdgeClient, NamedInnerError,
     };
     use crate::v4_hello_exchange::{HelloExchangeBounds, VerifiedHelloExchange};
     use crate::v4_hello_policy::{CoreTarget, EndpointRole, HelloPolicy, NetworkId};
@@ -1329,7 +1624,10 @@ mod core_core_tests {
         MAX_CHAIN_DEPTH, NetworkRootPin, Purpose, RootAuthorizationCandidate, Scope,
     };
     use boreas_pki::v4_core_trust::{
-        CoreHopAuthority, CoreHopStatement, ExpectedCoreHop, SIGNING_DOMAIN,
+        CORE_HOP_TBS_LEN, CoreHopAuthority, CoreHopStatement, ExpectedCoreHop, SIGNING_DOMAIN,
+    };
+    use boreas_pki::v4_edge_trust::{
+        EdgeHopAuthority, ExpectedNamedEdgeHop, NamedEdgeHopStatement,
     };
     use boreas_pki::{NodeRole as PkiNodeRole, verify_network_policy};
     use boreas_proto::network_policy::NetworkPolicyCandidate;
@@ -1966,6 +2264,447 @@ mod core_core_tests {
                 |_, _| unreachable!()
             )
             .is_err()
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Shared-entrance (Mixed) regression vectors, over the same real mTLS
+    // fixture as the Core-to-Core tests above.
+    // -----------------------------------------------------------------------
+
+    const EDGE2_DEVICE_ID: u16 = 0x0302;
+    const EDGE2_GENERATION: u64 = 7;
+    const EDGE_SIGNING_DOMAIN: &[u8] = b"BOREAS-V4-NAMED-EDGE-HOP-KEY-BINDING\0";
+
+    /// Core 5 (`server` leaf) is the shared entrance: Core 4 (`client` leaf)
+    /// and one named Edge (`edge` leaf, home Core 4) dial it.
+    struct MixedFixture {
+        base: Fixture,
+        edge: LeafMaterial,
+        /// A leaf that chains to the same IA but is named by no statement.
+        stranger: LeafMaterial,
+    }
+
+    impl MixedFixture {
+        fn new() -> Self {
+            let base = Fixture::new();
+            let edge_key = mldsa_key(0x81);
+            // `Fixture` keeps its IA private key private, and a leaf must chain
+            // to the exact CA certificate the anchor was provisioned from, so
+            // the Edge leaf is issued by the deterministic CA that
+            // `Fixture::new` rebuilds on every call (same seed, same key).
+            let ia = mldsa_key(0x51);
+            let ca = ca_certificate(&ia, "test IA", MessageDigest::null());
+            let cert = leaf_certificate(
+                &edge_key,
+                &ca,
+                &ia,
+                "edge-4-2",
+                0x2402,
+                MessageDigest::null(),
+            );
+            let stranger_key = mldsa_key(0x91);
+            let stranger_cert = leaf_certificate(
+                &stranger_key,
+                &ca,
+                &ia,
+                "stranger",
+                0x2501,
+                MessageDigest::null(),
+            );
+            Self {
+                base,
+                edge: LeafMaterial::new(&edge_key, &cert),
+                stranger: LeafMaterial::new(&stranger_key, &stranger_cert),
+            }
+        }
+
+        fn own(&self) -> ExpectedCoreHop {
+            Fixture::expected(CORE2_ID, GEN2)
+        }
+
+        fn own_evidence(&self) -> CoreHopEvidence {
+            self.base.ev2()
+        }
+
+        fn peer_core(&self) -> (ExpectedCoreHop, CoreHopEvidence) {
+            (Fixture::expected(CORE_ID, GEN1), self.base.ev1())
+        }
+
+        fn edge_evidence(&self, hop_spki: &[u8], domain: &[u8]) -> EdgeHopEvidence {
+            let home_core_id = u8::try_from((EDGE2_DEVICE_ID >> 8) + 1).expect("home Core");
+            let statement = NamedEdgeHopStatement {
+                net_id: NET_ID,
+                device_id: EDGE2_DEVICE_ID,
+                home_core_id,
+                identity_generation: EDGE2_GENERATION,
+                authority: EdgeHopAuthority::NetworkRoot,
+                authority_ref: [0; 16],
+                hop_spki_sha256: openssl::sha::sha256(hop_spki),
+                network_policy_digest: self.base.policy.policy_digest(),
+                not_before: WINDOW_START_US,
+                expires: WINDOW_END_US,
+            };
+            let raw = statement.encode_tbs().expect("named Edge TBS");
+            let (ed, pq) = self.base.keys.sign_domain(domain, &raw);
+            EdgeHopEvidence::new(&raw, &ed, &pq).expect("named Edge evidence")
+        }
+
+        /// Edge-built acceptor for Core 5, then upgraded in place.
+        fn mixed_acceptor(
+            &self,
+            peers: Vec<(ExpectedCoreHop, CoreHopEvidence)>,
+        ) -> Result<NamedCoreAcceptor, NamedInnerError> {
+            let edge_expected =
+                ExpectedNamedEdgeHop::new(EDGE2_DEVICE_ID, EDGE2_GENERATION).expect("Edge slot");
+            NamedCoreAcceptor::new(
+                &self.base.server.certificate_pem,
+                &self.base.server.private_key_pem,
+                self.base.anchor.clone(),
+                self.base.policy,
+                self.own(),
+                edge_expected,
+                self.edge_evidence(&self.edge.spki_der, EDGE_SIGNING_DOMAIN),
+            )
+            .expect("Edge-built acceptor")
+            .with_core_peers(self.own_evidence(), peers)
+        }
+
+        fn edge_client(&self) -> NamedEdgeClient {
+            self.dialer(&self.edge)
+        }
+
+        /// A valid chain-verified client whose key no statement names.
+        fn stranger_client(&self) -> NamedEdgeClient {
+            self.dialer(&self.stranger)
+        }
+
+        fn dialer(&self, leaf: &LeafMaterial) -> NamedEdgeClient {
+            NamedEdgeClient::new(
+                &leaf.certificate_pem,
+                &leaf.private_key_pem,
+                self.base.anchor.clone(),
+                self.base.policy,
+                self.own(),
+                self.base.evidence(
+                    CORE2_ID,
+                    GEN2,
+                    &self.base.server,
+                    self.base.policy.policy_digest(),
+                ),
+            )
+            .expect("named client")
+        }
+    }
+
+    #[test]
+    fn mixed_builder_rejects_empty_oversized_self_loop_and_duplicate_cores() {
+        let f = MixedFixture::new();
+        // Empty set.
+        assert_eq!(
+            f.mixed_acceptor(Vec::new()).err(),
+            Some(NamedInnerError::LocalIdentity)
+        );
+        // More than the reviewed maximum, independent of the entries' content.
+        let oversize = vec![f.peer_core(); MAX_SHARED_CORE_PEERS + 1];
+        assert_eq!(
+            f.mixed_acceptor(oversize).err(),
+            Some(NamedInnerError::LocalIdentity)
+        );
+        // Exactly the reviewed maximum passes the size bound; the duplicate
+        // refusal that follows proves ordering is not the reason it fails.
+        let full = vec![f.peer_core(); MAX_SHARED_CORE_PEERS];
+        assert_eq!(
+            f.mixed_acceptor(full).err(),
+            Some(NamedInnerError::CoreBinding)
+        );
+        // The local Core itself as a remote candidate (self loop).
+        let (own_expected, own_evidence) = (f.own(), f.own_evidence());
+        assert_eq!(
+            f.mixed_acceptor(vec![(own_expected, own_evidence)]).err(),
+            Some(NamedInnerError::CoreBinding)
+        );
+        // The same remote Core provisioned twice.
+        let duplicated = vec![f.peer_core(), f.peer_core()];
+        assert_eq!(
+            f.mixed_acceptor(duplicated).err(),
+            Some(NamedInnerError::CoreBinding)
+        );
+    }
+
+    #[test]
+    fn mixed_builder_rejects_generation_and_evidence_mismatch() {
+        let f = MixedFixture::new();
+        // Expected generation disagrees with the statement generation.
+        let (expected, evidence) = f.peer_core();
+        let wrong_generation = ExpectedCoreHop::new(CORE_ID, GEN1 + 1).expect("expected Core");
+        assert_eq!(
+            f.mixed_acceptor(vec![(wrong_generation, evidence)]).err(),
+            Some(NamedInnerError::CoreBinding)
+        );
+        // Evidence statement does not decode to a Core hop shape.
+        let garbage = CoreHopEvidence::new(&[0xff; CORE_HOP_TBS_LEN], &[1; 64], &[2; 3309])
+            .expect("bounded evidence");
+        assert_eq!(
+            f.mixed_acceptor(vec![(expected, garbage)]).err(),
+            Some(NamedInnerError::CoreBinding)
+        );
+        // Expected CoreID disagrees with the statement CoreID.
+        let (expected2, evidence2) = f.peer_core();
+        let wrong_core = ExpectedCoreHop::new(CORE_ID + 1, GEN1).expect("expected Core");
+        assert_eq!(
+            f.mixed_acceptor(vec![(wrong_core, evidence2)]).err(),
+            Some(NamedInnerError::CoreBinding)
+        );
+        // Statement signed for another policy digest.
+        let wrong_policy = f.base.evidence(CORE_ID, GEN1, &f.base.client, [9; 32]);
+        assert_eq!(
+            f.mixed_acceptor(vec![(expected2, wrong_policy)]).err(),
+            Some(NamedInnerError::Policy)
+        );
+        // Statement for another network.
+        let raw = CoreHopStatement {
+            net_id: [0x5a; 16],
+            core_id: CORE_ID,
+            identity_generation: GEN1,
+            authority: CoreHopAuthority::NetworkRoot,
+            authority_ref: [0; 16],
+            hop_spki_sha256: openssl::sha::sha256(&f.base.client.spki_der),
+            network_policy_digest: f.base.policy.policy_digest(),
+            not_before: WINDOW_START_US,
+            expires: WINDOW_END_US,
+        }
+        .encode_tbs()
+        .unwrap();
+        let (ed, pq) = f.base.keys.sign_domain(SIGNING_DOMAIN, &raw);
+        let other_net = CoreHopEvidence::new(&raw, &ed, &pq).unwrap();
+        assert_eq!(
+            f.mixed_acceptor(vec![(expected2, other_net)]).err(),
+            Some(NamedInnerError::Policy)
+        );
+        // A validity window with an inverted shape cannot be encoded by
+        // `encode_tbs`, so the shape bound is reached by corrupting the
+        // encoded window of an otherwise valid statement.
+        let mut inverted = f.base.ev1().statement().to_vec();
+        inverted[93..101].copy_from_slice(&WINDOW_END_US.to_be_bytes());
+        inverted[101..109].copy_from_slice(&WINDOW_START_US.to_be_bytes());
+        let valid = f.base.ev1();
+        let inverted = CoreHopEvidence::new(
+            &inverted,
+            valid.ed25519_signature(),
+            valid.mldsa65_signature(),
+        )
+        .unwrap();
+        assert_eq!(
+            f.mixed_acceptor(vec![(expected2, inverted)]).err(),
+            Some(NamedInnerError::CoreBinding)
+        );
+        // Local Core evidence disagrees with the local generation.
+        let edge_expected =
+            ExpectedNamedEdgeHop::new(EDGE2_DEVICE_ID, EDGE2_GENERATION).expect("Edge slot");
+        let acceptor = NamedCoreAcceptor::new(
+            &f.base.server.certificate_pem,
+            &f.base.server.private_key_pem,
+            f.base.anchor.clone(),
+            f.base.policy,
+            f.own(),
+            edge_expected,
+            f.edge_evidence(&f.edge.spki_der, EDGE_SIGNING_DOMAIN),
+        )
+        .expect("Edge-built acceptor");
+        let bad_own = f.base.evidence(
+            CORE2_ID,
+            GEN2 + 1,
+            &f.base.server,
+            f.base.policy.policy_digest(),
+        );
+        assert_eq!(
+            acceptor.with_core_peers(bad_own, vec![f.peer_core()]).err(),
+            Some(NamedInnerError::CoreBinding)
+        );
+    }
+
+    #[test]
+    fn mixed_builder_refuses_a_second_application_and_a_core_built_acceptor() {
+        let f = MixedFixture::new();
+        let once = f
+            .mixed_acceptor(vec![f.peer_core()])
+            .expect("shared entrance");
+        // A second builder call on the same object is refused.
+        assert_eq!(
+            once.with_core_peers(f.own_evidence(), vec![f.peer_core()])
+                .err(),
+            Some(NamedInnerError::LocalIdentity)
+        );
+        // A Core-built acceptor has no Edge peer to share the entrance with.
+        assert_eq!(
+            f.base
+                .server()
+                .with_core_peers(f.own_evidence(), vec![f.peer_core()])
+                .err(),
+            Some(NamedInnerError::LocalIdentity)
+        );
+    }
+
+    #[test]
+    fn mixed_acceptor_authorizes_the_core_peer_over_real_mtls() {
+        let f = MixedFixture::new();
+        let acceptor = f
+            .mixed_acceptor(vec![f.peer_core()])
+            .expect("shared entrance");
+        let (client, server) = real_tls_tests::pair(&f.base.client(), &acceptor);
+        let client = client.expect("Core 4 must accept Core 5");
+        let server = server.expect("Core 5 must accept Core 4 through the shared entrance");
+
+        // The Core peer was verified by the Core branch, not by the Edge one.
+        assert_eq!(server.local_role(), NodeRole::Core);
+        assert_eq!(server.peer().role(), NodeRole::Core);
+        assert_eq!(server.peer().core_id(), Some(CORE_ID));
+        assert_eq!(server.peer().identity_generation(), GEN1);
+        assert!(server.verified_core_hop().is_some());
+        assert!(server.verified_edge_hop().is_none());
+        // The local Core evidence was verified on this Mixed connection too.
+        let local = server
+            .local_core_hop()
+            .expect("local Core hop must be verified on a Mixed connection");
+        assert_eq!(
+            (local.core_id(), local.identity_generation()),
+            (CORE2_ID, GEN2)
+        );
+        assert_eq!(
+            server.peer().hop_spki_sha256(),
+            openssl::sha::sha256(&f.base.client.spki_der),
+            "the peer is bound to the SPKI actually seen on the wire"
+        );
+        assert_eq!(
+            client.channel_binding().expose_for_comparison(),
+            server.channel_binding().expose_for_comparison(),
+            "both ends must derive the same exporter"
+        );
+    }
+
+    #[test]
+    fn mixed_acceptor_authorizes_the_edge_peer_on_the_same_listener() {
+        let f = MixedFixture::new();
+        // Both a Core and the Edge are provisioned on one entrance.
+        let acceptor = f
+            .mixed_acceptor(vec![f.peer_core()])
+            .expect("shared entrance");
+        let (client, server) = real_tls_tests::pair(&f.edge_client(), &acceptor);
+        let client = client.expect("Edge must accept Core 5");
+        let server = server.expect("Core 5 must accept the named Edge through the shared entrance");
+
+        assert_eq!(server.peer().role(), NodeRole::Edge);
+        assert_eq!(server.peer().node_id(), EDGE2_DEVICE_ID);
+        assert_eq!(server.peer().identity_generation(), EDGE2_GENERATION);
+        assert!(server.verified_edge_hop().is_some());
+        assert!(server.verified_core_hop().is_none());
+        assert!(
+            server.local_core_hop().is_some(),
+            "local Core evidence is still verified on the Edge path"
+        );
+        assert_eq!(
+            client.channel_binding().expose_for_comparison(),
+            server.channel_binding().expose_for_comparison()
+        );
+    }
+
+    #[test]
+    fn mixed_acceptor_rejects_an_unprovisioned_peer_without_downgrading() {
+        let f = MixedFixture::new();
+        // Core 4 and the named Edge are provisioned. A third leaf chains to
+        // the same IA, so the strict handshake itself succeeds, but no
+        // statement names its key: the shared entrance must refuse it.
+        let acceptor = f
+            .mixed_acceptor(vec![f.peer_core()])
+            .expect("shared entrance");
+        let (client, server) = real_tls_tests::pair(&f.stranger_client(), &acceptor);
+        assert!(
+            client.is_ok(),
+            "the unprovisioned peer itself sees a valid Core"
+        );
+        assert_eq!(
+            server.err(),
+            Some(NamedInnerError::PeerKey),
+            "a handshake key named by no statement must be refused"
+        );
+    }
+
+    #[test]
+    fn mixed_acceptor_refuses_two_candidates_naming_the_same_hop_key() {
+        let f = MixedFixture::new();
+        // The Edge statement and a Core statement both name the Edge leaf
+        // SPKI. The hash comparison is ambiguous, so no candidate is tried.
+        let (expected, _evidence) = f.peer_core();
+        let ambiguous = f
+            .base
+            .evidence(CORE_ID, GEN1, &f.edge, f.base.policy.policy_digest());
+        let acceptor = f
+            .mixed_acceptor(vec![(expected, ambiguous)])
+            .expect("shared entrance");
+        let (client, server) = real_tls_tests::pair(&f.edge_client(), &acceptor);
+        assert!(client.is_ok());
+        assert_eq!(
+            server.err(),
+            Some(NamedInnerError::PeerKey),
+            "an ambiguous hop-hash selection must be refused"
+        );
+    }
+
+    #[test]
+    fn mixed_acceptor_rejects_a_tampered_core_signature() {
+        let f = MixedFixture::new();
+        // Same statement bytes, one flipped Ed25519 signature byte: the
+        // candidate is selected by its true SPKI hash and then refused by the
+        // full root-signature verification.
+        let (expected, evidence) = f.peer_core();
+        let mut ed = evidence.ed25519_signature().to_vec();
+        ed[0] ^= 1;
+        let tampered =
+            CoreHopEvidence::new(evidence.statement(), &ed, evidence.mldsa65_signature())
+                .expect("bounded evidence");
+        let acceptor = f
+            .mixed_acceptor(vec![(expected, tampered)])
+            .expect("shared entrance");
+        let (_, server) = real_tls_tests::pair(&f.base.client(), &acceptor);
+        assert_eq!(
+            server.err(),
+            Some(NamedInnerError::CoreBinding),
+            "a tampered root signature must not authorize a Core peer"
+        );
+    }
+
+    #[test]
+    fn mixed_acceptor_rejects_a_tampered_edge_signature() {
+        let f = MixedFixture::new();
+        let edge_expected =
+            ExpectedNamedEdgeHop::new(EDGE2_DEVICE_ID, EDGE2_GENERATION).expect("Edge slot");
+        let evidence = f.edge_evidence(&f.edge.spki_der, EDGE_SIGNING_DOMAIN);
+        let mut ed = evidence.ed25519_signature;
+        ed[0] ^= 1;
+        let tampered = EdgeHopEvidence::new(
+            &evidence.statement,
+            &ed,
+            evidence.mldsa65_signature.as_slice(),
+        )
+        .expect("bounded evidence");
+        let acceptor = NamedCoreAcceptor::new(
+            &f.base.server.certificate_pem,
+            &f.base.server.private_key_pem,
+            f.base.anchor.clone(),
+            f.base.policy,
+            f.own(),
+            edge_expected,
+            tampered,
+        )
+        .expect("Edge-built acceptor")
+        .with_core_peers(f.own_evidence(), vec![f.peer_core()])
+        .expect("shared entrance");
+        let (_, server) = real_tls_tests::pair(&f.edge_client(), &acceptor);
+        assert_eq!(
+            server.err(),
+            Some(NamedInnerError::EdgeBinding),
+            "a tampered Edge signature must not authorize an Edge peer"
         );
     }
 }

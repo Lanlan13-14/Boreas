@@ -137,8 +137,12 @@ fn parse_live_snapshot_json(raw: &str) -> Result<StatusSnapshot, String> {
         _ => return Err(invalid()),
     };
     let inbound_on = field("inbound_on")?.boolean().ok_or_else(invalid)?;
-    let inbound_connections = field("inbound_connections")?.unsigned().ok_or_else(invalid)?;
-    let outbound_upstreams = field("outbound_upstreams")?.unsigned().ok_or_else(invalid)?;
+    let inbound_connections = field("inbound_connections")?
+        .unsigned()
+        .ok_or_else(invalid)?;
+    let outbound_upstreams = field("outbound_upstreams")?
+        .unsigned()
+        .ok_or_else(invalid)?;
     let connected = field("daemon_connected")?.boolean().ok_or_else(invalid)?;
 
     Ok(StatusSnapshot {
@@ -161,7 +165,10 @@ fn parse_live_snapshot_json(raw: &str) -> Result<StatusSnapshot, String> {
 #[cfg(unix)]
 pub fn control_byte_counters(raw: &str) -> Option<(u64, u64)> {
     let root = crate::update::json::parse(raw.as_bytes()).ok()?;
-    Some((root.get("tx_bytes").ok()?.unsigned()?, root.get("rx_bytes").ok()?.unsigned()?))
+    Some((
+        root.get("tx_bytes").ok()?.unsigned()?,
+        root.get("rx_bytes").ok()?.unsigned()?,
+    ))
 }
 
 #[cfg(not(unix))]
@@ -171,7 +178,7 @@ pub fn control_byte_counters(_raw: &str) -> Option<(u64, u64)> {
 
 #[cfg(all(test, unix))]
 mod control_snapshot_tests {
-    use super::{parse_live_snapshot_json, RenderSecurityMode};
+    use super::{RenderSecurityMode, parse_live_snapshot_json};
 
     const VALID: &str = r#"{"command":"ctl.status","version":"0.1.0","node":"core-1","daemon_connected":true,"inbound_on":true,"inbound_connections":3,"outbound_upstreams":0,"security_mode":"hop-only"}"#;
 
@@ -187,10 +194,16 @@ mod control_snapshot_tests {
 
     #[test]
     fn byte_counters_are_optional_and_never_fabricated() {
-        let live = VALID.replace("\"security_mode\":\"hop-only\"", "\"security_mode\":\"hop-only\",\"tx_bytes\":123,\"rx_bytes\":456");
+        let live = VALID.replace(
+            "\"security_mode\":\"hop-only\"",
+            "\"security_mode\":\"hop-only\",\"tx_bytes\":123,\"rx_bytes\":456",
+        );
         assert_eq!(super::control_byte_counters(&live), Some((123, 456)));
         assert_eq!(super::control_byte_counters(VALID), None);
-        assert_eq!(super::control_byte_counters(&live.replace("\"rx_bytes\":456", "\"rx_bytes\":-1")), None);
+        assert_eq!(
+            super::control_byte_counters(&live.replace("\"rx_bytes\":456", "\"rx_bytes\":-1")),
+            None
+        );
     }
 
     #[test]
@@ -200,14 +213,20 @@ mod control_snapshot_tests {
         use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
         for body in [VALID.to_string(), format!("{}\n", " ".repeat(4096))] {
-            let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-            let dir = std::path::Path::new("/tmp").join(format!("bcs-{}-{nonce}", std::process::id()));
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir =
+                std::path::Path::new("/tmp").join(format!("bcs-{}-{nonce}", std::process::id()));
             std::fs::create_dir(&dir).unwrap();
             let path = dir.join("s");
             let listener = UnixListener::bind(&path).unwrap();
             let server = std::thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
-                stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
                 let mut request = String::new();
                 BufReader::new(&mut stream).read_line(&mut request).unwrap();
                 assert_eq!(request, "STATUS\n");
@@ -228,9 +247,15 @@ mod control_snapshot_tests {
             VALID.replace(",\"security_mode\":\"hop-only\"", ""),
             VALID.replace("\"inbound_connections\":3", "\"inbound_connections\":3.5"),
             VALID.replace("\"inbound_connections\":3", "\"inbound_connections\":-1"),
-            VALID.replace("\"inbound_connections\":3", "\"inbound_connections\":18446744073709551616"),
+            VALID.replace(
+                "\"inbound_connections\":3",
+                "\"inbound_connections\":18446744073709551616",
+            ),
             VALID.replace("\"inbound_on\":true", "\"inbound_on\":truefalse"),
-            VALID.replace("\"security_mode\":\"hop-only\"", "\"security_mode\":\"hop-only\",\"security_mode\":\"e2e-required\""),
+            VALID.replace(
+                "\"security_mode\":\"hop-only\"",
+                "\"security_mode\":\"hop-only\",\"security_mode\":\"e2e-required\"",
+            ),
             VALID.replace("ctl.status", "other"),
             format!("{VALID} trailing"),
         ] {
@@ -318,18 +343,21 @@ mod linux_daemon {
     use std::thread;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-    use boreas_crypto::{Policy, pq_wg::PqWgIdentity};
     use crate::node::OuterTransport;
-    use boreas_tunnel::ws::WsKeepaliveInterval;
+    use boreas_crypto::{Policy, pq_wg::PqWgIdentity};
     use boreas_pki::{
         Authority,
         authority_revocation::AuthorityRevocationTrust,
         management::ManagementTrust,
         network_policy_store::{CutoverAction, NetworkPolicyStore},
         provisioning::{
-            RootsBundle, parse_net_id_hex, read_status_snapshot_raw, verify_material_dir_with_roots, verify_pool_migration_bundle,
+            RootsBundle, parse_net_id_hex, read_status_snapshot_raw,
+            verify_material_dir_with_roots, verify_pool_migration_bundle,
         },
-        status_store::{AuthenticatedPeer, MAX_IDENTITY_REVOCATION_BYTES, MAX_SCOPED_REVOCATION_BYTES, StatusStore},
+        status_store::{
+            AuthenticatedPeer, MAX_IDENTITY_REVOCATION_BYTES, MAX_SCOPED_REVOCATION_BYTES,
+            StatusStore,
+        },
     };
     use boreas_proto::authority_revocation::SCOPED_REVOCATION_MAILBOXES;
     use boreas_proto::{
@@ -340,13 +368,19 @@ mod linux_daemon {
         Error as TunError, InspectedPacket, PacketIo, PacketRead, VirtualTun,
         linux::{LinuxTunDevice, LinuxTunError, LinuxTunQueue, TunConfig},
     };
+    use boreas_tunnel::ws::WsKeepaliveInterval;
     use boreas_tunnel::{
-        ClientTarget, LinkClient, LinkServer, OpenSslOuterTlsConnector,
-        PeerIdentity, PeerIdentityExtractor, PkiIdentityExtractor, PqWgE2eBackend,
-        PqWgInnerAcceptor, PqWgInnerConnector, TunnelError, VerifiedNodeIdentity,
-        e2e::{E2eCircuit, E2eL3Profile, accept_e2e_with_l3_profile_until, open_e2e_with_l3_profile_until},
+        ClientTarget, LinkClient, LinkServer, OpenSslOuterTlsConnector, PeerIdentity,
+        PeerIdentityExtractor, PkiIdentityExtractor, PqWgE2eBackend, PqWgInnerAcceptor,
+        PqWgInnerConnector, TunnelError, VerifiedNodeIdentity,
+        e2e::{
+            E2eCircuit, E2eL3Profile, accept_e2e_with_l3_profile_until,
+            open_e2e_with_l3_profile_until,
+        },
         failover,
-        packet_path::{InboundProgress, PacketPath, PacketPathError, PacketStats, PrivateDnsProvision},
+        packet_path::{
+            InboundProgress, PacketPath, PacketPathError, PacketStats, PrivateDnsProvision,
+        },
         resource::{Admission, Limits},
         session::{EstablishedSession, SessionPolicy},
     };
@@ -522,10 +556,14 @@ mod linux_daemon {
                     Self::increment(&self.write_errors);
                     match error {
                         LinuxTunError::PartialWrite => Self::increment(&self.write_partial),
-                        LinuxTunError::Io(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        LinuxTunError::Io(error)
+                            if error.kind() == std::io::ErrorKind::WouldBlock =>
+                        {
                             Self::increment(&self.write_would_block);
                         }
-                        LinuxTunError::Io(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                        LinuxTunError::Io(error)
+                            if error.kind() == std::io::ErrorKind::Interrupted =>
+                        {
                             Self::increment(&self.write_interrupted);
                         }
                         _ => {}
@@ -551,7 +589,9 @@ mod linux_daemon {
             );
             eprintln!(
                 "boreas-tun-write-errors would_block={} partial={} interrupted={}",
-                self.write_would_block.get(), self.write_partial.get(), self.write_interrupted.get(),
+                self.write_would_block.get(),
+                self.write_partial.get(),
+                self.write_interrupted.get(),
             );
         }
     }
@@ -565,7 +605,8 @@ mod linux_daemon {
     impl Drop for NonBlockingLinuxTun {
         fn drop(&mut self) {
             if self.metrics.is_some()
-                && let Some((read_syscalls, aggregate_reads, delivered_segments)) = self.queue.gso_read_counts()
+                && let Some((read_syscalls, aggregate_reads, delivered_segments)) =
+                    self.queue.gso_read_counts()
             {
                 eprintln!(
                     "boreas-tun-gso read_syscalls={read_syscalls} aggregate_reads={aggregate_reads} delivered_segments={delivered_segments}"
@@ -1407,7 +1448,8 @@ mod linux_daemon {
         .map_err(|_| {
             StandbyDialFailure::Protocol("standby: pq-wg inner connector setup failed".to_string())
         })?;
-        let cancellation = Arc::new(boreas_tunnel::socket_cancellation::SocketCancellation::default());
+        let cancellation =
+            Arc::new(boreas_tunnel::socket_cancellation::SocketCancellation::default());
         *lock_mutex(&shared.interrupt) = Some(Arc::clone(&cancellation));
         let _interrupt = InterruptGuard { shared };
         if shared.stop.load(Ordering::SeqCst) {
@@ -1415,7 +1457,9 @@ mod linux_daemon {
             return Err(StandbyDialFailure::Stopped);
         }
         let observer = Arc::clone(&cancellation);
-        let link = config.transport.link_client(&config.mat_dir, Box::new(inner))
+        let link = config
+            .transport
+            .link_client(&config.mat_dir, Box::new(inner))
             .map_err(StandbyDialFailure::Protocol)?
             .with_ws_keepalive(config.ws_keepalive)
             .with_socket_observer(move |tcp| observer.observe(tcp));
@@ -1430,22 +1474,31 @@ mod linux_daemon {
         })?;
         let interrupt = Arc::clone(&cancellation);
         let watcher = StatusWatchdog::start_with_interrupt(
-            Arc::clone(&config.status_store), config.status_path.clone(), config.policy_window,
-            move || interrupt.cancel(), |_, _| {}, Arc::clone(&shared.counters),
-            STATUS_RECHECK_INTERVAL, Some(slots),
+            Arc::clone(&config.status_store),
+            config.status_path.clone(),
+            config.policy_window,
+            move || interrupt.cancel(),
+            |_, _| {},
+            Arc::clone(&shared.counters),
+            STATUS_RECHECK_INTERVAL,
+            Some(slots),
         );
-        let result = link
-            .connect_preconnected(tcp, &config.target, config.policy.clone());
+        let result = link.connect_preconnected(tcp, &config.target, config.policy.clone());
         let fault = watcher.fault_handle();
         drop(watcher);
         if let Some(reason) = fault.get() {
             return Err(StandbyDialFailure::Protocol(reason.clone()));
         }
-        let session = result
-            .map_err(|error| if shared.stop.load(Ordering::SeqCst) {
+        let session = result.map_err(|error| {
+            if shared.stop.load(Ordering::SeqCst) {
                 StandbyDialFailure::Stopped
-            } else { classify_tunnel_failure(error) })?;
-        let socket = session.transport_socket().map_err(|_| StandbyDialFailure::Transport)?;
+            } else {
+                classify_tunnel_failure(error)
+            }
+        })?;
+        let socket = session
+            .transport_socket()
+            .map_err(|_| StandbyDialFailure::Transport)?;
         let fd = socket.as_raw_fd();
         config.policy_window.check().map_err(|e| {
             StandbyDialFailure::Protocol(format!(
@@ -1531,8 +1584,9 @@ mod linux_daemon {
         // check with no file IO, under the same lock as the publication.
         let published = {
             let store = lock_mutex(&shared.config.status_store);
-            if let Err(reason) = revocation_slots(shared.config.policy.local, shared.config.expected_peer)
-                .and_then(|slots| check_committed_identity_revocations(&store, slots))
+            if let Err(reason) =
+                revocation_slots(shared.config.policy.local, shared.config.expected_peer)
+                    .and_then(|slots| check_committed_identity_revocations(&store, slots))
             {
                 reject_standby(&shared, reason);
                 return;
@@ -1731,15 +1785,23 @@ mod linux_daemon {
                 .counters
                 .standby_polls
                 .store(polls, Ordering::SeqCst);
-            let mut slot=lock_mutex(&self.shared.slot);
-            if let Some(link)=slot.as_mut() {
+            let mut slot = lock_mutex(&self.shared.slot);
+            if let Some(link) = slot.as_mut() {
                 match link.session.maintain_idle_transport() {
-                    Ok(())=>Some(SocketHealth::Alive),
-                    Err(TunnelError::Closed | TunnelError::Io(std::io::ErrorKind::UnexpectedEof
-                        | std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe)) => Some(SocketHealth::PeerClosed),
+                    Ok(()) => Some(SocketHealth::Alive),
+                    Err(
+                        TunnelError::Closed
+                        | TunnelError::Io(
+                            std::io::ErrorKind::UnexpectedEof
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::BrokenPipe,
+                        ),
+                    ) => Some(SocketHealth::PeerClosed),
                     Err(_) => Some(SocketHealth::Unread),
                 }
-            } else {Some(socket_health(fd))}
+            } else {
+                Some(socket_health(fd))
+            }
         }
 
         /// Bounded wait for a standby session before a failover verdict.
@@ -1798,9 +1860,7 @@ mod linux_daemon {
         Ok(ClientTarget {
             address: resolve_addr(endpoint)?,
             ws_host: ws_override.unwrap_or(endpoint).to_string(),
-            tls_server_name: tls_override
-                .map(str::to_string)
-                .unwrap_or_default(),
+            tls_server_name: tls_override.map(str::to_string).unwrap_or_default(),
             path: path.to_string(),
         })
     }
@@ -1811,14 +1871,21 @@ mod linux_daemon {
         let net_id = fs::read_to_string(ca_dir.join("net_id.hex"))
             .map_err(|e| format!("read net id: {e}"))?;
         let net_id = net_id.trim();
-        if net_id.len() != 32 { return Err("net id length".into()); }
+        if net_id.len() != 32 {
+            return Err("net id length".into());
+        }
         let mut id = [0u8; 16];
         for i in 0..16 {
-            id[i] = u8::from_str_radix(&net_id[i*2..i*2+2], 16).map_err(|_| "net id hex")?;
+            id[i] = u8::from_str_radix(&net_id[i * 2..i * 2 + 2], 16).map_err(|_| "net id hex")?;
         }
-        let (sequence, _issued, valid_until) = boreas_pki::provisioning::verify_status_freshness_from_roots(
-            &roots, status_path, id, now,
-        ).map_err(|e| format!("verify current status: {e:?}"))?;
+        let (sequence, _issued, valid_until) =
+            boreas_pki::provisioning::verify_status_freshness_from_roots(
+                &roots,
+                status_path,
+                id,
+                now,
+            )
+            .map_err(|e| format!("verify current status: {e:?}"))?;
         if valid_until.saturating_sub(now) > 6 * 3_600 * 1_000_000 {
             return Ok(());
         }
@@ -1832,7 +1899,9 @@ mod linux_daemon {
 
     fn flush_dns() {
         #[cfg(target_os = "linux")]
-        let _ = std::process::Command::new("resolvectl").args(["flush-caches"]).status();
+        let _ = std::process::Command::new("resolvectl")
+            .args(["flush-caches"])
+            .status();
     }
 
     fn resolve_hostport(spec: &str) -> Result<SocketAddr, String> {
@@ -1861,9 +1930,17 @@ mod linux_daemon {
     fn follow_http_redirects(start: &str) -> Result<String, String> {
         let out = std::process::Command::new("curl")
             .args([
-                "-fsS", "--max-redirs", "5", "--max-time", "15",
-                "-o", "/dev/null", "-w", "%{url_effective}\n",
-                "--", start,
+                "-fsS",
+                "--max-redirs",
+                "5",
+                "--max-time",
+                "15",
+                "-o",
+                "/dev/null",
+                "-w",
+                "%{url_effective}\n",
+                "--",
+                start,
             ])
             .output()
             .map_err(|e| format!("daemon: curl redirect probe: {e}"))?;
@@ -1874,13 +1951,23 @@ mod linux_daemon {
             ));
         }
         let final_url = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        let rest = final_url.split_once("://").map(|(_, r)| r).unwrap_or(&final_url);
+        let rest = final_url
+            .split_once("://")
+            .map(|(_, r)| r)
+            .unwrap_or(&final_url);
         let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
         let authority = authority.split('@').next_back().unwrap_or(authority);
-        let default_port = if final_url.to_ascii_lowercase().starts_with("https://") { "443" } else { "80" };
+        let default_port = if final_url.to_ascii_lowercase().starts_with("https://") {
+            "443"
+        } else {
+            "80"
+        };
         if let Some(h) = authority.strip_prefix('[') {
             let (h, p) = h.split_once(']').ok_or("daemon: bad IPv6 redirect host")?;
-            let port = p.strip_prefix(':').filter(|s| !s.is_empty()).unwrap_or(default_port);
+            let port = p
+                .strip_prefix(':')
+                .filter(|s| !s.is_empty())
+                .unwrap_or(default_port);
             return Ok(format!("{h}:{port}"));
         }
         if let Some((h, p)) = authority.rsplit_once(':')
@@ -1925,7 +2012,8 @@ mod linux_daemon {
         }
         let bundle = RootsBundle::decode(&raw)
             .map_err(|e| format!("daemon: status trust from roots failed: {e}"))?;
-        let (fingerprint, authorizations) = bundle.verify_all(net_id, now_us)
+        let (fingerprint, authorizations) = bundle
+            .verify_all(net_id, now_us)
             .map_err(|e| format!("daemon: status trust from roots failed: {e}"))?;
         if fingerprint != expected_root_fingerprint {
             return Err(
@@ -1934,8 +2022,11 @@ mod linux_daemon {
         }
         let mut trust = ManagementTrust::new(net_id);
         let mut identity_trust = AuthorityRevocationTrust::new(net_id);
-        let pin = bundle.network_root_pin().map_err(|e| format!("daemon: revocation root pin: {e}"))?;
-        identity_trust.add_network_root(&pin, fingerprint)
+        let pin = bundle
+            .network_root_pin()
+            .map_err(|e| format!("daemon: revocation root pin: {e}"))?;
+        identity_trust
+            .add_network_root(&pin, fingerprint)
             .map_err(|e| format!("daemon: revocation root pin rejected: {e}"))?;
         let mut has_status = false;
         for authorization in authorizations {
@@ -1944,9 +2035,12 @@ mod linux_daemon {
             trust
                 .add_verified_issuer(&authorization)
                 .map_err(|e| format!("daemon: status trust issuer rejected: {e}"))?;
-            if matches!(authority, Authority::IdentityAuthority | Authority::RouteAuthority
-                | Authority::CoreOperationalKey { .. })
-            {
+            if matches!(
+                authority,
+                Authority::IdentityAuthority
+                    | Authority::RouteAuthority
+                    | Authority::CoreOperationalKey { .. }
+            ) {
                 identity_trust
                     .add_verified_issuer(authorization)
                     .map_err(|e| format!("daemon: scoped revocation issuer rejected: {e}"))?;
@@ -1993,7 +2087,10 @@ mod linux_daemon {
             .ok_or_else(|| "daemon: invalid verified endpoint slot".to_string())
     }
 
-    fn revocation_slots(local: PeerIdentity, peer: PeerIdentity) -> Result<[AuthenticatedPeer; 2], String> {
+    fn revocation_slots(
+        local: PeerIdentity,
+        peer: PeerIdentity,
+    ) -> Result<[AuthenticatedPeer; 2], String> {
         Ok([
             auth_slot(local.net_id, local.node_id, local.identity_generation)?,
             auth_slot(peer.net_id, peer.node_id, peer.identity_generation)?,
@@ -2017,9 +2114,15 @@ mod linux_daemon {
         status_path: &Path,
         endpoints: [AuthenticatedPeer; 2],
     ) -> Result<(), String> {
-        for (class, name, max) in std::iter::once((None, "identity-revocation.signed", MAX_IDENTITY_REVOCATION_BYTES))
-            .chain(SCOPED_REVOCATION_MAILBOXES.map(|(class, name)| (Some(class), name, MAX_SCOPED_REVOCATION_BYTES)))
-        {
+        for (class, name, max) in std::iter::once((
+            None,
+            "identity-revocation.signed",
+            MAX_IDENTITY_REVOCATION_BYTES,
+        ))
+        .chain(
+            SCOPED_REVOCATION_MAILBOXES
+                .map(|(class, name)| (Some(class), name, MAX_SCOPED_REVOCATION_BYTES)),
+        ) {
             let file = match fs::OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
@@ -2029,12 +2132,15 @@ mod linux_daemon {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(format!("daemon: {name} mailbox open failed: {e}")),
             };
-            let metadata = file.metadata().map_err(|e| format!("daemon: {name} mailbox: {e}"))?;
+            let metadata = file
+                .metadata()
+                .map_err(|e| format!("daemon: {name} mailbox: {e}"))?;
             if !metadata.is_file() || metadata.len() > max as u64 {
                 return Err(format!("daemon: invalid {name} mailbox file"));
             }
             let mut raw = Vec::new();
-            file.take(max as u64 + 1).read_to_end(&mut raw)
+            file.take(max as u64 + 1)
+                .read_to_end(&mut raw)
                 .map_err(|e| format!("daemon: {name} mailbox read failed: {e}"))?;
             let now = now_utc_us()?;
             let result = match class {
@@ -2045,7 +2151,9 @@ mod linux_daemon {
             // Mailbox verification cannot extend the independent snapshot cutoff.
             let now = now_utc_us()?;
             let mono_now = Instant::now();
-            store.current_fresh(now, mono_now).and_then(|status| status.check(now, mono_now))
+            store
+                .current_fresh(now, mono_now)
+                .and_then(|status| status.check(now, mono_now))
                 .map_err(|e| format!("daemon: status not fresh after {name} check: {e}"))?;
         }
         check_committed_identity_revocations(store, endpoints)
@@ -2056,15 +2164,18 @@ mod linux_daemon {
         endpoints: [AuthenticatedPeer; 2],
     ) -> Result<(), String> {
         for endpoint in endpoints {
-            let identity = store.identity_revoked(&endpoint)
+            let identity = store
+                .identity_revoked(&endpoint)
                 .map_err(|e| format!("daemon: identity revocation state unusable: {e}"))?;
-            let core = store.core_revoked(&endpoint)
+            let core = store
+                .core_revoked(&endpoint)
                 .map_err(|e| format!("daemon: Core revocation state unusable: {e}"))?;
             if identity || core {
                 let class = if identity { "identity" } else { "Core" };
                 return Err(format!(
                     "daemon: {class} node {} generation {} revoked; business path denied or halted",
-                    endpoint.node_id(), endpoint.identity_generation()
+                    endpoint.node_id(),
+                    endpoint.identity_generation()
                 ));
             }
         }
@@ -2146,7 +2257,9 @@ mod linux_daemon {
                         .get(i + 1)
                         .ok_or_else(|| format!("daemon: missing value for `{flag}`"))?;
                     match flag {
-                        "--pool-cutover" if pool_approval.is_none() => pool_approval = Some(val.as_str()),
+                        "--pool-cutover" if pool_approval.is_none() => {
+                            pool_approval = Some(val.as_str())
+                        }
                         "--pool-cutover-action" if pool_action.is_none() => {
                             pool_action = Some(match val.as_str() {
                                 "check" => CutoverAction::Check,
@@ -2156,7 +2269,9 @@ mod linux_daemon {
                             });
                         }
                         "--transport" if transport.is_none() => {
-                            transport = Some(OuterTransport::parse(val).map_err(|e| format!("daemon: {e}"))?);
+                            transport = Some(
+                                OuterTransport::parse(val).map_err(|e| format!("daemon: {e}"))?,
+                            );
                         }
                         "--transport" => return Err("daemon: duplicate --transport".into()),
                         "--config" => config_path = Some(PathBuf::from(val)),
@@ -2192,8 +2307,12 @@ mod linux_daemon {
                         }
                         "--private-dns-dir" if dns_dir.is_none() => dns_dir = Some(val.into()),
                         "--private-dns-pin" if dns_pin.is_none() => dns_pin = Some(val.into()),
-                        "--public-dns-upstream" if public_dns_upstream.is_none() => public_dns_upstream = Some(val.into()),
-                        "--private-dns-backup" if dns_backup.is_none() => dns_backup = Some(val.clone()),
+                        "--public-dns-upstream" if public_dns_upstream.is_none() => {
+                            public_dns_upstream = Some(val.into())
+                        }
+                        "--private-dns-backup" if dns_backup.is_none() => {
+                            dns_backup = Some(val.clone())
+                        }
                         "--private-dns-backup-identity" if dns_backup_identity.is_none() => {
                             dns_backup_identity = Some(val.into());
                         }
@@ -2202,8 +2321,10 @@ mod linux_daemon {
                         "--tls-name" => tls_name = Some(val.clone()),
                         "--ws-host" => ws_host = Some(val.clone()),
                         "--ws-path" if !ws_path_set => {
-                            boreas_tunnel::ws::validate_path(val).map_err(|_|"daemon: invalid --ws-path")?;
-                            ws_path = val.clone(); ws_path_set=true;
+                            boreas_tunnel::ws::validate_path(val)
+                                .map_err(|_| "daemon: invalid --ws-path")?;
+                            ws_path = val.clone();
+                            ws_path_set = true;
                         }
                         "--ws-path" => return Err("daemon: duplicate --ws-path".into()),
                         "--tun-name" => tun_name = Some(val.clone()),
@@ -2245,37 +2366,63 @@ mod linux_daemon {
 
         let transport = transport.unwrap_or(OuterTransport::Direct);
         if wss_fallback && (mode != Mode::Serve || transport != OuterTransport::Wss) {
-            return Err("daemon: --wss-fallback requires a Core --transport cdn-wss listener".into());
+            return Err(
+                "daemon: --wss-fallback requires a Core --transport cdn-wss listener".into(),
+            );
         }
-        if mode == Mode::Connect && transport == OuterTransport::Wss
-            && !tls_name.as_deref().is_some_and(crate::node::valid_tls_name) {
+        if mode == Mode::Connect
+            && transport == OuterTransport::Wss
+            && !tls_name.as_deref().is_some_and(crate::node::valid_tls_name)
+        {
             return Err("daemon: CDN WSS requires an explicit --tls-name".into());
         }
         // Legacy CLI keeps the built-in idle Ping interval; the removable
         // public override is gone and v4 config owns its own ping interval.
         let ws_keepalive = WsKeepaliveInterval::default();
-        let plan = match (pool_approval, pool_action) {
-            (None, None) => None,
-            (Some(text), Some(action)) => Some(pool_cutover::Plan::parse(text, action)?),
-            _ => return Err("daemon: --pool-cutover and --pool-cutover-action must be supplied together".into()),
-        };
+        let plan =
+            match (pool_approval, pool_action) {
+                (None, None) => None,
+                (Some(text), Some(action)) => Some(pool_cutover::Plan::parse(text, action)?),
+                _ => return Err(
+                    "daemon: --pool-cutover and --pool-cutover-action must be supplied together"
+                        .into(),
+                ),
+            };
         let public_dns = public_dns_upstream.is_some() || public_dns_client;
         if plan.is_some() {
-            if provisioned || virtual_tun || tun_tcpv4_gso || multi_active_profile.is_some()
-                || dns_only || public_dns || dns_dir.is_some() || dns_pin.is_some()
-                || dns_backup.is_some() || dns_backup_identity.is_some()
+            if provisioned
+                || virtual_tun
+                || tun_tcpv4_gso
+                || multi_active_profile.is_some()
+                || dns_only
+                || public_dns
+                || dns_dir.is_some()
+                || dns_pin.is_some()
+                || dns_backup.is_some()
+                || dns_backup_identity.is_some()
             {
                 return Err("daemon: pool cutover supports only standalone real TUN single-lane direct IPv4 without DNS or GSO".into());
             }
-            let endpoint = match (mode, listen_spec.as_deref(), connect_spec.as_deref()) {
-                (Mode::Serve, Some(addr), None) => addr,
-                (Mode::Connect, None, Some(addr)) => addr,
-                _ => return Err("daemon: pool cutover requires explicit Core --listen or Edge --connect".into()),
-            };
-            let addr = endpoint.parse::<std::net::SocketAddrV4>()
-                .map_err(|_| "daemon: pool cutover endpoint must be a literal IPv4 address and port")?;
-            if addr.port() == 0 || addr.ip().is_unspecified() || addr.ip().is_multicast() || addr.ip().is_broadcast() {
-                return Err("daemon: pool cutover requires a specific unicast underlay endpoint".into());
+            let endpoint =
+                match (mode, listen_spec.as_deref(), connect_spec.as_deref()) {
+                    (Mode::Serve, Some(addr), None) => addr,
+                    (Mode::Connect, None, Some(addr)) => addr,
+                    _ => return Err(
+                        "daemon: pool cutover requires explicit Core --listen or Edge --connect"
+                            .into(),
+                    ),
+                };
+            let addr = endpoint.parse::<std::net::SocketAddrV4>().map_err(
+                |_| "daemon: pool cutover endpoint must be a literal IPv4 address and port",
+            )?;
+            if addr.port() == 0
+                || addr.ip().is_unspecified()
+                || addr.ip().is_multicast()
+                || addr.ip().is_broadcast()
+            {
+                return Err(
+                    "daemon: pool cutover requires a specific unicast underlay endpoint".into(),
+                );
             }
             // Only canonical numeric addresses reach the existing direct path.
             match mode {
@@ -2283,9 +2430,13 @@ mod linux_daemon {
                 Mode::Connect => connect_spec = Some(addr.to_string()),
             }
         }
-        if public_dns && (dns_dir.is_none() || dns_pin.is_none() || virtual_tun || tun_tcpv4_gso
-            || (mode == Mode::Serve && public_dns_client)
-            || (mode == Mode::Connect && public_dns_upstream.is_some()))
+        if public_dns
+            && (dns_dir.is_none()
+                || dns_pin.is_none()
+                || virtual_tun
+                || tun_tcpv4_gso
+                || (mode == Mode::Serve && public_dns_client)
+                || (mode == Mode::Connect && public_dns_upstream.is_some()))
         {
             return Err("daemon: public DNS requires pinned DNS, real TUN without GSO, Core-only upstream configuration and Edge-only client opt-in".into());
         }
@@ -2298,13 +2449,20 @@ mod linux_daemon {
             return Err("daemon: DNS backup options require connect --private-dns-only".into());
         }
         if dns_only
-            && (dns_dir.is_none() || dns_pin.is_none() || virtual_tun || tun_tcpv4_gso
-                || multi_active_profile.is_some() || provisioned)
+            && (dns_dir.is_none()
+                || dns_pin.is_none()
+                || virtual_tun
+                || tun_tcpv4_gso
+                || multi_active_profile.is_some()
+                || provisioned)
         {
             return Err("daemon: --private-dns-only requires pinned DNS and a standalone real TUN without GSO or multi-active lanes".into());
         }
-        if dns_only && mode == Mode::Connect
-            && (connect_spec.is_none() || (transport == OuterTransport::Wss && tls_name.is_none()) || dns_backup.is_none()
+        if dns_only
+            && mode == Mode::Connect
+            && (connect_spec.is_none()
+                || (transport == OuterTransport::Wss && tls_name.is_none())
+                || dns_backup.is_none()
                 || dns_backup_identity.is_none())
         {
             return Err("daemon: DNS replica selection requires explicit primary, TLS name, backup endpoint and signed backup identity".into());
@@ -2354,16 +2512,14 @@ mod linux_daemon {
         let cfg_file = config_path.ok_or_else(|| "daemon: `--config` is required".to_string())?;
         let mat_dir =
             material_dir.ok_or_else(|| "daemon: `--material-dir` is required".to_string())?;
-        let dns_tcp_profile = dns_dir.is_some()
-            && dns_pin.is_some()
-            && !virtual_tun
-            && !tun_tcpv4_gso;
+        let dns_tcp_profile =
+            dns_dir.is_some() && dns_pin.is_some() && !virtual_tun && !tun_tcpv4_gso;
         let config = if plan.is_some() {
             Config::read_pool_cutover_file(&cfg_file)
         } else {
             Config::read_file(&cfg_file, daemon_capabilities(dns_tcp_profile))
         }
-            .map_err(|e| format!("daemon config rejected: {e}"))?;
+        .map_err(|e| format!("daemon config rejected: {e}"))?;
 
         if config.security.mode != CfgMode::E2eRequired {
             return Err(
@@ -2413,40 +2569,73 @@ mod linux_daemon {
             root_ed25519_der: &policy_root_ed_path,
             root_mldsa65_der: &policy_root_pq_path,
         };
-        let policy_owner = policy_state_owner_uid.ok_or(
-            "daemon: `--network-policy-state-owner-uid` is required",
-        )?;
+        let policy_owner = policy_state_owner_uid
+            .ok_or("daemon: `--network-policy-state-owner-uid` is required")?;
         let now_us = now_utc_us()?;
         let (verified, network_policy, network_root, network_context, mut policy_store, bound) =
             if let Some(plan) = &plan {
                 let (policy, root, _) = crate::network_policy_runtime::verify_policy_material(
-                    policy_inputs, &policy_state_path, &config.paths.state_dir, cfg_net_id, plan.root,
-                ).map_err(|error| format!("daemon network policy rejected: {error}"))?;
+                    policy_inputs,
+                    &policy_state_path,
+                    &config.paths.state_dir,
+                    cfg_net_id,
+                    plan.root,
+                )
+                .map_err(|error| format!("daemon network policy rejected: {error}"))?;
                 let material = verify_pool_migration_bundle(&mat_dir, &roots_path, &policy, now_us)
                     .map_err(|e| format!("daemon: migration material rejected: {e}"))?;
                 let bound = plan.bind_material(&material, &policy, &config, mode)?;
-                let store = NetworkPolicyStore::open(&policy_state_path, cfg_net_id, plan.root, policy_owner)
-                    .map_err(|e| format!("daemon: existing pool policy state rejected: {e}"))?;
-                (material.bundle, policy, root, material.context, store, Some(bound))
+                let store = NetworkPolicyStore::open(
+                    &policy_state_path,
+                    cfg_net_id,
+                    plan.root,
+                    policy_owner,
+                )
+                .map_err(|e| format!("daemon: existing pool policy state rejected: {e}"))?;
+                (
+                    material.bundle,
+                    policy,
+                    root,
+                    material.context,
+                    store,
+                    Some(bound),
+                )
             } else {
                 let verified = verify_material_dir_with_roots(
-                    &mat_dir, &roots_path, Some(cfg_net_id), now_us, true,
-                ).map_err(|e| format!("daemon trust/roots verification failed: {e}"))?;
+                    &mat_dir,
+                    &roots_path,
+                    Some(cfg_net_id),
+                    now_us,
+                    true,
+                )
+                .map_err(|e| format!("daemon trust/roots verification failed: {e}"))?;
                 let (policy, root, tbs) = crate::network_policy_runtime::verify_policy_material(
-                    policy_inputs, &policy_state_path, &config.paths.state_dir, cfg_net_id,
+                    policy_inputs,
+                    &policy_state_path,
+                    &config.paths.state_dir,
+                    cfg_net_id,
                     verified.root_fingerprint,
-                ).map_err(|error| format!("daemon network policy rejected: {error}"))?;
-                let context = policy.require_default_runtime()
+                )
+                .map_err(|error| format!("daemon network policy rejected: {error}"))?;
+                let context = policy
+                    .require_default_runtime()
                     .map_err(|e| format!("daemon network context rejected: {e}"))?;
                 // Hold the policy lock as well as the status lock for the daemon's
                 // lifetime. A live direct daemon cannot race the cutover writer.
                 let store = crate::network_policy_runtime::record_default_policy(
-                    &policy_state_path, policy_owner, &policy, &tbs,
-                ).map_err(|e| format!("daemon network policy state rejected: {e}"))?;
+                    &policy_state_path,
+                    policy_owner,
+                    &policy,
+                    &tbs,
+                )
+                .map_err(|e| format!("daemon network policy state rejected: {e}"))?;
                 (verified, policy, root, context, store, None)
             };
         let (mut status_trust, identity_trust) = bound_runtime_trust(
-            &roots_path, cfg_net_id, verified.root_fingerprint, now_utc_us()?,
+            &roots_path,
+            cfg_net_id,
+            verified.root_fingerprint,
+            now_utc_us()?,
         )?;
 
         // The signed policy is the sole address authority. A config prefix that
@@ -2470,8 +2659,13 @@ mod linux_daemon {
         // a later verification or clock observation.
         let mut signed_until = network_context.validity().1;
         if plan.is_some() {
-            signed_until = signed_until.min(verified.local.valid_until())
-                .min(verified.peer.as_ref().ok_or("daemon: migration peer missing")?.valid_until());
+            signed_until = signed_until.min(verified.local.valid_until()).min(
+                verified
+                    .peer
+                    .as_ref()
+                    .ok_or("daemon: migration peer missing")?
+                    .valid_until(),
+            );
         }
         let policy_window = PolicyWindow::new(signed_until)?;
 
@@ -2504,7 +2698,9 @@ mod linux_daemon {
             (dns_backup.as_deref(), dns_backup_identity.as_deref())
         {
             Some(private_dns_replica::Sources::load(
-                connect_spec.as_deref().ok_or("daemon: missing DNS primary")?,
+                connect_spec
+                    .as_deref()
+                    .ok_or("daemon: missing DNS primary")?,
                 backup,
                 backup_identity,
                 tls_name.as_deref().unwrap_or_default(),
@@ -2546,7 +2742,10 @@ mod linux_daemon {
                     zone,
                     dns.tcp,
                     public_dns,
-                    public_dns_upstream.as_deref().map(PublicUpstream::load).transpose()?,
+                    public_dns_upstream
+                        .as_deref()
+                        .map(PublicUpstream::load)
+                        .transpose()?,
                     identities_until,
                 )?;
                 if dns
@@ -2577,7 +2776,9 @@ mod linux_daemon {
 
         let mut identities = vec![local_vn, peer_vn];
         if let Some(sources) = &dns_sources {
-            private_dns.as_ref().ok_or("daemon: missing pinned DNS")?
+            private_dns
+                .as_ref()
+                .ok_or("daemon: missing pinned DNS")?
                 .check_source(sources.backup.identity.peer_identity())?;
             identities.push(sources.backup.identity.clone());
         }
@@ -2590,9 +2791,8 @@ mod linux_daemon {
         let tls_policy = Policy::production_default();
         let pq_identity = PqWgIdentity::from_private_key_file(&id_key)
             .map_err(|_| "daemon: pq-wg identity setup failed".to_string())?;
-        let e2e_backend =
-            PqWgE2eBackend::new(pq_identity.clone(), tls_policy, extractor.clone())
-                .map_err(|_| "daemon: pq-wg E2E backend setup failed".to_string())?;
+        let e2e_backend = PqWgE2eBackend::new(pq_identity.clone(), tls_policy, extractor.clone())
+            .map_err(|_| "daemon: pq-wg E2E backend setup failed".to_string())?;
 
         // Validate transport credentials before opening a TUN/control socket or
         // committing offline cutover state. The actual listener/client is built
@@ -2609,13 +2809,21 @@ mod linux_daemon {
         let canonical_state_dir = fs::canonicalize(&config.paths.state_dir)
             .map_err(|_| "daemon: cannot canonicalize state_dir for status store")?;
         let canonical_status_parent = fs::canonicalize(
-            status_state_file.parent().ok_or("daemon: status state path has no parent")?,
-        ).map_err(|_| "daemon: status state parent does not exist")?;
+            status_state_file
+                .parent()
+                .ok_or("daemon: status state path has no parent")?,
+        )
+        .map_err(|_| "daemon: status state parent does not exist")?;
         if canonical_status_parent != canonical_state_dir {
-            return Err("daemon: --status-state-file must be directly under the configured state_dir".into());
+            return Err(
+                "daemon: --status-state-file must be directly under the configured state_dir"
+                    .into(),
+            );
         }
         let canonical_status_state = canonical_status_parent.join(
-            status_state_file.file_name().ok_or("daemon: invalid status state filename")?,
+            status_state_file
+                .file_name()
+                .ok_or("daemon: invalid status state filename")?,
         );
         let status_path = mat_dir.join("status.signed");
         // Production path: if this host holds the StatusSigner keys, refresh the
@@ -2632,58 +2840,97 @@ mod linux_daemon {
             if plan.action == CutoverAction::Resume {
                 // Reject a partial policy transaction before processing the
                 // status mailbox on Resume; recheck the actual sequence below.
-                policy_store.cutover(&network_policy, plan.anchors(
-                    bound, &canonical_status_state, u64::MAX,
-                ), CutoverAction::Resume)
+                policy_store
+                    .cutover(
+                        &network_policy,
+                        plan.anchors(bound, &canonical_status_state, u64::MAX),
+                        CutoverAction::Resume,
+                    )
                     .map_err(|e| format!("daemon: pool cutover resume denied: {e}"))?;
             }
             StatusStore::open_for_pool_cutover(
-                &status_state_file, cfg_net_id, status_state_owner_uid, status_trust,
-                verified.root_fingerprint, identity_trust, plan.status_marker(bound, &canonical_status_state),
-                plan.original_status_state, plan.action,
+                &status_state_file,
+                cfg_net_id,
+                status_state_owner_uid,
+                status_trust,
+                verified.root_fingerprint,
+                identity_trust,
+                plan.status_marker(bound, &canonical_status_state),
+                plan.original_status_state,
+                plan.action,
             )
         } else {
             StatusStore::open_with_identity_revocations(
-                &status_state_file, cfg_net_id, status_state_owner_uid, status_trust,
-                verified.root_fingerprint, identity_trust,
+                &status_state_file,
+                cfg_net_id,
+                status_state_owner_uid,
+                status_trust,
+                verified.root_fingerprint,
+                identity_trust,
             )
-        }.map_err(|e| format!("daemon: durable status store open failed: {e:?}"))?;
-        let (gate_seq, _, _) = status_gate(&mut status_store, &status_path, now_utc_us()?, Instant::now())
-            .map_err(|e| format!("daemon: durable status gate failed before business: {e}"))?;
+        }
+        .map_err(|e| format!("daemon: durable status store open failed: {e:?}"))?;
+        let (gate_seq, _, _) = status_gate(
+            &mut status_store,
+            &status_path,
+            now_utc_us()?,
+            Instant::now(),
+        )
+        .map_err(|e| format!("daemon: durable status gate failed before business: {e}"))?;
         let targets = revocation_slots(local_peer, remote_peer)?;
         check_identity_revocations(&mut status_store, &status_path, targets)?;
         let l3_profile = if let Some((plan, bound)) = cutover {
             if gate_seq < plan.minimum_status {
-                return Err("daemon: cutover status sequence below coordinated approval floor".into());
+                return Err(
+                    "daemon: cutover status sequence below coordinated approval floor".into(),
+                );
             }
             check_committed_identity_revocations(&status_store, bound.sources)?;
             let now = now_utc_us()?;
-            status_store.current_fresh(now, Instant::now())
+            status_store
+                .current_fresh(now, Instant::now())
                 .map_err(|e| format!("daemon: cutover status not fresh: {e}"))?;
             policy_window.check()?;
             let anchors = plan.anchors(bound, &canonical_status_state, gate_seq);
             match plan.action {
                 CutoverAction::Check | CutoverAction::Commit => {
                     // Validate policy eligibility before changing either image.
-                    policy_store.cutover(&network_policy, anchors, CutoverAction::Check)
+                    policy_store
+                        .cutover(&network_policy, anchors, CutoverAction::Check)
                         .map_err(|e| format!("daemon: pool cutover policy check failed: {e}"))?;
                     if plan.action == CutoverAction::Commit {
                         // Policy marker first: a partial commit blocks ordinary
                         // startup and cannot resume without the status marker.
-                        policy_store.cutover(&network_policy, anchors, CutoverAction::Commit)
-                            .map_err(|e| format!("daemon: pool cutover policy commit failed: {e}"))?;
-                        status_store.commit_pool_cutover(anchors.approval_digest)
-                            .map_err(|e| format!("daemon: pool cutover status commit failed: {e}"))?;
+                        policy_store
+                            .cutover(&network_policy, anchors, CutoverAction::Commit)
+                            .map_err(|e| {
+                                format!("daemon: pool cutover policy commit failed: {e}")
+                            })?;
+                        status_store
+                            .commit_pool_cutover(anchors.approval_digest)
+                            .map_err(|e| {
+                                format!("daemon: pool cutover status commit failed: {e}")
+                            })?;
                     }
-                    println!("{{\"pool_cutover\":\"{}\",\"network_started\":false}}",
-                        if plan.action == CutoverAction::Commit { "committed" } else { "checked" });
+                    println!(
+                        "{{\"pool_cutover\":\"{}\",\"network_started\":false}}",
+                        if plan.action == CutoverAction::Commit {
+                            "committed"
+                        } else {
+                            "checked"
+                        }
+                    );
                     return Ok(());
                 }
                 CutoverAction::Resume => {
-                    policy_store.cutover(&network_policy, anchors, CutoverAction::Resume)
+                    policy_store
+                        .cutover(&network_policy, anchors, CutoverAction::Resume)
                         .map_err(|e| format!("daemon: pool cutover resume denied: {e}"))?;
-                    status_store.bind_pool_cutover_sources(bound.sources)
-                        .map_err(|e| format!("daemon: cannot bind cutover revocation continuity: {e}"))?;
+                    status_store
+                        .bind_pool_cutover_sources(bound.sources)
+                        .map_err(|e| {
+                            format!("daemon: cannot bind cutover revocation continuity: {e}")
+                        })?;
                     E2eL3Profile::direct_pool_cutover(plan.ceremony_digest(bound))
                 }
             }
@@ -2785,14 +3032,14 @@ mod linux_daemon {
                     listener
                         .set_nonblocking(true)
                         .map_err(|e| format!("daemon serve: listener nonblocking failed: {e}"))?;
-                    let server = LinkServer::new(Box::new(PqWgInnerAcceptor::new(
-                        pq_identity.clone(),
-                        tls_policy,
-                        extractor,
-                    ).map_err(|_| "daemon serve: pq-wg inner acceptor setup failed")?))
-                        .with_ws_keepalive(ws_keepalive).with_ws_path(&ws_path)
-                        .map_err(|_|"daemon serve: invalid WS path")?
-                        .with_wss_fallback(wss_fallback);
+                    let server = LinkServer::new(Box::new(
+                        PqWgInnerAcceptor::new(pq_identity.clone(), tls_policy, extractor)
+                            .map_err(|_| "daemon serve: pq-wg inner acceptor setup failed")?,
+                    ))
+                    .with_ws_keepalive(ws_keepalive)
+                    .with_ws_path(&ws_path)
+                    .map_err(|_| "daemon serve: invalid WS path")?
+                    .with_wss_fallback(wss_fallback);
                     multi_active::Endpoint::Core(listener, server, outer)
                 }
                 Mode::Connect => {
@@ -2813,13 +3060,10 @@ mod linux_daemon {
                         tls_server_name: server_name,
                         path: ws_path,
                     };
-                    let inner = PqWgInnerConnector::new(
-                        pq_identity.clone(),
-                        tls_policy,
-                        extractor,
-                    )
-                    .map_err(|_| "daemon connect: pq-wg inner connector setup failed")?;
-                    let client = transport.link_client(&mat_dir, Box::new(inner))?
+                    let inner = PqWgInnerConnector::new(pq_identity.clone(), tls_policy, extractor)
+                        .map_err(|_| "daemon connect: pq-wg inner connector setup failed")?;
+                    let client = transport
+                        .link_client(&mat_dir, Box::new(inner))?
                         .with_ws_keepalive(ws_keepalive);
                     multi_active::Endpoint::Edge(client, target)
                 }
@@ -3071,7 +3315,8 @@ mod linux_daemon {
         prefetched_frame_ready: Option<bool>,
         completed: usize,
     ) -> Result<bool, String> {
-        if !send_deferred && tun_fd.is_some()
+        if !send_deferred
+            && tun_fd.is_some()
             && (completed >= TUN_FAIR_INBOUND_QUANTUM || prefetched_frame_ready == Some(false))
         {
             let ready = poll_io(sock_fd, tun_fd, PathPoll::Read, Duration::ZERO)?;
@@ -3374,16 +3619,25 @@ mod linux_daemon {
         let accept_deadline = max_seconds
             .map(Duration::from_secs)
             .or_else(|| (!supervised).then_some(ACCEPT_WAIT))
-            .map(|wait| Instant::now().checked_add(wait).ok_or("daemon: accept deadline overflow"))
+            .map(|wait| {
+                Instant::now()
+                    .checked_add(wait)
+                    .ok_or("daemon: accept deadline overflow")
+            })
             .transpose()?;
         let replica_admission = if dns_only {
             let dns = private_dns.ok_or("daemon: missing pinned DNS")?;
             dns.check_source(session_policy.local)?;
             let slots = revocation_slots(session_policy.local, remote_peer)?;
             let mut store = lock_mutex(&status_store);
-            let (sequence, deadline, _) = status_gate(&mut store, status_path, now_utc_us()?, Instant::now())?;
+            let (sequence, deadline, _) =
+                status_gate(&mut store, status_path, now_utc_us()?, Instant::now())?;
             check_identity_revocations(&mut store, status_path, slots)?;
-            Some((sequence, deadline.min(policy_window.deadline()).min(dns.deadline()), slots))
+            Some((
+                sequence,
+                deadline.min(policy_window.deadline()).min(dns.deadline()),
+                slots,
+            ))
         } else {
             None
         };
@@ -3391,9 +3645,12 @@ mod linux_daemon {
             if let Some((sequence, _, slots)) = replica_admission {
                 policy_window.check()?;
                 let mut store = lock_mutex(&status_store);
-                let (current, _, _) = status_gate(&mut store, status_path, now_utc_us()?, Instant::now())?;
+                let (current, _, _) =
+                    status_gate(&mut store, status_path, now_utc_us()?, Instant::now())?;
                 if current != sequence {
-                    return Err("daemon: private DNS replica selection status sequence changed".into());
+                    return Err(
+                        "daemon: private DNS replica selection status sequence changed".into(),
+                    );
                 }
                 check_identity_revocations(&mut store, status_path, slots)?;
             }
@@ -3409,20 +3666,30 @@ mod linux_daemon {
             authenticated_per_peer: 2,
             bytes_global: 16 * 1024 * 1024,
         }));
-        let link_server = Arc::new(LinkServer::new(Box::new(
-            PqWgInnerAcceptor::new(pq_identity, tls_policy, extractor)
-                .map_err(|_| "daemon serve: pq-wg inner acceptor setup failed".to_string())?,
-        )).with_ws_keepalive(ws_keepalive).with_ws_path(ws_path)
-            .map_err(|_|"daemon serve: invalid WS path")?
-            .with_wss_fallback(wss_fallback));
-        let outer_acc=outer_acc.map(|outer|Arc::new(outer) as Arc<dyn boreas_tunnel::OuterTlsAcceptor>);
+        let link_server = Arc::new(
+            LinkServer::new(Box::new(
+                PqWgInnerAcceptor::new(pq_identity, tls_policy, extractor)
+                    .map_err(|_| "daemon serve: pq-wg inner acceptor setup failed".to_string())?,
+            ))
+            .with_ws_keepalive(ws_keepalive)
+            .with_ws_path(ws_path)
+            .map_err(|_| "daemon serve: invalid WS path")?
+            .with_wss_fallback(wss_fallback),
+        );
+        let outer_acc =
+            outer_acc.map(|outer| Arc::new(outer) as Arc<dyn boreas_tunnel::OuterTlsAcceptor>);
         let (mut accepted, sock_fd) = ingress::accept_peer(
-            &listener, link_server, outer_acc, session_policy, Arc::clone(&admission),
-            accept_deadline, || {
+            &listener,
+            link_server,
+            outer_acc,
+            session_policy,
+            Arc::clone(&admission),
+            accept_deadline,
+            || {
                 policy_window.check()?;
-                lock_revocation_gate(&status_store,status_path,slots)?;
+                lock_revocation_gate(&status_store, status_path, slots)?;
                 replica_gate()?;
-                Ok(replica_admission.map_or(policy_window.deadline(),|(_,until,_)|until))
+                Ok(replica_admission.map_or(policy_window.deadline(), |(_, until, _)| until))
             },
         )?;
 
@@ -3465,7 +3732,12 @@ mod linux_daemon {
             let dns = private_dns.ok_or("daemon: missing pinned DNS")?;
             private_dns_replica::accept_confirmation(&mut e2e, sock_fd, dns, phase_deadline())?;
             replica_gate()?;
-            Some(private_dns_replica::Epoch { ordinal: 1, active_path: PATH_PRIMARY, sequence, promotions: 0 })
+            Some(private_dns_replica::Epoch {
+                ordinal: 1,
+                active_path: PATH_PRIMARY,
+                sequence,
+                promotions: 0,
+            })
         } else {
             None
         };
@@ -3488,8 +3760,13 @@ mod linux_daemon {
             Arc::clone(&status_store),
             max_packets,
             0,
-            max_seconds.map(|seconds| Instant::now().checked_add(Duration::from_secs(seconds))
-                .ok_or("daemon: business deadline overflow")).transpose()?,
+            max_seconds
+                .map(|seconds| {
+                    Instant::now()
+                        .checked_add(Duration::from_secs(seconds))
+                        .ok_or("daemon: business deadline overflow")
+                })
+                .transpose()?,
             None,
             None,
             counters,
@@ -3573,8 +3850,10 @@ mod linux_daemon {
         let budget = Arc::new(ConnectionBudget::new());
         // One bounded byte ledger is shared across path promotions.
         let buffer_admission = Admission::new(Limits {
-            handshakes_global: 8, authenticated_global: 8,
-            authenticated_per_peer: 2, bytes_global: 16 * 1024 * 1024,
+            handshakes_global: 8,
+            authenticated_global: 8,
+            authenticated_per_peer: 2,
+            bytes_global: 16 * 1024 * 1024,
         });
         let inner_connector = PqWgInnerConnector::new(
             pq_identity.clone(),
@@ -3582,9 +3861,11 @@ mod linux_daemon {
             Arc::clone(&extractor) as Arc<dyn PeerIdentityExtractor>,
         )
         .map_err(|_| "daemon connect: pq-wg inner connector setup failed".to_string())?;
-        let cancellation = Arc::new(boreas_tunnel::socket_cancellation::SocketCancellation::default());
+        let cancellation =
+            Arc::new(boreas_tunnel::socket_cancellation::SocketCancellation::default());
         let observer = Arc::clone(&cancellation);
-        let link_client = transport.link_client(mat_dir, Box::new(inner_connector))?
+        let link_client = transport
+            .link_client(mat_dir, Box::new(inner_connector))?
             .with_ws_keepalive(ws_keepalive)
             .with_socket_observer(move |tcp| observer.observe(tcp));
         let endpoints = connect_endpoints(primary_spec, backup_spec);
@@ -3621,21 +3902,29 @@ mod linux_daemon {
                     // Watch status/identity while a redirected handshake blocks.
                     let interrupt = Arc::clone(&cancellation);
                     let watcher = StatusWatchdog::start_with_interrupt(
-                        Arc::clone(&status_store), status_path.to_path_buf(), policy_window,
-                        move || interrupt.cancel(), |_, _| {}, Arc::clone(counters),
-                        STATUS_RECHECK_INTERVAL, Some(slots),
+                        Arc::clone(&status_store),
+                        status_path.to_path_buf(),
+                        policy_window,
+                        move || interrupt.cancel(),
+                        |_, _| {},
+                        Arc::clone(counters),
+                        STATUS_RECHECK_INTERVAL,
+                        Some(slots),
                     );
                     // The transport crate owns the hop handshake deadline.
-                    let result = link_client
-                        .connect_preconnected(tcp, &target, session_policy.clone());
+                    let result =
+                        link_client.connect_preconnected(tcp, &target, session_policy.clone());
                     let fault = watcher.fault_handle();
                     drop(watcher);
                     cancellation.clear();
-                    if let Some(reason) = fault.get() { return Err(reason.clone()); }
+                    if let Some(reason) = fault.get() {
+                        return Err(reason.clone());
+                    }
                     let session = result.map_err(|e| {
-                            format!("daemon connect: WSS + pq768 hop session rejected: {e}")
-                        })?;
-                    let socket = session.transport_socket()
+                        format!("daemon connect: WSS + pq768 hop session rejected: {e}")
+                    })?;
+                    let socket = session
+                        .transport_socket()
                         .map_err(|e| format!("daemon connect: final transport socket: {e}"))?;
                     let fd = socket.as_raw_fd();
                     // Status or policy may have expired during the blocking
@@ -3656,15 +3945,12 @@ mod linux_daemon {
                         },
                         Ordering::SeqCst,
                     );
-                    link = Some((
-                        index,
-                        HopLink {
-                            session,
-                            fd,
-                            _socket: socket,
-                            _permit: permit,
-                        },
-                    ));
+                    link = Some((index, HopLink {
+                        session,
+                        fd,
+                        _socket: socket,
+                        _permit: permit,
+                    }));
                     break;
                 }
                 Err(EndpointAttemptError::TryBackup(_error)) => continue,
@@ -3752,7 +4038,9 @@ mod linux_daemon {
                 };
                 // Last business-admission boundary before the packet loop starts.
                 lock_revocation_gate(&status_store, status_path, slots).map_err(|e| {
-                    format!("daemon connect: durable status/identity gate failed before business: {e}")
+                    format!(
+                        "daemon connect: durable status/identity gate failed before business: {e}"
+                    )
                 })?;
                 if epoch > 1 {
                     // The rebuilt circuit has passed the final status/policy
@@ -4079,40 +4367,44 @@ mod linux_daemon {
                 peer_e2e.identity_generation,
             )?,
         ];
-        let dns_lease = if let Some(dns) = private_dns {
-            // Static DNS never borrows a future status renewal. Pin the exact
-            // admitted window after checking revocation for these generations.
-            policy_window.check()?;
-            let mut guard = lock_mutex(&status_store);
-            status_gate(&mut guard, status_path, now_utc_us()?, Instant::now())?;
-            check_identity_revocations(&mut guard, status_path, endpoints)?;
-            let fresh = guard
-                .current_fresh(now_utc_us()?, Instant::now())
-                .map_err(|e| format!("daemon: DNS status expired before bind: {e:?}"))?;
-            let until = fresh
-                .valid_until()
-                .ok_or("daemon: DNS status UTC cutoff unavailable")?;
-            let sequence = fresh.sequence();
-            if replica_epoch.is_some_and(|epoch| epoch.sequence != sequence) {
-                return Err("daemon: private DNS replica selection status sequence changed before bind".into());
-            }
-            let dns_deadline = fresh
-                .deadline()
-                .min(policy_window.deadline())
-                .min(if replica_epoch.is_some() {
-                    // Give a planned CLI budget stop a short chance to send
-                    // close_notify, without unbounding blocked packet I/O.
-                    deadline.and_then(|cutoff| cutoff.checked_add(Duration::from_secs(2)))
-                        .unwrap_or_else(|| policy_window.deadline())
-                } else {
-                    deadline.unwrap_or_else(|| policy_window.deadline())
-                });
-            let last_trusted_utc = guard.last_trusted_utc();
-            counters.status_sequence.store(sequence, Ordering::Relaxed);
-            Some((dns.bind(until, dns_deadline, last_trusted_utc), sequence))
-        } else {
-            None
-        };
+        let dns_lease =
+            if let Some(dns) = private_dns {
+                // Static DNS never borrows a future status renewal. Pin the exact
+                // admitted window after checking revocation for these generations.
+                policy_window.check()?;
+                let mut guard = lock_mutex(&status_store);
+                status_gate(&mut guard, status_path, now_utc_us()?, Instant::now())?;
+                check_identity_revocations(&mut guard, status_path, endpoints)?;
+                let fresh = guard
+                    .current_fresh(now_utc_us()?, Instant::now())
+                    .map_err(|e| format!("daemon: DNS status expired before bind: {e:?}"))?;
+                let until = fresh
+                    .valid_until()
+                    .ok_or("daemon: DNS status UTC cutoff unavailable")?;
+                let sequence = fresh.sequence();
+                if replica_epoch.is_some_and(|epoch| epoch.sequence != sequence) {
+                    return Err(
+                        "daemon: private DNS replica selection status sequence changed before bind"
+                            .into(),
+                    );
+                }
+                let dns_deadline = fresh.deadline().min(policy_window.deadline()).min(
+                    if replica_epoch.is_some() {
+                        // Give a planned CLI budget stop a short chance to send
+                        // close_notify, without unbounding blocked packet I/O.
+                        deadline
+                            .and_then(|cutoff| cutoff.checked_add(Duration::from_secs(2)))
+                            .unwrap_or_else(|| policy_window.deadline())
+                    } else {
+                        deadline.unwrap_or_else(|| policy_window.deadline())
+                    },
+                );
+                let last_trusted_utc = guard.last_trusted_utc();
+                counters.status_sequence.store(sequence, Ordering::Relaxed);
+                Some((dns.bind(until, dns_deadline, last_trusted_utc), sequence))
+            } else {
+                None
+            };
         // Move the circuit into one path; the lease and captured generations
         // cannot be transplanted into a second or promoted circuit.
         let mut path = if let (Some(dns), Some((lease, sequence))) = (private_dns, &dns_lease) {
@@ -4162,15 +4454,23 @@ mod linux_daemon {
         // No business bytes have been read. All role, replica and DNS lease
         // construction above is final; per-packet DNS authority remains live.
         let read_ahead_enabled = path.configure_direct_read_ahead(
-            tun.raw_fd().is_some(), replica_epoch.is_some(), buffer_admission,
+            tun.raw_fd().is_some(),
+            replica_epoch.is_some(),
+            buffer_admission,
         );
         if diagnostic_timing_enabled() {
             let role = match local_e2e.role {
-                boreas_crypto::NodeRole::Edge => "edge", boreas_crypto::NodeRole::Core => "core", _ => "other",
+                boreas_crypto::NodeRole::Edge => "edge",
+                boreas_crypto::NodeRole::Core => "core",
+                _ => "other",
             };
-            eprintln!("boreas-direct-prefetch role={role} enabled={} dns={} replica={} real_tun={}",
-                u8::from(read_ahead_enabled), u8::from(private_dns.is_some()),
-                u8::from(replica_epoch.is_some()), u8::from(tun.raw_fd().is_some()));
+            eprintln!(
+                "boreas-direct-prefetch role={role} enabled={} dns={} replica={} real_tun={}",
+                u8::from(read_ahead_enabled),
+                u8::from(private_dns.is_some()),
+                u8::from(replica_epoch.is_some()),
+                u8::from(tun.raw_fd().is_some())
+            );
         }
         let _dns_interrupt = if let (Some(dns), Some((lease, sequence))) = (private_dns, &dns_lease)
         {
@@ -4252,8 +4552,12 @@ mod linux_daemon {
             }
             if let Some(epoch) = replica_epoch {
                 counters.path_epoch.store(epoch.ordinal, Ordering::SeqCst);
-                counters.active_path.store(epoch.active_path, Ordering::SeqCst);
-                counters.failover_events.store(epoch.promotions, Ordering::SeqCst);
+                counters
+                    .active_path
+                    .store(epoch.active_path, Ordering::SeqCst);
+                counters
+                    .failover_events
+                    .store(epoch.promotions, Ordering::SeqCst);
                 if mode_name == "connect" {
                     counters.outbound_upstreams.store(1, Ordering::SeqCst);
                 }
@@ -4263,8 +4567,9 @@ mod linux_daemon {
             counters.connected.store(true, Ordering::SeqCst);
         }
 
-        let queued_progress = path.configure_queued_progress(buffer_admission)
-            .map_err(|error|format!("daemon: progress activation: {error:?}"))?;
+        let queued_progress = path
+            .configure_queued_progress(buffer_admission)
+            .map_err(|error| format!("daemon: progress activation: {error:?}"))?;
         let mut io_timing = diagnostic_timing_enabled().then(PathIoTiming::default);
         let mut last_dropped = 0u64;
         let tun_fd = tun.raw_fd();
@@ -4281,12 +4586,19 @@ mod linux_daemon {
         let check_replica_close = || -> Result<(), String> {
             if let (Some(epoch), Some(dns)) = (replica_epoch, private_dns) {
                 let mut store = lock_mutex(&status_store);
-                let (sequence, _, _) = status_gate(&mut store, status_path, now_utc_us()?, Instant::now())?;
+                let (sequence, _, _) =
+                    status_gate(&mut store, status_path, now_utc_us()?, Instant::now())?;
                 if sequence != epoch.sequence || !dns_current() {
-                    return Err("daemon: private DNS authorization lost before planned close".into());
+                    return Err(
+                        "daemon: private DNS authorization lost before planned close".into(),
+                    );
                 }
                 check_identity_revocations(&mut store, status_path, endpoints)?;
-                dns.check_source(if mode_name == "serve" { local_e2e } else { peer_e2e })?;
+                dns.check_source(if mode_name == "serve" {
+                    local_e2e
+                } else {
+                    peer_e2e
+                })?;
                 policy_window.check()?;
             }
             Ok(())
@@ -4378,8 +4690,8 @@ mod linux_daemon {
             // TLS record overheads, the relay header and the masked WS header.
             // PacketPath checks the threshold before appending one last packet.
             const SINGLE_RECORD_BATCH: usize = 16_288;
-            let batch_read_threshold = SINGLE_RECORD_BATCH
-                - (mtu + boreas_tunnel::packet_path::FRAME_PREFIX_LEN - 1);
+            let batch_read_threshold =
+                SINGLE_RECORD_BATCH - (mtu + boreas_tunnel::packet_path::FRAME_PREFIX_LEN - 1);
             const MAX_INBOUND_BATCH_PACKETS: usize = 32;
             let mut made_progress = transport_progress.advanced;
             let remaining_budget = max_packets
@@ -4415,15 +4727,26 @@ mod linux_daemon {
             if dns_sent > 0 {
                 made_progress = true;
                 let stats = path.stats();
-                counters.tx_packets.store(stats.outbound_packets, Ordering::Relaxed);
-                counters.tx_bytes.store(stats.outbound_bytes, Ordering::Relaxed);
+                counters
+                    .tx_packets
+                    .store(stats.outbound_packets, Ordering::Relaxed);
+                counters
+                    .tx_bytes
+                    .store(stats.outbound_bytes, Ordering::Relaxed);
             }
-            let out_limit = remaining_budget.saturating_sub(dns_sent).min(MAX_OUTBOUND_BATCH_PACKETS);
+            let out_limit = remaining_budget
+                .saturating_sub(dns_sent)
+                .min(MAX_OUTBOUND_BATCH_PACKETS);
             // When both sides write into full receive windows, neither can
             // reach the inbound turn. Leave packets in the host queue before
             // framing/encrypting them so the inbound path still makes progress.
             let preflight = if protect_send && !queued_progress {
-                Some(poll_io(sock_fd, tun_fd, PathPoll::SendPreflight, Duration::ZERO)?)
+                Some(poll_io(
+                    sock_fd,
+                    tun_fd,
+                    PathPoll::SendPreflight,
+                    Duration::ZERO,
+                )?)
             } else {
                 None
             };
@@ -4553,7 +4876,9 @@ mod linux_daemon {
                     }
                     // Only UDP-only Core DNS may synchronously emit a reply
                     // from this step. TCP-profile output is drained separately.
-                    if private_dns.is_some() && mode_name == "serve" && !dns_deferred_core
+                    if private_dns.is_some()
+                        && mode_name == "serve"
+                        && !dns_deferred_core
                         && limit - total < 2
                     {
                         check_replica_close()?;
@@ -4568,8 +4893,11 @@ mod linux_daemon {
                         // fairness. Yield only between whole packet/crypto
                         // steps; the first inbound attempt always runs.
                         if yield_buffered_inbound(
-                            sock_fd, tun_fd, send_deferred,
-                            path.prefetched_frame_ready(), step,
+                            sock_fd,
+                            tun_fd,
+                            send_deferred,
+                            path.prefetched_frame_ready(),
+                            step,
                         )? {
                             break;
                         }
@@ -4589,7 +4917,9 @@ mod linux_daemon {
                     break;
                 }
                 let progress = if let Some(timing) = &mut io_timing {
-                    timing.inbound_step(buffered, tun_fd, || path.step_inbound_progress(PATH_IO_TIMEOUT))
+                    timing.inbound_step(buffered, tun_fd, || {
+                        path.step_inbound_progress(PATH_IO_TIMEOUT)
+                    })
                 } else {
                     path.step_inbound_progress(PATH_IO_TIMEOUT)
                 };
@@ -4630,11 +4960,19 @@ mod linux_daemon {
             }
             if received_in_turn {
                 let stats = path.stats();
-                counters.rx_packets.store(stats.inbound_packets, Ordering::Relaxed);
-                counters.rx_bytes.store(stats.inbound_bytes, Ordering::Relaxed);
+                counters
+                    .rx_packets
+                    .store(stats.inbound_packets, Ordering::Relaxed);
+                counters
+                    .rx_bytes
+                    .store(stats.inbound_bytes, Ordering::Relaxed);
                 if private_dns.is_some() && mode_name == "serve" {
-                    counters.tx_packets.store(stats.outbound_packets, Ordering::Relaxed);
-                    counters.tx_bytes.store(stats.outbound_bytes, Ordering::Relaxed);
+                    counters
+                        .tx_packets
+                        .store(stats.outbound_packets, Ordering::Relaxed);
+                    counters
+                        .tx_bytes
+                        .store(stats.outbound_bytes, Ordering::Relaxed);
                 }
             }
             buffered = path.has_progress_input();
@@ -4644,7 +4982,12 @@ mod linux_daemon {
                     // Falling below the unsent watermark need not cause a
                     // readiness transition. Retry briefly without spinning on
                     // already-readable TUN or already-writable TCP descriptors.
-                    poll_io(sock_fd, tun_fd, PathPoll::SendDeferred, Duration::from_millis(1))?;
+                    poll_io(
+                        sock_fd,
+                        tun_fd,
+                        PathPoll::SendDeferred,
+                        Duration::from_millis(1),
+                    )?;
                 } else if tun_fd.is_none() && !socket_ready {
                     // In-memory endpoint: nothing to wait on, so yield briefly
                     // rather than spin at 100% CPU.
@@ -4653,10 +4996,16 @@ mod linux_daemon {
                     // One wait on both sources: an outbound packet arriving on
                     // the TUN wakes the loop immediately, and a TUN HUP/ERR is
                     // fail-closed inside `poll_io` instead of idling forever.
-                    let mode=if queued_progress && transport_progress.write {
+                    let mode = if queued_progress && transport_progress.write {
                         PathPoll::ProgressWrite
-                    } else {PathPoll::Read};
-                    let host_fd=if queued_progress && path.has_pending_output() {None}else{tun_fd};
+                    } else {
+                        PathPoll::Read
+                    };
+                    let host_fd = if queued_progress && path.has_pending_output() {
+                        None
+                    } else {
+                        tun_fd
+                    };
                     poll_io(sock_fd, host_fd, mode, IDLE_POLL_TIMEOUT)?;
                 }
             }
@@ -4673,11 +5022,25 @@ mod linux_daemon {
         }
 
         let stats = path.stats();
-        counters.rx_packets.store(stats.inbound_packets, Ordering::Relaxed);
-        counters.rx_bytes.store(stats.inbound_bytes, Ordering::Relaxed);
-        counters.tx_packets.store(stats.outbound_packets, Ordering::Relaxed);
-        counters.tx_bytes.store(stats.outbound_bytes, Ordering::Relaxed);
-        Ok(PathReport { stop, identity, stats, local_vip, peer_vip })
+        counters
+            .rx_packets
+            .store(stats.inbound_packets, Ordering::Relaxed);
+        counters
+            .rx_bytes
+            .store(stats.inbound_bytes, Ordering::Relaxed);
+        counters
+            .tx_packets
+            .store(stats.outbound_packets, Ordering::Relaxed);
+        counters
+            .tx_bytes
+            .store(stats.outbound_bytes, Ordering::Relaxed);
+        Ok(PathReport {
+            stop,
+            identity,
+            stats,
+            local_vip,
+            peer_vip,
+        })
     }
     #[cfg(test)]
     mod watchdog_tests {
@@ -4690,16 +5053,26 @@ mod linux_daemon {
             let metrics = TunForwardingMetrics::default();
             metrics.observe_write(&Ok(()));
             metrics.observe_write(&Err(LinuxTunError::PartialWrite));
-            metrics.observe_write(&Err(LinuxTunError::Io(std::io::ErrorKind::WouldBlock.into())));
-            metrics.observe_write(&Err(LinuxTunError::Io(std::io::ErrorKind::Interrupted.into())));
+            metrics.observe_write(&Err(LinuxTunError::Io(
+                std::io::ErrorKind::WouldBlock.into(),
+            )));
+            metrics.observe_write(&Err(LinuxTunError::Io(
+                std::io::ErrorKind::Interrupted.into(),
+            )));
             metrics.observe_write(&Err(LinuxTunError::WrongFlags));
             assert_eq!(metrics.reused_writes.get(), 1);
             assert_eq!(metrics.write_errors.get(), 4);
             assert_eq!(metrics.write_partial.get(), 1);
             assert_eq!(metrics.write_would_block.get(), 1);
             assert_eq!(metrics.write_interrupted.get(), 1);
-            assert_eq!(tun_write_error(LinuxTunError::PartialWrite), TunError::QueueClosed);
-            assert_eq!(tun_write_error(LinuxTunError::Io(std::io::ErrorKind::WouldBlock.into())), TunError::QueueFull);
+            assert_eq!(
+                tun_write_error(LinuxTunError::PartialWrite),
+                TunError::QueueClosed
+            );
+            assert_eq!(
+                tun_write_error(LinuxTunError::Io(std::io::ErrorKind::WouldBlock.into())),
+                TunError::QueueFull
+            );
         }
 
         /// Real Linux durable-store fixture for watchdog tests. The caller owns
@@ -4724,10 +5097,10 @@ mod linux_daemon {
 
         #[test]
         fn endpoint_selection_used_by_connect_loop_and_names_honor_overrides() {
-            assert_eq!(
-                connect_endpoints("primary:443", Some("backup:443")),
-                vec!["primary:443", "backup:443"]
-            );
+            assert_eq!(connect_endpoints("primary:443", Some("backup:443")), vec![
+                "primary:443",
+                "backup:443"
+            ]);
             assert_eq!(connect_endpoints("cli:9443", None), vec!["cli:9443"]);
             assert_eq!(
                 endpoint_tls_name("backup.example:8443").unwrap(),
@@ -5037,7 +5410,12 @@ mod linux_daemon {
             // Closing the write end makes the TUN read end report POLLHUP.
             unsafe { libc::close(tun[1]) };
             let result = poll_io(sock[0], Some(tun[0]), PathPoll::Read, Duration::ZERO);
-            let deferred = poll_io(sock[0], Some(tun[0]), PathPoll::SendDeferred, Duration::ZERO);
+            let deferred = poll_io(
+                sock[0],
+                Some(tun[0]),
+                PathPoll::SendDeferred,
+                Duration::ZERO,
+            );
             unsafe {
                 libc::close(sock[0]);
                 libc::close(sock[1]);
@@ -5062,7 +5440,8 @@ mod linux_daemon {
             let tun_fd = Some(tun.as_raw_fd());
             host.write_all(b"t").expect("queue host packet");
 
-            let deferred = poll_io(sock_fd, tun_fd, PathPoll::SendDeferred, Duration::ZERO).unwrap();
+            let deferred =
+                poll_io(sock_fd, tun_fd, PathPoll::SendDeferred, Duration::ZERO).unwrap();
             assert!(!deferred.tun_readable && !deferred.socket_writable);
             let ready = poll_io(sock_fd, tun_fd, PathPoll::SendPreflight, Duration::ZERO).unwrap();
             assert!(ready.tun_readable);
@@ -5073,8 +5452,13 @@ mod linux_daemon {
             peer.write_all(b"s").expect("queue inbound data");
             // Wait for arrival explicitly rather than assuming the receiver is
             // ready as soon as the sender's write returns.
-            let inbound = poll_io(sock_fd, tun_fd, PathPoll::SendDeferred, Duration::from_secs(1))
-                .expect("wait for socket input");
+            let inbound = poll_io(
+                sock_fd,
+                tun_fd,
+                PathPoll::SendDeferred,
+                Duration::from_secs(1),
+            )
+            .expect("wait for socket input");
             assert!(inbound.socket_readable);
             assert!(!poll_additional_inbound(sock_fd, tun_fd, true).unwrap());
         }
@@ -5144,8 +5528,13 @@ mod linux_daemon {
             for completed in 1..TUN_FAIR_INBOUND_QUANTUM {
                 assert!(!yield_buffered_inbound(fd, tfd, false, Some(true), completed).unwrap());
             }
-            assert!(yield_buffered_inbound(fd, tfd, false, Some(true), TUN_FAIR_INBOUND_QUANTUM).unwrap());
-            assert!(yield_buffered_inbound(fd, tfd, false, None, TUN_FAIR_INBOUND_QUANTUM).unwrap());
+            assert!(
+                yield_buffered_inbound(fd, tfd, false, Some(true), TUN_FAIR_INBOUND_QUANTUM)
+                    .unwrap()
+            );
+            assert!(
+                yield_buffered_inbound(fd, tfd, false, None, TUN_FAIR_INBOUND_QUANTUM).unwrap()
+            );
             assert!(!yield_buffered_inbound(fd, tfd, true, Some(true), 32).unwrap());
             assert!(!yield_buffered_inbound(fd, None, false, Some(true), 32).unwrap());
             // Readiness is a non-consuming hint, never a packet copy or queue.
@@ -5176,11 +5565,17 @@ mod linux_daemon {
             ip(&["link", "set", name, "up"]);
             queue.set_nonblocking(true).unwrap();
             let capacity: usize = fs::read_to_string(format!("/sys/class/net/{name}/tx_queue_len"))
-                .unwrap().trim().parse().unwrap();
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
             assert_eq!(capacity, 500, "test must keep the kernel default TUN ring");
             let drops = || -> u64 {
                 fs::read_to_string(format!("/sys/class/net/{name}/statistics/tx_dropped"))
-                    .unwrap().trim().parse().unwrap()
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap()
             };
             let sender = UdpSocket::bind("198.18.0.1:0").unwrap();
             sender.connect("198.18.0.2:18085").unwrap();
@@ -5213,19 +5608,37 @@ mod linux_daemon {
                         // bypassed the TUN readiness check for all 32 steps.
                         false
                     } else {
-                        yield_buffered_inbound(socket.as_raw_fd(), Some(queue.as_raw_fd()),
-                            false, Some(true), completed).unwrap()
+                        yield_buffered_inbound(
+                            socket.as_raw_fd(),
+                            Some(queue.as_raw_fd()),
+                            false,
+                            Some(true),
+                            completed,
+                        )
+                        .unwrap()
                     };
                     if yield_now {
-                        assert_eq!(drain(MAX_OUTBOUND_BATCH_PACKETS, &mut scratch), MAX_OUTBOUND_BATCH_PACKETS);
+                        assert_eq!(
+                            drain(MAX_OUTBOUND_BATCH_PACKETS, &mut scratch),
+                            MAX_OUTBOUND_BATCH_PACKETS
+                        );
                         completed = 0;
                     }
                 }
                 observed.push(drops() - before);
             }
-            eprintln!("TUN_DEFAULT_RING old_tx_drops={} new_tx_drops={} txqueuelen={capacity}", observed[0], observed[1]);
-            assert!(observed[0] > 0, "old scheduler must really overflow the kernel ring");
-            assert_eq!(observed[1], 0, "fair scheduler must drain before kernel overflow");
+            eprintln!(
+                "TUN_DEFAULT_RING old_tx_drops={} new_tx_drops={} txqueuelen={capacity}",
+                observed[0], observed[1]
+            );
+            assert!(
+                observed[0] > 0,
+                "old scheduler must really overflow the kernel ring"
+            );
+            assert_eq!(
+                observed[1], 0,
+                "fair scheduler must drain before kernel overflow"
+            );
         }
 
         /// Local discards keep the loop hot but never count as delivery.

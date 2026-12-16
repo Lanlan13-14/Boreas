@@ -16,8 +16,9 @@ use super::{
     CORE_CLASSES, DIAL_BUDGET, DEFAULT_STREAMS_PER_SESSION, DurableStore, EDGE_CLASSES,
     HELLO_CONN_WINDOW, HELLO_MAX_FRAME, REJECT_BACKOFF, RunError, StateRoot, accept_bounded,
     admission_expiry, advance_time, gate, handshake_deadline, is_attach_fin, is_core_attach_fin,
-    limits_for, peer_ingress_rejection, peer_named_rejection, reject_pause, retryable_establishment,
-    sockets_overlap, time_before_expiry, time_not_before, transport_name,
+    classify_peer_role, limits_for, peer_ingress_rejection, peer_named_rejection, reject_pause,
+    retryable_establishment, sockets_overlap, time_before_expiry, time_not_before, transport_name,
+    PeerEntrance,
 };
 use boreas_tunnel::v4_endpoint::V4Transport;
 
@@ -185,9 +186,69 @@ fn runtime_reports_precise_revocation_fence_failure_without_opening_gate() {
     assert!(message.contains("durable anti-rollback"));
     assert!(message.contains("atomic resource fencing"));
 
-    let not_ready = RunError::RuntimeNotReady;
-    assert_eq!(not_ready.code(), "E_RUNTIME_NOT_WIRED");
-    assert!(not_ready.to_string().contains("no node was started"));
+    // The generic "not wired" is gone: each missing business owner is a
+    // distinct typed prerequisite under one stable code, and none of them
+    // authorizes a packet.
+    for (prerequisite, name) in [
+        (
+            super::BusinessPrerequisite::PacketAuthority,
+            "packet authority",
+        ),
+        (
+            super::BusinessPrerequisite::TransportFence,
+            "transport fence",
+        ),
+        (
+            super::BusinessPrerequisite::E2eAndDispatcher,
+            "E2E identity and control dispatcher",
+        ),
+        (
+            super::BusinessPrerequisite::TunAndRoute,
+            "TUN packet and route owner",
+        ),
+    ] {
+        let error = super::missing_business_prerequisite(prerequisite);
+        assert_eq!(error.code(), "E_RUNTIME_BUSINESS_PREREQUISITE");
+        let message = error.to_string();
+        assert!(message.contains(name), "{message}");
+        assert!(message.contains("no packet was forwarded"));
+        assert!(message.contains("no node was started"));
+    }
+    // Untouched protocol violations stay under their own codes.
+    let attach = RunError::AttachProtocol;
+    assert_eq!(attach.code(), "E_RUNTIME_ATTACH_PROTOCOL");
+    assert!(attach.to_string().contains("bilateral FIN protocol"));
+    let business = RunError::BusinessProtocol;
+    assert_eq!(business.code(), "E_RUNTIME_BUSINESS_PROTOCOL");
+    assert!(business.to_string().contains("session protocol"));
+}
+
+#[test]
+fn shared_entrance_routes_roles_to_distinct_drivers() {
+    // Role is TLS-verified by the named handshake; routing happens before any
+    // HELLO bytes are read. Only Edge reaches `attach_core`, only Core
+    // reaches `drive_core_reconciliation`, and every other role is attached
+    // via neither path.
+    assert_eq!(
+        classify_peer_role(boreas_crypto::NodeRole::Edge),
+        PeerEntrance::Edge
+    );
+    assert_eq!(
+        classify_peer_role(boreas_crypto::NodeRole::Core),
+        PeerEntrance::Core
+    );
+    assert_eq!(
+        classify_peer_role(boreas_crypto::NodeRole::EnrollmentService),
+        PeerEntrance::Unsupported
+    );
+    assert_ne!(
+        classify_peer_role(boreas_crypto::NodeRole::Core),
+        PeerEntrance::Edge
+    );
+    assert_ne!(
+        classify_peer_role(boreas_crypto::NodeRole::Edge),
+        PeerEntrance::Core
+    );
 }
 
 #[test]
@@ -211,7 +272,11 @@ fn retry_is_limited_to_transient_pre_attach_failures() {
     assert!(!retryable_establishment(&RunError::Business(super::SessionError::TransportLost)));
     assert!(!retryable_establishment(&RunError::Business(super::SessionError::Authorization)));
     assert!(!retryable_establishment(&RunError::Business(super::SessionError::Protocol)));
-    assert!(!retryable_establishment(&RunError::RuntimeNotReady));
+    assert!(!retryable_establishment(
+        &super::missing_business_prerequisite(super::BusinessPrerequisite::PacketAuthority)
+    ));
+    assert!(!retryable_establishment(&RunError::AttachProtocol));
+    assert!(!retryable_establishment(&RunError::BusinessProtocol));
     assert!(!retryable_establishment(&RunError::DurableConflict));
 }
 
@@ -219,8 +284,17 @@ fn retry_is_limited_to_transient_pre_attach_failures() {
     fn gate_refuses_dynamic_edge_and_multiple_listeners() {
         assert!(matches!(
             gate(&edge_config(true)),
-            Err(RunError::DynamicEdgeUnsupported)
+            Err(RunError::DynamicAddressOwnerMissing)
         ));
+        assert_eq!(
+            RunError::DynamicAddressOwnerMissing.code(),
+            "E_RUNTIME_DYNAMIC_OWNER_MISSING"
+        );
+        assert!(
+            RunError::DynamicAddressOwnerMissing
+                .to_string()
+                .contains("no production ADDRESS/allocator owner")
+        );
         assert!(gate(&edge_config(false)).is_ok());
 
         let core = config_from(&core_text(false, false));
@@ -790,4 +864,22 @@ fn rejected_peer_backoff_stays_inside_the_original_deadline() {
     assert!(Instant::now() <= deadline + Duration::from_millis(50));
     reject_pause(&mut rejected, Instant::now());
     assert_eq!(rejected, 2);
+}
+
+#[test]
+fn core_peer_role_is_never_edge_attachable() {
+    // TLS-verified peer classification (mixed shared entrance):
+    // only the named Edge may reach attach_core; a Core peer must fail before
+    // attach, and a Core acceptor must never be replaced by the single-Edge one.
+    assert_eq!(
+        RunError::CorePeerRoleUnsupported.code(),
+        "E_RUNTIME_CORE_PEER_ROLE"
+    );
+    assert!(RunError::CorePeerRoleUnsupported
+        .render()
+        .contains("neither the named Edge nor a configured member Core"));
+    assert_eq!(
+        RunError::NamedCoreHop.code(),
+        "E_RUNTIME_NAMED_CORE_HOP"
+    );
 }

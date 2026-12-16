@@ -2,6 +2,8 @@
 #[cfg(feature = "openssl-inner-tls")]
 mod sign;
 
+#[cfg(feature = "openssl-inner-tls")]
+pub mod address_owner;
 mod canonical;
 mod cli;
 #[cfg(feature = "openssl-inner-tls")]
@@ -21,6 +23,7 @@ pub(crate) mod revocation_fence;
 pub mod revocation_provider;
 #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
 pub mod revocation_runtime;
+#[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
 pub(crate) mod run;
 mod schema;
 mod source;
@@ -105,13 +108,11 @@ network = "00112233445566778899aabbccddeeff"
 root-pin = "trust-fixture"
 policy = "policy-fixture"
 "#;
-    assert!(
-        load::validate(
-            source::Shape::SingleFile,
-            &[merge::Part::new(0, "<single>", edge)]
-        )
-        .is_ok()
-    );
+    assert!(load::validate(
+        source::Shape::SingleFile,
+        &[merge::Part::new(0, "<single>", edge)]
+    )
+    .is_ok());
     assert!(matches!(
         load::validate(
             source::Shape::Directory,

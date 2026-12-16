@@ -1,15 +1,17 @@
 use super::{
-    AdapterError, AdapterOperation, AtomicReplaceCapability, AuthenticatedSession,
-    ExecutionAuthorization, RouteGeneration, RouteInstallSpec, RouteInstallState, RouteOsAdapter,
-    RouteSnapshot, SessionGuard, TransactionError, TransactionId, TransactionOutcome,
-    execute_route_plan,
+    execute_route_plan, AdapterError, AdapterOperation, AtomicReplaceCapability,
+    AuthenticatedSession, ExecutionAuthorization, RouteGeneration, RouteInstallSpec,
+    RouteInstallState, RouteOsAdapter, RouteSnapshot, SessionGuard, TransactionError,
+    TransactionId, TransactionOutcome,
 };
 use crate::v4_route_plan::{
-    AddressPermit, InstalledOwner, InstalledRoute, LocalIntent, OwnedRoute, PlanInput,
-    RouteDirection, RouteGrant, RouteOwnership, RoutePlan, RoutePolicy, SessionAccess, V4Prefix,
-    plan_route_changes,
+    plan_route_changes, AddressPermit, InstalledOwner, InstalledRoute, LocalIntent, OwnedRoute,
+    PlanBoundaries, PlanInput, PlannedRoute, ProtectedKind, ProtectedPrefix, Rejection,
+    RejectionReason, Removal, RemovalReason, RollbackAction, RouteAuditKey, RouteDirection,
+    RouteGrant, RouteOwnership, RoutePlan, RoutePolicy, SessionAccess, V4Prefix,
 };
 use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 use std::rc::Rc;
 
@@ -862,4 +864,950 @@ fn missing_os_postcondition_is_a_failure_not_a_commit() {
     assert_eq!(adapter.remove_calls, 1);
     assert!(!failure.is_clean());
     assert_eq!(failure.not_cleaned().len(), 1);
+}
+
+#[allow(dead_code)]
+mod reference_model_tests {
+    use super::*;
+
+    // Bounded deterministic generation domain. /8, /16 and /24 only, with
+    // per-case octets restricted so prefixes are canonical and contained in
+    // the corresponding /8. This keeps host-bit errors out of generation.
+    fn pool() -> Vec<V4Prefix> {
+        let mut out = Vec::new();
+        for &a in &[10u8, 172, 192] {
+            for &b in &[20u8, 40, 41, 42] {
+                for &c in &[0u8, 1, 2, 5] {
+                    out.push(p(a, b, 0, 0, 16));
+                    out.push(p(a, b, c, 0, 24));
+                    out.push(p(a, 0, 0, 0, 8));
+                }
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 11
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % (n as u64)) as usize
+        }
+        fn chance(&mut self, num: u64, den: u64) -> bool {
+            self.next() % den < num
+        }
+    }
+
+    fn key(net: [u8; 16], inst: [u8; 16], prefix: V4Prefix, gid: [u8; 16]) -> RouteAuditKey {
+        RouteAuditKey {
+            network_id: net,
+            instance_id: inst,
+            prefix,
+            direction: RouteDirection::Accept,
+            grant_id: gid,
+        }
+    }
+
+    fn owned(prefix: V4Prefix, net: [u8; 16], inst: [u8; 16], epoch: u64) -> InstalledRoute {
+        InstalledRoute {
+            prefix,
+            owner: InstalledOwner::Boreas(OwnedRoute {
+                network_id: net,
+                instance_id: inst,
+                direction: RouteDirection::Accept,
+                install_id: [prefix.network().octets()[0]; 16],
+                owner_core: 1,
+                route_epoch: epoch,
+                grant_id: grant_id_for(prefix),
+                ownership_id: OWNERSHIP_ID,
+                ownership_hash: OWNERSHIP_HASH,
+                metric: 100,
+                cookie: cookie_for(epoch, [prefix.network().octets()[0]; 16]),
+            }),
+        }
+    }
+
+    fn overlaps(a: V4Prefix, b: V4Prefix) -> bool {
+        a.contains(b) || b.contains(a)
+    }
+
+    fn foreign_conflict(candidate: V4Prefix, input: &PlanInput) -> bool {
+        input.existing_routes.iter().any(|route| {
+            let foreign = match &route.owner {
+                InstalledOwner::Foreign => true,
+                InstalledOwner::Boreas(o) => {
+                    o.network_id != input.network_id || o.instance_id != input.instance_id
+                }
+            };
+            foreign
+                && (route.prefix == candidate
+                    || (route.prefix.contains(candidate) && !route.prefix.is_default()))
+        })
+    }
+
+    fn protected_hit(candidate: V4Prefix, input: &PlanInput) -> Option<ProtectedKind> {
+        input
+            .protected_prefixes
+            .iter()
+            .filter(|e| !e.prefix.is_default() && overlaps(e.prefix, candidate))
+            .map(|e| e.kind)
+            .min()
+    }
+
+    fn covered(prefix: V4Prefix, allowed: &[V4Prefix]) -> bool {
+        allowed.iter().any(|a| a.contains(prefix))
+    }
+
+    fn grant_select<'a>(
+        prefix: V4Prefix,
+        grants: &'a [RouteGrant],
+    ) -> Result<&'a RouteGrant, RejectionReason> {
+        let mut cov: Vec<&RouteGrant> = grants
+            .iter()
+            .filter(|g| g.direction == RouteDirection::Accept && g.prefix.contains(prefix))
+            .collect();
+        if cov.is_empty() {
+            if grants
+                .iter()
+                .any(|g| g.direction == RouteDirection::Accept && prefix.contains(g.prefix))
+            {
+                return Err(RejectionReason::ParentPrefixNotGranted);
+            }
+            if grants
+                .iter()
+                .any(|g| g.direction != RouteDirection::Accept && g.prefix == prefix)
+            {
+                return Err(RejectionReason::GrantDirectionMismatch);
+            }
+            return Err(RejectionReason::GrantMissing);
+        }
+        let longest = cov.iter().map(|g| g.prefix.prefix_len()).max().unwrap();
+        cov.retain(|g| g.prefix.prefix_len() == longest);
+        let newest = cov.iter().map(|g| g.route_epoch).max().unwrap();
+        cov.retain(|g| g.route_epoch == newest);
+        // distinct by full fields except prefix (prefix same length, keep id)
+        let mut distinct: Vec<&RouteGrant> = Vec::new();
+        for g in cov {
+            if !distinct.iter().any(|o| {
+                o.grant_id == g.grant_id
+                    && o.owner_core == g.owner_core
+                    && o.ownership_hash == g.ownership_hash
+                    && o.policy_epoch == g.policy_epoch
+                    && o.metric == g.metric
+            }) {
+                distinct.push(g);
+            }
+        }
+        if distinct.len() == 1 {
+            return Ok(distinct[0]);
+        }
+        let owners: BTreeSet<u8> = distinct.iter().map(|g| g.owner_core).collect();
+        if owners.len() > 1 {
+            Err(RejectionReason::OwnershipConflict)
+        } else {
+            Err(RejectionReason::GrantConflict)
+        }
+    }
+
+    fn ownership_select<'a>(
+        grant: &RouteGrant,
+        ownerships: &'a [RouteOwnership],
+    ) -> Result<&'a RouteOwnership, RejectionReason> {
+        let same: Vec<&RouteOwnership> = ownerships
+            .iter()
+            .filter(|o| o.prefix == grant.prefix)
+            .collect();
+        if same.is_empty() {
+            if ownerships
+                .iter()
+                .any(|o| o.ownership_hash == grant.ownership_hash)
+            {
+                return Err(RejectionReason::OwnershipMismatch);
+            }
+            return Err(RejectionReason::OwnershipMissing);
+        }
+        let owner = same[0].owner_core;
+        if same.iter().any(|o| o.owner_core != owner) {
+            return Err(RejectionReason::OwnershipConflict);
+        }
+        if owner != grant.owner_core {
+            return Err(
+                if same
+                    .iter()
+                    .any(|o| o.ownership_hash == grant.ownership_hash)
+                {
+                    RejectionReason::OwnershipMismatch
+                } else {
+                    RejectionReason::OwnershipConflict
+                },
+            );
+        }
+        let matching: Vec<&RouteOwnership> = same
+            .iter()
+            .copied()
+            .filter(|o| o.ownership_hash == grant.ownership_hash)
+            .collect();
+        if matching.is_empty() {
+            return Err(RejectionReason::OwnershipMismatch);
+        }
+        if matching
+            .iter()
+            .any(|o| o.ownership_id != matching[0].ownership_id)
+        {
+            return Err(RejectionReason::OwnershipConflict);
+        }
+        if same
+            .iter()
+            .any(|o| o.ownership_hash != grant.ownership_hash)
+        {
+            return Err(RejectionReason::OwnershipConflict);
+        }
+        Ok(matching[0])
+    }
+
+    fn remov_reason(r: Option<RejectionReason>) -> RemovalReason {
+        match r {
+            Some(RejectionReason::ForeignRoutePresent) => RemovalReason::UserReplaced,
+            Some(RejectionReason::ProtectedPrefix { .. }) => RemovalReason::ProtectedConflict,
+            Some(RejectionReason::DirectionConflict) => RemovalReason::DirectionConflict,
+            Some(RejectionReason::SessionInvalid | RejectionReason::SessionPrefixDenied) => {
+                RemovalReason::AccessWithdrawn
+            }
+            Some(RejectionReason::AddressPermitInvalid) => RemovalReason::AddressWithdrawn,
+            Some(_) => RemovalReason::AuthorizationInvalid,
+            None => RemovalReason::IntentWithdrawn,
+        }
+    }
+
+    fn legacy_plan(input: &PlanInput) -> Result<RoutePlan, crate::v4_route_plan::PlanError> {
+        if input.instance_id == [0; 16] {
+            return Err(crate::v4_route_plan::PlanError::ZeroInstanceId);
+        }
+        let mut existing: BTreeMap<V4Prefix, Vec<InstalledRoute>> = BTreeMap::new();
+        let mut sorted = input.existing_routes.clone();
+        sorted.sort();
+        sorted.dedup();
+        for r in &sorted {
+            existing.entry(r.prefix).or_default().push(r.clone());
+        }
+        let mut entries: Vec<(V4Prefix, RouteDirection)> = Vec::new();
+        for &pf in &input.intent.accept {
+            entries.push((pf, RouteDirection::Accept));
+        }
+        for &pf in &input.intent.advertise {
+            entries.push((pf, RouteDirection::Advertise));
+        }
+        entries.sort();
+        entries.dedup();
+        let accept_set: BTreeSet<V4Prefix> = entries
+            .iter()
+            .filter(|(_, d)| *d == RouteDirection::Accept)
+            .map(|(pf, _)| *pf)
+            .collect();
+        let both: BTreeSet<V4Prefix> = entries
+            .iter()
+            .filter(|(_, d)| *d == RouteDirection::Advertise)
+            .map(|(pf, _)| *pf)
+            .filter(|pf| accept_set.contains(pf))
+            .collect();
+        let mut desired: BTreeMap<V4Prefix, PlannedRoute> = BTreeMap::new();
+        let mut rejected: Vec<Rejection> = Vec::new();
+        for (prefix, direction) in &entries {
+            let (prefix, direction) = (*prefix, *direction);
+            if both.contains(&prefix) {
+                rejected.push(Rejection {
+                    prefix,
+                    direction,
+                    reason: RejectionReason::DirectionConflict,
+                });
+                continue;
+            }
+            let eval = evaluate_legacy(prefix, direction, input, &existing);
+            match eval {
+                Ok(r) => {
+                    desired.insert(prefix, r);
+                }
+                Err(reason) => rejected.push(Rejection {
+                    prefix,
+                    direction,
+                    reason,
+                }),
+            }
+        }
+        rejected.sort();
+        rejected.dedup();
+        let mut additions: Vec<PlannedRoute> = Vec::new();
+        let mut removals: Vec<Removal> = Vec::new();
+        let mut unchanged: Vec<PlannedRoute> = Vec::new();
+        for (prefix, routes) in &existing {
+            if let Some(wanted) = desired.get(prefix) {
+                let mut exact = false;
+                for route in routes {
+                    let InstalledOwner::Boreas(old) = &route.owner else {
+                        continue;
+                    };
+                    if old.network_id != input.network_id || old.instance_id != input.instance_id {
+                        continue;
+                    }
+                    let oldkey = key(old.network_id, old.instance_id, *prefix, old.grant_id);
+                    let matches = oldkey == wanted.audit_key
+                        && old.owner_core == wanted.owner_core
+                        && old.route_epoch == wanted.route_epoch
+                        && old.ownership_id == wanted.ownership_id
+                        && old.ownership_hash == wanted.ownership_hash
+                        && old.metric == wanted.metric;
+                    if matches {
+                        exact = true;
+                    } else {
+                        let reason = if old.route_epoch < wanted.route_epoch {
+                            RemovalReason::StaleRouteEpoch
+                        } else {
+                            RemovalReason::Replaced
+                        };
+                        removals.push(Removal {
+                            audit_key: oldkey,
+                            install_id: old.install_id,
+                            owner_core: old.owner_core,
+                            route_epoch: old.route_epoch,
+                            cookie: old.cookie.clone(),
+                            reason,
+                        });
+                    }
+                }
+                if exact {
+                    unchanged.push(wanted.clone());
+                } else {
+                    additions.push(wanted.clone());
+                }
+            } else {
+                let rejection = rejected
+                    .iter()
+                    .find(|r| r.prefix == *prefix)
+                    .map(|r| r.reason);
+                if matches!(
+                    rejection,
+                    Some(
+                        RejectionReason::RouteEpochRegression
+                            | RejectionReason::AdvertiseNotInstallable
+                    )
+                ) {
+                    continue;
+                }
+                let reason = remov_reason(rejection);
+                for route in routes {
+                    let InstalledOwner::Boreas(old) = &route.owner else {
+                        continue;
+                    };
+                    if old.network_id == input.network_id && old.instance_id == input.instance_id {
+                        removals.push(Removal {
+                            audit_key: key(old.network_id, old.instance_id, *prefix, old.grant_id),
+                            install_id: old.install_id,
+                            owner_core: old.owner_core,
+                            route_epoch: old.route_epoch,
+                            cookie: old.cookie.clone(),
+                            reason,
+                        });
+                    }
+                }
+            }
+        }
+        for (prefix, wanted) in &desired {
+            if !existing.contains_key(prefix) {
+                additions.push(wanted.clone());
+            }
+        }
+        additions.sort();
+        additions.dedup();
+        removals.sort();
+        removals.dedup();
+        unchanged.sort();
+        unchanged.dedup();
+        let rollback: Vec<RollbackAction> = additions
+            .iter()
+            .rev()
+            .map(|r| RollbackAction::RemoveCreated {
+                audit_key: r.audit_key,
+            })
+            .collect();
+        Ok(RoutePlan {
+            additions,
+            removals,
+            unchanged,
+            rejected,
+            rollback,
+            boundaries: PlanBoundaries::after_plan(),
+        })
+    }
+
+    fn evaluate_legacy(
+        prefix: V4Prefix,
+        direction: RouteDirection,
+        input: &PlanInput,
+        existing: &BTreeMap<V4Prefix, Vec<InstalledRoute>>,
+    ) -> Result<PlannedRoute, RejectionReason> {
+        if direction == RouteDirection::Advertise {
+            return Err(RejectionReason::AdvertiseNotInstallable);
+        }
+        if prefix.is_default() {
+            return Err(if input.intent.allow_default {
+                RejectionReason::DefaultRouteOutOfScope
+            } else {
+                RejectionReason::DefaultRouteNotAllowed
+            });
+        }
+        if let Some(kind) = protected_hit(prefix, input) {
+            return Err(RejectionReason::ProtectedPrefix { kind });
+        }
+        let grant = grant_select(prefix, &input.grants)?;
+        let ownership = ownership_select(grant, &input.ownerships)?;
+        if grant.policy_epoch != input.policy.policy_epoch {
+            return Err(RejectionReason::PolicyEpochMismatch);
+        }
+        if !covered(prefix, &input.policy.allowed_prefixes) {
+            return Err(RejectionReason::PolicyPrefixDenied);
+        }
+        if !input.session.session_valid || !input.session.access_valid {
+            return Err(RejectionReason::SessionInvalid);
+        }
+        if !covered(prefix, &input.session.allowed_prefixes) {
+            return Err(RejectionReason::SessionPrefixDenied);
+        }
+        if !input.address.valid {
+            return Err(RejectionReason::AddressPermitInvalid);
+        }
+        let regression = existing.get(&prefix).is_some_and(|routes| {
+            routes.iter().any(|route| match &route.owner {
+                InstalledOwner::Boreas(o) => {
+                    o.network_id == input.network_id
+                        && o.instance_id == input.instance_id
+                        && o.route_epoch > grant.route_epoch
+                }
+                InstalledOwner::Foreign => false,
+            })
+        });
+        if regression {
+            return Err(RejectionReason::RouteEpochRegression);
+        }
+        if foreign_conflict(prefix, input) {
+            return Err(RejectionReason::ForeignRoutePresent);
+        }
+        Ok(PlannedRoute {
+            audit_key: key(input.network_id, input.instance_id, prefix, grant.grant_id),
+            owner_core: grant.owner_core,
+            route_epoch: grant.route_epoch,
+            policy_epoch: grant.policy_epoch,
+            ownership_id: ownership.ownership_id,
+            ownership_hash: ownership.ownership_hash,
+            metric: grant.metric,
+        })
+    }
+
+    fn assert_invariants(input: &PlanInput, plan: &RoutePlan) {
+        // Sorted/deduped outputs, no default ever added.
+        for w in plan.additions.windows(2) {
+            assert!(w[0] <= w[1], "additions not sorted");
+        }
+        for w in plan.removals.windows(2) {
+            assert!(w[0] <= w[1], "removals not sorted");
+        }
+        for w in plan.rejected.windows(2) {
+            assert!(w[0] <= w[1], "rejected not sorted");
+        }
+        for a in &plan.additions {
+            assert!(
+                !a.audit_key.prefix.is_default(),
+                "default must never be added"
+            );
+            assert_eq!(a.audit_key.network_id, input.network_id);
+            assert_eq!(a.audit_key.instance_id, input.instance_id);
+        }
+        // rollback is exact reverse of additions
+        assert_eq!(plan.rollback.len(), plan.additions.len());
+        for (rb, ad) in plan.rollback.iter().zip(plan.additions.iter().rev()) {
+            let RollbackAction::RemoveCreated { audit_key } = rb;
+            assert_eq!(*audit_key, ad.audit_key);
+        }
+        // additions and unchanged disjoint by audit key; removals only owned current instance
+        let add_keys: BTreeSet<_> = plan.additions.iter().map(|r| r.audit_key).collect();
+        for u in &plan.unchanged {
+            assert!(!add_keys.contains(&u.audit_key));
+        }
+        let existing = &input.existing_routes;
+        for rem in &plan.removals {
+            assert_eq!(rem.audit_key.network_id, input.network_id);
+            assert_eq!(rem.audit_key.instance_id, input.instance_id);
+            // removal must correspond to an observed owned route with exact cookie
+            let found = existing.iter().any(|r| {
+                r.prefix == rem.audit_key.prefix
+                    && matches!(&r.owner, InstalledOwner::Boreas(o)
+                        if o.network_id == rem.audit_key.network_id
+                        && o.instance_id == rem.audit_key.instance_id
+                        && o.grant_id == rem.audit_key.grant_id
+                        && o.install_id == rem.install_id
+                        && o.cookie == rem.cookie)
+            });
+            assert!(found, "removal without exact observed object");
+        }
+        // no addition blocked by protected / foreign in the model sense is present
+        // (checked by model equality in callers; here protected-prefix safety)
+        for a in &plan.additions {
+            assert!(protected_hit(a.audit_key.prefix, input).is_none());
+        }
+        // boundaries
+        assert_eq!(plan.boundaries, PlanBoundaries::after_plan());
+    }
+
+    fn gen_input(rng: &mut Lcg, pool: &[V4Prefix]) -> PlanInput {
+        let pick = |rng: &mut Lcg| pool[rng.below(pool.len())];
+        // intent: 0..=4 prefixes
+        let n_intent = rng.below(5);
+        let mut accept: Vec<V4Prefix> = Vec::new();
+        for _ in 0..n_intent {
+            accept.push(pick(rng));
+        }
+        if rng.chance(1, 8) {
+            accept.push(p(0, 0, 0, 0, 0));
+        }
+        let mut advertise: Vec<V4Prefix> = Vec::new();
+        if rng.chance(1, 5) && !accept.is_empty() {
+            advertise.push(accept[rng.below(accept.len())]);
+        }
+        // grants: for each distinct intent prefix, usually a covering grant
+        let mut grants: Vec<RouteGrant> = Vec::new();
+        let mut ownerships: Vec<RouteOwnership> = Vec::new();
+        let mut uniq = accept.clone();
+        uniq.sort();
+        uniq.dedup();
+        for &pf in &uniq {
+            if pf.is_default() {
+                continue;
+            }
+            // grant prefix: itself, a /16 or /8 cover, or a child (parent-denied)
+            let gpf = match rng.below(6) {
+                0 => pf,
+                1 => pf,
+                2 => pf,
+                3 if pf.prefix_len() > 16 => {
+                    p(pf.network().octets()[0], pf.network().octets()[1], 0, 0, 16)
+                }
+                4 if pf.prefix_len() > 8 => p(pf.network().octets()[0], 0, 0, 0, 8),
+                _ => {
+                    // child grant: more specific if /16, else itself
+                    if pf.prefix_len() < 24 {
+                        p(pf.network().octets()[0], pf.network().octets()[1], 7, 0, 24)
+                    } else {
+                        pf
+                    }
+                }
+            };
+            if rng.chance(1, 10) {
+                // missing grant
+            } else {
+                let core: u8 = if rng.chance(1, 4) { 2 } else { 1 };
+                let hash = if rng.chance(1, 10) {
+                    [0x99; 32]
+                } else {
+                    OWNERSHIP_HASH
+                };
+                let epoch = [4, 5, 6][rng.below(3)];
+                grants.push(RouteGrant {
+                    grant_id: grant_id_for(gpf),
+                    prefix: gpf,
+                    direction: RouteDirection::Accept,
+                    owner_core: core,
+                    ownership_hash: hash,
+                    route_epoch: epoch,
+                    policy_epoch: POLICY_EPOCH,
+                    metric: 100,
+                });
+                ownerships.push(RouteOwnership {
+                    ownership_id: OWNERSHIP_ID,
+                    prefix: gpf,
+                    owner_core: core,
+                    route_epoch: epoch,
+                    ownership_hash: hash,
+                });
+                if rng.chance(1, 12) {
+                    // conflicting extra grant at same prefix
+                    grants.push(RouteGrant {
+                        grant_id: [0xAB; 16],
+                        prefix: gpf,
+                        direction: RouteDirection::Accept,
+                        owner_core: if core == 1 { 2 } else { 1 },
+                        ownership_hash: [0x77; 32],
+                        route_epoch: epoch,
+                        policy_epoch: POLICY_EPOCH,
+                        metric: 100,
+                    });
+                }
+            }
+        }
+        // policy / session allowed: usually /0 cover, sometimes narrow/missing
+        let narrow = if rng.chance(1, 5) {
+            pick(rng)
+        } else {
+            p(0, 0, 0, 0, 0)
+        };
+        let mut allowed: Vec<V4Prefix> = vec![narrow];
+        for &pf in &pool {
+            if rng.chance(1, 16) {
+                allowed.push(pf);
+            }
+        }
+        let session_valid = !rng.chance(1, 12);
+        let access_valid = !rng.chance(1, 12);
+        let address_valid = !rng.chance(1, 12);
+        // existing routes
+        let mut existing: Vec<InstalledRoute> = Vec::new();
+        let n_exist = rng.below(5);
+        for _ in 0..n_exist {
+            let epf = pick(rng);
+            match rng.below(6) {
+                0 => existing.push(foreign_route(epf)),
+                1 => existing.push(foreign_route(p(0, 0, 0, 0, 0))),
+                2 => existing.push(owned(epf, NET, INSTANCE, [4, 5, 6][rng.below(3)])),
+                3 => existing.push(owned(epf, NET, OTHER_INSTANCE, 5)),
+                4 => existing.push(owned(epf, [0x66; 16], INSTANCE, 5)),
+                _ => existing.push(owned(epf, NET, INSTANCE, 5)),
+            }
+        }
+        // occasionally an owned route exactly at an intent prefix (idempotence path)
+        if !uniq.is_empty() && rng.chance(1, 2) {
+            let pf = uniq[rng.below(uniq.len())];
+            if !pf.is_default() {
+                existing.push(owned(pf, NET, INSTANCE, 5));
+            }
+        }
+        // protected
+        let mut protected: Vec<ProtectedPrefix> = Vec::new();
+        if rng.chance(1, 3) {
+            let pp = pick(rng);
+            protected.push(ProtectedPrefix {
+                prefix: pp,
+                kind: [
+                    ProtectedKind::Management,
+                    ProtectedKind::Lan,
+                    ProtectedKind::PolicyRoute,
+                    ProtectedKind::HostAddress,
+                ][rng.below(4)],
+            });
+        }
+        if rng.chance(1, 10) {
+            protected.push(ProtectedPrefix {
+                prefix: p(0, 0, 0, 0, 0),
+                kind: ProtectedKind::Management,
+            });
+        }
+        PlanInput {
+            network_id: NET,
+            instance_id: INSTANCE,
+            intent: LocalIntent {
+                accept,
+                advertise,
+                allow_default: rng.chance(1, 2),
+            },
+            policy: RoutePolicy {
+                policy_epoch: POLICY_EPOCH,
+                allowed_prefixes: allowed.clone(),
+            },
+            grants,
+            ownerships,
+            session: SessionAccess {
+                session_valid,
+                access_valid,
+                access_epoch: ACCESS_EPOCH,
+                allowed_prefixes: allowed,
+            },
+            address: AddressPermit {
+                valid: address_valid,
+            },
+            existing_routes: existing,
+            protected_prefixes: protected,
+        }
+    }
+
+    #[test]
+    fn reference_model_matches_planner_over_bounded_generated_cases() {
+        let pool = pool();
+        let mut rng = Lcg(0xC0FFEE12345678);
+        for case in 0..400 {
+            let input = gen_input(&mut rng, &pool);
+            let optimized = plan_route_changes(&input);
+            let legacy = legacy_plan(&input);
+            assert_eq!(optimized, legacy, "reference divergence at case {case}");
+            let plan = optimized.unwrap();
+            assert_invariants(&input, &plan);
+            // determinism: reversed inputs give identical plan (except duplicate
+            // order already normalized by planner; reversed vectors must match)
+            let mut rev = input.clone();
+            rev.intent.accept.reverse();
+            rev.intent.advertise.reverse();
+            rev.grants.reverse();
+            rev.ownerships.reverse();
+            rev.existing_routes.reverse();
+            rev.protected_prefixes.reverse();
+            rev.policy.allowed_prefixes.reverse();
+            rev.session.allowed_prefixes.reverse();
+            let again = plan_route_changes(&rev).unwrap();
+            assert_eq!(
+                again, plan,
+                "nondeterministic/order-dependent at case {case}"
+            );
+        }
+    }
+
+    #[test]
+    fn overlapping_grants_longest_and_newest_wins_deterministically() {
+        let target = p(10, 40, 5, 0, 24);
+        let broad = p(10, 40, 0, 0, 16);
+        let mid = p(10, 40, 0, 0, 16);
+        let mut input = plan_input(
+            vec![target],
+            vec![
+                grant_for(broad, grant_id_for(broad), OWNERSHIP_HASH, ROUTE_EPOCH),
+                grant_for(mid, [0x42; 16], OWNERSHIP_HASH, ROUTE_EPOCH),
+            ],
+            vec![
+                ownership_for(broad, OWNERSHIP_HASH),
+                ownership_for(mid, OWNERSHIP_HASH),
+            ],
+            vec![],
+        );
+        // Two covering grants at same length/epoch with different owners must
+        // conflict; identical-owner distinct grants must be a grant conflict.
+        // Use same-owner distinct ids to pin GrantConflict via reference.
+        input.grants = vec![
+            grant_for(broad, grant_id_for(broad), OWNERSHIP_HASH, ROUTE_EPOCH),
+            grant_for(mid, [0x42; 16], OWNERSHIP_HASH, ROUTE_EPOCH),
+        ];
+        assert_eq!(
+            plan_route_changes(&input).unwrap(),
+            legacy_plan(&input).unwrap()
+        );
+        // Reversed grant order yields the same outcome.
+        input.grants.reverse();
+        input.ownerships.reverse();
+        assert_eq!(
+            plan_route_changes(&input).unwrap(),
+            legacy_plan(&input).unwrap()
+        );
+    }
+
+    #[test]
+    fn overlapping_grants_longest_match_and_newest_epoch_win() {
+        let target = p(10, 40, 5, 0, 24);
+        let broad = p(10, 40, 0, 0, 16);
+        let exact = target;
+        // Broad older grant vs exact newer grant: exact must win.
+        let input = plan_input(
+            vec![target],
+            vec![
+                grant_for(broad, grant_id_for(broad), OWNERSHIP_HASH, 4),
+                grant_for(exact, grant_id_for(exact), OWNERSHIP_HASH, 6),
+            ],
+            vec![
+                ownership_for(broad, OWNERSHIP_HASH),
+                ownership_for(exact, OWNERSHIP_HASH),
+            ],
+            vec![],
+        );
+        let plan = plan_route_changes(&input).unwrap();
+        assert_eq!(plan.additions.len(), 1);
+        assert_eq!(plan.additions[0].route_epoch, 6);
+        assert_eq!(plan.additions[0].audit_key.grant_id, grant_id_for(exact));
+        assert_eq!(plan, legacy_plan(&input).unwrap());
+        // Same length, newer epoch wins over older.
+        let input2 = plan_input(
+            vec![target],
+            vec![
+                grant_for(exact, grant_id_for(exact), OWNERSHIP_HASH, 4),
+                grant_for(exact, grant_id_for(exact), OWNERSHIP_HASH, 6),
+            ],
+            vec![ownership_for(exact, OWNERSHIP_HASH)],
+            vec![],
+        );
+        let plan2 = plan_route_changes(&input2).unwrap();
+        assert_eq!(plan2.additions.len(), 1);
+        assert_eq!(plan2.additions[0].route_epoch, 6);
+        assert_eq!(plan2, legacy_plan(&input2).unwrap());
+    }
+
+    #[test]
+    fn foreign_same_prefix_and_supernet_conflicts_have_no_additions_or_default() {
+        let target = p(10, 40, 5, 0, 24);
+        let supernet = p(10, 40, 0, 0, 16);
+        for existing in [
+            foreign_route(target),
+            foreign_route(supernet),
+            foreign_route(p(0, 0, 0, 0, 0)),
+            owned(target, NET, OTHER_INSTANCE, 5),
+            owned(supernet, NET, OTHER_INSTANCE, 5),
+            owned(supernet, [0x66; 16], INSTANCE, 5),
+        ] {
+            let input = plan_input(
+                vec![target],
+                vec![grant_for(
+                    target,
+                    grant_id_for(target),
+                    OWNERSHIP_HASH,
+                    ROUTE_EPOCH,
+                )],
+                vec![ownership_for(target, OWNERSHIP_HASH)],
+                vec![existing.clone()],
+            );
+            let plan = plan_route_changes(&input).unwrap();
+            assert_eq!(plan, legacy_plan(&input).unwrap());
+            assert!(plan
+                .additions
+                .iter()
+                .all(|a| !a.audit_key.prefix.is_default()));
+            if existing.prefix != p(0, 0, 0, 0, 0) {
+                assert!(plan.additions.is_empty(), "foreign conflict must block");
+                assert!(plan
+                    .rejected
+                    .iter()
+                    .any(|r| r.reason == RejectionReason::ForeignRoutePresent));
+            } else {
+                assert_eq!(plan.additions.len(), 1, "foreign default must not block");
+            }
+            // Foreign/other-instance objects are never removed.
+            assert!(plan.removals.iter().all(|r| {
+                let has_owned = input.existing_routes.iter().any(|e| {
+                    e.prefix == r.audit_key.prefix
+                        && matches!(&e.owner, InstalledOwner::Boreas(o)
+                            if o.network_id == NET && o.instance_id == INSTANCE)
+                });
+                has_owned
+            }));
+        }
+        // Broader candidate over a foreign more-specific route is additive.
+        let broad = p(10, 40, 0, 0, 16);
+        let input = plan_input(
+            vec![broad],
+            vec![grant_for(
+                broad,
+                grant_id_for(broad),
+                OWNERSHIP_HASH,
+                ROUTE_EPOCH,
+            )],
+            vec![ownership_for(broad, OWNERSHIP_HASH)],
+            vec![foreign_route(target)],
+        );
+        let plan = plan_route_changes(&input).unwrap();
+        assert_eq!(plan.additions.len(), 1);
+        assert_eq!(plan, legacy_plan(&input).unwrap());
+    }
+
+    #[test]
+    fn protected_supernets_and_subnets_block_without_default_additions() {
+        let target = p(10, 40, 5, 0, 24);
+        for protected_prefix in [
+            p(10, 40, 0, 0, 16),
+            p(10, 40, 5, 0, 24),
+            p(10, 40, 5, 128, 25),
+            p(10, 0, 0, 0, 8),
+        ] {
+            let mut input = plan_input(
+                vec![target],
+                vec![grant_for(
+                    target,
+                    grant_id_for(target),
+                    OWNERSHIP_HASH,
+                    ROUTE_EPOCH,
+                )],
+                vec![ownership_for(target, OWNERSHIP_HASH)],
+                vec![],
+            );
+            input.protected_prefixes = vec![ProtectedPrefix {
+                prefix: protected_prefix,
+                kind: ProtectedKind::Management,
+            }];
+            let plan = plan_route_changes(&input).unwrap();
+            assert_eq!(plan, legacy_plan(&input).unwrap());
+            assert!(plan.additions.is_empty());
+            assert!(plan
+                .additions
+                .iter()
+                .all(|a| !a.audit_key.prefix.is_default()));
+            assert!(plan
+                .rejected
+                .iter()
+                .any(|r| matches!(r.reason, RejectionReason::ProtectedPrefix { .. })));
+        }
+        // /0 protected entry is ignored; default request is still never added.
+        let mut input = plan_input(
+            vec![p(0, 0, 0, 0, 0)],
+            vec![grant_for(
+                p(0, 0, 0, 0, 0),
+                grant_id_for(p(0, 0, 0, 0, 0)),
+                OWNERSHIP_HASH,
+                ROUTE_EPOCH,
+            )],
+            vec![ownership_for(p(0, 0, 0, 0, 0), OWNERSHIP_HASH)],
+            vec![],
+        );
+        input.protected_prefixes = vec![ProtectedPrefix {
+            prefix: p(0, 0, 0, 0, 0),
+            kind: ProtectedKind::Management,
+        }];
+        input.intent.allow_default = true;
+        let plan = plan_route_changes(&input).unwrap();
+        assert_eq!(plan, legacy_plan(&input).unwrap());
+        assert!(plan.additions.is_empty());
+        assert!(plan
+            .additions
+            .iter()
+            .all(|a| !a.audit_key.prefix.is_default()));
+    }
+
+    #[test]
+    fn deterministic_ordering_under_shuffled_inputs() {
+        let prefixes = vec![
+            p(172, 20, 0, 0, 16),
+            p(10, 40, 0, 0, 16),
+            p(192, 168, 0, 0, 16),
+        ];
+        let base = additions_plan(&prefixes);
+        let mut shuffled = prefixes.clone();
+        shuffled.reverse();
+        let shuffled_plan = additions_plan(&shuffled);
+        assert_eq!(base, shuffled_plan);
+        assert_eq!(base.additions.len(), 3);
+        for w in base.additions.windows(2) {
+            assert!(w[0] < w[1], "additions must be strictly sorted");
+        }
+        // Rollback is reverse apply order and targets only additions.
+        for (rb, ad) in base.rollback.iter().zip(base.additions.iter().rev()) {
+            let RollbackAction::RemoveCreated { audit_key } = rb;
+            assert_eq!(*audit_key, ad.audit_key);
+        }
+        // Shuffling existing routes, grants and ownerships does not change it.
+        let mut input = plan_input(
+            shuffled.clone(),
+            shuffled
+                .iter()
+                .copied()
+                .map(|pf| grant_for(pf, grant_id_for(pf), OWNERSHIP_HASH, ROUTE_EPOCH))
+                .collect(),
+            shuffled
+                .iter()
+                .copied()
+                .map(|pf| ownership_for(pf, OWNERSHIP_HASH))
+                .collect(),
+            vec![],
+        );
+        input.grants.reverse();
+        input.ownerships.reverse();
+        input.intent.accept.reverse();
+        assert_eq!(plan_route_changes(&input).unwrap(), base);
+        assert_eq!(base, legacy_plan(&input).unwrap());
+    }
 }

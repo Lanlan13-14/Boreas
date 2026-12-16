@@ -592,14 +592,26 @@ pub fn dial_wss(
     let mut redirects = RedirectChain::new(&endpoint);
     loop {
         remaining(deadline)?;
-        let addresses = match endpoint.dial_address() {
-            Some(address) => vec![address],
-            None => resolver
-                .resolve(endpoint.url().host(), endpoint.url().port(), deadline)
-                .map_err(|error| V4TransportError::Resolve(error.kind()))?,
+        // The pinned route is a single validated address: a stack array
+        // suffices, so the common override path allocates nothing for the
+        // candidate set. Resolver results stay bounded (cap 16 in the
+        // resolver) before they reach the same dial path.
+        let single;
+        let resolved;
+        let addresses: &[SocketAddr] = match endpoint.dial_address() {
+            Some(address) => {
+                single = [address];
+                &single
+            }
+            None => {
+                resolved = resolver
+                    .resolve(endpoint.url().host(), endpoint.url().port(), deadline)
+                    .map_err(|error| V4TransportError::Resolve(error.kind()))?;
+                &resolved
+            }
         };
         remaining(deadline)?;
-        let tcp = dial_lowest_latency(dialer, &addresses, deadline)?;
+        let tcp = dial_lowest_latency(dialer, addresses, deadline)?;
         remaining(deadline)?;
         arm_socket_budget(&tcp, deadline)?;
         let stream = outer

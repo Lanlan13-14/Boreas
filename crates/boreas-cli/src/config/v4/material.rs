@@ -59,35 +59,36 @@
 use std::fmt;
 
 use boreas_pki::{
-    MAX_HOME_CORE_ID, NetworkRootPin, VerifiedNetworkContext,
     management::ManagementTrust,
+    node_directory::{verify_membership, VerifiedMembership},
+    provisioning::RootsBundle,
+    root_authorization::{verify_raw as verify_root_authorization, VerifiedIssuerAuthorization},
     v4_access::{
-        ExpectedInitialAccess, INITIAL_ACCESS_EPOCH, INITIAL_ACCESS_TBS_LEN,
-        InitialAccessVerification, VerifiedInitialAccess, verify_initial_access,
+        verify_initial_access, ExpectedInitialAccess, InitialAccessVerification,
+        VerifiedInitialAccess, INITIAL_ACCESS_EPOCH, INITIAL_ACCESS_TBS_LEN,
     },
     v4_attach::{
-        ChannelBinding, CoreAttachmentSigner, VerifiedCoreOperational,
-        verify_core_operational as verify_core_operational_grant,
+        verify_core_operational as verify_core_operational_grant, ChannelBinding,
+        CoreAttachmentSigner, VerifiedCoreOperational,
     },
     v4_core_trust::{
-        CORE_HOP_TBS_LEN, CoreHopStatement, CoreHopVerification, ExpectedCoreHop,
-        VerifiedCoreHopKey, verify_core_hop_key_binding,
+        verify_core_hop_key_binding, CoreHopStatement, CoreHopVerification, ExpectedCoreHop,
+        VerifiedCoreHopKey, CORE_HOP_TBS_LEN,
     },
-    v4_edge_trust::{ExpectedNamedEdgeHop, NAMED_EDGE_HOP_TBS_LEN, NamedEdgeHopStatement,
-        NamedEdgeHopVerification, VerifiedNamedEdgeHop, verify_named_edge_hop_binding},
+    v4_edge_trust::{
+        verify_named_edge_hop_binding, ExpectedNamedEdgeHop, NamedEdgeHopStatement,
+        NamedEdgeHopVerification, VerifiedNamedEdgeHop, NAMED_EDGE_HOP_TBS_LEN,
+    },
     v4_revoke_grant::{
-        EDGE_ACCESS_REVOKER_GRANT_TBS_LEN, ExpectedRevokerCore, RevokeGrantStatement,
-        RevokeGrantVerification, VerifiedEdgeAccessRevokeScope, verify_edge_access_revoker_grant,
+        verify_edge_access_revoker_grant, ExpectedRevokerCore, RevokeGrantStatement,
+        RevokeGrantVerification, VerifiedEdgeAccessRevokeScope, EDGE_ACCESS_REVOKER_GRANT_TBS_LEN,
     },
     v4_static_permit::CoreStaticPermitSigner,
     v4_static_trust::{
-        Anchor, DeviceSubject, ExpectedStaticAssignment, STATIC_ASSIGNMENT_TBS_LEN,
-        StaticAssignmentVerification, VerifiedStaticAssignment, verify_static_assignment,
+        verify_static_assignment, Anchor, DeviceSubject, ExpectedStaticAssignment,
+        StaticAssignmentVerification, VerifiedStaticAssignment, STATIC_ASSIGNMENT_TBS_LEN,
     },
-    node_directory::{VerifiedMembership, verify_membership},
-    provisioning::RootsBundle,
-    root_authorization::{VerifiedIssuerAuthorization, verify_raw as verify_root_authorization},
-    verify_network_policy,
+    verify_network_policy, NetworkRootPin, VerifiedNetworkContext, MAX_HOME_CORE_ID,
 };
 use boreas_proto::objects::{MldsaParameterSet, NodeRole, ObjectBody};
 use boreas_tunnel::v4_inner_named::{
@@ -414,7 +415,8 @@ impl Material {
                     (None, Some(_)) => return Err(MaterialError::StaticAssignmentUnexpected),
                     (Some(_), None) => return Err(MaterialError::StaticAssignmentMissing),
                 }
-                let (edge_statement, edge_hop) = parse_edge_hop(hop, network, core_id, expected_edge)?;
+                let (edge_statement, edge_hop) =
+                    parse_edge_hop(hop, network, core_id, expected_edge)?;
                 (
                     local_identity(edge)?,
                     None,
@@ -526,24 +528,31 @@ impl Material {
         match self.role {
             Role::Edge => {
                 let edge = self.edge_hop.as_ref().ok_or(MaterialError::EdgeEvidence)?;
-                let local_hop = verify_local_edge_hop(edge, &self.local, &self.root_pin,
-                    &policy, self.expected_edge, self.expected_core, now_us)?;
+                let local_hop = verify_local_edge_hop(
+                    edge,
+                    &self.local,
+                    &self.root_pin,
+                    &policy,
+                    self.expected_edge,
+                    self.expected_core,
+                    now_us,
+                )?;
                 Ok(ProvisionedMaterial::Edge(Box::new(ProvisionedEdge {
-                anchor,
-                policy,
-                local: self.local.clone(),
-                expected_core: self.expected_core,
-                core_hop: self.core_hop.clone(),
-                root_pin: self.root_pin.clone(),
-                core_operational: self
-                    .core_operational
-                    .clone()
-                    .ok_or(MaterialError::OperationalGrant)?,
-                access,
-                local_hop,
-                static_assignment,
-            })))
-            },
+                    anchor,
+                    policy,
+                    local: self.local.clone(),
+                    expected_core: self.expected_core,
+                    core_hop: self.core_hop.clone(),
+                    root_pin: self.root_pin.clone(),
+                    core_operational: self
+                        .core_operational
+                        .clone()
+                        .ok_or(MaterialError::OperationalGrant)?,
+                    access,
+                    local_hop,
+                    static_assignment,
+                })))
+            }
             Role::Core => {
                 let core_spki = core_leaf_spki(&self.local.certificate_pem)?;
                 let core_hop = verify_core_hop_key_binding(&CoreHopVerification {
@@ -883,6 +892,25 @@ impl ProvisionedCore {
             evidence,
         )
         .map_err(MaterialError::NamedHop)
+    }
+
+    /// Construct the mixed Core/Edge acceptor used by the existing Direct or
+    /// WSS Core listener. `peers` must be derived from verified membership; this
+    /// method performs no membership lookup and does not authenticate their TLS
+    /// keys until `accept`. An empty remote set preserves the single named-Edge
+    /// acceptor. No additional listener or socket is created here.
+    pub fn shared_core_acceptor(
+        &self,
+        peers: Vec<(ExpectedCoreHop, CoreHopEvidence)>,
+    ) -> Result<NamedCoreAcceptor, MaterialError> {
+        let acceptor = self.core_acceptor()?;
+        if peers.is_empty() {
+            return Ok(acceptor);
+        }
+        let own = self.core_hop_evidence()?;
+        acceptor
+            .with_core_peers(own, peers)
+            .map_err(MaterialError::NamedHop)
     }
 
     /// Root keys whose fingerprint was matched against the configured pin and
@@ -1440,17 +1468,29 @@ fn private_key_der(private_key_pem: &[u8]) -> Result<Vec<u8>, MaterialError> {
 }
 
 fn verify_local_edge_hop(
-    edge: &EdgeHopBytes, local: &LocalIdentity, root: &NetworkRootPin,
-    policy: &VerifiedNetworkContext, expected: ExpectedNamedEdgeHop,
-    core: ExpectedCoreHop, now_us: u64,
+    edge: &EdgeHopBytes,
+    local: &LocalIdentity,
+    root: &NetworkRootPin,
+    policy: &VerifiedNetworkContext,
+    expected: ExpectedNamedEdgeHop,
+    core: ExpectedCoreHop,
+    now_us: u64,
 ) -> Result<VerifiedNamedEdgeHop, MaterialError> {
     let spki = core_leaf_spki(&local.certificate_pem)?;
     let proof = verify_named_edge_hop_binding(&NamedEdgeHopVerification {
-        statement: &edge.statement, ed25519_signature: &edge.ed25519,
-        mldsa65_signature: &edge.mldsa65[..], root, expected_edge: expected,
-        policy, verified_peer_spki_der: &spki, now_us,
-    }).map_err(|_| MaterialError::EdgeEvidence)?;
-    if proof.home_core_id() != core.core_id() { return Err(MaterialError::EdgeEvidence); }
+        statement: &edge.statement,
+        ed25519_signature: &edge.ed25519,
+        mldsa65_signature: &edge.mldsa65[..],
+        root,
+        expected_edge: expected,
+        policy,
+        verified_peer_spki_der: &spki,
+        now_us,
+    })
+    .map_err(|_| MaterialError::EdgeEvidence)?;
+    if proof.home_core_id() != core.core_id() {
+        return Err(MaterialError::EdgeEvidence);
+    }
     Ok(proof)
 }
 

@@ -117,9 +117,22 @@ impl BusinessPipeOwner {
             progressed = true;
         }
         if !state.to_owner.is_empty() {
-            let bytes: Vec<u8> = state.to_owner.iter().take(QUANTUM).copied().collect();
-            match session.write(self.id, &bytes, now) {
+            // Copy the bounded window into the same stack quantum used by
+            // `session.read` below instead of allocating a Vec per turn.
+            // The bytes, the single `session.write` call and the exact drain
+            // of the committed `n` are unchanged.
+            let mut bytes = [0u8; QUANTUM];
+            let len = state.to_owner.len().min(QUANTUM);
+            let (front, back) = state.to_owner.as_slices();
+            let first = front.len().min(len);
+            bytes[..first].copy_from_slice(&front[..first]);
+            if first < len {
+                bytes[first..len].copy_from_slice(&back[..len - first]);
+            }
+            match session.write(self.id, &bytes[..len], now) {
                 Ok(n) => {
+                    // `n` is bounded by `bytes.len()` and the bridge validated
+                    // the exact-window window above; drain precisely it.
                     state.to_owner.drain(..n);
                     state.drained = state
                         .drained
@@ -243,9 +256,15 @@ impl Read for BusinessPipe {
             }
             if !s.to_worker.is_empty() {
                 let n = out.len().min(s.to_worker.len());
-                for byte in &mut out[..n] {
-                    *byte = s.to_worker.pop_front().expect("bounded queue");
+                // Bulk-copy the two contiguous VecDeque segments instead of
+                // one `pop_front` round-trip per byte; `drain` is O(1) here.
+                let (front, back) = s.to_worker.as_slices();
+                let first = front.len().min(n);
+                out[..first].copy_from_slice(&front[..first]);
+                if first < n {
+                    out[first..n].copy_from_slice(&back[..n - first]);
                 }
+                s.to_worker.drain(..n);
                 self.shared.changed.notify_all();
                 return Ok(n);
             }

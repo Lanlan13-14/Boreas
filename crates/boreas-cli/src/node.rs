@@ -47,7 +47,10 @@ impl OuterTransport {
         inner: Box<dyn boreas_tunnel::InnerTlsConnector>,
     ) -> Result<boreas_tunnel::LinkClient, String> {
         match self {
-            Self::Wss => Ok(boreas_tunnel::LinkClient::new(Box::new(outer_connector(dir)?), inner)),
+            Self::Wss => Ok(boreas_tunnel::LinkClient::new(
+                Box::new(outer_connector(dir)?),
+                inner,
+            )),
             Self::Direct => Ok(boreas_tunnel::LinkClient::new_direct(inner)),
         }
     }
@@ -115,7 +118,9 @@ impl OuterTlsContext {
 }
 
 #[cfg(feature = "openssl-inner-tls")]
-pub(crate) fn outer_connector(dir: &Path) -> Result<boreas_tunnel::OpenSslOuterTlsConnector, String> {
+pub(crate) fn outer_connector(
+    dir: &Path,
+) -> Result<boreas_tunnel::OpenSslOuterTlsConnector, String> {
     build_outer_connector(dir)
 }
 
@@ -129,19 +134,26 @@ fn build_outer_connector(dir: &Path) -> Result<boreas_tunnel::OpenSslOuterTlsCon
     if material_present(&ca)? {
         let mut options = std::fs::OpenOptions::new();
         options.read(true);
-        #[cfg(unix)] {
+        #[cfg(unix)]
+        {
             use std::os::unix::fs::OpenOptionsExt;
             options.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC);
         }
-        let file = options.open(&ca)
+        let file = options
+            .open(&ca)
             .map_err(|_| format!("error: cannot read `{}`", ca.display()))?;
-        let metadata = file.metadata().map_err(|_| format!("error: cannot stat `{}`", ca.display()))?;
+        let metadata = file
+            .metadata()
+            .map_err(|_| format!("error: cannot stat `{}`", ca.display()))?;
         if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_OUTER_CA_FILE as u64 {
-            return Err("error: outer-ca.pem must be a non-empty regular file at most 1 MiB".into());
+            return Err(
+                "error: outer-ca.pem must be a non-empty regular file at most 1 MiB".into(),
+            );
         }
         use std::io::Read;
         let mut pem = Vec::with_capacity(metadata.len() as usize);
-        file.take(MAX_OUTER_CA_FILE as u64 + 1).read_to_end(&mut pem)
+        file.take(MAX_OUTER_CA_FILE as u64 + 1)
+            .read_to_end(&mut pem)
             .map_err(|_| "error: cannot read outer-ca.pem".to_string())?;
         if pem.is_empty() || pem.len() > MAX_OUTER_CA_FILE {
             return Err("error: outer-ca.pem exceeds size bounds".into());
@@ -167,11 +179,16 @@ pub(crate) fn outer_acceptor(
     let key = dir.join("outer.key");
     let present = (material_present(&cert)?, material_present(&key)?);
     if present.0 != present.1 {
-        return Err("outer.pem and outer.key must both be installed; partial credentials are rejected".into());
+        return Err(
+            "outer.pem and outer.key must both be installed; partial credentials are rejected"
+                .into(),
+        );
     }
     match transport {
         OuterTransport::Direct => Ok(None),
-        OuterTransport::Wss if !present.0 => Err("WSS requires both outer.pem and outer.key".into()),
+        OuterTransport::Wss if !present.0 => {
+            Err("WSS requires both outer.pem and outer.key".into())
+        }
         OuterTransport::Wss => boreas_tunnel::OpenSslOuterTlsAcceptor::from_pem_files(cert, key)
             .map(Some)
             .map_err(|e| format!("outer TLS acceptor rejected: {e}")),
@@ -247,7 +264,12 @@ fn no_backend(command: &str) -> (u8, String, String) {
 }
 
 #[cfg(not(feature = "openssl-inner-tls"))]
-fn serve(_config_path: &str, _listen: &str, _material_dir: &str, _transport: OuterTransport) -> (u8, String, String) {
+fn serve(
+    _config_path: &str,
+    _listen: &str,
+    _material_dir: &str,
+    _transport: OuterTransport,
+) -> (u8, String, String) {
     no_backend("serve")
 }
 
@@ -342,7 +364,12 @@ fn prepare(config_path: &str, server: bool) -> Result<Prepared, String> {
 }
 
 #[cfg(feature = "openssl-inner-tls")]
-fn serve(config_path: &str, listen: &str, material_dir: &str, transport: OuterTransport) -> (u8, String, String) {
+fn serve(
+    config_path: &str,
+    listen: &str,
+    material_dir: &str,
+    transport: OuterTransport,
+) -> (u8, String, String) {
     let prepared = match prepare(config_path, true) {
         Ok(value) => value,
         Err(message) => return (2, String::new(), message),
@@ -411,7 +438,8 @@ fn read_bounded(dir: &Path, name: &str, max: usize) -> Result<Vec<u8>, String> {
     let file = std::fs::File::open(&path)
         .map_err(|_| format!("error: cannot read `{}`", path.display()))?;
     let mut bytes = Vec::new();
-    file.take(max as u64 + 1).read_to_end(&mut bytes)
+    file.take(max as u64 + 1)
+        .read_to_end(&mut bytes)
         .map_err(|_| format!("error: cannot read `{}`", path.display()))?;
     if bytes.is_empty() || bytes.len() > max {
         return Err(format!(
@@ -486,8 +514,13 @@ fn serve_backend(
         .map_err(|error| format!("error: session policy rejected: {error}"))?;
     let accepted = server
         .accept_stream_until(
-            listener.accept().map_err(|e| format!("error: accept failed: {e}"))?.0,
-            outer.as_ref().map(|o| o as &dyn boreas_tunnel::OuterTlsAcceptor),
+            listener
+                .accept()
+                .map_err(|e| format!("error: accept failed: {e}"))?
+                .0,
+            outer
+                .as_ref()
+                .map(|o| o as &dyn boreas_tunnel::OuterTlsAcceptor),
             policy,
             std::time::Instant::now() + Duration::from_secs(20),
             &admission,
@@ -695,11 +728,17 @@ mod tests {
 
     #[test]
     fn transport_is_explicit_or_secure_by_default() {
-        use super::{node_transport, OuterTransport};
+        use super::{OuterTransport, node_transport};
         assert_eq!(node_transport(&[]).unwrap(), OuterTransport::Direct);
         assert!(node_transport(&["--transport".into(), "wss".into()]).is_err());
-        assert_eq!(node_transport(&["--transport".into(), "direct".into()]).unwrap(), OuterTransport::Direct);
-        assert_eq!(node_transport(&["--transport".into(), "cdn-wss".into()]).unwrap(), OuterTransport::Wss);
+        assert_eq!(
+            node_transport(&["--transport".into(), "direct".into()]).unwrap(),
+            OuterTransport::Direct
+        );
+        assert_eq!(
+            node_transport(&["--transport".into(), "cdn-wss".into()]).unwrap(),
+            OuterTransport::Wss
+        );
         assert!(node_transport(&["--transport".into(), "auto".into()]).is_err());
         assert!(node_transport(&["--transport".into()]).is_err());
     }
@@ -707,26 +746,50 @@ mod tests {
     #[cfg(feature = "openssl-inner-tls")]
     #[test]
     fn server_rejects_missing_partial_and_invalid_outer_material() {
-        use super::{outer_acceptor, outer_connector, OuterTransport};
-        use std::{fs, sync::atomic::{AtomicU64, Ordering}};
+        use super::{OuterTransport, outer_acceptor, outer_connector};
+        use std::{
+            fs,
+            sync::atomic::{AtomicU64, Ordering},
+        };
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!("boreas-outer-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let dir = std::env::temp_dir().join(format!(
+            "boreas-outer-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
         fs::create_dir(&dir).unwrap();
         assert!(outer_acceptor(&dir, OuterTransport::Wss).is_err());
-        assert!(outer_acceptor(&dir, OuterTransport::Direct).unwrap().is_none());
+        assert!(
+            outer_acceptor(&dir, OuterTransport::Direct)
+                .unwrap()
+                .is_none()
+        );
         fs::write(dir.join("outer.pem"), b"invalid").unwrap();
         assert!(outer_acceptor(&dir, OuterTransport::Wss).is_err());
-        assert!(outer_acceptor(&dir, OuterTransport::Direct).unwrap().is_none());
+        assert!(
+            outer_acceptor(&dir, OuterTransport::Direct)
+                .unwrap()
+                .is_none()
+        );
         fs::write(dir.join("outer.key"), b"invalid").unwrap();
         assert!(outer_acceptor(&dir, OuterTransport::Wss).is_err());
-        assert!(outer_acceptor(&dir, OuterTransport::Direct).unwrap().is_none());
+        assert!(
+            outer_acceptor(&dir, OuterTransport::Direct)
+                .unwrap()
+                .is_none()
+        );
         fs::remove_file(dir.join("outer.pem")).unwrap();
         assert!(outer_acceptor(&dir, OuterTransport::Wss).is_err());
-        assert!(outer_acceptor(&dir, OuterTransport::Direct).unwrap().is_none());
+        assert!(
+            outer_acceptor(&dir, OuterTransport::Direct)
+                .unwrap()
+                .is_none()
+        );
         fs::write(dir.join("outer-ca.pem"), b"invalid").unwrap();
         assert!(outer_connector(&dir).is_err());
         fs::remove_file(dir.join("outer-ca.pem")).unwrap();
-        #[cfg(unix)] {
+        #[cfg(unix)]
+        {
             std::os::unix::fs::symlink("missing-ca.pem", dir.join("outer-ca.pem")).unwrap();
             assert!(outer_connector(&dir).is_err());
         }
@@ -737,7 +800,10 @@ mod tests {
     #[test]
     fn outer_context_is_loaded_once_and_reload_rereads_ca() {
         use super::OuterTlsContext;
-        use std::{fs, sync::atomic::{AtomicU64, Ordering}};
+        use std::{
+            fs,
+            sync::atomic::{AtomicU64, Ordering},
+        };
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
             "boreas-outer-reuse-{}-{}",
@@ -769,10 +835,23 @@ mod tests {
     #[cfg(feature = "openssl-inner-tls")]
     #[test]
     fn server_rejects_mismatched_certificate_and_key() {
-        use openssl::{asn1::Asn1Time, hash::MessageDigest, pkey::PKey, rsa::Rsa, x509::{X509, X509NameBuilder}};
-        use std::{fs, sync::atomic::{AtomicU64, Ordering}};
+        use openssl::{
+            asn1::Asn1Time,
+            hash::MessageDigest,
+            pkey::PKey,
+            rsa::Rsa,
+            x509::{X509, X509NameBuilder},
+        };
+        use std::{
+            fs,
+            sync::atomic::{AtomicU64, Ordering},
+        };
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!("boreas-outer-mismatch-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let dir = std::env::temp_dir().join(format!(
+            "boreas-outer-mismatch-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
         fs::create_dir(&dir).unwrap();
         let cert_key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
         let other_key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
@@ -781,16 +860,25 @@ mod tests {
         let name = name.build();
         let mut cert = X509::builder().unwrap();
         cert.set_version(2).unwrap();
-        let serial = openssl::bn::BigNum::from_u32(1).unwrap().to_asn1_integer().unwrap();
+        let serial = openssl::bn::BigNum::from_u32(1)
+            .unwrap()
+            .to_asn1_integer()
+            .unwrap();
         cert.set_serial_number(&serial).unwrap();
         cert.set_subject_name(&name).unwrap();
         cert.set_issuer_name(&name).unwrap();
         cert.set_pubkey(&cert_key).unwrap();
-        cert.set_not_before(&Asn1Time::days_from_now(0).unwrap()).unwrap();
-        cert.set_not_after(&Asn1Time::days_from_now(1).unwrap()).unwrap();
+        cert.set_not_before(&Asn1Time::days_from_now(0).unwrap())
+            .unwrap();
+        cert.set_not_after(&Asn1Time::days_from_now(1).unwrap())
+            .unwrap();
         cert.sign(&cert_key, MessageDigest::sha256()).unwrap();
         fs::write(dir.join("outer.pem"), cert.build().to_pem().unwrap()).unwrap();
-        fs::write(dir.join("outer.key"), other_key.private_key_to_pem_pkcs8().unwrap()).unwrap();
+        fs::write(
+            dir.join("outer.key"),
+            other_key.private_key_to_pem_pkcs8().unwrap(),
+        )
+        .unwrap();
         assert!(super::outer_acceptor(&dir, super::OuterTransport::Wss).is_err());
         fs::remove_dir_all(dir).unwrap();
     }

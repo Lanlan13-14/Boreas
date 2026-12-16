@@ -462,6 +462,117 @@ fn split_permit(payload: &[u8], offset: &mut usize) -> Option<SignedStaticUsePer
     Some(SignedStaticUsePermit::from_parts(tbs, ed, pq))
 }
 
+/// The address authorization one ATTACH handoff may seal.
+///
+/// This is a closed type on purpose (architecture §6.1/§6.2/§11.1): a static
+/// assignment and a future dynamic ADDRESS lease are different evidence kinds,
+/// and neither may stand in for the other. Only the `Static` variant exists
+/// today. A dynamic branch must be added together with the real
+/// `VerifiedLease` + directory ownership and the ADDRESS commit owner that
+/// produce it; until that owner exists, this module accepts no dynamic input
+/// and offers no way to convert a static permit into a lease, or vice versa.
+///
+/// The IPv4 is always copied from the already verified object of the branch
+/// (for `Static`, the signed static-use permit, itself cross-checked against
+/// the verified static assignment at construction). It is never derived from
+/// the opaque [`AddressRef`]: the reference is a handle for the address
+/// ledger, not an address, and minting an IPv4 out of its bytes would let a
+/// session claim an L3 address nobody signed for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AddressEvidence {
+    /// A verified static assignment plus the current signed use permit that
+    /// covers exactly [`Self::Static::proof`]'s IPv4 for this session.
+    Static {
+        /// Ticket of the static-use permit that authorized this address.
+        permit_id: [u8; 16],
+        /// Permit sequence; also this proof's address-side epoch.
+        permit_seq: u64,
+        /// The exact address proof the same session installed in its guard.
+        proof: AddressProof,
+    },
+}
+
+impl AddressEvidence {
+    /// Seal-grade static evidence from objects already verified end-to-end.
+    ///
+    /// Fails closed unless the proof is a static proof naming the permit's
+    /// exact IPv4, the permit's assignment and the verified assignment agree,
+    /// and the opaque reference names that assignment. A dynamic proof is
+    /// refused rather than relabelled: there is no dynamic owner to verify it
+    /// against here.
+    fn from_static_proof(
+        proof: AddressProof,
+        permit: &VerifiedStaticUsePermit,
+        assignment: &VerifiedStaticAssignment,
+    ) -> Result<Self, AttachError> {
+        if proof.mode != AddressMode::Static
+            || proof.address != permit.address()
+            || proof.address != assignment.address().octets()
+            || permit.address() != assignment.address().octets()
+            || permit.assignment_id() != assignment.assignment_id()
+            || permit.assignment_epoch() != assignment.assignment_epoch()
+            || AddressRef::from_bytes(permit.assignment_id()) != Some(proof.address_ref)
+            || proof.address_ref.as_bytes() != assignment.assignment_id()
+            || AddressEpoch::from_raw(permit.permit_seq()) != Some(proof.epoch)
+        {
+            return Err(AttachError::AccessMismatch);
+        }
+        Ok(Self::Static {
+            permit_id: permit.permit_id(),
+            permit_seq: permit.permit_seq(),
+            proof,
+        })
+    }
+
+    /// The address proof installed into the same session's admission guard.
+    #[must_use]
+    pub const fn proof(&self) -> AddressProof {
+        match self {
+            Self::Static { proof, .. } => *proof,
+        }
+    }
+
+    /// Exact IPv4 the sealed evidence covers. For the static branch this is
+    /// the verified permit's IPv4, never a value derived from the reference.
+    #[must_use]
+    pub const fn address(&self) -> [u8; 4] {
+        self.proof().address
+    }
+
+    /// Whether this evidence came from a static assignment/permit branch.
+    #[must_use]
+    pub const fn is_static(&self) -> bool {
+        matches!(self, Self::Static { .. })
+    }
+
+    /// The static permit ticket that authorized this address, when any.
+    #[must_use]
+    pub const fn permit_ticket(&self) -> Option<([u8; 16], u64)> {
+        match self {
+            Self::Static { permit_id, permit_seq, .. } => Some((*permit_id, *permit_seq)),
+        }
+    }
+}
+
+/// Explicit refusal for a dynamic ADDRESS input this module cannot verify.
+///
+/// Today the ATTACH wire carries only the signed static permit bundle, and
+/// `EdgeAttachInput`/`CoreAttachInput` hold only static assignment evidence.
+/// When a caller presents a dynamic address request regardless, the answer is
+/// this error — never a silently downgraded static attachment, and never a
+/// fabricated lease. It carries no bytes: a lease the module cannot verify
+/// must not be echoed back as if it were evidence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DynamicAddressNotAvailable;
+
+impl fmt::Display for DynamicAddressNotAvailable {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("dynamic address evidence is not available on the ATTACH path")
+    }
+}
+
+impl Error for DynamicAddressNotAvailable {}
+
 /// Which verified hop proves the peer of an attached Edge session.
 ///
 /// A Core-to-Core hop is deliberately not a variant: relaying between Cores is
@@ -495,7 +606,7 @@ pub struct AttachmentEvidenceSeal {
     grant: VerifiedAttachmentGrant,
     permit: VerifiedStaticUsePermit,
     assignment: VerifiedStaticAssignment,
-    address: AddressProof,
+    address: AddressEvidence,
     /// `[not_before, expires)` of the initial access that covered the grant.
     access_validity: (u64, u64),
     /// Root-authorization window of the operational Core.
@@ -545,10 +656,27 @@ impl AttachmentEvidenceSeal {
         &self.assignment
     }
 
+    /// The address evidence sealed with this attachment.
+    ///
+    /// [`Self::address`] is the installed proof of the same session; the
+    /// evidence itself records which branch authorized it (today only a
+    /// static assignment + use permit — never a lease, and never an IPv4
+    /// derived from the opaque reference).
+    #[must_use]
+    pub const fn address_evidence(&self) -> AddressEvidence {
+        self.address
+    }
+
     /// The address proof installed into the same session's admission guard.
+    ///
+    /// `address().address` is the exact IPv4 of the verified permit, checked
+    /// at sealing against both the permit and the static assignment. It is the
+    /// only IPv4 a data-plane authority may use for this seal. Kept returning
+    /// the plain guard proof for the existing data-plane checks; callers that
+    /// need the evidence branch use [`Self::address_evidence`].
     #[must_use]
     pub const fn address(&self) -> AddressProof {
-        self.address
+        self.address.proof()
     }
 
     /// UTC window of the initial access captured at sealing.
@@ -725,6 +853,12 @@ fn seal_attachment_evidence(
         || AddressEpoch::from_raw(permit.permit_seq()) != Some(address.epoch)
         || AddressRef::from_bytes(permit.assignment_id()) != Some(address.address_ref)
         || address.address_ref.as_bytes() != assignment.assignment_id()
+        // The installed proof must carry the exact IPv4 of the signed permit,
+        // and that permit address must still be the assigned one. A proof that
+        // merely matches on reference/epoch but names a different L3 address
+        // would let a session claim packets it was never assigned.
+        || address.address != permit.address()
+        || address.address != assignment.address().octets()
         || address.valid_until <= MonoTime::from_millis(0)
     {
         return Err(AttachError::AccessMismatch);
@@ -770,7 +904,7 @@ fn seal_attachment_evidence(
         grant: grant.clone(),
         permit: permit.clone(),
         assignment: assignment.clone(),
-        address,
+        address: AddressEvidence::from_static_proof(address, permit, assignment)?,
         access_validity: initial_access.validity(),
         core_authorization_validity: core.authorization_validity(),
         core_hop_validity: core.hop_validity(),
@@ -862,6 +996,12 @@ pub trait EdgeAttachIngest {
 }
 
 /// Verified inputs for an Edge attachment.
+///
+/// Only static-assignment evidence can be supplied: the ATTACH wire carries
+/// the signed static permit bundle and there is no dynamic lease input. A
+/// dynamic-address caller must fail closed at its own seam (see
+/// [`DynamicAddressNotAvailable`]) instead of presenting a static assignment
+/// it does not hold.
 pub struct EdgeAttachInput {
     pub initial_access: VerifiedInitialAccess,
     pub core: VerifiedCoreOperational,
@@ -873,6 +1013,11 @@ pub struct EdgeAttachInput {
 }
 
 /// Verified inputs for a Core attachment.
+///
+/// Same static-only boundary as [`EdgeAttachInput`]: a Core must not answer a
+/// dynamic ADDRESS request by reusing a static assignment/permit. The dynamic
+/// branch needs its own owner (allocator + directory + ADDRESS commit), which
+/// this input does not contain.
 pub struct CoreAttachInput {
     /// The verified peer's existing guard, constructed from independently
     /// verified channel/access evidence and a trusted monotonic deadline.
@@ -1083,6 +1228,9 @@ impl AttachClient {
             epoch: address_epoch,
             address_ref,
             valid_until: mono_deadline(now, now_us, permit.validity().1)?,
+            // The actual IPv4 comes from the verified permit only. It is never
+            // read from the request, the assignment table or the peer socket.
+            address: permit.address(),
         };
         ingest
             .ingest(EdgeAttachIngestRequest {
@@ -2235,10 +2383,15 @@ impl CoreAttachSession {
                 let attach_epoch = AttachEpoch::from_raw(grant.attach_epoch()).ok_or(AttachError::EpochReplay)?;
                 let receipt = AttachmentReceipt { auth_epoch, attach_epoch,
                     valid_until: mono_deadline(now, now_us, grant.validity().1)? };
+                // The Core installs the same actual IPv4 the Edge installed:
+                // it is taken from the verified permit of this exchange, so
+                // both peers' guards cover one L3 address rather than an
+                // opaque assignment reference.
                 let address = AddressProof { mode: AddressMode::Static, auth_epoch, attach_epoch,
                     epoch: AddressEpoch::from_raw(permit.permit_seq()).ok_or(AttachError::InvalidResponse)?,
                     address_ref: AddressRef::from_bytes(permit.assignment_id()).ok_or(AttachError::InvalidResponse)?,
-                    valid_until: mono_deadline(now, now_us, permit.validity().1)? };
+                    valid_until: mono_deadline(now, now_us, permit.validity().1)?,
+                    address: permit.address() };
                 self.dispatch.guard_mut().install_attachment(receipt, now).map_err(AttachError::Admission)?;
                 self.dispatch.guard_mut().install_address(address, now).map_err(AttachError::Admission)?;
                 self.installed_address = Some(address);
@@ -2734,6 +2887,16 @@ pub fn attach_core(
     })
 }
 
+/// Whether an ATTACH input carries dynamic-address evidence.
+///
+/// The ATTACH wire and both attach inputs are static-only today, so the
+/// answer is always no; the named predicate exists so a future dynamic input
+/// cannot be added without confronting this check and the
+/// [`DynamicAddressNotAvailable`] refusal next to it.
+fn attach_input_is_dynamic() -> bool {
+    false
+}
+
 fn check_edge_inputs(
     initial_access: &VerifiedInitialAccess,
     core: &VerifiedCoreOperational,
@@ -2741,6 +2904,9 @@ fn check_edge_inputs(
     request_access_epoch: u64,
     now_us: u64,
 ) -> Result<(), AttachError> {
+    if attach_input_is_dynamic() {
+        return Err(AttachError::DynamicAddressNotAvailable);
+    }
     if !initial_access.is_valid_at(now_us)
         || !initial_access.grants(AccessCapabilities::ATTACH)
         || request_access_epoch != initial_access.auth_epoch()
@@ -2853,6 +3019,11 @@ pub enum AttachError {
     Attachment(boreas_pki::v4_attach::Error),
     Permit(boreas_pki::v4_static_permit::Error),
     Static(boreas_pki::v4_static::Error),
+    /// The caller asked for dynamic address evidence the ATTACH path cannot
+    /// verify: no verified lease, directory ownership or ADDRESS commit owner
+    /// is wired here, so the request is refused instead of being answered
+    /// with a static permit pass.
+    DynamicAddressNotAvailable,
     Admission(AdmissionError),
     Stream(StreamError),
     Dispatch(DispatchError),
@@ -2909,6 +3080,9 @@ impl AttachError {
             Self::Attachment(_) => "attachment grant verification failed",
             Self::Permit(_) => "static use permit verification failed",
             Self::Static(_) => "static permit ledger refused the attachment",
+            Self::DynamicAddressNotAvailable => {
+                "dynamic address evidence is not available on the static attach path"
+            }
             Self::Admission(error) => error.message(),
             Self::Stream(error) => error.message(),
             Self::Dispatch(error) => error.message(),

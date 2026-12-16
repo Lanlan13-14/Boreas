@@ -111,6 +111,11 @@ fn exchange(
         (client, server.join().unwrap())
     })
 }
+
+/// The IPv4 the helper proof covers; the reference `[7; 16]` is only an opaque
+/// handle and is deliberately unrelated to it.
+const EDGE_ADDRESS: [u8; 4] = [10, 1, 0, 2];
+
 fn guard(edge: PeerIdentity) -> AdmissionGuard {
     let epoch = AuthEpoch::from_raw(1).unwrap();
     let until = MonoTime::from_millis(300_000);
@@ -145,6 +150,7 @@ fn guard(edge: PeerIdentity) -> AdmissionGuard {
                 epoch: AddressEpoch::from_raw(1).unwrap(),
                 address_ref: AddressRef::from_bytes([7; 16]).unwrap(),
                 valid_until: until,
+                address: EDGE_ADDRESS,
             },
             now,
         )

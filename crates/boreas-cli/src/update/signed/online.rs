@@ -51,10 +51,20 @@ struct Bundle {
     artifact: Vec<u8>,
 }
 
-fn selected_asset_matches(candidate: &VerifiedCandidate, channel: super::super::Channel, tag: &str) -> bool {
-    let Ok(asset) = candidate.asset() else { return false };
-    let Some(version) = super::super::Version::tag(tag) else { return false };
-    if !channel.matches(&version) { return false }
+fn selected_asset_matches(
+    candidate: &VerifiedCandidate,
+    channel: super::super::Channel,
+    tag: &str,
+) -> bool {
+    let Ok(asset) = candidate.asset() else {
+        return false;
+    };
+    let Some(version) = super::super::Version::tag(tag) else {
+        return false;
+    };
+    if !channel.matches(&version) {
+        return false;
+    }
     let marker = format!("-{tag}");
     let tagged = asset.name().contains(&marker);
     match channel {
@@ -73,12 +83,15 @@ fn download(
     mut get: impl FnMut(&str, usize, &'static str, Instant) -> Result<Vec<u8>, Issue>,
     mut now: impl FnMut() -> Result<u64, Error>,
 ) -> Result<Bundle, Rejected> {
-    let (candidate, signatures) = authenticate_metadata(feed, trust, arch, deadline, &mut get, &mut now)
-        .map_err(Rejected::Metadata)?;
+    let (candidate, signatures) =
+        authenticate_metadata(feed, trust, arch, deadline, &mut get, &mut now)
+            .map_err(Rejected::Metadata)?;
     if manifest_digest(&candidate) != approved {
         return Err(Rejected::Approval);
     }
-    if let Some((channel, tag)) = selected && !selected_asset_matches(&candidate, channel, tag) {
+    if let Some((channel, tag)) = selected
+        && !selected_asset_matches(&candidate, channel, tag)
+    {
         // The digest pin is necessary but not sufficient for an operator who
         // chose one channel. A signed asset for the other channel, or another
         // tag, must not reach the artifact request.
@@ -90,7 +103,9 @@ fn download(
         return Err(Rejected::ArtifactRequest(Issue::Timeout));
     }
     let artifact = get(asset.url(), max, BINARY, deadline).map_err(Rejected::ArtifactRequest)?;
-    asset.verify_bytes(&artifact).map_err(|_| Rejected::ArtifactIdentity)?;
+    asset
+        .verify_bytes(&artifact)
+        .map_err(|_| Rejected::ArtifactIdentity)?;
     let image = inspect_elf(&artifact).map_err(|_| Rejected::ArtifactElf)?;
     if image.machine != machine {
         return Err(Rejected::ArtifactElf);
@@ -103,7 +118,11 @@ fn download(
     if Instant::now() >= deadline {
         return Err(Rejected::ArtifactRequest(Issue::Timeout));
     }
-    Ok(Bundle { candidate, signatures, artifact })
+    Ok(Bundle {
+        candidate,
+        signatures,
+        artifact,
+    })
 }
 
 struct Spool(PathBuf);
@@ -127,15 +146,27 @@ impl Spool {
             bundle.signatures.ed25519().as_slice(),
             bundle.signatures.ml_dsa_65(),
         ];
-        let mut args = vec!["apply".into(), "--confirm-manifest-sha256".into(), approved.into()];
+        let mut args = vec![
+            "apply".into(),
+            "--confirm-manifest-sha256".into(),
+            approved.into(),
+        ];
         for (name, bytes) in NAMES.into_iter().zip(inputs) {
             let path = self.0.join(name);
-            let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)?;
             file.write_all(bytes)?;
             file.sync_all()?;
             chown(&path, None, Some(reader_gid))?;
             file.set_permissions(fs::Permissions::from_mode(0o640))?;
-            args.push(path.into_os_string().into_string().map_err(|_| io::Error::other("invalid spool path"))?);
+            args.push(
+                path.into_os_string()
+                    .into_string()
+                    .map_err(|_| io::Error::other("invalid spool path"))?,
+            );
         }
         // Open the directory to the service group only after all files are complete.
         chown(&self.0, None, Some(reader_gid))?;
@@ -147,7 +178,10 @@ impl Spool {
 impl Drop for Spool {
     fn drop(&mut self) {
         if let Err(error) = fs::remove_dir_all(&self.0) {
-            eprintln!("Could not remove temporary update spool {}: {error}", self.0.display());
+            eprintln!(
+                "Could not remove temporary update spool {}: {error}",
+                self.0.display()
+            );
         }
     }
 }
@@ -158,14 +192,23 @@ fn account(name: &std::ffi::CStr) -> Option<(NonZeroU32, NonZeroU32)> {
     let mut result = std::ptr::null_mut();
     // SAFETY: each argument points to a live buffer of the specified type and size.
     let status = unsafe {
-        libc::getpwnam_r(name.as_ptr(), entry.as_mut_ptr(), buffer.as_mut_ptr(), buffer.len(), &mut result)
+        libc::getpwnam_r(
+            name.as_ptr(),
+            entry.as_mut_ptr(),
+            buffer.as_mut_ptr(),
+            buffer.len(),
+            &mut result,
+        )
     };
     if status != 0 || result.is_null() {
         return None;
     }
     // SAFETY: success with a nonnull result initialized entry; only copy the numeric IDs.
     let entry = unsafe { entry.assume_init() };
-    Some((NonZeroU32::new(entry.pw_uid)?, NonZeroU32::new(entry.pw_gid)?))
+    Some((
+        NonZeroU32::new(entry.pw_uid)?,
+        NonZeroU32::new(entry.pw_gid)?,
+    ))
 }
 
 pub(in crate::update) fn apply_selected(
@@ -178,7 +221,11 @@ pub(in crate::update) fn apply_selected(
     apply_verified(base, approved, Some((channel, tag)), lang)
 }
 
-pub(in crate::update) fn apply_online(base: &str, approved: &str, lang: Lang) -> (u8, String, String) {
+pub(in crate::update) fn apply_online(
+    base: &str,
+    approved: &str,
+    lang: Lang,
+) -> (u8, String, String) {
     apply_verified(base, approved, None, lang)
 }
 
@@ -202,7 +249,9 @@ fn apply_verified(
     let Ok(trust) = Trust::load(Path::new(TRUST_DIR), 0) else {
         return offline::failed(Error::Trust.message(lang));
     };
-    let (Some((uid, gid)), Some((service_uid, service_gid))) = (account(c"nobody"), account(c"boreas")) else {
+    let (Some((uid, gid)), Some((service_uid, service_gid))) =
+        (account(c"nobody"), account(c"boreas"))
+    else {
         return offline::failed("Online apply requires non-root nobody and boreas accounts");
     };
     if uid == service_uid || gid == service_gid {
@@ -211,16 +260,26 @@ fn apply_verified(
     // Do not follow environment-selected temporary directories or an untrusted /run.
     let parent = Path::new("/run");
     if !parent.ancestors().all(|path| {
-        fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && m.uid() == 0 && m.mode() & 0o022 == 0)
+        fs::symlink_metadata(path)
+            .is_ok_and(|m| m.is_dir() && m.uid() == 0 && m.mode() & 0o022 == 0)
     }) {
         return offline::failed("Temporary update spool ancestry is not trusted");
     }
     let deadline = Instant::now() + BUDGET;
-    let bundle = match download(&feed, trust, target, approved, selected, deadline, |url, cap, accept, until| {
-        fetch_unprivileged(url, cap, accept, until, uid, gid)
-    }, unix_now) {
+    let bundle = match download(
+        &feed,
+        trust,
+        target,
+        approved,
+        selected,
+        deadline,
+        |url, cap, accept, until| fetch_unprivileged(url, cap, accept, until, uid, gid),
+        unix_now,
+    ) {
         Ok(bundle) => bundle,
-        Err(error) => return offline::failed(format!("Online apply rejected: {}", error.message(lang))),
+        Err(error) => {
+            return offline::failed(format!("Online apply rejected: {}", error.message(lang)));
+        }
     };
     let args_and_spool = Spool::create(parent).and_then(|spool| {
         let args = spool.prepare(&bundle, service_gid.get(), approved)?;
@@ -228,7 +287,9 @@ fn apply_verified(
     });
     let (args, _spool) = match args_and_spool {
         Ok(inputs) => inputs,
-        Err(error) => return offline::failed(format!("Cannot prepare temporary update spool: {error}")),
+        Err(error) => {
+            return offline::failed(format!("Cannot prepare temporary update spool: {error}"));
+        }
     };
     // The offline helper verifies independently as boreas, with the installed
     // trust, current time and persistent watermark, before stopping the unit.

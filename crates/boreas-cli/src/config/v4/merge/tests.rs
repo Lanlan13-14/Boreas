@@ -3,7 +3,7 @@
 //! Everything here is in-memory: no filesystem, no environment, no network.
 
 use super::{
-    Error, ErrorCode, MAX_DEPTH, MAX_PART_BYTES, MAX_PARTS, MAX_SINGLE_FILE_BYTES, Part, merge,
+    merge, Error, ErrorCode, Part, MAX_DEPTH, MAX_PARTS, MAX_PART_BYTES, MAX_SINGLE_FILE_BYTES,
 };
 use toml::{Table, Value};
 
@@ -410,7 +410,10 @@ fn repeated_table_declarations_inside_one_part_are_duplicate_keys() {
         "core.toml",
         "[[listen]]\ntransport = 'direct'\n[[listen]]\ntransport = 'wss'\n",
     )]);
-    assert!(one_part_arrays.is_ok(), "array tables in one shard are valid");
+    assert!(
+        one_part_arrays.is_ok(),
+        "array tables in one shard are valid"
+    );
 }
 
 #[test]

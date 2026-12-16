@@ -56,7 +56,10 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Value, Issue> {
         return Err(Issue::TooLarge);
     }
     std::str::from_utf8(bytes).map_err(|_| Issue::Invalid)?;
-    let mut parser = Parser { rest: bytes, remaining: MAX_NODES };
+    let mut parser = Parser {
+        rest: bytes,
+        remaining: MAX_NODES,
+    };
     let value = parser.value(0)?;
     parser.whitespace();
     if !parser.rest.is_empty() {
@@ -185,8 +188,11 @@ impl Parser<'_> {
         Ok(if &start[..start.len() - self.rest.len()] == b"1" {
             Value::One
         } else {
-            Value::Number(std::str::from_utf8(&start[..start.len() - self.rest.len()])
-                .map_err(|_| Issue::Invalid)?.to_string())
+            Value::Number(
+                std::str::from_utf8(&start[..start.len() - self.rest.len()])
+                    .map_err(|_| Issue::Invalid)?
+                    .to_string(),
+            )
         })
     }
 
@@ -239,7 +245,9 @@ impl Parser<'_> {
                 .rest
                 .iter()
                 .position(|&b| matches!(b, b'"' | b'\\' | 0..=31));
-            let (stop, byte) = stop.map(|pos| (pos, self.rest[pos])).ok_or(Issue::Invalid)?;
+            let (stop, byte) = stop
+                .map(|pos| (pos, self.rest[pos]))
+                .ok_or(Issue::Invalid)?;
             let segment = std::str::from_utf8(&self.rest[..stop]).map_err(|_| Issue::Invalid)?;
             value.push_str(segment);
             self.rest = &self.rest[stop + 1..];

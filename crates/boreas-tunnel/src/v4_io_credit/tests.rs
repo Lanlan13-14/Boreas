@@ -540,6 +540,45 @@ fn outbound_empty_and_oversized_payloads_return_the_item() {
 }
 
 #[test]
+fn outbound_available_matches_reservation_accounting() {
+    let mut credit = io_credit([0, 0, 0, 0, 0, 8, 0, 0], [0, 0, 0, 0, 0, 1, 0, 0]);
+    let mut queue = queue(100, 2, 0, 0);
+
+    assert_eq!(credit.outbound_available(Lane::Business), Ok(8));
+    assert!(!credit.has_outbound_reserved(Lane::Business));
+
+    let first = credit
+        .enqueue_data(&mut queue, Lane::Business, 3, 1u32)
+        .expect("first frame fits");
+    assert!(credit.has_outbound_reserved(Lane::Business));
+    assert_eq!(credit.outbound_available(Lane::Business), Ok(5));
+    assert_eq!(credit.mark_sent(first), Ok(3));
+    assert!(credit.has_outbound_reserved(Lane::Business) == false);
+    assert_eq!(credit.outbound_available(Lane::Business), Ok(5));
+
+    let second = credit
+        .enqueue_data(&mut queue, Lane::Business, 5, 2u32)
+        .expect("frame fits the remaining credit");
+    assert!(credit.has_outbound_reserved(Lane::Business));
+    assert_eq!(credit.outbound_available(Lane::Business), Ok(0));
+    assert_eq!(credit.mark_sent(second), Ok(8));
+    assert!(!credit.has_outbound_reserved(Lane::Business));
+    assert_eq!(credit.outbound_available(Lane::Business), Ok(0));
+
+    // Releasing the watermark reopens the lane; fail-closed credit invariants
+    // (zero release, over-release, poison) are untouched by the arithmetic.
+    assert!(
+        credit
+            .apply_conn_credit(conn_credit(Lane::Business, 3))
+            .expect("peer release applies")
+            .watermark()
+            == 3
+    );
+    assert_eq!(credit.outbound_available(Lane::Business), Ok(3));
+    assert!(!credit.is_poisoned());
+}
+
+#[test]
 fn errors_are_static_and_scope_is_explicit() {
     let errors = [
         IoCreditError::Credit(CreditError::CapacityExceeded),

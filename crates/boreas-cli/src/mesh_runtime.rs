@@ -46,7 +46,7 @@ mod linux {
     };
     use serde::Deserialize;
 
-    use super::super::{mesh_probe::linux::read_material, valid_tls_name, OuterTransport};
+    use super::super::{OuterTransport, mesh_probe::linux::read_material, valid_tls_name};
     use crate::{
         config::{Config, CryptoSuite, LimitsConfig, NodeRole, RuntimeCapabilities, SecurityMode},
         network_policy_runtime::{PolicyInputPaths, verify_and_record_default_policy},
@@ -410,10 +410,18 @@ mod linux {
     }
 
     fn target(route: &Route) -> Option<Endpoint> {
-        Some(client_target(route.next?, route.tls_name.as_deref(), route.transport))
+        Some(client_target(
+            route.next?,
+            route.tls_name.as_deref(),
+            route.transport,
+        ))
     }
 
-    fn client_target(address: SocketAddr, name: Option<&str>, transport: OuterTransport) -> Endpoint {
+    fn client_target(
+        address: SocketAddr,
+        name: Option<&str>,
+        transport: OuterTransport,
+    ) -> Endpoint {
         match transport {
             OuterTransport::Direct => Endpoint::direct(address),
             OuterTransport::Wss => Endpoint::cdn_wss(ClientTarget {
@@ -421,14 +429,17 @@ mod linux {
                 ws_host: name.unwrap_or_default().into(),
                 tls_server_name: name.unwrap_or_default().into(),
                 path: "/tunnel".into(),
-            }).expect("validated CDN endpoint"),
+            })
+            .expect("validated CDN endpoint"),
         }
     }
 
     fn ingress(transport: OuterTransport, outer: Option<&OpenSslOuterTlsAcceptor>) -> Ingress<'_> {
         match transport {
             OuterTransport::Direct => Ingress::Direct,
-            OuterTransport::Wss => Ingress::CdnOrigin(outer.expect("validated CDN origin credential")),
+            OuterTransport::Wss => {
+                Ingress::CdnOrigin(outer.expect("validated CDN origin credential"))
+            }
         }
     }
 
@@ -469,8 +480,8 @@ mod linux {
         if cfg.network.overlay_prefix.base() != policy.overlay_base() {
             return Err("configured overlay does not match signed policy".into());
         }
-        let (status_trust, identity_trust) = mesh_trust(&roots, &policy, now)
-            .map_err(|e| format!("mesh authority trust: {e:?}"))?;
+        let (status_trust, identity_trust) =
+            mesh_trust(&roots, &policy, now).map_err(|e| format!("mesh authority trust: {e:?}"))?;
         let status = StatusStore::open_with_identity_revocations(
             state.join("status.state"),
             net,
@@ -659,7 +670,8 @@ mod linux {
                     i,
                     client_target(
                         d.next.ok_or("missing directory target")?,
-                        d.tls_name.as_deref(), d.transport,
+                        d.tls_name.as_deref(),
+                        d.transport,
                     ),
                 ));
             }
@@ -677,15 +689,26 @@ mod linux {
                     i,
                     client_target(
                         d.next.ok_or("missing coordinator target")?,
-                        d.tls_name.as_deref(), d.transport,
+                        d.tls_name.as_deref(),
+                        d.transport,
                     ),
                 ));
             }
         }
-        let cdn_listener = spec.routes.iter().any(|r| r.listen.is_some() && r.listen_transport == OuterTransport::Wss)
-            || spec.routing.as_ref().is_some_and(|r| r.listen.is_some() && r.listen_transport == OuterTransport::Wss)
-            || spec.directory.iter().any(|d| d.listen.is_some() && d.listen_transport == OuterTransport::Wss)
-            || spec.directory_discovery.as_ref().is_some_and(|d| d.listen.is_some() && d.listen_transport == OuterTransport::Wss);
+        let cdn_listener =
+            spec.routes
+                .iter()
+                .any(|r| r.listen.is_some() && r.listen_transport == OuterTransport::Wss)
+                || spec.routing.as_ref().is_some_and(|r| {
+                    r.listen.is_some() && r.listen_transport == OuterTransport::Wss
+                })
+                || spec
+                    .directory
+                    .iter()
+                    .any(|d| d.listen.is_some() && d.listen_transport == OuterTransport::Wss)
+                || spec.directory_discovery.as_ref().is_some_and(|d| {
+                    d.listen.is_some() && d.listen_transport == OuterTransport::Wss
+                });
         let acceptor = if cdn_listener {
             Some(
                 OpenSslOuterTlsAcceptor::from_pem(
@@ -713,7 +736,12 @@ mod linux {
         let routed_targets = spec.routing.as_ref().map(|r| {
             r.outgoing
                 .iter()
-                .map(|hop| (hop.peer, client_target(hop.next, hop.tls_name.as_deref(), hop.transport)))
+                .map(|hop| {
+                    (
+                        hop.peer,
+                        client_target(hop.next, hop.tls_name.as_deref(), hop.transport),
+                    )
+                })
                 .collect::<BTreeMap<_, _>>()
         });
         let routed = spec
@@ -804,9 +832,16 @@ mod linux {
             if let Some((i, socket)) = dir_incoming {
                 prefer_directory_dial = true;
                 let transport = if i == DISCOVERED {
-                    spec.directory_discovery.as_ref().ok_or("directory discovery missing")?.listen_transport
+                    spec.directory_discovery
+                        .as_ref()
+                        .ok_or("directory discovery missing")?
+                        .listen_transport
                 } else {
-                    spec.directory.iter().find(|d| d.peer == spec.peers[i]).ok_or("directory listener missing")?.listen_transport
+                    spec.directory
+                        .iter()
+                        .find(|d| d.peer == spec.peers[i])
+                        .ok_or("directory listener missing")?
+                        .listen_transport
                 };
                 let outer = ingress(transport, acceptor.as_ref());
                 let result = if i == DISCOVERED {
@@ -978,8 +1013,10 @@ mod linux {
                     let Some((i, socket)) = incoming else {
                         continue;
                     };
-                    let transport = spec.routing.as_ref().map_or_else(
-                        || spec.routes[i].listen_transport, |r| r.listen_transport);
+                    let transport = spec
+                        .routing
+                        .as_ref()
+                        .map_or_else(|| spec.routes[i].listen_transport, |r| r.listen_transport);
                     let acceptor = ingress(transport, acceptor.as_ref());
                     let result = match spec.mode {
                         Mode::Relay => {
@@ -1065,10 +1102,25 @@ mod linux {
             use super::{OuterTransport, valid_transport_name};
             assert!(valid_transport_name(OuterTransport::Direct, None, true));
             assert!(!valid_transport_name(OuterTransport::Wss, None, true));
-            assert!(valid_transport_name(OuterTransport::Wss, Some("cdn.example"), true));
-            assert!(!valid_transport_name(OuterTransport::Wss, Some("cdn.example"), false));
-            assert!(toml::from_str::<Spec>(&SOURCE.replace("next =", "transport = \"wss\"\nnext =")).is_err());
-            let direct = SOURCE.lines().filter(|line| !line.starts_with("tls_name")).collect::<Vec<_>>().join("\n");
+            assert!(valid_transport_name(
+                OuterTransport::Wss,
+                Some("cdn.example"),
+                true
+            ));
+            assert!(!valid_transport_name(
+                OuterTransport::Wss,
+                Some("cdn.example"),
+                false
+            ));
+            assert!(
+                toml::from_str::<Spec>(&SOURCE.replace("next =", "transport = \"wss\"\nnext ="))
+                    .is_err()
+            );
+            let direct = SOURCE
+                .lines()
+                .filter(|line| !line.starts_with("tls_name"))
+                .collect::<Vec<_>>()
+                .join("\n");
             assert!(toml::from_str::<Spec>(&direct).unwrap().validate(1).is_ok());
             let cdn = direct.replace("next =", "transport = \"cdn-wss\"\nnext =");
             assert!(toml::from_str::<Spec>(&cdn).unwrap().validate(1).is_err());

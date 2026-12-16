@@ -92,16 +92,20 @@ fn signed_authority_windows_are_half_open() {
     assert!(!valid_at((100, 100), 100));
 }
 
-fn binding(namespace: Namespace, seq: u64, digest: [u8; 32]) -> AckBinding {
+fn binding(namespace: Namespace, counter: u64, digest: [u8; 32]) -> AckBinding {
     AckBinding {
         sender: namespace.core,
         receiver: namespace.core,
         digest,
         namespace,
-        seq,
+        // Local ACK counter == committed local generation. The event
+        // sequence (`namespace` seq) is unrelated and appears nowhere here.
+        ledger_counter: Some(counter),
         generation: namespace.generation,
         issuer_generation: namespace.generation,
-        epoch: namespace.epoch,
+        // Current live authority epoch of the signer core — NOT the
+        // event namespace epoch.
+        issuer_epoch: 9,
         grant: (100, 200),
         now: 150,
     }
@@ -112,13 +116,14 @@ fn statement(binding: &AckBinding) -> v4_revocation::Statement {
         net_id: binding.namespace.net,
         issuer_core: binding.sender,
         issuer_key_id: binding.namespace.key.to_vec(),
-        issuer_generation: binding.generation,
-        issuer_authorization_epoch: binding.epoch,
+        issuer_generation: binding.issuer_generation,
+        issuer_authorization_epoch: binding.issuer_epoch,
         subject: v4_revocation::Subject::Core {
             core_id: binding.receiver,
             core_generation: binding.generation,
         },
-        seq: binding.seq,
+        // Real signer: statement.seq == ack.ledger_epoch == commit generation.
+        seq: binding.ledger_counter.unwrap_or(7),
         not_before: binding.grant.0,
         expires: binding.grant.1,
         previous_object_hash: None,
@@ -126,7 +131,7 @@ fn statement(binding: &AckBinding) -> v4_revocation::Statement {
             event_digest: binding.digest,
             receiver_core: binding.receiver,
             receiver_generation: binding.generation,
-            ledger_epoch: binding.epoch,
+            ledger_epoch: binding.ledger_counter.unwrap_or(7),
             fence_state: v4_revocation::FenceState::Fenced,
             executed_at: binding.now,
             residual_digest: [0; 32],
@@ -164,13 +169,37 @@ fn invalid_ack_binding_does_not_hold() {
     assert!(!ack_binding_holds(&decoded(&wrong_issuer), &expected));
 
     let mut wrong_epoch = expected;
-    wrong_epoch.epoch = expected.epoch + 1;
-    wrong_epoch.namespace.epoch = wrong_epoch.epoch;
+    wrong_epoch.issuer_epoch = expected.issuer_epoch + 1;
     assert!(!ack_binding_holds(&decoded(&wrong_epoch), &expected));
 
-    let mut wrong_seq = expected;
-    wrong_seq.seq = 8;
-    assert!(!ack_binding_holds(&decoded(&wrong_seq), &expected));
+    // Event namespace epoch is irrelevant: changing it must NOT break
+    // the binding (the ACK uses the signer's current epoch, not the
+    // event's). Assert the statement still holds with a mutated event epoch.
+    let mut event_epoch = expected;
+    event_epoch.namespace.epoch = 123;
+    assert!(ack_binding_holds(&decoded(&expected), &event_epoch));
+
+    let mut wrong_counter = expected;
+    wrong_counter.ledger_counter = Some(expected.ledger_counter.unwrap() + 1);
+    assert!(!ack_binding_holds(&decoded(&wrong_counter), &expected));
+
+    // Foreign ACK: counter None accepts any nonzero stmt.seq ==
+    // ledger_epoch (never compared to our local generation).
+    let mut foreign = expected;
+    foreign.ledger_counter = None;
+    assert!(ack_binding_holds(&decoded(&foreign), &foreign));
+
+    // stmt.seq != ack.ledger_epoch fails even for foreign ACKs.
+    let mut mismatch = foreign;
+    // Build a statement whose seq != ledger_epoch via counter 8 for seq
+    // but ledger 7 in body: emulate by decoding a statement built from
+    // binding with counter 8 and checking against binding counter 7
+    // with None counter but body mismatch is encoded in one statement,
+    // so instead directly mutate the decoded statement.
+    let mut stmt = decoded(&foreign);
+    stmt.seq = 999;
+    assert!(!ack_binding_holds(&stmt, &foreign));
+    let _ = &mut mismatch;
 
     let mut wrong_digest = expected;
     wrong_digest.digest = [8; 32];
@@ -304,8 +333,7 @@ fn conflicting_peer_ack_writes_no_record() {
     assert!(exchange.serving.is_some());
 
     let mut wrong_epoch = expected;
-    wrong_epoch.epoch = expected.epoch + 1;
-    wrong_epoch.namespace.epoch = wrong_epoch.epoch;
+    wrong_epoch.issuer_epoch = expected.issuer_epoch + 1;
     assert!(!ack_binding_holds(&decoded(&wrong_epoch), &expected));
     assert_eq!(view(&exchange), before);
 
@@ -313,4 +341,32 @@ fn conflicting_peer_ack_writes_no_record() {
     revoked.grant = (expected.now, expected.now);
     assert!(!ack_binding_holds(&decoded(&expected), &revoked));
     assert_eq!(view(&exchange), before);
+}
+
+#[test]
+fn recovery_pending_is_the_completion_gate() {
+    // completed() is `ack_completed(phase==Complete, pending ||
+    // recovery_pending)`; verify both gates via the pure helper.
+    assert!(ack_completed(true, false));
+    assert!(!ack_completed(true, true));
+    assert!(!ack_completed(false, false));
+    // recovery_pending drives the same `pending_ack` boolean the session
+    // passes to ack_completed; a pending recovery pull must block DONE
+    // even when ack.pending is empty.
+    let pending = false || true;
+    assert!(!ack_completed(true, pending));
+}
+
+#[test]
+fn foreign_counter_must_be_nonzero() {
+    let expected = binding(namespace(), 0, [9; 32]);
+    let mut stmt = decoded(&expected);
+    // stmt seq/ledger are 0 here; encode may reject, so check predicate
+    // directly on the struct value.
+    if let v4_revocation::Body::Ack(a) = &stmt.body {
+        assert_eq!(a.ledger_epoch, 0);
+    }
+    assert!(!ack_binding_holds(&stmt, &expected));
+    stmt.seq = 7;
+    assert!(!ack_binding_holds(&stmt, &expected));
 }

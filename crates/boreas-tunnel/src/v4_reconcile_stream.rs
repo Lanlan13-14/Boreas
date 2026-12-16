@@ -44,7 +44,7 @@ use boreas_pki::{
     v4_reconcile::CurrentPeerGrant,
     v4_revocation_ack_check::CheckedAckSignatures,
     v4_revocation_event::{self, VerifiedRevokerKeys},
-    v4_revocation_log::{AckSigner, Fence, Receive},
+    v4_revocation_log::{AckChecker, AckSigner, Fence, Receive},
     v4_revocation_runtime::Runtime,
 };
 use boreas_proto::{
@@ -74,47 +74,85 @@ const MAX_ACK_PACKET: usize = v4_revocation::MAX_ENVELOPE + 32;
 const MAX_PULLS: usize = 1024;
 const MAX_ROUND: Duration = Duration::from_secs(30);
 const ACK_TIMEOUT: Duration = Duration::from_secs(5);
-
 /// Bindings an ACK must match before either side may persist or advance.
-/// Sender and receiver cores, event digest, sequence, generation, ledger epoch,
-/// and the live Revoke grant/time window all come from this side's state.
+/// The three counters must never be conflated (see `OperationalAckSigner`):
+/// * `statement.seq == ack.ledger_epoch` is the *signer's* local commit
+///   generation in the signer's own log. It is unrelated to the event
+///   namespace sequence and, for a foreign ACK, unrelated to our local
+///   commit generation (only nonzero + equality is enforced there).
+/// * `statement.issuer_authorization_epoch` is the signer's *current* live
+///   authority epoch (`revokers.current_namespace(signer, utc).epoch`),
+///   never the event namespace's epoch.
+/// * The event `Namespace` contributes only its network id here; the event
+///   issuer/generation/epoch must not be equated with the transport peer or
+///   the ACK signer (a peer may relay any namespace).
 #[derive(Clone, Copy)]
 struct AckBinding {
     sender: u8,
     receiver: u8,
     digest: [u8; 32],
     namespace: Namespace,
-    seq: u64,
+    /// Signer-log commit generation. `Some` for a local ACK (must equal the
+    /// committed local generation for the digest), `None` for a foreign ACK
+    /// (our local generation must never be compared to a foreign counter).
+    ledger_counter: Option<u64>,
     /// Acknowledger identity generation. The wire requires it on `receiver_generation`.
     generation: u64,
     /// Operational issuer generation of the live Revoke grant. It is not the identity generation.
     issuer_generation: u64,
-    epoch: u64,
+    /// Current live authority epoch of the signer core.
+    issuer_epoch: u64,
     grant: (u64, u64),
     now: u64,
 }
 
+/// function so the survival rules can be unit-tested without a live session.
+/// `pending` is the initiator's outstanding pull; `pulls` is the responder's
+/// accepted-REQUEST counter. The responder's one-shot `offered` snapshot is
+/// deliberately not consulted: it was stamped before the imported event was
+/// committed, so its target reaching `new_high` could only mean the old
+/// ledger already had the event. A pre-commit snapshot must never justify
+/// surviving the import, and the stale offer/ACK state it implies is retired
+/// along with the session.
+fn survives_import_decision(
+    initiator: bool,
+    pending: Option<(Namespace, u64)>,
+    pulls: usize,
+    namespace: Namespace,
+    new_high: u64,
+) -> bool {
+    if initiator {
+        !pending.is_some_and(|(pending_ns, seq)| pending_ns == namespace && seq <= new_high)
+    } else {
+        // Conservative responder rule: survive only while no REQUEST has
+        // been accepted. After the first accepted REQUEST, every durable
+        // import retires the responder — covered or not.
+        pulls == 0
+    }
+}
+
 /// Pure check. It never writes phase, output, ledger, or completion state.
-/// A non-ACK body, a zero digest, a generation/epoch mismatch, or a grant
-/// outside the current window all fail closed.
+/// A non-ACK body, a zero digest, a zero counter, a generation/epoch mismatch,
+/// or a grant outside the current window all fail closed.
 fn ack_binding_holds(statement: &v4_revocation::Statement, expected: &AckBinding) -> bool {
     let v4_revocation::Body::Ack(ack) = &statement.body else {
         return false;
     };
     expected.digest != [0; 32]
-        && expected.seq != 0
-        && expected.epoch != 0
         && expected.generation != 0
+        && expected.issuer_epoch != 0
+        && expected.ledger_counter.map_or(true, |c| c != 0)
         && valid_at(expected.grant, expected.now)
         && ack.event_digest == expected.digest
         && statement.net_id == expected.namespace.net
         && statement.issuer_core == expected.sender
         && statement.issuer_generation == expected.issuer_generation
-        && statement.issuer_authorization_epoch == expected.epoch
-        && ack.ledger_epoch == expected.epoch
+        && statement.issuer_authorization_epoch == expected.issuer_epoch
+        && ack.ledger_epoch != 0
+        && statement.seq == ack.ledger_epoch
+        && expected.ledger_counter.map_or(true, |c| statement.seq == c)
         && ack.receiver_core == expected.receiver
         && ack.receiver_generation == expected.generation
-        && statement.seq == expected.seq
         && statement.not_before >= expected.grant.0
         && statement.expires <= expected.grant.1
         && statement.not_before <= expected.now
@@ -147,7 +185,55 @@ fn cap(kind: u8) -> Option<usize> {
     }
 }
 
-/// Independent, rollback-resistant resolver. It must obtain the *current*,
+/// Direction-aware verifier for a foreign ACK received on this live stream.
+/// The outer checker supplies the independently authenticated live-status gate;
+/// this adapter binds signer identity, current grant, epoch and membership.
+pub struct ForeignAckChecker<'a, R, G> {
+    pub peer: u8,
+    pub now: u64,
+    pub membership: &'a VerifiedMembership,
+    pub policy: &'a VerifiedNetworkContext,
+    pub revokers: &'a R,
+    pub grants: &'a G,
+}
+impl<R: CurrentRevoker, G: CurrentPeerGrant> AckChecker for ForeignAckChecker<'_, R, G> {
+    fn check(
+        &mut self,
+        raw: &[u8],
+        digest: [u8; 32],
+        expected_core: Option<u8>,
+    ) -> io::Result<CheckedAckSignatures> {
+        let peer = self.peer;
+        if expected_core != Some(peer) {
+            return Err(bad());
+        }
+        let grant = self.grants.current(peer, self.now)?;
+        let namespace = self.revokers.current_namespace(peer, self.now)?;
+        self.membership
+            .check_current(self.policy, self.now)
+            .map_err(|_| bad())?;
+        let member = self
+            .membership
+            .body()
+            .members
+            .iter()
+            .find(|m| m.core == peer)
+            .ok_or_else(bad)?;
+        boreas_pki::v4_revocation_ack_check::check_ack_current(
+            raw,
+            digest,
+            peer,
+            member.identity_generation,
+            namespace.epoch,
+            self.now,
+            &grant,
+            self.membership,
+            self.policy,
+        )
+        .map_err(|_| bad())
+    }
+}
+
 /// non-revoked revoker keys and generation/epoch from local authenticated
 /// state, never from the event or the remote peer. Called for each import while
 /// the admission gate is held. `verify_current` still verifies the envelope.
@@ -359,6 +445,30 @@ pub(crate) fn check_peer(
 
 /// ACK progress for one direction. Verification never touches this value;
 /// only an exact match may clear the wait or store the next record.
+/// ACK state-machine core shared by the live session and the unit tests.
+/// Pure decision logic only: no bridge, runtime, ledger, fence, signer, or
+/// grant state is read or written here.
+///
+/// Why these transitions and no others:
+///
+/// * `pending` is the one outstanding locally-originated ACK (the digest we
+///   just imported and are waiting on our peer to confirm). A new EVENT
+///   arriving while `pending` is `Some` is a protocol violation and fails.
+///   A receipt clears `pending` only for an exact digest match. `confirmed`
+///   holds at most the most-recent confirmed digest, so a duplicate receipt
+///   for it is still idempotent while the bound stays at one digest.
+/// * On the receiving side, the peer drives one EVENT at a time: our
+///   `serving` slot names the one event we currently serve; `accepted` holds
+///   the exact body of the one peer ACK we have accepted, making a
+///   byte-identical retransmit idempotent; and `next_record` holds that
+///   acceptance's ACKED packet until it has been drained from the bridge
+///   output. Its true consumption point is the actual wire write: while it
+///   is still draining, a conflicting second ACK must fail, and only once
+///   the bytes have left through the bridge is the slot released. That is
+///   what keeps one `AckExchange` from ever losing or replaying an ACKED.
+///   The durable commit itself happens in `Runtime::import` before any of
+///   this state moves, so clearing the local slot after drain never loses
+///   the durable record.
 #[derive(Clone, Eq, PartialEq)]
 struct AckExchange {
     pending: Option<([u8; 32], Instant)>,
@@ -380,12 +490,14 @@ impl AckExchange {
             next_record: None,
         }
     }
+
     fn is_duplicate(&self, body: &[u8]) -> bool {
         self.accepted.as_deref() == Some(body)
     }
-    /// Store the already-verified record. A repeated identical body is a no-op.
-    /// Anything else while a record exists, or with nothing being served, fails
-    /// and changes nothing.
+    /// A repeated identical body is a no-op. The slot is free to store a new
+    /// accepted ACK only when nothing is currently being served and the
+    /// previous ACKED has already drained; accepting a different body while
+    /// its record is still queued or with nothing being served fails closed.
     fn commit_peer(&mut self, body: &[u8], record: Vec<u8>) -> io::Result<()> {
         if self.is_duplicate(body) {
             return Ok(());
@@ -398,18 +510,66 @@ impl AckExchange {
         self.accepted = Some(body.to_vec());
         Ok(())
     }
+    /// Release `next_record` only when the flushed output bytes are exactly
+    /// that record. This is the sole consumption point, and the byte-exact
+    /// match is the proof of correspondence: an ACKED packet queued anywhere
+    /// else, or any non-ACKED output, must never clear the slot. The session
+    /// calls this exactly once per output, after the bytes have fully left
+    /// the bridge. Returns whether the slot was released.
+    fn drain_record(&mut self, flushed: &[u8]) -> bool {
+        if self.next_record.as_deref() == Some(flushed) {
+            self.next_record = None;
+            true
+        } else {
+            false
+        }
+    }
+    /// Commit an EVENT digest that has already been durably imported. A new
+    /// digest becomes the single outstanding `pending` and takes over
+    /// `confirmed` once its ACKED arrives; a re-delivered digest already
+    /// tracked as `pending` or `confirmed` is idempotent.
+    fn advance_local(&mut self, digest: [u8; 32], deadline: Instant) -> io::Result<()> {
+        if let Some((p, _)) = self.pending {
+            if p != digest {
+                return Err(bad());
+            }
+            return Ok(());
+        }
+        if self.confirmed == Some(digest) {
+            // Already fully confirmed; re-delivery is idempotent, and the
+            // confirmed digest must stay as the idempotency anchor.
+            return Ok(());
+        }
+        // A new sequential event (or the first): keep the previous
+        // confirmed digest while the new one is outstanding. It is the only
+        // retained history (at most one pending + one confirmed, never a
+        // vector), and keeping it makes a late duplicate ACKED for the old
+        // event harmless instead of a protocol error. `commit_receipt`
+        // overwrites it once the new ACKED arrives. Role is deliberately
+        // not gated here — whether this side is initiator, responder, or
+        // Complete depends on the session phase, which this pure exchange
+        // does not know. A `debug_assert` on the role would not hold in
+        // both roles (an initiator imports EVENTs while a responder serves
+        // them), so the role check belongs in the session's match arms.
+        self.pending = Some((digest, deadline));
+        Ok(())
+    }
     /// Clear the wait only after the caller has checked the live grant window.
-    /// The same digest again is a no-op. A different digest fails closed.
+    /// The last confirmed digest is checked FIRST: a duplicate ACKED for it
+    /// is a harmless no-op even while a newer digest is outstanding (the
+    /// retained `confirmed` is exactly the one retained history), so it
+    /// must not fall into the pending-mismatch failure below. The pending
+    /// digest itself promotes to confirmed; any other digest fails closed.
     fn commit_receipt(&mut self, digest: [u8; 32]) -> io::Result<()> {
+        if self.confirmed == Some(digest) {
+            return Ok(());
+        }
         if let Some((pending, _)) = self.pending {
             if digest != pending {
                 return Err(bad());
             }
             self.pending = None;
             self.confirmed = Some(digest);
-            return Ok(());
-        }
-        if self.confirmed == Some(digest) {
             return Ok(());
         }
         Err(bad())
@@ -460,9 +620,15 @@ pub struct ReconcileSession {
     offered: Vec<(Namespace, u64)>,
     pulls: usize,
     ack: AckExchange,
+    /// Outstanding durable-ACK recovery pull: `(namespace, seq, digest)`
+    /// from `Runtime::next_ack_recovery`. Set when the recovery PULL is
+    /// issued; cleared when its EVENT has been renewed and ACKed. It
+    /// never counts as an import.
+    recovery_pending: Option<(Namespace, u64, [u8; 32])>,
     initiator: bool,
     failed: bool,
     imports: u64,
+    last_import: Option<(Namespace, u64)>,
 }
 impl ReconcileSession {
     /// Consume the actual verified HELLO, never an independently supplied pipe.
@@ -586,9 +752,11 @@ impl ReconcileSession {
             offered: Vec::new(),
             pulls: 0,
             ack: AckExchange::new(),
+            recovery_pending: None,
             initiator,
             failed: false,
             imports: 0,
+            last_import: None,
         })
     }
     /// Latest instant at which this point-in-time round may be used.
@@ -598,6 +766,14 @@ impl ReconcileSession {
     /// A signed summary alone is not a completed round: the local DONE must
     /// have left the bridge, and the opposite direction must have received its
     /// DONE. The owner checks both directions while holding its gate.
+    ///
+    /// Durable-ACK recovery gate (anti fake-Ready): recovery is driven by
+    /// PULL/EVENT, never by an unsolicited outbox. While a recovery pull is
+    /// outstanding (`recovery_pending`), or a local ACK is awaiting its
+    /// ACKED receipt (`ack.pending`), the round cannot be completed. The
+    /// initiator only queues DONE after `Runtime::next_ack_recovery` has
+    /// returned `None` for this peer and no ACK is pending, so a peer that
+    /// still considers the event unconfirmed never sees a fake Ready.
     pub(crate) fn completed(&self) -> bool {
         ack_completed(
             round_completed(
@@ -606,12 +782,110 @@ impl ReconcileSession {
                 self.output.is_none(),
                 self.id.is_some_and(|id| !self.bridge.pending_output(id)),
             ),
-            self.ack.pending.is_some(),
+            self.ack.pending.is_some() || self.recovery_pending.is_some(),
         )
     }
+    pub(crate) fn expired(&self, mono: Instant) -> bool {
+        mono >= self.deadline
+            || self
+                .ack
+                .pending
+                .is_some_and(|(_, deadline)| mono >= deadline)
+            || self
+                .ack
+                .serving
+                .is_some_and(|(_, _, _, deadline)| mono >= deadline)
+    }
+    /// Whether this session still owns an ACK exchange whose delivery or
+    /// confirmation is outstanding. This is the owner's ACK-preservation
+    /// predicate: dropping the session would drop the durable (already
+    /// imported) event's ACK with no scheduler retry path.
+    ///
+    /// True when any of these holds:
+    /// * `ack.pending` — our ACK was sent, its ACKED receipt is outstanding;
+    /// * `ack.serving` — we are serving a peer event whose ACK is awaited;
+    /// * `ack.next_record` — an accepted peer ACK's ACKED packet is still
+    ///   queued for the wire;
+    /// * `recovery_pending` — a durable-ACK recovery PULL is outstanding
+    ///   and its EVENT/ACK has not yet been confirmed;
+    /// * `output` — any packet (in particular a queued ACK/ACKED) has not
+    ///   fully drained through the bridge.
+    ///
+    /// Terminal `ack.confirmed` / `ack.accepted` alone are NOT pending:
+    /// they only retain the last digest/body so a duplicate ACKED/ACK is
+    /// idempotent. The owner additionally applies its own deadline/TTL
+    /// guard on top of this; this predicate reports session state only.
+    pub(crate) fn has_pending_ack_delivery(&self, mono: Instant) -> bool {
+        if mono >= self.deadline {
+            return false;
+        }
+        let pending = self
+            .ack
+            .pending
+            .is_some_and(|(_, deadline)| mono < deadline);
+        let serving = self
+            .ack
+            .serving
+            .is_some_and(|(_, _, _, deadline)| mono < deadline);
+        let queued_acked = self.output.as_ref().is_some_and(|(bytes, _)| {
+            bytes.first() == Some(&ACKED) && self.ack.next_record.is_some()
+        });
+        pending
+            || serving
+            || self.ack.next_record.is_some()
+            || queued_acked
+            || self.recovery_pending.is_some()
+    }
+    /// The last digest this session had confirmed by ACKED receipt, if
+    /// any. Exposed for owner scheduling decisions; not a proof that
+    /// a durable ACK was delivered.
+    pub(crate) fn confirmed_digest(&self) -> Option<[u8; 32]> {
+        self.ack.confirmed
+    }
+
     /// Owner-local change detector; not a readiness or authorization proof.
     pub(crate) fn import_count(&self) -> u64 {
         self.imports
+    }
+    /// The exact namespace/sequence this session most recently imported.
+    /// `None` until the first successful durable EVENT import.
+    pub(crate) fn last_import(&self) -> Option<(boreas_proto::v4_reconcile::Namespace, u64)> {
+        self.last_import
+    }
+    /// Whether this session can still safely absorb a durable import that
+    /// raises `namespace` to `new_high` without replaying stale state.
+    ///
+    /// Responder (`!initiator`): survives only while no REQUEST has been
+    /// accepted (`pulls == 0`). Before that, a later summary is still
+    /// generated from the live log, so it absorbs the raise safely. Once a
+    /// REQUEST was accepted, `offered` is a one-shot snapshot stamped
+    /// before the new event was committed; the responder ALWAYS retires
+    /// after that point, whether the snapshot nominally covers the changed
+    /// namespace (`target >= new_high`) or not. A covered target would mean
+    /// the old ledger already held the event, which is exactly the stale
+    /// offer/ACK state this rule exists to discard, so it is never allowed
+    /// to prove survival.
+    ///
+    /// Initiator: survives unless its current `pending` event was already
+    /// committed by another peer, i.e. `pending == Some((changed_ns, seq))`
+    /// with `seq <= new_high` — replaying/acking that event is unsafe. A
+    /// pending event outside the changed namespace, or with a later sequence,
+    /// does not collide and survives.
+    ///
+    /// The importer's own ACK pair is explicitly exempted by its Owner, so
+    /// this predicate deliberately has no ACK special case.
+    pub(crate) fn survives_import(
+        &self,
+        namespace: boreas_proto::v4_reconcile::Namespace,
+        new_high: u64,
+    ) -> bool {
+        survives_import_decision(
+            self.initiator,
+            self.pending,
+            self.pulls,
+            namespace,
+            new_high,
+        )
     }
     fn ensure_live(&mut self, now: MonoTime) -> io::Result<()> {
         if now >= self.bridge.guard_mut().expires_at()
@@ -651,17 +925,30 @@ impl ReconcileSession {
     /// A byte-identical retry of an ACK already accepted is idempotent; any
     /// conflicting ACK fails closed and leaves phase, output, and the next
     /// record untouched. Signatures are checked only after the cheap binding.
-    fn accept_peer_ack(
+    ///
+    /// Durable order: the exact accepted bytes are persisted by
+    /// `Runtime::note_ack_accepted` (BEFORE queueing the ACKED), and the
+    /// ACKED delivery is registered by `Runtime::note_ack_received` only
+    /// after the ACKED packet has fully drained. The transport peer may
+    /// relay ANY namespace: the event namespace's issuer is never assumed
+    /// to be the peer; the ACK signer (the peer) is authenticated against
+    /// the peer's live grant and `revokers.current_namespace(peer, utc)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn accept_peer_ack<F: Fence, A: AckSigner>(
         &mut self,
         body: &[u8],
         grants: &impl CurrentPeerGrant,
         membership: &VerifiedMembership,
+        revokers: &impl CurrentRevoker,
         utc: u64,
+        fence: &mut F,
+        signer: &mut A,
     ) -> io::Result<()> {
+        let _ = (fence, signer);
         if self.ack.is_duplicate(body) {
             return Ok(());
         }
-        let Some((digest, namespace, seq, _)) = self.ack.serving else {
+        let Some((digest, namespace, _seq, _)) = self.ack.serving else {
             return Err(bad());
         };
         if body.len() <= 32 || body[..32] != digest {
@@ -670,25 +957,23 @@ impl ReconcileSession {
         let ack_raw = &body[32..];
         let envelope = v4_revocation::Envelope::decode(ack_raw).map_err(|_| bad())?;
         let statement = v4_revocation::Statement::decode(&envelope.tbs).map_err(|_| bad())?;
-        if namespace.net != self.policy.net_id()
-            || namespace.generation != self.peer_generation
-            || namespace.epoch == 0
-            || seq == 0
-            || !valid_at(self.peer_grant_validity, utc)
-        {
+        if namespace.net != self.policy.net_id() || !valid_at(self.peer_grant_validity, utc) {
             return Err(bad());
         }
-        // The codec and `check_ack_signatures` both require the ACK issuer and
-        // `receiver_core` to be the acknowledging peer, not this side.
+        // The ACK signer is the acknowledging peer; the event namespace
+        // issuer may be ANY core (the peer relays), never assumed == peer.
+        let peer_ns = revokers.current_namespace(self.peer, utc)?;
         let expected = AckBinding {
             sender: self.peer,
             receiver: self.peer,
             digest,
             namespace,
-            seq,
+            // Foreign counter: never compare to our local commit generation;
+            // only counter > 0 and stmt.seq == ack.ledger_epoch (predicate).
+            ledger_counter: None,
             generation: self.peer_generation,
             issuer_generation: self.peer_grant.issuer_generation,
-            epoch: namespace.epoch,
+            issuer_epoch: peer_ns.epoch,
             grant: self.peer_grant_validity,
             now: utc,
         };
@@ -706,17 +991,24 @@ impl ReconcileSession {
         {
             return Err(bad());
         }
-        let checked = boreas_pki::v4_revocation_ack_check::check_ack_signatures(
-            ack_raw,
-            digest,
-            self.peer,
-            utc,
-            &grant,
+        let mut checked_foreign = ForeignAckChecker {
+            peer: self.peer,
+            now: utc,
             membership,
-            &self.policy,
-        )
-        .map_err(|_| bad())?;
-        if checked.is_failed() || !ack_binding_holds(checked.statement(), &expected) {
+            policy: &self.policy,
+            revokers,
+            grants,
+        };
+        checked_foreign.check(ack_raw, digest, Some(self.peer))?;
+        // Persist the exact accepted foreign ACK BEFORE queueing ACKED.
+        self.runtime.lock().map_err(|_| bad())?.note_ack_accepted(
+            self.peer,
+            digest,
+            ack_raw,
+            utc,
+            &mut checked_foreign,
+        )?;
+        if !valid_at(self.peer_grant_validity, utc) {
             return Err(bad());
         }
         let record = packet(ACKED, &digest)?;
@@ -729,10 +1021,18 @@ impl ReconcileSession {
         self.output = Some((record, 0));
         Ok(())
     }
+
     /// Confirm the peer echoed the exact digest of the ACK already sent.
-    /// The receipt is checked against the live grant window before the wait is
-    /// cleared. The same digest again is a no-op. Any other digest, or a stale
-    /// or revoked grant, fails closed and leaves the wait and next record.
+    /// The ACKED is persisted (`Runtime::note_ack_received`) BEFORE
+    /// clearing `pending`, and only after the live grant windows and the
+    /// exact serving/pending/digest context hold. A byte-identical
+    /// duplicate of the already-accepted ACK bytes, or of the already
+    /// confirmed ACKED, is idempotent; any other digest fails closed.
+    ///
+    /// Idempotency after restart: if `ack.pending` is empty but the
+    /// runtime already holds the durable tag-5 record for this exact
+    /// digest, the duplicate is accepted without re-running the full
+    /// serving check; it is never accepted for an arbitrary digest.
     fn accept_ack_receipt(&mut self, body: &[u8], utc: u64) -> io::Result<()> {
         let Some(digest) = body.try_into().ok().filter(|d: &[u8; 32]| *d != [0; 32]) else {
             return Err(bad());
@@ -740,7 +1040,33 @@ impl ReconcileSession {
         if !valid_at(self.local_grant_validity, utc) || !valid_at(self.peer_grant_validity, utc) {
             return Err(bad());
         }
-        self.ack.commit_receipt(digest)
+        // Require serving/pending/confirmed context or an exact durable
+        // accepted record: never accept an arbitrary digest. Byte-identical
+        // duplicate of the confirmed ACKED is idempotent via the durable
+        // tag-5 record; anything else must name the pending digest.
+        let has_context = self.ack.pending.is_some_and(|(d, _)| d == digest)
+            || self.ack.confirmed == Some(digest);
+        if !has_context {
+            // Allow a fresh-session duplicate that names a digest whose
+            // ACK was already durably accepted by this peer and whose
+            // ACKED is already durably recorded.
+            let durable = self
+                .runtime
+                .lock()
+                .map_err(|_| bad())?
+                .acked_received(self.peer, &digest, utc)?;
+            if !durable {
+                return Err(bad());
+            }
+            self.ack.commit_receipt(digest)
+        } else {
+            // Persist BEFORE clearing pending.
+            self.runtime
+                .lock()
+                .map_err(|_| bad())?
+                .note_ack_received(self.peer, digest, utc)?;
+            self.ack.commit_receipt(digest)
+        }
     }
 
     fn queue(&mut self, kind: u8, body: &[u8]) -> io::Result<()> {
@@ -750,6 +1076,7 @@ impl ReconcileSession {
         self.output = Some((packet(kind, body)?, 0));
         Ok(())
     }
+
     fn elapsed(&self, mono: Instant) -> io::Result<MonoTime> {
         let d = mono.checked_duration_since(self.epoch).ok_or_else(bad)?;
         self.mono_base
@@ -812,11 +1139,7 @@ impl ReconcileSession {
     /// `true` means this client's local missing events were imported; it is NOT
     /// global readiness. Keep polling to detect disconnection and recheck grants.
     #[allow(clippy::too_many_arguments)]
-    pub fn poll<
-        F: Fence,
-        A: AckSigner,
-        C: FnMut(&[u8], [u8; 32]) -> io::Result<CheckedAckSignatures>,
-    >(
+    pub fn poll<F: Fence, A: AckSigner, C: AckChecker>(
         &mut self,
         membership: &VerifiedMembership,
         local: &CorePeer<'_>,
@@ -847,11 +1170,7 @@ impl ReconcileSession {
         result
     }
     #[allow(clippy::too_many_arguments)]
-    fn poll_inner<
-        F: Fence,
-        A: AckSigner,
-        C: FnMut(&[u8], [u8; 32]) -> io::Result<CheckedAckSignatures>,
-    >(
+    fn poll_inner<F: Fence, A: AckSigner, C: AckChecker>(
         &mut self,
         membership: &VerifiedMembership,
         local: &CorePeer<'_>,
@@ -947,6 +1266,12 @@ impl ReconcileSession {
                 Ok(n) => {
                     *offset += n;
                     if *offset == bytes.len() {
+                        // Release next_record only if these exact flushed
+                        // bytes are that record (an ACKED packet); any other
+                        // output must leave the slot untouched.
+                        if bytes.first() == Some(&ACKED) {
+                            self.ack.drain_record(bytes);
+                        }
                         self.output = None;
                     }
                 }
@@ -957,7 +1282,17 @@ impl ReconcileSession {
         }
         if self.phase == Phase::Complete {
             // Completed directions still receive the peer's final ACK exchange.
-            if self.ack.pending.is_some() || self.ack.serving.is_some() {
+            // A duplicate of the last confirmed ACKED or of the last accepted
+            // ACK is an idempotent replay (`commit_receipt` / `is_duplicate`
+            // no-ops), so it must be admitted here even when nothing is
+            // outstanding; the match arms below still bind the frame to the
+            // tracked state and reject anything else.
+            if self.ack.pending.is_some()
+                || self.ack.serving.is_some()
+                || self.ack.confirmed.is_some()
+                || self.ack.accepted.is_some()
+                || self.recovery_pending.is_some()
+            {
                 let needed = self.framer.need();
                 let mut chunk = [0u8; 4096];
                 let n = match self.bridge.read(id, &mut chunk[..needed.min(4096)], now) {
@@ -970,9 +1305,8 @@ impl ReconcileSession {
                     return Ok(false);
                 };
                 match kind {
-                    ACK if self.ack.serving.is_some() => {
-                        self.accept_peer_ack(&body, grants, membership, utc)?
-                    }
+                    ACK if self.ack.serving.is_some() => self
+                        .accept_peer_ack(&body, grants, membership, revokers, utc, fence, signer)?,
                     ACKED if self.ack.pending.is_some() => self.accept_ack_receipt(&body, utc)?,
                     _ => return Err(bad()),
                 }
@@ -989,6 +1323,29 @@ impl ReconcileSession {
             }
         }
         if self.phase == Phase::AwaitEvent && self.pending.is_none() && self.ack.pending.is_none() {
+            // Durable-ACK recovery first: if the peer's authenticated
+            // summary names a committed event whose local ACK has not
+            // yet been confirmed for this peer (including a commit
+            // whose local ACK was never created before crash), re-PULL
+            // that exact `(namespace, seq)` so the responder
+            // naturally re-serves it; no unsolicited ACK outbox.
+            if self.recovery_pending.is_none() {
+                if let Some((namespace, seq, digest)) = {
+                    self.runtime
+                        .lock()
+                        .map_err(|_| bad())?
+                        .next_ack_recovery(self.peer, utc)?
+                } {
+                    if self.pulls >= MAX_PULLS {
+                        return Err(bad());
+                    }
+                    self.pulls += 1;
+                    self.pending = Some((namespace, seq));
+                    self.recovery_pending = Some((namespace, seq, digest));
+                    self.queue(PULL, &pull_encode(namespace, seq)?)?;
+                    return Ok(false);
+                }
+            }
             let missing = {
                 self.runtime
                     .lock()
@@ -1087,6 +1444,10 @@ impl ReconcileSession {
                 {
                     return Err(bad());
                 }
+                // For a recovery PULL, the expected digest is the durable
+                // digest selected by `next_ack_recovery`; the response
+                // must match it exactly (checked below after verify).
+                let recovery = self.recovery_pending;
                 let (verified_keys, generation, epoch) = revokers.current(namespace, utc)?;
                 let event = v4_revocation_event::verify_current(
                     &body,
@@ -1111,8 +1472,28 @@ impl ReconcileSession {
                 {
                     return Err(bad());
                 }
-                if self.ack.confirmed.is_some_and(|prior| prior != digest) {
-                    return Err(bad());
+                if let Some((rns, rseq, rdigest)) = recovery {
+                    if rns != namespace || rseq != seq || rdigest != digest {
+                        return Err(bad());
+                    }
+                    // Exact durable bytes: repeated EVENT must byte-equal
+                    // the committed event; current revoker checks above
+                    // already re-verified freshness (no stale summary).
+                    let committed_bytes = {
+                        self.runtime
+                            .lock()
+                            .map_err(|_| bad())?
+                            .log()
+                            .committed_event(digest)?
+                    };
+                    if committed_bytes.as_slice() != body.as_slice() {
+                        return Err(bad());
+                    }
+                }
+                if let Some((awaiting, _)) = self.ack.pending {
+                    if awaiting != digest {
+                        return Err(bad());
+                    }
                 }
                 let local_grant = grants.current(self.local, utc)?;
                 if local_grant.issuer_record() != self.local_grant
@@ -1121,60 +1502,173 @@ impl ReconcileSession {
                 {
                     return Err(bad());
                 }
-                let outcome = {
-                    self.runtime
-                        .lock()
-                        .map_err(|_| bad())?
-                        .import(self.peer, &event, utc, fence, signer, check_ack)?
-                };
-                let Receive::Ack(ack) = outcome else {
-                    return Err(bad());
-                };
-                // `import` has already persisted. Re-bind before this session
-                // records or emits the ACK; a mismatch fails the turn closed.
-                // This session stage is not a durable atomic importer.
-                let ack_statement = v4_revocation::Statement::decode(
-                    &v4_revocation::Envelope::decode(&ack)
-                        .map_err(|_| bad())?
-                        .tbs,
-                )
-                .map_err(|_| bad())?;
-                let expected = AckBinding {
-                    sender: self.local,
-                    receiver: self.local,
-                    digest,
-                    namespace,
-                    seq,
-                    generation: self.local_generation,
-                    issuer_generation: self.local_grant.issuer_generation,
-                    epoch: namespace.epoch,
-                    grant: self.local_grant_validity,
-                    now: utc,
-                };
-                if !ack_binding_holds(&ack_statement, &expected) {
-                    return Err(bad());
+                // Local signature check: current local grant/epoch via
+                // `check_ack_current`; the caller-supplied `check_ack`
+                // is the external live-status gate and must pass too.
+                let local_namespace = revokers.current_namespace(self.local, utc)?;
+                let local_grant_for_check = local_grant.clone();
+                let mut check_local_and_external =
+                    |raw: &[u8], d: [u8; 32]| -> io::Result<CheckedAckSignatures> {
+                        let checked = check_ack.check(raw, d, None)?;
+                        if checked.raw() != raw {
+                            return Err(bad());
+                        }
+                        boreas_pki::v4_revocation_ack_check::check_ack_current(
+                            raw,
+                            d,
+                            self.local,
+                            self.local_generation,
+                            local_namespace.epoch,
+                            utc,
+                            &local_grant_for_check,
+                            membership,
+                            &self.policy,
+                        )
+                        .map_err(|_| bad())
+                    };
+                if recovery.is_some() {
+                    // --- Recovery path: the event is already committed.
+                    // Verify current EVENT (done above), then `renew_ack`:
+                    // existing valid ACK is refreshed w/o refence; absent
+                    // ACK is re-fenced/made first. Never `import`, never
+                    // `retry_ack` refence, and never count as import.
+                    let outcome = {
+                        self.runtime.lock().map_err(|_| bad())?.renew_ack(
+                            digest,
+                            utc,
+                            fence,
+                            signer,
+                            &mut check_local_and_external,
+                        )?
+                    };
+                    let Receive::Ack(ack) = outcome else {
+                        return Err(bad());
+                    };
+                    // Local bound ACK counter must equal committed local
+                    // generation for this digest.
+                    let committed = {
+                        self.runtime
+                            .lock()
+                            .map_err(|_| bad())?
+                            .local_ack_generation(digest, utc)?
+                    };
+                    let ack_statement = v4_revocation::Statement::decode(
+                        &v4_revocation::Envelope::decode(&ack)
+                            .map_err(|_| bad())?
+                            .tbs,
+                    )
+                    .map_err(|_| bad())?;
+                    let expected = AckBinding {
+                        sender: self.local,
+                        receiver: self.local,
+                        digest,
+                        namespace,
+                        ledger_counter: Some(committed),
+                        generation: self.local_generation,
+                        issuer_generation: self.local_grant.issuer_generation,
+                        issuer_epoch: local_namespace.epoch,
+                        grant: self.local_grant_validity,
+                        now: utc,
+                    };
+                    if !ack_binding_holds(&ack_statement, &expected) {
+                        return Err(bad());
+                    }
+                    let checked = check_local_and_external(&ack, digest)?;
+                    if checked.is_failed() || !ack_binding_holds(checked.statement(), &expected) {
+                        return Err(bad());
+                    }
+                    // Persist delivery obligation BEFORE sending ANY ACK.
+                    self.runtime.lock().map_err(|_| bad())?.note_ack_delivery(
+                        self.peer,
+                        digest,
+                        utc,
+                        &mut check_local_and_external,
+                    )?;
+                    let deadline = mono.checked_add(ACK_TIMEOUT).ok_or_else(bad)?;
+                    let mut payload = digest.to_vec();
+                    payload.extend_from_slice(&ack);
+                    let queued = packet(ACK, &payload)?;
+                    if self.output.is_some() {
+                        return Err(bad());
+                    }
+                    let mut exchange = self.ack.clone();
+                    exchange.advance_local(digest, deadline)?;
+                    self.pending = None;
+                    self.recovery_pending = None;
+                    self.ack = exchange;
+                    // Recovery does NOT increment import_count /
+                    // last_import and does not invalidate peers.
+                    self.output = Some((queued, 0));
+                } else {
+                    // --- Normal sequential import (existing path). ---
+                    let outcome = {
+                        self.runtime.lock().map_err(|_| bad())?.import(
+                            self.peer,
+                            &event,
+                            utc,
+                            fence,
+                            signer,
+                            &mut check_local_and_external,
+                        )?
+                    };
+                    let Receive::Ack(ack) = outcome else {
+                        return Err(bad());
+                    };
+                    let committed = {
+                        self.runtime
+                            .lock()
+                            .map_err(|_| bad())?
+                            .local_ack_generation(digest, utc)?
+                    };
+                    let ack_statement = v4_revocation::Statement::decode(
+                        &v4_revocation::Envelope::decode(&ack)
+                            .map_err(|_| bad())?
+                            .tbs,
+                    )
+                    .map_err(|_| bad())?;
+                    let expected = AckBinding {
+                        sender: self.local,
+                        receiver: self.local,
+                        digest,
+                        namespace,
+                        ledger_counter: Some(committed),
+                        generation: self.local_generation,
+                        issuer_generation: self.local_grant.issuer_generation,
+                        issuer_epoch: local_namespace.epoch,
+                        grant: self.local_grant_validity,
+                        now: utc,
+                    };
+                    if !ack_binding_holds(&ack_statement, &expected) {
+                        return Err(bad());
+                    }
+                    let checked = check_local_and_external(&ack, digest)?;
+                    if checked.is_failed() || !ack_binding_holds(checked.statement(), &expected) {
+                        return Err(bad());
+                    }
+                    self.runtime.lock().map_err(|_| bad())?.note_ack_delivery(
+                        self.peer,
+                        digest,
+                        utc,
+                        &mut check_local_and_external,
+                    )?;
+                    let deadline = mono.checked_add(ACK_TIMEOUT).ok_or_else(bad)?;
+                    let mut payload = digest.to_vec();
+                    payload.extend_from_slice(&ack);
+                    let queued = packet(ACK, &payload)?;
+                    if self.output.is_some() {
+                        return Err(bad());
+                    }
+                    let mut exchange = self.ack.clone();
+                    exchange.advance_local(digest, deadline)?;
+                    self.pending = None;
+                    self.ack = exchange;
+                    self.imports = self.imports.checked_add(1).ok_or_else(bad)?;
+                    self.last_import = Some((namespace, seq));
+                    self.output = Some((queued, 0));
                 }
-                let checked = check_ack(&ack, digest).map_err(|_| bad())?;
-                if checked.is_failed() || !ack_binding_holds(checked.statement(), &expected) {
-                    return Err(bad());
-                }
-                let deadline = mono.checked_add(ACK_TIMEOUT).ok_or_else(bad)?;
-                let mut payload = digest.to_vec();
-                payload.extend_from_slice(&ack);
-                let queued = packet(ACK, &payload)?;
-                if self.output.is_some() {
-                    return Err(bad());
-                }
-                let mut exchange = self.ack.clone();
-                exchange.pending = Some((digest, deadline));
-                exchange.next_record = Some(payload);
-                self.pending = None;
-                self.ack = exchange;
-                self.imports = self.imports.checked_add(1).ok_or_else(bad)?;
-                self.output = Some((queued, 0));
             }
             (Phase::Serving, ACK) => {
-                self.accept_peer_ack(&body, grants, membership, utc)?;
+                self.accept_peer_ack(&body, grants, membership, revokers, utc, fence, signer)?;
             }
             (Phase::AwaitEvent, ACKED) => {
                 self.accept_ack_receipt(&body, utc)?;
@@ -1200,3 +1694,237 @@ impl Drop for ReconcileSession {
 #[cfg(test)]
 #[path = "v4_reconcile_stream_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod tests_multievent_ack {
+    use super::*;
+
+    fn digest_seed(seed: u8) -> [u8; 32] {
+        [seed; 32]
+    }
+
+    /// Pure state-machine test — initiate two sequential events; the
+    /// second must not be rejected by the first confirmed digest.
+    #[test]
+    fn two_event_session_roundtrip_succeeds_after_receipt() {
+        let d1 = digest_seed(1);
+        let d2 = digest_seed(2);
+        let dl = std::time::Instant::now() + Duration::from_secs(5);
+        let mut ex = AckExchange::new();
+        // Event 1
+        ex.advance_local(d1, dl).unwrap();
+        assert_eq!(ex.pending.map(|p| p.0), Some(d1));
+        ex.commit_receipt(d1).unwrap();
+        assert_eq!(ex.pending, None);
+        assert_eq!(ex.confirmed, Some(d1));
+        // Duplicate ACKED for event 1 idempotent
+        ex.commit_receipt(d1).unwrap();
+        assert_eq!(ex.confirmed, Some(d1));
+        // Conflicting ACKED still fails closed
+        assert!(ex.commit_receipt(d2).is_err());
+        assert_eq!(ex.confirmed, Some(d1));
+
+        // Event 2 must now be allowed; the previous confirmed digest is
+        // retained while d2 is outstanding (one pending + one confirmed).
+        ex.advance_local(d2, dl).unwrap();
+        assert_eq!(ex.pending.map(|p| p.0), Some(d2));
+        assert_eq!(ex.confirmed, Some(d1));
+        ex.commit_receipt(d2).unwrap();
+        assert_eq!(ex.confirmed, Some(d2));
+        ex.commit_receipt(d2).unwrap();
+        // Old digest is now forgotten (only one retained)
+        assert!(ex.commit_receipt(d1).is_err());
+        assert_eq!(ex.confirmed, Some(d2));
+    }
+
+    /// Idempotent re-delivery while outstanding; parallel third rejected.
+    #[test]
+    fn second_event_not_rejected_by_first_confirmed() {
+        let d1 = digest_seed(11);
+        let d2 = digest_seed(12);
+        let dl = std::time::Instant::now() + Duration::from_secs(5);
+        let mut ex = AckExchange::new();
+        ex.advance_local(d1, dl).unwrap();
+        ex.commit_receipt(d1).unwrap();
+        assert!(ex.advance_local(d2, dl).is_ok());
+        ex.commit_receipt(d2).unwrap();
+        assert_eq!(ex.confirmed, Some(d2));
+        // Third concurrent while d2 outstanding must be rejected
+        assert!(ex.advance_local(digest_seed(13), dl).is_err());
+    }
+
+    /// Regression: a duplicate ACKED for the previous event arriving while
+    /// the next event is pending is harmless, never a pending-mismatch
+    /// failure, and must not disturb the outstanding wait.
+    #[test]
+    fn old_acked_during_pending_next_event_is_harmless() {
+        let d1 = digest_seed(31);
+        let d2 = digest_seed(32);
+        let dl = std::time::Instant::now() + Duration::from_secs(5);
+        let mut ex = AckExchange::new();
+        ex.advance_local(d1, dl).unwrap();
+        ex.commit_receipt(d1).unwrap();
+        // Event 2 outstanding; d1 stays as the retained confirmed anchor.
+        ex.advance_local(d2, dl).unwrap();
+        assert_eq!(ex.pending.map(|p| p.0), Some(d2));
+        assert_eq!(ex.confirmed, Some(d1));
+        // Late duplicate ACKED for event 1: no-op, pending untouched.
+        ex.commit_receipt(d1).unwrap();
+        assert_eq!(ex.pending.map(|p| p.0), Some(d2));
+        assert_eq!(ex.confirmed, Some(d1));
+        // Unknown digest still fails closed.
+        assert!(ex.commit_receipt(digest_seed(33)).is_err());
+        assert_eq!(ex.pending.map(|p| p.0), Some(d2));
+        // The real ACKED for event 2 promotes it; d1 is then forgotten.
+        ex.commit_receipt(d2).unwrap();
+        assert_eq!(ex.pending, None);
+        assert_eq!(ex.confirmed, Some(d2));
+        assert!(ex.commit_receipt(d1).is_err());
+        // ...while a duplicate of the new confirmed stays idempotent.
+        ex.commit_receipt(d2).unwrap();
+        assert_eq!(ex.confirmed, Some(d2));
+    }
+
+    /// Responder-side: two sequential peer ACKs, with drain in between.
+    #[test]
+    fn responder_two_sequential_peer_acks_succeed_after_drain() {
+        let ns = Namespace {
+            net: [1; 16],
+            core: 2,
+            key: [3; 16],
+            generation: 4,
+            epoch: 5,
+        };
+        let d1 = digest_seed(21);
+        let d2 = digest_seed(22);
+        let now = std::time::Instant::now();
+        let mut ex = AckExchange::new();
+        ex.serving = Some((d1, ns, 1, now));
+        let body1 = {
+            let mut b = d1.to_vec();
+            b.extend_from_slice(&[0xff; 8]);
+            b
+        };
+        let rec1 = packet(ACKED, &d1).unwrap();
+        ex.commit_peer(&body1, rec1.clone()).unwrap();
+        assert_eq!(ex.next_record.as_deref(), Some(rec1.as_slice()));
+        assert!(ex.serving.is_none());
+
+        // Second ACK while rec1 still queued must fail closed
+        ex.serving = Some((d2, ns, 2, now));
+        let body2 = {
+            let mut b = d2.to_vec();
+            b.extend_from_slice(&[0xee; 8]);
+            b
+        };
+        let rec2 = packet(ACKED, &d2).unwrap();
+        assert!(ex.commit_peer(&body2, rec2.clone()).is_err());
+        assert_eq!(ex.next_record.as_deref(), Some(rec1.as_slice()));
+
+        // Duplicate of already-accepted ACK stays idempotent
+        ex.commit_peer(&body1, rec1.clone()).unwrap();
+
+        // A flush of any bytes that are not exactly rec1 (e.g. an ACKED for
+        // another digest, or non-ACKED output) must not release the record.
+        assert!(!ex.drain_record(&rec2));
+        assert_eq!(ex.next_record.as_deref(), Some(rec1.as_slice()));
+        assert!(!ex.drain_record(b"other"));
+        assert_eq!(ex.next_record.as_deref(), Some(rec1.as_slice()));
+
+        // Drain the first ACKED (poll loop once its exact bytes hit wire)
+        assert!(ex.drain_record(&rec1));
+        assert!(ex.next_record.is_none());
+        // Re-draining the same bytes is a no-op on the now-empty slot.
+        assert!(!ex.drain_record(&rec1));
+
+        // Now the second event's ACK can commit (flush-then-second-ACK)
+        ex.commit_peer(&body2, rec2.clone()).unwrap();
+        assert_eq!(ex.next_record.as_deref(), Some(rec2.as_slice()));
+        ex.commit_peer(&body2, rec2.clone()).unwrap();
+        let mut conflict = body2.clone();
+        conflict[0] ^= 1;
+        assert!(ex.commit_peer(&conflict, vec![9]).is_err());
+        assert_eq!(ex.next_record.as_deref(), Some(rec2.as_slice()));
+
+        assert!(ex.drain_record(&rec2));
+        assert!(ex.next_record.is_none());
+    }
+}
+
+#[cfg(test)]
+mod tests_survives_import {
+    use super::*;
+
+    fn other_namespace() -> Namespace {
+        Namespace {
+            net: [1; 16],
+            core: 2,
+            key: [9; 16],
+            generation: 4,
+            epoch: 5,
+        }
+    }
+
+    /// A real `ReconcileSession` cannot be constructed without a live bridge,
+    /// runtime, and verified grants, so the predicate inputs are passed
+    /// straight to the pure decision function `survives_import` delegates to.
+    fn survives(
+        initiator: bool,
+        pending: Option<(Namespace, u64)>,
+        pulls: usize,
+        namespace: Namespace,
+        new_high: u64,
+    ) -> bool {
+        survives_import_decision(initiator, pending, pulls, namespace, new_high)
+    }
+
+    #[test]
+    fn responder_before_request_survives_any_import() {
+        let ns = namespace();
+        // Not yet accepted a REQUEST: the eventual summary is built from the
+        // live log, so any durable raise is safe to absorb.
+        assert!(survives(false, None, 0, ns, 1));
+        assert!(survives(false, None, 0, ns, u64::MAX));
+        assert!(survives(false, None, 0, other_namespace(), 7));
+    }
+
+    #[test]
+    fn responder_after_request_always_retires() {
+        // Once a REQUEST was accepted (pulls > 0), no import survives —
+        // whether the pre-import `offered` snapshot was empty, would have
+        // nominally covered the namespace (target >= new_high), or left
+        // the changed namespace uncovered. A "covered" target can only
+        // mean the old ledger already held the event, so it must not keep
+        // the stale offer/ACK state alive.
+        for pulls in [1, 2, usize::MAX] {
+            assert!(!survives(false, None, pulls, namespace(), 1));
+            assert!(!survives(false, None, pulls, namespace(), u64::MAX));
+            assert!(!survives(false, None, pulls, other_namespace(), 1));
+        }
+    }
+
+    #[test]
+    fn initiator_survives_unless_pending_event_was_committed() {
+        let ns = namespace();
+        // No pending request: nothing to double-commit.
+        assert!(survives(true, None, 0, ns, 1));
+        assert!(survives(true, None, 0, ns, u64::MAX));
+
+        // Pending same namespace, committed up to/through it: unsafe.
+        let pending = Some((ns, 5));
+        assert!(!survives(true, pending, 0, ns, 5));
+        assert!(!survives(true, pending, 0, ns, 6));
+        assert!(!survives(true, pending, 0, ns, u64::MAX));
+        // The pending event is still ahead of the new frontier: no collision.
+        assert!(survives(true, pending, 0, ns, 4));
+
+        // Pending a different namespace: the changed namespace never collides.
+        assert!(survives(
+            true,
+            Some((other_namespace(), 5)),
+            0,
+            ns,
+            u64::MAX
+        ));
+    }
+}

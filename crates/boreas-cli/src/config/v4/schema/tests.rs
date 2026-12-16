@@ -4,7 +4,7 @@
 //! encoding claim.
 
 use super::super::model::{self, Body, EndpointKind, Role, Transport};
-use super::{ConfigError, ErrorCode, parse_document};
+use super::{parse_document, ConfigError, ErrorCode};
 use toml::Table;
 
 const EDGE: &str = r#"
@@ -447,10 +447,7 @@ fn hop_is_an_optional_string_integer_table() {
         Some(4)
     );
 
-    let nested = EDGE.replace(
-        "[trust]",
-        "[hop]\nroots = [1]\n[trust]",
-    );
+    let nested = EDGE.replace("[trust]", "[hop]\nroots = [1]\n[trust]");
     let error = rejected(&nested);
     assert_eq!(error.code, ErrorCode::TypeMismatch);
     assert_eq!(error.path.to_string(), "hop");
@@ -1060,7 +1057,8 @@ fn accepted_hop_key_sets_are_role_specific_and_share_all_supported_fields() {
         assert_eq!(accepted(&source).role, Role::Edge, "edge key {key}");
     }
     for key in super::CORE_HOP_KEYS {
-        let source = CORE_DIRECT.replace("[trust]", &format!("[hop]\n{key} = \"fixture\"\n[trust]"));
+        let source =
+            CORE_DIRECT.replace("[trust]", &format!("[hop]\n{key} = \"fixture\"\n[trust]"));
         assert_eq!(accepted(&source).role, Role::Core, "core key {key}");
     }
     assert!(!super::EDGE_HOP_KEYS.contains(&"membership"));
@@ -1087,4 +1085,188 @@ fn removed_concepts_are_refused_not_ignored() {
         "transport = \"direct\"\nkind = \"control\"",
     );
     assert_eq!(rejected(&listener_kind).code, ErrorCode::UnknownField);
+}
+
+// `[core.control]` contract of the pure schema. This phase enforces only the
+// outer shape, the closed key space and the encoded-size bound: it never
+// cryptographically validates the evidence, which is why the values below are
+// opaque fixture strings and not signatures. The exact decoder
+// (`material::control_evidence`) runs later and refuses a table that is not
+// the signed schema.
+
+#[test]
+fn core_control_is_structural_only_and_stored_verbatim() {
+    // The schema does not look into an evidence object, so a leaf that only
+    // passes the structural shape is accepted and stored as written.
+    let source = format!(
+        "{CORE_DIRECT}\n[core.control]\nmanifest = \"x\"\nmanifest-ed25519 = \"fixture-not-a-signature\"\n"
+    );
+    let config = accepted(&source);
+    let control = config
+        .control
+        .as_ref()
+        .expect("core.control must be stored");
+    assert_eq!(
+        control
+            .table()
+            .get("manifest")
+            .and_then(toml::Value::as_str),
+        Some("x")
+    );
+    assert_eq!(
+        control.encoded_len(),
+        toml::to_string(&toml::Value::Table(control.table().clone()))
+            .expect("re-encode")
+            .len()
+    );
+    assert!(control.encoded_len() <= model::CORE_CONTROL_MAX);
+
+    // An empty table is structurally valid: the later evidence decoder is
+    // what reports the missing objects, so the schema must keep it.
+    let empty = accepted(&format!("{CORE_DIRECT}\n[core.control]\n"));
+    assert!(empty.control.is_some());
+
+    // Without the section a Core still parses and carries no evidence.
+    assert!(accepted(CORE_DIRECT).control.is_none());
+}
+
+#[test]
+fn core_control_accepts_every_listed_key_and_no_private_material() {
+    // The contract is exactly ten top-level keys in schema order; `peer-hops`
+    // sits between `status` and `peers` and is a first-class member of the
+    // closed set, not a nested detail of `peers`.
+    assert_eq!(
+        super::CORE_CONTROL_KEYS,
+        &[
+            "manifest",
+            "manifest-ed25519",
+            "manifest-mldsa65",
+            "grants",
+            "revokers",
+            "key-bindings",
+            "status",
+            "peer-hops",
+            "peers",
+            "fence",
+        ]
+    );
+    // Every key of the closed set is accepted at the schema phase...
+    for key in super::CORE_CONTROL_KEYS {
+        let source = CORE_DIRECT.replace(
+            "[trust]",
+            &format!("[core.control]\n{key} = \"fixture\"\n[trust]"),
+        );
+        let config = accepted(&source);
+        assert!(config.control.is_some(), "key {key}");
+    }
+    // ...and the closed set is exactly the public evidence objects: no name
+    // in it is a private key, so a signing key can never be read from here.
+    assert!(!super::CORE_CONTROL_KEYS.contains(&"private"));
+    assert!(!super::CORE_CONTROL_KEYS.contains(&"private-key"));
+    for key in super::CORE_CONTROL_KEYS {
+        assert!(
+            !key.contains("private") && !key.contains("secret"),
+            "key {key} must be public"
+        );
+    }
+
+    // A private key under a private-looking name is an unknown field, refused
+    // at the exact path and never echoed.
+    for key in ["private", "private-key", "node"] {
+        let source = CORE_DIRECT.replace(
+            "[trust]",
+            &format!("[core.control]\nmanifest = \"x\"\n{key} = \"CANARY-DO-NOT-ECHO\"\n[trust]"),
+        );
+        let error = rejected(&source);
+        assert_eq!(error.code, ErrorCode::UnknownField, "key {key}");
+        assert_eq!(error.path.to_string(), "core.control.*");
+        let text = error.to_string();
+        assert!(!text.contains(key));
+        assert!(!text.contains("CANARY"));
+    }
+}
+
+#[test]
+fn core_control_unknown_nested_field_is_rejected_at_core_control() {
+    let source = CORE_DIRECT.replace(
+        "[trust]",
+        "[core.control]\nmanifest = \"x\"\nbogus-evidence = \"fixture\"\n[trust]",
+    );
+    let error = rejected(&source);
+    assert_eq!(error.code, ErrorCode::UnknownField);
+    assert_eq!(error.path.to_string(), "core.control.*");
+    assert!(!error.to_string().contains("bogus"));
+
+    // The section itself is closed too: a sibling of `control` is unknown.
+    let sibling = CORE_DIRECT.replace("[trust]", "[core]\ncontrol = {}\nbogus = 1\n[trust]");
+    let error = rejected(&sibling);
+    assert_eq!(error.code, ErrorCode::UnknownField);
+    assert_eq!(error.path.to_string(), "core.*");
+    assert!(!error.to_string().contains("bogus"));
+
+    // Not a table: a type mismatch at the exact section path.
+    let scalar = CORE_DIRECT.replace("[trust]", "[core]\ncontrol = \"fixture\"\n[trust]");
+    let error = rejected(&scalar);
+    assert_eq!(error.code, ErrorCode::TypeMismatch);
+    assert_eq!(error.path.to_string(), "core.control");
+}
+
+#[test]
+fn core_control_peer_hops_is_a_closed_parallel_array_at_schema_level() {
+    // The schema stores the parallel arrays verbatim (order and pairing are
+    // the decoder's contract) but still enforces the closed nested key space
+    // and the table shape of every array element.
+    let hop =
+        "{ statement = \"fixture-statement\", ed25519 = \"fixture-ed\", mldsa65 = \"fixture-pq\" }";
+    let source = CORE_DIRECT.replace(
+        "[trust]",
+        &format!(
+            "[core.control]\nmanifest = \"x\"\npeer-hops = [{hop}]\npeers = [{{ identity = \"fixture-identity\", endpoints = \"fixture-endpoints\" }}]\n[trust]"
+        ),
+    );
+    let config = accepted(&source);
+    let control = config
+        .control
+        .as_ref()
+        .expect("core.control must be stored");
+    assert_eq!(
+        control
+            .table()
+            .get("peer-hops")
+            .and_then(toml::Value::as_array)
+            .map(<[_]>::len),
+        Some(1)
+    );
+
+    // A misspelled sibling of `peer-hops` is an unknown field, refused at the
+    // exact path and never echoed.
+    for key in ["peer-hop", "peer_hops", "hop", "core-hop"] {
+        let source = CORE_DIRECT.replace(
+            "[trust]",
+            &format!("[core.control]\nmanifest = \"x\"\n{key} = \"CANARY-DO-NOT-ECHO\"\n[trust]"),
+        );
+        let error = rejected(&source);
+        assert_eq!(error.code, ErrorCode::UnknownField, "key {key}");
+        assert_eq!(error.path.to_string(), "core.control.*");
+        assert!(!error.to_string().contains("CANARY"));
+    }
+}
+
+#[test]
+fn top_level_control_and_edge_core_section_are_rejected() {
+    // `control` is not a document key: it exists only inside `[core]`.
+    for section in ["control = \"fixture\"", "[control]\nmanifest = \"x\""] {
+        let source = CORE_DIRECT.replace("version = 4", &format!("version = 4\n{section}"));
+        let error = rejected(&source);
+        assert_eq!(error.code, ErrorCode::UnknownField, "{section}");
+        assert_eq!(error.path.to_string(), "*", "{section}");
+        assert!(!error.to_string().contains("control"));
+    }
+
+    // An Edge never carries control evidence: `[core]` is outside its keys.
+    let edge = EDGE.replace("[trust]", "[core]\ncontrol = {}\n[trust]");
+    let error = rejected(&edge);
+    assert_eq!(error.code, ErrorCode::UnknownField);
+    assert_eq!(error.path.to_string(), "*");
+    assert!(accepted(EDGE).control.is_none());
 }

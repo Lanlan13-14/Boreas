@@ -18,9 +18,9 @@
 
 use std::fmt::{Display, Formatter};
 
-use crate::i18n::{text, Lang, Msg};
-use crate::render::{display_width, SecurityMode, BOX_WIDTH};
-use crate::update::{self, localized, Channel};
+use crate::i18n::{Lang, Msg, text};
+use crate::render::{BOX_WIDTH, SecurityMode, display_width};
+use crate::update::{self, Channel, localized};
 
 /// Inner content width of the boxed screen: total minus the two border
 /// columns and one padding space on each side. Same basis as
@@ -763,9 +763,11 @@ impl ConsoleState {
                     ConsoleEffect::None
                 }
                 _ => {
-                    self.notice_rows = vec![crate::update::ChoiceError::NothingSelectable
-                        .message(self.lang)
-                        .into()];
+                    self.notice_rows = vec![
+                        crate::update::ChoiceError::NothingSelectable
+                            .message(self.lang)
+                            .into(),
+                    ];
                     ConsoleEffect::None
                 }
             },
@@ -1493,12 +1495,12 @@ const ZH_CN_ORACLE: &str = "\
 #[cfg(test)]
 mod tests {
     use super::{
-        confirm_dangerous, display_width, is_emoji, render_menu, DangerAction, MenuError,
-        MenuModel, BOX_DRAWING, BOX_WIDTH, MENU_LINES, ZH_CN_ORACLE,
+        BOX_DRAWING, BOX_WIDTH, DangerAction, MENU_LINES, MenuError, MenuModel, ZH_CN_ORACLE,
+        confirm_dangerous, display_width, is_emoji, render_menu,
     };
     use super::{
-        render_detail, sanitize_line, ConfigWizardStep, ConsoleEffect, ConsoleState, ConsoleView,
-        ServiceAction, DETAIL_ROWS,
+        ConfigWizardStep, ConsoleEffect, ConsoleState, ConsoleView, DETAIL_ROWS, ServiceAction,
+        render_detail, sanitize_line,
     };
     use crate::i18n::Lang;
     use crate::update::Channel;
@@ -1790,10 +1792,12 @@ mod tests {
                     );
                 }
                 state.security_mode = Some(SecurityMode::E2eRequired);
-                assert!(state
-                    .screen("test")
-                    .unwrap()
-                    .contains("e2e-required (policy)"));
+                assert!(
+                    state
+                        .screen("test")
+                        .unwrap()
+                        .contains("e2e-required (policy)")
+                );
                 state.security_mode = None;
                 assert!(state.screen("test").unwrap().contains("unknown"));
             }
@@ -1812,10 +1816,12 @@ mod tests {
         assert!(screen.contains("primary/backup"));
         assert_eq!(state.apply("2"), ConsoleEffect::None);
         assert_eq!(state.view, ConsoleView::Notice);
-        assert!(state
-            .notice_rows
-            .iter()
-            .any(|row| row.contains("requires Linux")));
+        assert!(
+            state
+                .notice_rows
+                .iter()
+                .any(|row| row.contains("requires Linux"))
+        );
         // Neither a guessed save phrase nor arbitrary input can authorize writes.
         state.apply("SAVE");
         assert_eq!(state.view, ConsoleView::Menu);

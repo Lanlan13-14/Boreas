@@ -544,13 +544,15 @@ pub(crate) fn inspect(channel: Channel, lang: Lang) -> CheckReport {
                     // label and tag rows so a lengthy label cannot hide the tag.
                     vec![label.into(), found.tag.clone()]
                 }
-                None => vec![localized(
-                    lang,
-                    "No matching release in checked metadata.",
-                    "已检查的元数据中无匹配发布。",
-                    "已檢查的中繼資料中無相符發布。",
-                )
-                .into()],
+                None => vec![
+                    localized(
+                        lang,
+                        "No matching release in checked metadata.",
+                        "已检查的元数据中无匹配发布。",
+                        "已檢查的中繼資料中無相符發布。",
+                    )
+                    .into(),
+                ],
             };
             rows.push(format!(
                 "{}: {}",
@@ -735,13 +737,10 @@ mod tests {
             }
         });
         assert_eq!(result, Ok((Source::Api, Some("v1.1.0-pre.40".into()))));
-        assert_eq!(
-            calls,
-            [
-                (Source::Static, start + STATIC_BUDGET),
-                (Source::Api, start + TOTAL)
-            ]
-        );
+        assert_eq!(calls, [
+            (Source::Static, start + STATIC_BUDGET),
+            (Source::Api, start + TOTAL)
+        ]);
         let result = discover(Channel::Stable, Instant::now(), |source, _| match source {
             Source::Static => Err(Issue::Http(404)),
             Source::Api => Err(Issue::Http(429)),
@@ -798,9 +797,11 @@ mod tests {
             let args: Vec<_> = args.into_iter().map(String::from).collect();
             assert_eq!(run(&args, Lang::En).0, 2);
         }
-        assert!(run(&["--help".into()], Lang::En)
-            .1
-            .contains("--signed-feed"));
+        assert!(
+            run(&["--help".into()], Lang::En)
+                .1
+                .contains("--signed-feed")
+        );
         #[cfg(not(all(target_os = "linux", feature = "openssl-inner-tls")))]
         {
             let (exit, out, error) = run(&signed.map(String::from), Lang::En);
@@ -827,14 +828,11 @@ mod tests {
         let stable = report(Channel::Stable, "v1.2.0", Status::Newer);
         let digest = "ab".repeat(32);
         let selected = confirm_selection(&stable, &format!("UPDATE {digest}")).unwrap();
-        assert_eq!(
-            selected,
-            UpdateSelection {
-                channel: Channel::Stable,
-                tag: "v1.2.0".into(),
-                digest: digest.clone()
-            }
-        );
+        assert_eq!(selected, UpdateSelection {
+            channel: Channel::Stable,
+            tag: "v1.2.0".into(),
+            digest: digest.clone()
+        });
         let pre = report(Channel::Pre, "v1.3.0-pre.2", Status::Newer);
         assert_eq!(
             confirm_selection(&pre, &format!("UPDATE {digest}"))

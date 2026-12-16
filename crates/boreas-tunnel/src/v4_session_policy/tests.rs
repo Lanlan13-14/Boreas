@@ -79,6 +79,10 @@ fn reference(tag: u8) -> AddressRef {
     AddressRef::from_bytes(address_bytes(tag)).unwrap()
 }
 
+/// The IPv4 every helper proof covers. `address_ref` is an opaque handle, so
+/// the exact address is deliberately unrelated to the reference tag.
+const EDGE_ADDRESS: [u8; 4] = [10, 1, 0, 2];
+
 fn key(tag: u8) -> [u8; 16] {
     [tag; 16]
 }
@@ -129,6 +133,7 @@ fn static_proof(attach_raw: u64, address_ref: AddressRef, until: u64) -> Address
         epoch: address_epoch(1),
         address_ref,
         valid_until: t(until),
+        address: EDGE_ADDRESS,
     }
 }
 
@@ -532,10 +537,10 @@ fn accessors_report_the_verified_target_guard_and_active_ids() {
     }
     assert!(!policy.is_empty());
     assert_eq!(policy.active_len(), 2);
-    assert_eq!(
-        policy.active_ids().collect::<Vec<_>>(),
-        vec![sid(2), sid(4)]
-    );
+    assert_eq!(policy.active_ids().collect::<Vec<_>>(), vec![
+        sid(2),
+        sid(4)
+    ]);
 }
 
 #[test]

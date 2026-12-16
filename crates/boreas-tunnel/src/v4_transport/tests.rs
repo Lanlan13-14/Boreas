@@ -260,6 +260,15 @@ impl OuterTlsConnector for RefusingOuter {
     }
 }
 
+/// Resolver that panics if called: a pinned dial override must never resolve.
+struct NoResolve;
+
+impl crate::ws_endpoint::WsEndpointResolver for NoResolve {
+    fn resolve(&self, _host: &str, _port: u16, _deadline: Instant) -> io::Result<Vec<SocketAddr>> {
+        panic!("a pinned dial override must not resolve")
+    }
+}
+
 /// Injected dialer: `connect_candidates` must keep using `dial`, including
 /// its blocking behaviour. It must not switch this type onto the system race.
 struct InjectedDialer {
@@ -1158,4 +1167,45 @@ fn wss_core_to_edge_ingress_is_response_only_and_answers_ping() {
         Some((0xA, false)),
         "the server-side Pong is unmasked and still answers the peer"
     );
+}
+
+/// With a pinned dial override the candidate set is exactly that one address:
+/// DNS is not consulted (the panicking resolver stands guard), and the
+/// successful upgrade still reaches the pinned loopback peer unchanged.
+#[test]
+fn wss_dial_with_pinned_override_never_resolves() {
+    let (listener, address) = loopback();
+    let server = thread::spawn(move || {
+        let (tcp, _) = listener.accept().expect("accept");
+        let session = WssIngress::new("/tunnel", WsKeepaliveInterval::default())
+            .expect("path")
+            .accept(tcp, &TestOnlyPlaintextOuter, deadline_in(5))
+            .expect("accept wss");
+        let mut stream = session.into_stream();
+        let mut request = [0u8; 4];
+        stream.read_exact(&mut request).expect("read request");
+        stream.write_all(b"back").expect("write");
+        stream.flush().expect("flush");
+        request
+    });
+
+    let endpoint = WsEndpoint::parse("wss://core.example/tunnel")
+        .expect("url")
+        .with_overrides(Some(address), None, None)
+        .expect("overrides");
+    let session = dial_wss(
+        &SystemDialer,
+        &NoResolve,
+        &endpoint,
+        &TestOnlyPlaintextOuter,
+        WsKeepaliveInterval::default(),
+        deadline_in(5),
+    )
+    .expect("wss dial over the pinned override");
+    assert_eq!(session.class(), V4Transport::Wss);
+    let mut stream = session.into_stream();
+    stream.write_all(b"ping").expect("write");
+    stream.flush().expect("flush");
+    read_exact_within(&mut stream, b"back");
+    assert_eq!(&server.join().expect("server"), b"ping");
 }

@@ -11,12 +11,12 @@
 //! compiled only on Linux (see the `cfg` on `mod tests` in `source.rs`).
 
 use super::linux::{
-    Identity, NameClass, absolute_path, ancestor_metadata_ok, classify_name, is_shard_name,
-    open_at, open_directory_at, open_proc_fd_directory, owner_is_trusted, source_from_target,
+    absolute_path, ancestor_metadata_ok, classify_name, is_shard_name, open_at, open_directory_at,
+    open_proc_fd_directory, owner_is_trusted, source_from_target, Identity, NameClass,
 };
 use super::{
-    MAX_DOCUMENT_BYTES, MAX_MEMBER_BYTES, MAX_MEMBERS, MAX_SCAN_ENTRIES, Shape, Source,
-    SourceError, read,
+    read, Shape, Source, SourceError, MAX_DOCUMENT_BYTES, MAX_MEMBERS, MAX_MEMBER_BYTES,
+    MAX_SCAN_ENTRIES,
 };
 use std::ffi::{CString, OsStr};
 use std::fs::{File, Permissions};
@@ -557,6 +557,74 @@ fn v4_source_name_classification_is_explicit() {
             "{name}"
         );
     }
+}
+
+#[test]
+fn v4_source_ignored_entries_are_never_opened() {
+    let sandbox = Sandbox::new("ignored-unopened");
+    let shards = create_dir(&sandbox.path("shards"), 0o700);
+    write_file(&shards.join("a.toml"), b"version = 4\n", 0o600);
+    // Not-configuration entries must not be opened, policy-checked, or cause
+    // an error even when the entry itself is a symlink, a FIFO, or an
+    // insecure-mode file: classification happens before any open.
+    let real = write_file(&shards.join("real-target.toml"), b"version = 4\n", 0o600);
+    std::os::unix::fs::symlink(&real, shards.join(".hidden-link.toml")).unwrap();
+    std::os::unix::fs::symlink(&real, shards.join("backup.toml.bak")).unwrap();
+    std::os::unix::fs::symlink(&real, shards.join("note.txt")).unwrap();
+    make_fifo(&shards.join(".fifo.toml"));
+    write_file(&shards.join("insecure.bak"), b"ignored\n", 0o777);
+
+    let source = read_in(&sandbox.root, "shards").unwrap();
+    let labels: Vec<&str> = source
+        .members()
+        .iter()
+        .map(|member| member.name().label())
+        .collect();
+    assert_eq!(labels, ["a.toml", "real-target.toml"]);
+    assert_eq!(source.ignored_entries(), 5);
+}
+
+#[test]
+fn v4_source_nested_subdirectories_are_ignored_not_recursed() {
+    let sandbox = Sandbox::new("nested");
+    let shards = create_dir(&sandbox.path("shards"), 0o700);
+    write_file(&shards.join("a.toml"), b"version = 4\n", 0o600);
+    // A nested directory is below the view: it is counted as ignored and
+    // its contents are never enumerated or read.
+    let nested = create_dir(&shards.join("nested"), 0o700);
+    write_file(&nested.join("b.toml"), b"version = 4\n", 0o600);
+    let nested_toml_dir = create_dir(&shards.join("dir.toml-backup"), 0o700);
+    write_file(&nested_toml_dir.join("c.toml"), b"version = 4\n", 0o600);
+
+    let source = read_in(&sandbox.root, "shards").unwrap();
+    let labels: Vec<&str> = source
+        .members()
+        .iter()
+        .map(|member| member.name().label())
+        .collect();
+    assert_eq!(labels, ["a.toml"]);
+    assert_eq!(source.ignored_entries(), 2);
+}
+
+#[test]
+fn v4_source_directory_total_exactly_256kib_is_accepted_and_overflow_refused() {
+    let sandbox = Sandbox::new("total-exact");
+    let exact = create_dir(&sandbox.path("exact"), 0o700);
+    for index in 0..4u8 {
+        write_file(
+            &exact.join(format!("{index:02}.toml")),
+            &b"a".repeat(MAX_MEMBER_BYTES),
+            0o600,
+        );
+    }
+    let source = read_in(&sandbox.root, "exact").unwrap();
+    assert_eq!(source.total_bytes(), MAX_DOCUMENT_BYTES);
+
+    write_file(&exact.join("04.toml"), b"x", 0o600);
+    assert_eq!(
+        read_in(&sandbox.root, "exact").unwrap_err(),
+        SourceError::TooLarge
+    );
 }
 
 #[test]

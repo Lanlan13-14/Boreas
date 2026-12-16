@@ -47,6 +47,12 @@
 //! A group stays a group: it has a `group_id`, never a device `node_id`.
 //! A non-zero address reference is validated on `ADDRESS` and `BUSINESS` and is
 //! explicitly refused on every other lane; it is never silently ignored.
+//! A reference is a handle, not an address: the exact IPv4 a permit or lease
+//! covers travels in [`AddressProof::address`], is exposed as
+//! [`AddressView::address`], and is the only value a dataplane source check may
+//! compare. A proof whose IPv4 its own mode cannot authorize (unspecified,
+//! `0/8`, loopback, multicast/reserved/broadcast, or link-local under a dynamic
+//! lease) is refused at install and never reported as current.
 //!
 //! # One-shot permission, checked again
 //!
@@ -273,6 +279,11 @@ impl AddressRef {
 }
 
 /// Static or dynamic address authorization. Both are checked identically.
+///
+/// The mode is what the address itself was authorized by, and it decides which
+/// concrete IPv4 values may carry it: a static permit may name any usable
+/// unicast address, a dynamic lease must name a usable unicast address that is
+/// also outside the special-use ranges a pool never hands out.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AddressMode {
     /// Static assignment plus a current use permit.
@@ -281,12 +292,54 @@ pub enum AddressMode {
     Dynamic,
 }
 
+impl AddressMode {
+    /// Whether `address` may be covered by a proof of this mode.
+    ///
+    /// Both modes refuse a value that is not a unicast host address: the
+    /// unspecified address and the whole `0/8` "this network" block, `127/8`
+    /// loopback, and everything from `224/4` upwards (multicast, reserved and
+    /// the limited broadcast `255.255.255.255`). A dynamic lease additionally
+    /// refuses `169.254/16`, the self-assigned link-local space a pool never
+    /// allocates; an operator may still pin a static permit there.
+    ///
+    /// The check is on the exact IPv4 carried by the proof and never on
+    /// [`AddressRef`], which is an opaque handle and not an address.
+    #[must_use]
+    pub const fn permits(self, address: [u8; 4]) -> bool {
+        let first = address[0];
+        if first == 0 || first == 127 || first >= 224 {
+            return false;
+        }
+        match self {
+            Self::Static => true,
+            Self::Dynamic => !octets_between(address, [169, 254, 0, 0], [169, 254, 255, 255]),
+        }
+    }
+}
+
+/// Pack four octets into one word so a range test is a single comparison.
+const fn octet_word(address: [u8; 4]) -> u32 {
+    ((address[0] as u32) << 24)
+        | ((address[1] as u32) << 16)
+        | ((address[2] as u32) << 8)
+        | (address[3] as u32)
+}
+
+/// Whether `address` lies inside the inclusive octet range `low..=high`.
+const fn octets_between(address: [u8; 4], low: [u8; 4], high: [u8; 4]) -> bool {
+    let word = octet_word(address);
+    word >= octet_word(low) && word <= octet_word(high)
+}
+
 /// A current static permit or dynamic lease for one address reference.
 ///
 /// Produced by the trusted lifecycle adapter. It carries the exact auth and
 /// attach epochs it was issued for; admission refuses it unless both still
-/// match and never stamps a current attachment onto an older proof. The `mode`
-/// is recorded for audits; it does not change any admission check.
+/// match and never stamps a current attachment onto an older proof. It also
+/// carries the exact IPv4 the permit or lease covers: the opaque
+/// [`AddressRef`] is a handle, never an address, so packet admission compares
+/// [`Self::address`] and never reinterprets the reference bytes as an IPv4.
+/// Both modes are checked identically apart from [`AddressMode::permits`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AddressProof {
     /// Static or dynamic.
@@ -301,6 +354,10 @@ pub struct AddressProof {
     pub address_ref: AddressRef,
     /// Proof expiry.
     pub valid_until: MonoTime,
+    /// Exact IPv4 covered by the signed static permit or dynamic lease.
+    /// Kept next to the opaque reference so admission can compare actual L3
+    /// packets rather than treating address_ref as an IP address.
+    pub address: [u8; 4],
 }
 
 /// A committed attachment ACK from the trusted lifecycle adapter.
@@ -431,6 +488,10 @@ pub struct AddressView {
     pub mode: AddressMode,
     /// Address reference.
     pub address_ref: AddressRef,
+    /// Exact IPv4 the current proof covers. This is the field a dataplane
+    /// check must compare against a packet source; `address_ref` is only a
+    /// handle for the ledger and is never reinterpreted as an address.
+    pub address: [u8; 4],
     /// Address-side epoch.
     pub epoch: AddressEpoch,
     /// Proof expiry.
@@ -472,6 +533,10 @@ pub enum AdmissionError {
     AddressRequired,
     /// The request's address reference did not match the current proof.
     AddressMismatch,
+    /// The proof names an IPv4 its mode cannot authorize (unspecified,
+    /// loopback, multicast/reserved/broadcast, or link-local under a dynamic
+    /// lease).
+    AddressInvalid,
     /// The address reference is not applicable to this stream lane.
     AddressNotApplicable,
     /// The address proof names a retired attachment or an older proof epoch.
@@ -499,6 +564,7 @@ impl AdmissionError {
             Self::StaleAttachment => "attachment epoch did not advance",
             Self::AddressRequired => "a current address proof is required",
             Self::AddressMismatch => "address reference does not match the current proof",
+            Self::AddressInvalid => "address proof does not name a usable IPv4 for its mode",
             Self::AddressNotApplicable => "address reference is not applicable to this lane",
             Self::StaleAddressProof => "address proof is not current for this attachment",
             Self::RelayRequired => "a current core relay grant is required",
@@ -598,16 +664,25 @@ impl AdmissionGuard {
         let Some(proof) = self.address else {
             return State::None;
         };
-        if self.current_address(now).is_some() {
+        if self.current_proof(now).is_some() {
             State::Current(AddressView {
                 mode: proof.mode,
                 address_ref: proof.address_ref,
+                address: proof.address,
                 epoch: proof.epoch,
                 expires_at: proof.valid_until,
             })
         } else {
             State::Stale
         }
+    }
+
+    /// Exact IPv4 the current proof covers, or `None` when there is no current
+    /// address at `now`. A dataplane source check uses this value; it must not
+    /// derive an address from [`AddressRef`].
+    #[must_use]
+    pub fn address_source(&self, now: MonoTime) -> Option<[u8; 4]> {
+        self.current_proof(now).map(|proof| proof.address)
     }
 
     /// Whether a core relay grant is current at `now`.
@@ -664,8 +739,13 @@ impl AdmissionGuard {
     /// Install a current static permit or dynamic lease. Both modes run the same
     /// class, liveness, attachment, auth/attach epoch and expiry checks; an
     /// address never creates an attachment. The proof must name the current
-    /// attachment exactly. Within one attachment an identical reinstall is
-    /// idempotent, but a non-advancing proof epoch is refused.
+    /// attachment exactly, and its `address` must be one its `mode` may
+    /// authorize, so an unspecified, loopback, multicast/reserved or (for a
+    /// lease) link-local IPv4 is refused instead of installed. Within one
+    /// attachment an identical reinstall is idempotent, but a non-advancing
+    /// proof epoch is refused — and because the whole proof is compared, a
+    /// proof that keeps the same reference and epoch while naming a different
+    /// IPv4 is a stale replacement rather than the same authorization.
     pub fn install_address(
         &mut self,
         proof: AddressProof,
@@ -686,6 +766,9 @@ impl AdmissionGuard {
         }
         if now >= proof.valid_until {
             return Err(AdmissionError::Expired);
+        }
+        if !proof.mode.permits(proof.address) {
+            return Err(AdmissionError::AddressInvalid);
         }
         if let Some(current) = self.address
             && current.auth_epoch == proof.auth_epoch
@@ -760,7 +843,7 @@ impl AdmissionGuard {
                     .ok_or(AdmissionError::AttachmentRequired)?;
                 if let Some(address_ref) = request.address_ref {
                     let address = self
-                        .current_address(now)
+                        .current_proof(now)
                         .ok_or(AdmissionError::AddressRequired)?;
                     if address_ref != address.address_ref {
                         return Err(AdmissionError::AddressMismatch);
@@ -771,7 +854,7 @@ impl AdmissionGuard {
                 self.current_attachment(now)
                     .ok_or(AdmissionError::AttachmentRequired)?;
                 let address = self
-                    .current_address(now)
+                    .current_proof(now)
                     .ok_or(AdmissionError::AddressRequired)?;
                 match request.address_ref {
                     Some(address_ref) if address_ref == address.address_ref => {}
@@ -815,12 +898,18 @@ impl AdmissionGuard {
         (now < attachment.valid_until).then_some(attachment)
     }
 
-    fn current_address(&self, now: MonoTime) -> Option<&AddressProof> {
+    /// The one place "current address" is defined, used by the view, the
+    /// source lookup and every lane check. Expiry, epoch, attachment binding
+    /// and mode-specific IPv4 validity are re-evaluated on every call, so an
+    /// installed proof whose address its own mode cannot authorize is never
+    /// reported as current, even if it reached the field some other way.
+    fn current_proof(&self, now: MonoTime) -> Option<&AddressProof> {
         let attachment = self.current_attachment(now)?;
         let proof = self.address.as_ref()?;
         if proof.auth_epoch != self.channel.auth_epoch
             || proof.attach_epoch != attachment.epoch
             || now >= proof.valid_until
+            || !proof.mode.permits(proof.address)
         {
             return None;
         }

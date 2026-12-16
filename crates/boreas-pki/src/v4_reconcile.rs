@@ -6,12 +6,11 @@
 //! historical inclusion proofs. A signed remote statement is not such a proof.
 use crate::{
     Authority, VerifiedNetworkContext,
-    v4_revocation_ack_check::CheckedAckSignatures,
-    v4_revocation_event::VerifiedEvent,
-    v4_revocation_log::{AckSigner, Fence, Receive, RevocationLog},
-    v4_revoke_index::{IssuerCore, IssuerKeyId, NamespaceKey, NetworkId},
     node_directory::{CorePeer, VerifiedMembership},
     root_authorization::VerifiedIssuerAuthorization,
+    v4_revocation_event::VerifiedEvent,
+    v4_revocation_log::{AckChecker, AckSigner, Fence, Receive, RevocationLog},
+    v4_revoke_index::{IssuerCore, IssuerKeyId, NamespaceKey, NetworkId},
 };
 use boreas_proto::v4_reconcile::{self as wire, Namespace, Request, RequestEntry, Response};
 use openssl::{
@@ -56,11 +55,22 @@ pub enum State {
 pub trait CurrentPeerGrant {
     fn current(&self, core: u8, utc: u64) -> io::Result<VerifiedIssuerAuthorization>;
 }
+/// One peer's point-in-time reconciliation anchor. `frontier` is the local
+/// durable-log frontier `(namespace, high)` as of `begin`, in the same
+/// ascending order as `request.entries`, and is bound on the wire through
+/// `request_hash`. It is an immutable snapshot: it is only checked in
+/// `accept` (overlap must not exceed the frontier committed into
+/// `request_hash`) and is never advanced, re-anchored or otherwise rewritten
+/// after `begin` — in particular not by `import`. `import` leaves every
+/// round untouched; retiring a peer's round is the session owner's decision,
+/// taken per session from that session's actual pending/offered snapshot
+/// (see `peer_changed`/`disconnected`), never from this frontier.
 struct PeerRound {
     request: Request,
     response: Option<Response>,
     grant_until: u64,
     grant_hash: [u8; 32],
+    frontier: Vec<(Namespace, u64)>,
 }
 fn grant_hash(grant: &VerifiedIssuerAuthorization) -> [u8; 32] {
     let r = grant.issuer_record();
@@ -93,10 +103,20 @@ pub struct Coordinator {
 impl Coordinator {
     /// Check that a transport uses the exact local identity, signed directory,
     /// and policy for which this coordinator replayed its durable log.
-    pub fn matches_context(&mut self, policy: &VerifiedNetworkContext, membership: &VerifiedMembership,
-        local: u8, generation: u64, identity_hash: [u8; 32], now: u64) -> bool {
-        self.live(now).is_ok() && &self.policy == policy && self.membership.hash() == membership.hash()
-            && self.local == local && self.membership.permits(local, generation, identity_hash)
+    pub fn matches_context(
+        &mut self,
+        policy: &VerifiedNetworkContext,
+        membership: &VerifiedMembership,
+        local: u8,
+        generation: u64,
+        identity_hash: [u8; 32],
+        now: u64,
+    ) -> bool {
+        self.live(now).is_ok()
+            && &self.policy == policy
+            && self.membership.hash() == membership.hash()
+            && self.local == local
+            && self.membership.permits(local, generation, identity_hash)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -117,13 +137,16 @@ impl Coordinator {
     where
         F: Fence,
         V: FnMut(&[u8], u64) -> io::Result<VerifiedEvent>,
-        C: FnMut(&[u8], [u8; 32]) -> io::Result<CheckedAckSignatures>,
+        C: AckChecker,
     {
         membership.check_current(&policy, now).map_err(|_| bad())?;
         if !membership.permits(local, generation, identity_hash) {
             return Err(bad());
         }
         // `open` re-verifies every commit and installs the fence before returning.
+        // Replay forbids validating a stored foreign ACK (tag 4) under the
+        // local authority: the checker receives `Some(peer)` for tag 4
+        // and `None` for the local ACKs (tags 3/7).
         let log = RevocationLog::open(
             path,
             owner,
@@ -197,11 +220,14 @@ impl Coordinator {
         let mut nonce = [0; 32];
         rand_bytes(&mut nonce).map_err(|_| bad())?;
         let mut entries = Vec::new();
+        let mut frontier = Vec::new();
         for n in self.log.reconciliation_namespaces()? {
+            let high = self.log.reconciliation_high(n)?;
             entries.push(RequestEntry {
                 namespace: ns(n),
-                high: self.log.reconciliation_high(n)?,
+                high,
             });
+            frontier.push((ns(n), high));
         }
         let request = Request {
             net: self.policy.net_id(),
@@ -217,6 +243,7 @@ impl Coordinator {
             response: None,
             grant_until: 0,
             grant_hash: [0; 32],
+            frontier,
         });
         Ok(bytes)
     }
@@ -307,6 +334,53 @@ impl Coordinator {
                 self.freeze();
                 return Err(bad());
             }
+            // The signed `checkpoint` is the peer's full prefix hash up to
+            // its advertised `high`. Validate it whenever the local log
+            // already covers that bound, so a divergent signed prefix is
+            // caught at accept time; when local high < peer high the
+            // unseen suffix cannot be verified yet and no local prefix is
+            // required (the later import/readiness checks re-verify once
+            // the local log catches up).
+            if self.log.reconciliation_high(key(entry.namespace))? >= entry.high
+                && self
+                    .log
+                    .reconciliation_checkpoint(key(entry.namespace), entry.high)?
+                    != entry.checkpoint
+            {
+                self.freeze();
+                return Err(bad());
+            }
+        }
+        // The frontier in effect for this exact round — not the live log —
+        // bounds what a response may claim: every entry's `overlap` must stay
+        // at or below the frontier that was committed into this round's
+        // `request_hash` at `begin`. A namespace this coordinator never
+        // requested resolves to frontier 0, so no positive `overlap` on it
+        // can pass. This is redundant with the `requested` check above
+        // while both slices agree, and is the check that keeps a response
+        // compatible if the two ever diverge: a frontier/identity mismatch
+        // (different length, different namespace order, or a high that is
+        // not `request.entries[i].high`) makes EVERY entry fail the bound
+        // (the `frontier` variable is `false` in that case, and `!false`
+        // rejects), so a peer cannot benefit from any such divergence.
+        // `frontier` here is purely a point-in-time a-priori bound; it is
+        // never re-read from the live log inside `accept`.
+        let frontier = round.frontier.len() == round.request.entries.len()
+            && round
+                .frontier
+                .iter()
+                .zip(round.request.entries.iter())
+                .all(|((n, high), e)| *n == e.namespace && *high == e.high)
+            && response.entries.iter().all(|entry| {
+                round
+                    .frontier
+                    .binary_search_by_key(&entry.namespace, |(n, _)| *n)
+                    .ok()
+                    .map_or(0, |i| round.frontier[i].1)
+                    >= entry.overlap
+            });
+        if !frontier {
+            return Err(bad());
         }
         let round = self.rounds.get_mut(&id).ok_or_else(bad)?;
         round.response = Some(response);
@@ -329,7 +403,11 @@ impl Coordinator {
         for entry in &response.entries {
             let high = self.log.reconciliation_high(key(entry.namespace))?;
             if high < entry.high {
-                missing.push((entry.namespace, high.checked_add(1).ok_or_else(bad)?, entry.high));
+                missing.push((
+                    entry.namespace,
+                    high.checked_add(1).ok_or_else(bad)?,
+                    entry.high,
+                ));
             }
         }
         Ok(missing)
@@ -351,15 +429,20 @@ impl Coordinator {
         let (start, end) = grant.validity();
         if grant.net_id() != self.policy.net_id()
             || grant.root_fingerprint() != self.policy.root_key_fingerprint()
-            || record.authority != (Authority::CoreOperationalKey { core_id: self.local })
+            || record.authority
+                != (Authority::CoreOperationalKey {
+                    core_id: self.local,
+                })
             || record.scope != crate::management::IssuerScope::default()
-            || now < start || now >= end
+            || now < start
+            || now >= end
         {
             return Err(bad());
         }
         let ed = PKey::private_key_from_der(ed_der).map_err(|_| bad())?;
         let pq = PKey::private_key_from_der(pq_der).map_err(|_| bad())?;
-        if !ed.is_a(KeyType::ED25519) || !pq.is_a(KeyType::ML_DSA_65)
+        if !ed.is_a(KeyType::ED25519)
+            || !pq.is_a(KeyType::ML_DSA_65)
             || ed.public_key_to_der().map_err(|_| bad())? != record.ed25519_public_key_der
             || pq.public_key_to_der().map_err(|_| bad())? != record.mldsa_public_key_der
         {
@@ -368,11 +451,18 @@ impl Coordinator {
         let response = self.response_for(request, now)?;
         let input = response.signing_input().map_err(|_| bad())?;
         let ed_sig = Signer::new_without_digest(&ed)
-            .and_then(|mut s| s.sign_oneshot_to_vec(&input)).map_err(|_| bad())?;
+            .and_then(|mut s| s.sign_oneshot_to_vec(&input))
+            .map_err(|_| bad())?;
         let pq_sig = Signer::new_without_digest(&pq)
-            .and_then(|mut s| s.sign_oneshot_to_vec(&input)).map_err(|_| bad())?;
-        wire::SignedResponse { tbs: response.encode().map_err(|_| bad())?, ed: ed_sig, pq: pq_sig }
-            .encode().map_err(|_| bad())
+            .and_then(|mut s| s.sign_oneshot_to_vec(&input))
+            .map_err(|_| bad())?;
+        wire::SignedResponse {
+            tbs: response.encode().map_err(|_| bad())?,
+            ed: ed_sig,
+            pq: pq_sig,
+        }
+        .encode()
+        .map_err(|_| bad())
     }
     /// Import one next missing current-authorized event explicitly referenced by a
     /// signed peer summary. Historical/retired key events cannot enter here.
@@ -390,7 +480,7 @@ impl Coordinator {
     where
         F: Fence,
         A: AckSigner,
-        C: FnMut(&[u8], [u8; 32]) -> io::Result<CheckedAckSignatures>,
+        C: AckChecker,
     {
         self.live(now)?;
         let candidate = event.candidate();
@@ -412,16 +502,43 @@ impl Coordinator {
         {
             return Err(bad());
         }
+        // Only a successful `receive` commits, and only for the namespace
+        // this peer's own summary named (`target` above): exactly one
+        // namespace moves `high` -> `high + 1`. `Conflict`/`Err` freeze the
+        // whole owner, and the `accept` overlapping-checkpoint mismatch keeps
+        // freezing exactly as before. The post-commit high check below
+        // (`reconciliation_high == high + 1`) is the fail-closed proof that
+        // exactly that namespace moved; no bookkeeping of any kind is
+        // rewritten after it.
         match self.log.receive(event, now, fence, signer, check_ack) {
             Ok(Receive::Conflict) => {
                 self.freeze();
                 Ok(Receive::Conflict)
             }
             Ok(v) => {
-                // An import invalidates every other peer's point-in-time
-                // summary. Keep only the bounded pull round that authorized
-                // this exact next event.
-                self.rounds.retain(|id, _| *id == peer);
+                // Fail-closed proof that this commit moved exactly the
+                // namespace the peer's summary named, by exactly one:
+                // post-commit `high + 1`. Nothing else is rewritten here.
+                match self.log.reconciliation_high(candidate.namespace)? {
+                    h if h == high.checked_add(1).ok_or_else(bad)? => {}
+                    _ => {
+                        self.freeze();
+                        return Err(bad());
+                    }
+                }
+                // Keep every round untouched, including the importing
+                // peer's. `frontier` is the immutable `begin`/`accept`
+                // snapshot signed into `request_hash`; advancing,
+                // re-anchoring or stale-retaining on it would invalidate
+                // other peers' signed targets and pending offers. Pending
+                // EVENTs other peers already sent live in the owner
+                // session layer (ReconcileSession pending dimension), which
+                // Coordinator cannot see or judge: the owner discards a
+                // conflicting session from its own state and retires its
+                // round via `disconnected(peer)`/`peer_changed(peer)`.
+                // A retained round cannot fake readiness either:
+                // `readiness` requires local high >= signed target and
+                // re-verifies every checkpoint and current grant.
                 Ok(v)
             }
             Err(e) => {
@@ -441,6 +558,11 @@ impl Coordinator {
         grants: &impl CurrentPeerGrant,
     ) -> io::Result<State> {
         self.live(utc)?;
+        if self.log.ack_delivery_pending() {
+            // Explicit gate: an unconfirmed tag-6 delivery obligation
+            // (any peer) denies readiness even when summaries match.
+            return Err(bad());
+        }
         if self.log.local_gap_or_conflict() {
             return Err(bad());
         }
@@ -451,7 +573,10 @@ impl Coordinator {
         let record = local.issuer_record();
         if local.net_id() != self.policy.net_id()
             || local.root_fingerprint() != self.policy.root_key_fingerprint()
-            || record.authority != (Authority::CoreOperationalKey { core_id: self.local })
+            || record.authority
+                != (Authority::CoreOperationalKey {
+                    core_id: self.local,
+                })
             || record.scope != crate::management::IssuerScope::default()
             || utc < local.validity().0
             || utc >= local.validity().1
@@ -526,7 +651,7 @@ impl Coordinator {
     where
         F: Fence,
         A: AckSigner,
-        C: FnMut(&[u8], [u8; 32]) -> io::Result<CheckedAckSignatures>,
+        C: AckChecker,
     {
         self.live(now)?;
         self.rounds.clear();
@@ -548,6 +673,221 @@ impl Coordinator {
         self.live(now)?;
         self.log.pending_acks()
     }
+    fn member_peer(&self, peer: u8) -> io::Result<()> {
+        if peer == self.local {
+            return Err(bad());
+        }
+        if !self
+            .membership
+            .body()
+            .members
+            .iter()
+            .any(|m| m.core == peer)
+        {
+            return Err(bad());
+        }
+        Ok(())
+    }
+    /// Durably record a foreign ACK envelope from `peer` for a committed
+    /// digest. `peer` is the ACK signer/receiver (a current member,
+    /// `peer != local`); it is NOT the event issuer — any Core can relay
+    /// committed events. The event is committed locally (log finds the
+    /// digest) and the caller binds the checked signature to the current
+    /// peer grant inside `check_ack`. Exact duplicates are idempotent.
+    /// A refreshed valid ACK supersedes stored bytes. Any failure freezes
+    /// the owner and closes the gate; caller holds the gate.
+    pub fn note_ack_accepted<C>(
+        &mut self,
+        peer: u8,
+        digest: [u8; 32],
+        foreign_ack: &[u8],
+        now: u64,
+        check_ack: &mut C,
+    ) -> io::Result<()>
+    where
+        C: AckChecker,
+    {
+        self.live(now)?;
+        self.member_peer(peer)?;
+        match self
+            .log
+            .note_ack_accepted(peer, digest, foreign_ack, check_ack)
+        {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.freeze();
+                Err(error)
+            }
+        }
+    }
+    /// Persist the outgoing ACK delivery obligation for `(peer, digest)`
+    /// BEFORE the first ACK emission attempt. `peer` is the intended
+    /// recipient transport core, never the event issuer. The digest must
+    /// name a locally committed event with a stored local ACK; a peer
+    /// already confirmed via tag-5 is rejected. Any failure freezes the
+    /// owner and closes the gate; caller holds the gate.
+    pub fn note_ack_delivery<C>(
+        &mut self,
+        peer: u8,
+        digest: [u8; 32],
+        now: u64,
+        check_ack: &mut C,
+    ) -> io::Result<()>
+    where
+        C: AckChecker,
+    {
+        self.live(now)?;
+        self.member_peer(peer)?;
+        match self.log.note_ack_delivery(peer, digest, check_ack) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.freeze();
+                Err(error)
+            }
+        }
+    }
+    /// Durably record that `peer` echoed ACKED for our stored local ACK of
+    /// a committed digest. Requires a prior tag-6 registration for the
+    /// exact `(peer, digest)`; an unsolicited ACKED is rejected. Exact
+    /// duplicates are idempotent. Any failure freezes the owner and
+    /// closes the gate; caller holds the gate.
+    pub fn note_ack_received(&mut self, peer: u8, digest: [u8; 32], now: u64) -> io::Result<()> {
+        self.live(now)?;
+        self.member_peer(peer)?;
+        match self.log.note_ack_received(peer, digest) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.freeze();
+                Err(error)
+            }
+        }
+    }
+    /// Whether a foreign ACK from `peer` for a committed digest is durably
+    /// stored, returning its exact bytes. Bounded point query; `None` also
+    /// for unknown digests. Caller holds the gate.
+    pub fn ack_accepted(
+        &mut self,
+        peer: u8,
+        digest: &[u8; 32],
+        now: u64,
+    ) -> io::Result<Option<Vec<u8>>> {
+        self.live(now)?;
+        Ok(self.log.ack_accepted(peer, digest).map(ToOwned::to_owned))
+    }
+    /// Whether `peer`'s ACKED receipt for a committed digest is durably
+    /// stored. Bounded point query; `false` also for unknown digests.
+    /// Caller holds the gate.
+    pub fn acked_received(&mut self, peer: u8, digest: &[u8; 32], now: u64) -> io::Result<bool> {
+        self.live(now)?;
+        Ok(self.log.acked_received(peer, digest))
+    }
+    /// Bounded snapshot of UNCONFIRMED outgoing ACK delivery obligations
+    /// for `peer` (tag-6 not yet cleared by tag-5), in deterministic order,
+    /// each paired with its exact stored local ACK bytes. At most `limit`
+    /// entries; `limit` must be in `1..=8`. Never returns the whole log.
+    /// Caller holds the gate.
+    pub fn pending_ack_delivery(
+        &mut self,
+        peer: u8,
+        limit: usize,
+        now: u64,
+    ) -> io::Result<Vec<([u8; 32], Vec<u8>)>> {
+        self.live(now)?;
+        self.member_peer(peer)?;
+        self.log.pending_ack_delivery(peer, limit)
+    }
+    /// Whether any unconfirmed outgoing ACK delivery obligation exists
+    /// (any peer). Cheap readiness gate; the caller must also drain
+    /// [`Self::next_ack_recovery`] before the stream may report DONE, so
+    /// pre-tag6 local ACKs that were never registered as tag-6 cannot
+    /// silently survive. Caller holds the gate.
+    pub fn ack_delivery_pending(&mut self, now: u64) -> io::Result<bool> {
+        self.live(now)?;
+        Ok(self.log.ack_delivery_pending())
+    }
+    /// Commit (ledger) generation at which `digest` was committed.
+    /// Needed by the session layer to bind a local ACK to its
+    /// (namespace, seq, generation). `Err` for unknown digests.
+    /// Caller holds the gate.
+    pub fn local_ack_generation(&mut self, digest: [u8; 32], now: u64) -> io::Result<u64> {
+        self.live(now)?;
+        self.log.local_ack_generation(digest)
+    }
+    /// Next single ACK-recovery candidate for `peer`, or `None`.
+    ///
+    /// Only after `accept` has authenticated this peer's round and stored
+    /// its signed `round.response` (immutable for the round; a missing or
+    /// unaccepted round is an error, never an empty result). The signed
+    /// entries are translated to `(namespace, advertised_high)` summaries
+    /// and handed to the log, which scans locally committed events in
+    /// deterministic order — including commits that have no local ACK
+    /// yet (crash gap) — skips digests already confirmed by this peer
+    /// (`acked_received(peer, digest)`), keeps only events whose
+    /// `(namespace, seq)` is at or below the advertised high for that
+    /// namespace, and returns the FIRST match only. No `peer == issuer`
+    /// assumption: `peer` is the transport core that signed the summary,
+    /// any Core can relay committed events. Sessions PULL the event,
+    /// `renew_ack` it, and the stream does not re-import.
+    ///
+    /// This is the migration/backfill path for pre-tag6 local ACKs: a
+    /// stored ACK that was never registered as a tag-6 obligation is
+    /// invisible to `pending_ack_delivery` but still appears here when
+    /// the peer's signed summary advertises the namespace — so it must
+    /// be drained before DONE. Never a whole-history `Vec`. A local
+    /// missing ACK (`pending_acks`) does NOT block this query: `live`
+    /// only checks frozen/conflict/membership.
+    pub fn next_ack_recovery(
+        &mut self,
+        peer: u8,
+        now: u64,
+    ) -> io::Result<Option<(Namespace, u64, [u8; 32])>> {
+        self.live(now)?;
+        self.member_peer(peer)?;
+        let round = self.rounds.get(&peer).ok_or_else(bad)?;
+        let response = round.response.as_ref().ok_or_else(bad)?;
+        if now >= round.grant_until {
+            return Err(bad());
+        }
+        // Summaries come from the authenticated signed response: peer
+        // advertises namespace seqs <= entry.high. Bound the scan input
+        // to the log's own limit to avoid unbounded allocations.
+        if response.entries.is_empty() || response.entries.len() > wire::MAX_NAMESPACES {
+            return Err(bad());
+        }
+        let mut summaries = Vec::with_capacity(response.entries.len());
+        for entry in &response.entries {
+            if entry.namespace.net != self.policy.net_id() || entry.high == 0 {
+                return Err(bad());
+            }
+            summaries.push((key(entry.namespace), entry.high));
+        }
+        // Chunked to respect the log's `summaries.len() <= 64` bound
+        // without dropping namespaces: evaluate every chunk and keep
+        // the globally smallest `(namespace, seq, digest)` candidate,
+        // preserving the log's deterministic commit-map order across
+        // chunk boundaries (not first-chunk-wins).
+        let mut best: Option<(NamespaceKey, u64, [u8; 32])> = None;
+        for chunk in summaries.chunks(64) {
+            let Some((n, seq, digest)) = self.log.ack_recovery_candidate(peer, chunk)? else {
+                continue;
+            };
+            // The candidate is covered by construction; the explicit
+            // covered/acked_received recheck below is the fail-closed
+            // proof against a misbehaving accessor.
+            // Fail-closed: the candidate must be a locally committed
+            // event actually covered by the signed summary, and the
+            // peer must not already have confirmed it.
+            let covered = chunk.iter().any(|(ns, high)| *ns == n && seq <= *high);
+            if !covered || self.log.acked_received(peer, &digest) {
+                return Err(bad());
+            }
+            let cand = (n, seq, digest);
+            if best.map_or(true, |b| cand < b) {
+                best = Some(cand);
+            }
+        }
+        Ok(best.map(|(n, seq, digest)| (ns(n), seq, digest)))
+    }
     /// Re-fence and persist a missing ACK after a crash. ACKs do not change
     /// namespace checkpoints; any failure still freezes the gate.
     pub fn retry_ack<F, A, C>(
@@ -561,10 +901,39 @@ impl Coordinator {
     where
         F: Fence,
         A: AckSigner,
-        C: FnMut(&[u8], [u8; 32]) -> io::Result<CheckedAckSignatures>,
+        C: AckChecker,
     {
         self.live(now)?;
         match self.log.retry_ack(digest, fence, signer, check_ack) {
+            Ok(result) => Ok(result),
+            Err(error) => {
+                self.freeze();
+                Err(error)
+            }
+        }
+    }
+    /// Refresh the local ACK for `digest` under current grants. If a
+    /// stored ACK exists, its FenceState is preserved with NO refence
+    /// and the signer is called at most once (single sign/poll). If no
+    /// local ACK exists (crash gap), it fences via `fence` then signs
+    /// once, exactly like `retry_ack`. Returns the exact stored local
+    /// ACK bytes persisted as tag 7 (or tag 3 for a first ACK). Any
+    /// failure freezes the owner and closes the gate; caller holds it.
+    pub fn renew_ack<F, A, C>(
+        &mut self,
+        digest: [u8; 32],
+        now: u64,
+        fence: &mut F,
+        signer: &mut A,
+        check_ack: &mut C,
+    ) -> io::Result<Receive>
+    where
+        F: Fence,
+        A: AckSigner,
+        C: AckChecker,
+    {
+        self.live(now)?;
+        match self.log.renew_ack(digest, fence, signer, check_ack) {
             Ok(result) => Ok(result),
             Err(error) => {
                 self.freeze();
@@ -576,6 +945,18 @@ impl Coordinator {
     pub fn event(&mut self, namespace: Namespace, seq: u64, now: u64) -> io::Result<Vec<u8>> {
         self.live(now)?;
         self.log.reconciliation_event(key(namespace), seq)
+    }
+    /// Local missing ranges inside one previously observed namespace. An
+    /// unknown namespace is an error, never an empty result: absence alone
+    /// is not network completeness, so this is a re-pull query for the
+    /// session owner and never a readiness input. Caller holds the gate.
+    pub fn gaps(
+        &mut self,
+        namespace: Namespace,
+        now: u64,
+    ) -> io::Result<Vec<crate::v4_revoke_index::SeqRange>> {
+        self.live(now)?;
+        self.log.gaps(key(namespace))
     }
     /// Invalidate all previous rounds before an external admission-affecting
     /// authority, membership, log, or transport change. Owner must close gate.

@@ -223,7 +223,9 @@ pub(super) fn installed_helper() -> Result<&'static std::path::Path, &'static st
 
     // SAFETY: these calls only query process credentials.
     if unsafe { libc::geteuid() != 0 || libc::getuid() != 0 } {
-        return Err("Updates require administrator credentials. Use the independently installed trusted update tools (see boreas update --help). No elevation was attempted.");
+        return Err(
+            "Updates require administrator credentials. Use the independently installed trusted update tools (see boreas update --help). No elevation was attempted.",
+        );
     }
     let helper = Path::new("/usr/local/libexec/boreas/stage-verified-release");
     for path in helper.ancestors() {

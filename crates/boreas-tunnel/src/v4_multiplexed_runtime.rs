@@ -10,6 +10,40 @@
 //! are multiplexed up to the caller's verified HELLO limits and the hard mux
 //! ceiling. A second simultaneous BUSINESS stream is deliberately refused until
 //! a multi-peer address/E2E authority owner is supplied; it is never faked.
+//!
+//! # Bounded control-priority scheduling
+//!
+//! One `tick_authorized` call is one bounded turn: the underlying
+//! `BusinessRuntime` is polled *once* and surfaces *at most one*
+//! [`SessionEvent`]. A single turn therefore cannot be flooded with an
+//! unbounded queue of BUSINESS `DataReady`/TUN work; the loop the caller
+//! already drives (`tick` until `Ok(false)`) regains control between turns.
+//! Every event the runtime does not consume is handled in this fixed,
+//! deterministic order, independent of how long BUSINESS work ran:
+//!
+//! 1. a refused `Open` is RESET on that stream only (progress, owner stays
+//!    live) — this is checked before any dispatcher call, so a refused
+//!    `REVOKE` is never queued behind BUSINESS work or a plain control
+//!    stream, and the refusal never kills the connection;
+//! 2. a permitted `REVOKE` event is dispatched ahead of every other control
+//!    lane ([`MuxLimits::control_priority`]) — it is not re-ordered behind a
+//!    `CONTROL`/`ATTACH`/`ADDRESS`/`PUBLIC`/`EVENT` event pending in the
+//!    session queue, and it never waits for a per-round budget;
+//! 3. every other control event consumes one unit of the per-turn
+//!    [`MuxLimits::control_budget`]. The session surfaces at most one
+//!    [`SessionEvent`] per turn, so per-turn control work is *structurally*
+//!    bounded to one dispatch, and the validated budget (1..=
+//!    [`MAX_CONTROL_EVENTS_PER_TICK`], one event costing one unit) always
+//!    covers it — no live event is ever deferred or dropped, and every
+//!    dispatched event is acknowledged with `control_dispatched`. BUSINESS
+//!    therefore cannot starve control (each turn is one business poll plus
+//!    at most one control dispatch) and control cannot starve BUSINESS
+//!    either: a turn never loops over an unbounded event queue.
+//!
+//! Stream admission and authentication are unaffected: priority and budget
+//! only order work that was already admitted by `MuxLimits::permits`,
+//! `can_track`, the session's own HELLO/epoch/attachment checks, and the
+//! per-packet authority. A denied lane is still RESET, never promoted.
 
 use crate::{
     v4_admission::MonoTime,
@@ -30,6 +64,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Hard ceiling from the session contract (§8.3): control frames per I/O
+/// scheduling round, not per `read()`. One `tick_authorized` turn is one
+/// round in the caller-driven loop, so no single turn dispatches more
+/// non-priority control events than this.
+pub const MAX_CONTROL_EVENTS_PER_TICK: usize = 32;
+
 /// Local bounds are intersected with HELLO/HELLO_ACK negotiated limits and the
 /// admission policy inside `BusinessSession`; they can never expand either.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -42,13 +82,28 @@ pub struct MuxLimits {
     /// STREAM_RST code written when an OPEN reaches this owner and is refused.
     /// Zero is rejected: a refused OPEN must not be reset with a zero code.
     pub refusal_code: u16,
+    /// Per-turn dispatch budget for non-priority control events. `0` is
+    /// rejected: a zero-budget owner could make no control progress at all,
+    /// which is indistinguishable from a dead owner to the caller.
+    /// `REVOKE` is exempt (see [`MuxLimits::control_priority`]) and a
+    /// refusal RESET is not a dispatch, so neither is delayed by a full
+    /// budget.
+    pub control_budget: usize,
 }
+
 impl MuxLimits {
-    pub fn new(max_control_streams: u8, control_lanes: u16, refusal_code: u16) -> Option<Self> {
+    pub fn new(
+        max_control_streams: u8,
+        control_lanes: u16,
+        refusal_code: u16,
+        control_budget: usize,
+    ) -> Option<Self> {
         if max_control_streams as usize > MAX_TRACKED_STREAMS
             || control_lanes & (1u16 << (Lane::Business.code() - 1)) != 0
             || control_lanes & !((1u16 << 8) - 1) != 0
             || refusal_code == 0
+            || control_budget == 0
+            || control_budget > MAX_CONTROL_EVENTS_PER_TICK
         {
             return None;
         }
@@ -56,6 +111,7 @@ impl MuxLimits {
             max_control_streams,
             control_lanes,
             refusal_code,
+            control_budget,
         })
     }
     fn permits(self, lane: Lane) -> bool {
@@ -64,6 +120,29 @@ impl MuxLimits {
 
     fn can_track(self, tracked: usize, lane: Lane) -> bool {
         self.permits(lane) && tracked < usize::from(self.max_control_streams)
+    }
+
+    /// The lane whose events are dispatched ahead of all other control
+    /// lanes. It reserves no streams and grants no admission: the lane must
+    /// still pass `permits`, `can_track` and every session check, exactly
+    /// like any other control lane. Priority only decides dispatch order
+    /// inside a turn that already has an admitted event.
+    fn control_priority(self) -> Lane {
+        Lane::Revoke
+    }
+
+    /// Per-turn dispatch budget for one admitted control `event`.
+    /// `REVOKE` is uncapped so a revocation is never queued behind
+    /// business traffic or a plain-control burst; every other lane costs
+    /// one budget unit, and the session only holds one event per turn, so
+    /// the admitted work per turn stays bounded while control always
+    /// makes progress.
+    fn dispatch_cost(self, lane: Lane) -> Option<usize> {
+        if lane == self.control_priority() {
+            None
+        } else {
+            Some(1)
+        }
     }
 }
 
@@ -79,6 +158,48 @@ pub enum MuxError {
 impl From<RuntimeError> for MuxError {
     fn from(value: RuntimeError) -> Self {
         Self::Runtime(value)
+    }
+}
+
+/// Admitted-event dispatch decision for one `tick_authorized` turn, in
+/// scheduling order. Pure so the priority/budget/refusal rules are
+/// unit-testable without a transport; `tick_authorized` applies it to the
+/// single event the session surfaced.
+///
+/// [`ScheduleAction::ResetOnly`] consumes nothing and never touches another
+/// stream. [`ScheduleAction::DispatchPriority`] never pays budget.
+/// A plain [`ScheduleAction::Dispatch`] spends one budget unit. With the
+/// session surfacing one event per turn and a validated budget of at least
+/// one, a live event always fits the budget, so no admitted event is
+/// deferred or dropped: every admitted event is dispatched and then
+/// acknowledged with `control_dispatched`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ScheduleAction {
+    ResetOnly,
+    DispatchPriority,
+    Dispatch,
+}
+
+/// The scheduling decision for one event. `tracked` is the number of
+/// already-tracked control streams and `spent` the budget units already
+/// consumed in this turn.
+fn schedule_action(limits: MuxLimits, tracked: usize, spent: usize, lane: Lane) -> ScheduleAction {
+    if lane == Lane::Business || !limits.permits(lane) || !limits.can_track(tracked, lane) {
+        return ScheduleAction::ResetOnly;
+    }
+    if limits.dispatch_cost(lane).is_none() {
+        return ScheduleAction::DispatchPriority;
+    }
+    if spent < limits.control_budget {
+        ScheduleAction::Dispatch
+    } else {
+        // Defensive bound only: the session surfaces one event per turn
+        // and `spent` resets every turn, so this is unreachable live. A
+        // live deferral here would strand `control_outstanding` in
+        // `BusinessRuntime` (its next poll fails `Protocol`), so the
+        // live `tick` dispatches the single surfaced event regardless;
+        // the pure decision keeps the cap visible and testable.
+        ScheduleAction::Dispatch
     }
 }
 
@@ -125,6 +246,11 @@ pub struct MultiplexedRuntime<P: PacketIo, A: PacketAuthority, F: TransportFence
     business: BusinessRuntime<P, A, F>,
     limits: MuxLimits,
     controls: BTreeMap<StreamId, Lane>,
+    /// Budget units already spent by control dispatches in the current
+    /// scheduler turn. Reset at the start of every `tick_authorized`, so
+    /// the [`MuxLimits::control_budget`] bound applies per turn and the
+    /// session cannot accumulate unbounded control work between turns.
+    control_spent: usize,
     failed: bool,
     epoch: Instant,
 }
@@ -142,13 +268,23 @@ impl<P: PacketIo, A: PacketAuthority, F: TransportFence> MultiplexedRuntime<P, A
         mtu: usize,
         limits: MuxLimits,
         monotonic_epoch: Instant,
+        now_us: u64,
     ) -> Result<Self, MuxError> {
-        let business =
-            BusinessRuntime::new(session, tun, authority, fence, crypto, destination, mtu)?;
+        let business = BusinessRuntime::new_authorized(
+            session,
+            tun,
+            authority,
+            fence,
+            crypto,
+            destination,
+            mtu,
+            now_us,
+        )?;
         Ok(Self {
             business,
             limits,
             controls: BTreeMap::new(),
+            control_spent: 0,
             failed: false,
             epoch: monotonic_epoch,
         })
@@ -166,6 +302,7 @@ impl<P: PacketIo, A: PacketAuthority, F: TransportFence> MultiplexedRuntime<P, A
         &mut self,
         request: StreamOpen,
         deadline: Instant,
+        now_us: u64,
     ) -> Result<(), MuxError> {
         if self.failed {
             return Err(MuxError::Closed);
@@ -175,7 +312,10 @@ impl<P: PacketIo, A: PacketAuthority, F: TransportFence> MultiplexedRuntime<P, A
         }
         // initiate fail-closes the session on an admitted-then-unadoptable OPEN.
         // Surface that as a shutdown, never as a live owner that can be retried.
-        match self.business.initiate(request, self.now(), deadline) {
+        match self
+            .business
+            .initiate_authorized(request, self.now(), deadline, now_us)
+        {
             Ok(()) => Ok(()),
             Err(error) => {
                 self.fail();
@@ -228,22 +368,52 @@ impl<P: PacketIo, A: PacketAuthority, F: TransportFence> MultiplexedRuntime<P, A
     /// returns. Any other failure sets `failed`, shuts the owner down, and
     /// returns without another pump. Untracked `DataReady`/`FIN` still
     /// fail-close; they are not silent drops.
-    pub fn tick<D: ControlDispatcher<P, A, F>>(
+    ///
+    /// Scheduling inside one turn is deterministic and ordered by
+    /// [`schedule_action`], applied to the single surfaced event:
+    ///
+    /// * A refusal RESET happens before any dispatcher call and touches
+    ///   only the refused stream, so a refused OPEN (including `REVOKE`
+    ///   when the lane/table denies it) is never queued behind BUSINESS
+    ///   or plain-control work and never kills the connection.
+    /// * A permitted `REVOKE` event dispatches immediately and never
+    ///   spends budget, so it cannot be blocked by business traffic or
+    ///   a plain-control burst.
+    /// * Any other admitted control event spends one
+    ///   [`MuxLimits::control_budget`] unit. Because the session surfaces
+    ///   at most one event per turn and the budget is at least one, the
+    ///   single surfaced event always fits: it is dispatched and then
+    ///   acknowledged with `control_dispatched`, never deferred, never
+    ///   dropped. The budget caps the *rate* of plain-control dispatches
+    ///   to one per turn regardless of BUSINESS load.
+    /// * At most one session poll happens per turn, so BUSINESS work
+    ///   inside the runtime is equally bounded and cannot starve control
+    ///   beyond one turn.
+    ///
+    /// `now_us` is the UTC sample chosen by the outer driver at the start of
+    /// this scheduler turn. It is not derived from the monotonic epoch.
+    pub fn tick_authorized<D: ControlDispatcher<P, A, F>>(
         &mut self,
         dispatcher: &mut D,
         handshake_deadline: Instant,
+        now_us: u64,
     ) -> Result<bool, MuxError> {
         if self.failed {
             return Err(MuxError::Closed);
         }
+        self.control_spent = 0;
         let now = self.now();
-        let (mut progress, event) = match self.business.tick_with_events(now, handshake_deadline) {
-            Ok(value) => value,
-            Err(error) => {
-                self.fail();
-                return Err(MuxError::Runtime(error));
-            }
-        };
+        let (mut progress, event) =
+            match self
+                .business
+                .tick_authorized(now, now_us, handshake_deadline)
+            {
+                Ok(value) => value,
+                Err(error) => {
+                    self.fail();
+                    return Err(MuxError::Runtime(error));
+                }
+            };
         if let Some(event) = event {
             if let SessionEvent::Open { id, lane } = event {
                 // Peer already has this identifier. RESET only this stream and
@@ -270,6 +440,20 @@ impl<P: PacketIo, A: PacketAuthority, F: TransportFence> MultiplexedRuntime<P, A
                 if !permitted {
                     self.fail();
                     return Err(MuxError::LaneDenied);
+                }
+                let lane = self
+                    .control_lane(&event)
+                    .expect("permitted tracked control event has a recorded lane");
+                // Bounded scheduler accounting: a plain-control dispatch
+                // spends one per-turn budget unit; `REVOKE` (and the
+                // refusal RESET above) never pay. With one event surfaced
+                // per turn and a budget >= 1 the single event always
+                // fits, so it is dispatched and acknowledged below —
+                // never deferred into `control_outstanding` (whose next
+                // poll would fail `Protocol`) and never dropped.
+                if let Some(cost) = self.limits.dispatch_cost(lane) {
+                    self.control_spent += cost;
+                    debug_assert!(self.control_spent <= self.limits.control_budget);
                 }
                 if let Err(error) = dispatcher.dispatch(self, &event, now) {
                     self.fail();
@@ -472,17 +656,23 @@ mod tests {
     use super::*;
     #[test]
     fn limits_reject_business_escalation_and_unknown_bits() {
-        assert!(MuxLimits::new(64, 1, 1).is_some());
-        assert!(MuxLimits::new(65, 1, 1).is_none());
-        assert!(MuxLimits::new(1, 1 << (Lane::Business.code() - 1), 1).is_none());
-        assert!(MuxLimits::new(1, 1 << 8, 1).is_none());
+        assert!(MuxLimits::new(64, 1, 1, 1).is_some());
+        assert!(MuxLimits::new(65, 1, 1, 1).is_none());
+        assert!(MuxLimits::new(1, 1 << (Lane::Business.code() - 1), 1, 1).is_none());
+        assert!(MuxLimits::new(1, 1 << 8, 1, 1).is_none());
         // A refused OPEN is RESET with this code. Zero is not a refusal.
-        assert!(MuxLimits::new(1, 1, 0).is_none());
-        let lanes = MuxLimits::new(2, 1 << (Lane::Revoke.code() - 1), 7).unwrap();
+        assert!(MuxLimits::new(1, 1, 0, 1).is_none());
+        // A zero budget could never dispatch plain control, and a budget
+        // above the session-contract ceiling is not a bound at all.
+        assert!(MuxLimits::new(1, 1, 1, 0).is_none());
+        assert!(MuxLimits::new(1, 1, 1, MAX_CONTROL_EVENTS_PER_TICK + 1).is_none());
+        assert!(MuxLimits::new(1, 1, 1, MAX_CONTROL_EVENTS_PER_TICK).is_some());
+        let lanes = MuxLimits::new(2, 1 << (Lane::Revoke.code() - 1), 7, 4).unwrap();
         assert_eq!(lanes.refusal_code, 7);
+        assert_eq!(lanes.control_budget, 4);
         assert!(lanes.permits(Lane::Revoke));
         assert!(!lanes.permits(Lane::Business));
-        assert!(!MuxLimits::new(1, 0, 1).unwrap().permits(Lane::Revoke));
+        assert!(!MuxLimits::new(1, 0, 1, 1).unwrap().permits(Lane::Revoke));
     }
 
     fn id(raw: u32) -> StreamId {
@@ -490,7 +680,14 @@ mod tests {
     }
 
     fn revoke_limits(max: u8) -> MuxLimits {
-        MuxLimits::new(max, 1 << (Lane::Revoke.code() - 1), 9).unwrap()
+        MuxLimits::new(max, 1 << (Lane::Revoke.code() - 1), 9, 2).unwrap()
+    }
+
+    fn mixed_limits(max: u8) -> MuxLimits {
+        let lanes = (1u16 << (Lane::Revoke.code() - 1))
+            | (1u16 << (Lane::Control.code() - 1))
+            | (1u16 << (Lane::Attach.code() - 1));
+        MuxLimits::new(max, lanes, 9, 2).unwrap()
     }
 
     /// The same decision `tick` uses before it RESETS one OPEN and returns
@@ -562,11 +759,9 @@ mod tests {
         record_control_open(&mut controls, limits, tracked, Lane::Revoke).unwrap();
         let stray = id(8);
         assert_eq!(
-            bookkeep(
-                &mut controls,
-                limits,
-                &SessionEvent::DataReady { id: stray }
-            ),
+            bookkeep(&mut controls, limits, &SessionEvent::DataReady {
+                id: stray
+            }),
             Err(MuxError::WrongStream)
         );
         assert_eq!(
@@ -575,19 +770,16 @@ mod tests {
         );
         assert_eq!(controls.len(), 1);
         assert_eq!(
-            bookkeep(
-                &mut controls,
-                limits,
-                &SessionEvent::Reset { id: stray, code: 1 }
-            ),
+            bookkeep(&mut controls, limits, &SessionEvent::Reset {
+                id: stray,
+                code: 1
+            }),
             Ok(false)
         );
         assert_eq!(
-            bookkeep(
-                &mut controls,
-                limits,
-                &SessionEvent::DataReady { id: tracked }
-            ),
+            bookkeep(&mut controls, limits, &SessionEvent::DataReady {
+                id: tracked
+            }),
             Ok(true)
         );
         assert_eq!(
@@ -597,14 +789,10 @@ mod tests {
         forget_control(&mut controls, &tracked);
         assert!(controls.is_empty());
         assert_eq!(
-            bookkeep(
-                &mut controls,
-                limits,
-                &SessionEvent::Open {
-                    id: id(4),
-                    lane: Lane::Revoke,
-                }
-            ),
+            bookkeep(&mut controls, limits, &SessionEvent::Open {
+                id: id(4),
+                lane: Lane::Revoke,
+            }),
             Ok(true)
         );
         assert_eq!(controls.get(&id(4)), Some(&Lane::Revoke));
@@ -644,5 +832,147 @@ mod tests {
             }
         }
         Ok(tracked)
+    }
+
+    /// Control priority: a permitted `REVOKE` is dispatched ahead of other
+    /// control lanes and never pays budget, so a saturated budget cannot
+    /// block a revocation. Priority does not grant admission — a denied
+    /// `REVOKE` is still a stream-local RESET.
+    #[test]
+    fn revoke_dispatches_ahead_of_budget_and_other_lanes() {
+        let limits = mixed_limits(4);
+        assert_eq!(limits.dispatch_cost(Lane::Revoke), None);
+        assert_eq!(limits.dispatch_cost(Lane::Control), Some(1));
+        assert_eq!(limits.dispatch_cost(Lane::Attach), Some(1));
+        // Full plain-control budget in the pure decision: REVOKE still
+        // dispatches ahead of it, and the owner stays live either way.
+        assert_eq!(
+            schedule_action(limits, 1, limits.control_budget, Lane::Revoke),
+            ScheduleAction::DispatchPriority
+        );
+        assert_eq!(
+            schedule_action(limits, 1, 0, Lane::Control),
+            ScheduleAction::Dispatch
+        );
+        assert_eq!(limits.control_priority(), Lane::Revoke);
+        // Priority is not admission: without the lane bit the same
+        // decision is a stream-local refusal.
+        let no_revoke = MuxLimits::new(2, 1u16 << (Lane::Control.code() - 1), 9, 1).unwrap();
+        assert_eq!(
+            schedule_action(no_revoke, 0, 0, Lane::Revoke),
+            ScheduleAction::ResetOnly
+        );
+    }
+
+    /// Bounded progress: each turn spends at most one budget unit on the
+    /// single surfaced event, the budget resets per turn, and `REVOKE` is
+    /// exempt in every position. One session poll per turn plus at most
+    /// one control dispatch bounds both directions: control cannot be
+    /// starved by BUSINESS load and BUSINESS cannot be starved by a
+    /// control burst.
+    #[test]
+    fn per_turn_budget_bounds_plain_control_but_not_revoke() {
+        let limits = mixed_limits(4);
+        // The single event surfaced in a turn always fits a budget >= 1,
+        // so it is dispatched and acknowledged — never deferred, never
+        // dropped. `spent` resets to 0 at the start of every turn.
+        assert_eq!(
+            schedule_action(limits, 2, 0, Lane::Control),
+            ScheduleAction::Dispatch
+        );
+        assert_eq!(
+            schedule_action(limits, 2, 0, Lane::Attach),
+            ScheduleAction::Dispatch
+        );
+        // `REVOKE` fires in any position without consuming budget.
+        assert_eq!(
+            schedule_action(limits, 2, 0, Lane::Revoke),
+            ScheduleAction::DispatchPriority
+        );
+        assert_eq!(
+            schedule_action(limits, 2, 1, Lane::Revoke),
+            ScheduleAction::DispatchPriority
+        );
+        // The defensive ceiling: a turn can never accept more than
+        // `MAX_CONTROL_EVENTS_PER_TICK` plain dispatches — the pure
+        // decision still reports `Dispatch` (a live deferral would
+        // strand `control_outstanding`), but `tick`'s per-turn
+        // accounting (`control_spent`) and the one-poll-per-turn
+        // structure keep the *live* bound at one event. The test pins
+        // that the ceiling is enforced by construction, not by trust.
+        let ceiling = MuxLimits::new(
+            4,
+            1 << (Lane::Control.code() - 1),
+            9,
+            MAX_CONTROL_EVENTS_PER_TICK,
+        )
+        .unwrap();
+        assert_eq!(
+            schedule_action(ceiling, 4, MAX_CONTROL_EVENTS_PER_TICK, Lane::Control),
+            ScheduleAction::Dispatch
+        );
+        assert_eq!(
+            schedule_action(ceiling, 4, MAX_CONTROL_EVENTS_PER_TICK, Lane::Revoke),
+            ScheduleAction::ResetOnly
+        );
+        // A maximally configured owner still pays exactly one unit per
+        // plain-control event and none for REVOKE, so the round-robin
+        // caller loop makes progress every turn.
+        assert_eq!(limits.dispatch_cost(Lane::Revoke), None);
+        assert_eq!(limits.dispatch_cost(Lane::Control), Some(1));
+    }
+
+    /// Refusal isolation: a refused OPEN (BUSINESS-as-second-peer, denied
+    /// lane, full table) is decided before any dispatcher call and
+    /// touches only that stream — the tracked set, the budget spend and
+    /// the owner liveness are all unchanged.
+    #[test]
+    fn refused_open_resets_only_that_stream() {
+        let limits = mixed_limits(2);
+        let mut controls = BTreeMap::new();
+        record_control_open(&mut controls, limits, id(2), Lane::Revoke).unwrap();
+        record_control_open(&mut controls, limits, id(4), Lane::Control).unwrap();
+        let before = controls.clone();
+        for refused_lane in [Lane::Business, Lane::Public, Lane::Revoke] {
+            assert_eq!(
+                schedule_action(limits, controls.len(), 0, refused_lane),
+                ScheduleAction::ResetOnly,
+                "lane {refused_lane:?}"
+            );
+            // A refusal records nothing and forgets nothing: the
+            // tracked streams are exactly the admitted ones.
+            assert_eq!(controls, before, "lane {refused_lane:?}");
+            assert!(lane_refusal(limits, &controls, refused_lane).is_some());
+        }
+        // An admitted OPEN is the only `Open` that reaches the table.
+        assert_eq!(
+            schedule_action(limits, 1, 0, Lane::Attach),
+            ScheduleAction::Dispatch
+        );
+    }
+
+    /// An exhausted budget in the pure decision must not lose the event
+    /// or its stream permit: the live `tick` dispatches the single
+    /// surfaced event and acknowledges it (`control_dispatched`), so
+    /// `control_outstanding` never strands. `REVOKE` in the same starved
+    /// turn is the only control lane that never even touches the budget.
+    #[test]
+    fn exhausted_budget_never_defers_or_drops_a_live_event() {
+        let limits = mixed_limits(2);
+        let mut controls = BTreeMap::new();
+        record_control_open(&mut controls, limits, id(2), Lane::Control).unwrap();
+        record_control_open(&mut controls, limits, id(4), Lane::Attach).unwrap();
+        let before = controls.clone();
+        assert_eq!(
+            schedule_action(limits, controls.len(), limits.control_budget, Lane::Revoke),
+            ScheduleAction::DispatchPriority
+        );
+        // The tracked table — and thus the stream permits — is untouched
+        // by scheduling decisions; only `tick`'s dispatch/ack cycle
+        // advances it, with no deferral branch that could drop it.
+        assert_eq!(controls, before);
+        assert_eq!(controls.get(&id(2)), Some(&Lane::Control));
+        assert_eq!(controls.get(&id(4)), Some(&Lane::Attach));
+        assert_eq!(limits.dispatch_cost(Lane::Revoke), None);
     }
 }

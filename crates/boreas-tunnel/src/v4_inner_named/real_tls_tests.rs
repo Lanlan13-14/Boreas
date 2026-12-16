@@ -1150,3 +1150,268 @@ fn edge_statement_signed_in_the_core_domain_is_rejected() {
         "a Core-domain signature must not authorize a named Edge"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Shared-entrance (Mixed) acceptance vectors over this fixture.
+//
+// The parent module (`v4_inner_named.rs`) already covers the Mixed entrance
+// over Direct loopback: a Core peer is authorized with
+// `verified_core_hop().is_some()` / `verified_edge_hop().is_none()`, an Edge
+// peer on the same entrance with the mirror proofs, an unprovisioned peer
+// refused without downgrading, two candidates naming the same hop key
+// refused, and tampered Core/Edge signatures refused. Those vectors use a
+// `MixedFixture` that is private to the parent's test module, so this file
+// cannot reuse it; instead it rebuilds the same shared entrance from this
+// fixture's own `Material` and adds the two vectors the parent does not
+// cover: the same entrance over the WSS upgrade, and a Core candidate whose
+// statement was signed in the wrong protocol domain.
+//
+// Both use the one acceptor/listener API the production code exposes: an
+// Edge-built `NamedCoreAcceptor::new` upgraded in place by
+// `with_core_peers`. `with_core_peers` is only reachable on an Edge-built
+// acceptor, which is exactly the shared entrance; there is no second port,
+// no second listener and no new API here.
+//
+// `Material` holds a single Core leaf, but the shared entrance rejects a
+// peer Core whose CoreID equals the local one, so the second Core leaf is
+// issued here from the same deterministic IdentityAuthority that
+// `material()` builds on every call (`mldsa_key(0x51)` as CA key) --
+// the exact same trick the parent's `MixedFixture::new` uses. TLS 1.3, the
+// real certificate chain, SPKI binding and the exporter check are all
+// exercised by the production accept path and `pair`/`wss_pair`.
+
+/// The remote Core sharing the entrance: CoreID 5, generation 9.
+const PEER_CORE_ID: u8 = 5;
+const PEER_CORE_GENERATION: u64 = 9;
+
+struct MixedMaterial {
+    base: Material,
+    peer_core: LeafMaterial,
+}
+
+impl MixedMaterial {
+    fn new() -> Self {
+        let base = material();
+        let ia_key = mldsa_key(0x51);
+        let ia = ca_certificate(
+            &ia_key,
+            "Boreas Test Identity Authority",
+            MessageDigest::null(),
+        );
+        let peer_key = mldsa_key(0x41);
+        let peer_cert = leaf_certificate(
+            &peer_key,
+            &ia,
+            &ia_key,
+            "core-5.boreas.internal",
+            0x2405,
+            MessageDigest::null(),
+        );
+        Self {
+            base,
+            peer_core: LeafMaterial::new(&peer_key, &peer_cert),
+        }
+    }
+
+    /// Root-signed Core hop evidence binding `spki_der` at an arbitrary
+    /// CoreID/generation. `Material::core_evidence` is fixed to the local
+    /// Core, hence this local issuer.
+    fn core_evidence(&self, core_id: u8, generation: u64, spki_der: &[u8]) -> CoreHopEvidence {
+        let statement = CoreHopStatement {
+            net_id: NET_ID,
+            core_id,
+            identity_generation: generation,
+            authority: CoreHopAuthority::NetworkRoot,
+            authority_ref: [0; 16],
+            hop_spki_sha256: openssl::sha::sha256(spki_der),
+            network_policy_digest: self.base.policy.policy_digest(),
+            not_before: WINDOW_START_US,
+            expires: WINDOW_END_US,
+        };
+        let raw = statement.encode_tbs().expect("Core hop TBS");
+        let (ed_sig, pq_sig) = self
+            .base
+            .keys
+            .sign_domain(CORE_SIGNING_DOMAIN, &raw);
+        CoreHopEvidence::new(&raw, &ed_sig, &pq_sig).expect("Core hop evidence")
+    }
+
+    /// Edge-built acceptor for the local Core (CoreID 4), upgraded in place
+    /// into the shared entrance that also admits the provisioned Core peer.
+    fn mixed_acceptor(&self) -> NamedCoreAcceptor {
+        let expected_peer = ExpectedCoreHop::new(PEER_CORE_ID, PEER_CORE_GENERATION)
+            .expect("expected peer Core");
+        self.base
+            .core_acceptor()
+            .with_core_peers(
+                self.core_evidence(CORE_ID, CORE_GENERATION, &self.base.core.spki_der),
+                vec![(
+                    expected_peer,
+                    self.core_evidence(
+                        PEER_CORE_ID,
+                        PEER_CORE_GENERATION,
+                        &self.peer_core.spki_der,
+                    ),
+                )],
+            )
+            .expect("Edge-built acceptor upgraded to the shared entrance")
+    }
+
+    /// The Core peer dialing the shared entrance, built with the production
+    /// `NamedEdgeClient::new_core` constructor: the peer is itself a Core,
+    /// so its client carries its own local Core evidence (CoreID 5,
+    /// generation 9, bound to its leaf SPKI) in addition to the expected
+    /// target evidence for the local Core. `VerifiedNamedInner::local_role`
+    /// is `NodeRole::Core` only via `new_core`; a plain `new` client would
+    /// present as an Edge and would not be a real Core peer.
+    fn core_peer_client(&self) -> NamedEdgeClient {
+        NamedEdgeClient::new_core(
+            &self.peer_core.certificate_pem,
+            &self.peer_core.private_key_pem,
+            self.base.anchor.clone(),
+            self.base.policy,
+            ExpectedCoreHop::new(PEER_CORE_ID, PEER_CORE_GENERATION).expect("expected own Core"),
+            self.core_evidence(PEER_CORE_ID, PEER_CORE_GENERATION, &self.peer_core.spki_der),
+            ExpectedCoreHop::new(CORE_ID, CORE_GENERATION).expect("expected local Core"),
+            self.core_evidence(CORE_ID, CORE_GENERATION, &self.base.core.spki_der),
+        )
+        .expect("named Core peer client")
+    }
+}
+
+#[test]
+fn mixed_entrance_admits_core_and_edge_peers_over_the_wss_upgrade() {
+    let m = MixedMaterial::new();
+    let acceptor = m.mixed_acceptor();
+
+    // Core peer over WSS: verified by the Core branch, no Edge proof, and
+    // the local Core evidence is still verified on this connection.
+    let (client_result, server_result) = wss_pair(&m.core_peer_client(), &acceptor);
+    let client_inner =
+        client_result.expect("Core peer must accept the local Core over WSS");
+    let server_inner =
+        server_result.expect("shared entrance must accept the Core peer over WSS");
+    assert_eq!(
+        client_inner.local_role(),
+        NodeRole::Core,
+        "the Core peer presents as a Core on its own side"
+    );
+    assert_eq!(
+        client_inner.peer().core_id(),
+        Some(CORE_ID),
+        "the Core peer targeted the local Core"
+    );
+    assert_strict(server_inner.negotiated(), "entrance");
+    assert_eq!(
+        server_inner.transport_class(),
+        V4Transport::Wss,
+        "entrance: transport class"
+    );
+    assert_eq!(
+        server_inner.peer().role(),
+        NodeRole::Core,
+        "the Core branch selected this peer"
+    );
+    assert_eq!(server_inner.peer().core_id(), Some(PEER_CORE_ID));
+    assert_eq!(
+        server_inner.peer().identity_generation(),
+        PEER_CORE_GENERATION
+    );
+    assert!(
+        server_inner.verified_core_hop().is_some(),
+        "the Core peer must carry the Core proof"
+    );
+    assert!(
+        server_inner.verified_edge_hop().is_none(),
+        "a Core peer must not carry an Edge proof"
+    );
+    assert_eq!(
+        server_inner
+            .local_core_hop()
+            .expect("local Core evidence is verified on a Mixed connection")
+            .core_id(),
+        CORE_ID
+    );
+    assert_eq!(
+        server_inner.peer().hop_spki_sha256(),
+        openssl::sha::sha256(&m.peer_core.spki_der),
+        "the peer is bound to the SPKI actually seen on the wire"
+    );
+    assert_eq!(
+        client_inner.channel_binding().expose_for_comparison(),
+        server_inner.channel_binding().expose_for_comparison(),
+        "both ends must derive the same exporter over WSS"
+    );
+
+    // Edge peer over the same acceptor: verified by the Edge branch, no
+    // Core proof. `pair` re-binds a fresh loopback listener each call; the
+    // entrance itself is unchanged and no additional port is involved.
+    let (client_result, server_result) = pair(&m.base.edge_client(), &acceptor);
+    let server_inner = server_result.expect("shared entrance must accept the Edge peer");
+    assert!(client_result.is_ok(), "the Edge peer sees a valid Core");
+    assert_eq!(
+        server_inner.peer().role(),
+        NodeRole::Edge,
+        "the Edge branch selected this peer"
+    );
+    assert_eq!(server_inner.peer().node_id(), EDGE_DEVICE_ID);
+    assert_eq!(
+        server_inner.peer().identity_generation(),
+        EDGE_GENERATION
+    );
+    assert!(
+        server_inner.verified_edge_hop().is_some(),
+        "the Edge peer must carry the Edge proof"
+    );
+    assert!(
+        server_inner.verified_core_hop().is_none(),
+        "an Edge peer must not carry a Core proof"
+    );
+}
+
+#[test]
+fn mixed_entrance_refuses_a_core_candidate_signed_in_the_edge_domain() {
+    let m = MixedMaterial::new();
+    // A structurally valid Core statement naming the peer Core's SPKI, but
+    // signed over the named-Edge protocol domain. The shape check passes,
+    // the candidate is selected by its true SPKI hash, and then the full
+    // root-signature verification refuses it; there is no fallback to the
+    // Edge branch and no authorization. This mirrors
+    // `edge_statement_signed_in_the_core_domain_is_rejected` for the Core
+    // branch, which the parent does not cover.
+    let statement = CoreHopStatement {
+        net_id: NET_ID,
+        core_id: PEER_CORE_ID,
+        identity_generation: PEER_CORE_GENERATION,
+        authority: CoreHopAuthority::NetworkRoot,
+        authority_ref: [0; 16],
+        hop_spki_sha256: openssl::sha::sha256(&m.peer_core.spki_der),
+        network_policy_digest: m.base.policy.policy_digest(),
+        not_before: WINDOW_START_US,
+        expires: WINDOW_END_US,
+    };
+    let raw = statement.encode_tbs().expect("Core hop TBS");
+    let (ed_sig, pq_sig) = m
+        .base
+        .keys
+        .sign_domain(EDGE_SIGNING_DOMAIN, &raw);
+    let wrong_domain =
+        CoreHopEvidence::new(&raw, &ed_sig, &pq_sig).expect("bounded Core-shaped evidence");
+    let acceptor = m
+        .base
+        .core_acceptor()
+        .with_core_peers(
+            m.core_evidence(CORE_ID, CORE_GENERATION, &m.base.core.spki_der),
+            vec![(
+                ExpectedCoreHop::new(PEER_CORE_ID, PEER_CORE_GENERATION).expect("expected Core"),
+                wrong_domain,
+            )],
+        )
+        .expect("Edge-built acceptor upgraded to the shared entrance");
+    let (_, server_result) = pair(&m.core_peer_client(), &acceptor);
+    assert_eq!(
+        server_result.err(),
+        Some(NamedInnerError::CoreBinding),
+        "an Edge-domain signature must not authorize a Core peer through the shared entrance"
+    );
+}

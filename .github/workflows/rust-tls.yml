@@ -12,7 +12,7 @@ on:
         type: boolean
         default: false
   push:
-    branches: [main, 'work/v111-handoff', 'fix/v111-integration', 'fix/v111-release-blockers', 'test/v111-*', 'feat/pq-wg-transport', 'fix/ws-keepalive-admission']
+    branches: [main, 'work/v111-handoff', 'fix/v111-integration', 'fix/v111-release-blockers', 'test/v111-*', 'feat/pq-wg-transport', 'fix/ws-keepalive-admission', 'work/boreas-next']
     paths:
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -127,6 +127,18 @@ jobs:
                  && "$ref_name" == "work/boreas-next" ]] && echo true && return
               echo false; return
             fi
+            if [[ "$event" == "push" ]]; then
+              # Direct push to this repository's Next branch tip (the branch
+              # is now in the push branches list above). Same trust boundary
+              # as workflow_dispatch: repository-owned ref only, so a fork's
+              # work/boreas-next cannot inherit the full-acceptance jobs.
+              # Without this, next_pr stayed false on push and the mesh /
+              # performance / mandatory-gate jobs below silently skipped
+              # every work/boreas-next push.
+              [[ "$repo" == "Lanlan13-14/Boreas" && "$ref" == "refs/heads/work/boreas-next" \
+                 && "$ref_name" == "work/boreas-next" ]] && echo true && return
+              echo false; return
+            fi
             echo false
           }
           # Prove the classifier before trusting it. A regression here fails the
@@ -143,12 +155,16 @@ jobs:
           [[ "$(scope workflow_dispatch "$R" x x x x "refs/heads/feature/x" feature/x false x x)" == false ]]
           [[ "$(scope workflow_dispatch "$R" x x x x "refs/tags/$N" "$N" false x x)" == false ]]
           [[ "$(scope workflow_dispatch someone/fork x x x x "refs/heads/$N" "$N" false x x)" == false ]]
-          [[ "$(scope push "$R" x x x x "refs/heads/$N" "$N" false x x)" == false ]]
+          [[ "$(scope push "$R" x x x x "refs/heads/$N" "$N" false x x)" == true ]]
+          [[ "$(scope push "$R" x x x x "refs/heads/main" main false x x)" == false ]]
+          [[ "$(scope push "$R" x x x x "refs/heads/feature/x" feature/x false x x)" == false ]]
+          [[ "$(scope push "$R" x x x x "refs/tags/$N" "$N" false x x)" == false ]]
+          [[ "$(scope push someone/fork x x x x "refs/heads/$N" "$N" false x x)" == false ]]
           next_pr="$(scope "$EVENT_NAME" "$REPOSITORY" "$BASE_REF" "$HEAD_REF" "$HEAD_REPO" "$PR_DRAFT" "$REF" "$REF_NAME" "$REF_PROTECTED" "$ACTOR" "$EVENT_SENDER")"
           if [[ "$EVENT_NAME" == "pull_request" ]]; then
             detail="base=${BASE_REF} head=${HEAD_REF} head_repo=${HEAD_REPO} draft=${PR_DRAFT}"
           elif [[ "$next_pr" == true ]]; then
-            detail="workflow_dispatch ref=${REF} actor=${ACTOR} sender=${EVENT_SENDER} protected=${REF_PROTECTED}"
+            detail="${EVENT_NAME} ref=${REF} actor=${ACTOR} sender=${EVENT_SENDER} protected=${REF_PROTECTED}"
           fi
           printf 'next_pr=%s\n' "$next_pr" >> "$GITHUB_OUTPUT"
           printf 'detail=%s\n' "$detail" >> "$GITHUB_OUTPUT"

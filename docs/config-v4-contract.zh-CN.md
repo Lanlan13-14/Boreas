@@ -14,22 +14,21 @@
 > “仅 Direct / 仅 WSS / 双入口”三种严格形态。版本永不被猜测，字段永不被覆盖，
 > 秘密永不进入诊断输出，结构校验永不被表述为业务就绪。
 
-### 0.1 与既有实现的关系（不制造兼容层）
+# 0.1 与既有实现的关系（不制造兼容层）
 
-下表描述开发分支中的基线入口及其移除时机，不是新版部署承诺。正式 v4 仅使用自身配置、
-协议与运行状态。不会通过旧命令、旧配置自动转换、旧端口或协议降级连接旧节点。
+下表描述开发分支中的入口处理与退役状态，不构成运行支持承诺。正式 v4 仅使用自身配置、协议与运行状态；不会通过旧命令、旧配置自动转换、旧端口或协议降级连接旧节点。
 
-| 既有入口 | 处理 |
+| 既有入口 | 处理状态 |
 |---|---|
-| `boreas node run --config <path>`（`node_v3::run`） | 保持现状，只接受 v3；Phase D 删除，不留回退 |
-| `boreas config-check <path>`（`main::run_config_check`） | 保持现状，只接受 `version = 1/2/3` |
-| `boreas config-migrate`（`migration::run_cli`） | 保持现状 |
-| `boreas node serve` / `node connect` | 保持现状，Phase C 与旧六端口路径一并删除 |
-| `boreas <path>` | **本契约新增**，只接受 `version = 4` |
+| `boreas node run --config <path>`（`node_v3::run`） | 仍在源码中；全量 v4 单入口和 Core/Edge 真实通信验收前不得删除 |
+| `boreas config-check <path>` / `config-migrate <path>` | 旧解析路径仍在 `main.rs`/`config.rs`，需独立迁移与验收，尚未退役 |
+| `boreas config legacy-review` / `legacy-candidate` | 已从 v4 CLI 退役；返回 `E_LEGACY_PARSER_UNAVAILABLE`，不读取旧源 |
+| `boreas config legacy-verify` | 仅校验管理员另行签发的 v4 候选，不解析或导入旧配置 |
+| `boreas node serve` / `node connect` | 仍在源码中；全量 v4 单入口和 Core/Edge 真实通信验收前不得删除 |
+| `boreas daemon serve|connect` | 仍在源码中；v4 替代路径完整验收前不得删除唯一可用通信载体 |
+| `boreas <path>` | v4 单入口；实际生产功能仍受 runtime prerequisite 门禁限制 |
 
-硬规则：**不存在 v4 ↔ v3 适配器。** 禁止 `impl From<v4::Config> for config::v3::NodeConfig`、
-禁止“v4 解析失败回退 v3”、禁止按文件名推断版本、禁止在 v3 加载器里追加 `Some(4)`。
-v4 只产出自己的 `RuntimePlan`，运行时接线是 Phase D 的单一路径替换，不是并存路径。
+硬规则：**不存在 v4 ↔ v3 适配器。** 禁止 `impl From<v4::Config> for config::v3::NodeConfig`、禁止“v4 解析失败回退 v3”、禁止按文件名推断版本、禁止在 v3 加载器里追加 `Some(4)`。v4 只产出自己的 `RuntimePlan`；旧 CLI 退役是运行时路径替换，不是并行入口清理的表面工程。
 
 ---
 
@@ -239,6 +238,45 @@ allow-default = false
 enabled = true
 ```
 
+Core 的公开撤销控制证据也内联在同一份 `[core.control]` 表中：只存已签名的 manifest、
+授权/grant、status、每个成员（含本机）的 peer identity/endpoints 与其 root 签名 Core-hop
+密钥绑定声明、fence 提交指针，不存签名私钥、不引入第二个 `control.toml`。schema 只做闭合
+字段、大小上限与表形状检查；解析器（`material::control_evidence`）只做结构解析（固定长度、
+签名形状、键空间闭合、`peers` 与 `peer-hops` 一一对应），不验签、不产出任何已验证密钥；
+签名、成员/授权绑定、hop 与 TLS 对端 SPKI 的绑定、status 新鲜度和持久 fence 仍由运行时
+verifier 在 root 验证与真实 TLS 之后完成，解析成功不等于撤销已对账或 Core 已 ready。
+
+当前离线撤销信任契约（2026-12-15，实现基线以 `v4_current_authority.rs`、
+`v4_revocation_event.rs`、`v4_revoke_grant.rs`、`v4_revocation_runtime.rs`
+与 `config/v4/revocation_runtime.rs` 实际实现为准）：
+`[core.control]` 10 个顶层字段与 §6.2 数组配对说明**保持不变**（`grants` /
+`revokers` / `key-bindings` 按同一数组下标配对，`peers` / `peer-hops` 另按
+同一数组下标配对，两组之间无位置对应），但运行时对离线撤销的签名检查
+严格大于解析器：`verify_manifest` + `prepare_material` 依次校验
+manifest 的 NetworkRoot 双签、net/root/policy/有效期，membership 与 manifest
+条目一一对应，operational grant 与 manifest 条目 `grant_digest` 的
+`authority_digest` 精确相等，`verify_offline_current_revoker_grant` 以
+`RootSignedCoreHop`（root 双签 Core-hop 声明，属签名**声明**而非观测到的
+TLS 对端密钥）校验离线 revoker grant，`verify_offline_key_binding` 再
+独立校验 KeyBinding 的 root 双签、SPKI 哈希与 grant/hop/policy 窗口交集。
+`OfflineManifestEntry` 需同时携带 operational grant + 离线 grant +
+binding：`OfflineGrantIndex::bind` 要求每条目必须有已验证的
+`VerifiedIssuerAuthorization`（operational grant，`grant_digest` 精确
+匹配）、`VerifiedOfflineRevokerGrant`（离线 grant，net/root/policy、
+generation、epoch 与条目一致）与 `VerifiedOfflineRevokerBinding`
+（binding，`key_id` 与 `authority_digest` 与条目精确匹配），并独立
+维护 `(epoch, grant_digest)` 的 `offline_floor` 跨移除单调、拒绝
+同 epoch 不同 digest 的等价签名。`OfflineGrantIndex` 与
+`OfflineRevokerMetadata` **仅为离线元数据**：不能替代
+`VerifiedRevokerKeys`/TLS 会话、HELLO 身份、event/ACK 授权，不能满足
+`AuthorityView::open` 的 session 完备性检查，也不能转换为
+`Namespace` 或驱动 `Runtime::apply`/`import`；会话层撤销仍须由
+`AuthorityView`（session `VerifiedRevokerKeys` 全覆盖）与
+`v4_revocation_runtime::Runtime`（经 `verify_current` 校验 event
+信封）独立授权。Core 生产接线（真实 TLS + HELLO + 双边对账 +
+`RuntimePlan` → 运行时）**当前尚未验收**：离线索引可提前建模
+manifest 完备性，但不得表述为业务就绪或已上线撤销能力。
+
 仅 Direct 时删除整个 wss `[[listen]]` 块；仅 WSS 时删除 direct 块。三种形态共用同一
 schema、同一合并器、同一校验结果。
 
@@ -291,7 +329,7 @@ Core 禁止 `endpoint`、`address`、`[credential]`（`E_ROLE_SECTION_FORBIDDEN`
 | 字段 | 类别 | 处理 |
 |---|---|---|
 | `[credential].private`、`[node].private` | 私有凭据（可能是私钥） | 不透明；不解析；不打开任何文件；脱敏时置空 |
-| `root-grant`、`revocation-grant`、`enrollment-grant` | **签名授权对象**（不是私钥） | 不透明；同样是受保护值，脱敏时置空；`check` 不验证签名与作用域 |
+| `root-grant`、`revocation-grant`、`enrollment-grant`、`[core.control]` 内所有 signed evidence 与 signature | **签名授权对象/公共证据**（不是私钥） | 配置层不验签；所有字符串值按受保护值处理；`show --redacted` 置空，digest 纳入真实字节 |
 | `[[listen]].private-key` | TLS 私钥 | 不透明，可多行 PEM；脱敏时置空 |
 | `root-pin`、`policy`、`certificate-chain`、`network`、`endpoint`、`address`、`instance` | 公共 | 原样保留，可在 `show` 中显示 |
 
@@ -413,7 +451,10 @@ wildcard/multicast/broadcast/port 0”。
   Core `version, instance, direct-ping-interval-seconds, wss-ping-interval-seconds, [node], [trust], [[listen]](direct→wss), [addressing],
   [routing], [enrollment], [limits]`。
 - 段内键序 = schema 声明序；缺省值**展开写出**（写全与省略等价）。
-- Core 写出两种传输的有效值，Edge 只写当前传输的有效值。省略与显式 `120` 的规范文档和摘要一致。
+- Core 的 `[core.control]` 位于 `[hop]` 之后、`[[listen]]` 之前；10 个顶层字段按 schema 声明顺序 `manifest, manifest-ed25519, manifest-mldsa65, grants, revokers, key-bindings, status, peer-hops, peers, fence`，嵌套表键按字典序，`grants`、`revokers`、`key-bindings`、`peer-hops`、`peers` 数组保持声明顺序且均为必需；数组表每项必须用 `[[core.control.<field>]]`，其字段名按 schema 允许项闭合，不得改写为内联表。
+- `[core.control]` 的签名对象/字符串值、数组项及 fence token/sequence 等状态指针全部纳入唯一规范文档与 `config_hash`。`show --redacted` 保留表和数组结构、键名与非字符串标量，递归清空全部字符串叶；错误信息不回显其内容。
+- `peer-hops` 与 `peers` 按配置声明顺序位置一一对应（含本机成员），长度必须相等且不得为空；每项键空间闭合为 `statement`（base64，恰为 125 字节 canonical Core-hop TBS）、`ed25519`（hex，64 字节）、`mldsa65`（hex，3309 字节）。`grants`、`revokers`、`key-bindings` 按同一数组下标配对（第 i 项彼此对应），三者长度必须相等且不得为空；`peers`、`peer-hops` 另按同一数组下标配对，长度必须相等且不得为空。两组之间不存在位置对应：解析器不要求 grants 组与 peers 组长度相等（membership 一致性由运行时另行校验）。`grants`/`revokers`/`key-bindings`/`peers`/`peer-hops` 各上限 16（membership 最多 16 个 Core）。非本机成员的 revoker、key-binding（含其 ed25519-spki/mldsa65-spki）与 SPKI 在本机仅经过结构解析（固定长度、签名形状、键空间闭合、TBS 形状与 CoreID 唯一性），不参与本机授权判定，不与 root、membership 或 TLS SPKI 比对。解析器拒绝：组内长度不等、空数组、未知键、错误的固定长度或签名形状、TBS 形状非法（版本/类型/usage/authority/取值域），以及按**已解码声明**识别出的重复 CoreID（同一 CoreID 任何两个代际、或同一代际出现两次）；签名形状或原始字节不被当作身份。解析器**不**验证 root 双签、不与 membership Core/代际、已验证 endpoint 或 TLS SPKI 比对，也**不**产出 `VerifiedCoreHopKey`——这些绑定由运行时在 membership 经 root 验证且 TLS 对端真实建立之后完成。
+- `canonical` 对 TOML `Value::Float` 采用可往返的最短十进制拼写，整数值加 `.0` 保持 float 类型；Datetime 用锁定 `toml` 版本的 RFC 3339 `Display` 拼写。禁止依赖 map 插入顺序。缺省值
 - 空数组 `[]`；数组按声明顺序，不排序（去重是校验，不是规范化）。
 - 字符串一律基本字符串 `"…"`，转义仅 `\"`、`\\`、`\n`、`\t`、`\u00XX`（其余控制字符）；
   多行 PEM 以 `\n` 转义输出，内容逐字节保真；不用内联表。

@@ -18,20 +18,18 @@
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-use boreas_tunnel::v4_endpoint::{
-    MAX_V4_ENDPOINT_BYTES, V4Endpoint, V4EndpointError, V4Transport,
-};
+use boreas_tunnel::v4_endpoint::{V4Endpoint, V4EndpointError, V4Transport, MAX_V4_ENDPOINT_BYTES};
 use boreas_tunnel::ws::WsKeepaliveInterval;
 use toml::{Table, Value};
 
 use super::model::{
-    Addressing, BUFFER_BYTES_MAX, BUFFER_BYTES_MIN, BindAddr, Body, Cidr, Config, Core,
-    DEFAULT_BUFFER_BYTES, DEFAULT_INSTANCE, DEFAULT_SESSIONS, DEFAULT_STREAMS_PER_SESSION,
-    DEVICE_ID_MAX, DeviceId, Edge, Endpoint, EndpointKind, Enrollment, EnrollmentMode, GRANT_MAX,
-    Grant, INSTANCE_MAX, Limits, Listener, NetworkId, POLICY_MAX, POOL_MAX, PRIVATE_CREDENTIAL_MAX,
-    PublicBlob, ROOT_PIN_MAX, ROUTE_PREFIX_MAX, Role, Routing, SESSIONS_MAX, STATIC_MAX,
-    STREAMS_PER_SESSION_MAX, Secret, StaticAssignment, TLS_CERTIFICATE_CHAIN_MAX,
-    TLS_PRIVATE_KEY_MAX, TlsMaterial, Transport, Trust,
+    Addressing, BindAddr, Body, Cidr, Config, ControlEvidence, Core, DeviceId, Edge, Endpoint,
+    EndpointKind, Enrollment, EnrollmentMode, Grant, Limits, Listener, NetworkId, PublicBlob, Role,
+    Routing, Secret, StaticAssignment, TlsMaterial, Transport, Trust, BUFFER_BYTES_MAX,
+    BUFFER_BYTES_MIN, CORE_CONTROL_MAX, DEFAULT_BUFFER_BYTES, DEFAULT_INSTANCE, DEFAULT_SESSIONS,
+    DEFAULT_STREAMS_PER_SESSION, DEVICE_ID_MAX, GRANT_MAX, INSTANCE_MAX, POLICY_MAX, POOL_MAX,
+    PRIVATE_CREDENTIAL_MAX, ROOT_PIN_MAX, ROUTE_PREFIX_MAX, SESSIONS_MAX, STATIC_MAX,
+    STREAMS_PER_SESSION_MAX, TLS_CERTIFICATE_CHAIN_MAX, TLS_PRIVATE_KEY_MAX,
 };
 
 /// Stable, machine-readable refusal classes. `as_str` values are the codes used by
@@ -347,6 +345,29 @@ const CORE_KEYS: &[&str] = &[
     "enrollment",
     "limits",
     "hop",
+    "core",
+];
+
+/// `[core]` holds only the self-contained public control evidence subtable.
+/// The name is deliberately reserved so a future section cannot squat on the
+/// merged document root and shadow `[core.control]`.
+const CORE_SECTION_KEYS: &[&str] = &["control"];
+
+/// Top-level keys of `[core.control]`: exactly the evidence objects the
+/// revocation runtime consumes. Anything else is an unknown evidence field.
+pub(super) const CORE_CONTROL_PARENT: &str = "core.control";
+
+pub(super) const CORE_CONTROL_KEYS: &[&str] = &[
+    "manifest",
+    "manifest-ed25519",
+    "manifest-mldsa65",
+    "grants",
+    "revokers",
+    "key-bindings",
+    "status",
+    "peer-hops",
+    "peers",
+    "fence",
 ];
 const CREDENTIAL_KEYS: &[&str] = &["private", "certificate"];
 const TRUST_KEYS: &[&str] = &["network", "root-pin", "policy"];
@@ -567,6 +588,9 @@ fn parse_edge_document(table: &Table) -> Result<Config, ConfigError> {
         wss_ping_interval,
         direct_ping_interval,
         hop,
+        // An Edge document never carries control evidence: the whole `[core]`
+        // section is outside `EDGE_KEYS`, so this is always `None` here.
+        control: None,
     })
 }
 
@@ -641,6 +665,10 @@ fn parse_core_document(table: &Table) -> Result<Config, ConfigError> {
     let routing = routing(table)?;
     let enrollment = enrollment(table)?;
     let limits = limits(table)?;
+    // A Core document is self-contained: public control evidence is read from
+    // this same document, never from a second file. An Edge has no control
+    // section and `[core]` is refused there by `EDGE_KEYS`.
+    let control = core_control(table)?;
     if enrollment.enabled && enrollment_grant.is_none() {
         return Err(fail(
             ErrorCode::MissingField,
@@ -674,7 +702,46 @@ fn parse_core_document(table: &Table) -> Result<Config, ConfigError> {
         wss_ping_interval: Some(wss_ping_interval),
         direct_ping_interval: Some(direct_ping_interval),
         hop,
+        control,
     })
+}
+
+/// Optional public `[core.control]` evidence subtable of a Core document.
+///
+/// The document must stay self-contained: the merged table is the only source
+/// of control evidence, so this function refuses a key it does not know instead
+/// of letting an unknown evidence object reach the runtime. Only the outer
+/// shape, the key space and the encoded-size bound are enforced here; the exact
+/// deterministic decoder (base64/hex decoding, per-object caps, duplicates) is
+/// `material::control_evidence`, which runs on the stored table verbatim.
+///
+/// No private key is accepted in this section. Signing keys stay in `[node]`;
+/// every accepted leaf is a public signed object or a public signature, and the
+/// decoder refuses anything else.
+fn core_control(table: &Table) -> Result<Option<ControlEvidence>, ConfigError> {
+    let Some(value) = table.get("core") else {
+        return Ok(None);
+    };
+    let section = table_at(value, top("core"))?;
+    reject_unknown(section, CORE_SECTION_KEYS, "core")?;
+    let control = match section.get("control") {
+        Some(control) => table_at(control, child("core", "control"))?,
+        None => return Ok(None),
+    };
+    reject_unknown(control, CORE_CONTROL_KEYS, CORE_CONTROL_PARENT)?;
+    // Re-encode with the canonical TOML writer: the bound is on the evidence
+    // block itself, independent of comments, key order or shard layout, so the
+    // single-file and directory forms stay byte-identical in meaning.
+    let encoded_len = toml::to_string(&toml::Value::Table(control.clone()))
+        .map_err(|_| fail(ErrorCode::TypeMismatch, child("core", "control")))?
+        .len();
+    if encoded_len > CORE_CONTROL_MAX {
+        return Err(fail(ErrorCode::Range, child("core", "control")));
+    }
+    Ok(Some(ControlEvidence::from_table(
+        control.clone(),
+        encoded_len,
+    )))
 }
 
 fn instance(table: &Table) -> Result<String, ConfigError> {

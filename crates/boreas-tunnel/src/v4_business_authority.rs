@@ -14,9 +14,30 @@
 //! PacketAuthority's guarded operation keeps the LiveState gate through the
 //! immediate I/O, but the session/transport owner must also fence ciphertext
 //! already queued downstream. Do not deploy until that wiring is reviewed.
+//!
+//! `CurrentState::attachment` closes the one binding that used to be implicit:
+//! the owner that adopted a sealed ATTACH session supplies its
+//! [`AttachmentEvidenceSeal`], and [`PacketAuthority::current`] (as
+//! implemented by [`StaticPacketAuthority`]), [`PacketAuthority::authorize`]
+//! and [`PacketAuthority::with_authorized`] then refuse any state whose seal
+//! does not name exactly the local endpoint's signed attachment and permit
+//! (session id, subject hash, device id, identity generation, attach and
+//! access epochs, assignment id and epoch, permit id/sequence and the permit
+//! IPv4), while the seal's `AddressProof` must be `AddressMode::Static` and
+//! carry that same IPv4. The expected packet source for each direction is
+//! always the exact permit IPv4 of that endpoint, and the packet's own source
+//! address is compared against it under the same gate as revocation, ACL and
+//! ownership. `attachment: None` means the owner holds no sealed ATTACH
+//! session and is never a relaxation of any other check; a sealed runtime must
+//! pass its seal. There is still no production `LiveState` owner: no CLI
+//! wiring constructs one, so this module remains a validator, not a finished
+//! BUSINESS dataplane. Nothing here is a `RouteGrant` and no view is filled in
+//! as a placeholder.
 
 use crate::{
     PeerIdentity,
+    v4_admission::AddressMode,
+    v4_attach_session::AttachmentEvidenceSeal,
     v4_authority_gate::AuthorityLease,
     v4_business_packet::{Direction, PacketAuthority},
 };
@@ -100,6 +121,17 @@ pub struct CurrentState<'a> {
     pub revocations: &'a FenceIndex,
     pub revocation_log: &'a RevocationLog,
     pub acl: &'a PacketAcl,
+    /// The ATTACH owner's sealed evidence for this exact session, when the
+    /// runtime was adopted from a completed Edge ATTACH. When present, the
+    /// local endpoint must be exactly the sealed attachment and permit
+    /// (session id, subject hash, device id, identity generation, attach and
+    /// access epochs, assignment id and epoch, permit id and sequence, and
+    /// the permit IPv4) and the seal's address proof must be Static with that
+    /// same IPv4; see [`local_matches_seal`] and [`expected_addresses`].
+    /// `None` is only legitimate for a runtime that owns no sealed ATTACH
+    /// session; a sealed runtime must not drop it to bypass the cross-check,
+    /// and `None` never relaxes the source-address or ACL checks.
+    pub attachment: Option<&'a AttachmentEvidenceSeal>,
 }
 
 /// Implemented only by the actual lifecycle owner. While invoking `check`, it
@@ -180,11 +212,8 @@ impl<S: LiveState> StaticPacketAuthority<S> {
                 && match packet {
                     None => true,
                     Some((direction, bytes)) => {
-                        let local_ip = Ipv4Addr::from(s.local.permit.address());
-                        let peer_ip = Ipv4Addr::from(s.peer.permit.address());
-                        let (src, dst) = match direction {
-                            Direction::ToPeer => (local_ip, peer_ip),
-                            Direction::FromPeer => (peer_ip, local_ip),
+                        let Some((src, dst)) = expected_addresses(s, direction) else {
+                            return false;
                         };
                         s.acl.allows(bytes, src, dst)
                     }
@@ -224,11 +253,8 @@ impl<S: LiveState> PacketAuthority for StaticPacketAuthority<S> {
             if calls != 1 || !check_state(s, local, peer) {
                 return false;
             }
-            let local_ip = Ipv4Addr::from(s.local.permit.address());
-            let peer_ip = Ipv4Addr::from(s.peer.permit.address());
-            let (src, dst) = match direction {
-                Direction::ToPeer => (local_ip, peer_ip),
-                Direction::FromPeer => (peer_ip, local_ip),
+            let Some((src, dst)) = expected_addresses(s, direction) else {
+                return false;
             };
             if !s.acl.allows(packet, src, dst) {
                 return false;
@@ -245,6 +271,28 @@ impl<S: LiveState> PacketAuthority for StaticPacketAuthority<S> {
             None
         }
     }
+}
+
+/// The exact IPv4 each direction may use, taken from the signed permits of the
+/// current view, never from a route, a packet header or a cached value.
+/// `ToPeer` expects (local permit, peer permit); `FromPeer` expects (peer
+/// permit, local permit). When the owner supplied a seal, the local address is
+/// additionally pinned to the seal's `AddressProof`, which must be Static and
+/// carry the local permit's IPv4; otherwise no address pair exists and the
+/// packet is refused.
+fn expected_addresses(s: &CurrentState<'_>, direction: Direction) -> Option<(Ipv4Addr, Ipv4Addr)> {
+    let local_ip = Ipv4Addr::from(s.local.permit.address());
+    let peer_ip = Ipv4Addr::from(s.peer.permit.address());
+    if let Some(seal) = s.attachment {
+        let proof = seal.address();
+        if proof.mode != AddressMode::Static || proof.address != local_ip.octets() {
+            return None;
+        }
+    }
+    Some(match direction {
+        Direction::ToPeer => (local_ip, peer_ip),
+        Direction::FromPeer => (peer_ip, local_ip),
+    })
 }
 
 fn check_state(s: &CurrentState<'_>, local: PeerIdentity, peer: PeerIdentity) -> bool {
@@ -280,7 +328,38 @@ fn check_state(s: &CurrentState<'_>, local: PeerIdentity, peer: PeerIdentity) ->
         s,
         lp.root_key_fingerprint(),
         lp.policy_digest(),
-    )
+    ) && local_matches_seal(s)
+}
+
+/// Cross-check the local endpoint against the ATTACH owner's sealed evidence
+/// for this exact session. The seal is the only object that binds the verified
+/// attachment to the live transport; a state whose local attachment or permit
+/// is not the sealed one (session id, subject hash, device id, identity
+/// generation, attach/access epochs, assignment id and epoch, permit id and
+/// sequence, permit IPv4, and a Static seal address proof carrying that IPv4)
+/// is refused even when every signed object is individually still valid.
+/// `None` skips only this cross-check; every other check still applies.
+fn local_matches_seal(s: &CurrentState<'_>) -> bool {
+    let Some(seal) = s.attachment else {
+        return true;
+    };
+    let grant = seal.grant();
+    let permit = seal.permit();
+    let local = &s.local;
+    local.attachment.session_id() == grant.session_id()
+        && local.attachment.attach_epoch() == grant.attach_epoch()
+        && local.attachment.access_epoch() == grant.access_epoch()
+        && local.attachment.device_id() == grant.device_id()
+        && local.attachment.identity_generation() == grant.identity_generation()
+        && local.attachment.subject_hash() == grant.subject_hash()
+        && local.permit.assignment_id() == permit.assignment_id()
+        && local.permit.assignment_epoch() == permit.assignment_epoch()
+        && local.permit.permit_id() == permit.permit_id()
+        && local.permit.permit_seq() == permit.permit_seq()
+        && local.permit.session_id() == permit.session_id()
+        && local.permit.address() == permit.address()
+        && seal.address().mode == AddressMode::Static
+        && seal.address().address == permit.address()
 }
 
 fn endpoint_current(

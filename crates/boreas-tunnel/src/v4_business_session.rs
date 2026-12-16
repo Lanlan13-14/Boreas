@@ -100,6 +100,13 @@ impl BusinessSession {
         self.attachment.as_ref()
     }
 
+    /// Whether this session carries an ATTACH seal. A sealed session can only
+    /// be authorized against trusted UTC through the `*_authorized` entries.
+    #[must_use]
+    pub fn is_sealed(&self) -> bool {
+        self.attachment.is_some()
+    }
+
     fn check_time(&mut self, now: MonoTime) -> Result<(), SessionError> {
         if self.failed {
             return Err(BridgeError::Closed);
@@ -133,6 +140,11 @@ impl BusinessSession {
     /// must limit worker threads independently and start the handshake promptly.
     /// The returned raw pipe is ciphertext transport only; never grant it to
     /// untrusted callers or bypass BusinessCrypto and PacketAuthority.
+    ///
+    /// Monotonic only: this cannot prove a sealed UTC window current. It is
+    /// kept for owners of unsealed sessions; [`BusinessRuntime`](crate::v4_business_runtime::BusinessRuntime)
+    /// never calls it for a sealed session, whose owner must use
+    /// [`Self::adopt_authorized`] so the worker start is bound to trusted UTC.
     pub fn adopt(&mut self, id: StreamId, deadline: Instant) -> Result<BusinessPipe, SessionError> {
         if self.failed {
             return Err(BridgeError::Closed);
@@ -151,8 +163,15 @@ impl BusinessSession {
     /// A session adopted from an ATTACH seal has UTC windows this method cannot
     /// see. It fails closed instead of treating the monotonic clock as UTC;
     /// the runtime must call [`Self::poll_authorized`].
+    ///
+    /// The refusal is permanent, as every authorization refusal is: the owner
+    /// chose an entry that cannot authorize a sealed session, and a later
+    /// "trusted" instant must not revive it. Callers that may hold either kind
+    /// of session must branch on [`Self::is_sealed`] first. That choice is a
+    /// pure authorization decision, so it never touches the monotonic floor
+    /// and never reads the transport; an unsealed session is unaffected.
     pub fn poll(&mut self, now: MonoTime) -> Result<Option<SessionEvent>, SessionError> {
-        if self.attachment.is_some() {
+        if self.is_sealed() {
             self.failed = true;
             self.workers.clear();
             return Err(BridgeError::Authorization);
@@ -173,12 +192,8 @@ impl BusinessSession {
         now: MonoTime,
         now_us: u64,
     ) -> Result<Option<SessionEvent>, SessionError> {
-        self.check_time(now)?;
-        if self
-            .attachment
-            .as_ref()
-            .is_some_and(|seal| !seal.poll_authorized(now_us))
-        {
+        let utc = self.check_authorized(now, now_us)?;
+        if !utc {
             self.failed = true;
             self.workers.clear();
             return Err(BridgeError::Authorization);
@@ -214,6 +229,42 @@ impl BusinessSession {
             self.workers.clear();
         }
         result
+    }
+
+    /// Monotonic admission plus sealed UTC containment, as one decision.
+    ///
+    /// Returns `Ok(true)` when the session may proceed at `(now, now_us)`:
+    /// `check_time` already failed the session closed on a dead monotonic
+    /// admission, and `Ok(false)` means only that a sealed window does not
+    /// contain `now_us`. The caller decides whether that is terminal, and is
+    /// the one that sets `failed`. An unsealed session ignores `now_us`.
+    fn check_authorized(&mut self, now: MonoTime, now_us: u64) -> Result<bool, SessionError> {
+        self.check_time(now)?;
+        Ok(self
+            .attachment
+            .as_ref()
+            .is_none_or(|seal| seal.poll_authorized(now_us)))
+    }
+
+    /// [`Self::adopt`] for a sealed session: the BUSINESS worker may start
+    /// only while the sealed grant, permit, assignment, initial access,
+    /// operational Core and network policy all contain trusted UTC `now_us`.
+    /// `now_us` is never derived from `now`. An expired or not-yet-valid seal
+    /// fails the whole session closed before any worker thread exists; an
+    /// unsealed session ignores `now_us`.
+    pub fn adopt_authorized(
+        &mut self,
+        id: StreamId,
+        deadline: Instant,
+        now: MonoTime,
+        now_us: u64,
+    ) -> Result<BusinessPipe, SessionError> {
+        if !self.check_authorized(now, now_us)? {
+            self.failed = true;
+            self.workers.clear();
+            return Err(BridgeError::Authorization);
+        }
+        self.adopt(id, deadline)
     }
     fn poll_inner(&mut self, now: MonoTime) -> Result<Option<Event>, BridgeError> {
         let event = self.bridge.poll(now)?;

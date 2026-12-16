@@ -10,12 +10,14 @@
 
 use crate::{
     network_policy::VerifiedNetworkContext,
-    v4_core_trust::verify_root_signatures,
-    v4_revoke_grant::{RevokeCapabilities, VerifiedEdgeAccessRevokeScope},
+    root_authorization::NetworkRootPin,
+    v4_core_trust::RootSignedCoreHop,
+    v4_revoke_grant::{
+        RevokeCapabilities, VerifiedEdgeAccessRevokeScope, VerifiedOfflineRevokerGrant,
+    },
     v4_revoke_index::{
         Candidate, EventDigest, IssuerCore, IssuerKeyId, NamespaceKey, NetworkId, Seq,
     },
-    root_authorization::NetworkRootPin,
 };
 use boreas_proto::v4_revocation::{self as wire, Body, Operation, Statement};
 use openssl::{
@@ -85,6 +87,132 @@ impl KeyBinding {
         }
         Ok(s)
     }
+}
+
+/// Opaque proof that NetworkRoot dual-signed an offline revoker grant, its
+/// Core-hop statement, and the KeyBinding that names the event signer keys.
+/// This type is distinct from `VerifiedRevokerKeys`: no TLS peer SPKI was
+/// observed, and it cannot be used to verify events, sign acknowledgements,
+/// resolve a `CurrentRevoker`, or produce a `Namespace`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VerifiedOfflineRevokerBinding {
+    grant: VerifiedOfflineRevokerGrant,
+    binding: KeyBinding,
+    authority_digest: [u8; 32],
+}
+
+impl VerifiedOfflineRevokerBinding {
+    pub fn net_id(&self) -> [u8; 16] {
+        self.grant.net_id()
+    }
+    pub fn core_id(&self) -> u8 {
+        self.grant.core_id()
+    }
+    pub fn core_generation(&self) -> u64 {
+        self.grant.core_generation()
+    }
+    pub fn authorization_epoch(&self) -> u64 {
+        self.grant.authorization_epoch()
+    }
+    pub fn key_id(&self) -> [u8; 16] {
+        self.binding.key_id
+    }
+    pub fn grant_digest(&self) -> [u8; 32] {
+        self.grant.grant_digest()
+    }
+    pub fn authority_digest(&self) -> [u8; 32] {
+        self.authority_digest
+    }
+    pub fn policy_digest(&self) -> [u8; 32] {
+        self.grant.network_policy_digest()
+    }
+    pub fn root_fingerprint(&self) -> [u8; 32] {
+        self.grant.root_fingerprint()
+    }
+    pub fn validity(&self) -> (u64, u64) {
+        let (grant_start, grant_end) = self.grant.validity();
+        (
+            grant_start.max(self.binding.not_before),
+            grant_end.min(self.binding.expires),
+        )
+    }
+    pub fn binds_root_signed_hop(&self, hop: &RootSignedCoreHop) -> bool {
+        self.grant.binds_root_signed_hop(hop)
+    }
+}
+
+/// Verify a root-signed KeyBinding without claiming that its SPKIs belong to
+/// any observed session. This returns a distinct offline token, never
+/// `VerifiedRevokerKeys`; only `verify_key_binding` with a session-verified
+/// revoker scope can create that stronger type.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_offline_key_binding(
+    raw: &[u8],
+    root_ed_sig: &[u8],
+    root_pq_sig: &[u8],
+    ed_spki: &[u8],
+    pq_spki: &[u8],
+    grant: &VerifiedOfflineRevokerGrant,
+    hop: &RootSignedCoreHop,
+    root: &NetworkRootPin,
+    policy: &VerifiedNetworkContext,
+    now: u64,
+) -> Result<VerifiedOfflineRevokerBinding, Error> {
+    let binding = KeyBinding::decode(raw)?;
+    // `KeyBinding::decode` already rejects `not_before >= expires` via
+    // `encode`, so the binding window is non-empty below.
+    let (grant_start, grant_end) = grant.validity();
+    let (hop_start, hop_end) = hop.validity();
+    let (policy_start, policy_end) = policy.validity();
+    // The binding window must be contained in the common intersection of the
+    // grant, root-signed hop, and policy windows, and `now` must be in it.
+    // An empty intersection (`start >= end`) is rejected outright; it also
+    // cannot contain any non-empty binding window.
+    let intersection_start = grant_start.max(hop_start).max(policy_start);
+    let intersection_end = grant_end.min(hop_end).min(policy_end);
+    if intersection_start >= intersection_end
+        || !grant.binds_root_signed_hop(hop)
+        || grant.root_fingerprint() != hop.root_fingerprint()
+        || root.net_id() != grant.net_id()
+        || root.fingerprint().map_err(|_| Error::Backend)? != grant.root_fingerprint()
+        || policy.net_id() != grant.net_id()
+        || policy.root_key_fingerprint() != grant.root_fingerprint()
+        || policy.policy_digest() != grant.network_policy_digest()
+        || binding.grant_digest != grant.grant_digest()
+        || ed_spki.is_empty()
+        || ed_spki.len() > 8192
+        || pq_spki.is_empty()
+        || pq_spki.len() > 8192
+        || binding.ed_spki_hash != sha256(ed_spki)
+        || binding.pq_spki_hash != sha256(pq_spki)
+        || binding.not_before < grant_start
+        || binding.expires > grant_end
+        || binding.not_before < hop_start
+        || binding.expires > hop_end
+        || binding.not_before < policy_start
+        || binding.expires > policy_end
+        || now < binding.not_before
+        || now >= binding.expires
+    {
+        return Err(Error::Unauthorized);
+    }
+    let ed = PKey::public_key_from_der(ed_spki).map_err(|_| Error::Unauthorized)?;
+    let pq = PKey::public_key_from_der(pq_spki).map_err(|_| Error::Unauthorized)?;
+    if !ed.is_a(KeyType::ED25519) || !pq.is_a(KeyType::ML_DSA_65) {
+        return Err(Error::Unauthorized);
+    }
+    verify_root_signatures(root, KEY_BINDING_DOMAIN, raw, root_ed_sig, root_pq_sig)
+        .map_err(|_| Error::Signature)?;
+    let mut digest_input = b"BOREAS-REVOCATION-AUTHORITY-KEYS\0\x01".to_vec();
+    digest_input.extend_from_slice(&grant.grant_digest());
+    digest_input.extend_from_slice(&binding.encode()?);
+    digest_input.extend_from_slice(&grant.root_fingerprint());
+    digest_input.extend_from_slice(&grant.network_policy_digest());
+    Ok(VerifiedOfflineRevokerBinding {
+        grant: *grant,
+        binding,
+        authority_digest: sha256(&digest_input),
+    })
 }
 
 /// Opaque proof of root-signed grant + binding, not proof of latest status.
@@ -336,4 +464,441 @@ pub fn verify_current(
         verified_at: now,
         replay_only: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use boreas_proto::network_policy::NetworkPolicyCandidate;
+    use openssl::{
+        pkey::{KeyType, PKey, Private},
+        sign::Signer,
+    };
+
+    use crate::{
+        network_policy::verify_network_policy,
+        root_authorization::NetworkRootPin,
+        v4_core_trust::{
+            verify_core_hop_statement, CoreHopAuthority, CoreHopStatement,
+            CoreHopStatementVerification, ExpectedCoreHop,
+            SIGNING_DOMAIN as CORE_HOP_SIGNING_DOMAIN,
+        },
+        v4_revoke_grant::{
+            verify_offline_current_revoker_grant, ExpectedRevokerCore, GrantAuthority,
+            OfflineRevokerGrantVerification, RevokeCapabilities, RevokeGrantStatement, RevokeScope,
+            SIGNING_DOMAIN as GRANT_SIGNING_DOMAIN,
+        },
+    };
+
+    const NET_ID: [u8; 16] = [5; 16];
+    const CORE_ID: u8 = 6;
+    const GENERATION: u64 = 9;
+    const EPOCH: u64 = 7;
+    const WIN_START: u64 = 1_000;
+    const WIN_END: u64 = 1_100;
+    const KEY_ID: [u8; 16] = [9; 16];
+
+    struct RootKeys {
+        ed: PKey<Private>,
+        pq: PKey<Private>,
+    }
+
+    fn root_keys(seed: u8) -> RootKeys {
+        RootKeys {
+            ed: PKey::generate_ed25519().expect("generate Ed25519 root key"),
+            pq: PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[seed; 32])
+                .expect("generate ML-DSA-65 root key"),
+        }
+    }
+
+    fn root_pin(keys: &RootKeys) -> NetworkRootPin {
+        NetworkRootPin::provisioned(
+            NET_ID,
+            keys.ed.public_key_to_der().expect("Ed25519 root SPKI"),
+            boreas_proto::objects::MldsaParameterSet::Mldsa65,
+            keys.pq.public_key_to_der().expect("ML-DSA-65 root SPKI"),
+        )
+        .expect("provision root pin")
+    }
+
+    fn sign(key: &PKey<Private>, message: &[u8]) -> Vec<u8> {
+        let mut signer = Signer::new_without_digest(key).expect("signer");
+        signer.sign_oneshot_to_vec(message).expect("sign")
+    }
+
+    fn sign_domain(keys: &RootKeys, domain: &[u8], raw: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let mut message = Vec::with_capacity(domain.len() + raw.len());
+        message.extend_from_slice(domain);
+        message.extend_from_slice(raw);
+        (sign(&keys.ed, &message), sign(&keys.pq, &message))
+    }
+
+    struct OfflineFixture {
+        root: RootKeys,
+        pin: NetworkRootPin,
+        policy: VerifiedNetworkContext,
+        signed_hop: RootSignedCoreHop,
+        grant: VerifiedOfflineRevokerGrant,
+        grant_raw: Vec<u8>,
+        signer_ed_spki: Vec<u8>,
+        signer_pq_spki: Vec<u8>,
+        binding_raw: Vec<u8>,
+        binding_ed_sig: Vec<u8>,
+        binding_pq_sig: Vec<u8>,
+    }
+
+    fn fixture() -> OfflineFixture {
+        fixture_with_windows(
+            (WIN_START, WIN_END),
+            (WIN_START, WIN_END),
+            (WIN_START, WIN_END),
+            (WIN_START, WIN_END),
+        )
+    }
+
+    fn fixture_with_windows(
+        policy_window: (u64, u64),
+        hop_window: (u64, u64),
+        grant_window: (u64, u64),
+        binding_window: (u64, u64),
+    ) -> OfflineFixture {
+        let root = root_keys(7);
+        let pin = root_pin(&root);
+
+        let candidate = NetworkPolicyCandidate {
+            net_id: NET_ID,
+            root_key_fingerprint: pin.fingerprint().expect("pin fingerprint"),
+            overlay_base: [10, 20, 0, 0],
+            version: 1,
+            seq: 1,
+            issued_at: policy_window.0,
+            expires: policy_window.1,
+        };
+        let policy_raw = candidate.encode_tbs().expect("policy TBS");
+        let policy_msg =
+            NetworkPolicyCandidate::signature_input(&policy_raw).expect("policy signing input");
+        let (policy_ed, policy_pq) = (sign(&root.ed, &policy_msg), sign(&root.pq, &policy_msg));
+        let policy = verify_network_policy(
+            &policy_raw,
+            &policy_ed,
+            &policy_pq,
+            &pin,
+            NET_ID,
+            policy_window.0,
+        )
+        .expect("verify policy")
+        .require_default_runtime()
+        .expect("default runtime policy");
+
+        let hop_spki = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[9; 32])
+            .expect("generate hop key")
+            .public_key_to_der()
+            .expect("hop SPKI");
+        let hop_statement = CoreHopStatement {
+            net_id: NET_ID,
+            core_id: CORE_ID,
+            identity_generation: GENERATION,
+            authority: CoreHopAuthority::NetworkRoot,
+            authority_ref: [0; 16],
+            hop_spki_sha256: sha256(&hop_spki),
+            network_policy_digest: policy.policy_digest(),
+            not_before: hop_window.0,
+            expires: hop_window.1,
+        };
+        let hop_raw = hop_statement.encode_tbs().expect("hop TBS");
+        let (hop_ed, hop_pq) = sign_domain(&root, CORE_HOP_SIGNING_DOMAIN, &hop_raw);
+        let signed_hop = verify_core_hop_statement(&CoreHopStatementVerification {
+            statement: &hop_raw,
+            ed25519_signature: &hop_ed,
+            mldsa65_signature: &hop_pq,
+            root: &pin,
+            expected_core: ExpectedCoreHop::new(CORE_ID, GENERATION).expect("expected core"),
+            policy: &policy,
+            now_us: hop_window.0,
+        })
+        .expect("verify root-signed hop statement");
+
+        let grant_statement = RevokeGrantStatement {
+            net_id: NET_ID,
+            core_id: CORE_ID,
+            core_generation: GENERATION,
+            authority: GrantAuthority::NetworkRoot,
+            authority_ref: [0; 16],
+            core_hop_spki_sha256: sha256(&hop_spki),
+            scope: RevokeScope::AllEdges,
+            capabilities: RevokeCapabilities::ALL,
+            authorization_epoch: EPOCH,
+            network_policy_digest: policy.policy_digest(),
+            not_before: grant_window.0,
+            expires: grant_window.1,
+        };
+        let grant_raw = grant_statement.encode_tbs().expect("grant TBS");
+        let (grant_ed, grant_pq) = sign_domain(&root, GRANT_SIGNING_DOMAIN, &grant_raw);
+        let verified_at = grant_window.0.max(hop_window.0).max(policy_window.0);
+        let grant = verify_offline_current_revoker_grant(&OfflineRevokerGrantVerification {
+            grant: &grant_raw,
+            ed25519_signature: &grant_ed,
+            mldsa65_signature: &grant_pq,
+            root: &pin,
+            policy: &policy,
+            expected_core: ExpectedRevokerCore::new(CORE_ID, GENERATION).expect("expected core"),
+            signed_hop: &signed_hop,
+            now_us: verified_at,
+        })
+        .expect("verify offline grant");
+
+        // Real event-signer key pair the binding names; the same SPKIs are
+        // passed to the verifier, so the hash checks are meaningful.
+        let signer_ed = PKey::generate_ed25519().expect("generate signer Ed25519 key");
+        let signer_pq = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[11; 32])
+            .expect("generate signer ML-DSA-65 key");
+        let signer_ed_spki = signer_ed.public_key_to_der().expect("signer Ed25519 SPKI");
+        let signer_pq_spki = signer_pq.public_key_to_der().expect("signer ML-DSA-65 SPKI");
+        let binding = KeyBinding {
+            grant_digest: grant.grant_digest(),
+            key_id: KEY_ID,
+            ed_spki_hash: sha256(&signer_ed_spki),
+            pq_spki_hash: sha256(&signer_pq_spki),
+            not_before: binding_window.0,
+            expires: binding_window.1,
+        };
+        let binding_raw = binding.encode().expect("binding encodes");
+        let (binding_ed_sig, binding_pq_sig) =
+            sign_domain(&root, KEY_BINDING_DOMAIN, &binding_raw);
+
+        OfflineFixture {
+            root,
+            pin,
+            policy,
+            signed_hop,
+            grant,
+            grant_raw,
+            signer_ed_spki,
+            signer_pq_spki,
+            binding_raw,
+            binding_ed_sig,
+            binding_pq_sig,
+        }
+    }
+
+    fn verify_at(
+        fixture: &OfflineFixture,
+        now: u64,
+    ) -> Result<VerifiedOfflineRevokerBinding, Error> {
+        verify_offline_key_binding(
+            &fixture.binding_raw,
+            &fixture.binding_ed_sig,
+            &fixture.binding_pq_sig,
+            &fixture.signer_ed_spki,
+            &fixture.signer_pq_spki,
+            &fixture.grant,
+            &fixture.signed_hop,
+            &fixture.pin,
+            &fixture.policy,
+            now,
+        )
+    }
+
+    /// Success: a real root dual-signed KeyBinding over the real offline
+    /// grant/hop/policy chain. The `authority_digest` is recomputed from the
+    /// same binding bytes the way the session-tier
+    /// `VerifiedRevokerKeys::authority_digest` does, and must match exactly.
+    #[test]
+    fn offline_binding_success_yields_exact_authority_digest() {
+        let fixture = fixture();
+        let verified = verify_at(&fixture, WIN_START).expect("offline binding verifies");
+
+        assert_eq!(verified.net_id(), NET_ID);
+        assert_eq!(verified.core_id(), CORE_ID);
+        assert_eq!(verified.core_generation(), GENERATION);
+        assert_eq!(verified.authorization_epoch(), EPOCH);
+        assert_eq!(verified.key_id(), KEY_ID);
+        assert_eq!(verified.grant_digest(), fixture.grant.grant_digest());
+        assert_eq!(verified.policy_digest(), fixture.policy.policy_digest());
+        assert_eq!(
+            verified.root_fingerprint(),
+            fixture.pin.fingerprint().expect("pin fingerprint")
+        );
+        assert_eq!(verified.validity(), (WIN_START, WIN_END));
+        assert!(verified.binds_root_signed_hop(&fixture.signed_hop));
+
+        let mut input = b"BOREAS-REVOCATION-AUTHORITY-KEYS\0\x01".to_vec();
+        input.extend_from_slice(&fixture.grant.grant_digest());
+        input.extend_from_slice(&fixture.binding_raw);
+        input.extend_from_slice(&fixture.grant.root_fingerprint());
+        input.extend_from_slice(&fixture.grant.network_policy_digest());
+        assert_eq!(verified.authority_digest(), sha256(&input));
+        assert_eq!(verified.grant_digest(), sha256(&fixture.grant_raw));
+    }
+
+    #[test]
+    fn offline_binding_rejects_wrong_root_signatures() {
+        let fixture = fixture();
+        let other_root = root_keys(21);
+        let (wrong_ed, wrong_pq) =
+            sign_domain(&other_root, KEY_BINDING_DOMAIN, &fixture.binding_raw);
+        assert_eq!(
+            verify_offline_key_binding(
+                &fixture.binding_raw,
+                &wrong_ed,
+                &wrong_pq,
+                &fixture.signer_ed_spki,
+                &fixture.signer_pq_spki,
+                &fixture.grant,
+                &fixture.signed_hop,
+                &fixture.pin,
+                &fixture.policy,
+                WIN_START,
+            ),
+            Err(Error::Signature)
+        );
+
+        // Only one of the two root signatures is genuine: dual-sign holds.
+        assert_eq!(
+            verify_offline_key_binding(
+                &fixture.binding_raw,
+                &fixture.binding_ed_sig,
+                &wrong_pq,
+                &fixture.signer_ed_spki,
+                &fixture.signer_pq_spki,
+                &fixture.grant,
+                &fixture.signed_hop,
+                &fixture.pin,
+                &fixture.policy,
+                WIN_START,
+            ),
+            Err(Error::Signature)
+        );
+    }
+
+    #[test]
+    fn offline_binding_rejects_grant_digest_mismatch() {
+        let fixture = fixture();
+        // The grant digest is bound inside the root-signed KeyBinding, so a
+        // binding that names a different digest cannot verify against this
+        // grant. The `VerifiedOfflineRevokerGrant` has private fields and no
+        // constructor, so a mismatched grant cannot be fabricated from this
+        // module; the case is driven from the KeyBinding side instead,
+        // keeping the digest check ahead of signature verification.
+        let mut foreign = KeyBinding::decode(&fixture.binding_raw).expect("binding decodes");
+        foreign.grant_digest = [7; 32];
+        let raw = foreign.encode().expect("binding encodes");
+        // The real fixture root signs `raw`, so only the digest binding is
+        // wrong and the `Error::Unauthorized` gate is exercised in isolation.
+        let (ed, pq) = sign_domain(&fixture.root, KEY_BINDING_DOMAIN, &raw);
+        assert_eq!(
+            verify_offline_key_binding(
+                &raw,
+                &ed,
+                &pq,
+                &fixture.signer_ed_spki,
+                &fixture.signer_pq_spki,
+                &fixture.grant,
+                &fixture.signed_hop,
+                &fixture.pin,
+                &fixture.policy,
+                WIN_START,
+            ),
+            Err(Error::Unauthorized)
+        );
+    }
+
+    #[test]
+    fn offline_binding_rejects_spki_hash_mismatch() {
+        let fixture = fixture();
+        let other_ed = PKey::generate_ed25519()
+            .expect("other Ed25519 key")
+            .public_key_to_der()
+            .expect("SPKI");
+        assert_eq!(
+            verify_offline_key_binding(
+                &fixture.binding_raw,
+                &fixture.binding_ed_sig,
+                &fixture.binding_pq_sig,
+                &other_ed,
+                &fixture.signer_pq_spki,
+                &fixture.grant,
+                &fixture.signed_hop,
+                &fixture.pin,
+                &fixture.policy,
+                WIN_START,
+            ),
+            Err(Error::Unauthorized)
+        );
+        let other_pq = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[13; 32])
+            .expect("other ML-DSA-65 key")
+            .public_key_to_der()
+            .expect("SPKI");
+        assert_eq!(
+            verify_offline_key_binding(
+                &fixture.binding_raw,
+                &fixture.binding_ed_sig,
+                &fixture.binding_pq_sig,
+                &fixture.signer_ed_spki,
+                &other_pq,
+                &fixture.grant,
+                &fixture.signed_hop,
+                &fixture.pin,
+                &fixture.policy,
+                WIN_START,
+            ),
+            Err(Error::Unauthorized)
+        );
+    }
+
+    #[test]
+    fn offline_binding_rejects_window_outside_intersection() {
+        // Binding starts before the grant (and hop/policy) window.
+        let fixture = fixture_with_windows(
+            (WIN_START, WIN_END),
+            (WIN_START, WIN_END),
+            (WIN_START + 10, WIN_END),
+            (WIN_START + 10, WIN_END),
+        );
+        assert_eq!(
+            verify_at(&fixture, WIN_START + 10),
+            Err(Error::Unauthorized)
+        );
+
+        // Binding ends after the root-signed hop window.
+        let fixture = fixture_with_windows(
+            (WIN_START, WIN_END),
+            (WIN_START, WIN_END),
+            (WIN_START, WIN_END),
+            (WIN_START, WIN_END + 10),
+        );
+        assert_eq!(verify_at(&fixture, WIN_START), Err(Error::Unauthorized));
+
+        // Binding ends after the policy window.
+        let fixture = fixture_with_windows(
+            (WIN_START, WIN_END),
+            (WIN_START, WIN_END + 10),
+            (WIN_START, WIN_END + 10),
+            (WIN_START, WIN_END + 10),
+        );
+        assert_eq!(verify_at(&fixture, WIN_START), Err(Error::Unauthorized));
+
+        // `now` before the binding window, and at/after its expiry.
+        let fixture = fixture();
+        assert_eq!(verify_at(&fixture, WIN_START - 1), Err(Error::Unauthorized));
+        assert_eq!(verify_at(&fixture, WIN_END), Err(Error::Unauthorized));
+    }
+
+    #[test]
+    fn offline_binding_rejects_empty_intersection() {
+        // Grant and hop windows are disjoint, so the three-window
+        // intersection is empty even though each statement is genuine.
+        // The offline grant verifier itself accepts the grain at grant
+        // time; the binding verifier must refuse the empty intersection.
+        let fixture = fixture_with_windows(
+            (WIN_START, 1_200),
+            (WIN_START + 60, 1_200),
+            (WIN_START, WIN_START + 50),
+            (WIN_START, WIN_START + 50),
+        );
+        assert_eq!(
+            verify_at(&fixture, WIN_START + 10),
+            Err(Error::Unauthorized)
+        );
+    }
 }

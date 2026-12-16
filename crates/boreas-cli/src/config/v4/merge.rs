@@ -230,12 +230,7 @@ impl Error {
         }
     }
 
-    fn duplicate(
-        shard: u8,
-        first_shard: u8,
-        line: Option<u32>,
-        column: Option<u32>,
-    ) -> Self {
+    fn duplicate(shard: u8, first_shard: u8, line: Option<u32>, column: Option<u32>) -> Self {
         Self {
             code: ErrorCode::DuplicateKey,
             shard: Some(shard),

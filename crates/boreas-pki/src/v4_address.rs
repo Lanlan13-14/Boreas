@@ -1164,12 +1164,17 @@ impl<S: DurableStore, A: LiveAuthority> Allocator<S, A> {
 
     fn certificate_valid_at(&self, i: usize, now: LeaseTime) -> Result<bool, Error> {
         let raw = self.certificates[i].as_ref().ok_or(Error::InvalidRequest)?;
-        let signed = crate::v4_dynamic_lease::SignedLease::decode(raw)
-            .map_err(|_| Error::MissingOrInvalidState)?;
-        use crate::v4_dynamic_lease::{EXPIRES_OFFSET, ISSUED_OFFSET, TBS_LEN};
-        let issued = u64::from_be_bytes(signed.tbs[ISSUED_OFFSET..EXPIRES_OFFSET]
+        use crate::v4_dynamic_lease::{ENVELOPE_LEN, EXPIRES_OFFSET, ISSUED_OFFSET, TBS_LEN};
+        if raw.len() != ENVELOPE_LEN {
+            return Err(Error::MissingOrInvalidState);
+        }
+        // The issued/expires window sits inside the TBS prefix. Read it
+        // straight from the stored bytes: `SignedLease::decode` would copy
+        // the whole envelope (~3.5KiB) only to discard every field but the
+        // same 16 bytes. The result and error classes are identical.
+        let issued = u64::from_be_bytes(raw[ISSUED_OFFSET..EXPIRES_OFFSET]
             .try_into().map_err(|_| Error::MissingOrInvalidState)?);
-        let expires = u64::from_be_bytes(signed.tbs[EXPIRES_OFFSET..TBS_LEN]
+        let expires = u64::from_be_bytes(raw[EXPIRES_OFFSET..TBS_LEN]
             .try_into().map_err(|_| Error::MissingOrInvalidState)?);
         Ok(issued <= now.micros() && now.micros() < expires)
     }
