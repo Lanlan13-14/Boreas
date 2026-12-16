@@ -778,7 +778,7 @@ impl<C: Checkpoint, K: Cleanup> RevocationOwner<C, K> {
     /// must be the local ACK digest the stream is about to emit. Any
     /// authorization, membership, session or runtime failure poisons
     /// the owner (fail closed).
-    pub fn note_ack_delivery<K: AckChecker>(
+    pub fn note_ack_delivery<A: AckChecker>(
         &self,
         peer_id: u8,
         digest: [u8; 32],
@@ -787,7 +787,7 @@ impl<C: Checkpoint, K: Cleanup> RevocationOwner<C, K> {
         local: &CorePeer<'_>,
         peer: &CorePeer<'_>,
         grants: &impl CurrentPeerGrant,
-        check_ack: &mut K,
+        check_ack: &mut A,
     ) -> io::Result<()> {
         self.with_peer_gate(peer_id, now, mono, local, peer, grants, true, |runtime| {
             runtime.note_ack_delivery(peer_id, digest, now, check_ack)
@@ -1409,8 +1409,11 @@ impl<C: Checkpoint, K: Cleanup> RevocationOwner<C, K> {
         // pending, never a poison. `ack_delivery_pending` only reads the
         // durable log; it manufactures no `ACKED` from a tag-6.
         let delivery_pending = {
-            let locked = s.runtime.lock();
-            match locked.map(|mut rt| rt.ack_delivery_pending(utc)) {
+            let pending = s
+                .runtime
+                .lock()
+                .map(|mut rt| rt.ack_delivery_pending(utc));
+            match pending {
                 Ok(Ok(pending)) => pending,
                 _ => {
                     s.poisoned = true;
@@ -1476,8 +1479,11 @@ impl<C: Checkpoint, K: Cleanup> RevocationOwner<C, K> {
         // scheduler drains peers via `drain_pending_ack_delivery` and
         // retries; nothing is frozen or poisoned by a bounded pending.
         let delivery_pending = {
-            let locked = s.runtime.lock();
-            match locked.map(|mut rt| rt.ack_delivery_pending(utc)) {
+            let pending = s
+                .runtime
+                .lock()
+                .map(|mut rt| rt.ack_delivery_pending(utc));
+            match pending {
                 Ok(Ok(pending)) => pending,
                 _ => {
                     s.poisoned = true;
