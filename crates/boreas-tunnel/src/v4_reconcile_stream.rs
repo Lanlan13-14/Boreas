@@ -1423,7 +1423,6 @@ impl ReconcileSession {
                     self.queue(PULL, &pull_encode(namespace, seq)?)?;
                     return Ok(false);
                 }
-            }
             let missing = {
                 self.runtime
                     .lock()
