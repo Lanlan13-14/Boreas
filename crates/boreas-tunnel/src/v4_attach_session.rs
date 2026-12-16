@@ -2260,6 +2260,11 @@ pub struct CoreAttachSession {
 }
 
 impl CoreAttachSession {
+    /// Read-only admission state after the remote attach response.
+    pub fn guard(&self) -> &AdmissionGuard {
+        self.dispatch.policy().guard()
+    }
+
     /// Poll one frame. The response is queued only after the durable commit;
     /// `Committed` is emitted only after the response has been flushed.
     pub fn poll(&mut self, now_us: u64, now: MonoTime) -> Result<CoreAttachEvent, AttachError> {

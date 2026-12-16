@@ -1666,7 +1666,7 @@ fn real_wrong_actual_ipv4_cannot_reach_handoff(use_wss: bool) {
     // Every modification of just the IPv4 bytes must fail closed, on both the
     // Edge and the Core minting path.
     let mut candidates = Vec::new();
-    let mut flip = |bytes: [u8; 4], candidates: &mut Vec<[u8; 4]>| {
+    let flip = |bytes: [u8; 4], candidates: &mut Vec<[u8; 4]>| {
         if bytes != installed.address && bytes != [0, 0, 0, 0] {
             candidates.push(bytes);
         }
@@ -1859,7 +1859,7 @@ fn real_seal_binds_address_class_and_utc(use_wss: bool) {
     assert!(!seal.poll_authorized(expired));
     assert!(seal.poll_authorized(expired - 1));
     assert!(matches!(fixture.edge.guard().class(), Class::Device { .. }));
-    assert!(matches!(fixture.core.dispatch.policy().guard().class(), Class::Device { .. }));
+    assert!(matches!(fixture.core.guard().class(), Class::Device { .. }));
     let group = AdmissionGuard::new(VerifiedChannel::from_verified_access(
         Class::Group {
             group_id: NonZeroU64::new(1).unwrap(),

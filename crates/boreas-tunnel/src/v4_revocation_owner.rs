@@ -1409,13 +1409,15 @@ impl<C: Checkpoint, K: Cleanup> RevocationOwner<C, K> {
         // pending, never a poison. `ack_delivery_pending` only reads the
         // durable log; it manufactures no `ACKED` from a tag-6.
         let delivery_pending = {
-            let pending = s
+            let pending: io::Result<bool> = s
                 .runtime
                 .lock()
-                .map(|mut rt| rt.ack_delivery_pending(utc));
+                .map(|mut rt| rt.ack_delivery_pending(utc))
+                .map_err(|_| ())
+                .and_then(|pending| pending.map_err(|_| ()));
             match pending {
-                Ok(Ok(pending)) => pending,
-                _ => {
+                Ok(pending) => pending,
+                Err(()) => {
                     s.poisoned = true;
                     return Err(bad());
                 }
@@ -1479,13 +1481,15 @@ impl<C: Checkpoint, K: Cleanup> RevocationOwner<C, K> {
         // scheduler drains peers via `drain_pending_ack_delivery` and
         // retries; nothing is frozen or poisoned by a bounded pending.
         let delivery_pending = {
-            let pending = s
+            let pending: io::Result<bool> = s
                 .runtime
                 .lock()
-                .map(|mut rt| rt.ack_delivery_pending(utc));
+                .map(|mut rt| rt.ack_delivery_pending(utc))
+                .map_err(|_| ())
+                .and_then(|pending| pending.map_err(|_| ()));
             match pending {
-                Ok(Ok(pending)) => pending,
-                _ => {
+                Ok(pending) => pending,
+                Err(()) => {
                     s.poisoned = true;
                     return Err(bad());
                 }

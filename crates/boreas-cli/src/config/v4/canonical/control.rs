@@ -62,7 +62,7 @@ fn emit_table<'a>(
 
 fn emit_table_entry<'a>(
     key: &'a str,
-    value: &Value,
+    value: &'a Value,
     sink: &mut impl Sink,
     path: &mut Vec<&'a str>,
 ) {

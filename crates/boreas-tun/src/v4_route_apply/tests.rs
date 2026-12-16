@@ -966,10 +966,10 @@ mod reference_model_tests {
         allowed.iter().any(|a| a.contains(prefix))
     }
 
-    fn grant_select<'a>(
+    fn grant_select(
         prefix: V4Prefix,
-        grants: &'a [RouteGrant],
-    ) -> Result<&'a RouteGrant, RejectionReason> {
+        grants: &[RouteGrant],
+    ) -> Result<&RouteGrant, RejectionReason> {
         let mut cov: Vec<&RouteGrant> = grants
             .iter()
             .filter(|g| g.direction == RouteDirection::Accept && g.prefix.contains(prefix))
@@ -1680,12 +1680,11 @@ mod reference_model_tests {
             }
             // Foreign/other-instance objects are never removed.
             assert!(plan.removals.iter().all(|r| {
-                let has_owned = input.existing_routes.iter().any(|e| {
+                input.existing_routes.iter().any(|e| {
                     e.prefix == r.audit_key.prefix
                         && matches!(&e.owner, InstalledOwner::Boreas(o)
                             if o.network_id == NET && o.instance_id == INSTANCE)
-                });
-                has_owned
+                })
             }));
         }
         // Broader candidate over a foreign more-specific route is additive.
