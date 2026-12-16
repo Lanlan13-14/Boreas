@@ -749,6 +749,7 @@ impl fmt::Debug for AttachmentEvidenceSeal {
 
 /// Mint the handoff seal. Crate-private on purpose: a caller that merely holds
 /// the individual tokens cannot assemble them into evidence of this session.
+#[allow(clippy::too_many_arguments)]
 fn seal_attachment_evidence(
     exchange_peer: VerifiedNamedPeer,
     exchange_binding: ChannelBinding,

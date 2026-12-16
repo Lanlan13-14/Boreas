@@ -174,6 +174,7 @@ impl From<RuntimeError> for MuxError {
 /// deferred or dropped: every admitted event is dispatched and then
 /// acknowledged with `control_dispatched`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(dead_code)]
 enum ScheduleAction {
     ResetOnly,
     DispatchPriority,
@@ -183,6 +184,7 @@ enum ScheduleAction {
 /// The scheduling decision for one event. `tracked` is the number of
 /// already-tracked control streams and `spent` the budget units already
 /// consumed in this turn.
+#[allow(dead_code)]
 fn schedule_action(limits: MuxLimits, tracked: usize, spent: usize, lane: Lane) -> ScheduleAction {
     if lane == Lane::Business || !limits.permits(lane) || !limits.can_track(tracked, lane) {
         return ScheduleAction::ResetOnly;
@@ -258,6 +260,7 @@ impl<P: PacketIo, A: PacketAuthority, F: TransportFence> MultiplexedRuntime<P, A
     /// Consume the existing post-ATTACH session; do not construct another
     /// HELLO/transport or replace its identity/authority. `limits` must be
     /// intersected by the caller with verified HELLO grants and config.
+    #[allow(clippy::too_many_arguments)]
     pub fn from_attached(
         session: BusinessSession,
         tun: P,
@@ -463,13 +466,13 @@ impl<P: PacketIo, A: PacketAuthority, F: TransportFence> MultiplexedRuntime<P, A
                 self.fail();
                 return Err(error.into());
             }
-            if let SessionEvent::Fin { id } | SessionEvent::Reset { id, .. } = event {
-                if tracked {
-                    forget_control(&mut self.controls, &id);
-                    if let Err(error) = self.business.reap_control(id) {
-                        self.fail();
-                        return Err(error.into());
-                    }
+            if let SessionEvent::Fin { id } | SessionEvent::Reset { id, .. } = event
+                && tracked
+            {
+                forget_control(&mut self.controls, &id);
+                if let Err(error) = self.business.reap_control(id) {
+                    self.fail();
+                    return Err(error.into());
                 }
             }
             progress = true;

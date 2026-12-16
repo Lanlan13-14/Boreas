@@ -70,6 +70,7 @@ impl BusinessSession {
     /// On failure the entire bundle, including the seal, is returned for
     /// continued pumping; it is never silently dropped. The lifecycle owner
     /// still supplies revocations and current authorization.
+    #[allow(clippy::result_large_err)]
     pub(crate) fn from_handoff(
         handoff: BridgeHandoff,
         seal: AttachmentEvidenceSeal,

@@ -168,6 +168,7 @@ impl AddressClient {
     /// Authenticate the Core's complete signed lease against current independent
     /// trust and this exact Device/Attachment session before accepting ASSIGN.
     /// ADDRESS capability and all identity/epoch bindings are checked here.
+    #[allow(clippy::too_many_arguments)]
     pub fn assign(
         &mut self,
         certificate: &[u8],

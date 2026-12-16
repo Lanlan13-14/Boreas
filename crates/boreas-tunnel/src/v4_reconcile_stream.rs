@@ -141,7 +141,7 @@ fn ack_binding_holds(statement: &v4_revocation::Statement, expected: &AckBinding
     expected.digest != [0; 32]
         && expected.generation != 0
         && expected.issuer_epoch != 0
-        && expected.ledger_counter.map_or(true, |c| c != 0)
+        && (expected.ledger_counter != Some(0))
         && valid_at(expected.grant, expected.now)
         && ack.event_digest == expected.digest
         && statement.net_id == expected.namespace.net
@@ -150,7 +150,7 @@ fn ack_binding_holds(statement: &v4_revocation::Statement, expected: &AckBinding
         && statement.issuer_authorization_epoch == expected.issuer_epoch
         && ack.ledger_epoch != 0
         && statement.seq == ack.ledger_epoch
-        && expected.ledger_counter.map_or(true, |c| statement.seq == c)
+        && expected.ledger_counter.is_none_or(|c| statement.seq == c)
         && ack.receiver_core == expected.receiver
         && ack.receiver_generation == expected.generation
         && statement.not_before >= expected.grant.0
@@ -913,6 +913,7 @@ impl ReconcileSession {
     /// The last digest this session had confirmed by ACKED receipt, if
     /// any. Exposed for owner scheduling decisions; not a proof that
     /// a durable ACK was delivered.
+    #[allow(dead_code)]
     pub(crate) fn confirmed_digest(&self) -> Option<[u8; 32]> {
         self.ack.confirmed
     }
@@ -1406,8 +1407,8 @@ impl ReconcileSession {
             // whose local ACK was never created before crash), re-PULL
             // that exact `(namespace, seq)` so the responder
             // naturally re-serves it; no unsolicited ACK outbox.
-            if self.recovery_pending.is_none() {
-                if let Some((namespace, seq, digest)) = {
+            if self.recovery_pending.is_none()
+                && let Some((namespace, seq, digest)) = {
                     self.runtime
                         .lock()
                         .map_err(|_| bad())?
@@ -1567,10 +1568,10 @@ impl ReconcileSession {
                         return Err(bad());
                     }
                 }
-                if let Some((awaiting, _)) = self.ack.pending {
-                    if awaiting != digest {
-                        return Err(bad());
-                    }
+                if let Some((awaiting, _)) = self.ack.pending
+                    && awaiting != digest
+                {
+                    return Err(bad());
                 }
                 let local_grant = grants.current(self.local, utc)?;
                 if local_grant.issuer_record() != self.local_grant

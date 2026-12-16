@@ -186,6 +186,7 @@ impl IoCredit {
     /// Whether any payload byte is still held against the lane by an
     /// enqueued-but-not-yet-written frame.
     #[must_use]
+    #[allow(dead_code)]
     pub const fn has_outbound_reserved(&self, lane: Lane) -> bool {
         self.reserved[lane_index(lane)] != 0
     }

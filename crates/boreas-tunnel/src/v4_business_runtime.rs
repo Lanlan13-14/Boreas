@@ -92,6 +92,7 @@ impl<P: PacketIo, A: PacketAuthority, F: TransportFence> BusinessRuntime<P, A, F
     /// session must be current at `now_us` before any worker can start; the
     /// value is kept and revalidated by [`Self::tick_authorized`] on every
     /// turn, so a runtime built here is never authorized by zero.
+    #[allow(clippy::too_many_arguments)]
     pub fn new_authorized(
         session: BusinessSession,
         tun: P,

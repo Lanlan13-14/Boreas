@@ -149,6 +149,7 @@ fn round_readiness(
 ///
 /// This is the plain pairing rule without the F2 ACK exemption: every peer
 /// with a non-surviving direction retires.
+#[allow(dead_code)]
 fn retired_peers_for_import(direction_survives: impl IntoIterator<Item = (u8, bool)>) -> Vec<u8> {
     retired_peers_for_import_ack_preserving(direction_survives, Vec::<u8>::new())
 }
@@ -194,6 +195,7 @@ fn retired_peers_for_import_ack_preserving(
 // status checks. Independently verify the exact returned bytes under the local
 // current operational grant so an otherwise-valid ACK by an old key cannot
 // satisfy this transaction.
+#[allow(clippy::too_many_arguments)]
 fn check_local_ack<F: FnMut(&[u8], [u8; 32]) -> io::Result<CheckedAckSignatures>>(
     raw: &[u8],
     digest: [u8; 32],
@@ -778,6 +780,7 @@ impl<C: Checkpoint, K: Cleanup> RevocationOwner<C, K> {
     /// must be the local ACK digest the stream is about to emit. Any
     /// authorization, membership, session or runtime failure poisons
     /// the owner (fail closed).
+    #[allow(clippy::too_many_arguments)]
     pub fn note_ack_delivery<A: AckChecker>(
         &self,
         peer_id: u8,
@@ -802,6 +805,7 @@ impl<C: Checkpoint, K: Cleanup> RevocationOwner<C, K> {
     /// before this call (the stream owns that binding). A tag-5 without a
     /// prior tag-6 for the exact `(peer, digest)` is rejected by the log;
     /// this method never forges `ACKED` from a tag-6 obligation alone.
+    #[allow(clippy::too_many_arguments)]
     pub fn note_ack_received(
         &self,
         peer_id: u8,
@@ -834,6 +838,7 @@ impl<C: Checkpoint, K: Cleanup> RevocationOwner<C, K> {
     /// here so the scheduler can decide to reinstall the pair. Only
     /// authorization / membership / clock / checkpoint / anchor
     /// corruption poisons.
+    #[allow(clippy::too_many_arguments)]
     pub fn drain_pending_ack_delivery(
         &self,
         peer_id: u8,
@@ -877,6 +882,7 @@ impl<C: Checkpoint, K: Cleanup> RevocationOwner<C, K> {
     // is attempted here; a fresh authenticated session must be
     // installed by the scheduler and the PULL-based stream
     // re-establishes `serving`.
+    #[allow(clippy::too_many_arguments)]
     fn with_peer_gate<T>(
         &self,
         peer_id: u8,
