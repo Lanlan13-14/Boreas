@@ -11,7 +11,7 @@
 use crate::{
     network_policy::VerifiedNetworkContext,
     root_authorization::NetworkRootPin,
-    v4_core_trust::RootSignedCoreHop,
+    v4_core_trust::{RootSignedCoreHop, verify_root_signatures},
     v4_revoke_grant::{
         RevokeCapabilities, VerifiedEdgeAccessRevokeScope, VerifiedOfflineRevokerGrant,
     },
@@ -879,9 +879,9 @@ mod tests {
         assert_eq!(verify_at(&fixture, WIN_START), Err(Error::Unauthorized));
 
         // `now` before the binding window, and at/after its expiry.
-        let fixture = fixture();
-        assert_eq!(verify_at(&fixture, WIN_START - 1), Err(Error::Unauthorized));
-        assert_eq!(verify_at(&fixture, WIN_END), Err(Error::Unauthorized));
+        let fx = fixture();
+        assert_eq!(verify_at(&fx, WIN_START - 1), Err(Error::Unauthorized));
+        assert_eq!(verify_at(&fx, WIN_END), Err(Error::Unauthorized));
     }
 
     #[test]

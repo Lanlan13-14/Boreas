@@ -533,7 +533,7 @@ mod durable {
         drop(journal);
         let mut fence=Fence(crate::v4_revoke_fence::FenceIndex::new(NET_ID).unwrap());
         assert!(Coordinator::open(&path,uid,CORE_ID,GENERATION,[8;32],b"local-core",membership.clone(),f.policy,NOW,&mut fence,verify,check).is_err());
-        assert!(Coordinator::open(&path,uid,CORE_ID,GENERATION,[9;32],b"local-core",membership.clone(),f.policy,NOW,&mut fence,|_,_|Err(bad()),check).is_err());
+        assert!(Coordinator::open(&path,uid,CORE_ID,GENERATION,[9;32],b"local-core",membership.clone(),f.policy,NOW,&mut fence,|_: &[u8], _: u64|Err(bad()),check).is_err());
         let mut owner=Coordinator::open(&path,uid,CORE_ID,GENERATION,[9;32],b"local-core",membership.clone(),f.policy,NOW,&mut fence,verify,check).unwrap();
         assert!(owner.matches_context(&f.policy,&membership,CORE_ID,GENERATION,[9;32],NOW));
         assert!(!owner.matches_context(&f.policy,&membership,CORE_ID,GENERATION,[8;32],NOW));
@@ -572,7 +572,7 @@ mod durable {
         drop(log::RevocationLog::create(&path, uid, NET_ID, CORE_ID, GENERATION, b"local-core").unwrap());
         let mut fence = Fence(crate::v4_revoke_fence::FenceIndex::new(NET_ID).unwrap());
         let mut owner = Coordinator::open(&path, uid, CORE_ID, GENERATION, [9;32], b"local-core",
-            membership.clone(), f.policy, NOW, &mut fence, |_,_| Err(bad()), |_,_| Err(bad())).unwrap();
+            membership.clone(), f.policy, NOW, &mut fence, |_: &[u8], _: u64| Err(bad()), |_: &[u8], _: [u8;32]| Err(bad())).unwrap();
         let request = rw::Request { net: NET_ID, membership: membership.hash(), peer: CORE_ID,
             generation: GENERATION, nonce: [42;32], entries: vec![] }.encode().unwrap();
         let ed = keys.ed.private_key_to_der().unwrap();
@@ -608,7 +608,7 @@ mod durable {
         let (dir,uid)=setup();let path=dir.join("log");drop(log::RevocationLog::create(&path,uid,NET_ID,CORE_ID,GENERATION,b"local-core").unwrap());
         let mut fence=Fence(crate::v4_revoke_fence::FenceIndex::new(NET_ID).unwrap());
         let check=|r:&[u8],d| ack::check_ack_signatures(r,d,CORE_ID,NOW,&grant,&membership,&f.policy).map_err(|_|bad());
-        let mut owner=Coordinator::open(&path,uid,CORE_ID,GENERATION,[9;32],b"local-core",membership.clone(),f.policy,NOW,&mut fence,|_,_|Err(bad()),check).unwrap();
+        let mut owner=Coordinator::open(&path,uid,CORE_ID,GENERATION,[9;32],b"local-core",membership.clone(),f.policy,NOW,&mut fence,|_: &[u8], _: u64|Err(bad()),check).unwrap();
         assert_eq!(owner.state(),State::Reconciling);assert!(owner.readiness(NOW,Instant::now(),&[],&NoGrants).is_err());
         let request=owner.begin(other,NOW).unwrap();
         assert!(owner.begin(other,NOW).is_err());

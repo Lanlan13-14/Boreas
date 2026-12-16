@@ -275,6 +275,80 @@ pub struct SigningKeys<'a> {
 /// the same outer serialization gate in addition to this mutex.
 pub type SharedRuntime = Arc<Mutex<Runtime>>;
 
+/// Bounded durable-ACK gate handed to a [`ReconcileSession`] by its owner.
+///
+/// Durable ACK writes are *owner* operations: `RevocationOwner` requires
+/// every serialized `Runtime` mutation to pass its checkpoint, anchor
+/// and clock gates under its outer serialization lock. The session holds
+/// a `SharedRuntime` only to *delegate* that serialization; it must not
+/// take the runtime lock on its own for durable writes, and a callback
+/// must never re-acquire the owner's outer lock — the owner already
+/// holds it while driving the poll, so re-entry would deadlock. This
+/// trait is the one narrow channel the session uses instead of locking
+/// the runtime for the durable ACK operations:
+///
+/// * `register_delivery` — tag 6: registration **before** emission. The
+///   exact `(peer, digest)` obligation is persisted before any ACK bytes
+///   for it are queued. (`Runtime::note_ack_delivery`)
+/// * `persist_peer_ack` — tag 4: the exact accepted foreign ACK bytes
+///   are persisted **before** queueing `ACKED`
+///   (`Runtime::note_ack_accepted`). The owner implementation revalidates
+///   ownership (the stored peer) and re-runs the injected
+///   `ForeignAckChecker` inside the same locked persist; the session's
+///   earlier binding check is never trusted as the persist decision.
+/// * `confirm_acked` — tag 5: the `ACKED` receipt is persisted only for
+///   the exact `(peer, digest)` previously registered and echoed by
+///   the peer that actually accepted the ACK
+///   (`Runtime::note_ack_received`). A tag-6 obligation alone never
+///   manufactures `ACKED`.
+/// * `acked_received` — the bounded durable read the receipt path uses
+///   to accept a byte-identical fresh-session duplicate `ACKED`
+///   (`Runtime::acked_received`); ownership is revalidated identically.
+///
+/// Lock ordering: the runtime mutex is acquired *inside* the gate call,
+/// in the same order the owner itself uses (owner state lock, then
+/// runtime lock), and released before the call returns. The session
+/// never locks the runtime for any of these operations and never calls
+/// back into the owner. The session remains responsible for the exact
+/// stored `(peer, digest)` and for the tag ordering above.
+///
+/// The production implementation is the owner's inline adapter
+/// (`InlineAckGate` in `v4_revocation_owner.rs`), constructed inside
+/// `poll_reconciliation` while the owner gate is held around a clone of
+/// the shared runtime `Arc` plus the session's stored peer, so a session
+/// can never escape the gate by retaining the runtime.
+pub trait RuntimeAckGate {
+    /// Persist the outgoing delivery obligation for `(peer, digest)`
+    /// before any ACK bytes for it are emitted (tag 6). `utc` is the
+    /// poll's authorized instant; `check_ack` is the poll-supplied
+    /// authenticated local ACK checker.
+    fn register_delivery<F: AckChecker>(
+        &mut self,
+        peer: u8,
+        digest: [u8; 32],
+        utc: u64,
+        check_ack: &mut F,
+    ) -> io::Result<()>;
+    /// Persist the exact accepted foreign ACK bytes for `(peer, digest)`
+    /// before queueing `ACKED` (tag 4). `check_ack` is the session-built
+    /// `ForeignAckChecker`, re-run by the runtime inside the locked
+    /// persist.
+    fn persist_peer_ack<F: AckChecker>(
+        &mut self,
+        peer: u8,
+        digest: [u8; 32],
+        ack_raw: &[u8],
+        utc: u64,
+        check_ack: &mut F,
+    ) -> io::Result<()>;
+    /// Persist the `ACKED` receipt for the exact `(peer, digest)` the
+    /// peer echoed (tag 5).
+    fn confirm_acked(&mut self, peer: u8, digest: [u8; 32], utc: u64) -> io::Result<()>;
+    /// Bounded durable read: is `ACKED` for `(peer, digest)` already
+    /// recorded?
+    fn acked_received(&mut self, peer: u8, digest: &[u8; 32], utc: u64) -> io::Result<bool>;
+}
+
 struct Framer {
     header: [u8; HEADER],
     h: usize,
@@ -934,7 +1008,7 @@ impl ReconcileSession {
     /// to be the peer; the ACK signer (the peer) is authenticated against
     /// the peer's live grant and `revokers.current_namespace(peer, utc)`.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn accept_peer_ack<F: Fence, A: AckSigner>(
+    pub(crate) fn accept_peer_ack<F: Fence, A: AckSigner, G: RuntimeAckGate>(
         &mut self,
         body: &[u8],
         grants: &impl CurrentPeerGrant,
@@ -943,6 +1017,7 @@ impl ReconcileSession {
         utc: u64,
         fence: &mut F,
         signer: &mut A,
+        ack_gate: &mut G,
     ) -> io::Result<()> {
         let _ = (fence, signer);
         if self.ack.is_duplicate(body) {
@@ -1000,14 +1075,10 @@ impl ReconcileSession {
             grants,
         };
         checked_foreign.check(ack_raw, digest, Some(self.peer))?;
-        // Persist the exact accepted foreign ACK BEFORE queueing ACKED.
-        self.runtime.lock().map_err(|_| bad())?.note_ack_accepted(
-            self.peer,
-            digest,
-            ack_raw,
-            utc,
-            &mut checked_foreign,
-        )?;
+        // Persist the exact accepted foreign ACK BEFORE queueing ACKED
+        // (tag 4), through the owner gate. The gate revalidates the stored
+        // peer and re-runs `checked_foreign` inside the locked persist.
+        ack_gate.persist_peer_ack(self.peer, digest, ack_raw, utc, &mut checked_foreign)?;
         if !valid_at(self.peer_grant_validity, utc) {
             return Err(bad());
         }
@@ -1033,7 +1104,12 @@ impl ReconcileSession {
     /// runtime already holds the durable tag-5 record for this exact
     /// digest, the duplicate is accepted without re-running the full
     /// serving check; it is never accepted for an arbitrary digest.
-    fn accept_ack_receipt(&mut self, body: &[u8], utc: u64) -> io::Result<()> {
+    fn accept_ack_receipt<G: RuntimeAckGate>(
+        &mut self,
+        body: &[u8],
+        utc: u64,
+        ack_gate: &mut G,
+    ) -> io::Result<()> {
         let Some(digest) = body.try_into().ok().filter(|d: &[u8; 32]| *d != [0; 32]) else {
             return Err(bad());
         };
@@ -1050,21 +1126,16 @@ impl ReconcileSession {
             // Allow a fresh-session duplicate that names a digest whose
             // ACK was already durably accepted by this peer and whose
             // ACKED is already durably recorded.
-            let durable = self
-                .runtime
-                .lock()
-                .map_err(|_| bad())?
-                .acked_received(self.peer, &digest, utc)?;
+            let durable = ack_gate.acked_received(self.peer, &digest, utc)?;
             if !durable {
                 return Err(bad());
             }
             self.ack.commit_receipt(digest)
         } else {
-            // Persist BEFORE clearing pending.
-            self.runtime
-                .lock()
-                .map_err(|_| bad())?
-                .note_ack_received(self.peer, digest, utc)?;
+            // Persist BEFORE clearing pending (tag 5), through the
+            // owner gate. The gate revalidates the stored peer inside
+            // the same locked persist.
+            ack_gate.confirm_acked(self.peer, digest, utc)?;
             self.ack.commit_receipt(digest)
         }
     }
@@ -1139,7 +1210,7 @@ impl ReconcileSession {
     /// `true` means this client's local missing events were imported; it is NOT
     /// global readiness. Keep polling to detect disconnection and recheck grants.
     #[allow(clippy::too_many_arguments)]
-    pub fn poll<F: Fence, A: AckSigner, C: AckChecker>(
+    pub fn poll<F: Fence, A: AckSigner, C: AckChecker, G: RuntimeAckGate>(
         &mut self,
         membership: &VerifiedMembership,
         local: &CorePeer<'_>,
@@ -1152,12 +1223,14 @@ impl ReconcileSession {
         fence: &mut F,
         signer: &mut A,
         check_ack: &mut C,
+        ack_gate: &mut G,
     ) -> io::Result<bool> {
         if self.failed {
             return Err(bad());
         }
         let result = self.poll_inner(
             membership, local, peer, grants, revokers, keys, utc, mono, fence, signer, check_ack,
+            ack_gate,
         );
         if result.is_err() {
             self.failed = true;
@@ -1170,7 +1243,7 @@ impl ReconcileSession {
         result
     }
     #[allow(clippy::too_many_arguments)]
-    fn poll_inner<F: Fence, A: AckSigner, C: AckChecker>(
+    fn poll_inner<F: Fence, A: AckSigner, C: AckChecker, G: RuntimeAckGate>(
         &mut self,
         membership: &VerifiedMembership,
         local: &CorePeer<'_>,
@@ -1183,6 +1256,7 @@ impl ReconcileSession {
         fence: &mut F,
         signer: &mut A,
         check_ack: &mut C,
+        ack_gate: &mut G,
     ) -> io::Result<bool> {
         if mono < self.last_mono || utc < self.last_utc {
             return Err(bad());
@@ -1305,9 +1379,12 @@ impl ReconcileSession {
                     return Ok(false);
                 };
                 match kind {
-                    ACK if self.ack.serving.is_some() => self
-                        .accept_peer_ack(&body, grants, membership, revokers, utc, fence, signer)?,
-                    ACKED if self.ack.pending.is_some() => self.accept_ack_receipt(&body, utc)?,
+                    ACK if self.ack.serving.is_some() => self.accept_peer_ack(
+                        &body, grants, membership, revokers, utc, fence, signer, ack_gate,
+                    )?,
+                    ACKED if self.ack.pending.is_some() => {
+                        self.accept_ack_receipt(&body, utc, ack_gate)?;
+                    }
                     _ => return Err(bad()),
                 }
                 return Ok(false);
@@ -1577,8 +1654,9 @@ impl ReconcileSession {
                     if checked.is_failed() || !ack_binding_holds(checked.statement(), &expected) {
                         return Err(bad());
                     }
-                    // Persist delivery obligation BEFORE sending ANY ACK.
-                    self.runtime.lock().map_err(|_| bad())?.note_ack_delivery(
+                    // Persist delivery obligation BEFORE sending ANY ACK
+                    // (tag 6), through the owner gate.
+                    ack_gate.register_delivery(
                         self.peer,
                         digest,
                         utc,
@@ -1645,7 +1723,7 @@ impl ReconcileSession {
                     if checked.is_failed() || !ack_binding_holds(checked.statement(), &expected) {
                         return Err(bad());
                     }
-                    self.runtime.lock().map_err(|_| bad())?.note_ack_delivery(
+                    ack_gate.register_delivery(
                         self.peer,
                         digest,
                         utc,
@@ -1668,10 +1746,12 @@ impl ReconcileSession {
                 }
             }
             (Phase::Serving, ACK) => {
-                self.accept_peer_ack(&body, grants, membership, revokers, utc, fence, signer)?;
+                self.accept_peer_ack(
+                    &body, grants, membership, revokers, utc, fence, signer, ack_gate,
+                )?;
             }
             (Phase::AwaitEvent, ACKED) => {
-                self.accept_ack_receipt(&body, utc)?;
+                self.accept_ack_receipt(&body, utc, ack_gate)?;
             }
             (Phase::Serving, DONE) if self.pulls > 0 && body == [1] => {
                 self.phase = Phase::Complete;

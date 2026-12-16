@@ -24,11 +24,7 @@ use boreas_proto::{
     objects::{self, MldsaParameterSet, NodeRole as SignedRole, ObjectBody},
 };
 
-use super::{
-    load,
-    model::Role,
-    source::{self, Shape},
-};
+use super::{model::Role, source};
 
 const USAGE: &str = "boreas config legacy-verify <candidate.toml> --identity <local.signed>\n\
                      Offline only. Verifies an independently reviewed v4 candidate; \
@@ -112,7 +108,8 @@ fn verify_candidate(path: &Path, identity_path: &Path) -> Result<String, &'stati
     let source = source::read_single(path).map_err(|e| e.code())?;
     let text = source.members()[0].text();
     let parts = [super::merge::Part::new(0, "<single>", text)];
-    let config = load::validate(Shape::SingleFile, &parts).map_err(|_| "E_TEMPLATE_INVALID")?;
+    let config = super::load::validate(source::Shape::SingleFile, &parts)
+        .map_err(|_| "E_TEMPLATE_INVALID")?;
     if config.role != identity.role || config.trust.network.to_hex() != identity.network {
         return Err("E_TEMPLATE_IDENTITY_MISMATCH");
     }

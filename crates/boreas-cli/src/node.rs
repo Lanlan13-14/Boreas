@@ -20,12 +20,12 @@ use std::path::Path;
 #[cfg(feature = "openssl-inner-tls")]
 use crate::config::NodeRole as ConfigRole;
 
+#[allow(dead_code)]
 #[path = "mesh_probe.rs"]
 mod mesh_probe;
-pub use mesh_probe::SYNTAX as MESH_PROBE_SYNTAX;
+#[allow(dead_code)]
 #[path = "mesh_runtime.rs"]
 mod mesh_runtime;
-pub use mesh_runtime::SYNTAX as MESH_RUNTIME_SYNTAX;
 #[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
 #[path = "node_v3.rs"]
 mod node_v3;

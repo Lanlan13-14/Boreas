@@ -1275,7 +1275,7 @@ fn pending_view_rejects_incomplete_and_wrong_tuple_inputs() {
     // manifest entry's own (epoch, revoker_digest). The genuine tuple is
     // accepted; the same epoch under a genuinely different digest refuses,
     // exactly like the `advance` path.
-    let pending = AuthorityView::open_pending(
+    let _pending = AuthorityView::open_pending(
         &f.raw,
         &f.ed,
         &f.pq,

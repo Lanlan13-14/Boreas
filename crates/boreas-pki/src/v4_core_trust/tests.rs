@@ -574,7 +574,7 @@ fn statement_check_rejects_shape_errors_missing_or_corrupt_signatures() {
     let mut check = fixture.check();
     let mut tampered = fixture.raw.clone();
     tampered[108] = tampered[108].wrapping_add(1);
-    check.raw = tampered;
+    check.raw = tampered.clone();
     assert_eq!(
         check.run_statement(),
         Err(CoreHopTrustError::InvalidEdSignature)

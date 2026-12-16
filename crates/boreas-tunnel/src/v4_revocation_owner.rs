@@ -15,7 +15,9 @@
 use crate::{
     v4_admission::{AdmissionGuard, MonoTime},
     v4_hello_exchange::VerifiedHelloExchange,
-    v4_reconcile_stream::{CurrentRevoker, ReconcileSession, SharedRuntime, SigningKeys},
+    v4_reconcile_stream::{
+        CurrentRevoker, ReconcileSession, RuntimeAckGate, SharedRuntime, SigningKeys,
+    },
     v4_session_policy::LocalCoreTarget,
     ws::WsKeepaliveInterval,
 };
@@ -424,6 +426,98 @@ pub struct PollOutcome {
 
 pub struct RevocationOwner<C: Checkpoint, K: Cleanup> {
     state: Mutex<State<C, K>>,
+}
+
+/// Owner-serialized durable-ACK gate handed to a `ReconcileSession`
+/// while [`RevocationOwner::poll_reconciliation`] holds the owner gate.
+///
+/// Construction constraint: this adapter is built *only* inside
+/// `poll_reconciliation`, after the owner has observed the clock,
+/// checkpoint and ledger anchor, and it borrows a clone of the owner's
+/// `SharedRuntime` `Arc` (never the owner struct itself). A session
+/// therefore cannot escape the gate: the only handle it receives is
+/// this borrowed-`Arc` adapter, which is discarded when the poll call
+/// returns. Each `RuntimeAckGate` method acquires the runtime mutex
+/// *inside* the call — always under the owner gate already held by the
+/// caller — and revalidates that `(peer, digest)` is exactly the
+/// session's stored peer and digest for the operation (`peer` must be
+/// the stored peer; the runtime re-runs `note_ack_*`'s own checks,
+/// including the injected `ForeignAckChecker` for `persist_peer_ack`,
+/// inside the same locked persist). No nested acquisition of the owner
+/// outer mutex is ever attempted: re-entry would deadlock, and the
+/// adapter has no owner handle to re-enter with.
+///
+/// The owner's checkpoint / anchor / clock-floor gates are *not*
+/// re-run inline per operation — they are executed once by
+/// `poll_reconciliation` under the same owner-lock acquisition, and
+/// `advance_ledger_anchor` runs after the poll returns, *before* the
+/// session is re-installed, so no durable ACK write can escape the
+/// anchor advance. The adapter therefore adds no new serialization
+/// path: the lock order stays "owner lock → runtime lock" and the
+/// session never locks the runtime for these durable operations.
+pub struct InlineAckGate {
+    /// Clone of the owner's runtime `Arc`, borrowed only for the poll.
+    runtime: SharedRuntime,
+    /// The stored peer this gate is scoped to (the polled session).
+    peer: u8,
+}
+impl InlineAckGate {
+    /// Build from the owner's already-gated runtime clone and the
+    /// session's stored peer, inside `poll_reconciliation` only.
+    pub fn new(runtime: SharedRuntime, peer: u8) -> Self {
+        Self { runtime, peer }
+    }
+    /// Ownership revalidation: every method names the stored peer;
+    /// any other peer refused before any durable write.
+    fn check_peer(&self, peer: u8) -> io::Result<()> {
+        if peer != self.peer {
+            return Err(bad());
+        }
+        Ok(())
+    }
+}
+impl RuntimeAckGate for InlineAckGate {
+    fn register_delivery<F: AckChecker>(
+        &mut self,
+        peer: u8,
+        digest: [u8; 32],
+        utc: u64,
+        check_ack: &mut F,
+    ) -> io::Result<()> {
+        self.check_peer(peer)?;
+        self.runtime
+            .lock()
+            .map_err(|_| bad())?
+            .note_ack_delivery(peer, digest, utc, check_ack)
+    }
+    fn persist_peer_ack<F: AckChecker>(
+        &mut self,
+        peer: u8,
+        digest: [u8; 32],
+        ack_raw: &[u8],
+        utc: u64,
+        check_ack: &mut F,
+    ) -> io::Result<()> {
+        self.check_peer(peer)?;
+        self.runtime
+            .lock()
+            .map_err(|_| bad())?
+            .note_ack_accepted(peer, digest, ack_raw, utc, check_ack)
+    }
+    fn confirm_acked(&mut self, peer: u8, digest: [u8; 32], utc: u64) -> io::Result<()> {
+        self.check_peer(peer)?;
+        self.runtime
+            .lock()
+            .map_err(|_| bad())?
+            .note_ack_received(peer, digest, utc)
+    }
+    fn acked_received(&mut self, peer: u8, digest: &[u8; 32], utc: u64) -> io::Result<bool> {
+        self.check_peer(peer)?;
+        self.runtime
+            .lock()
+            .map_err(|_| bad())?
+            .acked_received(peer, digest, utc)
+    }
 }
 impl<C: Checkpoint, K: Cleanup> RevocationOwner<C, K> {
     /// Opens only pre-provisioned state and replays every committed event into
@@ -1077,6 +1171,13 @@ impl<C: Checkpoint, K: Cleanup> RevocationOwner<C, K> {
                 check_ack,
             )
         };
+        // Owner-serialized durable-ACK gate: the session's tag-6 /
+        // tag-4 / tag-5 persists go through this inline adapter, never
+        // through a session-held runtime lock. Built only here, from a
+        // clone of the owner's runtime Arc and the polled session's
+        // stored peer, while this owner gate is held; it borrows no
+        // owner handle and cannot re-enter the outer lock.
+        let mut ack_gate = InlineAckGate::new(Arc::clone(&s.runtime), peer_id);
         let result = session.poll(
             &membership,
             local,
@@ -1089,6 +1190,7 @@ impl<C: Checkpoint, K: Cleanup> RevocationOwner<C, K> {
             &mut s.fence,
             signer,
             &mut checked_ack,
+            &mut ack_gate,
         );
         let changed = session.import_count() != before;
         if result.is_err() || s.advance_ledger_anchor().is_err() {

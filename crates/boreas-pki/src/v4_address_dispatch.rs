@@ -361,7 +361,7 @@ fn dispatch_inner<P: Checkpoint, C: CurrentState>(
     /// The block below borrows the allocator through the guard's
     /// reborrowed mutable reference so the caller's `&mut` is restored
     /// untouched for clearing; the guard itself holds no state.
-    struct RequestGuard<'s, 'a, P, C> {
+    struct RequestGuard<'s, 'a, P: Checkpoint, C: CurrentState> {
         allocator: &'s mut Allocator<FileStore<P>, AddressAuthority<'a, C>>,
     }
     impl<'s, 'a, P: Checkpoint, C: CurrentState> Drop for RequestGuard<'s, 'a, P, C> {
@@ -526,7 +526,7 @@ mod tests {
         let raw = frame(&message).unwrap();
         let mut f = Framer::default();
         let mut got = None;
-        for (i, &b) in raw.iter().enumerate() {
+        for (i, &_b) in raw.iter().enumerate() {
             let (n, m) = f.push(&raw[i..i + 1]).unwrap();
             assert_eq!(n, 1);
             if m.is_some() { got = m; }

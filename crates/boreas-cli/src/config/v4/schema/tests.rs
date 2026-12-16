@@ -1234,7 +1234,7 @@ fn core_control_peer_hops_is_a_closed_parallel_array_at_schema_level() {
             .table()
             .get("peer-hops")
             .and_then(toml::Value::as_array)
-            .map(<[_]>::len),
+            .map(|values: &Vec<toml::Value>| values.len()),
         Some(1)
     );
 

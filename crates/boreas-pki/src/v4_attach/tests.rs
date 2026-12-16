@@ -1874,7 +1874,7 @@ fn dispatch_renew_commits_one_snapshot_and_failure_writes_no_row() {
     )
     .unwrap();
     assert_eq!(accepted.binding(), next_binding);
-    assert!(accepted.issued() >= NOW + 1 && accepted.expires() > accepted.issued());
+    assert!(accepted.issued() > NOW && accepted.expires() > accepted.issued());
     crate::v4_dynamic_lease::verify(
         &renewed_signed,
         &f.core,
@@ -2099,7 +2099,7 @@ fn dispatch_renew_lost_fence_writes_no_image_and_poisons_allocator() {
         &gate,
     );
     let mut alloc =
-        Allocator::recover(store, authority, pool, LeaseTime::from_micros(NOW)).unwrap();
+        Allocator::recover(store, authority, pool.clone(), LeaseTime::from_micros(NOW)).unwrap();
     let assigned = dispatch(
         &mut alloc,
         &access,

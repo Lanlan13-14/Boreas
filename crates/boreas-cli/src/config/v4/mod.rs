@@ -23,7 +23,6 @@ pub(crate) mod revocation_fence;
 pub mod revocation_provider;
 #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
 pub mod revocation_runtime;
-#[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
 pub(crate) mod run;
 mod schema;
 mod source;

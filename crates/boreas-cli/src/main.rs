@@ -1677,7 +1677,7 @@ fn run_config_save_candidate(args: &[String]) -> (u8, String, String) {
 }
 
 fn help_text() -> String {
-    let mut text = "boreas — Phase 0 policy/config/console foundation\n\n\
+    let text = "boreas — Phase 0 policy/config/console foundation\n\n\
      USAGE:\n\
      \x20 boreas [doctor|self-check|status [--json]|menu [--json] [--narrow]|console [--json] [--socket <p>] [--config <f>] [--service <u>]|confirm <action> <typed...>|config-check <path>|config-migrate <path>|config-save-candidate ...|help]\n\
      \x20 boreas-easy   (line-mode console: menu, service status/start/stop, updates)\n\
@@ -1742,7 +1742,6 @@ mod tests {
         Lang, dispatch, dispatch_with_columns, extract_lang_flag, is_easy_entrypoint, run,
         run_with_columns,
     };
-    use crate::config::RuntimeCapabilities;
     use crate::render::{self, BOX_WIDTH, display_width};
 
     fn args(values: &[&str]) -> Vec<String> {

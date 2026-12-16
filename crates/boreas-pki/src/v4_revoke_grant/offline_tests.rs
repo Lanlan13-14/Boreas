@@ -643,8 +643,8 @@ fn offline_and_session_verifiers_agree_on_every_field_binding() {
     let raw = statement.encode_tbs().expect("encodes");
     let (ed, pq) = sign_domain(&fixture.keys, SIGNING_DOMAIN, &raw);
     assert_eq!(
-        verify_offline_raw(&fixture, &raw, &ed, &pq, expected(), NOW),
-        verify_raw(&fixture, &raw, &ed, &pq, expected(), NOW)
+        verify_offline_raw(&fixture, &raw, &ed, &pq, expected(), NOW).map(|_| ()),
+        verify_raw(&fixture, &raw, &ed, &pq, expected(), NOW).map(|_| ())
     );
     assert_eq!(
         verify_offline_raw(&fixture, &raw, &ed, &pq, expected(), NOW),
@@ -656,8 +656,8 @@ fn offline_and_session_verifiers_agree_on_every_field_binding() {
     let raw = statement.encode_tbs().expect("encodes");
     let (ed, pq) = sign_domain(&fixture.keys, SIGNING_DOMAIN, &raw);
     assert_eq!(
-        verify_offline_raw(&fixture, &raw, &ed, &pq, expected(), NOW),
-        verify_raw(&fixture, &raw, &ed, &pq, expected(), NOW)
+        verify_offline_raw(&fixture, &raw, &ed, &pq, expected(), NOW).map(|_| ()),
+        verify_raw(&fixture, &raw, &ed, &pq, expected(), NOW).map(|_| ())
     );
     assert_eq!(
         verify_offline_raw(&fixture, &raw, &ed, &pq, expected(), NOW),
@@ -666,8 +666,8 @@ fn offline_and_session_verifiers_agree_on_every_field_binding() {
 
     // An expired grant is refused identically.
     assert_eq!(
-        verify_offline_fixture(&fixture, NOW + 100),
-        verify_fixture(&fixture, NOW + 100)
+        verify_offline_fixture(&fixture, NOW + 100).map(|_| ()),
+        verify_fixture(&fixture, NOW + 100).map(|_| ())
     );
     assert_eq!(
         verify_offline_fixture(&fixture, NOW + 100),
@@ -678,7 +678,7 @@ fn offline_and_session_verifiers_agree_on_every_field_binding() {
     let runtime_keys = root_keys(31);
     let (ed, pq) = sign_domain(&runtime_keys, SIGNING_DOMAIN, &fixture.raw);
     assert_eq!(
-        verify_offline_raw(&fixture, &fixture.raw, &ed, &pq, expected(), NOW),
-        verify_raw(&fixture, &fixture.raw, &ed, &pq, expected(), NOW)
+        verify_offline_raw(&fixture, &fixture.raw, &ed, &pq, expected(), NOW).map(|_| ()),
+        verify_raw(&fixture, &fixture.raw, &ed, &pq, expected(), NOW).map(|_| ())
     );
 }

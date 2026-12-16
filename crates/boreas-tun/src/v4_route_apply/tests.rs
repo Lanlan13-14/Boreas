@@ -1457,7 +1457,7 @@ mod reference_model_tests {
             p(0, 0, 0, 0, 0)
         };
         let mut allowed: Vec<V4Prefix> = vec![narrow];
-        for &pf in &pool {
+        for &pf in pool {
             if rng.chance(1, 16) {
                 allowed.push(pf);
             }

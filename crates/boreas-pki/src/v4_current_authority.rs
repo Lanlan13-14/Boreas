@@ -705,16 +705,16 @@ impl<C: Checkpoint> AuthorityView<C> {
         }
         s.head = head;
         s.clock = now;
-        s.manifest = next;
-        s.grants = gs;
-        s.revokers = rs;
-        s.grant_floor = grant_floor;
-        s.revoker_floor = revoker_floor;
         s.pending = next
             .entries
             .iter()
             .map(|entry| (entry.core, entry.clone()))
             .collect();
+        s.manifest = next;
+        s.grants = gs;
+        s.revokers = rs;
+        s.grant_floor = grant_floor;
+        s.revoker_floor = revoker_floor;
         Ok(())
     }
     pub fn revoker(

@@ -85,13 +85,21 @@ fn role_names_and_help() {
 
 #[test]
 fn usage_errors_fail_closed() {
-    for args in [
-        ["legacy-verify"].map(String::from),
-        ["legacy-verify", "CANARY-SECRET"].map(String::from),
-        ["legacy-verify", "a", "--identity"].map(String::from),
-        ["legacy-verify", "a", "--other", "b"].map(String::from),
-        ["legacy-verify", "a", "--identity", "b", "c"].map(String::from),
-        [
+    for args in Vec::<Vec<String>>::from([
+        Vec::from(["legacy-verify"]).map(String::from).to_vec(),
+        Vec::from(["legacy-verify", "CANARY-SECRET"])
+            .map(String::from)
+            .to_vec(),
+        Vec::from(["legacy-verify", "a", "--identity"])
+            .map(String::from)
+            .to_vec(),
+        Vec::from(["legacy-verify", "a", "--other", "b"])
+            .map(String::from)
+            .to_vec(),
+        Vec::from(["legacy-verify", "a", "--identity", "b", "c"])
+            .map(String::from)
+            .to_vec(),
+        Vec::from([
             "legacy-verify",
             "a",
             "--identity",
@@ -100,12 +108,15 @@ fn usage_errors_fail_closed() {
             "c",
             "--confirm",
             "REVIEW-ONLY",
-        ]
-        .map(String::from),
-        ["legacy-verify", "a", "--identity", "b", "--template", "c"].map(String::from),
-        ["check", "a"].map(String::from),
+        ])
+        .map(String::from)
+        .to_vec(),
+        Vec::from(["legacy-verify", "a", "--identity", "b", "--template", "c"])
+            .map(String::from)
+            .to_vec(),
+        Vec::from(["check", "a"]).map(String::from).to_vec(),
         Vec::<String>::new(),
-    ] {
+    ]) {
         let (status, out, err) = run(&args);
         assert_eq!(status, 2, "args: {:?}", args);
         assert!(out.is_empty(), "args: {:?}", args);

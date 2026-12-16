@@ -491,7 +491,7 @@ impl RevocationLog {
                 if !(1..=16).contains(&peer) || n == 0 || n > MAX_ACK || r.len() != 36 + n {
                     return Err(bad());
                 }
-                let found = self.find_digest(digest)?;
+                let _found = self.find_digest(digest)?;
                 let digest_arr: [u8; 32] = digest.try_into().map_err(|_| bad())?;
                 let _ = validate_foreign_ack(
                     &r[36..],
@@ -1497,7 +1497,7 @@ mod tests {
         }
     }
     fn fixtures() -> (RevocationLog, [u8; 32], Vec<u8>, u8) {
-        let mut log = RevocationLog {
+        let log = RevocationLog {
             file: File::open("/dev/null").unwrap(),
             lock: File::open("/dev/null").unwrap(),
             net_id: [1u8; 16],

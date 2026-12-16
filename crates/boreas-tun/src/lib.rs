@@ -98,19 +98,19 @@ fn checksum_valid(h: &[u8]) -> bool {
 }
 fn checksum(data: &[u8]) -> u16 {
     let mut sum = 0u64;
-    let mut chunks = data.chunks_exact(4);
-    for chunk in &mut chunks {
+    let (chunks, tail) = data.as_chunks::<4>();
+    for chunk in chunks {
         // A four-byte group is the concatenation of the same two big-endian
         // 16-bit words the old 2-byte fold added.
-        let word = u32::from_be_bytes(chunk.try_into().unwrap());
+        let word = u32::from_be_bytes(*chunk);
         sum += u64::from((word >> 16) as u16) + u64::from(word as u16);
     }
-    let tail = chunks.remainder();
-    for pair in tail.chunks_exact(2) {
-        sum += u64::from(u16::from_be_bytes(pair.try_into().unwrap()));
+    let (pairs, odd_tail) = tail.as_chunks::<2>();
+    for pair in pairs {
+        sum += u64::from(u16::from_be_bytes(*pair));
     }
-    if tail.len() % 2 == 1 {
-        sum += u64::from(*tail.last().unwrap()) << 8;
+    if !odd_tail.is_empty() {
+        sum += u64::from(odd_tail[0]) << 8;
     }
     while sum >> 16 != 0 {
         sum = (sum & 0xffff) + (sum >> 16);

@@ -1,6 +1,6 @@
 use toml::{Table, Value};
 
-use super::{canonical_keys, write_hop_key, write_protected, write_scalar, write_section, Sink};
+use super::{write_hop_key, write_protected, write_scalar, write_section, Sink};
 use crate::config::v4::model::Config;
 
 /// Top-level keys of `[core.control]` in canonical order: the schema's closed
@@ -45,7 +45,12 @@ pub(super) fn emit_control(config: &Config, sink: &mut impl Sink) {
 
 /// Emit one table's entries in canonical order: `key_order` first, then every
 /// remaining key in ascending byte order.
-fn emit_table(table: &Table, sink: &mut impl Sink, key_order: &[&str], path: &mut Vec<&str>) {
+fn emit_table<'a>(
+    table: &Table,
+    sink: &mut impl Sink,
+    key_order: &[&'a str],
+    path: &mut Vec<&'a str>,
+) {
     let keys = canonical_keys(table, key_order);
     for key in keys {
         let Some(value) = table.get(key) else {
@@ -55,7 +60,7 @@ fn emit_table(table: &Table, sink: &mut impl Sink, key_order: &[&str], path: &mu
     }
 }
 
-fn emit_table_entry(key: &str, value: &Value, sink: &mut impl Sink, path: &mut Vec<&str>) {
+fn emit_table_entry<'a>(key: &str, value: &Value, sink: &mut impl Sink, path: &mut Vec<&'a str>) {
     match value {
         Value::Table(table) => {
             path.push(key);
@@ -85,7 +90,7 @@ fn emit_table_entry(key: &str, value: &Value, sink: &mut impl Sink, path: &mut V
 }
 
 /// `key_order` members that are present, then every other key sorted.
-pub(super) fn canonical_keys<'a>(table: &'a Table, key_order: &[&str]) -> Vec<&'a str> {
+pub(super) fn canonical_keys<'a>(table: &'a Table, key_order: &[&'a str]) -> Vec<&'a str> {
     let mut keys: Vec<&str> = key_order
         .iter()
         .copied()
@@ -105,7 +110,8 @@ pub(super) fn canonical_keys<'a>(table: &'a Table, key_order: &[&str]) -> Vec<&'
 fn write_entry(key: &str, value: &Value, sink: &mut impl Sink) {
     match value {
         Value::String(value) => write_protected(sink, key, value),
-        Value::Integer(value) | Value::Boolean(value) => write_scalar(sink, key, value),
+        Value::Integer(value) => write_scalar(sink, key, value),
+        Value::Boolean(value) => write_scalar(sink, key, value),
         Value::Float(value) => write_scalar(sink, key, format_float(*value)),
         Value::Datetime(value) => write_scalar(sink, key, value),
         Value::Array(values) => {
