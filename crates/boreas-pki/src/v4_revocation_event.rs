@@ -849,34 +849,40 @@ mod tests {
     #[test]
     fn offline_binding_rejects_window_outside_intersection() {
         // Binding starts before the grant (and hop/policy) window.
-        let fixture = fixture_with_windows(
+        let fixture_window = fixture_with_windows(
             (WIN_START, WIN_END),
             (WIN_START, WIN_END),
             (WIN_START + 10, WIN_END),
             (WIN_START + 10, WIN_END),
         );
         assert_eq!(
-            verify_at(&fixture, WIN_START + 10),
+            verify_at(&fixture_window, WIN_START + 10),
             Err(Error::Unauthorized)
         );
 
         // Binding ends after the root-signed hop window.
-        let fixture = fixture_with_windows(
+        let fixture_window = fixture_with_windows(
             (WIN_START, WIN_END),
             (WIN_START, WIN_END),
             (WIN_START, WIN_END),
             (WIN_START, WIN_END + 10),
         );
-        assert_eq!(verify_at(&fixture, WIN_START), Err(Error::Unauthorized));
+        assert_eq!(
+            verify_at(&fixture_window, WIN_START),
+            Err(Error::Unauthorized)
+        );
 
         // Binding ends after the policy window.
-        let fixture = fixture_with_windows(
+        let fixture_window = fixture_with_windows(
             (WIN_START, WIN_END),
             (WIN_START, WIN_END + 10),
             (WIN_START, WIN_END + 10),
             (WIN_START, WIN_END + 10),
         );
-        assert_eq!(verify_at(&fixture, WIN_START), Err(Error::Unauthorized));
+        assert_eq!(
+            verify_at(&fixture_window, WIN_START),
+            Err(Error::Unauthorized)
+        );
 
         // `now` before the binding window, and at/after its expiry.
         let fx = fixture();

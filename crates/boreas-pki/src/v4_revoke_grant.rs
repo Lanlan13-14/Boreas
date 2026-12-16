@@ -676,6 +676,7 @@ struct VerifiedGrantFields {
 /// Shared body of both verifiers. The check order is fixed and identical:
 /// exact shape, then the independent network/policy/Core/time bindings, then
 /// the hop-token binding, then both root signatures.
+#[allow(clippy::too_many_arguments)]
 fn verify_grant_against_hop(
     raw_grant: &[u8],
     ed25519_signature: &[u8],
@@ -733,10 +734,10 @@ fn verify_grant_against_hop(
     }
     // Offline tier only: the root-signed hop statement must still be valid at
     // this `now_us`. The session tier leaves this `None` and never reaches it.
-    if let Some((hop_not_before, hop_expires)) = hop.validity {
-        if now_us < hop_not_before || now_us >= hop_expires {
-            return Err(RevokeGrantError::StaleCoreHopStatement);
-        }
+    if let Some((hop_not_before, hop_expires)) = hop.validity
+        && (now_us < hop_not_before || now_us >= hop_expires)
+    {
+        return Err(RevokeGrantError::StaleCoreHopStatement);
     }
 
     verify_root_signatures(

@@ -882,7 +882,7 @@ impl Coordinator {
                 return Err(bad());
             }
             let cand = (n, seq, digest);
-            if best.map_or(true, |b| cand < b) {
+            if best.is_none_or(|b| cand < b) {
                 best = Some(cand);
             }
         }

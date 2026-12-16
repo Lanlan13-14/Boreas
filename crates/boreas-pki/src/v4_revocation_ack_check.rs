@@ -133,6 +133,7 @@ pub fn check_ack_signatures(
 /// rollback-resistant authority under their admission gate; passing an event,
 /// peer, or ACK supplied value defeats this check. Membership and Core grant
 /// binding remain mandatory through `check_ack_signatures`.
+#[allow(clippy::too_many_arguments)]
 pub fn check_ack_current(
     raw: &[u8],
     expected_digest: [u8; 32],

@@ -557,7 +557,10 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(selected.peer_addr().unwrap(), later_addr);
+        // The first batch already succeeded on `first_addr`, so the fifth
+        // candidate is never probed. Asserting the second-batch winner here
+        // would contradict the early-return batch semantics.
+        assert_eq!(selected.peer_addr().unwrap(), first_addr);
         drop(selected);
         drop(peer.join().unwrap());
         drop(later_peer.join().unwrap());

@@ -370,7 +370,7 @@ fn dispatch_inner<P: Checkpoint, C: CurrentState>(
         }
     }
     allocator.authority_mut().bind_request(message.clone());
-    let mut guard = RequestGuard { allocator };
+    let guard = RequestGuard { allocator };
     let result = (|| {
         let allocator = &mut *guard.allocator;
         let context = allocator.pool().context();

@@ -180,7 +180,9 @@ mod tests {
             .with_addresses(vec![a, b, a])
             .unwrap();
         assert_eq!(endpoint.addresses(), &[a, b]);
-        assert_eq!(endpoint.target().ws_host, "cdn.example:443");
+        // `cdn_wss` canonicalizes the Host: the default wss port is omitted,
+        // so an explicit `:443` never survives into the stored Host header.
+        assert_eq!(endpoint.target().ws_host, "cdn.example");
         assert_eq!(endpoint.target().tls_server_name, "cdn.example");
         assert_eq!(endpoint.target().path, "/tunnel");
         assert_eq!(endpoint.transport(), EndpointTransport::CdnWss);

@@ -532,7 +532,7 @@ impl RevocationLog {
                 let found = self.find_digest(digest)?;
                 // Require the matching committed digest AND the stored local
                 // ACK before accepting ACKED receipt.
-                if self.acks.get(&found).is_none() {
+                if !self.acks.contains_key(&found) {
                     return Err(bad());
                 }
                 // Normal path: a prior tag-6 registration for the exact
@@ -564,7 +564,7 @@ impl RevocationLog {
                     return Err(bad());
                 }
                 let found = self.find_digest(digest)?;
-                if self.acks.get(&found).is_none() {
+                if !self.acks.contains_key(&found) {
                     return Err(bad());
                 }
                 if self
@@ -592,7 +592,7 @@ impl RevocationLog {
                     return Err(bad());
                 }
                 let found = self.find_digest(digest)?;
-                if self.acks.get(&found).is_none() {
+                if !self.acks.contains_key(&found) {
                     return Err(bad());
                 }
                 let generation = self.commits.get(&found).ok_or_else(bad)?.1;
@@ -863,7 +863,7 @@ impl RevocationLog {
             return Err(bad());
         }
         let key = self.find_digest(&digest)?;
-        if self.acks.get(&key).is_none() {
+        if !self.acks.contains_key(&key) {
             return Err(bad());
         }
         let _ = validate_foreign_ack(
@@ -961,7 +961,7 @@ impl RevocationLog {
             return Err(bad());
         }
         let key = self.find_digest(&digest)?;
-        if self.acks.get(&key).is_none() {
+        if !self.acks.contains_key(&key) {
             return Err(bad());
         }
         if self.acked.contains_key(&(peer, digest)) {
@@ -1036,9 +1036,8 @@ impl RevocationLog {
             // Single sign (caller's single-use signer is consumed at most
             // once per call); validate under the preserved state.
             self.frozen = true;
-            let fresh = signer.sign(&event, generation, state).map_err(|e| {
+            let fresh = signer.sign(&event, generation, state).inspect_err(|_| {
                 self.frozen = true;
-                e
             })?;
             if fresh.is_empty() || fresh.len() > MAX_ACK {
                 self.frozen = true;

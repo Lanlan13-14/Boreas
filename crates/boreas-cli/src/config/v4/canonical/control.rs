@@ -60,7 +60,12 @@ fn emit_table<'a>(
     }
 }
 
-fn emit_table_entry<'a>(key: &str, value: &Value, sink: &mut impl Sink, path: &mut Vec<&'a str>) {
+fn emit_table_entry<'a>(
+    key: &'a str,
+    value: &Value,
+    sink: &mut impl Sink,
+    path: &mut Vec<&'a str>,
+) {
     match value {
         Value::Table(table) => {
             path.push(key);

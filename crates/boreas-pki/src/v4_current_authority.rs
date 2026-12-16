@@ -85,10 +85,10 @@ fn reject_old_epoch(
     if epoch == 0 || digest == [0; 32] {
         return Err(bad());
     }
-    if let Some((old_epoch, old_digest)) = previous {
-        if epoch < old_epoch || (epoch == old_epoch && digest != old_digest) {
-            return Err(bad());
-        }
+    if let Some((old_epoch, old_digest)) = previous
+        && (epoch < old_epoch || (epoch == old_epoch && digest != old_digest))
+    {
+        return Err(bad());
     }
     Ok(())
 }
@@ -567,6 +567,7 @@ impl<C: Checkpoint> AuthorityView<C> {
         s.revokers.insert(n.core, keys);
         Ok(())
     }
+    #[allow(dead_code)]
     fn check(&self, now: u64) -> io::Result<()> {
         let mut s = self.state.lock().map_err(|_| bad())?;
         Self::check_state(&mut s, now)
@@ -815,6 +816,7 @@ impl OfflineGrantIndex {
     /// callers cannot satisfy this API with an unverified `Manifest` value.
     /// It then re-decodes the canonical bytes and stores their exact `Head`.
     /// `previous` carries the independent per-Core epoch floor forward.
+    #[allow(clippy::too_many_arguments)]
     pub fn bind(
         raw: &[u8],
         manifest_ed25519: &[u8],

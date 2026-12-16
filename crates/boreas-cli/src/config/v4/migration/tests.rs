@@ -86,17 +86,24 @@ fn role_names_and_help() {
 #[test]
 fn usage_errors_fail_closed() {
     for args in Vec::<Vec<String>>::from([
-        Vec::from(["legacy-verify"]).map(String::from).to_vec(),
+        Vec::from(["legacy-verify"])
+            .into_iter()
+            .map(String::from)
+            .to_vec(),
         Vec::from(["legacy-verify", "CANARY-SECRET"])
+            .into_iter()
             .map(String::from)
             .to_vec(),
         Vec::from(["legacy-verify", "a", "--identity"])
+            .into_iter()
             .map(String::from)
             .to_vec(),
         Vec::from(["legacy-verify", "a", "--other", "b"])
+            .into_iter()
             .map(String::from)
             .to_vec(),
         Vec::from(["legacy-verify", "a", "--identity", "b", "c"])
+            .into_iter()
             .map(String::from)
             .to_vec(),
         Vec::from([
@@ -109,12 +116,17 @@ fn usage_errors_fail_closed() {
             "--confirm",
             "REVIEW-ONLY",
         ])
+        .into_iter()
         .map(String::from)
         .to_vec(),
         Vec::from(["legacy-verify", "a", "--identity", "b", "--template", "c"])
+            .into_iter()
             .map(String::from)
             .to_vec(),
-        Vec::from(["check", "a"]).map(String::from).to_vec(),
+        Vec::from(["check", "a"])
+            .into_iter()
+            .map(String::from)
+            .to_vec(),
         Vec::<String>::new(),
     ]) {
         let (status, out, err) = run(&args);

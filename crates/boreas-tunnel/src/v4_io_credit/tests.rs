@@ -553,7 +553,7 @@ fn outbound_available_matches_reservation_accounting() {
     assert!(credit.has_outbound_reserved(Lane::Business));
     assert_eq!(credit.outbound_available(Lane::Business), Ok(5));
     assert_eq!(credit.mark_sent(first), Ok(3));
-    assert!(credit.has_outbound_reserved(Lane::Business) == false);
+    assert!(!credit.has_outbound_reserved(Lane::Business));
     assert_eq!(credit.outbound_available(Lane::Business), Ok(5));
 
     let second = credit
