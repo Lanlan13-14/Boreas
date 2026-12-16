@@ -446,6 +446,7 @@ mod tests {
     /// invocations. It always rejects, so it can never authorize a grant;
     /// this is NOT a production authority and must never be used in one.
     #[derive(Default)]
+    #[expect(dead_code)]
     struct ProbeAuthority { calls: usize }
     impl LiveAuthority for ProbeAuthority {
         fn check(&mut self, _attachment: &VerifiedAttachmentGrant, _op: crate::v4_address::Operation, _now: LeaseTime) -> Result<(), AuthorityRejected> {

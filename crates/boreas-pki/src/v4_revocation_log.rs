@@ -1522,11 +1522,11 @@ mod tests {
         // with real trust.
         (log, digest, vec![7u8], 3)
     }
-    fn stubs() -> (
-        NoopFence,
-        impl FnMut(&[u8], u64) -> io::Result<VerifiedEvent>,
-        impl FnMut(&[u8], [u8; 32]) -> io::Result<CheckedAckSignatures>,
-    ) {
+    // Both stubs always fail identically; they share no state, so one
+    // fn-pointer type covers both without a complex tuple return.
+    type Fail<T> = fn(&[u8], T) -> io::Result<VerifiedEvent>;
+    type FailAck = fn(&[u8], [u8; 32]) -> io::Result<CheckedAckSignatures>;
+    fn stubs() -> (NoopFence, Fail<u64>, FailAck) {
         (
             NoopFence,
             |_: &[u8], _: u64| Err::<VerifiedEvent, _>(bad()),

@@ -650,8 +650,8 @@ fn offline_key_binding_is_real_dual_signed_evidence() {
     assert!(
         verify_offline_key_binding(
             &f.binding_raw,
-            &vec![0u8; 64],
-            &vec![0u8; 3309],
+            &[0u8; 64],
+            &[0u8; 3309],
             &f.signer_ed_spki,
             &f.signer_pq_spki,
             &f.grant,

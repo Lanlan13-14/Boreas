@@ -109,7 +109,7 @@ fn offline_grant_yields_a_distinct_metadata_only_token() {
 
     // The comparison helper accepts only the root-signed tier.
     assert!(grant.binds_root_signed_hop(&fixture.signed_hop));
-    let token = grant.clone();
+    let token = grant;
     assert_eq!(token, grant);
 
     // The two tiers are distinct types by construction: an offline result can
@@ -631,7 +631,8 @@ fn offline_and_session_verifiers_agree_on_every_field_binding() {
     // the signature step is rejected by the session path identically.
     let fixture = fixture();
 
-    let cases: Vec<(&[u8], &[u8], &[u8], ExpectedRevokerCore)> =
+    type RawCase<'a> = (&'a [u8], &'a [u8], &'a [u8], ExpectedRevokerCore);
+    let cases: Vec<RawCase<'_>> =
         vec![(&fixture.raw, &fixture.ed_sig, &fixture.pq_sig, expected())];
     let (raw, ed, pq, expected_core) = cases[0];
     let offline = verify_offline_raw(&fixture, raw, ed, pq, expected_core, NOW);
