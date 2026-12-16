@@ -1677,7 +1677,7 @@ fn run_config_save_candidate(args: &[String]) -> (u8, String, String) {
 }
 
 fn help_text() -> String {
-    let text = "boreas — Phase 0 policy/config/console foundation\n\n\
+    "boreas — Phase 0 policy/config/console foundation\n\n\
      USAGE:\n\
      \x20 boreas [doctor|self-check|status [--json]|menu [--json] [--narrow]|console [--json] [--socket <p>] [--config <f>] [--service <u>]|confirm <action> <typed...>|config-check <path>|config-migrate <path>|config-save-candidate ...|help]\n\
      \x20 boreas-easy   (line-mode console: menu, service status/start/stop, updates)\n\
@@ -1713,8 +1713,7 @@ fn help_text() -> String {
      command starts a daemon, opens sockets, loads key or trust-anchor\n\
      contents, or establishes TLS.\n\n\
      No production daemon, TUN data plane, or control socket is implemented.\n"
-        .to_string();
-    text
+        .to_string()
 }
 
 fn doctor_json() -> String {

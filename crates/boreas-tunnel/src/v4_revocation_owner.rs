@@ -1408,19 +1408,17 @@ impl<C: Checkpoint, K: Cleanup> RevocationOwner<C, K> {
         // Live pending gate: bounded pending obligations are normal
         // pending, never a poison. `ack_delivery_pending` only reads the
         // durable log; it manufactures no `ACKED` from a tag-6.
-        let delivery_pending = {
-            let pending: io::Result<bool> = s
-                .runtime
-                .lock()
-                .map(|mut rt| rt.ack_delivery_pending(utc))
-                .map_err(|_| ())
-                .and_then(|pending| pending.map_err(|_| ()));
-            match pending {
-                Ok(pending) => pending,
-                Err(()) => {
-                    s.poisoned = true;
-                    return Err(bad());
-                }
+        let delivery_pending = match s
+            .runtime
+            .lock()
+            .map(|mut rt| rt.ack_delivery_pending(utc).ok())
+            .ok()
+            .flatten()
+        {
+            Some(pending) => pending,
+            None => {
+                s.poisoned = true;
+                return Err(bad());
             }
         };
         if delivery_pending {
@@ -1480,19 +1478,17 @@ impl<C: Checkpoint, K: Cleanup> RevocationOwner<C, K> {
         // the same pending state must never become a poison here. The
         // scheduler drains peers via `drain_pending_ack_delivery` and
         // retries; nothing is frozen or poisoned by a bounded pending.
-        let delivery_pending = {
-            let pending: io::Result<bool> = s
-                .runtime
-                .lock()
-                .map(|mut rt| rt.ack_delivery_pending(utc))
-                .map_err(|_| ())
-                .and_then(|pending| pending.map_err(|_| ()));
-            match pending {
-                Ok(pending) => pending,
-                Err(()) => {
-                    s.poisoned = true;
-                    return Err(bad());
-                }
+        let delivery_pending = match s
+            .runtime
+            .lock()
+            .map(|mut rt| rt.ack_delivery_pending(utc).ok())
+            .ok()
+            .flatten()
+        {
+            Some(pending) => pending,
+            None => {
+                s.poisoned = true;
+                return Err(bad());
             }
         };
         if delivery_pending {

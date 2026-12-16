@@ -639,7 +639,7 @@ fn digest_ignores_formatting_comments_and_key_order() {
 /// every depth the schema's verbatim storage allows (array of tables, inline
 /// table, table value, integer and boolean leaves).
 fn control_source(manifest: &str, reverse: bool) -> String {
-    let mut entries = vec![
+    let mut entries: Vec<String> = vec![
         "manifest = \"manifest-canary\"".to_string(),
         format!("manifest-ed25519 = \"{manifest}\""),
         "manifest-mldsa65 = \"mldsa-canary\"".to_string(),

@@ -832,6 +832,7 @@ impl Config {
 
     /// Machine-readable summary. Secret-bearing values are replaced; `net_id` is
     /// a public genesis identifier and the path counts are not secret.
+    #[cfg_attr(not(feature = "openssl-inner-tls"), allow(dead_code))]
     pub fn redacted_json(&self) -> String {
         let (backup_present, probe_paths) =
             (self.uplinks.backup.is_some(), self.uplinks.probe_paths);
@@ -1117,6 +1118,7 @@ fn save_candidate_bytes(bytes: &str) -> Result<String, ConfigError> {
 }
 
 #[cfg(target_os = "linux")]
+#[allow(dead_code)]
 pub(crate) fn save_v4_candidate_bytes(bytes: &str) -> Result<String, ConfigError> {
     let root = if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
         let path = PathBuf::from(xdg);
@@ -1303,6 +1305,7 @@ fn save_candidate_bytes(_bytes: &str) -> Result<String, ConfigError> {
 }
 
 #[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
 fn save_v4_candidate_bytes(_bytes: &str) -> Result<String, ConfigError> {
     Err(ConfigError::CandidateSaveUnsupported)
 }

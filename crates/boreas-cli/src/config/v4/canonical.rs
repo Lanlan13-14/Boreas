@@ -164,7 +164,7 @@ impl Sink for TestSink {
 }
 
 /// Private output target: formatted text, or one protected value.
-trait Sink {
+pub(super) trait Sink {
     /// Emit already canonical, non-secret text verbatim.
     fn text(&mut self, text: &str);
 

@@ -31,6 +31,7 @@ mod mesh_runtime;
 mod node_v3;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize)]
+#[allow(dead_code)]
 pub(crate) enum OuterTransport {
     #[serde(rename = "cdn-wss")]
     Wss,
@@ -55,6 +56,7 @@ impl OuterTransport {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn parse(value: &str) -> Result<Self, String> {
         match value {
             "cdn-wss" => Ok(Self::Wss),
@@ -195,6 +197,7 @@ pub(crate) fn outer_acceptor(
     }
 }
 
+#[allow(dead_code)]
 pub fn run(args: &[String]) -> (u8, String, String) {
     match args.first().map(String::as_str) {
         #[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
@@ -244,6 +247,7 @@ pub fn run(args: &[String]) -> (u8, String, String) {
     }
 }
 
+#[allow(dead_code)]
 fn node_transport(args: &[String]) -> Result<OuterTransport, String> {
     match args {
         [] => Ok(OuterTransport::Direct),
@@ -253,6 +257,7 @@ fn node_transport(args: &[String]) -> Result<OuterTransport, String> {
 }
 
 #[cfg(not(feature = "openssl-inner-tls"))]
+#[allow(dead_code)]
 fn no_backend(command: &str) -> (u8, String, String) {
     (
         2,
@@ -264,6 +269,7 @@ fn no_backend(command: &str) -> (u8, String, String) {
 }
 
 #[cfg(not(feature = "openssl-inner-tls"))]
+#[allow(dead_code)]
 fn serve(
     _config_path: &str,
     _listen: &str,
@@ -274,6 +280,7 @@ fn serve(
 }
 
 #[cfg(not(feature = "openssl-inner-tls"))]
+#[allow(dead_code)]
 fn connect(
     _config_path: &str,
     _endpoint: &str,

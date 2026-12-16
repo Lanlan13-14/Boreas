@@ -35,11 +35,13 @@ const USAGE: &str = "boreas config legacy-verify <candidate.toml> --identity <lo
 /// validation: the resulting claims are usable only for matching a
 /// local v4 candidate, and the output of this module never reports
 /// them as verified.
+#[allow(dead_code)]
 struct Identity {
     role: Role,
     network: String,
 }
 
+#[allow(dead_code)]
 fn decode_identity(data: &[u8]) -> Result<Identity, &'static str> {
     // This is strictly structure parsing, NOT signature, time or root validation.
     let signed = SignedObject::decode(data).map_err(|_| "E_IDENTITY_INVALID_OR_UNSUPPORTED")?;
@@ -64,11 +66,13 @@ fn decode_identity(data: &[u8]) -> Result<Identity, &'static str> {
     })
 }
 
+#[allow(dead_code)]
 fn read_identity(path: &Path) -> Result<Identity, &'static str> {
     let data = source::read_binary(path, MAX_SIGNED_OBJECT_LEN).map_err(|e| e.code())?;
     decode_identity(&data)
 }
 
+#[allow(dead_code)]
 fn hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -77,6 +81,7 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
+#[allow(dead_code)]
 fn role_name(role: Role) -> &'static str {
     match role {
         Role::Edge => "edge",
