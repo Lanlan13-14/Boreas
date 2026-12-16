@@ -32,7 +32,7 @@ fn online_args(args: &[String]) -> Option<(&str, &str)> {
 /// The optional feed is the same HTTPS base the existing online handoff
 /// accepts. Omitting it keeps the installed release root. This parser never
 /// treats a bare check as approval and never accepts a second channel.
-fn explicit_apply(args: &[String]) -> Option<ExplicitApply<'static>> {
+fn explicit_apply<'a>(args: &'a [String]) -> Option<ExplicitApply<'a>> {
     let rest = match args {
         [mode, flag, rest @ ..] if mode == "apply" && flag == "--apply" => rest,
         _ => return None,
