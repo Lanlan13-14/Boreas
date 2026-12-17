@@ -345,7 +345,10 @@ impl<A> PreparedControl<A> {
         self.remote_peers.get(index).map(|peer| &peer.signed_hop)
     }
     /// Exact bounded root-signed bytes for the next real named handshake.
-    pub fn remote_hop_evidence(&self, index: usize) -> Option<&CoreHopEvidence> {
+    pub fn remote_hop_evidence(
+        &self,
+        index: usize,
+    ) -> Option<&material::control_evidence::CoreHopEvidence> {
         let retained = self.remote_peers.get(index)?;
         self.evidence.peer_hops.get(retained.hop_evidence_index)
     }
@@ -448,10 +451,7 @@ fn verify_offline_entry(
             .revoker_ed25519
             .get(grant_index)
             .ok_or(StartupError::EvidenceInvalid)?,
-        mldsa65_signature: evidence
-            .revoker_mldsa65
-            .get(grant_index)
-            .ok_or(StartupError::EvidenceInvalid)?,
+        mldsa65_signature: &evidence.revoker_mldsa65[grant_index][..],
         root,
         policy,
         expected_core: expected,
@@ -480,10 +480,7 @@ fn verify_offline_entry(
             .key_binding_ed25519
             .get(grant_index)
             .ok_or(StartupError::EvidenceInvalid)?,
-        evidence
-            .key_binding_mldsa65
-            .get(grant_index)
-            .ok_or(StartupError::EvidenceInvalid)?,
+        &evidence.key_binding_mldsa65[grant_index][..],
         evidence
             .ed25519_spki
             .get(grant_index)
@@ -547,7 +544,7 @@ pub fn prepare_material(config: &Config, now_us: u64) -> Result<PreparedControl<
     let manifest = boreas_pki::v4_current_authority::verify_manifest(
         &evidence.manifest,
         &evidence.manifest_ed25519,
-        &evidence.manifest_mldsa65,
+        &evidence.manifest_mldsa65[..],
         root,
         &policy,
         now_us,
@@ -585,7 +582,7 @@ pub fn prepare_material(config: &Config, now_us: u64) -> Result<PreparedControl<
         .zip(&evidence.grant_ed25519)
         .zip(&evidence.grant_mldsa65)
     {
-        let grant = verify_root_authorization(raw, ed, pq, root, policy.net_id(), now_us)
+        let grant = verify_root_authorization(raw, ed, &pq[..], root, policy.net_id(), now_us)
             .map_err(|_| StartupError::Authority)?;
         if !matches!(
             grant.issuer_record().authority,
@@ -619,10 +616,7 @@ pub fn prepare_material(config: &Config, now_us: u64) -> Result<PreparedControl<
                 .revoker_ed25519
                 .get(index)
                 .ok_or(StartupError::EvidenceInvalid)?,
-            mldsa65_signature: evidence
-                .revoker_mldsa65
-                .get(index)
-                .ok_or(StartupError::EvidenceInvalid)?,
+            mldsa65_signature: &evidence.revoker_mldsa65[index][..],
             root,
             policy: &policy,
             expected_core: ExpectedRevokerCore::new(core_id, member.identity_generation)
@@ -644,10 +638,7 @@ pub fn prepare_material(config: &Config, now_us: u64) -> Result<PreparedControl<
                     .key_binding_ed25519
                     .get(index)
                     .ok_or(StartupError::EvidenceInvalid)?,
-                evidence
-                    .key_binding_mldsa65
-                    .get(index)
-                    .ok_or(StartupError::EvidenceInvalid)?,
+                &evidence.key_binding_mldsa65[index][..],
                 evidence
                     .ed25519_spki
                     .get(index)
@@ -859,7 +850,7 @@ pub struct SharedCleanup<F>(F);
 
 impl<F> SharedCleanup<F>
 where
-    F: FnMut(&Statement, &Impact, u64) -> io::Result<FenceState> + Send,
+    F: FnMut(&Statement, &Impact, u64) -> io::Result<FenceState> + Send + Sync,
 {
     pub fn new(fence: F) -> Self {
         Self(fence)
@@ -868,7 +859,7 @@ where
 
 impl<F> Cleanup for SharedCleanup<F>
 where
-    F: FnMut(&Statement, &Impact, u64) -> io::Result<FenceState> + Send,
+    F: FnMut(&Statement, &Impact, u64) -> io::Result<FenceState> + Send + Sync,
 {
     fn fence(
         &mut self,
@@ -898,7 +889,10 @@ pub fn bootstrap<C, F>(
 >
 where
     C: Checkpoint + Send + 'static,
-    F: FnMut(&Statement, &Impact, u64) -> io::Result<FenceState> + Send + 'static,
+    F: FnMut(&Statement, &Impact, u64) -> io::Result<FenceState>
+        + Send
+        + Sync
+        + 'static,
 {
     let mut prepared = prepare_material(config, now_us)?;
     if !state_dir.is_absolute() {
@@ -1048,8 +1042,8 @@ where
                         .core_hop_evidence()
                         .map_err(|_| StartupError::Authority)?;
                     let signed = verify_core_hop_statement(&CoreHopStatementVerification {
-                        statement: &evidence.statement,
-                        ed25519_signature: &evidence.ed25519,
+                        statement: &evidence.statement[..],
+                        ed25519_signature: &evidence.ed25519[..],
                         mldsa65_signature: &evidence.mldsa65[..],
                         root: prepared.core.network_root_pin(),
                         expected_core: expected_hop,
@@ -1080,7 +1074,7 @@ where
             let grant = verify_offline_current_revoker_grant(&OfflineRevokerGrantVerification {
                 grant: online,
                 ed25519_signature: ed,
-                mldsa65_signature: pq,
+                mldsa65_signature: &pq[..],
                 root: prepared.core.network_root_pin(),
                 policy: &policy,
                 expected_core: expected,
@@ -1166,7 +1160,7 @@ where
         ),
     )
     .map_err(|_| StartupError::Ledger)?;
-    prepared.authority = Some(authority);
+    prepared.authority = Some(());
     Ok((owner, prepared))
 }
 
@@ -1402,7 +1396,7 @@ fn signed_status(evidence: &material::control_evidence::ControlEvidence) -> io::
 /// call that asks `synchronized`.
 pub struct CoreStartup<
     C: Checkpoint,
-    F: FnMut(&Statement, &Impact, u64) -> io::Result<FenceState> + Send,
+    F: FnMut(&Statement, &Impact, u64) -> io::Result<FenceState> + Send + 'static + Sync,
 > {
     owner: RevocationOwner<ReconcileCheckpoint<LocalCheckpoint>, SharedCleanup<F>>,
     prepared: PreparedControl<AuthorityView<C>>,
@@ -1411,7 +1405,7 @@ pub struct CoreStartup<
 impl<C, F> CoreStartup<C, F>
 where
     C: Checkpoint + Send + 'static,
-    F: FnMut(&Statement, &Impact, u64) -> io::Result<FenceState> + Send + 'static,
+    F: FnMut(&Statement, &Impact, u64) -> io::Result<FenceState> + Send + Sync + 'static,
 {
     pub fn owner(
         &self,
@@ -1609,11 +1603,7 @@ fn bind_session_revoker_from_exchange(
             .revoker_ed25519
             .get(index)
             .ok_or(StartupError::EvidenceInvalid)?,
-        mldsa65_signature: prepared
-            .evidence
-            .revoker_mldsa65
-            .get(index)
-            .ok_or(StartupError::EvidenceInvalid)?,
+        mldsa65_signature: &prepared.evidence.revoker_mldsa65[index][..],
         root,
         policy: &policy,
         expected_core: expected,
@@ -1643,11 +1633,7 @@ fn bind_session_revoker_from_exchange(
             .key_binding_ed25519
             .get(index)
             .ok_or(StartupError::EvidenceInvalid)?,
-        prepared
-            .evidence
-            .key_binding_mldsa65
-            .get(index)
-            .ok_or(StartupError::EvidenceInvalid)?,
+        &prepared.evidence.key_binding_mldsa65[index][..],
         prepared
             .evidence
             .ed25519_spki
@@ -1711,7 +1697,10 @@ pub fn open_core<C, F>(
 ) -> Result<CoreStartup<C, F>, StartupError>
 where
     C: Checkpoint + Send + 'static,
-    F: FnMut(&Statement, &Impact, u64) -> io::Result<FenceState> + Send + 'static,
+    F: FnMut(&Statement, &Impact, u64) -> io::Result<FenceState>
+        + Send
+        + Sync
+        + 'static,
 {
     let (owner, prepared) = bootstrap(
         config,
@@ -1868,6 +1857,7 @@ pub fn expected_remote_hops<A>(prepared: &PreparedControl<A>) -> Vec<Option<Expe
 ///
 /// The directory locator chooses Direct or WSS. This slot never rewrites that
 /// choice onto the other listener, and it never names a new socket.
+#[derive(Debug, Eq, PartialEq)]
 struct IngressSlot {
     /// Index in the configured Core ingress list. At most two exist.
     ingress_index: usize,
@@ -2275,6 +2265,16 @@ pub struct CorePeerSlot<'a, 'b> {
     pub hop: &'b ExpectedRemoteHop,
 }
 
+impl PartialEq for CorePeerSlot<'_, '_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.slot.ingress_index == other.slot.ingress_index
+            && self.slot.transport == other.slot.transport
+            && self.hop == other.hop
+    }
+}
+
+impl Eq for CorePeerSlot<'_, '_> {}
+
 impl CorePeerSlot<'_, '_> {
     /// Core id of the remote member.
     pub fn core_id(&self) -> u8 {
@@ -2326,7 +2326,10 @@ pub fn bind_reconciliation_ingress<C, F>(
 ) -> Result<ReconciliationLifecycle, StartupError>
 where
     C: Checkpoint + Send + 'static,
-    F: FnMut(&Statement, &Impact, u64) -> io::Result<FenceState> + Send + 'static,
+    F: FnMut(&Statement, &Impact, u64) -> io::Result<FenceState>
+        + Send
+        + Sync
+        + 'static,
 {
     let remotes = remote_core_peers(&startup.prepared, utc, mono)?;
     if remotes.len() > MAX_DIRECTORY_PEERS {
@@ -2559,7 +2562,11 @@ fn scheduler_now_us() -> io::Result<u64> {
 /// `poll` is single-threaded: the owner lock is one gate for the whole
 /// owner, and [`CoreStartup::synchronized`] takes the same lock, so polls and
 /// gates serialize.
-pub struct ReconciliationScheduler<'a, C: Checkpoint, F> {
+pub struct ReconciliationScheduler<
+    'a,
+    C: Checkpoint,
+    F: FnMut(&Statement, &Impact, u64) -> io::Result<FenceState> + Send + Sync + 'static,
+> {
     startup: &'a CoreStartup<C, F>,
     plan: &'a CorePlan<'a>,
     /// Lifecycle roster, in membership order.
@@ -2601,7 +2608,10 @@ pub struct ReconciliationScheduler<'a, C: Checkpoint, F> {
 impl<C, F> ReconciliationScheduler<'_, C, F>
 where
     C: Checkpoint + Send + 'static,
-    F: FnMut(&Statement, &Impact, u64) -> io::Result<FenceState> + Send + 'static,
+    F: FnMut(&Statement, &Impact, u64) -> io::Result<FenceState>
+        + Send
+        + Sync
+        + 'static,
 {
     /// Build the scheduler from the already-open startup, the ingress plan,
     /// the bound lifecycle roster and the run listeners' outer WSS
@@ -2611,14 +2621,14 @@ where
     /// Every slot's hop expectation is checked against the prepared control
     /// before any socket is opened. Nothing here dials, accepts or writes to
     /// the owner.
-    pub fn new(
-        startup: &'_ CoreStartup<C, F>,
-        plan: &'_ CorePlan<'_>,
+    pub fn new<'a>(
+        startup: &'a CoreStartup<C, F>,
+        plan: &'a CorePlan<'a>,
         roster: Vec<ReconciliationLifecycle>,
-        tls: &'_ [Option<OpenSslOuterTlsAcceptor>],
-        listeners: &'_ [TcpListener],
+        tls: &'a [Option<OpenSslOuterTlsAcceptor>],
+        listeners: &'a [TcpListener],
         refusal_code: u16,
-    ) -> Result<Self, StartupError> {
+    ) -> Result<ReconciliationScheduler<'a, C, F>, StartupError> {
         if tls.len() != plan.ingress().len() || listeners.len() != plan.ingress().len() {
             return Err(StartupError::Transport);
         }
@@ -2630,7 +2640,7 @@ where
         let mut handoffs = Vec::with_capacity(slots.capacity());
         for lifecycle in &roster {
             for index in 0..lifecycle.slot_count() {
-                let slot = lifecycle
+                let _slot = lifecycle
                     .peer_at(index)
                     .ok_or(StartupError::CorePeerMismatch)?;
                 let hop = lifecycle.hop(index).ok_or(StartupError::CorePeerMismatch)?;
@@ -2867,7 +2877,7 @@ where
     /// merely leaves a round pending (no import, no transport failure) is
     /// a normal, repeatable steady state.
     pub fn drive_reconciliation_once(&mut self) -> Result<(), StartupError> {
-        let mono = self.mono();
+        let _mono = self.mono();
         // Retire first: a stale installed stream must never reach poll/readiness.
         self.retire_expired_slots()?;
         // Installed transports carry 5-second ACK deadlines. Poll them as a
@@ -2966,7 +2976,7 @@ where
     /// before, never by this read-only check.
     fn has_fresh_handoff(&self, slot: usize, mono: Instant) -> bool {
         self.handoffs.get(slot).is_some_and(|entry| {
-            entry.is_some_and(|handoff| {
+            entry.as_ref().is_some_and(|handoff| {
                 mono.saturating_duration_since(handoff.accepted_at) <= HANDOFF_MAX_AGE
             })
         })
@@ -3022,7 +3032,7 @@ where
     /// [`HANDOFF_MAX_AGE`]) is dropped so a long-dead peer connection cannot
     /// become the responder of a fresh pair. In-flight handoffs inside the
     /// freshness window are kept for [`Self::responder_leg`] to consume.
-    fn drive_slot(&mut self, slot: usize, now_us: u64, mono: Instant) -> DriveOutcome {
+    fn drive_slot(&mut self, slot: usize, _now_us: u64, mono: Instant) -> DriveOutcome {
         self.drop_stale_handoff(slot, mono);
         let locator = match self.locator(slot) {
             Ok(locator) => locator,
@@ -3158,7 +3168,7 @@ where
     /// can consume them; stale ones can never drive a fresh pair.
     fn drop_stale_handoff(&mut self, slot: usize, mono: Instant) {
         let stale = self.handoffs.get(slot).is_some_and(|entry| {
-            entry.is_some_and(|handoff| {
+            entry.as_ref().is_some_and(|handoff| {
                 mono.saturating_duration_since(handoff.accepted_at) > HANDOFF_MAX_AGE
             })
         });
@@ -3698,7 +3708,7 @@ where
                 &mut check_ack,
             )
             .map_err(|_| StartupError::Unsynchronized)?;
-        let mut outcome = if outcome.imported {
+        let mut outcome: Option<PollOutcome> = if outcome.imported {
             Some(outcome)
         } else {
             None
@@ -3707,7 +3717,7 @@ where
             let mut signer = self.ack_signer(utc)?;
             let mut check_ack =
                 |raw: &[u8], digest: [u8; 32]| self.check_local_ack(raw, digest, utc);
-            let outcome: PollOutcome = owner
+            let fresh_outcome: PollOutcome = owner
                 .poll_reconciliation(
                     locator.peer_core,
                     true,
@@ -3722,8 +3732,8 @@ where
                     &mut check_ack,
                 )
                 .map_err(|_| StartupError::Unsynchronized)?;
-            if outcome.imported {
-                outcome = Some(outcome);
+            if fresh_outcome.imported {
+                outcome = Some(fresh_outcome);
             }
         }
         match owner.reconciliation_ready(utc, mono) {
@@ -3854,7 +3864,7 @@ where
             namespace.epoch,
             &grant,
             prepared.membership(),
-            prepared.core.policy(),
+            &prepared.core.policy(),
         )
     }
 
@@ -4115,7 +4125,10 @@ fn guard_for_exchange<C: Checkpoint>(
 fn peer_index<C, F>(startup: &CoreStartup<C, F>, core_id: u8) -> Option<usize>
 where
     C: Checkpoint + Send + 'static,
-    F: FnMut(&Statement, &Impact, u64) -> io::Result<FenceState> + Send + 'static,
+    F: FnMut(&Statement, &Impact, u64) -> io::Result<FenceState>
+        + Send
+        + Sync
+        + 'static,
 {
     startup
         .prepared
@@ -4166,7 +4179,10 @@ pub fn startup_gate<C, F>(
 ) -> Result<(), StartupError>
 where
     C: Checkpoint + Send + 'static,
-    F: FnMut(&Statement, &Impact, u64) -> io::Result<FenceState> + Send + 'static,
+    F: FnMut(&Statement, &Impact, u64) -> io::Result<FenceState>
+        + Send
+        + Sync
+        + 'static,
 {
     match startup.synchronized(utc, mono)? {
         true => Ok(()),
@@ -5172,7 +5188,14 @@ mod startup_gate_tests {
                 + Send
                 + 'static,
         {
-            let _ = open_core;
+            let _ = open_core::<
+                boreas_pki::v4_address_store::LocalCheckpoint,
+                fn(
+                    &boreas_proto::v4_revocation::Statement,
+                    &boreas_pki::v4_revoke_fence::Impact,
+                    u64,
+                ) -> std::io::Result<boreas_pki::v4_revocation_log::FenceState>,
+            >;
             startup_gate(startup, utc, mono)
         }
         let _ = check::<

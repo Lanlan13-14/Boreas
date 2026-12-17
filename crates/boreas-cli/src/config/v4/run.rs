@@ -1068,14 +1068,6 @@ mod native {
                 .map_err(RunError::Business)?
             {
                 None => {}
-                Some(boreas_tunnel::v4_business_session::SessionEvent::Open { lane, .. })
-                    if lane == boreas_tunnel::v4_credit::Lane::Event => {}
-                // Any other lane is unowned downstream: `SessionEvent::Open`
-                // is a notification, not authorization, and forwarding its
-                // stream to the dispatcher here would serve BUSINESS bytes
-                // with no PacketAuthority/E2E/ACL check. Name the refusing
-                // cause by the lane class so the follow-on E2eAndDispatcher
-                // owner knows which handler is still unimplemented.
                 Some(boreas_tunnel::v4_business_session::SessionEvent::Open { lane: _, .. }) => {
                     return Err(missing_business_prerequisite(
                         BusinessPrerequisite::E2eAndDispatcher,

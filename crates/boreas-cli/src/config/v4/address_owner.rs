@@ -456,7 +456,7 @@ impl<'a, P: Checkpoint, C: CurrentState> ServerOwner<'a, P, C> {
     /// `ClientRelease` is refused by the allocator.
     pub fn fence_route(
         &mut self,
-        deps: &ServerDeps<'a, C>,
+        _deps: &ServerDeps<'a, C>,
         binding: LeaseBinding,
         cause: ReleaseCause,
         hold: LeaseDuration,
@@ -485,7 +485,7 @@ impl<'a, P: Checkpoint, C: CurrentState> ServerOwner<'a, P, C> {
     /// callers never have to guess which case happened.
     pub fn confirm_cleanup(
         &mut self,
-        deps: &ServerDeps<'a, C>,
+        _deps: &ServerDeps<'a, C>,
         binding: LeaseBinding,
         item: CleanupItem,
         now_us: u64,
@@ -506,7 +506,7 @@ impl<'a, P: Checkpoint, C: CurrentState> ServerOwner<'a, P, C> {
     /// Trusted lifecycle driver for one pool address.
     pub fn tick(
         &mut self,
-        deps: &ServerDeps<'a, C>,
+        _deps: &ServerDeps<'a, C>,
         address: LeaseAddress,
         now_us: u64,
     ) -> Result<TickOutcome, AddressOwnerError> {
