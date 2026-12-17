@@ -305,15 +305,15 @@ impl CoreHopEvidence {
         })
     }
 
-    fn statement(&self) -> &[u8] {
+    pub fn statement(&self) -> &[u8] {
         &self.statement
     }
 
-    fn ed25519_signature(&self) -> &[u8] {
+    pub fn ed25519_signature(&self) -> &[u8] {
         &self.ed25519_signature
     }
 
-    fn mldsa65_signature(&self) -> &[u8] {
+    pub fn mldsa65_signature(&self) -> &[u8] {
         &self.mldsa65_signature
     }
 }

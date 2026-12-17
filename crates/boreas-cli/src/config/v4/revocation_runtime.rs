@@ -1042,9 +1042,9 @@ where
                         .core_hop_evidence()
                         .map_err(|_| StartupError::Authority)?;
                     let signed = verify_core_hop_statement(&CoreHopStatementVerification {
-                        statement: &evidence.statement[..],
-                        ed25519_signature: &evidence.ed25519[..],
-                        mldsa65_signature: &evidence.mldsa65[..],
+                        statement: evidence.statement(),
+                        ed25519_signature: evidence.ed25519_signature(),
+                        mldsa65_signature: evidence.mldsa65_signature(),
                         root: prepared.core.network_root_pin(),
                         expected_core: expected_hop,
                         policy: &policy,

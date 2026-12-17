@@ -1068,7 +1068,7 @@ mod native {
                 .map_err(RunError::Business)?
             {
                 None => {}
-                Some(boreas_tunnel::v4_business_session::SessionEvent::Open { lane: _, .. }) => {
+                Some(boreas_tunnel::v4_business_session::SessionEvent::Open { lane: _ }) => {
                     return Err(missing_business_prerequisite(
                         BusinessPrerequisite::E2eAndDispatcher,
                     ));
