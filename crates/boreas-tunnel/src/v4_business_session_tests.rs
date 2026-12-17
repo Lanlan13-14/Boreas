@@ -672,7 +672,7 @@ fn session_expiry_closes_adopted_worker_pipe() {
         .adopt(id, Instant::now() + Duration::from_secs(5))
         .unwrap();
     assert!(!pipe.is_closed());
-    assert!(matches!(session.poll(before), Ok(_)));
+    assert!(session.poll(before).is_ok());
     assert!(!pipe.is_closed());
     assert!(matches!(
         session.poll(expiry),

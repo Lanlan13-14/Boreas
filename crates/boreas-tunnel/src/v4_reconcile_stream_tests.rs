@@ -233,7 +233,10 @@ fn stale_or_revoked_grant_rejects_ack_binding() {
     assert!(!ack_binding_holds(&signed, &outside));
 }
 
-fn view(exchange: &AckExchange) -> (Option<[u8; 32]>, Option<[u8; 32]>, bool, Option<Vec<u8>>) {
+/// Snapshot of the ACK exchange counters used by the reconcile tests.
+type AckView = (Option<[u8; 32]>, Option<[u8; 32]>, bool, Option<Vec<u8>>);
+
+fn view(exchange: &AckExchange) -> AckView {
     (
         exchange.pending.map(|item| item.0),
         exchange.confirmed,

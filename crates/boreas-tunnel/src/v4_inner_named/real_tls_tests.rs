@@ -680,7 +680,7 @@ impl Material {
 
     pub(crate) fn address_test_evidence(&self, message: &[u8]) -> (NetworkRootPin, VerifiedNetworkContext, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
         let (ed, pq) = self.keys.sign_domain(boreas_pki::v4_address_directory::DOMAIN, message);
-        (self.keys.pin(), self.policy.clone(), ed, pq,
+        (self.keys.pin(), self.policy, ed, pq,
             self.core_operational_ed.private_key_to_der().expect("Core Ed private DER"),
             self.core_operational_pq.private_key_to_der().expect("Core PQ private DER"))
     }

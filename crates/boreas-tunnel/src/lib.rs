@@ -88,7 +88,7 @@ mod v4_inner_progress;
 #[cfg(any(test, feature = "openssl-inner-tls"))]
 mod v4_io_credit;
 #[cfg(feature = "openssl-inner-tls")]
-mod v4_session_bridge;
+pub mod v4_session_bridge;
 #[cfg(feature = "openssl-inner-tls")]
 pub mod v4_business_pipe;
 #[cfg(feature = "openssl-inner-tls")]

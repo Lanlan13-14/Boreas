@@ -2159,27 +2159,27 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        assert_eq!(round_readiness(1, &members, &complete).unwrap(), true);
+        assert!(round_readiness(1, &members, &complete).unwrap());
         // Missing one direction: normal pending, not an error.
         let mut missing = complete.clone();
         missing.remove(&(3, true));
-        assert_eq!(round_readiness(1, &members, &missing).unwrap(), false);
+        assert!(!round_readiness(1, &members, &missing).unwrap());
         // Installed but not completed: normal pending, not an error.
         let mut pending = complete.clone();
         pending.insert((2, true), (false, false));
-        assert_eq!(round_readiness(1, &members, &pending).unwrap(), false);
+        assert!(!round_readiness(1, &members, &pending).unwrap());
         // Installed but expired (even if completed): normal pending, never
         // an error — expiry is peer-pair turnover, not an auth failure.
         let mut expired = complete.clone();
         expired.insert((2, false), (true, true));
-        assert_eq!(round_readiness(1, &members, &expired).unwrap(), false);
+        assert!(!round_readiness(1, &members, &expired).unwrap());
         // Expired takes precedence over incomplete.
         expired.insert((2, false), (false, true));
-        assert_eq!(round_readiness(1, &members, &expired).unwrap(), false);
+        assert!(!round_readiness(1, &members, &expired).unwrap());
         // Empty remote set is a scheduling hint only.
-        assert_eq!(round_readiness(1, &[1u8], &BTreeMap::new()).unwrap(), true);
+        assert!(round_readiness(1, &[1u8], &BTreeMap::new()).unwrap());
         // Local Core itself needs no rounds.
-        assert_eq!(round_readiness(1, &[1u8, 2], &complete).unwrap(), true);
+        assert!(round_readiness(1, &[1u8, 2], &complete).unwrap());
     }
     #[test]
     fn import_retires_whole_peer_pair_of_any_failed_direction() {
@@ -2198,7 +2198,7 @@ mod tests {
         // Peer 4 fails in both directions, peer 3 only in the initiator
         // direction, peer 5 in neither.
         let survives = |peer: u8, direction: bool| match peer {
-            3 => direction == false,
+            3 => !direction,
             4 => false,
             _ => true,
         };
