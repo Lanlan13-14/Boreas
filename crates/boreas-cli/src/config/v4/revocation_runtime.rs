@@ -24,7 +24,7 @@ use boreas_pki::{
     authority_revocation::AuthorityRevocationTrust,
     management::ManagementTrust,
     node_directory::{
-        CorePeer, EndpointSigner, VerifiedEndpoints, VerifiedMembership, verify_core_peer,
+        CorePeer, VerifiedEndpoints, VerifiedMembership, verify_core_peer,
         verify_endpoints, verify_membership,
     },
     root_authorization::{VerifiedIssuerAuthorization, verify_raw as verify_root_authorization},
@@ -553,9 +553,14 @@ pub fn prepare_material(config: &Config, now_us: u64) -> Result<PreparedControl<
         now_us,
     )
     .map_err(|_| StartupError::Authority)?;
-    // The manifest covers every membership member exactly once. A missing,
-    // duplicate or extra entry is a refusal; offline metadata is built for
-    // exactly this set and never substitutes for the session revokers below.
+    // The reconciler's signed membership must agree with the directory's
+    // verified membership before it can anchor the manifest entries to
+    // directory identities.
+    let membership = verify_membership(reconciliation.membership().raw(), root, &policy, now_us)
+        .map_err(|_| StartupError::Authority)?;
+    if membership.hash() != reconciliation.membership().hash() {
+        return Err(StartupError::Authority);
+    }
     if manifest.entries.len() != membership.body().members.len() {
         return Err(StartupError::Authority);
     }
@@ -569,11 +574,6 @@ pub fn prepare_material(config: &Config, now_us: u64) -> Result<PreparedControl<
         if member.identity_generation == 0 {
             return Err(StartupError::Authority);
         }
-    }
-    let membership = verify_membership(reconciliation.membership().raw(), root, &policy, now_us)
-        .map_err(|_| StartupError::Authority)?;
-    if membership.hash() != reconciliation.membership().hash() {
-        return Err(StartupError::Authority);
     }
     // Validate every parallel vector length before any zip/index; a short
     // vector would otherwise silently truncate the zip below.
@@ -4597,8 +4597,12 @@ pub fn issue_local_endpoints(
     expires: u64,
 ) -> Result<Vec<u8>, StartupError> {
     let grant = core.operational_authorization();
-    let signer =
-        EndpointSigner::new(grant.clone(), ed_der, pq_der).map_err(|_| StartupError::Authority)?;
+    let signer = boreas_pki::node_directory::signing::EndpointSigner::new(
+        grant.clone(),
+        ed_der,
+        pq_der,
+    )
+    .map_err(|_| StartupError::Authority)?;
     let record = grant.issuer_record();
     let identity = core
         .reconciliation_material()

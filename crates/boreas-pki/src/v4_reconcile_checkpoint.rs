@@ -28,6 +28,7 @@
 use crate::{
     Authority, VerifiedNetworkContext,
     management::IssuerScope,
+    v4_address::StoreError,
     v4_address_store::{Checkpoint, Head},
     node_directory::VerifiedMembership,
     root_authorization::VerifiedIssuerAuthorization,
@@ -303,6 +304,35 @@ impl<C: Checkpoint> ReconcileCheckpoint<C> {
         self.validate()?;
         if self.image.frozen || self.image.membership.seq == 0 { return Err(bad()); }
         Ok(())
+    }
+}
+
+/// ReconcileCheckpoint itself remains an independent monotonic image store
+/// while still delegating the actual durable CAS to its inner anchor.
+impl<C: Checkpoint> Checkpoint for ReconcileCheckpoint<C> {
+    fn owner_fencing_token(&mut self) -> Result<u64, StoreError> {
+        self.anchor.owner_fencing_token()
+    }
+    fn current(&mut self) -> Result<Option<Head>, StoreError> {
+        self.validate().map(|_| Some(self.head))
+    }
+    fn compare_advance(&mut self, old: Option<Head>, new: Head) -> Result<(), StoreError> {
+        self.compare_advance_fenced(self.anchor.owner_fencing_token()?, old, new)
+    }
+    fn compare_advance_fenced(
+        &mut self,
+        fencing_token: u64,
+        old: Option<Head>,
+        new: Head,
+    ) -> Result<(), StoreError> {
+        self.validate()?;
+        if self.head != old
+            || new.sequence == 0
+            || old.is_some_and(|prior| new.sequence <= prior.sequence)
+        {
+            return Err(StoreError);
+        }
+        self.anchor.compare_advance_fenced(fencing_token, old.clone(), new.clone())
     }
 }
 
