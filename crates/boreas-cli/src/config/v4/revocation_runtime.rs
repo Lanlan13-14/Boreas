@@ -850,7 +850,7 @@ pub struct SharedCleanup<F>(F);
 
 impl<F> SharedCleanup<F>
 where
-    F: FnMut(&Statement, &Impact, u64) -> io::Result<FenceState> + Send + Sync,
+    F: FnMut(&Statement, &Impact, u64) -> io::Result<FenceState> + Send,
 {
     pub fn new(fence: F) -> Self {
         Self(fence)
@@ -859,7 +859,7 @@ where
 
 impl<F> Cleanup for SharedCleanup<F>
 where
-    F: FnMut(&Statement, &Impact, u64) -> io::Result<FenceState> + Send + Sync,
+    F: FnMut(&Statement, &Impact, u64) -> io::Result<FenceState> + Send,
 {
     fn fence(
         &mut self,
@@ -891,7 +891,6 @@ where
     C: Checkpoint + Send + 'static,
     F: FnMut(&Statement, &Impact, u64) -> io::Result<FenceState>
         + Send
-        + Sync
         + 'static,
 {
     let mut prepared = prepare_material(config, now_us)?;
@@ -1699,7 +1698,6 @@ where
     C: Checkpoint + Send + 'static,
     F: FnMut(&Statement, &Impact, u64) -> io::Result<FenceState>
         + Send
-        + Sync
         + 'static,
 {
     let (owner, prepared) = bootstrap(
@@ -2328,7 +2326,6 @@ where
     C: Checkpoint + Send + 'static,
     F: FnMut(&Statement, &Impact, u64) -> io::Result<FenceState>
         + Send
-        + Sync
         + 'static,
 {
     let remotes = remote_core_peers(&startup.prepared, utc, mono)?;
@@ -4124,7 +4121,6 @@ where
     C: Checkpoint + Send + 'static,
     F: FnMut(&Statement, &Impact, u64) -> io::Result<FenceState>
         + Send
-        + Sync
         + 'static,
 {
     startup
@@ -4178,7 +4174,6 @@ where
     C: Checkpoint + Send + 'static,
     F: FnMut(&Statement, &Impact, u64) -> io::Result<FenceState>
         + Send
-        + Sync
         + 'static,
 {
     match startup.synchronized(utc, mono)? {
