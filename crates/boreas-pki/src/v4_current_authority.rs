@@ -546,6 +546,9 @@ impl<C: Checkpoint> AuthorityView<C> {
     /// nothing, and a successful one replaces any previously installed keys
     /// for the same complete tuple.
     pub fn bind_session_revoker(&self, keys: VerifiedRevokerKeys, now: u64) -> io::Result<()> {
+        if now < keys.validity().0 || now >= keys.validity().1 {
+            return Err(bad());
+        }
         let mut s = self.state.lock().map_err(|_| bad())?;
         Self::check_state(&mut s, now)?;
         let n = keys.namespace();
@@ -554,8 +557,6 @@ impl<C: Checkpoint> AuthorityView<C> {
             || keys.authority_digest() != entry.revoker_digest
             || keys.policy_digest() != s.manifest.policy
             || keys.root_fingerprint() != s.manifest.root
-            || now < keys.validity().0
-            || now >= keys.validity().1
         {
             return Err(bad());
         }

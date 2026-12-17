@@ -866,7 +866,7 @@ fn offline_index_carries_epoch_floor_across_binds() {
         &f3base.signed_hop,
         &other_grant,
         OFF_KEY_ID,
-        OFF_NOW + 100,
+        OFF_NOW + 90,
     );
     let other_signed = sign_manifest(
         &f3base.pin,

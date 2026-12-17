@@ -429,12 +429,10 @@ impl<S: DurableStore, A: LiveAuthority> Allocator<S, A> {
         if self.poisoned {
             return Err(Error::Poisoned);
         }
-        if self.owner_fencing_token == 0
-            || self
-                .store
-                .owner_fencing_token()
-                .map_err(|_| Error::Storage)?
-                != self.owner_fencing_token
+        let store_token = self.store.owner_fencing_token().map_err(|_| Error::Storage);
+        if store_token.is_err()
+            || self.owner_fencing_token == 0
+            || store_token.map(|t| t != self.owner_fencing_token).unwrap_or(false)
             || self.store.verify_fence().is_err()
         {
             self.poisoned = true;

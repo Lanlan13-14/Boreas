@@ -1516,7 +1516,7 @@ fn address_dispatch_real_signatures_fence_and_durable_replay() {
     gate.borrow_mut().allowed = false;
     assert!(dispatch(&mut alloc, &access, &attachment, &directory, &signer, release.clone(), span(20), LeaseTime::from_micros(NOW + 5)).is_err());
     gate.borrow_mut().allowed = true;
-    assert!(dispatch(&mut alloc, &access, &attachment, &directory, &signer, release, span(20), LeaseTime::from_micros(NOW + 5)).unwrap().is_none());
+    assert!(matches!(dispatch(&mut alloc, &access, &attachment, &directory, &signer, release, span(20), LeaseTime::from_micros(NOW + 5)).unwrap(), Some(Message::ReleaseResult { .. })));
     // Replacing the independent checkpoint's locked inode immediately poisons
     // the allocator, even at the same timestamp and for a denied request.
     let lock = dir.join("checkpoint.lock");

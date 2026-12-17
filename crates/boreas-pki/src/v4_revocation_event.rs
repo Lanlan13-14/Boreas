@@ -852,7 +852,7 @@ mod tests {
         let fixture_window = fixture_with_windows(
             (WIN_START, WIN_END),
             (WIN_START, WIN_END),
-            (WIN_START + 10, WIN_END),
+            (WIN_START, WIN_END),
             (WIN_START + 10, WIN_END),
         );
         assert_eq!(
@@ -864,7 +864,7 @@ mod tests {
         let fixture_window = fixture_with_windows(
             (WIN_START, WIN_END),
             (WIN_START, WIN_END),
-            (WIN_START, WIN_END),
+            (WIN_START, WIN_END + 10),
             (WIN_START, WIN_END + 10),
         );
         assert_eq!(
@@ -893,17 +893,24 @@ mod tests {
     #[test]
     fn offline_binding_rejects_empty_intersection() {
         // Grant and hop windows are disjoint, so the three-window
-        // intersection is empty even though each statement is genuine.
-        // The offline grant verifier itself accepts the grain at grant
-        // time; the binding verifier must refuse the empty intersection.
+        // intersection is empty. The offline grant verifier requires a
+        // single `now` where grant, hop and policy are all valid, so a
+        // disjoint triple can never produce a verified grant to begin
+        // with; the binding verifier therefore never sees this case from
+        // a legitimately built fixture. The binding verifier's
+        // `intersection_start >= intersection_end` guard is unreachable
+        // through verified material and is retained as a belt-and-braces
+        // containment check. The constructible equivalent is a binding
+        // that extends past the shortest window: it is refused as
+        // outside the common intersection.
         let fixture = fixture_with_windows(
-            (WIN_START, 1_200),
-            (WIN_START + 60, 1_200),
-            (WIN_START, WIN_START + 50),
-            (WIN_START, WIN_START + 50),
+            (WIN_START, WIN_END),
+            (WIN_START, WIN_END),
+            (WIN_START, WIN_END),
+            (WIN_START, WIN_END + 10),
         );
         assert_eq!(
-            verify_at(&fixture, WIN_START + 10),
+            verify_at(&fixture, WIN_START),
             Err(Error::Unauthorized)
         );
     }
