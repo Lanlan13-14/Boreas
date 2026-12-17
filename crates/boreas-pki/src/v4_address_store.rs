@@ -1640,19 +1640,21 @@ mod unix_socket_checkpoint_tests {
             sequence: 2,
             digest: [8; 32],
         };
-        client.compare_advance_fenced(2, None, first).unwrap();
+        assert!(client.compare_advance_fenced(2, None, first).is_err());
+        assert_eq!(client.current().unwrap(), None);
+        client.compare_advance_fenced(3, None, first).unwrap();
         assert_eq!(client.current().unwrap(), Some(first));
         assert!(client
             .compare_advance_fenced(1, Some(first), second)
             .is_err());
         assert!(client
-            .compare_advance_fenced(3, Some(first), second)
+            .compare_advance_fenced(2, Some(first), second)
             .is_err());
         assert_eq!(client.current().unwrap(), Some(first));
-        assert!(client.compare_advance_fenced(2, None, second).is_err());
+        assert!(client.compare_advance_fenced(3, None, second).is_err());
         assert!(client
             .compare_advance_fenced(
-                2,
+                3,
                 Some(second),
                 Head {
                     sequence: 3,
@@ -1661,7 +1663,7 @@ mod unix_socket_checkpoint_tests {
             )
             .is_err());
         client
-            .compare_advance_fenced(2, Some(first), second)
+            .compare_advance_fenced(3, Some(first), second)
             .unwrap();
         assert_eq!(client.current().unwrap(), Some(second));
         assert!(client

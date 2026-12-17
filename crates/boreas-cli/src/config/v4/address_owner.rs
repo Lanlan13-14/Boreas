@@ -111,7 +111,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use boreas_pki::v4_access::VerifiedInitialAccess;
-use boreas_pki::v4_address::{Allocator, Pool, Snapshot};
+use boreas_pki::v4_address::{Pool, Snapshot};
 use boreas_pki::v4_address_directory::VerifiedDirectory;
 use boreas_pki::v4_address_dispatch::AddressServer;
 use boreas_pki::v4_address_fence::VerifiedFence;

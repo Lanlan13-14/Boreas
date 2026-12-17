@@ -79,7 +79,7 @@ pub(crate) fn start(args: &[String]) -> (u8, String, String) {
 #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
 pub(crate) fn start_with_provider(
     args: &[String],
-    provider: &dyn revocation_fence::LiveRevocationProvider,
+    provider: &dyn crate::config::v4::revocation_fence::LiveRevocationProvider,
 ) -> (u8, String, String) {
     let Some(path) = path_argument(args) else {
         return (2, String::new(), format!("E_RUNTIME_USAGE\n{USAGE}"));
@@ -814,10 +814,10 @@ mod native {
                 _ => return Err(RunError::RoleMismatch),
             };
 
+            if !outcome._session.is_present() {
+                return Err(RunError::Permit);
+            }
             break;
-        }
-        if !outcome._session.is_present() {
-            return Err(RunError::Permit);
         }
         let install_now_us = observe_at_least(utc_floor, outcome.utc_floor)?;
         time_before_expiry(install_now_us, outcome.trusted_until_us)?;
@@ -2129,7 +2129,10 @@ mod native {
     /// `Validity` is also how the local anchor and policy clock fail, and the
     /// scope variants stay terminal because a stable local scope mismatch would
     /// otherwise retry until the accept deadline. No variant grants an identity.
-    pub(crate) fn peer_named_rejection(error: NamedInnerError) -> bool {
+    pub(crate) fn peer_named_rejection(
+        error: boreas_tunnel::v4_inner_named::NamedInnerError,
+    ) -> bool {
+        use boreas_tunnel::v4_inner_named::NamedInnerError;
         matches!(
             error,
             NamedInnerError::Transport

@@ -650,8 +650,8 @@ fn durable_store_is_atomic_and_refuses_symlink_target() {
         assert!(!sockets_overlap(wild_v4, parse("0.0.0.0:443")));
         let conflict = |left: SocketAddr, right: SocketAddr| {
             !matches!(
-                super::super::schema::bind_conflict(left, right),
-                super::super::schema::BindConflict::None
+                crate::config::v4::schema::bind_conflict(left, right),
+                crate::config::v4::schema::BindConflict::None
             )
         };
         for (left, right) in [

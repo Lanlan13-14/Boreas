@@ -11,7 +11,7 @@
 use std::net::SocketAddr;
 
 use boreas_pki::v4_core_trust::{self as core_trust, CoreHopStatement};
-use boreas_pki::v4_current_authority::{self, Manifest};
+use boreas_pki::v4_current_authority::Manifest;
 use boreas_proto::node_directory::{self, Endpoints, Locator, Service};
 use toml::{Table, Value};
 

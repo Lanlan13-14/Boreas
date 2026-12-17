@@ -31,7 +31,7 @@ use boreas_pki::{
     status_store::StatusStore,
     v4_address_store::{Checkpoint, LocalCheckpoint},
     v4_core_trust::{
-        CoreHopStatement, CoreHopStatementVerification, ExpectedCoreHop, RootSignedCoreHop,
+        CoreHopStatementVerification, ExpectedCoreHop, RootSignedCoreHop,
         verify_core_hop_statement,
     },
     v4_current_authority::{AuthorityView, OfflineManifestEntry},
@@ -1400,7 +1400,10 @@ fn signed_status(evidence: &material::control_evidence::ControlEvidence) -> io::
 /// Owner plus the control that can rebuild its local `CorePeer`.
 /// The peer borrows the status store, so the gate rebuilds it in the same
 /// call that asks `synchronized`.
-pub struct CoreStartup<C: Checkpoint, F> {
+pub struct CoreStartup<
+    C: Checkpoint,
+    F: FnMut(&Statement, &Impact, u64) -> io::Result<FenceState> + Send,
+> {
     owner: RevocationOwner<ReconcileCheckpoint<LocalCheckpoint>, SharedCleanup<F>>,
     prepared: PreparedControl<AuthorityView<C>>,
 }
@@ -4668,8 +4671,8 @@ pub fn start_reconciliation(
 #[cfg(test)]
 mod startup_gate_tests {
     use super::{
-        CoreStartup, PreparedControl, StartupError, arm_local_status, local_core_peer, open_core,
-        remote_core_peer, remote_core_peers, startup_gate,
+        CoreStartup, PreparedControl, StartupError, local_core_peer, open_core, remote_core_peer,
+        remote_core_peers, startup_gate,
     };
     use std::time::Instant;
 

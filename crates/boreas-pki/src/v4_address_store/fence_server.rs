@@ -582,7 +582,7 @@ mod tests {
         assert_eq!(token_a, 3);
         let token_b = second.owner_fencing_token().unwrap();
         assert!(token_b > token_a);
-        assert_eq!(first.owner_fencing_token().unwrap(), token_a);
+        assert!(first.owner_fencing_token().is_err());
 
         let head = Head {
             sequence: 1,

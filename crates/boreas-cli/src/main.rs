@@ -1821,6 +1821,10 @@ uplinks = ["wss://hub-us-c.example.net"]
     }
 
     /// Write a fixture with `0600` on Unix; returns the path.
+    ///
+    /// The directory itself is `0700` so the guarded source walk trusts the
+    /// fixtures on GitHub runners, where the platform temp directory is
+    /// world-writable.
     fn write_fixture(name: &str, body: &str) -> std::path::PathBuf {
         use std::fs;
         use std::time::{SystemTime, UNIX_EPOCH};
@@ -1828,10 +1832,17 @@ uplinks = ["wss://hub-us-c.example.net"]
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "boreas-{name}-{}-{unique}.toml",
+        let directory = std::env::temp_dir().join(format!(
+            "boreas-{name}-{}-{unique}",
             std::process::id()
         ));
+        fs::create_dir(&directory).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let path = directory.join("config.toml");
         fs::write(&path, body).unwrap();
         #[cfg(unix)]
         {
@@ -1893,6 +1904,7 @@ uplinks = ["wss://hub-us-c.example.net"]
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn config_check_validates_v4_file_and_redacts_secrets() {
         let path = write_fixture("config-check", &config_v4_source());
         let (code, stdout, stderr) = run(
@@ -2067,6 +2079,7 @@ uplinks = ["wss://hub-us-c.example.net"]
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn config_check_output_is_json_even_with_lang_flag() {
         let path = write_fixture("config-check-lang", &config_v4_source());
         let (code, stdout, stderr) = dispatch(
