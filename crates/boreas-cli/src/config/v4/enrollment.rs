@@ -80,7 +80,7 @@ pub const ENROLLMENT_TTL_MAX_SECONDS: u64 = 86_400;
 /// traits here would fail to compile or would silently compare only the
 /// discriminant. Callers that need equality compare with `code()` instead of
 /// `==`, which stays correct for both unit and store variants.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub enum EnrollmentAdmitError {
     /// The document is not an online Core enrollment policy.
     NotOnline,
@@ -103,7 +103,7 @@ pub enum EnrollmentAdmitError {
 }
 
 impl EnrollmentAdmitError {
-    pub const fn code(self) -> &'static str {
+    pub fn code(&self) -> &'static str {
         match self {
             Self::NotOnline => "E_ENROLL_NOT_ONLINE",
             Self::CsrPolicyRejected => "E_ENROLL_CSR_POLICY",

@@ -204,7 +204,7 @@ fn decode(table: &Table) -> Result<ControlEvidence, MaterialError> {
         binding_ed.push(decode_hex_array(required_str(binding, "ed25519")?)?);
         binding_pq.push(decode_hex_box::<MLDSA65_SIGNATURE_LEN>(required_str(
             binding, "mldsa65",
-        )?));
+        )?)?);
         ed_spki.push(decode_base64(
             required_str(binding, "ed25519-spki")?,
             MAX_SPKI,

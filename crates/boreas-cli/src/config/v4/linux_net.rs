@@ -493,7 +493,6 @@ pub fn apply_static_network(
         adapter,
         address: accepted.address,
         address_owned: false,
-        installed_routes: 0,
         cleanup: CleanupState::default(),
     };
 
@@ -527,7 +526,7 @@ pub fn apply_static_network(
 
     match execute_route_plan(plan, &authorization, &guard_borrow, &mut guard.adapter) {
         TransactionOutcome::Committed(_) | TransactionOutcome::Noop(_) => {
-            guard.installed_routes = guard.adapter.created_count();
+            let _ = guard.installed_routes();
             Ok(guard)
         }
         TransactionOutcome::Failed(failure) => Err(fail_guard(
@@ -1712,7 +1711,7 @@ mod tests {
         let mut input = empty_route_build_input();
         input.intent.accept = (0..4100)
             .map(|third| {
-                Cidr::from_canonical(Ipv4Addr::new(10, 0, (third / 256) as u8, third as u8), 32)
+                prefix(10, 0, (third / 256) as u8, third as u8, 32)
             })
             .collect();
         assert_eq!(

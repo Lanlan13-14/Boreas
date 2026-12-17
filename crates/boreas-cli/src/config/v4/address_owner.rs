@@ -296,6 +296,11 @@ pub struct ServerOwner<'a, P: Checkpoint, C: CurrentState> {
 }
 
 impl<'a, P: Checkpoint, C: CurrentState> ServerOwner<'a, P, C> {
+    // All `ServerDeps` parameters below use `ServerDeps<'a, C>`: every field
+    // of `ServerDeps<'a, C>` is itself `&'a`, so a `ServerDeps<'_, C>` would
+    // borrow the dependency *struct* for an unrelated anonymous lifetime
+    // while the owner needs the dependencies to live for `'a` (`AddressServer`
+    // holds them for the owner lifetime). Making `'a` explicit is the fix.
     /// Bootstrap entry point for `run.rs`.
     ///
     /// `state_dir` must be the already-derived, protected state root;
@@ -315,7 +320,7 @@ impl<'a, P: Checkpoint, C: CurrentState> ServerOwner<'a, P, C> {
         owner_uid: u32,
         checkpoint: P,
         mode: ServerOpenMode,
-        deps: &ServerDeps<'_, C>,
+        deps: &ServerDeps<'a, C>,
         policy: LeasePolicy,
         now_us: u64,
     ) -> Result<Self, AddressOwnerError> {
@@ -337,7 +342,7 @@ impl<'a, P: Checkpoint, C: CurrentState> ServerOwner<'a, P, C> {
 
     fn from_store(
         store: FileStore<P>,
-        deps: &ServerDeps<'_, C>,
+        deps: &ServerDeps<'a, C>,
         policy: LeasePolicy,
         now_us: u64,
     ) -> Result<Self, AddressOwnerError> {
@@ -413,7 +418,7 @@ impl<'a, P: Checkpoint, C: CurrentState> ServerOwner<'a, P, C> {
     /// first (see [`Self::fence_route`] / [`Self::confirm_cleanup`]).
     pub fn dispatch(
         &mut self,
-        deps: &ServerDeps<'_, C>,
+        deps: &ServerDeps<'a, C>,
         request: AddressMessage,
         now_us: u64,
     ) -> Result<Option<Vec<u8>>, AddressOwnerError> {
@@ -451,7 +456,7 @@ impl<'a, P: Checkpoint, C: CurrentState> ServerOwner<'a, P, C> {
     /// `ClientRelease` is refused by the allocator.
     pub fn fence_route(
         &mut self,
-        deps: &ServerDeps<'_, C>,
+        deps: &ServerDeps<'a, C>,
         binding: LeaseBinding,
         cause: ReleaseCause,
         hold: LeaseDuration,
@@ -480,7 +485,7 @@ impl<'a, P: Checkpoint, C: CurrentState> ServerOwner<'a, P, C> {
     /// callers never have to guess which case happened.
     pub fn confirm_cleanup(
         &mut self,
-        deps: &ServerDeps<'_, C>,
+        deps: &ServerDeps<'a, C>,
         binding: LeaseBinding,
         item: CleanupItem,
         now_us: u64,
@@ -501,7 +506,7 @@ impl<'a, P: Checkpoint, C: CurrentState> ServerOwner<'a, P, C> {
     /// Trusted lifecycle driver for one pool address.
     pub fn tick(
         &mut self,
-        deps: &ServerDeps<'_, C>,
+        deps: &ServerDeps<'a, C>,
         address: LeaseAddress,
         now_us: u64,
     ) -> Result<TickOutcome, AddressOwnerError> {
@@ -524,7 +529,7 @@ impl<'a, P: Checkpoint, C: CurrentState> ServerOwner<'a, P, C> {
     /// `Allocator::routable`'s contract).
     pub fn routable(
         &mut self,
-        deps: &ServerDeps<'_, C>,
+        deps: &ServerDeps<'a, C>,
         binding: LeaseBinding,
         now_us: u64,
     ) -> Result<bool, AddressOwnerError> {

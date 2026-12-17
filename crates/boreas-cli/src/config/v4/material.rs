@@ -972,7 +972,7 @@ impl ProvisionedCore {
         self.local
             .operational_ed25519_private_pem
             .as_deref()
-            .map(Vec::as_slice)
+            .map(|v| v.as_slice())
     }
 
     /// Trust anchor already checked against the configured root pin.

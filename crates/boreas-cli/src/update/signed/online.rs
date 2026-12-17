@@ -26,6 +26,7 @@ const NAMES: [&str; 4] = ["manifest", "artifact", "ed25519.sig", "mldsa65.sig"];
 enum Rejected {
     Metadata(Error),
     Approval,
+    Selection,
     ArtifactRequest(Issue),
     ArtifactIdentity,
     ArtifactElf,

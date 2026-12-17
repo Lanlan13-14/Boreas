@@ -563,7 +563,6 @@ mod native {
     ) -> Result<String, RunError> {
         // The caller owns the concrete scheduler; this loop only ever
         // forwards its trait object, so it is reborrowed for every turn.
-        let mut scheduler = scheduler;
         let mut utc_floor = trusted_now_us()?;
         let mut retry_round = 0u32;
         loop {
@@ -701,8 +700,9 @@ mod native {
         root.ensure()?;
         let store = DurableStore::open(&root)?;
 
+        let mut outcome;
         'attach: loop {
-            let mut outcome = match (&config.body, &plan, &provisioned) {
+            outcome = match (&config.body, &plan, &provisioned) {
                 (
                     Body::Edge(edge),
                     RuntimePlan::Edge(plan),
@@ -905,7 +905,6 @@ mod native {
         time_floor: u64,
         scheduler: Option<&mut dyn ReconciliationDriver>,
     ) -> Result<String, RunError> {
-        let mut scheduler = scheduler;
         let result = handoff_and_drive(
             &mut outcome,
             utc_floor,
@@ -941,7 +940,6 @@ mod native {
         time_floor: u64,
         scheduler: Option<&mut dyn ReconciliationDriver>,
     ) -> Result<String, RunError> {
-        let mut scheduler = scheduler;
         let started = outcome.started;
         match &mut outcome._session {
             LiveAttach::Edge(session) => session.finish_attach().map_err(RunError::Attach)?,
@@ -1058,7 +1056,6 @@ mod native {
         time_floor: u64,
         scheduler: Option<&mut dyn ReconciliationDriver>,
     ) -> Result<String, RunError> {
-        let mut scheduler = scheduler;
         loop {
             let now_us = observe_at_least(utc_floor, time_floor)?;
             time_before_expiry(now_us, outcome.trusted_until_us)?;
@@ -1079,7 +1076,7 @@ mod native {
                 // with no PacketAuthority/E2E/ACL check. Name the refusing
                 // cause by the lane class so the follow-on E2eAndDispatcher
                 // owner knows which handler is still unimplemented.
-                Some(boreas_tunnel::v4_business_session::SessionEvent::Open { lane, .. }) => {
+                Some(boreas_tunnel::v4_business_session::SessionEvent::Open { lane: _, .. }) => {
                     return Err(missing_business_prerequisite(
                         BusinessPrerequisite::E2eAndDispatcher,
                     ));
@@ -1125,7 +1122,7 @@ mod native {
         match (&config.body, config.role) {
             (Body::Edge(edge), Role::Edge) => {
                 if edge.address.is_none() {
-                    return dynamic_address_owner();
+                    return Err(RunError::DynamicAddressOwnerMissing);
                 }
                 Ok(())
             }
@@ -1859,7 +1856,6 @@ mod native {
         // other. The scan itself is still one pass over every socket, and the
         // handshake that follows stays on this thread.
         let mut cursor = 0usize;
-        let mut scheduler = scheduler;
         loop {
             let (index, tcp) = match accept_scan(&listeners, cursor) {
                 Ok(found) => found,
@@ -2602,7 +2598,7 @@ mod native {
         let Some(configured_address) = edge.address else {
             // Unreachable through `gate`, but fail-closed if this function is
             // ever reached directly: never derive an IPv4 from `address_ref`.
-            return dynamic_address_owner();
+            return Err(RunError::DynamicAddressOwnerMissing);
         };
         if assignment.address().octets() != configured_address.octets() {
             return Err(RunError::AttachMaterial);
@@ -3043,7 +3039,7 @@ mod native {
                 let Some(address) = edge.address else {
                     // A static permit can never cover a dynamic lease; reject
                     // instead of relabelling the permit as a dynamic lease.
-                    return dynamic_address_owner();
+                    return Err(RunError::DynamicAddressOwnerMissing);
                 };
                 if permit.address() != address.octets() {
                     return Err(RunError::Permit);
