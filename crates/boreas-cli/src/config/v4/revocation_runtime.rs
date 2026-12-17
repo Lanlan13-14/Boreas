@@ -1396,7 +1396,7 @@ fn signed_status(evidence: &material::control_evidence::ControlEvidence) -> io::
 /// call that asks `synchronized`.
 pub struct CoreStartup<
     C: Checkpoint,
-    F: FnMut(&Statement, &Impact, u64) -> io::Result<FenceState> + Send + 'static + Sync,
+    F: FnMut(&Statement, &Impact, u64) -> io::Result<FenceState> + Send + 'static,
 > {
     owner: RevocationOwner<ReconcileCheckpoint<LocalCheckpoint>, SharedCleanup<F>>,
     prepared: PreparedControl<AuthorityView<C>>,
@@ -1405,7 +1405,7 @@ pub struct CoreStartup<
 impl<C, F> CoreStartup<C, F>
 where
     C: Checkpoint + Send + 'static,
-    F: FnMut(&Statement, &Impact, u64) -> io::Result<FenceState> + Send + Sync + 'static,
+    F: FnMut(&Statement, &Impact, u64) -> io::Result<FenceState> + Send + 'static,
 {
     pub fn owner(
         &self,
@@ -2565,7 +2565,7 @@ fn scheduler_now_us() -> io::Result<u64> {
 pub struct ReconciliationScheduler<
     'a,
     C: Checkpoint,
-    F: FnMut(&Statement, &Impact, u64) -> io::Result<FenceState> + Send + Sync + 'static,
+    F: FnMut(&Statement, &Impact, u64) -> io::Result<FenceState> + Send + 'static,
 > {
     startup: &'a CoreStartup<C, F>,
     plan: &'a CorePlan<'a>,
@@ -2608,10 +2608,7 @@ pub struct ReconciliationScheduler<
 impl<C, F> ReconciliationScheduler<'_, C, F>
 where
     C: Checkpoint + Send + 'static,
-    F: FnMut(&Statement, &Impact, u64) -> io::Result<FenceState>
-        + Send
-        + Sync
-        + 'static,
+    F: FnMut(&Statement, &Impact, u64) -> io::Result<FenceState> + Send + 'static,
 {
     /// Build the scheduler from the already-open startup, the ingress plan,
     /// the bound lifecycle roster and the run listeners' outer WSS
