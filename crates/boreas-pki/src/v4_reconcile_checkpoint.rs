@@ -314,10 +314,11 @@ impl<C: Checkpoint> Checkpoint for ReconcileCheckpoint<C> {
         self.anchor.owner_fencing_token()
     }
     fn current(&mut self) -> Result<Option<Head>, StoreError> {
-        self.validate().map(|_| Some(self.head))
+        self.validate().map(|_| Some(self.head)).map_err(|_| StoreError)
     }
     fn compare_advance(&mut self, old: Option<Head>, new: Head) -> Result<(), StoreError> {
-        self.compare_advance_fenced(self.anchor.owner_fencing_token()?, old, new)
+        let fencing_token = self.anchor.owner_fencing_token()?;
+        self.compare_advance_fenced(fencing_token, old, new)
     }
     fn compare_advance_fenced(
         &mut self,
@@ -325,14 +326,14 @@ impl<C: Checkpoint> Checkpoint for ReconcileCheckpoint<C> {
         old: Option<Head>,
         new: Head,
     ) -> Result<(), StoreError> {
-        self.validate()?;
-        if self.head != old
+        self.validate().map_err(|_| StoreError)?;
+        if Some(self.head) != old
             || new.sequence == 0
             || old.is_some_and(|prior| new.sequence <= prior.sequence)
         {
             return Err(StoreError);
         }
-        self.anchor.compare_advance_fenced(fencing_token, old.clone(), new.clone())
+        self.anchor.compare_advance_fenced(fencing_token, old, new)
     }
 }
 
