@@ -612,7 +612,11 @@ mod tests {
         second
             .compare_advance_fenced(token_b, Some(head), next)
             .unwrap();
-        assert_eq!(first.current().unwrap(), Some(next));
+        // A retired token cannot read as current: the fence contract is
+        // that a stale token can neither read as current nor advance the
+        // journal. Only the owner holding `token_b` sees the head.
+        assert!(first.current().is_err());
+        assert_eq!(second.current().unwrap(), Some(next));
         drop(first);
         drop(second);
         drop(server);

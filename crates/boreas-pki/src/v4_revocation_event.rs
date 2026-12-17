@@ -848,21 +848,26 @@ mod tests {
 
     #[test]
     fn offline_binding_rejects_window_outside_intersection() {
-        // Binding starts before the grant (and hop/policy) window.
+        // Binding starts before the grant (and hop/policy) window: the
+        // grant window starts 10 past the others and the binding follows
+        // the others, so `binding.not_before < grant_start` holds while
+        // no statement window is empty and the fixture still verifies.
         let fixture_window = fixture_with_windows(
             (WIN_START, WIN_END),
             (WIN_START, WIN_END),
-            (WIN_START, WIN_END),
             (WIN_START + 10, WIN_END),
+            (WIN_START, WIN_END),
         );
         assert_eq!(
             verify_at(&fixture_window, WIN_START + 10),
             Err(Error::Unauthorized)
         );
 
-        // Binding ends after the root-signed hop window.
+        // Binding ends after the root-signed hop window: the hop expires
+        // 10 earlier than the grant/policy, so `binding.expires >
+        // hop_end` holds while every window is non-empty.
         let fixture_window = fixture_with_windows(
-            (WIN_START, WIN_END),
+            (WIN_START, WIN_END + 10),
             (WIN_START, WIN_END),
             (WIN_START, WIN_END + 10),
             (WIN_START, WIN_END + 10),
@@ -872,7 +877,9 @@ mod tests {
             Err(Error::Unauthorized)
         );
 
-        // Binding ends after the policy window.
+        // Binding ends after the policy window: the policy expires 10
+        // earlier than the grant/hop, so `binding.expires >
+        // policy_end` holds while every window is non-empty.
         let fixture_window = fixture_with_windows(
             (WIN_START, WIN_END),
             (WIN_START, WIN_END + 10),
