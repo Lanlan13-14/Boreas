@@ -50,7 +50,7 @@ pub(super) mod linux {
         read_material(path, max, None)
     }
 
-    pub(in crate::node) fn read_material(
+    pub(crate) fn read_material(
         path: &Path,
         max: usize,
         secret_owner: Option<u32>,
@@ -115,9 +115,9 @@ pub(super) mod linux {
             return Err("missing mesh probe arguments".into());
         };
         let (rest, transport, tls_name) = match rest.iter().position(|arg| arg == "--transport") {
-            None => (rest, super::super::OuterTransport::Direct, None),
+            None => (rest, crate::outer_transport::OuterTransport::Direct, None),
             Some(i) => {
-                let transport = super::super::OuterTransport::parse(
+                let transport = crate::outer_transport::OuterTransport::parse(
                     rest.get(i + 1).ok_or("missing transport")?,
                 )?;
                 let name = match &rest[i + 2..] {
@@ -130,7 +130,10 @@ pub(super) mod linux {
                 (&rest[..i], transport, name)
             }
         };
-        if mode == "dial" && transport == super::super::OuterTransport::Wss && tls_name.is_none() {
+        if mode == "dial"
+            && transport == crate::outer_transport::OuterTransport::Wss
+            && tls_name.is_none()
+        {
             return Err("CDN WSS dial requires --tls-name".into());
         }
         let dial = match mode.as_str() {
@@ -259,14 +262,16 @@ pub(super) mod linux {
                     .parse()
                     .map_err(|_| "invalid numeric Core endpoint")?;
                 let target = match transport {
-                    super::super::OuterTransport::Direct => Endpoint::direct(address),
-                    super::super::OuterTransport::Wss => Endpoint::cdn_wss(ClientTarget {
-                        address,
-                        ws_host: tls_name.unwrap_or_default().into(),
-                        tls_server_name: tls_name.unwrap_or_default().into(),
-                        path: "/tunnel".into(),
-                    })
-                    .map_err(|_| "invalid CDN endpoint")?,
+                    crate::outer_transport::OuterTransport::Direct => Endpoint::direct(address),
+                    crate::outer_transport::OuterTransport::Wss => {
+                        Endpoint::cdn_wss(ClientTarget {
+                            address,
+                            ws_host: tls_name.unwrap_or_default().into(),
+                            tls_server_name: tls_name.unwrap_or_default().into(),
+                            path: "/tunnel".into(),
+                        })
+                        .map_err(|_| "invalid CDN endpoint")?
+                    }
                 };
                 peers.push((target, read(Path::new(&group[0]), MAX_SIGNED_OBJECT_BYTES)?));
             }
@@ -298,7 +303,7 @@ pub(super) mod linux {
             let address = rest[1]
                 .parse::<std::net::SocketAddr>()
                 .map_err(|_| "invalid Core listen endpoint")?;
-            let outer = if transport == super::super::OuterTransport::Wss {
+            let outer = if transport == crate::outer_transport::OuterTransport::Wss {
                 Some(
                     OpenSslOuterTlsAcceptor::from_pem_files(
                         mat.join("outer.pem"),

@@ -16,7 +16,7 @@ use openssl::{
     hash::MessageDigest,
     pkey::{KeyType, PKey, Private},
     sign::Signer,
-    x509::{X509NameBuilder, X509},
+    x509::{X509, X509NameBuilder},
 };
 
 const NET: [u8; 16] = [0x71; 16];
@@ -221,16 +221,17 @@ fn verifies_real_identity_membership_and_fails_closed() {
 #[test]
 fn rejects_wrong_identity_generation_key_and_signature() {
     let mut f = Fixture::new();
-    assert!(f
-        .input
-        .verify(
-            &f.pin,
-            &f.policy,
-            ExpectedCoreHop::new(1, 2).unwrap(),
-            &f.local,
-            150
-        )
-        .is_err());
+    assert!(
+        f.input
+            .verify(
+                &f.pin,
+                &f.policy,
+                ExpectedCoreHop::new(1, 2).unwrap(),
+                &f.local,
+                150
+            )
+            .is_err()
+    );
     f.local.private_key_pem = pair(8).1.private_key_to_pem_pkcs8().unwrap();
     assert!(f.verify(150).is_err());
     let mut f = Fixture::new();
@@ -330,16 +331,18 @@ fn local_edge_proof_binds_both_root_signatures_certificate_and_expiry() {
     let proof = verify_local_edge_hop(&edge, &local, &pin, &policy, expected, core, 100).unwrap();
     assert_eq!(proof.validity(), (100, 800));
     assert!(verify_local_edge_hop(&edge, &local, &pin, &policy, expected, core, 800).is_err());
-    assert!(verify_local_edge_hop(
-        &edge,
-        &local,
-        &pin,
-        &policy,
-        expected,
-        ExpectedCoreHop::new(2, 1).unwrap(),
-        100
-    )
-    .is_err());
+    assert!(
+        verify_local_edge_hop(
+            &edge,
+            &local,
+            &pin,
+            &policy,
+            expected,
+            ExpectedCoreHop::new(2, 1).unwrap(),
+            100
+        )
+        .is_err()
+    );
     let wrong_key = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[16; 32]).unwrap();
     let wrong = LocalIdentity {
         certificate_pem: cert(&wrong_key),

@@ -3,7 +3,7 @@
 //! Everything here is in-memory: no filesystem, no environment, no network.
 
 use super::{
-    merge, Error, ErrorCode, Part, MAX_DEPTH, MAX_PARTS, MAX_PART_BYTES, MAX_SINGLE_FILE_BYTES,
+    Error, ErrorCode, MAX_DEPTH, MAX_PART_BYTES, MAX_PARTS, MAX_SINGLE_FILE_BYTES, Part, merge,
 };
 use toml::{Table, Value};
 

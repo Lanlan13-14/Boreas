@@ -1,6 +1,6 @@
 use toml::{Table, Value};
 
-use super::{write_hop_key, write_protected, write_scalar, write_section, Sink};
+use super::{Sink, write_hop_key, write_protected, write_scalar, write_section};
 use crate::config::v4::model::Config;
 
 /// Top-level keys of `[core.control]` in canonical order: the schema's closed

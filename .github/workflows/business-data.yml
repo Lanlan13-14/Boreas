@@ -1,4 +1,4 @@
-name: 'Checks / Next business data plane'
+name: 'Checks / Business data plane'
 
 on:
   workflow_dispatch: {}
@@ -9,13 +9,13 @@ on:
       - 'Cargo.lock'
       - 'crates/boreas-tunnel/**'
       - 'crates/boreas-pki/**'
-      - '.github/workflows/next-business-data.yml'
+      - '.github/workflows/business-data.yml'
 
 permissions:
   contents: read
 
 concurrency:
-  group: next-business-data-${{ github.ref }}
+  group: business-data-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -29,7 +29,7 @@ jobs:
       OPENSSL_VERSION_TRIPLE: 4.1.1
       OPENSSL_PRERELEASE: ''
       OPENSSL_SHA256: cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62
-      OPENSSL_PREFIX: ${{ github.workspace }}/.next-business-openssl
+      OPENSSL_PREFIX: ${{ github.workspace }}/.business-data-openssl
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -61,7 +61,7 @@ jobs:
           make install_sw
       - name: Clippy exact data-plane crates
         env:
-          OPENSSL_DIR: ${{ github.workspace }}/.next-business-openssl
+          OPENSSL_DIR: ${{ github.workspace }}/.business-data-openssl
           OPENSSL_STATIC: '1'
         run: |
           cargo clippy --locked -p boreas-tunnel --features openssl-inner-tls \
@@ -70,28 +70,28 @@ jobs:
             --all-targets -- -D warnings
       - name: Test signed authority and same-connection packet data
         env:
-          OPENSSL_DIR: ${{ github.workspace }}/.next-business-openssl
+          OPENSSL_DIR: ${{ github.workspace }}/.business-data-openssl
           OPENSSL_STATIC: '1'
         run: |
           set -euo pipefail
           cargo test --locked --lib -p boreas-tunnel --features openssl-inner-tls \
-            v4_business_ -- --test-threads=4 --show-output 2>&1 | tee next-business.log
+            v4_business_ -- --test-threads=4 --show-output 2>&1 | tee business-data.log
           cargo test --locked --lib -p boreas-tunnel --features openssl-inner-tls \
-            v4_authority_gate:: -- --test-threads=4 --show-output 2>&1 | tee -a next-business.log
+            v4_authority_gate:: -- --test-threads=4 --show-output 2>&1 | tee -a business-data.log
           cargo test --locked --lib -p boreas-tunnel --features openssl-inner-tls \
-            v4_bounded_ingress:: -- --test-threads=4 --show-output 2>&1 | tee -a next-business.log
+            v4_bounded_ingress:: -- --test-threads=4 --show-output 2>&1 | tee -a business-data.log
           for test in \
             'v4_business_authority::signed_tests::real_dual_signed_evidence_allows_only_exact_acl_and_atomic_action' \
             'v4_business_authority::signed_tests::signed_bindings_and_empty_acl_fail_closed' \
             'v4_business_session::tests::real_pq_two_business_streams_packets_bad_identity_revocation_and_tun_boundary'; do
-            grep -Fx "test $test ... ok" next-business.log
+            grep -Fx "test $test ... ok" business-data.log
           done
       - name: Record exact test totals
         run: |
           python3 - <<'PY'
           import pathlib
           import re
-          log = pathlib.Path('next-business.log').read_text()
+          log = pathlib.Path('business-data.log').read_text()
           totals = []
           for line in log.splitlines():
               match = re.fullmatch(r'test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored;.*', line)

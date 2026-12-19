@@ -18,18 +18,18 @@
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-use boreas_tunnel::v4_endpoint::{V4Endpoint, V4EndpointError, V4Transport, MAX_V4_ENDPOINT_BYTES};
+use boreas_tunnel::v4_endpoint::{MAX_V4_ENDPOINT_BYTES, V4Endpoint, V4EndpointError, V4Transport};
 use boreas_tunnel::ws::WsKeepaliveInterval;
 use toml::{Table, Value};
 
 use super::model::{
-    Addressing, BindAddr, Body, Cidr, Config, ControlEvidence, Core, DeviceId, Edge, Endpoint,
-    EndpointKind, Enrollment, EnrollmentMode, Grant, Limits, Listener, NetworkId, PublicBlob, Role,
-    Routing, Secret, StaticAssignment, TlsMaterial, Transport, Trust, BUFFER_BYTES_MAX,
-    BUFFER_BYTES_MIN, CORE_CONTROL_MAX, DEFAULT_BUFFER_BYTES, DEFAULT_INSTANCE, DEFAULT_SESSIONS,
-    DEFAULT_STREAMS_PER_SESSION, DEVICE_ID_MAX, GRANT_MAX, INSTANCE_MAX, POLICY_MAX, POOL_MAX,
-    PRIVATE_CREDENTIAL_MAX, ROOT_PIN_MAX, ROUTE_PREFIX_MAX, SESSIONS_MAX, STATIC_MAX,
-    STREAMS_PER_SESSION_MAX, TLS_CERTIFICATE_CHAIN_MAX, TLS_PRIVATE_KEY_MAX,
+    Addressing, BUFFER_BYTES_MAX, BUFFER_BYTES_MIN, BindAddr, Body, CORE_CONTROL_MAX, Cidr, Config,
+    ControlEvidence, Core, DEFAULT_BUFFER_BYTES, DEFAULT_INSTANCE, DEFAULT_SESSIONS,
+    DEFAULT_STREAMS_PER_SESSION, DEVICE_ID_MAX, DeviceId, Edge, Endpoint, EndpointKind, Enrollment,
+    EnrollmentMode, GRANT_MAX, Grant, INSTANCE_MAX, Limits, Listener, NetworkId, POLICY_MAX,
+    POOL_MAX, PRIVATE_CREDENTIAL_MAX, PublicBlob, ROOT_PIN_MAX, ROUTE_PREFIX_MAX, Role, Routing,
+    SESSIONS_MAX, STATIC_MAX, STREAMS_PER_SESSION_MAX, Secret, StaticAssignment,
+    TLS_CERTIFICATE_CHAIN_MAX, TLS_PRIVATE_KEY_MAX, TlsMaterial, Transport, Trust,
 };
 
 /// Stable, machine-readable refusal classes. `as_str` values are the codes used by

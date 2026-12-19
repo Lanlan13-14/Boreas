@@ -1,5 +1,13 @@
-# Boreas Next CI 合并、去重与发布链静态审计
+# Boreas v4 CI 合并、去重与发布链静态审计（历史，文件名保留 boreas-next 前缀）
 
+> **过时校正（2026-12-19 清理）：** 本审计基线是 `work/boreas-next@4344275`（2026-12-06）。当前树已删除
+> `crypto-poc.yml`、`node-v3-runtime.yml`，并把 `rust-tls.yml` 的 `serial-performance` job 与
+> `next-core-mesh.yml` / `pre10-perfgate.yml` 一并合并为 `performance.yml`（`source`/`routing`/`required`）
+> 与 `perf-gate.yml`（`Performance gate / strict 500 Mbps merge gate`）。本页下文凡出现
+> `serial-performance`、`node-v3-runtime`、`crypto-poc`、`Integration / Encrypted tunnel` 显示名、
+> `performance.yml` 的 `netem`/`window-diagnostic` job、`docs/engineering/node-v3-acceptance.md`
+> 引用，均应按当前 `.github/workflows/*.yml` 的实际 `name:` 与 job id 阅读，不得再派发已删 workflow。
+>
 > 状态：只读审计，不是验收通过记录。基线为本工作区 `work/boreas-next` 的
 > `4344275ab281387600beb82ee22460e459672486`（2026-12-06）。本文只读取
 > `.github/workflows/`、`tools/` 与既有文档；**没有**运行 workflow、没有编译 Rust
@@ -66,7 +74,7 @@
 | `rust-tls.yml`（`Integration / Encrypted tunnel, failover and throughput`） | `pull_request` 路径集（`:36-61`）；`push` 固定分支（`:10-35`）；`workflow_dispatch`；`acceptance-scope` 只对同仓库非草稿 `work/boreas-next`→`main` 放行完整验收 | `acceptance-scope` / `openssl-rust-mtls` / `functional-netns` / `serial-performance` / `mandatory-acceptance` | `contents: read`（`:63-64`） | 候选二进制、runtime tar、mesh 可执行文件、证据日志（`:1024-1050`） |
 | `performance.yml`（`Integration / Network delay, loss and routing matrix`） | `workflow_run` 监听上面的显示名，仅 `main`、`completed`（`:4-7`）；`workflow_dispatch` 需合法 `source_run_id` | `source` / `netem`（4 档矩阵）/ `routing` / `window-diagnostic`（手动） | `contents: read`, `actions: read`（`:19-21`） | `netem-<run>-…`、`routing-matrix-<run>`、`window-diagnostic-<run>` |
 | `pre10-perfgate.yml`（`Pre10 / strict 500 Mbps merge gate`） | `push` 仅 `test/pre10-perfgate`；`pull_request` 到 `main`（**无 paths 过滤**）；手动可给 `candidate_sha`（`:3-13`） | `contract` / `gate` / `required` | `contents: read`（`:15-16`） | `pre10-perfgate-<run>-<attempt>` |
-| `node-v3-runtime.yml`（`B / Node v3 runtime`） | `push` 仅 `feat/node-v3-runtime`；`pull_request` 路径 `crates/**`（`:2-7`）；手动 | `runtime`（未写显示名，默认 job id） | `contents: read`（`:8-9`） | `node-v3-format`（常量名） |
+| 旧 Node 验收 workflow（已删除）（旧 Node 验收 workflow（已删除）） | `push` 仅 `feat/node-v3-runtime`；`pull_request` 路径 `crates/**`（`:2-7`）；手动 | `runtime`（未写显示名，默认 job id） | `contents: read`（`:8-9`） | `node-v3-format`（常量名） |
 | `linux-system.yml`（`[Test] Linux TUN real-device tests (netns)`） | `push`、`pull_request`、`workflow_dispatch`，三者均**空过滤**（`:12-15`） | `linux-tun-device` / `Real Linux TUN integration (Ubuntu)` | `contents: read`（`:17-18`） | `native-device-linux-<run>` |
 | `platforms.yml`（`Package / Five-platform development builds (no release)`） | `push` 仅 `main`/`work/v111-handoff` + 路径；手动；无 PR（`:24-35`） | `build-test`（5 目标矩阵）/ `linux-runtime-compat`（8 容器矩阵）/ `development-bundle` | `contents: read`（`:37-38`） | `boreas-development-<target>-<run>`、`container-runtime-…`、`boreas-development-release-<run>` |
 | `openwrt.yml`（`[Test] OpenWrt rootfs and static pq768 daemon`） | `workflow_dispatch`；`push` 仅 `main`/`work/v111-handoff` + 路径（`:6-20`） | `build-and-netns`（x86_64/aarch64 矩阵） | `contents: read`（`:22-23`） | `boreas-openwrt-<arch>-<run>` |
@@ -215,7 +223,7 @@ namespace 与 runner，不共享 CPU；这是安全并行。`functional-netns` �
 | `Integration / Encrypted tunnel, failover and throughput` | 保留（或 `Integration / Encrypted tunnel E2E and throughput`） | 改则同步 `performance.yml:5`；文件路径校验 `performance.yml:61`、`deploy.yml:106` 不变；用一次 main push 验证自动触发（`workflow_dispatch` 不能验证 `workflow_run`） | 高：漏改则 performance 静默不跑 |
 | `Integration / Network delay, loss and routing matrix` | 保留（已清晰） | 无机器耦合；`docs/engineering/ci-workflows.md:7` 可同步 | 低 |
 | `Pre10 / strict 500 Mbps merge gate` | `Performance / strict 500 Mbps merge gate` | 无 `workflow_run`；`docs` 中 “Pre10” 术语可保留为历史 | 低 |
-| `B / Node v3 runtime` | `Node v3 / runtime acceptance` | 同步 `docs/engineering/node-v3-acceptance.md:5`、`boreas-next-validation.zh-CN.md` 的引用 | 中：验收文档点名该 workflow |
+| 旧 Node 验收 workflow（已删除） | `Node v3 / runtime acceptance` | 同步 `docs/engineering/node-v3-acceptance.md:5`、`boreas-next-validation.zh-CN.md` 的引用 | 中：验收文档点名该 workflow |
 | `[Test] Linux TUN real-device tests (netns)` | `Platform / Linux TUN real-device tests (netns)` | 无机器耦合；job 名 `Real Linux TUN integration (Ubuntu)` 是文档中的门名，**不要改 job 名** | 低 |
 | `Package / Five-platform development builds (no release)` | `Packaging / five-platform development builds (unsigned)` | `docs/engineering/platform-release-gates.md` 有引用 | 低 |
 | `[Test] OpenWrt rootfs and static pq768 daemon` | `Platform / OpenWrt rootfs and static pq768 daemon` | 无机器耦合 | 低 |
@@ -237,7 +245,7 @@ namespace 与 runner，不共享 CPU；这是安全并行。`functional-netns` �
 
 | 文件/job ID | 现在 | 建议显示名 | 同步 |
 |---|---|---|---|
-| `node-v3-runtime.yml` / `runtime` | 无（默认 `runtime`） | `Node v3 runtime acceptance (exact SHA)` | 无 job 引用；文档若点名旧名需同步 |
+| 旧 Node 验收 workflow（已删除） / `runtime` | 无（默认 `runtime`） | `Node v3 runtime acceptance (exact SHA)` | 无 job 引用；文档若点名旧名需同步 |
 | `wss-fallback.yml` / `fallback` | 无（默认 `fallback`） | `WSS fallback and scanner regressions` | 无 |
 | `performance.yml` / `source` | `Validate exact trusted backend artifact source` | `Validate exact trusted source run and artifact` | 无 |
 | `performance.yml` / `routing` | `Policy and asymmetric routing / MTU 1280 and 1500` | 保留 | 无 |

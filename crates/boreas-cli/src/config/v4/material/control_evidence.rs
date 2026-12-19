@@ -47,15 +47,24 @@ pub(crate) struct ControlEvidence {
     pub manifest_mldsa65: Box<[u8; MLDSA65_SIGNATURE_LEN]>,
     pub grants: Vec<Vec<u8>>,
     pub grant_ed25519: Vec<[u8; ED25519_SIGNATURE_LEN]>,
-    #[allow(clippy::vec_box, reason = "boxes keep large fixed-size ML-DSA signatures off stack during bounded accumulation")]
+    #[allow(
+        clippy::vec_box,
+        reason = "boxes keep large fixed-size ML-DSA signatures off stack during bounded accumulation"
+    )]
     pub grant_mldsa65: Vec<Box<[u8; MLDSA65_SIGNATURE_LEN]>>,
     pub revokers: Vec<Vec<u8>>,
     pub revoker_ed25519: Vec<[u8; ED25519_SIGNATURE_LEN]>,
-    #[allow(clippy::vec_box, reason = "boxes keep large fixed-size ML-DSA signatures off stack during bounded accumulation")]
+    #[allow(
+        clippy::vec_box,
+        reason = "boxes keep large fixed-size ML-DSA signatures off stack during bounded accumulation"
+    )]
     pub revoker_mldsa65: Vec<Box<[u8; MLDSA65_SIGNATURE_LEN]>>,
     pub key_bindings: Vec<Vec<u8>>,
     pub key_binding_ed25519: Vec<[u8; ED25519_SIGNATURE_LEN]>,
-    #[allow(clippy::vec_box, reason = "boxes keep large fixed-size ML-DSA signatures off stack during bounded accumulation")]
+    #[allow(
+        clippy::vec_box,
+        reason = "boxes keep large fixed-size ML-DSA signatures off stack during bounded accumulation"
+    )]
     pub key_binding_mldsa65: Vec<Box<[u8; MLDSA65_SIGNATURE_LEN]>>,
     pub ed25519_spki: Vec<Vec<u8>>,
     pub mldsa65_spki: Vec<Vec<u8>>,
@@ -190,16 +199,13 @@ fn decode(table: &Table) -> Result<ControlEvidence, MaterialError> {
     let mut ed_spki = Vec::with_capacity(bindings.len());
     let mut pq_spki = Vec::with_capacity(bindings.len());
     for binding in &bindings {
-        reject_unknown(
-            binding,
-            &[
-                "binding",
-                "ed25519",
-                "mldsa65",
-                "ed25519-spki",
-                "mldsa65-spki",
-            ],
-        )?;
+        reject_unknown(binding, &[
+            "binding",
+            "ed25519",
+            "mldsa65",
+            "ed25519-spki",
+            "mldsa65-spki",
+        ])?;
         let raw = decode_base64(required_str(binding, "binding")?, MAX_KEY_BINDING)?;
         boreas_pki::v4_revocation_event::KeyBinding::decode(&raw)
             .map_err(|_| MaterialError::ControlEvidenceInvalid)?;
@@ -366,22 +372,19 @@ fn parse_endpoints(value: &Value) -> Result<Vec<u8>, MaterialError> {
     let table = value
         .as_table()
         .ok_or(MaterialError::ControlEvidenceInvalid)?;
-    reject_unknown(
-        table,
-        &[
-            "net",
-            "policy",
-            "issuer",
-            "issuer-generation",
-            "core",
-            "identity-generation",
-            "identity-hash",
-            "sequence",
-            "issued",
-            "expires",
-            "locators",
-        ],
-    )?;
+    reject_unknown(table, &[
+        "net",
+        "policy",
+        "issuer",
+        "issuer-generation",
+        "core",
+        "identity-generation",
+        "identity-hash",
+        "sequence",
+        "issued",
+        "expires",
+        "locators",
+    ])?;
     let locators = array(table, "locators", MAX_LOCATORS)?;
     let mut parsed = Vec::with_capacity(locators.len());
     for locator in &locators {
@@ -443,7 +446,10 @@ fn parse_endpoints(value: &Value) -> Result<Vec<u8>, MaterialError> {
         .map_err(|_| MaterialError::ControlEvidenceInvalid)
 }
 
-#[allow(clippy::type_complexity, reason = "fixed signed evidence tuple keeps the three verified payloads adjacent and avoids per-object heap allocation")]
+#[allow(
+    clippy::type_complexity,
+    reason = "fixed signed evidence tuple keeps the three verified payloads adjacent and avoids per-object heap allocation"
+)]
 fn signed_object(
     table: &Table,
     keys: &[&str],

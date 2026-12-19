@@ -16,17 +16,18 @@
 
 # 0.1 与既有实现的关系（不制造兼容层）
 
-下表描述开发分支中的入口处理与退役状态，不构成运行支持承诺。正式 v4 仅使用自身配置、协议与运行状态；不会通过旧命令、旧配置自动转换、旧端口或协议降级连接旧节点。
+下表描述当前源码中的入口处理与退役状态，不构成运行支持承诺。v4 目标入口是 `boreas <path>`（见末行），但 **v4-only 未完成**：下表所列旧入口仍在二进制中接线、未删除，仅在帮助/文档中标为 deprecated legacy；不得据此声称旧代码已删。删除它们需先完成 v4 单入口的 Core/Edge 真实通信验收，且 `daemon.rs` 仍消费 `node::OuterTransport`，不得先删。分支名 `work/boreas-next` 保持不变，不是入口名。
 
 | 既有入口 | 处理状态 |
 |---|---|
-| `boreas node run --config <path>`（`node_v3::run`） | 仍在源码中；全量 v4 单入口和 Core/Edge 真实通信验收前不得删除 |
-| `boreas config-check <path>` / `config-migrate <path>` | 旧解析路径仍在 `main.rs`/`config.rs`，需独立迁移与验收，尚未退役 |
+| `boreas node run --config <path>`（`node_v3::run`） | deprecated legacy：仍由 `main::run_with_columns` → `node::run` 接线；调用即进入 v3 长运行节点，与 v4 单入口互不连通 |
+| `boreas config-check <path>` / `config-migrate <path>` | deprecated legacy：仅离线结构工具；`config-check` 只校验原生 v4（`version = 4`，拒绝 v1/v2/v3），`config-migrate` 只读 v1/v2 并打印 v2；不启动 daemon |
 | `boreas config legacy-review` / `legacy-candidate` | 已从 v4 CLI 退役；返回 `E_LEGACY_PARSER_UNAVAILABLE`，不读取旧源 |
 | `boreas config legacy-verify` | 仅校验管理员另行签发的 v4 候选，不解析或导入旧配置 |
-| `boreas node serve` / `node connect` | 仍在源码中；全量 v4 单入口和 Core/Edge 真实通信验收前不得删除 |
-| `boreas daemon serve|connect` | 仍在源码中；v4 替代路径完整验收前不得删除唯一可用通信载体 |
-| `boreas <path>` | v4 单入口；实际生产功能仍受 runtime prerequisite 门禁限制 |
+| `boreas node serve` / `node connect` | deprecated legacy：仍由 `node::run` 接线；帮助文本已改为明确非 v4 入口 |
+| `boreas daemon serve|connect` | deprecated legacy：仍由 `daemon::run_daemon_command` 接线；v4 替代路径完整验收前不得删除唯一可用通信载体 |
+| `boreas pki v3-prepare` | deprecated legacy：仍由 `pki_cmd` → `pki_v3::prepare` 接线，仅供旧 v3 材料组装 |
+| `boreas <path>` | v4 目标入口（native v4，`version = 4`）；v4-only 未完成，生产功能仍受 runtime prerequisite 与 `docs/engineering/gates.json` 门禁限制 |
 
 硬规则：**不存在 v4 ↔ v3 适配器。** 禁止 `impl From<v4::Config> for config::v3::NodeConfig`、禁止“v4 解析失败回退 v3”、禁止按文件名推断版本、禁止在 v3 加载器里追加 `Some(4)`。v4 只产出自己的 `RuntimePlan`；旧 CLI 退役是运行时路径替换，不是并行入口清理的表面工程。
 
@@ -184,7 +185,7 @@ Edge 禁止 `[node]`、`[[listen]]`、`[addressing]`、`[enrollment]`、`[limits
 
 ## 3. Core：严格单/双入口与内联凭据/信任
 
-> 与《Boreas Next 架构改进方案》冲突时以提案为准。提案 §2.2、§4.1、§16.1、§18：
+> 与《Boreas v4 架构改进方案》（`Boreas-Next-Architecture-Proposal.zh-CN.md`）冲突时以提案为准。提案 §2.2、§4.1、§16.1、§18：
 > 一台 Core 最多两个监听入口，每个 socket 只承担一种传输；可以只开 Direct、只开
 > WSS，或两者同时开在**不同** socket 上。禁止在同一 TCP 端口嗅探 Direct 与 TLS/WSS。
 > 运行时 `gate` 接受 1 或 2 个 listener，并再次拒绝同传输重复与同一 socket。
@@ -848,7 +849,7 @@ v4 不复用旧版运行状态，不允许连接旧节点、线协议降级或�
 | `config::Config::read_file_inner`、`config::open_no_follow` | fd 优先、`O_NOFOLLOW`、mode/owner | 借其策略；v4 追加祖先下钻与读后证据 |
 | `config::v3::validate_locator` | 接受 wss query、拒 fragment | 不改；v4 用 `V4Endpoint`（更严） |
 | `config::v3::load_runtime_config` | 版本探测 + fd 检查 | v4 另写（版本集合不同） |
-| `node_v3::run` | `node run --config` | 不动；Phase D 删除 |
+| `node_v3::run` | `node run --config` | deprecated legacy，仍接线；v4 单入口验收后另行删除 |
 | `node::run`（`node_v3` 的 feature+target 门） | Linux + openssl 才编入 | v4 运行时模块同门 |
 | `config::state::STATE_SCHEMA` | `boreas-node-state-v3` | 不复用；新配对见 D4 |
 | `boreas_crypto::backend::MAX_PRIVATE_KEY_PEM_BYTES` / `MAX_CERTIFICATE_PEM_BYTES` | 16 KiB / 64 KiB | 直接作为 WSS 私钥/证书链的配置上限 |

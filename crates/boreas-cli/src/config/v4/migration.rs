@@ -20,7 +20,7 @@
 use std::{fmt::Write, path::Path};
 
 use boreas_proto::{
-    messages::{SignedObject, MAX_SIGNED_OBJECT_LEN},
+    messages::{MAX_SIGNED_OBJECT_LEN, SignedObject},
     objects::{self, MldsaParameterSet, NodeRole as SignedRole, ObjectBody},
 };
 

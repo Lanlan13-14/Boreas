@@ -44,7 +44,10 @@
 //! `admit_unprovisioned` is kept (so old call sites still compile and fail
 //! closed with `NotProvisioned`) — new code must use
 //! [`BoundOnlineEnrollment`] instead.
-#![allow(dead_code, reason = "unwired enrollment boundary retains typed fail-closed rules and tests; no authenticated ENROLL stream, durable fence owner, or live issuer is connected by run.rs")]
+#![allow(
+    dead_code,
+    reason = "unwired enrollment boundary retains typed fail-closed rules and tests; no authenticated ENROLL stream, durable fence owner, or live issuer is connected by run.rs"
+)]
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -100,12 +103,18 @@ pub enum EnrollmentAdmitError {
     Clock,
     /// The PKI store or issuer rejected the request. The store's own journal
     /// outcome is kept; this boundary does not roll it back or mark delivery.
-    #[allow(dead_code, reason = "typed operator rejection detail is retained for future signed enrollment reporting")]
+    #[allow(
+        dead_code,
+        reason = "typed operator rejection detail is retained for future signed enrollment reporting"
+    )]
     Store(EnrollmentError),
 }
 
 impl EnrollmentAdmitError {
-    #[allow(dead_code, reason = "operator-provided rejection detail enum is retained for diagnostics and future authorization reporting")]
+    #[allow(
+        dead_code,
+        reason = "operator-provided rejection detail enum is retained for diagnostics and future authorization reporting"
+    )]
     pub fn code(&self) -> &'static str {
         match self {
             Self::NotOnline => "E_ENROLL_NOT_ONLINE",

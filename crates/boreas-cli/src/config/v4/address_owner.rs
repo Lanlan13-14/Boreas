@@ -105,7 +105,10 @@
 //!   [`ServerOwner::poison`]).
 
 #![cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
-#![expect(dead_code, reason = "unwired DI primitives for a future production ADDRESS owner: docs forbid promotion until CurrentState, signer binding, and a run.rs caller exist; no production caller today")]
+#![expect(
+    dead_code,
+    reason = "unwired DI primitives for a future production ADDRESS owner: docs forbid promotion until CurrentState, signer binding, and a run.rs caller exist; no production caller today"
+)]
 
 use std::cell::RefCell;
 use std::path::Path;

@@ -1,9 +1,9 @@
-name: 'A2 / WS redirect URL and TLS security regressions'
+name: 'WebSocket redirect security'
 
 on:
   workflow_dispatch:
   push:
-    branches: ['fix/pre10-ws']
+    branches: ['fix/ws-redirect']
     paths:
       - 'crates/boreas-tunnel/**'
       - '.github/workflows/ws-redirect.yml'

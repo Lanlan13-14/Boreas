@@ -126,7 +126,7 @@ pub(super) struct Epoch {
 pub(super) struct Run<'a> {
     pub(super) sources: &'a Sources,
     pub(super) mat_dir: &'a Path,
-    pub(super) transport: crate::node::OuterTransport,
+    pub(super) transport: crate::outer_transport::OuterTransport,
     pub(super) ws_keepalive: boreas_tunnel::ws::WsKeepaliveInterval,
     pub(super) status_path: &'a Path,
     pub(super) policy_window: PolicyWindow,

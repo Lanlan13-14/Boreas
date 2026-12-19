@@ -11,7 +11,10 @@ use std::{error::Error, fmt, io};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Action {
     Startup,
-    #[allow(dead_code, reason = "test-only action: only tests construct Attach; production StartupProvider uses Startup")]
+    #[allow(
+        dead_code,
+        reason = "test-only action: only tests construct Attach; production StartupProvider uses Startup"
+    )]
     Attach,
     #[allow(dead_code, reason = "test-only action: only tests construct Business")]
     Business,
@@ -66,11 +69,17 @@ impl Error for FenceError {
 }
 
 /// Fail-closed common fence. An absent provider is always a denial.
-#[allow(dead_code, reason = "orphan adapter: production startup uses StartupProvider directly; RevocationFence is exercised only by tests until a live provider is installed")]
+#[allow(
+    dead_code,
+    reason = "orphan adapter: production startup uses StartupProvider directly; RevocationFence is exercised only by tests until a live provider is installed"
+)]
 pub struct RevocationFence {
     provider: Option<Box<dyn LiveRevocationProvider>>,
 }
-#[allow(dead_code, reason = "orphan adapter methods: exercised only by tests; no production caller")]
+#[allow(
+    dead_code,
+    reason = "orphan adapter methods: exercised only by tests; no production caller"
+)]
 impl RevocationFence {
     pub fn unavailable() -> Self {
         Self { provider: None }

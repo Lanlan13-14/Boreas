@@ -513,7 +513,7 @@ fn start(config: NodeConfig) -> Result<(), String> {
                 BootstrapTransport::Direct
             } else {
                 let acceptor =
-                    super::outer_acceptor(&config.materials, super::OuterTransport::Wss)?
+                    crate::outer_transport::outer_acceptor(&config.materials, crate::outer_transport::OuterTransport::Wss)?
                         .ok_or("bootstrap CDN TLS acceptor missing")?;
                 let url = listener
                     .advertise
@@ -546,7 +546,7 @@ fn start(config: NodeConfig) -> Result<(), String> {
             let transport = if listener.transport == Transport::Direct {
                 PreludeTransport::Direct
             } else {
-                let tls = super::outer_acceptor(&config.materials, super::OuterTransport::Wss)?
+                let tls = crate::outer_transport::outer_acceptor(&config.materials, crate::outer_transport::OuterTransport::Wss)?
                     .ok_or("prelude CDN TLS acceptor missing")?;
                 let url = listener
                     .advertise
@@ -571,11 +571,11 @@ fn start(config: NodeConfig) -> Result<(), String> {
             continue;
         }
         let mode = if listener.transport == Transport::Direct {
-            super::OuterTransport::Direct
+            crate::outer_transport::OuterTransport::Direct
         } else {
-            super::OuterTransport::Wss
+            crate::outer_transport::OuterTransport::Wss
         };
-        let tls = super::outer_acceptor(&config.materials, mode)?
+        let tls = crate::outer_transport::outer_acceptor(&config.materials, mode)?
             .map(|a| Arc::new(a) as Arc<dyn boreas_tunnel::OuterTlsAcceptor>);
         let listener_server = if listener.transport == Transport::CdnWss {
             let url = listener

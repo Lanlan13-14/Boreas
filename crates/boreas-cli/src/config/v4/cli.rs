@@ -5,7 +5,7 @@ use std::{fmt::Write, path::Path};
 
 use super::{
     canonical::{config_digest, redacted_toml},
-    load::{load, LoadError, Loaded},
+    load::{LoadError, Loaded, load},
     model::Role,
     source::Shape,
 };

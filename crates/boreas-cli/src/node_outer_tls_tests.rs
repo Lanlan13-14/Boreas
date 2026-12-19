@@ -35,7 +35,7 @@ impl boreas_tunnel::InnerTlsConnector for NeverInner {
 
 #[test]
 fn transport_mode_does_not_depend_on_ca_presence() {
-    use super::OuterTransport;
+    use crate::outer_transport::OuterTransport;
     use boreas_tunnel::TransportMode;
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let dir = std::env::temp_dir().join(format!(
@@ -147,14 +147,14 @@ fn outer_tls_child() {
     };
     let dir = Path::new(&dir);
     let default_root_installed = std::env::var_os("BOREAS_TLS_TEST_TRUSTED").is_some();
-    let public = super::outer_connector(dir).unwrap();
+    let public = crate::outer_transport::outer_connector(dir).unwrap();
     assert_eq!(
         handshake(dir, &public, "wss.boreas.test"),
         default_root_installed
     );
     assert!(!handshake(dir, &public, "wrong.boreas.test"));
     fs::copy(dir.join("outer.pem"), dir.join("outer-ca.pem")).unwrap();
-    let private = super::outer_connector(dir).unwrap();
+    let private = crate::outer_transport::outer_connector(dir).unwrap();
     assert!(handshake(dir, &private, "wss.boreas.test"));
     assert!(!handshake(dir, &private, "wrong.boreas.test"));
     assert_eq!(
@@ -173,7 +173,7 @@ fn outer_tls_child() {
     );
     fs::remove_file(dir.join("outer-ca.pem")).unwrap();
     fs::write(dir.join("outer-ca.pem"), b"not a PEM root").unwrap();
-    assert!(super::outer_connector(dir).is_err());
+    assert!(crate::outer_transport::outer_connector(dir).is_err());
     fs::remove_file(dir.join("outer-ca.pem")).unwrap();
     fs::write(
         dir.join(if default_root_installed {
@@ -203,7 +203,7 @@ fn outer_tls_system_roots_private_roots_and_hostname() {
         child
             .args([
                 "--exact",
-                "node::outer_tls_tests::outer_tls_child",
+                "outer_transport::outer_tls_tests::outer_tls_child",
                 "--nocapture",
             ])
             .env("BOREAS_TLS_TEST_DIR", &dir)

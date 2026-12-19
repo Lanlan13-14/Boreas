@@ -66,11 +66,7 @@ fn bundle(seq: u64) -> Bundle {
 }
 // Storage-only tests: verifier simulates a trusted verifier, not production trust.
 fn verify(b: &Bundle) -> io::Result<()> {
-    if b.ed[0] == 7 {
-        Ok(())
-    } else {
-        Err(bad())
-    }
+    if b.ed[0] == 7 { Ok(()) } else { Err(bad()) }
 }
 #[test]
 fn provision_open_update_and_rollback_fail_closed() {

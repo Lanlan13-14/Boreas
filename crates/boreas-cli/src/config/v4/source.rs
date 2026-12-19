@@ -347,8 +347,8 @@ impl std::error::Error for SourceError {}
 #[cfg(target_os = "linux")]
 mod linux {
     use super::{
-        Member, MemberName, Shape, Source, SourceError, MAX_DOCUMENT_BYTES, MAX_MEMBERS,
-        MAX_MEMBER_BYTES, MAX_SCAN_ENTRIES,
+        MAX_DOCUMENT_BYTES, MAX_MEMBER_BYTES, MAX_MEMBERS, MAX_SCAN_ENTRIES, Member, MemberName,
+        Shape, Source, SourceError,
     };
     use std::ffi::{CStr, CString, OsStr};
     use std::fs::{File, Metadata};
@@ -1077,7 +1077,7 @@ mod linux {
 
 #[cfg(all(test, not(target_os = "linux")))]
 mod platform_tests {
-    use super::{read, SourceError};
+    use super::{SourceError, read};
     use std::path::Path;
 
     #[test]

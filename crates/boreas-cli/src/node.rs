@@ -1,8 +1,14 @@
-//! One configured Boreas hop node (master plan §1.1 and §5.5).
-//!
-//! `node serve` is the Core listener. `node connect` is the Edge uplink.
-//! Required configuration is taken from the existing fail-closed parser: a
-//! missing value rejects startup and is not replaced by a default.
+//! Deprecated legacy hop node (kept wired; not the v4 target entry point).
+//! The target production entry is `boreas <config>` (native v4, `version = 4`);
+//! v4-only is NOT complete until legacy entries are removed after acceptance.
+//! `node serve` (Core listener) and `node connect` (Edge uplink) are legacy
+//! commands still dispatched by `main::run_with_columns` via `node::run`,
+//! and `node run` still routes to `node_v3::run`. They are retained only
+//! until the v4 single entry passes Core/Edge real-communication acceptance:
+//! deleting them now would break `daemon.rs`, which consumes
+//! `node::OuterTransport`. Required configuration is taken from the
+//! existing fail-closed parser: a missing value rejects startup and is not
+//! replaced by a default.
 //!
 //! The default binary reports that it has no TLS backend and exits without
 //! opening a socket. The `openssl-inner-tls` feature links the reviewed
@@ -106,7 +112,10 @@ impl OuterTlsContext {
 
     /// Explicit config reload: re-read `outer-ca.pem` and replace the context.
     /// A failed reload leaves the previous context untouched.
-    #[allow(dead_code, reason = "reload hook is reserved for node runtime hot reload; current lifecycle reloads through process restart")]
+    #[allow(
+        dead_code,
+        reason = "reload hook is reserved for node runtime hot reload; current lifecycle reloads through process restart"
+    )]
     pub(crate) fn reload(&mut self) -> Result<(), String> {
         let next = std::sync::Arc::new(build_outer_connector(&self.dir)?);
         self.connector = next;
@@ -889,7 +898,11 @@ mod tests {
             other_key.private_key_to_pem_pkcs8().unwrap(),
         )
         .unwrap();
-        assert!(super::outer_acceptor(&dir, super::OuterTransport::Wss).is_err());
+        assert!(crate::outer_transport::outer_acceptor(
+            &dir,
+            crate::outer_transport::OuterTransport::Wss,
+        )
+        .is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 

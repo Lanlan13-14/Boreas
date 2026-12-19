@@ -1,4 +1,4 @@
-name: 'Checks / Next reconnect recovery'
+name: 'Checks / Reconnect recovery'
 
 on:
   workflow_dispatch: {}
@@ -10,13 +10,13 @@ on:
       - 'crates/boreas-tunnel/**'
       - 'crates/boreas-pki/**'
       - 'tools/dependencies/fetch-openssl.sh'
-      - '.github/workflows/next-reconnect.yml'
+      - '.github/workflows/reconnect-recovery.yml'
 
 permissions:
   contents: read
 
 concurrency:
-  group: next-reconnect-${{ github.sha }}
+  group: reconnect-recovery-${{ github.sha }}
   cancel-in-progress: true
 
 jobs:
@@ -30,7 +30,7 @@ jobs:
       OPENSSL_VERSION_TRIPLE: 4.1.1
       OPENSSL_PRERELEASE: ''
       OPENSSL_SHA256: cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62
-      OPENSSL_PREFIX: ${{ github.workspace }}/.next-reconnect-openssl
+      OPENSSL_PREFIX: ${{ github.workspace }}/.reconnect-openssl
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -49,8 +49,8 @@ jobs:
         id: openssl-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: .next-reconnect-openssl
-          key: next-reconnect-openssl-4.1.1-linux-x86_64-v1
+          path: .reconnect-openssl
+          key: reconnect-openssl-4.1.1-linux-x86_64-v1
       - name: Build fixed OpenSSL with ML-DSA and ML-KEM
         if: steps.openssl-cache.outputs.cache-hit != 'true'
         timeout-minutes: 20
@@ -64,14 +64,14 @@ jobs:
           make install_sw
       - name: Clippy the tunnel crate with the real OpenSSL inner TLS
         env:
-          OPENSSL_DIR: ${{ github.workspace }}/.next-reconnect-openssl
+          OPENSSL_DIR: ${{ github.workspace }}/.reconnect-openssl
           OPENSSL_STATIC: '1'
         run: |
           cargo clippy --locked -p boreas-tunnel --features openssl-inner-tls \
             --all-targets -- -D warnings
       - name: Test link-owner recovery against real attach material
         env:
-          OPENSSL_DIR: ${{ github.workspace }}/.next-reconnect-openssl
+          OPENSSL_DIR: ${{ github.workspace }}/.reconnect-openssl
           OPENSSL_STATIC: '1'
         run: |
           set -euo pipefail
@@ -86,6 +86,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: next-reconnect-logs
+          name: reconnect-logs
           path: reconnect.log
           if-no-files-found: warn

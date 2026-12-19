@@ -1212,14 +1212,16 @@ fn encode_frame_into<'a>(
 }
 
 fn copy_masked_payload(src: &[u8], dst: &mut [u8], mask: [u8; 4]) {
-    // Native byte conversions preserve mask byte order on either endian.
-    // Each word and the trailing bytes start at mask index zero.
-    let word_mask = u64::from(u32::from_ne_bytes(mask));
-    let word_mask = word_mask | (word_mask << 32);
-    let (src_words, src_tail) = src.as_chunks::<8>();
-    let (dst_words, dst_tail) = dst.as_chunks_mut::<8>();
+    // A 16-byte block is four complete mask cycles. Native byte conversions
+    // preserve mask byte order on either endian without alignment assumptions.
+    let word_mask = u128::from_ne_bytes([
+        mask[0], mask[1], mask[2], mask[3], mask[0], mask[1], mask[2], mask[3], mask[0], mask[1],
+        mask[2], mask[3], mask[0], mask[1], mask[2], mask[3],
+    ]);
+    let (src_words, src_tail) = src.as_chunks::<16>();
+    let (dst_words, dst_tail) = dst.as_chunks_mut::<16>();
     for (src, dst) in src_words.iter().zip(dst_words.iter_mut()) {
-        *dst = (u64::from_ne_bytes(*src) ^ word_mask).to_ne_bytes();
+        *dst = (u128::from_ne_bytes(*src) ^ word_mask).to_ne_bytes();
     }
     for (index, (src, dst)) in src_tail.iter().zip(dst_tail.iter_mut()).enumerate() {
         *dst = *src ^ mask[index % 4];
@@ -1227,14 +1229,15 @@ fn copy_masked_payload(src: &[u8], dst: &mut [u8], mask: [u8; 4]) {
 }
 
 fn unmask_payload(payload: &mut [u8], mask: [u8; 4]) {
-    // An eight-byte word is two full mask cycles on either endian. No
-    // alignment assumptions, unsafe loads, or access outside the payload.
-    let mask_word = u64::from_ne_bytes([
-        mask[0], mask[1], mask[2], mask[3], mask[0], mask[1], mask[2], mask[3],
+    // The RFC 6455 mask repeats every four bytes; process four cycles per
+    // native block, with a scalar tail for every possible remainder.
+    let mask_word = u128::from_ne_bytes([
+        mask[0], mask[1], mask[2], mask[3], mask[0], mask[1], mask[2], mask[3], mask[0], mask[1],
+        mask[2], mask[3], mask[0], mask[1], mask[2], mask[3],
     ]);
-    let (words, tail) = payload.as_chunks_mut::<8>();
+    let (words, tail) = payload.as_chunks_mut::<16>();
     for word in words {
-        *word = (u64::from_ne_bytes(*word) ^ mask_word).to_ne_bytes();
+        *word = (u128::from_ne_bytes(*word) ^ mask_word).to_ne_bytes();
     }
     for (index, byte) in tail.iter_mut().enumerate() {
         *byte ^= mask[index % mask.len()];

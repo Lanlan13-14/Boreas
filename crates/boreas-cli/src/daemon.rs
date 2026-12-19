@@ -50,7 +50,7 @@ pub fn run_daemon_command(args: &[String]) -> Result<(), String> {
 }
 
 pub fn daemon_usage() -> &'static str {
-    "Usage:
+    "Usage (deprecated legacy entry — target entry is `boreas <config>`; v4-only incomplete):
   Outer transport: --transport <direct|cdn-wss> (default: direct; cdn-wss explicitly provisions CDN ingress/origin). CDN WSS uses OpenSSL default roots plus optional outer-ca.pem; direct has no outer TLS/WebSocket. No automatic downgrade.
   Core CDN-only optional static page: --wss-fallback (compiled-in immutable HTML; no files, backend, or HTTP proxy; normal Boreas upgrades remain authenticated).
   boreas daemon serve --config <FILE> --material-dir <DIR> --listen <IP:PORT> --status-state-file <ABS> --status-state-owner-uid <UID> --network-policy-tbs <FILE> --network-policy-ed25519-signature <FILE> --network-policy-mldsa65-signature <FILE> --network-root-ed25519-der <FILE> --network-root-mldsa65-der <FILE> --network-policy-state-file <ABS> --network-policy-state-owner-uid <UID> [--ws-path </tunnel>] [--tun-name <NAME>] [--mtu <1280..1400>] [--max-packets <N>] [--max-seconds <N>] [--tun-tcpv4-gso | --virtual-tun]
@@ -343,7 +343,7 @@ mod linux_daemon {
     use std::thread;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-    use crate::node::OuterTransport;
+    use crate::outer_transport::OuterTransport;
     use boreas_crypto::{Policy, pq_wg::PqWgIdentity};
     use boreas_pki::{
         Authority,
@@ -2372,7 +2372,7 @@ mod linux_daemon {
         }
         if mode == Mode::Connect
             && transport == OuterTransport::Wss
-            && !tls_name.as_deref().is_some_and(crate::node::valid_tls_name)
+            && !tls_name.as_deref().is_some_and(crate::outer_transport::valid_tls_name)
         {
             return Err("daemon: CDN WSS requires an explicit --tls-name".into());
         }
@@ -2798,7 +2798,7 @@ mod linux_daemon {
         // committing offline cutover state. The actual listener/client is built
         // again at use; a later missing/invalid file still fails closed.
         if mode == Mode::Serve {
-            crate::node::outer_acceptor(&mat_dir, transport)
+            crate::outer_transport::outer_acceptor(&mat_dir, transport)
                 .map_err(|e| format!("daemon serve: {e}"))?;
         } else if transport == OuterTransport::Wss {
             direct_outer_connector(&mat_dir)?;
@@ -3025,7 +3025,7 @@ mod linux_daemon {
             let endpoint = match mode {
                 Mode::Serve => {
                     let spec = listen_spec.ok_or("daemon serve: `--listen` is required")?;
-                    let outer = crate::node::outer_acceptor(&mat_dir, transport)
+                    let outer = crate::outer_transport::outer_acceptor(&mat_dir, transport)
                         .map_err(|e| format!("daemon serve: {e}"))?;
                     let listener = TcpListener::bind(resolve_addr(&spec)?)
                         .map_err(|e| format!("daemon serve: cannot bind TCP listener: {e}"))?;
@@ -3603,7 +3603,7 @@ mod linux_daemon {
         } else {
             resolve_addr(&listen_spec)?
         };
-        let outer_acc = crate::node::outer_acceptor(mat_dir, transport)
+        let outer_acc = crate::outer_transport::outer_acceptor(mat_dir, transport)
             .map_err(|e| format!("daemon serve: {e}"))?;
         let listener = TcpListener::bind(listen_addr)
             .map_err(|_| "daemon serve: cannot bind TCP listener".to_string())?;
@@ -3803,7 +3803,7 @@ mod linux_daemon {
     }
 
     fn direct_outer_connector(mat_dir: &Path) -> Result<OpenSslOuterTlsConnector, String> {
-        crate::node::outer_connector(mat_dir).map_err(|e| format!("daemon connect: {e}"))
+        crate::outer_transport::outer_connector(mat_dir).map_err(|e| format!("daemon connect: {e}"))
     }
 
     /// Connect, then keep business on one authenticated circuit at a time.

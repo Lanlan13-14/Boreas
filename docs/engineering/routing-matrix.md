@@ -1,5 +1,14 @@
 # Real daemon routing matrix (Linux GitHub Actions)
 
+> Current-shape note (2026-12-19): this matrix is now run by `performance.yml`
+> (`Network routing checks`, jobs `source` / `routing` / `required`, artifact
+> `routing-matrix-<run_id>`), not by a separate high-latency/netem workflow, and
+> not via a `serial-performance` job (that job no longer exists in `rust-tls.yml`).
+> The four cases below are unchanged; high-latency throughput numbers elsewhere in
+> this file are dated observations (see "Verified scoped result"), not current
+> gate state — check `docs/engineering/gates.json` (`G-PERF` open) before relying
+> on them.
+
 ## Scope and evidence boundary
 
 `tools/release/netns_routing_matrix.sh` is a fail-closed wrapper around the existing

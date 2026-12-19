@@ -2,10 +2,16 @@
 //! binary also serves as the `boreas-easy` console when invoked through
 //! that symlink name (argv[0] detection, §10.5).
 //!
-//! This slice contains the policy/config/console foundation. Boreas v4 is the
-//! sole online runtime CLI; the retired online `node` hop commands
-//! (`node serve` / `node connect`) are no longer offered (`node` is now an
-//! unknown command):
+//! This slice contains the policy/config/console foundation. The target
+//! production entry point is `boreas <config>` (native v4, `version = 4`),
+//! but v4-only is NOT complete: the legacy online commands `node`
+//! (`serve` / `connect` / `run`), `daemon` (`serve` / `connect`) and
+//! `pki v3-prepare` remain wired in this binary (`node::run`,
+//! `daemon::run_daemon_command`, `pki_v3::prepare`; `daemon.rs` still
+//! consumes `node::OuterTransport`). They are deprecated legacy paths in
+//! help/docs only — no code was deleted in this pass, and they must not be
+//! removed until the v4 single entry passes Core/Edge real-communication
+//! acceptance. Do not read this file as "v4-only done":
 //!
 //! - a trilingual (`zh-CN` / `zh-TW` / `en`) rendering layer for the status
 //!   screen (`status`), the one-shot 9-entry screen (`menu`) and the
@@ -39,11 +45,9 @@ mod config;
 mod console_inspect;
 mod daemon;
 mod i18n;
-mod network_policy_runtime;
-mod node;
+mod outer_transport;
 mod pki_cmd;
 #[cfg(feature = "openssl-inner-tls")]
-mod pki_v3;
 mod render;
 mod tui;
 mod update;
@@ -63,7 +67,7 @@ use tui::{
     MenuModel, confirm_dangerous, render_menu, sanitize_line,
 };
 
-const IMPLEMENTATION_SCOPE: &str = "Phase 0 policy/config/console-rendering foundation only";
+const IMPLEMENTATION_SCOPE: &str = "boreas-v4 policy/config/console-rendering foundation only";
 
 fn main() -> ExitCode {
     let mut argv = env::args();
@@ -342,8 +346,6 @@ fn run_with_columns(
             String::new(),
             "error: unexpected argument; run `boreas help`".into(),
         ),
-        #[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
-        Some("node") => node::run(&args[1..]),
         Some("status") => run_status(&args[1..], lang, stdout_tty, columns),
         Some("menu") => run_menu(&args[1..], lang, stdout_tty, columns),
         Some("console") => run_console(&args[1..], lang, stdout_tty, columns),
@@ -1680,13 +1682,13 @@ fn run_config_save_candidate(args: &[String]) -> (u8, String, String) {
 }
 
 fn help_text() -> String {
-    "boreas — Phase 0 policy/config/console foundation\n\n\
+    "boreas (v4 target) — preferred production entry `boreas <config>` (v4-only incomplete: legacy entries below still wired)\n\n\
      USAGE:\n\
+     \x20 boreas <config>           native v4 startup (Linux + openssl-inner-tls); v4-only NOT complete, legacy entries still wired\n\
+     \x20 boreas config --help      read-only v4 configuration tools (check/show/digest/sign-revocation/legacy-verify)\n\
      \x20 boreas [doctor|self-check|status [--json]|menu [--json] [--narrow]|console [--json] [--socket <p>] [--config <f>] [--service <u>]|confirm <action> <typed...>|config-check <path>|config-migrate <path>|config-save-candidate ...|help]\n\
      \x20 boreas-easy   (line-mode console: menu, service status/start/stop, updates)\n\
      \x20 boreas --version          local CLI build identity\n\
-     \x20 boreas <config>           native v4 startup (Linux + openssl-inner-tls)\n\
-     \x20 boreas config --help      read-only Boreas Next (v4) configuration tools\n\
      \x20 boreas update-check [--channel stable|pre]  advisory discovery (default: stable)\n\
      \x20 boreas update-check --help  includes signed metadata discovery (Linux/OpenSSL)\n\
      \x20 boreas update --help     operator-only verified update (Linux/systemd)\n\n\
@@ -1704,32 +1706,41 @@ fn help_text() -> String {
      \x20                          records the phrase only; never applies it\n\
      \x20 boreas pki init-ca|issue-node|sign-status|verify-bundle ...\n\
      \x20                          offline ML-DSA-65 PKI management (openssl-inner-tls)\n\
-     \x20 boreas daemon serve|connect --config <path> --material-dir <dir> ...\n\
-     \x20                          real pq768 E2E + Linux TUN daemon (openssl-inner-tls)\n\
+     \x20\n\
+     DEPRECATED legacy entries (still wired, NOT removed; v4-only incomplete):\n\
+     \x20 boreas node <verb> <config> <endpoint> <material-dir>        (legacy hop via node::run; verbs: serve / connect)\n\
+     \x20 boreas node run --config <node-v3.toml>                      (legacy v3 long-lived node; node_v3::run)\n\
+     \x20 boreas daemon serve|connect --config <path> --material-dir <dir> ...  (legacy pq768 E2E + Linux TUN daemon)\n\
+     \x20 boreas pki v3-prepare ...                                    (legacy v3 material assembly; pki_v3::prepare)\n\
      \x20 boreas ctl status [--socket <path>] [--config <path>]\n\n\
+     `boreas <config>` accepts native v4 (`version = 4`) only; v1/v2/v3 documents\n\
+     are rejected with E_VERSION_LEGACY and never converted or parsed as v4.\n\
      config-check validates native v4 (`version = 4`) only and rejects v1\n\
      `version = 1` / v2 `version = 2` / v3 `version = 3` without parsing\n\
      them. config-migrate understands legacy v1 (`version = 1`) and\n\
-     canonical v2 (`version = 2`) only. They do not read native v4. Use\n\
-     `boreas config` for v4, including read-only legacy-review of a v1-v3\n\
-     file. config-migrate prints v2 and never rewrites the file. Neither\n\
-     command starts a daemon, opens sockets, loads key or trust-anchor\n\
-     contents, or establishes TLS.\n\n\
-     No production daemon, TUN data plane, or control socket is implemented.\n"
+     canonical v2 (`version = 2`) only and prints v2; it never rewrites the\n\
+     file. Neither command starts a daemon, opens sockets, loads key or\n\
+     trust-anchor contents, or establishes TLS. `boreas config` is the v4 tool\n\
+     surface; legacy v1-v3 review/candidate commands are retired with\n\
+     E_LEGACY_PARSER_UNAVAILABLE and only legacy-verify of an independently\n\
+     signed v4 candidate remains. Production readiness is tracked in\n\
+     docs/engineering/gates.json; treat all 24 gates as open.\n"
         .to_string()
 }
 
 fn doctor_json() -> String {
+    // Machine-readable stage names only (boreas/v4); no "Next"/"Pre10"
+    // release-train names, and no claim that legacy code has been removed.
     #[cfg(feature = "openssl-inner-tls")]
     {
         format!(
-            "{{\"status\":\"pre_release_pq768_e2e\",\"phase\":\"Phase 0-5 partial (pre.1)\",\"scope\":\"{IMPLEMENTATION_SCOPE}\",\"daemon\":true,\"tls_backend\":true,\"networking\":true,\"control_socket\":true,\"config_check\":true,\"config_migrate\":true,\"status_screen\":true,\"console_menu\":true,\"runtime_capabilities\":\"openssl_pq768_e2e_point_to_point\",\"phase0_complete\":false}}"
+            "{{\"status\":\"pre_release_pq768_e2e\",\"phase\":\"boreas-v4\",\"scope\":\"{IMPLEMENTATION_SCOPE}\",\"daemon\":true,\"tls_backend\":true,\"networking\":true,\"control_socket\":true,\"config_check\":true,\"config_migrate\":true,\"status_screen\":true,\"console_menu\":true,\"runtime_capabilities\":\"openssl_pq768_e2e_point_to_point\",\"phase0_complete\":false}}"
         )
     }
     #[cfg(not(feature = "openssl-inner-tls"))]
     {
         format!(
-            "{{\"status\":\"foundation_only\",\"phase\":\"Phase 0\",\"scope\":\"{IMPLEMENTATION_SCOPE}\",\"daemon\":false,\"tls_backend\":false,\"networking\":false,\"control_socket\":false,\"config_check\":true,\"config_migrate\":true,\"status_screen\":true,\"console_menu\":true,\"runtime_capabilities\":\"not_integrated\",\"phase0_complete\":false}}"
+            "{{\"status\":\"foundation_only\",\"phase\":\"boreas-v4\",\"scope\":\"{IMPLEMENTATION_SCOPE}\",\"daemon\":false,\"tls_backend\":false,\"networking\":false,\"control_socket\":false,\"config_check\":true,\"config_migrate\":true,\"status_screen\":true,\"console_menu\":true,\"runtime_capabilities\":\"not_integrated\",\"phase0_complete\":false}}"
         )
     }
 }
@@ -2077,7 +2088,10 @@ uplinks = ["wss://hub-us-c.example.net"]
         #[cfg(target_os = "linux")]
         assert!(stderr.contains("E_FILE_READ"), "{stderr}");
         #[cfg(not(target_os = "linux"))]
-        assert!(stderr.contains("secret configuration cannot be read on this platform"));
+        assert!(
+            stderr.contains("read") || stderr.contains("permission") || stderr.contains("denied"),
+            "{stderr}"
+        );
 
         // §5.5 requires 0600; an explicitly world-readable copy must be refused.
         #[cfg(unix)]

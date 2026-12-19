@@ -77,7 +77,10 @@ pub(crate) fn start(args: &[String]) -> (u8, String, String) {
 }
 
 #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
-#[allow(dead_code, reason = "future/test seam: provider-injected startup entry point; no production caller wires a live provider yet, kept so the seam stays compilable")]
+#[allow(
+    dead_code,
+    reason = "future/test seam: provider-injected startup entry point; no production caller wires a live provider yet, kept so the seam stays compilable"
+)]
 pub(crate) fn start_with_provider(
     args: &[String],
     provider: &dyn crate::config::v4::revocation_fence::LiveRevocationProvider,
@@ -414,7 +417,10 @@ mod native {
         }
     }
 
-    #[allow(dead_code, reason = "future/test seam: provider-injected native startup; no production caller yet")]
+    #[allow(
+        dead_code,
+        reason = "future/test seam: provider-injected native startup; no production caller yet"
+    )]
     pub(super) fn start_with_provider(
         path: &str,
         provider: &dyn super::super::revocation_fence::LiveRevocationProvider,
@@ -526,7 +532,10 @@ mod native {
     /// `run_with_retry` call.
     enum StartupProvider<'a> {
         Gate(&'a dyn Fn(u64, Instant) -> io::Result<bool>),
-        #[allow(dead_code, reason = "future provider seam: no production caller constructs Live yet; Gate is the production variant, Live is kept for the provider-injected entry point")]
+        #[allow(
+            dead_code,
+            reason = "future provider seam: no production caller constructs Live yet; Gate is the production variant, Live is kept for the provider-injected entry point"
+        )]
         Live(&'a dyn super::super::revocation_fence::LiveRevocationProvider),
     }
 
@@ -855,7 +864,10 @@ mod native {
     /// instead of a competing generic "not ready" so operator evidence
     /// identifies the exact missing owner.
     #[derive(Debug)]
-    #[allow(dead_code, reason = "future packet authority owner type is retained for diagnostics; run.rs currently fails closed before constructing a packet owner")]
+    #[allow(
+        dead_code,
+        reason = "future packet authority owner type is retained for diagnostics; run.rs currently fails closed before constructing a packet owner"
+    )]
     pub(crate) enum BusinessPrerequisite {
         /// No `CurrentStateSource`/`LiveState` view exists that binds, under
         /// one shared gate and on every packet, the ATTACH seal, the static
@@ -878,7 +890,10 @@ mod native {
         /// claims the device, so `BusinessTun` has no free endpoint. A
         /// `RouteGrant`/`RouteOwnership`-bound cleanup owner is also still
         /// expected by the follow-on slice.
-        #[allow(dead_code, reason = "test-only prerequisite diagnostic: no production drive_live site names TunAndRoute yet; tests pin its code")]
+        #[allow(
+            dead_code,
+            reason = "test-only prerequisite diagnostic: no production drive_live site names TunAndRoute yet; tests pin its code"
+        )]
         TunAndRoute,
     }
 
@@ -1080,7 +1095,10 @@ mod native {
     /// durable state; `address_ref` is an opaque handle and is never an IPv4,
     /// and a static permit is never a lease. This gate intentionally performs
     /// no allocation, no ATTACH request, and no TUN/route install.
-    #[allow(dead_code, reason = "fail-closed placeholder documented in address_owner docs: gate inlines DynamicAddressOwnerMissing today; this named seam is kept for the future ADDRESS owner wiring")]
+    #[allow(
+        dead_code,
+        reason = "fail-closed placeholder documented in address_owner docs: gate inlines DynamicAddressOwnerMissing today; this named seam is kept for the future ADDRESS owner wiring"
+    )]
     fn dynamic_address_owner() -> Result<(), RunError> {
         Err(RunError::DynamicAddressOwnerMissing)
     }
@@ -2173,7 +2191,10 @@ mod native {
     /// Kept as the scheduler-free loop for callers with no driver; the Core
     /// accept loop uses [`accept_scan`] so it can yield a scheduler turn
     /// between passes instead of sleeping.
-    #[allow(dead_code, reason = "scheduler-free accept loop: production Core loop uses accept_scan; this helper is exercised only by tests")]
+    #[allow(
+        dead_code,
+        reason = "scheduler-free accept loop: production Core loop uses accept_scan; this helper is exercised only by tests"
+    )]
     fn accept_bounded(
         listeners: &[TcpListener],
         start: usize,

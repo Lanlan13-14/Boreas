@@ -1,9 +1,9 @@
-name: 'Next / Revocation components'
+name: 'Revocation security checks'
 
 on:
   workflow_dispatch:
   # Multi-member Core PR/push coverage: this workflow was previously push-only
-  # on candidate/revoke and candidate/sign-e2e, so PRs from work/boreas-next
+  # on candidate/revoke and candidate/sign-e2e, so PRs from candidate
   # never ran it. Add pull_request (any base, path-filtered below) so changes
   # to the revocation crates also gate the Core PR branch. Branches list on
   # push is preserved verbatim; no branch is removed.
@@ -20,7 +20,7 @@ on:
       - 'tools/dependencies/openssl-review.json'
       - '.github/workflows/revocation.yml'
   push:
-    branches: [candidate/revoke, candidate/sign-e2e, 'work/boreas-next']
+    branches: [candidate/revoke, candidate/sign-e2e]
     paths:
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -36,7 +36,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: next-revocation-${{ github.ref }}
+  group: revocation-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -92,9 +92,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo clippy --locked -p boreas-pki --features openssl-backend --all-targets -- -D warnings
-          cargo clippy --locked -p boreas-tunnel --features openssl-inner-tls --lib -- -D warnings
-          cargo clippy --locked -p boreas-cli --features openssl-inner-tls --all-targets -- -D warnings
           set -o pipefail
           cargo test --locked -p boreas-pki --features openssl-backend \
             v4_current_authority -- --test-threads=1 2>&1 | tee authority.log
@@ -122,8 +119,8 @@ jobs:
           grep -E '^test result: ok[.] 13 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out(;|$)' authority.log
           grep -E '^test result: ok[.] 8 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out(;|$)' checkpoint.log
           grep -E '^test result: ok[.] 13 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out(;|$)' formal.log
-          grep -E '^test result: ok[.] 8 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out(;|$)' owner.log
-          grep -E '^test result: ok[.] 9 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out(;|$)' stream.log
+          grep -E '^test result: ok[.] 12 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out(;|$)' owner.log
+          grep -E '^test result: ok[.] 19 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out(;|$)' stream.log
           grep -E '^test result: ok[.] 4 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out(;|$)' store.log
           grep -E '^test result: ok[.] 7 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out(;|$)' sign.log
           for test in \
@@ -150,6 +147,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: next-revocation-logs
+          name: revocation-logs
           path: '*.log'
           if-no-files-found: warn

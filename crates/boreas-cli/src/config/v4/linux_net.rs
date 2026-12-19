@@ -55,14 +55,14 @@ use boreas_pki::{v4_attach::VerifiedAttachmentGrant, v4_static_permit::VerifiedS
 use boreas_tun::{
     linux::{LinuxTunDevice, LinuxTunQueue, TunConfig},
     v4_route_apply::{
-        execute_route_plan, AdapterError, AtomicReplaceCapability, AuthenticatedSession,
-        ExactOwnedRoute, ExecutionAuthorization, RouteGeneration, RouteInstallSpec, RouteOsAdapter,
-        RouteSnapshot, SessionGuard, TransactionFailure, TransactionId, TransactionOutcome,
+        AdapterError, AtomicReplaceCapability, AuthenticatedSession, ExactOwnedRoute,
+        ExecutionAuthorization, RouteGeneration, RouteInstallSpec, RouteOsAdapter, RouteSnapshot,
+        SessionGuard, TransactionFailure, TransactionId, TransactionOutcome, execute_route_plan,
     },
     v4_route_plan::{
-        plan_route_changes, AddressPermit, InstalledOwner, InstalledRoute, LocalIntent, PlanInput,
-        ProtectedPrefix, Removal, RouteGrant, RouteOwnership, RoutePlan, RoutePolicy,
-        SessionAccess, V4Prefix,
+        AddressPermit, InstalledOwner, InstalledRoute, LocalIntent, PlanInput, ProtectedPrefix,
+        Removal, RouteGrant, RouteOwnership, RoutePlan, RoutePolicy, SessionAccess, V4Prefix,
+        plan_route_changes,
     },
 };
 
@@ -1617,11 +1617,10 @@ mod tests {
     #[test]
     fn advertise_is_not_an_install_authorization() {
         let prefix = prefix(192, 168, 10, 0, 24);
-        let routing = routing(
-            false,
-            &[],
-            &[Cidr::from_canonical(Ipv4Addr::new(192, 168, 10, 0), 24)],
-        );
+        let routing = routing(false, &[], &[Cidr::from_canonical(
+            Ipv4Addr::new(192, 168, 10, 0),
+            24,
+        )]);
         let plan = plan_with(vec![planned(prefix)]);
         assert_eq!(
             validate_intent(&routing, Ipv4Addr::new(10, 20, 0, 5), &plan),
@@ -1710,9 +1709,7 @@ mod tests {
     fn plan_local_routes_rejects_input_overflow_with_typed_error() {
         let mut input = empty_route_build_input();
         input.intent.accept = (0..4100)
-            .map(|third| {
-                prefix(10, 0, (third / 256) as u8, third as u8, 32)
-            })
+            .map(|third| prefix(10, 0, (third / 256) as u8, third as u8, 32))
             .collect();
         assert_eq!(
             plan_local_routes(permit_network(), permit_assignment(), &input),

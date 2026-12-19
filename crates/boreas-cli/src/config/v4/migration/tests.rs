@@ -1,6 +1,6 @@
 use super::*;
 use boreas_proto::{
-    messages::{SignerRole, SignerSignatures, ML_DSA_65_SIGNATURE_LEN},
+    messages::{ML_DSA_65_SIGNATURE_LEN, SignerRole, SignerSignatures},
     objects::{ManagementObject, NodeIdentity, ObjectType, SubjectIdentity},
 };
 

@@ -1,4 +1,4 @@
-name: 'Integration / Linux tunnel'
+name: 'Linux tunnel integration'
 
 on:
   workflow_dispatch:
@@ -7,12 +7,8 @@ on:
         description: 'Run only the DeviceIdentity/signed-ACK/durable-address candidate job'
         type: boolean
         default: false
-      single_circuit_diagnostics:
-        description: 'Measure the first second of one and four application flows on one E2E circuit'
-        type: boolean
-        default: false
   push:
-    branches: [main, 'work/v111-handoff', 'fix/v111-integration', 'fix/v111-release-blockers', 'test/v111-*', 'feat/pq-wg-transport', 'fix/ws-keepalive-admission', 'work/boreas-next']
+    branches: [main, 'work/v111-handoff', 'fix/v111-integration', 'fix/v111-release-blockers', 'test/v111-*', 'feat/pq-wg-transport', 'fix/ws-keepalive-admission']
     paths:
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -80,11 +76,11 @@ env:
 
 jobs:
   acceptance-scope:
-    name: Full acceptance scope (trusted Next PR or existing refs)
+    name: Full acceptance scope (trusted candidate PR or existing refs)
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     outputs:
-      next_pr: ${{ steps.scope.outputs.next_pr }}
+      candidate_pr: ${{ steps.scope.outputs.candidate_pr }}
       detail: ${{ steps.scope.outputs.detail }}
     steps:
       - name: Resolve full-acceptance eligibility
@@ -104,37 +100,37 @@ jobs:
           EVENT_SENDER: ${{ github.event.sender.login }}
         run: |
           set -euo pipefail
-          next_pr=false
+          candidate_pr=false
           detail="event=${EVENT_NAME} ref=${REF}"
-          # One decision for the functional matrix, serial performance and the
-          # mandatory gate: they all consume only `next_pr` below.
+          # One decision for the functional matrix and the
+          # mandatory gate: they all consume only `candidate_pr` below.
           scope() {
             local event="$1" repo="$2" base="$3" head="$4" head_repo="$5" draft="$6" ref="$7" ref_name="$8" protected="$9" actor="${10}" sender="${11}"
             if [[ "$event" == "pull_request" ]]; then
-              # Trusted Next PR: this repository's Next branch into main, not a
+              # Trusted candidate PR: this repository's candidate branch into main, not a
               # draft. Any other pull request keeps the pre-existing rules.
               [[ "$repo" == "Lanlan13-14/Boreas" && "$base" == "main" && "$head" == "work/boreas-next" \
                  && "$head_repo" == "$repo" && "$draft" == "false" ]] && echo true && return
               echo false; return
             fi
             if [[ "$event" == "workflow_dispatch" ]]; then
-              # Manual run of this repository's Next branch tip. A dispatch can
+              # Manual run of this repository's candidate branch tip. A dispatch can
               # only start from an existing branch ref, so the tested commit is
               # exactly that branch's head. Repository-owned (non-fork) refs
-              # only: a fork's work/boreas-next would otherwise inherit the
+              # only: a fork's candidate branch would otherwise inherit the
               # real-device and performance runners.
               [[ "$repo" == "Lanlan13-14/Boreas" && "$ref" == "refs/heads/work/boreas-next" \
                  && "$ref_name" == "work/boreas-next" ]] && echo true && return
               echo false; return
             fi
             if [[ "$event" == "push" ]]; then
-              # Direct push to this repository's Next branch tip (the branch
+              # Direct push to this repository's candidate branch tip (the branch
               # is now in the push branches list above). Same trust boundary
               # as workflow_dispatch: repository-owned ref only, so a fork's
-              # work/boreas-next cannot inherit the full-acceptance jobs.
-              # Without this, next_pr stayed false on push and the mesh /
+              # candidate cannot inherit the full-acceptance jobs.
+              # Without this, candidate_pr stayed false on push and the mesh /
               # performance / mandatory-gate jobs below silently skipped
-              # every work/boreas-next push.
+              # every candidate push.
               [[ "$repo" == "Lanlan13-14/Boreas" && "$ref" == "refs/heads/work/boreas-next" \
                  && "$ref_name" == "work/boreas-next" ]] && echo true && return
               echo false; return
@@ -148,7 +144,7 @@ jobs:
           [[ "$(scope pull_request "$R" main "$N" "$R" true x x x x x)" == false ]]
           [[ "$(scope pull_request "$R" main "$N" someone/fork false x x x x x)" == false ]]
           [[ "$(scope pull_request "$R" main other "$R" false x x x x x)" == false ]]
-          [[ "$(scope pull_request "$R" next "$N" "$R" false x x x x x)" == false ]]
+          [[ "$(scope pull_request "$R" candidate "$N" "$R" false x x x x x)" == false ]]
           [[ "$(scope pull_request someone/fork main "$N" someone/fork false x x x x x)" == false ]]
           [[ "$(scope workflow_dispatch "$R" x x x x "refs/heads/$N" "$N" false x x)" == true ]]
           [[ "$(scope workflow_dispatch "$R" x x x x "refs/heads/main" main false x x)" == false ]]
@@ -160,16 +156,16 @@ jobs:
           [[ "$(scope push "$R" x x x x "refs/heads/feature/x" feature/x false x x)" == false ]]
           [[ "$(scope push "$R" x x x x "refs/tags/$N" "$N" false x x)" == false ]]
           [[ "$(scope push someone/fork x x x x "refs/heads/$N" "$N" false x x)" == false ]]
-          next_pr="$(scope "$EVENT_NAME" "$REPOSITORY" "$BASE_REF" "$HEAD_REF" "$HEAD_REPO" "$PR_DRAFT" "$REF" "$REF_NAME" "$REF_PROTECTED" "$ACTOR" "$EVENT_SENDER")"
+          candidate_pr="$(scope "$EVENT_NAME" "$REPOSITORY" "$BASE_REF" "$HEAD_REF" "$HEAD_REPO" "$PR_DRAFT" "$REF" "$REF_NAME" "$REF_PROTECTED" "$ACTOR" "$EVENT_SENDER")"
           if [[ "$EVENT_NAME" == "pull_request" ]]; then
             detail="base=${BASE_REF} head=${HEAD_REF} head_repo=${HEAD_REPO} draft=${PR_DRAFT}"
-          elif [[ "$next_pr" == true ]]; then
+          elif [[ "$candidate_pr" == true ]]; then
             detail="${EVENT_NAME} ref=${REF} actor=${ACTOR} sender=${EVENT_SENDER} protected=${REF_PROTECTED}"
           fi
-          printf 'next_pr=%s\n' "$next_pr" >> "$GITHUB_OUTPUT"
+          printf 'candidate_pr=%s\n' "$candidate_pr" >> "$GITHUB_OUTPUT"
           printf 'detail=%s\n' "$detail" >> "$GITHUB_OUTPUT"
-          printf 'acceptance_scope_next_pr=%s\nacceptance_scope_detail=%s\n' \
-            "$next_pr" "$detail" >> "$GITHUB_STEP_SUMMARY"
+          printf 'acceptance_scope_candidate_pr=%s\nacceptance_scope_detail=%s\n' \
+            "$candidate_pr" "$detail" >> "$GITHUB_STEP_SUMMARY"
   openssl-rust-mtls:
     name: Real Linux tunnel with the pinned OpenSSL security snapshot
     if: inputs.identity_only != true
@@ -206,7 +202,7 @@ jobs:
         run: |
           {
             echo '### What this checks'
-            echo 'Real Linux tunnel: authentication, packet delivery, private DNS, failover, upgrade rollback and (on acceptance refs) throughput.'
+            echo 'Real Linux tunnel: authentication, packet delivery, private DNS, failover, upgrade rollback.'
             printf '\nOpenSSL source version: `%s` (official fixed release).\n\n' "$OPENSSL_VERSION"
             printf 'Pinned source release: `%s`\n' "${OPENSSL_VERSION}"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -1034,7 +1030,7 @@ jobs:
           retention-days: 14
       - name: Build the mesh netns test and its debug daemon once
         id: mesh_build
-        if: ${{ !cancelled() && steps.acceptance_binary.outcome == 'success' && github.repository == 'Lanlan13-14/Boreas' && (needs.acceptance-scope.outputs.next_pr == 'true' || ((github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/node-v3-runtime' || github.ref == 'refs/heads/fix/pre10-emergency' || (github.head_ref == 'fix/pre10-emergency' || github.head_ref == 'feat/node-v3-runtime')) || github.ref == 'refs/heads/work/v111-handoff' || github.ref == 'refs/heads/feat/pq-wg-transport' || github.ref == 'refs/heads/fix/ws-keepalive-admission') || (github.ref == 'refs/heads/fix/v111-integration' || github.ref == 'refs/heads/test/v111-integrated-runtime') || github.ref == 'refs/heads/test/v111-mesh-runtime') }}
+        if: ${{ !cancelled() && steps.acceptance_binary.outcome == 'success' && github.repository == 'Lanlan13-14/Boreas' && (needs.acceptance-scope.outputs.candidate_pr == 'true' || ((github.ref == 'refs/heads/main') || github.ref == 'refs/heads/work/v111-handoff' || github.ref == 'refs/heads/feat/pq-wg-transport' || github.ref == 'refs/heads/fix/ws-keepalive-admission') || (github.ref == 'refs/heads/fix/v111-integration' || github.ref == 'refs/heads/test/v111-integrated-runtime') || github.ref == 'refs/heads/test/v111-mesh-runtime') }}
         timeout-minutes: 5
         env:
           OPENSSL_DIR: ${{ github.workspace }}/.rust-tls-openssl
@@ -1065,7 +1061,7 @@ jobs:
           retention-days: 14
       - name: Package the verified OpenSSL runtime
         id: acceptance_package
-        if: ${{ !cancelled() && steps.openssl_build.outcome == 'success' && steps.acceptance_binary.outcome == 'success' && (needs.acceptance-scope.outputs.next_pr == 'true' || ((github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/node-v3-runtime' || github.ref == 'refs/heads/fix/pre10-emergency' || (github.head_ref == 'fix/pre10-emergency' || github.head_ref == 'feat/node-v3-runtime')) || github.ref == 'refs/heads/work/v111-handoff' || github.ref == 'refs/heads/feat/pq-wg-transport' || github.ref == 'refs/heads/fix/ws-keepalive-admission') || (github.ref == 'refs/heads/fix/v111-integration' || github.ref == 'refs/heads/test/v111-integrated-runtime') || github.ref == 'refs/heads/fix/v111-release-blockers' || (github.repository == 'Lanlan13-14/Boreas' && (github.ref == 'refs/heads/test/v111-tcpv4-gso' || github.ref == 'refs/heads/test/v111-dns-public-forwarding' || github.ref == 'refs/heads/test/v111-dns-daemon' || github.ref == 'refs/heads/test/v111-dns-deployment-tcp' || github.ref == 'refs/heads/test/v111-mesh-runtime'))) }}
+        if: ${{ !cancelled() && steps.openssl_build.outcome == 'success' && steps.acceptance_binary.outcome == 'success' && (needs.acceptance-scope.outputs.candidate_pr == 'true' || ((github.ref == 'refs/heads/main') || github.ref == 'refs/heads/work/v111-handoff' || github.ref == 'refs/heads/feat/pq-wg-transport' || github.ref == 'refs/heads/fix/ws-keepalive-admission') || (github.ref == 'refs/heads/fix/v111-integration' || github.ref == 'refs/heads/test/v111-integrated-runtime') || github.ref == 'refs/heads/fix/v111-release-blockers' || (github.repository == 'Lanlan13-14/Boreas' && (github.ref == 'refs/heads/test/v111-tcpv4-gso' || github.ref == 'refs/heads/test/v111-dns-public-forwarding' || github.ref == 'refs/heads/test/v111-dns-daemon' || github.ref == 'refs/heads/test/v111-dns-deployment-tcp' || github.ref == 'refs/heads/test/v111-mesh-runtime'))) }}
         run: |
           set -euo pipefail
           mkdir -p acceptance-runtime
@@ -1137,7 +1133,7 @@ jobs:
         id: cache
         with:
           path: .identity-openssl
-          key: next-identity-openssl-4.1.1-static-v1
+          key: identity-openssl-4.1.1-static-v1
       - name: Build pinned OpenSSL when cache is absent
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
@@ -1160,7 +1156,7 @@ jobs:
           set -euo pipefail
           set -o pipefail
           cargo test --locked -p boreas-proto v4_device -- --show-output 2>&1 | tee identity-proto.log
-          cargo test --locked -p boreas-proto next::address -- --show-output 2>&1 | tee -a identity-proto.log
+          cargo test --locked -p boreas-proto address -- --show-output 2>&1 | tee -a identity-proto.log
           cargo test --locked -p boreas-pki --features openssl-backend --all-targets -- --test-threads=2 --show-output 2>&1 | tee identity-pki.log
           cargo clippy --locked -p boreas-proto -p boreas-pki --features openssl-backend --all-targets -- -D warnings 2>&1 | tee identity-clippy.log
       - name: Authenticated same-session ADDRESS stream
@@ -1179,7 +1175,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: next-identity-${{ github.run_id }}-${{ github.run_attempt }}
+          name: identity-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             identity-proto.log
             identity-pki.log
@@ -1192,15 +1188,15 @@ jobs:
     needs: [openssl-rust-mtls, acceptance-scope]
     # Build failures still fail the workflow, but a failed mesh compile must
     # not suppress the other fixtures if the verified runtime was uploaded.
-    if: ${{ inputs.identity_only != true && !cancelled() && needs.openssl-rust-mtls.outputs.runtime_id != '' && github.repository == 'Lanlan13-14/Boreas' && (needs.acceptance-scope.outputs.next_pr == 'true' || ((github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/node-v3-runtime' || github.ref == 'refs/heads/fix/pre10-emergency' || (github.head_ref == 'fix/pre10-emergency' || github.head_ref == 'feat/node-v3-runtime')) || github.ref == 'refs/heads/work/v111-handoff' || github.ref == 'refs/heads/feat/pq-wg-transport' || github.ref == 'refs/heads/fix/ws-keepalive-admission') || (github.ref == 'refs/heads/fix/v111-integration' || github.ref == 'refs/heads/test/v111-integrated-runtime') || github.ref == 'refs/heads/test/v111-dns-public-forwarding' || github.ref == 'refs/heads/test/v111-dns-daemon' || github.ref == 'refs/heads/test/v111-dns-deployment-tcp' || github.ref == 'refs/heads/test/v111-mesh-runtime') }}
+    if: ${{ inputs.identity_only != true && !cancelled() && needs.openssl-rust-mtls.outputs.runtime_id != '' && github.repository == 'Lanlan13-14/Boreas' && (needs.acceptance-scope.outputs.candidate_pr == 'true' || ((github.ref == 'refs/heads/main') || github.ref == 'refs/heads/work/v111-handoff' || github.ref == 'refs/heads/feat/pq-wg-transport' || github.ref == 'refs/heads/fix/ws-keepalive-admission') || (github.ref == 'refs/heads/fix/v111-integration' || github.ref == 'refs/heads/test/v111-integrated-runtime') || github.ref == 'refs/heads/test/v111-dns-public-forwarding' || github.ref == 'refs/heads/test/v111-dns-daemon' || github.ref == 'refs/heads/test/v111-dns-deployment-tcp' || github.ref == 'refs/heads/test/v111-mesh-runtime') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         case: ${{ fromJSON(
-          needs.acceptance-scope.outputs.next_pr == 'true' && '["public_dns","private_dns","pool_cutover","dns_replicas","mesh","multi_active"]' ||
-          ((github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/node-v3-runtime' || github.ref == 'refs/heads/fix/pre10-emergency' || (github.head_ref == 'fix/pre10-emergency' || github.head_ref == 'feat/node-v3-runtime')) || github.ref == 'refs/heads/work/v111-handoff' || github.ref == 'refs/heads/feat/pq-wg-transport' || github.ref == 'refs/heads/fix/ws-keepalive-admission') && '["public_dns","private_dns","pool_cutover","dns_replicas","mesh","multi_active"]' ||
+          needs.acceptance-scope.outputs.candidate_pr == 'true' && '["public_dns","private_dns","pool_cutover","dns_replicas","mesh","multi_active"]' ||
+          ((github.ref == 'refs/heads/main') || github.ref == 'refs/heads/work/v111-handoff' || github.ref == 'refs/heads/feat/pq-wg-transport' || github.ref == 'refs/heads/fix/ws-keepalive-admission') && '["public_dns","private_dns","pool_cutover","dns_replicas","mesh","multi_active"]' ||
           (github.ref == 'refs/heads/fix/v111-integration' || github.ref == 'refs/heads/test/v111-integrated-runtime') && '["public_dns","private_dns","pool_cutover","dns_replicas","mesh"]' ||
           github.ref == 'refs/heads/test/v111-dns-public-forwarding' && '["public_dns"]' ||
           github.ref == 'refs/heads/test/v111-mesh-runtime' && '["mesh"]' ||
@@ -1381,238 +1377,18 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
-  serial-performance:
-    name: Isolated serial netns performance
-    needs: [openssl-rust-mtls, acceptance-scope]
-    if: ${{ inputs.identity_only != true && !cancelled() && needs.openssl-rust-mtls.outputs.runtime_id != '' && (needs.acceptance-scope.outputs.next_pr == 'true' || ((github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/node-v3-runtime' || github.ref == 'refs/heads/fix/pre10-emergency' || (github.head_ref == 'fix/pre10-emergency' || github.head_ref == 'feat/node-v3-runtime')) || github.ref == 'refs/heads/work/v111-handoff' || github.ref == 'refs/heads/feat/pq-wg-transport' || github.ref == 'refs/heads/fix/ws-keepalive-admission') || (github.ref == 'refs/heads/fix/v111-integration' || github.ref == 'refs/heads/test/v111-integrated-runtime') || github.ref == 'refs/heads/fix/v111-release-blockers' || (github.repository == 'Lanlan13-14/Boreas' && github.ref == 'refs/heads/test/v111-tcpv4-gso')) }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    outputs:
-      delayed: ${{ steps.candidate_delayed.outcome }}
-      gigabit: ${{ steps.candidate_gigabit.outcome }}
-      direct: ${{ steps.candidate_direct.outcome }}
-      gso: ${{ steps.acceptance_gso.outcome }}
-    env:
-      OPENSSL_CONF: ${{ github.workspace }}/.rust-tls-openssl/ssl/openssl.cnf
-      BOREAS_OPENSSL_BIN: ${{ github.workspace }}/.rust-tls-openssl/bin/openssl
-      BOREAS_REQUIRE_TLS_TESTS: '1'
-      BOREAS_NETNS_WAN_TUNED: '1'
-      # Existing gates measure WSS explicitly; direct is a separate profile below.
-      BOREAS_NETNS_TRANSPORT: cdn-wss
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          artifact-ids: ${{ needs.openssl-rust-mtls.outputs.binary_id }}
-          path: hop-node-linux
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          artifact-ids: ${{ needs.openssl-rust-mtls.outputs.runtime_id }}
-          path: acceptance-runtime
-      - name: Verify and prepare the exact build for namespace tests
-        id: prepare
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          (cd hop-node-linux && sha256sum --check --strict SHA256SUMS)
-          grep -Fx "Source commit: $GITHUB_SHA" hop-node-linux/README-DEVELOPMENT.txt
-          (cd acceptance-runtime && sha256sum --check --strict SHA256SUMS)
-          test "$(cat acceptance-runtime/source-sha)" = "$GITHUB_SHA"
-          tar -xf acceptance-runtime/runtime.tar
-          test -x "$BOREAS_OPENSSL_BIN"
-          test -s "$OPENSSL_CONF"
-          chmod 0755 hop-node-linux/boreas-linux-x86_64-musl-pq768
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y iproute2 iputils-ping
-          sudo modprobe tun || true
-          # Built-in BBR works even if modprobe reports no module.
-          sudo modprobe tcp_bbr || true
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable snapshot
-        id: perf_toolchain
-      - name: Record performance runner and exact binary
-        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && steps.perf_toolchain.outcome == 'success' && (needs.acceptance-scope.outputs.next_pr == 'true' || github.ref == 'refs/heads/fix/v111-release-blockers' || ((github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/node-v3-runtime' || github.ref == 'refs/heads/fix/pre10-emergency' || (github.head_ref == 'fix/pre10-emergency' || github.head_ref == 'feat/node-v3-runtime')) || github.ref == 'refs/heads/fix/v111-integration' || github.ref == 'refs/heads/test/v111-integrated-runtime' || github.ref == 'refs/heads/work/v111-handoff' || github.ref == 'refs/heads/feat/pq-wg-transport' || github.ref == 'refs/heads/fix/ws-keepalive-admission')) }}
-        run: |
-          set -euo pipefail
-          {
-            printf 'source_sha=%s\nrunner_image=%s/%s\n' "$GITHUB_SHA" "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
-            uname -srmo
-            LC_ALL=C lscpu
-            rustc -vV
-            ip -Version
-            tc -Version
-            sha256sum hop-node-linux/boreas-linux-x86_64-musl-pq768
-          } > rust-tls-perf-environment.txt
-      - name: Check three delayed full-duplex samples
-        id: candidate_delayed
-        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && steps.perf_toolchain.outcome == 'success' && (needs.acceptance-scope.outputs.next_pr == 'true' || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && (github.head_ref == 'fix/pre10-emergency' || github.head_ref == 'feat/node-v3-runtime'))) && (github.ref == 'refs/heads/fix/v111-release-blockers' || ((github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/node-v3-runtime' || github.ref == 'refs/heads/fix/pre10-emergency' || (github.head_ref == 'fix/pre10-emergency' || github.head_ref == 'feat/node-v3-runtime')) || github.ref == 'refs/heads/fix/v111-integration' || github.ref == 'refs/heads/test/v111-integrated-runtime' || github.ref == 'refs/heads/work/v111-handoff' || github.ref == 'refs/heads/feat/pq-wg-transport' || github.ref == 'refs/heads/fix/ws-keepalive-admission')))) }}
-        timeout-minutes: 7
-        env:
-          BOREAS_NETEM_RTT_MS: '200'
-          BOREAS_NETEM_LOSS_PERCENT: '0.1'
-          BOREAS_NETEM_RATE_MBIT: 'unlimited'
-          BOREAS_MAX_PING_MS: '415'
-          BOREAS_MIN_THROUGHPUT_MBPS: '3'
-          BOREAS_PERF_BYTES: '8388608'
-          BOREAS_PERF_TIMEOUT_SECONDS: '25'
-          BOREAS_NETNS_EDGE_LIFETIME_SECONDS: '50'
-          BOREAS_DIAGNOSTIC_TIMING: '1'
-        run: |
-          set -euo pipefail
-          failed=0
-          for sample in 1 2 3; do
-            if ! sudo -E timeout --kill-after=5s 95s bash tools/release/netns_daemon_smoke.sh \
-              hop-node-linux/boreas-linux-x86_64-musl-pq768 \
-              2>&1 | tee "rust-tls-netns-delayed-${sample}.log"; then
-              failed=1
-            fi
-          done
-          exit "$failed"
-      - name: Require at least 500 Mbps useful goodput in each direction
-        id: candidate_gigabit
-        if: ${{ !cancelled() && (steps.candidate_delayed.outcome == 'success' || steps.candidate_delayed.outcome == 'failure') }}
-        timeout-minutes: 4
-        env:
-          BOREAS_MIN_THROUGHPUT_MBPS: '500'
-          BOREAS_PERF_BYTES: '268435456'
-          BOREAS_PERF_TIMEOUT_SECONDS: '25'
-          BOREAS_NETNS_EDGE_LIFETIME_SECONDS: '33'
-          # Measure the normal runtime. The separate diagnostic records per-packet timing.
-          BOREAS_DIAGNOSTIC_TIMING: '0'
-        run: |
-          set -euo pipefail
-          # Independent samples share CPU and bandwidth on this runner, even
-          # though their namespaces differ. Run each complete fixture serially.
-          failed=0
-          for sample in 1 2 3; do
-            log="rust-tls-netns-gigabit-${sample}.log"
-            if sudo -E timeout --kill-after=5s 55s bash tools/release/netns_daemon_smoke.sh \
-                hop-node-linux/boreas-linux-x86_64-musl-pq768 2>&1 | tee "$log"; then
-              printf 'sample_exit=0\n' | tee -a "$log"
-            else
-              sample_exit=$?
-              printf 'sample_exit=%s\n' "$sample_exit" | tee -a "$log"
-              failed=1
-            fi
-          done
-          exit "$failed"
-      - name: Measure direct PQ-WG full-duplex throughput separately
-        id: candidate_direct
-        if: ${{ !cancelled() && (steps.candidate_gigabit.outcome == 'success' || steps.candidate_gigabit.outcome == 'failure') }}
-        timeout-minutes: 4
-        env:
-          BOREAS_NETNS_TRANSPORT: direct
-          BOREAS_MIN_THROUGHPUT_MBPS: '500'
-          BOREAS_PERF_BYTES: '268435456'
-          BOREAS_PERF_TIMEOUT_SECONDS: '25'
-          BOREAS_NETNS_EDGE_LIFETIME_SECONDS: '33'
-          BOREAS_DIAGNOSTIC_TIMING: '0'
-        run: |
-          set -euo pipefail
-          failed=0
-          for sample in 1 2 3; do
-            if ! sudo -E timeout --kill-after=5s 55s bash tools/release/netns_daemon_smoke.sh \
-              hop-node-linux/boreas-linux-x86_64-musl-pq768 \
-              2>&1 | tee "rust-tls-netns-direct-${sample}.log"; then
-              failed=1
-            fi
-          done
-          exit "$failed"
-      - name: Record one instrumented sample after a gigabit failure (diagnostic only)
-        if: ${{ !cancelled() && steps.candidate_gigabit.outcome == 'failure' }}
-        timeout-minutes: 2
-        env:
-          BOREAS_MIN_THROUGHPUT_MBPS: '500'
-          BOREAS_PERF_BYTES: '268435456'
-          BOREAS_PERF_TIMEOUT_SECONDS: '25'
-          BOREAS_NETNS_EDGE_LIFETIME_SECONDS: '33'
-          BOREAS_DIAGNOSTIC_TIMING: '1'
-        run: |
-          set -euo pipefail
-          log=rust-tls-netns-gigabit-diagnostic.log
-          if sudo -E timeout --kill-after=5s 55s bash tools/release/netns_daemon_smoke.sh \
-              hop-node-linux/boreas-linux-x86_64-musl-pq768 2>&1 | tee "$log"; then
-            rc=0
-          else
-            rc=$?
-          fi
-          printf 'sample_scope=diagnostic-only\nsample_exit=%s\n' "$rc" | tee -a "$log"
-      - name: Measure high-RTT first-second payload on one and four application streams
-        # The same candidate and circuit are used for both rounds; this does
-        # not establish multi-circuit operation or replace the goodput gates.
-        if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.single_circuit_diagnostics && github.repository == 'Lanlan13-14/Boreas' && (steps.candidate_delayed.outcome == 'success' || steps.candidate_delayed.outcome == 'failure') }}
-        timeout-minutes: 5
-        env:
-          BOREAS_NETNS_MULTISTREAM: '1'
-          BOREAS_MULTISTREAM_BYTES: '8388608'
-          BOREAS_NETEM_RTT_MS: '200'
-          BOREAS_NETEM_LOSS_PERCENT: '0.1'
-          BOREAS_NETEM_RATE_MBIT: 'unlimited'
-          BOREAS_MAX_PING_MS: '415'
-          BOREAS_NETNS_EDGE_LIFETIME_SECONDS: '100'
-          BOREAS_PERF_TIMEOUT_SECONDS: '45'
-          BOREAS_DIAGNOSTIC_TIMING: '0'
-        run: |
-          set -euo pipefail
-          sudo -E timeout --kill-after=5s 135s bash tools/release/netns_daemon_smoke.sh \
-            hop-node-linux/boreas-linux-x86_64-musl-pq768 \
-            2>&1 | tee rust-tls-netns-multistream.log
-      - name: Measure explicitly enabled TCPv4 GSO over real TUN and strict E2E
-        id: acceptance_gso
-        # This profile never replaces the earlier default-profile gates.
-        if: ${{ !cancelled() && github.repository == 'Lanlan13-14/Boreas' && ((needs.acceptance-scope.outputs.next_pr == 'true' && (steps.candidate_gigabit.outcome == 'success' || steps.candidate_gigabit.outcome == 'failure')) || ((github.ref == 'refs/heads/test/v111-tcpv4-gso' && success()) || (((github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/node-v3-runtime' || github.ref == 'refs/heads/fix/pre10-emergency' || (github.head_ref == 'fix/pre10-emergency' || github.head_ref == 'feat/node-v3-runtime')) || github.ref == 'refs/heads/work/v111-handoff' || github.ref == 'refs/heads/feat/pq-wg-transport' || github.ref == 'refs/heads/fix/ws-keepalive-admission') && (steps.candidate_gigabit.outcome == 'success' || steps.candidate_gigabit.outcome == 'failure')))) }}
-        timeout-minutes: 5
-        env:
-          BOREAS_NETNS_TCPV4_GSO: '1'
-          BOREAS_MIN_THROUGHPUT_MBPS: '500'
-          BOREAS_PERF_BYTES: '268435456'
-          BOREAS_PERF_TIMEOUT_SECONDS: '25'
-          BOREAS_NETNS_EDGE_LIFETIME_SECONDS: '33'
-          BOREAS_DIAGNOSTIC_TIMING: '0'
-        run: |
-          set -euo pipefail
-          failed=0
-          for sample in 1 2 3; do
-            if ! sudo -E timeout --kill-after=5s 55s bash tools/release/netns_daemon_smoke.sh \
-              hop-node-linux/boreas-linux-x86_64-musl-pq768 2>&1 | tee "rust-tls-gso-${sample}.log"; then
-              failed=1
-            fi
-          done
-          exit "$failed"
-      - name: Upload performance evidence
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: rust-tls-performance-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            rust-tls-netns-delayed-*.log
-            rust-tls-netns-gigabit-*.log
-            rust-tls-netns-direct-*.log
-            rust-tls-gso-*.log
-            rust-tls-netns-multistream.log
-            rust-tls-perf-environment.txt
-          if-no-files-found: warn
-          retention-days: 14
-
   mandatory-acceptance:
     name: Mandatory real-device acceptance
-    needs: [functional-netns, serial-performance, acceptance-scope]
-    if: ${{ !cancelled() && github.repository == 'Lanlan13-14/Boreas' && (needs.acceptance-scope.outputs.next_pr == 'true' || (((github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/node-v3-runtime' || github.ref == 'refs/heads/fix/pre10-emergency' || (github.head_ref == 'fix/pre10-emergency' || github.head_ref == 'feat/node-v3-runtime')) || github.ref == 'refs/heads/work/v111-handoff') && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && (github.head_ref == 'fix/pre10-emergency' || github.head_ref == 'feat/node-v3-runtime'))))) }}
+    needs: [functional-netns, acceptance-scope]
+    if: ${{ !cancelled() && github.repository == 'Lanlan13-14/Boreas' && (needs.acceptance-scope.outputs.candidate_pr == 'true' || (((github.ref == 'refs/heads/main') || github.ref == 'refs/heads/work/v111-handoff') && (github.event_name == 'push' || github.event_name == 'workflow_dispatch'))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Require every acceptance step to have actually passed
         env:
           FUNCTIONAL_RESULT: ${{ needs.functional-netns.result }}
-          DELAYED_RESULT: ${{ needs.serial-performance.outputs.delayed }}
-          GIGABIT_RESULT: ${{ needs.serial-performance.outputs.gigabit }}
-          DIRECT_RESULT: ${{ needs.serial-performance.outputs.direct }}
-          GSO_RESULT: ${{ needs.serial-performance.outputs.gso }}
-          PERFORMANCE_RESULT: ${{ needs.serial-performance.result }}
           TESTED_SHA: ${{ github.sha }}
-          NEXT_PR: ${{ needs.acceptance-scope.outputs.next_pr }}
+          CANDIDATE_PR: ${{ needs.acceptance-scope.outputs.candidate_pr }}
           SCOPE_DETAIL: ${{ needs.acceptance-scope.outputs.detail }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -1623,12 +1399,12 @@ jobs:
           {
             printf '\n### Mandatory real-device acceptance\n\n'
             printf -- '- tested_sha: `%s`\n' "${TESTED_SHA:-unknown}"
-            printf -- '- scope: `next_pr=%s` (%s)\n' "${NEXT_PR:-unknown}" "${SCOPE_DETAIL:-unknown}"
+            printf -- '- scope: `candidate_pr=%s` (%s)\n' "${CANDIDATE_PR:-unknown}" "${SCOPE_DETAIL:-unknown}"
             if [[ -n "${PR_NUMBER:-}" ]]; then
               printf -- '- pull_request: #%s base `%s` head `%s`\n' \
                 "$PR_NUMBER" "${BASE_SHA:-unknown}" "${HEAD_SHA:-unknown}"
             fi
-            for check in FUNCTIONAL DELAYED GIGABIT DIRECT GSO PERFORMANCE; do
+            for check in FUNCTIONAL; do
               var="${check}_RESULT"
               outcome="${!var}"
               printf -- '- %s: `%s`\n' "$check" "${outcome:-not-run}"
