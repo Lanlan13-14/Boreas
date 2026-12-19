@@ -610,10 +610,10 @@ mod linux {
         if target.meta.file_type().is_symlink() {
             return Err(SourceError::Symlink);
         }
-        if !owner_is_trusted(target.meta.uid()) {
-            return Err(SourceError::Owner);
-        }
         if target.meta.is_dir() {
+            if !owner_is_trusted(target.meta.uid()) {
+                return Err(SourceError::Owner);
+            }
             read_directory(target)
         } else if target.meta.is_file() {
             read_single_file(target)
@@ -870,11 +870,11 @@ mod linux {
         if !meta.is_file() {
             return Err(SourceError::ShardKind);
         }
-        if !owner_is_trusted(meta.uid()) {
-            return Err(SourceError::Owner);
-        }
         if meta.nlink() != 1 {
             return Err(SourceError::LinkCount);
+        }
+        if !owner_is_trusted(meta.uid()) {
+            return Err(SourceError::Owner);
         }
         // `0o7777` also refuses setuid, setgid and sticky bits.
         if meta.mode() & 0o7777 != 0o600 {

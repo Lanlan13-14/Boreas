@@ -50,51 +50,6 @@ fn material_present(path: &Path) -> Result<bool, String> {
     }
 }
 
-/// Immutable outer-TLS client context for one material directory.
-///
-/// Built once from optional `outer-ca.pem` plus the platform web PKI. Later
-/// dials clone the `SslConnector` (the underlying `SSL_CTX` is reference
-/// counted) and each clone's `connect` allocates a fresh `Ssl`. Nothing here
-/// stores a live TLS session. An explicit [`Self::reload`] is the only path
-/// that reads the CA again and replaces the context; ordinary dials do not.
-#[cfg(feature = "openssl-inner-tls")]
-#[derive(Clone)]
-pub(crate) struct OuterTlsContext {
-    dir: std::path::PathBuf,
-    connector: std::sync::Arc<boreas_tunnel::OpenSslOuterTlsConnector>,
-}
-
-#[cfg(feature = "openssl-inner-tls")]
-impl OuterTlsContext {
-    /// Read optional CA material and build the context. Absence of
-    /// `outer-ca.pem` keeps platform web-PKI trust; a present but invalid file
-    /// is still rejected. This is the startup constructor, not a dial path.
-    pub(crate) fn load(dir: &Path) -> Result<Self, String> {
-        Ok(Self {
-            dir: dir.to_path_buf(),
-            connector: std::sync::Arc::new(build_outer_connector(dir)?),
-        })
-    }
-
-    /// Explicit config reload: re-read `outer-ca.pem` and replace the context.
-    /// A failed reload leaves the previous context untouched.
-    #[allow(
-        dead_code,
-        reason = "reload hook is reserved for node runtime hot reload; current lifecycle reloads through process restart"
-    )]
-    pub(crate) fn reload(&mut self) -> Result<(), String> {
-        let next = std::sync::Arc::new(build_outer_connector(&self.dir)?);
-        self.connector = next;
-        Ok(())
-    }
-
-    /// Clone the immutable connector for one dial. Does not touch the
-    /// filesystem and does not reuse an `Ssl` session.
-    pub(crate) fn connector(&self) -> boreas_tunnel::OpenSslOuterTlsConnector {
-        (*self.connector).clone()
-    }
-}
-
 #[cfg(feature = "openssl-inner-tls")]
 pub(crate) fn outer_connector(
     dir: &Path,
@@ -102,9 +57,9 @@ pub(crate) fn outer_connector(
     build_outer_connector(dir)
 }
 
-/// One-shot CA read used by startup, by explicit reload, and by the one-shot
-/// `node connect` / `link_client` path. The long-lived v3 factory does not call
-/// this on every dial; it clones [`OuterTlsContext`].
+/// One-shot CA read for a dial. The long-lived v3 factory owns the immutable
+/// context and does not call this on every dial; it only rebuilds during
+/// startup or explicit reload.
 #[cfg(feature = "openssl-inner-tls")]
 fn build_outer_connector(dir: &Path) -> Result<boreas_tunnel::OpenSslOuterTlsConnector, String> {
     use boreas_tunnel::OpenSslOuterTlsConnector;

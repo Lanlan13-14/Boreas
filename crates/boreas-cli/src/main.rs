@@ -45,9 +45,12 @@ mod config;
 mod console_inspect;
 mod daemon;
 mod i18n;
+mod network_policy_runtime;
+mod node;
 mod outer_transport;
 mod pki_cmd;
-#[cfg(feature = "openssl-inner-tls")]
+#[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
+mod pki_v3;
 mod render;
 mod tui;
 mod update;
@@ -357,6 +360,15 @@ fn run_with_columns(
             String::new(),
         ),
         Some("confirm") => run_confirm(&args[1..]),
+        #[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
+        Some("node") => node::run(&args[1..]),
+        #[cfg(not(all(feature = "openssl-inner-tls", target_os = "linux")))]
+        Some("node") => (
+            2,
+            String::new(),
+            "error: node commands require the Linux openssl-inner-tls build; no daemon was started"
+                .into(),
+        ),
         Some("config") => config::v4::run(&args[1..]),
         Some("config-check") => run_config_check(&args[1..]),
         Some("config-migrate") => run_config_migrate(&args[1..]),
@@ -971,8 +983,8 @@ impl ConsoleIo {
                 )
                 .to_string(),
             );
-            if let Some(error) = error {
-                rows.push(sanitize_line(&error));
+            if let Some(error) = error.as_deref() {
+                rows.push(sanitize_line(error));
             }
             return ConsoleOutcome {
                 rows,
@@ -2160,8 +2172,7 @@ uplinks = ["wss://hub-us-c.example.net"]
         assert!(stdout.contains("config-check <path>"));
         assert!(stdout.contains("config-migrate <path>"));
         assert!(stdout.contains("config-save-candidate"));
-        assert!(!stdout.contains("node serve"));
-        assert!(!stdout.contains("node connect"));
+        assert!(stdout.contains("node <verb>"));
         assert!(!stdout.contains("No daemon, TLS backend, or networking is implemented."));
         let (code, _, stderr) = run(&args(&["help", "extra"]), Lang::En, false);
         assert_eq!(code, 2);

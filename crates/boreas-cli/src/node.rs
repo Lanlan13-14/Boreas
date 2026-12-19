@@ -20,7 +20,7 @@
 
 #[cfg(feature = "openssl-inner-tls")]
 use std::net::SocketAddr;
-#[cfg(feature = "openssl-inner-tls")]
+#[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
 use std::path::Path;
 
 #[cfg(feature = "openssl-inner-tls")]
@@ -91,14 +91,14 @@ fn material_present(path: &Path) -> Result<bool, String> {
 /// counted) and each clone's `connect` allocates a fresh `Ssl`. Nothing here
 /// stores a live TLS session. An explicit [`Self::reload`] is the only path
 /// that reads the CA again and replaces the context; ordinary dials do not.
-#[cfg(feature = "openssl-inner-tls")]
+#[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
 #[derive(Clone)]
 pub(crate) struct OuterTlsContext {
     dir: std::path::PathBuf,
     connector: std::sync::Arc<boreas_tunnel::OpenSslOuterTlsConnector>,
 }
 
-#[cfg(feature = "openssl-inner-tls")]
+#[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
 impl OuterTlsContext {
     /// Read optional CA material and build the context. Absence of
     /// `outer-ca.pem` keeps platform web-PKI trust; a present but invalid file
@@ -898,11 +898,13 @@ mod tests {
             other_key.private_key_to_pem_pkcs8().unwrap(),
         )
         .unwrap();
-        assert!(crate::outer_transport::outer_acceptor(
-            &dir,
-            crate::outer_transport::OuterTransport::Wss,
-        )
-        .is_err());
+        assert!(
+            crate::outer_transport::outer_acceptor(
+                &dir,
+                crate::outer_transport::OuterTransport::Wss,
+            )
+            .is_err()
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
