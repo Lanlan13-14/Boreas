@@ -2,7 +2,7 @@ name: 'Performance reference / direct + isolated CDN-facing WSS'
 
 on:
   push:
-    branches: [main]
+    branches: [main, next]
   workflow_dispatch:
     inputs:
       candidate_sha:
