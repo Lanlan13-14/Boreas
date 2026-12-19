@@ -2372,7 +2372,7 @@ mod linux_daemon {
         }
         if mode == Mode::Connect
             && transport == OuterTransport::Wss
-            && !tls_name.as_deref().is_some_and(crate::outer_transport::valid_tls_name)
+            && !tls_name.as_deref().is_some_and(crate::node::valid_tls_name)
         {
             return Err("daemon: CDN WSS requires an explicit --tls-name".into());
         }

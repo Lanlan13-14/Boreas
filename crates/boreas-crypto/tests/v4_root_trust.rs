@@ -983,7 +983,7 @@ fn assert_protocol_lines(transcript: &str) {
     assert!(
         transcript
             .lines()
-            .any(|line| line.trim().to_ascii_lowercase() == "signature type: mldsa65"),
+            .any(|line| line.trim().eq_ignore_ascii_case("signature type: mldsa65")),
         "missing mldsa65 signature type in s_client transcript:\n{transcript}"
     );
     assert!(

@@ -130,19 +130,3 @@ pub(crate) fn outer_acceptor(
 
 #[cfg(feature = "openssl-inner-tls")]
 const MAX_OUTER_CA_FILE: usize = 1024 * 1024;
-
-#[cfg(any(test, feature = "openssl-inner-tls"))]
-pub(crate) fn valid_tls_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 253
-        && !name.contains(':')
-        && !name.contains('/')
-        && !name.contains(' ')
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'-')
-}
-
-#[cfg(all(test, feature = "openssl-inner-tls"))]
-#[path = "node_outer_tls_tests.rs"]
-mod outer_tls_tests;
