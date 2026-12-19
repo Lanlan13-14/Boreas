@@ -5,7 +5,10 @@ use openssl::ssl::{ErrorCode, SslStream};
 use std::io::{self, Read, Write};
 use std::time::{Duration, Instant};
 
-pub(crate) const QUEUE_BYTES: usize = 8192;
+// Keep the progress queues at one full PQ-WG/TLS application record. The
+// previous 8 KiB cap forced a 16 KiB record through two queue fills and two
+// event-loop pumps; this remains bounded and does not alter any wire limit.
+pub(crate) const QUEUE_BYTES: usize = 16 * 1024;
 pub(crate) const TLS_PROGRESS_BYTES: usize = 4 * QUEUE_BYTES;
 
 pub(crate) struct QueueIo<S> {

@@ -1653,7 +1653,11 @@ impl RelayHop {
                 }
             }
             Kind::RelayCircuit => {
-                let fragment = RelayFragment::decode(&frame.body)?;
+                // The session frame already owns an authenticated body. Keep a
+                // borrowed validated view through admission and forwarding:
+                // decoding to an owned RelayFragment used to copy the payload
+                // before the downstream frame copied it again.
+                let fragment = RelayFragment::decode_ref(&frame.body)?;
                 if fragment.hops_remaining <= 1 {
                     return Err(CircuitReject::HopsMismatch.into());
                 }
@@ -1670,7 +1674,7 @@ impl RelayHop {
                     offset: fragment.byte_offset,
                     source: route.opener,
                     destination: route.destination,
-                    bytes: &fragment.payload,
+                    bytes: fragment.payload,
                     now,
                 };
                 if let Err(error) = self.table.accept_segment(id, &hop, segment) {
@@ -1680,11 +1684,13 @@ impl RelayHop {
                     self.drop_circuit(fragment.circuit_id);
                     return Err(error.into());
                 }
-                let forwarded = RelayFragment {
-                    hops_remaining: fragment.hops_remaining - 1,
-                    ..fragment
-                };
-                downstream.send_frame(Kind::RelayCircuit, &forwarded.encode()?)?;
+                downstream.send_relay_fragment(
+                    fragment.circuit_id,
+                    fragment.direction,
+                    fragment.byte_offset,
+                    fragment.hops_remaining - 1,
+                    fragment.payload,
+                )?;
                 Ok(RelayProgress::Continue)
             }
             Kind::HopIpBatch => Err(CircuitReject::UnexpectedFrame.into()),

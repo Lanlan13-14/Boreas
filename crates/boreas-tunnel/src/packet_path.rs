@@ -97,6 +97,8 @@ pub const MAX_FRAME_BYTES: usize = FRAME_PREFIX_LEN + MAX_MTU;
 // The daemon already targets a single 16,288-byte plaintext record. Keep
 // initialized space for one full guarded read after the byte threshold; the
 // threshold is checked BEFORE reading, just like the original batch path.
+// `QUEUE_BYTES` is also 16 KiB, so one event-loop pump can consume a complete
+// application record without splitting it into two lower-layer queue fills.
 const INLINE_BATCH_THRESHOLD: usize = 16_288;
 const INLINE_BATCH_STORAGE: usize = INLINE_BATCH_THRESHOLD + MAX_FRAME_BYTES + 1;
 
