@@ -2101,12 +2101,12 @@ uplinks = ["wss://hub-us-c.example.net"]
         assert!(stderr.contains("E_FILE_READ"), "{stderr}");
         #[cfg(not(target_os = "linux"))]
         assert!(
-            stderr.contains("read") || stderr.contains("permission") || stderr.contains("denied"),
+            stderr.contains("E_PLATFORM_SECRET_CONFIDENTIALITY_UNVERIFIED"),
             "{stderr}"
         );
 
         // §5.5 requires 0600; an explicitly world-readable copy must be refused.
-        #[cfg(unix)]
+        #[cfg(all(unix, target_os = "linux"))]
         {
             use std::os::unix::fs::PermissionsExt;
             use std::time::{SystemTime, UNIX_EPOCH};
