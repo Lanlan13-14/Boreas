@@ -680,6 +680,7 @@ fn durable_store_is_atomic_and_refuses_symlink_target() {
             );
         }
     }
+#[test]
 fn transport_names_are_stable_and_never_include_a_locator() {
     assert_eq!(transport_name(V4Transport::Direct), "direct");
     assert_eq!(transport_name(V4Transport::Wss), "wss");

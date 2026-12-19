@@ -74,6 +74,7 @@ fn selected_asset_matches(
     }
 }
 
+#[allow(clippy::too_many_arguments, reason = "injectable clock, trust, and bounded source controls keep this signed updater deterministic and testable")]
 fn download(
     feed: &Feed,
     trust: Trust,

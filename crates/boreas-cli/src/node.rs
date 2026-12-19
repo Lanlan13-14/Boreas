@@ -106,6 +106,7 @@ impl OuterTlsContext {
 
     /// Explicit config reload: re-read `outer-ca.pem` and replace the context.
     /// A failed reload leaves the previous context untouched.
+    #[allow(dead_code, reason = "reload hook is reserved for node runtime hot reload; current lifecycle reloads through process restart")]
     pub(crate) fn reload(&mut self) -> Result<(), String> {
         let next = std::sync::Arc::new(build_outer_connector(&self.dir)?);
         self.connector = next;
@@ -203,7 +204,9 @@ pub fn run(args: &[String]) -> (u8, String, String) {
         #[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
         Some("run") => node_v3::run(&args[1..]),
         Some("state") => crate::config::state::run_cli(&args[1..]),
+        #[cfg(feature = "openssl-inner-tls")]
         Some("mesh-probe") => mesh_probe::run(&args[1..]),
+        #[cfg(feature = "openssl-inner-tls")]
         Some("mesh-run") => mesh_runtime::run(&args[1..]),
         Some("serve") if args.len() == 4 || args.len() == 6 => {
             match node_transport(&args[4..]) {

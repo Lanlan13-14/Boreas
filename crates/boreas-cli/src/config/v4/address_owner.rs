@@ -105,6 +105,7 @@
 //!   [`ServerOwner::poison`]).
 
 #![cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
+#![expect(dead_code, reason = "unwired DI primitives for a future production ADDRESS owner: docs forbid promotion until CurrentState, signer binding, and a run.rs caller exist; no production caller today")]
 
 use std::cell::RefCell;
 use std::path::Path;
@@ -757,6 +758,10 @@ impl<S: ClientStateStore> ClientOwner<S> {
 
     /// Verify a Core ASSIGN certificate and remember the binding. Persists
     /// `Committed` before returning the `Assign` frame for enqueue.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "public assign entry point; the certificate, correlation and verified Core context are passed by the caller and regrouping would change the signature"
+    )]
     pub fn assign(
         &mut self,
         certificate: &[u8],
@@ -897,6 +902,10 @@ impl<S: ClientStateStore> ClientOwner<S> {
 
     /// Drive an inbound `Assign` frame through `assign` (typed variant of
     /// [`Self::drive_frame`] that carries the verified core + directory).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "public drive entry point; the session and verified Core context are passed by the caller and regrouping would change the signature"
+    )]
     pub fn drive_assign_frame(
         &mut self,
         session: &mut boreas_tunnel::v4_business_session::BusinessSession,
@@ -933,6 +942,10 @@ impl<S: ClientStateStore> ClientOwner<S> {
     /// binds the correlation into the stored binding, so the caller must
     /// supply the exact correlation it used for this transaction — not a
     /// fresh one per frame.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "public drive entry point; the session and verified Core context are passed by the caller and regrouping would change the signature"
+    )]
     pub fn drive_assign_frame_with_correlation(
         &mut self,
         session: &mut boreas_tunnel::v4_business_session::BusinessSession,

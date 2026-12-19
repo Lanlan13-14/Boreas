@@ -183,7 +183,7 @@ fn apply_explicit(choice: ExplicitApply<'_>, lang: Lang) -> Outcome {
     #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
     {
         let base = choice.feed.unwrap_or(RELEASE_FEED);
-        return super::signed::apply_selected(base, hash, choice.channel, choice.tag, lang);
+        super::signed::apply_selected(base, hash, choice.channel, choice.tag, lang)
     }
     #[cfg(not(all(target_os = "linux", feature = "openssl-inner-tls")))]
     {

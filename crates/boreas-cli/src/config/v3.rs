@@ -279,7 +279,7 @@ impl NodeConfig {
             _ => Ok(()),
         }
     }
-    #[cfg_attr(not(feature = "openssl-inner-tls"), allow(dead_code))]
+    #[cfg_attr(feature = "openssl-inner-tls", allow(dead_code, reason = "redacted v3 JSON is exercised by tests; no current CLI subcommand calls it"))]
     pub fn redacted_json(&self) -> String {
         format!(
             "{{\"version\":3,\"runtime_started\":false,\"materials\":\"<redacted>\",\"state_dir\":\"<redacted>\",\"bootstrap_count\":{},\"listener_count\":{},\"suite\":\"pq768\",\"security_mode\":\"e2e-required\"}}",

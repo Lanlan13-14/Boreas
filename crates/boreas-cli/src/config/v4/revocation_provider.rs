@@ -11,6 +11,7 @@
 //! which poisons the owner. `Ok(false)` is not a result this adapter may
 //! invent, and an owner error is never rewritten into success.
 
+
 use std::{io, sync::Arc};
 
 use super::revocation_fence::{Action, LiveRevocationProvider};

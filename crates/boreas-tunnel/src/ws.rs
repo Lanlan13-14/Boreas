@@ -179,6 +179,7 @@ fn map_io(error: io::Error) -> WsError {
         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => WsError::Timeout,
         io::ErrorKind::UnexpectedEof => WsError::Closed,
         io::ErrorKind::Interrupted => WsError::Timeout,
+        #[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
         io::ErrorKind::Other if crate::error::tls_transport_eof(&error) => WsError::Closed,
         kind => WsError::Io(kind),
     }

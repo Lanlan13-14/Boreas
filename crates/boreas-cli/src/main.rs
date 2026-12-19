@@ -342,6 +342,8 @@ fn run_with_columns(
             String::new(),
             "error: unexpected argument; run `boreas help`".into(),
         ),
+        #[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
+        Some("node") => node::run(&args[1..]),
         Some("status") => run_status(&args[1..], lang, stdout_tty, columns),
         Some("menu") => run_menu(&args[1..], lang, stdout_tty, columns),
         Some("console") => run_console(&args[1..], lang, stdout_tty, columns),
@@ -2152,28 +2154,27 @@ uplinks = ["wss://hub-us-c.example.net"]
         assert!(stderr.contains("unexpected argument"));
     }
 
+    #[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
     #[test]
-    fn node_commands_are_unknown_and_v4_runtime_path_still_dispatches() {
-        // `node` is retired: not a known subcommand and not a v4 runtime path,
-        // so it falls to the unknown-command arm without starting anything.
-        for extra in [
-            args(&["node"]),
-            args(&["node", "serve"]),
-            args(&["node", "connect"]),
-            args(&["node", "serve", "c.toml", "127.0.0.1:443", "mat"]),
-        ] {
-            let (code, stdout, stderr) = run(&extra, Lang::En, false);
-            assert_eq!(code, 2, "{extra:?}");
-            assert!(stdout.is_empty(), "{extra:?}");
-            assert!(
-                stderr.contains("unknown or unavailable command `node`"),
-                "{extra:?} {stderr}"
-            );
-            assert!(
-                stderr.contains("no daemon was started"),
-                "{extra:?} {stderr}"
-            );
-        }
+    fn node_commands_route_to_the_node_runtime_and_v4_still_dispatches() {
+        let (code, _, stderr) = run(&args(&["node"]), Lang::En, false);
+        assert_eq!(code, 2);
+        assert!(stderr.contains("node requires serve or connect"));
+        let (code, _, stderr) = run(&args(&["node", "serve"]), Lang::En, false);
+        assert_eq!(code, 2);
+        assert!(stderr.contains("node serve <config>"));
+        let (code, _, stderr) = run(&args(&["node", "connect"]), Lang::En, false);
+        assert_eq!(code, 2);
+        assert!(stderr.contains("node connect <config>"));
+
+        let extra = args(&["node", "serve", "c.toml", "127.0.0.1:443", "mat"]);
+        let (code, stdout, stderr) = run(&extra, Lang::En, false);
+        assert_eq!(code, 2, "{extra:?}");
+        assert!(stdout.is_empty(), "{extra:?}");
+        assert!(
+            stderr.contains("configuration rejected: configuration file could not be read"),
+            "{extra:?} {stderr}"
+        );
 
         // The sole online runtime shape (one config path) still reaches the v4
         // run entry: it must not fall through to the unknown-command arm.

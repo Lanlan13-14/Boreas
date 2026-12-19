@@ -44,6 +44,7 @@
 //! `admit_unprovisioned` is kept (so old call sites still compile and fail
 //! closed with `NotProvisioned`) — new code must use
 //! [`BoundOnlineEnrollment`] instead.
+#![allow(dead_code, reason = "unwired enrollment boundary retains typed fail-closed rules and tests; no authenticated ENROLL stream, durable fence owner, or live issuer is connected by run.rs")]
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -99,10 +100,12 @@ pub enum EnrollmentAdmitError {
     Clock,
     /// The PKI store or issuer rejected the request. The store's own journal
     /// outcome is kept; this boundary does not roll it back or mark delivery.
+    #[allow(dead_code, reason = "typed operator rejection detail is retained for future signed enrollment reporting")]
     Store(EnrollmentError),
 }
 
 impl EnrollmentAdmitError {
+    #[allow(dead_code, reason = "operator-provided rejection detail enum is retained for diagnostics and future authorization reporting")]
     pub fn code(&self) -> &'static str {
         match self {
             Self::NotOnline => "E_ENROLL_NOT_ONLINE",
@@ -177,10 +180,9 @@ impl OnlineEnrollmentPolicy {
         // `checked_mul` runs before the range check so an out-of-range TTL
         // cannot overflow the microsecond conversion first.
         let ttl_seconds = core.enrollment.identity_ttl_seconds;
-        match ttl_seconds.and_then(|seconds| seconds.checked_mul(1_000_000)) {
-            Some(_identity_ttl_us) => {}
-            None => return Err(EnrollmentAdmitError::InvalidInput),
-        }
+        ttl_seconds
+            .and_then(|seconds| seconds.checked_mul(1_000_000))
+            .ok_or(EnrollmentAdmitError::InvalidInput)?;
         let ttl_seconds = ttl_seconds
             .filter(|seconds| {
                 (ENROLLMENT_TTL_MIN_SECONDS..=ENROLLMENT_TTL_MAX_SECONDS).contains(seconds)
@@ -328,7 +330,7 @@ impl OnlineEnrollmentHandle {
         // RAII `Drop`, so a panic in `claim_and_issue_online` cannot leave
         // the handle permanently inflight.
         let _guard = InFlightGuard::acquire(&self.in_flight)?;
-        let outcome = (|| {
+        (|| {
             let csr_policy = self.policy.csr_policy()?;
             let issuer =
                 VerifiedOnlineEnrollmentIssuer::bind(authority, authorization, &csr_policy, now_us)
@@ -339,8 +341,7 @@ impl OnlineEnrollmentHandle {
             store
                 .claim_and_issue_online(&issuer, raw_request, now_us, identity_expires_us)
                 .map_err(map_store_error)
-        })();
-        outcome
+        })()
     }
 
     /// Same as [`Self::admit`] after reading the clock once.

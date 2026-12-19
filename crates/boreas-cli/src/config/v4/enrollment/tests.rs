@@ -94,13 +94,12 @@ fn disabled_enrollment_returns_not_online() {
 
 #[test]
 fn half_present_online_fields_are_refused() {
-    for mut enrollment in [online_enrollment()] {
-        enrollment.state = None;
-        assert_eq!(
-            admit_error(&core_config(enrollment, true)).code(),
-            "E_ENROLL_INPUT"
-        );
-    }
+    let mut enrollment = online_enrollment();
+    enrollment.state = None;
+    assert_eq!(
+        admit_error(&core_config(enrollment, true)).code(),
+        "E_ENROLL_INPUT"
+    );
     let mut missing_oid = online_enrollment();
     missing_oid.csr_pop_oid = None;
     assert_eq!(

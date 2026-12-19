@@ -77,6 +77,7 @@ pub(crate) fn start(args: &[String]) -> (u8, String, String) {
 }
 
 #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
+#[allow(dead_code, reason = "future/test seam: provider-injected startup entry point; no production caller wires a live provider yet, kept so the seam stays compilable")]
 pub(crate) fn start_with_provider(
     args: &[String],
     provider: &dyn crate::config::v4::revocation_fence::LiveRevocationProvider,
@@ -413,6 +414,7 @@ mod native {
         }
     }
 
+    #[allow(dead_code, reason = "future/test seam: provider-injected native startup; no production caller yet")]
     pub(super) fn start_with_provider(
         path: &str,
         provider: &dyn super::super::revocation_fence::LiveRevocationProvider,
@@ -524,6 +526,7 @@ mod native {
     /// `run_with_retry` call.
     enum StartupProvider<'a> {
         Gate(&'a dyn Fn(u64, Instant) -> io::Result<bool>),
+        #[allow(dead_code, reason = "future provider seam: no production caller constructs Live yet; Gate is the production variant, Live is kept for the provider-injected entry point")]
         Live(&'a dyn super::super::revocation_fence::LiveRevocationProvider),
     }
 
@@ -852,7 +855,8 @@ mod native {
     /// instead of a competing generic "not ready" so operator evidence
     /// identifies the exact missing owner.
     #[derive(Debug)]
-    enum BusinessPrerequisite {
+    #[allow(dead_code, reason = "future packet authority owner type is retained for diagnostics; run.rs currently fails closed before constructing a packet owner")]
+    pub(crate) enum BusinessPrerequisite {
         /// No `CurrentStateSource`/`LiveState` view exists that binds, under
         /// one shared gate and on every packet, the ATTACH seal, the static
         /// permit ledger generation, the revocation log/index, the signed
@@ -874,6 +878,7 @@ mod native {
         /// claims the device, so `BusinessTun` has no free endpoint. A
         /// `RouteGrant`/`RouteOwnership`-bound cleanup owner is also still
         /// expected by the follow-on slice.
+        #[allow(dead_code, reason = "test-only prerequisite diagnostic: no production drive_live site names TunAndRoute yet; tests pin its code")]
         TunAndRoute,
     }
 
@@ -1045,9 +1050,7 @@ mod native {
                 .map_err(RunError::Business)?
             {
                 None => {}
-                Some(boreas_tunnel::v4_business_session::SessionEvent::Open {
-                    lane: _, ..
-                }) => {
+                Some(boreas_tunnel::v4_business_session::SessionEvent::Open { .. }) => {
                     return Err(missing_business_prerequisite(
                         BusinessPrerequisite::E2eAndDispatcher,
                     ));
@@ -1077,6 +1080,7 @@ mod native {
     /// durable state; `address_ref` is an opaque handle and is never an IPv4,
     /// and a static permit is never a lease. This gate intentionally performs
     /// no allocation, no ATTACH request, and no TUN/route install.
+    #[allow(dead_code, reason = "fail-closed placeholder documented in address_owner docs: gate inlines DynamicAddressOwnerMissing today; this named seam is kept for the future ADDRESS owner wiring")]
     fn dynamic_address_owner() -> Result<(), RunError> {
         Err(RunError::DynamicAddressOwnerMissing)
     }
@@ -1831,7 +1835,7 @@ mod native {
         // handshake that follows stays on this thread.
         let mut cursor = 0usize;
         loop {
-            let (index, tcp) = match accept_scan(&listeners, cursor) {
+            let (index, tcp) = match accept_scan(listeners, cursor) {
                 Ok(found) => found,
                 Err(AcceptScan::Idle) => {
                     // No queued connection this pass: yield one bounded
@@ -1897,10 +1901,7 @@ mod native {
             // The accept deadline may be much longer than an authorization's
             // remaining validity, so do not authenticate against bind-time UTC.
             // A rejected peer is not an identity and does not move the floor.
-            let handshake_now = match observe_time(utc_floor) {
-                Ok(now) => now,
-                Err(error) => return Err(error),
-            };
+            let handshake_now = observe_time(utc_floor)?;
             match acceptor.accept(transport, handshake_now) {
                 Ok(inner) => {
                     // HELLO has its own absolute budget. Do not leave this
@@ -2081,15 +2082,15 @@ mod native {
     /// context failures stay terminal so a bad configuration cannot loop.
     pub(crate) fn peer_ingress_rejection(error: &RunError) -> bool {
         use boreas_tunnel::v4_transport::V4TransportError;
-        match error {
+        matches!(
+            error,
             RunError::Dial(
                 V4TransportError::Deadline
-                | V4TransportError::Io(_)
-                | V4TransportError::OuterTls(_)
-                | V4TransportError::Upgrade(_),
-            ) => true,
-            _ => false,
-        }
+                    | V4TransportError::Io(_)
+                    | V4TransportError::OuterTls(_)
+                    | V4TransportError::Upgrade(_),
+            )
+        )
     }
 
     /// Named-inner refusals that prove nothing about the peer. Local identity,
@@ -2172,6 +2173,7 @@ mod native {
     /// Kept as the scheduler-free loop for callers with no driver; the Core
     /// accept loop uses [`accept_scan`] so it can yield a scheduler turn
     /// between passes instead of sleeping.
+    #[allow(dead_code, reason = "scheduler-free accept loop: production Core loop uses accept_scan; this helper is exercised only by tests")]
     fn accept_bounded(
         listeners: &[TcpListener],
         start: usize,
@@ -3097,7 +3099,7 @@ mod native {
     }
 
     #[derive(Debug)]
-    enum RunError {
+    pub(crate) enum RunError {
         Load(LoadError),
         Time,
         RoleMismatch,

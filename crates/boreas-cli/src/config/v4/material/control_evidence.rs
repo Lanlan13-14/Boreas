@@ -41,18 +41,21 @@ const MAX_REGION: usize = 32;
 
 /// One complete, structurally decoded control set. Signature and freshness
 /// checks are intentionally not performed by this parser.
-pub(in crate::config::v4) struct ControlEvidence {
+pub(crate) struct ControlEvidence {
     pub manifest: Vec<u8>,
     pub manifest_ed25519: [u8; ED25519_SIGNATURE_LEN],
     pub manifest_mldsa65: Box<[u8; MLDSA65_SIGNATURE_LEN]>,
     pub grants: Vec<Vec<u8>>,
     pub grant_ed25519: Vec<[u8; ED25519_SIGNATURE_LEN]>,
+    #[allow(clippy::vec_box, reason = "boxes keep large fixed-size ML-DSA signatures off stack during bounded accumulation")]
     pub grant_mldsa65: Vec<Box<[u8; MLDSA65_SIGNATURE_LEN]>>,
     pub revokers: Vec<Vec<u8>>,
     pub revoker_ed25519: Vec<[u8; ED25519_SIGNATURE_LEN]>,
+    #[allow(clippy::vec_box, reason = "boxes keep large fixed-size ML-DSA signatures off stack during bounded accumulation")]
     pub revoker_mldsa65: Vec<Box<[u8; MLDSA65_SIGNATURE_LEN]>>,
     pub key_bindings: Vec<Vec<u8>>,
     pub key_binding_ed25519: Vec<[u8; ED25519_SIGNATURE_LEN]>,
+    #[allow(clippy::vec_box, reason = "boxes keep large fixed-size ML-DSA signatures off stack during bounded accumulation")]
     pub key_binding_mldsa65: Vec<Box<[u8; MLDSA65_SIGNATURE_LEN]>>,
     pub ed25519_spki: Vec<Vec<u8>>,
     pub mldsa65_spki: Vec<Vec<u8>>,
@@ -71,12 +74,12 @@ pub(in crate::config::v4) struct ControlEvidence {
     pub fence: FenceEvidence,
 }
 
-pub(in crate::config::v4) struct PeerEvidence {
+pub(crate) struct PeerEvidence {
     pub identity: Vec<u8>,
     pub endpoints: Vec<u8>,
 }
 
-pub(in crate::config::v4) struct CoreHopEvidence {
+pub(crate) struct CoreHopEvidence {
     pub statement: Vec<u8>,
     pub ed25519: [u8; ED25519_SIGNATURE_LEN],
     pub mldsa65: Box<[u8; MLDSA65_SIGNATURE_LEN]>,
@@ -89,7 +92,7 @@ impl PeerEvidence {
     }
 }
 
-pub(in crate::config::v4) enum FenceEvidence {
+pub(crate) enum FenceEvidence {
     /// Operator socket of an already-running linearizable fence. Token 1 is
     /// refused by `UnixSocketCheckpoint`; this parser does not connect.
     Unix { path: String },
@@ -440,6 +443,7 @@ fn parse_endpoints(value: &Value) -> Result<Vec<u8>, MaterialError> {
         .map_err(|_| MaterialError::ControlEvidenceInvalid)
 }
 
+#[allow(clippy::type_complexity, reason = "fixed signed evidence tuple keeps the three verified payloads adjacent and avoids per-object heap allocation")]
 fn signed_object(
     table: &Table,
     keys: &[&str],
@@ -744,9 +748,18 @@ mod tests {
             assert_eq!(hop.mldsa65.as_ref(), &[0u8; 3309]);
         }
         // ML-DSA-65 signatures keep the decoder's boxed fixed-size shape.
-        let _: &Box<[u8; MLDSA65_SIGNATURE_LEN]> = &evidence.grant_mldsa65[0];
-        let _: &Box<[u8; MLDSA65_SIGNATURE_LEN]> = &evidence.revoker_mldsa65[0];
-        let _: &Box<[u8; MLDSA65_SIGNATURE_LEN]> = &evidence.key_binding_mldsa65[0];
+        assert_eq!(
+            evidence.grant_mldsa65[0].as_ref(),
+            &[0u8; MLDSA65_SIGNATURE_LEN]
+        );
+        assert_eq!(
+            evidence.revoker_mldsa65[0].as_ref(),
+            &[0u8; MLDSA65_SIGNATURE_LEN]
+        );
+        assert_eq!(
+            evidence.key_binding_mldsa65[0].as_ref(),
+            &[0u8; MLDSA65_SIGNATURE_LEN]
+        );
     }
 
     #[test]

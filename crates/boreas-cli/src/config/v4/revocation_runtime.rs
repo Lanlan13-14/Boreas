@@ -309,17 +309,21 @@ impl<A> PreparedControl<A> {
     pub fn membership(&self) -> &VerifiedMembership {
         &self.membership
     }
+    #[allow(dead_code, reason = "read-only helper/API of the production PreparedControl; no current production caller, kept for future wiring and tests")]
     pub fn grants(&self) -> &[VerifiedIssuerAuthorization] {
         &self.grants
     }
+    #[allow(dead_code, reason = "read-only helper/API of the production PreparedControl; no current production caller, kept for future wiring and tests")]
     pub fn revokers(&self) -> &[VerifiedRevokerKeys] {
         &self.revokers
     }
     /// Root-authorized `StatusSigner`, when the configured roots bundle contains
     /// exactly one. IdentityAuthority is never substituted for it.
+    #[allow(dead_code, reason = "read-only helper/API of the production PreparedControl; no current production caller, kept for future wiring and tests")]
     pub fn status_grant(&self) -> Option<&VerifiedIssuerAuthorization> {
         self.status_grant.as_ref()
     }
+    #[allow(dead_code, reason = "read-only helper/API of the production PreparedControl; no current production caller, kept for future wiring and tests")]
     pub fn local_endpoints(&self) -> Option<&VerifiedEndpoints> {
         self.local_endpoints.as_ref()
     }
@@ -334,6 +338,7 @@ impl<A> PreparedControl<A> {
         self.remote_peers.get(index).map(|peer| &peer.endpoints)
     }
     /// Exact configured identity bytes of that member. Not yet a `CorePeer`.
+    #[allow(dead_code, reason = "read-only helper/API of the production PreparedControl; no current production caller, kept for future wiring and tests")]
     pub fn remote_identity(&self, index: usize) -> Option<&[u8]> {
         self.remote_peers
             .get(index)
@@ -344,6 +349,7 @@ impl<A> PreparedControl<A> {
         self.remote_peers.get(index).map(|peer| &peer.signed_hop)
     }
     /// Exact bounded root-signed bytes for the next real named handshake.
+    #[allow(dead_code, reason = "read-only authenticated hop evidence accessor; no current downstream production caller")]
     pub fn remote_hop_evidence(
         &self,
         index: usize,
@@ -351,22 +357,27 @@ impl<A> PreparedControl<A> {
         let retained = self.remote_peers.get(index)?;
         self.evidence.peer_hops.get(retained.hop_evidence_index)
     }
+    #[allow(dead_code, reason = "read-only helper/API of the production PreparedControl; no current production caller, kept for future wiring and tests")]
     pub fn status_armed(&self) -> bool {
         self.admission.is_some()
     }
     /// Manifest anti-rollback view, present only after `bootstrap` pins it.
+    #[allow(dead_code, reason = "read-only helper/API of the production PreparedControl; no current production caller, kept for future wiring and tests")]
     pub fn authority(&self) -> Option<&A> {
         self.authority.as_ref()
     }
+    #[allow(dead_code, reason = "read-only helper/API of the production PreparedControl; no current production caller, kept for future wiring and tests")]
     pub fn evidence(&self) -> &material::control_evidence::ControlEvidence {
         &self.evidence
     }
     /// Offline revoker metadata for every manifest entry, by CoreID.
     /// Metadata only: no session, peer or admission decision may use this.
+    #[allow(dead_code, reason = "read-only helper/API of the production PreparedControl; no current production caller, kept for future wiring and tests")]
     pub fn offline_revokers(&self) -> &[OfflineRevokerMetadata] {
         &self.offline_revokers
     }
     /// Offline metadata for one CoreID, when that member was prepared.
+    #[allow(dead_code, reason = "read-only helper/API of the production PreparedControl; no current production caller, kept for future wiring and tests")]
     pub fn offline_revoker(&self, core_id: u8) -> Option<&OfflineRevokerMetadata> {
         self.offline_revokers
             .iter()
@@ -383,6 +394,10 @@ impl<A> PreparedControl<A> {
 /// must equal the entry's `grant_digest`, and the offline binding's
 /// authority digest must equal the entry's `revoker_digest`. Length mismatches
 /// between the evidence arrays are refused, never truncated.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "offline verification context is fully resolved before the call; grouping it now would churn every caller without changing the checks"
+)]
 fn verify_offline_entry(
     evidence: &material::control_evidence::ControlEvidence,
     grants: &[VerifiedIssuerAuthorization],
@@ -592,7 +607,7 @@ fn prepare_material(config: &Config, now_us: u64) -> Result<PreparedControl<()>,
         grants.push(grant);
     }
     let mut revokers = Vec::new();
-    for index in 0..evidence.revokers.len() {
+    for (index, _revoker) in evidence.revokers.iter().enumerate() {
         let grant = grants.get(index).ok_or(StartupError::Authority)?;
         let Authority::CoreOperationalKey { core_id } = grant.issuer_record().authority else {
             return Err(StartupError::Authority);
@@ -872,6 +887,10 @@ where
 
 /// Open the durable owner. Core sockets are not opened here. With more than
 /// one member, the caller must dial and accept before synchronized can pass.
+#[allow(
+    clippy::type_complexity,
+    reason = "public bootstrap returns the (owner, prepared-control) pair by value; introducing a named wrapper would change the API shape"
+)]
 pub fn bootstrap<C, F>(
     config: &Config,
     state_dir: &Path,
@@ -926,8 +945,7 @@ where
     let revoker = Arc::new(
         prepared
             .revokers
-            .iter()
-            .next()
+            .first()
             .cloned()
             .ok_or(StartupError::Authority)?,
     );
@@ -1191,6 +1209,7 @@ impl LiveRevocationProvider for LiveCoreProvider {
         }
     }
 }
+#[allow(dead_code, reason = "future production provider adapter: no current caller binds LiveCoreProvider in production; tests/adapter only")]
 impl LiveCoreProvider {
     /// Bind the provider to the owner's real synchronized check.
     pub fn from_check<G>(check: G) -> Self
@@ -1374,7 +1393,7 @@ pub fn remote_core_peers<'a, A>(
     mono: Instant,
 ) -> Result<Vec<CorePeer<'a>>, StartupError> {
     let mut peers = Vec::with_capacity(prepared.remote_peers.len());
-    for index in 0..prepared.remote_peers.len() {
+    for (index, _) in prepared.remote_peers.iter().enumerate() {
         peers.push(remote_core_peer(prepared, index, utc, mono)?);
     }
     Ok(peers)
@@ -1686,6 +1705,7 @@ fn bind_session_revoker_from_exchange(
 /// `VerifiedRevokerKeys` for a pinned authority. It is not a session install:
 /// it binds the keys to the already-pinned manifest entry and does not dial,
 /// accept, poll or install either reconciliation direction.
+#[allow(dead_code, reason = "public wrapper over bind_session_revoker_from_exchange; production path calls the _from_exchange variant directly, this keeps the named API for future wiring and tests")]
 pub fn bind_session_revoker<C: Checkpoint>(
     prepared: &PreparedControl<AuthorityView<C>>,
     exchange: &VerifiedHelloExchange,
@@ -1847,6 +1867,7 @@ pub fn expected_remote_hop_within<A>(
 /// order. A caller that needs to dial, accept and install both directions of
 /// every remote first checks this list, then still needs each member's hop
 /// statement; an empty list here proves nothing about reachability.
+#[allow(dead_code, reason = "future scheduler helper: data-shape/factory for the later reconciliation scheduler; exercised by tests, no production caller yet")]
 pub fn expected_remote_hops<A>(prepared: &PreparedControl<A>) -> Vec<Option<ExpectedRemoteHop>> {
     prepared
         .membership
@@ -1863,8 +1884,9 @@ pub fn expected_remote_hops<A>(prepared: &PreparedControl<A>) -> Vec<Option<Expe
 /// The directory locator chooses Direct or WSS. This slot never rewrites that
 /// choice onto the other listener, and it never names a new socket.
 #[derive(Debug, Eq, PartialEq)]
-struct IngressSlot {
+pub(crate) struct IngressSlot {
     /// Index in the configured Core ingress list. At most two exist.
+    #[allow(dead_code, reason = "membership index is preserved in the verified CorePeerSlot but no current scheduler consumer reads it")]
     ingress_index: usize,
     transport: V4Transport,
     /// Local interval for this transport. Not an armed timer.
@@ -1896,6 +1918,7 @@ pub struct ReconciliationLifecycle {
 /// owner methods to call once those exist; it carries no session, so it
 /// cannot be mistaken for one.
 #[derive(Debug)]
+#[allow(dead_code, reason = "future scheduler data shape: describes owner install inputs the later scheduler will pass; no production construction yet, tests pin the shape")]
 pub struct ReconciliationPlan {
     /// Core id of the remote member.
     pub peer_core_id: u8,
@@ -1934,6 +1957,7 @@ pub struct ReconciliationPlan {
 /// `ReconcileSession` pins its freshness deadline to the caller's `MonoTime`,
 /// so inventing it in configuration would quietly expire every round.
 #[derive(Debug, Eq, PartialEq)]
+#[allow(dead_code, reason = "future scheduler data shape: describes owner install inputs the later scheduler will pass; no production construction yet, tests pin the shape")]
 pub struct ReconciliationDriver {
     /// Owner method sequence, in order.
     pub install: &'static str,
@@ -1960,6 +1984,7 @@ pub struct ReconciliationDriver {
 /// `refusal_code` is never manufactured here: the caller gives the production
 /// refusal value, the same one it hands to `add_reconciliation`.
 #[derive(Debug, Eq, PartialEq)]
+#[allow(dead_code, reason = "future scheduler data shape: describes owner install inputs the later scheduler will pass; no production construction yet, tests pin the shape")]
 pub struct ReconciliationDriverConfig {
     /// Slot this driver belongs to, in membership order.
     pub slot_index: usize,
@@ -1988,6 +2013,7 @@ pub struct ReconciliationDriverConfig {
 /// `StreamOpen` of its own until its HELLO is checked, the `WSS` config carries
 /// the configured keepalive. Nothing is dialed, accepted or polled: this is the
 /// exact parameter list the later scheduler passes to the owner.
+#[allow(dead_code, reason = "future scheduler helper: data-shape/factory for the later reconciliation scheduler; exercised by tests, no production caller yet")]
 pub fn reconciliation_driver_config(
     lifecycle: &ReconciliationLifecycle,
 ) -> Vec<Option<ReconciliationDriverConfig>> {
@@ -1999,6 +2025,7 @@ pub fn reconciliation_driver_config(
 }
 
 /// The driver config of one slot, if its facts are all present.
+#[allow(dead_code, reason = "future scheduler helper: data-shape/factory for the later reconciliation scheduler; exercised by tests, no production caller yet")]
 pub fn reconciliation_driver_config_for(
     lifecycle: &ReconciliationLifecycle,
     index: usize,
@@ -2023,6 +2050,7 @@ pub fn reconciliation_driver_config_for(
 /// The responder half never opens: it only accepts an already verified
 /// channel. Both halves are plain data; obtaining the exchanges is the part
 /// that is still blocked on the hop statement (see the module docs).
+#[allow(dead_code, reason = "future scheduler helper: data-shape/factory for the later reconciliation scheduler; exercised by tests, no production caller yet")]
 pub fn reconciliation_driver(
     lifecycle: &ReconciliationLifecycle,
 ) -> Vec<Option<ReconciliationDriver>> {
@@ -2034,6 +2062,7 @@ pub fn reconciliation_driver(
 }
 
 /// The driver of one slot in the direction the scheduler must run first.
+#[allow(dead_code, reason = "future scheduler helper: data-shape/factory for the later reconciliation scheduler; exercised by tests, no production caller yet")]
 pub fn reconciliation_driver_for(
     lifecycle: &ReconciliationLifecycle,
     index: usize,
@@ -2054,6 +2083,7 @@ pub fn reconciliation_driver_for(
 /// exchanges, guards, signing keys and revoker resolver are created by the
 /// caller that owns the sockets and the rollback-resistant authority, and
 /// polling them is a liveness loop, not a readiness shortcut.
+#[allow(dead_code, reason = "future scheduler helper: data-shape/factory for the later reconciliation scheduler; exercised by tests, no production caller yet")]
 pub fn reconciliation_calls() -> [&'static str; 6] {
     [
         "add_reconciliation(initiator, open=Some(revoke))",
@@ -2076,6 +2106,7 @@ pub fn reconciliation_calls() -> [&'static str; 6] {
 /// `CorePeer` borrows it reads at each call, so handing the scheduler a clone
 /// of the identity or endpoint bytes would let the proof diverge from the one
 /// that was verified.
+#[allow(dead_code, reason = "future scheduler data shape: describes owner install inputs the later scheduler will pass; no production construction yet, tests pin the shape")]
 pub struct ReconciliationInputs<'a, G> {
     /// The fresh local proof, rebuilt before every call.
     pub local: CorePeer<'a>,
@@ -2098,6 +2129,7 @@ pub struct ReconciliationInputs<'a, G> {
 /// A scheduler need only re-borrow these at each poll; the mutable parts
 /// (`AdmissionGuard`, `VerifiedHelloExchange`, `AckSigner`) are handed to one
 /// round at a time and never outlive it.
+#[allow(dead_code, reason = "future scheduler data shape: describes owner install inputs the later scheduler will pass; no production construction yet, tests pin the shape")]
 pub struct ReconciliationShared<'a> {
     /// Core id of this Core.
     pub local_core: u8,
@@ -2124,6 +2156,7 @@ pub struct ReconciliationShared<'a> {
 ///
 /// This never writes to the owner and never advances or moves the mono clock;
 /// the caller supplies the current monotonic reading every poll.
+#[allow(dead_code, reason = "future scheduler helper: data-shape/factory for the later reconciliation scheduler; exercised by tests, no production caller yet")]
 pub fn reconciliation_shared<A>(prepared: &PreparedControl<A>) -> ReconciliationShared<'_> {
     let members = &prepared.membership.body().members;
     let local_core = prepared.core.own_core().core_id();
@@ -2160,6 +2193,7 @@ pub fn reconciliation_shared<A>(prepared: &PreparedControl<A>) -> Reconciliation
 /// consumes. The exchange is burnt by `add_reconciliation`; keeping it in an
 /// optional field is what prevents a scheduler from installing a second round
 /// on the same bytes.
+#[allow(dead_code, reason = "future scheduler data shape: describes owner install inputs the later scheduler will pass; no production construction yet, tests pin the shape")]
 pub struct InstalledExchange {
     /// The verified HELLO exchange, consumed on install.
     pub exchange: Option<VerifiedHelloExchange>,
@@ -2180,6 +2214,7 @@ pub struct InstalledExchange {
 /// the revoker resolver, the signing keys and the `StreamOpen` rule. None of
 /// these can be assembled here, which is intentional: the missing facts are
 /// facts of the live peer, not of this Core's configuration.
+#[allow(dead_code, reason = "future scheduler data shape: describes owner install inputs the later scheduler will pass; no production construction yet, tests pin the shape")]
 pub struct ReconciliationInstall<'a, G> {
     /// The slot this direction belongs to.
     pub slot_index: usize,
@@ -2193,6 +2228,7 @@ pub struct ReconciliationInstall<'a, G> {
 
 /// The non-`StreamOpen` half of a `ReconciliationInstall`: proofs, grants,
 /// resolver, keys and the refusal code.
+#[allow(dead_code, reason = "future scheduler data shape: describes owner install inputs the later scheduler will pass; no production construction yet, tests pin the shape")]
 pub struct ReconciliationInstallInputs<'a, G> {
     /// The fresh local proof.
     pub local: CorePeer<'a>,
@@ -2265,6 +2301,7 @@ impl ReconciliationLifecycle {
 #[derive(Clone, Copy, Debug)]
 pub struct CorePeerSlot<'a, 'b> {
     /// The pinned listener facts of this remote member.
+    #[allow(dead_code, reason = "verified ingress facts are retained together for later scheduler consumers; current callers use accessors")]
     pub slot: &'a IngressSlot,
     /// The membership-derived hop expectation of this remote member.
     pub hop: &'b ExpectedRemoteHop,
@@ -2292,26 +2329,31 @@ impl CorePeerSlot<'_, '_> {
     }
 
     /// Membership index of the remote member.
+    #[allow(dead_code, reason = "membership index is preserved in the verified CorePeerSlot but no current scheduler consumer reads it")]
     pub fn member_index(&self) -> usize {
         self.hop.member_index()
     }
 
     /// Directory locator transport of the remote member.
+    #[allow(dead_code, reason = "read-only helper of the production CorePeerSlot; no current production caller, kept for future wiring and tests")]
     pub fn transport(&self) -> V4Transport {
         self.slot.transport
     }
 
     /// `ExpectedCoreHop` for `dial_core` / `accept_core` / the live exchange.
+    #[allow(dead_code, reason = "read-only helper of the production CorePeerSlot; no current production caller, kept for future wiring and tests")]
     pub fn expected_core_hop(&self) -> Result<ExpectedCoreHop, StartupError> {
         self.hop.expected_core_hop()
     }
 
     /// Local target for the REVOKE bridge over a verified exchange.
+    #[allow(dead_code, reason = "read-only helper of the production CorePeerSlot; no current production caller, kept for future wiring and tests")]
     pub fn local_core_target(&self) -> Option<LocalCoreTarget> {
         self.hop.local_core_target()
     }
 
     /// Typed admission class of the verified peer.
+    #[allow(dead_code, reason = "read-only helper of the production CorePeerSlot; no current production caller, kept for future wiring and tests")]
     pub fn admission_class(&self) -> Option<boreas_tunnel::v4_admission::Class> {
         self.hop.admission_class()
     }
@@ -2517,6 +2559,7 @@ pub struct LiveChannel {
     /// Keepalive interval of the slot's transport.
     pub keepalive: WsKeepaliveInterval,
     /// Whether this channel initiates.
+    #[allow(dead_code, reason = "kept for the later scheduler install step; LiveChannel is constructed on the production scheduler path but initiator is read only by future install logic")]
     pub initiator: bool,
 }
 
@@ -2533,6 +2576,7 @@ pub struct PendingPair {
     /// Verified peer node id of the initiator exchange.
     pub peer_node_id: u16,
     /// Verified peer identity generation of the initiator exchange.
+    #[allow(dead_code, reason = "kept for scheduler peer matching; PendingPair is used on the production path, this verified fact is read only by future install logic")]
     pub peer_generation: u64,
 }
 
@@ -2582,6 +2626,7 @@ pub struct ReconciliationScheduler<
     /// Origin of the scheduler's monotonic clock. `mono_base` is its
     /// millisecond reading: the session freshness deadline is pinned to it,
     /// so it is sampled once at construction and never invented per call.
+    #[allow(dead_code, reason = "production scheduler clock origin: written at construction and read only via elapsed(); kept so the scheduler freshness deadline stays pinned to construction")]
     epoch: Instant,
     /// Live connection state of every slot, in roster order.
     slots: Vec<SlotConnectionState>,
@@ -2705,6 +2750,7 @@ where
     }
 
     /// The live connection state of every slot, in roster order.
+    #[allow(dead_code, reason = "production scheduler helper/API: read-only inspection or clock helper with no current production caller; kept for future wiring and tests")]
     pub fn slot_states(&self) -> &[SlotConnectionState] {
         &self.slots
     }
@@ -2794,10 +2840,10 @@ where
                 if state.installed {
                     return Err(StartupError::Transport);
                 }
-                if let Some(when) = state.next_attempt {
-                    if now < when {
-                        return Err(StartupError::Transport);
-                    }
+                if let Some(when) = state.next_attempt
+                    && now < when
+                {
+                    return Err(StartupError::Transport);
                 }
                 // Leg-order complementarity: a run entrance is the responder
                 // leg, consumable only by a `ResponderFirst` slot. Refused
@@ -2833,6 +2879,7 @@ where
     }
 
     /// Whether any slot has a `synchronized` verdict of `Ok(true)`.
+    #[allow(dead_code, reason = "production scheduler helper/API: read-only inspection or clock helper with no current production caller; kept for future wiring and tests")]
     pub fn any_ready(&self) -> bool {
         self.slots.iter().any(|slot| slot.ready)
     }
@@ -2894,11 +2941,11 @@ where
         // stale handoff before any dial, so a handoff slot seen here is
         // driven (and thereby made fresh-or-dropped) before any other slot
         // can consume its freshness window.
-        for slot in 0..self.slots.len() {
+        for (slot, is_driven) in driven.iter_mut().enumerate() {
             let utc = scheduler_now_us().map_err(|_| StartupError::Time)?;
             let mono = self.mono();
             if self.has_fresh_handoff(slot, mono) && self.due(slot, mono) {
-                driven[slot] = true;
+                *is_driven = true;
                 if matches!(self.drive_slot(slot, utc, mono), DriveOutcome::Restart(_)) {
                     return Ok(());
                 }
@@ -2911,10 +2958,10 @@ where
         // Second pass: every remaining due slot, in roster order. Slots
         // already driven above are skipped, so a handoff slot is never
         // driven twice across the priority boundary.
-        for slot in 0..self.slots.len() {
+        for (slot, is_driven) in driven.iter().enumerate() {
             let utc = scheduler_now_us().map_err(|_| StartupError::Time)?;
             let mono = self.mono();
-            if !driven[slot] && self.due(slot, mono) {
+            if !is_driven && self.due(slot, mono) {
                 if matches!(self.drive_slot(slot, utc, mono), DriveOutcome::Restart(_)) {
                     return Ok(());
                 }
@@ -2997,6 +3044,7 @@ where
     }
 
     /// `MonoTime` reading of `mono` relative to the scheduler origin.
+    #[allow(dead_code, reason = "production scheduler helper/API: read-only inspection or clock helper with no current production caller; kept for future wiring and tests")]
     fn elapsed(&self) -> MonoTime {
         let elapsed = self.mono().saturating_duration_since(self.epoch);
         MonoTime::from_millis(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
@@ -3171,10 +3219,8 @@ where
                 mono.saturating_duration_since(handoff.accepted_at) > HANDOFF_MAX_AGE
             })
         });
-        if stale {
-            if let Some(entry) = self.handoffs.get_mut(slot) {
-                *entry = None;
-            }
+        if stale && let Some(entry) = self.handoffs.get_mut(slot) {
+            *entry = None;
         }
     }
 
@@ -3462,7 +3508,7 @@ where
         let exchange = accept_core(
             prepared.core(),
             prepared.config(),
-            &listener,
+            listener,
             peer_evidence,
             expected,
             ingress,
@@ -3479,8 +3525,7 @@ where
         // `remote_peers` are the non-local members in membership order, which
         // is exactly the lifecycle slot order.
         let prepared = self.startup.prepared();
-        let count = prepared.remote_peer_count();
-        for index in 0..count {
+        for (index, _peer) in prepared.remote_peers.iter().enumerate() {
             let endpoints = prepared
                 .remote_endpoints(index)
                 .ok_or(StartupError::CorePeerMismatch)?;
@@ -3802,10 +3847,10 @@ where
                 &peer,
                 &grants,
             );
-            if obligations.is_ok_and(|items| !items.is_empty()) {
-                if let Some(state) = self.slots.get_mut(slot) {
-                    state.next_attempt = None;
-                }
+            if obligations.is_ok_and(|items| !items.is_empty())
+                && let Some(state) = self.slots.get_mut(slot)
+            {
+                state.next_attempt = None;
             }
         }
         match outcome {
@@ -3906,11 +3951,11 @@ where
         match self.startup.synchronized(utc, mono) {
             Ok(true) => {
                 for slot in 0..self.slots.len() {
-                    if let Some(state) = self.slots.get_mut(slot) {
-                        if state.installed {
-                            state.ready = true;
-                            state.next_attempt = None;
-                        }
+                    if let Some(state) = self.slots.get_mut(slot)
+                        && state.installed
+                    {
+                        state.ready = true;
+                        state.next_attempt = None;
                     }
                 }
                 for attempt in self.attempts.iter_mut() {
@@ -3979,10 +4024,10 @@ fn peer_slots_in_roster(roster: &[ReconciliationLifecycle], peer: u8) -> Vec<usi
     let mut slots = Vec::new();
     for lifecycle in roster {
         for slot in 0..lifecycle.slot_count() {
-            if let Some(hop) = lifecycle.hop(slot) {
-                if hop.core_id() == peer {
-                    slots.push(index);
-                }
+            if let Some(hop) = lifecycle.hop(slot)
+                && hop.core_id() == peer
+            {
+                slots.push(index);
             }
             index += 1;
         }
@@ -4085,7 +4130,7 @@ fn guard_for_exchange<C: Checkpoint>(
     let (_, hop_expires) = verified_hop.validity();
     let (_, anchor_expires) = exchange.anchor_validity();
     let expires = hop_expires.min(anchor_expires);
-    if expires <= 0 {
+    if expires == 0 {
         return Err(StartupError::Time);
     }
     let remaining_ms = expires
@@ -4320,6 +4365,10 @@ pub fn dial_core(
 }
 
 #[allow(dead_code)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "public accept entry point; the identity/evidence/ingress context is already resolved and regrouping would change the call signature"
+)]
 pub fn accept_core(
     local: &ProvisionedCore,
     config: &Config,

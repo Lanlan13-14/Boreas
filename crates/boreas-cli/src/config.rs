@@ -832,7 +832,7 @@ impl Config {
 
     /// Machine-readable summary. Secret-bearing values are replaced; `net_id` is
     /// a public genesis identifier and the path counts are not secret.
-    #[cfg_attr(not(feature = "openssl-inner-tls"), allow(dead_code))]
+    #[cfg_attr(feature = "openssl-inner-tls", allow(dead_code, reason = "redacted configuration JSON is exercised by tests; no no-TLS CLI subcommand currently calls it"))]
     pub fn redacted_json(&self) -> String {
         let (backup_present, probe_paths) =
             (self.uplinks.backup.is_some(), self.uplinks.probe_paths);
