@@ -24,15 +24,14 @@ use boreas_pki::{
     authority_revocation::AuthorityRevocationTrust,
     management::ManagementTrust,
     node_directory::{
-        CorePeer, VerifiedEndpoints, VerifiedMembership, verify_core_peer,
-        verify_endpoints, verify_membership,
+        CorePeer, VerifiedEndpoints, VerifiedMembership, verify_core_peer, verify_endpoints,
+        verify_membership,
     },
     root_authorization::{VerifiedIssuerAuthorization, verify_raw as verify_root_authorization},
     status_store::StatusStore,
     v4_address_store::{Checkpoint, LocalCheckpoint},
     v4_core_trust::{
-        CoreHopStatementVerification, ExpectedCoreHop, RootSignedCoreHop,
-        verify_core_hop_statement,
+        CoreHopStatementVerification, ExpectedCoreHop, RootSignedCoreHop, verify_core_hop_statement,
     },
     v4_current_authority::{AuthorityView, OfflineManifestEntry},
     v4_reconcile::CurrentPeerGrant,
@@ -524,7 +523,7 @@ fn verify_offline_entry(
 /// The Core document is self-contained: `[core.control]` was merged and bounded
 /// by the schema, so this function takes typed config data and never reads a
 /// second file. It still does not open listeners, ledgers or checkpoints.
-pub fn prepare_material(config: &Config, now_us: u64) -> Result<PreparedControl<()>, StartupError> {
+fn prepare_material(config: &Config, now_us: u64) -> Result<PreparedControl<()>, StartupError> {
     let evidence = match material::control_evidence::parse_from_config(config) {
         Ok(value) => value,
         Err(MaterialError::ControlEvidenceMissing) => return Err(StartupError::EvidenceMissing),
@@ -882,18 +881,16 @@ pub fn bootstrap<C, F>(
     now_us: u64,
 ) -> Result<
     (
-        RevocationOwner<ReconcileCheckpoint<LocalCheckpoint>, SharedCleanup<F>>,
+        RevocationOwner<LocalCheckpoint, SharedCleanup<F>>,
         PreparedControl<AuthorityView<C>>,
     ),
     StartupError,
 >
 where
     C: Checkpoint + Send + 'static,
-    F: FnMut(&Statement, &Impact, u64) -> io::Result<FenceState>
-        + Send
-        + 'static,
+    F: FnMut(&Statement, &Impact, u64) -> io::Result<FenceState> + Send + 'static,
 {
-    let mut prepared = prepare_material(config, now_us)?;
+    let mut prepared: PreparedControl<()> = prepare_material(config, now_us)?;
     if !state_dir.is_absolute() {
         return Err(StartupError::Checkpoint);
     }
@@ -918,7 +915,8 @@ where
         .reconciliation_material()
         .ok_or(StartupError::EvidenceMissing)?
         .identity()
-        .raw_signed_object();
+        .raw_signed_object()
+        .to_vec();
     if binding.is_empty() || binding.len() > 4096 {
         return Err(StartupError::EvidenceInvalid);
     }
@@ -1130,7 +1128,7 @@ where
         local,
         generation,
         identity,
-        binding,
+        &binding,
         membership.clone(),
         policy,
         now_us,
@@ -1159,7 +1157,20 @@ where
         ),
     )
     .map_err(|_| StartupError::Ledger)?;
-    prepared.authority = Some(());
+    let prepared = PreparedControl {
+        core: prepared.core,
+        config: prepared.config,
+        evidence: prepared.evidence,
+        membership: prepared.membership,
+        grants: prepared.grants,
+        revokers: prepared.revokers,
+        status_grant: prepared.status_grant,
+        local_endpoints: prepared.local_endpoints,
+        remote_peers: prepared.remote_peers,
+        admission: prepared.admission,
+        authority: Some(authority),
+        offline_revokers: prepared.offline_revokers,
+    };
     Ok((owner, prepared))
 }
 
@@ -1397,7 +1408,7 @@ pub struct CoreStartup<
     C: Checkpoint,
     F: FnMut(&Statement, &Impact, u64) -> io::Result<FenceState> + Send + 'static,
 > {
-    owner: RevocationOwner<ReconcileCheckpoint<LocalCheckpoint>, SharedCleanup<F>>,
+    owner: RevocationOwner<LocalCheckpoint, SharedCleanup<F>>,
     prepared: PreparedControl<AuthorityView<C>>,
 }
 
@@ -1406,9 +1417,7 @@ where
     C: Checkpoint + Send + 'static,
     F: FnMut(&Statement, &Impact, u64) -> io::Result<FenceState> + Send + 'static,
 {
-    pub fn owner(
-        &self,
-    ) -> &RevocationOwner<ReconcileCheckpoint<LocalCheckpoint>, SharedCleanup<F>> {
+    pub fn owner(&self) -> &RevocationOwner<LocalCheckpoint, SharedCleanup<F>> {
         &self.owner
     }
 
@@ -1696,9 +1705,7 @@ pub fn open_core<C, F>(
 ) -> Result<CoreStartup<C, F>, StartupError>
 where
     C: Checkpoint + Send + 'static,
-    F: FnMut(&Statement, &Impact, u64) -> io::Result<FenceState>
-        + Send
-        + 'static,
+    F: FnMut(&Statement, &Impact, u64) -> io::Result<FenceState> + Send + 'static,
 {
     let (owner, prepared) = bootstrap(
         config,
@@ -2324,9 +2331,7 @@ pub fn bind_reconciliation_ingress<C, F>(
 ) -> Result<ReconciliationLifecycle, StartupError>
 where
     C: Checkpoint + Send + 'static,
-    F: FnMut(&Statement, &Impact, u64) -> io::Result<FenceState>
-        + Send
-        + 'static,
+    F: FnMut(&Statement, &Impact, u64) -> io::Result<FenceState> + Send + 'static,
 {
     let remotes = remote_core_peers(&startup.prepared, utc, mono)?;
     if remotes.len() > MAX_DIRECTORY_PEERS {
@@ -2602,7 +2607,7 @@ pub struct ReconciliationScheduler<
     rounds: u64,
 }
 
-impl<C, F> ReconciliationScheduler<'_, C, F>
+impl<'a, C, F> ReconciliationScheduler<'a, C, F>
 where
     C: Checkpoint + Send + 'static,
     F: FnMut(&Statement, &Impact, u64) -> io::Result<FenceState> + Send + 'static,
@@ -2615,7 +2620,7 @@ where
     /// Every slot's hop expectation is checked against the prepared control
     /// before any socket is opened. Nothing here dials, accepts or writes to
     /// the owner.
-    pub fn new<'a>(
+    pub fn new(
         startup: &'a CoreStartup<C, F>,
         plan: &'a CorePlan<'a>,
         roster: Vec<ReconciliationLifecycle>,
@@ -3286,10 +3291,17 @@ where
             .ok_or(StartupError::CorePeerMismatch)?;
         let expected = hop.expected_core_hop()?;
         let remote_index = self.remote_index(locator)?;
-        let peer_evidence = prepared
-            .remote_hop_evidence(remote_index)
-            .ok_or(StartupError::PeerHopMissing)?
-            .clone();
+        let peer_evidence = {
+            let evidence = prepared
+                .remote_hop_evidence(remote_index)
+                .ok_or(StartupError::PeerHopMissing)?;
+            CoreHopEvidence::new(
+                &evidence.statement,
+                &evidence.ed25519,
+                &evidence.mldsa65[..],
+            )
+            .map_err(|_| StartupError::PeerHopMissing)?
+        };
         let endpoint = self
             .remote_endpoint(remote_index)
             .ok_or(StartupError::Transport)?;
@@ -4119,9 +4131,7 @@ fn guard_for_exchange<C: Checkpoint>(
 fn peer_index<C, F>(startup: &CoreStartup<C, F>, core_id: u8) -> Option<usize>
 where
     C: Checkpoint + Send + 'static,
-    F: FnMut(&Statement, &Impact, u64) -> io::Result<FenceState>
-        + Send
-        + 'static,
+    F: FnMut(&Statement, &Impact, u64) -> io::Result<FenceState> + Send + 'static,
 {
     startup
         .prepared
@@ -4172,9 +4182,7 @@ pub fn startup_gate<C, F>(
 ) -> Result<(), StartupError>
 where
     C: Checkpoint + Send + 'static,
-    F: FnMut(&Statement, &Impact, u64) -> io::Result<FenceState>
-        + Send
-        + 'static,
+    F: FnMut(&Statement, &Impact, u64) -> io::Result<FenceState> + Send + 'static,
 {
     match startup.synchronized(utc, mono)? {
         true => Ok(()),
@@ -4608,12 +4616,9 @@ pub fn issue_local_endpoints(
     expires: u64,
 ) -> Result<Vec<u8>, StartupError> {
     let grant = core.operational_authorization();
-    let signer = boreas_pki::node_directory::signing::EndpointSigner::new(
-        grant.clone(),
-        ed_der,
-        pq_der,
-    )
-    .map_err(|_| StartupError::Authority)?;
+    let signer =
+        boreas_pki::node_directory::signing::EndpointSigner::new(grant.clone(), ed_der, pq_der)
+            .map_err(|_| StartupError::Authority)?;
     let record = grant.issuer_record();
     let identity = core
         .reconciliation_material()
@@ -4733,6 +4738,10 @@ mod startup_gate_tests {
         // still run through `check_ack_current` with the resolved peer
         // grant/epoch (`resolve_peer_authority`), never the local one.
         fn envelope_with_issuer(core: u8) -> Vec<u8> {
+            if core == 0 {
+                return Vec::new();
+            }
+            let event_digest = [3u8; 32];
             let statement = boreas_proto::v4_revocation::Statement {
                 net_id: [1u8; 16],
                 issuer_core: core,
@@ -4749,7 +4758,7 @@ mod startup_gate_tests {
                 previous_object_hash: None,
                 body: boreas_proto::v4_revocation::Body::Ack(
                     boreas_proto::v4_revocation::AckBody {
-                        event_digest: [3u8; 32],
+                        event_digest,
                         fence_state: boreas_proto::v4_revocation::FenceState::Fenced,
                         ledger_epoch: 1,
                         executed_at: 1,
@@ -4760,7 +4769,9 @@ mod startup_gate_tests {
                     },
                 ),
             };
-            let tbs = statement.encode().expect("statement encodes in test");
+            let tbs = statement
+                .encode()
+                .unwrap_or_else(|error| panic!("statement encodes in test: {error:?}"));
             boreas_proto::v4_revocation::Envelope {
                 tbs,
                 ed25519: vec![0u8; 64],

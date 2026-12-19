@@ -1014,10 +1014,13 @@ impl ConsoleIo {
             snapshot.security_mode.as_str()
         ));
         rows.push(
-            text(lang, match snapshot.daemon {
-                DaemonState::Connected => Msg::DaemonConnected,
-                DaemonState::NotConnected => Msg::DaemonNotConnected,
-            })
+            text(
+                lang,
+                match snapshot.daemon {
+                    DaemonState::Connected => Msg::DaemonConnected,
+                    DaemonState::NotConnected => Msg::DaemonNotConnected,
+                },
+            )
             .to_string(),
         );
         if let Some((tx, rx)) = byte_counters {
@@ -1285,12 +1288,10 @@ fn service_invoke(unit: &str, verb: &str) -> Result<Vec<String>, String> {
         ("/etc/init.d/boreas", vec![verb])
     } else {
         let action = if verb == "status" { "is-active" } else { verb };
-        ("systemctl", vec![
-            "--no-pager",
-            "--no-ask-password",
-            action,
-            unit,
-        ])
+        (
+            "systemctl",
+            vec!["--no-pager", "--no-ask-password", action, unit],
+        )
     };
 
     let output = Command::new(program)
@@ -1820,11 +1821,35 @@ uplinks = ["wss://hub-us-c.example.net"]
         )
     }
 
-    /// Write a fixture with `0600` on Unix; returns the path.
-    ///
-    /// The directory itself is `0700` so the guarded source walk trusts the
-    /// fixtures on GitHub runners, where the platform temp directory is
-    /// world-writable.
+    /// Private fixture directory under a safe ancestor chain. /tmp is
+    /// intentionally rejected as an ancestor, so fixtures live beneath a
+    /// private per-process directory directly in the user's home directory.
+    fn fixture_root(name: &str, unique: u128) -> std::path::PathBuf {
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap());
+        let parent = home.join(format!(".boreas-test-fixtures-{}", std::process::id()));
+        match std::fs::create_dir(&parent) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => panic!("cannot create fixture parent: {error}"),
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let root = parent.join(format!("{name}-{unique}"));
+        std::fs::create_dir(&root).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        root
+    }
+
     fn write_fixture(name: &str, body: &str) -> std::path::PathBuf {
         use std::fs;
         use std::time::{SystemTime, UNIX_EPOCH};
@@ -1832,16 +1857,7 @@ uplinks = ["wss://hub-us-c.example.net"]
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let directory = std::env::temp_dir().join(format!(
-            "boreas-{name}-{}-{unique}",
-            std::process::id()
-        ));
-        fs::create_dir(&directory).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
-        }
+        let directory = fixture_root(name, unique);
         let path = directory.join("config.toml");
         fs::write(&path, body).unwrap();
         #[cfg(unix)]
@@ -2040,16 +2056,26 @@ uplinks = ["wss://hub-us-c.example.net"]
 
     #[test]
     fn config_check_rejects_missing_and_unsafe_files() {
-        let missing = std::env::temp_dir().join("boreas-config-check-missing-does-not-exist.toml");
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let missing_root = fixture_root("config-check-missing", unique);
+        let missing = missing_root.join("missing.toml");
         let _ = std::fs::remove_file(&missing);
         let (code, stdout, stderr) = run(
             &args(&["config-check", missing.to_str().unwrap()]),
             Lang::En,
             false,
         );
+        let _ = std::fs::remove_dir(&missing_root);
         assert_eq!(code, 2);
         assert!(stdout.is_empty());
-        assert!(stderr.contains("could not be read"));
+        #[cfg(target_os = "linux")]
+        assert!(stderr.contains("E_FILE_READ"), "{stderr}");
+        #[cfg(not(target_os = "linux"))]
+        assert!(stderr.contains("secret configuration cannot be read on this platform"));
 
         // §5.5 requires 0600; an explicitly world-readable copy must be refused.
         #[cfg(unix)]
@@ -2060,10 +2086,8 @@ uplinks = ["wss://hub-us-c.example.net"]
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos();
-            let path = std::env::temp_dir().join(format!(
-                "boreas-config-check-perm-{}-{unique}.toml",
-                std::process::id()
-            ));
+            let directory = fixture_root("config-check-perm", unique);
+            let path = directory.join("config.toml");
             std::fs::write(&path, config_source()).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
             let (code, stdout, stderr) = run(
@@ -2072,9 +2096,10 @@ uplinks = ["wss://hub-us-c.example.net"]
                 false,
             );
             let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_dir(&directory);
             assert_eq!(code, 2);
             assert!(stdout.is_empty());
-            assert!(stderr.contains("group- or world-accessible"));
+            assert!(stderr.contains("E_FILE_PERMISSIONS"), "{stderr}");
         }
     }
 

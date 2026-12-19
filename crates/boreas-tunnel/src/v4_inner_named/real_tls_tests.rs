@@ -69,6 +69,10 @@ use boreas_crypto::{
     Aead, HybridGroup, IdentitySignature, NegotiatedParameters, NodeRole, TlsVersion,
 };
 use boreas_pki::NodeRole as PkiNodeRole;
+use boreas_pki::provisioning::{RootsBundle, SignedRootAuthorization};
+use boreas_pki::root_authorization::{
+    MAX_CHAIN_DEPTH, NetworkRootPin, Purpose, RootAuthorizationCandidate, Scope,
+};
 use boreas_pki::v4_access::{
     AccessCapabilities, ExpectedInitialAccess, INITIAL_ACCESS_EPOCH, InitialAccessStatement,
     InitialAccessVerification, SIGNING_DOMAIN as ACCESS_SIGNING_DOMAIN, VerifiedInitialAccess,
@@ -91,11 +95,7 @@ use boreas_pki::v4_static_trust::{
     StaticAssignmentAuthority, StaticAssignmentStatement, StaticAssignmentVerification,
     VerifiedStaticAssignment, verify_static_assignment,
 };
-use boreas_pki::provisioning::{RootsBundle, SignedRootAuthorization};
-use boreas_pki::root_authorization::{
-    MAX_CHAIN_DEPTH, NetworkRootPin, Purpose, RootAuthorizationCandidate, Scope,
-};
-use boreas_pki::{verify_network_policy, VerifiedNetworkContext};
+use boreas_pki::{VerifiedNetworkContext, verify_network_policy};
 use boreas_proto::network_policy::NetworkPolicyCandidate;
 use boreas_proto::objects::MldsaParameterSet;
 use openssl::asn1::Asn1Time;
@@ -112,6 +112,7 @@ use openssl::x509::extension::{
     BasicConstraints, ExtendedKeyUsage, KeyUsage, SubjectAlternativeName,
 };
 
+use crate::openssl_inner_tls::{OpenSslOuterTlsAcceptor, OpenSslOuterTlsConnector};
 use crate::v4_endpoint::V4Transport;
 use crate::v4_inner_named::{
     AuthorizedTrustAnchor, CoreHopEvidence, EdgeHopEvidence, NamedCoreAcceptor, NamedEdgeClient,
@@ -120,7 +121,6 @@ use crate::v4_inner_named::{
 use crate::v4_transport::{
     DirectIngress, SystemDialer, TransportSession, WssIngress, dial_direct, dial_wss,
 };
-use crate::openssl_inner_tls::{OpenSslOuterTlsAcceptor, OpenSslOuterTlsConnector};
 use crate::ws::WsKeepaliveInterval;
 use crate::ws_endpoint::{SystemWsEndpointResolver, WsEndpoint};
 
@@ -187,7 +187,10 @@ impl RootKeys {
                 .expect("IA SPKI"),
             scope: Scope::Identity {
                 roles: vec![PkiNodeRole::Edge, PkiNodeRole::Core],
-                home_cores: vec![CORE_ID],
+                // The shared entrance fixture also provisions a second Core
+                // peer (PEER_CORE_ID); the IA must cover both home Cores or
+                // the peer Core is correctly refused with CoreScope.
+                home_cores: vec![CORE_ID, PEER_CORE_ID],
             },
             not_before: WINDOW_START_US,
             expires: WINDOW_END_US,
@@ -678,11 +681,32 @@ impl Material {
         (access, assignment)
     }
 
-    pub(crate) fn address_test_evidence(&self, message: &[u8]) -> (NetworkRootPin, VerifiedNetworkContext, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
-        let (ed, pq) = self.keys.sign_domain(boreas_pki::v4_address_directory::DOMAIN, message);
-        (self.keys.pin(), self.policy, ed, pq,
-            self.core_operational_ed.private_key_to_der().expect("Core Ed private DER"),
-            self.core_operational_pq.private_key_to_der().expect("Core PQ private DER"))
+    pub(crate) fn address_test_evidence(
+        &self,
+        message: &[u8],
+    ) -> (
+        NetworkRootPin,
+        VerifiedNetworkContext,
+        Vec<u8>,
+        Vec<u8>,
+        Vec<u8>,
+        Vec<u8>,
+    ) {
+        let (ed, pq) = self
+            .keys
+            .sign_domain(boreas_pki::v4_address_directory::DOMAIN, message);
+        (
+            self.keys.pin(),
+            self.policy,
+            ed,
+            pq,
+            self.core_operational_ed
+                .private_key_to_der()
+                .expect("Core Ed private DER"),
+            self.core_operational_pq
+                .private_key_to_der()
+                .expect("Core PQ private DER"),
+        )
     }
 
     pub(crate) fn verified_core_operational(&self) -> VerifiedCoreOperational {
@@ -1229,18 +1253,15 @@ impl MixedMaterial {
             expires: WINDOW_END_US,
         };
         let raw = statement.encode_tbs().expect("Core hop TBS");
-        let (ed_sig, pq_sig) = self
-            .base
-            .keys
-            .sign_domain(CORE_SIGNING_DOMAIN, &raw);
+        let (ed_sig, pq_sig) = self.base.keys.sign_domain(CORE_SIGNING_DOMAIN, &raw);
         CoreHopEvidence::new(&raw, &ed_sig, &pq_sig).expect("Core hop evidence")
     }
 
     /// Edge-built acceptor for the local Core (CoreID 4), upgraded in place
     /// into the shared entrance that also admits the provisioned Core peer.
     fn mixed_acceptor(&self) -> NamedCoreAcceptor {
-        let expected_peer = ExpectedCoreHop::new(PEER_CORE_ID, PEER_CORE_GENERATION)
-            .expect("expected peer Core");
+        let expected_peer =
+            ExpectedCoreHop::new(PEER_CORE_ID, PEER_CORE_GENERATION).expect("expected peer Core");
         self.base
             .core_acceptor()
             .with_core_peers(
@@ -1287,10 +1308,8 @@ fn mixed_entrance_admits_core_and_edge_peers_over_the_wss_upgrade() {
     // Core peer over WSS: verified by the Core branch, no Edge proof, and
     // the local Core evidence is still verified on this connection.
     let (client_result, server_result) = wss_pair(&m.core_peer_client(), &acceptor);
-    let client_inner =
-        client_result.expect("Core peer must accept the local Core over WSS");
-    let server_inner =
-        server_result.expect("shared entrance must accept the Core peer over WSS");
+    let client_inner = client_result.expect("Core peer must accept the local Core over WSS");
+    let server_inner = server_result.expect("shared entrance must accept the Core peer over WSS");
     assert_eq!(
         client_inner.local_role(),
         NodeRole::Core,
@@ -1355,10 +1374,7 @@ fn mixed_entrance_admits_core_and_edge_peers_over_the_wss_upgrade() {
         "the Edge branch selected this peer"
     );
     assert_eq!(server_inner.peer().node_id(), EDGE_DEVICE_ID);
-    assert_eq!(
-        server_inner.peer().identity_generation(),
-        EDGE_GENERATION
-    );
+    assert_eq!(server_inner.peer().identity_generation(), EDGE_GENERATION);
     assert!(
         server_inner.verified_edge_hop().is_some(),
         "the Edge peer must carry the Edge proof"
@@ -1391,10 +1407,7 @@ fn mixed_entrance_refuses_a_core_candidate_signed_in_the_edge_domain() {
         expires: WINDOW_END_US,
     };
     let raw = statement.encode_tbs().expect("Core hop TBS");
-    let (ed_sig, pq_sig) = m
-        .base
-        .keys
-        .sign_domain(EDGE_SIGNING_DOMAIN, &raw);
+    let (ed_sig, pq_sig) = m.base.keys.sign_domain(EDGE_SIGNING_DOMAIN, &raw);
     let wrong_domain =
         CoreHopEvidence::new(&raw, &ed_sig, &pq_sig).expect("bounded Core-shaped evidence");
     let acceptor = m

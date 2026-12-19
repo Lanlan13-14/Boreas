@@ -385,8 +385,11 @@ fn operational_ed25519_private_is_redacted_after_private() {
         "private = \"node-private-canary\"\noperational-ed25519-private = \"op-private-canary\"",
     );
     let document = redacted_toml(&parse(&core_source));
-    assert!(document
-        .contains("[node]\nrole = \"core\"\nprivate = \"\"\noperational-ed25519-private = \"\"\n"));
+    assert!(
+        document.contains(
+            "[node]\nrole = \"core\"\nprivate = \"\"\noperational-ed25519-private = \"\"\n"
+        )
+    );
     assert!(!document.contains("op-private-canary"));
 }
 
@@ -644,6 +647,8 @@ fn control_source(manifest: &str, reverse: bool) -> String {
         format!("manifest-ed25519 = \"{manifest}\""),
         "manifest-mldsa65 = \"mldsa-canary\"".to_string(),
         "grants = [\n  { grant = \"grant-canary\", ed25519 = \"ed-canary\", mldsa65 = \"pq-canary\" },\n  { grant = \"grant-two-canary\", ed25519 = \"ed-two-canary\", mldsa65 = \"pq-two-canary\" },\n]".to_string(),
+        "revokers = [\n  { revocation-grant = \"revocation-grant-canary\", ed25519 = \"revocation-ed-canary\", mldsa65 = \"revocation-pq-canary\" },\n  { revocation-grant = \"revocation-grant-two-canary\", ed25519 = \"revocation-ed-two-canary\", mldsa65 = \"revocation-pq-two-canary\" },\n]".to_string(),
+        "key-bindings = [\n  { binding = \"binding-canary\", ed25519 = \"binding-ed-canary\", mldsa65 = \"binding-pq-canary\", ed25519-spki = \"binding-spki-canary\", mldsa65-spki = \"binding-pq-spki-canary\" },\n  { binding = \"binding-two-canary\", ed25519 = \"binding-ed-two-canary\", mldsa65 = \"binding-pq-two-canary\", ed25519-spki = \"binding-spki-two-canary\", mldsa65-spki = \"binding-pq-spki-two-canary\" },\n]".to_string(),
         "status = { snapshot = \"status-canary\", ed25519 = \"status-ed-canary\", mldsa65 = \"status-pq-canary\" }".to_string(),
         "peer-hops = [\n  { statement = \"hop-one-canary\", ed25519 = \"hop-ed-one-canary\", mldsa65 = \"hop-pq-one-canary\" },\n  { statement = \"hop-two-canary\", ed25519 = \"hop-ed-two-canary\", mldsa65 = \"hop-pq-two-canary\" },\n]".to_string(),
         "peers = [{ identity = \"peer-canary\", endpoints = \"endpoints-canary\" }, { identity = \"peer-two-canary\", endpoints = \"endpoints-two-canary\" }]".to_string(),
@@ -765,6 +770,22 @@ fn control_canaries_never_appear_in_redacted_output() {
         "grant-two-canary",
         "ed-two-canary",
         "pq-two-canary",
+        "revocation-grant-canary",
+        "revocation-ed-canary",
+        "revocation-pq-canary",
+        "revocation-grant-two-canary",
+        "revocation-ed-two-canary",
+        "revocation-pq-two-canary",
+        "binding-canary",
+        "binding-ed-canary",
+        "binding-pq-canary",
+        "binding-spki-canary",
+        "binding-pq-spki-canary",
+        "binding-two-canary",
+        "binding-ed-two-canary",
+        "binding-pq-two-canary",
+        "binding-spki-two-canary",
+        "binding-pq-spki-two-canary",
         "status-canary",
         "status-ed-canary",
         "status-pq-canary",
@@ -844,6 +865,11 @@ fn control_digest_and_redaction_cover_nested_tables_and_arrays_of_tables() {
     let section_count = canonical.matches("\n[core.control]\n").count();
     assert_eq!(section_count, 1);
     assert_eq!(canonical.matches("[[core.control.grants]]").count(), 2);
+    assert_eq!(canonical.matches("[[core.control.revokers]]").count(), 2);
+    assert_eq!(
+        canonical.matches("[[core.control.key-bindings]]").count(),
+        2
+    );
     assert!(canonical.contains("[core.control.status]\n"));
     assert!(canonical.contains("[core.control.fence]\n"));
     let document = redacted_toml(&left);
@@ -853,6 +879,9 @@ fn control_digest_and_redaction_cover_nested_tables_and_arrays_of_tables() {
         "grant-canary",
         "ed-canary",
         "pq-canary",
+        "revocation-grant-canary",
+        "binding-canary",
+        "binding-spki-canary",
         "status-canary",
         "peer-canary",
         "digest-canary",

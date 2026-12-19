@@ -26,19 +26,33 @@ use crate::v4_inner_named::real_tls_tests as real_tls;
 
 use super::*;
 
-fn core_guard(exchange: &VerifiedHelloExchange, initial: &VerifiedInitialAccess,
-              core: &VerifiedCoreOperational, now_us: u64, now: MonoTime) -> AdmissionGuard {
-    let end = initial.expires().min(exchange.policy().validity().1).min(exchange.anchor_validity().1)
+fn core_guard(
+    exchange: &VerifiedHelloExchange,
+    initial: &VerifiedInitialAccess,
+    core: &VerifiedCoreOperational,
+    now_us: u64,
+    now: MonoTime,
+) -> AdmissionGuard {
+    let end = initial
+        .expires()
+        .min(exchange.policy().validity().1)
+        .min(exchange.anchor_validity().1)
         .min(exchange.verified_edge_hop().unwrap().validity().1)
-        .min(core.authorization_validity().1).min(core.hop_validity().1);
+        .min(core.authorization_validity().1)
+        .min(core.hop_validity().1);
     let deadline = mono_deadline(now, now_us, end).unwrap();
-    AdmissionGuard::new(VerifiedChannel::from_verified_access(
-        Class::Device { node_id: NonZeroU16::new(initial.device_id()).unwrap(),
-            generation: NonZeroU64::new(initial.identity_generation()).unwrap() },
-        AuthEpoch::from_raw(initial.auth_epoch()).unwrap(),
-        CapabilitySet::from_bits(u32::from(initial.capabilities().bits())).unwrap(),
-        deadline,
-    ).unwrap())
+    AdmissionGuard::new(
+        VerifiedChannel::from_verified_access(
+            Class::Device {
+                node_id: NonZeroU16::new(initial.device_id()).unwrap(),
+                generation: NonZeroU64::new(initial.identity_generation()).unwrap(),
+            },
+            AuthEpoch::from_raw(initial.auth_epoch()).unwrap(),
+            CapabilitySet::from_bits(u32::from(initial.capabilities().bits())).unwrap(),
+            deadline,
+        )
+        .unwrap(),
+    )
 }
 
 fn request() -> AttachRequest {
@@ -63,12 +77,30 @@ fn dummy_response() -> AttachResponse {
 fn negotiated_frame_sizes_must_fit_both_attach_directions() {
     let response = u32::try_from(ATTACH_RESPONSE_LEN).unwrap();
     let request = u32::try_from(ATTACH_REQUEST_LEN).unwrap();
-    assert_eq!(validate_attach_frame_sizes(response, request, response, request), Ok(()));
-    assert_eq!(validate_attach_frame_sizes(response - 1, request, response, request), Err(AttachError::FrameLimit));
-    assert_eq!(validate_attach_frame_sizes(response, request - 1, response, request), Err(AttachError::FrameLimit));
-    assert_eq!(validate_attach_frame_sizes(response, request, response - 1, request), Err(AttachError::FrameLimit));
-    assert_eq!(validate_attach_frame_sizes(response, request, response, request - 1), Err(AttachError::FrameLimit));
-    assert_eq!(validate_attach_frame_sizes(4096, 4096, 4096, 4096), Err(AttachError::FrameLimit));
+    assert_eq!(
+        validate_attach_frame_sizes(response, request, response, request),
+        Ok(())
+    );
+    assert_eq!(
+        validate_attach_frame_sizes(response - 1, request, response, request),
+        Err(AttachError::FrameLimit)
+    );
+    assert_eq!(
+        validate_attach_frame_sizes(response, request - 1, response, request),
+        Err(AttachError::FrameLimit)
+    );
+    assert_eq!(
+        validate_attach_frame_sizes(response, request, response - 1, request),
+        Err(AttachError::FrameLimit)
+    );
+    assert_eq!(
+        validate_attach_frame_sizes(response, request, response, request - 1),
+        Err(AttachError::FrameLimit)
+    );
+    assert_eq!(
+        validate_attach_frame_sizes(4096, 4096, 4096, 4096),
+        Err(AttachError::FrameLimit)
+    );
 }
 
 #[test]
@@ -483,38 +515,93 @@ fn attach_authority_is_bound_to_the_verified_exchange_and_guard() {
     let (edge, core) = hello_pair(edge.unwrap(), core.unwrap());
     let initial = material.verified_initial_access();
     let edge_hop = core.verified_edge_hop().unwrap();
-    assert_eq!((edge_hop.device_id(), edge_hop.identity_generation()), (initial.device_id(), initial.identity_generation()));
+    assert_eq!(
+        (edge_hop.device_id(), edge_hop.identity_generation()),
+        (initial.device_id(), initial.identity_generation())
+    );
     assert!(edge_hop.validity().0 <= real_tls::NOW_US && real_tls::NOW_US < edge_hop.validity().1);
     assert!(edge.verified_edge_hop().is_none());
     let operational = material.verified_core_operational();
     let target = LocalCoreTarget::from_verified(LOCAL_TARGET).unwrap();
-    assert_eq!(validate_exchange_authority(&edge, EndpointRole::Edge, &initial, &operational,
-        target, real_tls::NOW_US), Ok(()));
-    assert_eq!(validate_exchange_authority(&core, EndpointRole::Core, &initial, &operational,
-        target, real_tls::NOW_US), Ok(()));
-    assert_eq!(validate_exchange_authority(&edge, EndpointRole::Core, &initial, &operational,
-        target, real_tls::NOW_US), Err(AttachError::PeerMismatch));
+    assert_eq!(
+        validate_exchange_authority(
+            &edge,
+            EndpointRole::Edge,
+            &initial,
+            &operational,
+            target,
+            real_tls::NOW_US
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        validate_exchange_authority(
+            &core,
+            EndpointRole::Core,
+            &initial,
+            &operational,
+            target,
+            real_tls::NOW_US
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        validate_exchange_authority(
+            &edge,
+            EndpointRole::Core,
+            &initial,
+            &operational,
+            target,
+            real_tls::NOW_US
+        ),
+        Err(AttachError::PeerMismatch)
+    );
     let foreign_initial = foreign_material.verified_initial_access();
     let foreign_core = foreign_material.verified_core_operational();
-    assert_eq!(validate_exchange_authority(&edge, EndpointRole::Edge, &foreign_initial,
-        &foreign_core, target, real_tls::NOW_US), Err(AttachError::TargetMismatch));
+    assert_eq!(
+        validate_exchange_authority(
+            &edge,
+            EndpointRole::Edge,
+            &foreign_initial,
+            &foreign_core,
+            target,
+            real_tls::NOW_US
+        ),
+        Err(AttachError::TargetMismatch)
+    );
     let class = Class::Device {
         node_id: NonZeroU16::new(initial.device_id()).unwrap(),
         generation: NonZeroU64::new(initial.identity_generation()).unwrap(),
     };
     let epoch = AuthEpoch::from_raw(initial.auth_epoch()).unwrap();
     let caps = CapabilitySet::from_bits(u32::from(initial.capabilities().bits())).unwrap();
-    let guard = |class, epoch, caps| AdmissionGuard::new(
-        VerifiedChannel::from_verified_access(class, epoch, caps, MonoTime::from_millis(10)).unwrap());
-    assert_eq!(validate_edge_guard(&initial, &guard(class, epoch, caps)), Ok(()));
+    let guard = |class, epoch, caps| {
+        AdmissionGuard::new(
+            VerifiedChannel::from_verified_access(class, epoch, caps, MonoTime::from_millis(10))
+                .unwrap(),
+        )
+    };
+    assert_eq!(
+        validate_edge_guard(&initial, &guard(class, epoch, caps)),
+        Ok(())
+    );
     let wrong_class = Class::Device {
         node_id: NonZeroU16::new(initial.device_id()).unwrap(),
         generation: NonZeroU64::new(initial.identity_generation() + 1).unwrap(),
     };
-    assert_eq!(validate_edge_guard(&initial, &guard(wrong_class, epoch, caps)), Err(AttachError::PeerMismatch));
+    assert_eq!(
+        validate_edge_guard(&initial, &guard(wrong_class, epoch, caps)),
+        Err(AttachError::PeerMismatch)
+    );
     let wrong_epoch = AuthEpoch::from_raw(initial.auth_epoch() + 1).unwrap();
-    assert_eq!(validate_edge_guard(&initial, &guard(class, wrong_epoch, caps)), Err(AttachError::AccessMismatch));
-    assert_eq!(validate_edge_guard(&initial, &guard(class, epoch, CapabilitySet::NONE)), Err(AttachError::AccessMismatch));
+    assert_eq!(
+        validate_edge_guard(&initial, &guard(class, wrong_epoch, caps)),
+        Err(AttachError::AccessMismatch)
+    );
+    assert_eq!(
+        validate_edge_guard(&initial, &guard(class, epoch, CapabilitySet::NONE)),
+        Err(AttachError::AccessMismatch)
+    );
 }
 
 #[test]
@@ -522,8 +609,14 @@ fn authenticated_public_only_hello_never_enables_attach() {
     let material = real_tls::material();
     let (edge, core) = real_tls::pair(&material.edge_client(), &material.core_acceptor());
     let (edge, core) = hello_pair_for_class(edge.unwrap(), core.unwrap(), Lane::Public);
-    assert_eq!(validate_attach_frame_limits(&edge), Err(AttachError::FrameLimit));
-    assert_eq!(validate_attach_frame_limits(&core), Err(AttachError::FrameLimit));
+    assert_eq!(
+        validate_attach_frame_limits(&edge),
+        Err(AttachError::FrameLimit)
+    );
+    assert_eq!(
+        validate_attach_frame_limits(&core),
+        Err(AttachError::FrameLimit)
+    );
 }
 
 fn drive_attach(use_wss: bool, rollback: bool) {
@@ -594,7 +687,13 @@ fn drive_attach(use_wss: bool, rollback: bool) {
         Box::new(EdgeRecorder(edge_record.clone())),
     )
     .expect("Edge attach session");
-    let core_admission = core_guard(&core_exchange, &initial, &core_operational, real_tls::NOW_US, now);
+    let core_admission = core_guard(
+        &core_exchange,
+        &initial,
+        &core_operational,
+        real_tls::NOW_US,
+        now,
+    );
     let mut core_session = attach_core(
         core_exchange,
         keepalive,
@@ -625,7 +724,10 @@ fn drive_attach(use_wss: bool, rollback: bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while edge_attached.is_none() || core_attached.is_none() {
         if core_attached.is_none() {
-            match core_session.poll(real_tls::NOW_US, now).expect("Core attach") {
+            match core_session
+                .poll(real_tls::NOW_US, now)
+                .expect("Core attach")
+            {
                 CoreAttachEvent::Idle
                 | CoreAttachEvent::OpenAccepted { .. }
                 | CoreAttachEvent::Frame(_) => {}
@@ -656,10 +758,22 @@ fn drive_attach(use_wss: bool, rollback: bool) {
     let edge_attached = edge_attached.expect("Edge attached");
     let core_attached = core_attached.expect("Core committed");
     assert_eq!(edge_attached.stream, core_attached.stream);
-    assert_eq!(edge_session.credit.ledger.outbound_sent(Lane::Attach), ATTACH_REQUEST_LEN as u64);
-    assert_eq!(core_session.credit.ledger.outbound_sent(Lane::Attach), ATTACH_RESPONSE_LEN as u64);
-    assert_eq!(core_session.credit.ledger.inbound_released(Lane::Attach), ATTACH_REQUEST_LEN as u64);
-    assert_eq!(edge_session.credit.ledger.inbound_released(Lane::Attach), ATTACH_RESPONSE_LEN as u64);
+    assert_eq!(
+        edge_session.credit.ledger.outbound_sent(Lane::Attach),
+        ATTACH_REQUEST_LEN as u64
+    );
+    assert_eq!(
+        core_session.credit.ledger.outbound_sent(Lane::Attach),
+        ATTACH_RESPONSE_LEN as u64
+    );
+    assert_eq!(
+        core_session.credit.ledger.inbound_released(Lane::Attach),
+        ATTACH_REQUEST_LEN as u64
+    );
+    assert_eq!(
+        edge_session.credit.ledger.inbound_released(Lane::Attach),
+        ATTACH_RESPONSE_LEN as u64
+    );
     assert!(!core_session.credit.ledger.has_outstanding_inbound());
     assert!(!edge_session.credit.ledger.has_outstanding_inbound());
     // Request Edge first, while its response-release credit is still pending.
@@ -671,7 +785,10 @@ fn drive_attach(use_wss: bool, rollback: bool) {
     let credit_deadline = Instant::now() + Duration::from_secs(10);
     let mut core_saw_fin = false;
     loop {
-        match core_session.poll(real_tls::NOW_US, now).expect("Core credit and Edge FIN") {
+        match core_session
+            .poll(real_tls::NOW_US, now)
+            .expect("Core credit and Edge FIN")
+        {
             CoreAttachEvent::Fin { id, outcome } => {
                 assert_eq!(id, core_attached.stream);
                 assert_eq!(outcome, FinOutcome::HalfClosedRemote);
@@ -681,23 +798,52 @@ fn drive_attach(use_wss: bool, rollback: bool) {
             CoreAttachEvent::Idle => {}
             other => panic!("unexpected Core event: {other:?}"),
         }
-        match edge_session.poll(real_tls::NOW_US, now).expect("Edge credit and FIN") {
+        match edge_session
+            .poll(real_tls::NOW_US, now)
+            .expect("Edge credit and FIN")
+        {
             EdgeAttachEvent::Idle => {}
             other => panic!("unexpected Edge event: {other:?}"),
         }
-        if core_saw_fin && edge_session.fin_status() == AttachFinStatus::Sent
-            && edge_session.credit.ledger.outbound_available(Lane::Attach).unwrap()
-                == edge_session.io.outbound_limits().lanes().ceiling(Lane::Attach.code()).unwrap()
-            && core_session.credit.ledger.outbound_available(Lane::Attach).unwrap()
-                == core_session.io.outbound_limits().lanes().ceiling(Lane::Attach.code()).unwrap() {
+        if core_saw_fin
+            && edge_session.fin_status() == AttachFinStatus::Sent
+            && edge_session
+                .credit
+                .ledger
+                .outbound_available(Lane::Attach)
+                .unwrap()
+                == edge_session
+                    .io
+                    .outbound_limits()
+                    .lanes()
+                    .ceiling(Lane::Attach.code())
+                    .unwrap()
+            && core_session
+                .credit
+                .ledger
+                .outbound_available(Lane::Attach)
+                .unwrap()
+                == core_session
+                    .io
+                    .outbound_limits()
+                    .lanes()
+                    .ceiling(Lane::Attach.code())
+                    .unwrap()
+        {
             break;
         }
-        assert!(Instant::now() < credit_deadline, "ATTACH credit/Edge FIN did not settle");
+        assert!(
+            Instant::now() < credit_deadline,
+            "ATTACH credit/Edge FIN did not settle"
+        );
         std::thread::sleep(Duration::from_millis(1));
     }
     assert!(!edge_session.attach_stream_closed());
     assert!(!core_session.attach_stream_closed());
-    assert_eq!(core_session.server.streams.state(core_attached.stream), Some(crate::v4_stream::StreamState::HalfClosedRemote));
+    assert_eq!(
+        core_session.server.streams.state(core_attached.stream),
+        Some(crate::v4_stream::StreamState::HalfClosedRemote)
+    );
     assert_eq!(core_session.fin_status(), AttachFinStatus::NotRequested);
     core_session.finish_attach().unwrap();
     core_session.finish_attach().unwrap();
@@ -708,7 +854,10 @@ fn drive_attach(use_wss: bool, rollback: bool) {
             CoreAttachEvent::Idle => {}
             other => panic!("unexpected Core event: {other:?}"),
         }
-        match edge_session.poll(real_tls::NOW_US, now).expect("Edge receives FIN") {
+        match edge_session
+            .poll(real_tls::NOW_US, now)
+            .expect("Edge receives FIN")
+        {
             EdgeAttachEvent::Frame(frame) if frame.header().kind() == FrameKind::StreamFin => {
                 assert_eq!(frame.header().stream_id(), edge_attached.stream.raw());
                 assert!(!edge_saw_fin, "duplicate Core FIN");
@@ -717,20 +866,49 @@ fn drive_attach(use_wss: bool, rollback: bool) {
             EdgeAttachEvent::Idle => {}
             other => panic!("unexpected Edge event: {other:?}"),
         }
-        if edge_saw_fin && edge_session.attach_stream_closed() && core_session.attach_stream_closed() { break; }
-        assert!(Instant::now() < deadline, "ATTACH FIN exchange did not settle");
+        if edge_saw_fin
+            && edge_session.attach_stream_closed()
+            && core_session.attach_stream_closed()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "ATTACH FIN exchange did not settle"
+        );
         std::thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(edge_session.fin_status(), AttachFinStatus::Sent);
     assert_eq!(core_session.fin_status(), AttachFinStatus::Sent);
-    assert_eq!(edge_session.credit.mux.stream_state(edge_attached.stream), None);
-    assert_eq!(core_session.credit.mux.stream_state(core_attached.stream), None);
-    assert_eq!(core_session.server.streams.state(core_attached.stream), None);
+    assert_eq!(
+        edge_session.credit.mux.stream_state(edge_attached.stream),
+        None
+    );
+    assert_eq!(
+        core_session.credit.mux.stream_state(core_attached.stream),
+        None
+    );
+    assert_eq!(
+        core_session.server.streams.state(core_attached.stream),
+        None
+    );
     assert_eq!(core_session.server.state, ServerState::Closed);
-    assert_eq!(edge_session.credit.ledger.outbound_sent(Lane::Attach), ATTACH_REQUEST_LEN as u64);
-    assert_eq!(core_session.credit.ledger.outbound_sent(Lane::Attach), ATTACH_RESPONSE_LEN as u64);
-    assert_eq!(core_session.credit.ledger.inbound_released(Lane::Attach), ATTACH_REQUEST_LEN as u64);
-    assert_eq!(edge_session.credit.ledger.inbound_released(Lane::Attach), ATTACH_RESPONSE_LEN as u64);
+    assert_eq!(
+        edge_session.credit.ledger.outbound_sent(Lane::Attach),
+        ATTACH_REQUEST_LEN as u64
+    );
+    assert_eq!(
+        core_session.credit.ledger.outbound_sent(Lane::Attach),
+        ATTACH_RESPONSE_LEN as u64
+    );
+    assert_eq!(
+        core_session.credit.ledger.inbound_released(Lane::Attach),
+        ATTACH_REQUEST_LEN as u64
+    );
+    assert_eq!(
+        edge_session.credit.ledger.inbound_released(Lane::Attach),
+        ATTACH_RESPONSE_LEN as u64
+    );
     edge_session.finish_attach().unwrap();
     core_session.finish_attach().unwrap();
     assert_eq!(edge_attached.grant, core_attached.grant);
@@ -763,48 +941,93 @@ fn drive_attach(use_wss: bool, rollback: bool) {
     };
     let mut stale = clearance;
     stale.ended_permit_seq = Some(old.permit_seq() + 1);
-    assert!(crate::v4_static_recovery::restore_reusable_static_ledger(
-        &assignment, &core_attached.grant, old, [0x71; 32], &stale,
-    ).is_err());
-    assert!(crate::v4_static_recovery::restore_reusable_static_ledger(
-        &assignment, &core_attached.grant, old, [0; 32], &clearance,
-    ).is_err());
+    assert!(
+        crate::v4_static_recovery::restore_reusable_static_ledger(
+            &assignment,
+            &core_attached.grant,
+            old,
+            [0x71; 32],
+            &stale,
+        )
+        .is_err()
+    );
+    assert!(
+        crate::v4_static_recovery::restore_reusable_static_ledger(
+            &assignment,
+            &core_attached.grant,
+            old,
+            [0; 32],
+            &clearance,
+        )
+        .is_err()
+    );
     let mut ledger = crate::v4_static_recovery::restore_reusable_static_ledger(
-        &assignment, &core_attached.grant, old, [0x71; 32], &clearance,
-    ).expect("verified old holder can be restored and cleared with authority evidence");
+        &assignment,
+        &core_attached.grant,
+        old,
+        [0x71; 32],
+        &clearance,
+    )
+    .expect("verified old holder can be restored and cleared with authority evidence");
     let mut request = old.to_ledger_request(None);
     let mut facts = boreas_pki::v4_static::AttachmentFacts {
-        net_id: old.net_id(), session_id: old.session_id(), subject: old.subject_hash(),
-        identity_generation: old.identity_generation(), access_epoch: old.access_epoch(),
-        attach_epoch: old.attach_epoch(), target_core_id: old.anchor_core(),
-        target_core_generation: old.anchor_generation(), instance_id: None,
+        net_id: old.net_id(),
+        session_id: old.session_id(),
+        subject: old.subject_hash(),
+        identity_generation: old.identity_generation(),
+        access_epoch: old.access_epoch(),
+        attach_epoch: old.attach_epoch(),
+        target_core_id: old.anchor_core(),
+        target_core_generation: old.anchor_generation(),
+        instance_id: None,
     };
-    assert!(ledger.acquire(&facts, &request).is_err(), "old permit must not replay");
+    assert!(
+        ledger.acquire(&facts, &request).is_err(),
+        "old permit must not replay"
+    );
     request.permit_seq += 1;
     request.permit_id = [0xa4; 16];
     request.session_id = [0xa5; 16];
     request.attach_epoch += 1;
     facts.session_id = request.session_id;
     facts.attach_epoch = request.attach_epoch;
-    ledger.acquire(&facts, &request).expect("new session after exact clearance");
-    assert!(ledger.clear_for_reuse(&clearance).is_err(), "old clearance cannot clear new holder");
+    ledger
+        .acquire(&facts, &request)
+        .expect("new session after exact clearance");
+    assert!(
+        ledger.clear_for_reuse(&clearance).is_err(),
+        "old clearance cannot clear new holder"
+    );
 
     // A real attached session must continue pumping its negotiated keepalive;
     // successful ATTACH alone does not prove either Ping or Pong was flushed.
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        assert!(matches!(edge_session.poll(real_tls::NOW_US, now).unwrap(), EdgeAttachEvent::Idle));
-        assert!(matches!(core_session.poll(real_tls::NOW_US, now).unwrap(), CoreAttachEvent::Idle));
+        assert!(matches!(
+            edge_session.poll(real_tls::NOW_US, now).unwrap(),
+            EdgeAttachEvent::Idle
+        ));
+        assert!(matches!(
+            core_session.poll(real_tls::NOW_US, now).unwrap(),
+            CoreAttachEvent::Idle
+        ));
         let matched = if use_wss {
             edge_session.io.wss_matched_pongs().unwrap_or(0) > 0
         } else {
             let edge_stats = edge_session.io.direct_control_stats();
             let core_stats = core_session.io.direct_control_stats();
-            edge_stats.probes_sent > 0 && edge_stats.echoes_matched > 0
-                && core_stats.echoes_sent > 0 && core_stats.probes_sent == 0
+            edge_stats.probes_sent > 0
+                && edge_stats.echoes_matched > 0
+                && core_stats.echoes_sent > 0
+                && core_stats.probes_sent == 0
         };
-        if matched { break; }
-        assert!(Instant::now() < deadline, "attached session did not match heartbeat echo");
+        if matched {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "attached session did not match heartbeat echo"
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
 
@@ -813,12 +1036,28 @@ fn drive_attach(use_wss: bool, rollback: bool) {
     let invalid_time = if rollback {
         real_tls::NOW_US - 1
     } else {
-        edge_attached.grant.validity().1.min(edge_attached.permit.validity().1)
+        edge_attached
+            .grant
+            .validity()
+            .1
+            .min(edge_attached.permit.validity().1)
     };
-    assert!(matches!(edge_session.poll(invalid_time, now), Err(AttachError::Expired)));
-    assert!(matches!(core_session.poll(invalid_time, now), Err(AttachError::Expired)));
-    assert!(matches!(edge_session.poll(real_tls::NOW_US, now), Err(AttachError::Expired)));
-    assert!(matches!(core_session.poll(real_tls::NOW_US, now), Err(AttachError::Expired)));
+    assert!(matches!(
+        edge_session.poll(invalid_time, now),
+        Err(AttachError::Expired)
+    ));
+    assert!(matches!(
+        core_session.poll(invalid_time, now),
+        Err(AttachError::Expired)
+    ));
+    assert!(matches!(
+        edge_session.poll(real_tls::NOW_US, now),
+        Err(AttachError::Expired)
+    ));
+    assert!(matches!(
+        core_session.poll(real_tls::NOW_US, now),
+        Err(AttachError::Expired)
+    ));
     assert!(edge_session.attached().is_none());
     assert!(core_session.committed().is_none());
 
@@ -900,8 +1139,14 @@ fn drive_attach(use_wss: bool, rollback: bool) {
     core_session.terminate_authorization(now);
     assert!(edge_session.attached().is_none());
     assert!(core_session.committed().is_none());
-    assert!(matches!(edge_session.poll(real_tls::NOW_US, now), Err(AttachError::Expired)));
-    assert!(matches!(core_session.poll(real_tls::NOW_US, now), Err(AttachError::Expired)));
+    assert!(matches!(
+        edge_session.poll(real_tls::NOW_US, now),
+        Err(AttachError::Expired)
+    ));
+    assert!(matches!(
+        core_session.poll(real_tls::NOW_US, now),
+        Err(AttachError::Expired)
+    ));
 
     // Tear down the old transport and create a genuinely new TLS/HELLO/ATTACH
     // generation. The clearance fixture is *not* production proof of isolation.
@@ -915,47 +1160,93 @@ fn drive_attach(use_wss: bool, rollback: bool) {
     let (edge_exchange, core_exchange) = hello_pair(edge.unwrap(), core.unwrap());
     let new_binding = ChannelBinding::from_exporter(edge_exchange.channel_binding());
     let ledger = crate::v4_static_recovery::restore_reusable_static_ledger(
-        &assignment, &core_attached.grant, old, [0x71; 32], &clearance,
-    ).unwrap();
-    let guard = AdmissionGuard::new(VerifiedChannel::from_verified_access(
-        class, auth, granted, MonoTime::from_millis(expires_ms),
-    ).unwrap());
+        &assignment,
+        &core_attached.grant,
+        old,
+        [0x71; 32],
+        &clearance,
+    )
+    .unwrap();
+    let guard = AdmissionGuard::new(
+        VerifiedChannel::from_verified_access(
+            class,
+            auth,
+            granted,
+            MonoTime::from_millis(expires_ms),
+        )
+        .unwrap(),
+    );
     let previous = Some(old.position());
     let previous_epoch = Some(core_attached.grant.attach_epoch());
     let request = AttachRequest::from_initial_access(
-        &initial, LOCAL_TARGET, core_attached.grant.attach_epoch() + 1, [0x92; 32],
+        &initial,
+        LOCAL_TARGET,
+        core_attached.grant.attach_epoch() + 1,
+        [0x92; 32],
         real_tls::NOW_US + 40_000,
-    ).unwrap();
+    )
+    .unwrap();
     let mut edge_session = attach_edge(
-        edge_exchange, keepalive,
-        EdgeAttachInput { initial_access: initial.clone(), core: material.verified_core_operational(),
-            assignment: assignment.clone(), admission: guard, local_target,
-            previous_attach_epoch: previous_epoch, previous_permit: previous },
-        request, REQUEST_ID + 1, [0x67; 16], real_tls::NOW_US, now,
+        edge_exchange,
+        keepalive,
+        EdgeAttachInput {
+            initial_access: initial.clone(),
+            core: material.verified_core_operational(),
+            assignment: assignment.clone(),
+            admission: guard,
+            local_target,
+            previous_attach_epoch: previous_epoch,
+            previous_permit: previous,
+        },
+        request,
+        REQUEST_ID + 1,
+        [0x67; 16],
+        real_tls::NOW_US,
+        now,
         Box::new(EdgeRecorder(Arc::new(Mutex::new(EdgeRecord::default())))),
-    ).unwrap();
+    )
+    .unwrap();
     let core_operational = material.verified_core_operational();
-    let core_admission = core_guard(&core_exchange, &initial, &core_operational, real_tls::NOW_US, now);
+    let core_admission = core_guard(
+        &core_exchange,
+        &initial,
+        &core_operational,
+        real_tls::NOW_US,
+        now,
+    );
     let mut core_session = attach_core(
-        core_exchange, keepalive,
-        CoreAttachInput { admission: core_admission, initial_access: initial.clone(), assignment: assignment.clone(),
+        core_exchange,
+        keepalive,
+        CoreAttachInput {
+            admission: core_admission,
+            initial_access: initial.clone(),
+            assignment: assignment.clone(),
             core: material.verified_core_operational(),
             attachment_signer: material.attachment_signer(new_binding),
-            permit_signer: material.static_permit_signer(), ledger, local_target,
-            previous_attach_epoch: previous_epoch, previous_permit: previous },
-        Box::new(CoreRecorder(Arc::new(Mutex::new(CoreRecord::default())))), real_tls::NOW_US, now,
-    ).unwrap();
+            permit_signer: material.static_permit_signer(),
+            ledger,
+            local_target,
+            previous_attach_epoch: previous_epoch,
+            previous_permit: previous,
+        },
+        Box::new(CoreRecorder(Arc::new(Mutex::new(CoreRecord::default())))),
+        real_tls::NOW_US,
+        now,
+    )
+    .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut new_edge = None;
     let mut new_core = None;
     while new_edge.is_none() || new_core.is_none() {
         if new_edge.is_none()
-            && let EdgeAttachEvent::Attached(value) = edge_session.poll(real_tls::NOW_US, now).unwrap()
+            && let EdgeAttachEvent::Attached(value) =
+                edge_session.poll(real_tls::NOW_US, now).unwrap()
         {
             new_edge = Some(value);
         }
         if new_core.is_none()
-            && let CoreAttachEvent::Committed(value) = core_session.poll(real_tls::NOW_US, now).unwrap()
+            && let CoreAttachEvent::Committed(value) =
+                core_session.poll(real_tls::NOW_US, now).unwrap()
         {
             new_core = Some(value);
         }
@@ -967,7 +1258,10 @@ fn drive_attach(use_wss: bool, rollback: bool) {
     assert_eq!(new_edge.permit, new_core.permit);
     assert_ne!(new_edge.permit.session_id(), old.session_id());
     assert_eq!(new_edge.permit.permit_seq(), old.permit_seq() + 1);
-    assert_eq!(new_edge.grant.attach_epoch(), core_attached.grant.attach_epoch() + 1);
+    assert_eq!(
+        new_edge.grant.attach_epoch(),
+        core_attached.grant.attach_epoch() + 1
+    );
 
     // Exercise the reverse close ordering on the second real transport.
     core_session.finish_attach().unwrap();
@@ -987,7 +1281,9 @@ fn drive_attach(use_wss: bool, rollback: bool) {
             CoreAttachEvent::Idle => {}
             other => panic!("unexpected Core event: {other:?}"),
         }
-        if edge_saw_fin && core_session.fin_status() == AttachFinStatus::Sent { break; }
+        if edge_saw_fin && core_session.fin_status() == AttachFinStatus::Sent {
+            break;
+        }
         assert!(Instant::now() < deadline, "Core-first FIN did not arrive");
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -1010,16 +1306,36 @@ fn drive_attach(use_wss: bool, rollback: bool) {
             EdgeAttachEvent::Idle => {}
             other => panic!("unexpected Edge event: {other:?}"),
         }
-        if core_saw_fin && edge_session.attach_stream_closed() && core_session.attach_stream_closed() { break; }
-        assert!(Instant::now() < deadline, "Core-first FIN exchange did not settle");
+        if core_saw_fin
+            && edge_session.attach_stream_closed()
+            && core_session.attach_stream_closed()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Core-first FIN exchange did not settle"
+        );
         std::thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(edge_session.credit.mux.stream_state(new_edge.stream), None);
     assert_eq!(core_session.server.streams.state(new_core.stream), None);
-    assert_eq!(edge_session.credit.ledger.outbound_sent(Lane::Attach), ATTACH_REQUEST_LEN as u64);
-    assert_eq!(core_session.credit.ledger.outbound_sent(Lane::Attach), ATTACH_RESPONSE_LEN as u64);
-    assert_eq!(edge_session.credit.ledger.inbound_released(Lane::Attach), ATTACH_RESPONSE_LEN as u64);
-    assert_eq!(core_session.credit.ledger.inbound_released(Lane::Attach), ATTACH_REQUEST_LEN as u64);
+    assert_eq!(
+        edge_session.credit.ledger.outbound_sent(Lane::Attach),
+        ATTACH_REQUEST_LEN as u64
+    );
+    assert_eq!(
+        core_session.credit.ledger.outbound_sent(Lane::Attach),
+        ATTACH_RESPONSE_LEN as u64
+    );
+    assert_eq!(
+        edge_session.credit.ledger.inbound_released(Lane::Attach),
+        ATTACH_RESPONSE_LEN as u64
+    );
+    assert_eq!(
+        core_session.credit.ledger.inbound_released(Lane::Attach),
+        ATTACH_REQUEST_LEN as u64
+    );
 }
 
 #[test]
@@ -1046,7 +1362,11 @@ fn accounting_test_frame(kind: FrameKind, stream: u32, body: &[u8]) -> Frame {
     let header = FrameHeader::new(kind, stream, body.len() as u32).unwrap();
     let mut bytes = header.encode().to_vec();
     bytes.extend_from_slice(body);
-    boreas_proto::v4::Decoder::new().push(&bytes).unwrap().into_frame().unwrap()
+    boreas_proto::v4::Decoder::new()
+        .push(&bytes)
+        .unwrap()
+        .into_frame()
+        .unwrap()
 }
 
 #[test]
@@ -1060,11 +1380,16 @@ fn attach_credit_applies_cumulative_updates_and_rejects_future_release() {
     let mut state = AttachCredit {
         ledger: IoCredit::new(limits, limits).unwrap(),
         mux: MuxDriver::new(Role::Initiator, 1).unwrap(),
-        queue: MuxQueue::new(QueueConfig::new(budget, Budget::ZERO, lanes, lanes, Budget::ZERO).unwrap()),
+        queue: MuxQueue::new(
+            QueueConfig::new(budget, Budget::ZERO, lanes, lanes, Budget::ZERO).unwrap(),
+        ),
         outbound: None,
         release: None,
     };
-    let reservation = state.ledger.enqueue_data(&mut state.queue, Lane::Attach, 10, ()).unwrap();
+    let reservation = state
+        .ledger
+        .enqueue_data(&mut state.queue, Lane::Attach, 10, ())
+        .unwrap();
     assert_eq!(state.ledger.outbound_sent(Lane::Attach), 0);
     state.ledger.mark_sent(reservation).unwrap();
     let update = |total| {
@@ -1090,18 +1415,35 @@ fn attach_credit_mirror_fin_and_reset_do_not_release_sent_credit() {
     let mut state = AttachCredit {
         ledger: IoCredit::new(limits, limits).unwrap(),
         mux: MuxDriver::new(Role::Initiator, 1).unwrap(),
-        queue: MuxQueue::new(QueueConfig::new(budget, Budget::ZERO, lanes, lanes, Budget::ZERO).unwrap()),
+        queue: MuxQueue::new(
+            QueueConfig::new(budget, Budget::ZERO, lanes, lanes, Budget::ZERO).unwrap(),
+        ),
         outbound: None,
         release: None,
     };
     let id = StreamId::from_wire(1).unwrap();
     state.edge_open(id).unwrap();
-    let reservation = state.ledger.enqueue_data(&mut state.queue, Lane::Attach, 10, ()).unwrap();
+    let reservation = state
+        .ledger
+        .enqueue_data(&mut state.queue, Lane::Attach, 10, ())
+        .unwrap();
     state.ledger.mark_sent(reservation).unwrap();
     let fin = accounting_test_frame(FrameKind::StreamFin, id.raw(), &[]);
-    assert!(matches!(state.classify(&fin).unwrap(), DriverEvent::Fin { outcome: FinOutcome::HalfClosedRemote, .. }));
+    assert!(matches!(
+        state.classify(&fin).unwrap(),
+        DriverEvent::Fin {
+            outcome: FinOutcome::HalfClosedRemote,
+            ..
+        }
+    ));
     let reset = accounting_test_frame(FrameKind::StreamRst, id.raw(), &[0, 1]);
-    assert!(matches!(state.classify(&reset).unwrap(), DriverEvent::Reset { outcome: ResetOutcome::Applied { .. }, .. }));
+    assert!(matches!(
+        state.classify(&reset).unwrap(),
+        DriverEvent::Reset {
+            outcome: ResetOutcome::Applied { .. },
+            ..
+        }
+    ));
     assert_eq!(state.ledger.outbound_sent(Lane::Attach), 10);
     assert_eq!(state.ledger.outbound_available(Lane::Attach), Ok(22));
 }
@@ -1114,7 +1456,9 @@ fn fin_request_and_reset_progress_are_honest_and_idempotent() {
     assert_eq!(fin.status, AttachFinStatus::Pending);
     fin.remote_fin(FinOutcome::HalfClosedRemote);
     assert!(!fin.complete());
-    fin.remote_reset(ResetOutcome::Applied { class: Lane::Attach });
+    fin.remote_reset(ResetOutcome::Applied {
+        class: Lane::Attach,
+    });
     assert_eq!(fin.status, AttachFinStatus::Reset);
     assert!(!fin.complete());
     assert_eq!(fin.request(), Err(AttachError::WrongState));
@@ -1124,7 +1468,9 @@ fn fin_request_and_reset_progress_are_honest_and_idempotent() {
     let mut fin = AttachFin::new();
     fin.request().unwrap();
     fin.status = AttachFinStatus::Queued;
-    fin.remote_reset(ResetOutcome::Applied { class: Lane::Attach });
+    fin.remote_reset(ResetOutcome::Applied {
+        class: Lane::Attach,
+    });
     assert_eq!(fin.status, AttachFinStatus::Queued);
     fin.flushed();
     assert_eq!(fin.status, AttachFinStatus::Sent);
@@ -1149,7 +1495,9 @@ fn real_edge_handoff(use_wss: bool) {
         real_tls::pair(&material.edge_client(), &material.core_acceptor())
     };
     let (edge_exchange, core_exchange) = hello_pair_for_classes(
-        edge.unwrap(), core.unwrap(), &[Lane::Attach, Lane::Business],
+        edge.unwrap(),
+        core.unwrap(),
+        &[Lane::Attach, Lane::Business],
     );
     let binding = ChannelBinding::from_exporter(edge_exchange.channel_binding());
     let now = MonoTime::from_millis(0);
@@ -1161,37 +1509,71 @@ fn real_edge_handoff(use_wss: bool) {
         generation: NonZeroU64::new(initial.identity_generation()).unwrap(),
     };
     let caps = CapabilitySet::from_bits(u32::from(initial.capabilities().bits())).unwrap();
-    let guard = AdmissionGuard::new(VerifiedChannel::from_verified_access(
-        class, AuthEpoch::from_raw(initial.auth_epoch()).unwrap(), caps,
-        MonoTime::from_millis((initial.expires() - real_tls::NOW_US) / 1_000),
-    ).unwrap());
+    let guard = AdmissionGuard::new(
+        VerifiedChannel::from_verified_access(
+            class,
+            AuthEpoch::from_raw(initial.auth_epoch()).unwrap(),
+            caps,
+            MonoTime::from_millis((initial.expires() - real_tls::NOW_US) / 1_000),
+        )
+        .unwrap(),
+    );
     let target = LocalCoreTarget::from_verified(LOCAL_TARGET).unwrap();
     let keepalive = WsKeepaliveInterval::new(1).unwrap();
     let request = AttachRequest::from_initial_access(
-        &initial, LOCAL_TARGET, 1, CLIENT_NONCE, real_tls::NOW_US + 40_000,
-    ).unwrap();
+        &initial,
+        LOCAL_TARGET,
+        1,
+        CLIENT_NONCE,
+        real_tls::NOW_US + 40_000,
+    )
+    .unwrap();
     let mut edge = attach_edge(
-        edge_exchange, keepalive,
-        EdgeAttachInput { initial_access: initial.clone(), core: core.clone(),
-            assignment: assignment.clone(), admission: guard, local_target: target,
-            previous_attach_epoch: None, previous_permit: None },
-        request, REQUEST_ID, REQUEST_KEY, real_tls::NOW_US, now,
+        edge_exchange,
+        keepalive,
+        EdgeAttachInput {
+            initial_access: initial.clone(),
+            core: core.clone(),
+            assignment: assignment.clone(),
+            admission: guard,
+            local_target: target,
+            previous_attach_epoch: None,
+            previous_permit: None,
+        },
+        request,
+        REQUEST_ID,
+        REQUEST_KEY,
+        real_tls::NOW_US,
+        now,
         Box::new(EdgeRecorder(Arc::new(Mutex::new(EdgeRecord::default())))),
-    ).unwrap();
+    )
+    .unwrap();
     let core_admission = core_guard(&core_exchange, &initial, &core, real_tls::NOW_US, now);
     let mut core = attach_core(
-        core_exchange, keepalive,
-        CoreAttachInput { admission: core_admission, initial_access: initial.clone(), assignment, core,
+        core_exchange,
+        keepalive,
+        CoreAttachInput {
+            admission: core_admission,
+            initial_access: initial.clone(),
+            assignment,
+            core,
             attachment_signer: material.attachment_signer(binding),
             permit_signer: material.static_permit_signer(),
-            ledger: StaticPermitLedger::new(initial.net_id()).unwrap(), local_target: target,
-            previous_attach_epoch: None, previous_permit: None },
-        Box::new(CoreRecorder(Arc::new(Mutex::new(CoreRecord::default())))), real_tls::NOW_US, now,
-    ).unwrap();
+            ledger: StaticPermitLedger::new(initial.net_id()).unwrap(),
+            local_target: target,
+            previous_attach_epoch: None,
+            previous_permit: None,
+        },
+        Box::new(CoreRecorder(Arc::new(Mutex::new(CoreRecord::default())))),
+        real_tls::NOW_US,
+        now,
+    )
+    .unwrap();
 
     // Consuming failure returns the real owner, usable to continue the exchange.
     let (error, returned) = match edge.into_business_session(real_tls::NOW_US, now, 1, 2) {
-        Err(value) => value, Ok(_) => panic!("handoff before ingest"),
+        Err(value) => value,
+        Ok(_) => panic!("handoff before ingest"),
     };
     assert_eq!(error, BridgeError::Busy);
     edge = *returned;
@@ -1215,7 +1597,8 @@ fn real_edge_handoff(use_wss: bool) {
     let attached = attached.unwrap();
     edge.finish_attach().unwrap();
     let (error, returned) = match edge.into_business_session(real_tls::NOW_US, now, 1, 2) {
-        Err(value) => value, Ok(_) => panic!("handoff with only a requested FIN"),
+        Err(value) => value,
+        Ok(_) => panic!("handoff with only a requested FIN"),
     };
     assert_eq!(error, BridgeError::Busy);
     edge = *returned;
@@ -1224,43 +1607,63 @@ fn real_edge_handoff(use_wss: bool) {
     while !edge.attach_stream_closed() || !core.attach_stream_closed() {
         edge.poll(real_tls::NOW_US, now).unwrap();
         core.poll(real_tls::NOW_US, now).unwrap();
-        assert!(Instant::now() < deadline, "real bilateral FIN did not finish");
+        assert!(
+            Instant::now() < deadline,
+            "real bilateral FIN did not finish"
+        );
         std::thread::sleep(Duration::from_millis(1));
     }
-    assert_eq!(edge.credit.ledger.outbound_sent(Lane::Attach), ATTACH_REQUEST_LEN as u64);
-    assert_eq!(edge.credit.ledger.inbound_released(Lane::Attach), ATTACH_RESPONSE_LEN as u64);
-    assert!(matches!(edge.guard().attachment_state(now), State::Current(_)));
+    assert_eq!(
+        edge.credit.ledger.outbound_sent(Lane::Attach),
+        ATTACH_REQUEST_LEN as u64
+    );
+    assert_eq!(
+        edge.credit.ledger.inbound_released(Lane::Attach),
+        ATTACH_RESPONSE_LEN as u64
+    );
+    assert!(matches!(
+        edge.guard().attachment_state(now),
+        State::Current(_)
+    ));
     assert!(matches!(edge.guard().address_state(now), State::Current(_)));
 
     // The conversion checks caller time, but never mutates on rejection.
     let (error, returned) = match edge.into_business_session(real_tls::NOW_US - 1, now, 1, 2) {
-        Err(value) => value, Ok(_) => panic!("rollback accepted"),
+        Err(value) => value,
+        Ok(_) => panic!("rollback accepted"),
     };
     assert_eq!(error, BridgeError::Authorization);
     edge = *returned;
-    let (error, returned) = match edge.into_business_session(attached.grant.validity().1, now, 1, 2) {
-        Err(value) => value, Ok(_) => panic!("expired attachment accepted"),
+    let (error, returned) = match edge.into_business_session(attached.grant.validity().1, now, 1, 2)
+    {
+        Err(value) => value,
+        Ok(_) => panic!("expired attachment accepted"),
     };
     assert_eq!(error, BridgeError::Authorization);
     edge = *returned;
-    let (error, returned) = match edge.into_business_session(
-        real_tls::NOW_US, attached.address.valid_until, 1, 2,
-    ) {
-        Err(value) => value, Ok(_) => panic!("expired monotonic authorization accepted"),
-    };
+    let (error, returned) =
+        match edge.into_business_session(real_tls::NOW_US, attached.address.valid_until, 1, 2) {
+            Err(value) => value,
+            Ok(_) => panic!("expired monotonic authorization accepted"),
+        };
     assert_eq!(error, BridgeError::Authorization);
     edge = *returned;
 
     // A lower-transport output owned by ATTACH must be flushed by that owner.
     let duplicate = ConnCredit::new(LaneId::new(Lane::Attach.code()).unwrap(), 0);
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !edge.io.queue_frame(duplicate.header().unwrap(), &duplicate.encode()).unwrap() {
+    while !edge
+        .io
+        .queue_frame(duplicate.header().unwrap(), &duplicate.encode())
+        .unwrap()
+    {
         edge.poll(real_tls::NOW_US, now).unwrap();
         core.poll(real_tls::NOW_US, now).unwrap();
         assert!(Instant::now() < deadline, "writer remained busy");
     }
     let (error, returned) = match edge.into_business_session(real_tls::NOW_US, now, 1, 2) {
-        Err(value) => value, Ok(_) => panic!("untracked write was lost"),
+        Err(value) => value,
+        Ok(_) => panic!("untracked write was lost"),
     };
     assert_eq!(error, BridgeError::Busy);
     edge = *returned;
@@ -1275,17 +1678,32 @@ fn real_edge_handoff(use_wss: bool) {
     // idempotent on the peer and proves it moves, rather than being reset.
     edge.credit.release = Some(ATTACH_RESPONSE_LEN as u64);
     let mut business = match edge.into_business_session(real_tls::NOW_US, now, 1, 2) {
-        Ok(value) => value, Err((error, _)) => panic!("handoff failed: {error:?}"),
+        Ok(value) => value,
+        Err((error, _)) => panic!("handoff failed: {error:?}"),
     };
-    assert!(matches!(business.guard().attachment_state(now), State::Current(_)));
-    assert!(matches!(business.guard().address_state(now), State::Current(_)));
+    assert!(matches!(
+        business.guard().attachment_state(now),
+        State::Current(_)
+    ));
+    assert!(matches!(
+        business.guard().address_state(now),
+        State::Current(_)
+    ));
     let open = StreamOpen::new(StreamOpenFields {
-        class: Lane::Business.code(), request_id: 0, auth_epoch: initial.auth_epoch(),
-        target_core: LOCAL_TARGET, capability: CapabilitySet::BUSINESS.bits(),
-        address_ref: attached.address.address_ref.as_bytes(), idempotency_key: [0; 16],
+        class: Lane::Business.code(),
+        request_id: 0,
+        auth_epoch: initial.auth_epoch(),
+        target_core: LOCAL_TARGET,
+        capability: CapabilitySet::BUSINESS.bits(),
+        address_ref: attached.address.address_ref.as_bytes(),
+        idempotency_key: [0; 16],
     });
     let id = business.open(open, now).unwrap();
-    assert_eq!(id.raw(), attached.stream.raw() + 2, "dispatch ID history was reset");
+    assert_eq!(
+        id.raw(),
+        attached.stream.raw() + 2,
+        "dispatch ID history was reset"
+    );
 
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut saw_credit = false;
@@ -1294,7 +1712,12 @@ fn real_edge_handoff(use_wss: bool) {
     let mut request_credit_flushed = false;
     let mut edge_ready_for_reset = false;
     while !saw_credit || !saw_open || !request_credit_flushed || !edge_ready_for_reset {
-        assert!(business.poll_authorized(now, real_tls::NOW_US).unwrap().is_none());
+        assert!(
+            business
+                .poll_authorized(now, real_tls::NOW_US)
+                .unwrap()
+                .is_none()
+        );
         if let Some(frame) = core.io.poll_frame().unwrap() {
             match frame.header().kind() {
                 FrameKind::ConnCredit => {
@@ -1315,9 +1738,14 @@ fn real_edge_handoff(use_wss: bool) {
         }
         if saw_open && !sent_request_credit {
             let request_credit = ConnCredit::new(
-                LaneId::new(Lane::Attach.code()).unwrap(), ATTACH_REQUEST_LEN as u64,
+                LaneId::new(Lane::Attach.code()).unwrap(),
+                ATTACH_REQUEST_LEN as u64,
             );
-            if core.io.queue_frame(request_credit.header().unwrap(), &request_credit.encode()).unwrap() {
+            if core
+                .io
+                .queue_frame(request_credit.header().unwrap(), &request_credit.encode())
+                .unwrap()
+            {
                 sent_request_credit = true;
             }
         }
@@ -1327,11 +1755,14 @@ fn real_edge_handoff(use_wss: bool) {
         if saw_open && saw_credit && request_credit_flushed && !edge_ready_for_reset {
             match business.finish(id, now) {
                 Ok(()) => edge_ready_for_reset = true,
-                Err(BridgeError::Busy) => {},
+                Err(BridgeError::Busy) => {}
                 Err(error) => panic!("business OPEN was not usable: {error:?}"),
             }
         }
-        assert!(Instant::now() < deadline, "handoff output did not reach peer");
+        assert!(
+            Instant::now() < deadline,
+            "handoff output did not reach peer"
+        );
         std::thread::sleep(Duration::from_millis(1));
     }
     // The following reset is ordered after the credit on the same real stream.
@@ -1339,7 +1770,11 @@ fn real_edge_handoff(use_wss: bool) {
     // reset sender ledger would reject that watermark as beyond bytes sent.
     let reset_header = FrameHeader::new(FrameKind::StreamRst, id.raw(), 2).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !core.io.queue_frame(reset_header, &7u16.to_be_bytes()).unwrap() {
+    while !core
+        .io
+        .queue_frame(reset_header, &7u16.to_be_bytes())
+        .unwrap()
+    {
         business.poll_authorized(now, real_tls::NOW_US).unwrap();
         core.io.flush_queued().unwrap();
         assert!(Instant::now() < deadline, "Core reset queue remained busy");
@@ -1348,11 +1783,14 @@ fn real_edge_handoff(use_wss: bool) {
     while !saw_reset {
         core.io.flush_queued().unwrap();
         match business.poll_authorized(now, real_tls::NOW_US).unwrap() {
-            Some(crate::v4_business_session::SessionEvent::Reset { id: received, code: 7 }) => {
+            Some(crate::v4_business_session::SessionEvent::Reset {
+                id: received,
+                code: 7,
+            }) => {
                 assert_eq!(received, id);
                 saw_reset = true;
             }
-            None => {},
+            None => {}
             other => panic!("unexpected post-handoff event: {other:?}"),
         }
         assert!(Instant::now() < deadline, "post-credit reset not delivered");
@@ -1361,10 +1799,14 @@ fn real_edge_handoff(use_wss: bool) {
 }
 
 #[test]
-fn real_direct_edge_attach_to_business_handoff() { real_edge_handoff(false); }
+fn real_direct_edge_attach_to_business_handoff() {
+    real_edge_handoff(false);
+}
 
 #[test]
-fn real_wss_edge_attach_to_business_handoff() { real_edge_handoff(true); }
+fn real_wss_edge_attach_to_business_handoff() {
+    real_edge_handoff(true);
+}
 
 pub(crate) struct RuntimeAttachFixture {
     pub(crate) material: real_tls::Material,
@@ -1399,7 +1841,9 @@ fn drive_attached_owners(use_wss: bool) -> AttachedOwners {
         real_tls::pair(&material.edge_client(), &material.core_acceptor())
     };
     let (edge_exchange, core_exchange) = hello_pair_for_classes(
-        edge.unwrap(), core.unwrap(), &[Lane::Attach, Lane::Business],
+        edge.unwrap(),
+        core.unwrap(),
+        &[Lane::Attach, Lane::Business],
     );
     let binding = ChannelBinding::from_exporter(edge_exchange.channel_binding());
     let now = MonoTime::from_millis(1);
@@ -1411,42 +1855,78 @@ fn drive_attached_owners(use_wss: bool) -> AttachedOwners {
         generation: NonZeroU64::new(initial.identity_generation()).unwrap(),
     };
     let caps = CapabilitySet::from_bits(u32::from(initial.capabilities().bits())).unwrap();
-    let guard = AdmissionGuard::new(VerifiedChannel::from_verified_access(
-        class, AuthEpoch::from_raw(initial.auth_epoch()).unwrap(), caps,
-        MonoTime::from_millis((initial.expires() - real_tls::NOW_US) / 1_000),
-    ).unwrap());
+    let guard = AdmissionGuard::new(
+        VerifiedChannel::from_verified_access(
+            class,
+            AuthEpoch::from_raw(initial.auth_epoch()).unwrap(),
+            caps,
+            MonoTime::from_millis((initial.expires() - real_tls::NOW_US) / 1_000),
+        )
+        .unwrap(),
+    );
     let target = LocalCoreTarget::from_verified(LOCAL_TARGET).unwrap();
     let keepalive = WsKeepaliveInterval::new(1).unwrap();
     let request = AttachRequest::from_initial_access(
-        &initial, LOCAL_TARGET, 1, CLIENT_NONCE, real_tls::NOW_US + 40_000,
-    ).unwrap();
+        &initial,
+        LOCAL_TARGET,
+        1,
+        CLIENT_NONCE,
+        real_tls::NOW_US + 40_000,
+    )
+    .unwrap();
     let mut edge = attach_edge(
-        edge_exchange, keepalive,
-        EdgeAttachInput { initial_access: initial.clone(), core: core.clone(),
-            assignment: assignment.clone(), admission: guard, local_target: target,
-            previous_attach_epoch: None, previous_permit: None },
-        request, REQUEST_ID, REQUEST_KEY, real_tls::NOW_US, now,
+        edge_exchange,
+        keepalive,
+        EdgeAttachInput {
+            initial_access: initial.clone(),
+            core: core.clone(),
+            assignment: assignment.clone(),
+            admission: guard,
+            local_target: target,
+            previous_attach_epoch: None,
+            previous_permit: None,
+        },
+        request,
+        REQUEST_ID,
+        REQUEST_KEY,
+        real_tls::NOW_US,
+        now,
         Box::new(EdgeRecorder(Arc::new(Mutex::new(EdgeRecord::default())))),
-    ).unwrap();
+    )
+    .unwrap();
     let core_admission = core_guard(&core_exchange, &initial, &core, real_tls::NOW_US, now);
     let mut core = attach_core(
-        core_exchange, keepalive,
-        CoreAttachInput { admission: core_admission, initial_access: initial.clone(), assignment, core,
+        core_exchange,
+        keepalive,
+        CoreAttachInput {
+            admission: core_admission,
+            initial_access: initial.clone(),
+            assignment,
+            core,
             attachment_signer: material.attachment_signer(binding),
             permit_signer: material.static_permit_signer(),
-            ledger: StaticPermitLedger::new(initial.net_id()).unwrap(), local_target: target,
-            previous_attach_epoch: None, previous_permit: None },
-        Box::new(CoreRecorder(Arc::new(Mutex::new(CoreRecord::default())))), real_tls::NOW_US, now,
-    ).unwrap();
+            ledger: StaticPermitLedger::new(initial.net_id()).unwrap(),
+            local_target: target,
+            previous_attach_epoch: None,
+            previous_permit: None,
+        },
+        Box::new(CoreRecorder(Arc::new(Mutex::new(CoreRecord::default())))),
+        real_tls::NOW_US,
+        now,
+    )
+    .unwrap();
 
-    let (error, returned) = match Box::new(core).into_business_session(real_tls::NOW_US, now, 1, 2) {
-        Err(value) => value, Ok(_) => panic!("Core handed off before commit"),
+    let (error, returned) = match Box::new(core).into_business_session(real_tls::NOW_US, now, 1, 2)
+    {
+        Err(value) => value,
+        Ok(_) => panic!("Core handed off before commit"),
     };
     assert_eq!(error, BridgeError::Busy);
     core = *returned;
     // Consuming failure returns the real owner, usable to continue the exchange.
     let (error, returned) = match edge.into_business_session(real_tls::NOW_US, now, 1, 2) {
-        Err(value) => value, Ok(_) => panic!("handoff before ingest"),
+        Err(value) => value,
+        Ok(_) => panic!("handoff before ingest"),
     };
     assert_eq!(error, BridgeError::Busy);
     edge = *returned;
@@ -1470,7 +1950,8 @@ fn drive_attached_owners(use_wss: bool) -> AttachedOwners {
     let attached = attached.unwrap();
     edge.finish_attach().unwrap();
     let (error, returned) = match edge.into_business_session(real_tls::NOW_US, now, 1, 2) {
-        Err(value) => value, Ok(_) => panic!("handoff with only a requested FIN"),
+        Err(value) => value,
+        Ok(_) => panic!("handoff with only a requested FIN"),
     };
     assert_eq!(error, BridgeError::Busy);
     edge = *returned;
@@ -1479,58 +1960,109 @@ fn drive_attached_owners(use_wss: bool) -> AttachedOwners {
     while !edge.attach_stream_closed() || !core.attach_stream_closed() {
         edge.poll(real_tls::NOW_US, now).unwrap();
         core.poll(real_tls::NOW_US, now).unwrap();
-        assert!(Instant::now() < deadline, "real bilateral FIN did not finish");
+        assert!(
+            Instant::now() < deadline,
+            "real bilateral FIN did not finish"
+        );
         std::thread::sleep(Duration::from_millis(1));
     }
-    assert_eq!(core.dispatch.next_peer_id().unwrap().raw(), attached.stream.raw() + 2);
-    assert_eq!(core.credit.ledger.outbound_sent(Lane::Attach), ATTACH_RESPONSE_LEN as u64);
-    assert_eq!(core.credit.ledger.inbound_released(Lane::Attach), ATTACH_REQUEST_LEN as u64);
+    assert_eq!(
+        core.dispatch.next_peer_id().unwrap().raw(),
+        attached.stream.raw() + 2
+    );
+    assert_eq!(
+        core.credit.ledger.outbound_sent(Lane::Attach),
+        ATTACH_RESPONSE_LEN as u64
+    );
+    assert_eq!(
+        core.credit.ledger.inbound_released(Lane::Attach),
+        ATTACH_REQUEST_LEN as u64
+    );
     // An unsent, real cumulative watermark moves with the original ledger.
     core.credit.release = Some(ATTACH_REQUEST_LEN as u64);
-    AttachedOwners { material, initial, attached, edge, core }
+    AttachedOwners {
+        material,
+        initial,
+        attached,
+        edge,
+        core,
+    }
 }
 
 fn bilateral_attached_pair(use_wss: bool) -> RuntimeAttachFixture {
-    let AttachedOwners { material, initial, attached, edge, core } =
-        drive_attached_owners(use_wss);
+    let AttachedOwners {
+        material,
+        initial,
+        attached,
+        edge,
+        core,
+    } = drive_attached_owners(use_wss);
     let now = MonoTime::from_millis(1);
     let b = match Box::new(core).into_business_session(real_tls::NOW_US, now, 1, 2) {
-        Ok(value) => value, Err((error, _)) => panic!("Core handoff failed: {error:?}"),
+        Ok(value) => value,
+        Err((error, _)) => panic!("Core handoff failed: {error:?}"),
     };
     let a = match edge.into_business_session(real_tls::NOW_US, now, 1, 2) {
-        Ok(value) => value, Err((error, _)) => panic!("Edge handoff failed: {error:?}"),
+        Ok(value) => value,
+        Err((error, _)) => panic!("Edge handoff failed: {error:?}"),
     };
-    RuntimeAttachFixture { material, initial, attached, edge: a, core: b }
+    RuntimeAttachFixture {
+        material,
+        initial,
+        attached,
+        edge: a,
+        core: b,
+    }
 }
 
 fn real_bilateral_handoff(use_wss: bool) {
     let fixture = bilateral_attached_pair(use_wss);
-    let (mut a, mut b, initial, attached) =
-        (fixture.edge, fixture.core, fixture.initial, fixture.attached);
+    let (mut a, mut b, initial, attached) = (
+        fixture.edge,
+        fixture.core,
+        fixture.initial,
+        fixture.attached,
+    );
     let now = MonoTime::from_millis(1);
     assert!(matches!(b.guard().attachment_state(now), State::Current(_)));
     assert!(matches!(b.guard().address_state(now), State::Current(_)));
     let open = StreamOpen::new(StreamOpenFields {
-        class: Lane::Business.code(), request_id: 0, auth_epoch: initial.auth_epoch(),
-        target_core: LOCAL_TARGET, capability: CapabilitySet::BUSINESS.bits(),
-        address_ref: attached.address.address_ref.as_bytes(), idempotency_key: [0; 16],
+        class: Lane::Business.code(),
+        request_id: 0,
+        auth_epoch: initial.auth_epoch(),
+        target_core: LOCAL_TARGET,
+        capability: CapabilitySet::BUSINESS.bits(),
+        address_ref: attached.address.address_ref.as_bytes(),
+        idempotency_key: [0; 16],
     });
     let id = a.open(open, now).unwrap();
     assert_eq!(id.raw(), attached.stream.raw() + 2);
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         a.poll_authorized(now, real_tls::NOW_US).unwrap();
-        if matches!(b.poll_authorized(now, real_tls::NOW_US).unwrap(), Some(crate::v4_business_session::SessionEvent::Open { id: got, lane: Lane::Business }) if got == id) { break; }
-        assert!(Instant::now() < deadline, "Core did not admit BUSINESS over transferred transport");
+        if matches!(b.poll_authorized(now, real_tls::NOW_US).unwrap(), Some(crate::v4_business_session::SessionEvent::Open { id: got, lane: Lane::Business }) if got == id)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Core did not admit BUSINESS over transferred transport"
+        );
         std::thread::sleep(Duration::from_millis(1));
     }
+    // Session admission is ciphertext transport only, never packet permission.
+    b.guard().revoke(now);
+    assert!(matches!(
+        b.poll_authorized(now, real_tls::NOW_US),
+        Err(BridgeError::Authorization)
+    ));
+    assert!(matches!(
+        a.poll_authorized(MonoTime::from_millis(0), real_tls::NOW_US),
+        Err(BridgeError::Authorization)
+    ));
     // The monotonic poll cannot see the sealed UTC windows, so it fails closed
     // instead of inventing an instant from the admission clock.
     assert!(matches!(a.poll(now), Err(BridgeError::Authorization)));
-    // Session admission is ciphertext transport only, never packet permission.
-    b.guard().revoke(now);
-    assert!(matches!(b.poll_authorized(now, real_tls::NOW_US), Err(BridgeError::Authorization)));
-    assert!(matches!(a.poll_authorized(MonoTime::from_millis(0), real_tls::NOW_US), Err(BridgeError::Authorization)));
 }
 
 /// Mint a seal from this Edge owner exactly as its handoff would, but with a
@@ -1585,7 +2117,11 @@ fn core_seal_with_address(
     owners: &AttachedOwners,
     proof: AddressProof,
 ) -> Result<AttachmentEvidenceSeal, AttachError> {
-    let edge_hop = owners.core.verified_edge_hop.clone().expect("verified Edge hop");
+    let edge_hop = owners
+        .core
+        .verified_edge_hop
+        .clone()
+        .expect("verified Edge hop");
     seal_attachment_evidence(
         owners.core.exchange_peer,
         owners.core.exchange_binding,
@@ -1609,7 +2145,11 @@ fn real_actual_ipv4_is_equal_on_both_peers(use_wss: bool) {
     let owners = drive_attached_owners(use_wss);
     let now = MonoTime::from_millis(1);
     let installed = owners.attached.address;
-    let assignment_octets = owners.material.verified_static_assignment().address().octets();
+    let assignment_octets = owners
+        .material
+        .verified_static_assignment()
+        .address()
+        .octets();
     assert_eq!(installed.address, owners.attached.permit.address());
     assert_eq!(installed.address, assignment_octets);
     assert_ne!(installed.address, [0, 0, 0, 0]);
@@ -1620,8 +2160,14 @@ fn real_actual_ipv4_is_equal_on_both_peers(use_wss: bool) {
     assert_ne!(installed.address, second_assignment.address().octets());
 
     // Both guards report a current static proof for this session.
-    assert!(matches!(owners.edge.guard().address_state(now), State::Current(_)));
-    assert!(matches!(owners.core.dispatch.policy().guard().address_state(now), State::Current(_)));
+    assert!(matches!(
+        owners.edge.guard().address_state(now),
+        State::Current(_)
+    ));
+    assert!(matches!(
+        owners.core.dispatch.policy().guard().address_state(now),
+        State::Current(_)
+    ));
 
     // A seal minted from this exact proof carries the same IPv4 on both sides.
     let edge_seal = edge_seal_with_address(&owners, installed).expect("edge seal");
@@ -1630,7 +2176,10 @@ fn real_actual_ipv4_is_equal_on_both_peers(use_wss: bool) {
     assert_eq!(core_seal.address().address, installed.address);
     assert_eq!(edge_seal.address().address, core_seal.address().address);
     assert_eq!(edge_seal.address(), core_seal.address());
-    assert_eq!(edge_seal.grant().session_id(), core_seal.grant().session_id());
+    assert_eq!(
+        edge_seal.grant().session_id(),
+        core_seal.grant().session_id()
+    );
     assert!(edge_seal.poll_authorized(real_tls::NOW_US));
     assert!(core_seal.poll_authorized(real_tls::NOW_US));
 
@@ -1695,8 +2244,14 @@ fn real_wrong_actual_ipv4_cannot_reach_handoff(use_wss: bool) {
         let mut proof = installed;
         proof.address = wrong;
         assert_ne!(proof.address, permit_octets);
-        assert_eq!(edge_seal_with_address(&owners, proof), Err(AttachError::AccessMismatch));
-        assert_eq!(core_seal_with_address(&owners, proof), Err(AttachError::AccessMismatch));
+        assert_eq!(
+            edge_seal_with_address(&owners, proof),
+            Err(AttachError::AccessMismatch)
+        );
+        assert_eq!(
+            core_seal_with_address(&owners, proof),
+            Err(AttachError::AccessMismatch)
+        );
         // The rest of the proof is untouched, so the refusal is caused only by
         // the actual IPv4 and not by an epoch, reference or deadline change.
         assert_eq!(proof.epoch, installed.epoch);
@@ -1712,15 +2267,18 @@ fn real_wrong_actual_ipv4_cannot_reach_handoff(use_wss: bool) {
     // A guard that never installed this session's proof has no current address
     // at all, so a wrong proof cannot be substituted by installing it on a
     // fresh guard: admission requires the attachment it binds first.
-    let mut fresh_guard = AdmissionGuard::new(VerifiedChannel::from_verified_access(
-        Class::Device {
-            node_id: NonZeroU16::new(owners.initial.device_id()).unwrap(),
-            generation: NonZeroU64::new(owners.initial.identity_generation()).unwrap(),
-        },
-        AuthEpoch::from_raw(owners.initial.auth_epoch()).unwrap(),
-        CapabilitySet::from_bits(u32::from(owners.initial.capabilities().bits())).unwrap(),
-        MonoTime::from_millis((owners.initial.expires() - real_tls::NOW_US) / 1_000),
-    ).unwrap());
+    let mut fresh_guard = AdmissionGuard::new(
+        VerifiedChannel::from_verified_access(
+            Class::Device {
+                node_id: NonZeroU16::new(owners.initial.device_id()).unwrap(),
+                generation: NonZeroU64::new(owners.initial.identity_generation()).unwrap(),
+            },
+            AuthEpoch::from_raw(owners.initial.auth_epoch()).unwrap(),
+            CapabilitySet::from_bits(u32::from(owners.initial.capabilities().bits())).unwrap(),
+            MonoTime::from_millis((owners.initial.expires() - real_tls::NOW_US) / 1_000),
+        )
+        .unwrap(),
+    );
     let mut wrong = installed;
     wrong.address = neighbour;
     assert_eq!(
@@ -1729,8 +2287,14 @@ fn real_wrong_actual_ipv4_cannot_reach_handoff(use_wss: bool) {
         "an address proof cannot be installed without the attachment it binds",
     );
     assert!(matches!(fresh_guard.address_state(now), State::None));
-    assert!(matches!(owners.edge.guard().address_state(now), State::Current(_)));
-    assert!(matches!(owners.core.dispatch.policy().guard().address_state(now), State::Current(_)));
+    assert!(matches!(
+        owners.edge.guard().address_state(now),
+        State::Current(_)
+    ));
+    assert!(matches!(
+        owners.core.dispatch.policy().guard().address_state(now),
+        State::Current(_)
+    ));
     assert!(now < installed.valid_until);
 
     // Finally, the real handoffs of this session carry the permit IPv4, not
@@ -1775,7 +2339,10 @@ fn real_cross_session_evidence(use_wss: bool) {
     let now = MonoTime::from_millis(1);
     let edge_seal = first.edge.attachment_evidence().expect("edge seal").clone();
     let core_seal = first.core.attachment_evidence().expect("core seal").clone();
-    assert_eq!(edge_seal.grant().session_id(), core_seal.grant().session_id());
+    assert_eq!(
+        edge_seal.grant().session_id(),
+        core_seal.grant().session_id()
+    );
     assert_eq!(edge_seal.channel_binding(), core_seal.channel_binding());
     assert!(matches!(edge_seal.hop(), VerifiedHopEvidence::Core(_)));
     assert!(matches!(core_seal.hop(), VerifiedHopEvidence::Edge(_)));
@@ -1791,37 +2358,70 @@ fn real_cross_session_evidence(use_wss: bool) {
     assert_ne!(other.grant().session_id(), edge_seal.grant().session_id());
     // The same device keys and client nonce are reused by this fixture. The
     // channel exporter alone must still prevent cross-session substitution.
-    assert_eq!(other.peer().hop_spki_sha256(), edge_seal.peer().hop_spki_sha256());
-    assert_eq!(other.grant().client_nonce(), edge_seal.grant().client_nonce());
+    assert_eq!(
+        other.peer().hop_spki_sha256(),
+        edge_seal.peer().hop_spki_sha256()
+    );
+    assert_eq!(
+        other.grant().client_nonce(),
+        edge_seal.grant().client_nonce()
+    );
     assert!(first.edge.poll_authorized(now, real_tls::NOW_US).is_ok());
     assert!(second.edge.poll_authorized(now, real_tls::NOW_US).is_ok());
 
     // Replaying the other session's verified grant against this session's
     // exporter binding fails closed: the session id will not re-derive.
     let rebound = boreas_pki::v4_attach::AttachmentGrant::new(
-        edge_seal.channel_binding(), other.grant().net_id(), other.grant().attachment_id(),
-        other.grant().device_id(), other.grant().identity_generation(), other.grant().access_epoch(),
-        other.grant().attach_epoch(), other.grant().target_core_id(), other.grant().target_core_generation(),
-        other.grant().client_nonce(), other.grant().server_nonce(),
-        other.grant().validity().0, other.grant().validity().1,
-    ).unwrap();
+        edge_seal.channel_binding(),
+        other.grant().net_id(),
+        other.grant().attachment_id(),
+        other.grant().device_id(),
+        other.grant().identity_generation(),
+        other.grant().access_epoch(),
+        other.grant().attach_epoch(),
+        other.grant().target_core_id(),
+        other.grant().target_core_generation(),
+        other.grant().client_nonce(),
+        other.grant().server_nonce(),
+        other.grant().validity().0,
+        other.grant().validity().1,
+    )
+    .unwrap();
     assert_ne!(rebound.session_id(), other.grant().session_id());
     // And this session's own grant re-derives only against its own binding.
     let own = boreas_pki::v4_attach::AttachmentGrant::new(
-        edge_seal.channel_binding(), edge_seal.grant().net_id(), edge_seal.grant().attachment_id(),
-        edge_seal.grant().device_id(), edge_seal.grant().identity_generation(), edge_seal.grant().access_epoch(),
-        edge_seal.grant().attach_epoch(), edge_seal.grant().target_core_id(), edge_seal.grant().target_core_generation(),
-        edge_seal.grant().client_nonce(), edge_seal.grant().server_nonce(),
-        edge_seal.grant().validity().0, edge_seal.grant().validity().1,
-    ).unwrap();
+        edge_seal.channel_binding(),
+        edge_seal.grant().net_id(),
+        edge_seal.grant().attachment_id(),
+        edge_seal.grant().device_id(),
+        edge_seal.grant().identity_generation(),
+        edge_seal.grant().access_epoch(),
+        edge_seal.grant().attach_epoch(),
+        edge_seal.grant().target_core_id(),
+        edge_seal.grant().target_core_generation(),
+        edge_seal.grant().client_nonce(),
+        edge_seal.grant().server_nonce(),
+        edge_seal.grant().validity().0,
+        edge_seal.grant().validity().1,
+    )
+    .unwrap();
     assert_eq!(own.session_id(), edge_seal.grant().session_id());
     let crossed = boreas_pki::v4_attach::AttachmentGrant::new(
-        other.channel_binding(), edge_seal.grant().net_id(), edge_seal.grant().attachment_id(),
-        edge_seal.grant().device_id(), edge_seal.grant().identity_generation(), edge_seal.grant().access_epoch(),
-        edge_seal.grant().attach_epoch(), edge_seal.grant().target_core_id(), edge_seal.grant().target_core_generation(),
-        edge_seal.grant().client_nonce(), edge_seal.grant().server_nonce(),
-        edge_seal.grant().validity().0, edge_seal.grant().validity().1,
-    ).unwrap();
+        other.channel_binding(),
+        edge_seal.grant().net_id(),
+        edge_seal.grant().attachment_id(),
+        edge_seal.grant().device_id(),
+        edge_seal.grant().identity_generation(),
+        edge_seal.grant().access_epoch(),
+        edge_seal.grant().attach_epoch(),
+        edge_seal.grant().target_core_id(),
+        edge_seal.grant().target_core_generation(),
+        edge_seal.grant().client_nonce(),
+        edge_seal.grant().server_nonce(),
+        edge_seal.grant().validity().0,
+        edge_seal.grant().validity().1,
+    )
+    .unwrap();
     assert_ne!(crossed.session_id(), edge_seal.grant().session_id());
 }
 
@@ -1832,7 +2432,10 @@ fn real_seal_binds_address_class_and_utc(use_wss: bool) {
     let seal = fixture.edge.attachment_evidence().expect("edge seal");
     let octets = seal.assignment().address().octets();
     assert_eq!(seal.permit().address(), octets);
-    assert_eq!(seal.permit().assignment_epoch(), seal.assignment().assignment_epoch());
+    assert_eq!(
+        seal.permit().assignment_epoch(),
+        seal.assignment().assignment_epoch()
+    );
     assert_ne!(octets, [0, 0, 0, 0]);
     assert!(seal.poll_authorized(real_tls::NOW_US));
     // The fixture's assignment/access/policy windows open after zero. Zero is
@@ -1860,19 +2463,25 @@ fn real_seal_binds_address_class_and_utc(use_wss: bool) {
     assert!(seal.poll_authorized(expired - 1));
     assert!(matches!(fixture.edge.guard().class(), Class::Device { .. }));
     assert!(matches!(fixture.core.guard().class(), Class::Device { .. }));
-    let group = AdmissionGuard::new(VerifiedChannel::from_verified_access(
-        Class::Group {
-            group_id: NonZeroU64::new(1).unwrap(),
-            generation: NonZeroU64::new(1).unwrap(),
-        },
-        AuthEpoch::from_raw(fixture.initial.auth_epoch()).unwrap(),
-        CapabilitySet::from_bits(u32::from(fixture.initial.capabilities().bits())).unwrap(),
-        MonoTime::from_millis(2),
-    ).unwrap());
+    let group = AdmissionGuard::new(
+        VerifiedChannel::from_verified_access(
+            Class::Group {
+                group_id: NonZeroU64::new(1).unwrap(),
+                generation: NonZeroU64::new(1).unwrap(),
+            },
+            AuthEpoch::from_raw(fixture.initial.auth_epoch()).unwrap(),
+            CapabilitySet::from_bits(u32::from(fixture.initial.capabilities().bits())).unwrap(),
+            MonoTime::from_millis(2),
+        )
+        .unwrap(),
+    );
     assert!(matches!(group.class(), Class::Group { .. }));
     assert_ne!(
         (group.class(), group.auth_epoch()),
-        (fixture.edge.guard().class(), fixture.edge.guard().auth_epoch()),
+        (
+            fixture.edge.guard().class(),
+            fixture.edge.guard().auth_epoch()
+        ),
     );
 }
 
@@ -1910,15 +2519,18 @@ fn real_group_class_guard_cannot_seal_a_device_attachment() {
     let owners = drive_attached_owners(false);
     let now = MonoTime::from_millis(1);
     let installed = owners.attached.address;
-    let mut group = AdmissionGuard::new(VerifiedChannel::from_verified_access(
-        Class::Group {
-            group_id: NonZeroU64::new(1).unwrap(),
-            generation: NonZeroU64::new(1).unwrap(),
-        },
-        installed.auth_epoch,
-        CapabilitySet::from_bits(u32::from(owners.initial.capabilities().bits())).unwrap(),
-        MonoTime::from_millis((owners.initial.expires() - real_tls::NOW_US) / 1_000),
-    ).unwrap());
+    let mut group = AdmissionGuard::new(
+        VerifiedChannel::from_verified_access(
+            Class::Group {
+                group_id: NonZeroU64::new(1).unwrap(),
+                generation: NonZeroU64::new(1).unwrap(),
+            },
+            installed.auth_epoch,
+            CapabilitySet::from_bits(u32::from(owners.initial.capabilities().bits())).unwrap(),
+            MonoTime::from_millis((owners.initial.expires() - real_tls::NOW_US) / 1_000),
+        )
+        .unwrap(),
+    );
     assert!(matches!(group.class(), Class::Group { .. }));
     // Admission itself accepts an edge group, so the refusal below is the
     // seal's subject check and not an install-time shortcut.
@@ -1944,14 +2556,22 @@ fn real_group_class_guard_cannot_seal_a_device_attachment() {
 }
 
 #[test]
-fn real_direct_cross_session_evidence_cannot_be_synthesized() { real_cross_session_evidence(false); }
+fn real_direct_cross_session_evidence_cannot_be_synthesized() {
+    real_cross_session_evidence(false);
+}
 #[test]
-fn real_wss_cross_session_evidence_cannot_be_synthesized() { real_cross_session_evidence(true); }
+fn real_wss_cross_session_evidence_cannot_be_synthesized() {
+    real_cross_session_evidence(true);
+}
 
 #[test]
-fn real_direct_bilateral_attach_business_handoff() { real_bilateral_handoff(false); }
+fn real_direct_bilateral_attach_business_handoff() {
+    real_bilateral_handoff(false);
+}
 #[test]
-fn real_wss_bilateral_attach_business_handoff() { real_bilateral_handoff(true); }
+fn real_wss_bilateral_attach_business_handoff() {
+    real_bilateral_handoff(true);
+}
 
 #[test]
 fn edge_attach_rejects_guard_beyond_verified_deadline() {
@@ -1960,20 +2580,33 @@ fn edge_attach_rejects_guard_beyond_verified_deadline() {
     let (edge, _core) = hello_pair(edge.unwrap(), core.unwrap());
     let initial = material.verified_initial_access();
     let operational = material.verified_core_operational();
-    let expires = edge.policy().validity().1.min(initial.expires())
-        .min(operational.authorization_validity().1).min(operational.hop_validity().1);
-    let guard = AdmissionGuard::new(VerifiedChannel::from_verified_access(
-        Class::Device {
-            node_id: NonZeroU16::new(initial.device_id()).unwrap(),
-            generation: NonZeroU64::new(initial.identity_generation()).unwrap(),
-        },
-        AuthEpoch::from_raw(initial.auth_epoch()).unwrap(),
-        CapabilitySet::from_bits(u32::from(initial.capabilities().bits())).unwrap(),
-        MonoTime::from_millis((expires - real_tls::NOW_US) / 1000 + 1),
-    ).unwrap());
+    let expires = edge
+        .policy()
+        .validity()
+        .1
+        .min(initial.expires())
+        .min(operational.authorization_validity().1)
+        .min(operational.hop_validity().1);
+    let guard = AdmissionGuard::new(
+        VerifiedChannel::from_verified_access(
+            Class::Device {
+                node_id: NonZeroU16::new(initial.device_id()).unwrap(),
+                generation: NonZeroU64::new(initial.identity_generation()).unwrap(),
+            },
+            AuthEpoch::from_raw(initial.auth_epoch()).unwrap(),
+            CapabilitySet::from_bits(u32::from(initial.capabilities().bits())).unwrap(),
+            MonoTime::from_millis((expires - real_tls::NOW_US) / 1000 + 1),
+        )
+        .unwrap(),
+    );
     let request = AttachRequest::from_initial_access(
-        &initial, LOCAL_TARGET, 1, CLIENT_NONCE, real_tls::NOW_US + 40_000,
-    ).unwrap();
+        &initial,
+        LOCAL_TARGET,
+        1,
+        CLIENT_NONCE,
+        real_tls::NOW_US + 40_000,
+    )
+    .unwrap();
     let input = EdgeAttachInput {
         initial_access: initial,
         core: operational,
@@ -1983,9 +2616,17 @@ fn edge_attach_rejects_guard_beyond_verified_deadline() {
         previous_attach_epoch: None,
         previous_permit: None,
     };
-    let result = attach_edge(edge, WsKeepaliveInterval::new(1).unwrap(), input, request,
-        REQUEST_ID, REQUEST_KEY, real_tls::NOW_US, MonoTime::from_millis(0),
-        Box::new(EdgeRecorder(Arc::new(Mutex::new(EdgeRecord::default())))));
+    let result = attach_edge(
+        edge,
+        WsKeepaliveInterval::new(1).unwrap(),
+        input,
+        request,
+        REQUEST_ID,
+        REQUEST_KEY,
+        real_tls::NOW_US,
+        MonoTime::from_millis(0),
+        Box::new(EdgeRecorder(Arc::new(Mutex::new(EdgeRecord::default())))),
+    );
     assert!(matches!(result, Err(AttachError::AccessMismatch)));
 }
 
@@ -1993,11 +2634,30 @@ fn edge_attach_rejects_guard_beyond_verified_deadline() {
 fn attach_transport_loss_is_not_protocol_or_authorization_failure() {
     use crate::{v4_inner_progress::InnerProgressError, v4_session_io::SessionIoError};
     use std::io::ErrorKind;
-    assert_eq!(classify_attach_io(SessionIoError::Closed), AttachError::TransportLost);
-    assert_eq!(classify_attach_io(SessionIoError::HeartbeatTimeout), AttachError::HeartbeatTimeout);
-    assert_eq!(classify_attach_io(SessionIoError::Transport(InnerProgressError::Transport(ErrorKind::ConnectionReset))), AttachError::TransportLost);
-    assert_eq!(classify_attach_io(SessionIoError::Transport(InnerProgressError::RecordLayer)), AttachError::Protocol);
-    assert_eq!(classify_attach_io(SessionIoError::Transport(InnerProgressError::Transport(ErrorKind::PermissionDenied))), AttachError::Io);
+    assert_eq!(
+        classify_attach_io(SessionIoError::Closed),
+        AttachError::TransportLost
+    );
+    assert_eq!(
+        classify_attach_io(SessionIoError::HeartbeatTimeout),
+        AttachError::HeartbeatTimeout
+    );
+    assert_eq!(
+        classify_attach_io(SessionIoError::Transport(InnerProgressError::Transport(
+            ErrorKind::ConnectionReset
+        ))),
+        AttachError::TransportLost
+    );
+    assert_eq!(
+        classify_attach_io(SessionIoError::Transport(InnerProgressError::RecordLayer)),
+        AttachError::Protocol
+    );
+    assert_eq!(
+        classify_attach_io(SessionIoError::Transport(InnerProgressError::Transport(
+            ErrorKind::PermissionDenied
+        ))),
+        AttachError::Io
+    );
 }
 
 /// The address evidence branch is static-only: a dynamic proof and a proof
@@ -2017,7 +2677,10 @@ fn static_address_evidence_rejects_dynamic_and_mismatched_proofs() {
     assert!(evidence.is_static());
     assert_eq!(evidence.proof(), installed);
     assert_eq!(evidence.address(), permit.address());
-    assert_eq!(evidence.permit_ticket(), Some((permit.permit_id(), permit.permit_seq())));
+    assert_eq!(
+        evidence.permit_ticket(),
+        Some((permit.permit_id(), permit.permit_seq()))
+    );
     assert!(!attach_input_is_dynamic());
 
     // Flipping only the mode tag must fail: a static permit may not be
@@ -2081,11 +2744,20 @@ fn seal_records_static_branch_and_follows_guard_address_state() {
         evidence.permit_ticket(),
         Some((seal.permit().permit_id(), seal.permit().permit_seq())),
     );
-    assert_eq!(seal.address().epoch, AddressEpoch::from_raw(seal.permit().permit_seq()).unwrap());
-    assert_eq!(seal.address().address_ref.as_bytes(), seal.permit().assignment_id());
+    assert_eq!(
+        seal.address().epoch,
+        AddressEpoch::from_raw(seal.permit().permit_seq()).unwrap()
+    );
+    assert_eq!(
+        seal.address().address_ref.as_bytes(),
+        seal.permit().assignment_id()
+    );
     assert_eq!(seal.address().address, seal.permit().address());
     assert_eq!(seal.address().address, seal.assignment().address().octets());
-    assert_eq!(seal.grant().session_id(), owners.attached.grant.session_id());
+    assert_eq!(
+        seal.grant().session_id(),
+        owners.attached.grant.session_id()
+    );
 
     // The guard's current view must name the same IPv4/epoch/reference as the
     // seal; once the monotonic deadline passes, neither the guard nor the
@@ -2102,6 +2774,9 @@ fn seal_records_static_branch_and_follows_guard_address_state() {
         other => panic!("seal address must be current in the guard: {other:?}"),
     }
     let stale = installed.valid_until;
-    assert!(matches!(owners.edge.guard().address_state(stale), State::Stale));
+    assert!(matches!(
+        owners.edge.guard().address_state(stale),
+        State::Stale
+    ));
     assert!(stale >= seal.address().valid_until);
 }

@@ -17,13 +17,14 @@ use openssl::pkey::PKey;
 
 struct TempDir(PathBuf);
 impl TempDir {
-    fn new(label: &str) -> Self {
+    fn new(_label: &str) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "boreas-cli-e2e-{label}-{}-{}",
+        let path = PathBuf::from(format!(
+            "/tmp/boreas-cli-e2e-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
+        assert!(path.as_os_str().as_encoded_bytes().len() <= 100);
         fs::create_dir_all(&path).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
         Self(path)

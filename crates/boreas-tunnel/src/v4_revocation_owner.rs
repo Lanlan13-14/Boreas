@@ -191,6 +191,22 @@ fn retired_peers_for_import_ack_preserving(
     retired
 }
 
+/// Peer-level retire decision over per-direction survival verdicts.
+///
+/// The owner calls this with the verdicts of *both* directions of every
+/// non-importing peer (`survives_import` per direction). A peer retires
+/// as a whole pair when **either** direction fails; peers whose both
+/// directions survive are never retired. This is the direction-aware
+/// wrapper the caller actually needs: the pairing rule lives here once,
+/// so no call site can accidentally retire every peer that has *any*
+/// direction listed (e.g. by pushing on every seen peer).
+fn retired_peers_for_import_directional(
+    direction_survives: impl IntoIterator<Item = (u8, bool)>,
+    ack_pending: impl IntoIterator<Item = u8>,
+) -> Vec<u8> {
+    retired_peers_for_import_ack_preserving(direction_survives, ack_pending)
+}
+
 // The caller's verifier supplies the missing current authorization-epoch and
 // status checks. Independently verify the exact returned bytes under the local
 // current operational grant so an otherwise-valid ACK by an old key cannot
@@ -1271,7 +1287,11 @@ impl<C: Checkpoint, K: Cleanup> RevocationOwner<C, K> {
                         })
                     })
                     .collect();
-                retired_peers = retired_peers_for_import_ack_preserving(verdicts, ack_pending);
+                // Direction-aware pairing over the same per-direction
+                // verdicts: a peer is retired only when at least one of
+                // its directions fails `survives_import`; peers whose both
+                // directions survive are never retired.
+                retired_peers = retired_peers_for_import_directional(verdicts, ack_pending);
             }
             for peer in &retired_peers {
                 for direction in [false, true] {
@@ -2218,7 +2238,7 @@ mod tests {
         assert_eq!(single, vec![7]);
         // Every direction survives: nobody retires.
         assert_eq!(
-            retired_peers_for_import([(2u8, false), (2, true), (9, false), (9, true)]),
+            retired_peers_for_import([(2u8, true), (2, true), (9, true), (9, true)]),
             Vec::<u8>::new()
         );
         // No sessions at all: nobody retires.
@@ -2273,6 +2293,39 @@ mod tests {
         // Fully surviving pair unaffected by the exemption table.
         assert_eq!(
             retired_peers_for_import_ack_preserving([(3u8, true), (3, true)], [3u8]),
+            Vec::<u8>::new()
+        );
+    }
+
+    /// Direction-aware pairing pins the exact failure symptom: a peer
+    /// whose *both* directions survive must never be retired, even
+    /// though verdicts for both of its directions are present in the
+    /// input. Only peers with at least one non-surviving direction
+    /// retire, as a whole pair.
+    #[test]
+    fn retired_peers_direction_aware_never_retires_surviving_peer() {
+        // Peer 2 survives both directions; peer 8 fails in one.
+        assert_eq!(
+            retired_peers_for_import_directional(
+                [(2u8, true), (2, true), (8, true), (8, false)],
+                Vec::<u8>::new()
+            ),
+            vec![8]
+        );
+        // Both peers fully live: nobody retires.
+        assert_eq!(
+            retired_peers_for_import_directional(
+                [(2u8, true), (2, true), (9, true), (9, true)],
+                Vec::<u8>::new()
+            ),
+            Vec::<u8>::new()
+        );
+        // ACK-pending exemption still applies at peer level.
+        assert_eq!(
+            retired_peers_for_import_directional(
+                [(3u8, false), (3, true), (4, true), (4, true)],
+                [3u8]
+            ),
             Vec::<u8>::new()
         );
     }

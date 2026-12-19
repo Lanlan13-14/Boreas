@@ -3068,18 +3068,21 @@ mod linux_daemon {
                     multi_active::Endpoint::Edge(client, target)
                 }
             };
-            return multi_active::run(endpoint, multi_active::Run {
-                profile,
-                policy: session_policy,
-                backend: e2e_backend,
-                tun: &tun_endpoint,
-                mtu,
-                status_path: &status_path,
-                policy_window,
-                store: status_store,
-                max_seconds,
-                counters: &counters,
-            });
+            return multi_active::run(
+                endpoint,
+                multi_active::Run {
+                    profile,
+                    policy: session_policy,
+                    backend: e2e_backend,
+                    tun: &tun_endpoint,
+                    mtu,
+                    status_path: &status_path,
+                    policy_window,
+                    store: status_store,
+                    max_seconds,
+                    counters: &counters,
+                },
+            );
         }
 
         if let Some(sources) = &dns_sources {
@@ -3292,6 +3295,12 @@ mod linux_daemon {
             let err = std::io::Error::last_os_error();
             if err.kind() == std::io::ErrorKind::Interrupted {
                 return Ok(false);
+            }
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Unsupported
+            ) {
+                return Ok(true);
             }
             return Err(format!("daemon: cannot measure TCP unsent bytes: {err}"));
         }
@@ -3945,12 +3954,15 @@ mod linux_daemon {
                         },
                         Ordering::SeqCst,
                     );
-                    link = Some((index, HopLink {
-                        session,
-                        fd,
-                        _socket: socket,
-                        _permit: permit,
-                    }));
+                    link = Some((
+                        index,
+                        HopLink {
+                            session,
+                            fd,
+                            _socket: socket,
+                            _permit: permit,
+                        },
+                    ));
                     break;
                 }
                 Err(EndpointAttemptError::TryBackup(_error)) => continue,
@@ -5097,10 +5109,10 @@ mod linux_daemon {
 
         #[test]
         fn endpoint_selection_used_by_connect_loop_and_names_honor_overrides() {
-            assert_eq!(connect_endpoints("primary:443", Some("backup:443")), vec![
-                "primary:443",
-                "backup:443"
-            ]);
+            assert_eq!(
+                connect_endpoints("primary:443", Some("backup:443")),
+                vec!["primary:443", "backup:443"]
+            );
             assert_eq!(connect_endpoints("cli:9443", None), vec!["cli:9443"]);
             assert_eq!(
                 endpoint_tls_name("backup.example:8443").unwrap(),

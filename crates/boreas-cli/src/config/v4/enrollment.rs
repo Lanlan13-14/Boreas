@@ -139,7 +139,10 @@ impl OnlineEnrollmentPolicy {
         let Body::Core(core) = &config.body else {
             return Err(EnrollmentAdmitError::NotOnline);
         };
-        if config.role != Role::Core || !core.enrollment.is_online() {
+        if config.role != Role::Core
+            || !core.enrollment.enabled
+            || core.enrollment.mode != EnrollmentMode::Online
+        {
             return Err(EnrollmentAdmitError::NotOnline);
         }
         if core.enrollment.mode != EnrollmentMode::Online || core.enrollment_grant.is_none() {
@@ -614,6 +617,14 @@ fn journal_name_valid(raw: &str) -> bool {
 /// touches the filesystem, so symlink/permission validation remains the
 /// store's `canonical_storage_path` duty on open.
 fn validate_absolute_dir(path: &Path) -> Result<(), EnrollmentAdmitError> {
+    if path
+        .as_os_str()
+        .to_string_lossy()
+        .split(['/', '\\'])
+        .any(|component| component == "." || component == "..")
+    {
+        return Err(EnrollmentAdmitError::InvalidInput);
+    }
     let mut normals = 0usize;
     for component in path.components() {
         match component {

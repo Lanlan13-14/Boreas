@@ -193,7 +193,8 @@ impl AddressClient {
         // accepted, so an invalid ASSIGN cannot consume this transaction. The
         // current ASSIGN wire form does not echo that nonce; ACK correlation is
         // a separate client-chosen label and cannot be compared with it.
-        let _request_nonce = self.nonce.ok_or(Error::InvalidTransition)?;        if correlation == [0; 16]
+        let _request_nonce = self.nonce.ok_or(Error::InvalidTransition)?;
+        if correlation == [0; 16]
             || lease_binding.session_id().as_bytes().as_slice()
                 != attachment.session_id().as_bytes().as_slice()
             || lease.expires() <= now
@@ -479,9 +480,11 @@ mod tests {
             static_reservations: vec![],
         };
         let raw = candidate.encode().unwrap();
-        let mut input = v4_address_directory::DOMAIN.to_vec();
-        input.extend_from_slice(&raw);
-        let (pin, policy, ed, pq, core_ed, core_pq) = m.address_test_evidence(&input);
+        // `sign_domain` already prepends DOMAIN (`domain || message`) and
+        // `verify` re-frames with DOMAIN internally, so the signing input
+        // must be `raw` alone — prepending DOMAIN here would double-frame
+        // the signature and make `verify` return `Err`.
+        let (pin, policy, ed, pq, core_ed, core_pq) = m.address_test_evidence(&raw);
         let directory =
             v4_address_directory::verify(&raw, &ed, &pq, &pin, &policy, 1, sha256(&raw), NOW_US)
                 .unwrap();

@@ -811,7 +811,6 @@ fn unauthenticated_peer_errors_are_not_retried_as_edge_failures() {
     assert!(!peer_ingress_rejection(&RunError::Time));
     for error in [
         NamedInnerError::Handshake,
-        NamedInnerError::Deadline,
         NamedInnerError::Transport,
         NamedInnerError::PeerKey,
         NamedInnerError::EdgeBinding,

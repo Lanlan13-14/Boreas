@@ -59,36 +59,37 @@
 use std::fmt;
 
 use boreas_pki::{
+    MAX_HOME_CORE_ID, NetworkRootPin, VerifiedNetworkContext,
     management::ManagementTrust,
-    node_directory::{verify_membership, VerifiedMembership},
+    node_directory::{VerifiedMembership, verify_membership},
     provisioning::RootsBundle,
-    root_authorization::{verify_raw as verify_root_authorization, VerifiedIssuerAuthorization},
+    root_authorization::{VerifiedIssuerAuthorization, verify_raw as verify_root_authorization},
     v4_access::{
-        verify_initial_access, ExpectedInitialAccess, InitialAccessVerification,
-        VerifiedInitialAccess, INITIAL_ACCESS_EPOCH, INITIAL_ACCESS_TBS_LEN,
+        ExpectedInitialAccess, INITIAL_ACCESS_EPOCH, INITIAL_ACCESS_TBS_LEN,
+        InitialAccessVerification, VerifiedInitialAccess, verify_initial_access,
     },
     v4_attach::{
-        verify_core_operational as verify_core_operational_grant, ChannelBinding,
-        CoreAttachmentSigner, VerifiedCoreOperational,
+        ChannelBinding, CoreAttachmentSigner, VerifiedCoreOperational,
+        verify_core_operational as verify_core_operational_grant,
     },
     v4_core_trust::{
-        verify_core_hop_key_binding, CoreHopStatement, CoreHopVerification, ExpectedCoreHop,
-        VerifiedCoreHopKey, CORE_HOP_TBS_LEN,
+        CORE_HOP_TBS_LEN, CoreHopStatement, CoreHopVerification, ExpectedCoreHop,
+        VerifiedCoreHopKey, verify_core_hop_key_binding,
     },
     v4_edge_trust::{
-        verify_named_edge_hop_binding, ExpectedNamedEdgeHop, NamedEdgeHopStatement,
-        NamedEdgeHopVerification, VerifiedNamedEdgeHop, NAMED_EDGE_HOP_TBS_LEN,
+        ExpectedNamedEdgeHop, NAMED_EDGE_HOP_TBS_LEN, NamedEdgeHopStatement,
+        NamedEdgeHopVerification, VerifiedNamedEdgeHop, verify_named_edge_hop_binding,
     },
     v4_revoke_grant::{
-        verify_edge_access_revoker_grant, ExpectedRevokerCore, RevokeGrantStatement,
-        RevokeGrantVerification, VerifiedEdgeAccessRevokeScope, EDGE_ACCESS_REVOKER_GRANT_TBS_LEN,
+        EDGE_ACCESS_REVOKER_GRANT_TBS_LEN, ExpectedRevokerCore, RevokeGrantStatement,
+        RevokeGrantVerification, VerifiedEdgeAccessRevokeScope, verify_edge_access_revoker_grant,
     },
     v4_static_permit::CoreStaticPermitSigner,
     v4_static_trust::{
-        verify_static_assignment, Anchor, DeviceSubject, ExpectedStaticAssignment,
-        StaticAssignmentVerification, VerifiedStaticAssignment, STATIC_ASSIGNMENT_TBS_LEN,
+        Anchor, DeviceSubject, ExpectedStaticAssignment, STATIC_ASSIGNMENT_TBS_LEN,
+        StaticAssignmentVerification, VerifiedStaticAssignment, verify_static_assignment,
     },
-    verify_network_policy, NetworkRootPin, VerifiedNetworkContext, MAX_HOME_CORE_ID,
+    verify_network_policy,
 };
 use boreas_proto::objects::{MldsaParameterSet, NodeRole, ObjectBody};
 use boreas_tunnel::v4_inner_named::{
@@ -969,10 +970,7 @@ impl ProvisionedCore {
 
     /// Ed25519 operational private key PEM, when the config supplied one.
     pub fn operational_ed25519_private_pem(&self) -> Option<&[u8]> {
-        self.local
-            .operational_ed25519_private_pem
-            .as_deref()
-            .map(|v| v.to_vec())
+        self.local.operational_ed25519_private_pem.as_deref()
     }
 
     /// Trust anchor already checked against the configured root pin.

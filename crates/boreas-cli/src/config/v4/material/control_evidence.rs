@@ -16,10 +16,10 @@ use boreas_proto::node_directory::{self, Endpoints, Locator, Service};
 use toml::{Table, Value};
 
 use super::{
-    decode_base64, decode_hex_array, decode_hex_box, MaterialError, ED25519_SIGNATURE_LEN,
-    MLDSA65_SIGNATURE_LEN,
+    ED25519_SIGNATURE_LEN, MLDSA65_SIGNATURE_LEN, MaterialError, decode_base64, decode_hex_array,
+    decode_hex_box,
 };
-use crate::config::v4::model::{Config, CORE_CONTROL_MAX};
+use crate::config::v4::model::{CORE_CONTROL_MAX, Config};
 use crate::config::v4::schema::CORE_CONTROL_KEYS;
 
 const MAX_MANIFEST: usize = 4096;
@@ -334,7 +334,8 @@ fn parse_fence(value: &Value) -> Result<FenceEvidence, MaterialError> {
             let current = match (sequence, digest) {
                 (None, None) => None,
                 (Some(_), Some(_)) => Some((
-                    decode_hex_array(required_str(table, "digest")?)?,
+                    decode_hex_array(required_str(table, "digest")?)
+                        .map_err(|_| MaterialError::ControlEvidenceInvalid)?,
                     required_u64(table, "sequence")?,
                 )),
                 _ => return Err(MaterialError::ControlEvidenceInvalid),
@@ -418,14 +419,17 @@ fn parse_endpoints(value: &Value) -> Result<Vec<u8>, MaterialError> {
         });
     }
     let endpoints = Endpoints {
-        net: decode_hex_array(required_str(table, "net")?)?,
-        policy: decode_hex_array(required_str(table, "policy")?)?,
+        net: decode_hex_array(required_str(table, "net")?)
+            .map_err(|_| MaterialError::ControlEvidenceInvalid)?,
+        policy: decode_hex_array(required_str(table, "policy")?)
+            .map_err(|_| MaterialError::ControlEvidenceInvalid)?,
         issuer: decode_base64(required_str(table, "issuer")?, 64)?,
         issuer_generation: required_u64(table, "issuer-generation")?,
         core: u8::try_from(required_u64(table, "core")?)
             .map_err(|_| MaterialError::ControlEvidenceInvalid)?,
         identity_generation: required_u64(table, "identity-generation")?,
-        identity_hash: decode_hex_array(required_str(table, "identity-hash")?)?,
+        identity_hash: decode_hex_array(required_str(table, "identity-hash")?)
+            .map_err(|_| MaterialError::ControlEvidenceInvalid)?,
         seq: required_u64(table, "sequence")?,
         issued: required_u64(table, "issued")?,
         expires: required_u64(table, "expires")?,
@@ -450,9 +454,12 @@ fn signed_object(
 > {
     reject_unknown(table, keys)?;
     Ok((
-        decode_base64(required_str(table, keys[0])?, limit)?,
-        decode_hex_array(required_str(table, keys[1])?)?,
-        decode_hex_box(required_str(table, keys[2])?)?,
+        decode_base64(required_str(table, keys[0])?, limit)
+            .map_err(|_| MaterialError::ControlEvidenceInvalid)?,
+        decode_hex_array(required_str(table, keys[1])?)
+            .map_err(|_| MaterialError::ControlEvidenceInvalid)?,
+        decode_hex_box(required_str(table, keys[2])?)
+            .map_err(|_| MaterialError::ControlEvidenceInvalid)?,
     ))
 }
 
@@ -508,7 +515,7 @@ mod tests {
     //! a `VerifiedCoreHopKey`.
 
     use super::*;
-    use boreas_pki::v4_core_trust::{CoreHopAuthority, CORE_HOP_TBS_LEN};
+    use boreas_pki::v4_core_trust::{CORE_HOP_TBS_LEN, CoreHopAuthority};
     use boreas_pki::v4_current_authority::Entry;
     use boreas_pki::v4_revocation_event::KeyBinding;
     use boreas_proto::node_directory::Envelope;

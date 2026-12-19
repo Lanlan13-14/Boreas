@@ -1413,16 +1413,17 @@ impl ReconcileSession {
                         .lock()
                         .map_err(|_| bad())?
                         .next_ack_recovery(self.peer, utc)?
-                } {
-                    if self.pulls >= MAX_PULLS {
-                        return Err(bad());
-                    }
-                    self.pulls += 1;
-                    self.pending = Some((namespace, seq));
-                    self.recovery_pending = Some((namespace, seq, digest));
-                    self.queue(PULL, &pull_encode(namespace, seq)?)?;
-                    return Ok(false);
                 }
+            {
+                if self.pulls >= MAX_PULLS {
+                    return Err(bad());
+                }
+                self.pulls += 1;
+                self.pending = Some((namespace, seq));
+                self.recovery_pending = Some((namespace, seq, digest));
+                self.queue(PULL, &pull_encode(namespace, seq)?)?;
+                return Ok(false);
+            }
             let missing = {
                 self.runtime
                     .lock()
@@ -1829,8 +1830,51 @@ mod tests_multievent_ack {
         assert!(ex.advance_local(d2, dl).is_ok());
         ex.commit_receipt(d2).unwrap();
         assert_eq!(ex.confirmed, Some(d2));
-        // Third concurrent while d2 outstanding must be rejected
-        assert!(ex.advance_local(digest_seed(13), dl).is_err());
+        // d2 is confirmed, so d13 is the next sequential event, not a
+        // concurrent ACK. The following distinct digest must be rejected
+        // while d13 is outstanding.
+        ex.advance_local(digest_seed(13), dl).unwrap();
+        assert_eq!(ex.pending.map(|p| p.0), Some(digest_seed(13)));
+        assert_eq!(ex.confirmed, Some(d2));
+        assert!(ex.advance_local(digest_seed(14), dl).is_err());
+    }
+
+    /// Bounded semantics: after the second event is *confirmed*, a third
+    /// *distinct* digest while that second is still the retained
+    /// `confirmed` anchor must not be accepted as a new outstanding
+    /// pending unless the prior confirmed has been superseded by a
+    /// receipt. `advance_local` accepts only one pending at a time;
+    /// once confirmed(d2) holds with no pending, the next sequential
+    /// event (d3) becomes pending and, once confirmed, d2 is forgotten
+    /// (only one retained). A *fourth* concurrent digest while d3 is
+    /// pending fails closed.
+    #[test]
+    fn third_event_after_second_confirmed_accepted_only_once() {
+        let d1 = digest_seed(41);
+        let d2 = digest_seed(42);
+        let d3 = digest_seed(43);
+        let d4 = digest_seed(44);
+        let dl = std::time::Instant::now() + Duration::from_secs(5);
+        let mut ex = AckExchange::new();
+        ex.advance_local(d1, dl).unwrap();
+        ex.commit_receipt(d1).unwrap();
+        ex.advance_local(d2, dl).unwrap();
+        // While d2 is outstanding, a third concurrent digest is rejected.
+        assert!(ex.advance_local(d3, dl).is_err());
+        ex.commit_receipt(d2).unwrap();
+        assert_eq!(ex.confirmed, Some(d2));
+        // Now the third sequential event is admitted (retained d2 while
+        // d3 is outstanding, then d3 takes over on its receipt).
+        ex.advance_local(d3, dl).unwrap();
+        assert_eq!(ex.pending.map(|p| p.0), Some(d3));
+        assert_eq!(ex.confirmed, Some(d2));
+        // A fourth concurrent digest while d3 is pending fails closed
+        // and leaves the outstanding wait untouched.
+        assert!(ex.advance_local(d4, dl).is_err());
+        assert_eq!(ex.pending.map(|p| p.0), Some(d3));
+        ex.commit_receipt(d3).unwrap();
+        assert_eq!(ex.confirmed, Some(d3));
+        assert!(ex.commit_receipt(d2).is_err());
     }
 
     /// Regression: a duplicate ACKED for the previous event arriving while

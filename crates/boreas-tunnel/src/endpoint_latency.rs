@@ -528,25 +528,27 @@ mod tests {
 
     #[test]
     fn batch_after_first_four_candidates_is_probed() {
-        let first = TcpListener::bind("127.0.0.1:0").unwrap();
-        let first_addr = first.local_addr().unwrap();
-        let peer = thread::spawn(move || first.accept().unwrap().0);
+        // Batch 1: first four candidates all fail fast (injected Err, no real
+        // connect). Batch 2: the 5th candidate succeeds. This actually
+        // exercises the >4-candidate fall-through instead of returning early
+        // from batch 1. The fixture addresses are injected results only —
+        // no TEST-NET real `connect_timeout` is issued, which could block for
+        // minutes on a routed/filtered prefix.
         let later = TcpListener::bind("127.0.0.1:0").unwrap();
         let later_addr = later.local_addr().unwrap();
         let later_peer = thread::spawn(move || later.accept().unwrap().0);
-        let mut candidates: Vec<SocketAddr> = vec![
-            "192.0.2.1:9".parse().unwrap(),
-            "192.0.2.2:9".parse().unwrap(),
-            "192.0.2.3:9".parse().unwrap(),
-            "192.0.2.4:9".parse().unwrap(),
+        let candidates: Vec<SocketAddr> = vec![
+            "198.51.100.1:9".parse().unwrap(),
+            "198.51.100.2:9".parse().unwrap(),
+            "198.51.100.3:9".parse().unwrap(),
+            "198.51.100.4:9".parse().unwrap(),
             later_addr,
         ];
-        candidates[0] = first_addr;
         let selected = connect_lowest_latency_with(
             &candidates,
             Instant::now() + Duration::from_secs(2),
             |address, until| {
-                if address != first_addr && address != later_addr {
+                if address != later_addr {
                     thread::sleep(Duration::from_millis(30));
                     return Err(io::Error::new(io::ErrorKind::ConnectionRefused, "fixture"));
                 }
@@ -557,12 +559,8 @@ mod tests {
             },
         )
         .unwrap();
-        // The first batch already succeeded on `first_addr`, so the fifth
-        // candidate is never probed. Asserting the second-batch winner here
-        // would contradict the early-return batch semantics.
-        assert_eq!(selected.peer_addr().unwrap(), first_addr);
+        assert_eq!(selected.peer_addr().unwrap(), later_addr);
         drop(selected);
-        drop(peer.join().unwrap());
         drop(later_peer.join().unwrap());
     }
 

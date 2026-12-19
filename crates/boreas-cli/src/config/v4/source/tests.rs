@@ -11,16 +11,17 @@
 //! compiled only on Linux (see the `cfg` on `mod tests` in `source.rs`).
 
 use super::linux::{
-    absolute_path, ancestor_metadata_ok, classify_name, is_shard_name, open_at, open_directory_at,
-    open_proc_fd_directory, owner_is_trusted, source_from_target, Identity, NameClass,
+    Identity, NameClass, absolute_path, ancestor_metadata_ok, classify_name, is_shard_name,
+    open_at, open_directory_at, open_proc_fd_directory, owner_is_trusted, source_from_target,
 };
 use super::{
-    read, Shape, Source, SourceError, MAX_DOCUMENT_BYTES, MAX_MEMBERS, MAX_MEMBER_BYTES,
-    MAX_SCAN_ENTRIES,
+    MAX_DOCUMENT_BYTES, MAX_MEMBER_BYTES, MAX_MEMBERS, MAX_SCAN_ENTRIES, Shape, Source,
+    SourceError, read,
 };
 use std::ffi::{CString, OsStr};
 use std::fs::{File, Permissions};
 use std::io::Write;
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -265,7 +266,9 @@ fn v4_source_non_regular_shard_and_target_are_refused() {
     let sandbox = Sandbox::new("non-regular");
     let shards = create_dir(&sandbox.path("shards"), 0o700);
     make_fifo(&shards.join("fifo.toml"));
-    let _listener = std::os::unix::net::UnixListener::bind(shards.join("socket.toml")).unwrap();
+    let shards_fd = File::open(&shards).unwrap();
+    let socket_path = format!("/proc/self/fd/{}/socket.toml", shards_fd.as_raw_fd());
+    let _listener = std::os::unix::net::UnixListener::bind(socket_path).unwrap();
     std::fs::create_dir(shards.join("nested.toml")).unwrap();
 
     let error = read_in(&sandbox.root, "shards").unwrap_err();

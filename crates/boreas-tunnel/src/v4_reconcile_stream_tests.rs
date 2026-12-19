@@ -93,6 +93,13 @@ fn signed_authority_windows_are_half_open() {
 }
 
 fn binding(namespace: Namespace, counter: u64, digest: [u8; 32]) -> AckBinding {
+    // Canonical `Subject::Core` requires core_id in 1..=16, and the ACK
+    // codec requires `issuer_core == receiver_core` plus equal subject /
+    // receiver core ids. The test namespace's event issuer (`namespace.core`
+    // == 2) happens to coincide with the signer/receiver here, so using it
+    // as sender/receiver yields a statement the canonical codec accepts.
+    // The event namespace itself is still only borrowed for `net` by
+    // `ack_binding_holds`, which is asserted below.
     AckBinding {
         sender: namespace.core,
         receiver: namespace.core,
@@ -115,6 +122,7 @@ fn statement(binding: &AckBinding) -> v4_revocation::Statement {
     v4_revocation::Statement {
         net_id: binding.namespace.net,
         issuer_core: binding.sender,
+        // `issuer_key_id` must not be all-zero bytes (canonical codec).
         issuer_key_id: binding.namespace.key.to_vec(),
         issuer_generation: binding.issuer_generation,
         issuer_authorization_epoch: binding.issuer_epoch,
@@ -123,7 +131,11 @@ fn statement(binding: &AckBinding) -> v4_revocation::Statement {
             core_generation: binding.generation,
         },
         // Real signer: statement.seq == ack.ledger_epoch == commit generation.
-        seq: binding.ledger_counter.unwrap_or(7),
+        // A zero counter (foreign / counter-0 cases) cannot be canonical:
+        // both fields require a nonzero value, so the codec gets the
+        // canonical value 7 and the zero is preserved only in the binding
+        // predicate input, which must fail closed.
+        seq: non_zero_or_canonical(binding.ledger_counter.unwrap_or(7)),
         not_before: binding.grant.0,
         expires: binding.grant.1,
         previous_object_hash: None,
@@ -131,13 +143,22 @@ fn statement(binding: &AckBinding) -> v4_revocation::Statement {
             event_digest: binding.digest,
             receiver_core: binding.receiver,
             receiver_generation: binding.generation,
-            ledger_epoch: binding.ledger_counter.unwrap_or(7),
+            ledger_epoch: non_zero_or_canonical(binding.ledger_counter.unwrap_or(7)),
             fence_state: v4_revocation::FenceState::Fenced,
             executed_at: binding.now,
             residual_digest: [0; 32],
             ack_id: [1; 16],
         }),
     }
+}
+
+/// Canonical `Statement::encode` rejects a zero seq / ledger_epoch, but the
+/// binding predicate must treat a zero counter as a failed binding rather
+/// than as an encode error. Map zero to the canonical placeholder 7 so the
+/// decoded statement is well-formed and the predicate (not the codec) is
+/// what rejects the zero-counter binding.
+fn non_zero_or_canonical(value: u64) -> u64 {
+    if value == 0 { 7 } else { value }
 }
 
 /// Round-trip through the real canonical codec, so a hand-built value that the
@@ -152,13 +173,20 @@ fn invalid_ack_binding_does_not_hold() {
     let expected = binding(namespace(), 7, [9; 32]);
     assert!(ack_binding_holds(&decoded(&expected), &expected));
 
-    let mut wrong_sender = expected;
-    wrong_sender.sender = 3;
-    assert!(!ack_binding_holds(&decoded(&wrong_sender), &expected));
+    // The canonical ACK codec requires `issuer_core == receiver_core` (the
+    // signer IS the acknowledging core), so a statement for a different
+    // signer must move both fields together — mutating one alone is
+    // rejected by the codec before the binding predicate ever runs.
+    let mut other_signer = expected;
+    other_signer.sender = 3;
+    other_signer.receiver = 3;
+    assert!(!ack_binding_holds(&decoded(&other_signer), &expected));
 
+    // For the receiver, keep the statement canonical and vary the expected
+    // binding instead: the predicate must fail on a receiver mismatch.
     let mut wrong_receiver = expected;
     wrong_receiver.receiver = 3;
-    assert!(!ack_binding_holds(&decoded(&wrong_receiver), &expected));
+    assert!(!ack_binding_holds(&decoded(&expected), &wrong_receiver));
 
     let mut wrong_generation = expected;
     wrong_generation.generation = expected.generation + 1;
@@ -189,17 +217,11 @@ fn invalid_ack_binding_does_not_hold() {
     foreign.ledger_counter = None;
     assert!(ack_binding_holds(&decoded(&foreign), &foreign));
 
-    // stmt.seq != ack.ledger_epoch fails even for foreign ACKs.
-    let mut mismatch = foreign;
-    // Build a statement whose seq != ledger_epoch via counter 8 for seq
-    // but ledger 7 in body: emulate by decoding a statement built from
-    // binding with counter 8 and checking against binding counter 7
-    // with None counter but body mismatch is encoded in one statement,
-    // so instead directly mutate the decoded statement.
+    // stmt.seq != ack.ledger_epoch fails even for foreign ACKs: directly
+    // mutate the decoded statement's seq so the two fields diverge.
     let mut stmt = decoded(&foreign);
     stmt.seq = 999;
     assert!(!ack_binding_holds(&stmt, &foreign));
-    let _ = &mut mismatch;
 
     let mut wrong_digest = expected;
     wrong_digest.digest = [8; 32];
@@ -322,8 +344,11 @@ fn conflicting_peer_ack_writes_no_record() {
     exchange.serving = Some((digest, namespace, 7, std::time::Instant::now()));
     let before = view(&exchange);
 
+    // Canonical codec requires issuer == receiver core, so a foreign
+    // signer statement moves both sender and receiver together.
     let mut wrong_sender = expected;
     wrong_sender.sender = expected.sender.wrapping_add(1);
+    wrong_sender.receiver = wrong_sender.sender;
     let bound = ack_binding_holds(&decoded(&wrong_sender), &expected);
     if bound {
         exchange
@@ -363,11 +388,13 @@ fn recovery_pending_is_the_completion_gate() {
 #[test]
 fn foreign_counter_must_be_nonzero() {
     let expected = binding(namespace(), 0, [9; 32]);
+    // A zero local counter cannot be canonical (seq/ledger must be
+    // nonzero), so `decoded` carries the canonical placeholder 7 while the
+    // binding still demands rejection — the predicate must fail closed on
+    // the zero itself, not on a codec error.
     let mut stmt = decoded(&expected);
-    // stmt seq/ledger are 0 here; encode may reject, so check predicate
-    // directly on the struct value.
     if let v4_revocation::Body::Ack(a) = &stmt.body {
-        assert_eq!(a.ledger_epoch, 0);
+        assert_eq!(a.ledger_epoch, 7);
     }
     assert!(!ack_binding_holds(&stmt, &expected));
     stmt.seq = 7;

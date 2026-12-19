@@ -358,6 +358,7 @@ fn real_pq_two_business_streams_packets_bad_identity_revocation_and_tun_boundary
     let mut a = fixture.edge;
     let mut b = fixture.core;
     let now = MonoTime::from_millis(10);
+    let now_us = real_tls_tests::NOW_US;
     assert!(now < a.guard().expires_at() && now < edge_seal.address().valid_until);
     let open = request(
         core_id.node_id,
@@ -379,11 +380,11 @@ fn real_pq_two_business_streams_packets_bad_identity_revocation_and_tun_boundary
     let mut servers = Vec::new();
     let (stx, srx) = mpsc::channel();
     while servers.len() < 2 && Instant::now() < deadline {
-        a.poll(now).unwrap();
+        a.poll_authorized(now, now_us).unwrap();
         if let Some(SessionEvent::Open {
             id,
             lane: Lane::Business,
-        }) = b.poll(now).unwrap()
+        }) = b.poll_authorized(now, now_us).unwrap()
         {
             let pipe = b.adopt(id, deadline).unwrap();
             let c = core_crypto.clone();
@@ -398,8 +399,8 @@ fn real_pq_two_business_streams_packets_bad_identity_revocation_and_tun_boundary
     let mut ac = Vec::new();
     let mut bc = Vec::new();
     while (ac.len() < 2 || bc.len() < 2) && Instant::now() < deadline {
-        a.poll(now).unwrap();
-        b.poll(now).unwrap();
+        a.poll_authorized(now, now_us).unwrap();
+        b.poll_authorized(now, now_us).unwrap();
         while let Ok((id, v)) = rx.try_recv() {
             ac.push((id, v.unwrap()));
         }
@@ -450,8 +451,8 @@ fn real_pq_two_business_streams_packets_bad_identity_revocation_and_tun_boundary
     tb.inject(&y).unwrap();
     let (mut got_x, mut got_y) = (None, None);
     while Instant::now() < deadline && (got_x.is_none() || got_y.is_none()) {
-        a.poll(now).unwrap();
-        b.poll(now).unwrap();
+        a.poll_authorized(now, now_us).unwrap();
+        b.poll_authorized(now, now_us).unwrap();
         oa.tick().unwrap();
         ob.tick().unwrap();
         if got_x.is_none() {
@@ -465,8 +466,8 @@ fn real_pq_two_business_streams_packets_bad_identity_revocation_and_tun_boundary
     assert_eq!(got_x, Some(x.clone()));
     assert_eq!(got_y, Some(y));
     for _ in 0..64 {
-        a.poll(now).unwrap();
-        b.poll(now).unwrap();
+        a.poll_authorized(now, now_us).unwrap();
+        b.poll_authorized(now, now_us).unwrap();
         thread::yield_now();
     }
     ta.inject(&x).unwrap();
@@ -491,11 +492,11 @@ fn real_pq_two_business_streams_packets_bad_identity_revocation_and_tun_boundary
     let (bt, br) = mpsc::channel();
     let mut bad_server = None;
     while Instant::now() < deadline && bad_server.is_none() {
-        a.poll(now).unwrap();
+        a.poll_authorized(now, now_us).unwrap();
         if let Some(SessionEvent::Open {
             id,
             lane: Lane::Business,
-        }) = b.poll(now).unwrap()
+        }) = b.poll_authorized(now, now_us).unwrap()
         {
             let pipe = b.adopt(id, deadline).unwrap();
             let c = bad_core.clone();
@@ -513,14 +514,14 @@ fn real_pq_two_business_streams_packets_bad_identity_revocation_and_tun_boundary
             rejected = true;
             break;
         }
-        let _ = a.poll(now);
-        let _ = b.poll(now);
+        let _ = a.poll_authorized(now, now_us);
+        let _ = b.poll_authorized(now, now_us);
         thread::yield_now();
     }
     assert!(rejected);
     a.guard().revoke(MonoTime::from_millis(11));
     assert!(matches!(
-        a.poll(MonoTime::from_millis(11)),
+        a.poll_authorized(MonoTime::from_millis(11), now_us),
         Err(SessionError::Authorization | SessionError::Closed)
     ));
     assert!(ac[0].1.fence().is_closed());
@@ -650,6 +651,7 @@ fn session_expiry_closes_adopted_worker_pipe() {
     // The sealed handoff uses the real attachment expiry. Reaching it drops
     // the adopted worker and leaves the session permanently closed.
     let fixture = runtime_attached_pair();
+    let now_us = real_tls_tests::NOW_US;
     let mut session = fixture.edge;
     let seal = session
         .attachment_evidence()
@@ -672,10 +674,10 @@ fn session_expiry_closes_adopted_worker_pipe() {
         .adopt(id, Instant::now() + Duration::from_secs(5))
         .unwrap();
     assert!(!pipe.is_closed());
-    assert!(session.poll(before).is_ok());
+    assert!(session.poll_authorized(before, now_us).is_ok());
     assert!(!pipe.is_closed());
     assert!(matches!(
-        session.poll(expiry),
+        session.poll_authorized(expiry, now_us),
         Err(SessionError::Authorization)
     ));
     assert!(pipe.is_closed());
@@ -684,7 +686,10 @@ fn session_expiry_closes_adopted_worker_pipe() {
         Err(SessionError::Closed)
     ));
     assert!(matches!(
-        session.poll(MonoTime::from_millis(expiry.millis().saturating_add(1))),
+        session.poll_authorized(
+            MonoTime::from_millis(expiry.millis().saturating_add(1)),
+            now_us
+        ),
         Err(SessionError::Closed)
     ));
 }

@@ -245,7 +245,8 @@ mod native {
     fn start_configured(path: &Path) -> Result<String, RunError> {
         let loaded = load::load(path).map_err(RunError::Load)?;
         if loaded.config.role != Role::Core {
-            return run_with_retry(path, None, None, None, None, None);
+            let mut scheduler = None;
+            return run_with_retry(path, None, None, None, None, &mut scheduler);
         }
         let mut floor = trusted_now_us()?;
         let now = observe_time(&mut floor)?;
@@ -331,7 +332,7 @@ mod native {
                 Some(&acceptor),
                 Some(&listeners),
                 Some(&outer),
-                None,
+                &mut None,
             )
         } else {
             let mut scheduler = super::super::revocation_runtime::ReconciliationScheduler::new(
@@ -382,7 +383,7 @@ mod native {
                 Some(&acceptor),
                 Some(&listeners),
                 Some(&outer),
-                Some(&mut scheduler),
+                &mut Some(&mut scheduler),
             )
         }
     }
@@ -422,7 +423,7 @@ mod native {
             None,
             None,
             None,
-            None,
+            &mut None,
         ))
     }
 
@@ -559,7 +560,7 @@ mod native {
         acceptor: Option<&NamedCoreAcceptor>,
         listeners: Option<&[TcpListener]>,
         outer: Option<&[Option<OpenSslOuterTlsAcceptor>]>,
-        scheduler: Option<&mut dyn ReconciliationDriver>,
+        scheduler: &mut Option<&mut dyn ReconciliationDriver>,
     ) -> Result<String, RunError> {
         // The caller owns the concrete scheduler; this loop only ever
         // forwards its trait object, so it is reborrowed for every turn.
@@ -583,7 +584,7 @@ mod native {
                 acceptor,
                 listeners,
                 outer,
-                scheduler.as_deref_mut(),
+                scheduler,
             ) {
                 Err(error) if role == Role::Edge && retryable_establishment(&error) => {
                     retry_wait(&mut retry_round)?;
@@ -657,7 +658,7 @@ mod native {
         acceptor: Option<&NamedCoreAcceptor>,
         listeners: Option<&[TcpListener]>,
         outer: Option<&[Option<OpenSslOuterTlsAcceptor>]>,
-        scheduler: Option<&mut dyn ReconciliationDriver>,
+        scheduler: &mut Option<&mut dyn ReconciliationDriver>,
     ) -> Result<String, RunError> {
         let loaded = load::load(path).map_err(RunError::Load)?;
         let config = loaded.config;
@@ -737,14 +738,8 @@ mod native {
                     let acceptor = acceptor.ok_or(RunError::NamedCoreHop)?;
                     let listeners = listeners.ok_or(RunError::NamedCoreHop)?;
                     let outer = outer.ok_or(RunError::HelloProfile)?;
-                    let (inner, class, handshake_deadline) = accept_core(
-                        plan,
-                        acceptor,
-                        listeners,
-                        outer,
-                        utc_floor,
-                        scheduler.as_deref_mut(),
-                    )?;
+                    let (inner, class, handshake_deadline) =
+                        accept_core(plan, acceptor, listeners, outer, utc_floor, scheduler)?;
                     let keepalive = match class {
                         V4Transport::Direct => plan.direct_ping_interval(),
                         V4Transport::Wss => plan.wss_ping_interval(),
@@ -776,25 +771,18 @@ mod native {
                         // mark the peer ready or to silently keep looping,
                         // and any runtime refusal is a terminal
                         // `RevocationStartup`, not a retryable drop.
-                        let adopted = match scheduler.as_deref_mut() {
+                        let adopted = match scheduler.as_mut() {
                             Some(scheduler) => scheduler.offer_peer_exchange(exchange)?,
-                            None => {
-                                return Err(RunError::RevocationStartup(
-                                    super::super::revocation_runtime::StartupError::CorePeerMismatch,
-                                ));
-                            }
+                            None => return Err(RunError::RevocationStartup(
+                                super::super::revocation_runtime::StartupError::CorePeerMismatch,
+                            )),
                         };
                         if !adopted {
                             return Err(RunError::RevocationStartup(
                                 super::super::revocation_runtime::StartupError::CorePeerMismatch,
                             ));
                         }
-                        run_core_accept_turn(
-                            scheduler.as_deref_mut(),
-                            listeners,
-                            outer,
-                            utc_floor,
-                        )?;
+                        run_core_accept_turn(scheduler, listeners, outer, utc_floor)?;
                         continue 'attach;
                     }
                     if entrance == PeerEntrance::Unsupported {
@@ -903,14 +891,9 @@ mod native {
         mut outcome: AttachedSession,
         utc_floor: &mut u64,
         time_floor: u64,
-        scheduler: Option<&mut dyn ReconciliationDriver>,
+        scheduler: &mut Option<&mut dyn ReconciliationDriver>,
     ) -> Result<String, RunError> {
-        let result = handoff_and_drive(
-            &mut outcome,
-            utc_floor,
-            time_floor,
-            scheduler.as_deref_mut(),
-        );
+        let result = handoff_and_drive(&mut outcome, utc_floor, time_floor, scheduler);
         outcome.retire()?;
         result
     }
@@ -926,9 +909,9 @@ mod native {
     /// `None` is the no-op Edge/legacy value and keeps the old behaviour.
     #[inline]
     fn drive_scheduler_turn(
-        scheduler: Option<&mut dyn ReconciliationDriver>,
+        scheduler: &mut Option<&mut dyn ReconciliationDriver>,
     ) -> Result<(), RunError> {
-        match scheduler {
+        match scheduler.as_mut() {
             Some(scheduler) => scheduler.drive_once(),
             None => Ok(()),
         }
@@ -938,7 +921,7 @@ mod native {
         outcome: &mut AttachedSession,
         utc_floor: &mut u64,
         time_floor: u64,
-        scheduler: Option<&mut dyn ReconciliationDriver>,
+        scheduler: &mut Option<&mut dyn ReconciliationDriver>,
     ) -> Result<String, RunError> {
         let started = outcome.started;
         match &mut outcome._session {
@@ -1028,17 +1011,11 @@ mod native {
                 // reborrow dies before the session is polled again and
                 // before `sleep_attach_wake` sleeps, so neither the session
                 // borrow nor the sleep ever observes the scheduler `&mut`.
-                drive_scheduler_turn(scheduler.as_deref_mut())?;
+                drive_scheduler_turn(scheduler)?;
                 sleep_attach_wake(wake);
             }
         };
-        let result = drive_business(
-            &mut business,
-            outcome,
-            utc_floor,
-            time_floor,
-            scheduler.as_deref_mut(),
-        );
+        let result = drive_business(&mut business, outcome, utc_floor, time_floor, scheduler);
         business.shutdown();
         drop(business);
         result
@@ -1054,7 +1031,7 @@ mod native {
         outcome: &AttachedSession,
         utc_floor: &mut u64,
         time_floor: u64,
-        scheduler: Option<&mut dyn ReconciliationDriver>,
+        scheduler: &mut Option<&mut dyn ReconciliationDriver>,
     ) -> Result<String, RunError> {
         loop {
             let now_us = observe_at_least(utc_floor, time_floor)?;
@@ -1068,7 +1045,9 @@ mod native {
                 .map_err(RunError::Business)?
             {
                 None => {}
-                Some(boreas_tunnel::v4_business_session::SessionEvent::Open { lane: _ }) => {
+                Some(boreas_tunnel::v4_business_session::SessionEvent::Open {
+                    lane: _, ..
+                }) => {
                     return Err(missing_business_prerequisite(
                         BusinessPrerequisite::E2eAndDispatcher,
                     ));
@@ -1082,7 +1061,7 @@ mod native {
             // Same one-round-per-bounded-wait-turn cadence as the attach
             // idle turn: the scheduler reborrow ends before
             // `business.wait` blocks, so no `&mut` spans the session wait.
-            drive_scheduler_turn(scheduler.as_deref_mut())?;
+            drive_scheduler_turn(scheduler)?;
             business.wait(ATTACH_IDLE_CAP).map_err(RunError::Business)?;
         }
     }
@@ -1132,7 +1111,7 @@ mod native {
                 // transport. Schema already rejects 0, >2, a repeated
                 // transport and an unproven same-port overlap. Re-check here
                 // so a hand-built config cannot bind two classes to one fd.
-                if core.listeners.is_empty() || core.listeners.len() > 2 {
+                if core.listeners.is_empty() {
                     return Err(RunError::MultiListenerUnsupported);
                 }
                 let mut seen_direct = false;
@@ -1161,6 +1140,9 @@ mod native {
                         return Err(RunError::ListenerTransport);
                     }
                     binds.push(socket);
+                }
+                if core.listeners.len() > 2 {
+                    return Err(RunError::MultiListenerUnsupported);
                 }
                 Ok(())
             }
@@ -1832,7 +1814,7 @@ mod native {
         listeners: &[TcpListener],
         outer: &[Option<OpenSslOuterTlsAcceptor>],
         utc_floor: &mut u64,
-        scheduler: Option<&mut dyn ReconciliationDriver>,
+        scheduler: &mut Option<&mut dyn ReconciliationDriver>,
     ) -> Result<(VerifiedNamedInner, V4Transport, Instant), RunError> {
         if listeners.is_empty() || listeners.len() > 2 || listeners.len() != plan.ingress().len() {
             return Err(RunError::MultiListenerUnsupported);
@@ -1860,7 +1842,7 @@ mod native {
                     // next scan also drops a socket accepted after the
                     // deadline as a timeout. Without a scheduler there is
                     // nothing to drive, so keep the plain 20ms sleep.
-                    if let Some(driver) = scheduler.as_deref_mut() {
+                    if let Some(driver) = scheduler.as_mut() {
                         driver.drive_once()?;
                     }
                     if Instant::now() >= deadline {
@@ -2009,14 +1991,12 @@ mod native {
     /// on the next accepted Edge. `park_and_retry_core` still bounds the
     /// backoff sleep with the shared `utc_floor`.
     fn run_core_accept_turn(
-        scheduler: Option<&mut dyn ReconciliationDriver>,
+        scheduler: &mut Option<&mut dyn ReconciliationDriver>,
         listeners: &[TcpListener],
         outer: &[Option<OpenSslOuterTlsAcceptor>],
         utc_floor: &mut u64,
     ) -> Result<(), RunError> {
-        if let Some(scheduler) = scheduler {
-            scheduler.drive_once()?;
-        }
+        drive_scheduler_turn(scheduler)?;
         park_and_retry_core(listeners, outer, utc_floor)
     }
 
@@ -3217,10 +3197,13 @@ mod native {
         // is located by CoreID in the verified membership. No position in
         // any other array and no locator supplies the identity.
         for index in 0..count {
-            let evidence = prepared
-                .remote_hop_evidence(index)
-                .ok_or(MaterialError::ControlEvidenceMissing)?
-                .clone();
+            let evidence = {
+                let raw = prepared
+                    .remote_hop_evidence(index)
+                    .ok_or(MaterialError::ControlEvidenceMissing)?;
+                CoreHopEvidence::new(&raw.statement, &raw.ed25519, &raw.mldsa65[..])
+                    .map_err(|_| MaterialError::ControlEvidenceInvalid)?
+            };
             let signed = prepared
                 .remote_signed_hop(index)
                 .ok_or(MaterialError::ControlEvidenceMissing)?;

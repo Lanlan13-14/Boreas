@@ -186,7 +186,14 @@ enum ScheduleAction {
 /// consumed in this turn.
 #[allow(dead_code)]
 fn schedule_action(limits: MuxLimits, tracked: usize, spent: usize, lane: Lane) -> ScheduleAction {
-    if lane == Lane::Business || !limits.permits(lane) || !limits.can_track(tracked, lane) {
+    // Dispatch decision for an *admitted* event. Admission (lane permit
+    // plus stream capacity via `can_track`) is decided earlier by
+    // `refusal_code`/`record_control_open` for an OPEN; once admitted, a
+    // live Control/Revoke event never needs new capacity, so a full
+    // tracked table must not turn its dispatch into `ResetOnly`.
+    // `tracked` is retained for that admission context only.
+    let _ = tracked;
+    if lane == Lane::Business || !limits.permits(lane) {
         return ScheduleAction::ResetOnly;
     }
     if limits.dispatch_cost(lane).is_none() {
@@ -195,12 +202,15 @@ fn schedule_action(limits: MuxLimits, tracked: usize, spent: usize, lane: Lane) 
     if spent < limits.control_budget {
         ScheduleAction::Dispatch
     } else {
-        // Defensive bound only: the session surfaces one event per turn
-        // and `spent` resets every turn, so this is unreachable live. A
-        // live deferral here would strand `control_outstanding` in
-        // `BusinessRuntime` (its next poll fails `Protocol`), so the
-        // live `tick` dispatches the single surfaced event regardless;
-        // the pure decision keeps the cap visible and testable.
+        // The defensive bound: the budget caps the *rate* of
+        // plain-control dispatches, never the fate of a live admitted
+        // event. The session surfaces one event per turn and `spent`
+        // resets every turn, so in the live turn this branch is only
+        // reached when the budget is already spent; a deferral here
+        // would strand `control_outstanding` in `BusinessRuntime`
+        // (its next poll fails `Protocol`). REVOKE never reaches this
+        // branch (`dispatch_cost` is `None` above). Only refusals
+        // (denied lane, untrackable, BUSINESS) are `ResetOnly`.
         ScheduleAction::Dispatch
     }
 }
@@ -761,9 +771,11 @@ mod tests {
         record_control_open(&mut controls, limits, tracked, Lane::Revoke).unwrap();
         let stray = id(8);
         assert_eq!(
-            bookkeep(&mut controls, limits, &SessionEvent::DataReady {
-                id: stray
-            }),
+            bookkeep(
+                &mut controls,
+                limits,
+                &SessionEvent::DataReady { id: stray }
+            ),
             Err(MuxError::WrongStream)
         );
         assert_eq!(
@@ -772,16 +784,19 @@ mod tests {
         );
         assert_eq!(controls.len(), 1);
         assert_eq!(
-            bookkeep(&mut controls, limits, &SessionEvent::Reset {
-                id: stray,
-                code: 1
-            }),
+            bookkeep(
+                &mut controls,
+                limits,
+                &SessionEvent::Reset { id: stray, code: 1 }
+            ),
             Ok(false)
         );
         assert_eq!(
-            bookkeep(&mut controls, limits, &SessionEvent::DataReady {
-                id: tracked
-            }),
+            bookkeep(
+                &mut controls,
+                limits,
+                &SessionEvent::DataReady { id: tracked }
+            ),
             Ok(true)
         );
         assert_eq!(
@@ -791,10 +806,14 @@ mod tests {
         forget_control(&mut controls, &tracked);
         assert!(controls.is_empty());
         assert_eq!(
-            bookkeep(&mut controls, limits, &SessionEvent::Open {
-                id: id(4),
-                lane: Lane::Revoke,
-            }),
+            bookkeep(
+                &mut controls,
+                limits,
+                &SessionEvent::Open {
+                    id: id(4),
+                    lane: Lane::Revoke,
+                }
+            ),
             Ok(true)
         );
         assert_eq!(controls.get(&id(4)), Some(&Lane::Revoke));
@@ -913,9 +932,32 @@ mod tests {
             schedule_action(ceiling, 4, MAX_CONTROL_EVENTS_PER_TICK, Lane::Control),
             ScheduleAction::Dispatch
         );
+        // The `permitted`-only ceiling here has no Revoke lane bit, so
+        // a Revoke is a refusal; with the bit it would be priority.
         assert_eq!(
             schedule_action(ceiling, 4, MAX_CONTROL_EVENTS_PER_TICK, Lane::Revoke),
             ScheduleAction::ResetOnly
+        );
+        // A live event never needs new capacity: a full tracked table
+        // (`tracked == max_control_streams`) must not block its dispatch.
+        // Capacity rejection belongs to OPEN admission, not dispatch.
+        assert_eq!(
+            schedule_action(
+                limits,
+                usize::from(limits.max_control_streams),
+                0,
+                Lane::Control
+            ),
+            ScheduleAction::Dispatch
+        );
+        assert_eq!(
+            schedule_action(
+                limits,
+                usize::from(limits.max_control_streams),
+                0,
+                Lane::Revoke
+            ),
+            ScheduleAction::DispatchPriority
         );
         // A maximally configured owner still pays exactly one unit per
         // plain-control event and none for REVOKE, so the round-robin
@@ -935,17 +977,29 @@ mod tests {
         record_control_open(&mut controls, limits, id(2), Lane::Revoke).unwrap();
         record_control_open(&mut controls, limits, id(4), Lane::Control).unwrap();
         let before = controls.clone();
-        for refused_lane in [Lane::Business, Lane::Public, Lane::Revoke] {
+        // Business and denied lanes are schedule refusals AND admission
+        // refusals (`limits` permits neither, the table is full).
+        for refused_lane in [Lane::Business, Lane::Public] {
             assert_eq!(
                 schedule_action(limits, controls.len(), 0, refused_lane),
                 ScheduleAction::ResetOnly,
                 "lane {refused_lane:?}"
             );
+            assert!(lane_refusal(limits, &controls, refused_lane).is_some());
             // A refusal records nothing and forgets nothing: the
             // tracked streams are exactly the admitted ones.
             assert_eq!(controls, before, "lane {refused_lane:?}");
-            assert!(lane_refusal(limits, &controls, refused_lane).is_some());
         }
+        // A permitted Revoke on the full table is only an admission
+        // refusal (for a NEW Open): an already-admitted event on an
+        // existing tracked stream still dispatches — it needs no new
+        // capacity.
+        assert!(lane_refusal(limits, &controls, Lane::Revoke).is_some());
+        assert_eq!(
+            schedule_action(limits, controls.len(), 0, Lane::Revoke),
+            ScheduleAction::DispatchPriority
+        );
+        assert_eq!(controls, before);
         // An admitted OPEN is the only `Open` that reaches the table.
         assert_eq!(
             schedule_action(limits, 1, 0, Lane::Attach),
@@ -976,5 +1030,65 @@ mod tests {
         assert_eq!(controls.get(&id(2)), Some(&Lane::Control));
         assert_eq!(controls.get(&id(4)), Some(&Lane::Attach));
         assert_eq!(limits.dispatch_cost(Lane::Revoke), None);
+    }
+
+    /// Regression for the under-budget live-event symptom: the budget
+    /// caps the per-turn dispatch *rate*, never the fate of a live
+    /// admitted event. `schedule_action` must never return `ResetOnly`
+    /// for an admitted Control/Revoke event merely because the per-turn
+    /// budget is already spent (`spent >= control_budget`): REVOKE is
+    /// priority-exempt (cost `None`), and deferring a surfaced plain
+    /// Control event would strand `control_outstanding`. Only refusals —
+    /// denied lane, untrackable table, BUSINESS — are `ResetOnly`.
+    #[test]
+    fn schedule_action_under_budget_still_dispatches_live_control() {
+        let limits = mixed_limits(4);
+        // Budget fully spent: live Control/Revoke still dispatch.
+        assert_eq!(
+            schedule_action(limits, 1, limits.control_budget, Lane::Control),
+            ScheduleAction::Dispatch
+        );
+        assert_eq!(
+            schedule_action(limits, 1, limits.control_budget, Lane::Revoke),
+            ScheduleAction::DispatchPriority
+        );
+        // At (and past) the absolute ceiling the same holds.
+        let ceiling = MuxLimits::new(
+            4,
+            1 << (Lane::Control.code() - 1),
+            9,
+            MAX_CONTROL_EVENTS_PER_TICK,
+        )
+        .unwrap();
+        assert_eq!(
+            schedule_action(ceiling, 4, MAX_CONTROL_EVENTS_PER_TICK, Lane::Control),
+            ScheduleAction::Dispatch
+        );
+        assert_eq!(
+            schedule_action(ceiling, 4, MAX_CONTROL_EVENTS_PER_TICK + 1, Lane::Control),
+            ScheduleAction::Dispatch
+        );
+        // Full tracked table: a live event dispatches regardless of
+        // `tracked == max_control_streams` (dispatch needs no new
+        // capacity); only OPEN admission is refused.
+        assert_eq!(
+            schedule_action(
+                mixed_limits(2),
+                usize::from(mixed_limits(2).max_control_streams),
+                0,
+                Lane::Revoke
+            ),
+            ScheduleAction::DispatchPriority
+        );
+        // Refusals are the only `ResetOnly` decisions.
+        let no_revoke = MuxLimits::new(2, 1u16 << (Lane::Control.code() - 1), 9, 1).unwrap();
+        assert_eq!(
+            schedule_action(no_revoke, 0, 0, Lane::Revoke),
+            ScheduleAction::ResetOnly
+        );
+        assert_eq!(
+            schedule_action(no_revoke, 0, 0, Lane::Business),
+            ScheduleAction::ResetOnly
+        );
     }
 }
