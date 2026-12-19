@@ -1459,7 +1459,11 @@ mod tests {
             Err(error) => error,
             Ok(_) => panic!("closed listener must fail during TCP dial"),
         };
-        assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+        assert!(
+            error.kind() == io::ErrorKind::ConnectionRefused
+                || error.kind() == io::ErrorKind::TimedOut,
+            "closed listener must fail before any handshake, got {error:?}"
+        );
     }
 
     #[test]

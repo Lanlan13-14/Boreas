@@ -203,7 +203,7 @@ fn outer_tls_system_roots_private_roots_and_hostname() {
         child
             .args([
                 "--exact",
-                "outer_transport::outer_tls_tests::outer_tls_child",
+                "node::outer_tls_tests::outer_tls_child",
                 "--nocapture",
             ])
             .env("BOREAS_TLS_TEST_DIR", &dir)
