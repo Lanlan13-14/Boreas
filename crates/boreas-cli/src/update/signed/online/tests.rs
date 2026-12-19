@@ -2,7 +2,10 @@ use super::super::tests::{ARCH, EXPIRES, Fixture, ISSUED, MANIFEST};
 use super::*;
 
 fn sha256(bytes: &[u8]) -> String {
-    openssl::sha::sha256(bytes).iter().map(|b| format!("{b:02x}")).collect()
+    openssl::sha::sha256(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 fn elf() -> Vec<u8> {
@@ -22,7 +25,9 @@ fn elf() -> Vec<u8> {
 }
 
 fn manifest_for(artifact: &[u8]) -> String {
-    MANIFEST.replace("\"size\":42", &format!("\"size\":{}", artifact.len())).replace(&"a".repeat(64), &sha256(artifact))
+    MANIFEST
+        .replace("\"size\":42", &format!("\"size\":{}", artifact.len()))
+        .replace(&"a".repeat(64), &sha256(artifact))
 }
 
 fn sample(
@@ -33,13 +38,30 @@ fn sample(
     size: usize,
     finished_at: u64,
 ) -> (Result<Bundle, Rejected>, usize) {
+    sample_selected(fixture, metadata, approval, None, asset, size, finished_at)
+}
+
+fn sample_selected(
+    fixture: &Fixture,
+    metadata: [Vec<u8>; 3],
+    approval: &str,
+    selected: Option<(crate::update::Channel, &str)>,
+    asset: Result<Vec<u8>, Issue>,
+    size: usize,
+    finished_at: u64,
+) -> (Result<Bundle, Rejected>, usize) {
     let deadline = Instant::now() + BUDGET;
     let mut bodies = metadata.into_iter();
     let mut asset = Some(asset);
     let mut times = [ISSUED, finished_at].into_iter();
     let mut requests = 0;
     let bundle = download(
-        &fixture.feed, fixture.trust(1), (ARCH, Machine::X86_64), approval, deadline,
+        &fixture.feed,
+        fixture.trust(1),
+        (ARCH, Machine::X86_64),
+        approval,
+        selected,
+        deadline,
         |url, max, accept, until| {
             assert_eq!(until, deadline);
             requests += 1;
@@ -70,13 +92,27 @@ fn no_artifact_request_before_both_signatures_and_exact_operator_approval() {
     for i in [1, 2] {
         let mut metadata = fixture.bodies(&manifest);
         metadata[i][0] ^= 1;
-        let (result, requests) = sample(&fixture, metadata, &approval, Ok(artifact.clone()), artifact.len(), ISSUED);
+        let (result, requests) = sample(
+            &fixture,
+            metadata,
+            &approval,
+            Ok(artifact.clone()),
+            artifact.len(),
+            ISSUED,
+        );
         assert_eq!(result.unwrap_err(), Rejected::Metadata(Error::Manifest));
         assert_eq!(requests, 3);
     }
     // A separately signed but different candidate is not approved by this pin.
     let replacement = manifest.replace("\"sequence\":7", "\"sequence\":8");
-    let (result, requests) = sample(&fixture, fixture.bodies(&replacement), &approval, Ok(artifact.clone()), artifact.len(), ISSUED);
+    let (result, requests) = sample(
+        &fixture,
+        fixture.bodies(&replacement),
+        &approval,
+        Ok(artifact.clone()),
+        artifact.len(),
+        ISSUED,
+    );
     assert_eq!(result.unwrap_err(), Rejected::Approval);
     assert_eq!(requests, 3);
 }
@@ -90,14 +126,41 @@ fn rejects_redirect_timeout_wrong_size_digest_elf_and_expiry_before_handoff() {
     let mut wrong_hash = artifact.clone();
     wrong_hash[119] ^= 1;
     for (body, clock, rejected) in [
-        (Err(Issue::Http(302)), ISSUED, Rejected::ArtifactRequest(Issue::Http(302))),
-        (Err(Issue::Timeout), ISSUED, Rejected::ArtifactRequest(Issue::Timeout)),
-        (Err(Issue::TooLarge), ISSUED, Rejected::ArtifactRequest(Issue::TooLarge)),
-        (Ok(artifact[..50].to_vec()), ISSUED, Rejected::ArtifactIdentity),
+        (
+            Err(Issue::Http(302)),
+            ISSUED,
+            Rejected::ArtifactRequest(Issue::Http(302)),
+        ),
+        (
+            Err(Issue::Timeout),
+            ISSUED,
+            Rejected::ArtifactRequest(Issue::Timeout),
+        ),
+        (
+            Err(Issue::TooLarge),
+            ISSUED,
+            Rejected::ArtifactRequest(Issue::TooLarge),
+        ),
+        (
+            Ok(artifact[..50].to_vec()),
+            ISSUED,
+            Rejected::ArtifactIdentity,
+        ),
         (Ok(wrong_hash), ISSUED, Rejected::ArtifactIdentity),
-        (Ok(artifact.clone()), EXPIRES, Rejected::Metadata(Error::Policy)),
+        (
+            Ok(artifact.clone()),
+            EXPIRES,
+            Rejected::Metadata(Error::Policy),
+        ),
     ] {
-        let (result, requests) = sample(&fixture, fixture.bodies(&manifest), &approval, body, artifact.len(), clock);
+        let (result, requests) = sample(
+            &fixture,
+            fixture.bodies(&manifest),
+            &approval,
+            body,
+            artifact.len(),
+            clock,
+        );
         assert_eq!(result.unwrap_err(), rejected);
         assert_eq!(requests, 4);
     }
@@ -109,8 +172,47 @@ fn rejects_redirect_timeout_wrong_size_digest_elf_and_expiry_before_handoff() {
         let manifest = manifest_for(&wrong_elf);
         let approval = sha256(manifest.as_bytes());
         let size = wrong_elf.len();
-        let (result, _) = sample(&fixture, fixture.bodies(&manifest), &approval, Ok(wrong_elf), size, ISSUED);
+        let (result, _) = sample(
+            &fixture,
+            fixture.bodies(&manifest),
+            &approval,
+            Ok(wrong_elf),
+            size,
+            ISSUED,
+        );
         assert_eq!(result.unwrap_err(), Rejected::ArtifactElf);
+    }
+}
+
+#[test]
+fn selected_apply_rejects_channel_or_tag_mismatch_before_download() {
+    let fixture = Fixture::new(1);
+    let artifact = elf();
+    let manifest = manifest_for(&artifact);
+    let pre = manifest.replace(
+        "\"name\":\"boreas-linux-x86_64\"",
+        "\"name\":\"boreas-linux-x86_64-v1.3.0-pre.2\"",
+    );
+    for (body, channel, tag) in [
+        (
+            manifest.clone(),
+            crate::update::Channel::Pre,
+            "v1.3.0-pre.2",
+        ),
+        (pre.clone(), crate::update::Channel::Stable, "v1.2.0"),
+    ] {
+        let approval = sha256(body.as_bytes());
+        let (result, requests) = sample_selected(
+            &fixture,
+            fixture.bodies(&body),
+            &approval,
+            Some((channel, tag)),
+            Ok(artifact.clone()),
+            artifact.len(),
+            ISSUED,
+        );
+        assert_eq!(result.unwrap_err(), Rejected::Selection);
+        assert_eq!(requests, 3, "artifact must not be requested");
     }
 }
 
@@ -121,7 +223,14 @@ fn prepares_exact_nonexecutable_inputs_for_existing_apply_then_removes_spool() {
     let manifest = manifest_for(&artifact);
     let approval = sha256(manifest.as_bytes());
     let metadata = fixture.bodies(&manifest);
-    let (result, requests) = sample(&fixture, metadata.clone(), &approval, Ok(artifact.clone()), artifact.len(), ISSUED);
+    let (result, requests) = sample(
+        &fixture,
+        metadata.clone(),
+        &approval,
+        Ok(artifact.clone()),
+        artifact.len(),
+        ISSUED,
+    );
     let bundle = result.unwrap();
     assert_eq!(requests, 4);
     let path = {

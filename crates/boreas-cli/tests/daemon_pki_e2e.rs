@@ -17,13 +17,14 @@ use openssl::pkey::PKey;
 
 struct TempDir(PathBuf);
 impl TempDir {
-    fn new(label: &str) -> Self {
+    fn new(_label: &str) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "boreas-cli-e2e-{label}-{}-{}",
+        let path = PathBuf::from(format!(
+            "/tmp/boreas-cli-e2e-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
+        assert!(path.as_os_str().as_encoded_bytes().len() <= 100);
         fs::create_dir_all(&path).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
         Self(path)
@@ -606,9 +607,11 @@ fn wss_without_imported_ca_uses_default_roots_and_rejects_bad_names() {
 }
 
 /// Real outer TLS/RFC6455 scanners must not kill or monopolize the listener.
-/// The virtual TUN then stays empty through several one-second keepalives.
+/// The virtual TUN then stays empty and the circuit stays live through a
+/// default-interval idle window; the built-in default Ping itself is
+/// covered by `boreas-tunnel` WS unit tests and the netns production smoke.
 #[test]
-fn real_wss_scanners_custom_path_and_idle_keepalive() {
+fn real_wss_scanners_custom_path_and_idle_stability() {
     use std::io::{Read, Write};
     use std::net::TcpStream;
 
@@ -643,8 +646,8 @@ fn real_wss_scanners_custom_path_and_idle_keepalive() {
         let core_socket = core_state.join("control.sock");
         let edge_socket = edge_state.join("control.sock");
 
-        // Keep these options on both roles: the existing spawn helpers do not
-        // expose WS path/keepalive overrides. The signed policy gates are real.
+        // One closure serves both roles so the custom WS path and the signed
+        // policy gates apply to the real Core and Edge.
         let spawn = |mode: &str, config: &Path, material: &Path, state: &Path, seconds: &str| {
             let mut command = Command::new(bin());
             command.args([
@@ -655,7 +658,6 @@ fn real_wss_scanners_custom_path_and_idle_keepalive() {
                 "--status-state-file", state.join("status.state").to_str().unwrap(),
                 "--status-state-owner-uid", &owner_uid(state),
                 "--ws-path", path,
-                "--ws-keepalive-seconds", "1",
                 "--virtual-tun",
                 "--max-seconds", seconds,
             ]);
@@ -748,8 +750,10 @@ fn real_wss_scanners_custom_path_and_idle_keepalive() {
         assert!(silent_started.elapsed() < Duration::from_secs(15),
             "Edge only connected after silent ingress could time out");
 
-        // Eight seconds exercises multiple keepalives, not the default 30s WS
-        // message deadline; longer idle/deadline semantics have mock coverage.
+        // Eight seconds keeps the circuit live well before the built-in
+        // default idle Ping, without adding minutes to this cargo test.
+        // Ping emission, masking and validation have `boreas-tunnel` WS unit
+        // coverage; the netns production smoke soaks the default interval.
         // Poll throughout, rather than sleeping once and accepting a reconnect.
         let idle_until = Instant::now() + Duration::from_secs(8);
         loop {

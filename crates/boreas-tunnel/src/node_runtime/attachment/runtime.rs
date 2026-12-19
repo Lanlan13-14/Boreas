@@ -39,8 +39,9 @@ impl AttachmentRuntime{
    let endpoint=if let Some(addr)=url.strip_prefix("direct://"){Endpoint::direct(addr.parse().map_err(|_|io::Error::other("attachment address"))?)}else{
     use crate::ws_endpoint::{WsEndpoint,WsEndpointResolver,SystemWsEndpointResolver};
     let ws=WsEndpoint::parse(&url).map_err(|_|io::Error::other("attachment URL"))?;
-    let Some(address)=SystemWsEndpointResolver.resolve(ws.url().host(),ws.url().port(),Instant::now()+Duration::from_secs(1)).map_err(|_|io::Error::other("attachment DNS"))?.into_iter().next()else{continue;};
-    Endpoint::cdn_wss(crate::ClientTarget{address,ws_host:ws.ws_host(),tls_server_name:ws.tls_name().into(),path:ws.url().request_target()}).map_err(|_|io::Error::other("attachment endpoint"))?
+    let addresses=SystemWsEndpointResolver.resolve(ws.url().host(),ws.url().port(),Instant::now()+Duration::from_secs(1)).map_err(|_|io::Error::other("attachment DNS"))?;
+    let Some(address)=addresses.first().copied()else{continue;};
+    Endpoint::cdn_wss(crate::ClientTarget{address,ws_host:ws.ws_host(),tls_server_name:ws.tls_name().into(),path:ws.url().request_target()}).map_err(|_|io::Error::other("attachment endpoint"))?.with_addresses(addresses).map_err(|_|io::Error::other("attachment endpoint"))?
    };
    let unchanged=self.targets.iter().any(|t|t.peer==peer&&super::endpoint_matches(&t.endpoint,&url)&&t.prelude_url.as_ref()==Some(&prelude)&&t.grant.issuer_record()==grant.issuer_record());
    if !unchanged{let _=self.add(AttachmentTarget{peer,endpoint,grant,prelude_url:Some(prelude)});}
@@ -71,7 +72,8 @@ impl AttachmentRuntime{
   }
   let mut progress=false;
   if let Some(worker)=self.worker.take(){worker.cancel.cancel();let success=worker.join.join().map_err(|_|io::Error::other("attachment worker panic"))?;if !success{self.failed_target=Some(self.targets[worker.slot].peer.node_id);self.cursor=(worker.slot+1)%self.targets.len().max(1);self.next=Instant::now()+Duration::from_secs(1);}else{self.failed_target=None;self.next=self.owner.lock().map_err(|_|io::Error::other("attachment owner poisoned"))?.next_due().unwrap_or_else(Instant::now);}progress=true;}
-  let mono=Instant::now();if mono>=self.next{self.discover()?;}if self.targets.is_empty()||mono<self.next{return Ok(progress);}
+  let mono=Instant::now();if mono>=self.next{self.discover()?;}
+  if self.targets.is_empty()||mono<self.next{return Ok(progress);}
   let target=self.targets[self.cursor].clone();let owner=self.owner.clone();let authority=self.authority.clone();let inner=self.inner.clone();let outer=self.outer.clone();let admission=self.admission.clone();
   let Ok(handshake)=admission.reserve_handshake()else{self.next=mono+Duration::from_millis(100);return Ok(progress);};let Ok(bytes)=admission.reserve_bytes(128*1024)else{self.next=mono+Duration::from_millis(100);return Ok(progress);};
   let cancel=Arc::new(SocketCancellation::default());let registry=cancel.clone();let slot=self.cursor;
@@ -87,7 +89,7 @@ impl AttachmentRuntime{
     if !current(){return Err(TunnelError::Poisoned);}
     let mut client=match target.endpoint.transport(){EndpointTransport::Direct=>crate::LinkClient::new_direct(inner()?),EndpointTransport::CdnWss=>crate::LinkClient::new(outer()?,inner()?)};let observed=registry.clone();client=client.with_socket_observer(move|tcp|observed.observe(tcp));
     let policy=SessionPolicy{local:pending.local.identity().peer_identity(),expected_peer:target.peer,path_role:PathRole::Cdn,security_mode:SecurityMode::E2eRequired,suite:Suite::Pq768,mtu_cap:1360,identity_registered:true,allow_pq1024:false,allow_hop_only:false,allowed_peer_roles:vec![boreas_crypto::NodeRole::Core]};
-    let mut session=client.connect_until(target.endpoint.target(),policy,deadline)?;let socket=registry.latest()?.ok_or(TunnelError::Poisoned)?;if !current(){return Err(TunnelError::Poisoned);}let raw=pending.exchange(&mut session,&socket)?;
+    let mut session=client.connect_target_until(&target.endpoint,policy,deadline)?;let socket=registry.latest()?.ok_or(TunnelError::Poisoned)?;if !current(){return Err(TunnelError::Poisoned);}let raw=pending.exchange(&mut session,&socket)?;
     owner.lock().map_err(|_|TunnelError::Poisoned)?.complete(pending,&raw,utc()?,Instant::now())?;Ok::<(),TunnelError>(())
    })();registry.cancel();result.is_ok()
   });

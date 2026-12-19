@@ -21,13 +21,108 @@ pub mod enrollment;
 /// It requires OpenSSL 3.5+ for the ML-DSA provider and is therefore feature-gated.
 #[cfg(feature = "openssl-backend")]
 pub mod management;
-#[cfg(feature = "openssl-backend")]
-pub mod node_directory;
-#[cfg(all(feature = "openssl-backend", target_os = "linux"))]
-pub mod runtime_publisher;
 /// Dual-signature verification of isolated NetworkPolicy candidates (not runtime enablement).
 #[cfg(feature = "openssl-backend")]
 mod network_policy;
+/// Root-signed v4 initial AccessAuthorization, required before AttachmentGrant.
+#[cfg(feature = "openssl-backend")]
+pub mod v4_access;
+/// Bounded address orchestration over durable and live-authorization adapters.
+#[cfg(feature = "openssl-backend")]
+pub mod v4_address;
+/// NetworkRoot-signed, globally disjoint dynamic address directory.
+#[cfg(feature = "openssl-backend")]
+pub mod v4_address_directory;
+/// Root-signed allocator incarnation; not by itself a distributed lock.
+#[cfg(feature = "openssl-backend")]
+pub mod v4_address_fence;
+/// Per-operation live authorization integration with the durable revocation log.
+#[cfg(all(feature = "openssl-backend", target_os = "linux"))]
+pub mod v4_address_live;
+/// Bounded ADDRESS framing and authenticated transaction dispatch.
+#[cfg(all(feature = "openssl-backend", target_os = "linux"))]
+pub mod v4_address_dispatch;
+/// Linux allocator journal with an independently anchored monotonic checkpoint.
+#[cfg(all(feature = "openssl-backend", target_os = "linux"))]
+pub mod v4_address_store;
+#[cfg(all(feature = "openssl-backend", target_os = "linux"))]
+pub mod v4_address_remote_fence;
+/// Signed lease persistence and distribution over the existing allocator snapshot.
+#[cfg(all(feature = "openssl-backend", target_os = "linux"))]
+pub mod v4_address_persist;
+/// Root-signed current Core grant and revoker set, pinned by an independent
+/// checkpoint. This is a component, not a latest-view distribution service.
+#[cfg(all(feature = "openssl-backend", target_os = "linux"))]
+pub mod v4_current_authority;
+/// Durable anti-rollback checkpoint for verified reconciliation membership.
+#[cfg(all(feature = "openssl-backend", target_os = "linux"))]
+pub mod v4_reconcile_checkpoint;
+/// Native v4 signed AttachmentGrant issuance and verification.
+#[cfg(feature = "openssl-backend")]
+pub mod v4_attach;
+/// Versioned v4 Core hop key-binding statement verification. It consumes an
+/// independently provisioned NetworkRoot pin, a verified network policy, and a
+/// backend-verified peer SPKI; it does not perform TLS chain verification or
+/// sign statements.
+#[cfg(feature = "openssl-backend")]
+pub mod v4_core_trust;
+/// Candidate Core-signed dynamic lease certificate.
+#[cfg(feature = "openssl-backend")]
+pub mod v4_dynamic_lease;
+/// Root-delegated lifecycle DeviceIdentity verification and key provisioning.
+#[cfg(feature = "openssl-backend")]
+pub mod v4_device_identity;
+/// Candidate dual-signed device ACK, not a frozen registry.
+#[cfg(feature = "openssl-backend")]
+pub mod v4_device_lease_ack;
+/// Versioned v4 named Edge hop-key verification; not an access grant.
+#[cfg(feature = "openssl-backend")]
+pub mod v4_edge_trust;
+pub mod v4_enroll;
+pub mod v4_lease;
+/// Experimental candidate ACK format; not the frozen lifecycle contract.
+#[cfg(all(feature = "experimental-v4-revocation", target_os = "linux"))]
+pub mod v4_revoke_ack;
+/// Experimental candidate event format; never enabled by the production backend.
+#[cfg(feature = "experimental-v4-revocation")]
+pub mod v4_revoke_event;
+/// Independently verified v4 EdgeAccessRevoker authority scope.
+#[cfg(feature = "openssl-backend")]
+pub mod v4_revoke_grant;
+pub mod v4_revoke_index;
+/// Deterministic deny-state index; never substitutes for verified authority.
+pub mod v4_revoke_fence;
+/// Lifecycle Event dual signatures and NetworkRoot revoker key binding.
+#[cfg(feature = "openssl-backend")]
+pub mod v4_revocation_event;
+/// Dual-signature and CoreOperational scope checks, not complete admission.
+#[cfg(feature = "openssl-backend")]
+pub mod v4_revocation_ack_check;
+/// Lifecycle Event/ACK durable log; caller supplies authenticated trust and gate.
+#[cfg(all(feature = "openssl-backend", target_os = "linux"))]
+pub mod v4_revocation_log;
+/// Restricted CoreOperational signer for durable lifecycle acknowledgements.
+#[cfg(all(feature = "openssl-backend", target_os = "linux"))]
+pub mod v4_revocation_ack_signer;
+/// Bounded startup reconciliation over the verified lifecycle ledger.
+#[cfg(all(feature = "openssl-backend", target_os = "linux"))]
+pub mod v4_reconcile;
+/// Loads one durable ledger, commits a currently verified event, and reports
+/// whether that reconciliation is current. It does not open the CLI gate.
+#[cfg(all(feature = "openssl-backend", target_os = "linux"))]
+pub mod v4_revocation_runtime;
+/// Experimental Linux revocation log; not a production enforcement gate.
+#[cfg(all(feature = "experimental-v4-revocation", target_os = "linux"))]
+pub mod v4_revoke_log;
+pub mod v4_static;
+/// Core-signed v4 StaticUsePermit issuance and independent verification.
+#[cfg(feature = "openssl-backend")]
+pub mod v4_static_permit;
+/// Root-signed v4 static address assignments for the native permit ledger.
+#[cfg(feature = "openssl-backend")]
+pub mod v4_static_trust;
+#[cfg(feature = "openssl-backend")]
+pub mod node_directory;
 /// Offline authority separation, `roots.cbor` verification, ML-DSA-65 X.509 issuance,
 /// and signed `StatusSnapshot` lifecycle (§2.2 / §3.1 / §3.4).
 #[cfg(feature = "openssl-backend")]
@@ -36,6 +131,8 @@ pub mod revoke_cleanup;
 /// Bounded NetworkRoot authorization candidate validation; requires the real crypto backend.
 #[cfg(feature = "openssl-backend")]
 pub mod root_authorization;
+#[cfg(all(feature = "openssl-backend", target_os = "linux"))]
+pub mod runtime_publisher;
 #[cfg(feature = "openssl-backend")]
 pub use network_policy::{
     NetworkPolicyError, VerifiedNetworkContext, VerifiedNetworkPolicy, verify_network_policy,

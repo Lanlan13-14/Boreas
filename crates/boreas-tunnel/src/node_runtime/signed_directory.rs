@@ -33,7 +33,8 @@ impl SignedDirectory{
     let core=candidate.body().core;
     if let Some(old)=self.endpoints.get(&core){
      let a=(candidate.body().identity_generation,candidate.body().seq);let b=(old.body().identity_generation,old.body().seq);
-     if a<b{return Ok(());}if a==b{if candidate.hash()!=old.hash(){return self.conflict();}return Ok(());}
+     if a<b{return Ok(());}
+     if a==b{if candidate.hash()!=old.hash(){return self.conflict();}return Ok(());}
     }
     if persist{self.commit(object,utc)?;}self.endpoints.insert(core,candidate);
    }

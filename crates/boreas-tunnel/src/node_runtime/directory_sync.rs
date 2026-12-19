@@ -269,7 +269,7 @@ impl DirectorySync {
                             allow_hop_only: false,
                             allowed_peer_roles: vec![owned_peer.identity().role()],
                         };
-                        let mut session = client.connect_until(endpoint.target(), policy, until)?;
+                        let mut session = client.connect_target_until(&endpoint, policy, until)?;
                         let socket: TcpStream = task_cancel
                             .latest()
                             .map_err(TunnelError::from)?

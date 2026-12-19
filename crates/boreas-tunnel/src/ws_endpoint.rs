@@ -81,16 +81,7 @@ impl WsUrl {
         self.query.as_deref()
     }
     pub fn authority(&self) -> String {
-        let host = if self.host.contains(':') {
-            format!("[{}]", self.host)
-        } else {
-            self.host.clone()
-        };
-        if self.port == self.scheme.default_port() {
-            host
-        } else {
-            format!("{host}:{}", self.port)
-        }
+        format_authority(&self.host, self.port, self.scheme)
     }
     pub fn request_target(&self) -> String {
         match &self.query {
@@ -218,6 +209,28 @@ fn validate_reference(value: &str) -> Result<(), WsEndpointError> {
     }
     Ok(())
 }
+/// Renders `host:port` for an HTTP `Host` header. RFC 6455 section 4.1 says the
+/// port is included only when it is not the default port for the scheme.
+fn format_authority(host: &str, port: u16, scheme: WsScheme) -> String {
+    let host = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    if port == scheme.default_port() {
+        host
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// Canonical `Host` value for `authority` under `scheme`. `front.test:443` on
+/// wss becomes `front.test`; `front.test:8443` keeps its port.
+pub fn canonical_authority(authority: &str, scheme: WsScheme) -> Result<String, WsEndpointError> {
+    let (host, port) = parse_authority(authority, scheme.default_port())?;
+    Ok(format_authority(&host, port, scheme))
+}
+
 fn parse_authority(authority: &str, default: u16) -> Result<(String, u16), WsEndpointError> {
     if authority.is_empty() || authority.len() > 255 || authority.contains('@') {
         return Err(WsEndpointError::InvalidUrl);
@@ -338,14 +351,15 @@ impl WsEndpoint {
         ws_host: Option<&str>,
         tls_name: Option<&str>,
     ) -> Result<Self, WsEndpointError> {
-        if let Some(host) = ws_host {
-            parse_authority(host, self.url.scheme.default_port())?;
-        }
+        // Canonical Host: the default port for this scheme is never sent.
+        let ws_host = ws_host
+            .map(|host| canonical_authority(host, self.url.scheme))
+            .transpose()?;
         if let Some(name) = tls_name {
             canonical_host(name)?;
         }
         self.dial_address = address;
-        self.ws_host = ws_host.map(str::to_owned);
+        self.ws_host = ws_host;
         self.tls_name = tls_name.map(str::to_owned);
         Ok(self)
     }

@@ -41,7 +41,8 @@ fn serve(io:&mut dyn Duplex,authority:&Arc<Mutex<AuthorityService>>)->Result<(),
 }
 impl IdentityPreludeOwner{
  pub fn new(listener:TcpListener,transport:PreludeTransport,authority:Arc<Mutex<AuthorityService>>,admission:Admission,maximum:usize)->io::Result<Self>{
-  if !(1..=16).contains(&maximum){return Err(io::Error::other("identity prelude worker limit"));}if let PreludeTransport::Wss{path,..}=&transport{crate::ws::validate_path(path).map_err(|_|io::Error::other("identity prelude path"))?;}listener.set_nonblocking(true)?;Ok(Self{listener,transport,authority,admission,tasks:Vec::new(),maximum,stopped:false})
+  if !(1..=16).contains(&maximum){return Err(io::Error::other("identity prelude worker limit"));}
+  if let PreludeTransport::Wss{path,..}=&transport{crate::ws::validate_path(path).map_err(|_|io::Error::other("identity prelude path"))?;}listener.set_nonblocking(true)?;Ok(Self{listener,transport,authority,admission,tasks:Vec::new(),maximum,stopped:false})
  }
  pub fn local_addr(&self)->io::Result<SocketAddr>{self.listener.local_addr()}
  pub fn active(&self)->usize{self.tasks.len()}

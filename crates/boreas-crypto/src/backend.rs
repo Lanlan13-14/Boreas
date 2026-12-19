@@ -8,6 +8,8 @@
 //! perform the exact `net_id` / role / NodeID / generation checks required by
 //! the plan.  A completed handshake alone is not application authorization.
 
+pub mod v4_channel;
+
 use std::io::{self, Read, Write};
 use std::path::Path;
 
@@ -358,9 +360,15 @@ impl<S: Read + Write> EstablishedStream<S> {
         let read = self.stream.read(buf)?;
         if read == 0
             && !buf.is_empty()
-            && !self.stream.get_shutdown().contains(openssl::ssl::ShutdownState::RECEIVED)
+            && !self
+                .stream
+                .get_shutdown()
+                .contains(openssl::ssl::ShutdownState::RECEIVED)
         {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "missing TLS close_notify"));
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "missing TLS close_notify",
+            ));
         }
         Ok(read)
     }
@@ -396,7 +404,11 @@ fn map_tls_io_error(error: openssl::ssl::Error) -> io::Error {
     } else if code == ErrorCode::ZERO_RETURN {
         io::ErrorKind::UnexpectedEof.into()
     } else {
-        io::Error::other("TLS record I/O failed")
+        // Preserve an actual transport failure (including a typed v4
+        // heartbeat timeout), but do not expose OpenSSL's diagnostic stack.
+        error
+            .into_io_error()
+            .unwrap_or_else(|_| io::Error::other("TLS record I/O failed"))
     }
 }
 

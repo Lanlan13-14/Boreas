@@ -4,10 +4,10 @@ use super::*;
 use boreas_tunnel::{
     OpenSslOuterTlsAcceptor,
     circuit::{CircuitId, HARD_PAIR_CAP},
-    packet_path::InboundProgress,
     circuit_pool::{CircuitPool, MAX_TRACKED_FLOWS, PoolError},
     csprng::random_array,
     e2e::{E2eL3Profile, accept_e2e_with_l3_profile_until, open_e2e_with_l3_profile_until},
+    packet_path::InboundProgress,
 };
 use std::{
     io::ErrorKind,
@@ -83,15 +83,17 @@ fn accepted_hop_rejection(error: &TunnelError) -> bool {
         }
         // Entropy and a poisoned fresh WS stream are local/internal faults.
         TunnelError::Ws(WsError::Entropy | WsError::Poisoned) => false,
-        TunnelError::Ws(_) | TunnelError::Http(_) | TunnelError::Frame(_)
-        | TunnelError::Message(_) | TunnelError::FrameQuota => true,
+        TunnelError::Ws(_)
+        | TunnelError::Http(_)
+        | TunnelError::Frame(_)
+        | TunnelError::Message(_)
+        | TunnelError::FrameQuota => true,
         // The current adapters distinguish these peer-exchange failures from
         // setup errors using static tags. Unknown/backend setup errors stay
         // terminal; in particular, do not retry every opaque InnerTls error.
         TunnelError::InnerTls(reason) => matches!(
             *reason,
-            "outer accept" | "outer accept reset" | "outer tls timeout"
-                | "pq-wg handshake"
+            "outer accept" | "outer accept reset" | "outer tls timeout" | "pq-wg handshake"
         ),
         // Local-only SessionPolicy::validate runs before accepting. These are
         // the subsequent peer-wire mismatches; the local configuration variants
@@ -685,8 +687,16 @@ impl Endpoint {
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
                         thread::sleep(remaining.min(IDLE_POLL_TIMEOUT));
                     }
-                    Err(e) if matches!(e.kind(), ErrorKind::Interrupted
-                        | ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset) => continue,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            ErrorKind::Interrupted
+                                | ErrorKind::ConnectionAborted
+                                | ErrorKind::ConnectionReset
+                        ) =>
+                    {
+                        continue;
+                    }
                     Err(e) => return Err(tunnel_failure("TCP accept", e.into())),
                 }
             },
@@ -702,7 +712,9 @@ impl Endpoint {
         if !self.is_edge() {
             // Validate our own policy independently of peer-wire rejection
             // classification (NetworkMismatch can otherwise have both origins).
-            ctx.run.policy.validate()
+            ctx.run
+                .policy
+                .validate()
                 .map_err(|e| tunnel_failure("local hop policy rejected", e))?;
         }
         loop {
@@ -723,7 +735,9 @@ impl Endpoint {
                 Self::Core(_, server, outer) => server
                     .accept_stream_until(
                         tcp,
-                        outer.as_ref().map(|outer| outer as &dyn boreas_tunnel::OuterTlsAcceptor),
+                        outer
+                            .as_ref()
+                            .map(|outer| outer as &dyn boreas_tunnel::OuterTlsAcceptor),
                         ctx.run.policy.clone(),
                         hop_until,
                         ctx.admission,
@@ -735,7 +749,8 @@ impl Endpoint {
                     // Edge redirects replace the preconnected transport. Never
                     // return its initial clone to E2E guards or readiness poll.
                     let socket = match &hop {
-                        Hop::Edge(session) => session.transport_socket()
+                        Hop::Edge(session) => session
+                            .transport_socket()
                             .map_err(|e| tunnel_failure("final lane socket", e.into()))?,
                         Hop::Core(_) => interrupt,
                     };
@@ -853,10 +868,13 @@ fn run_lane(
         // Required for every real lane, including replacements. A missing
         // progress mode/credit is an assembly failure, not permission to fall
         // back to blocking I/O and silently stop servicing WS keepalives.
-        if !path.configure_queued_progress(ctx.admission)
+        if !path
+            .configure_queued_progress(ctx.admission)
             .map_err(|e| Failure::Terminal(format!("lane queued progress rejected: {e:?}")))?
         {
-            return Err(Failure::Terminal("lane queued progress is unavailable".into()));
+            return Err(Failure::Terminal(
+                "lane queued progress is unavailable".into(),
+            ));
         }
         ready
             .send(Ready {
@@ -880,8 +898,8 @@ fn run_lane(
         let counters = &run.counters.multi_active_lanes[usize::from(ordinal)];
         let fd = interrupt.as_raw_fd();
         // PacketPath tests the threshold before appending its final packet.
-        let batch_read_threshold = SINGLE_RECORD_BATCH
-            - (run.mtu + boreas_tunnel::packet_path::FRAME_PREFIX_LEN - 1);
+        let batch_read_threshold =
+            SINGLE_RECORD_BATCH - (run.mtu + boreas_tunnel::packet_path::FRAME_PREFIX_LEN - 1);
         let mut outbound_deadline = None;
         loop {
             if cohort.stopped.load(Ordering::Acquire) || attempt.lost.load(Ordering::Acquire) {
@@ -900,7 +918,9 @@ fn run_lane(
             path.check_inbound_progress_deadline()
                 .map_err(|e| business_failure("inbound partial frame deadline", e))?;
             if outbound_deadline.is_some_and(|expires| Instant::now() >= expires) {
-                return Err(Failure::Transport("outbound queued frame deadline elapsed".into()));
+                return Err(Failure::Transport(
+                    "outbound queued frame deadline elapsed".into(),
+                ));
             }
             // Idle lanes still traverse Duplex.progress_io, servicing WS
             // Ping/Pong and queued writes without host traffic or a read event.
@@ -912,15 +932,21 @@ fn run_lane(
                 0
             } else {
                 attempt
-                    .step(|| path.step_outbound_batch(MAX_OUTBOUND_BATCH_PACKETS, batch_read_threshold))
+                    .step(|| {
+                        path.step_outbound_batch(MAX_OUTBOUND_BATCH_PACKETS, batch_read_threshold)
+                    })
                     .map_err(|e| business_failure("outbound", e))?
             };
             if outbound > 0 {
                 let stats = path.stats();
-                let packets = stats.outbound_packets.saturating_sub(before.outbound_packets);
+                let packets = stats
+                    .outbound_packets
+                    .saturating_sub(before.outbound_packets);
                 let bytes = stats.outbound_bytes.saturating_sub(before.outbound_bytes);
                 counters.tx.fetch_add(packets, Ordering::Relaxed);
-                run.counters.tx_packets.fetch_add(packets, Ordering::Relaxed);
+                run.counters
+                    .tx_packets
+                    .fetch_add(packets, Ordering::Relaxed);
                 run.counters.tx_bytes.fetch_add(bytes, Ordering::Relaxed);
             }
             if path.has_pending_output() {
@@ -935,9 +961,12 @@ fn run_lane(
             } else {
                 TICK
             };
-            let mode = if transport.write { PathPoll::ProgressWrite } else { PathPoll::Read };
-            if (poll_io(fd, None, mode, wait)?.socket_readable
-                || path.has_progress_input())
+            let mode = if transport.write {
+                PathPoll::ProgressWrite
+            } else {
+                PathPoll::Read
+            };
+            if (poll_io(fd, None, mode, wait)?.socket_readable || path.has_progress_input())
                 && !cohort.stopped.load(Ordering::Acquire)
                 && !cohort.draining.load(Ordering::Acquire)
                 && !attempt.lost.load(Ordering::Acquire)
@@ -1491,16 +1520,22 @@ pub(super) fn run(endpoint: Endpoint, run: Run<'_>) -> Result<(), String> {
     let endpoint = match endpoint {
         Endpoint::Edge(client, target) => {
             let observer = Arc::clone(&cohort);
-            Endpoint::Edge(client.with_socket_observer(move |tcp| {
-                // One immutable LinkClient serves concurrent lanes. Bind each
-                // callback to its worker, never to a shared "latest" attempt.
-                let attempts = lock_mutex(&observer.attempts);
-                let owner = thread::current().id();
-                let attempt = attempts.iter().find(|attempt| attempt.owner.get() == Some(&owner))
-                    .ok_or_else(|| std::io::Error::other("unregistered lane worker"))?;
-                observer.register(attempt, tcp).map(drop)
-                    .map_err(|_| std::io::Error::new(ErrorKind::ConnectionAborted, "lane cancelled"))
-            }), target)
+            Endpoint::Edge(
+                client.with_socket_observer(move |tcp| {
+                    // One immutable LinkClient serves concurrent lanes. Bind each
+                    // callback to its worker, never to a shared "latest" attempt.
+                    let attempts = lock_mutex(&observer.attempts);
+                    let owner = thread::current().id();
+                    let attempt = attempts
+                        .iter()
+                        .find(|attempt| attempt.owner.get() == Some(&owner))
+                        .ok_or_else(|| std::io::Error::other("unregistered lane worker"))?;
+                    observer.register(attempt, tcp).map(drop).map_err(|_| {
+                        std::io::Error::new(ErrorKind::ConnectionAborted, "lane cancelled")
+                    })
+                }),
+                target,
+            )
         }
         core => core,
     };
@@ -1828,7 +1863,10 @@ mod tests {
             TunnelError::Poisoned,
         ] {
             assert!(!accepted_hop_rejection(&error), "{error:?}");
-            assert!(matches!(tunnel_failure("test", error), Failure::Terminal(_)));
+            assert!(matches!(
+                tunnel_failure("test", error),
+                Failure::Terminal(_)
+            ));
         }
         // The same peer failure is still terminal for Edge and for a lane
         // which has crossed the hop/E2E boundary.
@@ -1839,7 +1877,10 @@ mod tests {
             TunnelError::Session(SessionReject::FirstFrameNotHello),
         ] {
             assert!(accepted_hop_rejection(&error));
-            assert!(matches!(tunnel_failure("test", error), Failure::Terminal(_)));
+            assert!(matches!(
+                tunnel_failure("test", error),
+                Failure::Terminal(_)
+            ));
         }
     }
 
@@ -1851,14 +1892,26 @@ mod tests {
             assert!(!publish_inbound_close(&cohort, &attempt, inbound));
             assert_eq!(cohort.peer_closed.load(Ordering::Acquire), 0);
         }
-        assert!(publish_inbound_close(&cohort, &attempt, InboundProgress::Closed));
+        assert!(publish_inbound_close(
+            &cohort,
+            &attempt,
+            InboundProgress::Closed
+        ));
         assert_eq!(cohort.peer_closed.load(Ordering::Acquire), 1);
         let lost = Attempt::default();
         lost.lose();
-        assert!(publish_inbound_close(&cohort, &lost, InboundProgress::Closed));
+        assert!(publish_inbound_close(
+            &cohort,
+            &lost,
+            InboundProgress::Closed
+        ));
         assert_eq!(cohort.peer_closed.load(Ordering::Acquire), 1);
         cohort.cancel();
-        assert!(publish_inbound_close(&cohort, &attempt, InboundProgress::Closed));
+        assert!(publish_inbound_close(
+            &cohort,
+            &attempt,
+            InboundProgress::Closed
+        ));
         assert_eq!(cohort.peer_closed.load(Ordering::Acquire), 1);
     }
 
@@ -1872,7 +1925,9 @@ mod tests {
         let until = Instant::now();
         let rejected = TcpStream::connect(addr).unwrap();
         let (mut scanner, _) = listener.accept().unwrap();
-        scanner.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        scanner
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
         let old_interrupt = cohort.register(&attempt, &rejected).unwrap();
         drop(rejected);
         attempt.discard_socket();
@@ -1883,7 +1938,10 @@ mod tests {
         assert_eq!(lock_mutex(&cohort.attempts).len(), 1);
         assert_eq!(cohort.check(), Ok(()));
         assert!(cohort.reason.get().is_none());
-        assert!(matches!(remaining(&cohort, until), Err(Failure::Transport(_))));
+        assert!(matches!(
+            remaining(&cohort, until),
+            Err(Failure::Transport(_))
+        ));
         let replacement = TcpStream::connect(addr).unwrap();
         let (mut peer, _) = listener.accept().unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();

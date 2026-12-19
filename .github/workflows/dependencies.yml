@@ -1,8 +1,20 @@
-name: '[Security] Dependency CVEs and freshness'
+name: 'Dependency security audit'
 
 on:
   push:
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/**/Cargo.toml'
+      - 'tools/dependencies/**'
+      - '.github/workflows/dependencies.yml'
   pull_request:
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/**/Cargo.toml'
+      - 'tools/dependencies/**'
+      - '.github/workflows/dependencies.yml'
   schedule:
     - cron: '31 4 * * *'
   workflow_dispatch:
@@ -17,7 +29,7 @@ permissions:
 
 concurrency:
   group: dependencies-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 env:
   PYTHONDONTWRITEBYTECODE: '1'

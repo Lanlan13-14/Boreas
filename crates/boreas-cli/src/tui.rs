@@ -322,105 +322,33 @@ fn hint_line(lang: Lang) -> String {
 /// stay untranslated, matching §10.4.1.
 fn entry_copy(lang: Lang, index: u8) -> (&'static str, &'static str) {
     let (title, detail) = match (lang, index) {
-        (Lang::ZhCn, 1) => (
-            "实时链路遥测",
-            "内外层 KEX / 证书新鲜度 / RTT / 电路与窗口信用",
-        ),
-        (Lang::ZhCn, 2) => (
-            "身份注册与直连",
-            "Enrollment 状态 / CDN-DIR 监听 / DirectGrant",
-        ),
-        (Lang::ZhCn, 3) => (
-            "核心互联与上行",
-            "核心网格 DIR-CDN 自动择优 / 边缘主备上行切路",
-        ),
-        (Lang::ZhCn, 4) => (
-            "目录租约与路由",
-            "身份-挂靠-LSA 名录 / 子网路由裁决 / 权威 DNS",
-        ),
-        (Lang::ZhCn, 5) => (
-            "压测与回源探针",
-            "boreas bench 分层开销 / probe 回源与流控检测",
-        ),
-        (Lang::ZhCn, 6) => (
-            "安全模式与吊销",
-            "e2e-required 策略 / 状态快照与吊销 / RPF 审计",
-        ),
-        (Lang::ZhCn, 7) => ("检查更新", "稳定版 / 预览版；仅检查，不安装"),
-        (Lang::ZhCn, 8) => (
-            "服务与脱敏诊断",
-            "启停守护进程 / 净化控制符日志 / 导出脱敏诊断包",
-        ),
-        (Lang::ZhCn, 9) => (
-            "解绑或干净卸载",
-            "撤销挂靠租约 / 清理本实例网卡、规则与版本目录",
-        ),
-        (Lang::ZhTw, 1) => (
-            "即時鏈路遙測",
-            "內外層 KEX / 憑證新鮮度 / RTT / 電路與視窗信用",
-        ),
-        (Lang::ZhTw, 2) => (
-            "身分註冊與憑證",
-            "檢視 NodeIdentity / 申請憑證續期 / DirectGrant",
-        ),
-        (Lang::ZhTw, 3) => (
-            "核心互聯與上行",
-            "主備上行切換 / 授權 DIR-CDN 擇優與路徑探測",
-        ),
-        (Lang::ZhTw, 4) => (
-            "目錄租約與路由",
-            "查詢名錄 / 通告與接受子網路由 / 內網權威 DNS",
-        ),
-        (Lang::ZhTw, 5) => (
-            "壓測與回源探針",
-            "boreas bench 分層開銷 / probe 回源與流控檢測",
-        ),
-        (Lang::ZhTw, 6) => (
-            "安全模式與吊銷",
-            "e2e-required 策略 / 狀態快照與吊銷 / 本機審計",
-        ),
-        (Lang::ZhTw, 7) => ("檢查更新", "穩定版 / 預覽版；只檢查，不安裝"),
-        (Lang::ZhTw, 8) => (
-            "服務與脫敏診斷",
-            "啟停守護行程 / 淨化控制符日誌 / 匯出脫敏診斷包",
-        ),
-        (Lang::ZhTw, 9) => (
-            "解綁或解除安裝",
-            "撤銷掛靠租約 / 清理本實例網卡、規則與版本目錄",
-        ),
-        (Lang::En, 1) => (
-            "Live Telemetry",
-            "Outer/inner KEX, cert freshness, RTT, circuits",
-        ),
-        (Lang::En, 2) => (
-            "Identity & DIR",
-            "Enrollment status, CDN/DIR listener, DirectGrant",
-        ),
-        (Lang::En, 3) => (
-            "Mesh & Uplinks",
-            "Core/auth-edge DIR-CDN path select and uplinks",
-        ),
-        (Lang::En, 4) => (
-            "Directory/Routes",
-            "Identity, lease, LSA, subnet conflict, auth DNS",
-        ),
-        (Lang::En, 5) => (
-            "Bench & Probe",
-            "boreas bench layer cost or probe CDN flow-ctrl",
-        ),
-        (Lang::En, 6) => (
-            "Mode & Revoke",
-            "e2e-required policy, status snapshot, RPF audit",
-        ),
-        (Lang::En, 7) => ("Update", "Check stable / pre-release; no installation"),
-        (Lang::En, 8) => (
-            "Service & Diag",
-            "Manage daemon, sanitized logs, redacted bundle",
-        ),
-        (Lang::En, 9) => (
-            "Leave/Uninstall",
-            "Revoke lease or purge owned TUN, rules & files",
-        ),
+        (Lang::ZhCn, 1) => ("链路状态", "连接 / 流量 / 在线时间"),
+        (Lang::ZhCn, 2) => ("身份与入网", "查看身份配置 / 入网策略"),
+        (Lang::ZhCn, 3) => ("网络连接", "查看本机上行配置"),
+        (Lang::ZhCn, 4) => ("路由与 DNS", "查看本地路由和 DNS"),
+        (Lang::ZhCn, 5) => ("本地诊断", "doctor 报告；不运行压测或探针"),
+        (Lang::ZhCn, 6) => ("安全状态", "查看策略和撤销状态"),
+        (Lang::ZhCn, 7) => ("软件更新", "检查稳定版 / 预览版更新"),
+        (Lang::ZhCn, 8) => ("服务与诊断", "管理服务 / 脱敏诊断"),
+        (Lang::ZhCn, 9) => ("卸载与解绑", "查看可用的卸载操作"),
+        (Lang::ZhTw, 1) => ("鏈路狀態", "連線 / 流量 / 運行時間"),
+        (Lang::ZhTw, 2) => ("身分與註冊", "檢視身分設定 / 註冊策略"),
+        (Lang::ZhTw, 3) => ("網路連線", "檢視本機上行設定"),
+        (Lang::ZhTw, 4) => ("路由與 DNS", "檢視本機路由和 DNS"),
+        (Lang::ZhTw, 5) => ("本機診斷", "doctor 報告；不執行壓測或探針"),
+        (Lang::ZhTw, 6) => ("安全狀態", "檢視策略與撤銷狀態"),
+        (Lang::ZhTw, 7) => ("軟體更新", "檢查穩定版 / 預覽版更新"),
+        (Lang::ZhTw, 8) => ("服務與診斷", "管理服務 / 脫敏診斷"),
+        (Lang::ZhTw, 9) => ("解除安裝", "檢視可用的解除安裝操作"),
+        (Lang::En, 1) => ("Link status", "Connection / traffic / uptime"),
+        (Lang::En, 2) => ("Identity & join", "Identity settings / enrollment policy"),
+        (Lang::En, 3) => ("Network", "View local uplink settings"),
+        (Lang::En, 4) => ("Routes & DNS", "View local routes and DNS"),
+        (Lang::En, 5) => ("Local doctor", "Build report; no bench or probe"),
+        (Lang::En, 6) => ("Security status", "View policy and revocation state"),
+        (Lang::En, 7) => ("Software update", "Check stable / pre-release updates"),
+        (Lang::En, 8) => ("Service & help", "Manage service / redacted diagnostics"),
+        (Lang::En, 9) => ("Uninstall", "View available uninstall actions"),
         _ => ("", ""),
     };
     // The historical oracle is retained for renderer regression tests. Real
@@ -430,7 +358,7 @@ fn entry_copy(lang: Lang, index: u8) -> (&'static str, &'static str) {
         (Lang::En, 2) => "Read-only local identity configuration",
         (Lang::En, 3) => "Read-only local uplink configuration",
         (Lang::En, 4) => "Read-only local route and DNS configuration",
-        (Lang::En, 5) => "Not implemented",
+        (Lang::En, 5) => "Local doctor report; no bench or probe is run",
         (Lang::En, 6) => "Read-only policy; no mode change or revocation",
         (Lang::En, 8) => "Service status/start/stop and config wizard",
         (Lang::En, 9) => "Unavailable; no uninstall or lease revocation",
@@ -438,7 +366,7 @@ fn entry_copy(lang: Lang, index: u8) -> (&'static str, &'static str) {
         (Lang::ZhCn, 2) => "只读本地身份配置",
         (Lang::ZhCn, 3) => "只读本地上行配置",
         (Lang::ZhCn, 4) => "只读本地路由和 DNS 配置",
-        (Lang::ZhCn, 5) => "尚未实现",
+        (Lang::ZhCn, 5) => "本地 doctor 报告；不运行压测或探针",
         (Lang::ZhCn, 6) => "只读策略；不改模式或吊销",
         (Lang::ZhCn, 8) => "服务状态、启停及配置向导",
         (Lang::ZhCn, 9) => "不可用；不卸载或撤销租约",
@@ -446,7 +374,7 @@ fn entry_copy(lang: Lang, index: u8) -> (&'static str, &'static str) {
         (Lang::ZhTw, 2) => "唯讀本機身分設定",
         (Lang::ZhTw, 3) => "唯讀本機上行設定",
         (Lang::ZhTw, 4) => "唯讀本機路由和 DNS 設定",
-        (Lang::ZhTw, 5) => "尚未實作",
+        (Lang::ZhTw, 5) => "本機 doctor 報告；不執行壓測或探針",
         (Lang::ZhTw, 6) => "唯讀策略；不改模式或撤銷",
         (Lang::ZhTw, 8) => "服務狀態、啟停及設定精靈",
         (Lang::ZhTw, 9) => "無法使用；不解除安裝或撤銷租約",
@@ -663,6 +591,10 @@ pub enum ConsoleEffect {
     CheckConfig,
     /// Fetch advisory release metadata on explicit operator action.
     CheckUpdate(Channel),
+    /// Run the existing verified installer for one confirmed selection.
+    ApplyUpdate(crate::update::UpdateSelection),
+    /// Show the existing local doctor report. It starts no service.
+    Doctor,
     /// Open the endpoint-only config wizard.
     ConfigWizard,
     /// Process a field or exact PREVIEW confirmation.
@@ -682,6 +614,8 @@ pub struct ConsoleState {
     pub selected: u8,
     /// Action awaiting a typed phrase; `Some` only in [`ConsoleView::Confirm`].
     pub pending: Option<ServiceAction>,
+    /// Checked release the operator may confirm. Absent until a newer check.
+    update_offer: Option<crate::update::CheckedRelease>,
     /// `true` when the last control-socket query succeeded.
     pub live: bool,
     pub node_name: String,
@@ -718,6 +652,7 @@ impl ConsoleState {
             view: ConsoleView::Menu,
             selected: 1,
             pending: None,
+            update_offer: None,
             live,
             node_name: String::new(),
             security_mode: None,
@@ -741,7 +676,13 @@ impl ConsoleState {
             ConsoleView::Menu => self.apply_menu(line.trim()),
             ConsoleView::Update => self.apply_update(line.trim()),
             ConsoleView::Service => self.apply_service(line.trim()),
-            ConsoleView::Confirm => self.apply_confirm(line),
+            ConsoleView::Confirm => {
+                if self.update_offer.is_some() {
+                    self.apply_update_confirm(line)
+                } else {
+                    self.apply_confirm(line)
+                }
+            }
             ConsoleView::Notice => self.apply_notice(line.trim()),
             ConsoleView::ConfigWizard => self.apply_config_wizard(line),
         }
@@ -794,21 +735,46 @@ impl ConsoleState {
                 self.view = ConsoleView::Service;
                 ConsoleEffect::None
             }
-            _ => self.notice(vec![text(self.lang, Msg::NoticeNotImplemented).to_string()]),
+            5 => ConsoleEffect::Doctor,
+            _ => self.notice(vec![text(self.lang, Msg::NoticeUnknownCommand).to_string()]),
         }
     }
 
     fn apply_update(&mut self, cmd: &str) -> ConsoleEffect {
         match cmd {
             "1" | "2" => {
-                self.update_channel = if cmd == "1" { Channel::Stable } else { Channel::Pre };
+                self.update_channel = if cmd == "1" {
+                    Channel::Stable
+                } else {
+                    Channel::Pre
+                };
                 self.notice_rows.clear();
+                self.update_offer = None;
                 ConsoleEffect::None
             }
-            "" | "c" => ConsoleEffect::CheckUpdate(self.update_channel),
+            "" | "c" => {
+                self.update_offer = None;
+                ConsoleEffect::CheckUpdate(self.update_channel)
+            }
+            "s" => match self.update_offer.clone() {
+                Some(release) if release.channel == self.update_channel => {
+                    self.pending = None;
+                    self.view = ConsoleView::Confirm;
+                    ConsoleEffect::None
+                }
+                _ => {
+                    self.notice_rows = vec![
+                        crate::update::ChoiceError::NothingSelectable
+                            .message(self.lang)
+                            .into(),
+                    ];
+                    ConsoleEffect::None
+                }
+            },
             "b" => {
                 self.view = ConsoleView::Menu;
                 self.notice_rows.clear();
+                self.update_offer = None;
                 ConsoleEffect::None
             }
             "q" | "quit" => ConsoleEffect::Quit,
@@ -817,6 +783,55 @@ impl ConsoleState {
                 ConsoleEffect::None
             }
         }
+    }
+
+    fn apply_update_confirm(&mut self, line: &str) -> ConsoleEffect {
+        if matches!(line, "q" | "quit") {
+            self.update_offer = None;
+            self.pending = None;
+            return ConsoleEffect::Quit;
+        }
+        let Some(release) = self.update_offer.clone() else {
+            self.view = ConsoleView::Update;
+            return ConsoleEffect::None;
+        };
+        let report = crate::update::CheckReport {
+            checked: true,
+            release: Some(release),
+            rows: Vec::new(),
+        };
+        match crate::update::confirm_selection(&report, line) {
+            Ok(selection) => {
+                self.update_offer = None;
+                self.view = ConsoleView::Update;
+                ConsoleEffect::ApplyUpdate(selection)
+            }
+            Err(error) => {
+                self.update_offer = None;
+                self.pending = None;
+                self.view = ConsoleView::Update;
+                self.notice_rows = vec![error.message(self.lang).into()];
+                ConsoleEffect::None
+            }
+        }
+    }
+
+    /// Keep a strictly newer checked release. Any other result clears it.
+    pub fn note_update_check(&mut self, report: crate::update::CheckReport) {
+        self.notice_rows = report.rows.clone();
+        self.update_offer = crate::update::select_checked(&report)
+            .ok()
+            .filter(|release| release.channel == self.update_channel);
+    }
+
+    pub fn note_update_result(&mut self, rows: Vec<String>) {
+        self.notice_rows = rows;
+        self.update_offer = None;
+        self.view = ConsoleView::Update;
+    }
+
+    pub fn clear_update_offer(&mut self) {
+        self.update_offer = None;
     }
 
     fn apply_service(&mut self, cmd: &str) -> ConsoleEffect {
@@ -1084,9 +1099,9 @@ impl ConsoleState {
                 &self.update_rows(),
                 localized(
                     self.lang,
-                    "[c/Enter] Check   [b] Back   [q] Quit",
-                    "[c/Enter] 检查   [b] 返回   [q] 退出",
-                    "[c/Enter] 檢查   [b] 返回   [q] 離開",
+                    "[c] Check  [s] Select  [b] Back  [q] Quit",
+                    "[c] 检查  [s] 选择  [b] 返回  [q] 退出",
+                    "[c] 檢查  [s] 選擇  [b] 返回  [q] 離開",
                 ),
             ),
             ConsoleView::Service => render_detail(
@@ -1123,12 +1138,33 @@ impl ConsoleState {
     fn update_rows(&self) -> Vec<String> {
         let lang = self.lang;
         let mut rows = vec![
-            format!("{}: {}", localized(lang, "Local build", "本机构建", "本機組建"), update::local_build()),
+            format!(
+                "{}: {}",
+                localized(lang, "Local build", "本机构建", "本機組建"),
+                update::local_build()
+            ),
+            match &self.update_offer {
+                Some(release) => format!(
+                    "{}: {} {}",
+                    localized(lang, "Checked", "已检查", "已檢查"),
+                    release.channel.key(),
+                    release.tag
+                ),
+                None => localized(lang, "Checked: none", "已检查：无", "已檢查：無").into(),
+            },
             format!(
                 "{} [1] {}   {} [2] {}",
-                if self.update_channel == Channel::Stable { ">" } else { " " },
+                if self.update_channel == Channel::Stable {
+                    ">"
+                } else {
+                    " "
+                },
                 localized(lang, "Stable", "稳定版", "穩定版"),
-                if self.update_channel == Channel::Pre { ">" } else { " " },
+                if self.update_channel == Channel::Pre {
+                    ">"
+                } else {
+                    " "
+                },
                 localized(lang, "Pre-release", "预览版", "預覽版"),
             ),
             update::blocked(lang).into(),
@@ -1148,6 +1184,14 @@ impl ConsoleState {
     }
 
     fn confirm_rows(&self) -> Vec<String> {
+        if let Some(release) = &self.update_offer {
+            return vec![
+                format!("{}: {} {}", localized(self.lang, "Install", "安装", "安裝"), release.channel.key(), release.tag),
+                localized(self.lang, "Type UPDATE and the signed manifest SHA-256. Nothing is downloaded before verification.", "输入 UPDATE 和已签名清单 SHA-256。验证前不会下载。", "輸入 UPDATE 和已簽章清單 SHA-256。驗證前不會下載。").into(),
+                format!("{}UPDATE <sha256>", text(self.lang, Msg::ConfirmPrompt)),
+                text(self.lang, Msg::CancelHint).into(),
+            ];
+        }
         let Some(action) = self.pending else {
             return vec![text(self.lang, Msg::NoticeCancelled).to_string()];
         };
@@ -1441,7 +1485,7 @@ const ZH_CN_ORACLE: &str = "\
 │    [4] 目录租约与路由   身份-挂靠-LSA 名录 / 子网路由裁决 / 权威 DNS      │
 │    [5] 压测与回源探针   boreas bench 分层开销 / probe 回源与流控检测      │
 │    [6] 安全模式与吊销   e2e-required 策略 / 状态快照与吊销 / RPF 审计     │
-│    [7] 检查更新         稳定版 / 预览版；仅检查，不安装                   │
+│    [7] 检查更新         稳定版 / 预览版；检查后可选装                     │
 │    [8] 服务与脱敏诊断   启停守护进程 / 净化控制符日志 / 导出脱敏诊断包    │
 │    [9] 解绑或干净卸载   撤销挂靠租约 / 清理本实例网卡、规则与版本目录     │
 ├───────────────────────────────────────────────────────────────────────────┤
@@ -1459,6 +1503,7 @@ mod tests {
         render_detail, sanitize_line,
     };
     use crate::i18n::Lang;
+    use crate::update::Channel;
 
     fn plan_zh() -> MenuModel {
         MenuModel {
@@ -1550,7 +1595,7 @@ mod tests {
     fn zh_cn_plan_skeleton_has_current_honest_labels() {
         let rendered = render_menu(&plan_zh()).expect("plan model");
         assert!(rendered.contains("只读本地身份配置"));
-        assert!(rendered.contains("尚未实现"));
+        assert!(rendered.contains("本地 doctor 报告"));
         assert_boxed(&rendered);
     }
 
@@ -1562,13 +1607,13 @@ mod tests {
             assert!(rendered.contains("BOREAS CONSOLE"));
         }
         let zh = render_menu(&plan_zh()).unwrap();
-        assert!(zh.contains("实时链路遥测"));
+        assert!(zh.contains("链路状态"));
         assert!(zh.contains("[L] 简中"));
         let tw = render_menu(&plan_tw()).unwrap();
-        assert!(tw.contains("即時鏈路遙測"));
+        assert!(tw.contains("鏈路狀態"));
         assert!(tw.contains("[L] 繁中"));
         let en = render_menu(&plan_en()).unwrap();
-        assert!(en.contains("Live Telemetry"));
+        assert!(en.contains("Link status"));
         assert!(en.contains("[L] EN"));
     }
 
@@ -1577,8 +1622,8 @@ mod tests {
         let mut model = plan_en();
         model.selected = 6;
         let rendered = render_menu(&model).unwrap();
-        assert!(rendered.contains("> [6] Mode & Revoke"));
-        assert!(rendered.contains("  [1] Live Telemetry"));
+        assert!(rendered.contains("> [6] Security status"));
+        assert!(rendered.contains("  [1] Link status"));
         assert!(!rendered.contains("> [1]"));
     }
 
@@ -1593,8 +1638,8 @@ mod tests {
         let lines: Vec<&str> = rendered.split('\n').collect();
         assert_eq!(lines.len(), 10);
         assert!(lines.iter().any(|line| display_width(line) != BOX_WIDTH));
-        assert!(rendered.contains("> [1] 实时链路遥测"));
-        assert!(rendered.contains("[9] 解绑或干净卸载"));
+        assert!(rendered.contains("> [1] 链路状态"));
+        assert!(rendered.contains("[9] 卸载与解绑"));
         assert!(!rendered.as_bytes().contains(&0x1B));
     }
 
@@ -1732,13 +1777,27 @@ mod tests {
                 let mut state = ConsoleState::new(lang, true);
                 state.narrow = narrow;
                 state.security_mode = Some(SecurityMode::HopOnly);
-                for view in [ConsoleView::Menu, ConsoleView::Service, ConsoleView::Update, ConsoleView::Notice, ConsoleView::ConfigWizard] {
+                for view in [
+                    ConsoleView::Menu,
+                    ConsoleView::Service,
+                    ConsoleView::Update,
+                    ConsoleView::Notice,
+                    ConsoleView::ConfigWizard,
+                ] {
                     state.view = view;
                     let screen = state.screen("test").unwrap();
-                    assert!(screen.contains("PLAINTEXT AT CORE"), "{lang:?}/{view:?}: {screen}");
+                    assert!(
+                        screen.contains("PLAINTEXT AT CORE"),
+                        "{lang:?}/{view:?}: {screen}"
+                    );
                 }
                 state.security_mode = Some(SecurityMode::E2eRequired);
-                assert!(state.screen("test").unwrap().contains("e2e-required (policy)"));
+                assert!(
+                    state
+                        .screen("test")
+                        .unwrap()
+                        .contains("e2e-required (policy)")
+                );
                 state.security_mode = None;
                 assert!(state.screen("test").unwrap().contains("unknown"));
             }
@@ -1798,6 +1857,43 @@ mod tests {
         assert!(state.notice_rows.iter().all(|row| !row.contains('\u{1b}')));
         assert_eq!(state.config_primary, None);
         assert_eq!(state.config_backup, None);
+    }
+
+    fn newer(channel: Channel, tag: &str) -> crate::update::CheckReport {
+        crate::update::CheckReport {
+            checked: true,
+            release: Some(crate::update::CheckedRelease {
+                channel,
+                tag: tag.into(),
+                status: crate::update::Status::Newer,
+            }),
+            rows: vec![tag.into()],
+        }
+    }
+
+    #[test]
+    fn update_confirms_only_the_checked_release_and_digest() {
+        let mut state = ConsoleState::new(Lang::En, false);
+        state.view = ConsoleView::Update;
+        assert_eq!(state.apply("s"), ConsoleEffect::None);
+        state.note_update_check(newer(Channel::Stable, "v1.2.0"));
+        assert_eq!(state.apply("s"), ConsoleEffect::None);
+        assert_eq!(state.view, ConsoleView::Confirm);
+        assert_eq!(state.apply("update"), ConsoleEffect::None);
+        assert_eq!(state.view, ConsoleView::Update);
+        state.note_update_check(newer(Channel::Pre, "v1.3.0-pre.2"));
+        state.apply("2");
+        state.note_update_check(newer(Channel::Pre, "v1.3.0-pre.2"));
+        state.apply("s");
+        let digest = "ab".repeat(32);
+        match state.apply(&format!("UPDATE {digest}")) {
+            ConsoleEffect::ApplyUpdate(selection) => {
+                assert_eq!(selection.channel, Channel::Pre);
+                assert_eq!(selection.tag, "v1.3.0-pre.2");
+                assert_eq!(selection.digest, digest);
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
@@ -1869,9 +1965,7 @@ mod tests {
         }
         let mut state = ConsoleState::new(Lang::En, false);
         state.selected = 5;
-        assert_eq!(state.apply(""), ConsoleEffect::None);
-        assert_eq!(state.view, ConsoleView::Notice);
-        assert!(state.notice_rows[0].contains("Not implemented"));
+        assert_eq!(state.apply(""), ConsoleEffect::Doctor);
     }
 
     #[test]

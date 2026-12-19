@@ -68,7 +68,12 @@ fn stop(mut child: Child) {
 }
 
 pub(super) fn fetch(source: Source, deadline: Instant) -> Result<Vec<u8>, Issue> {
-    fetch_https(source.url(), MAX_BYTES, "Accept: application/json", deadline)
+    fetch_https(
+        source.url(),
+        MAX_BYTES,
+        "Accept: application/json",
+        deadline,
+    )
 }
 
 pub(super) fn fetch_https(
@@ -165,7 +170,10 @@ fn fetch_with(
     }
     configure(&mut command);
     let mut child = command.spawn().map_err(|error| {
-        if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied) {
+        if matches!(
+            error.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+        ) {
             Issue::NoCurl
         } else {
             Issue::Transport
@@ -176,11 +184,14 @@ fn fetch_with(
         return Err(Issue::Transport);
     };
     let (sender, receiver) = sync_channel(1);
-    if thread::Builder::new().spawn(move || {
-        // Permit the 4-byte status suffix and detect one overflow byte, even
-        // with curl versions that cannot limit a chunked response themselves.
-        let _ = sender.send(read_response(stdout, max_bytes));
-    }).is_err() {
+    if thread::Builder::new()
+        .spawn(move || {
+            // Permit the 4-byte status suffix and detect one overflow byte, even
+            // with curl versions that cannot limit a chunked response themselves.
+            let _ = sender.send(read_response(stdout, max_bytes));
+        })
+        .is_err()
+    {
         stop(child);
         return Err(Issue::Transport);
     }
@@ -217,7 +228,9 @@ fn read_response(reader: impl Read, max_bytes: usize) -> std::io::Result<Vec<u8>
     let mut bytes = Vec::new();
     if max_bytes > MAX_BYTES {
         // Avoid doubling an artifact-sized buffer merely to read the status tail.
-        bytes.try_reserve_exact(limit).map_err(std::io::Error::other)?;
+        bytes
+            .try_reserve_exact(limit)
+            .map_err(std::io::Error::other)?;
     }
     reader.take(limit as u64).read_to_end(&mut bytes)?;
     Ok(bytes)
@@ -238,7 +251,9 @@ fn response(exit: Option<i32>, mut bytes: Vec<u8>) -> Result<Vec<u8>, Issue> {
     if suffix[0] != b'\n' || !suffix[1..].iter().all(u8::is_ascii_digit) {
         return Err(Issue::Transport);
     }
-    let code = suffix[1..].iter().fold(0_u16, |n, b| n * 10 + u16::from(*b - b'0'));
+    let code = suffix[1..]
+        .iter()
+        .fold(0_u16, |n, b| n * 10 + u16::from(*b - b'0'));
     if code != 200 {
         return Err(Issue::Http(code));
     }
@@ -263,7 +278,10 @@ mod tests {
     fn status_suffix_does_not_accept_redirects_or_errors() {
         assert_eq!(response(Some(0), b"[]\n200".to_vec()), Ok(b"[]".to_vec()));
         for status in [301, 403, 404, 429] {
-            assert_eq!(response(Some(0), format!("[]\n{status}").into_bytes()), Err(Issue::Http(status)));
+            assert_eq!(
+                response(Some(0), format!("[]\n{status}").into_bytes()),
+                Err(Issue::Http(status))
+            );
         }
         assert_eq!(response(Some(60), vec![]), Err(Issue::Tls));
         assert_eq!(response(Some(28), vec![]), Err(Issue::Timeout));

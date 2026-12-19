@@ -10,6 +10,8 @@ pub mod icmp;
 pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
+pub mod v4_route_apply;
+pub mod v4_route_plan;
 pub mod queue;
 pub mod route_audit;
 pub mod virtio;
@@ -96,12 +98,19 @@ fn checksum_valid(h: &[u8]) -> bool {
 }
 fn checksum(data: &[u8]) -> u16 {
     let mut sum = 0u64;
-    for chunk in data.chunks(2) {
-        sum += if chunk.len() == 2 {
-            u16::from_be_bytes([chunk[0], chunk[1]]) as u64
-        } else {
-            (chunk[0] as u64) << 8
-        };
+    let (chunks, tail) = data.as_chunks::<4>();
+    for chunk in chunks {
+        // A four-byte group is the concatenation of the same two big-endian
+        // 16-bit words the old 2-byte fold added.
+        let word = u32::from_be_bytes(*chunk);
+        sum += u64::from((word >> 16) as u16) + u64::from(word as u16);
+    }
+    let (pairs, odd_tail) = tail.as_chunks::<2>();
+    for pair in pairs {
+        sum += u64::from(u16::from_be_bytes(*pair));
+    }
+    if !odd_tail.is_empty() {
+        sum += u64::from(odd_tail[0]) << 8;
     }
     while sum >> 16 != 0 {
         sum = (sum & 0xffff) + (sum >> 16);
@@ -550,6 +559,21 @@ impl VirtualTun {
             q.closed = true
         }
     }
+
+    fn enqueue_peer(&self, packet: &[u8]) -> Result<(), Error> {
+        let mut q = self.inner.lock().map_err(|_| Error::QueueClosed)?;
+        if q.closed {
+            return Err(Error::QueueClosed);
+        }
+        let peer = 1 - self.side;
+        if q.rx[peer].len() >= q.cap[peer] {
+            return Err(Error::QueueFull);
+        }
+        // The lock guards the capacity/closed state only; the copy always
+        // writes `packet.len()` bytes, never more.
+        q.rx[peer].push_back(packet.to_vec());
+        Ok(())
+    }
 }
 impl PacketIo for VirtualTun {
     fn read_packet(&self) -> Result<Option<Vec<u8>>, Error> {
@@ -563,16 +587,8 @@ impl PacketIo for VirtualTun {
             });
         }
         inspect_packet(p)?;
-        let mut q = self.inner.lock().map_err(|_| Error::QueueClosed)?;
-        if q.closed {
-            return Err(Error::QueueClosed);
-        }
-        let peer = 1 - self.side;
-        if q.rx[peer].len() >= q.cap[peer] {
-            return Err(Error::QueueFull);
-        }
-        q.rx[peer].push_back(p.to_vec());
-        Ok(())
+        // The queued bytes are exactly `p`; no reinspection is needed.
+        self.enqueue_peer(p)
     }
 }
 
@@ -744,22 +760,35 @@ impl FragmentTracker {
             now_ms.saturating_add(self.limits.timeout.as_millis() as u64),
         );
     }
+
     fn sweep_expired(&mut self, now_ms: u64) -> usize {
         let lifetime = self.limits.timeout.as_millis() as u64;
-        let old: Vec<_> = self
-            .flows
-            .iter()
-            .filter_map(|(k, v)| (now_ms.saturating_sub(v.created_ms) >= lifetime).then_some(*k))
-            .collect();
-        for k in &old {
-            if let Some(f) = self.flows.remove(k) {
-                self.bytes -= f.bytes;
+        // Remove expired sets in one pass. The retained bytes are accounted
+        // through locals, so the closure never borrows `self` while `flows`
+        // is retained; counter, byte and tombstone effects are identical to
+        // the two-phase collect-then-remove version.
+        let mut removed_bytes = 0usize;
+        let mut expired_keys: Vec<FragmentKey> = Vec::new();
+        self.flows.retain(|key, flow| {
+            if now_ms.saturating_sub(flow.created_ms) < lifetime {
+                return true;
             }
-            self.expired += 1;
-            self.tombstone(*k, now_ms.saturating_add(lifetime));
+            removed_bytes += flow.bytes;
+            expired_keys.push(*key);
+            false
+        });
+        if expired_keys.is_empty() {
+            self.tombstones.retain(|_, until| *until > now_ms);
+            return 0;
+        }
+        let expired = expired_keys.len();
+        self.bytes -= removed_bytes;
+        self.expired += expired as u64;
+        for key in expired_keys {
+            self.tombstone(key, now_ms.saturating_add(lifetime));
         }
         self.tombstones.retain(|_, until| *until > now_ms);
-        old.len()
+        expired
     }
     fn now_ms(&mut self, now: Instant) -> u64 {
         match self.instant_origin {
@@ -861,6 +890,9 @@ impl FragmentTracker {
             flow.final_end = Some(end);
         }
         self.bytes += len;
+        // `chunks` were validated non-overlapping on entry, so the run from
+        // offset 0 to `end` exists if and only if the byte total reaches the
+        // one end announced by the last fragment.
         if !Self::is_complete(self.flows.get(&key).expect("flow just inserted")) {
             return Ok(None);
         }
@@ -877,19 +909,15 @@ impl FragmentTracker {
         self.sweep_expired(now_ms)
     }
     fn is_complete(flow: &Flow) -> bool {
-        let Some(final_end) = flow.final_end else {
-            return false;
+        let final_end = match flow.final_end {
+            Some(final_end) => final_end,
+            None => return false,
         };
-        let mut ranges: Vec<(u32, u32)> = flow.chunks.iter().map(|c| (c.offset, c.end)).collect();
-        ranges.sort_unstable();
-        let mut cursor = 0u32;
-        for (start, end) in ranges {
-            if start != cursor {
-                return false;
-            }
-            cursor = end;
-        }
-        cursor == final_end
+        // Call sites only add a chunk after the overlap/inconsistency gate in
+        // `insert`, so accepted chunks are disjoint. Disjoint ranges covering
+        // `0..final_end` with no hole is therefore exactly
+        // `flow.bytes == final_end`.
+        flow.bytes as u32 == final_end
     }
     fn assemble(flow: Flow) -> Vec<u8> {
         let end = flow.final_end.expect("complete flow has an end");

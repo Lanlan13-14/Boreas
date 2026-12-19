@@ -1,19 +1,27 @@
 //! One dedicated private DNS circuit at a time; at most two explicit Core
 //! identities, one attempt each. No resolver, discovery, warm standby or replay.
 
-use std::{net::SocketAddr, os::fd::AsRawFd, path::Path, sync::{Arc, Mutex}, time::{Duration, Instant}};
+use std::{
+    net::SocketAddr,
+    os::fd::AsRawFd,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use boreas_pki::{VerifiedNetworkContext, management::ManagementTrust};
-use boreas_tunnel::{dns_replica::{self, Side}, e2e::open_e2e_until};
+use boreas_tunnel::{
+    dns_replica::{self, Side},
+    e2e::open_e2e_until,
+};
 
 use super::{
-    AuthenticatedPeer, ClientTarget, HANDSHAKE_TIMEOUT, LiveCounters,
-    PATH_BACKUP, PATH_PRIMARY, PathStop, PeerIdentity, PinnedDns, PkiIdentityExtractor,
-    Policy, PolicyWindow, PqWgE2eBackend, PqWgIdentity, PqWgInnerConnector, SessionPolicy,
-    StatusStore, TunEndpoint, VerifiedNodeIdentity, bound_path_io,
-    drive_business_path, duplicate_e2e_socket, lock_mutex, may_try_backup, now_utc_us,
-    print_path_summary, revocation_slots, status_gate,
-    check_identity_revocations,
+    AuthenticatedPeer, ClientTarget, HANDSHAKE_TIMEOUT, LiveCounters, PATH_BACKUP, PATH_PRIMARY,
+    PathStop, PeerIdentity, PinnedDns, PkiIdentityExtractor, Policy, PolicyWindow, PqWgE2eBackend,
+    PqWgIdentity, PqWgInnerConnector, SessionPolicy, StatusStore, TunEndpoint,
+    VerifiedNodeIdentity, bound_path_io, check_identity_revocations, drive_business_path,
+    duplicate_e2e_socket, lock_mutex, may_try_backup, now_utc_us, print_path_summary,
+    revocation_slots, status_gate,
 };
 
 const MAX_IDENTITY_BYTES: usize = 64 * 1024;
@@ -51,9 +59,13 @@ impl Sources {
             return Err("daemon: private DNS replicas require distinct endpoints".into());
         }
         let raw = crate::network_policy_runtime::read_bounded_regular(
-            identity, MAX_IDENTITY_BYTES, "private DNS backup identity",
-        ).map_err(|e| format!("daemon: {e}"))?;
-        let signed = trust.verify_and_authorize(&raw, now_utc_us()?)
+            identity,
+            MAX_IDENTITY_BYTES,
+            "private DNS backup identity",
+        )
+        .map_err(|e| format!("daemon: {e}"))?;
+        let signed = trust
+            .verify_and_authorize(&raw, now_utc_us()?)
             .map_err(|e| format!("daemon: DNS backup signed identity rejected: {e}"))?;
         let identity = VerifiedNodeIdentity::from_verified_object(&signed, context)
             .map_err(|e| format!("daemon: DNS backup node identity rejected: {e}"))?;
@@ -63,12 +75,22 @@ impl Sources {
             return Err("daemon: private DNS backup must be a distinct Core node".into());
         }
         let valid_until = signed.valid_until().min(identity.expires());
-        Ok(Self { primary, backup: Source { target: backup, identity, valid_until } })
+        Ok(Self {
+            primary,
+            backup: Source {
+                target: backup,
+                identity,
+                valid_until,
+            },
+        })
     }
 }
 
 fn target(
-    spec: &str, tls_name: &str, ws_host: Option<&str>, path: &str,
+    spec: &str,
+    tls_name: &str,
+    ws_host: Option<&str>,
+    path: &str,
 ) -> Result<ClientTarget, String> {
     let address = numeric_endpoint(spec)?;
     Ok(ClientTarget {
@@ -80,12 +102,15 @@ fn target(
 }
 
 pub(super) fn numeric_endpoint(spec: &str) -> Result<SocketAddr, String> {
-    let address = spec.parse::<SocketAddr>()
+    let address = spec
+        .parse::<SocketAddr>()
         .map_err(|_| "daemon: private DNS replica endpoints require literal IPv4:port")?;
     if !matches!(address, SocketAddr::V4(v4) if !v4.ip().is_unspecified()
         && !v4.ip().is_multicast() && !v4.ip().is_broadcast() && v4.port() != 0)
     {
-        return Err("daemon: private DNS replica endpoints require unicast IPv4 and nonzero port".into());
+        return Err(
+            "daemon: private DNS replica endpoints require unicast IPv4 and nonzero port".into(),
+        );
     }
     Ok(address)
 }
@@ -101,7 +126,7 @@ pub(super) struct Epoch {
 pub(super) struct Run<'a> {
     pub(super) sources: &'a Sources,
     pub(super) mat_dir: &'a Path,
-    pub(super) transport: crate::node::OuterTransport,
+    pub(super) transport: crate::outer_transport::OuterTransport,
     pub(super) ws_keepalive: boreas_tunnel::ws::WsKeepaliveInterval,
     pub(super) status_path: &'a Path,
     pub(super) policy_window: PolicyWindow,
@@ -139,7 +164,8 @@ impl Gate<'_> {
             let (stop, stopped) = std::sync::mpsc::channel::<()>();
             let worker = scope.spawn(move || {
                 while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
-                    stopped.recv_timeout(Duration::from_millis(100)) {
+                    stopped.recv_timeout(Duration::from_millis(100))
+                {
                     if let Err(reason) = self.check() {
                         cancellation.cancel();
                         return Err(reason);
@@ -149,7 +175,9 @@ impl Gate<'_> {
             });
             let result = operation();
             drop(stop);
-            worker.join().map_err(|_| "daemon: DNS replica authority worker panicked".to_string())??;
+            worker
+                .join()
+                .map_err(|_| "daemon: DNS replica authority worker panicked".to_string())??;
             cancellation.clear();
             self.check()?;
             result
@@ -161,9 +189,8 @@ impl Gate<'_> {
     fn check(&self) -> Result<Instant, String> {
         self.policy_window.check()?;
         let mut store = lock_mutex(self.store);
-        let (sequence, deadline, _) = status_gate(
-            &mut store, self.status_path, now_utc_us()?, Instant::now(),
-        )?;
+        let (sequence, deadline, _) =
+            status_gate(&mut store, self.status_path, now_utc_us()?, Instant::now())?;
         if sequence != self.sequence {
             return Err("daemon: private DNS replica selection status sequence changed".into());
         }
@@ -172,7 +199,9 @@ impl Gate<'_> {
         for peer in self.peers {
             self.dns.check_source(peer)?;
         }
-        Ok(deadline.min(self.policy_window.deadline()).min(self.dns.deadline()))
+        Ok(deadline
+            .min(self.policy_window.deadline())
+            .min(self.dns.deadline()))
     }
 }
 
@@ -185,7 +214,10 @@ pub(super) fn run(run: Run<'_>) -> Result<(), String> {
         status_path: run.status_path,
         dns: run.dns,
         peers: [primary, backup],
-        slots: [revocation_slots(run.policy.local, primary)?, revocation_slots(run.policy.local, backup)?],
+        slots: [
+            revocation_slots(run.policy.local, primary)?,
+            revocation_slots(run.policy.local, backup)?,
+        ],
         sequence: run.counters.status_sequence.load(super::Ordering::Acquire),
     };
     let inner = PqWgInnerConnector::new(
@@ -196,23 +228,37 @@ pub(super) fn run(run: Run<'_>) -> Result<(), String> {
     .map_err(|_| "daemon: private DNS pq-wg inner connector setup failed".to_string())?;
     let cancellation = Arc::new(boreas_tunnel::socket_cancellation::SocketCancellation::default());
     let observer = Arc::clone(&cancellation);
-    let client = run.transport.link_client(run.mat_dir, Box::new(inner))?
+    let client = run
+        .transport
+        .link_client(run.mat_dir, Box::new(inner))?
         .with_ws_keepalive(run.ws_keepalive)
         .with_socket_observer(move |tcp| observer.observe(tcp));
     // One active replica at a time; account for read-ahead and all nested
     // transport queues. Credits are released before selecting the next source.
-    let buffer_admission = boreas_tunnel::resource::Admission::new(boreas_tunnel::resource::Limits {
-        handshakes_global: 0, authenticated_global: 0, authenticated_per_peer: 0, bytes_global: 256 * 1024,
-    });
+    let buffer_admission =
+        boreas_tunnel::resource::Admission::new(boreas_tunnel::resource::Limits {
+            handshakes_global: 0,
+            authenticated_global: 0,
+            authenticated_per_peer: 0,
+            bytes_global: 256 * 1024,
+        });
     let mut ordinal = 0;
     let mut packets_before = 0u64;
-    let deadline = run.max_seconds.map(|seconds| {
-        Instant::now().checked_add(Duration::from_secs(seconds))
-            .ok_or("daemon: private DNS selection deadline overflow")
-    }).transpose()?;
+    let deadline = run
+        .max_seconds
+        .map(|seconds| {
+            Instant::now()
+                .checked_add(Duration::from_secs(seconds))
+                .ok_or("daemon: private DNS selection deadline overflow")
+        })
+        .transpose()?;
     for (index, (target, peer)) in [
-        (&run.sources.primary, primary), (&run.sources.backup.target, backup),
-    ].into_iter().enumerate() {
+        (&run.sources.primary, primary),
+        (&run.sources.backup.target, backup),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let valid_until = gate.check()?;
         let connect_until = (Instant::now() + HANDSHAKE_TIMEOUT)
             .min(deadline.unwrap_or(valid_until))
@@ -226,19 +272,27 @@ pub(super) fn run(run: Run<'_>) -> Result<(), String> {
         let tcp = match std::net::TcpStream::connect_timeout(&target.address, remaining) {
             Ok(tcp) => tcp,
             Err(error) if index == 0 && may_try_backup(&error) => {
-                eprintln!("daemon: private DNS primary TCP unavailable before authentication; selecting configured backup");
+                eprintln!(
+                    "daemon: private DNS primary TCP unavailable before authentication; selecting configured backup"
+                );
                 continue;
             }
-            Err(error) => return Err(format!("daemon: private DNS replica TCP connect failed: {error}")),
+            Err(error) => {
+                return Err(format!(
+                    "daemon: private DNS replica TCP connect failed: {error}"
+                ));
+            }
         };
         gate.check()?;
         let mut policy = run.policy.clone();
         policy.expected_peer = peer;
         let mut hop = gate.handshake(&cancellation, || {
-            client.connect_preconnected_until(tcp, target, policy, connect_until)
+            client
+                .connect_preconnected_until(tcp, target, policy, connect_until)
                 .map_err(|e| format!("daemon: private DNS replica WSS/hop rejected: {e}"))
         })?;
-        let socket = hop.transport_socket()
+        let socket = hop
+            .transport_socket()
             .map_err(|e| format!("daemon: DNS replica final socket: {e}"))?;
         let fd = socket.as_raw_fd();
         let valid_until = gate.check()?;
@@ -248,30 +302,64 @@ pub(super) fn run(run: Run<'_>) -> Result<(), String> {
         let mut e2e = open_e2e_until(&mut hop, &run.backend, peer, 1, &socket, handshake_until)
             .map_err(|e| format!("daemon: private DNS replica E2E rejected: {e}"))?;
         gate.check()?;
-        dns_replica::confirm(&mut e2e, &socket, handshake_until, Side::Edge, run.dns.pin(), run.dns.tcp)
-            .map_err(|e| format!("daemon: private DNS replica confirmation rejected: {e}"))?;
+        dns_replica::confirm(
+            &mut e2e,
+            &socket,
+            handshake_until,
+            Side::Edge,
+            run.dns.pin(),
+            run.dns.tcp,
+        )
+        .map_err(|e| format!("daemon: private DNS replica confirmation rejected: {e}"))?;
         gate.check()?;
         bound_path_io(fd)?;
         ordinal += 1;
         let epoch = Epoch {
             ordinal,
-            active_path: if index == 0 { PATH_PRIMARY } else { PATH_BACKUP },
+            active_path: if index == 0 {
+                PATH_PRIMARY
+            } else {
+                PATH_BACKUP
+            },
             sequence: gate.sequence,
             promotions: ordinal - 1,
         };
         let report = drive_business_path(
-            "connect", fd, run.tun, e2e, run.mtu, run.status_path, run.policy_window,
-            Arc::clone(&run.store), run.max_packets, packets_before, deadline, None,
-            None, run.counters, Some(run.dns), Some(epoch), &buffer_admission,
+            "connect",
+            fd,
+            run.tun,
+            e2e,
+            run.mtu,
+            run.status_path,
+            run.policy_window,
+            Arc::clone(&run.store),
+            run.max_packets,
+            packets_before,
+            deadline,
+            None,
+            None,
+            run.counters,
+            Some(run.dns),
+            Some(epoch),
+            &buffer_admission,
         );
         run.counters.connected.store(false, super::Ordering::SeqCst);
-        run.counters.outbound_upstreams.store(0, super::Ordering::SeqCst);
+        run.counters
+            .outbound_upstreams
+            .store(0, super::Ordering::SeqCst);
         drop(hop);
         drop(socket);
         let report = report?;
         match &report.stop {
             PathStop::Budget(reason) => {
-                print_path_summary("connect", run.tun, &report, reason, epoch.promotions, ordinal);
+                print_path_summary(
+                    "connect",
+                    run.tun,
+                    &report,
+                    reason,
+                    epoch.promotions,
+                    ordinal,
+                );
                 return Ok(());
             }
             // The dedicated profile requires E2E TLS close_notify. A bare or
@@ -281,14 +369,25 @@ pub(super) fn run(run: Run<'_>) -> Result<(), String> {
                 packets_before = packets_before
                     .saturating_add(report.stats.outbound_packets)
                     .saturating_add(report.stats.inbound_packets);
-                eprintln!("daemon: private DNS primary closed authenticated circuit; selecting configured backup");
+                eprintln!(
+                    "daemon: private DNS primary closed authenticated circuit; selecting configured backup"
+                );
             }
             PathStop::PeerClosed => {
-                print_path_summary("connect", run.tun, &report, "peer_closed_cleanly", epoch.promotions, ordinal);
+                print_path_summary(
+                    "connect",
+                    run.tun,
+                    &report,
+                    "peer_closed_cleanly",
+                    epoch.promotions,
+                    ordinal,
+                );
                 return Ok(());
             }
             PathStop::Failed { reason, .. } => {
-                return Err(format!("daemon: private DNS selected circuit failed (no failover): {reason}"));
+                return Err(format!(
+                    "daemon: private DNS selected circuit failed (no failover): {reason}"
+                ));
             }
         }
     }
@@ -296,13 +395,23 @@ pub(super) fn run(run: Run<'_>) -> Result<(), String> {
 }
 
 pub(super) fn accept_confirmation(
-    e2e: &mut boreas_tunnel::e2e::E2eCircuit<'_>, fd: i32, dns: &PinnedDns, deadline: Instant,
+    e2e: &mut boreas_tunnel::e2e::E2eCircuit<'_>,
+    fd: i32,
+    dns: &PinnedDns,
+    deadline: Instant,
 ) -> Result<(), String> {
     dns.check_source(e2e.local())?;
     let socket = duplicate_e2e_socket(fd)
         .map_err(|e| format!("daemon: private DNS replica confirmation socket: {e}"))?;
-    dns_replica::confirm(e2e, &socket, deadline.min(dns.deadline()), Side::Core, dns.pin(), dns.tcp)
-        .map_err(|e| format!("daemon: private DNS replica confirmation rejected: {e}"))?;
+    dns_replica::confirm(
+        e2e,
+        &socket,
+        deadline.min(dns.deadline()),
+        Side::Core,
+        dns.pin(),
+        dns.tcp,
+    )
+    .map_err(|e| format!("daemon: private DNS replica confirmation rejected: {e}"))?;
     dns.check_source(e2e.local())
 }
 
@@ -312,7 +421,13 @@ mod tests {
 
     #[test]
     fn replica_targets_are_numeric_unicast_and_keep_explicit_tls_name() {
-        for invalid in ["dns.example:443", "0.0.0.0:443", "224.0.0.1:443", "192.0.2.1:0", "[::1]:443"] {
+        for invalid in [
+            "dns.example:443",
+            "0.0.0.0:443",
+            "224.0.0.1:443",
+            "192.0.2.1:0",
+            "[::1]:443",
+        ] {
             assert!(target(invalid, "tls.example", None, "/tunnel").is_err());
         }
         let target = target("192.0.2.1:443", "tls.example", None, "/tunnel").unwrap();

@@ -165,13 +165,10 @@ pub fn render_status(snapshot: &StatusSnapshot, lang: Lang) -> String {
         snapshot.security_mode.as_str()
     );
     lines.push(row(&mode_text));
-    let daemon_text = text(
-        lang,
-        match snapshot.daemon {
-            DaemonState::Connected => Msg::DaemonConnected,
-            DaemonState::NotConnected => Msg::DaemonNotConnected,
-        },
-    );
+    let daemon_text = text(lang, match snapshot.daemon {
+        DaemonState::Connected => Msg::DaemonConnected,
+        DaemonState::NotConnected => Msg::DaemonNotConnected,
+    });
     lines.push(row(daemon_text));
 
     lines.push(separator());
@@ -218,13 +215,10 @@ pub fn render_status(snapshot: &StatusSnapshot, lang: Lang) -> String {
     lines.push(row(&trust_line));
 
     // Provenance line: never claim a live connection we did not make.
-    let note = text(
-        lang,
-        match snapshot.daemon {
-            DaemonState::Connected => Msg::LiveNote,
-            DaemonState::NotConnected => Msg::OfflineNote,
-        },
-    );
+    let note = text(lang, match snapshot.daemon {
+        DaemonState::Connected => Msg::LiveNote,
+        DaemonState::NotConnected => Msg::OfflineNote,
+    });
     lines.push(row(note));
 
     lines.push(format!("└{}┘", "─".repeat(BOX_WIDTH - 2)));
@@ -255,26 +249,20 @@ pub fn render_status_narrow(snapshot: &StatusSnapshot, lang: Lang, columns: usiz
     } else {
         sanitize(&snapshot.node_name)
     };
-    let daemon = text(
-        lang,
-        match snapshot.daemon {
-            DaemonState::Connected => Msg::DaemonConnected,
-            DaemonState::NotConnected => Msg::DaemonNotConnected,
-        },
-    );
+    let daemon = text(lang, match snapshot.daemon {
+        DaemonState::Connected => Msg::DaemonConnected,
+        DaemonState::NotConnected => Msg::DaemonNotConnected,
+    });
     let trust = match snapshot.security_mode {
         SecurityMode::HopOnly => {
             format!("! PLAINTEXT AT CORE: {}", text(lang, Msg::PlaintextWarning))
         }
         SecurityMode::E2eRequired => format!("* {}", text(lang, Msg::E2eNote)),
     };
-    let note = text(
-        lang,
-        match snapshot.daemon {
-            DaemonState::Connected => Msg::LiveNote,
-            DaemonState::NotConnected => Msg::OfflineNote,
-        },
-    );
+    let note = text(lang, match snapshot.daemon {
+        DaemonState::Connected => Msg::LiveNote,
+        DaemonState::NotConnected => Msg::OfflineNote,
+    });
     let lines = [
         format!(
             "{} v{version} / [L] {}",

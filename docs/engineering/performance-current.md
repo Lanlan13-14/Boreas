@@ -1,4 +1,11 @@
-# Performance status (2026-11-18)
+# Performance status (2026-11-18, historical observation)
+
+> The dated numbers below (2026-11-18 paired runs and the handshake-stage
+> diagnostic) describe a past slice, not the current high-latency setup. Current
+> latency/routing acceptance runs via `performance.yml` (`Network routing
+> checks`); the old `serial-performance` job in `rust-tls.yml` no longer exists.
+> Do not treat the 1/8 MiB figures here as current gate evidence — see
+> `docs/engineering/gates.json` (`G-PERF`).
 
 Observation and static-correctness note only. This file changes no gate,
 threshold, retry, wait, netem profile, workflow, or acceptance criterion. It

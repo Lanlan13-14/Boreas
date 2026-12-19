@@ -13,7 +13,7 @@
     ],
     "configurations": [
       {
-        "workflow": ".github/workflows/crypto-poc.yml",
+        "workflow": ".github/workflows/rust-tls.yml",
         "target": "linux-x86_64",
         "compiler": "default cc / glibc",
         "extra_options": []

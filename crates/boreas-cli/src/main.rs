@@ -2,22 +2,29 @@
 //! binary also serves as the `boreas-easy` console when invoked through
 //! that symlink name (argv[0] detection, §10.5).
 //!
-//! This slice contains the policy/config/console foundation plus an optional
-//! hop-node process:
+//! This slice contains the policy/config/console foundation. The target
+//! production entry point is `boreas <config>` (native v4, `version = 4`),
+//! but v4-only is NOT complete: the legacy online commands `node`
+//! (`serve` / `connect` / `run`), `daemon` (`serve` / `connect`) and
+//! `pki v3-prepare` remain wired in this binary (`node::run`,
+//! `daemon::run_daemon_command`, `pki_v3::prepare`; `daemon.rs` still
+//! consumes `node::OuterTransport`). They are deprecated legacy paths in
+//! help/docs only — no code was deleted in this pass, and they must not be
+//! removed until the v4 single entry passes Core/Edge real-communication
+//! acceptance. Do not read this file as "v4-only done":
 //!
 //! - a trilingual (`zh-CN` / `zh-TW` / `en`) rendering layer for the status
 //!   screen (`status`), the one-shot 9-entry screen (`menu`) and the
 //!   line-mode console (`console`, also reached as `boreas-easy`);
-//! - a typed, fail-closed TOML configuration model with `config-check <path>`
-//!   static policy validation and `config-migrate <path>` schema migration
-//!   (stdout only; no file is rewritten);
-//! - `doctor` / `self-check`, which keep reporting the missing production
-//!   daemon, TUN data plane and control socket;
-//! - `node serve` / `node connect`, which refuse to start in the default
-//!   binary because it has no TLS backend. The `openssl-inner-tls` feature
-//!   links the reviewed OpenSSL pq768 hop path and runs one outer TLS 1.3
-//!   plus one hop inner TLS session. That is not a production daemon, not
-//!   E2E relay, and not a passed gate.
+//! - a typed, fail-closed TOML configuration model with offline
+//!   `config-check <path>` static validation and `config-migrate <path>`
+//!   schema migration (stdout only; no file is rewritten);
+//! - `doctor` / `self-check`, which report the build's offline capabilities.
+//!
+//! `config-check` is offline-only: it runs the pure v4 structure validation
+//! (`boreas config check`, backed by `config::v4::load::load`) without
+//! daemon start, socket setup, key contents, endpoint resolution or TLS.
+//! It never parses v1-v3 documents.
 //!
 //! `boreas-easy` / `boreas console` is a **line-oriented** console: it prints
 //! the §10.4.1 box, prints a prompt, and reads one line per screen. There is no
@@ -40,8 +47,9 @@ mod daemon;
 mod i18n;
 mod network_policy_runtime;
 mod node;
+mod outer_transport;
 mod pki_cmd;
-#[cfg(feature = "openssl-inner-tls")]
+#[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
 mod pki_v3;
 mod render;
 mod tui;
@@ -62,7 +70,7 @@ use tui::{
     MenuModel, confirm_dangerous, render_menu, sanitize_line,
 };
 
-const IMPLEMENTATION_SCOPE: &str = "Phase 0 policy/config/console-rendering foundation only";
+const IMPLEMENTATION_SCOPE: &str = "boreas-v4 policy/config/console-rendering foundation only";
 
 fn main() -> ExitCode {
     let mut argv = env::args();
@@ -346,14 +354,25 @@ fn run_with_columns(
         Some("console") => run_console(&args[1..], lang, stdout_tty, columns),
         Some("update-check") => update::run(&args[1..], lang),
         Some("update") => update::apply(&args[1..], lang),
-        Some("--version") if args.len() == 1 => {
-            (0, format!("Boreas {}", update::local_build()), String::new())
-        }
+        Some("--version") if args.len() == 1 => (
+            0,
+            format!("Boreas {}", update::local_build()),
+            String::new(),
+        ),
         Some("confirm") => run_confirm(&args[1..]),
+        #[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
+        Some("node") => node::run(&args[1..]),
+        #[cfg(not(all(feature = "openssl-inner-tls", target_os = "linux")))]
+        Some("node") => (
+            2,
+            String::new(),
+            "error: node commands require the Linux openssl-inner-tls build; no daemon was started"
+                .into(),
+        ),
+        Some("config") => config::v4::run(&args[1..]),
         Some("config-check") => run_config_check(&args[1..]),
         Some("config-migrate") => run_config_migrate(&args[1..]),
         Some("config-save-candidate") => run_config_save_candidate(&args[1..]),
-        Some("node") => node::run(&args[1..]),
         Some("pki") => match pki_cmd::run_pki_command(&args[1..]) {
             Ok(()) => (0, String::new(), String::new()),
             Err(err) => (
@@ -386,6 +405,10 @@ fn run_with_columns(
             String::new(),
             "error: unexpected argument; run `boreas help`".into(),
         ),
+        // The only runtime command shape is one configuration path. The path
+        // grammar is checked before any filesystem access, so an unknown bare
+        // word remains an unknown subcommand and is never stat'ed here.
+        Some(_) if config::v4::run::path_argument(args).is_some() => config::v4::run::start(args),
         Some(command) => (
             2,
             String::new(),
@@ -757,12 +780,32 @@ fn console_json(
         lang.code(),
         esc(&snapshot.version),
         if live { "live" } else { "offline" },
-        if live { format!("\"{daemon}\"") } else { "null".to_string() },
+        if live {
+            format!("\"{daemon}\"")
+        } else {
+            "null".to_string()
+        },
         esc(&sanitize_line(&snapshot.node_name)),
-        if live { snapshot.inbound_on.to_string() } else { "null".to_string() },
-        if live { snapshot.inbound_connections.to_string() } else { "null".to_string() },
-        if live { snapshot.outbound_upstreams.to_string() } else { "null".to_string() },
-        if live { format!("\"{}\"", snapshot.security_mode.as_str()) } else { "null".to_string() },
+        if live {
+            snapshot.inbound_on.to_string()
+        } else {
+            "null".to_string()
+        },
+        if live {
+            snapshot.inbound_connections.to_string()
+        } else {
+            "null".to_string()
+        },
+        if live {
+            snapshot.outbound_upstreams.to_string()
+        } else {
+            "null".to_string()
+        },
+        if live {
+            format!("\"{}\"", snapshot.security_mode.as_str())
+        } else {
+            "null".to_string()
+        },
         esc(&socket.display().to_string()),
         service_field,
         error_field,
@@ -776,6 +819,7 @@ struct ConsoleOutcome {
     node: Option<String>,
     mode: Option<render::SecurityMode>,
     endpoints: Option<(String, Option<String>)>,
+    update_report: Option<update::CheckReport>,
 }
 
 impl ConsoleOutcome {
@@ -786,6 +830,7 @@ impl ConsoleOutcome {
             node: None,
             mode: None,
             endpoints: None,
+            update_report: None,
         }
     }
 
@@ -796,6 +841,7 @@ impl ConsoleOutcome {
             node: None,
             mode: None,
             endpoints: None,
+            update_report: None,
         }
     }
 }
@@ -818,18 +864,80 @@ impl ConsoleIo {
                     mode: live.then_some(snapshot.security_mode),
                     node: Some(snapshot.node_name),
                     endpoints: None,
+                    update_report: None,
                 }
             }
             ConsoleEffect::Telemetry => self.telemetry(lang),
-            ConsoleEffect::Inspect(section) => ConsoleOutcome::rows(
-                console_inspect::inspect(&self.config, section, lang),
-            ),
+            ConsoleEffect::Inspect(section) => {
+                ConsoleOutcome::rows(console_inspect::inspect(&self.config, section, lang))
+            }
             ConsoleEffect::ServiceStatus => self.service("status"),
             ConsoleEffect::ServiceStart => self.service("start"),
             ConsoleEffect::ServiceStop => self.service("stop"),
             ConsoleEffect::CheckConfig => self.config_check(),
+            ConsoleEffect::Doctor => ConsoleOutcome::rows(vec![doctor_json()]),
             ConsoleEffect::CheckUpdate(channel) => {
-                ConsoleOutcome::rows(update::check(channel, lang).1)
+                let report = update::inspect(channel, lang);
+                ConsoleOutcome {
+                    rows: report.rows.clone(),
+                    live: None,
+                    node: None,
+                    mode: None,
+                    endpoints: None,
+                    update_report: Some(report),
+                }
+            }
+            ConsoleEffect::ApplyUpdate(selection) => {
+                let args = [
+                    "apply".to_string(),
+                    "--apply".to_string(),
+                    "--channel".to_string(),
+                    selection.channel.key().to_string(),
+                    "--tag".to_string(),
+                    selection.tag,
+                    "--confirm-manifest-sha256".to_string(),
+                    selection.digest,
+                ];
+                let (code, out, err) = update::apply(&args, lang);
+                let mut rows = Vec::new();
+                rows.extend(
+                    out.lines()
+                        .filter(|line| !line.is_empty())
+                        .map(str::to_string),
+                );
+                rows.extend(
+                    err.lines()
+                        .filter(|line| !line.is_empty())
+                        .map(str::to_string),
+                );
+                if code == 0 {
+                    let confirmed = rows.iter().any(|row| {
+                        row.starts_with("Confirmed ") || row.starts_with("Already running ")
+                    });
+                    if !confirmed {
+                        rows.insert(
+                            0,
+                            update::localized(
+                                lang,
+                                "Installer exited 0 without its readiness confirmation. Not reported as installed.",
+                                "安装器退出码为 0，但没有就绪确认。不报告为已安装。",
+                                "安裝器結束碼為 0，但沒有就緒確認。不報告為已安裝。",
+                            )
+                            .into(),
+                        );
+                    }
+                } else if rows.is_empty() {
+                    rows.push(format!(
+                        "{} {code}",
+                        update::localized(
+                            lang,
+                            "Verified installer failed before confirmation; exit",
+                            "已验证安装器在确认前失败；退出码",
+                            "已驗證安裝器在確認前失敗；結束碼"
+                        )
+                    ));
+                }
+                ConsoleOutcome::rows(rows)
             }
             ConsoleEffect::ConfigWizard => self.config_wizard_start(lang),
             ConsoleEffect::ConfigWizardInput(values) => self.config_wizard_preview(values, lang),
@@ -839,10 +947,16 @@ impl ConsoleIo {
     }
 
     fn telemetry(&self, lang: Lang) -> ConsoleOutcome {
-        let (live, snapshot, error, byte_counters) = match daemon::query_control_socket(&self.socket) {
-            Ok((snapshot, raw)) => (true, snapshot, None, daemon::control_byte_counters(&raw)),
-            Err(error) => (false, StatusSnapshot::offline(env!("CARGO_PKG_VERSION")), Some(error), None),
-        };
+        let (live, snapshot, error, byte_counters) =
+            match daemon::query_control_socket(&self.socket) {
+                Ok((snapshot, raw)) => (true, snapshot, None, daemon::control_byte_counters(&raw)),
+                Err(error) => (
+                    false,
+                    StatusSnapshot::offline(env!("CARGO_PKG_VERSION")),
+                    Some(error),
+                    None,
+                ),
+            };
         let name = if snapshot.node_name.is_empty() {
             text(lang, Msg::UnknownNode).to_string()
         } else {
@@ -860,20 +974,24 @@ impl ConsoleIo {
         ));
         if !live {
             rows.push(format!("{}: unknown", text(lang, Msg::NodeLabel)));
-            rows.push(update::localized(
-                lang,
-                "status unavailable; counters and mode unknown",
-                "状态不可用；计数和模式未知",
-                "狀態無法取得；計數和模式未知",
-            ).to_string());
-            if let Some(error) = error {
-                rows.push(sanitize_line(&error));
+            rows.push(
+                update::localized(
+                    lang,
+                    "status unavailable; counters and mode unknown",
+                    "状态不可用；计数和模式未知",
+                    "狀態無法取得；計數和模式未知",
+                )
+                .to_string(),
+            );
+            if let Some(error) = error.as_deref() {
+                rows.push(sanitize_line(error));
             }
             return ConsoleOutcome {
                 rows,
                 live: Some(false),
                 mode: None,
                 node: Some(String::new()),
+                update_report: None,
                 endpoints: None,
             };
         }
@@ -903,9 +1021,14 @@ impl ConsoleIo {
                 "policy only; E2E activation not reported",
                 "仅为策略；未报告端到端会话是否激活",
                 "僅為策略；未回報端對端連線是否啟用",
-            ).to_string()
+            )
+            .to_string()
         };
-        rows.push(format!("{}: {} ({mode_note})", text(lang, Msg::ModeLabel), snapshot.security_mode.as_str()));
+        rows.push(format!(
+            "{}: {} ({mode_note})",
+            text(lang, Msg::ModeLabel),
+            snapshot.security_mode.as_str()
+        ));
         rows.push(
             text(
                 lang,
@@ -926,6 +1049,7 @@ impl ConsoleIo {
             live: Some(live),
             mode: live.then_some(snapshot.security_mode),
             node: Some(snapshot.node_name),
+            update_report: None,
             endpoints: None,
         }
     }
@@ -955,6 +1079,7 @@ impl ConsoleIo {
                 ));
                 ConsoleOutcome {
                     rows,
+                    update_report: None,
                     endpoints: Some((parsed.uplinks.primary, parsed.uplinks.backup)),
                     live: None,
                     node: None,
@@ -1301,9 +1426,19 @@ where
         let is_wizard_start = matches!(step, ConsoleEffect::ConfigWizard);
         let is_wizard_preview = matches!(step, ConsoleEffect::ConfigWizardInput(_));
         let is_wizard_save = matches!(step, ConsoleEffect::ConfigWizardSave(_));
+        let is_apply_update = matches!(step, ConsoleEffect::ApplyUpdate(_));
         let outcome = perform(step, state.lang);
         if is_update {
-            state.notice_rows = outcome.rows;
+            if let Some(report) = outcome.update_report {
+                state.note_update_check(report);
+            } else {
+                state.clear_update_offer();
+                state.notice_rows = outcome.rows;
+            }
+            continue;
+        }
+        if is_apply_update {
+            state.note_update_result(outcome.rows);
             continue;
         }
         if is_wizard_start {
@@ -1436,12 +1571,17 @@ fn parse_danger_action(raw: &str) -> Result<DangerAction, String> {
     ))
 }
 
-/// `config-check <path>`: parse and statically validate one TOML file, then
-/// print redacted JSON. This never starts a daemon, opens a socket, reads key or
-/// trust-anchor contents, resolves an endpoint or establishes TLS, so success
-/// means "the document matches the declared schema and static policy" only.
-/// Output is machine-readable JSON in every language, so `--lang` intentionally
-/// does not change it; only human-facing console screens are localized (§10.4).
+/// `config-check <path>`: offline-only Boreas v4 structure validation. Verifies
+/// the document satisfies the native v4 shape (`version = 4`, either a single
+/// file or a merged directory) and prints a redacted JSON summary. It never
+/// starts a daemon, opens a socket, reads key or trust-anchor contents,
+/// resolves an endpoint, verifies signatures, or establishes TLS, so success
+/// means only "the v4 structure is valid". The summary carries no path, key,
+/// secret or endpoint value. v1-v3 documents are rejected by the v4 validation
+/// (never parsed by the legacy runtime parser); use `config-migrate` for
+/// offline migration review which stays separate from this check. Output is
+/// machine-readable JSON in every language, so `--lang` intentionally does not
+/// change it; only human-facing console screens are localized (§10.4).
 fn run_config_check(args: &[String]) -> (u8, String, String) {
     let [path] = args else {
         return (
@@ -1450,14 +1590,31 @@ fn run_config_check(args: &[String]) -> (u8, String, String) {
             "error: config-check requires exactly one config path".into(),
         );
     };
-    match config::v3::load_runtime_config(std::path::Path::new(path), runtime_capabilities()) {
-        Ok(config::v3::NodeDocument::Legacy(config)) => (0, config.redacted_json(), String::new()),
-        Ok(config::v3::NodeDocument::V3(config)) => (0, config.redacted_json(), String::new()),
-        Err(error) => (
-            2,
-            String::new(),
-            format!("error: configuration rejected: {error}"),
-        ),
+    match config::v4::run(&["check".to_string(), path.to_string()]) {
+        (0, stdout, stderr) if stdout.contains("boreas-config-v4") => (0, stdout, stderr),
+        (code, stdout, stderr) => {
+            if code == 0 {
+                return (
+                    2,
+                    String::new(),
+                    "error: configuration rejected: unexpected v4 check output".into(),
+                );
+            }
+            let detail = if stderr.trim().is_empty() {
+                if stdout.trim().is_empty() {
+                    "configuration rejected".to_string()
+                } else {
+                    stdout.trim().to_string()
+                }
+            } else {
+                stderr.trim().to_string()
+            };
+            (
+                2,
+                String::new(),
+                format!("error: configuration rejected: {detail}"),
+            )
+        }
     }
 }
 
@@ -1537,9 +1694,11 @@ fn run_config_save_candidate(args: &[String]) -> (u8, String, String) {
 }
 
 fn help_text() -> String {
-    let mut text = "boreas — Phase 0 policy/config/console foundation\n\n\
+    "boreas (v4 target) — preferred production entry `boreas <config>` (v4-only incomplete: legacy entries below still wired)\n\n\
      USAGE:\n\
-     \x20 boreas [doctor|self-check|status [--json]|menu [--json] [--narrow]|console [--json] [--socket <p>] [--config <f>] [--service <u>]|confirm <action> <typed...>|config-check <path>|config-migrate <path>|config-save-candidate ...|node serve|node connect|help]\n\
+     \x20 boreas <config>           native v4 startup (Linux + openssl-inner-tls); v4-only NOT complete, legacy entries still wired\n\
+     \x20 boreas config --help      read-only v4 configuration tools (check/show/digest/sign-revocation/legacy-verify)\n\
+     \x20 boreas [doctor|self-check|status [--json]|menu [--json] [--narrow]|console [--json] [--socket <p>] [--config <f>] [--service <u>]|confirm <action> <typed...>|config-check <path>|config-migrate <path>|config-save-candidate ...|help]\n\
      \x20 boreas-easy   (line-mode console: menu, service status/start/stop, updates)\n\
      \x20 boreas --version          local CLI build identity\n\
      \x20 boreas update-check [--channel stable|pre]  advisory discovery (default: stable)\n\
@@ -1557,51 +1716,43 @@ fn help_text() -> String {
      \x20                          start/stop require typing START / STOP exactly\n\
      \x20 boreas confirm hop-only|revoke:<id>|uninstall <phrase>\n\
      \x20                          records the phrase only; never applies it\n\
-     \x20 boreas node serve <config> <listen> <material-dir> [--transport direct|cdn-wss]\n\
-     \x20 boreas node connect <config> <host:port> [<cdn-tls-name>] <material-dir> [--transport direct|cdn-wss]\n\
-     \x20                          hop process; TLS backend is feature-gated\n\
      \x20 boreas pki init-ca|issue-node|sign-status|verify-bundle ...\n\
      \x20                          offline ML-DSA-65 PKI management (openssl-inner-tls)\n\
-     \x20 boreas daemon serve|connect --config <path> --material-dir <dir> ...\n\
-     \x20                          real pq768 E2E + Linux TUN daemon (openssl-inner-tls)\n\
+     \x20\n\
+     DEPRECATED legacy entries (still wired, NOT removed; v4-only incomplete):\n\
+     \x20 boreas node <verb> <config> <endpoint> <material-dir>        (legacy hop via node::run; verbs: serve / connect)\n\
+     \x20 boreas node run --config <node-v3.toml>                      (legacy v3 long-lived node; node_v3::run)\n\
+     \x20 boreas daemon serve|connect --config <path> --material-dir <dir> ...  (legacy pq768 E2E + Linux TUN daemon)\n\
+     \x20 boreas pki v3-prepare ...                                    (legacy v3 material assembly; pki_v3::prepare)\n\
      \x20 boreas ctl status [--socket <path>] [--config <path>]\n\n\
-     config-check parses one TOML file (`version = 1` legacy or `version = 2`),\n\
-     validates static policy and prints redacted JSON. config-migrate prints the\n\
-     canonical version = 2 document for a legacy file and never rewrites it.\n\
-     Neither starts a daemon, opens sockets, loads key or trust-anchor contents,\n\
-     or establishes TLS.\n\n\
-     No production daemon, TUN data plane, or control socket is implemented.\n"
-        .to_string();
-    #[cfg(not(feature = "openssl-inner-tls"))]
-    {
-        text.push_str(
-            "The default binary has no TLS backend; `node` exits without opening a socket.",
-        );
-    }
-    #[cfg(feature = "openssl-inner-tls")]
-    {
-        text.push_str(
-            "This openssl-inner-tls binary can run one hop via `node serve`/`node connect`. That is not a production daemon.",
-        );
-    }
-    text.push_str("\n\n  Linux/OpenSSL, one-shot verified Core adjacency (control only):\n  ");
-    text.push_str(node::MESH_PROBE_SYNTAX);
-    text.push_str("\n\n  Linux/OpenSSL, dedicated signed Core source/relay/destination:\n  ");
-    text.push_str(node::MESH_RUNTIME_SYNTAX);
-    text
+     `boreas <config>` accepts native v4 (`version = 4`) only; v1/v2/v3 documents\n\
+     are rejected with E_VERSION_LEGACY and never converted or parsed as v4.\n\
+     config-check validates native v4 (`version = 4`) only and rejects v1\n\
+     `version = 1` / v2 `version = 2` / v3 `version = 3` without parsing\n\
+     them. config-migrate understands legacy v1 (`version = 1`) and\n\
+     canonical v2 (`version = 2`) only and prints v2; it never rewrites the\n\
+     file. Neither command starts a daemon, opens sockets, loads key or\n\
+     trust-anchor contents, or establishes TLS. `boreas config` is the v4 tool\n\
+     surface; legacy v1-v3 review/candidate commands are retired with\n\
+     E_LEGACY_PARSER_UNAVAILABLE and only legacy-verify of an independently\n\
+     signed v4 candidate remains. Production readiness is tracked in\n\
+     docs/engineering/gates.json; treat all 24 gates as open.\n"
+        .to_string()
 }
 
 fn doctor_json() -> String {
+    // Machine-readable stage names only (boreas/v4); no "Next"/"Pre10"
+    // release-train names, and no claim that legacy code has been removed.
     #[cfg(feature = "openssl-inner-tls")]
     {
         format!(
-            "{{\"status\":\"pre_release_pq768_e2e\",\"phase\":\"Phase 0-5 partial (pre.1)\",\"scope\":\"{IMPLEMENTATION_SCOPE}\",\"daemon\":true,\"tls_backend\":true,\"networking\":true,\"control_socket\":true,\"config_check\":true,\"config_migrate\":true,\"status_screen\":true,\"console_menu\":true,\"runtime_capabilities\":\"openssl_pq768_e2e_point_to_point\",\"phase0_complete\":false}}"
+            "{{\"status\":\"pre_release_pq768_e2e\",\"phase\":\"boreas-v4\",\"scope\":\"{IMPLEMENTATION_SCOPE}\",\"daemon\":true,\"tls_backend\":true,\"networking\":true,\"control_socket\":true,\"config_check\":true,\"config_migrate\":true,\"status_screen\":true,\"console_menu\":true,\"runtime_capabilities\":\"openssl_pq768_e2e_point_to_point\",\"phase0_complete\":false}}"
         )
     }
     #[cfg(not(feature = "openssl-inner-tls"))]
     {
         format!(
-            "{{\"status\":\"foundation_only\",\"phase\":\"Phase 0\",\"scope\":\"{IMPLEMENTATION_SCOPE}\",\"daemon\":false,\"tls_backend\":false,\"networking\":false,\"control_socket\":false,\"config_check\":true,\"config_migrate\":true,\"status_screen\":true,\"console_menu\":true,\"runtime_capabilities\":\"not_integrated\",\"phase0_complete\":false}}"
+            "{{\"status\":\"foundation_only\",\"phase\":\"boreas-v4\",\"scope\":\"{IMPLEMENTATION_SCOPE}\",\"daemon\":false,\"tls_backend\":false,\"networking\":false,\"control_socket\":false,\"config_check\":true,\"config_migrate\":true,\"status_screen\":true,\"console_menu\":true,\"runtime_capabilities\":\"not_integrated\",\"phase0_complete\":false}}"
         )
     }
 }
@@ -1616,7 +1767,6 @@ mod tests {
         Lang, dispatch, dispatch_with_columns, extract_lang_flag, is_easy_entrypoint, run,
         run_with_columns,
     };
-    use crate::config::RuntimeCapabilities;
     use crate::render::{self, BOX_WIDTH, display_width};
 
     fn args(values: &[&str]) -> Vec<String> {
@@ -1658,6 +1808,22 @@ probe_paths = 1
         )
     }
 
+    /// Minimal valid Boreas v4 single-file Edge document (carries a canary
+    /// secret to prove `config-check` never echoes secret values).
+    fn config_v4_source() -> String {
+        r#"
+version = 4
+endpoint = "direct://203.0.113.10:7443"
+[credential]
+private = "CANARY-SECRET"
+[trust]
+network = "00112233445566778899aabbccddeeff"
+root-pin = "fixture-pin"
+policy = "fixture-policy"
+"#
+        .to_string()
+    }
+
     fn legacy_source() -> String {
         format!(
             r#"
@@ -1680,7 +1846,35 @@ uplinks = ["wss://hub-us-c.example.net"]
         )
     }
 
-    /// Write a fixture with `0600` on Unix; returns the path.
+    /// Private fixture directory under a safe ancestor chain. /tmp is
+    /// intentionally rejected as an ancestor, so fixtures live beneath a
+    /// private per-process directory directly in the user's home directory.
+    fn fixture_root(name: &str, unique: u128) -> std::path::PathBuf {
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap());
+        let parent = home.join(format!(".boreas-test-fixtures-{}", std::process::id()));
+        match std::fs::create_dir(&parent) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => panic!("cannot create fixture parent: {error}"),
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let root = parent.join(format!("{name}-{unique}"));
+        std::fs::create_dir(&root).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        root
+    }
+
     fn write_fixture(name: &str, body: &str) -> std::path::PathBuf {
         use std::fs;
         use std::time::{SystemTime, UNIX_EPOCH};
@@ -1688,10 +1882,8 @@ uplinks = ["wss://hub-us-c.example.net"]
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "boreas-{name}-{}-{unique}.toml",
-            std::process::id()
-        ));
+        let directory = fixture_root(name, unique);
+        let path = directory.join("config.toml");
         fs::write(&path, body).unwrap();
         #[cfg(unix)]
         {
@@ -1753,8 +1945,9 @@ uplinks = ["wss://hub-us-c.example.net"]
     }
 
     #[test]
-    fn config_check_validates_v2_file_and_redacts_secrets() {
-        let path = write_fixture("config-check", &config_source());
+    #[cfg(target_os = "linux")]
+    fn config_check_validates_v4_file_and_redacts_secrets() {
+        let path = write_fixture("config-check", &config_v4_source());
         let (code, stdout, stderr) = run(
             &args(&["config-check", path.to_str().unwrap()]),
             Lang::En,
@@ -1762,16 +1955,16 @@ uplinks = ["wss://hub-us-c.example.net"]
         );
         let _ = std::fs::remove_file(&path);
         assert_eq!(code, 0, "{stderr}");
-        assert!(stdout.contains("\"valid\":true"));
-        assert!(stdout.contains("\"schema_version\":2"));
-        assert!(stdout.contains("\"migrated\":false"));
-        assert!(stdout.contains("[REDACTED]"));
-        assert!(!stdout.contains("identity.key"));
-        assert!(!stdout.contains("hub-us-c.example.net"));
+        assert!(stdout.contains("\"schema\":\"boreas-config-v4\""));
+        assert!(stdout.contains("\"version\":4"));
+        assert!(stdout.contains("\"runtime_started\":false"));
+        assert!(stdout.contains("\"verified_signatures\":false"));
+        assert!(!stdout.contains("CANARY-SECRET"));
+        assert!(!stdout.contains("hub-edge.example.test"));
     }
 
     #[test]
-    fn config_check_marks_legacy_documents_as_migrated() {
+    fn config_check_rejects_legacy_v1_documents() {
         let path = write_fixture("config-legacy", &legacy_source());
         let (code, stdout, stderr) = run(
             &args(&["config-check", path.to_str().unwrap()]),
@@ -1779,9 +1972,27 @@ uplinks = ["wss://hub-us-c.example.net"]
             false,
         );
         let _ = std::fs::remove_file(&path);
-        assert_eq!(code, 0, "{stderr}");
-        assert!(stdout.contains("\"schema\":\"legacy-v1\""));
-        assert!(stdout.contains("\"migrated\":true"));
+        assert_eq!(code, 2);
+        assert!(stdout.is_empty());
+        assert!(stderr.contains("configuration rejected"));
+    }
+
+    #[test]
+    fn config_check_rejects_v3_documents_without_legacy_parsing() {
+        let body = format!(
+            "version = 3\nmaterials = '{TEST_BASE}/secret/materials'\nbootstrap = ['direct://127.0.0.1:7443']\n[tun]\nname = 'boreas0'\n"
+        );
+        let path = write_fixture("config-v3", &body);
+        let (code, stdout, stderr) = run(
+            &args(&["config-check", path.to_str().unwrap()]),
+            Lang::En,
+            false,
+        );
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(code, 2);
+        assert!(stdout.is_empty());
+        assert!(stderr.contains("configuration rejected"));
+        assert!(!stderr.contains("materials"));
     }
 
     #[test]
@@ -1803,7 +2014,10 @@ uplinks = ["wss://hub-us-c.example.net"]
     }
 
     #[test]
-    fn migrated_output_passes_config_check() {
+    fn migrated_output_is_rejected_by_config_check() {
+        // config-migrate stays an offline verify-only analysis; its v2
+        // output is intentionally not a valid v4 structure and must be
+        // rejected by config-check rather than parsed as legacy.
         let legacy = write_fixture("config-roundtrip-src", &legacy_source());
         let (code, migrated, stderr) = run(
             &args(&["config-migrate", legacy.to_str().unwrap()]),
@@ -1819,8 +2033,9 @@ uplinks = ["wss://hub-us-c.example.net"]
             false,
         );
         let _ = std::fs::remove_file(&v2);
-        assert_eq!(code, 0, "{stderr}");
-        assert!(stdout.contains("\"schema_version\":2"));
+        assert_eq!(code, 2);
+        assert!(stdout.is_empty());
+        assert!(stderr.contains("configuration rejected"));
     }
 
     #[test]
@@ -1866,19 +2081,32 @@ uplinks = ["wss://hub-us-c.example.net"]
 
     #[test]
     fn config_check_rejects_missing_and_unsafe_files() {
-        let missing = std::env::temp_dir().join("boreas-config-check-missing-does-not-exist.toml");
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let missing_root = fixture_root("config-check-missing", unique);
+        let missing = missing_root.join("missing.toml");
         let _ = std::fs::remove_file(&missing);
         let (code, stdout, stderr) = run(
             &args(&["config-check", missing.to_str().unwrap()]),
             Lang::En,
             false,
         );
+        let _ = std::fs::remove_dir(&missing_root);
         assert_eq!(code, 2);
         assert!(stdout.is_empty());
-        assert!(stderr.contains("could not be read"));
+        #[cfg(target_os = "linux")]
+        assert!(stderr.contains("E_FILE_READ"), "{stderr}");
+        #[cfg(not(target_os = "linux"))]
+        assert!(
+            stderr.contains("E_PLATFORM_SECRET_CONFIDENTIALITY_UNVERIFIED"),
+            "{stderr}"
+        );
 
         // §5.5 requires 0600; an explicitly world-readable copy must be refused.
-        #[cfg(unix)]
+        #[cfg(all(unix, target_os = "linux"))]
         {
             use std::os::unix::fs::PermissionsExt;
             use std::time::{SystemTime, UNIX_EPOCH};
@@ -1886,10 +2114,8 @@ uplinks = ["wss://hub-us-c.example.net"]
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos();
-            let path = std::env::temp_dir().join(format!(
-                "boreas-config-check-perm-{}-{unique}.toml",
-                std::process::id()
-            ));
+            let directory = fixture_root("config-check-perm", unique);
+            let path = directory.join("config.toml");
             std::fs::write(&path, config_source()).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
             let (code, stdout, stderr) = run(
@@ -1898,15 +2124,17 @@ uplinks = ["wss://hub-us-c.example.net"]
                 false,
             );
             let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_dir(&directory);
             assert_eq!(code, 2);
             assert!(stdout.is_empty());
-            assert!(stderr.contains("group- or world-accessible"));
+            assert!(stderr.contains("E_FILE_PERMISSIONS"), "{stderr}");
         }
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn config_check_output_is_json_even_with_lang_flag() {
-        let path = write_fixture("config-check-lang", &config_source());
+        let path = write_fixture("config-check-lang", &config_v4_source());
         let (code, stdout, stderr) = dispatch(
             "boreas",
             &args(&["--lang", "zh-CN", "config-check", path.to_str().unwrap()]),
@@ -1916,35 +2144,25 @@ uplinks = ["wss://hub-us-c.example.net"]
         let _ = std::fs::remove_file(&path);
         assert_eq!(code, 0, "{stderr}");
         assert!(stdout.starts_with('{'), "{stdout}");
-        assert!(stdout.contains("\"valid\":true"));
-        assert!(stdout.contains("\"security_mode\":\"e2e-required\""));
+        assert!(stdout.contains("\"schema\":\"boreas-config-v4\""));
+        assert!(stdout.contains("\"version\":4"));
     }
 
     #[test]
-    fn config_check_refuses_capability_gated_fields_without_a_runtime() {
-        // `[dns].tcp` is not schema-banned: the same document flips to accepted
-        // purely by changing the capability value.
-        let with_tcp = format!("{}[dns]\ntcp = true\n", config_source());
+    fn config_check_refuses_unknown_v4_fields() {
+        // The pure v4 structure validation denies unknown fields instead of
+        // consulting runtime capabilities.
+        let with_tcp = format!("{}[dns]\ntcp = true\n", config_v4_source());
         let path = write_fixture("config-capability", &with_tcp);
-        let (code, _, stderr) = run(
+        let (code, stdout, stderr) = run(
             &args(&["config-check", path.to_str().unwrap()]),
             Lang::En,
             false,
         );
         let _ = std::fs::remove_file(&path);
         assert_eq!(code, 2);
-        assert!(
-            stderr.contains("no integrated runtime reported that capability"),
-            "{stderr}"
-        );
-
-        assert!(
-            crate::config::Config::parse_toml(&with_tcp, RuntimeCapabilities::FULL)
-                .expect("same document must validate once the capability exists")
-                .dns
-                .unwrap()
-                .tcp
-        );
+        assert!(stdout.is_empty());
+        assert!(stderr.contains("configuration rejected"));
     }
 
     #[test]
@@ -1954,36 +2172,44 @@ uplinks = ["wss://hub-us-c.example.net"]
         assert!(stdout.contains("config-check <path>"));
         assert!(stdout.contains("config-migrate <path>"));
         assert!(stdout.contains("config-save-candidate"));
-        assert!(stdout.contains("node serve"));
+        assert!(stdout.contains("node <verb>"));
         assert!(!stdout.contains("No daemon, TLS backend, or networking is implemented."));
-        #[cfg(not(feature = "openssl-inner-tls"))]
-        {
-            assert!(stdout.contains("The default binary has no TLS backend"));
-            let (code, _, stderr) = run(
-                &args(&[
-                    "node",
-                    "serve",
-                    "/boreas-tests/secret/config.toml",
-                    "127.0.0.1:443",
-                    "/boreas-tests/secret/material",
-                ]),
-                Lang::En,
-                false,
-            );
-            assert_eq!(code, 2);
-            assert!(stderr.contains("no TLS backend"));
-            assert!(stderr.contains("no daemon was started"));
-        }
-        #[cfg(feature = "openssl-inner-tls")]
-        {
-            assert!(stdout.contains("This openssl-inner-tls binary can run one hop"));
-        }
-        let (code, _, stderr) = run(&args(&["node", "serve"]), Lang::En, false);
-        assert_eq!(code, 2);
-        assert!(stderr.contains("node serve <config>"));
         let (code, _, stderr) = run(&args(&["help", "extra"]), Lang::En, false);
         assert_eq!(code, 2);
         assert!(stderr.contains("unexpected argument"));
+    }
+
+    #[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
+    #[test]
+    fn node_commands_route_to_the_node_runtime_and_v4_still_dispatches() {
+        let (code, _, stderr) = run(&args(&["node"]), Lang::En, false);
+        assert_eq!(code, 2);
+        assert!(stderr.contains("node requires serve or connect"));
+        let (code, _, stderr) = run(&args(&["node", "serve"]), Lang::En, false);
+        assert_eq!(code, 2);
+        assert!(stderr.contains("node serve <config>"));
+        let (code, _, stderr) = run(&args(&["node", "connect"]), Lang::En, false);
+        assert_eq!(code, 2);
+        assert!(stderr.contains("node connect <config>"));
+
+        let extra = args(&["node", "serve", "c.toml", "127.0.0.1:443", "mat"]);
+        let (code, stdout, stderr) = run(&extra, Lang::En, false);
+        assert_eq!(code, 2, "{extra:?}");
+        assert!(stdout.is_empty(), "{extra:?}");
+        assert!(
+            stderr.contains("configuration rejected: configuration file could not be read"),
+            "{extra:?} {stderr}"
+        );
+
+        // The sole online runtime shape (one config path) still reaches the v4
+        // run entry: it must not fall through to the unknown-command arm.
+        let (code, _, stderr) = run(
+            &args(&["/boreas-tests/secret/config.toml"]),
+            Lang::En,
+            false,
+        );
+        assert_eq!(code, 2);
+        assert!(!stderr.contains("unknown or unavailable command"));
     }
 
     #[test]
@@ -2156,9 +2382,9 @@ uplinks = ["wss://hub-us-c.example.net"]
     #[test]
     fn menu_frame_requires_a_measured_width_of_77_columns_in_three_languages() {
         for (lang, label, entry) in [
-            (Lang::ZhCn, "[L] 简中", "实时链路遥测"),
-            (Lang::ZhTw, "[L] 繁中", "即時鏈路遙測"),
-            (Lang::En, "[L] EN", "Live Telemetry"),
+            (Lang::ZhCn, "[L] 简中", "链路状态"),
+            (Lang::ZhTw, "[L] 繁中", "鏈路狀態"),
+            (Lang::En, "[L] EN", "Link status"),
         ] {
             let (code, stdout, stderr) = run_with_columns(&args(&["menu"]), lang, true, Some(80));
             assert_eq!(code, 0, "{stderr}");
@@ -2183,7 +2409,7 @@ uplinks = ["wss://hub-us-c.example.net"]
             assert_eq!(code, 0, "{stderr}");
             assert!(!stdout.contains('┌'), "{narrow_width}: {stdout}");
             assert!(!stdout.contains('│'), "{narrow_width}: {stdout}");
-            assert!(stdout.contains("[1] Live Telemetry"), "{narrow_width}");
+            assert!(stdout.contains("[1] Link status"), "{narrow_width}");
             assert!(stdout.lines().count() < 18, "{narrow_width}");
             assert!(!stdout.as_bytes().contains(&0x1B));
         }
@@ -2352,16 +2578,25 @@ uplinks = ["wss://hub-us-c.example.net"]
             calls += 1;
             if calls == 1 {
                 ConsoleOutcome {
-                    rows: vec![], live: Some(true), node: Some("new".into()),
-                    mode: Some(render::SecurityMode::HopOnly), endpoints: None,
+                    rows: vec![],
+                    live: Some(true),
+                    node: Some("new".into()),
+                    mode: Some(render::SecurityMode::HopOnly),
+                    update_report: None,
+                    endpoints: None,
                 }
             } else {
                 ConsoleOutcome {
-                    rows: vec![], live: Some(false), node: Some(String::new()),
-                    mode: None, endpoints: None,
+                    rows: vec![],
+                    live: Some(false),
+                    node: Some(String::new()),
+                    mode: None,
+                    update_report: None,
+                    endpoints: None,
                 }
             }
-        }).unwrap();
+        })
+        .unwrap();
         let painted = String::from_utf8(out).unwrap();
         assert!(painted.contains("PLAINTEXT AT CORE"));
         assert!(!state.live);
@@ -2508,13 +2743,18 @@ uplinks = ["wss://hub-us-c.example.net"]
         let before = std::fs::read(&config).unwrap();
         let path = config.to_str().unwrap();
         let painted = painted_screen(
-            &["--config", path, "--narrow"], Lang::En, Some(40),
+            &["--config", path, "--narrow"],
+            Lang::En,
+            Some(40),
             b"2\n\n\n3\n\n\n4\n\n\n6\n\nq\n",
         );
         assert!(painted.contains("role: core"), "{painted}");
         assert!(painted.contains("primary configured: yes"), "{painted}");
         assert!(painted.contains("advertise routes: no"), "{painted}");
-        assert!(painted.contains("configured policy: e2e-required"), "{painted}");
+        assert!(
+            painted.contains("configured policy: e2e-required"),
+            "{painted}"
+        );
         assert!(painted.contains("E2E activation: unknown"), "{painted}");
         assert!(!painted.contains("hub-us-c.example.net"));
         assert!(!painted.contains("identity.key"));
@@ -2538,7 +2778,7 @@ uplinks = ["wss://hub-us-c.example.net"]
             assert_eq!(display_width(line), BOX_WIDTH, "{line:?}");
         }
         assert!(painted.contains("BOREAS CONSOLE"));
-        assert!(painted.contains("> [1] Live Telemetry"));
+        assert!(painted.contains("> [1] Link status"));
         assert!(
             !painted.as_bytes().contains(&0x1B),
             "no ANSI, so no DSR/CPR probe can be written"
@@ -2562,7 +2802,7 @@ uplinks = ["wss://hub-us-c.example.net"]
         );
         assert!(!painted.contains('┌'), "{painted}");
         assert!(!painted.contains('│'), "{painted}");
-        assert!(painted.contains("[1] 实时链路遥测"), "{painted}");
+        assert!(painted.contains("[1] 链路状态"), "{painted}");
         assert!(!painted.as_bytes().contains(&0x1B));
 
         // An explicit --narrow needs no notice: the operator asked for it.
@@ -2577,7 +2817,7 @@ uplinks = ["wss://hub-us-c.example.net"]
         // silently replacing every screen with a list.
         let painted = painted_screen(&[], Lang::En, None, b"q\n");
         assert!(painted.contains('┌'), "{painted}");
-        assert!(painted.contains("> [1] Live Telemetry"));
+        assert!(painted.contains("> [1] Link status"));
         assert!(
             painted
                 .lines()
@@ -2594,9 +2834,9 @@ uplinks = ["wss://hub-us-c.example.net"]
         assert!(painted.contains("[L] 简中"), "{painted}");
         assert!(painted.contains("[L] 繁中"), "{painted}");
         assert!(painted.contains("[L] EN"), "{painted}");
-        assert!(painted.contains("实时链路遥测"));
-        assert!(painted.contains("即時鏈路遙測"));
-        assert!(painted.contains("Live Telemetry"));
+        assert!(painted.contains("链路状态"));
+        assert!(painted.contains("鏈路狀態"));
+        assert!(painted.contains("Link status"));
         assert!(!painted.as_bytes().contains(&0x1B));
         for line in painted.lines().take(54) {
             if line.starts_with(['│', '┌', '├', '└']) {
@@ -2725,6 +2965,7 @@ uplinks = ["wss://hub-us-c.example.net"]
                     live: None,
                     node: None,
                     mode: None,
+                    update_report: None,
                     endpoints: Some(("old.example.net:443".into(), None)),
                 },
                 ConsoleEffect::ConfigWizardInput(_) => {
@@ -2841,14 +3082,14 @@ uplinks = ["wss://hub-us-c.example.net"]
 
         let screen = String::from_utf8(out).expect("utf8");
         assert_eq!(screen.matches("BOREAS CONSOLE").count(), 2);
-        assert!(screen.contains("> [2] Identity & DIR"));
+        assert!(screen.contains("> [2] Identity & join"));
         assert!(!screen.as_bytes().contains(&0x1B));
     }
 
     #[test]
     fn update_screen_checks_only_on_request_and_keeps_channel_results_separate() {
-        use std::io::BufReader;
         use crate::update::Channel;
+        use std::io::BufReader;
 
         let mut reader = BufReader::new(&b"7\n\nc\n2\nc\nb\nq\n"[..]);
         let mut state = ConsoleState::new(Lang::En, false);
@@ -3034,7 +3275,9 @@ uplinks = ["wss://hub-us-c.example.net"]
             let (mut stream, _) = listener.accept().expect("accept");
             // BSD can inherit nonblocking mode from the listener. The
             // fixture needs a bounded blocking read of the complete request.
-            stream.set_nonblocking(false).expect("blocking fixture stream");
+            stream
+                .set_nonblocking(false)
+                .expect("blocking fixture stream");
             stream
                 .set_read_timeout(Some(FIXTURE_TIMEOUT))
                 .expect("fixture read timeout");
@@ -3139,7 +3382,9 @@ uplinks = ["wss://hub-us-c.example.net"]
             let (mut stream, _) = listener.accept().expect("accept");
             // BSD can inherit nonblocking mode from the listener. The
             // fixture needs a bounded blocking read of the complete request.
-            stream.set_nonblocking(false).expect("blocking fixture stream");
+            stream
+                .set_nonblocking(false)
+                .expect("blocking fixture stream");
             stream
                 .set_read_timeout(Some(FIXTURE_TIMEOUT))
                 .expect("fixture read timeout");

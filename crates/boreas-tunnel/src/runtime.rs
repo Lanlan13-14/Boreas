@@ -23,7 +23,6 @@ use std::io::{self, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
-use crate::ws_endpoint::{WsEndpoint, WsEndpointError, WsEndpointResolver, RedirectChain, SystemWsEndpointResolver, WsScheme};
 use crate::error::TunnelError;
 use crate::resource::{
     Admission, AuthenticatedPeer, ByteCredit, ConnectionCredit, HandshakeCredit,
@@ -32,6 +31,10 @@ use crate::session::{self, EstablishedSession, SessionPolicy};
 use crate::stream::{DeadlineIo, Duplex};
 use crate::tls::{InnerTlsAcceptor, InnerTlsConnector, OuterTlsConnector, TransportMode};
 use crate::ws::{self, MAX_WS_FRAME_PAYLOAD};
+use crate::ws_endpoint::{
+    RedirectChain, SystemWsEndpointResolver, WsEndpoint, WsEndpointError, WsEndpointResolver,
+    WsScheme,
+};
 
 /// Application-buffer reservation per accepted connection: the WebSocket frame
 /// buffer plus the session read chunk. This covers **application buffers only**;
@@ -142,8 +145,10 @@ pub const fn runtime_capabilities() -> RuntimeCapabilities {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ClientTarget {
     pub address: SocketAddr,
-    /// `Host` header / outer WebSocket authority. May include a `:port`, which
-    /// is correct for HTTP but must **not** be used as the TLS server name.
+    /// `Host` header / outer WebSocket authority. `Endpoint::cdn_wss` rewrites
+    /// it to the RFC 6455 canonical form: the port is omitted when it is the
+    /// wss default (443). A non-default port is kept. It must **not** be used
+    /// as the TLS server name.
     pub ws_host: String,
     /// Pure DNS host used for outer TLS SNI and certificate verification (no
     /// port, no brackets around a bare host name).
@@ -156,8 +161,17 @@ impl ClientTarget {
     /// address and tls_server_name remain independent initial-origin overrides.
     pub fn endpoint(&self, scheme: WsScheme) -> Result<WsEndpoint, WsEndpointError> {
         ws::validate_path(&self.path).map_err(|_| WsEndpointError::InvalidUrl)?;
-        WsEndpoint::parse(&format!("{}://{}{}", scheme.as_str(), self.ws_host, self.path))?
-            .with_overrides(Some(self.address), Some(&self.ws_host), Some(&self.tls_server_name))
+        WsEndpoint::parse(&format!(
+            "{}://{}{}",
+            scheme.as_str(),
+            self.ws_host,
+            self.path
+        ))?
+        .with_overrides(
+            Some(self.address),
+            Some(&self.ws_host),
+            Some(&self.tls_server_name),
+        )
     }
 }
 
@@ -379,16 +393,33 @@ impl LinkClient {
 
     /// Explicit WS mode (no outer TLS). An optional verified connector permits
     /// HTTP-to-HTTPS upgrades; it is never used as a plaintext fallback for WSS.
-    pub fn new_ws(outer_for_upgrade: Option<Box<dyn OuterTlsConnector>>, inner: Box<dyn InnerTlsConnector>) -> Self {
-        Self { outer: outer_for_upgrade, inner, ws_keepalive: Default::default(),
-            websocket: true, ws_scheme: WsScheme::Ws, resolver: Box::new(SystemWsEndpointResolver), socket_observer: None }
+    pub fn new_ws(
+        outer_for_upgrade: Option<Box<dyn OuterTlsConnector>>,
+        inner: Box<dyn InnerTlsConnector>,
+    ) -> Self {
+        Self {
+            outer: outer_for_upgrade,
+            inner,
+            ws_keepalive: Default::default(),
+            websocket: true,
+            ws_scheme: WsScheme::Ws,
+            resolver: Box::new(SystemWsEndpointResolver),
+            socket_observer: None,
+        }
     }
 
     /// Direct mode without TLS or WebSocket: TCP directly carries the
     /// WireGuard-style TLS-less PQ hop session.
     pub fn new_direct(inner: Box<dyn InnerTlsConnector>) -> Self {
-        Self { outer: None, inner, ws_keepalive: Default::default(),
-            websocket: false, ws_scheme: WsScheme::Ws, resolver: Box::new(SystemWsEndpointResolver), socket_observer: None }
+        Self {
+            outer: None,
+            inner,
+            ws_keepalive: Default::default(),
+            websocket: false,
+            ws_scheme: WsScheme::Ws,
+            resolver: Box::new(SystemWsEndpointResolver),
+            socket_observer: None,
+        }
     }
 
     /// Replace only address resolution, not URL/TLS/HTTP identity or redirect policy.
@@ -401,7 +432,10 @@ impl LinkClient {
     /// A cancellation registry can replace its owned clone here and reject an
     /// already-cancelled attempt. The callback must not block past the caller's
     /// budget; socket shutdown cannot interrupt arbitrary callback code.
-    pub fn with_socket_observer(mut self, observer: impl Fn(&TcpStream) -> io::Result<()> + Send + Sync + 'static) -> Self {
+    pub fn with_socket_observer(
+        mut self,
+        observer: impl Fn(&TcpStream) -> io::Result<()> + Send + Sync + 'static,
+    ) -> Self {
         self.socket_observer = Some(Box::new(observer));
         self
     }
@@ -412,9 +446,13 @@ impl LinkClient {
     }
 
     pub fn mode(&self) -> TransportMode {
-        if !self.websocket { TransportMode::Direct }
-        else if self.ws_scheme == WsScheme::Wss { TransportMode::Wss }
-        else { TransportMode::Ws }
+        if !self.websocket {
+            TransportMode::Direct
+        } else if self.ws_scheme == WsScheme::Wss {
+            TransportMode::Wss
+        } else {
+            TransportMode::Ws
+        }
     }
 
     /// Connect, run outer TLS, upgrade to WebSocket inside it, run the hop inner
@@ -438,6 +476,32 @@ impl LinkClient {
             .checked_add(io_timeout)
             .ok_or_else(handshake_budget_overflow)?;
         self.connect_until(target, policy, deadline)
+    }
+
+    /// Explicit absolute-deadline client handshake.
+    ///
+    /// The TCP dial is bounded by the time left until `deadline`; the rest of
+    /// the exchange runs under the same instant. Use this when the caller has
+    /// already spent part of a larger budget and must not hand the transport a
+    /// fresh allowance.
+    pub fn connect_target_until(
+        &self,
+        endpoint: &crate::endpoint::Endpoint,
+        policy: SessionPolicy,
+        deadline: Instant,
+    ) -> Result<EstablishedSession, TunnelError> {
+        let addresses = endpoint.addresses();
+        let tcp = crate::endpoint_latency::connect_lowest_latency(addresses, deadline)?;
+        let mut target = endpoint.target().clone();
+        target.address = tcp.peer_addr()?;
+        if !addresses.contains(&target.address) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "dialed peer is not in endpoint set",
+            )
+            .into());
+        }
+        self.connect_preconnected_until(tcp, &target, policy, deadline)
     }
 
     /// Explicit absolute-deadline client handshake.
@@ -476,16 +540,13 @@ impl LinkClient {
     }
 
     fn connect_tcp_until(&self, target: &ClientTarget, deadline: Instant) -> io::Result<TcpStream> {
-        let dial_timeout = deadline
-            .checked_duration_since(Instant::now())
-            .filter(|remaining| !remaining.is_zero())
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "the handshake deadline expired before the TCP dial",
-                )
-            })?;
-        let tcp = TcpStream::connect_timeout(&target.address, dial_timeout)?;
+        let addresses = if target.address.ip().is_unspecified() {
+            self.resolver
+                .resolve(&target.ws_host, target.address.port(), deadline)?
+        } else {
+            vec![target.address]
+        };
+        let tcp = crate::endpoint_latency::connect_lowest_latency(&addresses, deadline)?;
         let remaining = deadline
             .checked_duration_since(Instant::now())
             .filter(|remaining| !remaining.is_zero())
@@ -572,13 +633,29 @@ impl LinkClient {
 
     /// URL-oriented entry point for future configuration schemas. DNS, TCP,
     /// every redirect, outer TLS and authorization share one absolute budget.
-    pub fn connect_endpoint(&self, endpoint: &WsEndpoint, policy: SessionPolicy, io_timeout: Duration) -> Result<EstablishedSession, TunnelError> {
-        let deadline = Instant::now().checked_add(io_timeout).ok_or_else(handshake_budget_overflow)?;
+    pub fn connect_endpoint(
+        &self,
+        endpoint: &WsEndpoint,
+        policy: SessionPolicy,
+        io_timeout: Duration,
+    ) -> Result<EstablishedSession, TunnelError> {
+        let deadline = Instant::now()
+            .checked_add(io_timeout)
+            .ok_or_else(handshake_budget_overflow)?;
         self.connect_endpoint_until(endpoint, policy, deadline)
     }
 
-    pub fn connect_endpoint_until(&self, endpoint: &WsEndpoint, policy: SessionPolicy, deadline: Instant) -> Result<EstablishedSession, TunnelError> {
-        if !self.websocket { return Err(TunnelError::Unsupported("direct transport has no WebSocket URL")); }
+    pub fn connect_endpoint_until(
+        &self,
+        endpoint: &WsEndpoint,
+        policy: SessionPolicy,
+        deadline: Instant,
+    ) -> Result<EstablishedSession, TunnelError> {
+        if !self.websocket {
+            return Err(TunnelError::Unsupported(
+                "direct transport has no WebSocket URL",
+            ));
+        }
         self.check_endpoint_transport(endpoint)?;
         let tcp = self.dial_endpoint(endpoint, deadline)?;
         self.connect_endpoint_preconnected_until(tcp, endpoint.clone(), policy, deadline)
@@ -586,27 +663,38 @@ impl LinkClient {
 
     fn check_endpoint_transport(&self, endpoint: &WsEndpoint) -> Result<(), TunnelError> {
         if endpoint.url().scheme() == WsScheme::Wss && self.outer.is_none() {
-            return Err(TunnelError::Unsupported("WSS requires a verified outer TLS connector"));
+            return Err(TunnelError::Unsupported(
+                "WSS requires a verified outer TLS connector",
+            ));
         }
         Ok(())
     }
 
-    fn dial_endpoint(&self, endpoint: &WsEndpoint, deadline: Instant) -> Result<TcpStream, TunnelError> {
+    fn dial_endpoint(
+        &self,
+        endpoint: &WsEndpoint,
+        deadline: Instant,
+    ) -> Result<TcpStream, TunnelError> {
         self.check_endpoint_transport(endpoint)?;
-        let addresses = if let Some(address) = endpoint.dial_address() { vec![address] }
-            else { self.resolver.resolve(endpoint.url().host(), endpoint.url().port(), deadline)? };
+        let addresses = if let Some(address) = endpoint.dial_address() {
+            vec![address]
+        } else {
+            self.resolver
+                .resolve(endpoint.url().host(), endpoint.url().port(), deadline)?
+        };
         remaining_handshake_budget(deadline)?;
-        let mut last = io::Error::new(io::ErrorKind::NotFound, "endpoint resolved no addresses");
-        for address in addresses.into_iter().take(16) {
-            match TcpStream::connect_timeout(&address, remaining_handshake_budget(deadline)?) {
-                Ok(tcp) => { configure(&tcp, Some(remaining_handshake_budget(deadline)?))?; return Ok(tcp); }
-                Err(error) => last = error,
-            }
-        }
-        Err(last.into())
+        let tcp = crate::endpoint_latency::connect_lowest_latency(&addresses, deadline)?;
+        configure(&tcp, Some(remaining_handshake_budget(deadline)?))?;
+        Ok(tcp)
     }
 
-    fn connect_endpoint_preconnected_until(&self, mut tcp: TcpStream, mut endpoint: WsEndpoint, policy: SessionPolicy, deadline: Instant) -> Result<EstablishedSession, TunnelError> {
+    fn connect_endpoint_preconnected_until(
+        &self,
+        mut tcp: TcpStream,
+        mut endpoint: WsEndpoint,
+        policy: SessionPolicy,
+        deadline: Instant,
+    ) -> Result<EstablishedSession, TunnelError> {
         let diagnostics = diagnostic_timing_enabled();
         let mut redirects = RedirectChain::new(&endpoint);
         loop {
@@ -615,12 +703,16 @@ impl LinkClient {
             let mut guard = arm_handshake_guard(&tcp, deadline)?;
             let socket = tcp.try_clone()?;
             let result = (|| -> Result<ClientHop, TunnelError> {
-                if let Some(observer) = &self.socket_observer { observer(&tcp)?; }
+                if let Some(observer) = &self.socket_observer {
+                    observer(&tcp)?;
+                }
                 remaining_handshake_budget(deadline)?;
                 let transport: Box<dyn Duplex> = match endpoint.url().scheme() {
                     WsScheme::Wss => {
                         let _timer = DiagnosticTimer::start("outer_tls", diagnostics);
-                        self.outer.as_ref().ok_or(TunnelError::Unsupported("outer TLS missing"))?
+                        self.outer
+                            .as_ref()
+                            .ok_or(TunnelError::Unsupported("outer TLS missing"))?
                             .connect(tcp, endpoint.tls_name())?
                     }
                     WsScheme::Ws => Box::new(tcp),
@@ -629,11 +721,20 @@ impl LinkClient {
                 let transport = DeadlineIo::new(transport, deadline, diagnostics);
                 let upgrade = {
                     let _timer = DiagnosticTimer::start("ws_handshake", diagnostics);
-                    ws::client_upgrade_until(transport, &endpoint.ws_host(), &endpoint.url().request_target(), deadline)?
+                    ws::client_upgrade_until(
+                        transport,
+                        &endpoint.ws_host(),
+                        &endpoint.url().request_target(),
+                        deadline,
+                    )?
                 };
                 let websocket = match upgrade {
-                    ws::ClientUpgrade::Redirect(location) => return Ok(ClientHop::Redirect(location)),
-                    ws::ClientUpgrade::Established(stream) => (*stream).with_keepalive(self.ws_keepalive),
+                    ws::ClientUpgrade::Redirect(location) => {
+                        return Ok(ClientHop::Redirect(location));
+                    }
+                    ws::ClientUpgrade::Established(stream) => {
+                        (*stream).with_keepalive(self.ws_keepalive)
+                    }
                 };
                 // No inner handshake, authorization or business bytes are sent
                 // until a valid 101. Nothing below this point can be replayed.
@@ -643,7 +744,11 @@ impl LinkClient {
                 };
                 let (stream, tls) = inner.into_parts();
                 let _timer = DiagnosticTimer::start("session_handshake", diagnostics);
-                Ok(ClientHop::Established(Box::new(session::client_handshake(stream, &tls, policy.clone())?)))
+                Ok(ClientHop::Established(Box::new(session::client_handshake(
+                    stream,
+                    &tls,
+                    policy.clone(),
+                )?)))
             })();
             match guard.finish(result, deadline)? {
                 ClientHop::Established(mut session) => {
@@ -662,10 +767,18 @@ impl LinkClient {
         }
     }
 
-    fn finish_client_handshake(&self, tcp: TcpStream, policy: SessionPolicy, deadline: Instant, diagnostics: bool) -> Result<EstablishedSession, TunnelError> {
+    fn finish_client_handshake(
+        &self,
+        tcp: TcpStream,
+        policy: SessionPolicy,
+        deadline: Instant,
+        diagnostics: bool,
+    ) -> Result<EstablishedSession, TunnelError> {
         remaining_handshake_budget(deadline)?;
         let socket = tcp.try_clone()?;
-        if let Some(observer) = &self.socket_observer { observer(&tcp)?; }
+        if let Some(observer) = &self.socket_observer {
+            observer(&tcp)?;
+        }
         remaining_handshake_budget(deadline)?;
         let transport = DeadlineIo::new(tcp, deadline, diagnostics);
         let inner = {
@@ -724,7 +837,12 @@ pub struct AcceptedSession {
 
 impl LinkServer {
     pub fn new(tls: Box<dyn InnerTlsAcceptor>) -> Self {
-        Self { tls, ws_keepalive: Default::default(), ws_path: "/tunnel".into(), wss_fallback: false }
+        Self {
+            tls,
+            ws_keepalive: Default::default(),
+            ws_path: "/tunnel".into(),
+            wss_fallback: false,
+        }
     }
 
     /// This is a server-origin choice only. It never changes client transport,
@@ -963,7 +1081,10 @@ impl LinkServer {
         deadline: Instant,
     ) -> Result<AcceptedSession, TunnelError> {
         let websocket = match ws::server_handshake_path_until(
-            transport, deadline, Some(&self.ws_path), self.wss_fallback,
+            transport,
+            deadline,
+            Some(&self.ws_path),
+            self.wss_fallback,
         )? {
             ws::ServerHandshake::Tunnel(stream) => (*stream).with_keepalive(self.ws_keepalive),
             ws::ServerHandshake::HttpComplete(mut transport) => {
@@ -1025,10 +1146,34 @@ fn configure(tcp: &TcpStream, timeout: Option<Duration>) -> io::Result<()> {
         let interval: libc::c_int = 5;
         let count: libc::c_int = 3;
         unsafe {
-            libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE, &one as *const _ as *const libc::c_void, std::mem::size_of_val(&one) as libc::socklen_t);
-            libc::setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, &idle as *const _ as *const libc::c_void, std::mem::size_of_val(&idle) as libc::socklen_t);
-            libc::setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, &interval as *const _ as *const libc::c_void, std::mem::size_of_val(&interval) as libc::socklen_t);
-            libc::setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPCNT, &count as *const _ as *const libc::c_void, std::mem::size_of_val(&count) as libc::socklen_t);
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_KEEPALIVE,
+                &one as *const _ as *const libc::c_void,
+                std::mem::size_of_val(&one) as libc::socklen_t,
+            );
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPIDLE,
+                &idle as *const _ as *const libc::c_void,
+                std::mem::size_of_val(&idle) as libc::socklen_t,
+            );
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPINTVL,
+                &interval as *const _ as *const libc::c_void,
+                std::mem::size_of_val(&interval) as libc::socklen_t,
+            );
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPCNT,
+                &count as *const _ as *const libc::c_void,
+                std::mem::size_of_val(&count) as libc::socklen_t,
+            );
         }
     }
     tcp.set_read_timeout(timeout)?;
@@ -1046,25 +1191,42 @@ pub(crate) struct PublicTransportClient {
 #[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
 impl PublicTransportClient {
     pub(crate) fn new(outer: Option<Box<dyn OuterTlsConnector>>) -> Self {
-        Self { outer, resolver: Box::new(SystemWsEndpointResolver), observer: None }
+        Self {
+            outer,
+            resolver: Box::new(SystemWsEndpointResolver),
+            observer: None,
+        }
     }
-    pub(crate) fn resolver(&mut self, resolver: Box<dyn WsEndpointResolver>) { self.resolver = resolver; }
-    pub(crate) fn observer(&mut self, observer: impl Fn(&TcpStream) -> io::Result<()> + Send + Sync + 'static) { self.observer = Some(Box::new(observer)); }
+    pub(crate) fn resolver(&mut self, resolver: Box<dyn WsEndpointResolver>) {
+        self.resolver = resolver;
+    }
+    pub(crate) fn observer(
+        &mut self,
+        observer: impl Fn(&TcpStream) -> io::Result<()> + Send + Sync + 'static,
+    ) {
+        self.observer = Some(Box::new(observer));
+    }
     /// A callback cannot escape the hard guard. Redirects precede the callback;
     /// public request bytes are sent exactly once and are never replayed.
     pub(crate) fn transaction<T>(
-        &self, url: &str, deadline: Instant,
+        &self,
+        url: &str,
+        deadline: Instant,
         operation: impl FnOnce(&mut dyn Duplex) -> Result<T, TunnelError>,
     ) -> Result<T, TunnelError> {
         boreas_proto::node_directory::validate_url(url)
             .map_err(|_| TunnelError::Unsupported("invalid bootstrap URL"))?;
         if let Some(address) = url.strip_prefix("direct://") {
-            let address: SocketAddr = address.parse().map_err(|_| TunnelError::Unsupported("bootstrap address"))?;
+            let address: SocketAddr = address
+                .parse()
+                .map_err(|_| TunnelError::Unsupported("bootstrap address"))?;
             let tcp = TcpStream::connect_timeout(&address, remaining_handshake_budget(deadline)?)?;
             configure(&tcp, Some(remaining_handshake_budget(deadline)?))?;
             let mut guard = HandshakeGuard::arm(&tcp, deadline)?;
             let result = (|| {
-                if let Some(observer) = &self.observer { observer(&tcp)?; }
+                if let Some(observer) = &self.observer {
+                    observer(&tcp)?;
+                }
                 let mut io = DeadlineIo::new(tcp, deadline, false);
                 operation(&mut io)
             })();
@@ -1072,19 +1234,31 @@ impl PublicTransportClient {
         }
         let mut endpoint = WsEndpoint::parse(url)?;
         if endpoint.url().scheme() != WsScheme::Wss || self.outer.is_none() {
-            return Err(TunnelError::Unsupported("bootstrap WSS requires verified outer TLS"));
+            return Err(TunnelError::Unsupported(
+                "bootstrap WSS requires verified outer TLS",
+            ));
         }
-        enum Hop<T> { Done(T), Redirect(String) }
+        enum Hop<T> {
+            Done(T),
+            Redirect(String),
+        }
         let mut operation = Some(operation);
         let mut redirects = RedirectChain::new(&endpoint);
         loop {
-            let addresses = if let Some(address) = endpoint.dial_address() { vec![address] }
-                else { self.resolver.resolve(endpoint.url().host(), endpoint.url().port(), deadline)? };
+            let addresses = if let Some(address) = endpoint.dial_address() {
+                vec![address]
+            } else {
+                self.resolver
+                    .resolve(endpoint.url().host(), endpoint.url().port(), deadline)?
+            };
             let mut connected = None;
             let mut last = io::Error::new(io::ErrorKind::NotFound, "bootstrap endpoint unresolved");
             for address in addresses.into_iter().take(16) {
                 match TcpStream::connect_timeout(&address, remaining_handshake_budget(deadline)?) {
-                    Ok(tcp) => { connected = Some(tcp); break; },
+                    Ok(tcp) => {
+                        connected = Some(tcp);
+                        break;
+                    }
                     Err(error) => last = error,
                 }
             }
@@ -1093,18 +1267,27 @@ impl PublicTransportClient {
             let socket = tcp.try_clone()?;
             let mut guard = HandshakeGuard::arm(&tcp, deadline)?;
             let result = (|| {
-                if let Some(observer) = &self.observer { observer(&tcp)?; }
+                if let Some(observer) = &self.observer {
+                    observer(&tcp)?;
+                }
                 remaining_handshake_budget(deadline)?;
-                let outer = self.outer.as_ref().ok_or(TunnelError::Unsupported("outer TLS missing"))?
+                let outer = self
+                    .outer
+                    .as_ref()
+                    .ok_or(TunnelError::Unsupported("outer TLS missing"))?
                     .connect(tcp, endpoint.tls_name())?;
                 remaining_handshake_budget(deadline)?;
-                match ws::client_upgrade_until(DeadlineIo::new(outer, deadline, false),
-                    &endpoint.ws_host(), &endpoint.url().request_target(), deadline)? {
+                match ws::client_upgrade_until(
+                    DeadlineIo::new(outer, deadline, false),
+                    &endpoint.ws_host(),
+                    &endpoint.url().request_target(),
+                    deadline,
+                )? {
                     ws::ClientUpgrade::Redirect(location) => Ok(Hop::Redirect(location)),
                     ws::ClientUpgrade::Established(mut stream) => {
                         let operation = operation.take().ok_or(TunnelError::Poisoned)?;
                         operation(&mut *stream).map(Hop::Done)
-                    },
+                    }
                 }
             })();
             let result = guard.finish(result, deadline);
@@ -1116,7 +1299,7 @@ impl PublicTransportClient {
                     if endpoint.url().scheme() != WsScheme::Wss {
                         return Err(TunnelError::Unsupported("bootstrap WSS downgrade"));
                     }
-                },
+                }
             }
         }
     }
@@ -1125,8 +1308,11 @@ impl PublicTransportClient {
 /// this seam. Both transport upgrade and callback run inside the same guard.
 #[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
 pub(crate) fn public_server_operation<T>(
-    tcp: TcpStream, outer: Option<&dyn crate::tls::OuterTlsAcceptor>, path: &str,
-    deadline: Instant, operation: impl FnOnce(&mut dyn Duplex) -> Result<T, TunnelError>,
+    tcp: TcpStream,
+    outer: Option<&dyn crate::tls::OuterTlsAcceptor>,
+    path: &str,
+    deadline: Instant,
+    operation: impl FnOnce(&mut dyn Duplex) -> Result<T, TunnelError>,
 ) -> Result<T, TunnelError> {
     configure(&tcp, Some(remaining_handshake_budget(deadline)?))?;
     let socket = tcp.try_clone()?;
@@ -1136,7 +1322,10 @@ pub(crate) fn public_server_operation<T>(
             let outer = outer.accept(tcp)?;
             remaining_handshake_budget(deadline)?;
             let mut stream = match ws::server_handshake_path_until(
-                DeadlineIo::new(outer, deadline, false), deadline, Some(path), false,
+                DeadlineIo::new(outer, deadline, false),
+                deadline,
+                Some(path),
+                false,
             )? {
                 ws::ServerHandshake::Tunnel(stream) => stream,
                 ws::ServerHandshake::HttpComplete(mut transport) => {
@@ -1336,14 +1525,15 @@ mod tests {
         let accept = thread::spawn(move || listener.accept().expect("accept"));
         let tcp = TcpStream::connect(address).expect("connect");
         configure(&tcp, Some(Duration::from_millis(250))).expect("configure");
-        assert_eq!(
+        // Kernel timer ticks may round socket timeouts upward (e.g. 250ms
+        // becomes 252ms). Still reject an unset or substantially wrong value.
+        for timeout in [
             tcp.read_timeout().expect("read timeout"),
-            Some(Duration::from_millis(250))
-        );
-        assert_eq!(
             tcp.write_timeout().expect("write timeout"),
-            Some(Duration::from_millis(250))
-        );
+        ] {
+            let timeout = timeout.expect("timeout installed");
+            assert!((Duration::from_millis(250)..=Duration::from_millis(270)).contains(&timeout));
+        }
         configure(&tcp, None).expect("clear");
         assert_eq!(tcp.read_timeout().expect("read timeout"), None);
         assert_eq!(tcp.write_timeout().expect("write timeout"), None);

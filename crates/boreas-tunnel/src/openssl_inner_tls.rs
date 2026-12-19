@@ -33,7 +33,10 @@ use boreas_crypto::{NodeRole, Policy, PolicyError, Suite};
 use boreas_pki::management::VerifiedObject;
 use boreas_proto::objects::{MldsaParameterSet, NodeRole as ObjectRole, ObjectBody};
 use openssl::sha::sha256;
-use openssl::ssl::{SslAcceptor, SslConnector, SslFiletype, SslMethod, SslVerifyMode, SslVersion};
+use openssl::ssl::{
+    SslAcceptor, SslConnector, SslFiletype, SslMethod, SslOptions, SslSessionCacheMode,
+    SslVerifyMode, SslVersion,
+};
 use openssl::x509::X509;
 
 use crate::e2e::{CircuitStream, E2eEstablished, E2eStream, E2eTlsBackend};
@@ -662,25 +665,65 @@ impl PeerIdentityExtractor for PkiIdentityExtractor {
 
 // --- outer HTTPS/WSS TLS -----------------------------------------------------
 
+/// Protocol this WebSocket upgrade speaks, in ALPN wire format (length-prefixed).
+const OUTER_ALPN: &[u8] = b"\x08http/1.1";
+
+/// Outer client: TLS 1.3 only, peer verification on, and ALPN offers only
+/// `http/1.1`. Callers add trust roots.
+///
+/// The built [`SslConnector`] is an immutable context. Cloning it bumps the
+/// underlying `SSL_CTX` reference; it does not copy a live `SSL`. Session
+/// tickets and the client session cache are off, so a reused context cannot
+/// resume a previous handshake. [`SslConnector::connect`] still allocates a
+/// fresh `Ssl`, sends that connection's SNI, and verifies that hostname.
+fn outer_client_builder() -> Result<openssl::ssl::SslConnectorBuilder, TunnelError> {
+    let mut builder = SslConnector::builder(SslMethod::tls_client())
+        .map_err(|_| TunnelError::InnerTls("outer tls context"))?;
+    builder
+        .set_min_proto_version(Some(SslVersion::TLS1_3))
+        .map_err(|_| TunnelError::InnerTls("outer tls version"))?;
+    builder
+        .set_max_proto_version(Some(SslVersion::TLS1_3))
+        .map_err(|_| TunnelError::InnerTls("outer tls version"))?;
+    builder.set_verify(SslVerifyMode::PEER);
+    // Reusing the context must not resume or cache a live TLS session.
+    builder.set_options(SslOptions::NO_TICKET);
+    builder.set_session_cache_mode(SslSessionCacheMode::OFF);
+    builder
+        .set_alpn_protos(OUTER_ALPN)
+        .map_err(|_| TunnelError::InnerTls("outer alpn"))?;
+    Ok(builder)
+}
+
 /// Outer TLS client using the platform web-PKI trust store.
 ///
 /// Requires TLS 1.3 (both floor and ceiling) and verifies the chain and server
 /// name. It never offers the Boreas identity CA and never disables verification.
+///
+/// `Clone` duplicates only the immutable `SslConnector` context. Each
+/// [`OuterTlsConnector::connect`] still calls `SslConnector::connect`, which
+/// builds a new `Ssl`, enables SNI, and checks the hostname. Session tickets
+/// and the client session cache stay disabled on that context.
+#[derive(Clone)]
 pub struct OpenSslOuterTlsConnector {
+    /// Immutable client context. `Clone` shares the `SSL_CTX` (Arc inside
+    /// OpenSSL's `SslConnector`) and never a live `SSL` session.
     connector: SslConnector,
 }
 
 impl OpenSslOuterTlsConnector {
+    /// Peer-verification mode fixed on the immutable context. Tests use it to
+    /// see that a clone did not rebuild or weaken the connector. It is not a
+    /// live session and not a hostname decision.
+    pub fn peer_verification(&self) -> bool {
+        self.connector
+            .context()
+            .verify_mode()
+            .contains(openssl::ssl::SslVerifyMode::PEER)
+    }
+
     pub fn web_pki() -> Result<Self, TunnelError> {
-        let mut builder = SslConnector::builder(SslMethod::tls_client())
-            .map_err(|_| TunnelError::InnerTls("outer tls context"))?;
-        builder
-            .set_min_proto_version(Some(SslVersion::TLS1_3))
-            .map_err(|_| TunnelError::InnerTls("outer tls version"))?;
-        builder
-            .set_max_proto_version(Some(SslVersion::TLS1_3))
-            .map_err(|_| TunnelError::InnerTls("outer tls version"))?;
-        builder.set_verify(SslVerifyMode::PEER);
+        let mut builder = outer_client_builder()?;
         builder
             .set_default_verify_paths()
             .map_err(|_| TunnelError::InnerTls("web pki roots"))?;
@@ -691,15 +734,7 @@ impl OpenSslOuterTlsConnector {
 
     /// Test/private-CA constructor: trusts exactly the supplied PEM roots.
     pub fn with_root_certificates(root_pem: &[u8]) -> Result<Self, TunnelError> {
-        let mut builder = SslConnector::builder(SslMethod::tls_client())
-            .map_err(|_| TunnelError::InnerTls("outer tls context"))?;
-        builder
-            .set_min_proto_version(Some(SslVersion::TLS1_3))
-            .map_err(|_| TunnelError::InnerTls("outer tls version"))?;
-        builder
-            .set_max_proto_version(Some(SslVersion::TLS1_3))
-            .map_err(|_| TunnelError::InnerTls("outer tls version"))?;
-        builder.set_verify(SslVerifyMode::PEER);
+        let mut builder = outer_client_builder()?;
         let roots = X509::stack_from_pem(root_pem)
             .map_err(|_| TunnelError::InnerTls("root certificate"))?;
         if roots.is_empty() {
@@ -722,15 +757,7 @@ impl OpenSslOuterTlsConnector {
     /// CA without requiring manual CA distribution on both ends, while still
     /// accepting an explicitly provisioned private `outer-ca.pem`.
     pub fn with_web_pki_and_roots(root_pem: &[u8]) -> Result<Self, TunnelError> {
-        let mut builder = SslConnector::builder(SslMethod::tls_client())
-            .map_err(|_| TunnelError::InnerTls("outer tls context"))?;
-        builder
-            .set_min_proto_version(Some(SslVersion::TLS1_3))
-            .map_err(|_| TunnelError::InnerTls("outer tls version"))?;
-        builder
-            .set_max_proto_version(Some(SslVersion::TLS1_3))
-            .map_err(|_| TunnelError::InnerTls("outer tls version"))?;
-        builder.set_verify(SslVerifyMode::PEER);
+        let mut builder = outer_client_builder()?;
         builder
             .set_default_verify_paths()
             .map_err(|_| TunnelError::InnerTls("web pki roots"))?;
@@ -823,6 +850,14 @@ impl OpenSslOuterTlsAcceptor {
         builder
             .set_max_proto_version(Some(SslVersion::TLS1_3))
             .map_err(|_| TunnelError::InnerTls("outer tls version"))?;
+        // Select http/1.1 when the client offers it. If the client offers only
+        // other protocols (for example h2), complete the handshake without ALPN
+        // instead of sending a fatal alert. The upgrade is HTTP/1.1 in either
+        // case, so this keeps the widest client compatibility.
+        builder.set_alpn_select_callback(|_ssl, client| {
+            openssl::ssl::select_next_proto(OUTER_ALPN, client)
+                .ok_or(openssl::ssl::AlpnError::NOACK)
+        });
         Ok(builder)
     }
 }

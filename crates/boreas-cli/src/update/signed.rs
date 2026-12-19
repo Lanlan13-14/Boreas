@@ -2,7 +2,7 @@
 //! explicit, digest-approved online handoff to the installed offline helper.
 
 mod online;
-pub(super) use online::apply_online;
+pub(super) use online::{apply_online, apply_selected};
 
 use std::fs::{self, OpenOptions};
 use std::io::Read;
@@ -13,7 +13,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use boreas_supervisor::manifest::{
     MAX_ED25519_PUBLIC_KEY_DER_BYTES, MAX_MANIFEST_BYTES, MAX_METADATA_LIFETIME_SECONDS,
     MAX_ML_DSA_65_PUBLIC_KEY_DER_BYTES, MAX_SIGNING_KEY_ID_BYTES, ML_DSA_65_SIGNATURE_BYTES,
-    ReleasePolicy, ReleaseRoot, SignatureEnvelope, VerifiedCandidate, validate_https_url, verify_release,
+    ReleasePolicy, ReleaseRoot, SignatureEnvelope, VerifiedCandidate, validate_https_url,
+    verify_release,
 };
 use boreas_supervisor::preflight::MAX_ELF_BYTES;
 use boreas_supervisor::ready_client::supported_state_schema;
@@ -72,7 +73,12 @@ impl Trust {
                 return Err(Error::Trust);
             }
         }
-        let key_id = line(read_trust_file(dir, "key-id", MAX_SIGNING_KEY_ID_BYTES + 1, uid)?)?;
+        let key_id = line(read_trust_file(
+            dir,
+            "key-id",
+            MAX_SIGNING_KEY_ID_BYTES + 1,
+            uid,
+        )?)?;
         let sequence = line(read_trust_file(dir, "min-sequence", 21, uid)?)?;
         let min_sequence = sequence
             .parse::<u64>()
@@ -161,13 +167,22 @@ impl Error {
     fn message(&self, lang: Lang) -> String {
         match self {
             Self::Feed => "Invalid signed feed base URL; expected a strict HTTPS URL".into(),
-            Self::Trust => "Cannot load independently provisioned ReleaseRoot and sequence floor".into(),
+            Self::Trust => {
+                "Cannot load independently provisioned ReleaseRoot and sequence floor".into()
+            }
             Self::Architecture => "Signed feed check requires x86-64 or AArch64 Linux".into(),
             Self::Clock => "Local UTC is unavailable or earlier than manifest issuance".into(),
             Self::Request(object, issue) => format!("{}: {}", object.name(), issue.message(lang)),
-            Self::SignatureLength(object) => format!("Incorrect raw {} signature length", object.name()),
-            Self::Manifest => "ReleaseRoot dual-signature or strict manifest validation failed".into(),
-            Self::Policy => "Manifest rejected by freshness, sequence floor, or native asset/state policy".into(),
+            Self::SignatureLength(object) => {
+                format!("Incorrect raw {} signature length", object.name())
+            }
+            Self::Manifest => {
+                "ReleaseRoot dual-signature or strict manifest validation failed".into()
+            }
+            Self::Policy => {
+                "Manifest rejected by freshness, sequence floor, or native asset/state policy"
+                    .into()
+            }
             Self::Unavailable(issue) => issue.message(lang),
         }
     }
@@ -196,7 +211,11 @@ fn discover(
         sequence: candidate.sequence(),
         expires: manifest.manifest().expires().to_owned(),
         arch: arch.to_owned(),
-        asset: candidate.asset().map_err(|_| Error::Policy)?.name().to_owned(),
+        asset: candidate
+            .asset()
+            .map_err(|_| Error::Policy)?
+            .name()
+            .to_owned(),
         manifest_sha256: manifest_digest(&candidate),
     };
     if Instant::now() >= deadline {
@@ -217,30 +236,55 @@ fn authenticate_metadata(
         if Instant::now() >= deadline {
             return Err(Error::Request(object, Issue::Timeout));
         }
-        let bytes = get(url, max, accept, deadline).map_err(|issue| Error::Request(object, issue))?;
+        let bytes =
+            get(url, max, accept, deadline).map_err(|issue| Error::Request(object, issue))?;
         if bytes.len() > max {
             return Err(Error::Request(object, Issue::TooLarge));
         }
         Ok(bytes)
     };
-    let manifest = read(Object::Manifest, feed.manifest.as_str(), MAX_MANIFEST_BYTES, JSON)?;
-    let ed25519 = read(Object::Ed25519, feed.ed25519.as_str(), ED25519_SIGNATURE_BYTES, BINARY)?
-        .try_into()
-        .map_err(|_| Error::SignatureLength(Object::Ed25519))?;
-    let mldsa65 = read(Object::MlDsa65, feed.mldsa65.as_str(), ML_DSA_65_SIGNATURE_BYTES, BINARY)?;
+    let manifest = read(
+        Object::Manifest,
+        feed.manifest.as_str(),
+        MAX_MANIFEST_BYTES,
+        JSON,
+    )?;
+    let ed25519 = read(
+        Object::Ed25519,
+        feed.ed25519.as_str(),
+        ED25519_SIGNATURE_BYTES,
+        BINARY,
+    )?
+    .try_into()
+    .map_err(|_| Error::SignatureLength(Object::Ed25519))?;
+    let mldsa65 = read(
+        Object::MlDsa65,
+        feed.mldsa65.as_str(),
+        ML_DSA_65_SIGNATURE_BYTES,
+        BINARY,
+    )?;
     let envelope = SignatureEnvelope::new(trust.root.key_id(), ed25519, mldsa65)
         .map_err(|_| Error::SignatureLength(Object::MlDsa65))?;
-    let verified = verify_release(&manifest, &envelope, &[trust.root]).map_err(|_| Error::Manifest)?;
+    let verified =
+        verify_release(&manifest, &envelope, &[trust.root]).map_err(|_| Error::Manifest)?;
     let now = now()?;
     if now < verified.manifest().issued_unix_seconds() {
         return Err(Error::Clock);
     }
-    let policy = ReleasePolicy::new(vec![arch.to_owned()], MAX_METADATA_LIFETIME_SECONDS, trust.min_sequence)
+    let policy = ReleasePolicy::new(
+        vec![arch.to_owned()],
+        MAX_METADATA_LIFETIME_SECONDS,
+        trust.min_sequence,
+    )
+    .map_err(|_| Error::Policy)?;
+    let candidate = verified
+        .into_candidate(&policy, arch, now)
         .map_err(|_| Error::Policy)?;
-    let candidate = verified.into_candidate(&policy, arch, now).map_err(|_| Error::Policy)?;
     let manifest = candidate.manifest();
     let asset = candidate.asset().map_err(|_| Error::Policy)?;
-    if !supported_state_schema(manifest.manifest().min_compatible_state()) || asset.size() > MAX_ELF_BYTES {
+    if !supported_state_schema(manifest.manifest().min_compatible_state())
+        || asset.size() > MAX_ELF_BYTES
+    {
         return Err(Error::Policy);
     }
     if Instant::now() >= deadline {
@@ -260,11 +304,20 @@ fn manifest_digest(candidate: &VerifiedCandidate) -> String {
 }
 
 fn unix_now() -> Result<u64, Error> {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).map_err(|_| Error::Clock)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .map_err(|_| Error::Clock)
 }
 
 pub(super) fn run(base: &str, trust_dir: &str, lang: Lang) -> (u8, String, String) {
-    let failure = |message| (1, String::new(), format!("Signed update check unavailable: {message}"));
+    let failure = |message| {
+        (
+            1,
+            String::new(),
+            format!("Signed update check unavailable: {message}"),
+        )
+    };
     let feed = match Feed::new(base) {
         Ok(feed) => feed,
         Err(error) => return (2, String::new(), error.message(lang)),
@@ -275,7 +328,10 @@ pub(super) fn run(base: &str, trust_dir: &str, lang: Lang) -> (u8, String, Strin
     // SAFETY: both functions take no arguments and only query process IDs.
     let (uid, real_uid) = unsafe { (libc::geteuid(), libc::getuid()) };
     if uid == 0 || uid != real_uid {
-        return failure("run without elevated privileges; use a separately provisioned public trust directory".into());
+        return failure(
+            "run without elevated privileges; use a separately provisioned public trust directory"
+                .into(),
+        );
     }
     let Ok((arch, _)) = native_asset() else {
         return failure(Error::Architecture.message(lang));
@@ -283,23 +339,36 @@ pub(super) fn run(base: &str, trust_dir: &str, lang: Lang) -> (u8, String, Strin
     let path = trust_dir.to_owned();
     let deadline = Instant::now() + TOTAL;
     let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-    if std::thread::Builder::new().spawn(move || {
-        let result = Trust::load(Path::new(&path), uid).and_then(|trust| {
-            discover(&feed, trust, arch, deadline, fetch_https, unix_now)
-        });
-        let _ = sender.send(result);
-    }).is_err() {
+    if std::thread::Builder::new()
+        .spawn(move || {
+            let result = Trust::load(Path::new(&path), uid)
+                .and_then(|trust| discover(&feed, trust, arch, deadline, fetch_https, unix_now));
+            let _ = sender.send(result);
+        })
+        .is_err()
+    {
         return failure(Issue::Transport.message(lang));
     }
     let result = match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(result) => result,
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(Error::Unavailable(Issue::Timeout)),
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(Error::Unavailable(Issue::Transport)),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err(Error::Unavailable(Issue::Transport))
+        }
     };
     match result {
-        Ok(Receipt { sequence, expires, arch, asset, manifest_sha256 }) => (
+        Ok(Receipt {
+            sequence,
+            expires,
+            arch,
+            asset,
+            manifest_sha256,
+        }) => (
             0,
-            format!("ReleaseRoot dual signatures verified (metadata only)\nSequence: {sequence}\nExpires: {expires}\nTarget: {arch}\nAsset: {asset}\nManifest SHA-256: {manifest_sha256}\n{}", super::blocked(lang)),
+            format!(
+                "ReleaseRoot dual signatures verified (metadata only)\nSequence: {sequence}\nExpires: {expires}\nTarget: {arch}\nAsset: {asset}\nManifest SHA-256: {manifest_sha256}\n{}",
+                super::blocked(lang)
+            ),
             String::new(),
         ),
         Err(error) => failure(error.message(lang)),

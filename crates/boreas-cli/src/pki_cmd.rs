@@ -27,7 +27,7 @@ pub fn pki_usage() -> &'static str {
   boreas pki issue-node --ca-dir <DIR> --out-dir <DIR> --role <core|edge> --home-core <1..16> --vip-octet <1..251> [--generation <N>] [--validity-hours <N>] [--outer-san <DNS>]
   boreas pki sign-status --ca-dir <DIR> --out <FILE> --sequence <N> [--ttl-seconds <1..86400>]
   boreas pki sign-policy --ca-dir <DIR> --out-dir <DIR> --sequence <N> [--ttl-seconds <1..315360000>] [--overlay-prefix <RFC1918-/16>]
-  boreas pki v3-prepare --ca-dir <DIR> --core-dir <DIR> --policy-dir <DIR> --out-dir <DIR>
+  [deprecated] boreas pki v3-prepare --ca-dir <DIR> --core-dir <DIR> --policy-dir <DIR> --out-dir <DIR>  # legacy v3 assembly only; not the v4 path
   boreas pki stage-pool-migration --ca-dir <DIR> --out <NEW-FILE> <migration inputs>
   boreas pki verify-pool-migration --staged-identity <FILE> <migration inputs>
     migration inputs: --legacy-identity <FILE> --roots <FILE> --expected-root-fingerprint <64HEX>
