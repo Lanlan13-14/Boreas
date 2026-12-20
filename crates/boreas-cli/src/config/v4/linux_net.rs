@@ -660,6 +660,7 @@ fn validate_dynamic_inputs(
         lease_id: permit.lease_id(),
         session_id: permit.session_id(),
         address: permit.address(),
+        subject_hash: permit.subject_hash(),
         target_core_id: permit.target_core_id(),
         target_core_generation: permit.target_core_generation(),
         identity_generation: permit.identity_generation(),
@@ -730,6 +731,7 @@ struct DynamicInstallFacts {
     lease_id: [u8; 16],
     session_id: [u8; 16],
     address: [u8; 4],
+    subject_hash: [u8; 32],
     target_core_id: u8,
     target_core_generation: u64,
     identity_generation: u64,
@@ -774,7 +776,7 @@ fn check_dynamic_install_facts(
         return Err(LinuxNetError::InvalidPermit);
     }
     if facts.attachment_net_id != facts.net_id
-        || facts.attachment_subject_hash != facts.attachment_subject_hash
+        || facts.attachment_subject_hash != facts.subject_hash
         || facts.attachment_session_id != facts.session_id
         || facts.attachment_identity_generation != facts.identity_generation
         || facts.attachment_access_epoch != facts.access_epoch
@@ -2088,6 +2090,7 @@ mod tests {
             lease_id: [0x71; 16],
             session_id: [0x55; 16],
             address: [10, 20, 1, 1],
+            subject_hash: [0xaa; 32],
             target_core_id: 2,
             target_core_generation: 11,
             identity_generation: 13,
