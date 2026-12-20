@@ -693,7 +693,7 @@ fn wss_ingress_rejects_a_wrong_path_before_switching_protocols() {
 
 #[test]
 fn wss_ingress_serves_page_only_when_explicitly_enabled() {
-    for (enabled, expected) in [(false, "400 Bad Request"), (true, "200 OK")] {
+    for (enabled, expected) in [(false, None), (true, Some("200 OK"))] {
         let (listener, address) = loopback();
         let server = thread::spawn(move || {
             let (tcp, _) = listener.accept().expect("accept");
@@ -703,17 +703,31 @@ fn wss_ingress_serves_page_only_when_explicitly_enabled() {
         });
         let mut client = TcpStream::connect(address).expect("connect");
         client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        client
             .write_all(b"GET / HTTP/1.1\r\nHost: core.example\r\nConnection: close\r\n\r\n")
             .expect("request");
         let response = read_head(&mut client, 8192);
-        assert!(
-            response.starts_with(&format!("HTTP/1.1 {expected}")),
-            "{response:?}"
-        );
-        let _ = server
-            .join()
-            .expect("server")
-            .expect_err("page is not a tunnel session");
+        match expected {
+            Some(status) => assert!(
+                response.starts_with(&format!("HTTP/1.1 {status}")),
+                "enabled fallback should return its static page: {response:?}"
+            ),
+            None => assert!(
+                response.is_empty(),
+                "disabled fallback should reject the ordinary HTTP request without serving a page: {response:?}"
+            ),
+        }
+        let result = server.join().expect("server");
+        if enabled {
+            assert_eq!(result, Err(V4TransportError::HttpComplete));
+        } else {
+            assert_eq!(
+                result,
+                Err(V4TransportError::Upgrade(WsError::InvalidTarget))
+            );
+        }
     }
 }
 
