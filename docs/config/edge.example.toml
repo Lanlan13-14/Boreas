@@ -1,0 +1,19 @@
+# Boreas v4 配置示例
+# Edge 运行：boreas /etc/boreas/edge.toml
+
+version = 4
+endpoint = "direct://203.0.113.10:7443"
+address = "10.20.1.20/32"
+
+[credential]
+private = "<edge-private-credential>"
+
+[trust]
+network = "00112233445566778899aabbccddeeff"
+root-pin = "<network-root-pin>"
+policy = "<signed-network-policy>"
+
+[routing]
+accept-overlay = true
+accept = ["10.20.0.0/16"]
+advertise = []

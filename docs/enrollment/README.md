@@ -1,29 +1,63 @@
-# Durable Enrollment transaction module (draft)
+# Boreas v4 身份与网络材料
 
-This document describes the exported `boreas_pki::enrollment` policy module. It is not an online enrollment service and is not production-ready. The OpenSSL/CSR verification and IdentityAuthority signing layers are intentionally future integration work.
+Boreas 网络由网络身份、签名策略和节点凭据共同建立。Core 与 Edge 使用相同的网络 ID、网络根公钥 pin 和签名策略；每个节点持有自己的私有凭据。Core 还需持有对应角色的授权材料。
 
-## API and trust boundary
+## 材料与用途
 
-The state machine accepts `VerifiedEnrollmentRequest`, whose fields and production constructor are private to this crate. A future CSR module may construct it only after verifying exact raw DER proof-of-possession and computing SHA-256 over those exact bytes. It carries both the bounded raw CSR DER (up to 16 KiB) and its digest; PREPARED journals the bytes, and `raw_csr_for_signing` retrieves those identical bytes after recovery so a retry cannot silently re-encode/re-sign a changed CSR. There is no `bool` validation argument or unchecked public constructor. Unit tests have a test-only bypass. `SignedIdentityResult` similarly has no production public constructor in this draft; future IdentityAuthority integration must create it from the exact signature result (up to 16 KiB). This module does not parse CSR, verify proof-of-possession, create signatures, or authenticate an invite itself. The request contains the bearer secret and store compares it to an invitation's 256-bit secret without a boolean assertion; secret provisioning/transport remain future integration.
+| 材料 | 用途 | 保存位置 |
+|---|---|---|
+| 网络 ID | 标识一个 overlay 网络 | Core 和 Edge 的 `[trust]` |
+| 网络根 pin | 固定网络根公钥指纹 | Core 和 Edge 的 `[trust]` |
+| 签名策略 | 定义节点和网络操作权限 | Core 和 Edge 的 `[trust]` |
+| 节点私有凭据 | 证明单个节点身份 | 该节点的 `[credential]` 或 `[node]` |
+| Core 授权 | 授权 Core 执行控制操作 | Core 的 `[node]` |
+| Core 控制证据 | 提供已签名的 manifest、grant、revoker、key binding、status 和 fence | Core 的 `[core.control]` |
 
-`EnrollmentStore::claim` performs a durable PREPARED transition: one invite is bound to `(enrollment_id, raw_csr_sha256, exact raw CSR bytes)`, one address slot within that invite's exact role and permanent `home_core_id` scope is reserved, and that NodeID's next identity generation is allocated. Invitation authentication checks a 256-bit bearer secret plus role/home-core scope and expiration. A repeat of exactly the same tuple returns the same persisted transaction state. Different CSR bytes or enrollment ID cannot reuse the invite. `mark_issued` durably stores the signed identity result; retry with identical result bytes returns the existing result, while a different result is rejected. `mark_delivered` persists acknowledgement. A bound request can retrieve the same result only through the invite expiration plus the bounded 24-hour recovery window.
+网络管理员签发材料并提供 v4 配置值。私有凭据只放在所属节点；不要将其放进仓库、工单或聊天记录。公开签名材料可按配置契约放入 Core 配置。
 
-The `WriterFence` is an opaque crate-internal value expected to come from a future external, durable fencing authority. The module compares a provided epoch with the journal's highest observed epoch and persists a Fence event on open, but does **not** implement cross-host consensus, fencing lease issuance, or protection against a second machine with an equivalent/newer token. A fence epoch is useful only when the integration ensures the external authority never reissues a stale epoch. The create-new sidecar lock prevents ordinary concurrent opens on one filesystem. If a process crashes, its lock file remains; after fencing the old writer, an operator must inspect the process and journal, then remove the stale `.writer-lock` file to resume. On normal store drop, the module closes and removes the sentinel. Initialization failures after this process created the sentinel also remove it; crash remnants are never removed automatically. Never automatically delete/steal a lock based on PID or age.
+## Edge
 
-## Journal and recovery
+Core 会话使用 `[hop]` 中的网络根、身份 CA、策略双签名、Core hop、初始 access、Core operational、Edge hop 和静态地址许可。字段名与编码格式见[配置契约](../config-v4-contract.zh-CN.md)。
 
-Events are append-only frames: `BENR`, version byte, big-endian payload length, CRC32, and deterministic internal payload. A `Fence` event is synchronously appended during `open` before the handle is returned, so a later restart compares against the last durably recorded epoch even if no enrollment claim occurred. Every state transition writes one complete frame and calls `sync_all()` before updating in-memory state. Input bounds currently include 16 KiB for CSR digest-associated raw DER and signed result (the module receives only the digest plus length after future validation). A write or sync error poisons the live store so it will not claim success on that instance. The bearer-secret byte comparison is ordinary Rust code and has no constant-time guarantee; it is not an implementation of production secret authentication. On Unix, directory-entry durability uses parent-directory `sync_all`; on non-Unix targets the standard-library fallback is a no-op, so directory-entry crash durability is not asserted there. On reopen, a truncated final header or payload is ignored and the file is truncated to the last complete frame followed by `sync_all`; complete bad magic/version/CRC or invalid transition is rejected rather than silently repaired. This makes a missing/incomplete final append mean “not committed”; a full valid frame means “committed.”
+```toml
+[credential]
+private = "<edge-private-credential>"
 
-CRC32 detects accidental corruption and torn-write damage only. It is **not** an authenticator and does not prevent malicious modification, rollback, or replacement of the journal. Protect storage with OS permissions, backup/restore fencing, and a future authenticated integrity mechanism as appropriate. Input invite/slot configuration is supplied again at open and must match the provisioned authority data; the journal validates persisted NodeID/slot and invite references against that supplied configuration.
+[trust]
+network = "00112233445566778899aabbccddeeff"
+root-pin = "<64-character-lowercase-hex-fingerprint>"
+policy = "<signed-policy-base64>"
+```
 
-## Bounds and allocation behavior
+## Core 配置位置
 
-Current policy caps: CSR DER at 16 KiB, signed result at 16 KiB, invite count at 100,000, provisioned slots at 4,016, journal at 64 MiB, and committed transaction count at 16,384. These are implementation safety bounds, not system capacity claims. The journal is not compacted; reaching bounds fails closed with `StoreFull`. Slots are quarantined after use in this initial module. `tombstone_slot` durably advances a generation, but safe slot reuse is intentionally not implemented until address reclamation, all lease/snapshot TTL expiry, and persistent generation fencing are integrated.
+```toml
+[node]
+role = "core"
+private = "<core-private-credential>"
+root-grant = "<signed-core-grant>"
+revocation-grant = "<signed-revocation-grant>"
 
-## Failure tests included
+[trust]
+network = "00112233445566778899aabbccddeeff"
+root-pin = "<64-character-lowercase-hex-fingerprint>"
+policy = "<signed-policy-base64>"
+```
 
-Tests in the module cover PREPARED → ISSUED → DELIVERED reopen/retry, exact idempotency, competing CSR requests, 16 serialized racing requests, recovery-window expiry, torn final tails, complete CRC damage, lock collision, stale fencing epoch, and durable tombstone generation. A direct failing-filesystem/fsync fault injection backend is not yet included; the normal I/O error path is implemented to poison the store, but disk-failure injection and crash-point matrix remain an explicit follow-up. The 16-thread tests exercise one shared process-local mutex/store and do not establish 16-process or distributed race safety.
+公开签名控制证据放在 `[core.control]`。字段结构见[配置契约](../config-v4-contract.zh-CN.md)。所有示例值都是占位符，须使用签发方给出的真实材料。
 
-## Remaining integration and security boundary
+## 校验材料
 
-Before production use: implement CSR DER parsing and real proof-of-possession verification (OpenSSL path); compute SHA-256 from the exact persisted CSR bytes, not caller-provided digest; provide typed invite authorization; make the IdentityAuthority signature result verifiable and transactionally retrievable; supply a durable writer-fencing service; test crash injection at every append/fsync boundary, disk-full and sync failures; harden journal directory permissions/symlink handling; define backup rollback detection; and add multi-process/multi-host tests. This draft must not be described as a completed EnrollmentService or as passing any G-CRYPTO gate.
+如需检查已签发的节点材料包：
+
+```sh
+boreas pki verify-bundle --material-dir /etc/boreas/materials
+```
+
+具体子命令及输入目录格式以 `boreas pki --help` 为准。
+
+## 相关文档
+
+- [v4 配置参考](../config/README.md)
+- [v4 配置契约](../config-v4-contract.zh-CN.md)
+- [双机部署](../deployment/README.md)

@@ -4,7 +4,7 @@
 # throw-away directory and never touches /etc, /opt or the network.
 #
 # It is deliberately *not* proof that a real deployment works: see
-# docs/deployment/ONE_CLICK.md section 5 for what still needs a real device.
+# tools/deploy/README.md describes the v4 installer checks used in this test.
 set -eu
 ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd -P)
 DEPLOY=$ROOT/tools/deploy

@@ -795,8 +795,7 @@ PUBLISHED=0
 # template exist; any later failure restores the previous pointer.
 # Flush release, publication and template writes first: the pointer must never
 # become durable while the bytes it selects exist only in the page cache. This is
-# a coarse POSIX `sync` barrier, not a per-file fsync proof; hardware write
-# caches and filesystem crash consistency remain assumptions (POLICY-STATE.md).
+# a coarse POSIX `sync` durability barrier (see the release-manifest documentation).
 sync
 if [ -f "$PREFIX/active" ]; then OLD_ACTIVE=$(sed -n '1p' "$PREFIX/active"); fi
 active_tmp=$(mktemp "$PREFIX/.active.XXXXXX") || fail 'cannot create active pointer temporary file'

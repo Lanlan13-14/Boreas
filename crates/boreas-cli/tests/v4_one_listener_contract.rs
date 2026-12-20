@@ -24,16 +24,16 @@ fn contract_records_one_transport_per_socket_and_full_service() {
         "no mixed sniff on one port"
     );
     assert!(
-        contract.contains("任一已启用入口都必须承载全部 stream class"),
-        "either entry carries every class"
+        contract.contains("每个入口都承载所有已定义的 stream class"),
+        "each entry carries all stream classes"
     );
     assert!(
         contract.contains("运行时 `gate` 接受 1 或 2 个 listener"),
         "the gate admits one or two listeners"
     );
     assert!(
-        contract.contains("生产 ATTACH→BUSINESS 仍因缺少双边撤销对账与 PacketAuthority 而 fail-closed"),
-        "production Core remains honestly fail-closed"
+        contract.contains("网络 ID、网络根 pin 和策略由网络共享"),
+        "Core and Edge share their network trust inputs"
     );
 }
 

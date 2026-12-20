@@ -1,0 +1,36 @@
+version = 4
+instance = "core-a"
+
+[node]
+role = "core"
+private = "<core-private-credential>"
+root-grant = "<signed-core-grant>"
+revocation-grant = "<signed-revocation-grant>"
+
+[trust]
+network = "00112233445566778899aabbccddeeff"
+root-pin = "<network-root-pin>"
+policy = "<signed-network-policy>"
+
+[[listen]]
+transport = "direct"
+address = "0.0.0.0:7443"
+advertise = "direct://203.0.113.10:7443"
+
+[addressing]
+dynamic = false
+pool = []
+static = ["10.20.1.1/32=1"]
+
+[routing]
+accept-overlay = true
+accept = ["10.20.0.0/16"]
+advertise = []
+
+[enrollment]
+enabled = false
+
+[limits]
+sessions = 256
+streams-per-session = 64
+buffer-bytes = 33554432

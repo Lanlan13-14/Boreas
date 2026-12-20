@@ -56,7 +56,7 @@ sudo "$BIN" pki issue-node --ca-dir "$T/ca" --out-dir "$EDGE" --role edge --home
 sudo cp "$EDGE/local.signed" "$CORE/peer.signed"
 sudo cp "$CORE/local.signed" "$EDGE/peer.signed"
 sudo "$BIN" pki verify-bundle --material-dir "$CORE" --require-peer >/dev/null
-sudo cp -- "$ROOT/docs/config/config.legacy-v1.example.toml" "$T/config.toml"
+sudo cp -- "$ROOT/crates/boreas-cli/src/config/fixtures/legacy-v1.toml" "$T/config.toml"
 # Config's absolute input paths are references only; installer canonicalizes
 # and relocates its three path fields into the temporary prefix.
 HASH=$(sudo sha256sum -- "$BIN" | awk '{print $1}')
