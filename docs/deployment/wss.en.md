@@ -4,7 +4,7 @@ This tutorial configures a WebSocket Secure transport between one Core and one E
 
 ## 1. DNS and TLS certificate
 
-Point `vpn.example.com` at the Core's public IP. Install a PEM certificate chain whose SAN contains that hostname and the matching private key. Allow TCP 443 through the host firewall and cloud security group:
+Point `vpn.example.com` at the Core's public IP with an A/AAAA record, or make it a CNAME alias to a DNS name that resolves to the Core. CNAME is configured at your DNS provider; Boreas has no CNAME field. The Edge uses the system resolver for A/AAAA lookup, then races up to 16 de-duplicated addresses in batches of four TCP connections; it selects the fastest successful TCP handshake (not lowest full TLS/HTTP latency) and does not retry another IP if TLS or WebSocket upgrade on the winner later fails. TLS checks the original hostname in the certificate SAN (an IP literal requires an IP SAN). Allow TCP 443 through the host firewall and cloud security group:
 
 ```sh
 sudo install -d -m 0700 /etc/boreas/tls
@@ -29,13 +29,12 @@ Configure the listener's public URL and local bind address separately. `address`
 transport = "wss"
 address = "0.0.0.0:443"
 advertise = "wss://vpn.example.com/tunnel"
-random-path = "/tunnel"
 fallback-page = true
 certificate-chain = "<PEM full chain>"
 private-key = "<PEM private key>"
 ```
 
-Use the same `random-path` in the Edge URL. The browser page is an ordinary HTTP GET at `/`; the tunnel uses a WebSocket upgrade at `/tunnel`. The page does not authenticate a tunnel session and does not alter TLS, HELLO identity checks or network authorization. Set `fallback-page = false` or omit it to reject ordinary page requests.
+Use the same `/tunnel` path in the Edge URL as in `advertise` — the path is decided by `advertise`/`endpoint` only. `random-path` is a known bool key on WSS listeners only: `false` is accepted, `true` is refused (`E_FEATURE_PENDING` — no random-path runtime); on Direct either boolean is refused (`E_LISTENER_FIELD_SCOPE`). The browser page is an ordinary HTTP GET/HEAD without an Upgrade header (any valid target, commonly `/`); the tunnel uses a WebSocket upgrade at `/tunnel`. The page does not authenticate a tunnel session and does not alter TLS, HELLO identity checks or network authorization. Set `fallback-page = false` or omit it to reject ordinary page requests.
 
 ## 3. Edge endpoint
 
@@ -52,8 +51,8 @@ private = "<edge-private-credential>"
 
 [trust]
 network = "<network-id>"
-root-pin = "<network-root-pin>"
-policy = "<signed-network-policy>"
+root-pin = "<64 lowercase hex network root fingerprint>"
+policy = "<base64 signed policy>"
 ```
 
 Include the remaining signed hop/identity/address material in the format defined by the [configuration contract](../config-v4-contract.en.md). The values above show connection-relevant fields, not a complete issued credential pack.
@@ -87,6 +86,6 @@ Browser check: open `https://vpn.example.com/`; with `fallback-page = true`, the
 - **DNS points to the wrong host:** compare `getent ahosts vpn.example.com` on the Edge with the Core's public IP.
 - **Connection refused/timeout:** verify Core listen address, TCP 443 firewall/NAT and cloud rules.
 - **Certificate name or chain error:** check SAN, full chain, validity dates and that the URL uses the certificate hostname.
-- **TLS succeeds but WebSocket fails:** compare `advertise`, `endpoint` and `random-path` byte-for-byte; ensure no proxy rewrites or strips the upgrade headers.
+- **TLS succeeds but WebSocket fails:** compare `advertise` and `endpoint` byte-for-byte; ensure no proxy rewrites or strips the upgrade headers. `random-path` cannot help here (WSS `false` only; `true` is refused).
 - **Browser page works but Edge stays offline:** page GET is independent of tunnel authorization. Check signed node credentials, policy, address permit, HELLO identity and service logs.
 - **Malformed configuration:** run `boreas config check` on each node and fix the reported key path before restarting.

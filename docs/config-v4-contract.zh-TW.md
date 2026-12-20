@@ -44,8 +44,8 @@ static-assignment-ed25519 = "<assignment 簽章十六進位>"
 static-assignment-mldsa65 = "<assignment 簽章十六進位>"
 
 [routing]
-accept-overlay = true
-accept = ["10.20.0.0/16"]
+accept-overlay = false
+accept = []
 advertise = []
 ```
 
@@ -74,18 +74,18 @@ advertise = "direct://203.0.113.10:7443"
 [addressing]
 dynamic = false
 pool = []
-static = ["10.20.1.1/32=1"]
+static = ["10.20.1.20/32=edge-a"]
 
 [routing]
-accept-overlay = true
-accept = ["10.20.0.0/16"]
+accept-overlay = false
+accept = []
 advertise = []
 
 [enrollment]
 enabled = false
 ```
 
-Edge 的靜態位址由網路管理員簽發，並在 Core 的 `[addressing].static` 表保留相同位址。Core 和 Edge 使用相同的 network ID、root pin 和簽章策略；每個節點使用自己的私有憑據及簽章 hop 材料。
+Edge 的 `endpoint` 使用 `direct://IP:port`（只接受 IP 字面值）或 `wss://host[:port]/path`（可用 hostname 或 IP）。DNS/CNAME、多 IP TCP 競速、WSS HTTP 重定向和 listener 選項，請看[詳細 v4 設定參考](config/README.zh-TW.md)。Edge 的靜態位址由網路管理員簽發，並在 Core `[addressing].static` 保留相同位址；Core 和 Edge 使用相同 network ID、root pin 和簽章策略，各自保有私有憑據及 hop 材料。
 
 ## 監聽器與 Core 控制證據
 
@@ -93,7 +93,7 @@ Edge 的靜態位址由網路管理員簽發，並在 Core 的 `[addressing].sta
 
 ## 路由與入網
 
-`[routing].accept` 和 `[routing].advertise` 填寫 IPv4 前綴。預設路由不列入發布範圍。`[enrollment]` 儲存啟用開關與簽發參數；身分簽發由網路的 enrollment service 處理。
+`[routing].accept` 和 `[routing].advertise` 填寫 IPv4 前綴，當前 Edge 對非空路由/`accept-overlay=true` 以 `E_RUNTIME_ROUTE_AUTHORITY` 拒絕啟動，Core 也不會將其轉為即時通告。`[enrollment]` 儲存啟用設定與簽發參數；目前 `enabled=true` 同樣會在啟動路徑遭拒。
 
 ## 設定命令
 

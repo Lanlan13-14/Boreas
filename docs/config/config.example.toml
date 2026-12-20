@@ -10,10 +10,12 @@ private = "<edge-private-credential>"
 
 [trust]
 network = "00112233445566778899aabbccddeeff"
-root-pin = "<network-root-pin>"
-policy = "<signed-network-policy>"
+root-pin = "<64 位小写十六进制网络根指纹>"
+policy = "<base64 签名策略>"
 
+# Route statements are schema-valid, but the Edge runtime rejects non-empty
+# route intents until RouteGrant/RouteOwnership are wired (E_RUNTIME_ROUTE_AUTHORITY).
 [routing]
-accept-overlay = true
-accept = ["10.20.0.0/16"]
+accept-overlay = false
+accept = []
 advertise = []

@@ -28,8 +28,8 @@ revocation-grant = "<signed-revocation-grant>"
 
 [trust]
 network = "00112233445566778899aabbccddeeff"
-root-pin = "<network-root-pin>"
-policy = "<signed-network-policy>"
+root-pin = "<64 位小写十六进制网络根指纹>"
+policy = "<base64 签名策略>"
 
 [core.control]
 manifest = "<signed-control-manifest>"
@@ -51,11 +51,11 @@ advertise = "direct://203.0.113.10:7443"
 [addressing]
 dynamic = false
 pool = []
-static = ["10.20.1.20/32=2", "10.20.1.21/32=3"]
+static = ["10.20.1.20/32=edge-a", "10.20.1.21/32=edge-b"]
 
 [routing]
-accept-overlay = true
-accept = ["10.20.0.0/16"]
+accept-overlay = false
+accept = []
 advertise = []
 ```
 
@@ -76,18 +76,18 @@ private = "<edge-private-credential>"
 
 [trust]
 network = "00112233445566778899aabbccddeeff"
-root-pin = "<network-root-pin>"
-policy = "<signed-network-policy>"
+root-pin = "<64 位小写十六进制网络根指纹>"
+policy = "<base64 签名策略>"
 
 [routing]
-accept-overlay = true
-accept = ["10.20.0.0/16"]
+accept-overlay = false
+accept = []
 advertise = []
 ```
 
 ## WSS 模式
 
-將 listener 的 `transport` 設為 `wss`，`address` 綁定 Core TLS socket，`advertise` 填 Edge 可訪問的 WSS URL。提供 `certificate-chain` 和 `private-key`，`random-path` 必須與 URL 路徑相同；需讓瀏覽器在 `/` 取得內建頁面時才設 `fallback-page = true`。DNS、憑證、雙端設定與排錯步驟見[完整 WSS 教程](wss.zh-TW.md)。
+將 listener 的 `transport` 設為 `wss`，`address` 綁定 Core TLS socket，`advertise` 填 Edge 可訪問的 WSS URL。提供 `certificate-chain` 和 `private-key`，Edge `endpoint` 路徑須與 `advertise` URL 路徑相同（`random-path` 僅 WSS 可設 `false`，`true` 拒絕；Direct 上任何值都拒絕）；需讓瀏覽器以無 Upgrade 頭 GET/HEAD（常用 `/`）取得內建頁面時才設 `fallback-page = true`。DNS、憑證、雙端設定與排錯步驟見[完整 WSS 教程](wss.zh-TW.md)。
 
 ## Multi-Core 拓撲
 
@@ -102,7 +102,7 @@ Core mesh 不是多填幾個 Edge URL 就會形成。每個 Core 都需要獨立
 3. 每個節點只保存自己的私鑰；按 v4 契約分發公開簽章授權材料。
 4. 對每份設定執行 `boreas config check`。
 5. 放行公告的 TCP 連接埠，先啟動 Core，再啟動 Edge。
-6. 只測試簽章路由策略及 `[routing].accept` 允許的前綴。
+6. `[routing]` 目前僅是結構欄位：Edge 因缺少 `RouteGrant`/`RouteOwnership`，非空路由意圖會以 `E_RUNTIME_ROUTE_AUTHORITY` 拒絕啟動；Core 也不會將設定路由即時發布。不要將本指南視為 Edge-to-Edge 轉發已可用。
 
 參閱[設定參考](../config/README.zh-TW.md)、[WSS 教程](wss.zh-TW.md)、[雙機部署](README.zh-TW.md)和[安裝指南](INSTALL.zh-TW.md)。
 

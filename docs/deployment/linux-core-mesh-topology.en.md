@@ -28,8 +28,8 @@ revocation-grant = "<signed-revocation-grant>"
 
 [trust]
 network = "00112233445566778899aabbccddeeff"
-root-pin = "<network-root-pin>"
-policy = "<signed-network-policy>"
+root-pin = "<64 lowercase hex network root fingerprint>"
+policy = "<base64 signed policy>"
 
 [core.control]
 manifest = "<signed-control-manifest>"
@@ -51,11 +51,11 @@ advertise = "direct://203.0.113.10:7443"
 [addressing]
 dynamic = false
 pool = []
-static = ["10.20.1.20/32=2", "10.20.1.21/32=3"]
+static = ["10.20.1.20/32=edge-a", "10.20.1.21/32=edge-b"]
 
 [routing]
-accept-overlay = true
-accept = ["10.20.0.0/16"]
+accept-overlay = false
+accept = []
 advertise = []
 ```
 
@@ -76,18 +76,18 @@ private = "<edge-private-credential>"
 
 [trust]
 network = "00112233445566778899aabbccddeeff"
-root-pin = "<network-root-pin>"
-policy = "<signed-network-policy>"
+root-pin = "<64 lowercase hex network root fingerprint>"
+policy = "<base64 signed policy>"
 
 [routing]
-accept-overlay = true
-accept = ["10.20.0.0/16"]
+accept-overlay = false
+accept = []
 advertise = []
 ```
 
 ## WSS mode
 
-Set the listener's `transport` to `wss`, bind `address` to the Core TLS socket, and set `advertise` to the WSS URL reachable by Edges. Supply `certificate-chain` and `private-key`; the `random-path` must match the URL path. Set `fallback-page = true` only when browsers should receive the built-in page at `/`. See the complete [WSS setup guide](wss.en.md) for DNS, certificates, both node configs and troubleshooting.
+Set the listener's `transport` to `wss`, bind `address` to the Core TLS socket, and set `advertise` to the WSS URL reachable by Edges. Supply `certificate-chain` and `private-key`; the Edge `endpoint` path must match the `advertise` URL path; there is no usable `random-path` control (WSS `false` only; `true` refused; any value on Direct refused). Set `fallback-page = true` only when browsers should receive the built-in page (commonly probed at `/`). See the complete [WSS setup guide](wss.en.md) for DNS, certificates, both node configs and troubleshooting.
 
 ## Multi-Core topology
 
@@ -100,7 +100,7 @@ A Core-to-Core mesh is not created by adding another Edge URL. Each Core needs i
 3. Keep private credentials on their own nodes; distribute signed public evidence.
 4. Run `boreas config check` on every file.
 5. Open each advertised TCP port, start Cores, then Edges.
-6. Test only signed-policy prefixes also allowed by `[routing].accept`.
+6. `[routing]` is schema-only for now: Edge startup refuses non-empty route intent without `RouteGrant`/`RouteOwnership` (`E_RUNTIME_ROUTE_AUTHORITY`), and Core does not advertise configured routes live. Do not use this guide as a claim that Edge-to-Edge forwarding works.
 
 See the [configuration reference](../config/README.en.md), [WSS guide](wss.en.md), [two-host deployment](README.en.md), and [installation](INSTALL.en.md).
 

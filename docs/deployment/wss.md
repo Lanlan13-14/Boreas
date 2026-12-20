@@ -4,7 +4,7 @@
 
 ## 1. 准备域名与证书
 
-令 `vpn.example.com` 的 DNS 指向 Core 公网 IP。Core 需要 SAN 包含此域名的 PEM 证书链及匹配私钥，防火墙放行 TCP/443。将证书和私钥放入受限目录：
+`vpn.example.com` 可用 A/AAAA 记录直接指向 Core 公网 IP，也可在 DNS 服务商处设 CNAME 指向最终解析到 Core 的名称；CNAME 在 DNS 配，不是 Boreas TOML 字段。Edge 用系统 resolver 查 A/AAAA；最多取前 16 个去重结果，每批最多 4 个 TCP 连接并发竞速，选择最快 TCP 握手（不是最低 TLS/HTTP 端到端延迟）。TCP 胜者后续 TLS 或 WebSocket upgrade 失败时，不会重试同批其他 IP。证书 SAN 按原 hostname 校验；若 endpoint 写 IP 字面量，证书须含对应 IP SAN。防火墙和云安全组放行 TCP/443：
 
 ```sh
 sudo install -d -m 0700 /etc/boreas/tls
@@ -23,13 +23,12 @@ Boreas 使用配置中的 PEM 内容；证书更新后重启 Core 载入新证�
 transport = "wss"
 address = "0.0.0.0:443"
 advertise = "wss://vpn.example.com/tunnel"
-random-path = "/tunnel"
 fallback-page = true
 certificate-chain = "<PEM certificate-chain content>"
 private-key = "<PEM private-key content>"
 ```
 
-`address` 是本机绑定 socket；`advertise` 是 Edge 拨号 URL。`random-path` 必须与 URL 的 `/tunnel` 路径一致。`fallback-page` 只让浏览器对 `/` 的普通 GET/HEAD 得到内置页面，不参与隧道授权。证书字段要求 PEM 内容，不是文件路径；按 TOML 字符串转义换行。可参考 [Core 配置示例](../config/core.example.toml) 和[配置参考](../config/README.md)。
+`address` 是本机绑定 socket；`advertise` 是 Edge 拨号 URL，隧道 WebSocket 路径即该 URL 的 `/tunnel` 路径（由 `advertise` 决定）。`random-path` 是仅 WSS listener 可出现的布尔键：WSS 上 `false` 接受、`true` 拒绝（`E_FEATURE_PENDING`，没有随机路径 runtime）；Direct 上 true/false 都拒绝（`E_LISTENER_FIELD_SCOPE`）。`fallback-page` 只让浏览器不带 Upgrade 头的普通 GET/HEAD（任意合法路径，常用 `/`） 得到编译进程序的内置静态页；它不建隧道、不参与隧道授权。关闭（默认）时这类普通请求被拒（`BadUpgrade`），不回 200。证书字段要求 PEM 内容，不是文件路径；按 TOML 字符串转义换行。可参考 [Core 配置示例](../config/core.example.toml) 和[配置参考](../config/README.md)。
 
 Direct 和 WSS 可同时启用，但要使用不同端口；每种传输最多一个 listener。
 
@@ -48,12 +47,12 @@ private = "<edge-private-credential>"
 
 [trust]
 network = "00112233445566778899aabbccddeeff"
-root-pin = "<network-root-pin>"
-policy = "<signed-network-policy>"
+root-pin = "<64 位小写十六进制网络根指纹>"
+policy = "<base64 签名策略>"
 
 [routing]
-accept-overlay = true
-accept = ["10.20.0.0/16"]
+accept-overlay = false
+accept = []
 advertise = []
 ```
 
@@ -86,6 +85,6 @@ curl -i https://vpn.example.com/
 
 - **证书错误：**检查 SAN、SNI 域名、证书链和私钥配对。
 - **连接超时：**检查 DNS、公网路由、安全组和主机 TCP/443 防火墙。
-- **浏览器有页面、Edge 无法连接：**确认 Edge endpoint、Core `advertise` 和 `random-path` 的路径完全一致，并检查 Edge 身份与网络签名材料。
+- **浏览器有页面、Edge 无法连接：**确认 Edge endpoint 与 Core `advertise` 的路径（`/tunnel`）完全一致，并检查 Edge 身份与网络签名材料（`check` 不验证签名；签名在启动 `boreas <path>` 时由 `provision` 验算（`from_config` 只解码不验签））。
 - **`/` 没有页面：**确认 `fallback-page = true` 写在 WSS listener，而不是 Direct listener，然后重启 Core。
 - **页面可见但隧道不通：**页面回应不代表节点已认证；查看日志并核对授权材料、时间、静态地址许可和路由前缀。

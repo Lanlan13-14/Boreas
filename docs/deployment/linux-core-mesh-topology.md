@@ -28,8 +28,8 @@ revocation-grant = "<signed-revocation-grant>"
 
 [trust]
 network = "00112233445566778899aabbccddeeff"
-root-pin = "<network-root-pin>"
-policy = "<signed-network-policy>"
+root-pin = "<64 位小写十六进制网络根指纹>"
+policy = "<base64 签名策略>"
 
 [core.control]
 manifest = "<signed-control-manifest>"
@@ -51,11 +51,11 @@ advertise = "direct://203.0.113.10:7443"
 [addressing]
 dynamic = false
 pool = []
-static = ["10.20.1.20/32=2", "10.20.1.21/32=3"]
+static = ["10.20.1.20/32=edge-a", "10.20.1.21/32=edge-b"]
 
 [routing]
-accept-overlay = true
-accept = ["10.20.0.0/16"]
+accept-overlay = false
+accept = []
 advertise = []
 ```
 
@@ -76,18 +76,18 @@ private = "<edge-private-credential>"
 
 [trust]
 network = "00112233445566778899aabbccddeeff"
-root-pin = "<network-root-pin>"
-policy = "<signed-network-policy>"
+root-pin = "<64 位小写十六进制网络根指纹>"
+policy = "<base64 签名策略>"
 
 [routing]
-accept-overlay = true
-accept = ["10.20.0.0/16"]
+accept-overlay = false
+accept = []
 advertise = []
 ```
 
 ## WSS 模式
 
-Core 将 listener `transport` 设为 `wss`，本机 `address` 绑定 TLS 端口，对外 `advertise` 写 `wss://主机名/路径`，并填入 PEM `certificate-chain`/`private-key`。Edge `endpoint` 和 Core `random-path` 必须使用相同路径。普通浏览器访问 `/` 的内置页面由 `fallback-page = true` 开启；它与 WebSocket 隧道路径分开，详细 DNS、证书和验收见 [WSS 双机教程](wss.md)。
+Core 将 listener `transport` 设为 `wss`，本机 `address` 绑定 TLS 端口，对外 `advertise` 写 `wss://主机名/路径`，并填入 PEM `certificate-chain`/`private-key`。Edge `endpoint` 须与 Core `advertise` 中的 URL 路径相同（`random-path` 仅 WSS 可设 `false`，`true` 拒绝；Direct 上任何值都拒绝）。普通浏览器不带 Upgrade 头 GET/HEAD（常用 `/`）的内置页面由 `fallback-page = true` 开启；它与 WebSocket 隧道路径分开，详细 DNS、证书和验收见 [WSS 双机教程](wss.md)。
 
 ## 多 Core mesh 配置
 
@@ -108,7 +108,7 @@ boreas pki core-sign-lsa /secure/core-b-private /etc/boreas/roots.pem /out/core-
 3. 每台机器只保存自己的私钥；公开签名证据按 peer 分发。
 4. 对每份 TOML 执行 `boreas config check <file>`。
 5. 放行 listener TCP 端口，先启动所有需要的 Core，再启动 Edge。
-6. 确认 Core-to-Core reconciliation/LSA 状态后，再测试目标 Edge-to-Edge 路由；只测 signed policy 和 `[routing].accept` 允许的前缀。
+6. `[routing]` 目前仅作结构字段：Edge 因缺少 `RouteGrant`/`RouteOwnership`，非空路由意图会以 `E_RUNTIME_ROUTE_AUTHORITY` 拒绝启动；Core 也不会将配置路由实时发布。Edge-to-Edge 转发尚未接通。
 
 详见[配置参考](../config/README.md)、[身份与网络材料](../enrollment/README.md)、[WSS 教程](wss.md)、[双机部署](README.md)和[安装指南](INSTALL.md)。
 

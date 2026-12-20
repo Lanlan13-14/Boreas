@@ -32,8 +32,8 @@ revocation-grant = "<signed-revocation-grant>"
 
 [trust]
 network = "00112233445566778899aabbccddeeff"
-root-pin = "<network-root-pin>"
-policy = "<signed-network-policy>"
+root-pin = "<64 lowercase hex network root fingerprint>"
+policy = "<base64 signed policy>"
 
 [[listen]]
 transport = "direct"
@@ -43,11 +43,11 @@ advertise = "direct://203.0.113.10:7443"
 [addressing]
 dynamic = false
 pool = []
-static = ["10.20.1.20/32=2"]
+static = ["10.20.1.20/32=edge-a"]
 
 [routing]
-accept-overlay = true
-accept = ["10.20.0.0/16"]
+accept-overlay = false
+accept = []
 advertise = []
 
 [enrollment]
@@ -59,7 +59,7 @@ streams-per-session = 64
 buffer-bytes = 33554432
 ```
 
-Add `[core.control]` to the same file when the network supplies control evidence. See the [configuration reference](../config/README.en.md) for its fields. `[[listen]].address` is the local bind address; `advertise` is the address used by Edge nodes.
+Add `[core.control]` to the same file when the network supplies control evidence; see the [configuration reference](../config/README.en.md). `[[listen]].address` is the local bind address and `advertise` is used by Edge. **The data plane is not wired yet:** Edge refuses any non-empty `[routing].accept`/`advertise` or `accept-overlay = true` with `E_RUNTIME_ROUTE_AUTHORITY` (no independently verified `RouteGrant`/`RouteOwnership`); Core does not turn these fields into live route announcements. The empty-array values below are safe structural defaults, not proof of working Edge-to-Edge forwarding.
 
 ## 3. Configure the Edge
 
@@ -76,20 +76,20 @@ private = "<edge-private-credential>"
 
 [trust]
 network = "00112233445566778899aabbccddeeff"
-root-pin = "<network-root-pin>"
-policy = "<signed-network-policy>"
+root-pin = "<64 lowercase hex network root fingerprint>"
+policy = "<base64 signed policy>"
 
 [routing]
-accept-overlay = true
-accept = ["10.20.0.0/16"]
+accept-overlay = false
+accept = []
 advertise = []
 ```
 
-Each Edge has its own private credential and signed static-address assignment. The Edge's `address` and Core's `[addressing].static` entry must match.
+`[addressing].static` is a reservation table using `"address/32=device-name"` (for example `"10.20.1.20/32=edge-a"`); the suffix is a lowercase device label, not the numeric signed `[hop].edge-device-id`. Static assignments are what the current named-material path supports. Although the schema accepts `[addressing].pool` and `dynamic = true`, no ADDRESS allocator/lease owner is wired: an Edge without a static `address` is refused at startup. Likewise, enrollment settings can pass structural validation but `enabled = true` is refused by the current startup material path. See the [full v4 config field guide](../config/README.en.md) before deploying; schema-valid does not imply operational.
 
 ## 4. Validate and start
 
-The `root-pin`, policy signatures, Core/Edge credentials, and address assignment must be issued for the same network. The placeholder values above are examples, not usable credentials. Check both files before starting:
+The `root-pin`, policy signatures, Core/Edge credentials, and address assignment must be issued for the same network. The placeholder values above are examples, not usable credentials. First run structure-only validation (`check` does not verify signatures, credential encodings, authorization or runtime readiness); signatures are decoded (Material::from_config) and cryptographically verified (provision(now_us)) at `boreas <path>` startup:
 
 ```sh
 boreas config check /etc/boreas/core.toml
@@ -98,7 +98,7 @@ boreas config show /etc/boreas/core.toml --redacted
 boreas config digest /etc/boreas/core.toml
 ```
 
-`check` reports the configuration path that needs attention. `show --redacted` lets you inspect the role, listener, address, and routes without displaying private keys. `digest` records the canonical configuration. Core `address` is its local bind socket; `advertise` and the Edge `endpoint` are the reachable address used for dialing.
+`check` failures are JSON (`{"errors":[...]}` without echoing input); fix by error code and field path. `show` requires the explicit `--redacted` flag (refused before reading the file otherwise) and lets you inspect the role, listener, address, and routes without displaying private keys. `digest` prints `sha256:<hex>` over the canonicalized document including the real bytes of every secret; it is an equality oracle for secrets — never publish or exfiltrate it, keep it local for change records. A passing `check` means structure-only validation, not verified signatures or a runnable node. Core `address` is its local bind socket; `advertise` and the Edge `endpoint` are the reachable address used for dialing.
 
 Before startup, allow TCP `7443` through the Core firewall, verify the Edge can route to the advertised address, and make `/dev/net/tun` available. Start the Core first, then the Edge:
 
@@ -145,7 +145,7 @@ ssh user@10.20.1.1
 
 ## WSS mode
 
-Set the Core listener to `transport = "wss"`, bind its local `address`, set the advertised `wss://host/path`, and provide PEM chain/key content. The Edge endpoint uses the same path. An optional built-in page answers ordinary browser GET `/`; the WebSocket tunnel uses the configured path. See the [full WSS tutorial](wss.en.md) for DNS, certificates, both configurations, validation and troubleshooting.
+Set the Core listener to `transport = "wss"`, bind its local `address`, set the advertised `wss://host/path`, and provide PEM chain/key content. The Edge endpoint uses the same path. An optional built-in page answers ordinary browser GET/HEAD without an Upgrade header; the WebSocket tunnel uses the configured path. See the [full WSS tutorial](wss.en.md) for DNS, certificates, both configurations, validation and troubleshooting.
 
 ## Troubleshooting
 

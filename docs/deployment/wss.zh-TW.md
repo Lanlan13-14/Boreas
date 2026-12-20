@@ -4,7 +4,7 @@
 
 ## 1. DNS 與 TLS 憑證
 
-將 `vpn.example.com` 指向 Core 公網 IP。憑證 SAN 必須包含該網域，並安裝相符 PEM 憑證鏈和私鑰。防火牆及雲端安全群組放行 TCP 443：
+`vpn.example.com` 可用 A/AAAA 直接指向 Core 公網 IP，也可在 DNS 服務商設 CNAME 指向最終解析到 Core 的名稱；CNAME 在 DNS 配，不是 Boreas TOML 欄位。Edge 透過系統 resolver 查 A/AAAA，最多取前 16 個去重結果，每批最多 4 個 TCP 連線並發競速，選最快 TCP 握手（不是最低 TLS/HTTP 端到端延遲）；勝者後續 TLS 或 WebSocket upgrade 失敗時，不會重試同批其他 IP。憑證 SAN 按原 hostname 校驗；若 endpoint 用 IP 字面值，憑證須有對應 IP SAN。防火牆及雲端安全組放行 TCP 443：
 
 ```sh
 sudo install -d -m 0700 /etc/boreas/tls
@@ -23,13 +23,12 @@ v4 TOML 欄位需要 PEM 內容，不是檔案路徑。部署系統讀取檔案�
 transport = "wss"
 address = "0.0.0.0:443"
 advertise = "wss://vpn.example.com/tunnel"
-random-path = "/tunnel"
 fallback-page = true
 certificate-chain = "<PEM full chain>"
 private-key = "<PEM private key>"
 ```
 
-Edge URL 的路徑必須與 `random-path` 相同。一般瀏覽器對 `/` 的 HTTP GET 取得內建頁面；隧道則使用 `/tunnel` WebSocket upgrade。瀏覽器頁面不建立隧道 session，也不改變 TLS、HELLO 身分驗證或網路授權。省略或設為 `false` 時不提供此頁面。
+Edge URL 的路徑須與 `advertise` 中的 `/tunnel` 相同 —— 路徑只由 `advertise`/`endpoint` 決定。`random-path` 是僅 WSS listener 可出現的布林鍵：WSS 上 `false` 接受、`true` 拒絕（`E_FEATURE_PENDING`，沒有隨機路徑 runtime）；Direct 上 true/false 都拒絕（`E_LISTENER_FIELD_SCOPE`）。一般瀏覽器不帶 Upgrade 頭的 HTTP GET/HEAD（任意合法路徑，常用 `/`） 取得編譯進程式的內建頁面；隧道則使用 `/tunnel` WebSocket upgrade。瀏覽器頁面不建立隧道 session，也不改變 TLS、HELLO 身分驗證或網路授權。省略或設為 `false` 時不提供此頁面。
 
 ## 3. Edge endpoint
 
@@ -44,8 +43,8 @@ private = "<edge-private-credential>"
 
 [trust]
 network = "<network-id>"
-root-pin = "<network-root-pin>"
-policy = "<signed-network-policy>"
+root-pin = "<64 位小寫十六進位網路根指紋>"
+policy = "<base64 簽章策略>"
 ```
 
 依[設定契約](../config-v4-contract.zh-TW.md)加入完整 hop、identity 和地址簽章材料。此段只展示連線相關欄位，不是可直接啟動的完整簽發材料。
@@ -79,6 +78,6 @@ openssl s_client -connect vpn.example.com:443 -servername vpn.example.com </dev/
 - **DNS 位址錯誤：** 在 Edge 執行 `getent ahosts vpn.example.com`，比對 Core 公網位址。
 - **拒絕連線或逾時：** 檢查 Core `address`、NAT、主機防火牆和雲端 TCP 443 規則。
 - **憑證錯誤：** 確認 SAN、完整憑證鏈、有效日期及 endpoint 使用正確網域。
-- **TLS 正常但 WebSocket 失敗：** 比對 `advertise`、Edge `endpoint` 和 `random-path`，檢查 proxy 是否移除 Upgrade header。
+- **TLS 正常但 WebSocket 失敗：** 比對 `advertise` 與 Edge `endpoint`，檢查 proxy 是否移除 Upgrade header。
 - **瀏覽器頁面正常但 Edge 離線：** 頁面 GET 與隧道授權無關；檢查 signed credential、policy、地址許可、HELLO 身分和服務日誌。
 - **設定無效：** 對每份 TOML 執行 `boreas config check`，先修正回報的欄位路徑。
