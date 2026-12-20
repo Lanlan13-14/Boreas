@@ -87,6 +87,10 @@ enabled = false
 
 The network administrator issues a signed static address assignment for each Edge. Keep the Edge `address` and Core `[addressing].static` entry consistent.
 
+## WSS fallback page
+
+A WSS listener may set `fallback-page = true`. For an HTTP GET or HEAD request to `/`, Core returns its compiled static page. Edge still connects to the configured `/tunnel` path and performs the ordinary WebSocket handshake. The page reads no external files, executes no scripts, proxies no requests and creates no tunnel session; it does not replace identity or network authorization. Disabled by default. See the [full deployment tutorial](../deployment/wss.en.md).
+
 ## Listeners and Core control material
 
 Each `[[listen]]` selects `direct` or `wss`, a local bind address, and an advertised endpoint. A Core accepts one or two listeners, at most one per transport; Direct and WSS use separate sockets. A WSS listener also needs `certificate-chain` and `private-key`. Place public signed manifest, grant, revoker, key-binding, status, peer-hop, peer, and fence evidence in `[core.control]`.

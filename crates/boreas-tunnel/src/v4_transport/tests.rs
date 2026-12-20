@@ -692,6 +692,32 @@ fn wss_ingress_rejects_a_wrong_path_before_switching_protocols() {
 }
 
 #[test]
+fn wss_ingress_serves_page_only_when_explicitly_enabled() {
+    for (enabled, expected) in [(false, "400 Bad Request"), (true, "200 OK")] {
+        let (listener, address) = loopback();
+        let server = thread::spawn(move || {
+            let (tcp, _) = listener.accept().expect("accept");
+            WssIngress::new_with_fallback("/tunnel", WsKeepaliveInterval::default(), enabled)
+                .expect("ingress")
+                .accept(tcp, &TestOnlyPlaintextOuter, deadline_in(5))
+        });
+        let mut client = TcpStream::connect(address).expect("connect");
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: core.example\r\nConnection: close\r\n\r\n")
+            .expect("request");
+        let response = read_head(&mut client, 8192);
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {expected}")),
+            "{response:?}"
+        );
+        let _ = server
+            .join()
+            .expect("server")
+            .expect_err("page is not a tunnel session");
+    }
+}
+
+#[test]
 fn wss_ingress_rejects_invalid_configured_paths() {
     for bad in ["", "tunnel", "/bad path", "/trail#fragment"] {
         assert_eq!(

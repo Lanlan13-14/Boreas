@@ -87,14 +87,20 @@ advertise = []
 
 每台 Edge 使用自己的私有凭据和签名静态地址许可。Edge 的 `address` 与 Core 的 `[addressing].static` 条目必须一致。
 
-## 4. 检查与启动
+## 4. 验证并启动
+
+配置中的 `root-pin`、策略签名、Core/Edge 凭据和地址许可必须来自同一网络管理员签发的材料，不能用示例占位符直接启动。先检查 TOML 结构和签名材料是否完整：
 
 ```sh
 boreas config check /etc/boreas/core.toml
 boreas config check /etc/boreas/edge.toml
+boreas config show /etc/boreas/core.toml --redacted
+boreas config digest /etc/boreas/core.toml
 ```
 
-先启动 Core，再启动 Edge：
+`check` 报字段路径时按提示补全；`show --redacted` 用于确认角色、listener、地址和路由，不会展开私钥；`digest` 可供两端配置变更记录使用。Core 的 `address` 是本机监听 socket，`advertise` 和 Edge 的 `endpoint` 是 Edge 实际拨号的公网或可路由地址，不能互换。
+
+启动前确认 Core 防火墙放行 TCP `7443`，Edge 到该地址的 DNS/路由可达，Linux TUN 已可用。先启动 Core，再启动 Edge：
 
 ```sh
 sudo boreas /etc/boreas/core.toml
@@ -137,4 +143,16 @@ Edge 的 `ExecStart` 使用 `/etc/boreas/edge.toml`。
 ssh user@10.20.1.1
 ```
 
-更多字段见[配置契约](../config-v4-contract.zh-CN.md)和[Core/Edge 拓扑](linux-core-mesh-topology.md)。
+## WSS 模式
+
+Core listener 设 `transport = "wss"`，`address` 为本机 TLS socket，`advertise` 为 Edge 可访问的 `wss://域名/路径`；填写 PEM 证书链和私钥。Edge 的 `endpoint` 路径必须与 Core `random-path` 一致。浏览器访问 `/` 的内置回落页通过 `fallback-page = true` 启用；隧道仍走 WebSocket 路径。完整 DNS、证书和两端配置见[WSS 双机教程](wss.md)。
+
+## 常见问题
+
+- **配置检查报 listener 或签名错误：**用网络签发材料替换 `<...>` 占位值，并检查 TOML 键名与大小写。
+- **Edge 连接超时：**核对 Core `advertise` 与 Edge `endpoint` 的主机、端口和 `/tunnel` 路径，并放行 TCP 端口。
+- **TLS 证书错误：**检查 SAN、有效期、完整证书链和私钥匹配。
+- **隧道连接但目标不可达：**核对 Edge 地址与 Core 静态许可，以及双方 `[routing].accept` 前缀。
+- **TUN 设备缺失：**启用 Linux TUN 支持，并确认服务可访问 `/dev/net/tun`。
+
+多节点和多 Core 请看 [Core 拓扑教程](linux-core-mesh-topology.md)。

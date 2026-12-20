@@ -87,9 +87,11 @@ enabled = false
 
 网络管理员为每台 Edge 签发静态地址许可。Edge 的 `address` 与 Core 的 `[addressing].static` 条目保持一致。
 
-## Listener 与 Core 控制材料
-
 每个 `[[listen]]` 选择 `direct` 或 `wss`，并填写本机绑定地址和对外公布的 endpoint。Core 可配置一到两个 listener，每种传输各一个；Direct 和 WSS 使用不同 socket。WSS listener 还需 `certificate-chain` 和 `private-key`。网络签发的 manifest、grant、revoker、key binding、status、peer-hop、peer 和 fence 等公开控制证据放在 `[core.control]`。
+
+## WSS 回落页
+
+WSS listener 可选设置 `fallback-page = true`。浏览器对 `/` 发送 HTTP GET/HEAD 时，Core 返回随程序编译的静态页；Edge 仍连接配置的 `/tunnel` 并执行原有 WebSocket 握手。该页不读取外部文件、不运行脚本、不代理请求，也不建立隧道 session，不替代身份验证或网络授权。默认关闭；实际部署见[完整教程](../deployment/wss.md)。
 
 ## 路由与入网
 

@@ -202,6 +202,7 @@ fn core_wss_ingress_keeps_configured_interval_and_redacts_borrowed_tls() {
     assert!(ingress.as_direct().is_none());
     let wss = ingress.as_wss().expect("WSS ingress");
     assert_eq!(wss.path(), "/tunnel");
+    assert!(!wss.fallback_page());
     // The plan keeps the local value for later verified activation; the
     // ingress itself is response-only and this plan starts no timer.
     assert_eq!(core.direct_ping_interval().seconds(), 120);

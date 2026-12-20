@@ -1,5 +1,9 @@
 # Boreas
 
+<p align="center">
+  <img src="assets/boreas-logo.svg" alt="Boreas 標誌" width="128" height="128">
+</p>
+
 [简体中文](../README.zh-CN.md) · [繁體中文](../README.zh-TW.md) · [English](../README.en.md)
 
 Boreas 透過加密虛擬 IP 網路連接不同網路中的 Linux 主機。Core 提供可連線的網路入口；Edge 連上 Core，並透過私有隧道位址通訊。
@@ -19,10 +23,12 @@ Boreas v4 以已驗證的網路授權和傳輸元件為基礎，透過版本化 
 
 ## 文件
 
+- [功能與模組使用總指南](guide.md)：完整整理隧道、WSS、DNS、TUN、Mesh、憑證、CLI 和模組。
 - [專案介紹](../README.zh-TW.md)
 - [設定契約](config-v4-contract.zh-TW.md)
 - [設定參考](config/README.zh-TW.md)
 - [Linux 雙機部署](deployment/README.zh-TW.md)
+- [WSS 模式：網域、憑證、Core/Edge 設定與排錯](deployment/wss.zh-TW.md)
 - [安裝指南](deployment/INSTALL.zh-TW.md)
 - [Core 與多 Edge 拓撲](deployment/linux-core-mesh-topology.zh-TW.md)
 - [身分與網路材料](enrollment/README.zh-TW.md)

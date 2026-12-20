@@ -157,9 +157,9 @@ use std::{
 
 use crate::{
     TunnelError,
-    v4_endpoint::V4Transport,
     stream::{DeadlineIo, Duplex},
     tls::{OuterTlsAcceptor, OuterTlsConnector},
+    v4_endpoint::V4Transport,
     ws::{self, WsError, WsKeepaliveInterval},
     ws_endpoint::{RedirectChain, WsEndpoint, WsEndpointError, WsEndpointResolver, WsScheme},
 };
@@ -196,6 +196,8 @@ pub enum V4TransportError {
     Io(io::ErrorKind),
     /// The outer-TLS seam refused or failed; details stay local to that layer.
     OuterTls(&'static str),
+    /// Completed a browser HTTP page response; no tunnel session was created.
+    HttpComplete,
     /// The WebSocket upgrade or framing boundary rejected the connection.
     Upgrade(WsError),
 }
@@ -212,6 +214,9 @@ impl fmt::Display for V4TransportError {
             Self::Resolve(kind) => write!(f, "resolution failed: {kind:?}"),
             Self::Io(kind) => write!(f, "transport I/O failed: {kind:?}"),
             Self::OuterTls(reason) => write!(f, "outer TLS rejected: {reason}"),
+            Self::HttpComplete => {
+                f.write_str("HTTP fallback page served; no tunnel session was created")
+            }
             Self::Upgrade(error) => write!(f, "upgrade rejected: {error}"),
         }
     }
@@ -481,13 +486,15 @@ pub fn dial_lowest_latency(
     addresses: &[SocketAddr],
     deadline: Instant,
 ) -> Result<TcpStream, V4TransportError> {
-    dialer.connect_candidates(addresses, deadline).map_err(|error| {
-        if error.kind() == io::ErrorKind::TimedOut {
-            V4TransportError::Deadline
-        } else {
-            V4TransportError::Dial(error.kind())
-        }
-    })
+    dialer
+        .connect_candidates(addresses, deadline)
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::TimedOut {
+                V4TransportError::Deadline
+            } else {
+                V4TransportError::Dial(error.kind())
+            }
+        })
 }
 
 /// `TcpStream::connect_timeout` under the caller's remaining budget.
@@ -691,16 +698,26 @@ impl DirectIngress {
 pub struct WssIngress {
     path: String,
     keepalive: WsKeepaliveInterval,
+    fallback_page: bool,
 }
 
 impl WssIngress {
     /// Reject an unusable path now rather than serve every connection with a
     /// target that can never match.
     pub fn new(path: &str, keepalive: WsKeepaliveInterval) -> Result<Self, V4TransportError> {
+        Self::new_with_fallback(path, keepalive, false)
+    }
+
+    pub fn new_with_fallback(
+        path: &str,
+        keepalive: WsKeepaliveInterval,
+        fallback_page: bool,
+    ) -> Result<Self, V4TransportError> {
         ws::validate_path(path).map_err(|_| V4TransportError::InvalidPath)?;
         Ok(Self {
             path: path.to_owned(),
             keepalive,
+            fallback_page,
         })
     }
 
@@ -716,11 +733,13 @@ impl WssIngress {
         self.keepalive
     }
 
-    /// Terminate outer TLS with the configured acceptor, then upgrade.
-    ///
-    /// The static-fallback response path is deliberately disabled
-    /// (`fallback = false`), so a non-upgrade request is rejected rather than
-    /// answered with a page: this seam never produces a non-tunnel success.
+    pub fn fallback_page(&self) -> bool {
+        self.fallback_page
+    }
+
+    /// Terminate outer TLS, optionally answer a bounded HTTP page, otherwise
+    /// complete the configured-path WebSocket upgrade. A page is not a tunnel
+    /// session and is not returned to the authenticated dataplane.
     pub fn accept(
         self,
         tcp: TcpStream,
@@ -734,19 +753,21 @@ impl WssIngress {
         let stream = outer.accept(tcp).map_err(map_outer_tls)?;
         remaining(deadline)?;
         let transport = DeadlineIo::new(stream, deadline, false);
-        match ws::server_handshake_path_until(transport, deadline, Some(self.path.as_str()), false)
-        {
+        match ws::server_handshake_path_until(
+            transport,
+            deadline,
+            Some(self.path.as_str()),
+            self.fallback_page,
+        ) {
             Ok(ws::ServerHandshake::Tunnel(stream)) => Ok(TransportSession {
                 // Response-only until the inner channel authenticates a role.
                 stream: Box::new((*stream).with_v4_heartbeat()),
                 class: V4Transport::Wss,
                 keepalive: Some(self.keepalive),
             }),
-            // Unreachable with `fallback = false`; fail closed rather than
-            // inventing a second, non-tunnel return type.
-            Ok(ws::ServerHandshake::HttpComplete(_)) => {
-                Err(V4TransportError::Upgrade(WsError::BadUpgrade))
-            }
+            // With fallback enabled a non-upgrade request is answered with the
+            // immutable HTTP page and terminates outside the Boreas session.
+            Ok(ws::ServerHandshake::HttpComplete(_)) => Err(V4TransportError::HttpComplete),
             Err(error) => Err(V4TransportError::Upgrade(error)),
         }
     }

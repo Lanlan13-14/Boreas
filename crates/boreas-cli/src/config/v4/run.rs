@@ -1905,11 +1905,26 @@ mod native {
                         .clone()
                         .accept(tcp, tls, handshake_deadline)
                         .map(|transport| (V4Transport::Wss, transport))
-                        .map_err(RunError::Dial)
+                        .map_err(|error| {
+                            if matches!(
+                                error,
+                                boreas_tunnel::v4_transport::V4TransportError::HttpComplete
+                            ) {
+                                RunError::HttpComplete
+                            } else {
+                                RunError::Dial(error)
+                            }
+                        })
                 }
             };
             let (class, transport) = match admitted {
                 Ok(admitted) => admitted,
+                Err(RunError::HttpComplete) => {
+                    // A browser received the static page; no authentication or
+                    // session was created. Yield briefly and keep accepting peers.
+                    reject_pause(&mut rejected, deadline);
+                    continue;
+                }
                 Err(error) if peer_ingress_rejection(&error) => {
                     reject_pause(&mut rejected, deadline);
                     continue;
@@ -2104,6 +2119,7 @@ mod native {
             error,
             RunError::Dial(
                 V4TransportError::Deadline
+                    | V4TransportError::HttpComplete
                     | V4TransportError::Io(_)
                     | V4TransportError::OuterTls(_)
                     | V4TransportError::Upgrade(_),
@@ -3161,6 +3177,8 @@ mod native {
         AcceptTimeout,
         Deadline,
         Dial(boreas_tunnel::v4_transport::V4TransportError),
+        /// A browser page was served; this connection has no session to attach.
+        HttpComplete,
         OuterTls(boreas_tunnel::TunnelError),
         Named(boreas_tunnel::v4_inner_named::NamedInnerError),
         NamedCoreHop,
@@ -3290,6 +3308,7 @@ mod native {
                 Self::AcceptTimeout => "E_RUNTIME_ACCEPT_TIMEOUT",
                 Self::Deadline => "E_RUNTIME_DEADLINE",
                 Self::Dial(_) => "E_RUNTIME_TRANSPORT",
+                Self::HttpComplete => "E_RUNTIME_HTTP_COMPLETE",
                 Self::OuterTls(_) => "E_RUNTIME_OUTER_TLS",
                 Self::Named(_) => "E_RUNTIME_NAMED_INNER",
                 Self::NamedCoreHop => "E_RUNTIME_NAMED_CORE_HOP",
@@ -3325,6 +3344,7 @@ mod native {
                 Self::Material(error) => fmt::Display::fmt(error, formatter),
                 Self::Plan(error) => fmt::Display::fmt(error, formatter),
                 Self::Dial(error) => fmt::Display::fmt(error, formatter),
+                Self::HttpComplete => formatter.write_str("HTTP fallback page served; waiting for a tunnel peer"),
                 Self::OuterTls(error) => fmt::Display::fmt(error, formatter),
                 Self::Named(error) => fmt::Display::fmt(error, formatter),
                 Self::Hello(error) => fmt::Display::fmt(error, formatter),

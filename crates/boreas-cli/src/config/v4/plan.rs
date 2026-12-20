@@ -171,8 +171,12 @@ impl<'a> CorePlan<'a> {
                     let url = locator.wss_url().ok_or(PlanError::Locator)?;
                     // `WssIngress` stores the local value for a later verified
                     // activation, but `accept` itself is response-only.
-                    let ingress = WssIngress::new(url.path(), wss_ping_interval)
-                        .map_err(|_| PlanError::WssPath)?;
+                    let ingress = WssIngress::new_with_fallback(
+                        url.path(),
+                        wss_ping_interval,
+                        listener.fallback_page,
+                    )
+                    .map_err(|_| PlanError::WssPath)?;
                     CoreIngress::Wss {
                         bind,
                         ingress,

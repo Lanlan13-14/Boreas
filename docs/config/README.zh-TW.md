@@ -91,9 +91,13 @@ enabled = false
 
 每個 `[[listen]]` 選擇 `direct` 或 `wss`，並填寫本機綁定位址與對外公布的 endpoint。Core 可設定一到兩個 listener，每種傳輸各一個；Direct 和 WSS 使用不同 socket。WSS listener 另需 `certificate-chain` 和 `private-key`。網路簽發的公開 manifest、grant、revoker、key binding、status、peer-hop、peer 與 fence 證據放在 `[core.control]`。
 
-## 路由與入網
+
 
 `[routing].accept` 和 `[routing].advertise` 填寫 IPv4 前綴。`[enrollment]` 保存入網開關和簽發參數。
+
+## WSS 回落頁
+
+WSS listener 可選設定 `fallback-page = true`。瀏覽器對 `/` 送出 HTTP GET/HEAD 時，Core 會回傳隨程式編譯的靜態頁；Edge 仍連線設定的 `/tunnel` 並進行原有 WebSocket handshake。此頁不讀取外部檔案、不執行腳本、不代理請求，也不建立隧道 session，不會取代身分驗證或網路授權。預設關閉；部署步驟見[完整教程](../deployment/wss.zh-TW.md)。
 
 ## 設定命令
 

@@ -87,14 +87,20 @@ advertise = []
 
 Each Edge has its own private credential and signed static-address assignment. The Edge's `address` and Core's `[addressing].static` entry must match.
 
-## 4. Check and start
+## 4. Validate and start
+
+The `root-pin`, policy signatures, Core/Edge credentials, and address assignment must be issued for the same network. The placeholder values above are examples, not usable credentials. Check both files before starting:
 
 ```sh
 boreas config check /etc/boreas/core.toml
 boreas config check /etc/boreas/edge.toml
+boreas config show /etc/boreas/core.toml --redacted
+boreas config digest /etc/boreas/core.toml
 ```
 
-Start the Core first, then the Edge:
+`check` reports the configuration path that needs attention. `show --redacted` lets you inspect the role, listener, address, and routes without displaying private keys. `digest` records the canonical configuration. Core `address` is its local bind socket; `advertise` and the Edge `endpoint` are the reachable address used for dialing.
+
+Before startup, allow TCP `7443` through the Core firewall, verify the Edge can route to the advertised address, and make `/dev/net/tun` available. Start the Core first, then the Edge:
 
 ```sh
 sudo boreas /etc/boreas/core.toml
@@ -137,4 +143,16 @@ Use the assigned overlay address to reach allowed SSH, database, or internal HTT
 ssh user@10.20.1.1
 ```
 
-See the [configuration contract](../config-v4-contract.en.md) and [Core/Edge topology](linux-core-mesh-topology.en.md) for the remaining fields.
+## WSS mode
+
+Set the Core listener to `transport = "wss"`, bind its local `address`, set the advertised `wss://host/path`, and provide PEM chain/key content. The Edge endpoint uses the same path. An optional built-in page answers ordinary browser GET `/`; the WebSocket tunnel uses the configured path. See the [full WSS tutorial](wss.en.md) for DNS, certificates, both configurations, validation and troubleshooting.
+
+## Troubleshooting
+
+- **Config check fails:** replace placeholders with network-issued values and check TOML key spelling.
+- **Edge times out:** compare Core `advertise` with Edge `endpoint` including host, port and path; allow the listener port in firewalls.
+- **TLS fails:** check certificate SAN, validity, full chain and private-key match.
+- **Session is connected but a target is unreachable:** compare signed static assignments and both `[routing].accept` lists.
+- **TUN is missing:** enable Linux TUN support and give the service access to `/dev/net/tun`.
+
+See [Core and multi-Core topology](linux-core-mesh-topology.en.md) for additional nodes.
