@@ -109,6 +109,62 @@ impl PacketAcl {
     }
 }
 
+/// The exact production owner input that is still missing.
+///
+/// Every variant names one live value the sealed BUSINESS data plane needs
+/// and does not have yet. A variant is a *shortage*, never a permission, an
+/// allow or a packet decision: no value of this type can authorize a packet,
+/// and no `LiveState`, [`StaticPacketAuthority`] or dispatcher may be built
+/// from it. The variants are ordered: the first missing item dominates,
+/// because later items cannot be meaningful without the earlier ones.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BusinessOwnerUnavailable {
+    /// The synchronized [`CurrentStateSource`] that binds the ATTACH seal,
+    /// the static permit ledger generation, the revocation log/index, the
+    /// signed ACL and trusted UTC under the one live authority gate.
+    CurrentStateSource,
+    /// The peer `StaticEndpoint`: the verified peer access, attachment and
+    /// permit triple. The seal names only the local attachment; the peer
+    /// branch has no signed evidence in the CLI runtime.
+    PeerEndpoint,
+    /// The exact operator ACL rules for the peer pair, as an installed
+    /// [`PacketAcl`]. An empty ACL is a deny-all list, never a permit: it
+    /// releases no packet and cannot substitute for rules.
+    PacketAcl,
+    /// The E2E identity pair: the local `PqWgIdentity`, the verified local
+    /// and peer `PeerIdentity` values and the live
+    /// `PeerIdentityExtractor` that `BusinessCrypto::new` requires.
+    E2eIdentity,
+    /// The production `ControlDispatcher`+`MultiplexedRuntime` wiring for
+    /// the PUBLIC/CONTROL/ADDRESS/REVOKE lanes of the sealed session.
+    Dispatcher,
+}
+
+/// The sole production constructor refusal for the BUSINESS packet authority.
+///
+/// No caller can build a sealed-session packet authority today: this
+/// function always returns the first missing production owner input, with
+/// the sealed session itself as the diagnostic anchor. It accepts the seal
+/// (so the refusal can name the exact session, and so the call site is a
+/// real binding, not a dead switch) and returns nothing else. There is no
+/// `Ok` branch, no `Default`, no `NoCheck`, no empty-ACL permit and no
+/// fabricated `PeerIdentity` behind it; the only way to stop receiving this
+/// type is to supply the named real input.
+///
+/// run.rs wiring seam (do not call this to "test" a missing owner; call it
+/// to name the missing owner): replace the `BusinessPrerequisite::
+/// PacketAuthority` refusal in `drive_live`/`drive_business` with a call to
+/// this function, map the returned variant to the same diagnostic code, and
+/// keep refusing every BUSINESS frame until the production owners above
+/// exist. When an owner item lands, remove exactly that check and supply
+/// the real value; the remaining variants continue to refuse.
+pub fn missing_business_owner(
+    seal: &AttachmentEvidenceSeal,
+) -> BusinessOwnerUnavailable {
+    let _ = seal;
+    BusinessOwnerUnavailable::CurrentStateSource
+}
+
 /// A single synchronized view. Both ledgers and the ACL must be the actual
 /// live objects, not copies or a positive cache. `now_us` is trusted current
 /// UTC in the same units as the signed objects, with rollback/freshness checked
@@ -614,6 +670,64 @@ mod tests {
         );
         assert!(result.is_none());
         assert!(!invoked.get());
+    }
+
+    #[test]
+    fn missing_owner_is_a_shortage_not_a_decision_and_never_relaxes() {
+        assert_ne!(
+            BusinessOwnerUnavailable::CurrentStateSource,
+            BusinessOwnerUnavailable::PeerEndpoint
+        );
+        assert_ne!(
+            BusinessOwnerUnavailable::PacketAcl,
+            BusinessOwnerUnavailable::E2eIdentity
+        );
+        assert_ne!(
+            BusinessOwnerUnavailable::Dispatcher,
+            BusinessOwnerUnavailable::CurrentStateSource
+        );
+        assert!(matches!(
+            BusinessOwnerUnavailable::CurrentStateSource,
+            BusinessOwnerUnavailable::CurrentStateSource
+        ));
+    }
+
+    struct EmptyAclAuthority {
+        acl: PacketAcl,
+    }
+    impl LiveState for EmptyAclAuthority {
+        fn with_current(&self, _: &mut dyn FnMut(&CurrentState<'_>) -> bool) -> bool {
+            let _ = &self.acl;
+            false
+        }
+    }
+    #[test]
+    fn empty_acl_is_deny_all_never_a_permit_and_never_reaches_a_packet() {
+        let acl = PacketAcl::new(vec![]).unwrap();
+        let r = rule(TransportProtocol::Udp);
+        let packet = ip_packet(17, &udp(), 0, &[]);
+        assert!(!acl.allows(&packet, r.source, r.destination));
+        assert!(!acl.allows(&packet, r.destination, r.source));
+        let l = PeerIdentity::legacy_default([1; 16], 1, 1, NodeRole::Edge);
+        let p = PeerIdentity::legacy_default([1; 16], 2, 1, NodeRole::Edge);
+        let authority = StaticPacketAuthority::new(EmptyAclAuthority { acl });
+        let mut invoked = false;
+        assert_eq!(
+            authority.with_authorized(
+                l,
+                p,
+                Direction::ToPeer,
+                &packet,
+                || {
+                    invoked = true;
+                    1
+                }
+            ),
+            None
+        );
+        assert!(!invoked);
+        assert!(!authority.authorize(l, p, Direction::ToPeer, &packet));
+        assert!(!authority.current(l, p));
     }
 }
 

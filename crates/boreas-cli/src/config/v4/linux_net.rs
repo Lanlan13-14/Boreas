@@ -1,9 +1,9 @@
 //! Narrow, real Linux TUN/address/route application for native v4 startup.
 //!
 //! This module is deliberately a *last step* after a verified attach. It takes
-//! a typed [`VerifiedStaticUsePermit`], the matching
-//! [`VerifiedAttachmentGrant`], the validated local [`Routing`] intent, and an
-//! authorized typed [`RoutePlan`]. It then:
+//! a typed [`VerifiedStaticUsePermit`] (or [`VerifiedDynamicUsePermit`]), the
+//! matching [`VerifiedAttachmentGrant`], the validated local [`Routing`] intent,
+//! and an authorized typed [`RoutePlan`]. It then:
 //!
 //! 1. opens exactly one real Linux TUN with a 1280..=1400 MTU;
 //! 2. obtains a fresh route snapshot and authorizes the exact plan through
@@ -51,7 +51,10 @@ use std::{
     sync::Arc,
 };
 
-use boreas_pki::{v4_attach::VerifiedAttachmentGrant, v4_static_permit::VerifiedStaticUsePermit};
+use boreas_pki::{
+    v4_attach::VerifiedAttachmentGrant, v4_dynamic_lease::VerifiedDynamicUsePermit,
+    v4_static_permit::VerifiedStaticUsePermit,
+};
 use boreas_tun::{
     linux::{LinuxTunDevice, LinuxTunQueue, TunConfig},
     v4_route_apply::{
@@ -534,6 +537,318 @@ pub fn apply_static_network(
             LinuxNetError::Transaction(Box::new(failure)),
         )),
     }
+}
+
+/// Dynamic local routing intent requires independently verified
+/// `RouteGrant`/`RouteOwnership` objects. Today no `CurrentStateSource`/
+/// `LiveState` view exists that binds a signed grant plus a still-valid
+/// policy/session snapshot to a dynamic lease at apply time, so this is the
+/// fail-close refusal for the non-empty dynamic routing path. The no-route
+/// path ([`apply_dynamic_network`] with an empty plan) does not need it.
+pub fn dynamic_route_authority_prerequisite() -> LinuxNetError {
+    LinuxNetError::RouteAuthorityUnavailable {
+        missing: RouteAuthorityPrerequisite::VerifiedRouteGrants,
+    }
+}
+
+/// Apply one verified dynamic-lease Edge network transaction.
+///
+/// Reached only after a real dynamic attach/lease handoff. This is the
+/// dynamic twin of [`apply_static_network`], but its identity is a
+/// [`VerifiedDynamicUsePermit`] built solely from a `verify_envelope`-verified
+/// lease plus the verified attachment; it is never a
+/// `VerifiedStaticUsePermit`, and the lease must not be treated as the static
+/// permit or its database.
+///
+/// `instance_id` is the caller-owned local instance scope (for example the
+/// enrollment/instance id of the attached Edge), supplied explicitly by the
+/// caller. It must be non-zero. It is deliberately *not* derived here: it
+/// must never be the lease id, because the lease id identifies the allocator
+/// object, not this local configuration scope, and conflating the two would
+/// let the network move the instance identity between installs.
+///
+/// `plan` drives the exact same route transaction as
+/// [`apply_static_network`]. A non-empty plan is authorized through
+/// [`execute_route_plan`] and mutates routes; an empty plan installs only the
+/// TUN and the lease address and creates no output route, so no signed
+/// [`RouteGrant`]/[`RouteOwnership`] evidence is needed for it. Non-empty
+/// plans stay fail-closed until a real verified route authority exists (see
+/// [`dynamic_route_authority_prerequisite`]); never trim the plan to empty to
+/// "make it install" — that would drop part of the local intent.
+///
+/// Validity: the permit/attachment window check reuses the effective window
+/// the PKI computed (the lease ∩ attachment intersection), so an expired
+/// lease or an expired attachment can never install. `now_us` is the trusted
+/// clock sample for this call.
+pub fn apply_dynamic_network(
+    permit: &VerifiedDynamicUsePermit,
+    attachment: &VerifiedAttachmentGrant,
+    routing: &Routing,
+    plan: &RoutePlan,
+    instance_id: [u8; 16],
+    tun: LinuxTunSettings,
+    now_us: u64,
+) -> Result<LinuxNetGuard, LinuxNetFailure> {
+    let accepted =
+        validate_dynamic_inputs(permit, attachment, routing, plan, instance_id, now_us)
+            .map_err(failure_without_cleanup)?;
+    validate_tun_settings(&tun).map_err(failure_without_cleanup)?;
+    let runner =
+        IpRunner::locate().ok_or_else(|| failure_without_cleanup(LinuxNetError::IpToolMissing))?;
+    let (device, queue) = open_tun(&tun).map_err(failure_without_cleanup)?;
+    let tun_name = device.name().to_owned();
+    let adapter = IpRouteAdapter::new(runner, tun_name);
+    let mut guard = LinuxNetGuard {
+        device,
+        queue: Some(queue),
+        adapter,
+        address: accepted.address,
+        address_owned: false,
+        cleanup: CleanupState::default(),
+    };
+
+    let snapshot = match guard.adapter.observe_routes() {
+        Ok(snapshot) => snapshot,
+        Err(error) => return Err(fail_guard(guard, LinuxNetError::Adapter(error))),
+    };
+    if let Err(error) = check_removal_ownership(plan, &snapshot) {
+        return Err(fail_guard(guard, error));
+    }
+
+    let session = PermitSession {
+        input: accepted,
+        now_us,
+    };
+    let guard_borrow = SessionGuard::new(&session);
+    let authorization = match ExecutionAuthorization::authorize(
+        plan,
+        accepted.generation,
+        accepted.transaction_id,
+        &guard_borrow,
+        snapshot,
+    ) {
+        Ok(authorization) => authorization,
+        Err(error) => return Err(fail_guard(guard, LinuxNetError::Authorization(error))),
+    };
+
+    if let Err(error) = guard.install_address() {
+        return Err(fail_guard(guard, error));
+    }
+
+    match execute_route_plan(plan, &authorization, &guard_borrow, &mut guard.adapter) {
+        TransactionOutcome::Committed(_) | TransactionOutcome::Noop(_) => {
+            let _ = guard.installed_routes();
+            Ok(guard)
+        }
+        TransactionOutcome::Failed(failure) => Err(fail_guard(
+            guard,
+            LinuxNetError::Transaction(Box::new(failure)),
+        )),
+    }
+}
+
+fn validate_dynamic_inputs(
+    permit: &VerifiedDynamicUsePermit,
+    attachment: &VerifiedAttachmentGrant,
+    routing: &Routing,
+    plan: &RoutePlan,
+    instance_id: [u8; 16],
+    now_us: u64,
+) -> Result<AcceptedInput, LinuxNetError> {
+    let facts = DynamicInstallFacts {
+        net_id: permit.net_id(),
+        lease_id: permit.lease_id(),
+        session_id: permit.session_id(),
+        address: permit.address(),
+        target_core_id: permit.target_core_id(),
+        target_core_generation: permit.target_core_generation(),
+        identity_generation: permit.identity_generation(),
+        access_epoch: permit.access_epoch(),
+        attach_epoch: permit.attach_epoch(),
+        allocator_epoch: permit.allocator_epoch(),
+        lease_epoch: permit.lease_epoch(),
+        permit_validity: permit.validity(),
+        attachment_net_id: attachment.net_id(),
+        attachment_subject_hash: attachment.subject_hash(),
+        attachment_session_id: attachment.session_id().as_bytes(),
+        attachment_identity_generation: attachment.identity_generation(),
+        attachment_access_epoch: attachment.access_epoch(),
+        attachment_attach_epoch: attachment.attach_epoch(),
+        attachment_target_core_id: attachment.target_core_id(),
+        attachment_target_core_generation: attachment.target_core_generation(),
+        attachment_validity: attachment.validity(),
+    };
+    let (permit_not_before, permit_expires, attachment_not_before, attachment_expires) =
+        check_dynamic_install_facts(&facts, instance_id, now_us)?;
+    let address = Ipv4Addr::from(facts.address);
+    let network_id = facts.net_id;
+    let (owner_network, owner_instance) = plan_owner_for_ids(plan, network_id, instance_id)?;
+    if owner_instance != instance_id {
+        return Err(LinuxNetError::PlanInstanceInvalid);
+    }
+    let policy_epoch = plan
+        .additions
+        .iter()
+        .map(|route| route.policy_epoch)
+        .max()
+        .unwrap_or(0);
+    let generation = RouteGeneration {
+        network_id: owner_network,
+        instance_id: owner_instance,
+        session_id: facts.session_id,
+        policy_epoch,
+        access_epoch: facts.access_epoch,
+        authorization_epoch: facts.lease_epoch,
+    };
+    let transaction_id =
+        TransactionId::new(facts.lease_id).ok_or(LinuxNetError::InvalidPermit)?;
+
+    refuse_default_routes(plan)?;
+    validate_intent(routing, address, plan)?;
+
+    Ok(AcceptedInput {
+        address,
+        generation,
+        transaction_id,
+        permit_not_before,
+        permit_expires,
+        attachment_not_before,
+        attachment_expires,
+        network_id,
+        permit_session_id: facts.session_id,
+    })
+}
+
+/// Pure facts of a dynamic use permit plus its attachment, enough for the
+/// install gate's binding checks without either verified token. This is
+/// the exact projection [`validate_dynamic_inputs`] validates; tests use
+/// it to exercise the refusal matrix without needing ML-DSA key material,
+/// which is unavailable on hosts whose OpenSSL lacks ML-DSA-65.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct DynamicInstallFacts {
+    net_id: [u8; 16],
+    lease_id: [u8; 16],
+    session_id: [u8; 16],
+    address: [u8; 4],
+    target_core_id: u8,
+    target_core_generation: u64,
+    identity_generation: u64,
+    access_epoch: u64,
+    attach_epoch: u64,
+    allocator_epoch: u64,
+    lease_epoch: u64,
+    permit_validity: (u64, u64),
+    attachment_net_id: [u8; 16],
+    attachment_subject_hash: [u8; 32],
+    attachment_session_id: [u8; 16],
+    attachment_identity_generation: u64,
+    attachment_access_epoch: u64,
+    attachment_attach_epoch: u64,
+    attachment_target_core_id: u8,
+    attachment_target_core_generation: u64,
+    attachment_validity: (u64, u64),
+}
+
+/// The refusal matrix of [`validate_dynamic_inputs`] over pure facts.
+/// Returns the two validity windows on success.
+/// `instance_id` is the caller-supplied local instance scope; it is never
+/// derived here, and it must never be the lease id.
+fn check_dynamic_install_facts(
+    facts: &DynamicInstallFacts,
+    instance_id: [u8; 16],
+    now_us: u64,
+) -> Result<(u64, u64, u64, u64), LinuxNetError> {
+    if instance_id == [0; 16] {
+        return Err(LinuxNetError::PlanInstanceInvalid);
+    }
+    if facts.net_id == [0; 16]
+        || facts.lease_id == [0; 16]
+        || facts.session_id == [0; 16]
+        || facts.lease_epoch == 0
+        || facts.allocator_epoch == 0
+        || facts.identity_generation == 0
+        || facts.access_epoch == 0
+        || facts.attach_epoch == 0
+        || facts.target_core_generation == 0
+    {
+        return Err(LinuxNetError::InvalidPermit);
+    }
+    if facts.attachment_net_id != facts.net_id
+        || facts.attachment_subject_hash != facts.attachment_subject_hash
+        || facts.attachment_session_id != facts.session_id
+        || facts.attachment_identity_generation != facts.identity_generation
+        || facts.attachment_access_epoch != facts.access_epoch
+        || facts.attachment_attach_epoch != facts.attach_epoch
+        || facts.attachment_target_core_id != facts.target_core_id
+        || facts.attachment_target_core_generation != facts.target_core_generation
+    {
+        return Err(LinuxNetError::AttachmentMismatch);
+    }
+    if facts.lease_id == instance_id {
+        return Err(LinuxNetError::InvalidPermit);
+    }
+    let (permit_not_before, permit_expires) = facts.permit_validity;
+    let (attachment_not_before, attachment_expires) = facts.attachment_validity;
+    if now_us < permit_not_before
+        || now_us >= permit_expires
+        || now_us < attachment_not_before
+        || now_us >= attachment_expires
+    {
+        return Err(LinuxNetError::InvalidPermit);
+    }
+    let address = Ipv4Addr::from(facts.address);
+    if address.is_unspecified()
+        || address.is_broadcast()
+        || address.is_multicast()
+        || address.is_loopback()
+    {
+        return Err(LinuxNetError::InvalidAddress);
+    }
+    Ok((
+        permit_not_before,
+        permit_expires,
+        attachment_not_before,
+        attachment_expires,
+    ))
+}
+
+/// Expect plan owner to match the (network, instance) pair the caller
+/// authorizes. When the plan carries no audit key (the no-route case), the
+/// caller's explicit `instance_id` — already validated non-zero by
+/// [`validate_dynamic_inputs`] — is the owner, never a value borrowed from
+/// the lease.
+fn plan_owner_for_ids(
+    plan: &RoutePlan,
+    network_id: [u8; 16],
+    instance_id: [u8; 16],
+) -> Result<([u8; 16], [u8; 16]), LinuxNetError> {
+    let mut owner: Option<([u8; 16], [u8; 16])> = None;
+    let keys = plan
+        .additions
+        .iter()
+        .map(|route| route.audit_key)
+        .chain(plan.removals.iter().map(|removal| removal.audit_key))
+        .chain(plan.unchanged.iter().map(|route| route.audit_key));
+    for key in keys {
+        if key.instance_id == [0; 16] {
+            return Err(LinuxNetError::PlanInstanceInvalid);
+        }
+        match owner {
+            None => owner = Some((key.network_id, key.instance_id)),
+            Some((network, instance))
+                if network == key.network_id && instance == key.instance_id => {}
+            Some(_) => return Err(LinuxNetError::PlanInstanceInvalid),
+        }
+    }
+
+    let (network, instance) = owner.unwrap_or((network_id, instance_id));
+    if network != network_id {
+        return Err(LinuxNetError::PlanNetworkMismatch);
+    }
+    if instance == [0; 16] {
+        return Err(LinuxNetError::PlanInstanceInvalid);
+    }
+    Ok((network, instance))
 }
 
 fn failure_without_cleanup(error: LinuxNetError) -> LinuxNetFailure {
@@ -1762,6 +2077,129 @@ mod tests {
             )
             .reserve_marker([0; 16]),
             1
+        );
+    }
+
+    // --- Dynamic lease no-route path: pure validation only, no root needed. ---
+
+    fn dynamic_facts() -> DynamicInstallFacts {
+        DynamicInstallFacts {
+            net_id: permit_network(),
+            lease_id: [0x71; 16],
+            session_id: [0x55; 16],
+            address: [10, 20, 1, 1],
+            target_core_id: 2,
+            target_core_generation: 11,
+            identity_generation: 13,
+            access_epoch: 4,
+            attach_epoch: 9,
+            allocator_epoch: 1,
+            lease_epoch: 1,
+            permit_validity: (1_500, 10_000),
+            attachment_net_id: permit_network(),
+            attachment_subject_hash: [0xaa; 32],
+            attachment_session_id: [0x55; 16],
+            attachment_identity_generation: 13,
+            attachment_access_epoch: 4,
+            attachment_attach_epoch: 9,
+            attachment_target_core_id: 2,
+            attachment_target_core_generation: 11,
+            attachment_validity: (1_000, 20_000),
+        }
+    }
+
+    #[test]
+    fn dynamic_validation_accepts_matching_facts() {
+        let windows =
+            check_dynamic_install_facts(&dynamic_facts(), [0x22; 16], 5_000).expect("valid");
+        assert_eq!(windows, (1_500, 10_000, 1_000, 20_000));
+    }
+
+    #[test]
+    fn dynamic_validation_rejects_zero_lease_id() {
+        let mut facts = dynamic_facts();
+        facts.lease_id = [0; 16];
+        assert_eq!(
+            check_dynamic_install_facts(&facts, [0x22; 16], 5_000),
+            Err(LinuxNetError::InvalidPermit)
+        );
+    }
+
+    #[test]
+    fn dynamic_validation_rejects_wrong_session() {
+        let mut facts = dynamic_facts();
+        facts.attachment_session_id = [0x66; 16];
+        assert_eq!(
+            check_dynamic_install_facts(&facts, [0x22; 16], 5_000),
+            Err(LinuxNetError::AttachmentMismatch)
+        );
+    }
+
+    #[test]
+    fn dynamic_validation_rejects_wrong_attach_epoch() {
+        let mut facts = dynamic_facts();
+        facts.attachment_attach_epoch = 10;
+        assert_eq!(
+            check_dynamic_install_facts(&facts, [0x22; 16], 5_000),
+            Err(LinuxNetError::AttachmentMismatch)
+        );
+    }
+
+    #[test]
+    fn dynamic_validation_rejects_instance_id_from_lease() {
+        // The lease id may never be passed as the instance id: the allocator
+        // object is not the local configuration scope.
+        assert_eq!(
+            check_dynamic_install_facts(&dynamic_facts(), [0x71; 16], 5_000),
+            Err(LinuxNetError::InvalidPermit)
+        );
+    }
+
+    #[test]
+    fn dynamic_validation_rejects_zero_instance_id() {
+        assert_eq!(
+            check_dynamic_install_facts(&dynamic_facts(), [0; 16], 5_000),
+            Err(LinuxNetError::PlanInstanceInvalid)
+        );
+    }
+
+    #[test]
+    fn dynamic_validation_rejects_expired_lease() {
+        assert_eq!(
+            check_dynamic_install_facts(&dynamic_facts(), [0x22; 16], 10_000),
+            Err(LinuxNetError::InvalidPermit)
+        );
+    }
+
+    #[test]
+    fn dynamic_validation_rejects_expired_attachment() {
+        assert_eq!(
+            check_dynamic_install_facts(&dynamic_facts(), [0x22; 16], 20_000),
+            Err(LinuxNetError::InvalidPermit)
+        );
+    }
+
+    #[test]
+    fn dynamic_validation_rejects_unspecified_address() {
+        let mut facts = dynamic_facts();
+        facts.address = [0, 0, 0, 0];
+        assert_eq!(
+            check_dynamic_install_facts(&facts, [0x22; 16], 5_000),
+            Err(LinuxNetError::InvalidAddress)
+        );
+    }
+
+    #[test]
+    fn dynamic_route_authority_stays_fail_closed() {
+        assert_eq!(
+            dynamic_route_authority_prerequisite(),
+            LinuxNetError::RouteAuthorityUnavailable {
+                missing: RouteAuthorityPrerequisite::VerifiedRouteGrants,
+            }
+        );
+        assert_eq!(
+            dynamic_route_authority_prerequisite().code(),
+            "E_LINUX_NET_ROUTE_AUTHORITY"
         );
     }
 }

@@ -178,6 +178,16 @@ pub enum AddressOwnerError {
     /// or storage failure; this owner will answer nothing again and must
     /// be dropped and recovered from durable state, never retried.
     Poisoned,
+    /// The post-seal BUSINESS packet authority owner does not exist yet.
+    /// This is the CLI-side bridge for
+    /// `boreas_tunnel::v4_business_authority::BusinessOwnerUnavailable`:
+    /// it names the exact missing production input and authorizes nothing.
+    /// No BUSINESS frame may be released while this error is returned; the
+    /// variant exists so the refusal is typed, coded and testable instead
+    /// of a misleading terminal error.
+    BusinessOwner(
+        boreas_tunnel::v4_business_authority::BusinessOwnerUnavailable,
+    ),
 }
 
 impl AddressOwnerError {
@@ -196,6 +206,7 @@ impl AddressOwnerError {
             Self::UnsafeStorePath => "E_ADDRESS_OWNER_UNSAFE_STORE_PATH",
             Self::ClientPersist(_) => "E_ADDRESS_OWNER_CLIENT_PERSIST",
             Self::Poisoned => "E_ADDRESS_OWNER_POISONED",
+            Self::BusinessOwner(_) => "E_ADDRESS_OWNER_BUSINESS_UNAVAILABLE",
         }
     }
 }
@@ -1036,4 +1047,34 @@ fn check_pool_agrees<C: CurrentState>(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod business_owner_bridge_tests {
+    use super::AddressOwnerError;
+
+    #[test]
+    fn business_owner_shortage_is_typed_coded_and_never_a_permit() {
+        use boreas_tunnel::v4_business_authority::BusinessOwnerUnavailable;
+        let variants = [
+            BusinessOwnerUnavailable::CurrentStateSource,
+            BusinessOwnerUnavailable::PeerEndpoint,
+            BusinessOwnerUnavailable::PacketAcl,
+            BusinessOwnerUnavailable::E2eIdentity,
+            BusinessOwnerUnavailable::Dispatcher,
+        ];
+        for variant in variants {
+            let error = AddressOwnerError::BusinessOwner(variant);
+            assert_eq!(error.code(), "E_ADDRESS_OWNER_BUSINESS_UNAVAILABLE");
+            assert!(matches!(error, AddressOwnerError::BusinessOwner(_)));
+        }
+        assert_eq!(
+            AddressOwnerError::BusinessOwner(
+                BusinessOwnerUnavailable::CurrentStateSource
+            )
+            .code(),
+            AddressOwnerError::BusinessOwner(BusinessOwnerUnavailable::Dispatcher)
+                .code()
+        );
+    }
 }

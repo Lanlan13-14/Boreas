@@ -218,7 +218,35 @@ impl LeaseSigner {
             signed, &self.core, directory, attachment, binding, issued, expires, now,
         )
     }
+    /// Raw signing is crate-internal in production. The single external
+    /// caller is the boreas-tunnel attach test, compiled with
+    /// `openssl-inner-tls`, which enables `openssl-backend` here; without
+    /// that feature (the production default) this stays `pub(crate)`.
+    #[cfg(feature = "openssl-backend")]
+    pub fn sign(
+        &self,
+        directory: &VerifiedDirectory,
+        attachment: &VerifiedAttachmentGrant,
+        binding: LeaseBinding,
+        issued: u64,
+        expires: u64,
+        now: u64,
+    ) -> Result<SignedLease, Error> {
+        self.sign_inner(directory, attachment, binding, issued, expires, now)
+    }
+    #[cfg(not(feature = "openssl-backend"))]
     pub(crate) fn sign(
+        &self,
+        directory: &VerifiedDirectory,
+        attachment: &VerifiedAttachmentGrant,
+        binding: LeaseBinding,
+        issued: u64,
+        expires: u64,
+        now: u64,
+    ) -> Result<SignedLease, Error> {
+        self.sign_inner(directory, attachment, binding, issued, expires, now)
+    }
+    fn sign_inner(
         &self,
         directory: &VerifiedDirectory,
         attachment: &VerifiedAttachmentGrant,
@@ -306,6 +334,205 @@ impl VerifiedLease {
     }
 }
 
+/// Use-permit token: what one verified dynamic lease may do on the Linux
+/// data plane, for exactly one verified attachment.
+///
+/// Only [`verify_dynamic_use_permit`] constructs this. The inside lease
+/// already passed [`verify_envelope`] and its fields are private, so in
+/// production this value can come from nowhere else; the constructor also
+/// re-checks every binding between the lease and the attachment the caller
+/// hands in (net, subject, session, target core and generation,
+/// identity/access/attach epochs, and that the allocator really is the
+/// attachment's target core), and intersects the lease's validity with the
+/// attachment's. This token is necessary for TUN/route install but never
+/// sufficient: current ACK/revocation state and the live data-plane fence
+/// are still the caller's separate checks, and this type is deliberately
+/// NOT a `VerifiedStaticUsePermit` and must never be used as one.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VerifiedDynamicUsePermit {
+    lease_id: [u8; 16],
+    session_id: [u8; 16],
+    address: [u8; 4],
+    net_id: [u8; 16],
+    subject_hash: [u8; 32],
+    target_core_id: u8,
+    target_core_generation: u64,
+    identity_generation: u64,
+    access_epoch: u64,
+    attach_epoch: u64,
+    allocator_epoch: u64,
+    lease_epoch: u64,
+    validity: (u64, u64),
+}
+
+impl VerifiedDynamicUsePermit {
+    pub const fn lease_id(&self) -> [u8; 16] {
+        self.lease_id
+    }
+    pub const fn session_id(&self) -> [u8; 16] {
+        self.session_id
+    }
+    pub const fn address(&self) -> [u8; 4] {
+        self.address
+    }
+    pub const fn net_id(&self) -> [u8; 16] {
+        self.net_id
+    }
+    pub const fn subject_hash(&self) -> [u8; 32] {
+        self.subject_hash
+    }
+    pub const fn target_core_id(&self) -> u8 {
+        self.target_core_id
+    }
+    pub const fn target_core_generation(&self) -> u64 {
+        self.target_core_generation
+    }
+    pub const fn identity_generation(&self) -> u64 {
+        self.identity_generation
+    }
+    pub const fn access_epoch(&self) -> u64 {
+        self.access_epoch
+    }
+    pub const fn attach_epoch(&self) -> u64 {
+        self.attach_epoch
+    }
+    pub const fn allocator_epoch(&self) -> u64 {
+        self.allocator_epoch
+    }
+    pub const fn lease_epoch(&self) -> u64 {
+        self.lease_epoch
+    }
+    /// The usable window: the intersection of the lease and attachment
+    /// validity.
+    pub const fn validity(&self) -> (u64, u64) {
+        self.validity
+    }
+}
+
+/// Build the use permit from an already verified lease and attachment.
+///
+/// `lease` must be the value [`verify_envelope`] returned for this exact
+/// `attachment`; `VerifiedLease` cannot be fabricated in production, and the
+/// binding checks below are re-run here so a mismatched attachment cannot
+/// borrow the lease. The permit's validity is the intersection of the
+/// lease's `issued`/`expires` and the attachment's validity: either one
+/// lapsing, or an empty intersection, refuses the permit instead of
+/// issuing one for the wrong window.
+pub fn verify_dynamic_use_permit(
+    lease: &VerifiedLease,
+    attachment: &VerifiedAttachmentGrant,
+    now: u64,
+) -> Result<VerifiedDynamicUsePermit, Error> {
+    let binding = lease.binding();
+    let address = binding.address().address();
+    let (an, ae) = attachment.validity();
+    // The session of the verified lease must be this attachment's session;
+    // otherwise the lease would install its address in somebody else's
+    // attachment. The allocator must be the core this attachment was
+    // negotiated with, not any core that shares the substrate. Non-zero
+    // epochs everywhere: the epoch types already exclude zero at
+    // construction; the install gate keeps its own refusal so the invariant
+    // does not depend on decode-side checks. All of these share one pure
+    // refusal matrix with the tests.
+    check_dynamic_binding(
+        &DynamicBindingFacts {
+            lease_id: *binding.lease_id().as_bytes(),
+            lease_session_id: *binding.session_id().as_bytes(),
+            address: binding.address().address().octets(),
+            allocator: binding.allocator().id(),
+            allocator_epoch: binding.allocator_epoch().value(),
+            lease_epoch: binding.lease_epoch().value(),
+            lease_issued: lease.issued(),
+            lease_expires: lease.expires(),
+            attachment_session_id: attachment.session_id().as_bytes(),
+            attachment_validity: (an, ae),
+            target_core_id: attachment.target_core_id(),
+            target_core_generation: attachment.target_core_generation(),
+            identity_generation: attachment.identity_generation(),
+            access_epoch: attachment.access_epoch(),
+            attach_epoch: attachment.attach_epoch(),
+        },
+        now,
+    )?;
+    let not_before = lease.issued().max(an);
+    let expires = lease.expires().min(ae);
+    Ok(VerifiedDynamicUsePermit {
+        lease_id: *binding.lease_id().as_bytes(),
+        session_id: *binding.session_id().as_bytes(),
+        address: address.octets(),
+        net_id: attachment.net_id(),
+        subject_hash: attachment.subject_hash(),
+        target_core_id: attachment.target_core_id(),
+        target_core_generation: attachment.target_core_generation(),
+        identity_generation: attachment.identity_generation(),
+        access_epoch: attachment.access_epoch(),
+        attach_epoch: attachment.attach_epoch(),
+        allocator_epoch: binding.allocator_epoch().value(),
+        lease_epoch: binding.lease_epoch().value(),
+        validity: (not_before, expires),
+    })
+}
+
+/// Pure binding facts of a lease and an attachment, enough for the use
+/// permit's binding checks without either verified token. This is the
+/// exact projection [`verify_dynamic_use_permit`] validates; tests use it
+/// to exercise the refusal matrix without needing ML-DSA key material,
+/// which is unavailable on hosts whose OpenSSL lacks ML-DSA-65.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DynamicBindingFacts {
+    pub lease_id: [u8; 16],
+    pub lease_session_id: [u8; 16],
+    pub address: [u8; 4],
+    pub allocator: u8,
+    pub allocator_epoch: u64,
+    pub lease_epoch: u64,
+    pub lease_issued: u64,
+    pub lease_expires: u64,
+    pub attachment_session_id: [u8; 16],
+    pub attachment_validity: (u64, u64),
+    pub target_core_id: u8,
+    pub target_core_generation: u64,
+    pub identity_generation: u64,
+    pub access_epoch: u64,
+    pub attach_epoch: u64,
+}
+
+/// The refusal matrix of [`verify_dynamic_use_permit`] over pure facts.
+pub fn check_dynamic_binding(facts: &DynamicBindingFacts, now: u64) -> Result<(), Error> {
+    let (an, ae) = facts.attachment_validity;
+    if now < an || now >= ae {
+        return Err(Error);
+    }
+    if facts.lease_id == [0; 16] || facts.lease_session_id == [0; 16] {
+        return Err(Error);
+    }
+    let address = std::net::Ipv4Addr::from(facts.address);
+    if address.is_unspecified() || address.is_multicast() || address.is_broadcast() {
+        return Err(Error);
+    }
+    if facts.lease_session_id != facts.attachment_session_id {
+        return Err(Error);
+    }
+    if facts.allocator != facts.target_core_id {
+        return Err(Error);
+    }
+    if facts.identity_generation == 0
+        || facts.access_epoch == 0
+        || facts.attach_epoch == 0
+        || facts.target_core_generation == 0
+        || facts.allocator_epoch == 0
+        || facts.lease_epoch == 0
+    {
+        return Err(Error);
+    }
+    let not_before = facts.lease_issued.max(an);
+    let expires = facts.lease_expires.min(ae);
+    if not_before >= expires || now < not_before || now >= expires {
+        return Err(Error);
+    }
+    Ok(())
+}
+
 /// Decode an ASSIGN envelope and authenticate its exact binding with both
 /// operational signatures and independently verified directory/attachment.
 /// Never use unverified TBS fields to publish, and do not treat successful
@@ -359,4 +586,122 @@ pub fn verify_envelope(
 /// Convenience for rejecting malformed addresses before constructing bindings.
 pub fn address(octets: [u8; 4]) -> Result<LeaseAddress, Error> {
     LeaseAddress::new(std::net::Ipv4Addr::from(octets)).map_err(|_| Error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn facts() -> DynamicBindingFacts {
+        DynamicBindingFacts {
+            lease_id: [0x71; 16],
+            lease_session_id: [0x55; 16],
+            address: [10, 20, 1, 1],
+            allocator: 2,
+            allocator_epoch: 1,
+            lease_epoch: 1,
+            lease_issued: 1_500,
+            lease_expires: 10_000,
+            attachment_session_id: [0x55; 16],
+            attachment_validity: (1_000, 20_000),
+            target_core_id: 2,
+            target_core_generation: 11,
+            identity_generation: 13,
+            access_epoch: 4,
+            attach_epoch: 9,
+        }
+    }
+
+    #[test]
+    fn matching_binding_is_accepted() {
+        assert_eq!(check_dynamic_binding(&facts(), 1_500), Ok(()));
+        // The whole intersection is usable, not just its first instant.
+        assert_eq!(check_dynamic_binding(&facts(), 9_999), Ok(()));
+    }
+
+    #[test]
+    fn zero_lease_id_is_refused() {
+        let mut facts = facts();
+        facts.lease_id = [0; 16];
+        assert_eq!(check_dynamic_binding(&facts, 1_500), Err(Error));
+    }
+
+    #[test]
+    fn zero_session_id_is_refused() {
+        let mut facts = facts();
+        facts.lease_session_id = [0; 16];
+        assert_eq!(check_dynamic_binding(&facts, 1_500), Err(Error));
+    }
+
+    #[test]
+    fn wrong_session_is_refused() {
+        let mut facts = facts();
+        facts.lease_session_id = [9; 16];
+        assert_eq!(check_dynamic_binding(&facts, 1_500), Err(Error));
+    }
+
+    #[test]
+    fn wrong_allocator_is_refused() {
+        let mut facts = facts();
+        facts.allocator = 1;
+        assert_eq!(check_dynamic_binding(&facts, 1_500), Err(Error));
+    }
+
+    #[test]
+    fn unspecified_address_is_refused() {
+        let mut facts = facts();
+        facts.address = [0, 0, 0, 0];
+        assert_eq!(check_dynamic_binding(&facts, 1_500), Err(Error));
+    }
+
+    #[test]
+    fn zero_attach_epoch_is_refused() {
+        let mut facts = facts();
+        facts.attach_epoch = 0;
+        assert_eq!(check_dynamic_binding(&facts, 1_500), Err(Error));
+    }
+
+    #[test]
+    fn zero_access_epoch_is_refused() {
+        let mut facts = facts();
+        facts.access_epoch = 0;
+        assert_eq!(check_dynamic_binding(&facts, 1_500), Err(Error));
+    }
+
+    #[test]
+    fn zero_allocator_epoch_is_refused() {
+        let mut facts = facts();
+        facts.allocator_epoch = 0;
+        assert_eq!(check_dynamic_binding(&facts, 1_500), Err(Error));
+    }
+
+    #[test]
+    fn zero_lease_epoch_is_refused() {
+        let mut facts = facts();
+        facts.lease_epoch = 0;
+        assert_eq!(check_dynamic_binding(&facts, 1_500), Err(Error));
+    }
+
+    #[test]
+    fn expired_lease_is_refused() {
+        assert_eq!(check_dynamic_binding(&facts(), 10_000), Err(Error));
+    }
+
+    #[test]
+    fn expired_attachment_is_refused() {
+        assert_eq!(check_dynamic_binding(&facts(), 20_000), Err(Error));
+    }
+
+    #[test]
+    fn empty_intersection_is_refused() {
+        let mut facts = facts();
+        facts.lease_issued = 21_000;
+        facts.lease_expires = 22_000;
+        assert_eq!(check_dynamic_binding(&facts, 21_000), Err(Error));
+    }
+
+    #[test]
+    fn not_yet_issued_is_refused() {
+        assert_eq!(check_dynamic_binding(&facts(), 1_499), Err(Error));
+    }
 }
