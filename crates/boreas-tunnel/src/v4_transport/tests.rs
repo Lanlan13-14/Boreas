@@ -720,13 +720,10 @@ fn wss_ingress_serves_page_only_when_explicitly_enabled() {
             ),
         }
         let result = server.join().expect("server");
-        if enabled {
-            assert_eq!(result, Err(V4TransportError::HttpComplete));
-        } else {
-            assert_eq!(
-                result,
-                Err(V4TransportError::Upgrade(WsError::InvalidTarget))
-            );
+        match (enabled, result) {
+            (true, Err(V4TransportError::HttpComplete)) => {}
+            (false, Err(V4TransportError::Upgrade(WsError::InvalidTarget))) => {}
+            (_, other) => panic!("unexpected WSS fallback result: {other:?}"),
         }
     }
 }
