@@ -74,4 +74,4 @@ jobs:
         run: |
           cargo build --locked --release -p boreas-cli --features openssl-inner-tls
       - name: Exercise authenticated network
-        run: bash tools/release/netns_daemon_smoke.sh target/release/boreas
+        run: sudo -E env "PATH=$PATH" bash tools/release/netns_daemon_smoke.sh target/release/boreas
