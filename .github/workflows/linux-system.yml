@@ -68,5 +68,10 @@ jobs:
           cargo clippy --locked --workspace --all-targets --features boreas-cli/openssl-inner-tls,boreas-dns/secure-upstream -- -D warnings
           cargo test --locked --workspace --features boreas-cli/openssl-inner-tls,boreas-dns/secure-upstream -- --test-threads="$(nproc)"
           sudo -E env "PATH=$PATH" BOREAS_REQUIRE_TUN=1 cargo test --locked -p boreas-tun --test linux_device -- --test-threads=1
+      - name: Build OpenSSL release binary
+        env:
+          BINARY_PATH: ${{ github.workspace }}/target/release/boreas
+        run: |
+          cargo build --locked --release -p boreas-cli --features openssl-inner-tls
       - name: Exercise authenticated network
-        run: bash tools/release/netns_daemon_smoke.sh
+        run: bash tools/release/netns_daemon_smoke.sh target/release/boreas
