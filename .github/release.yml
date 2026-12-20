@@ -1,4 +1,4 @@
-# GitHub-generated draft notes organize merged PRs; this does not publish a release.
+# GitHub-generated draft notes group merged changes before a release.
 changelog:
   exclude:
     labels:

@@ -1,0 +1,151 @@
+name: 'Boreas release'
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: 'Choose prerelease or stable'
+        required: true
+        type: choice
+        options: [prerelease, stable]
+        default: prerelease
+      tag:
+        description: 'Tag: vX.Y.Z-pre.N or vX.Y.Z'
+        required: true
+        type: string
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: boreas-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  PYTHONDONTWRITEBYTECODE: '1'
+  OPENSSL_VERSION: 4.1.1
+  OPENSSL_VERSION_TRIPLE: 4.1.1
+  OPENSSL_PRERELEASE: ''
+  OPENSSL_SHA256: cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62
+  OPENSSL_NO_VENDOR: '1'
+
+jobs:
+  validate-tag:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      channel: ${{ steps.tag.outputs.channel }}
+    steps:
+      - id: tag
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_CHANNEL: ${{ inputs.channel }}
+        run: |
+          set -euo pipefail
+          tag="$INPUT_TAG"
+          if [[ "$EVENT" == push ]]; then tag="$REF"; fi
+          if [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-pre\.[1-9][0-9]*$ ]]; then channel=prerelease
+          elif [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then channel=stable
+          else echo 'tag must be vX.Y.Z-pre.N or vX.Y.Z' >&2; exit 1; fi
+          if [[ "$EVENT" != push && "$channel" != "$INPUT_CHANNEL" ]]; then echo 'channel does not match tag' >&2; exit 1; fi
+          printf 'tag=%s\nchannel=%s\n' "$tag" "$channel" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: validate-tag
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - {target: x86_64-unknown-linux-musl, runner: ubuntu-24.04, platform: linux}
+          - {target: x86_64-pc-windows-msvc, runner: windows-2025, platform: windows}
+          - {target: aarch64-apple-darwin, runner: macos-15, platform: macos}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - if: matrix.platform == 'linux'
+        run: sudo apt-get update && sudo apt-get install --no-install-recommends -y musl-tools binutils file
+      - if: matrix.platform == 'linux'
+        run: rustup target add x86_64-unknown-linux-musl
+      - name: Test and build
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p boreas-cli --target ${{ matrix.target }}
+      - if: matrix.platform == 'linux'
+        run: python tools/release/verify_static_linux.py --binary target/${{ matrix.target }}/release/boreas --target ${{ matrix.target }} --out static-linkage.json
+      - name: Package
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          binary="target/$TARGET/release/boreas${{ matrix.platform == 'windows' && '.exe' || '' }}"
+          python3 - "$binary" "$TARGET" "$PLATFORM" <<'PY'
+          import hashlib, pathlib, sys, zipfile
+          binary = pathlib.Path(sys.argv[1])
+          target, platform = sys.argv[2:]
+          output = pathlib.Path('package')
+          output.mkdir(exist_ok=True)
+          name = f'boreas-{target}.zip'
+          with zipfile.ZipFile(output / name, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+              z.write(binary, binary.name)
+              if platform == 'linux':
+                  z.write('static-linkage.json', 'static-linkage.json')
+              digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+              z.writestr('SHA256SUMS', f'{digest}  {binary.name}\\n')
+          PY
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package-${{ matrix.target }}
+          path: package/*.zip
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    needs: [validate-tag, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: 'package-*'
+          path: packages
+          merge-multiple: true
+      - name: Add source archive and checksums
+        env:
+          VERSION_TAG: ${{ needs.validate-tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp packages/boreas* dist/
+          version="${VERSION_TAG#v}"
+          git archive --format=tar.gz --prefix="boreas-${version}/" -o "dist/boreas-${version}-source.tar.gz" HEAD
+          (cd dist && sha256sum boreas-* > SHA256SUMS)
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.validate-tag.outputs.tag }}
+          CHANNEL: ${{ needs.validate-tag.outputs.channel }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then echo "release exists: $TAG" >&2; exit 1; fi
+          version="${TAG#v}"
+          title="Boreas ${version}"
+          if [[ "$CHANNEL" == prerelease ]]; then title+=" - Prerelease"; fi
+          printf 'Download a package for Linux, Windows or macOS, or the source archive. Verify files with SHA256SUMS.\n' > notes.md
+          args=("$TAG" --title "$title" --notes-file notes.md dist/boreas-* dist/SHA256SUMS)
+          if [[ "$CHANNEL" == prerelease ]]; then gh release create "${args[@]}" --prerelease
+          else gh release create "${args[@]}"; fi

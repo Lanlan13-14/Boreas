@@ -1,0 +1,44 @@
+name: 'Security audit'
+
+on:
+  push:
+    branches: [main]
+    paths: ['Cargo.toml', 'Cargo.lock', 'crates/**/Cargo.toml', 'tools/dependencies/**', '.github/workflows/**']
+  pull_request:
+    branches: [main]
+    paths: ['Cargo.toml', 'Cargo.lock', 'crates/**/Cargo.toml', 'tools/dependencies/**', '.github/workflows/**']
+  schedule:
+    - cron: '31 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONDONTWRITEBYTECODE: '1'
+  CARGO_TERM_COLOR: never
+
+jobs:
+  audit:
+    name: Dependency and workflow security audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Validate lock and run RustSec
+        run: |
+          set -euo pipefail
+          cargo metadata --locked --format-version 1 > /dev/null
+          cargo install cargo-audit --version '=0.23.0' --locked
+          git clone --depth 1 https://github.com/RustSec/advisory-db.git "$RUNNER_TEMP/advisory-db"
+          cargo audit --file Cargo.lock --db "$RUNNER_TEMP/advisory-db" --no-fetch --deny warnings
+      - name: Verify dependency review data and workflow pins
+        run: |
+          python tools/dependencies/check-crate-review.py --verify-candidates
+          python tools/dependencies/test-report-logic.py
+          python tools/dependencies/audit-action-pins.py

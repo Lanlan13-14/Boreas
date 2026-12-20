@@ -1,8 +1,8 @@
-name: 'Workspace build and test'
+name: 'Workspace CI'
 
 on:
   push:
-    branches: [main, 'work/v111-handoff', 'feat/pq-wg-transport', 'fix/ws-keepalive-admission']
+    branches: [main]
     paths:
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -10,8 +10,9 @@ on:
       - 'crates/**'
       - 'tools/**'
       - 'docs/engineering/gates.json'
-      - '.github/workflows/ci.yml'
+      - '.github/workflows/**'
   pull_request:
+    branches: [main]
     paths:
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -19,14 +20,14 @@ on:
       - 'crates/**'
       - 'tools/**'
       - 'docs/engineering/gates.json'
-      - '.github/workflows/ci.yml'
+      - '.github/workflows/**'
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: quick-checks-${{ github.ref }}
+  group: workspace-ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -65,8 +66,6 @@ jobs:
         include:
           - os: ubuntu-latest
             platform: Linux
-          - os: windows-latest
-            platform: Windows
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable

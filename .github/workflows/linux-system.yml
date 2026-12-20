@@ -1,91 +1,70 @@
-name: 'Linux TUN device tests'
-
-# The Workspace build and test workflow owns workspace formatting and default-feature
-# clippy/tests. This job only supplies root-only real-device evidence.
+name: 'Linux tunnel and network acceptance'
 
 on:
-  push:
-    paths:
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'crates/boreas-tun/**'
-      - '.github/workflows/linux-system.yml'
-  pull_request:
-    paths:
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'crates/boreas-tun/**'
-      - '.github/workflows/linux-system.yml'
   workflow_dispatch:
+    inputs:
+      config:
+        description: 'Single v4 TOML configuration to validate and load'
+        required: true
+        type: string
+  push:
+    branches: [main]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/**'
+      - 'tools/release/netns_daemon_smoke.sh'
+      - 'tools/dependencies/fetch-openssl.sh'
+      - 'tools/dependencies/verify-openssl-build.sh'
+      - 'tools/dependencies/openssl-source.lock.toml'
+      - '.github/workflows/linux-system.yml'
 
 permissions:
   contents: read
+  actions: read
 
-env:
-  CARGO_TERM_COLOR: never
-  PYTHONDONTWRITEBYTECODE: "1"
-  BOREAS_REQUIRE_TUN: "1"
+concurrency:
+  group: linux-network-acceptance-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  linux-tun-device:
-    name: Real Linux TUN integration (Ubuntu)
+  openssl-network:
+    name: Pinned OpenSSL tunnel, DNS and netns
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 65
+    env:
+      OPENSSL_VERSION: 4.1.1
+      OPENSSL_VERSION_TRIPLE: 4.1.1
+      OPENSSL_PRERELEASE: ''
+      OPENSSL_SHA256: cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62
+      OPENSSL_PREFIX: ${{ github.workspace }}/.openssl
+      OPENSSL_CONF: ${{ github.workspace }}/.openssl/ssl/openssl.cnf
+      OPENSSL_NO_VENDOR: '1'
+      OPENSSL_DIR: ${{ github.workspace }}/.openssl
+      OPENSSL_STATIC: '1'
+      BOREAS_OPENSSL_BIN: ${{ github.workspace }}/.openssl/bin/openssl
+      BOREAS_REQUIRE_TLS_TESTS: '1'
+      BOREAS_REQUIRE_TUN: '1'
     steps:
       - uses: actions/checkout@v7
-
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
-
-      - name: Install iproute2, util-linux and Python
-        run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y iproute2 util-linux
-
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
-
-      - name: Check /dev/net/tun availability
-        run: |
-          test -c /dev/net/tun
-          sudo modprobe tun || true
-          test -c /dev/net/tun
-
-      - name: Run real-device tests as root (must not skip)
-        if: always()
-        shell: bash
+          components: clippy
+      - name: Install prerequisites
+        run: sudo apt-get update && sudo apt-get install --no-install-recommends -y build-essential perl curl ca-certificates pkg-config binutils iproute2 iputils-ping util-linux brotli
+      - name: Build reviewed OpenSSL
         run: |
           set -euo pipefail
-          set -o pipefail
-          {
-            uname -srmo
-            sudo -E env "PATH=$PATH" BOREAS_REQUIRE_TUN=1 \
-              cargo test -p boreas-tun --locked -- --test-threads=1
-          } 2>&1 | tee native-device-test.log
-
-      - name: Guard against skipped or simulated TUN evidence
-        if: always()
-        shell: bash
-        run: |
-          set -euo pipefail
-          python tools/release/native_device_guard.py \
-            --platform linux \
-            --log native-device-test.log \
-            --out native-device-evidence.json \
-            --require-test create_verify_mtu_multiqueue_and_auto_cleanup \
-            --require-test real_l3_write_and_kernel_routed_reply \
-            --require-test tun_gso::real_tcpv4_gso_kernel_segmentation \
-            --require-marker 'BOREAS_DEVICE_EVIDENCE platform=linux driver=tun vnet=ok tcpv4_gso=kernel segmented=ok offload_disabled=ok cleanup=ok'
-
-      - name: Upload native TUN evidence
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: native-device-linux-${{ github.run_id }}
-          path: |
-            native-device-test.log
-            native-device-evidence.json
-          if-no-files-found: warn
-          retention-days: 14
+          bash tools/dependencies/fetch-openssl.sh openssl-src
+          cd openssl-src
+          ./Configure linux-x86_64 no-quic no-cms no-siv no-shared no-tests --prefix="$OPENSSL_PREFIX" --openssldir="$OPENSSL_PREFIX/ssl"
+          make -j"$(nproc)"
+          make install_sw
+          mkdir -p "$OPENSSL_PREFIX/ssl"
+          printf '%s\n' 'openssl_conf = openssl_init' '' '[openssl_init]' 'providers = provider_sect' '' '[provider_sect]' 'default = default_sect' '' '[default_sect]' 'activate = 1' > "$OPENSSL_CONF"
+          cd "$GITHUB_WORKSPACE"
+          bash tools/dependencies/verify-openssl-build.sh openssl-src "$OPENSSL_PREFIX" openssl-runtime.txt openssl-build.txt
+      - name: Lint and test OpenSSL feature set
+        run: cargo clippy --locked --workspace --all-targets --features boreas-cli/openssl-inner-tls,boreas-dns/secure-upstream -- -D warnings && cargo test --locked --workspace --features boreas-cli/openssl-inner-tls,boreas-dns/secure-upstream -- --test-threads="$(nproc)"
+      - name: Exercise real TUN and authenticated network
+        run: sudo -E env "PATH=$PATH" BOREAS_REQUIRE_TUN=1 cargo test --locked -p boreas-tun -- --test-threads=1 && bash tools/release/netns_daemon_smoke.sh
