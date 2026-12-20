@@ -2320,11 +2320,20 @@ fn real_wrong_actual_ipv4_cannot_reach_handoff(use_wss: bool) {
 
 fn assert_seal(seal: &AttachmentEvidenceSeal, attached: &EdgeAttached) {
     assert_eq!(seal.grant(), &attached.grant);
-    assert_eq!(seal.permit(), &attached.permit);
-    assert_eq!(seal.assignment(), &attached.assignment);
+    assert_eq!(seal.permit(), Some(&attached.permit));
+    assert_eq!(seal.assignment(), Some(&attached.assignment));
     assert_eq!(seal.address(), attached.address);
-    assert_eq!(seal.address().address, seal.permit().address());
-    assert_eq!(seal.address().address, seal.assignment().address().octets());
+    assert_eq!(
+        seal.address().address,
+        seal.permit().expect("static seal permit").address()
+    );
+    assert_eq!(
+        seal.address().address,
+        seal.assignment()
+            .expect("static seal assignment")
+            .address()
+            .octets()
+    );
     // Debug must name the redaction and must not inline the exporter bytes.
     let rendered = format!("{seal:?}");
     assert!(rendered.contains("channel_binding: \"<redacted>\""));
@@ -2430,26 +2439,51 @@ fn real_cross_session_evidence(use_wss: bool) {
 fn real_seal_binds_address_class_and_utc(use_wss: bool) {
     let mut fixture = bilateral_attached_pair(use_wss);
     let seal = fixture.edge.attachment_evidence().expect("edge seal");
-    let octets = seal.assignment().address().octets();
-    assert_eq!(seal.permit().address(), octets);
+    let octets = seal
+        .assignment()
+        .expect("static seal assignment")
+        .address()
+        .octets();
+    assert_eq!(seal.permit().expect("static seal permit").address(), octets);
     assert_eq!(
-        seal.permit().assignment_epoch(),
-        seal.assignment().assignment_epoch()
+        seal.permit()
+            .expect("static seal permit")
+            .assignment_epoch(),
+        seal.assignment()
+            .expect("static seal assignment")
+            .assignment_epoch()
     );
     assert_ne!(octets, [0, 0, 0, 0]);
     assert!(seal.poll_authorized(real_tls::NOW_US));
     // The fixture's assignment/access/policy windows open after zero. Zero is
     // still a representable not_before, so expiry is the exclusive end rather
     // than any assumption that a zero start is invalid.
-    assert!(seal.assignment().validity().0 > 0);
+    assert!(
+        seal.assignment()
+            .expect("static seal assignment")
+            .validity()
+            .0
+            > 0
+    );
     assert!(!seal.poll_authorized(0));
-    assert!(!seal.poll_authorized(seal.assignment().validity().0 - 1));
+    assert!(
+        !seal.poll_authorized(
+            seal.assignment()
+                .expect("static seal assignment")
+                .validity()
+                .0
+                - 1
+        )
+    );
     assert!(seal.grant().validity().0 == real_tls::NOW_US);
-    assert!(seal.permit().validity().0 == real_tls::NOW_US);
+    assert!(seal.permit().expect("static seal permit").validity().0 == real_tls::NOW_US);
     let expired = [
         seal.grant().validity().1,
-        seal.permit().validity().1,
-        seal.assignment().validity().1,
+        seal.permit().expect("static seal permit").validity().1,
+        seal.assignment()
+            .expect("static seal assignment")
+            .validity()
+            .1,
         seal.access_validity().1,
         seal.core_authorization_validity().1,
         seal.core_hop_validity().1,
@@ -2742,18 +2776,30 @@ fn seal_records_static_branch_and_follows_guard_address_state() {
     assert_eq!(evidence.address(), seal.address().address);
     assert_eq!(
         evidence.permit_ticket(),
-        Some((seal.permit().permit_id(), seal.permit().permit_seq())),
+        Some((
+            seal.permit().expect("static seal permit").permit_id(),
+            seal.permit().expect("static seal permit").permit_seq()
+        )),
     );
     assert_eq!(
         seal.address().epoch,
-        AddressEpoch::from_raw(seal.permit().permit_seq()).unwrap()
+        AddressEpoch::from_raw(seal.permit().expect("static seal permit").permit_seq()).unwrap()
     );
     assert_eq!(
         seal.address().address_ref.as_bytes(),
-        seal.permit().assignment_id()
+        seal.permit().expect("static seal permit").assignment_id()
     );
-    assert_eq!(seal.address().address, seal.permit().address());
-    assert_eq!(seal.address().address, seal.assignment().address().octets());
+    assert_eq!(
+        seal.address().address,
+        seal.permit().expect("static seal permit").address()
+    );
+    assert_eq!(
+        seal.address().address,
+        seal.assignment()
+            .expect("static seal assignment")
+            .address()
+            .octets()
+    );
     assert_eq!(
         seal.grant().session_id(),
         owners.attached.grant.session_id()

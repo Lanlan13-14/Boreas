@@ -400,7 +400,11 @@ fn local_matches_seal(s: &CurrentState<'_>) -> bool {
         return true;
     };
     let grant = seal.grant();
-    let permit = seal.permit();
+    let Some(permit) = seal.permit() else {
+        // This authority validates only static packet endpoints. A dynamic
+        // lease seal must wait for the dynamic business owner.
+        return false;
+    };
     let local = &s.local;
     local.attachment.session_id() == grant.session_id()
         && local.attachment.attach_epoch() == grant.attach_epoch()

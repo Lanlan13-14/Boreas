@@ -72,6 +72,10 @@ pub mod mesh_route;
 pub mod v4_admission;
 #[cfg(feature = "openssl-inner-tls")]
 pub mod v4_attach_session;
+/// Post-ATTACH ADDRESS wire/time helpers (self-contained; no session
+/// ownership). Gated with the ADDRESS lane it validates.
+#[cfg(feature = "openssl-inner-tls")]
+pub mod v4_attach_address_transport;
 pub mod v4_bounded_ingress;
 pub mod v4_credit;
 #[cfg(any(test, feature = "openssl-inner-tls"))]
