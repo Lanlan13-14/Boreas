@@ -1,31 +1,31 @@
 # Boreas v4
 
-[简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md) · [English](README.en.md)
+[简体中文](README.md) · [繁體中文](README.zh-TW.md) · [English](README.en.md)
 
-Boreas connects Linux hosts across separate networks through an encrypted virtual IP network. A Core provides a reachable network entry; Edge nodes connect to it and communicate using private tunnel addresses.
+Boreas 通过加密虚拟 IP 网络连接不同网络中的 Linux 主机。Core 提供可连接的网络入口，Edge 连接 Core，并通过私有隧道地址与对端通信。
 
 ```text
-Edge host ───────── encrypted tunnel ───────── Core
+Edge 主机 ───────── 加密隧道 ───────── Core
 ```
 
-## What it does
+## 功能
 
-- Carries IPv4 traffic through Linux TUN interfaces.
-- Connects Core and Edge nodes over Direct TCP or WebSocket Secure (WSS).
-- Uses per-node credentials, signed network policy, static address assignments, and route selection.
-- Provides private tunnel addresses for host-to-host IPv4 connectivity.
+- 通过 Linux TUN 接口传送 IPv4 流量。
+- 使用 Direct TCP 或 WebSocket Secure（WSS）连接 Core 与 Edge。
+- 使用节点私有凭据、签名网络策略、静态地址许可和路由选择。
+- 为主机间 IPv4 通信提供私有隧道地址。
 
-Boreas v4 uses authenticated network and transport components. Each Core or Edge node is described by a versioned TOML configuration. Core configuration defines listeners, network trust, static address assignments, and routes. Edge configuration defines its Core endpoint, node credential, signed address assignment, and routes.
+Boreas v4 使用版本化 TOML 配置描述 Core 和 Edge。Core 配置监听器、网络信任、静态地址与路由；每台 Edge 配置 Core endpoint、节点凭据、签名地址许可与路由。
 
-## Documentation
+## 文档
 
-- [Documentation index](docs/README.en.md)
-- [Configuration contract](docs/config-v4-contract.en.md)
-- [Configuration reference](docs/config/README.en.md)
-- [Linux host deployment](docs/deployment/README.en.md)
-- [Installation](docs/deployment/INSTALL.en.md)
-- [Identity and network materials](docs/enrollment/README.en.md)
-- [Upgrade](docs/upgrade/README.en.md)
-- [Releases](docs/releases/README.en.md)
-- [Protocol documents](docs/protocol/)
-- [License](LICENSE)
+- [文档索引](docs/README.md)
+- [配置契约](docs/config-v4-contract.zh-CN.md)
+- [配置参考](docs/config/README.md)
+- [Linux 双机部署](docs/deployment/README.md)
+- [安装指南](docs/deployment/INSTALL.md)
+- [身份与网络材料](docs/enrollment/README.md)
+- [升级](docs/upgrade/README.md)
+- [发布版本](docs/releases/README.md)
+- [协议文档](docs/protocol/)
+- [许可证](LICENSE)
