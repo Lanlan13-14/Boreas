@@ -44,10 +44,9 @@ jobs:
       OPENSSL_STATIC: '1'
       BOREAS_OPENSSL_BIN: ${{ github.workspace }}/.openssl/bin/openssl
       BOREAS_REQUIRE_TLS_TESTS: '1'
-      BOREAS_REQUIRE_TUN: '1'
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable snapshot
         with:
           components: clippy
       - name: Install prerequisites
@@ -65,6 +64,9 @@ jobs:
           cd "$GITHUB_WORKSPACE"
           bash tools/dependencies/verify-openssl-build.sh openssl-src "$OPENSSL_PREFIX" openssl-runtime.txt openssl-build.txt
       - name: Lint and test OpenSSL feature set
-        run: cargo clippy --locked --workspace --all-targets --features boreas-cli/openssl-inner-tls,boreas-dns/secure-upstream -- -D warnings && cargo test --locked --workspace --features boreas-cli/openssl-inner-tls,boreas-dns/secure-upstream -- --test-threads="$(nproc)"
-      - name: Exercise real TUN and authenticated network
-        run: sudo -E env "PATH=$PATH" BOREAS_REQUIRE_TUN=1 cargo test --locked -p boreas-tun -- --test-threads=1 && bash tools/release/netns_daemon_smoke.sh
+        run: |
+          cargo clippy --locked --workspace --all-targets --features boreas-cli/openssl-inner-tls,boreas-dns/secure-upstream -- -D warnings
+          cargo test --locked --workspace --features boreas-cli/openssl-inner-tls,boreas-dns/secure-upstream -- --test-threads="$(nproc)"
+          sudo -E env "PATH=$PATH" BOREAS_REQUIRE_TUN=1 cargo test --locked -p boreas-tun --test linux_device -- --test-threads=1
+      - name: Exercise authenticated network
+        run: bash tools/release/netns_daemon_smoke.sh

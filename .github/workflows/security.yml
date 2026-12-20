@@ -28,8 +28,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable snapshot
       - name: Validate lock and run RustSec
         run: |
           set -euo pipefail
@@ -41,4 +41,4 @@ jobs:
         run: |
           python tools/dependencies/check-crate-review.py --verify-candidates
           python tools/dependencies/test-report-logic.py
-          python tools/dependencies/audit-action-pins.py
+          python tools/dependencies/check-action-pins.py
