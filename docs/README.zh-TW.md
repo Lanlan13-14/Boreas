@@ -1,22 +1,36 @@
-# Boreas 文件
+# Boreas
 
-本目錄提供 Boreas v4 的安裝、設定、部署、升級、網路材料和發佈指南。
+[简体中文](../README.zh-CN.md) · [繁體中文](../README.zh-TW.md) · [English](../README.en.md)
 
-## 快速入口
+Boreas 透過加密虛擬 IP 網路連接不同網路中的 Linux 主機。Core 提供可連線的網路入口；Edge 連上 Core，並透過私有隧道位址通訊。
+
+```text
+Edge 主機 ───────── 加密隧道 ───────── Core
+```
+
+## 功能
+
+- 透過 Linux TUN 介面傳送 IPv4 流量。
+- 使用 Direct TCP 或 WebSocket Secure（WSS）連接 Core 和 Edge。
+- 使用節點私有憑據、簽章網路策略、靜態位址許可和路由選擇。
+- 為主機間 IPv4 連線提供私有隧道位址。
+
+Boreas v4 以已驗證的網路授權和傳輸元件為基礎，透過版本化 TOML 設定描述 Core 與 Edge 節點。Core 設定監聽器、網路信任、靜態位址和路由策略；每台 Edge 設定 Core endpoint、節點憑據、簽章位址許可和路由策略。
+
+## 文件
 
 - [專案介紹](../README.zh-TW.md)
 - [設定契約](config-v4-contract.zh-TW.md)
 - [設定參考](config/README.zh-TW.md)
-- [Linux 雙主機部署](deployment/README.zh-TW.md)
+- [Linux 雙機部署](deployment/README.zh-TW.md)
 - [安裝指南](deployment/INSTALL.zh-TW.md)
-- [Core 與多台 Edge 拓撲](deployment/linux-core-mesh-topology.zh-TW.md)
+- [Core 與多 Edge 拓撲](deployment/linux-core-mesh-topology.zh-TW.md)
 - [身分與網路材料](enrollment/README.zh-TW.md)
 - [升級](upgrade/README.zh-TW.md)
-- [發佈](releases/README.zh-TW.md)
-- [協定文件](protocol/)
+- [發行版本](releases/README.zh-TW.md)
+- [協議文件](protocol/)
+- [授權](../LICENSE)
 
-## 文件範圍
+---
 
-Boreas 使用 `version = 4` 的 TOML 設定。每份設定描述一個 Edge 或 Core 節點。本目錄的 v4 文件說明命令列入口、設定欄位、安裝步驟和部署範例。
-
-簡體中文、繁體中文和英文指南使用相同的設定模型和操作步驟。
+[简体中文索引](README.md) · [English index](README.en.md)

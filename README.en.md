@@ -1,5 +1,7 @@
 # Boreas
 
+[简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md) · [English](README.en.md)
+
 Boreas connects Linux hosts across separate networks through an encrypted virtual IP network. A Core provides a reachable network entry; Edge nodes connect to it and communicate using private tunnel addresses.
 
 ```text
@@ -17,7 +19,7 @@ Boreas v4 is built around authenticated network and transport components, with C
 
 ## Documentation
 
-- [Documentation index](docs/README.md)
+- [Documentation index](docs/README.en.md)
 - [Configuration contract](docs/config-v4-contract.en.md)
 - [Configuration reference](docs/config/README.en.md)
 - [Linux host deployment](docs/deployment/README.en.md)
