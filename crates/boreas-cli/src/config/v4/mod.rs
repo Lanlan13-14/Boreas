@@ -71,12 +71,15 @@ revocation-mldsa65 = "revocation-pq-signature"
 "#;
     let single = [node, trust, listener, hop].concat();
     let single = validate(Shape::SingleFile, &[Part::new(0, "<single>", &single)]).unwrap();
-    let merged = validate(Shape::Directory, &[
-        Part::new(3, "30-hop.toml", hop),
-        Part::new(2, "20-listen.toml", listener),
-        Part::new(0, "00-node.toml", node),
-        Part::new(1, "10-trust.toml", trust),
-    ])
+    let merged = validate(
+        Shape::Directory,
+        &[
+            Part::new(3, "30-hop.toml", hop),
+            Part::new(2, "20-listen.toml", listener),
+            Part::new(0, "00-node.toml", node),
+            Part::new(1, "10-trust.toml", trust),
+        ],
+    )
     .unwrap();
     assert_eq!(single, merged);
     assert_eq!(
@@ -105,17 +108,17 @@ root-pin = "trust-fixture"
 policy = "policy-fixture"
 "#;
     assert!(
-        load::validate(source::Shape::SingleFile, &[merge::Part::new(
-            0, "<single>", edge
-        )])
+        load::validate(
+            source::Shape::SingleFile,
+            &[merge::Part::new(0, "<single>", edge)]
+        )
         .is_ok()
     );
     assert!(matches!(
-        load::validate(source::Shape::Directory, &[merge::Part::new(
-            0,
-            "edge.toml",
-            edge
-        )]),
+        load::validate(
+            source::Shape::Directory,
+            &[merge::Part::new(0, "edge.toml", edge)]
+        ),
         Err(load::LoadError::EdgeDirectory)
     ));
 }
@@ -142,9 +145,10 @@ advertise = "wss://core.example.test/tunnel"
 certificate-chain = "certificate-fixture"
 private-key = "tls-key-fixture"
 "#;
-    let config = load::validate(source::Shape::SingleFile, &[merge::Part::new(
-        0, "<single>", core,
-    )])
+    let config = load::validate(
+        source::Shape::SingleFile,
+        &[merge::Part::new(0, "<single>", core)],
+    )
     .unwrap();
     assert_eq!(config.role, model::Role::Core);
     assert_eq!(config.wss_ping_interval.unwrap().seconds(), 30);

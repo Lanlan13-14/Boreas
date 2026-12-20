@@ -2098,11 +2098,8 @@ ipv6 = false
     #[cfg(unix)]
     #[test]
     fn shipped_v2_example_stays_in_sync_with_the_schema() {
-        let example = Config::parse_toml(
-            include_str!("../../../docs/config/config.example.toml"),
-            NO_CAPS,
-        )
-        .expect("docs/config/config.example.toml must validate");
+        let example = Config::parse_toml(include_str!("config/fixtures/legacy-v2.toml"), NO_CAPS)
+            .expect("legacy v2 fixture must validate");
         assert_eq!(example.schema, SchemaVersion::V2);
         assert_eq!(example.identity.node_id, 1);
         assert!(!example.limits.default_route);
@@ -2113,11 +2110,8 @@ ipv6 = false
     #[cfg(unix)]
     #[test]
     fn shipped_legacy_example_migrates() {
-        let legacy = Config::parse_toml(
-            include_str!("../../../docs/config/config.legacy-v1.example.toml"),
-            NO_CAPS,
-        )
-        .expect("legacy example must migrate");
+        let legacy = Config::parse_toml(include_str!("config/fixtures/legacy-v1.toml"), NO_CAPS)
+            .expect("legacy example must migrate");
         assert_eq!(legacy.schema, SchemaVersion::LegacyV1);
         let reparsed = Config::parse_toml(&legacy.to_v2_toml(), NO_CAPS).unwrap();
         assert_eq!(reparsed.schema, SchemaVersion::V2);

@@ -1135,18 +1135,21 @@ fn core_control_accepts_every_listed_key_and_no_private_material() {
     // The contract is exactly ten top-level keys in schema order; `peer-hops`
     // sits between `status` and `peers` and is a first-class member of the
     // closed set, not a nested detail of `peers`.
-    assert_eq!(super::CORE_CONTROL_KEYS, &[
-        "manifest",
-        "manifest-ed25519",
-        "manifest-mldsa65",
-        "grants",
-        "revokers",
-        "key-bindings",
-        "status",
-        "peer-hops",
-        "peers",
-        "fence",
-    ]);
+    assert_eq!(
+        super::CORE_CONTROL_KEYS,
+        &[
+            "manifest",
+            "manifest-ed25519",
+            "manifest-mldsa65",
+            "grants",
+            "revokers",
+            "key-bindings",
+            "status",
+            "peer-hops",
+            "peers",
+            "fence",
+        ]
+    );
     // Every key of the closed set is accepted at the schema phase...
     for key in super::CORE_CONTROL_KEYS {
         let source = CORE_DIRECT.replace(

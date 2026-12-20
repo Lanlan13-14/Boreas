@@ -717,18 +717,21 @@ fn control_key_set_is_exactly_ten_schema_keys() {
         .expect("core.control must be present");
     let mut keys: Vec<&str> = control.keys().map(String::as_str).collect();
     keys.sort_unstable();
-    assert_eq!(keys, [
-        "fence",
-        "grants",
-        "key-bindings",
-        "manifest",
-        "manifest-ed25519",
-        "manifest-mldsa65",
-        "peer-hops",
-        "peers",
-        "revokers",
-        "status",
-    ]);
+    assert_eq!(
+        keys,
+        [
+            "fence",
+            "grants",
+            "key-bindings",
+            "manifest",
+            "manifest-ed25519",
+            "manifest-mldsa65",
+            "peer-hops",
+            "peers",
+            "revokers",
+            "status",
+        ]
+    );
     assert_eq!(keys.len(), 10);
 }
 

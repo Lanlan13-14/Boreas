@@ -199,13 +199,16 @@ fn decode(table: &Table) -> Result<ControlEvidence, MaterialError> {
     let mut ed_spki = Vec::with_capacity(bindings.len());
     let mut pq_spki = Vec::with_capacity(bindings.len());
     for binding in &bindings {
-        reject_unknown(binding, &[
-            "binding",
-            "ed25519",
-            "mldsa65",
-            "ed25519-spki",
-            "mldsa65-spki",
-        ])?;
+        reject_unknown(
+            binding,
+            &[
+                "binding",
+                "ed25519",
+                "mldsa65",
+                "ed25519-spki",
+                "mldsa65-spki",
+            ],
+        )?;
         let raw = decode_base64(required_str(binding, "binding")?, MAX_KEY_BINDING)?;
         boreas_pki::v4_revocation_event::KeyBinding::decode(&raw)
             .map_err(|_| MaterialError::ControlEvidenceInvalid)?;
@@ -372,19 +375,22 @@ fn parse_endpoints(value: &Value) -> Result<Vec<u8>, MaterialError> {
     let table = value
         .as_table()
         .ok_or(MaterialError::ControlEvidenceInvalid)?;
-    reject_unknown(table, &[
-        "net",
-        "policy",
-        "issuer",
-        "issuer-generation",
-        "core",
-        "identity-generation",
-        "identity-hash",
-        "sequence",
-        "issued",
-        "expires",
-        "locators",
-    ])?;
+    reject_unknown(
+        table,
+        &[
+            "net",
+            "policy",
+            "issuer",
+            "issuer-generation",
+            "core",
+            "identity-generation",
+            "identity-hash",
+            "sequence",
+            "issued",
+            "expires",
+            "locators",
+        ],
+    )?;
     let locators = array(table, "locators", MAX_LOCATORS)?;
     let mut parsed = Vec::with_capacity(locators.len());
     for locator in &locators {

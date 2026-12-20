@@ -1617,10 +1617,11 @@ mod tests {
     #[test]
     fn advertise_is_not_an_install_authorization() {
         let prefix = prefix(192, 168, 10, 0, 24);
-        let routing = routing(false, &[], &[Cidr::from_canonical(
-            Ipv4Addr::new(192, 168, 10, 0),
-            24,
-        )]);
+        let routing = routing(
+            false,
+            &[],
+            &[Cidr::from_canonical(Ipv4Addr::new(192, 168, 10, 0), 24)],
+        );
         let plan = plan_with(vec![planned(prefix)]);
         assert_eq!(
             validate_intent(&routing, Ipv4Addr::new(10, 20, 0, 5), &plan),

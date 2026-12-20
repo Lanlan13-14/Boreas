@@ -436,10 +436,14 @@ fn emit_addressing(addressing: &Addressing, sink: &mut impl Sink) {
 
 fn emit_listener(listener: &Listener, sink: &mut impl Sink) {
     section(sink, "[[listen]]");
-    write_string(sink, "transport", match listener.transport {
-        Transport::Direct => "direct",
-        Transport::Wss => "wss",
-    });
+    write_string(
+        sink,
+        "transport",
+        match listener.transport {
+            Transport::Direct => "direct",
+            Transport::Wss => "wss",
+        },
+    );
     write_string(sink, "address", &listener.bind.to_string());
     write_string(sink, "advertise", listener.advertise.as_str());
     // `random-path` and `fallback-page` are wss-scoped fields. The model pins

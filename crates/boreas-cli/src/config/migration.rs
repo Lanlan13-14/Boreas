@@ -355,11 +355,11 @@ mod api_tests {
         if let Some(root) = std::env::var_os(CHILD) {
             let root = std::path::PathBuf::from(root);
             let source = root.join("legacy.toml");
-            let old = include_str!("../../../../docs/config/config.legacy-v1.example.toml");
+            let old = include_str!("fixtures/legacy-v1.toml");
             fs::write(&source, old).unwrap();
             fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
             let target = NodeConfig::parse(include_str!(
-                "../../../../docs/config/node-v3.core.example.toml"
+                "../../../../crates/boreas-cli/src/config/fixtures/core-v3.toml"
             ))
             .unwrap();
             let options = MigrationOptions {
@@ -423,8 +423,8 @@ mod api_tests {
     #[test]
     fn shipped_thin_edge_and_core_examples_roundtrip_without_uplink() {
         for source in [
-            include_str!("../../../../docs/config/node-v3.edge.example.toml"),
-            include_str!("../../../../docs/config/node-v3.core.example.toml"),
+            include_str!("../../../../crates/boreas-cli/src/config/fixtures/edge-v3.toml"),
+            include_str!("../../../../crates/boreas-cli/src/config/fixtures/core-v3.toml"),
         ] {
             let config = NodeConfig::parse(source).unwrap();
             let emitted = to_v3_toml(&config).unwrap();
