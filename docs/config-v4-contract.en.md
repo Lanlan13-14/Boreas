@@ -44,8 +44,8 @@ static-assignment-ed25519 = "<assignment-signature-hex>"
 static-assignment-mldsa65 = "<assignment-signature-hex>"
 
 [routing]
-accept-overlay = true
-accept = ["10.20.0.0/16"]
+accept-overlay = false
+accept = []
 advertise = []
 ```
 
@@ -74,18 +74,18 @@ advertise = "direct://203.0.113.10:7443"
 [addressing]
 dynamic = false
 pool = []
-static = ["10.20.1.1/32=1"]
+static = ["10.20.1.20/32=edge-a"]
 
 [routing]
-accept-overlay = true
-accept = ["10.20.0.0/16"]
+accept-overlay = false
+accept = []
 advertise = []
 
 [enrollment]
 enabled = false
 ```
 
-An Edge receives its static address assignment from the network administrator. The same address must be reserved under the Core's `[addressing].static` table. Core and Edge use the same network ID, root pin, and signed policy; each node has its own credential and signed hop materials.
+An Edge's `endpoint` uses `direct://IP:port` (IP literal only) or `wss://host[:port]/path` (hostname or IP). DNS/CNAME, multi-IP TCP racing, WSS HTTP redirects and listener options are documented in the [detailed v4 configuration reference](config/README.en.md). Edge uses a network-admin-issued static IPv4 `/32` and matching assignment material.
 
 ## Listeners and Core control
 
@@ -93,7 +93,7 @@ Each `[[listen]]` entry selects `direct` or `wss`, a local bind address, and an 
 
 ## Routing and enrollment
 
-`[routing].accept` and `[routing].advertise` list IPv4 prefixes. The `[enrollment]` table stores its enablement settings and issuance parameters.
+`[routing].accept` and `[routing].advertise` contain IPv4 prefixes, Edge startup rejects a non-empty route / `accept-overlay = true` with `E_RUNTIME_ROUTE_AUTHORITY`, and Core does not turn these fields into live announcements. `[enrollment]` stores enablement and issuance settings; `enabled = true` is also refused on the current startup path.
 
 ## Configuration commands
 

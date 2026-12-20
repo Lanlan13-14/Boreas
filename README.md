@@ -1,5 +1,9 @@
 # Boreas
 
+<p align="center">
+  <img src="docs/assets/boreas-logo.svg" alt="Boreas logo" width="128" height="128">
+</p>
+
 [简体中文](README.md) · [繁體中文](README.zh-TW.md) · [English](README.en.md)
 
 Boreas 通过加密虚拟 IP 网络连接不同网络中的 Linux 主机。Core 提供可连接的网络入口，Edge 连接 Core，并通过私有隧道地址与对端通信。

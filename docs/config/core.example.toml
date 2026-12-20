@@ -1,3 +1,12 @@
+# Boreas v4 配置示例
+# Core 运行：boreas /etc/boreas/core.toml
+#
+# 本文件仅供结构参考：全部为 fixture-only 占位值，不可直接运行。
+# check 只做结构校验，不验证签名/凭据编码/授权或运行就绪；启动时：Material::from_config 只做解码/结构校验，provision(now_us) 才做签名/授权验算。
+# [addressing].static 与 Edge 的 address 必须同源（同一签名 static-assignment）：
+# Edge 侧 address = "10.20.1.20/32"；Core 侧 static = ["10.20.1.20/32=edge-a"]。
+# WSS listener 只能设 fallback-page；random-path 仅 WSS 可设 false（true 为 E_FEATURE_PENDING），Direct 含 false 也拒绝（E_LISTENER_FIELD_SCOPE），示例未设该键。
+
 version = 4
 instance = "core-a"
 
@@ -9,8 +18,8 @@ revocation-grant = "<signed-revocation-grant>"
 
 [trust]
 network = "00112233445566778899aabbccddeeff"
-root-pin = "<network-root-pin>"
-policy = "<signed-network-policy>"
+root-pin = "<64 位小写十六进制网络根指纹>"
+policy = "<base64 签名策略>"
 
 [[listen]]
 transport = "direct"
@@ -20,12 +29,16 @@ advertise = "direct://203.0.113.10:7443"
 [addressing]
 dynamic = false
 pool = []
-static = ["10.20.1.1/32=1"]
+static = ["10.20.1.20/32=edge-a"]
 
 [routing]
-accept-overlay = true
-accept = ["10.20.0.0/16"]
+accept-overlay = false
+accept = []
 advertise = []
+
+# Route statements are schema-valid but are not installed by the current
+# runtime unless independently authorized RouteGrant/RouteOwnership exist;
+# keep defaults until that authority path is wired.
 
 [enrollment]
 enabled = false

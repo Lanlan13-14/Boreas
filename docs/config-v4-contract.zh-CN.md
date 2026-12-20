@@ -44,12 +44,12 @@ static-assignment-ed25519 = "<小写十六进制签名>"
 static-assignment-mldsa65 = "<小写十六进制签名>"
 
 [routing]
-accept-overlay = true
-accept = ["10.20.0.0/16"]
+accept-overlay = false
+accept = []
 advertise = []
 ```
 
-`endpoint` 使用 `direct://host:port` 或 `wss://host[:port]/path`。Edge 使用网络管理员签发的静态 IPv4 `/32` 地址和对应分配材料。
+`endpoint` 使用 `direct://IP:port` 或 `wss://host[:port]/path`。WSS 允许 hostname；Direct locator 必须是 IP 字面量。Core 侧的详细监听地址、DNS/CNAME、多 IP 竞速、WSS HTTP 重定向、fallback 页与字段对照见[详细 v4 配置参考](config/README.md)。Edge 使用网络管理员签发的静态 IPv4 `/32` 地址和对应分配材料。
 
 ## Core
 
@@ -76,11 +76,11 @@ advertise = "direct://203.0.113.10:7443"
 [addressing]
 dynamic = false
 pool = []
-static = ["10.20.1.1/32=1"]
+static = ["10.20.1.20/32=edge-a"]
 
 [routing]
-accept-overlay = true
-accept = ["10.20.0.0/16"]
+accept-overlay = false
+accept = []
 advertise = []
 
 [enrollment]
@@ -95,7 +95,7 @@ Core 至少配置一个 `[[listen]]`，最多两个且每种传输各一个。`t
 
 ## 路由与入网
 
-`[routing].accept` 与 `[routing].advertise` 填写 IPv4 前缀。`[enrollment]` 保存入网开关及签发参数。
+`[routing].accept` 与 `[routing].advertise` 填写 IPv4 前缀，当前 Edge 对非空路由/`accept-overlay=true` 以 `E_RUNTIME_ROUTE_AUTHORITY` 拒绝启动，Core 也不会将其转为实时通告。`[enrollment]` 保存入网开关及签发参数；当前 `enabled=true` 也会在启动路径被拒绝。
 
 ## 命令
 

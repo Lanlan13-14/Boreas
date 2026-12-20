@@ -1,113 +1,372 @@
 # Boreas v4 Configuration Reference
 
-A v4 configuration starts with `version = 4`. A top-level `endpoint` identifies an Edge; `[node]` identifies a Core. Each node stores its own private credential.
+A v4 configuration starts with `version = 4` (a TOML integer). **The role is decided
+by the document shape, not by a declaration**: a file with a top-level `endpoint`
+and no `[node]` is an Edge; a file with `[node]` and no `endpoint` is a Core. Both
+or neither is refused with `E_ROLE_AMBIGUOUS`. Each node stores only its own private
+credential (Edge in `[credential]`, Core in `[node]`).
 
-## Edge
+The validator (`crates/boreas-cli/src/config/v4/schema.rs`) strictly checks fields,
+types, enums, ranges, address canonicality and role-forbidden sections through a
+per-level allowlist: any unlisted key is rejected at every level, an unknown key is
+reported as `*` under its parent path, and error output never echoes user input.
+
+## Configuration commands and the trust boundary
+
+```sh
+boreas config check  /etc/boreas/node.toml
+boreas config show   /etc/boreas/node.toml --redacted
+boreas config digest /etc/boreas/node.toml
+boreas /etc/boreas/node.toml
+```
+
+Run them in `check → show --redacted → digest → start` order.
+
+- **`check` performs structure-only validation** (`cli.rs` / `load.rs` / `schema.rs`).
+  It confirms the document's shape, types, ranges, address canonicality and
+  role-forbidden sections, and emits JSON with `verified_signatures: false`,
+  `runtime_started: false`, `ready: null`, and `not_verified` listing
+  `credential-encoding`, `signature`, `grant-scope`, `policy-authorization`,
+  `runtime`. A successful `check` JSON contains `config_hash` when a SHA-256 backend exists — that output is itself local-sensitive: do not upload it to public CI artifacts or logs; record only pass/fail plus error code and path. It does not validate the encoding completeness or signatures of `[hop]` material, nor the contents of credentials.
+- **Material decoding and verification happen on the startup path**:
+  `boreas <path>` first runs the same structural validation, then in
+  `material.rs` `Material::from_config` only **decodes and structurally validates**
+  `[hop]` (strict base64/hex/PEM decoding, role-scoped key sets, PEM envelopes,
+  roots-bundle structure, root-pin equality, Core/Edge statement shape) — it
+  performs **no cryptographic verification**; `provision(now_us)` performs the
+  signature/authorization checks (network policy, identity CA anchor, initial
+  access, both hop bindings, CoreOperational grant scope, revocation scope,
+  static assignment and validity windows) against caller-supplied trusted time.
+  The resulting readiness is `MaterialOnly`: named-hop clients are constructed. A
+  dynamic-address Edge and enrollment are refused by the startup gate (see below).
+- **`show` requires the explicit `--redacted` flag**; without it the command is
+  refused (`E_CONFIG_USAGE`) before even reading the file. The redacted output has
+  the fixed first line
+  `# REDACTED v4: secret fields emptied; this file is not a loadable configuration`:
+  private credentials, grants and TLS private keys become `""`; `root-pin`,
+  `policy` and `certificate-chain` are treated as unparsed opaque blobs and also
+  emptied (so a misplaced credential cannot leak through them); string/integer
+  leaves of `[hop]` and structured fields (network id, locators, bind addresses,
+  CIDRs, device ids, limits) are rendered verbatim; every leaf of `[core.control]`
+  is redacted; omitted fields are expanded to defaults; key order is the contract
+  canonical order. The output is valid TOML structure but **cannot be loaded**
+  (emptied values are refused by the schema).
+- **`digest` prints `sha256:<hex>`**: the SHA-256 of the contract-canonicalized
+  complete document, including the real bytes of every secret. Without the
+  `openssl-inner-tls` feature there is no hash backend (`E_HASH_UNAVAILABLE`;
+  `check` then reports `config_hash: null, hash_backend: "unavailable"`).
+  Comments, formatting, shard names and the single-file/directory layout do not
+  affect the digest; `show` never prints it. The digest is an equality oracle for
+  secrets: `config_hash_scope: "local-sensitive-do-not-publish"` — **never log,
+  publish or exfiltrate it**; keep it local for change records and comparison.
+- Reading directory-form configs has extra guardrails (`source.rs`): at most 32
+  members; files must be exactly `0600` (directories `0700`), owned by root or the
+  effective user, with no group/world write bits, and neither the path nor its
+  ancestors may be a symlink; the file is reopened in a TOCTOU-safe way. **Edge
+  requires a single file** (a directory is refused with
+  `E_DIR_EDGE_SINGLE_FILE`); Core may use directory shards (merged, then checked
+  against the same schema), and shard names/layout do not enter the digest.
+- Other entry points: `check/show/digest` accept native v4 only;
+  `legacy-review`/`legacy-candidate` are retired and refused without reading the
+  path (`E_LEGACY_PARSER_UNAVAILABLE`); `legacy-verify` accepts only an
+  independently reviewed v4 candidate and never parses legacy sources.
+
+`check` refusals are emitted as JSON (`{"errors":[...]}`) without echoing user
+input; `show`/`digest` refusals go to stderr. See the error index at the end.
+
+## Capability index (read first: what you can use)
+
+| What you want | Supported? | Where |
+|---|---|---|
+| Edge reaches Core by hostname (WSS) | Yes: `endpoint`/`advertise` accept DNS hostnames, resolved by the system resolver at dial time (A/AAAA) | Edge `endpoint`, Core `[[listen]].advertise` |
+| Point a CNAME at Core | DNS-layer only: operators configure CNAME/A/AAAA in the DNS console; the system resolver follows the alias. No separate CNAME knob in TOML; resolution must reach the Core | DNS console (not TOML) |
+| WSS HTTP redirects | 301/302/307/308 followed, max 5; wss→ws downgrade forbidden; loops refused; each follow re-dials + TLS + upgrade | automatic, no config |
+| Hostname resolves to multiple IPs | System-resolver results are deduplicated and capped at 16; batches of up to 4 TCP handshakes race, and after the first success the fastest TCP connect seen within 25ms wins; max 500ms per batch (non-ICMP, non-end-to-end latency). TLS/upgrade run only on that winner; if they fail, the other IPs in the batch are not retried | automatic |
+| Built-in browser page | `fallback-page = true`: GET/HEAD without Upgrade (any valid target, commonly `/`) returns the built-in page; never redirects | Core WSS `[[listen]].fallback-page` |
+| Hostname on Direct | No: `direct://` takes IP literals only | — |
+| Hostname on Core bind | No: `listen.address` takes IP:port literals only | — |
+| Random/rotating tunnel path | No: no `random-path` control; path comes from `advertise`/`endpoint` | — |
+| Static addresses | Static assignment supported; dynamic pool has no allocator yet, dynamic Edges are refused at startup | Edge `address`, Core `[addressing]` |
+
+> Hostnames / DNS / redirects are **endpoint**-layer capabilities (the
+> `advertise`/`endpoint` locators); Edge `address = "10.20.1.20/32"` is always an overlay address.
+
+## Minimal Edge sample (schema fixture)
+
+The TOML below is byte-for-byte identical to the schema test's positive fixture:
+it passes `config check` structure-only validation. Its credential, pin and policy are fixture labels, not real network material.
 
 ```toml
 version = 4
-instance = "edge-a"
 endpoint = "direct://203.0.113.10:7443"
-address = "10.20.1.20/32"
 
 [credential]
-private = "<edge-private-credential>"
+private = "fixture-credential-not-a-real-key"
 
 [trust]
 network = "00112233445566778899aabbccddeeff"
-root-pin = "<64-lowercase-hex network-root fingerprint>"
-policy = "<signed-policy-base64>"
-
-[hop]
-roots = "<roots-bundle-base64>"
-identity-ca = "<identity-ca-certificate-pem>"
-policy-ed25519 = "<policy-signature-lowercase-hex>"
-policy-mldsa65 = "<policy-signature-lowercase-hex>"
-core-id = 1
-core-generation = 1
-core-hop = "<core-hop-tbs-base64>"
-core-hop-ed25519 = "<core-hop-signature-lowercase-hex>"
-core-hop-mldsa65 = "<core-hop-signature-lowercase-hex>"
-access = "<initial-access-tbs-base64>"
-access-ed25519 = "<access-signature-lowercase-hex>"
-access-mldsa65 = "<access-signature-lowercase-hex>"
-edge-device-id = 2
-edge-identity-generation = 1
-core-operational = "<core-operational-grant-base64>"
-operational-ed25519 = "<operational-signature-lowercase-hex>"
-operational-mldsa65 = "<operational-signature-lowercase-hex>"
-edge-hop = "<edge-hop-tbs-base64>"
-edge-hop-ed25519 = "<edge-hop-signature-lowercase-hex>"
-edge-hop-mldsa65 = "<edge-hop-signature-lowercase-hex>"
-static-assignment = "<static-assignment-tbs-base64>"
-static-assignment-ed25519 = "<assignment-signature-lowercase-hex>"
-static-assignment-mldsa65 = "<assignment-signature-lowercase-hex>"
-
-[routing]
-accept-overlay = true
-accept = ["10.20.0.0/16"]
-advertise = []
+root-pin = "fixture-root-pin"
+policy = "fixture-policy"
 ```
 
-## Core
+The TOML shape is identical to the schema test's positive fixture. The `fixture-*` values above are test labels, not signed network material, so `check` passes structure validation but startup cannot use this sample as a real node.
+
+- `endpoint` (required on Edge; forbidden on Core): `direct://IP:port` accepts IP literals only; `wss://host[:port][/path]` accepts a DNS hostname or IP literal (default port 443). The system resolver handles A/AAAA records; CNAME is configured at DNS, not TOML. TLS verifies against the original hostname; IP literals are checked against an IP SAN. Maximum locator length is 1024 ASCII bytes; query, fragment and userinfo are refused. Must exactly match a Core `advertise`.
+- `address` (optional): the static overlay address, which must be a canonical `/32`
+  host address (`E_ADDRESS_NOT_HOST32`). Omitting it means a dynamic address —
+  the current startup path has no address allocator, so a dynamic Edge is refused
+  at startup (`DynamicAddressOwnerMissing`, fail-closed); only a named static Edge
+  carrying `address` can start. It must match the same signed entry in the Core's
+  `[addressing].static` (see "Static addresses and device ids").
+- `instance` (optional, default `"default"`): at most 32 characters; first character
+  a lowercase letter or digit, the rest lowercase letters/digits/`-`
+  (`E_CANONICAL_FORM`).
+- `wss-ping-interval-seconds` / `direct-ping-interval-seconds` (optional): keepalive
+  intervals, 1..=86400 seconds. An Edge picks one by endpoint transport: a wss
+  field on a Direct endpoint is `E_WS_KEEPALIVE_SCOPE`; a direct field on a WSS
+  endpoint is `E_DIRECT_KEEPALIVE_SCOPE`.
+- `[credential].private` (required on Edge, secret byte cap): this node's private
+  credential, read only by this node; the schema checks length/NUL/control characters only; encoding and ownership are checked later.
+  `[credential].certificate` (optional, public blob): the identity-certificate PEM
+  body.
+- `[trust].network`: the 16-byte network id, exactly 32 lowercase hex characters.
+- `[trust].root-pin`: a public blob, capped at 512 bytes; `Material::from_config`
+  decodes it as 32-byte lowercase hex and checks it against the roots bundle
+  network-root fingerprint (decoding/structure only, no signature verification);
+  `provision(now_us)` uses it as the trust anchor. The structure layer only
+  guarantees non-empty and control-character-free.
+- `[trust].policy`: a public blob, capped at 32 KiB; `Material::from_config`
+  base64-decodes the policy TBS within the cap (decoding/structure only, no
+  signature verification); the structure layer does not parse it. Signature
+  verification happens in `provision(now_us)`.
+- `[routing]`: see "Routing".
+- `[hop]`: public signed material (role-wise key allowlists); see "`[hop]` material".
+
+An Edge must not contain `[[listen]]`, `[addressing]`, `[enrollment]`, `[limits]` or
+`[core]` (`E_ROLE_SECTION_FORBIDDEN`).
+
+## Minimal Core sample (schema fixture)
+
+Likewise byte-for-byte identical to the schema positive fixture — structure-only
+validation passes, but it is not runnable:
 
 ```toml
 version = 4
-instance = "core-a"
 
 [node]
 role = "core"
-private = "<core-private-credential>"
-root-grant = "<signed-core-grant>"
-revocation-grant = "<signed-revocation-grant>"
+private = "fixture-node-private"
+root-grant = "fixture-root-grant"
+revocation-grant = "fixture-revocation-grant"
 
 [trust]
 network = "00112233445566778899aabbccddeeff"
-root-pin = "<64-lowercase-hex network-root fingerprint>"
-policy = "<signed-policy-base64>"
+root-pin = "fixture-root-pin"
+policy = "fixture-policy"
 
 [[listen]]
 transport = "direct"
 address = "0.0.0.0:7443"
 advertise = "direct://203.0.113.10:7443"
-
-[addressing]
-dynamic = false
-pool = []
-static = ["10.20.1.1/32=1"]
-
-[routing]
-accept-overlay = true
-accept = ["10.20.0.0/16"]
-advertise = []
-
-[enrollment]
-enabled = false
 ```
 
-The network administrator issues a signed static address assignment for each Edge. Keep the Edge `address` and Core `[addressing].static` entry consistent.
+Field roles:
 
-## Listeners and Core control material
+- `[node].role`: only the literal `"core"` is accepted (`E_ENUM`).
+- `[node].private`: the Core private credential (secret byte cap).
+- `[node].root-grant` / `[node].revocation-grant`: required public grant material, each capped at 16 KiB; they are not keys.
+  `root-grant` is an identity-authorization source for this Core;
+  `revocation-grant` authorizes it to use its signed Edge-revocation scope.
+  The structure layer checks non-empty/control characters only; encoding is not
+  guessed. Signing keys stay in `[node]`; nothing in `[core.control]` is private key material.
+- `[node].enrollment-grant`: optional, and tightly coupled to `[enrollment]`
+  (see "Enrollment" below for the exact rules); `E_UNUSED_SECRET` /
+  `E_MISSING_FIELD` enforce the coupling.
+- `[node].certificate`, `[node].operational-ed25519-private` (optional): identity
+  certificate PEM body and the additional operational signing key.
+- `[[listen]]` (required; 1–2 entries): each entry picks exactly one of `direct`
+  or `wss`; each transport may appear at most once and the two listeners must bind
+  different sockets. `address` is the literal IPv4/IPv6 socket with a non-zero port
+  (no port 0, no multicast/broadcast, no IPv6 scope id); `advertise` is the public
+  locator the Edge dials, and its scheme must match the transport
+  (`E_ENDPOINT_ADVERTISE_MISMATCH`). Two listeners sharing a port whose
+  disjointness cannot be proven (wildcard on either side, including
+  `::ffff:0.0.0.0`) are refused as `E_CORE_LISTENER_BIND_OVERLAP_UNPROVEN` —
+  bind the two transports on different ports.
+- `certificate-chain` / `private-key` (WSS listener only, PEM contents, not file paths): both or neither (`E_LISTENER_CREDENTIAL_PAIR`); TLS material on a Direct listener is `E_LISTENER_FIELD_SCOPE`.
+- `fallback-page` (WSS listener only, default `false`): see "WSS fallback page".
+- `random-path` (WSS listener only, default `false`): `false` is accepted only
+  on WSS; `true` is `E_FEATURE_PENDING`; any value on Direct is
+  `E_LISTENER_FIELD_SCOPE`. See "WSS fallback page".
+- `[addressing]` (optional, defaults `dynamic = false`, empty pool/static): see
+  "Static addresses and device ids".
+- `[routing]` (optional): see "Routing".
+- `[enrollment]` (optional, defaults `enabled = false`): see "Enrollment".
+- `[limits]` (optional): `sessions` 1..=1024 (default 256),
+  `streams-per-session` 1..=64 (default 64), `buffer-bytes`
+  1 MiB..=256 MiB (default 32 MiB).
+- `wss-ping-interval-seconds` / `direct-ping-interval-seconds` (optional): a Core
+  may dial either transport, so both intervals are always effective on Core;
+  omitted means that transport's default.
 
-Each `[[listen]]` selects `direct` or `wss`, a local bind address, and an advertised endpoint. A Core accepts one or two listeners, at most one per transport; Direct and WSS use separate sockets. A WSS listener also needs `certificate-chain` and `private-key`. Place public signed manifest, grant, revoker, key-binding, status, peer-hop, peer, and fence evidence in `[core.control]`.
+A Core must not contain a top-level `endpoint`, `address` or `[credential]`
+(`E_ROLE_SECTION_FORBIDDEN`), and it must declare at least one listener
+(`E_CORE_LISTENER_COUNT`).
 
-## Routing and enrollment
+## `[hop]` material (structure vs. verification)
 
-`[routing].accept` and `[routing].advertise` contain IPv4 prefixes. `[enrollment]` stores enrollment and issuance settings.
+The schema allows the `[hop]` table to be omitted, so the minimal positive fixtures above pass `check` without it. A real, complete node still needs the administrator-issued public material required for its role; the relevant `[hop]` material is decoded and verified at startup. Missing tables/keys, role-inappropriate keys and incomplete groups fail before a usable session can be built.
 
-## Configuration commands
+the schema enforces the role-wise key allowlist (Edge/Core lists differ), leaf
+types (string/integer only), size and control characters — including/path/override
+extensions nested under `[hop]` are therefore rejected by `check`. The real
+decoding and cryptographic verification happen at startup, split as:
+`Material::from_config` decodes and structurally validates only (strict padded
+standard base64, exact-length lowercase hex signatures and root-pin, single
+bounded PEM blocks, roots-bundle structure, root-pin equality, statement
+shape) and performs **no cryptographic verification**; then `provision(now_us)`
+performs the signature/authorization checks — network policy and policy digest,
+roots bundle, identity CA anchor, initial access, both hop bindings, the
+CoreOperational grant scope, the revocation scope and the static assignment —
+with trusted time as a parameter. **`check` never verifies any of these.**
 
-```sh
-boreas config check /etc/boreas/node.toml
-boreas config show /etc/boreas/node.toml --redacted
-boreas config digest /etc/boreas/node.toml
-boreas /etc/boreas/node.toml
-```
+Key sets differ by role — the Edge table carries `roots`, `identity-ca`,
+`policy-ed25519/mldsa65`, `core-id`, `core-generation`, the three `core-hop-*`,
+`access*`, `edge-device-id`, `edge-identity-generation`, `edge-hop*`,
+`core-operational` with `operational-*`, and `static-assignment*`; the Core table
+additionally carries `revocation-*`, `membership`, `local-identity` and
+`identity-authority*` (all five `identity-authority` set fields must appear
+together or not at all). The signed static-assignment TBS must cover the Edge's
+own address (the Edge-side verifier is fed the configured `address`); a static
+address without a signed assignment is never substituted by an unsigned one.
 
-`check` validates the configuration structure. `show --redacted` prints a sanitized view; `digest` prints the canonical digest. Start a node with its configuration path as the only argument.
+## Static addresses and device ids
 
-## Further reading
+- **Edge** declares its own static address with `address = "10.20.1.20/32"` (the
+  `/32` suffix is required).
+- **Core** reserves it in `[addressing].static` as a string composed of
+  `<address>=<device>` — e.g. `static = ["10.20.1.20/32=edge-a"]`. (The docs once
+  illustrated this field with `=1`; the device segment is an identifier, not a
+  numeric id.)
+- **Device id contract**: the device segment is a lowercase identifier: at most 64
+  characters, the first character a lowercase letter or digit, the rest lowercase
+  letters/digits/`.`/`_`/`-` (`Edge-A` is refused). At the document level, both
+  the address and the device must be unique across `[addressing].static`
+  (`E_STATIC_DUPLICATE`); this is a within-document check only. The numeric
+  **device id** is a separate concept: the Edge's `[hop].edge-device-id` must be a
+  non-zero `u16` and match the device id inside the signed edge-hop/identity proof
+  at the material layer.
+- The Edge's `address` must match the address in the Core's `[addressing].static`
+  entry **textually** (both are canonical `/32` after parsing) — the Core-side
+  reserve and the Edge-side declaration come from the same signed static-assignment
+  evidence (network-admin issued); a self-signed textual match alone is not
+  authorization.
+- `[addressing].pool` holds canonical IPv4 CIDRs (host bits zero, prefix 8..=32,
+  at most 16, pairwise disjoint, `E_POOL_*`); a pool is meaningful only with
+  `dynamic = true` (`E_POOL_REQUIRES_DYNAMIC` / `E_MISSING_FIELD`), and a static
+  entry must not fall inside the pool (`E_STATIC_IN_POOL`). The current startup
+  path has no allocator, so a dynamic-address listener is refused fail-closed
+  (`DynamicAddressOwnerMissing`); only named static assignments are admitted.
 
-- [Configuration contract](../config-v4-contract.en.md)
+## WSS fallback page
+
+If a WSS listener sets `fallback-page = true` (the default is `false`), a browser
+sending an ordinary HTTP **GET or HEAD** (any valid target, commonly `/`) gets an immutable static page
+compiled into the program (the identity response is a precomputed byte slice).
+Characteristics, all from the implementation (`http_fallback.rs`, `ws.rs`):
+
+- **WSS listener only**: `fallback-page` on a Direct listener is
+  `E_LISTENER_FIELD_SCOPE`.
+- **Any valid GET/HEAD target without an `Upgrade` header gets the page**
+  (checking `/` is the common case, but the page is not limited to root), no
+  body, no other methods; everything else is rejected uniformly.
+- The tunnel is unaffected: Edge connects to the **configured WebSocket path** and
+  performs the normal upgrade. The page has no tunnel session, no external files,
+  no scripts and no proxying — it is **not a tunnel and not an authentication
+  success signal**; identity/named-inner-TLS checks and network authorization are
+  unaffected.
+- Security/debugging implications: when enabled the page is reachable by anyone who
+  can reach the WSS port — that alone does not authenticate anything and does not
+  replace identity authentication or network authorization. The response is
+  unauthenticated and reveals no deployment configuration (it exposes no version
+  information, cert paths or node info). With `fallback-page` off, such requests
+  are rejected as `BadUpgrade` (legacy failure classification), not served a 200.
+- **`random-path` is not an available path-control configuration** in the v4
+  schema. On a WSS listener, `random-path = false` is the only accepted value
+  (the model pins it to false); `random-path = true` is refused unconditionally
+  (`E_FEATURE_PENDING` — "there is no entry-path management runtime yet"). On a
+  Direct listener the key must not appear at all: `random-path = false` there
+  is also refused (`E_LISTENER_FIELD_SCOPE`). So `random-path = false` is
+  accepted **only on WSS**, never "in general". The tunnel path is not rotated
+  or randomized by this field — an earlier docs sample using
+  `random-path = "/tunnel"` is now invalid TOML for the schema.
+- **WSS redirects (client-side, no config)**: on 301/302/307/308 with a nonempty `Location`, the dialer re-dials + TLS + upgrades, at most 5 hops; wss→ws downgrade and loops are refused. This is unrelated to `random-path`; the Core fallback page never redirects.
+- Deployment steps (DNS, certificate, WSS listener, curl debugging) are in the
+  [WSS tutorial](../deployment/wss.en.md).
+
+## Routing
+
+- `[routing].accept` / `[routing].advertise`: arrays of IPv4 prefixes, canonical
+  (host bits zero, prefix 8..=32), at most 64 each, no duplicates; both default to
+  empty and `[routing]` itself is optional (empty by default).
+- `accept-overlay` (default `false`): whether the overlay side accepts packets of
+  this route policy. These declarations are **intent**, not live interface
+  advertisement. On Edge, `accept-overlay = true` or any non-empty `accept` /
+  `advertise` currently fails startup with `E_RUNTIME_ROUTE_AUTHORITY` because
+  independently issued `RouteGrant` / `RouteOwnership` are not wired; no partial
+  route install is attempted. Do not treat schema acceptance as route support.
+  Core does not currently turn these fields into live announcements either.
+- `allow-default` **must not be enabled**: when `true` the document is refused with
+  `E_DEFAULT_ROUTE_UNSUPPORTED` ("a default route can cut management access").
+- A prefix `0.0.0.0/0` is refused by both the prefix window (prefix < 8 →
+  `E_ROUTE_PREFIX`) and the `allow-default` rule.
+
+## Enrollment
+
+The exact coupling between `[enrollment]` and `[node].enrollment-grant`
+(`enrollment()` in `schema.rs` + `parse_core_document`):
+
+- Requires `enabled = true` **and** `mode = "online"` **and** the presence of
+  `[node].enrollment-grant`.
+- `state` (a single relative journal filename, ≤64 bytes, no separators/parent
+  directory/hidden names), `csr-pop-oid` (a numeric dotted OID, ≤128 bytes, no
+  leading/trailing/double dots; only its shape is checked, registration is not)
+  and `identity-ttl-seconds` (60..=86400) are all required when
+  `enabled = true ∧ mode = "online"`.
+- `enabled = false` with `state`/`csr-pop-oid`/`identity-ttl-seconds` set →
+  `E_UNUSED_SECRET`; `enabled = false` with `[node].enrollment-grant` →
+  `E_UNUSED_SECRET`; `enabled = true` without `mode = "online"` (including an
+  omitted `mode`) → `E_ENUM`; `enabled = true ∧ mode = "online"` without
+  `[node].enrollment-grant` → `E_MISSING_FIELD`.
+- **Availability disclaimer**: the current startup/material path refuses
+  `enrollment.enabled = true` with `EnrollmentUnsupported` — enrollment structure
+  validation passing does not mean the feature is enabled.
+  Deployment/issuance steps are in the [identity and network materials](../enrollment/README.en.md).
+
+## Common misconfigurations
+
+| Symptom | Likely cause |
+|---|---|
+| `check` reports an unknown field | Typos/case, or a field in the wrong role/level |
+| `check` reports a bad address/prefix | Missing `/32`, non-zero host bits, hostname as bind, port 0 |
+| `check` passes but startup fails on material | `[hop]` decode failed (base64/hex/PEM, missing key, root-pin mismatch) |
+| Startup fails on signature/authorization | Bad signature, expired, wrong grant scope, static assignment covers the wrong address |
+| WSS connects but Edge cannot | `advertise` vs `endpoint` host/path mismatch; cert SAN does not cover the hostname; proxy rewrote Upgrade |
+| Hostname resolves to nothing / wrong Core | DNS A/AAAA/CNAME does not point at a reachable Core; verify with system tools first |
+| Browser page works but tunnel does not | The page is unrelated to the tunnel; check `[hop]` signatures, policy, address assignment, HELLO identity |
+
+## References
+
+- [v4 configuration contract](../config-v4-contract.en.md)
 - [Core and Edge deployment](../deployment/README.en.md)
-- [Identity materials](../enrollment/README.en.md)
+- [Identity and network materials](../enrollment/README.en.md)
+
+## Notes
+
+- Every fake value in the samples is a **fixture-only placeholder**: structurally
+  valid, not runnable, and not a key, password or encoding claim.
+- Every key named in this page has been verified against `schema.rs`,
+  `material.rs`, `canonical.rs`, `cli.rs` and the `schema/tests.rs` fixtures at
+  source commit `8bdfecf`. Status claims (e.g. "fallback-page is implemented",
+  "dynamic addressing / enrollment are admitted at startup") were verified against
+  the implementation, not the plan.

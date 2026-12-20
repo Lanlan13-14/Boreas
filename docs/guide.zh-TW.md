@@ -1,0 +1,76 @@
+# Boreas 功能與模組使用指南
+
+此索引按「要完成的工作」整理文件，並列出 CLI、設定、傳輸、身分材料、路由/TUN、DNS、Mesh 與診斷入口。範例中的 `<...>` 都是佔位值，請以實際簽發的材料或主機環境值替換。
+
+## 建立 Core–Edge 隧道
+
+1. 依[安裝指南](deployment/INSTALL.zh-TW.md)準備 Linux 執行檔、設定目錄和 TUN。
+2. 依[雙機部署](deployment/README.zh-TW.md)建立 Core、Edge v4 TOML、地址許可和啟動順序。
+3. 使用 WSS 時閱讀[WSS 模式教程](deployment/wss.zh-TW.md)，設定 DNS、TLS 憑證、Core listener、Edge endpoint、瀏覽器回落頁並按步驟驗收。
+4. 多台 Edge 或 Core mesh 請看[Core 拓撲](deployment/linux-core-mesh-topology.zh-TW.md)。
+5. 每台主機執行 `boreas config check <file>`，用 `show --redacted` 檢查脫敏設定，再執行 `sudo boreas <file>`。
+
+## 設定和簽章材料
+
+- [v4 設定參考](config/README.zh-TW.md)：Core、Edge、listener、trust、addressing、routing、DNS 和限制欄位。
+- [v4 設定契約](config-v4-contract.zh-TW.md)：schema、正規化、簽章物件和驗證規則。
+- [Core 範例](config/core.example.toml)、[Edge 範例](config/edge.example.toml)：結構範例，不含可直接使用的簽章憑證。
+- [註冊和 PKI](enrollment/README.zh-TW.md)：root pin、policy、節點身分、地址許可、Core grant 和控制證據。
+- `boreas pki --help` 列出離線 CA、身分和 policy 簽發、材料檢查，以及 Core request/authorize/LSA 命令的確切參數。需要 PKI 功能時使用含 `openssl-inner-tls` 且具 ML-DSA-65 支援的 OpenSSL 3.6+ 建置。
+
+```sh
+boreas config check /etc/boreas/node.toml
+boreas config show /etc/boreas/node.toml --redacted
+boreas config digest /etc/boreas/node.toml
+```
+
+`check` 驗證 v4 設定；`show --redacted` 檢查欄位而不顯示私鑰；`digest` 計算正規化設定摘要。runtime 使用單一檔案入口 `boreas <config>`。
+
+## 傳輸、封包和 TUN
+
+- **Direct TCP：** Core 設定 `direct` listener，Edge 使用可連線的 `direct://主機:連接埠`。
+- **WSS：** Core 設定 TLS 憑證鏈、私鑰和 `wss://主機/路徑`；Edge 使用相同路徑。一般 HTTP 瀏覽器頁面與 WebSocket 隧道升級分開處理，參閱[教程](deployment/wss.zh-TW.md)。
+- **連線保活和 endpoint：** 見[endpoint/redirect 規則](engineering/ws-redirects.zh-TW.md)。
+- **加密記錄：** `boreas-crypto` 實作認證加密記錄和 frame，由 transport 呼叫。
+- **Linux TUN 和路由：** [TUN 運作](engineering/tun-linux.zh-TW.md)說明 `/dev/net/tun`、路由安裝和清除；只接受授權的 overlay prefix。
+- **MTU、分片和批次：** 見[批次設計](engineering/bounded-batch-optimization.zh-TW.md)及[資料面設計](engineering/data-plane-design.zh-TW.md)。
+
+## DNS
+
+DNS 功能位於 `crates/boreas-dns`，分為 DNS 封包、service policy、upstream、authority/replica state 和 runtime dispatch。請看[DNS 部署](engineering/dns-daemon-deployment.zh-TW.md)及[DNS runtime review](engineering/dns-runtime-review.zh-TW.md)。模組包括 `dns_packet_service`、`dns_runtime`、`dns_replica`、`dns_dispatch`、`dns_service_policy` 和 `secure_upstream`。listener 本身不會建立 DNS 服務，還需網路簽發的 service policy 和 runtime 輸入。
+
+### 設定與測試 DNS forwarding
+
+先向網路管理員取得 DNS service policy、允許的 zone、Core DNS 位址與 upstream。部署 Core 控制材料並確認 policy 載入，再啟動 DNS 服務。分別測試允許與拒絕的名稱：`dig @<core-dns-ip> <name> A`；較大的回應再用 `dig +tcp @<core-dns-ip> <name> A` 檢查 TCP。專門教程涵蓋 listener、upstream、ACL 和日誌。`secure_upstream` 提供加密 upstream adapter，不會自行建立 trust anchor 或 policy。
+
+## Core mesh、session 和撤銷
+
+- **一台 Core 多台 Edge：** 每台 Edge 使用自己的 credential 和地址許可，見[拓撲教程](deployment/linux-core-mesh-topology.zh-TW.md)。
+- **多 Core mesh：** 每台 Core 都要有獨立 Core 身分，以及同一 generation 的網路授權 peer-hop、peer、fence 和撤銷證據。endpoint 只表示連線位置，簽章證據才授權成員關係。確切命令參數以 `boreas pki --help` 為準。
+- **HELLO/ATTACH：** 驗證命名 inner TLS 身分後協商角色和 capability，再建立 session。每台節點使用簽發給該節點的材料。
+- **撤銷和 reconciliation：** signed fence 和 owner 狀態會影響 session 接受，見 `docs/protocol/` 和[握手證據](engineering/handshake-stage-evidence.zh-TW.md)。
+- **地址 owner 與租約：** `boreas-pki::v4_address_*` 保存簽章靜態/動態地址物件、租約、owner 與 fence。線上發租需要網路 authority 和 runtime owner 路徑；只設定地址池不會自動發租。
+- **故障轉移與收斂：** `boreas-tunnel::failover` 和 `v4_reconcile` 協調 owner 與撤銷 checkpoint；協定格式見 `docs/protocol/`。單機快取不能代替全網 authority。
+
+## CLI 和 crate 對照
+
+| 入口/模組 | 功能 | 使用方式 |
+|---|---|---|
+| `boreas <config>` | 啟動 v4 Core 或 Edge | 部署教程 |
+| `boreas config check/show/digest` | 驗證、脫敏檢視和摘要 | 本頁上方 |
+| `boreas pki ...` | 離線 CA、身分與簽章網路材料 | `boreas pki --help`、註冊指南 |
+| `boreas status/menu/console` | 狀態和本機操作介面 | 用 `boreas help` 查可用參數 |
+| `boreas node/daemon/ctl` | service 和 socket 控制入口 | 查各子命令 `--help`、平台和設定契約 |
+| `boreas update-check/update` | 檢查並執行簽章更新 | 子命令 `--help`、升級指南 |
+| `boreas-supervisor` | readiness、drain、sandbox 和更新 staging | `crates/boreas-supervisor`；library 不等於 CLI 命令 |
+| `boreas-proto` | 訊息、DNS 和簽章資料型別 | 協定文件 |
+| `boreas-pki` | 簽章物件、身分/地址驗證和持久化 | PKI CLI、協定文件 |
+| `boreas-crypto` | key、加密 record 和 frame | runtime 內部函式庫 |
+| `boreas-tunnel` | transport、WSS、session、mesh、封包 adapter | 由 CLI runtime 呼叫 |
+| `boreas-tun` | 各平台 TUN 和 route adapter | 平台指南及編譯 feature |
+| `boreas-dns` | DNS wire、policy、upstream、authority 和 runtime | DNS 文件和網路服務策略 |
+
+## 運維和其他文件
+
+- [升級](upgrade/README.zh-TW.md)、[release 套件](releases/README.zh-TW.md)、[協定文件](protocol/)。
+- TUN、sandbox 和 CI 工程文件解釋實作與操作；閱讀文件本身不會啟用 runtime 功能。

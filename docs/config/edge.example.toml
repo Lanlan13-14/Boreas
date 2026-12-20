@@ -1,7 +1,14 @@
 # Boreas v4 配置示例
 # Edge 运行：boreas /etc/boreas/edge.toml
+#
+# 本文件仅供结构参考：全部为 fixture-only 占位值，不可直接运行。
+# check 只做结构校验，不验证签名/凭据编码/授权或运行就绪；启动时：Material::from_config 只做解码/结构校验，provision(now_us) 才做签名/授权验算。
+# 本 Edge 为具名静态 Edge：address 必须与 Core [addressing].static 的同一签名条目一致
+# （Core 侧写 static = ["10.20.1.20/32=edge-a"]，其中 =edge-a 为 device 标识字符串）。
+# [hop] 签名材料请按配置参考补全（见 docs/config/README.md）。
 
 version = 4
+instance = "edge-a"
 endpoint = "direct://203.0.113.10:7443"
 address = "10.20.1.20/32"
 
@@ -10,10 +17,14 @@ private = "<edge-private-credential>"
 
 [trust]
 network = "00112233445566778899aabbccddeeff"
-root-pin = "<network-root-pin>"
-policy = "<signed-network-policy>"
+root-pin = "<64 位小写十六进制网络根指纹>"
+policy = "<base64 签名策略>"
 
+# Current structural/shape example only: the Edge route example below passes
+# `config check` but its non-empty route intent cannot be started yet.
+# [routing].accept-overlay = true or a non-empty accept/advertise is refused
+# with E_RUNTIME_ROUTE_AUTHORITY until RouteGrant/RouteOwnership are wired.
 [routing]
-accept-overlay = true
-accept = ["10.20.0.0/16"]
+accept-overlay = false
+accept = []
 advertise = []
