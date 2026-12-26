@@ -1659,20 +1659,50 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 }
+// Full offline provisioning of a single-member dynamic Core and its named
+// dynamic Edge: generates fresh Ed25519 + ML-DSA-65 root keys, root-authorized
+// IdentityAuthority, CoreOperational, revocation grant, key bindings, status
+// snapshot, membership, endpoints and manifest; writes `core.toml` and
+// `edge.toml` into `out_dir`, pre-creates and pins all Core durable state files
+// (`manifest.checkpoint`, `reconcile.checkpoint`, `reconcile.anchor`,
+// `revocation.log`, `ledger.anchor`) inside `state_dir`, and returns the
+// generated TOML paths and `state_dir`.
+// 
+// `state_dir` must be the Core's actual `StateRoot` directory for `start()`
+// (or `out_dir/state` when the caller places it there via a state-base
+// override). All private key files written to `out_dir` are mode `0600`.
+// Recursively create a directory chain with 0700 permissions on every component.
 
+pub fn ensure_0700_chain(path: &std::path::Path) -> Result<(), String> {
+    if !path.is_absolute() {
+        return Err("path must be absolute".into());
+    }
+    let mut cur = std::path::PathBuf::new();
+    let comps: Vec<_> = path.components().collect();
+    for (i, comp) in comps.iter().enumerate() {
+        cur.push(comp.as_os_str());
+        // Never chmod filesystem root or single-segment system prefixes (`/var`, `/usr`, `/tmp`):
+        let is_system_prefix = i <= 1;
+        match std::fs::symlink_metadata(&cur) {
+            Ok(md) => {
+                if !md.file_type().is_dir() {
+                    return Err(format!("not a directory: {}", cur.display()));
+                }
+                if !is_system_prefix {
+                    std::fs::set_permissions(&cur, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+                        .map_err(|e| format!("chmod {}: {e}", cur.display()))?;
+                }
+            }
+            Err(_) => {
+                std::fs::create_dir(&cur).map_err(|e| format!("mkdir {}: {e}", cur.display()))?;
+                std::fs::set_permissions(&cur, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+                    .map_err(|e| format!("chmod {}: {e}", cur.display()))?;
+            }
+        }
+    }
+    Ok(())
+}
 
-/// Full offline provisioning of a single-member dynamic Core and its named
-/// dynamic Edge: generates fresh Ed25519 + ML-DSA-65 root keys, root-authorized
-/// IdentityAuthority, CoreOperational, revocation grant, key bindings, status
-/// snapshot, membership, endpoints and manifest; writes `core.toml` and
-/// `edge.toml` into `out_dir`, pre-creates and pins all Core durable state files
-/// (`manifest.checkpoint`, `reconcile.checkpoint`, `reconcile.anchor`,
-/// `revocation.log`, `ledger.anchor`) inside `state_dir`, and returns the
-/// generated TOML paths and `state_dir`.
-///
-/// `state_dir` must be the Core's actual `StateRoot` directory for `start()`
-/// (or `out_dir/state` when the caller places it there via a state-base
-/// override). All private key files written to `out_dir` are mode `0600`.
 pub fn provision_to_dir(
     out_dir: &Path,
     state_dir: &Path,

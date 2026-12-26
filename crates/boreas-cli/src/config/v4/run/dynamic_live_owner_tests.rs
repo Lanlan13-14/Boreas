@@ -1765,8 +1765,7 @@ fn full_native_start_core_cold_boots_offline_state_and_binds_listener() {
     let (tmp_core_toml, _) = provision_to_dir(&cfg_dir.join("tmp"), &tmp_state, free_port, 300).unwrap();
     let tmp_cfg = crate::config::v4::load::load(&tmp_core_toml).unwrap().config;
     let sr = StateRoot::derive_under(&base, &tmp_cfg).unwrap();
-    fs::create_dir_all(&sr.path).unwrap();
-    fs::set_permissions(&sr.path, fs::Permissions::from_mode(0o700)).unwrap();
+    crate::config::v4::control_provision::ensure_0700_chain(&sr.path).unwrap();
 
     let (core_toml_path, _edge) = provision_to_dir(&cfg_dir, &sr.path, free_port, 300).unwrap();
 
