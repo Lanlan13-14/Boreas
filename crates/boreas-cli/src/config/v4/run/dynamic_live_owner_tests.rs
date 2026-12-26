@@ -1746,7 +1746,7 @@ fn full_native_start_core_cold_boots_offline_state_and_binds_listener() {
     }
 
     // Parent mode: spawn an isolated child process, wait for real listener bind, kill+reap it.
-    let base = std::env::temp_dir().join(format!("boreas-native-coldboot-{}", std::process::id()));
+    let base = safe_test_base_dir("core-cold");
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
@@ -2047,7 +2047,7 @@ fn two_netns_full_processes_forward_udp_over_kernel_tun() {
     ns_run(core_pid, "ip addr add 10.200.1.1/24 dev veth-core && ip link set veth-core up && ip link set lo up");
     ns_run(edge_pid, "ip addr add 10.200.1.2/24 dev veth-edge && ip link set veth-edge up && ip link set lo up");
 
-    let base = std::env::temp_dir().join(format!("boreas-nn-e2e-{}", std::process::id()));
+    let base = safe_test_base_dir("nn-e2e");
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
@@ -2201,4 +2201,16 @@ fn ns_exec_out(pid: u32, cmd: &str) -> String {
         .output()
         .unwrap();
     String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn safe_test_base_dir(tag: &str) -> PathBuf {
+    let pid = std::process::id();
+    for root in [PathBuf::from("/var/lib"), std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/root"))] {
+        let cand = root.join(format!("boreas-test-{tag}-{pid}"));
+        if fs::create_dir_all(&cand).is_ok() {
+            let _ = fs::set_permissions(&cand, fs::Permissions::from_mode(0o700));
+            return cand;
+        }
+    }
+    panic!("no safe test base dir writable");
 }
