@@ -6,6 +6,8 @@ mod sign;
 pub mod address_owner;
 mod canonical;
 mod cli;
+#[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
+pub(crate) mod dynamic_runtime;
 #[cfg(feature = "openssl-inner-tls")]
 pub mod enrollment;
 #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]

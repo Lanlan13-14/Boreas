@@ -1106,6 +1106,29 @@ fn pending_view_opens_without_session_keys_and_binds_exact_tuple() {
         true,
     )
     .expect("full offline tuple + empty session map must open pending");
+    assert!(pending.pinned_head(OFF_NOW).is_ok());
+    let stale = AuthorityView::open_pending(
+        &f.raw,
+        &f.ed,
+        &f.pq,
+        &f.pin,
+        &f.policy,
+        vec![f.operational.clone()],
+        vec![ok_entry(&f)],
+        vec![],
+        MemoryCheckpoint::default(),
+        OFF_NOW,
+        true,
+    )
+    .expect("separate fixture for clock rollback refusal");
+    assert!(
+        stale.pinned_head(OFF_NOW - 1).is_err(),
+        "trusted clock rollback must poison the view"
+    );
+    assert!(
+        stale.pinned_head(OFF_NOW).is_err(),
+        "a poisoned checkpoint view remains closed"
+    );
     // The operational grant is a root-signed grant; it resolves on its own.
     let grant =
         <AuthorityView<MemoryCheckpoint> as CurrentPeerGrant>::current(&pending, OFF_CORE, OFF_NOW)
@@ -1293,4 +1316,40 @@ fn pending_view_rejects_incomplete_and_wrong_tuple_inputs() {
     assert!(reject_old_epoch(Some(floor), OFF_EPOCH, floor.1).is_ok());
     assert!(reject_old_epoch(Some(floor), OFF_EPOCH, [9; 32]).is_err());
     assert!(reject_old_epoch(Some(floor), OFF_EPOCH - 1, floor.1).is_err());
+}
+
+#[test]
+fn authority_view_pinned_head_is_exact_and_live() {
+    let fixture = offline_fixture(1, OFF_EPOCH);
+    let view = AuthorityView::open_pending(
+        &fixture.raw,
+        &fixture.ed,
+        &fixture.pq,
+        &fixture.pin,
+        &fixture.policy,
+        vec![fixture.operational.clone()],
+        vec![ok_entry(&fixture)],
+        vec![],
+        MemoryCheckpoint::default(),
+        OFF_NOW,
+        true,
+    )
+    .expect("valid pending authority view");
+    let expected = Head {
+        sequence: 1,
+        digest: sha256(&fixture.raw),
+    };
+    assert_eq!(view.pinned_head(OFF_NOW).unwrap(), expected);
+    assert!(
+        view.pinned_head(OFF_NOW + 100).is_err(),
+        "expiry is fail-closed"
+    );
+    assert!(
+        view.pinned_head(OFF_NOW - 1).is_err(),
+        "trusted-clock rollback is fail-closed"
+    );
+    assert!(
+        view.pinned_head(OFF_NOW).is_err(),
+        "a poisoned view cannot recover"
+    );
 }

@@ -369,7 +369,12 @@ pub(super) const CORE_CONTROL_KEYS: &[&str] = &[
     "peers",
     "fence",
 ];
-const CREDENTIAL_KEYS: &[&str] = &["private", "certificate"];
+const CREDENTIAL_KEYS: &[&str] = &[
+    "private",
+    "certificate",
+    "device-ed25519-private",
+    "device-mldsa65-private",
+];
 const TRUST_KEYS: &[&str] = &["network", "root-pin", "policy"];
 const NODE_KEYS: &[&str] = &[
     "role",
@@ -428,6 +433,29 @@ pub(super) const EDGE_HOP_KEYS: &[&str] = &[
     "static-assignment",
     "static-assignment-ed25519",
     "static-assignment-mldsa65",
+    // Dynamic-address bundle. `material` verifies the set atomically and
+    // only on the dynamic path; this list only names the static key space.
+    "directory",
+    "directory-ed25519",
+    "directory-mldsa65",
+    "fence",
+    "fence-ed25519",
+    "fence-mldsa65",
+    "device-identity",
+    "issuer-authorization",
+    "issuer-ed25519",
+    "issuer-mldsa65",
+    "allocator-epoch",
+    "ack-timeout-seconds",
+    "lease-ttl-seconds",
+    "hold-floor-seconds",
+    "hold-ceiling-seconds",
+    "release-hold-seconds",
+    "issuer-epoch",
+    "directory-head-sequence",
+    "directory-head-hash",
+    "fence-head-sequence",
+    "fence-head-digest",
 ];
 pub(super) const CORE_HOP_KEYS: &[&str] = &[
     "roots",
@@ -459,6 +487,28 @@ pub(super) const CORE_HOP_KEYS: &[&str] = &[
     "static-assignment",
     "static-assignment-ed25519",
     "static-assignment-mldsa65",
+    // Dynamic-address bundle (see `EDGE_HOP_KEYS` above).
+    "directory",
+    "directory-ed25519",
+    "directory-mldsa65",
+    "fence",
+    "fence-ed25519",
+    "fence-mldsa65",
+    "device-identity",
+    "issuer-authorization",
+    "issuer-ed25519",
+    "issuer-mldsa65",
+    "allocator-epoch",
+    "ack-timeout-seconds",
+    "lease-ttl-seconds",
+    "hold-floor-seconds",
+    "hold-ceiling-seconds",
+    "release-hold-seconds",
+    "issuer-epoch",
+    "directory-head-sequence",
+    "directory-head-hash",
+    "fence-head-sequence",
+    "fence-head-digest",
 ];
 
 /// Parse one already-merged `version = 4` document.
@@ -571,6 +621,18 @@ fn parse_edge_document(table: &Table) -> Result<Config, ConfigError> {
         child("credential", "certificate"),
         TLS_CERTIFICATE_CHAIN_MAX,
     )?;
+    let device_ed25519_private = optional_secret_field(
+        credential,
+        "device-ed25519-private",
+        child("credential", "device-ed25519-private"),
+        PRIVATE_CREDENTIAL_MAX,
+    )?;
+    let device_mldsa65_private = optional_secret_field(
+        credential,
+        "device-mldsa65-private",
+        child("credential", "device-mldsa65-private"),
+        PRIVATE_CREDENTIAL_MAX,
+    )?;
     let trust = trust(table)?;
     let routing = routing(table)?;
 
@@ -584,6 +646,8 @@ fn parse_edge_document(table: &Table) -> Result<Config, ConfigError> {
             address,
             credential: private,
             certificate,
+            device_ed25519_private,
+            device_mldsa65_private,
         }),
         wss_ping_interval,
         direct_ping_interval,

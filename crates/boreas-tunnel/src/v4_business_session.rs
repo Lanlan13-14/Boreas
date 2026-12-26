@@ -127,8 +127,23 @@ impl BusinessSession {
         Ok(())
     }
 
-    pub(crate) fn is_business(&self, id: StreamId) -> bool {
+    pub fn is_business(&self, id: StreamId) -> bool {
         self.bridge.lane(id) == Some(Lane::Business)
+    }
+
+    /// Whether `id` is a currently tracked ADDRESS lane on this same bridge.
+    pub fn is_address(&self, id: StreamId) -> bool {
+        self.bridge.lane(id) == Some(Lane::Address)
+    }
+
+    /// Reset an ADDRESS stream through the serialized bridge owner. Unlike
+    /// `reset`, this rejects BUSINESS lanes so an ADDRESS owner cannot touch
+    /// another lane's worker.
+    pub fn reset_address(&mut self, id: StreamId, code: u16) -> Result<(), SessionError> {
+        if !self.is_address(id) {
+            return Err(BridgeError::Authorization);
+        }
+        self.bridge.reset(id, code)
     }
     pub fn guard(&mut self) -> &mut AdmissionGuard {
         self.bridge.guard_mut()
@@ -392,14 +407,15 @@ fn guard_matches_seal(
     seal: &AttachmentEvidenceSeal,
     now: MonoTime,
 ) -> bool {
-    use crate::v4_admission::{AddressMode, State};
+    use crate::v4_admission::State;
     let grant = seal.grant();
     let address = seal.address();
     matches!(guard.attachment_state(now), State::Current(view)
         if view.epoch.raw() == grant.attach_epoch())
         && matches!(guard.address_state(now), State::Current(view)
-            if view.mode == AddressMode::Static
+            if view.mode == address.mode
                 && view.address_ref == address.address_ref
+                && view.address == address.address
                 && view.epoch == address.epoch
                 && view.expires_at == address.valid_until)
         && now < address.valid_until

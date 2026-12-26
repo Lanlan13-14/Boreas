@@ -191,6 +191,8 @@ impl Fixture {
                 certificate_pem: cert(&node.1),
                 private_key_pem: node.1.private_key_to_pem_pkcs8().unwrap(),
                 operational_ed25519_private_pem: None,
+                device_ed25519_private_pem: None,
+                device_mldsa65_private_pem: None,
             },
             input: ReconciliationBytes {
                 membership,
@@ -302,6 +304,8 @@ fn local_edge_proof_binds_both_root_signatures_certificate_and_expiry() {
         certificate_pem: cert(&key),
         private_key_pem: vec![],
         operational_ed25519_private_pem: None,
+        device_ed25519_private_pem: None,
+        device_mldsa65_private_pem: None,
     };
     let statement = NamedEdgeHopStatement {
         net_id: NET,
@@ -348,6 +352,8 @@ fn local_edge_proof_binds_both_root_signatures_certificate_and_expiry() {
         certificate_pem: cert(&wrong_key),
         private_key_pem: vec![],
         operational_ed25519_private_pem: None,
+        device_ed25519_private_pem: None,
+        device_mldsa65_private_pem: None,
     };
     assert!(verify_local_edge_hop(&edge, &wrong, &pin, &policy, expected, core, 100).is_err());
     let mut tampered = edge.clone();

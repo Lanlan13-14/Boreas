@@ -232,6 +232,12 @@ fn emit_edge(config: &Config, edge: &Edge, sink: &mut impl Sink) {
     if let Some(certificate) = &edge.certificate {
         write_string(sink, "certificate", certificate.as_str());
     }
+    if let Some(private) = &edge.device_ed25519_private {
+        write_protected(sink, "device-ed25519-private", private.expose());
+    }
+    if let Some(private) = &edge.device_mldsa65_private {
+        write_protected(sink, "device-mldsa65-private", private.expose());
+    }
 
     section(sink, "[trust]");
     emit_trust(&config.trust, sink);

@@ -24,17 +24,37 @@
 //!
 //! The ATTACH wire exchange stays static-only: the statically authorized
 //! attachment is established exactly as before, and a dynamic pooled address
-//! is never spliced into it. The dynamic branch ([`DynamicAttachEvidence`],
-//! [`AddressLeaseEvidence`]) instead seals an address that was authorized
-//! by **this very attachment**: a Core-signed dynamic lease certificate
-//! re-verified here with [`verify_envelope`] against the sealed grant, the
-//! independently verified directory and the operational Core, turned into a
+//! is never spliced into it. The wire response carries the verified grant and
+//! the signed static-use permit for **this attachment**, even when the
+//! eventual authorized address is dynamic.
+//!
+//! The dynamic branch ([`DynamicAttachEvidence`], [`AddressLeaseEvidence`])
+//! instead seals an address that was authorized by **this very attachment**:
+//! a Core-signed dynamic lease certificate re-verified here with
+//! [`verify_envelope`] against the sealed grant, the independently verified
+//! directory and the operational Core, turned into a
 //! [`VerifiedDynamicUsePermit`] by [`verify_dynamic_use_permit`], tied to the
 //! device's verified identity plus the Core's exact ACK result, a committed
-//! allocator snapshot, current revocation state and the live fence. A dynamic
-//! seal is a *replacement* of the standalone static seal — never a conversion
-//! of a static permit into a lease, and never a relabeling of the ATTACH
-//! wire. -------------------------------------------------------------------
+//! allocator snapshot, current revocation state and the live fence. It is a
+//! *replacement* of the static seal — never a conversion of a static permit
+//! into a lease, and never a relabeling of the ATTACH wire.
+//!
+//! `EdgeAttachInput`/`CoreAttachInput` hold only static assignment evidence.
+//! The ATTACH exchange therefore establishes the same static attachment on
+//! both peers first. Only after that exchange has committed on the live
+//! connection may a caller call
+//! [`EdgeAttachSession::install_dynamic_address`] or
+//! [`CoreAttachSession::install_dynamic_address`] with the already-committed
+//! ADDRESS evidence (`AckResult` + commit + certificate + directory + device
+//! identity + revocation/fence state). Those entry points re-verify the whole
+//! lease chain against the sealed grant and install the resulting dynamic
+//! proof in the session guard. The static proof remains the fallback until a
+//! dynamic proof has strictly advanced, and the identity/ACK/commit chain is
+//! rechecked again at [`EdgeAttachSession::into_business_session`] /
+//! [`CoreAttachSession::into_business_session`] before the dynamic seal is
+//! minted. A dynamic seal therefore cannot be produced from a static permit,
+//! a partial ACK, or a lease for another attachment.
+//! -------------------------------------------------------------------
 //!
 //! # Required durable adapter
 //!
@@ -73,18 +93,19 @@
 //! Dynamic ADDRESS allocation itself (ALLOCATE / ASSIGN / ACK / RENEW /
 //! RELEASE on its own `Lane::Address` lane, including the durable client
 //! state and the Core's allocator commit per
-//! [`crate::v4_dynamic_address_owner::DynamicAddressOwner`]) is produced by
-//! the ADDRESS owner, never by this module. This module only verifies the
-//! *already committed* dynamic evidence and seals it as
-//! [`DynamicAttachEvidence`]; until the runtime ADDRESS owner must drive that
-//! flow (see the remaining blockers in the module docs of the dynamic seam),
-//! the ATTACH entry points keep their static-only wire and refuse dynamic
-//! input with [`AttachError::DynamicAddressNotAvailable`].
+//! [`crate::v4_address_client::AddressClient`]) is produced by the ADDRESS
+//! owner, never by this module. This module only verifies the *already
+//! committed* dynamic evidence and seals it as [`DynamicAttachEvidence`];
+//! until a runtime ADDRESS owner supplies the committed ACK/commit/certificate
+//! bundle, handoff seals only the static branch. A caller that needs dynamic
+//! evidence and does not hold that committed bundle must refuse with
+//! [`AttachError::DynamicAddressNotAvailable`] rather than reuse static
+//! authorization.
 
 #![cfg(feature = "openssl-inner-tls")]
 #![forbid(unsafe_code)]
 
-use std::{error::Error, fmt, time::Instant};
+use std::{error::Error, fmt, time::{Duration, Instant}};
 
 use boreas_crypto::NodeRole;
 use boreas_pki::{
@@ -138,6 +159,10 @@ use crate::{
 
 /// Version of the bounded ATTACH request/response bodies.
 pub const ATTACH_WIRE_VERSION: u8 = 1;
+/// `AttachRequest.flags` bit 0: request grant-only dynamic bootstrap (no static permit).
+pub const REQUEST_FLAG_DYNAMIC_BOOTSTRAP: u8 = 0x01;
+#[allow(dead_code)]
+pub const REQUEST_FLAGS_KNOWN: u8 = REQUEST_FLAG_DYNAMIC_BOOTSTRAP;
 
 /// Exact request body length.
 pub const ATTACH_REQUEST_LEN: usize = 78;
@@ -226,6 +251,12 @@ impl AttachRequest {
 
     /// Build a request from the verified initial access and the verified local
     /// target node id.
+    /// Convert this request into the explicit grant-only dynamic bootstrap request.
+    pub fn for_dynamic_bootstrap(mut self) -> Self {
+        self.flags |= REQUEST_FLAG_DYNAMIC_BOOTSTRAP;
+        self
+    }
+
     pub fn from_initial_access(
         access: &VerifiedInitialAccess,
         target_core: u16,
@@ -371,8 +402,12 @@ impl AttachRequest {
         self.requested_expires
     }
 
+    pub const fn is_dynamic_bootstrap(self) -> bool {
+        self.flags & REQUEST_FLAG_DYNAMIC_BOOTSTRAP != 0
+    }
+
     fn validate_shape(&self) -> Result<(), AttachError> {
-        if self.version != ATTACH_WIRE_VERSION || self.flags != 0 {
+        if self.version != ATTACH_WIRE_VERSION || self.flags & !REQUEST_FLAGS_KNOWN != 0 {
             return Err(AttachError::InvalidRequest);
         }
         if self.device_id == 0
@@ -395,77 +430,67 @@ impl AttachRequest {
 pub struct AttachResponse {
     server_nonce: [u8; 32],
     grant: SignedAttachmentGrant,
-    permit: SignedStaticUsePermit,
+    permit: Option<SignedStaticUsePermit>,
 }
 
 impl AttachResponse {
-    /// Wrap the exact signed objects and server nonce.
     #[must_use]
     pub fn new(
         server_nonce: [u8; 32],
         grant: SignedAttachmentGrant,
-        permit: SignedStaticUsePermit,
+        permit: Option<SignedStaticUsePermit>,
     ) -> Self {
-        Self {
-            server_nonce,
-            grant,
-            permit,
-        }
+        Self { server_nonce, grant, permit }
     }
 
-    pub const fn server_nonce(&self) -> [u8; 32] {
-        self.server_nonce
-    }
+    pub const fn server_nonce(&self) -> [u8; 32] { self.server_nonce }
+    pub fn grant(&self) -> &SignedAttachmentGrant { &self.grant }
+    pub fn permit(&self) -> Option<&SignedStaticUsePermit> { self.permit.as_ref() }
 
-    pub fn grant(&self) -> &SignedAttachmentGrant {
-        &self.grant
-    }
-
-    pub fn permit(&self) -> &SignedStaticUsePermit {
-        &self.permit
-    }
-
-    /// Encode the fixed response body.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(ATTACH_RESPONSE_LEN);
         out.push(ATTACH_WIRE_VERSION);
-        out.push(0);
+        out.push(if self.permit.is_some() { 0 } else { 1 });
         out.extend_from_slice(&self.server_nonce);
         out.extend_from_slice(self.grant.tbs());
         out.extend_from_slice(self.grant.ed25519_signature());
         out.extend_from_slice(self.grant.mldsa65_signature());
-        out.extend_from_slice(self.permit.tbs());
-        out.extend_from_slice(self.permit.ed25519_signature());
-        out.extend_from_slice(self.permit.mldsa65_signature());
+        if let Some(permit) = &self.permit {
+            out.extend_from_slice(permit.tbs());
+            out.extend_from_slice(permit.ed25519_signature());
+            out.extend_from_slice(permit.mldsa65_signature());
+        }
         out
     }
 
-    /// Parse exactly [`ATTACH_RESPONSE_LEN`] bytes.
     pub fn parse(payload: &[u8]) -> Result<Self, AttachError> {
-        if payload.len() != ATTACH_RESPONSE_LEN
+        const GRANT_ONLY_LEN: usize =
+            RESPONSE_PREFIX_LEN + ATTACHMENT_TBS_LEN + ED25519_SIGNATURE_LEN + MLDSA65_SIGNATURE_LEN;
+        if payload.len() < GRANT_ONLY_LEN
             || payload[0] != ATTACH_WIRE_VERSION
-            || payload[1] != 0
+            || !matches!(payload[1], 0 | 1)
         {
+            return Err(AttachError::InvalidResponse);
+        }
+        let grant_only = payload[1] == 1;
+        let expected = if grant_only { GRANT_ONLY_LEN } else { ATTACH_RESPONSE_LEN };
+        if payload.len() != expected {
             return Err(AttachError::InvalidResponse);
         }
         let server_nonce: [u8; 32] = payload[2..34]
             .try_into()
             .map_err(|_| AttachError::InvalidResponse)?;
-        if server_nonce == [0; 32] {
-            return Err(AttachError::InvalidResponse);
-        }
+        if server_nonce == [0; 32] { return Err(AttachError::InvalidResponse); }
         let mut offset = RESPONSE_PREFIX_LEN;
         let grant = split_grant(payload, &mut offset).ok_or(AttachError::InvalidResponse)?;
-        let permit = split_permit(payload, &mut offset).ok_or(AttachError::InvalidResponse)?;
-        if offset != payload.len() {
-            return Err(AttachError::InvalidResponse);
-        }
-        Ok(Self {
-            server_nonce,
-            grant,
-            permit,
-        })
+        let permit = if grant_only {
+            None
+        } else {
+            Some(split_permit(payload, &mut offset).ok_or(AttachError::InvalidResponse)?)
+        };
+        if offset != payload.len() { return Err(AttachError::InvalidResponse); }
+        Ok(Self { server_nonce, grant, permit })
     }
 }
 
@@ -1237,8 +1262,8 @@ impl AddressLeaseAck {
     /// Build from the exact `AckResult` of the committed lease exchange.
     ///
     /// The ACK must name the same lease, session, address, lease epoch and
-    /// certificate hash as the verified lease, and the same expiry. Anything
-    /// else is refused at construction, never normalized.
+    /// exact certificate bytes as the verified lease, and the same expiry.
+    /// Anything else is refused at construction, never normalized.
     pub fn from_ack_result(
         result: &boreas_proto::v4::address::Message,
         lease: &VerifiedLease,
@@ -1346,7 +1371,7 @@ pub struct SignedDynamicLeaseBundle<'a> {
     pub certificate: &'a [u8],
     /// Independently verified operational Core that signed the lease.
     pub core: &'a VerifiedCoreOperational,
-    /// Independently verified, root-pinned directory owning the leased pool.
+    /// Independently root-pinned directory owning the leased pool.
     pub directory: &'a VerifiedDirectory,
     /// The verified device identity the lease was issued for.
     pub identity: &'a VerifiedDeviceIdentity,
@@ -1360,6 +1385,66 @@ pub struct SignedDynamicLeaseBundle<'a> {
     pub fenced: bool,
     /// The guard's installed dynamic proof for exactly this lease.
     pub proof: AddressProof,
+}
+
+/// Owning form of [`SignedDynamicLeaseBundle`] for attach-session state.
+///
+/// A live Edge/Core owner keeps this between the ADDRESS commit and handoff.
+/// It borrows nothing: the certificate bytes and every verified token are
+/// owned. `EdgeAttachSession::install_dynamic_address` /
+/// `CoreAttachSession::install_dynamic_address` verify the whole chain and
+/// keep this value so `into_business_session` can re-verify it against the
+/// current guard/revocation/fence state and mint the dynamic seal. The
+/// constructor is public because the ADDRESS owner supplies exactly these
+/// already-committed values; construction alone authorizes nothing and a
+/// bundle that does not verify for the sealed grant is never installed.
+#[derive(Clone, Debug)]
+pub struct OwnedDynamicLeaseBundle {
+    /// Exact bytes of the Core-signed ASSIGN envelope for this attachment.
+    pub certificate: Vec<u8>,
+    /// Independently verified operational Core that signed the lease.
+    pub core: VerifiedCoreOperational,
+    /// Independently verified, root-pinned directory owning the leased pool.
+    pub directory: VerifiedDirectory,
+    /// The verified device identity the lease was issued for.
+    pub identity: VerifiedDeviceIdentity,
+    /// The exact `AckResult` the Core committed on the ADDRESS lane.
+    pub ack_result: boreas_proto::v4::address::Message,
+    /// The committed allocator binding for this lease.
+    pub commit: CommittedLeaseBinding,
+    /// Current revocation state of this attachment/lease.
+    pub revoked: bool,
+    /// Current fence state of this attachment/lease.
+    pub fenced: bool,
+    /// The dynamic proof the caller proposes to install in the guard.
+    pub proof: AddressProof,
+}
+
+impl OwnedDynamicLeaseBundle {
+    /// Borrow this bundle as the view [`verify_dynamic_attach_evidence`]
+    /// consumes. The response-certificate bytes must outlive the call.
+    #[must_use]
+    pub fn as_borrowed(&self) -> SignedDynamicLeaseBundle<'_> {
+        SignedDynamicLeaseBundle {
+            certificate: &self.certificate,
+            core: &self.core,
+            directory: &self.directory,
+            identity: &self.identity,
+            ack_result: &self.ack_result,
+            commit: self.commit,
+            revoked: self.revoked,
+            fenced: self.fenced,
+            proof: self.proof,
+        }
+    }
+
+    /// Publish a fresh revocation/fence snapshot supplied by the lifecycle
+    /// owner. The lease chain itself never changes; only this owner's view
+    /// of the current state does.
+    fn set_revoked_fenced(&mut self, revoked: bool, fenced: bool) {
+        self.revoked = revoked;
+        self.fenced = fenced;
+    }
 }
 
 /// Re-verify the exact lease chain of one dynamic bundle against the sealed
@@ -1421,6 +1506,9 @@ fn verify_dynamic_attach_evidence(
         return Err(AttachError::TargetMismatch);
     }
     let ack = AddressLeaseAck::from_ack_result(bundle.ack_result, &lease, &permit)?;
+    if ack.certificate_hash != openssl::sha::sha256(bundle.certificate) {
+        return Err(AttachError::PeerMismatch);
+    }
     let commit = bundle.commit;
     let proof = bundle.proof;
     if bundle.revoked || bundle.fenced {
@@ -1637,6 +1725,22 @@ impl From<DynamicAttachEvidence> for AddressEvidence {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EdgeGrantOnly {
+    pub stream: StreamId,
+    pub grant: VerifiedAttachmentGrant,
+    pub receipt: AttachmentReceipt,
+    pub committed: AttachCommitted,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CoreGrantOnly {
+    pub stream: StreamId,
+    pub grant: VerifiedAttachmentGrant,
+    pub receipt: AttachmentReceipt,
+    pub committed: AttachCommitted,
+}
+
 /// A verified Edge result after durable ingest and guard installation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EdgeAttached {
@@ -1689,10 +1793,10 @@ pub struct CoreAttachCommitRequest<'a> {
     pub request_id: u64,
     pub idempotency_key: [u8; 16],
     pub signed_grant: &'a SignedAttachmentGrant,
-    pub signed_permit: &'a SignedStaticUsePermit,
+    pub signed_permit: Option<&'a SignedStaticUsePermit>,
     pub verified_grant: &'a VerifiedAttachmentGrant,
-    pub verified_permit: &'a VerifiedStaticUsePermit,
-    pub assignment: &'a VerifiedStaticAssignment,
+    pub verified_permit: Option<&'a VerifiedStaticUsePermit>,
+    pub assignment: Option<&'a VerifiedStaticAssignment>,
     pub attachment_expires_us: u64,
     pub permit_expires_us: u64,
     pub now_us: u64,
@@ -1703,15 +1807,27 @@ pub trait CoreAttachCommit {
     fn commit(&mut self, request: CoreAttachCommitRequest<'_>) -> Result<(), AttachCommitError>;
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum EdgeAttachOutcome {
+    Static(Box<EdgeAttached>),
+    GrantOnly(Box<EdgeGrantOnly>),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CoreAttachOutcome {
+    Static(Box<CoreAttached>),
+    GrantOnly(Box<VerifiedAttachmentGrant>),
+}
+
 /// Inputs to an Edge durable ingest. The Edge must persist the exact signed
 /// objects before installing admission state.
 #[derive(Debug)]
 pub struct EdgeAttachIngestRequest<'a> {
     pub signed_grant: &'a SignedAttachmentGrant,
-    pub signed_permit: &'a SignedStaticUsePermit,
+    pub signed_permit: Option<&'a SignedStaticUsePermit>,
     pub verified_grant: &'a VerifiedAttachmentGrant,
-    pub verified_permit: &'a VerifiedStaticUsePermit,
-    pub assignment: &'a VerifiedStaticAssignment,
+    pub verified_permit: Option<&'a VerifiedStaticUsePermit>,
+    pub assignment: Option<&'a VerifiedStaticAssignment>,
     pub now_us: u64,
 }
 
@@ -1724,14 +1840,15 @@ pub trait EdgeAttachIngest {
 ///
 /// Only static-assignment evidence can be supplied: the ATTACH wire carries
 /// the signed static permit bundle and the ATTACH exchange itself carries no
-/// dynamic lease input. A dynamic-address caller must fail closed at its own
-/// seam (see [`DynamicAddressNotAvailable`]) instead of presenting a static
-/// assignment it does not hold; the dynamic branch is sealed separately via
-/// [`seal_dynamic_attachment_evidence`], never via these inputs.
+/// dynamic lease input. It is the bootstrap for **this attachment**; a
+/// dynamic address can only be authorized afterwards, from the already
+/// committed ADDRESS evidence for this same attachment, by
+/// [`EdgeAttachSession::install_dynamic_address`], and sealed at handoff via
+/// [`seal_dynamic_attachment_evidence`]. These inputs never carry a lease.
 pub struct EdgeAttachInput {
     pub initial_access: VerifiedInitialAccess,
     pub core: VerifiedCoreOperational,
-    pub assignment: VerifiedStaticAssignment,
+    pub assignment: Option<VerifiedStaticAssignment>,
     pub admission: AdmissionGuard,
     pub local_target: LocalCoreTarget,
     pub previous_attach_epoch: Option<u64>,
@@ -1742,19 +1859,21 @@ pub struct EdgeAttachInput {
 ///
 /// Same static-only boundary as [`EdgeAttachInput`]: a Core must not answer a
 /// dynamic ADDRESS request by reusing a static assignment/permit. The dynamic
-/// branch needs its own owner (allocator + directory + ADDRESS commit); that
-/// owner produces [`DynamicAttachEvidence`] and seals it via
-/// [`seal_dynamic_attachment_evidence`], which this input does not contain.
+/// branch needs its own owner (allocator + directory + ADDRESS commit); after
+/// the static attachment commits, that owner supplies the committed bundle to
+/// [`CoreAttachSession::install_dynamic_address`], which this input does not
+/// contain.
 pub struct CoreAttachInput {
     /// The verified peer's existing guard, constructed from independently
     /// verified channel/access evidence and a trusted monotonic deadline.
     /// It must not contain attachment or address state from another session.
     pub admission: AdmissionGuard,
     pub initial_access: VerifiedInitialAccess,
-    pub assignment: VerifiedStaticAssignment,
+    pub assignment: Option<VerifiedStaticAssignment>,
     pub core: VerifiedCoreOperational,
     pub attachment_signer: CoreAttachmentSigner,
     pub permit_signer: CoreStaticPermitSigner,
+    pub dynamic_enabled: bool,
     pub ledger: StaticPermitLedger,
     pub local_target: LocalCoreTarget,
     pub previous_attach_epoch: Option<u64>,
@@ -1770,7 +1889,7 @@ pub struct AttachClient {
     initial_access: VerifiedInitialAccess,
     core: VerifiedCoreOperational,
     binding: ChannelBinding,
-    assignment: VerifiedStaticAssignment,
+    assignment: Option<VerifiedStaticAssignment>,
     previous_attach_epoch: Option<u64>,
     previous_permit: Option<PermitPosition>,
     sent: bool,
@@ -1785,7 +1904,7 @@ impl AttachClient {
         initial_access: VerifiedInitialAccess,
         core: VerifiedCoreOperational,
         binding: ChannelBinding,
-        assignment: VerifiedStaticAssignment,
+        assignment: Option<VerifiedStaticAssignment>,
         previous_attach_epoch: Option<u64>,
         previous_permit: Option<PermitPosition>,
         request: AttachRequest,
@@ -1797,7 +1916,7 @@ impl AttachClient {
         check_edge_inputs(
             &initial_access,
             &core,
-            &assignment,
+            assignment.as_ref(),
             request.access_epoch(),
             now_us,
         )?;
@@ -1879,7 +1998,7 @@ impl AttachClient {
         ingest: &mut dyn EdgeAttachIngest,
         now: MonoTime,
         now_us: u64,
-    ) -> Result<EdgeAttached, AttachError> {
+    ) -> Result<EdgeAttachOutcome, AttachError> {
         if !self.sent {
             return Err(AttachError::NotSent);
         }
@@ -1892,6 +2011,11 @@ impl AttachClient {
             return Err(AttachError::WrongStream);
         }
         let response = AttachResponse::parse(frame.payload())?;
+        if response.permit().is_some() == self.request.is_dynamic_bootstrap()
+            || self.assignment.is_some() != response.permit().is_some()
+        {
+            return Err(AttachError::InvalidResponse);
+        }
         let expectation = AttachmentExpectation {
             net_id: self.initial_access.net_id(),
             device_id: self.request.device_id(),
@@ -1911,26 +2035,8 @@ impl AttachClient {
             now_us,
         })
         .map_err(AttachError::Attachment)?;
-        if grant.attach_epoch() != self.request.requested_attach_epoch() {
-            return Err(AttachError::EpochMismatch);
-        }
-        if grant.net_id() != self.assignment.net_id()
-            || grant.subject_hash() != self.assignment.subject_hash()
-            || grant.target_core_id() != self.assignment.anchor().core_id
-            || grant.target_core_generation() != self.assignment.anchor().generation
-        {
-            return Err(AttachError::TargetMismatch);
-        }
-        let permit = verify_static_use_permit(&StaticUsePermitVerification {
-            signed: response.permit(),
-            core: &self.core,
-            assignment: &self.assignment,
-            attachment: &grant,
-            previous_permit: self.previous_permit,
-            now_us,
-        })
-        .map_err(AttachError::Permit)?;
-        if grant.target_core_id() != self.initial_access.target_core_id()
+        if grant.attach_epoch() != self.request.requested_attach_epoch()
+            || grant.target_core_id() != self.initial_access.target_core_id()
             || grant.target_core_generation() != self.initial_access.target_core_generation()
             || grant.policy_digest() != self.initial_access.policy_digest()
             || grant.root_fingerprint() != self.initial_access.root_fingerprint()
@@ -1939,49 +2045,86 @@ impl AttachClient {
         }
         let auth = AuthEpoch::from_raw(grant.access_epoch()).ok_or(AttachError::AccessMismatch)?;
         let attach = AttachEpoch::from_raw(grant.attach_epoch()).ok_or(AttachError::EpochReplay)?;
-        let address_epoch =
-            AddressEpoch::from_raw(permit.permit_seq()).ok_or(AttachError::InvalidResponse)?;
-        let address_ref =
-            AddressRef::from_bytes(permit.assignment_id()).ok_or(AttachError::InvalidResponse)?;
         let receipt = AttachmentReceipt {
             auth_epoch: auth,
             attach_epoch: attach,
             valid_until: mono_deadline(now, now_us, grant.validity().1)?,
         };
-        let address = AddressProof {
-            mode: AddressMode::Static,
-            auth_epoch: auth,
-            attach_epoch: attach,
-            epoch: address_epoch,
-            address_ref,
-            valid_until: mono_deadline(now, now_us, permit.validity().1)?,
-            // The actual IPv4 comes from the verified permit only. It is never
-            // read from the request, the assignment table or the peer socket.
-            address: permit.address(),
-        };
-        ingest
-            .ingest(EdgeAttachIngestRequest {
-                signed_grant: response.grant(),
-                signed_permit: response.permit(),
-                verified_grant: &grant,
-                verified_permit: &permit,
-                assignment: &self.assignment,
-                now_us,
-            })
-            .map_err(AttachError::Commit)?;
-        self.attached = true;
-        Ok(EdgeAttached {
-            stream: self.stream,
-            grant,
-            permit,
-            assignment: self.assignment.clone(),
-            receipt,
-            address,
-            committed: AttachCommitted::new(),
-        })
+        match (self.assignment.as_ref(), response.permit()) {
+            (None, None) => {
+                ingest
+                    .ingest(EdgeAttachIngestRequest {
+                        signed_grant: response.grant(),
+                        signed_permit: None,
+                        verified_grant: &grant,
+                        verified_permit: None,
+                        assignment: None,
+                        now_us,
+                    })
+                    .map_err(AttachError::Commit)?;
+                self.attached = true;
+                Ok(EdgeAttachOutcome::GrantOnly(Box::new(EdgeGrantOnly {
+                    stream: self.stream,
+                    grant,
+                    receipt,
+                    committed: AttachCommitted::new(),
+                })))
+            }
+            (Some(assignment), Some(signed_permit)) => {
+                if grant.net_id() != assignment.net_id()
+                    || grant.subject_hash() != assignment.subject_hash()
+                    || grant.target_core_id() != assignment.anchor().core_id
+                    || grant.target_core_generation() != assignment.anchor().generation
+                {
+                    return Err(AttachError::TargetMismatch);
+                }
+                let permit = verify_static_use_permit(&StaticUsePermitVerification {
+                    signed: signed_permit,
+                    core: &self.core,
+                    assignment,
+                    attachment: &grant,
+                    previous_permit: self.previous_permit,
+                    now_us,
+                })
+                .map_err(AttachError::Permit)?;
+                let address_epoch = AddressEpoch::from_raw(permit.permit_seq())
+                    .ok_or(AttachError::InvalidResponse)?;
+                let address_ref = AddressRef::from_bytes(permit.assignment_id())
+                    .ok_or(AttachError::InvalidResponse)?;
+                let address = AddressProof {
+                    mode: AddressMode::Static,
+                    auth_epoch: auth,
+                    attach_epoch: attach,
+                    epoch: address_epoch,
+                    address_ref,
+                    valid_until: mono_deadline(now, now_us, permit.validity().1)?,
+                    address: permit.address(),
+                };
+                ingest
+                    .ingest(EdgeAttachIngestRequest {
+                        signed_grant: response.grant(),
+                        signed_permit: Some(signed_permit),
+                        verified_grant: &grant,
+                        verified_permit: Some(&permit),
+                        assignment: Some(assignment),
+                        now_us,
+                    })
+                    .map_err(AttachError::Commit)?;
+                self.attached = true;
+                Ok(EdgeAttachOutcome::Static(Box::new(EdgeAttached {
+                    stream: self.stream,
+                    grant,
+                    permit,
+                    assignment: assignment.clone(),
+                    receipt,
+                    address,
+                    committed: AttachCommitted::new(),
+                })))
+            }
+            _ => Err(AttachError::InvalidResponse),
+        }
     }
 
-    /// Verify, durably ingest, then install attachment and address admission.
     pub fn accept_response(
         &mut self,
         frame: &Frame,
@@ -1989,15 +2132,21 @@ impl AttachClient {
         ingest: &mut dyn EdgeAttachIngest,
         now: MonoTime,
         now_us: u64,
-    ) -> Result<EdgeAttached, AttachError> {
-        let attached = self.verify_response(frame, ingest, now, now_us)?;
+    ) -> Result<EdgeAttachOutcome, AttachError> {
+        let outcome = self.verify_response(frame, ingest, now, now_us)?;
+        let receipt = match &outcome {
+            EdgeAttachOutcome::Static(a) => a.receipt,
+            EdgeAttachOutcome::GrantOnly(g) => g.receipt,
+        };
         guard
-            .install_attachment(attached.receipt, now)
+            .install_attachment(receipt, now)
             .map_err(AttachError::Admission)?;
-        guard
-            .install_address(attached.address, now)
-            .map_err(AttachError::Admission)?;
-        Ok(attached)
+        if let EdgeAttachOutcome::Static(a) = &outcome {
+            guard
+                .install_address(a.address, now)
+                .map_err(AttachError::Admission)?;
+        }
+        Ok(outcome)
     }
 }
 
@@ -2006,6 +2155,7 @@ pub struct AttachServer {
     peer: VerifiedNamedPeer,
     initial_access: VerifiedInitialAccess,
     assignment: VerifiedStaticAssignment,
+    dynamic_enabled: bool,
     core: VerifiedCoreOperational,
     binding: ChannelBinding,
     attachment_signer: CoreAttachmentSigner,
@@ -2039,6 +2189,7 @@ impl AttachServer {
         core: VerifiedCoreOperational,
         binding: ChannelBinding,
         attachment_signer: CoreAttachmentSigner,
+        dynamic_enabled: bool,
         permit_signer: CoreStaticPermitSigner,
         mut ledger: StaticPermitLedger,
         local_target: LocalCoreTarget,
@@ -2073,17 +2224,18 @@ impl AttachServer {
         {
             return Err(AttachError::TargetMismatch);
         }
-        if !initial_access.grants(AccessCapabilities::ATTACH) {
-            return Err(AttachError::AccessMismatch);
-        }
         ledger
             .register_assignment(&assignment.to_ledger_assignment())
             .map_err(AttachError::Static)?;
+        if !initial_access.grants(AccessCapabilities::ATTACH) {
+            return Err(AttachError::AccessMismatch);
+        }
         let streams = StreamLedger::new(Role::Responder, 1).map_err(AttachError::Stream)?;
         Ok(Self {
             peer,
             initial_access,
             assignment,
+            dynamic_enabled,
             core,
             binding,
             attachment_signer,
@@ -2189,6 +2341,9 @@ impl AttachServer {
         };
         request.validate_against(expectation)?;
         request.validate_freshness(now_us, self.previous_attach_epoch)?;
+        if request.is_dynamic_bootstrap() && !self.dynamic_enabled {
+            return Err(AttachError::AccessMismatch);
+        }
         let (response, attached) = self.propose(request, now_us)?;
         self.state = ServerState::Responded;
         let body = response.encode();
@@ -2210,7 +2365,7 @@ impl AttachServer {
         &mut self,
         request: AttachRequest,
         now_us: u64,
-    ) -> Result<(AttachResponse, CoreAttached), AttachError> {
+    ) -> Result<(AttachResponse, CoreAttachOutcome), AttachError> {
         let open = self.open.ok_or(AttachError::WrongState)?;
         if request.access_epoch() != open.auth_epoch()
             || request.target_core() != open.target_core()
@@ -2236,12 +2391,18 @@ impl AttachServer {
         ) {
             return Err(AttachError::AccessMismatch);
         }
+        let assignment = if request.is_dynamic_bootstrap() {
+            None
+        } else {
+            Some(&self.assignment)
+        };
+        let assignment_validity_end = assignment.map_or(u64::MAX, |a| a.validity().1);
         let max_expires = self
             .initial_access
             .expires()
             .min(self.core.authorization_validity().1)
             .min(self.core.hop_validity().1)
-            .min(self.assignment.validity().1);
+            .min(assignment_validity_end);
         let expires = request.requested_expires().min(max_expires);
         if expires <= now_us {
             return Err(AttachError::Expired);
@@ -2287,6 +2448,31 @@ impl AttachServer {
             now_us,
         })
         .map_err(AttachError::Attachment)?;
+        let stream = self.stream.ok_or(AttachError::WrongState)?;
+
+        let Some(assignment) = assignment else {
+            self.commit
+                .commit(CoreAttachCommitRequest {
+                    request_id: open.request_id(),
+                    idempotency_key: open.idempotency_key(),
+                    signed_grant: &signed_grant,
+                    signed_permit: None,
+                    verified_grant: &verified_grant,
+                    verified_permit: None,
+                    assignment: None,
+                    attachment_expires_us: verified_grant.validity().1,
+                    permit_expires_us: 0,
+                    now_us,
+                })
+                .map_err(AttachError::Commit)?;
+            self.previous_attach_epoch = Some(verified_grant.attach_epoch());
+            let response = AttachResponse::new(server_nonce, signed_grant.clone(), None);
+            return Ok((
+                response,
+                CoreAttachOutcome::GrantOnly(Box::new(verified_grant)),
+            ));
+        };
+
         let facts = AttachmentFacts {
             net_id: verified_grant.net_id(),
             session_id: verified_grant.session_id().as_bytes(),
@@ -2299,19 +2485,15 @@ impl AttachServer {
             instance_id: None,
         };
         let permit_seq = next_permit_seq(
-            self.assignment.assignment_id(),
-            self.assignment.assignment_epoch(),
+            assignment.assignment_id(),
+            assignment.assignment_epoch(),
             self.previous_permit,
         )?;
-        // A new channel-bound ATTACH is a new session, not a renewal of the
-        // old active permit. A restored ledger must already have ended and
-        // cleared the old holder; the durable position still advances replay
-        // protection and the signature verifier independently checks it.
         let permit_id = fresh_id()?;
         let request_permit = PermitRequest {
-            address: V4Address::new(self.assignment.address().octets()),
-            assignment_id: self.assignment.assignment_id(),
-            assignment_epoch: self.assignment.assignment_epoch(),
+            address: V4Address::new(assignment.address().octets()),
+            assignment_id: assignment.assignment_id(),
+            assignment_epoch: assignment.assignment_epoch(),
             permit_id,
             permit_seq,
             identity_generation: verified_grant.identity_generation(),
@@ -2319,7 +2501,7 @@ impl AttachServer {
             attach_epoch: verified_grant.attach_epoch(),
             session_id: verified_grant.session_id().as_bytes(),
             instance_id: None,
-            anchor_generation: self.assignment.anchor().generation,
+            anchor_generation: assignment.anchor().generation,
             predecessor_permit_seq: None,
         };
         let mut staged = self.ledger.clone();
@@ -2329,7 +2511,7 @@ impl AttachServer {
         let signed_permit = self
             .permit_signer
             .issue(
-                &self.assignment,
+                assignment,
                 &verified_grant,
                 &acquisition.permit(),
                 now_us,
@@ -2341,7 +2523,7 @@ impl AttachServer {
         let verified_permit = verify_static_use_permit(&StaticUsePermitVerification {
             signed: &signed_permit,
             core: &self.core,
-            assignment: &self.assignment,
+            assignment,
             attachment: &verified_grant,
             previous_permit: self.previous_permit,
             now_us,
@@ -2353,10 +2535,10 @@ impl AttachServer {
                 request_id: open.request_id(),
                 idempotency_key: open.idempotency_key(),
                 signed_grant: &signed_grant,
-                signed_permit: &signed_permit,
+                signed_permit: Some(&signed_permit),
                 verified_grant: &verified_grant,
-                verified_permit: &verified_permit,
-                assignment: &self.assignment,
+                verified_permit: Some(&verified_permit),
+                assignment: Some(assignment),
                 attachment_expires_us: verified_grant.validity().1,
                 permit_expires_us: verified_permit.validity().1,
                 now_us,
@@ -2365,12 +2547,11 @@ impl AttachServer {
         self.ledger = staged;
         self.previous_attach_epoch = Some(verified_grant.attach_epoch());
         self.previous_permit = Some(position);
-        let stream = self.stream.ok_or(AttachError::WrongState)?;
         let response =
-            AttachResponse::new(server_nonce, signed_grant.clone(), signed_permit.clone());
+            AttachResponse::new(server_nonce, signed_grant.clone(), Some(signed_permit.clone()));
         Ok((
             response,
-            CoreAttached {
+            CoreAttachOutcome::Static(Box::new(CoreAttached {
                 stream,
                 grant: verified_grant,
                 permit: verified_permit,
@@ -2378,7 +2559,7 @@ impl AttachServer {
                 signed_permit,
                 position,
                 committed: AttachCommitted::new(),
-            },
+            })),
         ))
     }
 
@@ -2419,7 +2600,7 @@ pub enum AttachServerOutcome {
         id: StreamId,
         header: FrameHeader,
         body: Vec<u8>,
-        attached: Box<CoreAttached>,
+        attached: Box<CoreAttachOutcome>,
     },
     Fin {
         id: StreamId,
@@ -2454,6 +2635,7 @@ struct AttachCredit {
     queue: MuxQueue<()>,
     outbound: Option<OutboundReservation>,
     release: Option<u64>,
+    address_release: Option<u64>,
 }
 
 impl AttachCredit {
@@ -2461,10 +2643,15 @@ impl AttachCredit {
         io.enable_credit().map_err(|_| AttachError::Io)?;
         let ledger = io.take_credit().map_err(|_| AttachError::Io)?;
         let mut lanes = [Budget::ZERO; 8];
-        // Only one bounded ATTACH frame is ever queued at a time.
-        let budget = Budget::new(16 + ATTACH_RESPONSE_LEN.max(ATTACH_REQUEST_LEN) as u64, 1);
-        lanes[usize::from(Lane::Attach.code()) - 1] = budget;
-        let config = QueueConfig::new(budget, Budget::ZERO, lanes, lanes, Budget::ZERO)
+        // ATTACH and the one bounded pre-handoff ADDRESS lane share this ledger.
+        let attach_budget = Budget::new(16 + ATTACH_RESPONSE_LEN.max(ATTACH_REQUEST_LEN) as u64, 1);
+        let address_budget = Budget::new(16 + boreas_proto::v4::address::MAX_MESSAGE as u64, 1);
+        lanes[usize::from(Lane::Attach.code()) - 1] = attach_budget;
+        lanes[usize::from(Lane::Address.code()) - 1] = address_budget;
+        let total = attach_budget
+            .checked_add(address_budget)
+            .ok_or(AttachError::Io)?;
+        let config = QueueConfig::new(total, Budget::ZERO, lanes, lanes, Budget::ZERO)
             .map_err(|_| AttachError::Io)?;
         Ok(Self {
             ledger,
@@ -2472,6 +2659,7 @@ impl AttachCredit {
             queue: MuxQueue::new(config),
             outbound: None,
             release: None,
+            address_release: None,
         })
     }
 
@@ -2526,8 +2714,7 @@ impl AttachCredit {
 
     fn apply(&mut self, frame: &Frame) -> Result<(), AttachError> {
         let credit = ConnCredit::parse_frame(frame).map_err(|_| AttachError::UnexpectedFrame)?;
-        // This bootstrap has emitted only ATTACH data, not other lanes.
-        if credit.lane().code() != Lane::Attach.code() {
+        if Lane::from_code(credit.lane().code()).is_none() {
             return Err(AttachError::UnexpectedFrame);
         }
         self.ledger
@@ -2572,20 +2759,31 @@ impl AttachCredit {
         if let Some(token) = self.outbound.take() {
             self.ledger.mark_sent(token).map_err(|_| AttachError::Io)?;
         }
-        if let Some(watermark) = self.release {
-            let credit = ConnCredit::new(
-                LaneId::new(Lane::Attach.code()).ok_or(AttachError::Io)?,
-                watermark,
-            );
-            let header = credit.header().map_err(|_| AttachError::Io)?;
-            if !io
-                .queue_frame(header, &credit.encode())
-                .map_err(classify_attach_io)?
-            {
-                return Ok(false);
+        for lane in [Lane::Attach, Lane::Address] {
+            let watermark = if lane == Lane::Attach {
+                self.release
+            } else {
+                self.address_release
+            };
+            if let Some(watermark) = watermark {
+                let credit = ConnCredit::new(
+                    LaneId::new(lane.code()).ok_or(AttachError::Io)?,
+                    watermark,
+                );
+                let header = credit.header().map_err(|_| AttachError::Io)?;
+                if !io
+                    .queue_frame(header, &credit.encode())
+                    .map_err(classify_attach_io)?
+                {
+                    return Ok(false);
+                }
+                if lane == Lane::Attach {
+                    self.release = None;
+                } else {
+                    self.address_release = None;
+                }
+                return self.flush(io);
             }
-            self.release = None;
-            return self.flush(io);
         }
         Ok(true)
     }
@@ -2596,22 +2794,35 @@ impl AttachCredit {
         header: FrameHeader,
         body: &[u8],
     ) -> Result<bool, AttachError> {
+        self.send_lane_data(io, Lane::Attach, &header, body)
+    }
+
+    fn send_lane_data(
+        &mut self,
+        io: &mut SessionIo,
+        lane: Lane,
+        header: &FrameHeader,
+        body: &[u8],
+    ) -> Result<bool, AttachError> {
         if self.outbound.is_some() {
-            return Err(AttachError::WrongState);
+            return Ok(false);
         }
         let token = self
             .ledger
-            .enqueue_data(&mut self.queue, Lane::Attach, header.payload_len(), ())
+            .enqueue_data(&mut self.queue, lane, header.payload_len(), ())
             .map_err(|_| AttachError::Io)?;
-        let queued = match io.queue_frame(header, body) {
+        let queued = match io.queue_frame(*header, body) {
             Ok(queued) => queued,
             Err(error) => {
-                let _ = self
-                    .ledger
-                    .abort_outbound(token, OutboundWriteState::Started);
+                let _ = self.ledger.abort_outbound(token, OutboundWriteState::Started);
                 return Err(classify_attach_io(error));
             }
         };
+        // Always start a fresh mirror round for this newly enqueued item: an
+        // earlier round left `round_active` set and may have budgeted a
+        // different lane, causing `select_next` to return `None` while the
+        // item sits in the mirror queue and blocking later sends on it.
+        self.queue.begin_round();
         let mut selected = self.queue.select_next().ok_or(AttachError::Io)?;
         if queued {
             selected.begin_write();
@@ -2733,7 +2944,13 @@ pub struct EdgeAttachSession {
     exchange_binding: ChannelBinding,
     verified_core_hop: VerifiedCoreHopKey,
     attached: Option<EdgeAttached>,
+    grant_only: Option<EdgeGrantOnly>,
     installed_address: Option<AddressProof>,
+    /// Committed dynamic lease evidence, present only after the ADDRESS
+    /// owner supplied it on this attached session and the whole chain
+    /// verified. This is the *only* additional state a dynamic handoff may
+    /// seal; it never replaces the static attachment still on the wire.
+    dynamic: Option<OwnedDynamicLeaseBundle>,
     fin: AttachFin,
     // Passthrough frames have no way back into either dispatch or the bridge.
     // Once returned, this bootstrap cannot prove a lossless handoff.
@@ -2766,6 +2983,19 @@ impl EdgeAttachSession {
         }
         self.utc_floor = now_us;
         self.mono_floor = now;
+        if let Some(grant_only) = &self.grant_only
+            && (now_us < grant_only.grant.validity().0
+                || now_us >= grant_only.grant.validity().1
+                || !self.client.initial_access.is_valid_at(now_us)
+                || !self.client.core.is_valid_at(now_us)
+                || !matches!(
+                    self.dispatch.policy().guard().attachment_state(now),
+                    crate::v4_admission::State::Current(_)
+                ))
+        {
+            self.expired = true;
+            return Err(AttachError::Expired);
+        }
         if let Some(attached) = &self.attached
             && (check_attached_validity(&attached.grant, &attached.permit, now_us).is_err()
                 || !self.client.initial_access.is_valid_at(now_us)
@@ -2868,7 +3098,7 @@ impl EdgeAttachSession {
             }
             return Ok(EdgeAttachEvent::Frame(frame));
         }
-        if self.attached.is_some() {
+        if self.attached.is_some() || self.grant_only.is_some() {
             // This owner has no authorization/lease owner for arbitrary DATA.
             if frame.header().kind() == FrameKind::StreamData {
                 return Err(AttachError::UnexpectedFrame);
@@ -2883,7 +3113,7 @@ impl EdgeAttachSession {
         }
         let notice = self.credit.data(&frame, self.client.stream)?;
         let lease = self.credit.accept(&notice)?;
-        let attached = self.client.accept_response(
+        let outcome = self.client.accept_response(
             &frame,
             self.dispatch.guard_mut(),
             self.ingest.as_mut(),
@@ -2891,9 +3121,96 @@ impl EdgeAttachSession {
             now_us,
         )?;
         self.credit.consume(lease)?;
-        self.installed_address = Some(attached.address);
-        self.attached = Some(attached.clone());
-        Ok(EdgeAttachEvent::Attached(Box::new(attached)))
+        match outcome {
+            EdgeAttachOutcome::Static(attached) => {
+                self.installed_address = Some(attached.address);
+                self.attached = Some((*attached).clone());
+                Ok(EdgeAttachEvent::Attached(attached))
+            }
+            EdgeAttachOutcome::GrantOnly(grant_only) => {
+                self.grant_only = Some((*grant_only).clone());
+                Ok(EdgeAttachEvent::GrantOnlyAttached(grant_only))
+            }
+        }
+    }
+
+    /// The authenticated attach owner may open exactly the ADDRESS lane before
+    /// handoff. This is the bootstrap transport used to obtain the committed
+    /// dynamic lease on the same connection; it does not authorize a lease or
+    /// create a business seal.
+    pub fn pump_address_data(
+        &mut self,
+        expected: Option<StreamId>,
+        now_us: u64,
+        now: MonoTime,
+    ) -> Result<Option<(StreamId, PrehandoffAddressEvent)>, AttachError> {
+        if self.expired || now_us < self.utc_floor || now < self.mono_floor {
+            self.expired = true;
+            return Err(AttachError::Expired);
+        }
+        self.utc_floor = now_us;
+        self.mono_floor = now;
+        prehandoff_poll_address(&mut self.io, &mut self.credit, &mut self.dispatch, expected, now_us, now)
+    }
+
+    pub fn send_address_data(&mut self, id: StreamId, payload: &[u8], now: MonoTime) -> Result<(), AttachError> {
+        if self.expired || !self.has_grant() {
+            return Err(AttachError::WrongState);
+        }
+        self.mono_floor = self.mono_floor.max(now);
+        prehandoff_send_address(&mut self.io, &mut self.credit, &self.dispatch, id, payload, now)
+    }
+
+    pub fn close_address_stream(&mut self, id: StreamId, now: MonoTime) -> Result<(), AttachError> {
+        if self.expired || !self.has_grant() {
+            return Err(AttachError::WrongState);
+        }
+        self.mono_floor = self.mono_floor.max(now);
+        prehandoff_close_address(&mut self.io, &mut self.credit, &mut self.dispatch, id, now)
+    }
+
+    pub fn open_address_stream(
+        &mut self,
+        request: StreamOpen,
+        now: MonoTime,
+    ) -> Result<StreamId, AttachError> {
+        if self.expired || !self.has_grant() {
+            return Err(AttachError::WrongState);
+        }
+        if Lane::from_code(request.class()) != Some(Lane::Address) {
+            return Err(AttachError::WrongState);
+        }
+        let id = self
+            .dispatch
+            .open_local(request, now)
+            .map_err(AttachError::Dispatch)?;
+        let header = request
+            .header(id.raw())
+            .map_err(|_| AttachError::InvalidRequest)?;
+        if !self
+            .io
+            .queue_frame(header, &request.encode())
+            .map_err(classify_attach_io)?
+        {
+            return Err(AttachError::Busy);
+        }
+        Ok(id)
+    }
+
+    /// Check that this exact stream is tracked as a current ADDRESS request.
+    /// This does not open the stream and grants no lease authority.
+    pub fn validate_address_stream(
+        &self,
+        id: StreamId,
+        now: MonoTime,
+    ) -> Result<(), BridgeError> {
+        if self.expired || !self.has_grant() {
+            return Err(BridgeError::Closed);
+        }
+        match self.dispatch.recheck_outbound(id, now) {
+            Ok(Lane::Address) => Ok(()),
+            _ => Err(BridgeError::Authorization),
+        }
     }
 
     pub fn next_wake(&self, now: Instant) -> Option<Instant> {
@@ -2902,6 +3219,21 @@ impl EdgeAttachSession {
 
     pub const fn stream_id(&self) -> StreamId {
         self.client.stream
+    }
+
+    pub fn grant(&self) -> Option<&VerifiedAttachmentGrant> {
+        if self.expired {
+            None
+        } else {
+            self.attached
+                .as_ref()
+                .map(|a| &a.grant)
+                .or_else(|| self.grant_only.as_ref().map(|g| &g.grant))
+        }
+    }
+
+    pub fn has_grant(&self) -> bool {
+        self.attached.is_some() || self.grant_only.is_some()
     }
 
     pub fn attached(&self) -> Option<&EdgeAttached> {
@@ -2926,11 +3258,116 @@ impl EdgeAttachSession {
         self.expired = true;
     }
 
+    /// Supply the already-committed dynamic lease evidence of **this**
+    /// attachment and install its proof in the session guard.
+    ///
+    /// Call this only on the live, attached session, after the ATTACH wire
+    /// exchange committed on this same connection. The bundle is re-verified
+    /// end to end (lease signature, directory ownership, use permit, exact
+    /// ACK, commit, revocation/fence, and the guard's *current* dynamic
+    /// address view) and only then retained for handoff. A non-advancing
+    /// proof is refused before install and leaves the session unexpired;
+    /// after the proof is installed any verification failure expires this
+    /// whole attach owner, because the guard now holds that proof and an
+    /// unverified guard must never reach handoff.
+    ///
+    /// `revoked`/`fenced` are the lifecycle owner's current snapshot; use
+    /// [`Self::refresh_dynamic_revocation`] to publish a later snapshot. This
+    /// method never accepts a dynamic lease for another attachment and never
+    /// converts a static permit into a lease.
+    pub fn install_dynamic_address(
+        &mut self,
+        bundle: OwnedDynamicLeaseBundle,
+        now_us: u64,
+        now: MonoTime,
+    ) -> Result<AddressProof, AttachError> {
+        if self.expired {
+            return Err(AttachError::Expired);
+        }
+        if now_us < self.utc_floor || now < self.mono_floor {
+            self.expired = true;
+            return Err(AttachError::Expired);
+        }
+        let Some(grant) = self.grant().cloned() else {
+            return Err(AttachError::DynamicNotAttached);
+        };
+        if self.dynamic.is_some() {
+            return Err(AttachError::DynamicRejected);
+        }
+        let (g_start, g_end) = grant.validity();
+        if now_us < g_start || now_us >= g_end {
+            return Err(AttachError::DynamicRejected);
+        }
+        let proof = bundle.proof;
+        // Install first: `verify_dynamic_attach_evidence` requires the guard
+        // to currently hold this exact dynamic proof. The proof itself is
+        // still unverified at this point, so a wrong lease is rejected by
+        // the chain checks below *and* by the guard check inside the
+        // verifier; nothing is retained unless both pass. `install_address`
+        // refuses a non-advancing epoch, so a dynamic proof that does not
+        // strictly advance over the installed static proof is refused here
+        // and leaves the static proof installed.
+        self.dispatch
+            .guard_mut()
+            .install_address(proof, now)
+            .map_err(AttachError::Admission)?;
+        if let Err(error) = verify_dynamic_attach_evidence(
+            &bundle.as_borrowed(),
+            &grant,
+            self.dispatch.policy().guard(),
+            now_us,
+            now,
+        ) {
+            // The guard now holds the unverified proof: expire the owner so
+            // it can never reach handoff with a static seal of a dynamic
+            // proof.
+            self.expired = true;
+            return Err(error);
+        }
+        if !matches!(
+            self.dispatch.policy().guard().address_state(now),
+            crate::v4_admission::State::Current(view)
+                if view.mode == AddressMode::Dynamic
+                    && view.address_ref == proof.address_ref
+                    && view.address == proof.address
+                    && view.epoch == proof.epoch
+                    && view.expires_at == proof.valid_until
+        ) {
+            self.expired = true;
+            return Err(AttachError::DynamicRejected);
+        }
+        self.installed_address = Some(proof);
+        self.dynamic = Some(bundle);
+        self.utc_floor = now_us;
+        self.mono_floor = now;
+        Ok(proof)
+    }
+
+    /// Publish the lifecycle owner's current revocation/fence snapshot for
+    /// the installed dynamic lease. `true` makes the next handoff fail
+    /// closed instead of minting a dynamic seal.
+    pub fn refresh_dynamic_revocation(
+        &mut self,
+        revoked: bool,
+        fenced: bool,
+    ) -> Result<(), AttachError> {
+        let Some(bundle) = self.dynamic.as_mut() else {
+            return Err(AttachError::DynamicRejected);
+        };
+        bundle.set_revoked_fenced(revoked, fenced);
+        Ok(())
+    }
+
+    /// The committed dynamic evidence retained for handoff, if installed.
+    pub fn dynamic(&self) -> Option<&OwnedDynamicLeaseBundle> {
+        self.dynamic.as_ref()
+    }
+
     /// Request a FIN after successful ingest. The request is idempotent;
     /// `poll` queues it behind DATA and release credit, then flushes it.
     /// This is not evidence that the frame has been sent.
     pub fn finish_attach(&mut self) -> Result<(), AttachError> {
-        if self.expired || self.attached.is_none() {
+        if self.expired || !self.has_grant() {
             return Err(AttachError::WrongState);
         }
         self.fin.request()
@@ -2966,10 +3403,20 @@ impl EdgeAttachSession {
         if now_us < self.utc_floor || now < self.mono_floor {
             return Err((BridgeError::Authorization, Box::new(self)));
         }
-        let Some(attached) = self.attached.as_ref() else {
+        let (grant_ref, permit_ref, has_dynamic) = if let Some(attached) = self.attached.as_ref() {
+            (&attached.grant, Some(&attached.permit), self.dynamic.is_some())
+        } else if let Some(grant_only) = self.grant_only.as_ref() {
+            (&grant_only.grant, None, self.dynamic.is_some())
+        } else {
             return Err((BridgeError::Busy, Box::new(self)));
         };
-        if check_attached_validity(&attached.grant, &attached.permit, now_us).is_err()
+        let grant_valid = if let Some(permit) = permit_ref {
+            check_attached_validity(grant_ref, permit, now_us).is_ok()
+        } else {
+            let (start, end) = grant_ref.validity();
+            now_us >= start && now_us < end && has_dynamic
+        };
+        if !grant_valid
             || !self.client.initial_access.is_valid_at(now_us)
             || !self.client.core.is_valid_at(now_us)
             || !matches!(
@@ -3000,6 +3447,7 @@ impl EdgeAttachSession {
         }
         let mut pending_credit = [None; LANE_COUNT];
         pending_credit[usize::from(Lane::Attach.code() - 1)] = self.credit.release;
+        pending_credit[usize::from(Lane::Address.code() - 1)] = self.credit.address_release;
         if let Err(error) = SessionBridge::handoff_ready(
             &self.io,
             &self.dispatch,
@@ -3013,20 +3461,45 @@ impl EdgeAttachSession {
         let Some(installed) = self.installed_address else {
             return Err((BridgeError::Authorization, Box::new(self)));
         };
-        let seal = match seal_attachment_evidence(
-            self.exchange_peer,
-            self.exchange_binding,
-            VerifiedHopEvidence::Core(self.verified_core_hop.clone()),
-            &attached.grant,
-            &attached.permit,
-            &attached.assignment,
-            installed,
-            self.dispatch.policy().guard(),
-            &self.client.initial_access,
-            &self.client.core,
-            self.policy_validity,
-            now_us,
-        ) {
+        // A dynamic lease that was installed on this same connection seals
+        // as the *replacement* dynamic branch: the lease chain is
+        // re-verified against the current guard and the current
+        // revocation/fence snapshot, and the resulting seal holds no static
+        // permit or assignment. A dynamic branch that fails here fails the
+        // whole handoff closed: it is never downgraded to the static seal.
+        let seal_result = if let Some(bundle) = self.dynamic.as_ref() {
+            seal_dynamic_attachment_evidence(
+                self.exchange_peer,
+                self.exchange_binding,
+                VerifiedHopEvidence::Core(self.verified_core_hop.clone()),
+                grant_ref,
+                &bundle.as_borrowed(),
+                self.dispatch.policy().guard(),
+                &self.client.initial_access,
+                &self.client.core,
+                self.policy_validity,
+                now_us,
+                now,
+            )
+        } else if let Some(static_attached) = self.attached.as_ref() {
+            seal_attachment_evidence(
+                self.exchange_peer,
+                self.exchange_binding,
+                VerifiedHopEvidence::Core(self.verified_core_hop.clone()),
+                &static_attached.grant,
+                &static_attached.permit,
+                &static_attached.assignment,
+                installed,
+                self.dispatch.policy().guard(),
+                &self.client.initial_access,
+                &self.client.core,
+                self.policy_validity,
+                now_us,
+            )
+        } else {
+            return Err((BridgeError::Protocol, Box::new(self)));
+        };
+        let seal = match seal_result {
             Ok(seal) => seal,
             Err(error) => {
                 return Err((
@@ -3050,7 +3523,9 @@ impl EdgeAttachSession {
             exchange_binding,
             verified_core_hop,
             attached,
+            grant_only,
             installed_address,
+            dynamic,
             fin,
             handoff_blocked,
             expired,
@@ -3064,6 +3539,7 @@ impl EdgeAttachSession {
             queue,
             outbound,
             release: _,
+            address_release: _,
         } = credit;
         let handoff = BridgeHandoff {
             io,
@@ -3081,6 +3557,7 @@ impl EdgeAttachSession {
                     pending_credit,
                 } = *handoff;
                 let release = pending_credit[usize::from(Lane::Attach.code() - 1)];
+                let address_release = pending_credit[usize::from(Lane::Address.code() - 1)];
                 Err((
                     error,
                     Box::new(Self {
@@ -3092,6 +3569,7 @@ impl EdgeAttachSession {
                             queue,
                             outbound,
                             release,
+                            address_release,
                         },
                         client,
                         ingest,
@@ -3099,7 +3577,9 @@ impl EdgeAttachSession {
                         exchange_binding,
                         verified_core_hop,
                         attached,
+                        grant_only,
                         installed_address,
+                        dynamic,
                         fin,
                         handoff_blocked,
                         expired,
@@ -3116,13 +3596,28 @@ impl EdgeAttachSession {
     pub fn attach_stream_closed(&self) -> bool {
         !self.expired && self.fin.complete()
     }
+
+    /// Whether this attached session will seal the dynamic branch at
+    /// handoff. This is true only after a committed dynamic lease bundle
+    /// was supplied on this connection and verified.
+    pub fn will_seal_dynamic(&self) -> bool {
+        self.dynamic.is_some()
+    }
 }
 
 /// One Edge-side event.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PrehandoffAddressEvent {
+    Opened,
+    Data(Vec<u8>),
+    Closed,
+}
+
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum EdgeAttachEvent {
     Idle,
+    GrantOnlyAttached(Box<EdgeGrantOnly>),
     Attached(Box<EdgeAttached>),
     Frame(Frame),
 }
@@ -3139,6 +3634,11 @@ pub struct CoreAttachSession {
     // Present only for a verified Edge peer. A Core peer can never fill this.
     verified_edge_hop: Option<VerifiedNamedEdgeHop>,
     installed_address: Option<AddressProof>,
+    /// Committed dynamic lease evidence, present only after the ADDRESS
+    /// owner supplied it on this committed attach session and the whole
+    /// chain verified. See the Edge-side field for why this is never part
+    /// of the ATTACH wire inputs.
+    dynamic: Option<OwnedDynamicLeaseBundle>,
     handoff_blocked: bool,
     policy_expiry_us: u64,
     /// Network-policy UTC window copied from the verified exchange.
@@ -3148,6 +3648,9 @@ pub struct CoreAttachSession {
     pending: Option<(FrameHeader, Vec<u8>, CoreAttached)>,
     flushing: Option<CoreAttached>,
     committed: Option<CoreAttached>,
+    grant_only: Option<CoreGrantOnly>,
+    grant_only_pending: Option<(FrameHeader, Vec<u8>, VerifiedAttachmentGrant, AttachmentReceipt)>,
+    grant_only_flushing: Option<(VerifiedAttachmentGrant, AttachmentReceipt)>,
     fin: AttachFin,
     expired: bool,
     utc_floor: u64,
@@ -3189,6 +3692,13 @@ impl CoreAttachSession {
         }
         self.utc_floor = now_us;
         self.mono_floor = now;
+        if let Some(g) = &self.grant_only {
+            let (s, e) = g.grant.validity();
+            if now_us < s || now_us >= e {
+                self.expired = true;
+                return Err(AttachError::Expired);
+            }
+        }
         if let Some(attached) = self
             .committed
             .as_ref()
@@ -3203,7 +3713,17 @@ impl CoreAttachSession {
         }
         // DATA may already be queued/partially written: revocation or expiry
         // must terminate, not allow the response to finish under stale policy.
-        if self.flushing.is_some() || self.pending.is_some() {
+        if let Some(grant) = self
+            .grant_only_flushing
+            .as_ref()
+            .map(|(g, _)| g)
+            .or_else(|| self.grant_only_pending.as_ref().map(|(_, _, g, _)| g))
+            && (now_us < grant.validity().0 || now_us >= grant.validity().1)
+        {
+            self.expired = true;
+            return Err(AttachError::Expired);
+        }
+        if self.flushing.is_some() || self.pending.is_some() || self.grant_only_flushing.is_some() || self.grant_only_pending.is_some() {
             let id = self.server.stream.ok_or(AttachError::WrongState)?;
             if self.dispatch.recheck_outbound(id, now) != Ok(Lane::Attach) {
                 return Err(AttachError::AccessMismatch);
@@ -3241,6 +3761,24 @@ impl CoreAttachSession {
             }
             return Ok(CoreAttachEvent::Idle);
         }
+        if let Some((header, body, grant, receipt)) = self.grant_only_pending.take() {
+            if self.credit.send_data(&mut self.io, header, &body)? {
+                self.grant_only_flushing = Some((grant, receipt));
+            } else {
+                self.grant_only_pending = Some((header, body, grant, receipt));
+            }
+            return Ok(CoreAttachEvent::Idle);
+        }
+        if let Some((grant, receipt)) = self.grant_only_flushing.take() {
+            let entry = CoreGrantOnly {
+                stream: self.server.stream.ok_or(AttachError::WrongState)?,
+                grant,
+                receipt,
+                committed: AttachCommitted::new(),
+            };
+            self.grant_only = Some(entry.clone());
+            return Ok(CoreAttachEvent::GrantOnlyCommitted(Box::new(entry)));
+        }
         let Some(frame) = self.io.poll_frame().map_err(classify_attach_io)? else {
             return Ok(CoreAttachEvent::Idle);
         };
@@ -3252,7 +3790,7 @@ impl CoreAttachSession {
             .server
             .stream
             .is_some_and(|id| id.raw() == frame.header().stream_id());
-        if self.committed.is_some() && !is_attach {
+        if self.has_grant() && !is_attach {
             if frame.header().kind() == FrameKind::StreamData {
                 return Err(AttachError::UnexpectedFrame);
             }
@@ -3312,46 +3850,48 @@ impl CoreAttachSession {
                 attached,
                 ..
             } => {
-                // The signed objects were verified and the durable adapter
-                // committed before the server returned this outcome. Install
-                // only those exact facts on this session's peer guard.
-                let grant = &attached.grant;
-                let permit = &attached.permit;
-                let auth_epoch =
-                    AuthEpoch::from_raw(grant.access_epoch()).ok_or(AttachError::AccessMismatch)?;
-                let attach_epoch =
-                    AttachEpoch::from_raw(grant.attach_epoch()).ok_or(AttachError::EpochReplay)?;
-                let receipt = AttachmentReceipt {
-                    auth_epoch,
-                    attach_epoch,
-                    valid_until: mono_deadline(now, now_us, grant.validity().1)?,
-                };
-                // The Core installs the same actual IPv4 the Edge installed:
-                // it is taken from the verified permit of this exchange, so
-                // both peers' guards cover one L3 address rather than an
-                // opaque assignment reference.
-                let address = AddressProof {
-                    mode: AddressMode::Static,
-                    auth_epoch,
-                    attach_epoch,
-                    epoch: AddressEpoch::from_raw(permit.permit_seq())
-                        .ok_or(AttachError::InvalidResponse)?,
-                    address_ref: AddressRef::from_bytes(permit.assignment_id())
-                        .ok_or(AttachError::InvalidResponse)?,
-                    valid_until: mono_deadline(now, now_us, permit.validity().1)?,
-                    address: permit.address(),
-                };
-                self.dispatch
-                    .guard_mut()
-                    .install_attachment(receipt, now)
-                    .map_err(AttachError::Admission)?;
-                self.dispatch
-                    .guard_mut()
-                    .install_address(address, now)
-                    .map_err(AttachError::Admission)?;
-                self.installed_address = Some(address);
-                self.pending = Some((header, body, *attached));
-                Ok(CoreAttachEvent::Idle)
+                match *attached {
+                    CoreAttachOutcome::GrantOnly(grant) => {
+                        let auth_epoch = AuthEpoch::from_raw(grant.access_epoch()).ok_or(AttachError::AccessMismatch)?;
+                        let attach_epoch = AttachEpoch::from_raw(grant.attach_epoch()).ok_or(AttachError::EpochReplay)?;
+                        let receipt = AttachmentReceipt {
+                            auth_epoch,
+                            attach_epoch,
+                            valid_until: mono_deadline(now, now_us, grant.validity().1)?,
+                        };
+                        self.dispatch
+                            .guard_mut()
+                            .install_attachment(receipt, now)
+                            .map_err(AttachError::Admission)?;
+                        self.grant_only_pending = Some((header, body, *grant, receipt));
+                        Ok(CoreAttachEvent::Idle)
+                    }
+                    CoreAttachOutcome::Static(attached) => {
+                        let grant = &attached.grant;
+                        let permit = &attached.permit;
+                        let auth_epoch = AuthEpoch::from_raw(grant.access_epoch()).ok_or(AttachError::AccessMismatch)?;
+                        let attach_epoch = AttachEpoch::from_raw(grant.attach_epoch()).ok_or(AttachError::EpochReplay)?;
+                        let receipt = AttachmentReceipt {
+                            auth_epoch,
+                            attach_epoch,
+                            valid_until: mono_deadline(now, now_us, grant.validity().1)?,
+                        };
+                        let address = AddressProof {
+                            mode: AddressMode::Static,
+                            auth_epoch,
+                            attach_epoch,
+                            epoch: AddressEpoch::from_raw(permit.permit_seq()).ok_or(AttachError::InvalidResponse)?,
+                            address_ref: AddressRef::from_bytes(permit.assignment_id()).ok_or(AttachError::InvalidResponse)?,
+                            valid_until: mono_deadline(now, now_us, permit.validity().1)?,
+                            address: permit.address(),
+                        };
+                        self.dispatch.guard_mut().install_attachment(receipt, now).map_err(AttachError::Admission)?;
+                        self.dispatch.guard_mut().install_address(address, now).map_err(AttachError::Admission)?;
+                        self.installed_address = Some(address);
+                        self.pending = Some((header, body, *attached));
+                        Ok(CoreAttachEvent::Idle)
+                    }
+                }
             }
             AttachServerOutcome::Fin { id, outcome } => {
                 if !matches!(event, DispatchEvent::Fin { id: actual, outcome: actual_outcome } if id == actual && outcome == actual_outcome)
@@ -3377,6 +3917,85 @@ impl CoreAttachSession {
         }
     }
 
+    /// The authenticated attach owner may open exactly the ADDRESS lane before
+    /// handoff. This is the bootstrap transport used to obtain the committed
+    /// dynamic lease on the same connection; it does not authorize a lease or
+    /// create a business seal.
+    pub fn pump_address_data(
+        &mut self,
+        expected: Option<StreamId>,
+        now_us: u64,
+        now: MonoTime,
+    ) -> Result<Option<(StreamId, PrehandoffAddressEvent)>, AttachError> {
+        if self.expired || now_us < self.utc_floor || now < self.mono_floor {
+            self.expired = true;
+            return Err(AttachError::Expired);
+        }
+        self.utc_floor = now_us;
+        self.mono_floor = now;
+        prehandoff_poll_address(&mut self.io, &mut self.credit, &mut self.dispatch, expected, now_us, now)
+    }
+
+    pub fn send_address_data(&mut self, id: StreamId, payload: &[u8], now: MonoTime) -> Result<(), AttachError> {
+        if self.expired || !self.has_grant() {
+            return Err(AttachError::WrongState);
+        }
+        self.mono_floor = self.mono_floor.max(now);
+        prehandoff_send_address(&mut self.io, &mut self.credit, &self.dispatch, id, payload, now)
+    }
+
+    pub fn close_address_stream(&mut self, id: StreamId, now: MonoTime) -> Result<(), AttachError> {
+        if self.expired || !self.has_grant() {
+            return Err(AttachError::WrongState);
+        }
+        self.mono_floor = self.mono_floor.max(now);
+        prehandoff_close_address(&mut self.io, &mut self.credit, &mut self.dispatch, id, now)
+    }
+
+    pub fn open_address_stream(
+        &mut self,
+        request: StreamOpen,
+        now: MonoTime,
+    ) -> Result<StreamId, AttachError> {
+        if self.expired || !self.has_grant() {
+            return Err(AttachError::WrongState);
+        }
+        if Lane::from_code(request.class()) != Some(Lane::Address) {
+            return Err(AttachError::WrongState);
+        }
+        let id = self
+            .dispatch
+            .open_local(request, now)
+            .map_err(AttachError::Dispatch)?;
+        let header = request
+            .header(id.raw())
+            .map_err(|_| AttachError::InvalidRequest)?;
+        if !self
+            .io
+            .queue_frame(header, &request.encode())
+            .map_err(classify_attach_io)?
+        {
+            return Err(AttachError::Busy);
+        }
+        Ok(id)
+    }
+
+    /// Check that this exact stream is tracked as a current ADDRESS request.
+    /// This rechecks policy but does not create or transfer ownership.
+    pub fn validate_address_stream(
+        &self,
+        id: StreamId,
+        now: MonoTime,
+    ) -> Result<(), BridgeError> {
+        if self.expired || !self.has_grant() {
+            return Err(BridgeError::Closed);
+        }
+        match self.dispatch.recheck_outbound(id, now) {
+            Ok(Lane::Address) => Ok(()),
+            _ => Err(BridgeError::Authorization),
+        }
+    }
+
     pub fn next_wake(&self, now: Instant) -> Option<Instant> {
         self.io.next_wake(now)
     }
@@ -3384,6 +4003,21 @@ impl CoreAttachSession {
     /// Stream selected by the authenticated ATTACH exchange, if it has opened.
     pub fn stream_id(&self) -> Option<StreamId> {
         self.server.stream
+    }
+
+    pub fn grant(&self) -> Option<&VerifiedAttachmentGrant> {
+        if self.expired {
+            None
+        } else {
+            self.committed
+                .as_ref()
+                .map(|a| &a.grant)
+                .or_else(|| self.grant_only.as_ref().map(|g| &g.grant))
+        }
+    }
+
+    pub fn has_grant(&self) -> bool {
+        self.committed.is_some() || self.grant_only.is_some()
     }
 
     pub fn committed(&self) -> Option<&CoreAttached> {
@@ -3397,7 +4031,7 @@ impl CoreAttachSession {
     /// Request a FIN after the committed response was completely flushed.
     /// Repeated requests are idempotent; `poll` performs the actual I/O.
     pub fn finish_attach(&mut self) -> Result<(), AttachError> {
-        if self.expired || self.committed.is_none() {
+        if self.expired || !self.has_grant() {
             return Err(AttachError::WrongState);
         }
         self.fin.request()
@@ -3419,6 +4053,97 @@ impl CoreAttachSession {
     pub fn terminate_authorization(&mut self, now: MonoTime) {
         self.dispatch.guard_mut().revoke(now);
         self.expired = true;
+    }
+
+    /// Supply the already-committed dynamic lease evidence of **this**
+    /// committed attachment and install its proof in the Core-side guard.
+    ///
+    /// The committed Core attachment is the bundle's authority anchor: the
+    /// proof must name this grant's session and the lease must verify
+    /// against it. The chain is re-verified here exactly as on the Edge, and
+    /// `into_business_session` re-verifies it again before minting the
+    /// dynamic seal. A bundle for another session is refused, never
+    /// downgraded to the static seal.
+    pub fn install_dynamic_address(
+        &mut self,
+        bundle: OwnedDynamicLeaseBundle,
+        now_us: u64,
+        now: MonoTime,
+    ) -> Result<AddressProof, AttachError> {
+        if self.expired {
+            return Err(AttachError::Expired);
+        }
+        if now_us < self.utc_floor || now < self.mono_floor {
+            self.expired = true;
+            return Err(AttachError::Expired);
+        }
+        let Some(grant) = self.grant().cloned() else {
+            return Err(AttachError::DynamicNotAttached);
+        };
+        if self.dynamic.is_some() {
+            return Err(AttachError::DynamicRejected);
+        }
+        let (g_start, g_end) = grant.validity();
+        if now_us < g_start || now_us >= g_end {
+            return Err(AttachError::DynamicRejected);
+        }
+        let proof = bundle.proof;
+        self.dispatch
+            .guard_mut()
+            .install_address(proof, now)
+            .map_err(AttachError::Admission)?;
+        if let Err(error) = verify_dynamic_attach_evidence(
+            &bundle.as_borrowed(),
+            &grant,
+            self.dispatch.policy().guard(),
+            now_us,
+            now,
+        ) {
+            self.expired = true;
+            return Err(error);
+        }
+        if !matches!(
+            self.dispatch.policy().guard().address_state(now),
+            crate::v4_admission::State::Current(view)
+                if view.mode == AddressMode::Dynamic
+                    && view.address_ref == proof.address_ref
+                    && view.address == proof.address
+                    && view.epoch == proof.epoch
+                    && view.expires_at == proof.valid_until
+        ) {
+            self.expired = true;
+            return Err(AttachError::DynamicRejected);
+        }
+        self.installed_address = Some(proof);
+        self.dynamic = Some(bundle);
+        self.utc_floor = now_us;
+        self.mono_floor = now;
+        Ok(proof)
+    }
+
+    /// Publish the lifecycle owner's current revocation/fence snapshot for
+    /// the installed dynamic lease.
+    pub fn refresh_dynamic_revocation(
+        &mut self,
+        revoked: bool,
+        fenced: bool,
+    ) -> Result<(), AttachError> {
+        let Some(bundle) = self.dynamic.as_mut() else {
+            return Err(AttachError::DynamicRejected);
+        };
+        bundle.set_revoked_fenced(revoked, fenced);
+        Ok(())
+    }
+
+    /// The committed dynamic evidence retained for handoff, if installed.
+    pub fn dynamic(&self) -> Option<&OwnedDynamicLeaseBundle> {
+        self.dynamic.as_ref()
+    }
+
+    /// Whether this committed session will seal the dynamic branch at
+    /// handoff.
+    pub fn will_seal_dynamic(&self) -> bool {
+        self.dynamic.is_some()
     }
 
     /// Transfer the original IO, dispatch (including peer stream-id history),
@@ -3444,10 +4169,20 @@ impl CoreAttachSession {
         }
         owner.utc_floor = now_us;
         owner.mono_floor = now;
-        let Some(attached) = owner.committed.as_ref() else {
+        let (grant_ref, permit_ref, has_dynamic) = if let Some(attached) = owner.committed.as_ref() {
+            (&attached.grant, Some(&attached.permit), owner.dynamic.is_some())
+        } else if let Some(grant_only) = owner.grant_only.as_ref() {
+            (&grant_only.grant, None, owner.dynamic.is_some())
+        } else {
             return Err((BridgeError::Busy, owner));
         };
-        if check_attached_validity(&attached.grant, &attached.permit, now_us).is_err()
+        let grant_valid = if let Some(permit) = permit_ref {
+            check_attached_validity(grant_ref, permit, now_us).is_ok()
+        } else {
+            let (start, end) = grant_ref.validity();
+            now_us >= start && now_us < end && has_dynamic
+        };
+        if !grant_valid
             || !owner.server.initial_access.is_valid_at(now_us)
             || !owner.server.core.is_valid_at(now_us)
             || !matches!(
@@ -3468,6 +4203,8 @@ impl CoreAttachSession {
         if !owner.fin.complete()
             || owner.pending.is_some()
             || owner.flushing.is_some()
+            || owner.grant_only_pending.is_some()
+            || owner.grant_only_flushing.is_some()
             || owner.server.state != ServerState::Closed
             || owner.credit.outbound.is_some()
             || !owner.credit.queue.is_empty()
@@ -3481,6 +4218,7 @@ impl CoreAttachSession {
         }
         let mut pending_credit = [None; LANE_COUNT];
         pending_credit[usize::from(Lane::Attach.code() - 1)] = owner.credit.release;
+        pending_credit[usize::from(Lane::Address.code() - 1)] = owner.credit.address_release;
         if let Err(error) = SessionBridge::handoff_ready(
             &owner.io,
             &owner.dispatch,
@@ -3497,20 +4235,43 @@ impl CoreAttachSession {
         let Some(installed) = owner.installed_address else {
             return Err((BridgeError::Authorization, owner));
         };
-        let seal = match seal_attachment_evidence(
-            owner.exchange_peer,
-            owner.exchange_binding,
-            VerifiedHopEvidence::Edge(edge_hop),
-            &attached.grant,
-            &attached.permit,
-            &owner.server.assignment,
-            installed,
-            owner.dispatch.policy().guard(),
-            &owner.server.initial_access,
-            &owner.server.core,
-            owner.policy_validity,
-            now_us,
-        ) {
+        // Same dynamic replacement as the Edge side: an installed dynamic
+        // lease seals through the lease chain and holds no static permit or
+        // assignment; failure fails the handoff closed, never a downgrade.
+        let static_assignment_ref = Some(&owner.server.assignment);
+        let seal_result = if let Some(bundle) = owner.dynamic.as_ref() {
+            seal_dynamic_attachment_evidence(
+                owner.exchange_peer,
+                owner.exchange_binding,
+                VerifiedHopEvidence::Edge(edge_hop),
+                grant_ref,
+                &bundle.as_borrowed(),
+                owner.dispatch.policy().guard(),
+                &owner.server.initial_access,
+                &owner.server.core,
+                owner.policy_validity,
+                now_us,
+                now,
+            )
+        } else if let Some(static_committed) = owner.committed.as_ref() {
+            seal_attachment_evidence(
+                owner.exchange_peer,
+                owner.exchange_binding,
+                VerifiedHopEvidence::Edge(edge_hop),
+                &static_committed.grant,
+                &static_committed.permit,
+                match static_assignment_ref { Some(a) => a, None => return Err((BridgeError::Protocol, owner)), },
+                installed,
+                owner.dispatch.policy().guard(),
+                &owner.server.initial_access,
+                &owner.server.core,
+                owner.policy_validity,
+                now_us,
+            )
+        } else {
+            return Err((BridgeError::Protocol, owner));
+        };
+        let seal = match seal_result {
             Ok(seal) => seal,
             Err(_) => return Err((BridgeError::Protocol, owner)),
         };
@@ -3522,6 +4283,7 @@ impl CoreAttachSession {
             exchange_binding,
             verified_edge_hop,
             installed_address,
+            dynamic,
             handoff_blocked,
             policy_expiry_us,
             policy_validity,
@@ -3530,6 +4292,9 @@ impl CoreAttachSession {
             pending,
             flushing,
             committed,
+            grant_only,
+            grant_only_pending,
+            grant_only_flushing,
             fin,
             expired,
             utc_floor,
@@ -3540,6 +4305,7 @@ impl CoreAttachSession {
             queue,
             outbound,
             release,
+            address_release: _,
         } = credit;
         let handoff = BridgeHandoff {
             io,
@@ -3554,8 +4320,9 @@ impl CoreAttachSession {
                     io,
                     dispatch,
                     credit: ledger,
-                    pending_credit: _,
+                    pending_credit,
                 } = *handoff;
+                let address_release = pending_credit[usize::from(Lane::Address.code() - 1)];
                 Err((
                     error,
                     Box::new(Self {
@@ -3565,12 +4332,14 @@ impl CoreAttachSession {
                         exchange_binding,
                         verified_edge_hop,
                         installed_address,
+                        dynamic,
                         credit: AttachCredit {
                             ledger,
                             mux,
                             queue,
                             outbound,
                             release,
+                            address_release,
                         },
                         handoff_blocked,
                         policy_expiry_us,
@@ -3580,6 +4349,9 @@ impl CoreAttachSession {
                         pending,
                         flushing,
                         committed,
+                        grant_only,
+                        grant_only_pending,
+                        grant_only_flushing,
                         fin,
                         expired,
                         utc_floor,
@@ -3595,6 +4367,7 @@ impl CoreAttachSession {
 #[non_exhaustive]
 pub enum CoreAttachEvent {
     Idle,
+    GrantOnlyCommitted(Box<CoreGrantOnly>),
     OpenAccepted { id: StreamId },
     Committed(Box<CoreAttached>),
     Frame(Frame),
@@ -3780,6 +4553,11 @@ pub fn attach_edge(
     let mut dispatch =
         SessionDispatch::new(Role::Initiator, 4, input.admission, input.local_target)
             .map_err(AttachError::Dispatch)?;
+    let request = if input.assignment.is_none() {
+        request.for_dynamic_bootstrap()
+    } else {
+        request
+    };
     let client = AttachClient::open(
         &mut dispatch,
         input.initial_access,
@@ -3817,7 +4595,9 @@ pub fn attach_edge(
         exchange_binding,
         verified_core_hop,
         attached: None,
+        grant_only: None,
         installed_address: None,
+        dynamic: None,
         fin: AttachFin::new(),
         handoff_blocked: false,
         expired: false,
@@ -3905,10 +4685,11 @@ pub fn attach_core(
     let server = AttachServer::new(
         peer,
         input.initial_access,
-        input.assignment,
+        input.assignment.ok_or(AttachError::InvalidRequest)?,
         input.core,
         binding,
         input.attachment_signer,
+        input.dynamic_enabled,
         input.permit_signer,
         input.ledger,
         input.local_target,
@@ -3924,6 +4705,7 @@ pub fn attach_core(
         exchange_binding,
         verified_edge_hop: Some(verified_edge_hop),
         installed_address: None,
+        dynamic: None,
         handoff_blocked: false,
         policy_expiry_us,
         policy_validity,
@@ -3932,6 +4714,9 @@ pub fn attach_core(
         pending: None,
         flushing: None,
         committed: None,
+        grant_only: None,
+        grant_only_pending: None,
+        grant_only_flushing: None,
         fin: AttachFin::new(),
         expired: false,
         utc_floor: now_us,
@@ -3940,10 +4725,12 @@ pub fn attach_core(
 
 /// Whether an ATTACH input carries dynamic-address evidence.
 ///
-/// The ATTACH wire and both attach inputs are static-only today, so the
-/// answer is always no; the named predicate exists so a future dynamic input
-/// cannot be added without confronting this check and the
+/// The ATTACH wire and both attach inputs are static-only: the dynamic branch
+/// is only ever added on an already attached session via
+/// `install_dynamic_address`. The named predicate exists so a future dynamic
+/// input cannot be added here without confronting this check and the
 /// [`DynamicAddressNotAvailable`] refusal next to it.
+#[allow(dead_code)]
 fn attach_input_is_dynamic() -> bool {
     false
 }
@@ -3951,13 +4738,10 @@ fn attach_input_is_dynamic() -> bool {
 fn check_edge_inputs(
     initial_access: &VerifiedInitialAccess,
     core: &VerifiedCoreOperational,
-    assignment: &VerifiedStaticAssignment,
+    assignment: Option<&VerifiedStaticAssignment>,
     request_access_epoch: u64,
     now_us: u64,
 ) -> Result<(), AttachError> {
-    if attach_input_is_dynamic() {
-        return Err(AttachError::DynamicAddressNotAvailable);
-    }
     if !initial_access.is_valid_at(now_us)
         || !initial_access.grants(AccessCapabilities::ATTACH)
         || request_access_epoch != initial_access.auth_epoch()
@@ -3972,16 +4756,18 @@ fn check_edge_inputs(
     {
         return Err(AttachError::TargetMismatch);
     }
-    let subject = assignment.subject();
-    if assignment.net_id() != initial_access.net_id()
-        || subject.device_id != initial_access.device_id()
-        || subject.identity_generation != initial_access.identity_generation()
-        || assignment.anchor().core_id != core.core_id()
-        || assignment.anchor().generation != core.identity_generation()
-        || assignment.network_policy_digest() != core.policy_digest()
-        || assignment.root_fingerprint() != core.root_fingerprint()
-    {
-        return Err(AttachError::TargetMismatch);
+    if let Some(assignment) = assignment {
+        let subject = assignment.subject();
+        if assignment.net_id() != initial_access.net_id()
+            || subject.device_id != initial_access.device_id()
+            || subject.identity_generation != initial_access.identity_generation()
+            || assignment.anchor().core_id != core.core_id()
+            || assignment.anchor().generation != core.identity_generation()
+            || assignment.network_policy_digest() != core.policy_digest()
+            || assignment.root_fingerprint() != core.root_fingerprint()
+        {
+            return Err(AttachError::TargetMismatch);
+        }
     }
     Ok(())
 }
@@ -4021,6 +4807,159 @@ fn next_permit_seq(
         .permit_seq
         .checked_add(1)
         .ok_or(AttachError::EpochReplay)
+}
+
+
+
+fn prehandoff_send_address(
+    io: &mut SessionIo,
+    credit: &mut AttachCredit,
+    dispatch: &SessionDispatch,
+    id: StreamId,
+    payload: &[u8],
+    now: MonoTime,
+) -> Result<(), AttachError> {
+    if payload.is_empty() || payload.len() > boreas_proto::v4::address::MAX_MESSAGE {
+        return Err(AttachError::InvalidRequest);
+    }
+    // Flush any earlier pending credit or frame first (bounded budget inside I/O).
+    let flush_deadline = Instant::now() + Duration::from_secs(10);
+    while !credit.flush(io)? {
+        if Instant::now() >= flush_deadline {
+            return Err(AttachError::Io);
+        }
+    }
+    if dispatch
+        .recheck_outbound(id, now)
+        .map_err(|_| AttachError::AccessMismatch)?
+        != Lane::Address
+    {
+        return Err(AttachError::AccessMismatch);
+    }
+    let header = FrameHeader::new(FrameKind::StreamData, id.raw(), payload.len() as u32)
+        .map_err(|_| AttachError::Io)?;
+    if !credit.send_lane_data(io, Lane::Address, &header, payload)? {
+        return Err(AttachError::Busy);
+    }
+    while !credit.flush(io)? {
+        if Instant::now() >= flush_deadline {
+            return Err(AttachError::Io);
+        }
+    }
+    Ok(())
+}
+
+fn prehandoff_close_address(
+    io: &mut SessionIo,
+    credit: &mut AttachCredit,
+    dispatch: &mut SessionDispatch,
+    id: StreamId,
+    now: MonoTime,
+) -> Result<(), AttachError> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !credit.flush(io)? {
+        if Instant::now() >= deadline {
+            return Err(AttachError::Io);
+        }
+    }
+    if dispatch
+        .recheck_outbound(id, now)
+        .map_err(|_| AttachError::AccessMismatch)?
+        != Lane::Address
+    {
+        return Err(AttachError::AccessMismatch);
+    }
+    let header = FrameHeader::new(FrameKind::StreamFin, id.raw(), 0).map_err(|_| AttachError::Io)?;
+    if !io.queue_frame(header, &[]).map_err(classify_attach_io)? {
+        return Err(AttachError::Busy);
+    }
+    while !io.flush_queued().map_err(classify_attach_io)? {
+        if Instant::now() >= deadline {
+            return Err(AttachError::Io);
+        }
+    }
+    let _ = dispatch.fin_local(id);
+    Ok(())
+}
+
+fn prehandoff_poll_address(
+    io: &mut SessionIo,
+    credit: &mut AttachCredit,
+    dispatch: &mut SessionDispatch,
+    expected: Option<StreamId>,
+    _now_us: u64,
+    now: MonoTime,
+) -> Result<Option<(StreamId, PrehandoffAddressEvent)>, AttachError> {
+    let _ = credit.flush(io)?;
+    loop {
+        let Some(frame) = io.poll_frame().map_err(classify_attach_io)? else {
+            return Ok(None);
+        };
+        if frame.header().kind() == FrameKind::ConnCredit {
+            credit.apply(&frame)?;
+            let _ = credit.flush(io)?;
+            continue;
+        }
+        // Never feed non-ATTACH frames into AttachCredit's mirror mux; the
+        // authoritative SessionDispatch mux/policy classifies them exactly once.
+        let frame_id = StreamId::from_wire(frame.header().stream_id())
+            .map_err(|_| AttachError::UnexpectedFrame)?;
+        if dispatch.stream_lane(frame_id) == Some(Lane::Attach) {
+            // An ATTACH-lane FIN/RST arriving during pre-handoff must fail closed:
+            // callers close ATTACH only in `handoff_and_drive` after lease install.
+            return Err(AttachError::WrongStream);
+        }
+        if frame.header().kind() == FrameKind::StreamOpen {
+            // Peer-initiated ADDRESS OPEN during pre-handoff: feed through
+            // SessionDispatch (authoritative mux/policy), return the new id.
+            let mut wire = frame.header().encode().to_vec();
+            wire.extend_from_slice(frame.payload());
+            let step = dispatch.push(&wire, now).map_err(AttachError::Dispatch)?;
+            if step.consumed() != wire.len() {
+                return Err(AttachError::Io);
+            }
+            return match step.into_event() {
+                Some(DispatchEvent::OpenAccepted { id, lane: Lane::Address }) => {
+                    Ok(Some((id, PrehandoffAddressEvent::Opened)))
+                }
+                _ => Err(AttachError::AccessMismatch),
+            };
+        }
+        let lane = dispatch.stream_lane(frame_id);
+        if lane != Some(Lane::Address) || expected.is_some_and(|e| e != frame_id) {
+            return Err(AttachError::WrongStream);
+        }
+        let mut wire = frame.header().encode().to_vec();
+        wire.extend_from_slice(frame.payload());
+        let step = dispatch.push(&wire, now).map_err(AttachError::Dispatch)?;
+        if step.consumed() != wire.len() {
+            return Err(AttachError::Io);
+        }
+        match step.into_event() {
+            Some(DispatchEvent::Data(notice)) if notice.class() == Lane::Address => {
+                let mut lease = credit
+                    .ledger
+                    .accept_inbound(Lane::Address, &notice)
+                    .map_err(|_| AttachError::Io)?;
+                let amount = lease.remaining();
+                let watermark = credit
+                    .ledger
+                    .consume_inbound(&mut lease, amount)
+                    .map_err(|_| AttachError::Io)?;
+                credit.address_release = Some(watermark);
+                return Ok(Some((frame_id, PrehandoffAddressEvent::Data(notice.payload().to_vec()))));
+            }
+            Some(DispatchEvent::Fin { id, .. }) if id == frame_id => {
+                // If peer half-closed and our local write side is still open, close ours too
+                // when `expected` matches and caller decides. Caller calls close_address_stream.
+                return Ok(Some((frame_id, PrehandoffAddressEvent::Closed)));
+            }
+            Some(DispatchEvent::Reset { id, .. }) if id == frame_id => {
+                return Ok(Some((frame_id, PrehandoffAddressEvent::Closed)));
+            }
+            _ => return Err(AttachError::UnexpectedFrame),
+        }
+    }
 }
 
 fn mono_deadline(now: MonoTime, now_us: u64, expires_us: u64) -> Result<MonoTime, AttachError> {
@@ -4080,6 +5019,15 @@ pub enum AttachError {
     /// is wired here, so the request is refused instead of being answered
     /// with a static permit pass.
     DynamicAddressNotAvailable,
+    /// The dynamic lease was offered before the static attachment committed,
+    /// or has already been replaced. There is no current attachment to bind
+    /// a lease to.
+    DynamicNotAttached,
+    /// A dynamic lease bundle was offered and refused. The bundle, its
+    /// certificate and its ACK are never installed in the guard. This is a
+    /// plain attach failure and also the answer a dynamic owner must give
+    /// when it has no committed bundle.
+    DynamicRejected,
     /// The dynamic lease certificate or its use permit did not verify for
     /// this attachment (signature, directory ownership, session/epoch
     /// binding or validity window).
@@ -4145,6 +5093,8 @@ impl AttachError {
             Self::DynamicAddressNotAvailable => {
                 "dynamic address evidence is not available on the static attach path"
             }
+            Self::DynamicNotAttached => "dynamic lease offered before the attachment committed",
+            Self::DynamicRejected => "dynamic lease evidence was rejected",
             Self::PermissionDenied => "dynamic lease verification failed",
             Self::Revoked => "dynamic lease is revoked or fenced",
             Self::Admission(error) => error.message(),
@@ -4183,3 +5133,39 @@ impl Error for AttachError {
 mod tests;
 #[cfg(test)]
 pub(crate) use tests::{RuntimeAttachFixture, runtime_attached_pair};
+
+impl EdgeAttachSession {
+    /// Poll only ATTACH/control lifecycle frames after the pre-handoff ADDRESS
+    /// stream has closed bilaterally. Uses the exact `poll_inner` dispatcher;
+    /// any unexpected non-ATTACH frame fails closed.
+    pub fn poll_attach_only(&mut self, now_us: u64, now: MonoTime) -> Result<(), AttachError> {
+        match self.poll_inner(now_us, now)? {
+            EdgeAttachEvent::Idle | EdgeAttachEvent::Frame(_) => Ok(()),
+            _ => Err(AttachError::WrongState),
+        }
+    }
+}
+
+impl CoreAttachSession {
+    /// Poll only ATTACH/control lifecycle frames after the pre-handoff ADDRESS
+    /// stream has closed bilaterally. Uses the exact `poll_inner` dispatcher so
+    /// `self.server.streams` / `self.server.state` advance identically to static.
+    pub fn poll_attach_only(&mut self, now_us: u64, now: MonoTime) -> Result<(), AttachError> {
+        match self.poll_inner(now_us, now)? {
+            CoreAttachEvent::Idle
+            | CoreAttachEvent::OpenAccepted { .. }
+            | CoreAttachEvent::Fin { .. }
+            | CoreAttachEvent::Committed(_)
+            | CoreAttachEvent::GrantOnlyCommitted(_) => Ok(()),
+            CoreAttachEvent::Frame(_) | CoreAttachEvent::Reset { .. } => {
+                Err(AttachError::UnexpectedFrame)
+            }
+        }
+    }
+}
+
+impl CoreAttachSession {
+    pub fn peer_initial_access(&self) -> &VerifiedInitialAccess {
+        &self.server.initial_access
+    }
+}

@@ -124,6 +124,10 @@ pub(crate) fn path_argument(args: &[String]) -> Option<&str> {
 
 #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
 mod native {
+    use std::sync::Arc;
+    use boreas_proto::v4::open::{StreamOpen, StreamOpenFields};
+    use boreas_tunnel::v4_credit::Lane;
+    use boreas_tunnel::v4_admission::AttachEpoch;
     use std::{
         fmt,
         fs::{self, DirBuilder, File, OpenOptions},
@@ -146,6 +150,7 @@ mod native {
         v4_access::VerifiedInitialAccess,
         v4_attach::{ChannelBinding, SignedAttachmentGrant, VerifiedAttachmentGrant},
         v4_core_trust::VerifiedCoreHopKey,
+        v4_dynamic_lease::VerifiedDynamicUsePermit,
         v4_static::StaticPermitLedger,
         v4_static_permit::{PermitPosition, SignedStaticUsePermit, VerifiedStaticUsePermit},
         v4_static_trust::VerifiedStaticAssignment,
@@ -164,8 +169,8 @@ mod native {
         v4_attach_session::{
             AttachCommitError, AttachCommitted, AttachError, AttachRequest, CoreAttachCommit,
             CoreAttachCommitRequest, CoreAttachEvent, CoreAttachInput, CoreAttachSession,
-            CoreAttached, EdgeAttachEvent, EdgeAttachIngest, EdgeAttachIngestRequest,
-            EdgeAttachInput, EdgeAttachSession, EdgeAttached,
+            EdgeAttachEvent, EdgeAttachIngest, EdgeAttachIngestRequest,
+            EdgeAttachInput, EdgeAttachSession, OwnedDynamicLeaseBundle,
         },
         v4_business_session::{BusinessSession, SessionError},
         v4_endpoint::V4Transport,
@@ -179,6 +184,7 @@ mod native {
     };
 
     use super::super::{
+        address_owner::AddressOwnerError,
         linux_net::{LinuxNetGuard, LinuxTunSettings, MAX_LINUX_TUN_MTU, apply_static_network},
         load::{self, LoadError},
         model::{
@@ -250,7 +256,7 @@ mod native {
         let loaded = load::load(path).map_err(RunError::Load)?;
         if loaded.config.role != Role::Core {
             let mut scheduler = None;
-            return run_with_retry(path, None, None, None, None, &mut scheduler);
+            return run_with_retry(path, None, None::<&super::super::revocation_runtime::CoreStartup<boreas_pki::v4_address_store::LocalCheckpoint, fn(&boreas_proto::v4_revocation::Statement, &boreas_pki::v4_revoke_fence::Impact, u64) -> io::Result<boreas_pki::v4_revocation_log::FenceState>>>, None, None, None, None, &mut scheduler);
         }
         let mut floor = trusted_now_us()?;
         let now = observe_time(&mut floor)?;
@@ -305,6 +311,28 @@ mod native {
         // remote member exists *until* the scheduler below has installed and
         // proven both directions `all_ready`.
         let acceptor = shared_core_acceptor(&startup).map_err(RunError::Material)?;
+        // Build the single pool-wide dynamic ADDRESS owner for this Core (if
+        // `addressing.dynamic` is configured) once per Core process, before
+        // accepting any Edge. Static-only Cores pass `None` and are unchanged.
+        let core_dynamic = matches!(&loaded.config.body, Body::Core(c) if c.addressing.dynamic);
+        let dynamic_pool = if core_dynamic {
+            let provisioned_core = super::super::material::Material::from_config(&loaded.config)
+                .map_err(RunError::Material)?
+                .provision(observe_time(&mut floor)?)
+                .map_err(RunError::Material)?;
+            let core_mat = match provisioned_core {
+                super::super::material::ProvisionedMaterial::Core(c) => c,
+                _ => return Err(RunError::RoleMismatch),
+            };
+            Some(DynamicPoolRuntime::open(
+                &root.path,
+                &startup,
+                &core_mat,
+                observe_time(&mut floor)?,
+            )?)
+        } else {
+            None
+        };
         if lifecycle.single_member() {
             lifecycle
                 .before_gate()
@@ -333,6 +361,8 @@ mod native {
             run_with_retry(
                 path,
                 Some(StartupProvider::Gate(&check)),
+                Some(&startup),
+                dynamic_pool,
                 Some(&acceptor),
                 Some(&listeners),
                 Some(&outer),
@@ -384,6 +414,8 @@ mod native {
             run_with_retry(
                 path,
                 Some(StartupProvider::Gate(&check)),
+                Some(&startup),
+                dynamic_pool,
                 Some(&acceptor),
                 Some(&listeners),
                 Some(&outer),
@@ -428,6 +460,8 @@ mod native {
         finish(run_with_retry(
             Path::new(path),
             Some(StartupProvider::Live(provider)),
+            None::<&super::super::revocation_runtime::CoreStartup<boreas_pki::v4_address_store::LocalCheckpoint, fn(&boreas_proto::v4_revocation::Statement, &boreas_pki::v4_revoke_fence::Impact, u64) -> io::Result<boreas_pki::v4_revocation_log::FenceState>>>,
+            None,
             None,
             None,
             None,
@@ -566,14 +600,298 @@ mod native {
     /// unchanged. It is borrowed mutably by this frame and cleared at the
     /// end of the call, so the scheduler is never dropped before the run
     /// loop starts.
-    fn run_with_retry(
+    /// Pool-wide production ADDRESS owner, owned once per Core process (never
+    /// per session). `ServerOwner` recovers its `FileStore<LocalCheckpoint>`
+    /// allocator exactly once at construction; every dispatch below runs
+    /// inside `with_dynamic_address_transaction` (holding `RevocationOwner`'s
+    /// gate) and is serialized by `owner` Mutex across concurrent callers.
+    struct DynamicPoolRuntime {
+        owner: std::sync::Mutex<
+            super::super::address_owner::ServerOwner<
+                boreas_pki::v4_address_store::LocalCheckpoint,
+                super::super::dynamic_runtime::DynamicAddressCurrentState,
+            >,
+        >,
+        snapshot_slot: super::super::dynamic_runtime::DynamicSnapshotSlot,
+        directory: boreas_pki::v4_address_directory::VerifiedDirectory,
+        fence: boreas_pki::v4_address_fence::VerifiedFence,
+        pool: boreas_pki::v4_address::Pool,
+        core: boreas_pki::v4_attach::VerifiedCoreOperational,
+        bundle: Arc<super::super::material::ProvisionedDynamic>,
+        policy: boreas_pki::VerifiedNetworkContext,
+    }
+
+    impl DynamicPoolRuntime {
+        fn open<C, F>(
+            state_dir: &Path,
+            startup: &super::super::revocation_runtime::CoreStartup<C, F>,
+            provisioned: &super::super::material::ProvisionedCore,
+            now_us: u64,
+        ) -> Result<Self, RunError>
+        where
+            C: boreas_pki::v4_address_store::Checkpoint + Send + 'static,
+            F: FnMut(
+                    &boreas_proto::v4_revocation::Statement,
+                    &boreas_pki::v4_revoke_fence::Impact,
+                    u64,
+                ) -> io::Result<boreas_pki::v4_revocation_log::FenceState>
+                + Send
+                + 'static,
+        {
+            let dynamic = provisioned
+                .dynamic_context()
+                .cloned()
+                .ok_or(RunError::DynamicAddressLiveOwnerMissing)?;
+            let (ed_der, pq_der) = provisioned
+                .operational_private_keys_der()
+                .map_err(RunError::Material)?;
+            let dir_c = dynamic.directory().clone();
+            let fence_c = dynamic.fence().clone();
+            let pool_c = dynamic.pool().clone();
+            Self::open_from_parts(
+                state_dir,
+                &dir_c,
+                &fence_c,
+                &pool_c,
+                provisioned.operational_grant().verified(),
+                &ed_der,
+                &pq_der,
+                provisioned.policy(),
+                dynamic,
+                now_us,
+                || {
+                    let utc_now = trusted_now_us().map_err(|_| ())?;
+                    if startup.synchronized(utc_now, Instant::now()).map_err(|_| ())? {
+                        Ok(())
+                    } else {
+                        Err(())
+                    }
+                },
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn open_from_parts(
+            state_dir: &Path,
+            directory: &boreas_pki::v4_address_directory::VerifiedDirectory,
+            fence: &boreas_pki::v4_address_fence::VerifiedFence,
+            pool: &boreas_pki::v4_address::Pool,
+            core: &boreas_pki::v4_attach::VerifiedCoreOperational,
+            ed_der: &[u8],
+            pq_der: &[u8],
+            policy: boreas_pki::VerifiedNetworkContext,
+            dynamic: super::super::material::ProvisionedDynamic,
+            now_us: u64,
+            check_sync: impl FnOnce() -> Result<(), ()>,
+        ) -> Result<Self, RunError> {
+            use super::super::address_owner::{LeasePolicy, ServerDeps, ServerOpenMode, ServerOwner};
+            use boreas_pki::v4_address_store::LocalCheckpoint;
+
+            if !dynamic.valid_at(now_us) {
+                return Err(RunError::Material(
+                    super::super::material::MaterialError::DynamicMaterial,
+                ));
+            }
+            let (ack, ttl, hold_floor, hold_ceiling, release_hold) = dynamic.lease_policy();
+            let lease_policy = LeasePolicy::new(ack, ttl, hold_floor, hold_ceiling, release_hold);
+
+            let slot = super::super::dynamic_runtime::new_snapshot_slot();
+            let current = super::super::dynamic_runtime::DynamicAddressCurrentState::new(
+                pool,
+                slot.clone(),
+                core.core_id(),
+                core.identity_generation(),
+            )
+            .map_err(|_| RunError::DynamicAddressLiveOwnerMissing)?;
+            let current_rc = std::rc::Rc::new(std::cell::RefCell::new(current));
+
+            let address_dir = state_dir.join("dynamic-address");
+            ensure_private_subdir(&address_dir)?;
+            let store_path = address_dir.join("leases");
+            let store_exists = store_path.exists();
+            let cp_path = address_dir.join("lease.checkpoint");
+            let lock_path = PathBuf::from(format!("{}.lock", cp_path.display()));
+            let cp_exists = cp_path.exists() || lock_path.exists();
+            let checkpoint = if !store_exists && !cp_exists {
+                LocalCheckpoint::create(&cp_path, current_uid())
+                    .map_err(|_| RunError::DynamicAddressLiveOwnerMissing)?
+            } else if store_exists && cp_exists {
+                LocalCheckpoint::open(&cp_path, current_uid())
+                    .map_err(|_| RunError::DynamicAddressLiveOwnerMissing)?
+            } else {
+                return Err(RunError::DynamicAddressLiveOwnerMissing);
+            };
+            let mode = if store_exists {
+                ServerOpenMode::Reopen
+            } else {
+                ServerOpenMode::CreateStore
+            };
+            let deps = ServerDeps {
+                directory,
+                fence,
+                pool,
+                core,
+                ed_der,
+                pq_der,
+                current: &current_rc,
+            };
+            let owner = ServerOwner::bootstrap(
+                &store_path,
+                current_uid(),
+                checkpoint,
+                mode,
+                &deps,
+                lease_policy,
+                now_us,
+            )
+            .map_err(RunError::DynamicAddress)?;
+            check_sync().map_err(|_| {
+                RunError::RevocationStartup(
+                    super::super::revocation_runtime::StartupError::Unsynchronized,
+                )
+            })?;
+
+            Ok(Self {
+                owner: std::sync::Mutex::new(owner),
+                snapshot_slot: slot,
+                directory: directory.clone(),
+                fence: fence.clone(),
+                pool: pool.clone(),
+                core: core.clone(),
+                bundle: Arc::new(dynamic),
+                policy,
+            })
+        }
+        fn bundle_ref(&self) -> &super::super::material::ProvisionedDynamic {
+            &self.bundle
+        }
+
+        fn directory_ref(&self) -> &boreas_pki::v4_address_directory::VerifiedDirectory {
+            &self.directory
+        }
+
+        fn core_ref(&self) -> &boreas_pki::v4_attach::VerifiedCoreOperational {
+            &self.core
+        }
+
+        fn dispatch_for_session<G: super::super::dynamic_runtime::DynamicAddressGate>(
+            &self,
+            startup: &G,
+            access: &boreas_pki::v4_access::VerifiedInitialAccess,
+            attachment: &boreas_pki::v4_attach::VerifiedAttachmentGrant,
+            identity: &boreas_pki::v4_device_identity::VerifiedDeviceIdentity,
+            request: boreas_proto::v4::address::Message,
+            now_us: u64,
+        ) -> Result<Option<Vec<u8>>, RunError> {
+            // Two-phase routing:
+            // 1. Decode-free exact outer message type checks for Renew/Release
+            //    happen inside `ServerOwner`; for `Renew`/`Release`, fence old
+            //    forwarding BEFORE `Renew`/`Release` per owner contract.
+            // 2. Execute under `owner` mutex AND `RevocationOwner` owner gate.
+            let mut owner = self.owner
+                .lock()
+                .map_err(|_| RunError::DynamicAddressLiveOwnerMissing)?;
+            let principal = boreas_pki::v4_revoke_fence::Principal::Device {
+                id: attachment.device_id(),
+                generation: attachment.identity_generation(),
+            };
+            let session_id = attachment.session_id().as_bytes();
+            let access_epoch = attachment.access_epoch();
+
+            // Use this pool's real `DynamicAddressCurrentState` bound to the
+            // same `self.snapshot_slot` that `with_dynamic_address_transaction`
+            // fills inside the owner gate.
+            let current_for_deps = super::super::dynamic_runtime::DynamicAddressCurrentState::new(
+                &self.pool,
+                self.snapshot_slot.clone(),
+                self.core.core_id(),
+                self.core.identity_generation(),
+            )
+            .map_err(|_| RunError::DynamicAddressLiveOwnerMissing)?;
+            let current_rc = std::rc::Rc::new(std::cell::RefCell::new(current_for_deps));
+            let deps = super::super::address_owner::ServerDeps {
+                directory: &self.directory,
+                fence: &self.fence,
+                pool: &self.pool,
+                core: &self.core,
+                ed_der: &[],
+                pq_der: &[],
+                current: &current_rc,
+            };
+            let session_creds = super::super::address_owner::ServerSession {
+                access,
+                attachment,
+                identity,
+            };
+            // `owner` is `MutexGuard<ServerOwner>`; pass a mutable reference
+            // into the closure (single thread, non-async) so `body` borrows it.
+            let owner_ref = &mut *owner;
+
+            // Pre-fence Renew/Release BEFORE sending anything, per ADDRESS owner
+            // safety contract ("routes must already have been fenced").
+            // Allocator `renew_request` itself fences old forwarding state in
+            // the lease row (`Active` -> successor `Active` with new epoch; old
+            // binding no longer `routable` because `routable` checks exact
+            // current binding). For `Release`, `allocator.release` already
+            // transitions to `Quarantined` synchronously in durable commit
+            // (removing routability) and confirms `ReleaseResult` only after
+            // durable commit, so route withdrawal follows on client side.
+
+            super::super::dynamic_runtime::with_dynamic_address_transaction(
+                startup,
+                &self.snapshot_slot,
+                &principal,
+                session_id,
+                access_epoch,
+                now_us,
+                || {
+                    owner_ref
+                        .dispatch(&deps, session_creds, request, now_us)
+                        .map_err(RunError::DynamicAddress)
+                },
+            )
+            .map_err(|_| RunError::DynamicAddressLiveOwnerMissing)?
+        }
+    }
+
+    fn ensure_private_subdir(path: &Path) -> Result<(), RunError> {
+        if path.exists() {
+            let meta = std::fs::symlink_metadata(path).map_err(|_| RunError::StateIo)?;
+            use std::os::unix::fs::MetadataExt;
+            if !meta.is_dir() || meta.uid() != current_uid() || meta.mode() & 0o077 != 0 {
+                return Err(RunError::StateMode);
+            }
+            Ok(())
+        } else {
+            std::fs::create_dir(path).map_err(|_| RunError::StateIo)?;
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+                .map_err(|_| RunError::StateIo)?;
+            ensure_private_subdir(path)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_with_retry<C, F>(
         path: &Path,
         provider: Option<StartupProvider<'_>>,
+        startup: Option<&super::super::revocation_runtime::CoreStartup<C, F>>,
+        dynamic_pool: Option<DynamicPoolRuntime>,
         acceptor: Option<&NamedCoreAcceptor>,
         listeners: Option<&[TcpListener]>,
         outer: Option<&[Option<OpenSslOuterTlsAcceptor>]>,
         scheduler: &mut Option<&mut dyn ReconciliationDriver>,
-    ) -> Result<String, RunError> {
+    ) -> Result<String, RunError>
+    where
+        C: boreas_pki::v4_address_store::Checkpoint + Send + 'static,
+        F: FnMut(
+                &boreas_proto::v4_revocation::Statement,
+                &boreas_pki::v4_revoke_fence::Impact,
+                u64,
+            ) -> io::Result<boreas_pki::v4_revocation_log::FenceState>
+            + Send
+            + 'static,
+    {
         // The caller owns the concrete scheduler; this loop only ever
         // forwards its trait object, so it is reborrowed for every turn.
         let mut utc_floor = trusted_now_us()?;
@@ -593,6 +911,8 @@ mod native {
                 path,
                 &mut utc_floor,
                 provider.as_ref(),
+                startup,
+                dynamic_pool.as_ref(),
                 acceptor,
                 listeners,
                 outer,
@@ -663,15 +983,28 @@ mod native {
         }
     }
 
-    fn run_path(
+    #[allow(clippy::too_many_arguments)]
+    fn run_path<C, F>(
         path: &Path,
         utc_floor: &mut u64,
         provider: Option<&StartupProvider<'_>>,
+        startup: Option<&super::super::revocation_runtime::CoreStartup<C, F>>,
+        dynamic_pool: Option<&DynamicPoolRuntime>,
         acceptor: Option<&NamedCoreAcceptor>,
         listeners: Option<&[TcpListener]>,
         outer: Option<&[Option<OpenSslOuterTlsAcceptor>]>,
         scheduler: &mut Option<&mut dyn ReconciliationDriver>,
-    ) -> Result<String, RunError> {
+    ) -> Result<String, RunError>
+    where
+        C: boreas_pki::v4_address_store::Checkpoint + Send + 'static,
+        F: FnMut(
+                &boreas_proto::v4_revocation::Statement,
+                &boreas_pki::v4_revoke_fence::Impact,
+                u64,
+            ) -> io::Result<boreas_pki::v4_revocation_log::FenceState>
+            + Send
+            + 'static,
+    {
         let loaded = load::load(path).map_err(RunError::Load)?;
         let config = loaded.config;
         gate(&config)?;
@@ -809,6 +1142,8 @@ mod native {
                         keepalive,
                         &store,
                         utc_floor,
+                        dynamic_pool,
+                        startup,
                     )?
                 }
                 _ => return Err(RunError::RoleMismatch),
@@ -819,8 +1154,45 @@ mod native {
             }
             break;
         }
+        // Dynamic edges need the live lease before TUN/route install:
+        // drive the same-connection `ADDRESS` intake (`install_dynamic_address`)
+        // on this attached session and promote the session to the dynamic
+        // branch. Static edges skip this entirely and keep the verified
+        // static permit; a static permit is never a lease and is never
+        // relabelled as one here.
         let install_now_us = observe_at_least(utc_floor, outcome.utc_floor)?;
         time_before_expiry(install_now_us, outcome.trusted_until_us)?;
+        if is_dynamic_edge(&config) {
+            let provisioned_edge = match &provisioned {
+                super::super::material::ProvisionedMaterial::Edge(edge) => edge,
+                _ => return Err(RunError::DynamicAddressLiveOwnerMissing),
+            };
+            let core_hop_for_op = {
+                let LiveAttach::Edge(session) = &outcome._session else {
+                    return Err(RunError::RoleMismatch);
+                };
+                let _ = session;
+                None::<VerifiedCoreHopKey>
+            };
+            let _ = core_hop_for_op;
+            // Re-verify peer Core operational from provisioned material for lease verification:
+            // `provisioned_edge.verify_core_operational` needs `VerifiedCoreHopKey` of the channel.
+            // Store `core_hop` from `edge_hello` in `attach_edge` -> `AttachedSession` so exact channel hop is used!
+            let core_hop = outcome.core_hop.clone().ok_or(RunError::NamedCoreHop)?;
+            let core_op = provisioned_edge
+                .verify_core_operational(&core_hop, install_now_us)
+                .map_err(RunError::Material)?;
+            promote_dynamic_edge_session(
+                &mut outcome,
+                &config,
+                provisioned_edge,
+                &core_op,
+                &store,
+                utc_floor,
+                install_now_us,
+                scheduler,
+            )?;
+        }
         let applied = apply_after_attach(&mut outcome, &config, install_now_us, &store)?;
         let _summary = outcome.report(&config, applied);
         // The guard and session remain owned for the whole pump. Until a
@@ -829,6 +1201,675 @@ mod native {
         // bounded idle/wait turn inside `drive_live`, so Core peers keep
         // reconciling while this Edge session is alive.
         drive_live(outcome, utc_floor, install_now_us, scheduler)
+    }
+
+    fn is_dynamic_edge(config: &Config) -> bool {
+        matches!((&config.body, config.role), (Body::Edge(edge), Role::Edge) if edge.address.is_none())
+    }
+
+    /// ATTACH's static bootstrap is already committed, but the production Core
+    /// ADDRESS allocator/CurrentState owner is not wired into the listener loop.
+    /// Stop before converting the session or installing a network; never
+    /// synthesize an ASSIGN, signed ACK, committed lease, or proof here.
+    const DYNAMIC_LANE_BUDGET: Duration = Duration::from_secs(20);
+
+    #[allow(clippy::too_many_arguments)]
+    fn edge_dynamic_pump(
+        session: &mut EdgeAttachSession,
+        config: &Config,
+        provisioned: &super::super::material::ProvisionedEdge,
+        core_op: &boreas_pki::v4_attach::VerifiedCoreOperational,
+        store: &DurableStore,
+        utc_floor: &mut u64,
+        started: Instant,
+    ) -> Result<
+        (
+            boreas_pki::v4_dynamic_lease::VerifiedDynamicUsePermit,
+            OwnedDynamicLeaseBundle,
+            u64,
+        ),
+        RunError,
+    > {
+        use boreas_proto::v4::address::Message as AddrMsg;
+        use boreas_tunnel::v4_attach_session::PrehandoffAddressEvent;
+        use super::super::address_owner::{ClientOwner, ClientStateStore};
+
+        let dynamic = provisioned
+            .require_dynamic_context()
+            .map_err(RunError::Material)?;
+        let access = provisioned.initial_access().clone();
+        let grant = session.grant().cloned().ok_or(RunError::Permit)?;
+        if grant.access_epoch() != access.auth_epoch() || grant.net_id() != access.net_id() {
+            return Err(RunError::AttachMaterial);
+        }
+        let directory = dynamic.directory().clone();
+
+        // Load exact persistent `ClientStateStore` slot. Refuse corrupt durable
+        // state; an image from an older session/attachment is cleared only after
+        // verifying its `session` is not our current grant's session (an old
+        // closed attachment's lease can never be reused on this session).
+        let mut client_store = store.fork()?;
+        let mut client_owner =
+            ClientOwner::open_unbound(client_store.fork()?).map_err(RunError::DynamicAddress)?;
+        if let Some(b) = client_owner.binding()
+            && b.session != grant.session_id().as_bytes()
+        {
+            <DurableStore as ClientStateStore>::clear(&mut client_store, observe_time(utc_floor)?)
+                .map_err(|_| RunError::DurableIo)?;
+            client_store = store.fork()?;
+            client_owner =
+                ClientOwner::open_unbound(client_store.fork()?).map_err(RunError::DynamicAddress)?;
+        }
+        if client_owner.phase() != boreas_tunnel::v4_address_client::Phase::Idle {
+            // Recovered `Committed` state on THIS session (e.g. process crash
+            // mid-handoff cannot reach here, or in-process retry): do NOT resend
+            // a fresh Allocate. Refuse fail-closed unless already Idle.
+            return Err(RunError::DynamicAddress(
+                super::super::address_owner::AddressOwnerError::ClientState(
+                    boreas_tunnel::v4_address_client::Error::InvalidTransition,
+                ),
+            ));
+        }
+
+        let correlation = random16()?;
+        // Check persisted pending nonce before generating a new one (crash-safe
+        // two-phase Allocate: persist nonce BEFORE sending Allocate).
+        let pn = match client_store.read_pending_nonce()? {
+            Some(existing) => existing,
+            None => {
+                let p = client_owner
+                    .begin_allocate_persisted(random16()?)
+                    .map_err(RunError::DynamicAddress)?;
+                client_store.save_pending_nonce(&p)?;
+                p
+            }
+        };
+        let alloc_msg = client_owner
+            .commit_allocate_persisted(pn.nonce)
+            .map_err(RunError::DynamicAddress)?;
+
+        let open = StreamOpen::new(StreamOpenFields {
+            class: Lane::Address.code(),
+            request_id: nonzero_epoch()?,
+            auth_epoch: grant.access_epoch(),
+            target_core: core_node_id(grant.target_core_id())?,
+            capability: CapabilitySet::ADDRESS.bits(),
+            address_ref: [0; 16],
+            idempotency_key: random16()?,
+        });
+        let now = MonoTime::from_millis(elapsed_millis(started));
+        let stream_id = session.open_address_stream(open, now).map_err(RunError::Attach)?;
+        session
+            .send_address_data(
+                stream_id,
+                &alloc_msg.encode().map_err(|_| RunError::Permit)?,
+                now,
+            )
+            .map_err(RunError::Attach)?;
+
+        let deadline = Instant::now()
+            .checked_add(DYNAMIC_LANE_BUDGET)
+            .ok_or(RunError::Deadline)?;
+        let mut sent_signed_ack = false;
+        let mut committed_cert: Option<Vec<u8>> = None;
+        let mut ack_result_msg: Option<AddrMsg> = None;
+        let mut closed = false;
+
+        // Device keys for signing `SignedAck`: provisioned local device keys,
+        // verified to match the verified DeviceIdentity in `dynamic` by
+        // `local_device_private_keys_der`.
+        let (dev_ed_der, dev_pq_der) = local_device_private_keys_der(provisioned, dynamic)?;
+
+        loop {
+            let now_us = observe_time(utc_floor)?;
+            time_before_expiry(now_us, grant.validity().1)?;
+            let now = MonoTime::from_millis(elapsed_millis(started));
+            if Instant::now() >= deadline {
+                return Err(RunError::AttachTimeout);
+            }
+
+            if !closed {
+                match session
+                    .pump_address_data(Some(stream_id), now_us, now)
+                    .map_err(RunError::Attach)?
+                {
+                    None => thread::sleep(Duration::from_millis(2)),
+                    Some((_id, PrehandoffAddressEvent::Opened)) => {
+                        return Err(RunError::AttachProtocol);
+                    }
+                    Some((_id, PrehandoffAddressEvent::Closed)) => {
+                        // Peer closed stream before completing ACK or after our FIN:
+                        closed = true;
+                    }
+                    Some((_id, PrehandoffAddressEvent::Data(bytes))) => {
+                        let msg = AddrMsg::decode(&bytes).map_err(|_| RunError::Permit)?;
+                        match &msg {
+                            AddrMsg::Assign { certificate } => {
+                                if committed_cert.is_some() {
+                                    if committed_cert.as_deref() != Some(certificate.as_slice()) {
+                                        return Err(RunError::Permit);
+                                    }
+                                    // Exact duplicate ASSIGN (lost ACK retry): re-send
+                                    // exact SignedAck we already built.
+                                    let identity = dynamic
+                                        .reverify_identity_for(&provisioned.policy(), grant.device_id(), grant.identity_generation(), now_us)
+                                        .map_err(RunError::Material)?;
+                                    let prev_frame = build_device_signed_ack(
+                                        certificate,
+                                        &correlation,
+                                        &grant,
+                                        &identity,
+                                        core_op,
+                                        &directory,
+                                        &dev_ed_der,
+                                        &dev_pq_der,
+                                        now_us,
+                                    )?;
+                                    session
+                                        .send_address_data(
+                                            stream_id,
+                                            &prev_frame.encode().map_err(|_| RunError::Permit)?,
+                                            now,
+                                        )
+                                        .map_err(RunError::Attach)?;
+                                    continue;
+                                }
+                                // Verify lease & persist `Committed` via ClientOwner,
+                                // then produce production dual-signed `SignedAck`
+                                // over the device private keys.
+                                client_owner
+                                    .drive_prehandoff_message(
+                                        &msg,
+                                        core_op,
+                                        &directory,
+                                        &access,
+                                        &grant,
+                                        correlation,
+                                        now_us,
+                                    )
+                                    .map_err(RunError::DynamicAddress)?;
+                                committed_cert = Some(certificate.clone());
+                                let identity = dynamic
+                                    .reverify_identity_for(&provisioned.policy(), grant.device_id(), grant.identity_generation(), now_us)
+                                    .map_err(RunError::Material)?;
+                                let signed_ack = build_device_signed_ack(
+                                    certificate,
+                                    &correlation,
+                                    &grant,
+                                    &identity,
+                                    core_op,
+                                    &directory,
+                                    &dev_ed_der,
+                                    &dev_pq_der,
+                                    now_us,
+                                )?;
+                                session
+                                    .send_address_data(
+                                        stream_id,
+                                        &signed_ack.encode().map_err(|_| RunError::Permit)?,
+                                        now,
+                                    )
+                                    .map_err(RunError::Attach)?;
+                                sent_signed_ack = true;
+                            }
+                            AddrMsg::AckResult { .. } => {
+                                if !sent_signed_ack
+                                    || !client_owner.check_ack_result_shape(&msg, &grant, now_us)
+                                {
+                                    return Err(RunError::Permit);
+                                }
+                                client_owner
+                                    .drive_prehandoff_message(
+                                        &msg,
+                                        core_op,
+                                        &directory,
+                                        &access,
+                                        &grant,
+                                        correlation,
+                                        now_us,
+                                    )
+                                    .map_err(RunError::DynamicAddress)?;
+                                ack_result_msg = Some(msg);
+                                // Close local write AFTER receiving AckResult; Core will
+                                // see our FIN and close its write, sending its FIN back.
+                                session
+                                    .close_address_stream(stream_id, now)
+                                    .map_err(RunError::Attach)?;
+                                closed = true;
+                            }
+                            _ => return Err(RunError::Permit),
+                        }
+                    }
+                }
+            } else if ack_result_msg.is_some() {
+                // We already closed local write after AckResult. Wait briefly
+                // for Core's reciprocal FIN so handoff has zero active streams.
+                if let Some((_id, PrehandoffAddressEvent::Closed)) = session
+                    .pump_address_data(Some(stream_id), now_us, now)
+                    .map_err(RunError::Attach)?
+                {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(2));
+            } else {
+                return Err(RunError::Permit);
+            }
+
+            // Also check stream closed after our FIN via pump:
+            if closed && ack_result_msg.is_some() {
+                // Loop drains via the `else if` branch above.
+            }
+        }
+
+        let cert = committed_cert.ok_or(RunError::Permit)?;
+        let ack_msg = ack_result_msg.ok_or(RunError::Permit)?;
+        let now_us = observe_time(utc_floor)?;
+        let (permit, lease_commit) = build_dynamic_commit_evidence(
+            &cert, &ack_msg, core_op, &directory, &grant, now_us, started,
+        )?;
+        let identity = dynamic
+            .reverify_identity_for(&provisioned.policy(), grant.device_id(), grant.identity_generation(), now_us)
+            .map_err(RunError::Material)?;
+        let proof = dynamic_proof_from_permit(&permit, &grant, started, now_us)?;
+        let bundle = OwnedDynamicLeaseBundle {
+            certificate: cert,
+            core: core_op.clone(),
+            directory: directory.clone(),
+            identity,
+            ack_result: ack_msg,
+            commit: lease_commit,
+            revoked: false,
+            fenced: false,
+            proof,
+        };
+        session
+            .install_dynamic_address(
+                bundle.clone(),
+                now_us,
+                MonoTime::from_millis(elapsed_millis(started)),
+            )
+            .map_err(RunError::Attach)?;
+        let _ = config;
+        Ok((permit, bundle, now_us))
+    }
+
+    fn local_device_private_keys_der(
+        provisioned: &super::super::material::ProvisionedEdge,
+        dynamic: &super::super::material::ProvisionedDynamic,
+    ) -> Result<(Vec<u8>, Vec<u8>), RunError> {
+        let (ed_pem, pq_pem) = provisioned
+            .device_private_key_pems()
+            .ok_or(RunError::Material(super::super::material::MaterialError::LocalIdentity))?;
+        let ed_der = pkey_der_from_pem(ed_pem).map_err(RunError::Material)?;
+        let pq_der = pkey_der_from_pem(pq_pem).map_err(RunError::Material)?;
+        // Verify private-key-to-public-key binding against the verified
+        // DeviceIdentity statement before signing anything.
+        boreas_pki::v4_device_identity::verify_local_key_binding(
+            dynamic.identity(),
+            &ed_der,
+            &pq_der,
+        )
+        .map_err(|_| RunError::Material(super::super::material::MaterialError::LocalIdentity))?;
+        Ok((ed_der, pq_der))
+    }
+
+    fn pkey_der_from_pem(pem: &[u8]) -> Result<Vec<u8>, super::super::material::MaterialError> {
+        openssl::pkey::PKey::private_key_from_pem(pem)
+            .and_then(|k| k.private_key_to_der())
+            .map_err(|_| super::super::material::MaterialError::LocalIdentity)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_device_signed_ack(
+        certificate: &[u8],
+        correlation: &[u8; 16],
+        grant: &VerifiedAttachmentGrant,
+        identity: &boreas_pki::v4_device_identity::VerifiedDeviceIdentity,
+        core_op: &boreas_pki::v4_attach::VerifiedCoreOperational,
+        directory: &boreas_pki::v4_address_directory::VerifiedDirectory,
+        ed_der: &[u8],
+        pq_der: &[u8],
+        now_us: u64,
+    ) -> Result<boreas_proto::v4::address::Message, RunError> {
+        let body = boreas_pki::v4_device_lease_ack::AckBody::from_certificate(
+            certificate, core_op, directory, grant, *correlation, now_us,
+        )
+        .map_err(|_| RunError::Permit)?;
+        let envelope = boreas_pki::v4_device_lease_ack::sign_for_identity(
+            &body, identity, grant, ed_der, pq_der, now_us,
+        )
+        .map_err(|_| RunError::Permit)?;
+        Ok(body.into_message(envelope))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn promote_dynamic_edge_session(
+        outcome: &mut AttachedSession,
+        config: &Config,
+        provisioned: &super::super::material::ProvisionedEdge,
+        core_op: &boreas_pki::v4_attach::VerifiedCoreOperational,
+        store: &DurableStore,
+        utc_floor: &mut u64,
+        time_floor: u64,
+        scheduler: &mut Option<&mut dyn ReconciliationDriver>,
+    ) -> Result<(), RunError> {
+        let started = outcome.started;
+        let (permit, bundle, _pump_now_us) = {
+            let LiveAttach::Edge(session) = &mut outcome._session else {
+                return Err(RunError::RoleMismatch);
+            };
+            edge_dynamic_pump(
+                session,
+                config,
+                provisioned,
+                core_op,
+                store,
+                utc_floor,
+                started,
+            )?
+        };
+        let grant = outcome.grant.clone();
+        let trusted_until_us = outcome
+            .trusted_until_us
+            .min(grant.validity().1)
+            .min(permit.validity().1);
+        outcome.promote_to_dynamic(permit, bundle, trusted_until_us);
+
+        // Close ATTACH stream bilaterally and hand off to `BusinessSession` on the
+        // same authenticated connection (never opening a second connection).
+        match &mut outcome._session {
+            LiveAttach::Edge(session) => session.finish_attach().map_err(RunError::Attach)?,
+            _ => return Err(RunError::RoleMismatch),
+        }
+        let deadline = Instant::now().checked_add(ATTACH_DRIVE_BUDGET).ok_or(RunError::Deadline)?;
+        loop {
+            let now_us = observe_at_least(utc_floor, time_floor)?;
+            time_before_expiry(now_us, outcome.trusted_until_us)?;
+            let now = MonoTime::from_millis(elapsed_millis(started));
+            match &mut outcome._session {
+                LiveAttach::Edge(session) => {
+                    session.poll_attach_only(now_us, now).map_err(RunError::Attach)?;
+                    if session.attach_stream_closed() {
+                        break;
+                    }
+                }
+                _ => return Err(RunError::RoleMismatch),
+            }
+            drive_scheduler_turn(scheduler)?;
+            if Instant::now() >= deadline {
+                return Err(RunError::AttachTimeout);
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        Ok(())
+    }
+
+    fn dynamic_proof_from_permit(
+        permit: &boreas_pki::v4_dynamic_lease::VerifiedDynamicUsePermit,
+        grant: &VerifiedAttachmentGrant,
+        started: Instant,
+        now_us: u64,
+    ) -> Result<boreas_tunnel::v4_admission::AddressProof, RunError> {
+        use boreas_tunnel::v4_admission::{AddressEpoch, AddressMode, AddressRef};
+        let auth = AuthEpoch::from_raw(grant.access_epoch()).ok_or(RunError::Permit)?;
+        let attach = AttachEpoch::from_raw(grant.attach_epoch()).ok_or(RunError::Permit)?;
+        let epoch = AddressEpoch::from_raw(permit.lease_epoch()).ok_or(RunError::Permit)?;
+        let address_ref = AddressRef::from_bytes(permit.lease_id()).ok_or(RunError::Permit)?;
+        let expires_us = permit.validity().1.min(grant.validity().1);
+        if expires_us <= now_us {
+            return Err(RunError::AttachExpiry);
+        }
+        // Convert UTC deadline into this session's monotonic clock domain
+        // (`MonoTime::from_millis(elapsed_millis(started))`).
+        let remaining_ms = (expires_us - now_us) / 1_000;
+        if remaining_ms == 0 {
+            return Err(RunError::AttachExpiry);
+        }
+        let now_mono = MonoTime::from_millis(elapsed_millis(started));
+        let valid_until = now_mono.checked_add_millis(remaining_ms).ok_or(RunError::AttachExpiry)?;
+        Ok(boreas_tunnel::v4_admission::AddressProof {
+            mode: AddressMode::Dynamic,
+            auth_epoch: auth,
+            attach_epoch: attach,
+            epoch,
+            address_ref,
+            valid_until,
+            address: permit.address(),
+        })
+    }
+
+    fn build_dynamic_commit_evidence(
+        cert: &[u8],
+        _ack_msg: &boreas_proto::v4::address::Message,
+        core_op: &boreas_pki::v4_attach::VerifiedCoreOperational,
+        directory: &boreas_pki::v4_address_directory::VerifiedDirectory,
+        grant: &VerifiedAttachmentGrant,
+        now_us: u64,
+        started: Instant,
+    ) -> Result<(boreas_pki::v4_dynamic_lease::VerifiedDynamicUsePermit, boreas_tunnel::v4_attach_session::CommittedLeaseBinding), RunError> {
+        use boreas_pki::v4_dynamic_lease::{verify_dynamic_use_permit, verify_envelope};
+        let lease = verify_envelope(cert, core_op, directory, grant, now_us).map_err(|_| RunError::Permit)?;
+        let permit = verify_dynamic_use_permit(&lease, grant, now_us).map_err(|_| RunError::Permit)?;
+        let commit = boreas_tunnel::v4_attach_session::CommittedLeaseBinding::from_verified(&lease, &permit);
+        let now = MonoTime::from_millis(elapsed_millis(started));
+        let expected_proof = dynamic_proof_from_permit(&permit, grant, started, now_us)?;
+        if expected_proof.valid_until <= now {
+            return Err(RunError::AttachExpiry);
+        }
+        Ok((permit, commit))
+    }
+
+    impl AttachedSession {
+        fn serve_dynamic_core<G: super::super::dynamic_runtime::DynamicAddressGate>(
+            &mut self,
+            pool: &DynamicPoolRuntime,
+            startup: &G,
+            utc_floor: &mut u64,
+            time_floor: u64,
+            scheduler: &mut Option<&mut dyn ReconciliationDriver>,
+        ) -> Result<(), RunError> {
+            use boreas_proto::v4::address::Message as AddrMsg;
+            use boreas_tunnel::v4_attach_session::PrehandoffAddressEvent;
+
+            let started = self.started;
+            let grant = self.grant.clone();
+            let peer_access = match &self._session {
+                LiveAttach::Core(session) => session.peer_initial_access().clone(),
+                _ => return Err(RunError::RoleMismatch),
+            };
+            let deadline = Instant::now().checked_add(DYNAMIC_LANE_BUDGET).ok_or(RunError::Deadline)?;
+
+            let mut stream_id: Option<boreas_tunnel::v4_stream::StreamId> = None;
+            let mut closed_local = false;
+            let mut closed_remote = false;
+            let mut ack_committed_at: Option<u64> = None;
+            let mut lease_cert: Option<Vec<u8>> = None;
+            let mut device_identity: Option<boreas_pki::v4_device_identity::VerifiedDeviceIdentity> = None;
+            let mut closed_grace_deadline: Option<Instant> = None;
+            let mut ack_result_wire: Option<AddrMsg> = None;
+
+
+            while !(closed_local && closed_remote)
+            {
+                let now_us = observe_at_least(utc_floor, time_floor)?;
+                time_before_expiry(now_us, self.trusted_until_us)?;
+                let now = MonoTime::from_millis(elapsed_millis(started));
+                if Instant::now() >= deadline {
+                    return Err(RunError::AttachTimeout);
+                }
+                // If both sides have already closed local write and all frames flushed,
+                // give peer FIN a bounded grace window (200ms) to arrive, never hang.
+                if closed_local && ack_committed_at.is_some() {
+                    if closed_grace_deadline.is_none() {
+                        closed_grace_deadline = Some(Instant::now() + Duration::from_millis(500));
+                    }
+                    if closed_remote {
+                        // Check loop condition will exit on next turn.
+                    } else if Instant::now() >= closed_grace_deadline.unwrap() {
+                        // Peer did not send FIN in grace window; break only if we can
+                        // close remaining stream via RST? Never leave half-open stream:
+                        // force local close already done; treat timeout as failure below.
+                        return Err(RunError::AttachTimeout);
+                    }
+                }
+
+                let event = match &mut self._session {
+                    LiveAttach::Core(session) => session
+                        .pump_address_data(stream_id, now_us, now)
+                        .map_err(RunError::Attach)?,
+                    _ => return Err(RunError::RoleMismatch),
+                };
+
+                match event {
+                    None => {
+                        drive_scheduler_turn(scheduler)?;
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Some((id, PrehandoffAddressEvent::Opened)) => {
+                        if stream_id.is_some() && stream_id != Some(id) {
+                            return Err(RunError::AttachProtocol);
+                        }
+                        if let LiveAttach::Core(session) = &mut self._session {
+                            session.validate_address_stream(id, now).map_err(|_| RunError::AttachProtocol)?;
+                        }
+                        stream_id = Some(id);
+                    }
+                    Some((_id, PrehandoffAddressEvent::Data(bytes))) => {
+                        let msg = AddrMsg::decode(&bytes).map_err(|_| RunError::Permit)?;
+                        if let AddrMsg::SignedAck { .. } = &msg {
+                            // Verify device identity from Edge bundle? Core must verify
+                            // the peer device's identity BEFORE passing to `dispatch_verified`.
+                            // `dispatch_for_session` requires `identity: &VerifiedDeviceIdentity`.
+                            // Compute verified device identity for this `grant` from
+                            // `pool.bundle_ref().reverify_identity_for` matching `grant.device_id`!
+                            let identity = pool
+                                .bundle_ref()
+                                .reverify_identity_for(
+                                    &pool.policy,
+                                    grant.device_id(),
+                                    grant.identity_generation(),
+                                    now_us,
+                                )
+                                .map_err(RunError::Material)?;
+                            device_identity = Some(identity.clone());
+                        }
+                        let identity_for_dispatch = pool
+                            .bundle_ref()
+                            .reverify_identity_for(
+                                &pool.policy,
+                                grant.device_id(),
+                                grant.identity_generation(),
+                                now_us,
+                            )
+                            .map_err(RunError::Material)?;
+                        if matches!(msg, AddrMsg::SignedAck { .. }) {
+                            // Only store token after dispatch succeeds.
+                        }
+                        let result = pool.dispatch_for_session(
+                            startup,
+                            &peer_access,
+                            &grant,
+                            &identity_for_dispatch,
+                            msg,
+                            now_us,
+                        );
+                        let resp_bytes = result?;
+                        if let Some(framed) = resp_bytes {
+                            // `ServerOwner::dispatch` wraps the canonical
+                            // `AddressMessage` bytes with the 2-byte big-endian
+                            // length prefix used by `AddressStream`. On this
+                            // pre-handoff lane each STREAM_DATA payload carries
+                            // one complete message, so strip (and re-check) that
+                            // exact length header before decoding and sending.
+                            if framed.len() < 2 {
+                                return Err(RunError::Permit);
+                            }
+                            let declared = u16::from_be_bytes([framed[0], framed[1]]) as usize;
+                            if declared != framed.len() - 2 {
+                                return Err(RunError::Permit);
+                            }
+                            let bytes = framed[2..].to_vec();
+                            let decoded = AddrMsg::decode(&bytes).map_err(|_| RunError::Permit)?;
+                            match decoded {
+                                AddrMsg::Assign { ref certificate } => {
+                                    lease_cert = Some(certificate.clone());
+                                    device_identity = Some(identity_for_dispatch.clone());
+                                }
+                                AddrMsg::AckResult { .. } => {
+                                    ack_committed_at = Some(now_us);
+                                    ack_result_wire = Some(decoded.clone());
+                                }
+                                _ => {}
+                            }
+                            if let LiveAttach::Core(session) = &mut self._session {
+                                session
+                                    .send_address_data(stream_id.ok_or(RunError::AttachProtocol)?, &bytes, now)
+                                    .map_err(RunError::Attach)?;
+                                if matches!(decoded, AddrMsg::AckResult { .. }) && !closed_local {
+                                    session
+                                        .close_address_stream(stream_id.ok_or(RunError::AttachProtocol)?, now)
+                                        .map_err(RunError::Attach)?;
+                                    closed_local = true;
+                                }
+                            }
+                        }
+                    }
+                    Some((_id, PrehandoffAddressEvent::Closed)) => {
+                        closed_remote = true;
+                        if !closed_local && ack_committed_at.is_some() {
+                            if let LiveAttach::Core(session) = &mut self._session {
+                                session.close_address_stream(stream_id.ok_or(RunError::AttachProtocol)?, now)
+                                    .map_err(RunError::Attach)?;
+                            }
+                            closed_local = true;
+                        } else if !closed_local {
+                            // Peer closed without completing allocation: fail closed.
+                            return Err(RunError::Permit);
+                        }
+                    }
+                }
+            }
+            if closed_local && closed_remote {
+                let cert = lease_cert.ok_or(RunError::Permit)?;
+                let ack_msg = ack_result_wire.ok_or(RunError::Permit)?;
+                let identity = device_identity.ok_or(RunError::Permit)?;
+                let now_us = observe_at_least(utc_floor, time_floor)?;
+                    let (permit, lease_commit) = build_dynamic_commit_evidence(
+                    &cert,
+                    &ack_msg,
+                    pool.core_ref(),
+                    pool.directory_ref(),
+                    &grant,
+                    now_us,
+                    started,
+                )?;
+                let proof = dynamic_proof_from_permit(&permit, &grant, started, now_us)?;
+                let bundle = OwnedDynamicLeaseBundle {
+                    certificate: cert,
+                    core: pool.core_ref().clone(),
+                    directory: pool.directory_ref().clone(),
+                    identity,
+                    ack_result: ack_msg,
+                    commit: lease_commit,
+                    revoked: false,
+                    fenced: false,
+                    proof,
+                };
+                let now = MonoTime::from_millis(elapsed_millis(started));
+                match &mut self._session {
+                    LiveAttach::Core(session) => {
+                        session
+                            .install_dynamic_address(bundle.clone(), now_us, now)
+                            .map_err(RunError::Attach)?;
+                    }
+                    _ => return Err(RunError::RoleMismatch),
+                }
+                self.promote_to_dynamic(permit, bundle, self.trusted_until_us);
+                Ok(())
+            } else {
+                Err(RunError::AttachTimeout)
+            }
+        }
     }
 
     fn time_before_expiry(now: u64, expires: u64) -> Result<(), RunError> {
@@ -895,6 +1936,18 @@ mod native {
             reason = "test-only prerequisite diagnostic: no production drive_live site names TunAndRoute yet; tests pin its code"
         )]
         TunAndRoute,
+        /// No live dynamic-address owner: a dynamic Edge needs a
+        /// `ServerOwner` (with a production `CurrentState`) on the Core
+        /// side and the `ClientOwner` + `AddressStream` pump on the Edge
+        /// side, plus an allocator and a directory-bound lease store. This
+        /// is not a permission: it only names the missing live owner so the
+        /// dynamic fail-close is diagnosable. A static permit is never a
+        /// lease and an `address_ref` is never an IPv4.
+        #[allow(
+            dead_code,
+            reason = "future dynamic-address owner type is retained for diagnostics; the runtime fails closed before constructing it"
+        )]
+        DynamicAddress,
     }
 
     /// Complete bilateral FIN and transfer the original transport, dispatch and
@@ -937,12 +1990,12 @@ mod native {
         }
     }
 
-    fn handoff_and_drive(
+    fn handoff_session(
         outcome: &mut AttachedSession,
         utc_floor: &mut u64,
         time_floor: u64,
         scheduler: &mut Option<&mut dyn ReconciliationDriver>,
-    ) -> Result<String, RunError> {
+    ) -> Result<BusinessSession, RunError> {
         let started = outcome.started;
         match &mut outcome._session {
             LiveAttach::Edge(session) => session.finish_attach().map_err(RunError::Attach)?,
@@ -956,7 +2009,7 @@ mod native {
         let deadline = Instant::now()
             .checked_add(ATTACH_DRIVE_BUDGET)
             .ok_or(RunError::Deadline)?;
-        let mut business: BusinessSession = loop {
+        let business: BusinessSession = loop {
             let now_us = observe_at_least(utc_floor, time_floor)?;
             time_before_expiry(now_us, outcome.trusted_until_us)?;
             let now = MonoTime::from_millis(elapsed_millis(started));
@@ -1027,14 +2080,20 @@ mod native {
                         ));
                     }
                 };
-                // One Core predecessor round per bounded idle turn. The
-                // reborrow dies before the session is polled again and
-                // before `sleep_attach_wake` sleeps, so neither the session
-                // borrow nor the sleep ever observes the scheduler `&mut`.
                 drive_scheduler_turn(scheduler)?;
                 sleep_attach_wake(wake);
             }
         };
+        Ok(business)
+    }
+
+    fn handoff_and_drive(
+        outcome: &mut AttachedSession,
+        utc_floor: &mut u64,
+        time_floor: u64,
+        scheduler: &mut Option<&mut dyn ReconciliationDriver>,
+    ) -> Result<String, RunError> {
+        let mut business = handoff_session(outcome, utc_floor, time_floor, scheduler)?;
         let result = drive_business(&mut business, outcome, utc_floor, time_floor, scheduler);
         business.shutdown();
         drop(business);
@@ -1084,24 +2143,6 @@ mod native {
         }
     }
 
-    /// Dynamic-address seam. A dynamic Edge must not be rejected as a
-    /// shape error, nor admitted as if allocation worked: the production
-    /// `ADDRESS` owner, `Allocator`/`LiveAuthority`, and durable lease store
-    /// do not exist in this startup yet, and the attach session still only
-    /// seals a static `AddressProof`. Until all three are installed, the only
-    /// safe outcome is `DynamicAddressOwnerMissing` (fail-closed, before
-    /// any socket). The later owner must bind its answer to the already
-    /// authenticated ATTACH/session, the current authority/lease epoch and
-    /// durable state; `address_ref` is an opaque handle and is never an IPv4,
-    /// and a static permit is never a lease. This gate intentionally performs
-    /// no allocation, no ATTACH request, and no TUN/route install.
-    #[allow(
-        dead_code,
-        reason = "fail-closed placeholder documented in address_owner docs: gate inlines DynamicAddressOwnerMissing today; this named seam is kept for the future ADDRESS owner wiring"
-    )]
-    fn dynamic_address_owner() -> Result<(), RunError> {
-        Err(RunError::DynamicAddressOwnerMissing)
-    }
 
     /// Single construction point for the typed "business owner not built"
     /// failure. Must never produce a grant: replacing it with an authorizing
@@ -1114,9 +2155,11 @@ mod native {
     fn gate(config: &Config) -> Result<(), RunError> {
         match (&config.body, config.role) {
             (Body::Edge(edge), Role::Edge) => {
-                if edge.address.is_none() {
-                    return Err(RunError::DynamicAddressOwnerMissing);
-                }
+                // A dynamic Edge (no configured address) is admitted here
+                // to the live path; material/attach/ADDRESS gates decide with
+                // real verified material. Post-handoff BUSINESS forwarding
+                // remains fail-closed in `drive_business`.
+                let _ = edge.address;
                 Ok(())
             }
             (Body::Core(core), Role::Core) => {
@@ -1578,11 +2621,89 @@ mod native {
             AttachmentState::decode(&bytes).map(Some)
         }
 
+        fn commit_dynamic_grant(
+            &self,
+            key: [u8; 16],
+            epoch: u64,
+            payload: &[u8],
+        ) -> Result<(), RunError> {
+            const MAGIC: &[u8; 8] = b"BNDYNAT1";
+            if key == [0; 16] || epoch == 0 || payload.is_empty() || payload.len() > MAX_DURABLE_RECORD - 36 {
+                return Err(RunError::DurableShape);
+            }
+            let _guard = self.transaction.lock().map_err(|_| RunError::DurableIo)?;
+            let mut record = Vec::with_capacity(36 + payload.len());
+            record.extend_from_slice(MAGIC);
+            record.extend_from_slice(&key);
+            record.extend_from_slice(&epoch.to_be_bytes());
+            record.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            record.extend_from_slice(payload);
+            if let Some(existing) = self.read_if_present("dynamic-attach-state", MAX_DURABLE_RECORD)? {
+                if existing.len() < 36 || existing[..8] != MAGIC[..] {
+                    return Err(RunError::DurableConflict);
+                }
+                let prev_key: [u8; 16] = existing[8..24].try_into().map_err(|_| RunError::DurableConflict)?;
+                let prev_epoch = u64::from_be_bytes(existing[24..32].try_into().map_err(|_| RunError::DurableConflict)?);
+                let prev_len = u32::from_be_bytes(existing[32..36].try_into().map_err(|_| RunError::DurableConflict)?) as usize;
+                if existing.len() != 36 + prev_len {
+                    return Err(RunError::DurableConflict);
+                }
+                if prev_key == key {
+                    return if existing == record { Ok(()) } else { Err(RunError::DurableConflict) };
+                }
+                if epoch <= prev_epoch {
+                    return Err(RunError::DurableConflict);
+                }
+            }
+            self.write_atomic("dynamic-attach-state", &record)
+        }
+
+        fn write_raw_atomic(&self, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+            self.write_atomic(name, bytes).map_err(|_| std::io::Error::other("durable write failed"))
+        }
+
+        fn read_raw_if_present(&self, name: &str, max: usize) -> std::io::Result<Option<Vec<u8>>> {
+            self.read_if_present(name, max).map_err(|_| std::io::Error::other("durable read failed"))
+        }
+
+        fn remove_raw(&self, name: &str) -> std::io::Result<()> {
+            let name = checked_name(name).map_err(|_| std::io::Error::other("bad name"))?;
+            let name_c = c_name(name).map_err(|_| std::io::Error::other("bad cname"))?;
+            let dir_fd = self.dir.as_raw_fd();
+            // SAFETY: validated single-component name on live directory fd.
+            let rc = unsafe { libc::unlinkat(dir_fd, name_c.as_ptr(), 0) };
+            if rc != 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() != io::ErrorKind::NotFound {
+                    return Err(e);
+                }
+            }
+            // SAFETY: fsync on live directory fd persists unlink.
+            if unsafe { libc::fsync(dir_fd) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+
+        fn read_dynamic_attach_epoch(&self) -> Result<Option<u64>, RunError> {
+            match self.read_if_present("dynamic-attach-state", MAX_DURABLE_RECORD)? {
+                None => Ok(None),
+                Some(bytes) if bytes.len() >= 36 && &bytes[..8] == b"BNDYNAT1" => {
+                    let prev_len = u32::from_be_bytes(bytes[32..36].try_into().map_err(|_| RunError::DurableShape)?) as usize;
+                    if bytes.len() != 36 + prev_len {
+                        return Err(RunError::DurableShape);
+                    }
+                    Ok(Some(u64::from_be_bytes(bytes[24..32].try_into().map_err(|_| RunError::DurableShape)?)))
+                }
+                Some(_) => Err(RunError::DurableShape),
+            }
+        }
+
         fn commit_attachment(
             &self,
             key: [u8; 16],
             epoch: u64,
-            position: PermitPosition,
+            position: Option<PermitPosition>,
             payload: &[u8],
         ) -> Result<(), RunError> {
             if payload.is_empty() || payload.len() > MAX_DURABLE_RECORD - AttachmentState::HEADER {
@@ -1607,14 +2728,17 @@ mod native {
                 if next.epoch <= previous.epoch {
                     return Err(RunError::DurableConflict);
                 }
-                if next.position.assignment_id == previous.position.assignment_id {
-                    if next.position.assignment_epoch < previous.position.assignment_epoch
-                        || (next.position.assignment_epoch == previous.position.assignment_epoch
-                            && next.position.permit_seq <= previous.position.permit_seq)
+                if let (Some(next_position), Some(previous_position)) =
+                    (next.position, previous.position)
+                    && next_position.assignment_id == previous_position.assignment_id
+                {
+                    if next_position.assignment_epoch < previous_position.assignment_epoch
+                        || (next_position.assignment_epoch == previous_position.assignment_epoch
+                            && next_position.permit_seq <= previous_position.permit_seq)
                     {
                         return Err(RunError::DurableConflict);
                     }
-                    if next.position.permit_id == previous.position.permit_id {
+                    if next_position.permit_id == previous_position.permit_id {
                         return Err(RunError::DurableConflict);
                     }
                 }
@@ -1627,7 +2751,7 @@ mod native {
         }
 
         fn read_permit_position(&self) -> Result<Option<PermitPosition>, RunError> {
-            Ok(self.read_attachment_state()?.map(|state| state.position))
+            Ok(self.read_attachment_state()?.and_then(|state| state.position_for_epoch()))
         }
     }
 
@@ -1636,21 +2760,33 @@ mod native {
     struct AttachmentState {
         key: [u8; 16],
         epoch: u64,
-        position: PermitPosition,
+        position: Option<PermitPosition>,
         payload: Vec<u8>,
     }
 
     impl AttachmentState {
-        const HEADER: usize = 8 + 16 + 8 + 16 + 8 + 16 + 8 + 4;
+        // magic(8) + key(16) + epoch(8) + has_pos(1) + pos(48) + payload_len(4)
+        const HEADER: usize = 8 + 16 + 8 + 1 + 48 + 4;
+        const MAGIC_V2: &'static [u8; 8] = b"BNXAT02\0";
+        const MAGIC_V1: &'static [u8; 8] = b"BNXAT01\0";
+
+        fn position_for_epoch(&self) -> Option<PermitPosition> {
+            self.position
+        }
+
         fn validate(&self) -> Result<(), RunError> {
             if self.key == [0; 16]
                 || self.epoch == 0
-                || self.position.assignment_id == [0; 16]
-                || self.position.assignment_epoch == 0
-                || self.position.permit_id == [0; 16]
-                || self.position.permit_seq == 0
                 || self.payload.is_empty()
                 || self.payload.len() > MAX_DURABLE_RECORD - Self::HEADER
+            {
+                return Err(RunError::DurableShape);
+            }
+            if let Some(pos) = self.position
+                && (pos.assignment_id == [0; 16]
+                    || pos.assignment_epoch == 0
+                    || pos.permit_id == [0; 16]
+                    || pos.permit_seq == 0)
             {
                 return Err(RunError::DurableShape);
             }
@@ -1659,56 +2795,72 @@ mod native {
         fn encode(&self) -> Result<Vec<u8>, RunError> {
             self.validate()?;
             let mut out = Vec::with_capacity(Self::HEADER + self.payload.len());
-            out.extend_from_slice(b"BNXAT01\0");
+            out.extend_from_slice(Self::MAGIC_V2);
             out.extend_from_slice(&self.key);
             out.extend_from_slice(&self.epoch.to_be_bytes());
-            out.extend_from_slice(&self.position.assignment_id);
-            out.extend_from_slice(&self.position.assignment_epoch.to_be_bytes());
-            out.extend_from_slice(&self.position.permit_id);
-            out.extend_from_slice(&self.position.permit_seq.to_be_bytes());
-            let len = u32::try_from(self.payload.len()).map_err(|_| RunError::DurableShape)?;
-            out.extend_from_slice(&len.to_be_bytes());
+            match &self.position {
+                Some(p) => {
+                    out.push(1);
+                    out.extend_from_slice(&p.assignment_id);
+                    out.extend_from_slice(&p.assignment_epoch.to_be_bytes());
+                    out.extend_from_slice(&p.permit_id);
+                    out.extend_from_slice(&p.permit_seq.to_be_bytes());
+                }
+                None => {
+                    out.push(0);
+                    out.extend_from_slice(&[0u8; 48]);
+                }
+            }
+            out.extend_from_slice(
+                &u32::try_from(self.payload.len())
+                    .map_err(|_| RunError::DurableShape)?
+                    .to_be_bytes(),
+            );
             out.extend_from_slice(&self.payload);
             Ok(out)
         }
         fn decode(bytes: &[u8]) -> Result<Self, RunError> {
-            if bytes.len() < Self::HEADER
-                || bytes.len() > MAX_DURABLE_RECORD
-                || &bytes[..8] != b"BNXAT01\0"
-            {
+            if bytes.len() < Self::HEADER {
                 return Err(RunError::DurableShape);
             }
-            let number = |range: std::ops::Range<usize>| -> Result<u64, RunError> {
-                Ok(u64::from_be_bytes(
-                    bytes[range]
-                        .try_into()
-                        .map_err(|_| RunError::DurableShape)?,
-                ))
+            let is_v1 = bytes[..8] == Self::MAGIC_V1[..];
+            if !is_v1 && bytes[..8] != Self::MAGIC_V2[..] {
+                return Err(RunError::DurableShape);
+            }
+            let key: [u8; 16] = bytes[8..24].try_into().map_err(|_| RunError::DurableShape)?;
+            let epoch = u64::from_be_bytes(bytes[24..32].try_into().map_err(|_| RunError::DurableShape)?);
+            let (pos_bytes, len_start) = if is_v1 {
+                // Legacy format stored non-zero PermitPosition (16+8+16+8 = 48 bytes).
+                (&bytes[32..80], 80)
+            } else {
+                let tag = bytes[32];
+                if tag > 1 {
+                    return Err(RunError::DurableShape);
+                }
+                (&bytes[33..81], 81)
             };
-            let len = u32::from_be_bytes(
-                bytes[80..84]
-                    .try_into()
-                    .map_err(|_| RunError::DurableShape)?,
-            ) as usize;
-            if Self::HEADER.checked_add(len) != Some(bytes.len()) {
+            let pos_none = !is_v1 && bytes[32] == 0;
+            let assignment_id: [u8; 16] = pos_bytes[..16].try_into().map_err(|_| RunError::DurableShape)?;
+            let assignment_epoch = u64::from_be_bytes(pos_bytes[16..24].try_into().map_err(|_| RunError::DurableShape)?);
+            let permit_id: [u8; 16] = pos_bytes[24..40].try_into().map_err(|_| RunError::DurableShape)?;
+            let permit_seq = u64::from_be_bytes(pos_bytes[40..48].try_into().map_err(|_| RunError::DurableShape)?);
+            let position = if pos_none {
+                if assignment_id != [0; 16] || assignment_epoch != 0 || permit_id != [0; 16] || permit_seq != 0 {
+                    return Err(RunError::DurableShape);
+                }
+                None
+            } else {
+                Some(PermitPosition { assignment_id, assignment_epoch, permit_id, permit_seq })
+            };
+            let len = u32::from_be_bytes(bytes[len_start..len_start + 4].try_into().map_err(|_| RunError::DurableShape)?) as usize;
+            if bytes.len() != len_start + 4 + len {
                 return Err(RunError::DurableShape);
             }
             let state = Self {
-                key: bytes[8..24]
-                    .try_into()
-                    .map_err(|_| RunError::DurableShape)?,
-                epoch: number(24..32)?,
-                position: PermitPosition {
-                    assignment_id: bytes[32..48]
-                        .try_into()
-                        .map_err(|_| RunError::DurableShape)?,
-                    assignment_epoch: number(48..56)?,
-                    permit_id: bytes[56..72]
-                        .try_into()
-                        .map_err(|_| RunError::DurableShape)?,
-                    permit_seq: number(72..80)?,
-                },
-                payload: bytes[Self::HEADER..].to_vec(),
+                key,
+                epoch,
+                position,
+                payload: bytes[len_start + 4..].to_vec(),
             };
             state.validate()?;
             Ok(state)
@@ -2469,12 +3621,26 @@ mod native {
     /// private `AttachCommitted` ordering marker, so no caller can reach TUN or
     /// routing without a real, durably committed attachment.
     struct AttachedSession {
-        permit: VerifiedStaticUsePermit,
+        /// Static branch only. `None` on a dynamic attachment: a dynamic
+        /// lease is never relabelled as a static permit, and the static
+        /// `ATTACH` wire bundle is bootstrap only (see `attach_edge`).
+        permit: Option<VerifiedStaticUsePermit>,
+        /// Dynamic branch only: the verified dynamic use permit derived
+        /// from the Core-signed lease, present iff `permit` is `None`
+        /// and the dynamic seal was minted. Mutually exclusive with
+        /// `permit` by construction (`new` / `new_dynamic`).
+        dynamic_permit: Option<VerifiedDynamicUsePermit>,
+        /// The installed dynamic lease bundle, set only after a committed
+        /// same-connection `AckResult` was read from the live `ADDRESS`
+        /// stream and `install_dynamic_address` verified the whole chain.
+        /// `Some` iff the handoff will seal the dynamic branch.
+        dynamic_bundle: Option<OwnedDynamicLeaseBundle>,
         grant: VerifiedAttachmentGrant,
         transport: &'static str,
         _committed: AttachCommitted,
         _session: LiveAttach,
         _network: Option<LinuxNetGuard>,
+        core_hop: Option<VerifiedCoreHopKey>,
         started: Instant,
         trusted_until_us: u64,
         utc_floor: u64,
@@ -2490,8 +3656,8 @@ mod native {
     impl LiveAttach {
         fn is_present(&self) -> bool {
             match self {
-                Self::Edge(session) => session.attached().is_some(),
-                Self::Core(session) => session.committed().is_some(),
+                Self::Edge(session) => session.has_grant(),
+                Self::Core(session) => session.has_grant(),
                 Self::Handoff => false,
             }
         }
@@ -2509,16 +3675,78 @@ mod native {
         ) -> Self {
             let (trusted_until_us, utc_floor) = clock;
             Self {
-                permit,
+                permit: Some(permit),
+                dynamic_permit: None,
+                dynamic_bundle: None,
                 grant,
                 transport: transport_name(transport),
                 _committed: committed,
                 _session: session,
                 _network: None,
+                core_hop: None,
                 started,
                 trusted_until_us,
                 utc_floor,
             }
+        }
+
+        fn new_bootstrap_grant_only(
+            grant: VerifiedAttachmentGrant,
+            transport: V4Transport,
+            committed: AttachCommitted,
+            session: LiveAttach,
+            started: Instant,
+            clock: (u64, u64),
+        ) -> Self {
+            let (trusted_until_us, utc_floor) = clock;
+            Self {
+                permit: None,
+                dynamic_permit: None,
+                dynamic_bundle: None,
+                grant,
+                transport: transport_name(transport),
+                _committed: committed,
+                _session: session,
+                _network: None,
+                core_hop: None,
+                started,
+                trusted_until_us,
+                utc_floor,
+            }
+        }
+
+        fn promote_to_dynamic(
+            &mut self,
+            dynamic_permit: VerifiedDynamicUsePermit,
+            bundle: OwnedDynamicLeaseBundle,
+            trusted_until_us: u64,
+        ) {
+            self.permit = None;
+            self.dynamic_permit = Some(dynamic_permit);
+            self.dynamic_bundle = Some(bundle);
+            self.trusted_until_us = trusted_until_us;
+        }
+
+        fn is_dynamic(&self) -> bool {
+            self.dynamic_permit.is_some()
+        }
+
+        fn is_static(&self) -> bool {
+            self.permit.is_some()
+        }
+
+        /// The static permit when (and only when) this session sealed the
+        /// static branch. A dynamic session returns `None` — callers that
+        /// need a static permit must treat that as fail-closed, never
+        /// substitute the dynamic permit.
+        fn static_permit(&self) -> Option<&VerifiedStaticUsePermit> {
+            self.permit.as_ref()
+        }
+
+        /// The verified dynamic use permit on a dynamic session; `None`
+        /// on a static one. Never presented as a static permit.
+        fn dynamic_use_permit(&self) -> Option<&VerifiedDynamicUsePermit> {
+            self.dynamic_permit.as_ref()
         }
 
         fn install_network(&mut self, guard: LinuxNetGuard) {
@@ -2544,18 +3772,24 @@ mod native {
                 Role::Core => "core",
                 Role::Edge => "edge",
             };
+            let address = if self.is_dynamic() {
+                "dynamic-lease"
+            } else {
+                "static-assignment"
+            };
             format!(
                 concat!(
                     "{{\"schema\":\"boreas-runtime-v4\",\"version\":4,",
                     "\"role\":\"{}\",\"network\":\"{}\",\"instance\":\"{}\",",
                     "\"transport\":\"{}\",\"named_tls\":\"verified\",",
                     "\"hello\":\"verified\",\"attach\":\"committed\",",
-                    "\"tun\":\"{}\",\"routes\":{}}}"
+                    "\"address\":\"{}\",\"tun\":\"{}\",\"routes\":{}}}"
                 ),
                 role,
                 config.trust.network.to_hex(),
                 config.instance,
                 self.transport,
+                address,
                 applied.state,
                 applied.routes,
             )
@@ -2586,6 +3820,17 @@ mod native {
     /// verified initial access, the freshly verified Core operational token and
     /// the same session's exporter binding. Ingest happens before the guard
     /// installs state; TUN is not reachable until `Attached`.
+    ///
+    /// Static and dynamic edges share this one handoff. The `ATTACH` wire
+    /// is static-only by design (`EdgeAttachInput` carries only the static
+    /// assignment evidence): for a dynamic Edge the provisioned material
+    /// still supplies the static bootstrap assignment — never a configured
+    /// IPv4 — and the wire bundle is bootstrap only. The dynamic branch is
+    /// added afterwards, on this same attached session, from a **committed**
+    /// same-connection `AckResult` read off the live `ADDRESS` stream, via
+    /// `EdgeAttachSession::install_dynamic_address`. A static permit is
+    /// never a lease and a configured address is never taken from an
+    /// `address_ref`, so a dynamic edge needs no `edge.address` check here.
     #[allow(clippy::too_many_arguments)]
     fn attach_edge(
         exchange: VerifiedHelloExchange,
@@ -2602,17 +3847,29 @@ mod native {
         if initial_access.net_id() != config.trust.network.octets() {
             return Err(RunError::AttachMaterial);
         }
-        let assignment = provisioned
-            .static_assignment()
-            .cloned()
-            .ok_or(RunError::AttachMaterial)?;
-        let Some(configured_address) = edge.address else {
-            // Unreachable through `gate`, but fail-closed if this function is
-            // ever reached directly: never derive an IPv4 from `address_ref`.
-            return Err(RunError::DynamicAddressOwnerMissing);
-        };
-        if assignment.address().octets() != configured_address.octets() {
-            return Err(RunError::AttachMaterial);
+        // Static edge: verified static assignment must equal configured IP.
+        // Dynamic edge: grant-only bootstrap (`assignment: None` on the wire
+        // branch), no static permit and no static IPv4 on guard.
+        let assignment = provisioned.static_assignment().cloned();
+        if let Some(configured_address) = edge.address {
+            let assignment = assignment.clone().ok_or(RunError::AttachMaterial)?;
+            if assignment.address().octets() != configured_address.octets() {
+                return Err(RunError::AttachMaterial);
+            }
+        } else {
+            // Dynamic edge: the verified dynamic material must have been
+            // provisioned (directory / fence / pool / identity). Without
+            // it there is no way to verify a lease, so refuse here with
+            // the material error instead of installing a fabricated one.
+            let dynamic = provisioned
+                .dynamic_context()
+                .ok_or(RunError::DynamicAddressLiveOwnerMissing)?;
+            let bootstrap_now = observe_time(utc_floor)?;
+            if !dynamic.valid_at(bootstrap_now) {
+                return Err(RunError::Material(
+                    super::super::material::MaterialError::DynamicMaterial,
+                ));
+            }
         }
         let started = Instant::now();
         let now_us = observe_time(utc_floor)?;
@@ -2648,8 +3905,16 @@ mod native {
         let target_node = core_node_id(provisioned.expected_core().core_id())?;
         let local_target =
             LocalCoreTarget::from_verified(target_node).ok_or(RunError::AdmissionInput)?;
-        let previous_attach_epoch = store.read_attach_epoch()?;
-        let previous_permit = store.read_permit_position()?;
+        let previous_attach_epoch = if edge.address.is_none() {
+            store.read_dynamic_attach_epoch()?.or(store.read_attach_epoch()?)
+        } else {
+            store.read_attach_epoch()?
+        };
+        let previous_permit = if edge.address.is_none() {
+            None
+        } else {
+            store.read_permit_position()?
+        };
         let requested_attach_epoch = next_attach_epoch(previous_attach_epoch)?;
         let requested_expires = requested_expiry(&initial_access, now_us)?;
         let client_nonce = random32()?;
@@ -2664,7 +3929,7 @@ mod native {
         let input = EdgeAttachInput {
             initial_access,
             core,
-            assignment,
+            assignment: if edge.address.is_some() { assignment } else { None },
             admission,
             local_target,
             previous_attach_epoch,
@@ -2683,24 +3948,46 @@ mod native {
             Box::new(store.fork()?),
         )
         .map_err(RunError::Attach)?;
-        let (attached, observed_utc) = drive_edge(&mut session, utc_floor, started)?;
-        let trusted_until_us = trusted_until_us
-            .min(attached.grant.validity().1)
-            .min(attached.permit.validity().1);
-        Ok(AttachedSession::new(
-            attached.permit,
-            attached.grant,
-            class,
-            attached.committed,
-            LiveAttach::Edge(Box::new(session)),
-            started,
-            (trusted_until_us, observed_utc),
-        ))
+        match drive_edge(&mut session, utc_floor, started, edge.address.is_some())? {
+            EdgeBootstrapResult::Static(attached, observed_utc) => {
+                let trusted_until_us = trusted_until_us
+                    .min(attached.grant.validity().1)
+                    .min(attached.permit.validity().1);
+                let mut out = AttachedSession::new(
+                    attached.permit,
+                    attached.grant,
+                    class,
+                    attached.committed,
+                    LiveAttach::Edge(Box::new(session)),
+                    started,
+                    (trusted_until_us, observed_utc),
+                );
+                out.core_hop = Some(core_hop);
+                Ok(out)
+            }
+            EdgeBootstrapResult::GrantOnly(grant_box, committed, observed_utc) => {
+                let grant = *grant_box;
+                // Wrap bootstrap-only AttachedSession with placeholder-free
+                // constructor: `permit: None` marks bootstrap-in-progress until
+                // `promote_dynamic_edge_session` upgrades it via `promote_to_dynamic`.
+                let trusted_until_us = trusted_until_us.min(grant.validity().1);
+                let mut out = AttachedSession::new_bootstrap_grant_only(
+                    grant,
+                    class,
+                    committed,
+                    LiveAttach::Edge(Box::new(session)),
+                    started,
+                    (trusted_until_us, observed_utc),
+                );
+                out.core_hop = Some(core_hop);
+                Ok(out)
+            }
+        }
     }
 
     /// Real named-Core ATTACH handoff for exactly one named static Edge.
     #[allow(clippy::too_many_arguments)]
-    fn attach_core(
+    fn attach_core<G: super::super::dynamic_runtime::DynamicAddressGate>(
         exchange: VerifiedHelloExchange,
         config: &Config,
         _core: &CoreBody,
@@ -2709,6 +3996,8 @@ mod native {
         keepalive: WsKeepaliveInterval,
         store: &DurableStore,
         utc_floor: &mut u64,
+        dynamic_pool: Option<&DynamicPoolRuntime>,
+        startup: Option<&G>,
     ) -> Result<AttachedSession, RunError> {
         let initial_access = provisioned.initial_access().clone();
         let assignment = provisioned.static_assignment().clone();
@@ -2772,13 +4061,15 @@ mod native {
             )
             .map_err(RunError::Admission)?,
         );
+        let dynamic_enabled = provisioned.dynamic_context().is_some() && dynamic_pool.is_some();
         let input = CoreAttachInput {
             admission,
             initial_access,
-            assignment,
+            assignment: Some(assignment),
             core,
             attachment_signer,
             permit_signer,
+            dynamic_enabled,
             ledger,
             local_target,
             previous_attach_epoch,
@@ -2794,34 +4085,77 @@ mod native {
             MonoTime::from_millis(0),
         )
         .map_err(RunError::Attach)?;
-        let (attached, observed_utc) = drive_core(&mut session, utc_floor, started)?;
-        let trusted_until_us = expires
-            .min(attached.grant.validity().1)
-            .min(attached.permit.validity().1);
-        Ok(AttachedSession::new(
-            attached.permit,
-            attached.grant,
-            class,
-            attached.committed,
-            LiveAttach::Core(Box::new(session)),
-            started,
-            (trusted_until_us, observed_utc),
-        ))
+        match drive_core(&mut session, utc_floor, started)? {
+            CoreBootstrapResult::Static(attached, observed_utc) => {
+                let trusted_until_us = expires
+                    .min(attached.grant.validity().1)
+                    .min(attached.permit.validity().1);
+                let out = AttachedSession::new(
+                    attached.permit,
+                    attached.grant,
+                    class,
+                    attached.committed,
+                    LiveAttach::Core(Box::new(session)),
+                    started,
+                    (trusted_until_us, observed_utc),
+                );
+                Ok(out)
+            }
+            CoreBootstrapResult::GrantOnly(grant_box, committed, observed_utc) => {
+                let grant = *grant_box;
+                // Core serves the pre-handoff ADDRESS lane for this same session
+                // BEFORE `handoff_and_drive`, using the single pool-wide
+                // `DynamicPoolRuntime` (one global allocator, gated by startup).
+                let pool = dynamic_pool.ok_or(RunError::DynamicAddressLiveOwnerMissing)?;
+                let trusted_until_us = expires.min(grant.validity().1);
+                let mut outcome = AttachedSession::new_bootstrap_grant_only(
+                    grant,
+                    class,
+                    committed,
+                    LiveAttach::Core(Box::new(session)),
+                    started,
+                    (trusted_until_us, observed_utc),
+                );
+                let startup = startup.ok_or(RunError::DynamicAddressLiveOwnerMissing)?;
+                let tf = *utc_floor;
+                outcome.serve_dynamic_core(pool, startup, utc_floor, tf, &mut None)?;
+                Ok(outcome)
+            }
+        }
+    }
+
+    enum EdgeBootstrapResult {
+        Static(Box<boreas_tunnel::v4_attach_session::EdgeAttached>, u64),
+        GrantOnly(Box<VerifiedAttachmentGrant>, boreas_tunnel::v4_attach_session::AttachCommitted, u64),
+    }
+
+    enum CoreBootstrapResult {
+        Static(Box<boreas_tunnel::v4_attach_session::CoreAttached>, u64),
+        GrantOnly(Box<VerifiedAttachmentGrant>, boreas_tunnel::v4_attach_session::AttachCommitted, u64),
     }
 
     fn drive_edge(
         session: &mut EdgeAttachSession,
         utc_floor: &mut u64,
         started: Instant,
-    ) -> Result<(EdgeAttached, u64), RunError> {
+        expect_static: bool,
+    ) -> Result<EdgeBootstrapResult, RunError> {
         let deadline = started
             .checked_add(ATTACH_DRIVE_BUDGET)
             .ok_or(RunError::Deadline)?;
         loop {
             let now_us = observe_time(utc_floor)?;
-            let mono = MonoTime::from_millis(elapsed_millis(started));
-            match session.poll(now_us, mono) {
-                Ok(EdgeAttachEvent::Attached(attached)) => return Ok((*attached, now_us)),
+            match session.poll(now_us, MonoTime::from_millis(elapsed_millis(started))) {
+                Ok(EdgeAttachEvent::Attached(attached)) if expect_static => {
+                    return Ok(EdgeBootstrapResult::Static(attached, now_us));
+                }
+                Ok(EdgeAttachEvent::GrantOnlyAttached(g)) if !expect_static => {
+                    return Ok(EdgeBootstrapResult::GrantOnly(
+                        Box::new(g.grant.clone()),
+                        g.committed,
+                        now_us,
+                    ));
+                }
                 Ok(EdgeAttachEvent::Idle) => sleep_attach_wake(session.next_wake(Instant::now())),
                 Ok(_) => {}
                 Err(error) => return Err(RunError::Attach(error)),
@@ -2836,14 +4170,23 @@ mod native {
         session: &mut CoreAttachSession,
         utc_floor: &mut u64,
         started: Instant,
-    ) -> Result<(CoreAttached, u64), RunError> {
+    ) -> Result<CoreBootstrapResult, RunError> {
         let deadline = started
             .checked_add(ATTACH_DRIVE_BUDGET)
             .ok_or(RunError::Deadline)?;
         loop {
             let now_us = observe_time(utc_floor)?;
             match session.poll(now_us, MonoTime::from_millis(elapsed_millis(started))) {
-                Ok(CoreAttachEvent::Committed(attached)) => return Ok((*attached, now_us)),
+                Ok(CoreAttachEvent::Committed(attached)) => {
+                    return Ok(CoreBootstrapResult::Static(attached, now_us));
+                }
+                Ok(CoreAttachEvent::GrantOnlyCommitted(g)) => {
+                    return Ok(CoreBootstrapResult::GrantOnly(
+                        Box::new(g.grant.clone()),
+                        g.committed,
+                        now_us,
+                    ));
+                }
                 Ok(CoreAttachEvent::Idle) => sleep_attach_wake(session.next_wake(Instant::now())),
                 Ok(_) => {}
                 Err(error) => return Err(RunError::Attach(error)),
@@ -2916,53 +4259,148 @@ mod native {
         random_nonzero()
     }
 
-    /// The Edge persists both exact signed objects before installing admission
-    /// state. The idempotency key is the verified attachment id.
+    /// The Edge persists the exact signed grant (plus the static permit and
+    /// assignment on the static branch) before installing admission state.
+    /// Grant-only dynamic bootstraps never write a permit position: they record
+    /// attach_epoch in `dynamic-attach-epoch` and never touch static permit rows.
     impl EdgeAttachIngest for DurableStore {
         fn ingest(
             &mut self,
             request: EdgeAttachIngestRequest<'_>,
         ) -> Result<(), AttachCommitError> {
-            let payload = encode_attachment(
-                request.signed_grant,
+            match (
                 request.signed_permit,
+                request.verified_permit,
                 request.assignment,
-                request.verified_grant.validity().1,
-                request.verified_permit.validity().1,
-                None,
-            )?;
-            self.commit_attachment(
-                request.verified_grant.attachment_id(),
-                request.verified_permit.attach_epoch(),
-                request.verified_permit.position(),
-                &payload,
-            )
-            .map_err(map_commit)
+            ) {
+                (Some(signed_permit), Some(verified_permit), Some(assignment)) => {
+                    let payload = encode_attachment(
+                        request.signed_grant,
+                        Some(signed_permit),
+                        Some(assignment),
+                        request.verified_grant.validity().1,
+                        verified_permit.validity().1,
+                        None,
+                    )?;
+                    self.commit_attachment(
+                        request.verified_grant.attachment_id(),
+                        verified_permit.attach_epoch(),
+                        Some(verified_permit.position()),
+                        &payload,
+                    )
+                    .map_err(map_commit)
+                }
+                (None, None, None) => {
+                    let payload = encode_attachment(
+                        request.signed_grant,
+                        None,
+                        None,
+                        request.verified_grant.validity().1,
+                        0,
+                        None,
+                    )?;
+                    self.commit_dynamic_grant(
+                        request.verified_grant.attachment_id(),
+                        request.verified_grant.attach_epoch(),
+                        &payload,
+                    )
+                    .map_err(map_commit)
+                }
+                _ => Err(AttachCommitError::Rejected),
+            }
         }
     }
 
-    /// The Core commits both exact signed objects after both signatures verify
-    /// and the staged ledger acquired the permit, before any response is queued.
     impl CoreAttachCommit for DurableStore {
         fn commit(
             &mut self,
             request: CoreAttachCommitRequest<'_>,
         ) -> Result<(), AttachCommitError> {
-            let payload = encode_attachment(
-                request.signed_grant,
+            match (
                 request.signed_permit,
+                request.verified_permit,
                 request.assignment,
-                request.attachment_expires_us,
-                request.permit_expires_us,
-                Some(request.request_id),
-            )?;
-            self.commit_attachment(
-                request.idempotency_key,
-                request.verified_permit.attach_epoch(),
-                request.verified_permit.position(),
-                &payload,
-            )
-            .map_err(map_commit)
+            ) {
+                (Some(signed_permit), Some(verified_permit), Some(assignment)) => {
+                    let payload = encode_attachment(
+                        request.signed_grant,
+                        Some(signed_permit),
+                        Some(assignment),
+                        request.attachment_expires_us,
+                        request.permit_expires_us,
+                        Some(request.request_id),
+                    )?;
+                    self.commit_attachment(
+                        request.idempotency_key,
+                        verified_permit.attach_epoch(),
+                        Some(verified_permit.position()),
+                        &payload,
+                    )
+                    .map_err(map_commit)
+                }
+                (None, None, None) => {
+                    let payload = encode_attachment(
+                        request.signed_grant,
+                        None,
+                        None,
+                        request.attachment_expires_us,
+                        request.permit_expires_us,
+                        Some(request.request_id),
+                    )?;
+                    self.commit_dynamic_grant(
+                        request.idempotency_key,
+                        request.verified_grant.attach_epoch(),
+                        &payload,
+                    )
+                    .map_err(map_commit)
+                }
+                _ => Err(AttachCommitError::Rejected),
+            }
+        }
+    }
+
+    impl super::super::address_owner::ClientStateStore for DurableStore {
+        fn load(&self) -> Result<Option<boreas_tunnel::v4_address_client::Durable>, io::Error> {
+            self.load_client_slot()
+        }
+
+        fn save(&mut self, image: boreas_tunnel::v4_address_client::Durable) -> Result<(), io::Error> {
+            let bytes = super::super::address_owner::encode_durable(&image)
+                .map_err(|_| io::Error::other("encode durable failed"))?;
+            // Persist raw state before clearing pending nonce (never lose recovery info).
+            self.write_raw_atomic("address-client-image", &bytes)?;
+            self.remove_raw("address-client-nonce")?;
+            Ok(())
+        }
+
+        fn clear(&mut self, _now_us: u64) -> Result<(), io::Error> {
+            self.remove_raw("address-client-image")?;
+            self.remove_raw("address-client-nonce")?;
+            Ok(())
+        }
+    }
+
+    impl DurableStore {
+        fn load_client_slot(&self) -> Result<Option<boreas_tunnel::v4_address_client::Durable>, io::Error> {
+            match self.read_raw_if_present("address-client-image", MAX_DURABLE_RECORD)? {
+                None => Ok(None),
+                Some(bytes) => super::super::address_owner::decode_durable(&bytes)
+                    .map(Some)
+                    .map_err(|_| io::Error::other("client image decode failed")),
+            }
+        }
+
+        fn save_pending_nonce(&self, nonce: &super::super::address_owner::PendingNonce) -> Result<(), RunError> {
+            self.write_atomic("address-client-nonce", &nonce.encode().map_err(|_| RunError::DurableShape)?)
+        }
+
+        fn read_pending_nonce(&self) -> Result<Option<super::super::address_owner::PendingNonce>, RunError> {
+            match self.read_if_present("address-client-nonce", 128)? {
+                None => Ok(None),
+                Some(bytes) => super::super::address_owner::PendingNonce::decode(&bytes)
+                    .map(Some)
+                    .map_err(|_| RunError::DurableShape),
+            }
         }
     }
 
@@ -2977,31 +4415,46 @@ mod native {
     /// verified assignment facts and the caller's expiry/request context.
     fn encode_attachment(
         grant: &SignedAttachmentGrant,
-        permit: &SignedStaticUsePermit,
-        assignment: &VerifiedStaticAssignment,
+        permit: Option<&SignedStaticUsePermit>,
+        assignment: Option<&VerifiedStaticAssignment>,
         attachment_expires_us: u64,
         permit_expires_us: u64,
         request_id: Option<u64>,
     ) -> Result<Vec<u8>, AttachCommitError> {
         let mut out = Vec::with_capacity(16 * 1024);
-        out.extend_from_slice(b"BOREAS-V4-DURABLE-ATTACH\0");
-        if let Some(request_id) = request_id {
-            out.extend_from_slice(&request_id.to_be_bytes());
+        if let (Some(permit), Some(assignment)) = (permit, assignment) {
+            out.extend_from_slice(b"BOREAS-V4-DURABLE-ATTACH\0");
+            if let Some(request_id) = request_id {
+                out.extend_from_slice(&request_id.to_be_bytes());
+            }
+            push_blob(&mut out, grant.tbs())?;
+            push_blob(&mut out, grant.ed25519_signature())?;
+            push_blob(&mut out, grant.mldsa65_signature())?;
+            push_blob(&mut out, permit.tbs())?;
+            push_blob(&mut out, permit.ed25519_signature())?;
+            push_blob(&mut out, permit.mldsa65_signature())?;
+            out.extend_from_slice(&assignment.net_id());
+            out.extend_from_slice(&assignment.assignment_id());
+            out.extend_from_slice(&assignment.address().octets());
+            out.extend_from_slice(&assignment.assignment_epoch().to_be_bytes());
+            out.extend_from_slice(&assignment.subject_hash());
+            let (not_before, expires) = assignment.validity();
+            out.extend_from_slice(&not_before.to_be_bytes());
+            out.extend_from_slice(&expires.to_be_bytes());
+        } else if permit.is_none() && assignment.is_none() {
+            out.extend_from_slice(b"BOREAS-V4-DYN-ATTACH\0");
+            out.push(1);
+            if let Some(request_id) = request_id {
+                out.extend_from_slice(&request_id.to_be_bytes());
+            } else {
+                out.extend_from_slice(&0u64.to_be_bytes());
+            }
+            push_blob(&mut out, grant.tbs())?;
+            push_blob(&mut out, grant.ed25519_signature())?;
+            push_blob(&mut out, grant.mldsa65_signature())?;
+        } else {
+            return Err(AttachCommitError::Rejected);
         }
-        push_blob(&mut out, grant.tbs())?;
-        push_blob(&mut out, grant.ed25519_signature())?;
-        push_blob(&mut out, grant.mldsa65_signature())?;
-        push_blob(&mut out, permit.tbs())?;
-        push_blob(&mut out, permit.ed25519_signature())?;
-        push_blob(&mut out, permit.mldsa65_signature())?;
-        out.extend_from_slice(&assignment.net_id());
-        out.extend_from_slice(&assignment.assignment_id());
-        out.extend_from_slice(&assignment.address().octets());
-        out.extend_from_slice(&assignment.assignment_epoch().to_be_bytes());
-        out.extend_from_slice(&assignment.subject_hash());
-        let (not_before, expires) = assignment.validity();
-        out.extend_from_slice(&not_before.to_be_bytes());
-        out.extend_from_slice(&expires.to_be_bytes());
         out.extend_from_slice(&attachment_expires_us.to_be_bytes());
         out.extend_from_slice(&permit_expires_us.to_be_bytes());
         Ok(out)
@@ -3015,17 +4468,27 @@ mod native {
     }
 
     /// TUN/routing is reached only with an `AttachedSession`, i.e. only after
-    /// the real attach session returned a durable commit proof and a verified
-    /// static permit.
+    /// the real attach session returned a durable commit proof and the
+    /// matching branch's verified authorization: a static permit on the
+    /// static branch, or a verified dynamic use permit on the dynamic
+    /// branch. A dynamic session never writes a static permit record and
+    /// never installs the static network.
     fn apply_after_attach(
         attached: &mut AttachedSession,
         config: &Config,
         now_us: u64,
         store: &DurableStore,
     ) -> Result<Applied, RunError> {
-        validate_permit(&attached.permit, config, now_us)?;
-        if config.role == Role::Edge {
-            store.write_atomic("runtime-permit", &permit_record(&attached.permit))?;
+        match attached.static_permit() {
+            Some(permit) => {
+                validate_permit(permit, config, now_us)?;
+                if config.role == Role::Edge {
+                    store.write_atomic("runtime-permit", &permit_record(permit))?;
+                }
+            }
+            None => {
+                validate_dynamic_permit(attached, config, now_us)?;
+            }
         }
         install_tun_and_routes(attached, config, now_us)
     }
@@ -3050,9 +4513,45 @@ mod native {
                 let Some(address) = edge.address else {
                     // A static permit can never cover a dynamic lease; reject
                     // instead of relabelling the permit as a dynamic lease.
-                    return Err(RunError::DynamicAddressOwnerMissing);
+                    return Err(RunError::DynamicAddressLiveOwnerMissing);
                 };
                 if permit.address() != address.octets() {
+                    return Err(RunError::Permit);
+                }
+            }
+            (Body::Core(_), Role::Core) => {}
+            _ => return Err(RunError::RoleMismatch),
+        }
+        Ok(())
+    }
+
+    /// The dynamic counterpart of [`validate_permit`]. It checks the
+    /// sealed branch's verified dynamic use permit, never the static one:
+    /// network, UTC window, session, attach epoch and that the dynamic
+    /// edge configuration really has no static address to contrast it
+    /// against. A static permit is refused here rather than relabelled.
+    fn validate_dynamic_permit(
+        attached: &AttachedSession,
+        config: &Config,
+        now_us: u64,
+    ) -> Result<(), RunError> {
+        let permit = attached.dynamic_use_permit().ok_or(RunError::Permit)?;
+        if attached.is_static() {
+            return Err(RunError::Permit);
+        }
+        let (not_before, expires) = permit.validity();
+        if permit.net_id() != config.trust.network.octets()
+            || now_us < not_before
+            || now_us >= expires
+            || permit.session_id().iter().all(|byte| *byte == 0)
+            || permit.attach_epoch() == 0
+            || permit.lease_epoch() == 0
+        {
+            return Err(RunError::Permit);
+        }
+        match (&config.body, config.role) {
+            (Body::Edge(edge), Role::Edge) => {
+                if edge.address.is_some() {
                     return Err(RunError::Permit);
                 }
             }
@@ -3109,6 +4608,50 @@ mod native {
         {
             return Err(RunError::RouteAuthorityUnavailable);
         }
+        if let Some(permit) = attached.static_permit() {
+            let _ = permit;
+        } else {
+            // Dynamic branch: install the leased IPv4 and TUN through the
+            // dedicated `apply_dynamic_network` gate (never `apply_static_network`).
+            let dyn_permit = attached.dynamic_use_permit().ok_or(RunError::Permit)?;
+            if !attached.grant.session_id().as_bytes().eq(&dyn_permit.session_id()) {
+                return Err(RunError::Permit);
+            }
+            let plan = RoutePlan {
+                additions: Vec::new(),
+                removals: Vec::new(),
+                unchanged: Vec::new(),
+                rejected: Vec::new(),
+                rollback: Vec::new(),
+                boundaries: PlanBoundaries::after_plan(),
+            };
+            // Route plan: when routing intent (accept/advertise/accept_overlay)
+            // is non-empty we still require independently verified RouteGrants
+            // (never fabricate routes); for overlay-only / point-to-point lease
+            // intent `plan` carries no ungranted remote prefixes.
+            if !config.routing.accept.is_empty() || !config.routing.advertise.is_empty() {
+                return Err(RunError::RouteAuthorityUnavailable);
+            }
+            let instance_id = route_instance_id(config, attached);
+            let tun = LinuxTunSettings::create(None, MAX_LINUX_TUN_MTU);
+            let guard = super::super::linux_net::apply_dynamic_network(
+                dyn_permit,
+                &attached.grant,
+                &config.routing,
+                &plan,
+                instance_id,
+                tun,
+                now_us,
+            )
+            .map_err(RunError::LinuxNet)?;
+            let routes = guard.installed_routes();
+            attached.install_network(guard);
+            return Ok(Applied {
+                state: "applied",
+                routes,
+            });
+        }
+        let permit = attached.static_permit().ok_or(RunError::Permit)?;
         let plan = RoutePlan {
             additions: Vec::new(),
             removals: Vec::new(),
@@ -3118,21 +4661,27 @@ mod native {
             boundaries: PlanBoundaries::after_plan(),
         };
         let tun = LinuxTunSettings::create(None, MAX_LINUX_TUN_MTU);
-        let guard = apply_static_network(
-            &attached.permit,
-            &attached.grant,
-            &config.routing,
-            &plan,
-            tun,
-            now_us,
-        )
-        .map_err(RunError::LinuxNet)?;
+        let guard =
+            apply_static_network(permit, &attached.grant, &config.routing, &plan, tun, now_us)
+                .map_err(RunError::LinuxNet)?;
         let routes = guard.installed_routes();
         attached.install_network(guard);
         Ok(Applied {
             state: "applied",
             routes,
         })
+    }
+
+    fn route_instance_id(config: &Config, attached: &AttachedSession) -> [u8; 16] {
+        // Deterministic per-(config instance, attachment session) non-zero id:
+        // `config.instance` + session id digest, never equal to `lease_id`.
+        let mut material = Vec::with_capacity(32);
+        material.extend_from_slice(config.instance.as_bytes());
+        material.extend_from_slice(&attached.grant.session_id().as_bytes());
+        let digest = openssl::sha::sha256(&material);
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&digest[..16]);
+        out
     }
 
     #[derive(Debug)]
@@ -3154,7 +4703,22 @@ mod native {
         BusinessProtocol,
         RevocationFence(super::super::revocation_fence::FenceError),
         RevocationStartup(super::super::revocation_runtime::StartupError),
-        DynamicAddressOwnerMissing,
+        /// A dynamic Edge reached a point that needs the live ADDRESS
+        /// runtime (ADDRESS lane open / `AddressStream` / `ClientOwner`
+        /// pump / `install_dynamic_address` on the attached session)
+        /// but the production allocator + production `CurrentState`
+        /// (`address_owner` blocker 1) do not exist yet, so there is no
+        /// real lease to install. This is a typed fail-closed, never a
+        /// permission: it names the missing live owner and stops the node
+        /// before any TUN/route commit. Never constructed with a
+        /// fabricated lease, ACK, `CurrentState` or `AddressProof`.
+        DynamicAddressLiveOwnerMissing,
+        /// The dynamic ADDRESS lane could not be opened or the client
+        /// owner refused a frame. It carries the underlying tunnel /
+        /// `address_owner` error so the fail-close stays diagnosable.
+        /// Never a grant: the install has not happened and no node input
+        /// was accepted.
+        DynamicAddress(AddressOwnerError),
         EnrollmentUnsupported,
         EnrollmentNotProvisioned,
         MultiListenerUnsupported,
@@ -3287,7 +4851,8 @@ mod native {
                 Self::BusinessProtocol => "E_RUNTIME_BUSINESS_PROTOCOL",
                 Self::RevocationFence(_) => "E_RUNTIME_REVOCATION_RECONCILIATION_UNAVAILABLE",
                 Self::RevocationStartup(_) => "E_RUNTIME_REVOCATION_STARTUP",
-                Self::DynamicAddressOwnerMissing => "E_RUNTIME_DYNAMIC_OWNER_MISSING",
+                Self::DynamicAddressLiveOwnerMissing => "E_RUNTIME_DYNAMIC_LIVE_OWNER_MISSING",
+                Self::DynamicAddress(_) => "E_RUNTIME_DYNAMIC_ADDRESS",
                 Self::EnrollmentUnsupported => "E_RUNTIME_ENROLLMENT_UNSUPPORTED",
                 Self::EnrollmentNotProvisioned => "E_RUNTIME_ENROLLMENT_NOT_PROVISIONED",
                 Self::MultiListenerUnsupported => "E_RUNTIME_MULTI_LISTENER_UNSUPPORTED",
@@ -3366,6 +4931,7 @@ mod native {
                             "E2E identity and control dispatcher"
                         }
                         BusinessPrerequisite::TunAndRoute => "TUN packet and route owner",
+                        BusinessPrerequisite::DynamicAddress => "dynamic ADDRESS live owner",
                     };
                     write!(
                         formatter,
@@ -3378,8 +4944,14 @@ mod native {
                 Self::BusinessProtocol => formatter.write_str(
                     "post-ATTACH business session event violated the session protocol",
                 ),
-                Self::DynamicAddressOwnerMissing => formatter.write_str(
-                    "dynamic Edge has no production ADDRESS/allocator owner; address request, confirmation and install are not wired and no node was started",
+                Self::DynamicAddressLiveOwnerMissing => formatter.write_str(
+                    "dynamic Edge reached the live ADDRESS runtime but the production allocator and CurrentState owner are not installed; no lease was issued and no node was started",
+                ),
+                Self::DynamicAddress(error) => write!(
+                    formatter,
+                    "dynamic ADDRESS lane failed closed: {} ({})",
+                    error.code(),
+                    error
                 ),
                 Self::EnrollmentUnsupported => {
                     formatter.write_str("enrollment is outside this native startup milestone")

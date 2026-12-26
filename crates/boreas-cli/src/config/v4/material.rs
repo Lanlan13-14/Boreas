@@ -68,18 +68,26 @@ use boreas_pki::{
         ExpectedInitialAccess, INITIAL_ACCESS_EPOCH, INITIAL_ACCESS_TBS_LEN,
         InitialAccessVerification, VerifiedInitialAccess, verify_initial_access,
     },
+    v4_address::Pool,
+    v4_address_directory::{VerifiedDirectory, verify as verify_directory},
+    v4_address_fence::{FENCE_LEN, VerifiedFence, verify as verify_fence},
     v4_attach::{
-        ChannelBinding, CoreAttachmentSigner, VerifiedCoreOperational,
+        ChannelBinding, CoreAttachmentSigner, VerifiedAttachmentGrant, VerifiedCoreOperational,
         verify_core_operational as verify_core_operational_grant,
     },
     v4_core_trust::{
         CORE_HOP_TBS_LEN, CoreHopStatement, CoreHopVerification, ExpectedCoreHop,
         VerifiedCoreHopKey, verify_core_hop_key_binding,
     },
+    v4_device_identity::{
+        ExpectedDevice, VerifiedDeviceIdentity, verify as verify_device_identity,
+        verify_local_key_binding,
+    },
     v4_edge_trust::{
         ExpectedNamedEdgeHop, NAMED_EDGE_HOP_TBS_LEN, NamedEdgeHopStatement,
         NamedEdgeHopVerification, VerifiedNamedEdgeHop, verify_named_edge_hop_binding,
     },
+    v4_lease::{AllocatorEpoch, CoreId, LeaseDuration},
     v4_revoke_grant::{
         EDGE_ACCESS_REVOKER_GRANT_TBS_LEN, ExpectedRevokerCore, RevokeGrantStatement,
         RevokeGrantVerification, VerifiedEdgeAccessRevokeScope, verify_edge_access_revoker_grant,
@@ -123,6 +131,13 @@ const MAX_PRIVATE_KEY_PEM: usize = 16 * 1024;
 const MAX_PEM_LINE: usize = 64;
 const ED25519_SIGNATURE_LEN: usize = 64;
 const MLDSA65_SIGNATURE_LEN: usize = 3309;
+/// Largest encoded signed address directory accepted. `boreas_pki` owns the
+/// real TBS bound (64 KiB); this keeps one `[hop]` document inside the member
+/// cap without lowering that bound.
+const MAX_DIRECTORY_BASE64: usize = 96 * 1024;
+/// One DeviceIdentity envelope is bounded by `boreas_proto`; this matches its
+/// 16 KiB envelope limit.
+const MAX_DEVICE_IDENTITY: usize = 16 * 1024;
 
 /// Why the `[hop]` material could not be turned into a typed provisioned value.
 ///
@@ -159,6 +174,10 @@ pub enum MaterialError {
     StaticAssignmentMissing,
     StaticAssignmentUnexpected,
     StaticAssignmentScope,
+    /// The signed dynamic-address bundle is missing, partial, misbound or
+    /// no longer valid. Every refusal stays fail-closed: no directory, fence
+    /// or identity verified here is ever replaced by a config pool/address.
+    DynamicMaterial,
     EdgeEvidence,
     EnrollmentUnsupported,
     AttachmentSigner,
@@ -231,6 +250,9 @@ impl fmt::Display for MaterialError {
             Self::StaticAssignmentScope => {
                 formatter.write_str("static assignment scope is not the first named slice")
             }
+            Self::DynamicMaterial => formatter.write_str(
+                "signed dynamic-address material is missing, partial, misbound or no longer valid",
+            ),
             Self::EdgeEvidence => formatter.write_str("named Edge evidence is invalid"),
             Self::EnrollmentUnsupported => {
                 formatter.write_str("enrollment is not supported by this material slice")
@@ -250,6 +272,16 @@ impl fmt::Display for MaterialError {
 }
 
 impl std::error::Error for MaterialError {}
+
+/// Whether this material is eligible for the dynamic path at all.
+///
+/// A document is dynamic only when the Edge declares no `address` or the
+/// Core declares `addressing.dynamic`. On that path `provision` requires
+/// the verified dynamic bundle; elsewhere the static assignment is the
+/// only authority.
+pub fn is_dynamic(config: &Config) -> bool {
+    dynamic_path_of(config)
+}
 
 /// Local policy availability for full startup.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -287,6 +319,15 @@ pub struct Material {
     edge_hop: Option<EdgeHopBytes>,
     static_address: Option<[u8; 4]>,
     static_assignment: Option<StaticAssignmentBytes>,
+    /// Signed dynamic-address bundle. `Some` only on the dynamic path
+    /// (Edge with no `address`, Core with `addressing.dynamic`); it is
+    /// rejected outright on the static path, where the static assignment
+    /// remains the only address authority.
+    dynamic: Option<DynamicMaterialBytes>,
+    /// Whether this document selected the dynamic path. A dynamic document
+    /// without a verified bundle fails closed in `provision`, so a plain
+    /// parse can never be mistaken for address authority.
+    dynamic_path: bool,
 }
 
 impl Material {
@@ -398,6 +439,7 @@ impl Material {
             Option<EdgeHopBytes>,
             Option<[u8; 4]>,
             Option<StaticAssignmentBytes>,
+            Option<DynamicMaterialBytes>,
         );
         let (
             local,
@@ -408,6 +450,7 @@ impl Material {
             edge_hop,
             static_address,
             static_assignment,
+            dynamic,
         ): ParsedBindings = match (&config.body, role) {
             (Body::Edge(edge), Role::Edge) => {
                 let static_address = edge.address.map(|address| address.octets());
@@ -416,6 +459,11 @@ impl Material {
                     (None, Some(_)) => return Err(MaterialError::StaticAssignmentUnexpected),
                     (Some(_), None) => return Err(MaterialError::StaticAssignmentMissing),
                 }
+                // Dynamic Edge: no configured address, so the signed bundle
+                // is mandatory. Static Edge: it must be absent, so an
+                // unsigned or misplaced bundle can never shadow the static
+                // assignment.
+                let dynamic = DynamicMaterialBytes::parse_optional(hop, edge.address.is_none())?;
                 let (edge_statement, edge_hop) =
                     parse_edge_hop(hop, network, core_id, expected_edge)?;
                 (
@@ -427,6 +475,7 @@ impl Material {
                     Some(edge_hop),
                     static_address,
                     static_assignment,
+                    dynamic,
                 )
             }
             (Body::Core(core), Role::Core) => {
@@ -442,6 +491,10 @@ impl Material {
                 let static_address = core_static_address(core)?;
                 let static_assignment =
                     static_assignment.ok_or(MaterialError::StaticAssignmentMissing)?;
+                // Dynamic Core: the allocator bundle is mandatory. A purely
+                // static Core must not carry it, so it cannot be mistaken
+                // for a second address authority.
+                let dynamic = DynamicMaterialBytes::parse_optional(hop, core.addressing.dynamic)?;
                 (
                     local_identity_core(core)?,
                     Some(operational),
@@ -451,6 +504,7 @@ impl Material {
                     Some(edge_hop),
                     Some(static_address),
                     Some(static_assignment),
+                    dynamic,
                 )
             }
             _ => return Err(MaterialError::RoleBodyMismatch),
@@ -480,6 +534,8 @@ impl Material {
             edge_hop,
             static_address,
             static_assignment,
+            dynamic,
+            dynamic_path: dynamic_path_of(config),
         })
     }
 
@@ -525,6 +581,21 @@ impl Material {
         })
         .map_err(|_| MaterialError::Access)?;
         let static_assignment = self.verify_static(&policy, now_us)?;
+        // The dynamic bundle is verified after the policy, never from the
+        // config pool/address. A dynamic document without one fails closed
+        // here; its own errors (expired, misbound, bad signature,
+        // incomplete) all map to `DynamicMaterial`.
+        let dynamic = match self.dynamic.as_ref() {
+            Some(bytes) => Some(bytes.verify(
+                &self.root_pin,
+                &policy,
+                self.expected_core,
+                self.expected_edge,
+                now_us,
+            )?),
+            None if self.dynamic_path => return Err(MaterialError::DynamicMaterial),
+            None => None,
+        };
 
         match self.role {
             Role::Edge => {
@@ -538,6 +609,24 @@ impl Material {
                     self.expected_core,
                     now_us,
                 )?;
+                if let Some(dynamic_context) = dynamic.as_ref() {
+                    let ed_pem = self
+                        .local
+                        .device_ed25519_private_pem
+                        .as_ref()
+                        .ok_or(MaterialError::DynamicMaterial)?;
+                    let pq_pem = self
+                        .local
+                        .device_mldsa65_private_pem
+                        .as_ref()
+                        .ok_or(MaterialError::DynamicMaterial)?;
+                    let ed_der = private_key_der(ed_pem)
+                        .map_err(|_| MaterialError::DynamicMaterial)?;
+                    let pq_der = private_key_der(pq_pem)
+                        .map_err(|_| MaterialError::DynamicMaterial)?;
+                    verify_local_key_binding(dynamic_context.identity(), &ed_der, &pq_der)
+                        .map_err(|_| MaterialError::DynamicMaterial)?;
+                }
                 Ok(ProvisionedMaterial::Edge(Box::new(ProvisionedEdge {
                     anchor,
                     policy,
@@ -552,6 +641,7 @@ impl Material {
                     access,
                     local_hop,
                     static_assignment,
+                    dynamic,
                 })))
             }
             Role::Core => {
@@ -651,6 +741,7 @@ impl Material {
                     operational_authorization,
                     access,
                     static_assignment,
+                    dynamic,
                     operational: ProvisionedOperationalGrant {
                         verified: verified_operational,
                     },
@@ -772,6 +863,8 @@ pub struct ProvisionedEdge {
     access: VerifiedInitialAccess,
     local_hop: VerifiedNamedEdgeHop,
     static_assignment: Option<VerifiedStaticAssignment>,
+    /// Verified dynamic-address context; `Some` only for a dynamic Edge.
+    dynamic: Option<ProvisionedDynamic>,
 }
 
 impl ProvisionedEdge {
@@ -804,6 +897,36 @@ impl ProvisionedEdge {
         &self.local.private_key_pem
     }
 
+    /// Device Ed25519 private key PEM, when configured. Dynamic Edges that
+    /// reach provisioning have this key bound to the verified device identity.
+    /// Callers must not log or persist it.
+    pub fn device_ed25519_private_pem(&self) -> Option<&[u8]> {
+        self.local.device_ed25519_private_pem.as_deref()
+    }
+
+    /// Device ML-DSA-65 private key PEM, when configured. Callers must not
+    /// log or persist it.
+    pub fn device_mldsa65_private_pem(&self) -> Option<&[u8]> {
+        self.local.device_mldsa65_private_pem.as_deref()
+    }
+
+    /// Return the device signing keys as PKCS#8 DER for SignedAck. The
+    /// dynamic provisioning path already verified their binding to the
+    /// provisioned device identity; static Edges fail closed here.
+    pub fn device_private_keys_der(&self) -> Result<(Vec<u8>, Vec<u8>), MaterialError> {
+        let ed_pem = self
+            .local
+            .device_ed25519_private_pem
+            .as_ref()
+            .ok_or(MaterialError::DynamicMaterial)?;
+        let pq_pem = self
+            .local
+            .device_mldsa65_private_pem
+            .as_ref()
+            .ok_or(MaterialError::DynamicMaterial)?;
+        Ok((private_key_der(ed_pem)?, private_key_der(pq_pem)?))
+    }
+
     pub fn expected_core(&self) -> ExpectedCoreHop {
         self.expected_core
     }
@@ -818,6 +941,27 @@ impl ProvisionedEdge {
 
     pub fn static_assignment(&self) -> Option<&VerifiedStaticAssignment> {
         self.static_assignment.as_ref()
+    }
+
+    /// Verified dynamic-address context. A static Edge returns `None`; a
+    /// dynamic Edge that reaches this value has every component
+    /// (`directory`, `fence`, `pool`, `identity`) verified in `provision`.
+    pub fn dynamic_context(&self) -> Option<&ProvisionedDynamic> {
+        self.dynamic.as_ref()
+    }
+
+    /// Ed25519 and ML-DSA65 device private-key PEMs (present only when the
+    /// dynamic device-key bundle was configured and key-bound at provision).
+    pub fn device_private_key_pems(&self) -> Option<(&[u8], &[u8])> {
+        Some((
+            self.local.device_ed25519_private_pem.as_deref()?,
+            self.local.device_mldsa65_private_pem.as_deref()?,
+        ))
+    }
+
+    /// Fail-closed dynamic context for an Edge that must hold an address.
+    pub fn require_dynamic_context(&self) -> Result<&ProvisionedDynamic, MaterialError> {
+        self.dynamic.as_ref().ok_or(MaterialError::DynamicMaterial)
     }
 
     /// Verify the Core operational grant after the named connection has proved
@@ -870,6 +1014,10 @@ pub struct ProvisionedCore {
     operational_authorization: VerifiedIssuerAuthorization,
     access: VerifiedInitialAccess,
     static_assignment: VerifiedStaticAssignment,
+    /// Verified dynamic-address context; `Some` only when the Core's
+    /// `addressing.dynamic` is set. The named-Edge static assignment above
+    /// is retained for the existing attach handoff.
+    dynamic: Option<ProvisionedDynamic>,
     operational: ProvisionedOperationalGrant,
     revocation: ProvisionedRevocationAuthority,
 }
@@ -944,6 +1092,18 @@ impl ProvisionedCore {
 
     pub fn static_assignment(&self) -> &VerifiedStaticAssignment {
         &self.static_assignment
+    }
+
+    /// Verified dynamic-address context. A static Core returns `None`
+    /// (static provisioning unchanged); a dynamic Core that reaches this
+    /// value has directory, fence, pool and identity all verified.
+    pub fn dynamic_context(&self) -> Option<&ProvisionedDynamic> {
+        self.dynamic.as_ref()
+    }
+
+    /// Fail-closed dynamic context for a Core that must run an allocator.
+    pub fn require_dynamic_context(&self) -> Result<&ProvisionedDynamic, MaterialError> {
+        self.dynamic.as_ref().ok_or(MaterialError::DynamicMaterial)
     }
 
     pub fn operational_grant(&self) -> &ProvisionedOperationalGrant {
@@ -1074,6 +1234,20 @@ impl ProvisionedCore {
     /// Bind the same restricted Core key to static-permit issuance. No channel
     /// binding is needed: a permit is bound to the attachment, not to the
     /// exporter directly.
+    /// Exact operational Ed25519/ML-DSA65 private-key DER bytes, checked
+    /// against the verified operational grant by `LeaseSigner` on use.
+    pub fn operational_private_keys_der(&self) -> Result<(Vec<u8>, Vec<u8>), MaterialError> {
+        let ed_pem = self
+            .local
+            .operational_ed25519_private_pem
+            .as_ref()
+            .ok_or(MaterialError::LocalIdentity)?;
+        Ok((
+            private_key_der(ed_pem)?,
+            private_key_der(&self.local.private_key_pem)?,
+        ))
+    }
+
     pub fn static_permit_signer(&self) -> Result<CoreStaticPermitSigner, MaterialError> {
         let ed25519_pem = self
             .local
@@ -1290,10 +1464,607 @@ impl ReconciliationBytes {
     }
 }
 
+/// Signed dynamic-address bundle held by the dynamic Edge/Core path.
+///
+/// The bundle is all-or-nothing: every key must be present together and none
+/// may appear on a static document. Field formats (all `[hop]`, strings only):
+///
+/// * `directory` — canonical padded standard base64 of the raw
+///   `boreas_pki::v4_address_directory::Directory` TBS, checked with
+///   `Directory::decode` here and root-verified with `verify_directory`
+///   against the provisioned policy. Never the config `addressing.pool`.
+/// * `directory-ed25519` / `directory-mldsa65` — lowercase hex dual root
+///   signatures over `BOREAS-V4-ADDRESS-DIRECTORY\0 || TBS` (64 / 3309 bytes).
+/// * `fence` — base64 of the exact 121-byte `v4_address_fence::Statement`
+///   (`FENCE_LEN`), plus `fence-ed25519` / `fence-mldsa65` over
+///   `BOREAS-V4-ALLOCATOR-FENCE\0 || statement`.
+/// * `device-identity` — base64 of the signed
+///   `boreas_proto::v4_device_identity::Envelope` (TBS + dual issuer
+///   signatures), verified by `verify_device_identity`.
+/// * `issuer-authorization` + `issuer-ed25519` / `issuer-mldsa65` — base64
+///   root authorization candidate plus hex root signatures, verified by
+///   `verify_root_authorization`; it must be the IdentityAuthority scope.
+/// * `allocator-epoch` — nonzero integer, the fence binding.
+/// * `ack-timeout-seconds`, `lease-ttl-seconds`, `hold-floor-seconds`,
+///   `hold-ceiling-seconds`, `release-hold-seconds` — nonzero integers
+///   (strictly positive, in seconds). They feed `LeaseDuration` and, via
+///   `VerifiedDirectory::pool`, the `Pool` context; they never authorize an
+///   address on their own.
+/// * `issuer-epoch` — nonzero integer, the ExpectedDevice issuer epoch.
+/// * `directory-head-sequence` / `directory-head-hash`,
+///   `fence-head-sequence` / `fence-head-digest` — the independent
+///   anti-rollback head, pinned in the document by whoever provisioned it
+///   (the control plane, a verified status source, or the operator pinning
+///   the currently published head). They are the optimistically-trusted
+///   values the directory/fence verifiers compare against; a head that
+///   does not match the supplied signed objects fails closed. They are
+///   never derived from the supplied bytes themselves.
+///
+/// The four head fields are the only anti-rollback source this layer has.
+/// They are trusted-provisioning input, not signed objects: an operator
+/// who pins an arbitrary head can authorize an arbitrary signed directory
+/// they supply alongside it, exactly like a wrong `root-pin`. Provisioning
+/// only proves the signed objects match the pinned head and bind together
+/// (network/policy/core/epoch/validity); it does not prove the head was
+/// current when pinned. Live allocation must re-check `directory`,
+/// `fence` and `identity` against a rollback-resistant live source;
+/// `fence_route()` exists for that.
+struct DynamicMaterialBytes {
+    directory: Vec<u8>,
+    directory_ed25519: [u8; ED25519_SIGNATURE_LEN],
+    directory_mldsa65: Box<[u8; MLDSA65_SIGNATURE_LEN]>,
+    fence: [u8; FENCE_LEN],
+    fence_ed25519: [u8; ED25519_SIGNATURE_LEN],
+    fence_mldsa65: Box<[u8; MLDSA65_SIGNATURE_LEN]>,
+    device_identity: Vec<u8>,
+    issuer_authorization: Vec<u8>,
+    issuer_ed25519: [u8; ED25519_SIGNATURE_LEN],
+    issuer_mldsa65: Box<[u8; MLDSA65_SIGNATURE_LEN]>,
+    allocator_epoch: u64,
+    ack: LeaseDuration,
+    ttl: LeaseDuration,
+    hold_floor: LeaseDuration,
+    hold_ceiling: LeaseDuration,
+    release_hold: LeaseDuration,
+    issuer_epoch: u64,
+    /// Independently pinned control-plane head. The document asserts that
+    /// these are the current directory sequence/hash and fence
+    /// sequence/digest; `verify` compares the signed objects against them.
+    directory_head_sequence: u64,
+    directory_head_hash: [u8; 32],
+    fence_head_sequence: u64,
+    fence_head_digest: [u8; 32],
+}
+
+impl DynamicMaterialBytes {
+    const KEYS: &[&str] = &[
+        "directory",
+        "directory-ed25519",
+        "directory-mldsa65",
+        "fence",
+        "fence-ed25519",
+        "fence-mldsa65",
+        "device-identity",
+        "issuer-authorization",
+        "issuer-ed25519",
+        "issuer-mldsa65",
+        "allocator-epoch",
+        "ack-timeout-seconds",
+        "lease-ttl-seconds",
+        "hold-floor-seconds",
+        "hold-ceiling-seconds",
+        "release-hold-seconds",
+        "issuer-epoch",
+        "directory-head-sequence",
+        "directory-head-hash",
+        "fence-head-sequence",
+        "fence-head-digest",
+    ];
+
+    /// All-or-nothing parse. On the static path any stray key is refused so
+    /// the bundle can never act as a second address authority there; on the
+    /// dynamic path a partial set is refused instead of being half-trusted.
+    fn parse_optional(hop: &Table, dynamic_path: bool) -> Result<Option<Self>, MaterialError> {
+        let present = Self::KEYS
+            .iter()
+            .filter(|key| hop.contains_key(**key))
+            .count();
+        if present == 0 {
+            // A dynamic document without the bundle fail-closes at parse:
+            // the material never represents an address authority it cannot
+            // prove. The static path simply has no bundle.
+            if dynamic_path {
+                return Err(MaterialError::DynamicMaterial);
+            }
+            return Ok(None);
+        }
+        if !dynamic_path || present != Self::KEYS.len() {
+            return Err(MaterialError::DynamicMaterial);
+        }
+        let directory_value = required_str(hop, "directory")?;
+        if directory_value.len() > MAX_DIRECTORY_BASE64 {
+            return Err(MaterialError::InvalidBase64);
+        }
+        let directory = decode_base64(directory_value, 64 * 1024)?;
+        if directory.is_empty() {
+            return Err(MaterialError::DynamicMaterial);
+        }
+        let device_identity =
+            decode_base64(required_str(hop, "device-identity")?, MAX_DEVICE_IDENTITY)?;
+        if device_identity.is_empty() {
+            return Err(MaterialError::DynamicMaterial);
+        }
+        let issuer_authorization = decode_base64(
+            required_str(hop, "issuer-authorization")?,
+            MAX_OPERATIONAL_GRANT,
+        )?;
+        if issuer_authorization.is_empty() {
+            return Err(MaterialError::DynamicMaterial);
+        }
+        Ok(Some(Self {
+            directory,
+            directory_ed25519: decode_hex_array(required_str(hop, "directory-ed25519")?)?,
+            directory_mldsa65: decode_hex_box(required_str(hop, "directory-mldsa65")?)?,
+            fence: decode_base64_exact(required_str(hop, "fence")?, FENCE_LEN)?,
+            fence_ed25519: decode_hex_array(required_str(hop, "fence-ed25519")?)?,
+            fence_mldsa65: decode_hex_box(required_str(hop, "fence-mldsa65")?)?,
+            device_identity,
+            issuer_authorization,
+            issuer_ed25519: decode_hex_array(required_str(hop, "issuer-ed25519")?)?,
+            issuer_mldsa65: decode_hex_box(required_str(hop, "issuer-mldsa65")?)?,
+            allocator_epoch: required_u64_nonzero(hop, "allocator-epoch")?,
+            ack: duration_seconds(hop, "ack-timeout-seconds")?,
+            ttl: duration_seconds(hop, "lease-ttl-seconds")?,
+            hold_floor: duration_seconds(hop, "hold-floor-seconds")?,
+            hold_ceiling: duration_seconds(hop, "hold-ceiling-seconds")?,
+            release_hold: duration_seconds(hop, "release-hold-seconds")?,
+            issuer_epoch: required_u64_nonzero(hop, "issuer-epoch")?,
+            directory_head_sequence: required_u64_nonzero(hop, "directory-head-sequence")?,
+            directory_head_hash: decode_hex_array(required_str(hop, "directory-head-hash")?)?,
+            fence_head_sequence: required_u64_nonzero(hop, "fence-head-sequence")?,
+            fence_head_digest: decode_hex_array(required_str(hop, "fence-head-digest")?)?,
+        }))
+    }
+
+    /// Verify directory, fence, pool and device identity. Every failure
+    /// maps to one fail-closed `DynamicMaterial`, including a forged
+    /// signature, a crossed binding, or a window that does not contain
+    /// `now_us`.
+    fn verify(
+        &self,
+        root: &NetworkRootPin,
+        policy: &VerifiedNetworkContext,
+        core: ExpectedCoreHop,
+        edge: ExpectedNamedEdgeHop,
+        now_us: u64,
+    ) -> Result<ProvisionedDynamic, MaterialError> {
+        let directory = verify_directory(
+            &self.directory,
+            &self.directory_ed25519,
+            &self.directory_mldsa65[..],
+            root,
+            policy,
+            self.directory_head_sequence,
+            self.directory_head_hash,
+            now_us,
+        )
+        .map_err(|_| MaterialError::DynamicMaterial)?;
+        let core_id = CoreId::new(core.core_id()).ok_or(MaterialError::DynamicMaterial)?;
+        let pool = directory
+            .pool(
+                core_id,
+                self.ack,
+                self.ttl,
+                self.hold_floor,
+                self.hold_ceiling,
+            )
+            .map_err(|_| MaterialError::DynamicMaterial)?;
+        let allocator_epoch =
+            AllocatorEpoch::new(self.allocator_epoch).ok_or(MaterialError::DynamicMaterial)?;
+        if pool.context().epoch() != allocator_epoch {
+            return Err(MaterialError::DynamicMaterial);
+        }
+        if !directory.owns(core.core_id(), self.allocator_epoch, pool.addresses()[0]) {
+            return Err(MaterialError::DynamicMaterial);
+        }
+        let fence = verify_fence(
+            &self.fence,
+            &self.fence_ed25519,
+            &self.fence_mldsa65[..],
+            root,
+            &directory,
+            &pool,
+            self.fence_head_sequence,
+            self.fence_head_digest,
+            core.identity_generation(),
+            now_us,
+        )
+        .map_err(|_| MaterialError::DynamicMaterial)?;
+        let issuer_authorization = verify_root_authorization(
+            &self.issuer_authorization,
+            &self.issuer_ed25519,
+            &self.issuer_mldsa65[..],
+            root,
+            policy.net_id(),
+            now_us,
+        )
+        .map_err(|_| MaterialError::DynamicMaterial)?;
+        if issuer_authorization.issuer_record().authority
+            != boreas_pki::Authority::IdentityAuthority
+        {
+            return Err(MaterialError::DynamicMaterial);
+        }
+        let identity = verify_device_identity(
+            &self.device_identity,
+            &issuer_authorization,
+            policy,
+            ExpectedDevice {
+                device_id: edge.device_id(),
+                home_core_id: core.core_id(),
+                identity_generation: edge.identity_generation(),
+                policy_epoch: policy.seq(),
+                issuer_epoch: self.issuer_epoch,
+            },
+            now_us,
+        )
+        .map_err(|_| MaterialError::DynamicMaterial)?;
+        Ok(ProvisionedDynamic {
+            directory,
+            fence,
+            pool,
+            identity,
+            issuer_authorization,
+            allocator_epoch: self.allocator_epoch,
+            policy_epoch: policy.seq(),
+            issuer_epoch: self.issuer_epoch,
+            directory_head_sequence: self.directory_head_sequence,
+            directory_head_hash: self.directory_head_hash,
+            fence_head_sequence: self.fence_head_sequence,
+            fence_head_digest: self.fence_head_digest,
+            ack: self.ack,
+            ttl: self.ttl,
+            hold_floor: self.hold_floor,
+            hold_ceiling: self.hold_ceiling,
+            release_hold: self.release_hold,
+        })
+    }
+}
+
+fn duration_seconds(hop: &Table, key: &str) -> Result<LeaseDuration, MaterialError> {
+    let value = required_u64_nonzero(hop, key)?;
+    let micros = value
+        .checked_mul(1_000_000)
+        .ok_or(MaterialError::FieldRange)?;
+    LeaseDuration::from_micros(micros).ok_or(MaterialError::FieldRange)
+}
+
+/// Verified dynamic-address context shared by the dynamic Edge and Core.
+///
+/// Every field below was produced by its real PKI verifier in
+/// [`DynamicMaterialBytes::verify`]. The pool comes from the verified
+/// directory range, never from `[addressing] pool` or a configured address.
+/// The owner layer (`address_owner::ServerDeps` / `ClientOwner`) still
+/// needs its own live fence/rollback checks; these tokens only prove the
+/// static objects are authentic and bound together.
+#[derive(Debug, Clone)]
+pub struct ProvisionedDynamic {
+    directory: VerifiedDirectory,
+    fence: VerifiedFence,
+    pool: Pool,
+    identity: VerifiedDeviceIdentity,
+    issuer_authorization: VerifiedIssuerAuthorization,
+    allocator_epoch: u64,
+    policy_epoch: u64,
+    issuer_epoch: u64,
+    /// The independently pinned head these tokens were checked against.
+    directory_head_sequence: u64,
+    directory_head_hash: [u8; 32],
+    fence_head_sequence: u64,
+    fence_head_digest: [u8; 32],
+    ack: LeaseDuration,
+    ttl: LeaseDuration,
+    hold_floor: LeaseDuration,
+    hold_ceiling: LeaseDuration,
+    release_hold: LeaseDuration,
+}
+
+impl ProvisionedDynamic {
+    /// Root-signed address-pool directory, bound to network and policy.
+    pub fn directory(&self) -> &VerifiedDirectory {
+        &self.directory
+    }
+
+    /// Root-signed allocator ownership statement, bound to the directory.
+    pub fn fence(&self) -> &VerifiedFence {
+        &self.fence
+    }
+
+    /// Directory-derived pool for this Core at this allocator epoch.
+    pub fn pool(&self) -> &Pool {
+        &self.pool
+    }
+
+    /// Verified device identity for the named Edge device, including its
+    /// dual device-key binding.
+    pub fn identity(&self) -> &VerifiedDeviceIdentity {
+        &self.identity
+    }
+
+    /// Crate-internal assembly from already-verified PKI tokens produced by
+    /// the public verifiers (`verify_directory`, `verify_fence`,
+    /// `verify_device_identity`, `verify_root_authorization`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_verified_parts(
+        directory: VerifiedDirectory,
+        fence: VerifiedFence,
+        pool: Pool,
+        identity: VerifiedDeviceIdentity,
+        issuer_authorization: VerifiedIssuerAuthorization,
+        allocator_epoch: u64,
+        policy_epoch: u64,
+        issuer_epoch: u64,
+        directory_head_sequence: u64,
+        directory_head_hash: [u8; 32],
+        fence_head_sequence: u64,
+        fence_head_digest: [u8; 32],
+        ack: LeaseDuration,
+        ttl: LeaseDuration,
+        hold_floor: LeaseDuration,
+        hold_ceiling: LeaseDuration,
+        release_hold: LeaseDuration,
+    ) -> Self {
+        Self {
+            directory,
+            fence,
+            pool,
+            identity,
+            issuer_authorization,
+            allocator_epoch,
+            policy_epoch,
+            issuer_epoch,
+            directory_head_sequence,
+            directory_head_hash,
+            fence_head_sequence,
+            fence_head_digest,
+            ack,
+            ttl,
+            hold_floor,
+            hold_ceiling,
+            release_hold,
+        }
+    }
+
+    /// Root-verified IdentityAuthority authorization for that identity.
+    pub fn issuer_authorization(&self) -> &VerifiedIssuerAuthorization {
+        &self.issuer_authorization
+    }
+
+    pub fn allocator_epoch(&self) -> u64 {
+        self.allocator_epoch
+    }
+
+    /// Independently pinned directory head the directory was checked against.
+    pub fn directory_head_sequence(&self) -> u64 {
+        self.directory_head_sequence
+    }
+
+    /// Independently pinned directory head hash the directory was checked against.
+    pub fn directory_head_hash(&self) -> [u8; 32] {
+        self.directory_head_hash
+    }
+
+    /// Independently pinned fence head sequence the fence was checked against.
+    pub fn fence_head_sequence(&self) -> u64 {
+        self.fence_head_sequence
+    }
+
+    /// Independently pinned fence head digest the fence was checked against.
+    pub fn fence_head_digest(&self) -> [u8; 32] {
+        self.fence_head_digest
+    }
+
+    pub fn policy_epoch(&self) -> u64 {
+        self.policy_epoch
+    }
+
+    pub fn issuer_epoch(&self) -> u64 {
+        self.issuer_epoch
+    }
+
+    /// Verified directory validity (`not_before`, `expires`), in trusted
+    /// UTC microseconds — the same units every PKI verifier uses.
+    pub fn directory_validity(&self) -> (u64, u64) {
+        self.directory.validity()
+    }
+
+    /// Fence validity, the `statement().not_before` / `expires` pair.
+    pub fn fence_validity(&self) -> (u64, u64) {
+        (
+            self.fence.statement().not_before,
+            self.fence.statement().expires,
+        )
+    }
+
+    /// Identity validity: the intersection of statement, issuer and policy
+    /// windows.
+    pub fn identity_validity(&self) -> (u64, u64) {
+        self.identity.validity()
+    }
+
+    /// Fail-closed validity: `now_us` must lie inside directory, fence and
+    /// identity windows. True does not imply a lease exists.
+    pub fn valid_at(&self, now_us: u64) -> bool {
+        let (directory_start, directory_end) = self.directory.validity();
+        let (fence_start, fence_end) = self.fence_validity();
+        let (identity_start, identity_end) = self.identity_validity();
+        now_us >= directory_start
+            && now_us < directory_end
+            && now_us >= fence_start
+            && now_us < fence_end
+            && now_us >= identity_start
+            && now_us < identity_end
+    }
+
+    /// Re-verify the fence against a later directory/pool without
+    /// rebuilding the whole material. Runtimes call this after a directory
+    /// refresh before the fence may gate leases again; it refuses when any
+    /// binding moved. The caller supplies the statement's exact root
+    /// signatures (kept alongside the statement in the bundle); empty
+    /// signatures are refused, never treated as verified.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fence_route(
+        &self,
+        root: &NetworkRootPin,
+        directory: &VerifiedDirectory,
+        pool: &Pool,
+        ed25519: &[u8],
+        mldsa65: &[u8],
+        expected_sequence: u64,
+        expected_digest: [u8; 32],
+        expected_core_generation: u64,
+        now_us: u64,
+    ) -> Result<VerifiedFence, MaterialError> {
+        verify_fence(
+            &self
+                .fence
+                .statement()
+                .encode()
+                .map_err(|_| MaterialError::DynamicMaterial)?,
+            ed25519,
+            mldsa65,
+            root,
+            directory,
+            pool,
+            expected_sequence,
+            expected_digest,
+            expected_core_generation,
+            now_us,
+        )
+        .map_err(|_| MaterialError::DynamicMaterial)
+    }
+
+    /// Lease timing supplied by the signed bundle, as verified `LeaseDuration`s.
+    pub fn lease_policy(
+        &self,
+    ) -> (
+        LeaseDuration,
+        LeaseDuration,
+        LeaseDuration,
+        LeaseDuration,
+        LeaseDuration,
+    ) {
+        (
+            self.ack,
+            self.ttl,
+            self.hold_floor,
+            self.hold_ceiling,
+            self.release_hold,
+        )
+    }
+
+    /// Re-verify this bundle's exact signed DeviceIdentity envelope against
+    /// the root-signed IdentityAuthority grant, network policy and current UTC,
+    /// binding it to `device_id`/`identity_generation` of the verified ATTACH
+    /// session. Core-side callers obtain `policy_epoch`/`issuer_epoch` from
+    /// this provisioned bundle's independently pinned head values.
+    pub fn reverify_identity_for(
+        &self,
+        policy: &VerifiedNetworkContext,
+        device_id: u16,
+        identity_generation: u64,
+        now_us: u64,
+    ) -> Result<VerifiedDeviceIdentity, MaterialError> {
+        let env = boreas_proto::v4_device_identity::Envelope::decode(self.identity.raw())
+            .map_err(|_| MaterialError::DynamicMaterial)?;
+        let body = boreas_proto::v4_device_identity::DeviceIdentity::decode(&env.tbs)
+            .map_err(|_| MaterialError::DynamicMaterial)?;
+        let home_core_id = self.fence.statement().core;
+        if home_core_id == 0 || body.home_core_id != home_core_id {
+            return Err(MaterialError::DynamicMaterial);
+        }
+        verify_device_identity(
+            self.identity.raw(),
+            &self.issuer_authorization,
+            policy,
+            ExpectedDevice {
+                device_id,
+                home_core_id,
+                identity_generation,
+                policy_epoch: self.policy_epoch,
+                issuer_epoch: self.issuer_epoch,
+            },
+            now_us,
+        )
+        .map_err(|_| MaterialError::DynamicMaterial)
+    }
+}
+
+/// Owned transaction-scoped dynamic authority material derived only from
+/// already-verified tokens. Cheap to move into an `Arc` for one session's
+/// single-threaded pump; no private key bytes are placed in `Debug`.
+#[derive(Clone)]
+pub struct DynamicTransactionMaterial {
+    pub access: VerifiedInitialAccess,
+    pub attachment: VerifiedAttachmentGrant,
+    pub directory: VerifiedDirectory,
+    pub fence: VerifiedFence,
+    pub pool: Pool,
+    pub identity: VerifiedDeviceIdentity,
+    pub core: VerifiedCoreOperational,
+    pub ed_der: Vec<u8>,
+    pub pq_der: Vec<u8>,
+}
+
+impl DynamicTransactionMaterial {
+    pub fn lease_policy(&self, bundle: &ProvisionedDynamic) -> super::address_owner::LeasePolicy {
+        let (ack, ttl, hold_floor, hold_ceiling, release_hold) = bundle.lease_policy();
+        super::address_owner::LeasePolicy::new(ack, ttl, hold_floor, hold_ceiling, release_hold)
+    }
+
+    pub fn server_deps<'a, C>(
+        &'a self,
+        current: &'a std::rc::Rc<std::cell::RefCell<C>>,
+    ) -> super::address_owner::ServerDeps<'a, C> {
+        super::address_owner::ServerDeps {
+            directory: &self.directory,
+            fence: &self.fence,
+            pool: &self.pool,
+            core: &self.core,
+            ed_der: &self.ed_der,
+            pq_der: &self.pq_der,
+            current,
+        }
+    }
+
+    pub fn server_session(&self) -> super::address_owner::ServerSession<'_> {
+        super::address_owner::ServerSession {
+            access: &self.access,
+            attachment: &self.attachment,
+            identity: &self.identity,
+        }
+    }
+}
+
+impl std::fmt::Debug for DynamicTransactionMaterial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DynamicTransactionMaterial")
+            .field("core", &self.core.core_id())
+            .field("device_id", &self.attachment.device_id())
+            .field("pool_len", &self.pool.addresses().len())
+            .finish()
+    }
+}
+
+impl ProvisionedDynamic {
+}
+
+
 struct LocalIdentity {
     certificate_pem: Vec<u8>,
     private_key_pem: Vec<u8>,
     operational_ed25519_private_pem: Option<Vec<u8>>,
+    device_ed25519_private_pem: Option<Vec<u8>>,
+    device_mldsa65_private_pem: Option<Vec<u8>>,
 }
 
 impl Clone for LocalIdentity {
@@ -1302,6 +2073,8 @@ impl Clone for LocalIdentity {
             certificate_pem: self.certificate_pem.clone(),
             private_key_pem: self.private_key_pem.clone(),
             operational_ed25519_private_pem: self.operational_ed25519_private_pem.clone(),
+            device_ed25519_private_pem: self.device_ed25519_private_pem.clone(),
+            device_mldsa65_private_pem: self.device_mldsa65_private_pem.clone(),
         }
     }
 }
@@ -1525,11 +2298,30 @@ fn parse_edge_hop(
     Ok((statement, edge_hop))
 }
 
+/// Whether the document selected the dynamic address path. This only
+/// decides which fail-closed branch `provision` takes; it never implies
+/// the signed bundle verified.
+fn dynamic_path_of(config: &Config) -> bool {
+    match &config.body {
+        Body::Edge(edge) => edge.address.is_none(),
+        Body::Core(core) => core.addressing.dynamic,
+    }
+}
+
 fn core_static_address(core: &Core) -> Result<[u8; 4], MaterialError> {
-    if core.addressing.dynamic
-        || !core.addressing.pool.is_empty()
-        || core.addressing.statics.len() != 1
-    {
+    // A dynamic Core still serves one named Edge via the existing attach
+    // handoff, so that slice stays exactly one static entry. The dynamic
+    // pool in `addressing.pool` is intent-only: nothing in this module
+    // derives authority from it, and the verified directory range is the
+    // only pool authority (checked in `DynamicMaterialBytes::verify`).
+    // Before this dynamic slice, any dynamic flag was a scope refusal:
+    // keep that so an unprovisioned dynamic Core stays
+    // `StaticAssignmentScope` — a config shape refusal, never disguised
+    // dynamic authority.
+    if core.addressing.dynamic && core.addressing.statics.len() != 1 {
+        return Err(MaterialError::StaticAssignmentScope);
+    }
+    if core.addressing.statics.len() != 1 {
         return Err(MaterialError::StaticAssignmentScope);
     }
     Ok(core.addressing.statics[0].address.octets())
@@ -1540,6 +2332,34 @@ fn local_identity(edge: &Edge) -> Result<LocalIdentity, MaterialError> {
         .certificate
         .as_ref()
         .ok_or(MaterialError::LocalCertificateMissing)?;
+    let device_ed25519_private_pem = edge
+        .device_ed25519_private
+        .as_ref()
+        .map(|secret| parse_pem(secret.expose(), MAX_PRIVATE_KEY_PEM, PemKind::PrivateKey))
+        .transpose()?;
+    let device_mldsa65_private_pem = edge
+        .device_mldsa65_private
+        .as_ref()
+        .map(|secret| parse_pem(secret.expose(), MAX_PRIVATE_KEY_PEM, PemKind::PrivateKey))
+        .transpose()?;
+    match (
+        device_ed25519_private_pem.as_ref(),
+        device_mldsa65_private_pem.as_ref(),
+    ) {
+        (Some(ed_pem), Some(pq_pem)) => {
+            let ed_key = PKey::private_key_from_pem(ed_pem)
+                .map_err(|_| MaterialError::LocalIdentity)?;
+            let pq_key = PKey::private_key_from_pem(pq_pem)
+                .map_err(|_| MaterialError::LocalIdentity)?;
+            if !ed_key.is_a(openssl::pkey::KeyType::ED25519)
+                || !pq_key.is_a(openssl::pkey::KeyType::ML_DSA_65)
+            {
+                return Err(MaterialError::LocalIdentity);
+            }
+        }
+        (Some(_), None) | (None, Some(_)) => return Err(MaterialError::LocalIdentity),
+        (None, None) => {}
+    }
     Ok(LocalIdentity {
         certificate_pem: parse_pem(
             certificate.as_str(),
@@ -1552,6 +2372,8 @@ fn local_identity(edge: &Edge) -> Result<LocalIdentity, MaterialError> {
             PemKind::PrivateKey,
         )?,
         operational_ed25519_private_pem: None,
+        device_ed25519_private_pem,
+        device_mldsa65_private_pem,
     })
 }
 
@@ -1579,6 +2401,8 @@ fn local_identity_core(core: &Core) -> Result<LocalIdentity, MaterialError> {
             MAX_PRIVATE_KEY_PEM,
             PemKind::PrivateKey,
         )?),
+        device_ed25519_private_pem: None,
+        device_mldsa65_private_pem: None,
     })
 }
 
@@ -1776,6 +2600,9 @@ fn hex_value(byte: u8) -> Result<u8, MaterialError> {
     }
 }
 
+#[cfg(test)]
+#[path = "material/dynamic_tests.rs"]
+mod dynamic_tests;
 #[cfg(test)]
 #[path = "material/reconciliation_tests.rs"]
 mod reconciliation_tests;

@@ -475,6 +475,12 @@ pub struct Edge {
     ///
     /// The named-hop assembly requires it; the structural schema only bounds it.
     pub certificate: Option<PublicBlob>,
+    /// Device Ed25519 private key used only for dynamic lease SignedAck PoP.
+    /// This is distinct from the hop credential and is required on dynamic Edges.
+    pub device_ed25519_private: Option<Secret>,
+    /// Device ML-DSA-65 private key used only for dynamic lease SignedAck PoP.
+    /// This is distinct from the hop credential and is required on dynamic Edges.
+    pub device_mldsa65_private: Option<Secret>,
 }
 
 /// Public trust material.
