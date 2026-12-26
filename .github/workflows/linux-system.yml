@@ -77,14 +77,9 @@ jobs:
           cargo build --locked --release -p boreas-cli --features openssl-inner-tls
       - name: Verify two-netns full Core/Edge processes forward UDP over kernel TUN
         run: |
-          sudo -E env \
-            OPENSSL_DIR="$PWD/.openssl-prefix" \
-            OPENSSL_STATIC=1 \
-            LD_LIBRARY_PATH="$PWD/.openssl-prefix/lib64:$PWD/.openssl-prefix/lib" \
-            BOREAS_OPENSSL_BIN="$PWD/.openssl-prefix/bin/openssl" \
-            BOREAS_FULL_NETNS_TEST=1 \
-            cargo test --jobs 2 --locked -p boreas-cli --bin boreas \
-              --features boreas-cli/openssl-inner-tls,boreas-dns/secure-upstream \
+          sudo -E env "PATH=$PATH" BOREAS_FULL_NETNS_TEST=1 \
+            cargo test --locked -p boreas-cli --bin boreas \
+              --features openssl-inner-tls \
               config::v4::run::native::tests::dynamic_live::two_netns_full_processes_forward_udp_over_kernel_tun -- --nocapture --test-threads=1
 
       - name: Exercise authenticated network
