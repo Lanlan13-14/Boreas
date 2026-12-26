@@ -745,6 +745,11 @@ impl LBundle {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn dyn_ip_valid_at(outcome: &AttachedSession, now_us: u64) -> bool {
+    let p = outcome.dynamic_use_permit().unwrap();
+    now_us >= p.validity().0 && now_us < p.validity().1
+}
+
 fn run_edge_session(
     _b: &LBundle,
     pool_lease_path: &Path,
@@ -1205,8 +1210,12 @@ fn dynamic_apply_network_installs_real_tun_lease_ip_and_cleans_up() {
             let dyn_ip = outcome.dynamic_use_permit().unwrap().address();
             assert_ne!(dyn_ip, L_STATIC_IP, "lease IP must not equal static IP");
 
-            // Run the real production TUN/route installation against the leased permit.
-            let applied = install_tun_and_routes(&mut outcome, &edge_cfg, now_us)
+            // Run the real production TUN/route installation against the leased permit
+            // at current observed UTC (lease `not_before` is `max(lease.issued, attachment.not_before)`
+            // and is produced on the live lane after `now_us` captured at session start).
+            let now_for_tun = observe_time(&mut uf).unwrap();
+            assert!(dyn_ip_valid_at(&outcome, now_for_tun));
+            let applied = install_tun_and_routes(&mut outcome, &edge_cfg, now_for_tun)
                 .expect("install_tun_and_routes must install dynamic TUN and lease address");
             assert_eq!(applied.state, "applied");
             assert!(outcome._network.is_some(), "LinuxNetGuard must be owned by AttachedSession");
