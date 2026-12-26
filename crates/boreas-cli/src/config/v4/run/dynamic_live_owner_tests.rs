@@ -2119,7 +2119,11 @@ fn two_netns_full_processes_forward_udp_over_kernel_tun() {
         .stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
 
     thread::sleep(Duration::from_secs(2));
-    assert!(core_child.try_wait().unwrap().is_none(), "Core process died before Edge connected");
+    if core_child.try_wait().unwrap().is_some() {
+        let mut se = String::new();
+        if let Some(mut s) = core_child.stderr.take() { use std::io::Read; let _ = s.read_to_string(&mut se); }
+        panic!("Core process died before Edge connected; Core stderr:\n{se}");
+    }
 
     // Start Edge process inside edge netns (Edge will install TUN, lease IP and routes and run E2E BUSINESS pump):
     let mut edge_child = Command::new("nsenter")
