@@ -263,7 +263,7 @@ impl PacketAcl {
         Some(Self { rules })
     }
 
-    pub(crate) fn allows(&self, packet: &[u8], source: Ipv4Addr, destination: Ipv4Addr) -> bool {
+    pub fn allows(&self, packet: &[u8], source: Ipv4Addr, destination: Ipv4Addr) -> bool {
         let Some(rule) = packet_rule(packet) else {
             return false;
         };

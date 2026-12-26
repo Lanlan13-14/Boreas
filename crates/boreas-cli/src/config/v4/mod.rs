@@ -4,9 +4,12 @@ mod sign;
 
 #[cfg(feature = "openssl-inner-tls")]
 pub mod address_owner;
+#[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
+pub(crate) mod business_live;
 mod canonical;
 mod cli;
 #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
+pub(crate) mod control_provision;
 pub(crate) mod dynamic_runtime;
 #[cfg(feature = "openssl-inner-tls")]
 pub mod enrollment;
@@ -26,6 +29,8 @@ pub mod revocation_provider;
 #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
 pub mod revocation_runtime;
 pub(crate) mod run;
+#[cfg(feature = "openssl-inner-tls")]
+pub(crate) mod route_authority;
 mod schema;
 mod source;
 

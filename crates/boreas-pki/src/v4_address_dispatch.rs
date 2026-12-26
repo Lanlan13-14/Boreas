@@ -278,12 +278,31 @@ impl<P: Checkpoint, C: CurrentState> AddressServer<P, C> {
         }
     }
 
+    /// Mutable allocator access for the serialized lifecycle owner (`tick`,
+    /// `confirm_cleanup`, `state`, `routable`). Never shared across threads.
+    pub fn allocator_mut(&mut self) -> &mut Allocator<FileStore<P>, AddressAuthority<C>> {
+        &mut self.allocator
+    }
+
     /// Access the underlying allocator for the serialized runtime to drive
     /// trusted lifecycle operations (`fence`, `confirm_cleanup`, `tick`,
     /// `routable`) on the same owner. It must never be used to replace the
     /// live authority with a cached grant.
     /// Evaluate `routable` for one verified session after binding its exact
     /// credentials into this pool authority for the duration of the call.
+    pub fn routable_address_for_session(
+        &mut self,
+        access: &crate::v4_access::VerifiedInitialAccess,
+        attachment: &crate::v4_attach::VerifiedAttachmentGrant,
+        address: crate::v4_lease::LeaseAddress,
+        now: crate::v4_lease::LeaseTime,
+    ) -> Result<bool, Error> {
+        self.allocator.authority_mut().bind_session(access, attachment);
+        let result = self.allocator.routable_address(access, attachment, address, now);
+        self.allocator.authority_mut().clear_request();
+        result
+    }
+
     pub fn routable_for_session(
         &mut self,
         access: &VerifiedInitialAccess,

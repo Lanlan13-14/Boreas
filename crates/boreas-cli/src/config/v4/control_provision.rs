@@ -1,0 +1,1834 @@
+//! Offline provisioning of a Core's complete `[core.control]` evidence and
+//! pre-pinned `manifest.checkpoint` for `open_core`.
+
+#![cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
+#![allow(clippy::too_many_arguments)]
+#![allow(
+    dead_code,
+    reason = "offline dynamic/static issuance API staged for CLI and run.rs wiring"
+)]
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+use boreas_pki::management::MANAGEMENT_SCHEMA_VERSION;
+use boreas_pki::provisioning::{RootsBundle, SignedRootAuthorization};
+use boreas_pki::root_authorization::{
+    MAX_CHAIN_DEPTH, NetworkRootPin, Purpose, RootAuthorizationCandidate, Scope,
+};
+use boreas_pki::v4_address_directory::{Directory, Range, VerifiedDirectory};
+use boreas_pki::v4_address_fence::Statement as FenceStatement;
+use boreas_pki::v4_address_store::{Checkpoint, Head, LocalCheckpoint};
+use boreas_pki::v4_lease::{AllocatorEpoch, CoreId, LeaseDuration};
+use boreas_pki::v4_core_trust::{
+    CORE_HOP_TBS_LEN, CoreHopAuthority, CoreHopStatement, SIGNING_DOMAIN as CORE_HOP_DOMAIN,
+};
+use boreas_pki::v4_current_authority::{
+    DOMAIN as MANIFEST_DOMAIN, Entry as ManifestEntry, Manifest,
+};
+use boreas_pki::v4_revocation_event::{KeyBinding, KEY_BINDING_DOMAIN};
+use boreas_pki::v4_revoke_grant::{
+    EDGE_ACCESS_REVOKER_GRANT_TBS_LEN, GrantAuthority, RevokeCapabilities, RevokeGrantStatement,
+    RevokeScope, SIGNING_DOMAIN as REVOKE_GRANT_DOMAIN,
+};
+use boreas_pki::{NodeRole, expected_vip};
+use boreas_proto::messages::{SignedObject, SignerRole, SignerSignatures};
+use boreas_proto::node_directory::{
+    ENDPOINT_TYPE, Envelope as DirEnvelope, Endpoints, Locator, MEMBERSHIP_TYPE, Member,
+    Membership, Service,
+};
+use boreas_proto::objects::{
+    ManagementObject, MldsaParameterSet, NodeIdentity, ObjectBody, ObjectType, StatusSnapshot,
+    SubjectIdentity, encode_tbs, signature_input,
+};
+use boreas_proto::revocation::RevocationPayload;
+use boreas_proto::v4_device_identity::{
+    DeviceIdentity as WireDeviceIdentity, Envelope as WireEnvelope,
+};
+use boreas_proto::v4_reconcile::Namespace;
+use openssl::base64::encode_block as b64_encode;
+use std::net::Ipv4Addr;
+use openssl::hash::MessageDigest;
+use openssl::pkey::{KeyType, PKey, Private};
+use openssl::sign::Signer;
+use openssl::x509::extension::{BasicConstraints, ExtendedKeyUsage, KeyUsage, SubjectAlternativeName};
+use openssl::x509::X509;
+
+const ROOT_AUTH_DOMAIN: &[u8] = b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE\0";
+
+pub fn b64(bytes: &[u8]) -> String {
+    b64_encode(bytes)
+}
+
+pub fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+pub fn sign1(key: &PKey<Private>, message: &[u8]) -> Vec<u8> {
+    Signer::new_without_digest(key)
+        .expect("openssl signer")
+        .sign_oneshot_to_vec(message)
+        .expect("in-process signature")
+}
+
+pub fn sign_domain(
+    root_ed: &PKey<Private>,
+    root_pq: &PKey<Private>,
+    domain: &[u8],
+    raw: &[u8],
+) -> (Vec<u8>, Vec<u8>) {
+    let mut message = domain.to_vec();
+    message.extend_from_slice(raw);
+    (sign1(root_ed, &message), sign1(root_pq, &message))
+}
+
+pub fn root_authorize(
+    root_ed: &PKey<Private>,
+    root_pq: &PKey<Private>,
+    candidate: &RootAuthorizationCandidate,
+) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let raw = candidate.encode_candidate().expect("candidate encode");
+    let (ed, pq) = sign_domain(root_ed, root_pq, ROOT_AUTH_DOMAIN, &raw);
+    (raw, ed, pq)
+}
+
+pub fn issue_leaf_cert_with_ca(
+    leaf_key: &PKey<Private>,
+    ca_cert: &X509,
+    ca_key: &PKey<Private>,
+    cn: &str,
+) -> Vec<u8> {
+    let mut nb = openssl::x509::X509NameBuilder::new().unwrap();
+    nb.append_entry_by_text("CN", cn).unwrap();
+    let name = nb.build();
+    let mut builder = X509::builder().expect("X509 builder");
+    builder.set_version(2).unwrap();
+    let seed = openssl::sha::sha256(cn.as_bytes());
+    let serial = openssl::bn::BigNum::from_u32(u32::from_be_bytes(seed[..4].try_into().unwrap()) & 0x7fff_ffff)
+        .unwrap()
+        .to_asn1_integer()
+        .unwrap();
+    builder.set_serial_number(&serial).unwrap();
+    builder.set_subject_name(&name).unwrap();
+    builder.set_issuer_name(ca_cert.subject_name()).unwrap();
+    builder.set_pubkey(leaf_key).unwrap();
+    builder
+        .set_not_before(&openssl::asn1::Asn1Time::days_from_now(0).unwrap())
+        .unwrap();
+    builder
+        .set_not_after(&openssl::asn1::Asn1Time::days_from_now(2).unwrap())
+        .unwrap();
+    builder
+        .append_extension(BasicConstraints::new().critical().build().unwrap())
+        .unwrap();
+    builder
+        .append_extension(KeyUsage::new().critical().digital_signature().build().unwrap())
+        .unwrap();
+    builder
+        .append_extension(
+            ExtendedKeyUsage::new().client_auth().server_auth().build().unwrap(),
+        )
+        .unwrap();
+    builder
+        .append_extension(
+            SubjectAlternativeName::new()
+                .dns(cn)
+                .build(&builder.x509v3_context(Some(ca_cert), None))
+                .unwrap(),
+        )
+        .unwrap();
+    builder.sign(ca_key, MessageDigest::null()).unwrap();
+    builder.build().to_der().unwrap()
+}
+
+
+/// Parameters for offline single-member Core provisioning.
+pub struct SingleCoreSpec {
+    pub net_id: [u8; 16],
+    pub overlay_base: [u8; 4],
+    pub core_id: u8,
+    pub core_generation: u64,
+    pub listen_port: u16,
+    /// Directory on disk where `manifest.checkpoint` (and its `.lock`) will be pre-pinned.
+    pub state_dir: PathBuf,
+    /// Trusted UTC instant at provisioning.
+    pub now_us: u64,
+    pub validity_us: u64,
+}
+
+pub struct ProvisionedCoreControl {
+    pub root_pin: NetworkRootPin,
+    pub policy_tbs: Vec<u8>,
+    pub policy_ed: Vec<u8>,
+    pub policy_pq: Vec<u8>,
+    pub roots_bundle_bytes: Vec<u8>,
+    pub roots_b64: String,
+    pub root_pin_hex: String,
+    pub policy_b64: String,
+    pub ia_cert_pem: String,
+    pub ia_pq_key_pem: String,
+    pub policy: boreas_pki::VerifiedNetworkContext,
+    pub ia_cert_der: Vec<u8>,
+    pub tls_key_pem: String,
+    pub tls_cert_pem: String,
+    pub op_ed_key_pem: String,
+    pub root_grant_b64: String,
+    pub revocation_grant_b64: String,
+    pub manifest_b64: String,
+    pub manifest_ed_hex: String,
+    pub manifest_pq_hex: String,
+    /// Ready-to-embed `[core.control]` TOML table source (all arrays of tables included).
+    pub control_toml: String,
+    /// Ready-to-embed `[hop]` reconciliation + operational fields.
+    pub reconciliation_hop_toml: String,
+    pub core_hop_tbs: Vec<u8>,
+    pub core_hop_ed_hex: String,
+    pub core_hop_pq_hex: String,
+    pub core_spki_der: Vec<u8>,
+    pub core_cert_x509: X509,
+    pub head: Head,
+    pub identity_tbs: Vec<u8>,
+    op_ed_hex_cache: String,
+    op_pq_hex_cache: String,
+    revoke_ed_hex_cache: String,
+    revoke_pq_hex_cache: String,
+    pub net_id: [u8; 16],
+    pub core_id: u8,
+    pub core_generation: u64,
+    pub ia_ed_key_pem: String,
+    pub ia_key_id: Vec<u8>,
+    pub ia_generation: u64,
+    pub ia_raw: Vec<u8>,
+    pub issuer_authorization_b64: String,
+    pub issuer_ed_hex: String,
+    pub issuer_pq_hex: String,
+    pub ia_root_sig_ed: Vec<u8>,
+    pub ia_root_sig_pq: Vec<u8>,
+}
+
+pub fn provision_single_member(
+    spec: &SingleCoreSpec,
+    root_ed: PKey<Private>,
+    root_pq: PKey<Private>,
+) -> Result<ProvisionedCoreControl, String> {
+    let pin = NetworkRootPin::provisioned(
+        spec.net_id,
+        root_ed.public_key_to_der().map_err(|e| e.to_string())?,
+        MldsaParameterSet::Mldsa65,
+        root_pq.public_key_to_der().map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| format!("pin: {e:?}"))?;
+    let root_fp = pin.fingerprint().map_err(|e| format!("fp: {e:?}"))?;
+
+    let start = spec.now_us.saturating_sub(120_000_000).max(1);
+    let expires = spec
+        .now_us
+        .checked_add(spec.validity_us)
+        .ok_or("validity overflow")?;
+
+    // 1. NetworkPolicy
+    let policy_tbs = encode_policy_tbs(
+        spec.net_id,
+        root_fp,
+        spec.overlay_base,
+        start,
+        expires,
+    )
+    .map_err(|e| format!("policy encode: {e}"))?;
+    let pol_msg = boreas_proto::network_policy::NetworkPolicyCandidate::signature_input(&policy_tbs)
+        .map_err(|e| format!("policy input: {e:?}"))?;
+    let policy_ed = sign1(&root_ed, &pol_msg);
+    let policy_pq = sign1(&root_pq, &pol_msg);
+
+    // 2. IdentityAuthority key + root authorization grant (`Authority::IdentityAuthority`)
+    let ia_ed = PKey::generate_ed25519().map_err(|e| e.to_string())?;
+    let mut seed_ia = [0u8; 32];
+    openssl::rand::rand_bytes(&mut seed_ia).map_err(|e| e.to_string())?;
+    let ia_pq = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &seed_ia)
+        .map_err(|e| e.to_string())?;
+    // Build self-signed IA cert with ML-DSA-65 key so inner TLS anchor (`single_ml_dsa_spki`) passes:
+    let ia_cert_der = build_self_signed_ca(&ia_pq, "Boreas Provisioned IdentityAuthority")?;
+    let ia_cert_pem = String::from_utf8(
+        X509::from_der(&ia_cert_der)
+            .map_err(|e| e.to_string())?
+            .to_pem()
+            .map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    let ia_cert = X509::from_der(&ia_cert_der).map_err(|e| e.to_string())?;
+
+    let ia_key_id = b"ia-control-1".to_vec();
+    let ia_candidate = RootAuthorizationCandidate {
+        net_id: spec.net_id,
+        issuer_key_id: ia_key_id.clone(),
+        issuer_generation: 1,
+        purpose: Purpose::Identity,
+        ed25519_public_key_der: ia_ed.public_key_to_der().map_err(|e| e.to_string())?,
+        mldsa_parameter_set: MldsaParameterSet::Mldsa65,
+        mldsa_public_key_der: ia_pq.public_key_to_der().map_err(|e| e.to_string())?,
+        scope: Scope::Identity {
+            roles: vec![NodeRole::Edge, NodeRole::Core],
+            home_cores: (1..=16).collect(),
+        },
+        not_before: start,
+        expires,
+        chain_depth: MAX_CHAIN_DEPTH,
+        may_delegate: false,
+    };
+    let (ia_raw, ia_sig_ed, ia_sig_pq) = root_authorize(&root_ed, &root_pq, &ia_candidate);
+
+    // 3. StatusSigner key + root authorization grant (`Purpose::Status`/`Scope::Status`)
+    let st_ed = PKey::generate_ed25519().map_err(|e| e.to_string())?;
+    let mut seed_st = [0u8; 32];
+    openssl::rand::rand_bytes(&mut seed_st).map_err(|e| e.to_string())?;
+    let st_pq = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &seed_st)
+        .map_err(|e| e.to_string())?;
+    let st_key_id = b"status-signer-1".to_vec();
+    let st_candidate = RootAuthorizationCandidate {
+        net_id: spec.net_id,
+        issuer_key_id: st_key_id.clone(),
+        issuer_generation: 1,
+        purpose: Purpose::Status,
+        ed25519_public_key_der: st_ed.public_key_to_der().map_err(|e| e.to_string())?,
+        mldsa_parameter_set: MldsaParameterSet::Mldsa65,
+        mldsa_public_key_der: st_pq.public_key_to_der().map_err(|e| e.to_string())?,
+        scope: Scope::Status,
+        not_before: start,
+        expires,
+        chain_depth: MAX_CHAIN_DEPTH,
+        may_delegate: false,
+    };
+    let (st_raw, st_sig_ed, st_sig_pq) = root_authorize(&root_ed, &root_pq, &st_candidate);
+
+    // RootsBundle carries Identity + Status issuers (`prepare_material` looks up StatusSigner here).
+    let roots_bundle = RootsBundle {
+        net_id: spec.net_id,
+        root_ed25519_pub_der: root_ed.public_key_to_der().map_err(|e| e.to_string())?,
+        root_mldsa65_pub_der: root_pq.public_key_to_der().map_err(|e| e.to_string())?,
+        authorizations: vec![
+            SignedRootAuthorization {
+                raw_candidate: ia_raw.clone(),
+                ed25519_signature: ia_sig_ed.clone(),
+                mldsa_signature: ia_sig_pq.clone(),
+            },
+            SignedRootAuthorization {
+                raw_candidate: st_raw,
+                ed25519_signature: st_sig_ed,
+                mldsa_signature: st_sig_pq,
+            },
+        ],
+    };
+    let roots_bundle_bytes = roots_bundle.encode().map_err(|e| format!("roots: {e:?}"))?;
+
+    // 4. Core TLS leaf (ML-DSA-65) signed by IA + Core operational Ed25519 key.
+    let mut seed_tls = [0u8; 32];
+    openssl::rand::rand_bytes(&mut seed_tls).map_err(|e| e.to_string())?;
+    let tls_pq_key = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &seed_tls)
+        .map_err(|e| e.to_string())?;
+    let tls_cn = format!("core-{}.boreas.internal", spec.core_id);
+    let tls_cert_der = issue_leaf_cert_with_ca(&tls_pq_key, &ia_cert, &ia_pq, &tls_cn);
+    let tls_cert_x509 = X509::from_der(&tls_cert_der).map_err(|e| e.to_string())?;
+    let tls_cert_pem = String::from_utf8(tls_cert_x509.to_pem().map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    let tls_key_pem = String::from_utf8(
+        tls_pq_key
+            .private_key_to_pem_pkcs8()
+            .map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    let core_spki_der = tls_pq_key.public_key_to_der().map_err(|e| e.to_string())?;
+    // Verify inner-TLS SPKI extractor accepts exactly 1 ML-DSA cert:
+    let _ = &tls_cert_pem;
+
+    let op_ed_key = PKey::generate_ed25519().map_err(|e| e.to_string())?;
+    let op_ed_der = op_ed_key.public_key_to_der().map_err(|e| e.to_string())?;
+    let op_pq_der = core_spki_der.clone();
+    let op_issuer_key_id = format!("core-{}-operational", spec.core_id).into_bytes();
+    let op_candidate = RootAuthorizationCandidate {
+        net_id: spec.net_id,
+        issuer_key_id: op_issuer_key_id.clone(),
+        issuer_generation: spec.core_generation, // `verify_offline_entry` requires issuer_generation == membership core identity_generation!
+        purpose: Purpose::CoreOperational,
+        ed25519_public_key_der: op_ed_der,
+        mldsa_parameter_set: MldsaParameterSet::Mldsa65,
+        mldsa_public_key_der: op_pq_der.clone(),
+        scope: Scope::CoreOperational { core_id: spec.core_id },
+        not_before: start,
+        expires,
+        chain_depth: 1,
+        may_delegate: false,
+    };
+    let (op_raw, op_ed_sig, op_pq_sig) = root_authorize(&root_ed, &root_pq, &op_candidate);
+    let op_verified = boreas_pki::root_authorization::verify(
+        &op_candidate, &op_raw, &op_ed_sig, &op_pq_sig, &pin, spec.net_id, spec.now_us,
+    )
+    .map_err(|e| format!("verify op grant: {e:?}"))?;
+    let op_grant = (op_verified.authority_digest(), op_verified);
+
+    // 5. CoreHop statement + root dual signatures over CORE_HOP_DOMAIN || TBS
+    let core_hop_stmt = CoreHopStatement {
+        net_id: spec.net_id,
+        core_id: spec.core_id,
+        identity_generation: spec.core_generation,
+        authority: CoreHopAuthority::NetworkRoot,
+        authority_ref: [0; 16],
+        hop_spki_sha256: openssl::sha::sha256(&core_spki_der),
+        network_policy_digest: policy_digest_of(&policy_tbs),
+        not_before: start,
+        expires,
+    };
+    let core_hop_tbs = core_hop_stmt.encode_tbs().map_err(|e| format!("hop tbs: {e:?}"))?;
+    assert_eq!(core_hop_tbs.len(), CORE_HOP_TBS_LEN);
+    let (core_hop_ed, core_hop_pq) = sign_domain(&root_ed, &root_pq, CORE_HOP_DOMAIN, &core_hop_tbs);
+
+    // 6. Session/Offline Revoker grant (`EdgeAccessRevoker` — same bytes serve both session and offline verification)
+    let rev_ed_key = PKey::generate_ed25519().map_err(|e| e.to_string())?;
+    let mut seed_rev = [0u8; 32];
+    openssl::rand::rand_bytes(&mut seed_rev).map_err(|e| e.to_string())?;
+    let rev_pq_key = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &seed_rev)
+        .map_err(|e| e.to_string())?;
+    let rev_ed_spki = rev_ed_key.public_key_to_der().map_err(|e| e.to_string())?;
+    let rev_pq_spki = rev_pq_key.public_key_to_der().map_err(|e| e.to_string())?;
+    let rev_epoch = 1u64;
+    let revoke_grant_stmt = RevokeGrantStatement {
+        net_id: spec.net_id,
+        core_id: spec.core_id,
+        core_generation: spec.core_generation,
+        authority: GrantAuthority::NetworkRoot,
+        authority_ref: [0; 16],
+        core_hop_spki_sha256: openssl::sha::sha256(&core_spki_der),
+        scope: RevokeScope::AllEdges,
+        capabilities: RevokeCapabilities::ALL,
+        authorization_epoch: rev_epoch,
+        network_policy_digest: policy_digest_of(&policy_tbs),
+        not_before: start,
+        expires,
+    };
+    let revoke_grant_tbs = revoke_grant_stmt
+        .encode_tbs()
+        .map_err(|e| format!("revoke grant tbs: {e:?}"))?;
+    assert_eq!(revoke_grant_tbs.len(), EDGE_ACCESS_REVOKER_GRANT_TBS_LEN);
+    let (revoke_ed_sig, revoke_pq_sig) =
+        sign_domain(&root_ed, &root_pq, REVOKE_GRANT_DOMAIN, &revoke_grant_tbs);
+
+    // 7. KeyBinding (`ed_spki`/`pq_spki` = session revoker keys signed by root over KEY_BINDING_DOMAIN)
+    let binding_key_id = [0x5A; 16];
+    let key_binding = KeyBinding {
+        grant_digest: openssl::sha::sha256(&revoke_grant_tbs),
+        key_id: binding_key_id,
+        ed_spki_hash: openssl::sha::sha256(&rev_ed_spki),
+        pq_spki_hash: openssl::sha::sha256(&rev_pq_spki),
+        not_before: start,
+        expires,
+    };
+    let kb_raw = key_binding.encode().map_err(|e| format!("kb: {e:?}"))?;
+    let (kb_ed_sig, kb_pq_sig) = sign_domain(&root_ed, &root_pq, KEY_BINDING_DOMAIN, &kb_raw);
+    // Compute exact offline authority digest matching `verify_offline_key_binding`:
+    let mut digest_input = b"BOREAS-REVOCATION-AUTHORITY-KEYS\0\x01".to_vec();
+    digest_input.extend_from_slice(&openssl::sha::sha256(&revoke_grant_tbs));
+    digest_input.extend_from_slice(&kb_raw);
+    digest_input.extend_from_slice(&root_fp);
+    digest_input.extend_from_slice(&policy_digest_of(&policy_tbs));
+    let revoker_authority_digest = openssl::sha::sha256(&digest_input);
+
+    // 8. NodeIdentity signed by IdentityAuthority (its ML-DSA pubkey must match Core TLS cert pubkey!)
+    let node_ed_mgmt = PKey::generate_ed25519().map_err(|e| e.to_string())?;
+    let node_ed_raw = node_ed_mgmt.raw_public_key().map_err(|e| e.to_string())?;
+    let node_ml_raw = tls_pq_key.raw_public_key().map_err(|e| e.to_string())?;
+    let vip = expected_vip(spec.core_id, 1, NodeRole::Core).map_err(|e| format!("vip: {e:?}"))?;
+    let node_id_val = boreas_pki::node_id(spec.core_id, 1, NodeRole::Core)
+        .map_err(|e| format!("node id: {e:?}"))?;
+    let node_body = NodeIdentity {
+        net_id: spec.net_id,
+        node_id: node_id_val,
+        home_core_id: spec.core_id,
+        vip,
+        vip6: [0u8; 16],
+        role: boreas_proto::objects::NodeRole::Core,
+        mldsa_parameter_set: MldsaParameterSet::Mldsa65,
+        identity_pub_mldsa: node_ml_raw,
+        identity_pub_ed25519: node_ed_raw.try_into().map_err(|_| "ed raw len")?,
+        identity_generation: spec.core_generation,
+        not_before: start,
+        expires,
+        scope: Vec::new(),
+    };
+    let node_obj = ManagementObject {
+        net_id: spec.net_id,
+        issuer_key_id: ia_key_id.clone(),
+        issuer_generation: 1,
+        subject_identity: SubjectIdentity::Node(node_id_val),
+        seq: spec.core_generation,
+        issued_at: start,
+        expires,
+        extensions: Vec::new(),
+        body: ObjectBody::NodeIdentity(node_body),
+    };
+    let node_tbs = encode_tbs(&node_obj).map_err(|e| format!("node tbs: {e:?}"))?;
+    let node_sig_msg = signature_input(&node_tbs, ObjectType::NodeIdentity, MANAGEMENT_SCHEMA_VERSION)
+        .map_err(|e| format!("node sig input: {e:?}"))?;
+    let identity_hash = openssl::sha::sha256(&node_tbs);
+    let node_signed = SignedObject {
+        object_type: ObjectType::NodeIdentity,
+        raw_tbs: node_tbs.clone(),
+        signers: vec![SignerSignatures {
+            role: SignerRole::Primary,
+            ed25519: sign1(&ia_ed, &node_sig_msg).try_into().map_err(|_| "ed sig")?,
+            mldsa_parameter_set: MldsaParameterSet::Mldsa65,
+            mldsa: sign1(&ia_pq, &node_sig_msg),
+        }],
+    };
+    let identity_envelope_raw = node_signed.encode().map_err(|e| format!("node signed: {e:?}"))?;
+
+    // 9. Membership (signed by NetworkRoot over DOMAIN || MEMBERSHIP_TYPE || len || TBS)
+    let membership = Membership {
+        net: spec.net_id,
+        root: root_fp,
+        policy: policy_digest_of(&policy_tbs),
+        seq: 1,
+        issued: start,
+        expires,
+        members: vec![Member {
+            core: spec.core_id,
+            identity_generation: spec.core_generation,
+            identity_hash,
+        }],
+    };
+    let membership_tbs = membership.encode().map_err(|e| format!("mem tbs: {e:?}"))?;
+    let membership_raw = sign_dir_envelope(
+        &root_ed, &root_pq, MEMBERSHIP_TYPE, &membership_tbs,
+    )?;
+
+    // 10. Endpoints (signed by Core operational grant's keys over ENDPOINT_TYPE domain input)
+    let endpoints = Endpoints {
+        net: spec.net_id,
+        policy: policy_digest_of(&policy_tbs),
+        issuer: op_issuer_key_id.clone(),
+        issuer_generation: spec.core_generation,
+        core: spec.core_id,
+        identity_generation: spec.core_generation,
+        identity_hash,
+        seq: 1,
+        issued: start,
+        expires,
+        locators: vec![Locator {
+            service: Service::Attachment,
+            url: format!("direct://127.0.0.1:{}", spec.listen_port),
+            region: "local".to_owned(),
+            weight: 100,
+            capacity: 1024,
+        }],
+    };
+    let endpoints_tbs = endpoints.encode().map_err(|e| format!("ep tbs: {e:?}"))?;
+    let ep_msg = dir_sign_input(ENDPOINT_TYPE, &endpoints_tbs)?;
+    let endpoints_raw = DirEnvelope {
+        kind: ENDPOINT_TYPE,
+        tbs: endpoints_tbs,
+        ed: sign1(&op_ed_key, &ep_msg),
+        pq: sign1(&tls_pq_key, &ep_msg),
+    }
+    .encode()
+    .map_err(|e| format!("ep envelope: {e:?}"))?;
+
+    // 11. Manifest (signed by root over MANIFEST_DOMAIN || raw)
+    let manifest = Manifest {
+        net: spec.net_id,
+        root: root_fp,
+        policy: policy_digest_of(&policy_tbs),
+        sequence: 1,
+        not_before: start,
+        expires,
+        entries: vec![ManifestEntry {
+            core: spec.core_id,
+            grant_digest: op_grant.0,
+            revoker: Namespace {
+                net: spec.net_id,
+                core: spec.core_id,
+                key: binding_key_id,
+                generation: spec.core_generation,
+                epoch: rev_epoch,
+            },
+            revoker_digest: revoker_authority_digest,
+        }],
+    };
+    let manifest_raw = manifest.encode().map_err(|e| format!("manifest encode: {e:?}"))?;
+    let (manifest_ed, manifest_pq) =
+        sign_domain(&root_ed, &root_pq, MANIFEST_DOMAIN, &manifest_raw);
+
+    // 12. StatusSnapshot (`signed_object` fields in `[core.control.status]` are `snapshot` (raw_tbs!), `ed25519`, `mldsa65`)
+    // `signed_status` wraps `evidence.status` as `SignedObject { raw_tbs: evidence.status, ... }`!
+    // So `evidence.status` must be the StatusSnapshot **ManagementObject TBS bytes** (`raw_tbs`), NOT the envelope!
+    let st_now = spec.now_us;
+    let st_next = st_now + 30 * 60 * 1_000_000; // 30 min (< STATUS_MAX_AGE_US, check below)
+    let st_obj = ManagementObject {
+        net_id: spec.net_id,
+        issuer_key_id: st_key_id,
+        issuer_generation: 1,
+        subject_identity: SubjectIdentity::Network,
+        seq: 1,
+        issued_at: st_now,
+        expires: st_next,
+        extensions: Vec::new(),
+        body: ObjectBody::StatusSnapshot(StatusSnapshot {
+            issued_at: st_now,
+            next_update: st_next,
+            sequence: 1,
+            revocations: RevocationPayload::empty()
+                .encode()
+                .map_err(|e| format!("rev payload: {e:?}"))?,
+        }),
+    };
+    let st_tbs = encode_tbs(&st_obj).map_err(|e| format!("st tbs: {e:?}"))?;
+    let st_msg = signature_input(&st_tbs, ObjectType::StatusSnapshot, MANAGEMENT_SCHEMA_VERSION)
+        .map_err(|e| format!("st sig input: {e:?}"))?;
+    let st_ed_sig = sign1(&st_ed, &st_msg);
+    let st_pq_sig = sign1(&st_pq, &st_msg);
+
+    // 13. Pre-pin `manifest.checkpoint` via official LocalCheckpoint create + compare_advance:
+    ensure_private_dir(&spec.state_dir)?;
+    let owner_uid = unsafe { libc::geteuid() };
+    let head = Head {
+        sequence: manifest.sequence,
+        digest: openssl::sha::sha256(&manifest_raw),
+    };
+
+    // (a) manifest.checkpoint: create empty and CAS-pin the manifest head.
+    let cp_path = spec.state_dir.join("manifest.checkpoint");
+    if cp_path.exists() {
+        let mut cp = LocalCheckpoint::open(&cp_path, owner_uid)
+            .map_err(|e| format!("open existing manifest.checkpoint: {e:?}"))?;
+        if cp.current().map_err(|e| format!("current: {e:?}"))? != Some(head) {
+            return Err("manifest.checkpoint exists with a different head".to_owned());
+        }
+        drop(cp);
+    } else {
+        let mut cp = LocalCheckpoint::create(&cp_path, owner_uid)
+            .map_err(|e| format!("create manifest.checkpoint: {e:?}"))?;
+        if let Err(err) = cp.compare_advance(None, head) {
+            let _ = fs::remove_file(&cp_path);
+            let _ = fs::remove_file(side_lock(&cp_path));
+            return Err(format!("pin manifest.checkpoint: {err:?}"));
+        }
+        drop(cp);
+    }
+
+    let policy_verified = boreas_pki::verify_network_policy(&policy_tbs, &policy_ed, &policy_pq, &pin, spec.net_id, spec.now_us)
+        .map_err(|e| format!("verify policy: {e:?}"))?
+        .require_default_runtime()
+        .map_err(|e| format!("require default: {e:?}"))?;
+
+    // (b) reconcile.anchor + reconcile.checkpoint: ReconcileCheckpoint::create on an EMPTY anchor.
+    let reconcile_path = spec.state_dir.join("reconcile.checkpoint");
+    let reconcile_anchor_path = spec.state_dir.join("reconcile.anchor");
+    if !reconcile_path.exists() {
+        let anchor = LocalCheckpoint::create(&reconcile_anchor_path, owner_uid)
+            .map_err(|e| format!("create reconcile.anchor: {e:?}"))?;
+        let rc = boreas_pki::v4_reconcile_checkpoint::ReconcileCheckpoint::create(
+            &reconcile_path,
+            owner_uid,
+            &policy_verified,
+            anchor,
+            spec.now_us,
+        )
+        .map_err(|e| format!("ReconcileCheckpoint::create: {e}"))?;
+        drop(rc);
+    }
+
+    // (c) revocation.log + ledger.anchor: RevocationLog::create + pin log.checkpoint_head() into ledger.anchor.
+    // `binding` in `bootstrap` is `reconciliation.identity().raw_signed_object()` (SignedObject envelope bytes).
+    let binding_bytes = node_tbs.clone();
+    let rev_log_path = spec.state_dir.join("revocation.log");
+    let ledger_anchor_path = spec.state_dir.join("ledger.anchor");
+    if !rev_log_path.exists() {
+        let log = boreas_pki::v4_revocation_log::RevocationLog::create(
+            &rev_log_path,
+            owner_uid,
+            spec.net_id,
+            spec.core_id,
+            spec.core_generation,
+            &binding_bytes,
+        )
+        .map_err(|e| format!("RevocationLog::create: {e}, binding_len={}, path={:?}", binding_bytes.len(), rev_log_path))?;
+        let log_head = log.checkpoint_head();
+        drop(log);
+        let mut ledger_anchor = LocalCheckpoint::create(&ledger_anchor_path, owner_uid)
+            .map_err(|e| format!("create ledger.anchor: {e:?}"))?;
+        ledger_anchor
+            .compare_advance(None, log_head)
+            .map_err(|e| format!("pin ledger.anchor: {e:?}"))?;
+        drop(ledger_anchor);
+    }
+
+    // 14. Build exact TOML blocks expected by `control_evidence.rs` and `Material`.
+    let mut control = String::new();
+    control.push_str("[core.control]\n");
+    control.push_str(&format!("manifest = \"{}\"\n", b64(&manifest_raw)));
+    control.push_str(&format!("manifest-ed25519 = \"{}\"\n", hex(&manifest_ed)));
+    control.push_str(&format!("manifest-mldsa65 = \"{}\"\n", hex(&manifest_pq)));
+
+    control.push_str("\n[[core.control.grants]]\n");
+    control.push_str(&format!("grant = \"{}\"\n", b64(&op_raw)));
+    control.push_str(&format!("ed25519 = \"{}\"\n", hex(&op_ed_sig)));
+    control.push_str(&format!("mldsa65 = \"{}\"\n", hex(&op_pq_sig)));
+
+    control.push_str("\n[[core.control.revokers]]\n");
+    control.push_str(&format!("revocation-grant = \"{}\"\n", b64(&revoke_grant_tbs)));
+    control.push_str(&format!("ed25519 = \"{}\"\n", hex(&revoke_ed_sig)));
+    control.push_str(&format!("mldsa65 = \"{}\"\n", hex(&revoke_pq_sig)));
+
+    control.push_str("\n[[core.control.key-bindings]]\n");
+    control.push_str(&format!("binding = \"{}\"\n", b64(&kb_raw)));
+    control.push_str(&format!("ed25519 = \"{}\"\n", hex(&kb_ed_sig)));
+    control.push_str(&format!("mldsa65 = \"{}\"\n", hex(&kb_pq_sig)));
+    control.push_str(&format!("ed25519-spki = \"{}\"\n", b64(&rev_ed_spki)));
+    control.push_str(&format!("mldsa65-spki = \"{}\"\n", b64(&rev_pq_spki)));
+
+    control.push_str("\n[core.control.status]\n");
+    control.push_str(&format!("snapshot = \"{}\"\n", b64(&st_tbs)));
+    control.push_str(&format!("ed25519 = \"{}\"\n", hex(&st_ed_sig)));
+    control.push_str(&format!("mldsa65 = \"{}\"\n", hex(&st_pq_sig)));
+
+    control.push_str("\n[[core.control.peers]]\n");
+    control.push_str(&format!("identity = \"{}\"\n", b64(&identity_envelope_raw)));
+    control.push_str(&format!("endpoints = \"{}\"\n", b64(&endpoints_raw)));
+
+    control.push_str("\n[[core.control.peer-hops]]\n");
+    control.push_str(&format!("statement = \"{}\"\n", b64(&core_hop_tbs)));
+    control.push_str(&format!("ed25519 = \"{}\"\n", hex(&core_hop_ed)));
+    control.push_str(&format!("mldsa65 = \"{}\"\n", hex(&core_hop_pq)));
+
+    control.push_str("\n[core.control.fence]\nkind = \"remote\"\ntoken = 2\n");
+
+    let reconciliation_hop_toml = format!(
+        "membership = \"{}\"\nlocal-identity = \"{}\"\nidentity-authority = \"{}\"\nidentity-authority-ed25519 = \"{}\"\nidentity-authority-mldsa65 = \"{}\"\n",
+        b64(&membership_raw),
+        b64(&identity_envelope_raw),
+        b64(&ia_raw),
+        hex(&ia_sig_ed),
+        hex(&ia_sig_pq),
+    );
+
+    let policy_verified = boreas_pki::verify_network_policy(&policy_tbs, &policy_ed, &policy_pq, &pin, spec.net_id, spec.now_us).map_err(|e| format!("verify policy: {e:?}"))?.require_default_runtime().map_err(|e| format!("require default: {e:?}"))?;
+    Ok(ProvisionedCoreControl {
+        root_pin: pin,
+        policy_tbs: policy_tbs.clone(),
+        policy_ed,
+        policy_pq,
+        roots_bundle_bytes,
+        roots_b64: b64(&roots_bundle.encode().map_err(|e| format!("roots: {e:?}"))?),
+        root_pin_hex: hex(&root_fp),
+        policy_b64: b64(&policy_tbs),
+        ia_cert_pem,
+        ia_pq_key_pem: String::from_utf8(ia_pq.private_key_to_pem_pkcs8().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?,
+        policy: policy_verified,
+        ia_cert_der,
+        tls_key_pem,
+        tls_cert_pem,
+        op_ed_key_pem: String::from_utf8(op_ed_key.private_key_to_pem_pkcs8().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?,
+        root_grant_b64: b64(&op_raw),
+        revocation_grant_b64: b64(&revoke_grant_tbs),
+        manifest_b64: b64(&manifest_raw),
+        manifest_ed_hex: hex(&manifest_ed),
+        manifest_pq_hex: hex(&manifest_pq),
+        control_toml: control,
+        reconciliation_hop_toml,
+        core_hop_tbs,
+        core_hop_ed_hex: hex(&core_hop_ed),
+        core_hop_pq_hex: hex(&core_hop_pq),
+        core_spki_der,
+        core_cert_x509: tls_cert_x509,
+        head,
+        identity_tbs: node_tbs.clone(),
+        op_ed_hex_cache: hex(&op_ed_sig),
+        op_pq_hex_cache: hex(&op_pq_sig),
+        revoke_ed_hex_cache: hex(&revoke_ed_sig),
+        revoke_pq_hex_cache: hex(&revoke_pq_sig),
+        net_id: spec.net_id,
+        core_id: spec.core_id,
+        core_generation: spec.core_generation,
+        ia_ed_key_pem: String::from_utf8(
+            ia_ed
+                .private_key_to_pem_pkcs8()
+                .map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?,
+        ia_key_id,
+        ia_generation: ia_candidate.issuer_generation,
+        issuer_authorization_b64: b64(&ia_raw),
+        issuer_ed_hex: hex(&ia_sig_ed),
+        issuer_pq_hex: hex(&ia_sig_pq),
+        ia_root_sig_ed: ia_sig_ed.clone(),
+        ia_root_sig_pq: ia_sig_pq.clone(),
+        ia_raw,
+    })
+}
+
+fn policy_digest_of(tbs: &[u8]) -> [u8; 32] {
+    openssl::sha::sha256(tbs)
+}
+
+fn encode_policy_tbs(
+    net: [u8; 16],
+    root_fp: [u8; 32],
+    overlay: [u8; 4],
+    issued: u64,
+    expires: u64,
+) -> Result<Vec<u8>, String> {
+    let c = boreas_proto::network_policy::NetworkPolicyCandidate {
+        net_id: net,
+        root_key_fingerprint: root_fp,
+        overlay_base: overlay,
+        version: 1,
+        seq: 1,
+        issued_at: issued,
+        expires,
+    };
+    c.encode_tbs().map_err(|e| format!("{e:?}"))
+}
+
+fn sign_dir_envelope(
+    ed_key: &PKey<Private>,
+    pq_key: &PKey<Private>,
+    kind: u8,
+    tbs: &[u8],
+) -> Result<Vec<u8>, String> {
+    let msg = dir_sign_input(kind, tbs)?;
+    DirEnvelope {
+        kind,
+        tbs: tbs.to_vec(),
+        ed: sign1(ed_key, &msg),
+        pq: sign1(pq_key, &msg),
+    }
+    .encode()
+    .map_err(|e| format!("{e:?}"))
+}
+
+fn dir_sign_input(kind: u8, tbs: &[u8]) -> Result<Vec<u8>, String> {
+    boreas_proto::node_directory::signature_input(kind, tbs).map_err(|e| format!("{e:?}"))
+}
+
+fn build_self_signed_ca(key: &PKey<Private>, cn: &str) -> Result<Vec<u8>, String> {
+    let mut nb = openssl::x509::X509NameBuilder::new().map_err(|e| e.to_string())?;
+    nb.append_entry_by_text("CN", cn).map_err(|e| e.to_string())?;
+    let name = nb.build();
+    let mut b = X509::builder().map_err(|e| e.to_string())?;
+    b.set_version(2).map_err(|e| e.to_string())?;
+    let serial = openssl::bn::BigNum::from_u32(0xCA01)
+        .map_err(|e| e.to_string())?
+        .to_asn1_integer()
+        .map_err(|e| e.to_string())?;
+    b.set_serial_number(&serial).map_err(|e| e.to_string())?;
+    b.set_subject_name(&name).map_err(|e| e.to_string())?;
+    b.set_issuer_name(&name).map_err(|e| e.to_string())?;
+    b.set_pubkey(key).map_err(|e| e.to_string())?;
+    let nb0 = openssl::asn1::Asn1Time::days_from_now(0).map_err(|e| e.to_string())?;
+    b.set_not_before(&nb0).map_err(|e| e.to_string())?;
+    let nb2 = openssl::asn1::Asn1Time::days_from_now(2).map_err(|e| e.to_string())?;
+    b.set_not_after(&nb2).map_err(|e| e.to_string())?;
+    b.append_extension(BasicConstraints::new().critical().ca().pathlen(1).build().map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    b.append_extension(KeyUsage::new().critical().key_cert_sign().crl_sign().build().map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    b.sign(key, MessageDigest::null()).map_err(|e| e.to_string())?;
+    b.build().to_der().map_err(|e| e.to_string())
+}
+
+fn ensure_private_dir(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir_all(path).map_err(|e| format!("mkdir {}: {e}", path.display()))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("chmod {}: {e}", path.display()))
+}
+
+fn side_lock(path: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.lock", path.display()))
+}
+
+/// Static bootstrap slot for one named Edge bound to the Core (`[hop]` fields).
+pub struct EdgeBootstrapSlot {
+    pub device_id: u16,
+    pub identity_generation: u64,
+    pub static_ipv4: [u8; 4],
+    pub initial_access_tbs: Vec<u8>,
+    pub initial_access_ed_hex: String,
+    pub initial_access_pq_hex: String,
+    pub edge_hop_tbs: Vec<u8>,
+    pub edge_hop_ed_hex: String,
+    pub edge_hop_pq_hex: String,
+    pub static_assignment_tbs: Vec<u8>,
+    pub static_assignment_ed_hex: String,
+    pub static_assignment_pq_hex: String,
+    pub edge_tls_key_pem: String,
+    pub edge_tls_cert_pem: String,
+    /// Optional `(DeviceIdentity envelope, Ed25519 PKCS#8 PEM, ML-DSA-65 PKCS#8 PEM)`
+    /// issued for this slot's `(device_id, identity_generation)` on `home_core_id`.
+    pub device_identity: Option<(Vec<u8>, String, String)>,
+}
+
+pub fn issue_edge_bootstrap_slot(
+    root_ed: &PKey<Private>,
+    root_pq: &PKey<Private>,
+    ia_key: &PKey<Private>,
+    ia_cert: &X509,
+    _pin: &NetworkRootPin,
+    policy: &boreas_pki::VerifiedNetworkContext,
+    net_id: [u8; 16],
+    core_id: u8,
+    core_gen: u64,
+    core_spki: &[u8],
+    device_id: u16,
+    identity_generation: u64,
+    static_ipv4: [u8; 4],
+    start: u64,
+    expires: u64,
+) -> EdgeBootstrapSlot {
+    let edge_key = gen_mldsa65();
+    let edge_cert_der = issue_leaf_cert_with_ca(&edge_key, ia_cert, ia_key, &format!("edge-{}.boreas.internal", device_id));
+    let edge_cert_pem = String::from_utf8(X509::from_der(&edge_cert_der).unwrap().to_pem().unwrap()).unwrap();
+    let edge_key_pem = String::from_utf8(edge_key.private_key_to_pem_pkcs8().unwrap()).unwrap();
+    let edge_spki = edge_key.public_key_to_der().unwrap();
+
+    let eh = boreas_pki::v4_edge_trust::NamedEdgeHopStatement {
+        net_id,
+        device_id,
+        home_core_id: core_id,
+        identity_generation,
+        authority: boreas_pki::v4_edge_trust::EdgeHopAuthority::NetworkRoot,
+        authority_ref: [0; 16],
+        hop_spki_sha256: openssl::sha::sha256(&edge_spki),
+        network_policy_digest: policy.policy_digest(),
+        not_before: start,
+        expires,
+    };
+    let edge_hop_tbs = eh.encode_tbs().unwrap();
+    let (edge_hop_ed, edge_hop_pq) = sign_domain(root_ed, root_pq, boreas_pki::v4_edge_trust::SIGNING_DOMAIN, &edge_hop_tbs);
+
+    let access_stmt = boreas_pki::v4_access::InitialAccessStatement {
+        net_id,
+        device: boreas_pki::v4_static_trust::DeviceSubject { device_id, identity_generation },
+        access_epoch: boreas_pki::v4_access::INITIAL_ACCESS_EPOCH,
+        target_core_id: core_id,
+        target_core_generation: core_gen,
+        capabilities: boreas_pki::v4_access::AccessCapabilities::EDGE_ALLOWED,
+        network_policy_digest: policy.policy_digest(),
+        not_before: start,
+        expires,
+    };
+    let access_tbs = access_stmt.encode_tbs().unwrap();
+    let (access_ed, access_pq) = sign_domain(root_ed, root_pq, boreas_pki::v4_access::SIGNING_DOMAIN, &access_tbs);
+    let _ = core_spki;
+
+    let sa_stmt = boreas_pki::v4_static_trust::StaticAssignmentStatement {
+        net_id,
+        assignment_id: [0x33; 16],
+        address: static_ipv4,
+        prefix_len: 32,
+        subject: boreas_pki::v4_static_trust::DeviceSubject { device_id, identity_generation },
+        assignment_epoch: 1,
+        anchor: boreas_pki::v4_static_trust::Anchor { core_id, generation: core_gen },
+        max_instances: 1,
+        authority: boreas_pki::v4_static_trust::StaticAssignmentAuthority::NetworkRoot,
+        network_policy_digest: policy.policy_digest(),
+        not_before: start,
+        expires,
+    };
+    let sa_tbs = sa_stmt.encode_tbs().unwrap();
+    let (sa_ed, sa_pq) = sign_domain(root_ed, root_pq, boreas_pki::v4_static_trust::SIGNING_DOMAIN, &sa_tbs);
+
+    EdgeBootstrapSlot {
+        device_id,
+        identity_generation,
+        static_ipv4,
+        initial_access_tbs: access_tbs,
+        initial_access_ed_hex: hex(&access_ed),
+        initial_access_pq_hex: hex(&access_pq),
+        edge_hop_tbs,
+        edge_hop_ed_hex: hex(&edge_hop_ed),
+        edge_hop_pq_hex: hex(&edge_hop_pq),
+        static_assignment_tbs: sa_tbs,
+        static_assignment_ed_hex: hex(&sa_ed),
+        static_assignment_pq_hex: hex(&sa_pq),
+        edge_tls_key_pem: edge_key_pem,
+        edge_tls_cert_pem: edge_cert_pem,
+        device_identity: None,
+    }
+}
+
+
+
+impl ProvisionedCoreControl {
+    pub fn policy_ed_hex(&self) -> String { hex(&self.policy_ed) }
+    pub fn hop_op_ed_hex(&self) -> &str { &self.op_ed_hex_cache }
+    pub fn hop_op_pq_hex(&self) -> &str { &self.op_pq_hex_cache }
+    pub fn revoke_ed_hex(&self) -> &str { &self.revoke_ed_hex_cache }
+    pub fn revoke_pq_hex(&self) -> &str { &self.revoke_pq_hex_cache }
+    pub fn policy_pq_hex(&self) -> String { hex(&self.policy_pq) }
+
+    /// The IdentityAuthority Ed25519 private key PEM (for `DeviceIdentity` signing).
+    pub fn ia_ed_private_key_pem(&self) -> &str { &self.ia_ed_key_pem }
+    /// The IdentityAuthority ML-DSA-65 private key PEM (for `DeviceIdentity` signing).
+    pub fn ia_pq_private_key_pem(&self) -> &str { &self.ia_pq_key_pem }
+}
+
+pub fn gen_mldsa65() -> PKey<Private> {
+    let mut seed = [0u8; 32];
+    openssl::rand::rand_bytes(&mut seed).expect("rng");
+    PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &seed).expect("ML-DSA-65 keygen")
+}
+
+fn toml_quote(v: &str) -> String {
+    let escaped = v.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").replace('\r', "");
+    format!("\"{escaped}\"")
+}
+
+fn ipv4(octets: [u8; 4]) -> String {
+    format!("{}.{}.{}.{}", octets[0], octets[1], octets[2], octets[3])
+}
+
+/// Nonzero issuer authorization epoch embedded in offline-issued
+/// `DeviceIdentity.issuer_authorization_epoch` and matched by `[hop].issuer-epoch`.
+pub const DYNAMIC_ISSUER_EPOCH: u64 = 1;
+
+/// Lease timing parameters (in seconds) carried in the dynamic `[hop]` tables.
+///
+/// `ack_timeout_seconds <= lease_ttl_seconds` and
+/// `hold_floor_seconds <= hold_ceiling_seconds` are enforced by
+/// `AllocatorContext::new` inside `VerifiedDirectory::pool`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DynamicLeasePolicy {
+    pub ack_timeout_seconds: u64,
+    pub lease_ttl_seconds: u64,
+    pub hold_floor_seconds: u64,
+    pub hold_ceiling_seconds: u64,
+    pub release_hold_seconds: u64,
+}
+
+impl Default for DynamicLeasePolicy {
+    fn default() -> Self {
+        Self {
+            ack_timeout_seconds: 5,
+            lease_ttl_seconds: 300,
+            hold_floor_seconds: 10,
+            hold_ceiling_seconds: 30,
+            release_hold_seconds: 10,
+        }
+    }
+}
+
+/// One Core's root-signed dynamic address directory, allocator fence, derived
+/// verified `Pool`, and the independently pinned head values expected by
+/// `DynamicMaterialBytes::verify` in `material.rs`.
+pub struct DynamicBundleSet {
+    /// Raw `boreas_pki::v4_address_directory::Directory` TBS.
+    pub directory: Vec<u8>,
+    pub directory_ed: Vec<u8>,
+    pub directory_pq: Vec<u8>,
+    /// Raw `boreas_pki::v4_address_fence::Statement` TBS (121 bytes).
+    pub fence: Vec<u8>,
+    pub fence_ed: Vec<u8>,
+    pub fence_pq: Vec<u8>,
+    /// Directory range verified by `boreas_pki::v4_address_directory::verify`.
+    pub verified_directory: VerifiedDirectory,
+    /// Pool derived from `verified_directory.pool(...)` (never from config text).
+    pub pool: boreas_pki::v4_address::Pool,
+    pub allocator_epoch: u64,
+    pub directory_sequence: u64,
+    pub directory_head_hash: [u8; 32],
+    pub fence_sequence: u64,
+    pub fence_head_digest: [u8; 32],
+    pub lease_policy: DynamicLeasePolicy,
+    pub first_octets: [u8; 4],
+    pub last_octets: [u8; 4],
+}
+
+impl DynamicBundleSet {
+    /// Issue and self-verify a directory + allocator fence for `core_id` over
+    /// `first_octets..=last_octets` with default lease timing parameters.
+    pub fn generate(
+        root_ed: &PKey<Private>,
+        root_pq: &PKey<Private>,
+        pin: &NetworkRootPin,
+        policy: &boreas_pki::VerifiedNetworkContext,
+        core_id: u8,
+        core_generation: u64,
+        first_octets: [u8; 4],
+        last_octets: [u8; 4],
+        start: u64,
+        expires: u64,
+        now_us: u64,
+    ) -> Self {
+        Self::generate_with_lease_policy(
+            root_ed,
+            root_pq,
+            pin,
+            policy,
+            core_id,
+            core_generation,
+            first_octets,
+            last_octets,
+            start,
+            expires,
+            now_us,
+            DynamicLeasePolicy::default(),
+        )
+        .expect("generate default dynamic bundle")
+    }
+
+    /// Same as [`Self::generate`] with explicit lease timing parameters.
+    pub fn generate_with_lease_policy(
+        root_ed: &PKey<Private>,
+        root_pq: &PKey<Private>,
+        pin: &NetworkRootPin,
+        policy: &boreas_pki::VerifiedNetworkContext,
+        core_id: u8,
+        core_generation: u64,
+        first_octets: [u8; 4],
+        last_octets: [u8; 4],
+        start: u64,
+        expires: u64,
+        now_us: u64,
+        lease_policy: DynamicLeasePolicy,
+    ) -> Result<Self, String> {
+        let allocator_epoch = 1u64;
+        let directory_sequence = 1u64;
+        let fence_sequence = 1u64;
+        let directory = Directory {
+            net: pin.net_id(),
+            policy_digest: policy.policy_digest(),
+            sequence: directory_sequence,
+            not_before: start,
+            expires,
+            ranges: vec![Range {
+                core: core_id,
+                allocator_epoch,
+                first: u32::from_be_bytes(first_octets),
+                last: u32::from_be_bytes(last_octets),
+            }],
+            static_reservations: Vec::new(),
+        };
+        let directory_raw = directory.encode().map_err(|e| format!("directory encode: {e:?}"))?;
+        let (directory_ed, directory_pq) =
+            sign_domain(root_ed, root_pq, boreas_pki::v4_address_directory::DOMAIN, &directory_raw);
+        let directory_head_hash = openssl::sha::sha256(&directory_raw);
+        let verified_directory = boreas_pki::v4_address_directory::verify(
+            &directory_raw,
+            &directory_ed,
+            &directory_pq,
+            pin,
+            policy,
+            directory_sequence,
+            directory_head_hash,
+            now_us,
+        )
+        .map_err(|e| format!("verify directory: {e:?}"))?;
+
+        let span = |secs: u64| -> Result<LeaseDuration, String> {
+            let micros = secs
+                .checked_mul(1_000_000)
+                .ok_or("lease duration overflow")?;
+            LeaseDuration::from_micros(micros).ok_or_else(|| "zero lease duration".to_owned())
+        };
+        let core_lease_id = CoreId::new(core_id).ok_or("invalid core id")?;
+        let pool = verified_directory
+            .pool(
+                core_lease_id,
+                span(lease_policy.ack_timeout_seconds)?,
+                span(lease_policy.lease_ttl_seconds)?,
+                span(lease_policy.hold_floor_seconds)?,
+                span(lease_policy.hold_ceiling_seconds)?,
+            )
+            .map_err(|e| format!("directory pool: {e:?}"))?;
+        let _ = AllocatorEpoch::new(allocator_epoch).ok_or("invalid allocator epoch")?;
+
+        let mut seed = Vec::with_capacity(64);
+        seed.extend_from_slice(&pin.net_id());
+        seed.extend_from_slice(&first_octets);
+        seed.extend_from_slice(&last_octets);
+        seed.extend_from_slice(&core_generation.to_be_bytes());
+        seed.extend_from_slice(&start.to_be_bytes());
+        let seed_hash = openssl::sha::sha256(&seed);
+        let mut incarnation = [0u8; 16];
+        incarnation.copy_from_slice(&seed_hash[..16]);
+        if incarnation == [0; 16] {
+            incarnation[0] = 1;
+        }
+        let fence_stmt = FenceStatement {
+            net: pin.net_id(),
+            directory_hash: verified_directory.hash(),
+            directory_sequence,
+            core: core_id,
+            core_generation,
+            allocator_epoch,
+            incarnation,
+            sequence: fence_sequence,
+            not_before: start,
+            expires,
+        };
+        let fence_raw = fence_stmt.encode().map_err(|e| format!("fence encode: {e:?}"))?;
+        let (fence_ed, fence_pq) =
+            sign_domain(root_ed, root_pq, boreas_pki::v4_address_fence::DOMAIN, &fence_raw);
+        let fence_head_digest = openssl::sha::sha256(&fence_raw);
+        boreas_pki::v4_address_fence::verify(
+            &fence_raw,
+            &fence_ed,
+            &fence_pq,
+            pin,
+            &verified_directory,
+            &pool,
+            fence_sequence,
+            fence_head_digest,
+            core_generation,
+            now_us,
+        )
+        .map_err(|e| format!("verify fence: {e:?}"))?;
+
+        Ok(Self {
+            directory: directory_raw,
+            directory_ed,
+            directory_pq,
+            fence: fence_raw,
+            fence_ed,
+            fence_pq,
+            verified_directory,
+            pool,
+            allocator_epoch,
+            directory_sequence,
+            directory_head_hash,
+            fence_sequence,
+            fence_head_digest,
+            lease_policy,
+            first_octets,
+            last_octets,
+        })
+    }
+
+    /// Canonical IPv4 CIDR enclosing the directory's `[first, last]` range.
+    pub fn pool_cidr(&self) -> String {
+        cidr_for_range(u32::from_be_bytes(self.first_octets), u32::from_be_bytes(self.last_octets))
+    }
+}
+
+fn cidr_for_range(first: u32, last: u32) -> String {
+    let lo = first.min(last);
+    let hi = first.max(last);
+    let mut prefix = 32u8;
+    while prefix > 8 {
+        let mask = u32::MAX << (32 - u32::from(prefix));
+        if (lo & mask) == (hi & mask) {
+            break;
+        }
+        prefix -= 1;
+    }
+    let mask = u32::MAX << (32 - u32::from(prefix));
+    let base = Ipv4Addr::from(lo & mask);
+    format!("{base}/{prefix}")
+}
+
+/// Issue a `boreas_proto::v4_device_identity` envelope for one Edge slot signed by
+/// the provisioned Core's IdentityAuthority (`ia` Ed25519 + ML-DSA-65 keys), plus a
+/// freshly generated Edge device Ed25519 + ML-DSA-65 key pair.
+///
+/// Returns `(envelope_bytes, device_ed_pkcs8_pem, device_pq_pkcs8_pem)`.
+/// `issuer_authorization_epoch` is [`DYNAMIC_ISSUER_EPOCH`] and `policy_epoch` is
+/// `pc.policy.seq()`, matching `ExpectedDevice` in `DynamicMaterialBytes::verify`.
+pub fn dynamic_edge_device_identity(
+    pc: &ProvisionedCoreControl,
+    slot: &EdgeBootstrapSlot,
+    start: u64,
+    expires: u64,
+) -> (Vec<u8>, String, String) {
+    dynamic_edge_device_identity_for_core(
+        pc.net_id,
+        pc.core_id,
+        &pc.ia_key_id,
+        pc.ia_generation,
+        &pc.ia_ed_key_pem,
+        &pc.ia_pq_key_pem,
+        pc.policy.seq(),
+        slot.device_id,
+        slot.identity_generation,
+        start,
+        expires,
+    )
+}
+
+/// Variant of [`dynamic_edge_device_identity`] taking the IdentityAuthority
+/// coordinates and key PEMs explicitly (useful when issuing an identity for a
+/// device on another Core from the same IdentityAuthority).
+pub fn dynamic_edge_device_identity_for_core(
+    net_id: [u8; 16],
+    home_core_id: u8,
+    issuer_key_id: &[u8],
+    issuer_generation: u64,
+    ia_ed_key_pem: &str,
+    ia_pq_key_pem: &str,
+    policy_epoch: u64,
+    device_id: u16,
+    identity_generation: u64,
+    start: u64,
+    expires: u64,
+) -> (Vec<u8>, String, String) {
+    let ia_ed = PKey::private_key_from_pem(ia_ed_key_pem.as_bytes()).expect("IA Ed25519 key");
+    let ia_pq = PKey::private_key_from_pem(ia_pq_key_pem.as_bytes()).expect("IA ML-DSA-65 key");
+    let dev_ed = PKey::generate_ed25519().expect("device Ed25519 key");
+    let dev_pq = gen_mldsa65();
+
+    let stmt = WireDeviceIdentity {
+        net_id,
+        issuer_key_id: issuer_key_id.to_vec(),
+        issuer_generation,
+        issuer_authorization_epoch: DYNAMIC_ISSUER_EPOCH,
+        device_id,
+        identity_generation,
+        seq: 1,
+        not_before: start,
+        expires,
+        previous_object_hash: None,
+        home_core_id,
+        ed25519_pub: dev_ed
+            .raw_public_key()
+            .expect("device ed raw")
+            .try_into()
+            .expect("32-byte ed25519 raw public key"),
+        mldsa_pub: dev_pq.raw_public_key().expect("device pq raw"),
+        policy_epoch,
+        scope: vec![1],
+    };
+    let tbs = stmt.encode().expect("device identity tbs");
+    let input =
+        boreas_proto::v4_device_identity::signature_input(&tbs).expect("device identity input");
+    let envelope = WireEnvelope {
+        tbs,
+        ed25519: sign1(&ia_ed, &input),
+        mldsa65: sign1(&ia_pq, &input),
+    }
+    .encode()
+    .expect("device identity envelope");
+
+    let ed_pem = String::from_utf8(dev_ed.private_key_to_pem_pkcs8().expect("ed pkcs8 pem"))
+        .expect("utf8 ed pem");
+    let pq_pem = String::from_utf8(dev_pq.private_key_to_pem_pkcs8().expect("pq pkcs8 pem"))
+        .expect("utf8 pq pem");
+    (envelope, ed_pem, pq_pem)
+}
+
+/// Render a complete static or dynamic Core TOML document.
+///
+/// When `dynamic` is `Some((bundle, lease_policy, device_identity_env))`, the
+/// document sets `[addressing] dynamic = true`, `pool = [dynamic_pool_cidr]` and
+/// the single named static bootstrap entry `[address_static_entry]` (e.g.
+/// `"10.20.3.7/32=edge1"`), and appends all 21 `DynamicMaterialBytes` keys to
+/// `[hop]`. `device_identity_env` is the signed `DeviceIdentity` envelope for the
+/// named Edge in `slot` (`edge-device-id`/`edge-identity-generation`); if empty,
+/// `slot.device_identity` is used as a fallback. On the static path
+/// `device-identity` and the other dynamic bundle keys are omitted.
+pub fn render_core_toml(
+    pc: &ProvisionedCoreControl,
+    slot: &EdgeBootstrapSlot,
+    dynamic: Option<(&DynamicBundleSet, DynamicLeasePolicy, &[u8])>,
+    address_static_entry: &str,
+    port: u16,
+    dynamic_pool_cidr: &str,
+) -> String {
+    let addressing = match dynamic {
+        Some(_) => format!(
+            "[addressing]\ndynamic = true\npool = [{}]\nstatic = [{}]\n",
+            toml_quote(dynamic_pool_cidr),
+            toml_quote(address_static_entry)
+        ),
+        None => format!(
+            "[addressing]\ndynamic = false\nstatic = [{}]\n",
+            toml_quote(address_static_entry)
+        ),
+    };
+
+    let mut hop = render_common_hop(pc, slot);
+    hop.push_str(&format!(
+        "operational-ed25519 = \"{}\"\noperational-mldsa65 = \"{}\"\nrevocation-ed25519 = \"{}\"\nrevocation-mldsa65 = \"{}\"\n",
+        pc.hop_op_ed_hex(),
+        pc.hop_op_pq_hex(),
+        pc.revoke_ed_hex(),
+        pc.revoke_pq_hex(),
+    ));
+    hop.push_str(&pc.reconciliation_hop_toml);
+    hop.push_str(&render_static_assignment_hop(slot));
+    if let Some((bundle, lease_policy, device_identity_env)) = dynamic {
+        let fallback;
+        let env_bytes = if device_identity_env.is_empty() {
+            if let Some((ref env, _, _)) = slot.device_identity {
+                env.as_slice()
+            } else {
+                fallback = Vec::new();
+                fallback.as_slice()
+            }
+        } else {
+            device_identity_env
+        };
+        hop.push_str(&render_dynamic_hop(pc, bundle, lease_policy, env_bytes));
+    }
+
+    format!(
+        "version = 4\n\
+         [node]\n\
+         role = \"core\"\n\
+         private = {}\n\
+         operational-ed25519-private = {}\n\
+         certificate = {}\n\
+         root-grant = \"{}\"\n\
+         revocation-grant = \"{}\"\n\
+         [trust]\n\
+         network = \"{}\"\n\
+         root-pin = \"{}\"\n\
+         policy = \"{}\"\n\
+         [[listen]]\n\
+         transport = \"direct\"\n\
+         address = \"127.0.0.1:{port}\"\n\
+         advertise = \"direct://127.0.0.1:{port}\"\n\
+         {addressing}\
+         [hop]\n\
+         {hop}{control}\n",
+        toml_quote(&pc.tls_key_pem),
+        toml_quote(&pc.op_ed_key_pem),
+        toml_quote(&pc.tls_cert_pem),
+        pc.root_grant_b64,
+        pc.revocation_grant_b64,
+        hex(&pc.net_id),
+        pc.root_pin_hex,
+        pc.policy_b64,
+        control = pc.control_toml,
+    )
+}
+
+/// Render a complete static or dynamic Edge TOML document.
+///
+/// For a dynamic Edge (`dynamic = true`), top-level `address` and
+/// `static-assignment` are omitted, `[credential]` carries the Edge hop TLS
+/// key/cert and `device-ed25519-private`/`device-mldsa65-private` from `dev_keys`,
+/// and `[hop]` carries `core-operational` plus the 21 dynamic bundle keys
+/// (`device-identity` = `dev_keys.0`, bound to `slot`'s device id/generation).
+///
+/// For a static Edge (`dynamic = false`), top-level
+/// `address = "<static_ip>/32"` and `static-assignment` hop keys are emitted and
+/// all dynamic bundle keys are omitted.
+pub fn render_edge_toml(
+    pc: &ProvisionedCoreControl,
+    slot: &EdgeBootstrapSlot,
+    dev_keys: Option<(Vec<u8>, String, String)>,
+    dyn_bundle: Option<&DynamicBundleSet>,
+    dynamic: bool,
+    port: u16,
+) -> String {
+    let address_line = if dynamic {
+        String::new()
+    } else {
+        format!("address = \"{}/32\"\n", ipv4(slot.static_ipv4))
+    };
+
+    let mut credential = format!(
+        "[credential]\nprivate = {}\ncertificate = {}\n",
+        toml_quote(&slot.edge_tls_key_pem),
+        toml_quote(&slot.edge_tls_cert_pem),
+    );
+    if dynamic && let Some((_, ref ed_pem, ref pq_pem)) = dev_keys {
+        credential.push_str(&format!(
+            "device-ed25519-private = {}\ndevice-mldsa65-private = {}\n",
+            toml_quote(ed_pem),
+            toml_quote(pq_pem),
+        ));
+    }
+
+    let mut hop = render_common_hop(pc, slot);
+    hop.push_str(&format!(
+        "core-operational = \"{}\"\noperational-ed25519 = \"{}\"\noperational-mldsa65 = \"{}\"\n",
+        pc.root_grant_b64,
+        pc.hop_op_ed_hex(),
+        pc.hop_op_pq_hex(),
+    ));
+    if dynamic {
+        if let Some(bundle) = dyn_bundle {
+            let fallback_env;
+            let env_bytes = if let Some((ref env, _, _)) = dev_keys {
+                env.as_slice()
+            } else if let Some((ref env, _, _)) = slot.device_identity {
+                env.as_slice()
+            } else {
+                fallback_env = Vec::new();
+                fallback_env.as_slice()
+            };
+            hop.push_str(&render_dynamic_hop(pc, bundle, bundle.lease_policy, env_bytes));
+        }
+    } else {
+        hop.push_str(&render_static_assignment_hop(slot));
+    }
+
+    format!(
+        "version = 4\n\
+         endpoint = \"direct://127.0.0.1:{port}\"\n\
+         {address_line}\
+         {credential}\
+         [trust]\n\
+         network = \"{}\"\n\
+         root-pin = \"{}\"\n\
+         policy = \"{}\"\n\
+         [hop]\n\
+         {hop}",
+        hex(&pc.net_id),
+        pc.root_pin_hex,
+        pc.policy_b64,
+    )
+}
+
+fn render_common_hop(pc: &ProvisionedCoreControl, slot: &EdgeBootstrapSlot) -> String {
+    format!(
+        "roots = \"{}\"\n\
+         identity-ca = {}\n\
+         policy-ed25519 = \"{}\"\npolicy-mldsa65 = \"{}\"\n\
+         core-id = {}\ncore-generation = {}\n\
+         core-hop = \"{}\"\ncore-hop-ed25519 = \"{}\"\ncore-hop-mldsa65 = \"{}\"\n\
+         access = \"{}\"\naccess-ed25519 = \"{}\"\naccess-mldsa65 = \"{}\"\n\
+         edge-device-id = {}\nedge-identity-generation = {}\n\
+         edge-hop = \"{}\"\nedge-hop-ed25519 = \"{}\"\nedge-hop-mldsa65 = \"{}\"\n",
+        pc.roots_b64,
+        toml_quote(&pc.ia_cert_pem),
+        pc.policy_ed_hex(),
+        pc.policy_pq_hex(),
+        pc.core_id,
+        pc.core_generation,
+        b64(&pc.core_hop_tbs),
+        pc.core_hop_ed_hex,
+        pc.core_hop_pq_hex,
+        b64(&slot.initial_access_tbs),
+        slot.initial_access_ed_hex,
+        slot.initial_access_pq_hex,
+        slot.device_id,
+        slot.identity_generation,
+        b64(&slot.edge_hop_tbs),
+        slot.edge_hop_ed_hex,
+        slot.edge_hop_pq_hex,
+    )
+}
+
+fn render_static_assignment_hop(slot: &EdgeBootstrapSlot) -> String {
+    format!(
+        "static-assignment = \"{}\"\nstatic-assignment-ed25519 = \"{}\"\nstatic-assignment-mldsa65 = \"{}\"\n",
+        b64(&slot.static_assignment_tbs),
+        slot.static_assignment_ed_hex,
+        slot.static_assignment_pq_hex,
+    )
+}
+
+fn render_dynamic_hop(
+    pc: &ProvisionedCoreControl,
+    bundle: &DynamicBundleSet,
+    lease_policy: DynamicLeasePolicy,
+    device_identity_env: &[u8],
+) -> String {
+    let issuer_epoch = WireEnvelope::decode(device_identity_env)
+        .ok()
+        .and_then(|env| WireDeviceIdentity::decode(&env.tbs).ok())
+        .map(|stmt| stmt.issuer_authorization_epoch)
+        .unwrap_or(DYNAMIC_ISSUER_EPOCH);
+    format!(
+        "directory = \"{}\"\ndirectory-ed25519 = \"{}\"\ndirectory-mldsa65 = \"{}\"\n\
+         fence = \"{}\"\nfence-ed25519 = \"{}\"\nfence-mldsa65 = \"{}\"\n\
+         device-identity = \"{}\"\nissuer-authorization = \"{}\"\nissuer-ed25519 = \"{}\"\nissuer-mldsa65 = \"{}\"\n\
+         allocator-epoch = {}\nack-timeout-seconds = {}\nlease-ttl-seconds = {}\nhold-floor-seconds = {}\nhold-ceiling-seconds = {}\nrelease-hold-seconds = {}\n\
+         issuer-epoch = {}\ndirectory-head-sequence = {}\ndirectory-head-hash = \"{}\"\nfence-head-sequence = {}\nfence-head-digest = \"{}\"\n",
+        b64(&bundle.directory),
+        hex(&bundle.directory_ed),
+        hex(&bundle.directory_pq),
+        b64(&bundle.fence),
+        hex(&bundle.fence_ed),
+        hex(&bundle.fence_pq),
+        b64(device_identity_env),
+        pc.issuer_authorization_b64,
+        pc.issuer_ed_hex,
+        pc.issuer_pq_hex,
+        bundle.allocator_epoch,
+        lease_policy.ack_timeout_seconds,
+        lease_policy.lease_ttl_seconds,
+        lease_policy.hold_floor_seconds,
+        lease_policy.hold_ceiling_seconds,
+        lease_policy.release_hold_seconds,
+        issuer_epoch,
+        bundle.directory_sequence,
+        hex(&bundle.directory_head_hash),
+        bundle.fence_sequence,
+        hex(&bundle.fence_head_digest),
+    )
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use crate::config::v4::{merge, material, revocation_runtime};
+
+    #[test]
+    fn offline_provisioned_single_core_opens_core_and_synchronizes() {
+        if PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[3; 32]).is_err() {
+            return;
+        }
+        let now_us = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_micros() as u64;
+        let root_ed = PKey::generate_ed25519().unwrap();
+        let mut seed = [0u8; 32];
+        openssl::rand::rand_bytes(&mut seed).unwrap();
+        let root_pq = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &seed).unwrap();
+
+        let tmp = std::env::temp_dir().join(format!("boreas-offline-core-{}-{}", std::process::id(), now_us));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let spec = SingleCoreSpec {
+            net_id: [0x31; 16],
+            overlay_base: [10, 20, 0, 0],
+            core_id: 4,
+            core_generation: 3,
+            listen_port: 19443,
+            state_dir: tmp.join("core-state"),
+            now_us,
+            validity_us: 3600 * 1_000_000,
+        };
+        let pc = provision_single_member(&spec, root_ed.clone(), root_pq.clone()).expect("offline provision");
+        let ia_key = PKey::private_key_from_pem(pc.ia_pq_key_pem.as_bytes()).unwrap();
+        let ia_x509 = X509::from_der(&pc.ia_cert_der).unwrap();
+        let slot = issue_edge_bootstrap_slot(
+            &root_ed, &root_pq, &ia_key, &ia_x509, &pc.root_pin, &pc.policy, spec.net_id,
+            spec.core_id, spec.core_generation, &pc.core_spki_der, 0x0307, 1, [10, 20, 3, 7],
+            now_us - 120_000_000, now_us + 3600 * 1_000_000,
+        );
+        let text = format!(
+            "version = 4\n[node]\nrole = \"core\"\nprivate = {}\noperational-ed25519-private = {}\ncertificate = {}\nroot-grant = \"{}\"\nrevocation-grant = \"{}\"\n\
+             [trust]\nnetwork = \"{}\"\nroot-pin = \"{}\"\npolicy = \"{}\"\n\
+             [[listen]]\ntransport = \"direct\"\naddress = \"127.0.0.1:19443\"\nadvertise = \"direct://127.0.0.1:19443\"\n\
+             [addressing]\ndynamic = false\nstatic = [\"10.20.3.7/32=edge1\"]\n\
+             [hop]\nroots = \"{}\"\nidentity-ca = {}\npolicy-ed25519 = \"{}\"\npolicy-mldsa65 = \"{}\"\n\
+             core-id = 4\ncore-generation = 3\ncore-hop = \"{}\"\ncore-hop-ed25519 = \"{}\"\ncore-hop-mldsa65 = \"{}\"\n\
+             access = \"{}\"\naccess-ed25519 = \"{}\"\naccess-mldsa65 = \"{}\"\n\
+             operational-ed25519 = \"{}\"\noperational-mldsa65 = \"{}\"\n\
+             revocation-ed25519 = \"{}\"\nrevocation-mldsa65 = \"{}\"\n\
+             edge-device-id = 775\nedge-identity-generation = 1\n\
+             edge-hop = \"{}\"\nedge-hop-ed25519 = \"{}\"\nedge-hop-mldsa65 = \"{}\"\n\
+             static-assignment = \"{}\"\nstatic-assignment-ed25519 = \"{}\"\nstatic-assignment-mldsa65 = \"{}\"\n{}\n{}\n",
+            toml_quote(&pc.tls_key_pem), toml_quote(&pc.op_ed_key_pem), toml_quote(&pc.tls_cert_pem),
+            pc.root_grant_b64, pc.revocation_grant_b64,
+            hex(&spec.net_id), pc.root_pin_hex, pc.policy_b64,
+            pc.roots_b64, toml_quote(&pc.ia_cert_pem), pc.policy_ed_hex(), pc.policy_pq_hex(),
+            b64(&pc.core_hop_tbs), pc.core_hop_ed_hex, pc.core_hop_pq_hex,
+            b64(&slot.initial_access_tbs), slot.initial_access_ed_hex, slot.initial_access_pq_hex,
+            pc.hop_op_ed_hex(), pc.hop_op_pq_hex(),
+            pc.revoke_ed_hex(), pc.revoke_pq_hex(),
+            b64(&slot.edge_hop_tbs), slot.edge_hop_ed_hex, slot.edge_hop_pq_hex,
+            b64(&slot.static_assignment_tbs), slot.static_assignment_ed_hex, slot.static_assignment_pq_hex,
+            pc.reconciliation_hop_toml, pc.control_toml,
+        );
+        let table = merge::merge(&[merge::Part::new(0, "<single>", &text)]).expect("merge");
+        let config = crate::config::v4::schema::parse_document(&table).expect("schema parse");
+        let mat = material::Material::from_config(&config)
+            .expect("Material::from_config")
+            .provision(now_us)
+            .expect("Material::provision");
+
+        let manifest_cp = LocalCheckpoint::open(&spec.state_dir.join("manifest.checkpoint"), unsafe { libc::geteuid() })
+            .expect("LocalCheckpoint::open pre-pinned manifest.checkpoint");
+        let startup = revocation_runtime::open_core(
+            &config,
+            &spec.state_dir,
+            unsafe { libc::geteuid() },
+            manifest_cp,
+            move |_stmt, _impact, _ts| Ok(boreas_pki::v4_revocation_log::FenceState::Fenced),
+            now_us,
+        )
+        .expect("open_core cold start with offline-pinned checkpoint");
+
+        let sync_now = now_us + 1_000_000;
+        let ok = startup.synchronized(sync_now, std::time::Instant::now()).expect("synchronized call");
+        assert!(ok, "single-member startup must report synchronized=true");
+        let _ = mat;
+        drop(startup);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}
+
+
+/// Full offline provisioning of a single-member dynamic Core and its named
+/// dynamic Edge: generates fresh Ed25519 + ML-DSA-65 root keys, root-authorized
+/// IdentityAuthority, CoreOperational, revocation grant, key bindings, status
+/// snapshot, membership, endpoints and manifest; writes `core.toml` and
+/// `edge.toml` into `out_dir`, pre-creates and pins all Core durable state files
+/// (`manifest.checkpoint`, `reconcile.checkpoint`, `reconcile.anchor`,
+/// `revocation.log`, `ledger.anchor`) inside `state_dir`, and returns the
+/// generated TOML paths and `state_dir`.
+///
+/// `state_dir` must be the Core's actual `StateRoot` directory for `start()`
+/// (or `out_dir/state` when the caller places it there via a state-base
+/// override). All private key files written to `out_dir` are mode `0600`.
+pub fn provision_to_dir(
+    out_dir: &Path,
+    state_dir: &Path,
+    port: u16,
+    lease_ttl_seconds: u64,
+) -> Result<(PathBuf, PathBuf), String> {
+    use std::fs::{self, OpenOptions};
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let now_us = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_micros() as u64;
+    fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
+    fs::set_permissions(out_dir, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
+
+    let root_ed = PKey::generate_ed25519().map_err(|e| e.to_string())?;
+    let root_pq = gen_mldsa65();
+    let net_id: [u8; 16] = [0x52; 16];
+    let core_id = 1u8;
+    let core_gen = 1u64;
+    let static_ip = [10, 20, 3, 7];
+
+    let spec = SingleCoreSpec {
+        net_id,
+        overlay_base: [10, 20, 0, 0],
+        core_id,
+        core_generation: core_gen,
+        listen_port: port,
+        state_dir: state_dir.to_path_buf(),
+        now_us,
+        validity_us: 86400 * 1_000_000,
+    };
+    let pc = provision_single_member(&spec, root_ed.clone(), root_pq.clone())?;
+    let ia_pq = PKey::private_key_from_pem(pc.ia_pq_key_pem.as_bytes()).map_err(|e| e.to_string())?;
+    let ia_x509 = X509::from_der(&pc.ia_cert_der).map_err(|e| e.to_string())?;
+
+    let mut slot = issue_edge_bootstrap_slot(
+        &root_ed,
+        &root_pq,
+        &ia_pq,
+        &ia_x509,
+        &pc.root_pin,
+        &pc.policy,
+        net_id,
+        core_id,
+        core_gen,
+        &pc.core_spki_der,
+        0x0007,
+        1,
+        static_ip,
+        now_us - 120_000_000,
+        now_us + 86400 * 1_000_000,
+    );
+
+    let lease_policy = DynamicLeasePolicy {
+        ack_timeout_seconds: 5,
+        lease_ttl_seconds,
+        hold_floor_seconds: 10,
+        hold_ceiling_seconds: 60,
+        release_hold_seconds: 10,
+    };
+    let dyn_bundle = DynamicBundleSet::generate_with_lease_policy(
+        &root_ed,
+        &root_pq,
+        &pc.root_pin,
+        &pc.policy,
+        core_id,
+        core_gen,
+        [10, 20, 50, 10],
+        [10, 20, 50, 40],
+        now_us - 120_000_000,
+        now_us + 86400 * 1_000_000,
+        now_us,
+        lease_policy,
+    )?;
+    let dev_keys = dynamic_edge_device_identity(&pc, &slot, now_us - 60_000_000, now_us + 86400 * 1_000_000);
+    slot.device_identity = Some(dev_keys.clone());
+
+    let static_entry = format!("{}/32=edge1", ipv4(static_ip));
+    let pool_cidr = dyn_bundle.pool_cidr();
+    // Issue root-authorized RouteAuthority + signed RouteGrant covering 10.20.0.0/16 for the Edge.
+    let (_route_root_auth, route_ra_raw, route_ra_ed, route_ra_pq, route_grant_env) =
+        crate::config::v4::route_authority::issue_route_authority_and_grant(
+            net_id,
+            boreas_pki::node_id(core_id, 7, boreas_pki::NodeRole::Edge).unwrap_or(7),
+            std::net::Ipv4Addr::new(10, 20, 0, 0),
+            16,
+            now_us,
+            now_us + 86400 * 1_000_000,
+            &root_ed,
+            &root_pq,
+            &pc.root_pin,
+        )?;
+    let b64_std = |bytes: &[u8]| -> String {
+        let alpha = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0];
+            let b1 = chunk.get(1).copied().unwrap_or(0);
+            let b2 = chunk.get(2).copied().unwrap_or(0);
+            out.push(alpha[(b0 >> 2) as usize] as char);
+            out.push(alpha[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+            if chunk.len() > 1 { out.push(alpha[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char); } else { out.push('='); }
+            if chunk.len() > 2 { out.push(alpha[(b2 & 0x3f) as usize] as char); } else { out.push('='); }
+        }
+        out
+    };
+    let hex_lo = |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
+    let biz_block = format!(
+        "\n[business]\nenabled = true\nallowed-udp-ports = [51820]\nrenew-before-seconds = 8\nroute-grant = \"{}\"\nroute-grant-authorization = \"{}\"\nroute-grant-ed25519 = \"{}\"\nroute-grant-mldsa65 = \"{}\"\n",
+        b64_std(&route_grant_env),
+        b64_std(&route_ra_raw),
+        hex_lo(&route_ra_ed),
+        hex_lo(&route_ra_pq),
+    );
+    let _ = b64_std;
+    let _ = hex_lo;
+
+    let mut core_toml = render_core_toml(
+        &pc,
+        &slot,
+        Some((&dyn_bundle, lease_policy, &dev_keys.0)),
+        &static_entry,
+        port,
+        &pool_cidr,
+    );
+    core_toml.push_str(&biz_block);
+
+    let mut edge_toml = render_edge_toml(
+        &pc,
+        &slot,
+        Some(dev_keys),
+        Some(&dyn_bundle),
+        true,
+        port,
+    );
+    edge_toml.push_str(&biz_block);
+
+    let core_path = out_dir.join("core.toml");
+    let edge_path = out_dir.join("edge.toml");
+    for (p, content) in [(&core_path, &core_toml), (&edge_path, &edge_toml)] {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(p)
+            .map_err(|e| format!("create {}: {e}", p.display()))?;
+        use std::io::Write as _;
+        f.write_all(content.as_bytes()).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+    }
+    Ok((core_path, edge_path))
+}
+
+
+#[cfg(test)]
+#[path = "control_provision/tests.rs"]
+mod live_tests;

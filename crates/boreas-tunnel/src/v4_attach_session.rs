@@ -841,6 +841,37 @@ impl AttachmentEvidenceSeal {
         self.address.proof()
     }
 
+    /// Atomically rebind a dynamic lease seal to a strictly newer verified
+    /// `lease_epoch` of the *same* session/attachment after an in-band ADDRESS
+    /// `Renew` + `SignedAck` + `AckResult`. Static seals and cross-session or
+    /// non-advancing epochs are refused.
+    pub(crate) fn rebind_dynamic(
+        &mut self,
+        permit: VerifiedDynamicUsePermit,
+        proof: AddressProof,
+    ) -> Result<(), AttachError> {
+        if !self.address.is_dynamic() {
+            return Err(AttachError::AccessMismatch);
+        }
+        let Some(current) = &self.dynamic_permit else {
+            return Err(AttachError::AccessMismatch);
+        };
+        if permit.lease_id() != current.lease_id()
+            || permit.lease_epoch() <= current.lease_epoch()
+            || permit.address() != current.address()
+            || permit.allocator_epoch() != current.allocator_epoch()
+            || proof.mode != AddressMode::Dynamic
+            || proof.address != permit.address()
+            || AddressEpoch::from_raw(permit.lease_epoch()) != Some(proof.epoch)
+        {
+            return Err(AttachError::AccessMismatch);
+        }
+        self.dynamic_permit = Some(permit);
+        self.address = AddressEvidence::from_dynamic_proof(proof, self.dynamic_permit.as_ref().unwrap())
+            .map_err(|_| AttachError::AccessMismatch)?;
+        Ok(())
+    }
+
     /// UTC window of the initial access captured at sealing.
     #[must_use]
     pub const fn access_validity(&self) -> (u64, u64) {
@@ -1468,7 +1499,7 @@ impl OwnedDynamicLeaseBundle {
 /// 5. The guard must currently hold the dynamic `AddressProof` for exactly
 ///    the leased IPv4 at the lease epoch, and that IPv4 must be one
 ///    [`AddressMode::Dynamic`] may authorize.
-fn verify_dynamic_attach_evidence(
+pub(crate) fn verify_dynamic_attach_evidence(
     bundle: &SignedDynamicLeaseBundle<'_>,
     grant: &VerifiedAttachmentGrant,
     guard: &AdmissionGuard,

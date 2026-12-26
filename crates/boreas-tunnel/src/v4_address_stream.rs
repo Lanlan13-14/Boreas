@@ -124,6 +124,16 @@ impl AddressStream {
             flushing: false,
         })
     }
+    /// Stream identifier of this ADDRESS stream.
+    pub const fn stream_id(&self) -> crate::v4_stream::StreamId {
+        self.id
+    }
+
+    /// Whether no outbound message is queued or flushing.
+    pub const fn is_idle(&self) -> bool {
+        self.output.is_none() && !self.flushing
+    }
+
     fn now(&self) -> MonoTime {
         MonoTime::from_millis(u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX))
     }

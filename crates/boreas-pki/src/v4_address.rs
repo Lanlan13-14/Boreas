@@ -1305,6 +1305,21 @@ impl<S: DurableStore, A: LiveAuthority> Allocator<S, A> {
         }
         Ok(routable)
     }
+    /// Evaluate `routable` for whichever lease row currently occupies `address`
+    /// in this allocator's durable state, using that row's exact current
+    /// `LeaseBinding` (never a caller-supplied binding that may be stale).
+    pub fn routable_address(
+        &mut self,
+        access: &VerifiedInitialAccess,
+        attachment: &VerifiedAttachmentGrant,
+        address: LeaseAddress,
+        now: LeaseTime,
+    ) -> Result<bool, Error> {
+        let index = self.index(address)?;
+        let binding = self.rows[index].binding().ok_or(Error::MissingOrInvalidState)?;
+        self.routable(access, attachment, binding, now)
+    }
+
     /// Trusted lifecycle driver only: revoke/close must fence data plane before
     /// acknowledging an event. Binding check prevents fencing a replacement.
     pub fn fence(

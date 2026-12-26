@@ -539,6 +539,109 @@ pub fn apply_static_network(
     }
 }
 
+/// Install an Edge's lease address TUN (already configured by `apply_*_network`)
+/// or a Core's protocol-defined overlay VIP (`expected_vip(core_id, 1, Core)`)
+/// on a fresh TUN, returning a `LinuxNetGuard` owning its address for cleanup.
+/// No forwarding routes are added by this helper.
+pub fn install_overlay_vip_tun(
+    vip: Ipv4Addr,
+    tun: LinuxTunSettings,
+) -> Result<LinuxNetGuard, LinuxNetFailure> {
+    validate_tun_settings(&tun).map_err(failure_without_cleanup)?;
+    if vip.is_multicast() || vip.is_broadcast() || vip.is_unspecified() || vip.is_loopback() {
+        return Err(failure_without_cleanup(LinuxNetError::InvalidIntent));
+    }
+    let runner =
+        IpRunner::locate().ok_or_else(|| failure_without_cleanup(LinuxNetError::IpToolMissing))?;
+    let (device, queue) = open_tun(&tun).map_err(failure_without_cleanup)?;
+    let tun_name = device.name().to_owned();
+    let adapter = IpRouteAdapter::new(runner, tun_name);
+    let mut guard = LinuxNetGuard {
+        device,
+        queue: Some(queue),
+        adapter,
+        address: vip,
+        address_owned: false,
+        cleanup: CleanupState::default(),
+    };
+    if let Err(error) = guard.install_address() {
+        return Err(fail_guard(guard, error));
+    }
+    Ok(guard)
+}
+
+
+struct CoreAuthenticatedSession {
+    generation: boreas_tun::v4_route_apply::RouteGeneration,
+}
+impl boreas_tun::v4_route_apply::AuthenticatedSession for CoreAuthenticatedSession {
+    fn is_current(&self) -> bool { true }
+    fn generation(&self) -> boreas_tun::v4_route_apply::RouteGeneration { self.generation }
+}
+
+/// Install a Core's overlay VIP on its TUN and apply a verified `RoutePlan`
+/// (built from root-authorized `RouteGrant`s) to `CoreTunHub` for packet forwarding.
+/// All created routes and the address are tracked by `LinuxNetGuard` for cleanup.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_core_overlay_network(
+    core_vip: Ipv4Addr,
+    plan: &RoutePlan,
+    network_id: [u8; 16],
+    instance_id: [u8; 16],
+    session_id: [u8; 16],
+    policy_epoch: u64,
+    access_epoch: u64,
+    tun: LinuxTunSettings,
+) -> Result<LinuxNetGuard, LinuxNetFailure> {
+    use boreas_tun::v4_route_apply::{
+        ExecutionAuthorization, RouteGeneration, SessionGuard, TransactionId, execute_route_plan,
+    };
+    validate_tun_settings(&tun).map_err(failure_without_cleanup)?;
+    let runner =
+        IpRunner::locate().ok_or_else(|| failure_without_cleanup(LinuxNetError::IpToolMissing))?;
+    let (device, queue) = open_tun(&tun).map_err(failure_without_cleanup)?;
+    let tun_name = device.name().to_owned();
+    let adapter = IpRouteAdapter::new(runner, tun_name);
+    let mut guard = LinuxNetGuard {
+        device,
+        queue: Some(queue),
+        adapter,
+        address: core_vip,
+        address_owned: false,
+        cleanup: CleanupState::default(),
+    };
+    let snapshot = match guard.adapter.observe_routes() {
+        Ok(s) => s,
+        Err(e) => return Err(fail_guard(guard, LinuxNetError::Adapter(e))),
+    };
+    let generation = RouteGeneration {
+        network_id,
+        instance_id,
+        session_id,
+        policy_epoch,
+        access_epoch,
+        authorization_epoch: 1,
+    };
+    let caller = CoreAuthenticatedSession { generation };
+    let session_guard = SessionGuard::new(&caller);
+    let tx_id = TransactionId::new(session_id).unwrap_or_else(|| {
+        TransactionId::new([1u8; 16]).expect("non-zero transaction id")
+    });
+    let authorization = match ExecutionAuthorization::authorize(
+        plan, generation, tx_id, &session_guard, snapshot,
+    ) {
+        Ok(a) => a,
+        Err(e) => return Err(fail_guard(guard, LinuxNetError::Authorization(e))),
+    };
+    if let Err(e) = guard.install_address() {
+        return Err(fail_guard(guard, e));
+    }
+    match execute_route_plan(plan, &authorization, &session_guard, &mut guard.adapter) {
+        TransactionOutcome::Committed(_) | TransactionOutcome::Noop(_) => Ok(guard),
+        TransactionOutcome::Failed(f) => Err(fail_guard(guard, LinuxNetError::Transaction(Box::new(f)))),
+    }
+}
+
 /// Dynamic local routing intent requires independently verified
 /// `RouteGrant`/`RouteOwnership` objects. Today no `CurrentStateSource`/
 /// `LiveState` view exists that binds a signed grant plus a still-valid

@@ -262,7 +262,7 @@ mod native {
         let now = observe_time(&mut floor)?;
         let root = StateRoot::derive(&loaded.config)?;
         root.ensure()?;
-        let _store = DurableStore::open(&root)?;
+        // `run_path` opens and holds `DurableStore` (`runtime.lock`); do not pre-lock it here.
         // Control evidence comes from this document's own `[core.control]`
         // section. There is deliberately no second `control.toml` read: a Core
         // starts from one self-contained configuration, so an operator cannot
@@ -617,6 +617,8 @@ mod native {
         fence: boreas_pki::v4_address_fence::VerifiedFence,
         pool: boreas_pki::v4_address::Pool,
         core: boreas_pki::v4_attach::VerifiedCoreOperational,
+        ed_der: Vec<u8>,
+        pq_der: Vec<u8>,
         bundle: Arc<super::super::material::ProvisionedDynamic>,
         policy: boreas_pki::VerifiedNetworkContext,
     }
@@ -758,6 +760,8 @@ mod native {
                 fence: fence.clone(),
                 pool: pool.clone(),
                 core: core.clone(),
+                ed_der: ed_der.to_vec(),
+                pq_der: pq_der.to_vec(),
                 bundle: Arc::new(dynamic),
                 policy,
             })
@@ -1200,7 +1204,7 @@ mod native {
         // frame is terminal rather than forwarded without authorization.
         // bounded idle/wait turn inside `drive_live`, so Core peers keep
         // reconciling while this Edge session is alive.
-        drive_live(outcome, utc_floor, install_now_us, scheduler)
+        drive_live(outcome, utc_floor, install_now_us, scheduler, &config, &provisioned, dynamic_pool, startup)
     }
 
     fn is_dynamic_edge(config: &Config) -> bool {
@@ -1227,6 +1231,7 @@ mod native {
             boreas_pki::v4_dynamic_lease::VerifiedDynamicUsePermit,
             OwnedDynamicLeaseBundle,
             u64,
+            boreas_tunnel::v4_address_client::AddressClient,
         ),
         RunError,
     > {
@@ -1490,7 +1495,7 @@ mod native {
             )
             .map_err(RunError::Attach)?;
         let _ = config;
-        Ok((permit, bundle, now_us))
+        Ok((permit, bundle, now_us, client_owner.client_snapshot()))
     }
 
     fn local_device_private_keys_der(
@@ -1554,7 +1559,7 @@ mod native {
         scheduler: &mut Option<&mut dyn ReconciliationDriver>,
     ) -> Result<(), RunError> {
         let started = outcome.started;
-        let (permit, bundle, _pump_now_us) = {
+        let (permit, bundle, _pump_now_us, active_client) = {
             let LiveAttach::Edge(session) = &mut outcome._session else {
                 return Err(RunError::RoleMismatch);
             };
@@ -1573,6 +1578,17 @@ mod native {
             .trusted_until_us
             .min(grant.validity().1)
             .min(permit.validity().1);
+        let (ed_der, pq_der) = local_device_private_keys_der(
+            provisioned,
+            provisioned.require_dynamic_context().map_err(RunError::Material)?,
+        )?;
+        outcome.edge_renew_state = Some(EdgeRenewHolder {
+            core: core_op.clone(),
+            device_ed_der: ed_der,
+            device_pq_der: pq_der,
+            active_client,
+            client_store: store.fork()?,
+        });
         outcome.promote_to_dynamic(permit, bundle, trusted_until_us);
 
         // Close ATTACH stream bilaterally and hand off to `BusinessSession` on the
@@ -1960,13 +1976,22 @@ mod native {
     /// keeps polling its peer slots while it serves one admitted Edge. It is
     /// never a `PacketAuthority`: it cannot authorize a packet, a lane, a
     /// TUN route or an address.
-    fn drive_live(
+    #[allow(clippy::too_many_arguments)]
+    fn drive_live<C, F>(
         mut outcome: AttachedSession,
         utc_floor: &mut u64,
         time_floor: u64,
         scheduler: &mut Option<&mut dyn ReconciliationDriver>,
-    ) -> Result<String, RunError> {
-        let result = handoff_and_drive(&mut outcome, utc_floor, time_floor, scheduler);
+        config: &Config,
+        provisioned: &super::super::material::ProvisionedMaterial,
+        dynamic_pool: Option<&DynamicPoolRuntime>,
+        startup: Option<&super::super::revocation_runtime::CoreStartup<C, F>>,
+    ) -> Result<String, RunError>
+    where
+        C: boreas_pki::v4_address_store::Checkpoint + Send + 'static,
+        F: FnMut(&boreas_proto::v4_revocation::Statement, &boreas_pki::v4_revoke_fence::Impact, u64) -> io::Result<boreas_pki::v4_revocation_log::FenceState> + Send + 'static,
+    {
+        let result = handoff_and_drive(&mut outcome, utc_floor, time_floor, scheduler, config, provisioned, dynamic_pool, startup);
         outcome.retire()?;
         result
     }
@@ -2087,17 +2112,30 @@ mod native {
         Ok(business)
     }
 
-    fn handoff_and_drive(
+    #[allow(clippy::too_many_arguments)]
+    fn handoff_and_drive<C, F>(
         outcome: &mut AttachedSession,
         utc_floor: &mut u64,
         time_floor: u64,
         scheduler: &mut Option<&mut dyn ReconciliationDriver>,
-    ) -> Result<String, RunError> {
-        let mut business = handoff_session(outcome, utc_floor, time_floor, scheduler)?;
-        let result = drive_business(&mut business, outcome, utc_floor, time_floor, scheduler);
-        business.shutdown();
-        drop(business);
-        result
+        config: &Config,
+        provisioned: &super::super::material::ProvisionedMaterial,
+        dynamic_pool: Option<&DynamicPoolRuntime>,
+        startup: Option<&super::super::revocation_runtime::CoreStartup<C, F>>,
+    ) -> Result<String, RunError>
+    where
+        C: boreas_pki::v4_address_store::Checkpoint + Send + 'static,
+        F: FnMut(&boreas_proto::v4_revocation::Statement, &boreas_pki::v4_revoke_fence::Impact, u64) -> io::Result<boreas_pki::v4_revocation_log::FenceState> + Send + 'static,
+    {
+        if !config.business.enabled {
+            let mut business = handoff_session(outcome, utc_floor, time_floor, scheduler)?;
+            let result = drive_business(&mut business, outcome, utc_floor, time_floor, scheduler);
+            business.shutdown();
+            drop(business);
+            return result;
+        }
+        let business = handoff_session(outcome, utc_floor, time_floor, scheduler)?;
+        drive_business_live(business, outcome, config, provisioned, dynamic_pool, startup, scheduler)
     }
 
     /// Long-lived business pump. Only `SessionEvent::Open` on the Event lane
@@ -2271,6 +2309,12 @@ mod native {
 
     impl StateRoot {
         fn derive(config: &Config) -> Result<Self, RunError> {
+            #[cfg(test)]
+            if let Some(override_base) = std::env::var_os("BOREAS_TEST_STATE_BASE").map(PathBuf::from)
+                && override_base.is_absolute()
+            {
+                return Self::derive_under(&override_base, config);
+            }
             Self::derive_under(Path::new(INSTALL_BASE), config)
         }
 
@@ -2445,6 +2489,14 @@ mod native {
                 _lock: lock,
                 transaction: self.transaction.clone(),
             })
+        }
+
+        pub(super) fn write_raw_atomic_public(&self, name: &str, bytes: &[u8]) -> Result<(), RunError> {
+            self.write_atomic(name, bytes)
+        }
+
+        pub(super) fn remove_raw_public(&self, name: &str) -> Result<(), std::io::Error> {
+            self.remove_raw(name)
         }
 
         fn write_atomic(&self, name: &str, bytes: &[u8]) -> Result<(), RunError> {
@@ -3620,6 +3672,14 @@ mod native {
     /// A verified handoff result. The constructor requires the attach module's
     /// private `AttachCommitted` ordering marker, so no caller can reach TUN or
     /// routing without a real, durably committed attachment.
+    struct EdgeRenewHolder {
+        core: boreas_pki::v4_attach::VerifiedCoreOperational,
+        device_ed_der: Vec<u8>,
+        device_pq_der: Vec<u8>,
+        active_client: boreas_tunnel::v4_address_client::AddressClient,
+        client_store: DurableStore,
+    }
+
     struct AttachedSession {
         /// Static branch only. `None` on a dynamic attachment: a dynamic
         /// lease is never relabelled as a static permit, and the static
@@ -3641,6 +3701,9 @@ mod native {
         _session: LiveAttach,
         _network: Option<LinuxNetGuard>,
         core_hop: Option<VerifiedCoreHopKey>,
+        peer_spki_der: Option<Vec<u8>>,
+        peer_identity: Option<boreas_tunnel::PeerIdentity>,
+        edge_renew_state: Option<EdgeRenewHolder>,
         started: Instant,
         trusted_until_us: u64,
         utc_floor: u64,
@@ -3684,6 +3747,9 @@ mod native {
                 _session: session,
                 _network: None,
                 core_hop: None,
+                peer_spki_der: None,
+                peer_identity: None,
+                edge_renew_state: None,
                 started,
                 trusted_until_us,
                 utc_floor,
@@ -3709,6 +3775,9 @@ mod native {
                 _session: session,
                 _network: None,
                 core_hop: None,
+                peer_spki_der: None,
+                peer_identity: None,
+                edge_renew_state: None,
                 started,
                 trusted_until_us,
                 utc_floor,
@@ -3747,6 +3816,11 @@ mod native {
         /// on a static one. Never presented as a static permit.
         fn dynamic_use_permit(&self) -> Option<&VerifiedDynamicUsePermit> {
             self.dynamic_permit.as_ref()
+        }
+
+        fn set_peer_transport_info(&mut self, spki_der: Vec<u8>, identity: boreas_tunnel::PeerIdentity) {
+            self.peer_spki_der = Some(spki_der);
+            self.peer_identity = Some(identity);
         }
 
         fn install_network(&mut self, guard: LinuxNetGuard) {
@@ -3936,6 +4010,8 @@ mod native {
             previous_permit,
         };
 
+        let exchange_spki = exchange.peer_spki_der().map_err(|_| RunError::Permit)?;
+        let exchange_peer_id = exchange.peer().identity();
         let mut session = boreas_tunnel::v4_attach_session::attach_edge(
             exchange,
             keepalive,
@@ -3963,6 +4039,7 @@ mod native {
                     (trusted_until_us, observed_utc),
                 );
                 out.core_hop = Some(core_hop);
+                out.set_peer_transport_info(exchange_spki.clone(), exchange_peer_id);
                 Ok(out)
             }
             EdgeBootstrapResult::GrantOnly(grant_box, committed, observed_utc) => {
@@ -3980,6 +4057,7 @@ mod native {
                     (trusted_until_us, observed_utc),
                 );
                 out.core_hop = Some(core_hop);
+                out.set_peer_transport_info(exchange_spki.clone(), exchange_peer_id);
                 Ok(out)
             }
         }
@@ -4076,6 +4154,8 @@ mod native {
             previous_permit,
         };
 
+        let exchange_spki = exchange.peer_spki_der().map_err(|_| RunError::Permit)?;
+        let exchange_peer_id = exchange.peer().identity();
         let mut session = boreas_tunnel::v4_attach_session::attach_core(
             exchange,
             keepalive,
@@ -4099,6 +4179,8 @@ mod native {
                     started,
                     (trusted_until_us, observed_utc),
                 );
+                let mut out = out;
+                out.set_peer_transport_info(exchange_spki.clone(), exchange_peer_id);
                 Ok(out)
             }
             CoreBootstrapResult::GrantOnly(grant_box, committed, observed_utc) => {
@@ -4119,6 +4201,7 @@ mod native {
                 let startup = startup.ok_or(RunError::DynamicAddressLiveOwnerMissing)?;
                 let tf = *utc_floor;
                 outcome.serve_dynamic_core(pool, startup, utc_floor, tf, &mut None)?;
+                outcome.set_peer_transport_info(exchange_spki, exchange_peer_id);
                 Ok(outcome)
             }
         }
@@ -4602,9 +4685,11 @@ mod native {
         // Local routing intent needs independently verified RouteGrant and
         // RouteOwnership objects; the static assignment/permit does not carry
         // them. Refuse rather than silently installing only part of the intent.
-        if !config.routing.accept.is_empty()
-            || !config.routing.advertise.is_empty()
-            || config.routing.accept_overlay
+        let has_route_grant = config.business.route_grant.is_some();
+        if !has_route_grant
+            && (!config.routing.accept.is_empty()
+                || !config.routing.advertise.is_empty()
+                || config.routing.accept_overlay)
         {
             return Err(RunError::RouteAuthorityUnavailable);
         }
@@ -4629,10 +4714,29 @@ mod native {
             // is non-empty we still require independently verified RouteGrants
             // (never fabricate routes); for overlay-only / point-to-point lease
             // intent `plan` carries no ungranted remote prefixes.
+            let instance_id = route_instance_id(config, attached);
+            if has_route_grant {
+                let net_id = config.trust.network.octets();
+                let (pin, policy) = root_pin_and_policy_at(config, net_id, now_us)?;
+                let local_core_id: u8 = attached.grant.target_core_id();
+                let plan = super::super::route_authority::build_verified_route_plan(
+                    &config.business, &config.routing, &policy, &pin, net_id,
+                    local_core_id, std::net::Ipv4Addr::from(dyn_permit.address()),
+                    instance_id, attached.grant.access_epoch(), now_us,
+                )
+                .map_err(RunError::BusinessText)?;
+                let verified_routing = routing_from_plan(&plan);
+                let tun = LinuxTunSettings::create(None, MAX_LINUX_TUN_MTU);
+                let guard = super::super::linux_net::apply_dynamic_network(
+                    dyn_permit, &attached.grant, &verified_routing, &plan, instance_id, tun, now_us,
+                ).map_err(RunError::LinuxNet)?;
+                let routes = guard.installed_routes();
+                attached.install_network(guard);
+                return Ok(Applied { state: "applied", routes });
+            }
             if !config.routing.accept.is_empty() || !config.routing.advertise.is_empty() {
                 return Err(RunError::RouteAuthorityUnavailable);
             }
-            let instance_id = route_instance_id(config, attached);
             let tun = LinuxTunSettings::create(None, MAX_LINUX_TUN_MTU);
             let guard = super::super::linux_net::apply_dynamic_network(
                 dyn_permit,
@@ -4686,6 +4790,7 @@ mod native {
 
     #[derive(Debug)]
     pub(crate) enum RunError {
+        BusinessText(String),
         Load(LoadError),
         Time,
         RoleMismatch,
@@ -4843,6 +4948,7 @@ mod native {
     impl RunError {
         fn code(&self) -> &'static str {
             match self {
+                Self::BusinessText(_) => "E_RUNTIME_BUSINESS_LIVE",
                 Self::Load(_) => "E_RUNTIME_CONFIG",
                 Self::Time => "E_RUNTIME_TIME",
                 Self::RoleMismatch => "E_RUNTIME_ROLE_BODY_MISMATCH",
@@ -4903,6 +5009,7 @@ mod native {
     impl fmt::Display for RunError {
         fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
             match self {
+                Self::BusinessText(text) => formatter.write_str(text),
                 Self::Load(error) => fmt::Display::fmt(error, formatter),
                 Self::RevocationFence(error) => fmt::Display::fmt(error, formatter),
                 Self::RevocationStartup(error) => formatter.write_str(error.text()),
@@ -5013,6 +5120,8 @@ mod native {
     }
 
     impl std::error::Error for RunError {}
+
+    include!("run/business_driver_inc.rs");
 
     #[cfg(test)]
     mod tests {

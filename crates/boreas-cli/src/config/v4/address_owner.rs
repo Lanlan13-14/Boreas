@@ -41,8 +41,8 @@ use boreas_pki::v4_attach::{VerifiedAttachmentGrant, VerifiedCoreOperational};
 use boreas_pki::v4_device_identity::VerifiedDeviceIdentity;
 use boreas_pki::v4_dynamic_lease::LeaseSigner;
 use boreas_pki::v4_lease::{
-    CleanupItem, CleanupOutcome, LeaseAddress, LeaseBinding, LeaseDuration, LeaseTime,
-    ReleaseCause, TickOutcome,
+    CleanupItem, CleanupOutcome, LeaseAddress, LeaseBinding, LeaseDuration, LeaseTime, TickOutcome,
+    ReleaseCause,
 };
 use boreas_proto::v4::address::Message as AddressMessage;
 use boreas_tunnel::v4_address_client::{
@@ -332,6 +332,76 @@ impl<P: Checkpoint, C: CurrentState> ServerOwner<P, C> {
             closed: AtomicBool::new(false),
             poisoned: AtomicBool::new(false),
         })
+    }
+
+        pub fn lease_state_of(
+        &mut self,
+        address: LeaseAddress,
+    ) -> Result<boreas_pki::v4_lease::LeaseState, AddressOwnerError> {
+        self.ensure_open()?;
+        self.server
+            .allocator_mut()
+            .state(address)
+            .map_err(|e| map_allocator_error(e, 0))
+    }
+
+    pub fn drive_wire_message(
+        &mut self,
+        deps: &ServerDeps<'_, C>,
+        session: ServerSession<'_>,
+        request: AddressMessage,
+        now_us: u64,
+    ) -> Result<Option<Vec<u8>>, AddressOwnerError> {
+        self.dispatch(deps, session, request, now_us)
+    }
+
+    pub fn tick_address(
+        &mut self,
+        address: LeaseAddress,
+        now_us: u64,
+    ) -> Result<TickOutcome, AddressOwnerError> {
+        self.ensure_open()?;
+        self.server
+            .allocator_mut()
+            .tick(address, LeaseTime::from_micros(now_us))
+            .map_err(|e| map_allocator_error(e, now_us))
+    }
+
+    pub fn routable_address_for_session_direct(
+        &mut self,
+        access: &VerifiedInitialAccess,
+        attachment: &VerifiedAttachmentGrant,
+        _identity: &VerifiedDeviceIdentity,
+        address: LeaseAddress,
+        now_us: u64,
+    ) -> Result<bool, AddressOwnerError> {
+        self.ensure_open()?;
+        self.server
+            .routable_address_for_session(
+                access,
+                attachment,
+                address,
+                LeaseTime::from_micros(now_us),
+            )
+            .map_err(|e| map_allocator_error(e, now_us))
+    }
+
+    pub fn routable_address_for_session(
+        &mut self,
+        _deps: &ServerDeps<'_, C>,
+        session: ServerSession<'_>,
+        address: LeaseAddress,
+        now_us: u64,
+    ) -> Result<bool, AddressOwnerError> {
+        self.ensure_open()?;
+        self.server
+            .routable_address_for_session(
+                session.access,
+                session.attachment,
+                address,
+                LeaseTime::from_micros(now_us),
+            )
+            .map_err(|e| map_allocator_error(e, now_us))
     }
 
     pub fn is_closed(&self) -> bool {
@@ -1133,6 +1203,9 @@ impl ClientStateStore for FileStateStore {
 /// tracks the nonce of the latest Allocate that was acknowledged to the
 /// caller but whose client-side state transition has not happened yet.
 pub struct ClientOwner<S: ClientStateStore> {
+    device_identity: Option<boreas_pki::v4_device_identity::VerifiedDeviceIdentity>,
+    device_ed_der: Vec<u8>,
+    device_pq_der: Vec<u8>,
     client: AddressClient,
     stream: Option<AddressStream>,
     store: S,
@@ -1163,6 +1236,9 @@ impl<S: ClientStateStore> ClientOwner<S> {
         };
         Ok(Self {
             client,
+            device_identity: None,
+            device_ed_der: Vec::new(),
+            device_pq_der: Vec::new(),
             stream: Some(stream),
             store,
             closed: AtomicBool::new(false),
@@ -1188,6 +1264,9 @@ impl<S: ClientStateStore> ClientOwner<S> {
         };
         Ok(Self {
             client,
+            device_identity: None,
+            device_ed_der: Vec::new(),
+            device_pq_der: Vec::new(),
             stream: None,
             store,
             closed: AtomicBool::new(false),
@@ -1231,6 +1310,109 @@ impl<S: ClientStateStore> ClientOwner<S> {
 
     pub fn phase(&self) -> Phase {
         self.client.phase()
+    }
+
+    pub fn client_snapshot(&self) -> boreas_tunnel::v4_address_client::AddressClient {
+        self.client.clone()
+    }
+
+    pub fn into_store(self) -> S {
+        self.store
+    }
+
+    pub fn for_active_lease(
+        client: boreas_tunnel::v4_address_client::AddressClient,
+        store: S,
+        identity: boreas_pki::v4_device_identity::VerifiedDeviceIdentity,
+        ed_der: Vec<u8>,
+        pq_der: Vec<u8>,
+    ) -> Result<Self, AddressOwnerError> {
+        use boreas_pki::v4_device_identity::verify_local_key_binding;
+        if client.phase() != boreas_tunnel::v4_address_client::Phase::Active {
+            return Err(AddressOwnerError::ClientState(
+                boreas_tunnel::v4_address_client::Error::InvalidTransition,
+            ));
+        }
+        verify_local_key_binding(&identity, &ed_der, &pq_der)
+            .map_err(|_| AddressOwnerError::Unauthorized)?;
+        Ok(Self {
+            client,
+            device_identity: Some(identity),
+            device_ed_der: ed_der,
+            device_pq_der: pq_der,
+            stream: None,
+            store,
+            closed: AtomicBool::new(false),
+            pending_allocation_nonce: None,
+        })
+    }
+
+    pub fn begin_renew_message(
+        &mut self,
+        nonce: [u8; 16],
+        access: &VerifiedInitialAccess,
+        attachment: &VerifiedAttachmentGrant,
+        now_us: u64,
+    ) -> Result<AddressMessage, AddressOwnerError> {
+        if self.is_closed() {
+            return Err(AddressOwnerError::Closed);
+        }
+        self.client
+            .renew_begin(access, attachment, nonce, now_us)
+            .map_err(AddressOwnerError::ClientState)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn drive_lifecycle_message(
+        &mut self,
+        message: &AddressMessage,
+        core: &VerifiedCoreOperational,
+        directory: &VerifiedDirectory,
+        access: &VerifiedInitialAccess,
+        attachment: &VerifiedAttachmentGrant,
+        correlation: [u8; 16],
+        now_us: u64,
+    ) -> Result<Option<AddressMessage>, AddressOwnerError> {
+        use boreas_pki::v4_device_lease_ack::{AckBody, sign_for_identity};
+        if self.is_closed() {
+            return Err(AddressOwnerError::Closed);
+        }
+        match message {
+            AddressMessage::Assign { certificate } => {
+                let identity = self.device_identity.clone().ok_or(AddressOwnerError::Unauthorized)?;
+                let _ = self
+                    .client
+                    .assign(certificate, correlation, core, directory, access, attachment, now_us)
+                    .map_err(AddressOwnerError::ClientState)?;
+                self.persist()?;
+                let body = AckBody::from_certificate(
+                    certificate, core, directory, attachment, correlation, now_us,
+                )
+                .map_err(|_| AddressOwnerError::Unauthorized)?;
+                let envelope = sign_for_identity(
+                    &body, &identity, attachment, &self.device_ed_der, &self.device_pq_der, now_us,
+                )
+                .map_err(|_| AddressOwnerError::Unauthorized)?;
+                Ok(Some(body.into_message(envelope)))
+            }
+            AddressMessage::AckResult { .. } => {
+                self.client
+                    .ack_result(message, access, attachment, now_us)
+                    .map_err(AddressOwnerError::ClientState)?;
+                self.persist()?;
+                Ok(None)
+            }
+            AddressMessage::ReleaseResult { .. } => {
+                self.client
+                    .release_result(message, access, attachment, now_us)
+                    .map_err(AddressOwnerError::ClientState)?;
+                self.store.clear(now_us).map_err(AddressOwnerError::ClientPersist)?;
+                Ok(None)
+            }
+            _ => Err(AddressOwnerError::ClientState(
+                boreas_tunnel::v4_address_client::Error::InvalidResult,
+            )),
+        }
     }
 
     /// Whether this owner is waiting for exact re-verification after

@@ -962,12 +962,16 @@ where
         .map_err(|_| StartupError::Checkpoint)?;
     let anchor = LocalCheckpoint::open(&state_dir.join("ledger.anchor"), owner_uid)
         .map_err(|_| StartupError::Checkpoint)?;
+    // Bind the revocation ledger to the canonical NodeIdentity TBS (without
+    // detached dual signatures): `RevocationLog` enforces `binding.len() <= 4096`
+    // and hashes it into its header via SHA-256, whereas the full signed envelope
+    // with ML-DSA-65 signatures exceeds 4096 bytes.
     let binding = prepared
         .core
         .reconciliation_material()
         .ok_or(StartupError::EvidenceMissing)?
         .identity()
-        .raw_signed_object()
+        .raw_tbs()
         .to_vec();
     if binding.is_empty() || binding.len() > 4096 {
         return Err(StartupError::EvidenceInvalid);

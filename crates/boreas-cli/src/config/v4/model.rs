@@ -369,6 +369,7 @@ pub const CORE_CONTROL_MAX: usize = 1024 * 1024;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     pub role: Role,
+    pub business: BusinessConfig,
     /// Derived state directory component; non-network semantics.
     pub instance: String,
     /// Effective ping interval for this document's local WSS policy.
@@ -629,6 +630,42 @@ impl Default for Limits {
             sessions: DEFAULT_SESSIONS,
             streams_per_session: DEFAULT_STREAMS_PER_SESSION,
             buffer_bytes: DEFAULT_BUFFER_BYTES,
+        }
+    }
+}
+
+
+/// Explicitly configured post-handoff BUSINESS data-plane policy.
+/// `enabled` defaults to `false`: a configuration without an explicit
+/// `[business]` section never starts packet forwarding.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BusinessConfig {
+    pub enabled: bool,
+    pub allowed_udp_ports: Vec<u16>,
+    pub allowed_tcp_ports: Vec<u16>,
+    /// Seconds before lease expiry at which Edge starts `Renew`.
+    pub renew_before_seconds: u64,
+    /// Optional root-authorized `RouteGrant` (envelope + issuer root authorization)
+    /// authorizing overlay TUN routes when business data plane is enabled.
+    pub route_grant: Option<RouteGrantConfig>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RouteGrantConfig {
+    pub envelope: Vec<u8>,
+    pub root_auth_raw: Vec<u8>,
+    pub root_auth_ed: Vec<u8>,
+    pub root_auth_pq: Vec<u8>,
+}
+
+impl Default for BusinessConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            allowed_udp_ports: Vec::new(),
+            allowed_tcp_ports: Vec::new(),
+            renew_before_seconds: 20,
+            route_grant: None,
         }
     }
 }

@@ -1256,3 +1256,949 @@ fn dynamic_apply_network_installs_real_tun_lease_ip_and_cleans_up() {
     assert_eq!(tun_ip, core_addr, "Edge TUN lease IP and Core sealed lease IP must match");
     assert!(tun_ok && core_ok);
 }
+
+// ---------------------------------------------------------------------------
+// Post-handoff E2E packet forwarding + ACL + Renew lifecycle (real PQ crypto)
+// ---------------------------------------------------------------------------
+
+use std::net::Ipv4Addr;
+
+fn ip_checksum(data: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    for chunk in data.chunks(2) {
+        let word = if chunk.len() == 2 {
+            u16::from_be_bytes([chunk[0], chunk[1]])
+        } else {
+            u16::from_be_bytes([chunk[0], 0])
+        };
+        sum += u32::from(word);
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+fn make_udp_packet(src: Ipv4Addr, dst: Ipv4Addr, sport: u16, dport: u16, payload: &[u8]) -> Vec<u8> {
+    let total_len = 20 + 8 + payload.len();
+    let mut pkt = vec![0u8; total_len];
+    pkt[0] = 0x45;
+    pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+    pkt[8] = 64;
+    pkt[9] = 17; // UDP
+    pkt[12..16].copy_from_slice(&src.octets());
+    pkt[16..20].copy_from_slice(&dst.octets());
+    let csum = ip_checksum(&pkt[..20]);
+    pkt[10..12].copy_from_slice(&csum.to_be_bytes());
+    pkt[20..22].copy_from_slice(&sport.to_be_bytes());
+    pkt[22..24].copy_from_slice(&dport.to_be_bytes());
+    pkt[24..26].copy_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+    pkt[28..].copy_from_slice(payload);
+    pkt
+}
+
+struct TestCorePool<'a, G: crate::config::v4::dynamic_runtime::DynamicAddressGate> {
+    pool: &'a DynamicPoolRuntime,
+    gate: &'a G,
+    directory: boreas_pki::v4_address_directory::VerifiedDirectory,
+    identity: boreas_pki::v4_device_identity::VerifiedDeviceIdentity,
+    access: boreas_pki::v4_access::VerifiedInitialAccess,
+}
+
+impl<G: crate::config::v4::dynamic_runtime::DynamicAddressGate> crate::config::v4::business_live::CorePoolHandler
+    for TestCorePool<'_, G>
+{
+    fn handle_address(
+        &mut self,
+        grant: &boreas_pki::v4_attach::VerifiedAttachmentGrant,
+        msg: &boreas_proto::v4::address::Message,
+        now_us: u64,
+    ) -> Result<Option<boreas_proto::v4::address::Message>, String> {
+        use crate::config::v4::address_owner::{ServerDeps, ServerSession};
+        use crate::config::v4::dynamic_runtime::{DynamicAddressCurrentState, with_dynamic_address_transaction};
+        let principal = boreas_pki::v4_revoke_fence::Principal::Device {
+            id: grant.device_id(),
+            generation: grant.identity_generation(),
+        };
+        let slot = self.pool.snapshot_slot.clone();
+        let current_rc = std::rc::Rc::new(std::cell::RefCell::new(
+            DynamicAddressCurrentState::new(
+                &self.pool.pool,
+                slot.clone(),
+                self.pool.core.core_id(),
+                self.pool.core.identity_generation(),
+            )
+            .map_err(|e| format!("current: {e:?}"))?,
+        ));
+        let identity = self.identity.clone();
+        let directory = self.directory.clone();
+        let fence = &self.pool.fence;
+        let pool_ref = &self.pool.pool;
+        let core_ref = &self.pool.core;
+        let owner = &self.pool.owner;
+        let request = msg.clone();
+        let deps_current = current_rc.clone();
+        let res = with_dynamic_address_transaction(
+            self.gate,
+            &slot,
+            &principal,
+            grant.session_id().as_bytes(),
+            grant.access_epoch(),
+            now_us,
+            || {
+                let deps = ServerDeps {
+                    directory: &directory,
+                    fence,
+                    pool: pool_ref,
+                    core: core_ref,
+                    ed_der: self.pool.ed_der.as_slice(),
+                    pq_der: self.pool.pq_der.as_slice(),
+                    current: &deps_current,
+                };
+                let mut guard = owner.lock().map_err(|_| "poisoned mutex".to_owned())?;
+                guard
+                    .drive_wire_message(
+                        &deps,
+                        ServerSession {
+                            access: &self.access,
+                            attachment: grant,
+                            identity: &identity,
+                        },
+                        request,
+                        now_us,
+                    )
+                    .map_err(|e| format!("drive_wire: {e:?}"))
+            },
+        )
+        .map_err(|e| format!("gate: {e:?}"))??;
+
+        match res {
+            Some(bytes) => boreas_proto::v4::address::Message::decode(&bytes[2..])
+                .map(Some)
+                .map_err(|e| format!("decode reply: {e:?}")),
+            None => Ok(None),
+        }
+    }
+
+    fn is_quarantined_or_expired(
+        &mut self,
+        edge_ip: Ipv4Addr,
+        _grant: &boreas_pki::v4_attach::VerifiedAttachmentGrant,
+        now_us: u64,
+    ) -> Result<bool, String> {
+        use boreas_pki::v4_lease::LeaseState;
+        let addr = boreas_pki::v4_lease::LeaseAddress::new(edge_ip).map_err(|e| format!("{e:?}"))?;
+        let mut guard = self.pool.owner.lock().map_err(|_| "mutex".to_owned())?;
+        let st = guard.lease_state_of(addr).map_err(|e| format!("state: {e:?}"))?;
+        Ok(match st {
+            LeaseState::Quarantined { .. } | LeaseState::Free => true,
+            LeaseState::Active { expires, .. } => now_us >= expires.micros(),
+            LeaseState::Committed { ack_deadline, .. } => now_us >= ack_deadline.micros(),
+        })
+    }
+
+    fn tick_pool(&mut self, addresses: &[Ipv4Addr], now_us: u64) {
+        if let Ok(mut guard) = self.pool.owner.lock() {
+            for ip in addresses {
+                if let Ok(addr) = boreas_pki::v4_lease::LeaseAddress::new(*ip) {
+                    let _ = guard.tick_address(addr, now_us);
+                }
+            }
+        }
+    }
+}
+
+fn replace_endpoint_port(text: &str, port: u16) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        if line.starts_with("endpoint = ") {
+            let (scheme, rest) = line.split_once("://").unwrap();
+            let host = rest.split(':').next().unwrap();
+            out.push_str(&format!("{scheme}://{host}:{port}\"\n"));
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+#[test]
+fn post_handoff_business_forwards_e2e_packets_enforces_acl_and_renews_lease() {
+    use crate::config::v4::business_live as bl;
+
+    if PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[7; 32]).is_err() {
+        return;
+    }
+    let b = build_bundle();
+    let now_us = trusted_now_us().unwrap();
+    let root = TempRoot::new("dyn-biz-e2e");
+    let core_state = root.0.join("core-pool");
+    fs::DirBuilder::new().mode(0o700).create(&core_state).unwrap();
+    fs::set_permissions(&core_state, fs::Permissions::from_mode(0o700)).unwrap();
+    let uid = current_uid();
+    let log = boreas_pki::v4_revocation_log::RevocationLog::create(
+        &core_state.join("revoke.log"), uid, L_NET, L_CORE_ID, L_CORE_GEN, b"biz-test",
+    )
+    .unwrap();
+    let index = boreas_pki::v4_revoke_fence::FenceIndex::new(L_NET).unwrap();
+    let mut cp = boreas_pki::v4_address_store::LocalCheckpoint::create(
+        &core_state.join("pin.checkpoint"), uid,
+    )
+    .unwrap();
+    use boreas_pki::v4_address_store::Checkpoint;
+    let target_head = boreas_pki::v4_address_store::Head { sequence: 1, digest: [0x22; 32] };
+    cp.compare_advance(None, target_head).unwrap();
+    let gate = DiskGate {
+        log: std::sync::Mutex::new(log),
+        index: std::sync::Mutex::new(index),
+        checkpoint: std::sync::Mutex::new(cp),
+        expected_head: target_head,
+    };
+    let pool_rt = open_pool_runtime(&b, &core_state, now_us, &gate);
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let edge_port = listener.local_addr().unwrap().port();
+
+    let mut edge_text = edge_toml(&b, edge_port, true).replace("lease-ttl-seconds = 300", "lease-ttl-seconds = 15");
+    edge_text = replace_endpoint_port(&edge_text, edge_port);
+    edge_text.push_str("\n[business]\nenabled = true\nallowed-udp-ports = [51820]\nrenew-before-seconds = 5\n");
+    let edge_cfg = config_from_multi(&edge_text);
+
+    let mut core_text = core_toml(&b, 19443, true).replace("lease-ttl-seconds = 300", "lease-ttl-seconds = 15");
+    core_text.push_str("\n[business]\nenabled = true\nallowed-udp-ports = [51820]\nrenew-before-seconds = 5\n");
+    let core_cfg = config_from_multi(&core_text);
+
+    let core_prov = match crate::config::v4::material::Material::from_config(&core_cfg)
+        .unwrap().provision(now_us).unwrap()
+    {
+        crate::config::v4::material::ProvisionedMaterial::Core(c) => c,
+        _ => panic!("expected core"),
+    };
+    let acceptor = core_prov.core_acceptor().unwrap();
+    let keepalive = boreas_tunnel::ws::WsKeepaliveInterval::new(1).unwrap();
+
+    let (edge_os_tun, edge_pump_tun) = boreas_tun::VirtualTun::try_pair(64, 64, 1400).unwrap();
+    let (core_os_tun, core_pump_tun) = boreas_tun::VirtualTun::try_pair(64, 64, 1400).unwrap();
+
+    let (hint_tx, hint_rx) = std::sync::mpsc::channel::<std::net::Ipv4Addr>();
+
+    let root_e = root.0.clone();
+    thread::scope(|s| {
+        // Edge runs in child thread (never touches `pool_rt` which is !Sync):
+        let edge_handle = s.spawn(move || {
+            let client_transport = boreas_tunnel::v4_transport::dial_direct(
+                &boreas_tunnel::v4_transport::SystemDialer,
+                std::net::SocketAddr::from(([127, 0, 0, 1], edge_port)),
+                Instant::now() + Duration::from_secs(10),
+            ).unwrap();
+            let edge_prov = match crate::config::v4::material::Material::from_config(&edge_cfg)
+                .unwrap().provision(now_us).unwrap()
+            {
+                crate::config::v4::material::ProvisionedMaterial::Edge(e) => e,
+                _ => panic!("expected edge"),
+            };
+            let edge_client = edge_prov.edge_client().unwrap();
+            let edge_inner = edge_client.connect(client_transport, now_us).unwrap();
+            let (edge_ex, core_hop) = edge_hello(edge_inner, &edge_cfg, &edge_prov).unwrap();
+            let sr0 = StateRoot::derive_under(&root_e.join("e-state"), &edge_cfg).unwrap();
+            fs::create_dir_all(&sr0.path).unwrap();
+            fs::set_permissions(&sr0.path, fs::Permissions::from_mode(0o700)).unwrap();
+            let sr = StateRoot { path: sr0.path, base: root_e.join("e-state") };
+            let store = DurableStore::open(&sr).unwrap();
+            let mut uf = now_us;
+            let mut outcome = attach_edge(
+                edge_ex, core_hop, &edge_cfg,
+                match &edge_cfg.body { Body::Edge(e) => e, _ => unreachable!() },
+                &edge_prov, V4Transport::Direct, keepalive, &store, &mut uf,
+            ).expect("edge attach_edge");
+            let core_op = edge_prov.verify_core_operational(&outcome.core_hop.clone().unwrap(), now_us).unwrap();
+            promote_dynamic_edge_session(&mut outcome, &edge_cfg, &edge_prov, &core_op, &store, &mut uf, now_us, &mut None).expect("promote");
+            let dyn_permit = outcome.dynamic_use_permit().unwrap().clone();
+            let edge_ip = std::net::Ipv4Addr::from(dyn_permit.address());
+            let core_vip = std::net::Ipv4Addr::from(boreas_pki::expected_vip(L_CORE_ID, 1, boreas_pki::NodeRole::Core).unwrap());
+            let access = edge_prov.initial_access().clone();
+
+            let holder = outcome.edge_renew_state.take().unwrap();
+            let business = handoff_session(&mut outcome, &mut uf, now_us, &mut None).expect("edge handoff");
+
+            // Spawn Edge OS-stack traffic simulator on nested thread with `edge_os_tun` and lease IP hint:
+            std::thread::spawn(move || {
+                run_edge_host_traffic(edge_os_tun, core_vip, hint_rx);
+            });
+            hint_tx.send(edge_ip).unwrap();
+
+            let store_for_save = holder.client_store.fork().unwrap();
+            let store_for_clear = holder.client_store.fork().unwrap();
+            let cur_binding = holder.active_client.binding().unwrap();
+            let rstore = bl::RenewStore {
+                mirror: Some(boreas_tunnel::v4_address_client::Durable {
+                    binding: cur_binding,
+                    phase: boreas_tunnel::v4_address_client::Phase::Active,
+                }),
+                persist_external: Box::new(move |img| {
+                    let bytes = crate::config::v4::address_owner::encode_durable(img).map_err(|_| "enc".to_owned())?;
+                    store_for_save.write_raw_atomic_public("address-client-image", &bytes).map_err(|e| format!("{e:?}"))
+                }),
+                clear_external: Box::new(move || {
+                    store_for_clear.remove_raw_public("address-client-image").map_err(|e| format!("{e:?}"))
+                }),
+            };
+            let rctx = bl::EdgeRenewContext {
+                core: holder.core,
+                directory: edge_prov.dynamic_context().unwrap().directory().clone(),
+                identity: edge_prov.dynamic_context().unwrap().identity().clone(),
+                device_ed_der: holder.device_ed_der,
+                device_pq_der: holder.device_pq_der,
+                renew_before_us: 5_000_000,
+                active_client: holder.active_client,
+            };
+            let local_id = boreas_tunnel::PeerIdentity::policy_bound(
+                L_NET, outcome.grant.device_id(), outcome.grant.identity_generation(),
+                boreas_crypto::NodeRole::Edge, edge_prov.policy(),
+            ).unwrap();
+            let peer_identity = business.attachment_evidence().unwrap().peer().identity();
+            let edge_hub = bl::CoreTunHub::new(edge_pump_tun, 1400);
+            let spec = bl::SessionLoopSpec {
+                is_edge: true, is_dynamic: true,
+                destination: core_vip, local_src_ip: edge_ip, remote_dst_ip: core_vip,
+                local_identity: local_id, peer_identity,
+                peer_spki: outcome.peer_spki_der.clone().unwrap(),
+                pq_pem: edge_prov.local_private_key_pem().to_vec(),
+                acl: bl::build_acl(edge_ip, core_vip, &[51820], &[]).unwrap(),
+                grant: outcome.grant.clone(), access,
+                trusted_until_us: outcome.trusted_until_us,
+                initial_expires_us: dyn_permit.validity().1,
+                max_duration: Some(Duration::from_millis(8000)),
+                business_address_ref: business.attachment_evidence().unwrap().address().address_ref.as_bytes(),
+                epoch: outcome.started,
+            };
+            let r = bl::run_session_loop(
+                business, &edge_hub, &edge_cfg.business, spec, Some(rctx), Some(rstore),
+                None, None,
+            );
+            let final_image = store.load_client_slot().unwrap();
+            outcome.retire().unwrap();
+            (r, edge_ip, final_image.map(|d| d.binding.epoch))
+        });
+
+        // Core runs on the main thread (`pool_rt` stays on this thread):
+        let (tcp, _) = listener.accept().unwrap();
+        let server_transport: boreas_tunnel::v4_transport::TransportSession =
+            boreas_tunnel::v4_transport::DirectIngress::new()
+                .accept(tcp, Instant::now() + Duration::from_secs(10))
+                .unwrap();
+        let core_inner = std::thread::scope(|s2| {
+            let acc_t = s2.spawn(|| acceptor.accept(server_transport, now_us).unwrap());
+            acc_t.join().unwrap()
+        });
+        let core_ex = core_hello(core_inner, &core_cfg, match &core_cfg.body { Body::Core(c) => c, _ => unreachable!() }, &core_prov, now_us, Instant::now() + Duration::from_secs(10)).unwrap();
+        let sr0 = StateRoot::derive_under(&root.0.join("c-state"), &core_cfg).unwrap();
+        fs::create_dir_all(&sr0.path).unwrap();
+        fs::set_permissions(&sr0.path, fs::Permissions::from_mode(0o700)).unwrap();
+        let sr = StateRoot { path: sr0.path, base: root.0.join("c-state") };
+        let store = DurableStore::open(&sr).unwrap();
+        let mut uf = now_us;
+        let mut outcome = attach_core(
+            core_ex, &core_cfg,
+            match &core_cfg.body { Body::Core(c) => c, _ => unreachable!() },
+            &core_prov, V4Transport::Direct, keepalive, &store, &mut uf,
+            Some(&pool_rt), Some(&gate),
+        ).expect("core attach_core");
+        let edge_ip = std::net::Ipv4Addr::from(outcome.dynamic_use_permit().unwrap().address());
+        let core_vip = std::net::Ipv4Addr::from(boreas_pki::expected_vip(L_CORE_ID, 1, boreas_pki::NodeRole::Core).unwrap());
+        let access = core_prov.initial_access().clone();
+        let business = handoff_session(&mut outcome, &mut uf, now_us, &mut None).expect("core handoff");
+
+        std::thread::spawn(move || {
+            run_core_host_traffic(core_os_tun, edge_ip, core_vip, ());
+        });
+        let local_id = boreas_tunnel::PeerIdentity::policy_bound(
+            L_NET, boreas_pki::node_id(L_CORE_ID, 1, boreas_pki::NodeRole::Core).unwrap(),
+            L_CORE_GEN, boreas_crypto::NodeRole::Core, core_prov.policy(),
+        ).unwrap();
+        let peer_identity = business.attachment_evidence().unwrap().peer().identity();
+        let hub = bl::CoreTunHub::new(core_pump_tun, 1400);
+        let spec = bl::SessionLoopSpec {
+            is_edge: false, is_dynamic: true,
+            destination: edge_ip, local_src_ip: core_vip, remote_dst_ip: edge_ip,
+            local_identity: local_id, peer_identity,
+            peer_spki: outcome.peer_spki_der.clone().unwrap(),
+            pq_pem: core_prov.local_private_key_pem().to_vec(),
+            acl: bl::build_acl(core_vip, edge_ip, &[51820], &[]).unwrap(),
+            grant: outcome.grant.clone(), access: access.clone(),
+            trusted_until_us: outcome.trusted_until_us,
+            initial_expires_us: now_us + 15_000_000,
+            max_duration: Some(Duration::from_millis(8000)),
+                        business_address_ref: business.attachment_evidence().unwrap().address().address_ref.as_bytes(),
+                epoch: outcome.started,
+            };
+        let mut pool_h = TestCorePool {
+            pool: &pool_rt, gate: &gate,
+            directory: pool_rt.directory_ref().clone(),
+            identity: pool_rt.bundle_ref().identity().clone(),
+            access,
+        };
+        let core_r = bl::run_session_loop(
+            business, &hub, &core_cfg.business, spec, None, None,
+            Some(&mut pool_h), None,
+        );
+        outcome.retire().unwrap();
+
+        let (edge_r, edge_ip2, final_epoch) = edge_handle.join().unwrap();
+        eprintln!("EDGE result: {:?}", edge_r);
+        eprintln!("CORE result: {:?}", core_r);
+        assert_eq!(edge_ip, edge_ip2);
+        assert!(edge_r.is_ok(), "edge loop should exit cleanly: {:?}", edge_r);
+        assert!(core_r.is_ok(), "core loop should exit cleanly: {:?}", core_r);
+        assert!(final_epoch.unwrap_or(0) >= 2, "lease must have been renewed (epoch >= 2), got {:?}", final_epoch);
+        assert!(HOST_STATS.allowed_to_core.load(std::sync::atomic::Ordering::Acquire) > 0, "E2E forward Edge->Core failed");
+        assert!(HOST_STATS.allowed_from_core.load(std::sync::atomic::Ordering::Acquire) > 0, "E2E reverse Core->Edge failed");
+        assert_eq!(HOST_STATS.forbidden_to_core.load(std::sync::atomic::Ordering::Acquire), 0, "forbidden packets leaked to Core!");
+        assert_eq!(HOST_STATS.forbidden_from_core.load(std::sync::atomic::Ordering::Acquire), 0, "forbidden packets leaked to Edge!");
+    });
+}
+
+struct HostStats {
+    allowed_to_core: std::sync::atomic::AtomicUsize,
+    allowed_from_core: std::sync::atomic::AtomicUsize,
+    forbidden_to_core: std::sync::atomic::AtomicUsize,
+    forbidden_from_core: std::sync::atomic::AtomicUsize,
+}
+static HOST_STATS: HostStats = HostStats {
+    allowed_to_core: std::sync::atomic::AtomicUsize::new(0),
+    allowed_from_core: std::sync::atomic::AtomicUsize::new(0),
+    forbidden_to_core: std::sync::atomic::AtomicUsize::new(0),
+    forbidden_from_core: std::sync::atomic::AtomicUsize::new(0),
+};
+
+
+fn run_edge_host_traffic(tun: boreas_tun::VirtualTun, core_vip: std::net::Ipv4Addr, hint_rx: std::sync::mpsc::Receiver<std::net::Ipv4Addr>) {
+    use boreas_tun::PacketIo;
+    // Learn our lease IP from the first IP we see arriving on TUN? No: we know allowed src must be our lease IP;
+    // host learns lease IP from traffic from Core: poll Core packets, extract src? Core sends from core_vip to edge_lease_ip -> dst is edge_lease_ip!
+    let start = std::time::Instant::now();
+    let mut edge_lease_ip: Option<std::net::Ipv4Addr> = None;
+    while start.elapsed() < std::time::Duration::from_millis(8800) {
+        while let Ok(Some(pkt)) = tun.read_packet() {
+            if let Ok(info) = boreas_tun::inspect_packet(&pkt)
+                && let std::net::IpAddr::V4(dst) = info.destination
+                && dst != core_vip
+            {
+                edge_lease_ip = Some(dst);
+                // Check if it's an allowed reverse packet (sport 51820 -> dport 51820):
+                if pkt.len() >= 28 && u16::from_be_bytes([pkt[20], pkt[21]]) == 51820 && u16::from_be_bytes([pkt[22], pkt[23]]) == 51820 {
+                    HOST_STATS.allowed_from_core.fetch_add(1, std::sync::atomic::Ordering::Release);
+                } else if pkt.len() >= 28 && u16::from_be_bytes([pkt[22], pkt[23]]) == 9999 {
+                    HOST_STATS.forbidden_from_core.fetch_add(1, std::sync::atomic::Ordering::Release);
+                }
+            }
+        }
+        if let Some(lip) = edge_lease_ip {
+            // Send allowed packet from Edge lease IP port 51820 -> Core VIP port 51820:
+            let p1 = make_udp_packet(lip, core_vip, 51820, 51820, b"hello-core-e2e");
+            let _ = tun.write_packet(&p1);
+            // Send forbidden packet from Edge lease IP port 9999 -> Core VIP port 9999 (not in ACL [51820]):
+            let p2 = make_udp_packet(lip, core_vip, 9999, 9999, b"forbidden-packet");
+            let _ = tun.write_packet(&p2);
+        } else if let Ok(lip) = hint_rx.try_recv() {
+            edge_lease_ip = Some(lip);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    drop(hint_rx);
+}
+
+
+fn run_core_host_traffic(tun: boreas_tun::VirtualTun, edge_ip: std::net::Ipv4Addr, core_vip: std::net::Ipv4Addr, _unused: ()) {
+    use boreas_tun::PacketIo;
+    let start = std::time::Instant::now();
+    while start.elapsed() < std::time::Duration::from_millis(8800) {
+        while let Ok(Some(pkt)) = tun.read_packet() {
+            if boreas_tun::inspect_packet(&pkt).is_ok() && pkt.len() >= 28 {
+                let sport = u16::from_be_bytes([pkt[20], pkt[21]]);
+                let dport = u16::from_be_bytes([pkt[22], pkt[23]]);
+                if sport == 51820 && dport == 51820 {
+                    HOST_STATS.allowed_to_core.fetch_add(1, std::sync::atomic::Ordering::Release);
+                    let reply = make_udp_packet(core_vip, edge_ip, 51820, 51820, b"reply-from-core");
+                    let _ = tun.write_packet(&reply);
+                }
+                if dport == 9999 || sport == 9999 {
+                    HOST_STATS.forbidden_to_core.fetch_add(1, std::sync::atomic::Ordering::Release);
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn full_native_start_core_cold_boots_offline_state_and_binds_listener() {
+    use crate::config::v4::control_provision::provision_to_dir;
+    if PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[7; 32]).is_err() {
+        return;
+    }
+    // Child mode: run the real production `native::start` directly (blocks serving).
+    if std::env::var_os("BOREAS_CORE_COLD_BOOT_CHILD").is_some() {
+        let path = std::env::var("BOREAS_CORE_COLD_BOOT_CONFIG").unwrap();
+        let r = super::super::start(&path);
+        panic!("core exited unexpectedly: {r:?}");
+    }
+
+    // Parent mode: spawn an isolated child process, wait for real listener bind, kill+reap it.
+    let base = std::env::temp_dir().join(format!("boreas-native-coldboot-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+    let free_port = {
+        let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let cfg_dir = base.join("cfg");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::set_permissions(&cfg_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Compute derived StateRoot path under `base` without creating state yet:
+    let tmp_state = base.join("tmp-state");
+    fs::create_dir_all(&tmp_state).unwrap();
+    fs::set_permissions(&tmp_state, fs::Permissions::from_mode(0o700)).unwrap();
+    let (tmp_core_toml, _) = provision_to_dir(&cfg_dir.join("tmp"), &tmp_state, free_port, 300).unwrap();
+    let tmp_cfg = crate::config::v4::load::load(&tmp_core_toml).unwrap().config;
+    let sr = StateRoot::derive_under(&base, &tmp_cfg).unwrap();
+    fs::create_dir_all(&sr.path).unwrap();
+    fs::set_permissions(&sr.path, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let (core_toml_path, _edge) = provision_to_dir(&cfg_dir, &sr.path, free_port, 300).unwrap();
+
+    let exe = std::env::current_exe().unwrap();
+    let mut child = std::process::Command::new(exe)
+        .arg("--exact")
+        .arg("config::v4::run::native::tests::dynamic_live::full_native_start_core_cold_boots_offline_state_and_binds_listener")
+        .arg("--nocapture")
+        .env("BOREAS_CORE_COLD_BOOT_CHILD", "1")
+        .env("BOREAS_CORE_COLD_BOOT_CONFIG", &core_toml_path)
+        .env("BOREAS_TEST_STATE_BASE", &base)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn isolated cold-boot child");
+
+    // Poll for up to 10s for the listener to accept TCP connections (or child to exit early with error):
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut bound = false;
+    let mut child_err = String::new();
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait().unwrap() {
+            if let Some(mut stderr) = child.stderr.take() {
+                use std::io::Read;
+                let _ = stderr.read_to_string(&mut child_err);
+            }
+            panic!("cold-boot child exited early ({status}): {child_err}");
+        }
+        if let Ok(stream) = std::net::TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], free_port)),
+            Duration::from_millis(200),
+        ) {
+            drop(stream);
+            bound = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = fs::remove_dir_all(&base);
+    assert!(bound, "Core must complete open_core with offline-pinned state and bind its listener");
+}
+
+#[test]
+fn address_lease_release_quarantines_server_row_and_clears_client_active() {
+    use crate::config::v4::address_owner::ServerSession;
+    use crate::config::v4::dynamic_runtime::{DynamicAddressCurrentState, with_dynamic_address_transaction};
+    use boreas_pki::v4_lease::LeaseState;
+
+    if PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[7; 32]).is_err() {
+        return;
+    }
+    let b = build_bundle();
+    let now_us = trusted_now_us().unwrap();
+    let root = TempRoot::new("lease-release");
+    let core_state = root.0.join("core-pool");
+    fs::DirBuilder::new().mode(0o700).create(&core_state).unwrap();
+    fs::set_permissions(&core_state, fs::Permissions::from_mode(0o700)).unwrap();
+    let uid = current_uid();
+    let log = boreas_pki::v4_revocation_log::RevocationLog::create(
+        &core_state.join("revoke.log"), uid, L_NET, L_CORE_ID, L_CORE_GEN, b"rel-test",
+    ).unwrap();
+    let index = boreas_pki::v4_revoke_fence::FenceIndex::new(L_NET).unwrap();
+    let mut cp = boreas_pki::v4_address_store::LocalCheckpoint::create(
+        &core_state.join("pin.checkpoint"), uid,
+    ).unwrap();
+    use boreas_pki::v4_address_store::Checkpoint;
+    let target_head = boreas_pki::v4_address_store::Head { sequence: 1, digest: [0x33; 32] };
+    cp.compare_advance(None, target_head).unwrap();
+    let gate = DiskGate {
+        log: std::sync::Mutex::new(log),
+        index: std::sync::Mutex::new(index),
+        checkpoint: std::sync::Mutex::new(cp),
+        expected_head: target_head,
+    };
+    let pool_rt = open_pool_runtime(&b, &core_state, now_us, &gate);
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let edge_cfg = config_from_multi(&edge_toml(&b, port, true));
+    let core_cfg = config_from_multi(&core_toml(&b, port, true));
+    let core_prov = match crate::config::v4::material::Material::from_config(&core_cfg)
+        .unwrap().provision(now_us).unwrap()
+    {
+        crate::config::v4::material::ProvisionedMaterial::Core(c) => c,
+        _ => panic!("expected core"),
+    };
+    let acceptor = core_prov.core_acceptor().unwrap();
+    let keepalive = boreas_tunnel::ws::WsKeepaliveInterval::new(1).unwrap();
+    let root_e = root.0.clone();
+
+    thread::scope(|s| {
+        let eh = s.spawn(move || {
+            // Reuse the existing real production promote helper on a real EdgeAttachSession:
+            let edge_prov = match crate::config::v4::material::Material::from_config(&edge_cfg)
+                .unwrap().provision(now_us).unwrap()
+            {
+                crate::config::v4::material::ProvisionedMaterial::Edge(e) => e,
+                _ => panic!("expected edge"),
+            };
+            let edge_client = edge_prov.edge_client().unwrap();
+            let client_transport = boreas_tunnel::v4_transport::dial_direct(
+                &boreas_tunnel::v4_transport::SystemDialer,
+                std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                Instant::now() + Duration::from_secs(10),
+            ).unwrap();
+            let edge_inner = edge_client.connect(client_transport, now_us).unwrap();
+            let (edge_ex, core_hop) = edge_hello(edge_inner, &edge_cfg, &edge_prov).unwrap();
+            let sr0 = StateRoot::derive_under(&root_e.join("rel-e"), &edge_cfg).unwrap();
+            fs::create_dir_all(&sr0.path).unwrap();
+            fs::set_permissions(&sr0.path, fs::Permissions::from_mode(0o700)).unwrap();
+            let sr = StateRoot { path: sr0.path, base: root_e.join("rel-e") };
+            let store = DurableStore::open(&sr).unwrap();
+            let mut uf = now_us;
+            let mut outcome = attach_edge(
+                edge_ex, core_hop, &edge_cfg,
+                match &edge_cfg.body { Body::Edge(e) => e, _ => unreachable!() },
+                &edge_prov, V4Transport::Direct, keepalive, &store, &mut uf,
+            ).expect("edge attach_edge");
+            let core_op = edge_prov.verify_core_operational(&outcome.core_hop.clone().unwrap(), now_us).unwrap();
+            promote_dynamic_edge_session(&mut outcome, &edge_cfg, &edge_prov, &core_op, &store, &mut uf, now_us, &mut None).unwrap();
+
+            let holder = outcome.edge_renew_state.take().unwrap();
+            let active_client = holder.active_client.clone();
+            let binding = active_client.binding().unwrap();
+            let access = edge_prov.initial_access().clone();
+            let grant = outcome.grant.clone();
+            let identity = edge_prov.dynamic_context().unwrap().identity().clone();
+            let (ed_der, pq_der) = (holder.device_ed_der.clone(), holder.device_pq_der.clone());
+            (edge_ip_of(binding.address), active_client, access, grant, identity, core_op, ed_der, pq_der, binding)
+        });
+
+        let (tcp, _) = listener.accept().unwrap();
+        let server_transport = boreas_tunnel::v4_transport::DirectIngress::new()
+            .accept(tcp, Instant::now() + Duration::from_secs(10)).unwrap();
+        let core_inner = std::thread::scope(|s2| s2.spawn(|| acceptor.accept(server_transport, now_us).unwrap()).join().unwrap());
+        let core_ex = core_hello(core_inner, &core_cfg, match &core_cfg.body { Body::Core(c) => c, _ => unreachable!() }, &core_prov, now_us, Instant::now() + Duration::from_secs(10)).unwrap();
+        let sr0 = StateRoot::derive_under(&root.0.join("rel-c"), &core_cfg).unwrap();
+        fs::create_dir_all(&sr0.path).unwrap();
+        fs::set_permissions(&sr0.path, fs::Permissions::from_mode(0o700)).unwrap();
+        let sr = StateRoot { path: sr0.path, base: root.0.join("rel-c") };
+        let store = DurableStore::open(&sr).unwrap();
+        let mut uf = now_us;
+        let mut core_outcome = attach_core(
+            core_ex, &core_cfg,
+            match &core_cfg.body { Body::Core(c) => c, _ => unreachable!() },
+            &core_prov, V4Transport::Direct, keepalive, &store, &mut uf,
+            Some(&pool_rt), Some(&gate),
+        ).expect("core attach_core");
+        // Complete bilateral ATTACH close + handoff on Core so Edge's `promote_dynamic_edge_session` FIN handshake completes cleanly:
+        let core_biz = handoff_session(&mut core_outcome, &mut uf, now_us, &mut None).expect("core handoff for release test");
+        drop(core_biz);
+
+        let (edge_ip, mut client, access, grant, identity, _core_op, _ed, _pq, binding) = eh.join().unwrap();
+        assert_eq!(client.phase(), boreas_tunnel::v4_address_client::Phase::Active);
+
+        // Issue Release on the real active client state machine:
+        let now_rel = trusted_now_us().unwrap();
+        let rel_msg = client.release(&access, &grant, now_rel).unwrap();
+        assert_eq!(client.phase(), boreas_tunnel::v4_address_client::Phase::Releasing);
+
+        // Server processes Release through pool owner under gate:
+        let principal = boreas_pki::v4_revoke_fence::Principal::Device {
+            id: grant.device_id(), generation: grant.identity_generation(),
+        };
+        let slot = pool_rt.snapshot_slot.clone();
+        let current_rc = std::rc::Rc::new(std::cell::RefCell::new(
+            DynamicAddressCurrentState::new(&pool_rt.pool, slot.clone(), pool_rt.core.core_id(), pool_rt.core.identity_generation()).unwrap(),
+        ));
+        let pool_dir = &pool_rt.directory;
+        let pool_fence = &pool_rt.fence;
+        let pool_ref = &pool_rt.pool;
+        let pool_core = &pool_rt.core;
+        let ed_ref = pool_rt.ed_der.as_slice();
+        let pq_ref = pool_rt.pq_der.as_slice();
+        let reply_opt = with_dynamic_address_transaction(&gate, &slot, &principal, grant.session_id().as_bytes(), grant.access_epoch(), trusted_now_us().unwrap(), || {
+            let deps = crate::config::v4::address_owner::ServerDeps {
+                directory: pool_dir, fence: pool_fence, pool: pool_ref, core: pool_core,
+                ed_der: ed_ref, pq_der: pq_ref, current: &current_rc,
+            };
+            pool_rt.owner.lock().unwrap().drive_wire_message(
+                &deps,
+                ServerSession { access: &access, attachment: &grant, identity: &identity },
+                rel_msg,
+                trusted_now_us().unwrap(),
+            )
+        }).unwrap().unwrap();
+        let reply = boreas_proto::v4::address::Message::decode(&reply_opt.unwrap()[2..]).unwrap();
+        client.release_result(&reply, &access, &grant, trusted_now_us().unwrap()).unwrap();
+        assert_eq!(client.phase(), boreas_tunnel::v4_address_client::Phase::Idle);
+        assert!(client.binding().is_none());
+
+        // Server row must be Quarantined and NOT Free (not reusable without cleanup):
+        let st = pool_rt.owner.lock().unwrap().lease_state_of(
+            boreas_pki::v4_lease::LeaseAddress::new(edge_ip).unwrap(),
+        ).unwrap();
+        assert!(matches!(st, LeaseState::Quarantined { .. }), "expected Quarantined, got {st:?}");
+        assert_eq!(binding.address, edge_ip.octets());
+    });
+}
+
+fn edge_ip_of(b: [u8; 4]) -> std::net::Ipv4Addr {
+    std::net::Ipv4Addr::from(b)
+}
+
+/// Real end-to-end two-namespace test with production `native::start` Core and Edge,
+/// kernel TUN interfaces, signed RouteGrant routing and UDP echo over PQ E2E.
+/// Enabled only by `BOREAS_FULL_NETNS_TEST=1` (CI `linux-system.yml` sudo step).
+#[test]
+fn two_netns_full_processes_forward_udp_over_kernel_tun() {
+    use std::process::{Command, Stdio};
+
+    if std::env::var_os("BOREAS_FULL_NETNS_TEST").is_none() {
+        return;
+    }
+    if PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[7; 32]).is_err() {
+        return;
+    }
+
+    // Child modes (invoked inside separate `nsenter` network namespaces):
+    if let Ok(path) = std::env::var("BOREAS_NN_CHILD_CORE") {
+        let r = super::super::start(&path);
+        panic!("Core process exited unexpectedly: {r:?}");
+    }
+    if let Ok(path) = std::env::var("BOREAS_NN_CHILD_EDGE") {
+        let r = super::super::start(&path);
+        // Edge `native::start` returns Ok summary when `max_duration` stops business loop or link closes.
+        assert!(r.0 == 0 || r.2.contains("business") || r.2.contains("E_"), "unexpected Edge exit: {r:?}");
+        return;
+    }
+
+    // Outer isolation netns so veth pair never touches host interfaces:
+    if std::env::var_os("BOREAS_NN_OUTER_DONE").is_none() {
+        let exe = std::env::current_exe().unwrap();
+        let status = Command::new("unshare")
+            .args(["--net", "--mount", "--fork", "sh", "-c"])
+            .arg("mount --make-rprivate / && mount -t sysfs sysfs /sys && ip link set lo up && exec \"$@\"")
+            .arg("sh")
+            .arg(&exe)
+            .args(["--exact", "config::v4::run::native::tests::dynamic_live::two_netns_full_processes_forward_udp_over_kernel_tun", "--nocapture"])
+            .env("BOREAS_FULL_NETNS_TEST", "1")
+            .env("BOREAS_NN_OUTER_DONE", "1")
+            .status()
+            .expect("unshare outer netns");
+        assert!(status.success(), "outer netns test failed: {status}");
+        return;
+    }
+
+    // Build helper to run commands and assert success:
+    let sh_ok = |cmd: &str| {
+        let out = Command::new("sh").arg("-c").arg(cmd).output().unwrap();
+        assert!(out.status.success(), "cmd failed: {cmd}\nstderr={}", String::from_utf8_lossy(&out.stderr));
+    };
+
+    // Spawn two netns keepers (sleep 60) and bring up their loopbacks:
+    let mut core_ns = Command::new("unshare")
+        .args(["--net", "sleep", "60"])
+        .stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let mut edge_ns = Command::new("unshare")
+        .args(["--net", "sleep", "60"])
+        .stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    thread::sleep(Duration::from_millis(300));
+    let core_pid = core_ns.id();
+    let edge_pid = edge_ns.id();
+
+    sh_ok("ip link add veth-core type veth peer name veth-edge");
+    sh_ok(&format!("ip link set veth-core netns {core_pid}"));
+    sh_ok(&format!("ip link set veth-edge netns {edge_pid}"));
+    let ns_run = |pid: u32, cmd: &str| -> String {
+        let out = Command::new("nsenter")
+            .args(["--target", &pid.to_string(), "--net", "--", "sh", "-c", cmd])
+            .output().unwrap();
+        assert!(out.status.success(), "nsenter({pid}) failed: {cmd}\n{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+    ns_run(core_pid, "ip addr add 10.200.1.1/24 dev veth-core && ip link set veth-core up && ip link set lo up");
+    ns_run(edge_pid, "ip addr add 10.200.1.2/24 dev veth-edge && ip link set veth-edge up && ip link set lo up");
+
+    let base = std::env::temp_dir().join(format!("boreas-nn-e2e-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let core_base = base.join("core-base");
+    let edge_base = base.join("edge-base");
+    fs::create_dir_all(&core_base).unwrap();
+    fs::create_dir_all(&edge_base).unwrap();
+    fs::set_permissions(&core_base, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&edge_base, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Compute Core's derived state root inside `core_base` before offline pin writes:
+    let port = {
+        let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let scratch = base.join("scratch");
+    fs::create_dir_all(&scratch).unwrap();
+    fs::set_permissions(&scratch, fs::Permissions::from_mode(0o700)).unwrap();
+    let (tmp_core, _) = crate::config::v4::control_provision::provision_to_dir(&base.join("tmp-cfg"), &scratch, port, 300).unwrap();
+    let tmp_cfg = crate::config::v4::load::load(&tmp_core).unwrap().config;
+    let core_sr = StateRoot::derive_under(&core_base, &tmp_cfg).unwrap();
+    let _ = fs::remove_dir_all(&core_sr.path);
+    fs::create_dir_all(&core_sr.path).unwrap();
+    fs::set_permissions(&core_sr.path, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let cfg_out = base.join("final-cfg");
+    fs::create_dir_all(&cfg_out).unwrap();
+    fs::set_permissions(&cfg_out, fs::Permissions::from_mode(0o700)).unwrap();
+    let (core_cfg_path, edge_cfg_path) = crate::config::v4::control_provision::provision_to_dir(
+        &cfg_out, &core_sr.path, port, 300,
+    ).unwrap();
+
+    // Rewrite Core `listen` to 10.200.1.1:port and Edge `endpoint` to 10.200.1.1:port:
+    let ct = fs::read_to_string(&core_cfg_path).unwrap();
+    let mut ct_new = String::new();
+    for line in ct.lines() {
+        if line.starts_with("address = \"") {
+            ct_new.push_str(&format!("address = \"10.200.1.1:{port}\"\n"));
+        } else if line.starts_with("advertise = \"") {
+            ct_new.push_str(&format!("advertise = \"direct://10.200.1.1:{port}\"\n"));
+        } else {
+            ct_new.push_str(line);
+            ct_new.push('\n');
+        }
+    }
+    fs::write(&core_cfg_path, &ct_new).unwrap();
+
+    let et = fs::read_to_string(&edge_cfg_path).unwrap();
+    let mut et_new = String::new();
+    for line in et.lines() {
+        if line.starts_with("endpoint = ") {
+            et_new.push_str(&format!("endpoint = \"direct://10.200.1.1:{port}\"\n"));
+        } else {
+            et_new.push_str(line);
+            et_new.push('\n');
+        }
+    }
+    fs::write(&edge_cfg_path, &et_new).unwrap();
+
+    // Start Core process inside core netns:
+    let exe = std::env::current_exe().unwrap();
+    let test_exact = "config::v4::run::native::tests::dynamic_live::two_netns_full_processes_forward_udp_over_kernel_tun";
+    let mut core_child = Command::new("nsenter")
+        .args(["--target", &core_pid.to_string(), "--net", "--", "env",
+               &format!("BOREAS_NN_CHILD_CORE={}", core_cfg_path.display()),
+               &format!("BOREAS_TEST_STATE_BASE={}", core_base.display()),
+               "BOREAS_BUSINESS_TEST_DURATION_SECS=12",
+               exe.to_str().unwrap(), "--exact", test_exact])
+        .stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+
+    thread::sleep(Duration::from_secs(2));
+    assert!(core_child.try_wait().unwrap().is_none(), "Core process died before Edge connected");
+
+    // Start Edge process inside edge netns (Edge will install TUN, lease IP and routes and run E2E BUSINESS pump):
+    let mut edge_child = Command::new("nsenter")
+        .args(["--target", &edge_pid.to_string(), "--net", "--", "env",
+               &format!("BOREAS_NN_CHILD_EDGE={}", edge_cfg_path.display()),
+               &format!("BOREAS_TEST_STATE_BASE={}", edge_base.display()),
+               "BOREAS_BUSINESS_TEST_DURATION_SECS=10",
+               exe.to_str().unwrap(), "--exact", test_exact])
+        .stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+
+    // Wait for Edge TUN interface and lease address to appear (poll `ip -4 -o addr` inside edge netns):
+    let mut lease_ip: Option<String> = None;
+    let find_deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < find_deadline {
+        let out = ns_exec_out(edge_pid, "ip -4 -o address show scope global");
+        for line in out.lines() {
+            // Skip veth-edge's 10.200.1.2 address; TUN address is in 10.20.50.0/26 pool:
+            if line.contains("10.20.50.")
+                && let Some(inet) = line.split_whitespace().nth(3)
+            {
+                lease_ip = Some(inet.split('/').next().unwrap().to_string());
+            }
+        }
+        if lease_ip.is_some() {
+            // Also verify route to 10.20.0.0/16 exists via a TUN device on Edge:
+            let routes = ns_exec_out(edge_pid, "ip route show | grep 10.20.0.0/16 || true");
+            if routes.contains("tun") {
+                break;
+            }
+        }
+        if let Some(st) = edge_child.try_wait().unwrap() {
+            let mut se = String::new();
+            if let Some(mut s) = edge_child.stderr.take() { use std::io::Read; let _ = s.read_to_string(&mut se); }
+            panic!("Edge process exited before TUN route appeared ({st}): {se}");
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    let lease_ip = lease_ip.expect("Edge TUN lease IP (10.20.50.x) must be installed on kernel TUN");
+
+    // Start a UDP echo server on Core's TUN VIP 10.20.1.1:51820 inside Core's netns:
+    let echo_script = "import socket\ns=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\ns.bind(('10.20.1.1',51820))\ns.settimeout(10)\nimport sys\ntry:\n    while True:\n        d,a=s.recvfrom(2048)\n        s.sendto(b'ECHO:'+d,a)\nexcept Exception as e:\n    sys.exit(0)\n";
+    let echo_handle = Command::new("nsenter")
+        .args(["--target", &core_pid.to_string(), "--net", "--", "python3", "-c", echo_script])
+        .stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+
+    thread::sleep(Duration::from_millis(500));
+
+    // Send UDP datagrams from Edge's lease IP to Core VIP 10.20.1.1:51820 inside Edge's netns and read echo replies:
+    let client_script = format!(
+        "import socket,sys\ns=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\ns.bind(('{}',0))\ns.settimeout(8)\nok=0\nfor i in range(5):\n    try:\n        s.sendto(('ping-%d'%i).encode(),('10.20.1.1',51820))\n        d,_=s.recvfrom(2048)\n        if d.startswith(b'ECHO:'):\n            ok+=1\n    except Exception as e:\n        sys.stderr.write(str(e)+'\\n')\nprint('ECHO_OK='+str(ok))\nsys.exit(0 if ok>=3 else 1)\n",
+        lease_ip
+    );
+    let client_out = Command::new("nsenter")
+        .args(["--target", &edge_pid.to_string(), "--net", "--", "python3", "-c", &client_script])
+        .output().unwrap();
+
+    let _ = edge_child.kill();
+    let _ = edge_child.wait();
+    let _ = core_child.kill();
+    let _ = core_child.wait();
+    let _ = edge_ns.kill();
+    let _ = edge_ns.wait();
+    let _ = core_ns.kill();
+    let _ = core_ns.wait();
+
+    let stdout = String::from_utf8_lossy(&client_out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&client_out.stderr).into_owned();
+    assert!(client_out.status.success() && stdout.contains("ECHO_OK=") && !stdout.contains("ECHO_OK=0"),
+        "UDP E2E echo over real kernel TUN failed!\nstatus={}\nstdout={}\nstderr={}\nlease_ip={lease_ip}",
+        client_out.status, stdout, stderr);
+    let _ = echo_handle;
+    let _ = fs::remove_dir_all(&base);
+}
+
+fn ns_exec_out(pid: u32, cmd: &str) -> String {
+    let out = std::process::Command::new("nsenter")
+        .args(["--target", &pid.to_string(), "--net", "--", "sh", "-c", cmd])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
