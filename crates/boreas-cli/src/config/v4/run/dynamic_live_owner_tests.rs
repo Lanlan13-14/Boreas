@@ -2070,8 +2070,7 @@ fn two_netns_full_processes_forward_udp_over_kernel_tun() {
     let tmp_cfg = crate::config::v4::load::load(&tmp_core).unwrap().config;
     let core_sr = StateRoot::derive_under(&core_base, &tmp_cfg).unwrap();
     let _ = fs::remove_dir_all(&core_sr.path);
-    fs::create_dir_all(&core_sr.path).unwrap();
-    fs::set_permissions(&core_sr.path, fs::Permissions::from_mode(0o700)).unwrap();
+    crate::config::v4::control_provision::ensure_0700_chain(&core_sr.path).unwrap();
 
     let cfg_out = base.join("final-cfg");
     fs::create_dir_all(&cfg_out).unwrap();
