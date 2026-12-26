@@ -1069,3 +1069,181 @@ fn pool_owner_denies_allocation_when_fence_index_denies_device() {
     assert!(res.is_err(), "revoked principal must fail closed in owner gate");
     assert!(!called.get(), "revocation must deny BEFORE allocator transaction body runs");
 }
+
+/// Re-run the real lease allocation inside an isolated `unshare --net` namespace
+/// (root + TUN required; enforced by `linux-system.yml` `BOREAS_DYNAMIC_NET_TEST=1`).
+#[test]
+fn dynamic_apply_network_installs_real_tun_lease_ip_and_cleans_up() {
+    if std::env::var_os("BOREAS_DYNAMIC_NET_TEST").is_none() {
+        return;
+    }
+    if std::env::var_os("BOREAS_IN_DYNAMIC_NETNS").is_none() {
+        // Re-exec ONLY this single test inside a private network + mount namespace.
+        let status = std::process::Command::new("unshare")
+            .args([
+                "--net", "--mount", "--fork", "sh", "-c",
+                "mount --make-rprivate / && mount -t sysfs sysfs /sys && exec \"$@\"",
+                "sh",
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "config::v4::run::native::tests::dynamic_live::dynamic_apply_network_installs_real_tun_lease_ip_and_cleans_up",
+                "--nocapture",
+            ])
+            .env("BOREAS_DYNAMIC_NET_TEST", "1")
+            .env("BOREAS_IN_DYNAMIC_NETNS", "1")
+            .status()
+            .expect("unshare binary must be available when BOREAS_DYNAMIC_NET_TEST is set");
+        assert!(status.success(), "dynamic TUN test inside isolated netns failed");
+        return;
+    }
+    // Inside isolated netns: root required.
+    assert_eq!(unsafe { libc::geteuid() }, 0, "dynamic TUN test requires root");
+    let b = build_bundle();
+    let now_us = trusted_now_us().unwrap();
+    let root = TempRoot::new("dyn-tun");
+    let state_dir = root.0.join("pool");
+    fs::DirBuilder::new().mode(0o700).create(&state_dir).unwrap();
+    fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let uid = current_uid();
+    let log = boreas_pki::v4_revocation_log::RevocationLog::create(
+        &state_dir.join("revoke.log"), uid, L_NET, L_CORE_ID, L_CORE_GEN, b"tun-test",
+    )
+    .unwrap();
+    let index = boreas_pki::v4_revoke_fence::FenceIndex::new(L_NET).unwrap();
+    let mut cp = boreas_pki::v4_address_store::LocalCheckpoint::create(&state_dir.join("pin"), uid).unwrap();
+    use boreas_pki::v4_address_store::Checkpoint;
+    let head = boreas_pki::v4_address_store::Head { sequence: 1, digest: [0x33; 32] };
+    cp.compare_advance(None, head).unwrap();
+    let gate = DiskGate {
+        log: std::sync::Mutex::new(log),
+        index: std::sync::Mutex::new(index),
+        checkpoint: std::sync::Mutex::new(cp),
+        expected_head: head,
+    };
+    let pool_rt = open_pool_runtime(&b, &state_dir, now_us, &gate);
+
+    let core_cfg = config_from_multi(&core_toml(&b, 19444, true));
+    let core_prov = match crate::config::v4::material::Material::from_config(&core_cfg).unwrap().provision(now_us).unwrap() {
+        crate::config::v4::material::ProvisionedMaterial::Core(c) => c,
+        _ => panic!("expected Core"),
+    };
+    let acceptor = core_prov.core_acceptor().unwrap();
+    let keepalive = boreas_tunnel::ws::WsKeepaliveInterval::new(1).unwrap();
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let edge_cfg = config_from_multi(&edge_toml(&b, port, true));
+    let edge_prov = match crate::config::v4::material::Material::from_config(&edge_cfg).unwrap().provision(now_us).unwrap() {
+        crate::config::v4::material::ProvisionedMaterial::Edge(e) => e,
+        _ => panic!("expected Edge"),
+    };
+    let edge_client = edge_prov.edge_client().unwrap();
+    let addr = listener.local_addr().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let client_transport: boreas_tunnel::v4_transport::TransportSession =
+        boreas_tunnel::v4_transport::dial_direct(&boreas_tunnel::v4_transport::SystemDialer, addr, deadline).unwrap();
+    let (tcp, _) = listener.accept().unwrap();
+    let server_transport: boreas_tunnel::v4_transport::TransportSession =
+        boreas_tunnel::v4_transport::DirectIngress::new().accept(tcp, deadline).unwrap();
+    let (edge_inner, core_inner) = thread::scope(|s| {
+        let server = s.spawn(|| acceptor.accept(server_transport, now_us));
+        let c = edge_client.connect(client_transport, now_us).unwrap();
+        (c, server.join().unwrap().unwrap())
+    });
+
+    let ((edge_ex, core_hop), core_ex) = thread::scope(|s| {
+        let srv = s.spawn(|| {
+            core_hello(
+                core_inner,
+                &core_cfg,
+                match &core_cfg.body { Body::Core(c) => c, _ => unreachable!() },
+                &core_prov,
+                now_us,
+                deadline,
+            )
+            .unwrap()
+        });
+        let cli = edge_hello(edge_inner, &edge_cfg, &edge_prov).unwrap();
+        (cli, srv.join().unwrap())
+    });
+
+    let edge_base = root.0.join("edge-states");
+    fs::create_dir_all(&edge_base).unwrap();
+    let sr = StateRoot::derive_under(&edge_base, &edge_cfg).unwrap();
+    let unique_dir = sr.path.join("tun");
+    fs::create_dir_all(&unique_dir).unwrap();
+    fs::set_permissions(&unique_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let custom_root = StateRoot { path: unique_dir, base: edge_base.clone() };
+    let store = DurableStore::open(&custom_root).unwrap();
+
+    // Run Core on its own thread returning only owned seal summary; run Edge here
+    // so we can call `install_tun_and_routes` inside this isolated netns before retiring.
+    let ((tun_ip, tun_ok), (core_addr, core_ok)) = thread::scope(|s| {
+        let eh = s.spawn(|| -> ([u8; 4], bool) {
+            let mut uf = now_us;
+            let mut outcome = attach_edge(
+                edge_ex,
+                core_hop.clone(),
+                &edge_cfg,
+                match &edge_cfg.body { Body::Edge(e) => e, _ => unreachable!() },
+                &edge_prov,
+                V4Transport::Direct,
+                keepalive,
+                &store,
+                &mut uf,
+            )
+            .expect("edge attach_edge");
+            let core_op = edge_prov.verify_core_operational(&core_hop, now_us).unwrap();
+            promote_dynamic_edge_session(
+                &mut outcome, &edge_cfg, &edge_prov, &core_op, &store,
+                &mut uf, now_us, &mut None,
+            )
+            .expect("promote_dynamic_edge_session");
+            let dyn_ip = outcome.dynamic_use_permit().unwrap().address();
+            assert_ne!(dyn_ip, L_STATIC_IP, "lease IP must not equal static IP");
+
+            // Run the real production TUN/route installation against the leased permit.
+            let applied = install_tun_and_routes(&mut outcome, &edge_cfg, now_us)
+                .expect("install_tun_and_routes must install dynamic TUN and lease address");
+            assert_eq!(applied.state, "applied");
+            assert!(outcome._network.is_some(), "LinuxNetGuard must be owned by AttachedSession");
+
+            // Verify the kernel interface actually has the leased IP (not the static IP) via `ip -4 -o address show`.
+            let out = std::process::Command::new("ip")
+                .args(["-4", "-o", "address", "show"])
+                .output()
+                .expect("run ip -4 -o address show");
+            assert!(out.status.success(), "ip address show failed: {}", String::from_utf8_lossy(&out.stderr));
+            let listing = String::from_utf8(out.stdout).unwrap();
+            let expected_cidr = format!("{}/32", std::net::Ipv4Addr::from(dyn_ip));
+            let mut matched_tun = false;
+            for line in listing.lines() {
+                if line.contains(&expected_cidr) {
+                    matched_tun = true;
+                    assert!(!line.contains(" lo "), "lease IP must not be on loopback: {line}");
+                }
+            }
+            assert!(matched_tun, "kernel interfaces did not contain {expected_cidr}: {listing}");
+
+            // Clean up via production `retire` and verify the address is removed from the kernel.
+            outcome.retire().unwrap();
+            let after = std::process::Command::new("ip")
+                .args(["-4", "-o", "address", "show"])
+                .output()
+                .unwrap();
+            let after_listing = String::from_utf8(after.stdout).unwrap();
+            assert!(!after_listing.contains(&expected_cidr), "lease IP still present after retire: {after_listing}");
+            (dyn_ip, true)
+        });
+
+        // Core side runs `attach_core` (serves the ADDRESS lane) and then finalizes its dynamic handoff.
+        let cr = run_core_session(&b, core_ex, core_cfg, &core_prov, &pool_rt, &gate, &root.0.join("core-states"), 0, now_us, keepalive);
+        (eh.join().unwrap(), cr)
+    });
+
+    assert_eq!(tun_ip, core_addr, "Edge TUN lease IP and Core sealed lease IP must match");
+    assert!(tun_ok && core_ok);
+}
