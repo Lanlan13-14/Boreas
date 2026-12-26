@@ -1988,7 +1988,9 @@ fn two_netns_full_processes_forward_udp_over_kernel_tun() {
     if let Ok(path) = std::env::var("BOREAS_NN_CHILD_EDGE") {
         let r = super::super::start(&path);
         // Edge `native::start` returns Ok summary when business loop stops or link closes.
-        eprintln!("EDGE native::start result: {r:?}");
+        if r.0 != 0 {
+            panic!("EDGE native::start failed: {r:?}");
+        }
         return;
     }
 
@@ -2111,7 +2113,7 @@ fn two_netns_full_processes_forward_udp_over_kernel_tun() {
                &format!("BOREAS_NN_CHILD_CORE={}", core_cfg_path.display()),
                &format!("BOREAS_TEST_STATE_BASE={}", core_base.display()),
                "BOREAS_BUSINESS_TEST_DURATION_SECS=12",
-               exe.to_str().unwrap(), "--exact", test_exact])
+               exe.to_str().unwrap(), "--exact", test_exact, "--nocapture"])
         .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
 
     thread::sleep(Duration::from_secs(2));
@@ -2129,7 +2131,7 @@ fn two_netns_full_processes_forward_udp_over_kernel_tun() {
                &format!("BOREAS_NN_CHILD_EDGE={}", edge_cfg_path.display()),
                &format!("BOREAS_TEST_STATE_BASE={}", edge_base.display()),
                "BOREAS_BUSINESS_TEST_DURATION_SECS=10",
-               exe.to_str().unwrap(), "--exact", test_exact])
+               exe.to_str().unwrap(), "--exact", test_exact, "--nocapture"])
         .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
 
     // Wait for Edge TUN interface and lease address to appear (poll `ip -4 -o addr` inside edge netns):
