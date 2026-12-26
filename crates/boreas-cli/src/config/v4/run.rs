@@ -256,7 +256,20 @@ mod native {
         let loaded = load::load(path).map_err(RunError::Load)?;
         if loaded.config.role != Role::Core {
             let mut scheduler = None;
-            return run_with_retry(path, None, None::<&super::super::revocation_runtime::CoreStartup<boreas_pki::v4_address_store::LocalCheckpoint, fn(&boreas_proto::v4_revocation::Statement, &boreas_pki::v4_revoke_fence::Impact, u64) -> io::Result<boreas_pki::v4_revocation_log::FenceState>>>, None, None, None, None, &mut scheduler);
+            // Edge local startup gate: verify the trusted clock is live and never
+            // regresses below this process's UTC floor. Per-session authorization,
+            // revocation and lease freshness are enforced after HELLO/ATTACH by the
+            // Core-signed grant/permit validity and the sealed BUSINESS gate.
+            let edge_utc_floor = std::cell::Cell::new(trusted_now_us()?);
+            let edge_gate = |utc: u64, _mono: Instant| -> io::Result<bool> {
+                if utc >= edge_utc_floor.get() {
+                    edge_utc_floor.set(utc);
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            };
+            return run_with_retry(path, Some(StartupProvider::Gate(&edge_gate)), None::<&super::super::revocation_runtime::CoreStartup<boreas_pki::v4_address_store::LocalCheckpoint, fn(&boreas_proto::v4_revocation::Statement, &boreas_pki::v4_revoke_fence::Impact, u64) -> io::Result<boreas_pki::v4_revocation_log::FenceState>>>, None, None, None, None, &mut scheduler);
         }
         let mut floor = trusted_now_us()?;
         let now = observe_time(&mut floor)?;
