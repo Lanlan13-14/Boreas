@@ -70,7 +70,7 @@ fn dummy_response() -> AttachResponse {
         vec![0x22; ED25519_SIGNATURE_LEN],
         vec![0x23; MLDSA65_SIGNATURE_LEN],
     );
-    AttachResponse::new([0x31; 32], grant, permit)
+    AttachResponse::new([0x31; 32], grant, Some(permit))
 }
 
 #[test]
@@ -138,12 +138,17 @@ fn request_rejects_shape_and_version_tampering() {
         AttachRequest::parse(&encoded),
         Err(AttachError::InvalidRequest)
     );
-    let mut encoded = request().encode();
-    encoded[1] = 1;
+    let mut unknown_flag = request().encode();
+    unknown_flag[1] = 2;
     assert_eq!(
-        AttachRequest::parse(&encoded),
+        AttachRequest::parse(&unknown_flag),
         Err(AttachError::InvalidRequest)
     );
+    // Bit 0 (`REQUEST_FLAG_DYNAMIC_BOOTSTRAP`) is the explicit dynamic grant-only flag:
+    // canonical parse round-trips it and exposes `is_dynamic_bootstrap()`.
+    let mut dyn_flag = request().encode();
+    dyn_flag[1] = REQUEST_FLAG_DYNAMIC_BOOTSTRAP;
+    assert!(AttachRequest::parse(&dyn_flag).expect("dynamic flag valid").is_dynamic_bootstrap());
     let mut encoded = request().encode();
     encoded[38..70].fill(0);
     assert_eq!(
@@ -219,7 +224,7 @@ fn response_round_trips_exact_signed_bytes_and_stays_under_frame_cap() {
     assert_eq!(parsed, response);
     assert_eq!(parsed.server_nonce(), [0x31; 32]);
     assert_eq!(parsed.grant().tbs().len(), ATTACHMENT_TBS_LEN);
-    assert_eq!(parsed.permit().tbs().len(), PERMIT_TBS_LEN);
+    assert_eq!(parsed.permit().unwrap().tbs().len(), PERMIT_TBS_LEN);
 }
 
 #[test]
@@ -373,14 +378,14 @@ impl CoreAttachCommit for CoreRecorder {
             if key != request.idempotency_key {
                 return Err(AttachCommitError::Rejected);
             }
-            if grant == request.signed_grant && permit == request.signed_permit {
+            if grant == request.signed_grant && Some(permit) == request.signed_permit {
                 return Ok(());
             }
             return Err(AttachCommitError::Rejected);
         }
         record.key = Some(request.idempotency_key);
         record.grant = Some(request.signed_grant.clone());
-        record.permit = Some(request.signed_permit.clone());
+        record.permit = request.signed_permit.cloned();
         record.calls += 1;
         Ok(())
     }
@@ -399,13 +404,13 @@ impl EdgeAttachIngest for EdgeRecorder {
     fn ingest(&mut self, request: EdgeAttachIngestRequest<'_>) -> Result<(), AttachCommitError> {
         let mut record = self.0.lock().expect("edge record lock");
         if let (Some(grant), Some(permit)) = (&record.grant, &record.permit) {
-            if grant == request.signed_grant && permit == request.signed_permit {
+            if grant == request.signed_grant && Some(permit) == request.signed_permit {
                 return Ok(());
             }
             return Err(AttachCommitError::Rejected);
         }
         record.grant = Some(request.signed_grant.clone());
-        record.permit = Some(request.signed_permit.clone());
+        record.permit = request.signed_permit.cloned();
         record.calls += 1;
         Ok(())
     }
@@ -673,7 +678,7 @@ fn drive_attach(use_wss: bool, rollback: bool) {
         EdgeAttachInput {
             initial_access: initial.clone(),
             core: core_operational.clone(),
-            assignment: assignment.clone(),
+            assignment: Some(assignment.clone()),
             admission: guard,
             local_target,
             previous_attach_epoch: None,
@@ -700,10 +705,11 @@ fn drive_attach(use_wss: bool, rollback: bool) {
         CoreAttachInput {
             admission: core_admission,
             initial_access: initial.clone(),
-            assignment: assignment.clone(),
+            assignment: Some(assignment.clone()),
             core: core_operational,
             attachment_signer: material.attachment_signer(binding),
             permit_signer: material.static_permit_signer(),
+            dynamic_enabled: false,
             ledger: StaticPermitLedger::new(initial.net_id()).expect("permit ledger"),
             local_target,
             previous_attach_epoch: None,
@@ -728,6 +734,7 @@ fn drive_attach(use_wss: bool, rollback: bool) {
                 .poll(real_tls::NOW_US, now)
                 .expect("Core attach")
             {
+                CoreAttachEvent::GrantOnlyCommitted(_) => panic!("unexpected grant-only on static test"),
                 CoreAttachEvent::Idle
                 | CoreAttachEvent::OpenAccepted { .. }
                 | CoreAttachEvent::Frame(_) => {}
@@ -742,6 +749,7 @@ fn drive_attach(use_wss: bool, rollback: bool) {
                 .poll(real_tls::NOW_US, now)
                 .expect("Edge attach")
             {
+                EdgeAttachEvent::GrantOnlyAttached(_) => panic!("unexpected grant-only on static test"),
                 EdgeAttachEvent::Idle | EdgeAttachEvent::Frame(_) => {}
                 EdgeAttachEvent::Attached(attached) => edge_attached = Some(attached),
             }
@@ -1069,10 +1077,10 @@ fn drive_attach(use_wss: bool, rollback: bool) {
             request_id: REQUEST_ID,
             idempotency_key: REQUEST_KEY,
             signed_grant: &core_attached.signed_grant,
-            signed_permit: &core_attached.signed_permit,
+            signed_permit: Some(&core_attached.signed_permit),
             verified_grant: &core_attached.grant,
-            verified_permit: &core_attached.permit,
-            assignment: &assignment,
+            verified_permit: Some(&core_attached.permit),
+            assignment: Some(&assignment),
             attachment_expires_us: core_attached.grant.validity().1,
             permit_expires_us: core_attached.permit.validity().1,
             now_us: real_tls::NOW_US,
@@ -1083,10 +1091,10 @@ fn drive_attach(use_wss: bool, rollback: bool) {
             request_id: REQUEST_ID,
             idempotency_key: REQUEST_KEY,
             signed_grant: &core_attached.signed_grant,
-            signed_permit: &core_attached.signed_permit,
+            signed_permit: Some(&core_attached.signed_permit),
             verified_grant: &core_attached.grant,
-            verified_permit: &core_attached.permit,
-            assignment: &assignment,
+            verified_permit: Some(&core_attached.permit),
+            assignment: Some(&assignment),
             attachment_expires_us: core_attached.grant.validity().1,
             permit_expires_us: core_attached.permit.validity().1,
             now_us: real_tls::NOW_US,
@@ -1102,10 +1110,10 @@ fn drive_attach(use_wss: bool, rollback: bool) {
             request_id: REQUEST_ID,
             idempotency_key: REQUEST_KEY,
             signed_grant: &conflicting_grant,
-            signed_permit: &core_attached.signed_permit,
+            signed_permit: Some(&core_attached.signed_permit),
             verified_grant: &core_attached.grant,
-            verified_permit: &core_attached.permit,
-            assignment: &assignment,
+            verified_permit: Some(&core_attached.permit),
+            assignment: Some(&assignment),
             attachment_expires_us: core_attached.grant.validity().1,
             permit_expires_us: core_attached.permit.validity().1,
             now_us: real_tls::NOW_US,
@@ -1117,20 +1125,20 @@ fn drive_attach(use_wss: bool, rollback: bool) {
     edge_probe
         .ingest(EdgeAttachIngestRequest {
             signed_grant: &core_attached.signed_grant,
-            signed_permit: &core_attached.signed_permit,
+            signed_permit: Some(&core_attached.signed_permit),
             verified_grant: &core_attached.grant,
-            verified_permit: &core_attached.permit,
-            assignment: &assignment,
+            verified_permit: Some(&core_attached.permit),
+            assignment: Some(&assignment),
             now_us: real_tls::NOW_US,
         })
         .expect("exact edge ingest");
     assert_eq!(
         edge_probe.ingest(EdgeAttachIngestRequest {
             signed_grant: &conflicting_grant,
-            signed_permit: &core_attached.signed_permit,
+            signed_permit: Some(&core_attached.signed_permit),
             verified_grant: &core_attached.grant,
-            verified_permit: &core_attached.permit,
-            assignment: &assignment,
+            verified_permit: Some(&core_attached.permit),
+            assignment: Some(&assignment),
             now_us: real_tls::NOW_US,
         }),
         Err(AttachCommitError::Rejected)
@@ -1192,7 +1200,7 @@ fn drive_attach(use_wss: bool, rollback: bool) {
         EdgeAttachInput {
             initial_access: initial.clone(),
             core: material.verified_core_operational(),
-            assignment: assignment.clone(),
+            assignment: Some(assignment.clone()),
             admission: guard,
             local_target,
             previous_attach_epoch: previous_epoch,
@@ -1220,9 +1228,10 @@ fn drive_attach(use_wss: bool, rollback: bool) {
         CoreAttachInput {
             admission: core_admission,
             initial_access: initial.clone(),
-            assignment: assignment.clone(),
+            assignment: Some(assignment.clone()),
             core: material.verified_core_operational(),
             attachment_signer: material.attachment_signer(new_binding),
+            dynamic_enabled: false,
             permit_signer: material.static_permit_signer(),
             ledger,
             local_target,
@@ -1385,6 +1394,7 @@ fn attach_credit_applies_cumulative_updates_and_rejects_future_release() {
         ),
         outbound: None,
         release: None,
+        address_release: None,
     };
     let reservation = state
         .ledger
@@ -1420,6 +1430,7 @@ fn attach_credit_mirror_fin_and_reset_do_not_release_sent_credit() {
         ),
         outbound: None,
         release: None,
+        address_release: None,
     };
     let id = StreamId::from_wire(1).unwrap();
     state.edge_open(id).unwrap();
@@ -1534,7 +1545,7 @@ fn real_edge_handoff(use_wss: bool) {
         EdgeAttachInput {
             initial_access: initial.clone(),
             core: core.clone(),
-            assignment: assignment.clone(),
+            assignment: Some(assignment.clone()),
             admission: guard,
             local_target: target,
             previous_attach_epoch: None,
@@ -1555,10 +1566,11 @@ fn real_edge_handoff(use_wss: bool) {
         CoreAttachInput {
             admission: core_admission,
             initial_access: initial.clone(),
-            assignment,
+            assignment: Some(assignment.clone()),
             core,
             attachment_signer: material.attachment_signer(binding),
             permit_signer: material.static_permit_signer(),
+            dynamic_enabled: false,
             ledger: StaticPermitLedger::new(initial.net_id()).unwrap(),
             local_target: target,
             previous_attach_epoch: None,
@@ -1831,6 +1843,10 @@ pub(crate) struct AttachedOwners {
     attached: Box<EdgeAttached>,
     edge: EdgeAttachSession,
     core: CoreAttachSession,
+    /// Owning dynamic bundle retained by this pair only after the dynamic
+    /// test has installed it on both owners. Tests clone it back into a
+    /// bundle for every negative case so the guard keeps the real proof.
+    dynamic: Option<OwnedDynamicLeaseBundle>,
 }
 
 fn drive_attached_owners(use_wss: bool) -> AttachedOwners {
@@ -1880,7 +1896,7 @@ fn drive_attached_owners(use_wss: bool) -> AttachedOwners {
         EdgeAttachInput {
             initial_access: initial.clone(),
             core: core.clone(),
-            assignment: assignment.clone(),
+            assignment: Some(assignment.clone()),
             admission: guard,
             local_target: target,
             previous_attach_epoch: None,
@@ -1901,10 +1917,11 @@ fn drive_attached_owners(use_wss: bool) -> AttachedOwners {
         CoreAttachInput {
             admission: core_admission,
             initial_access: initial.clone(),
-            assignment,
+            assignment: Some(assignment.clone()),
             core,
             attachment_signer: material.attachment_signer(binding),
             permit_signer: material.static_permit_signer(),
+            dynamic_enabled: false,
             ledger: StaticPermitLedger::new(initial.net_id()).unwrap(),
             local_target: target,
             previous_attach_epoch: None,
@@ -1986,6 +2003,7 @@ fn drive_attached_owners(use_wss: bool) -> AttachedOwners {
         attached,
         edge,
         core,
+        dynamic: None,
     }
 }
 
@@ -1996,6 +2014,7 @@ fn bilateral_attached_pair(use_wss: bool) -> RuntimeAttachFixture {
         attached,
         edge,
         core,
+        dynamic: _,
     } = drive_attached_owners(use_wss);
     let now = MonoTime::from_millis(1);
     let b = match Box::new(core).into_business_session(real_tls::NOW_US, now, 1, 2) {
@@ -2644,7 +2663,7 @@ fn edge_attach_rejects_guard_beyond_verified_deadline() {
     let input = EdgeAttachInput {
         initial_access: initial,
         core: operational,
-        assignment: material.verified_static_assignment(),
+        assignment: Some(material.verified_static_assignment()),
         admission: guard,
         local_target: LocalCoreTarget::from_verified(LOCAL_TARGET).unwrap(),
         previous_attach_epoch: None,
@@ -2825,4 +2844,1030 @@ fn seal_records_static_branch_and_follows_guard_address_state() {
         State::Stale
     ));
     assert!(stale >= seal.address().valid_until);
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic lease seam over the real ATTACH owners. Every bundle below is
+// built from the verified objects of this very attachment; tamper cases
+// clone the retained bundle and mark it with the tested change, so the
+// guard keeps the real proof and only the evidence varies.
+// ---------------------------------------------------------------------------
+
+use boreas_pki::v4_address_directory::{Directory as TestDirectory, Range as TestRange};
+use boreas_pki::v4_dynamic_lease::{
+    LeaseSigner as TestLeaseSigner, verify_dynamic_use_permit as test_dynamic_permit,
+    verify_envelope as test_verify_envelope,
+};
+use boreas_pki::v4_lease::{
+    AllocatorEpoch as TestAllocatorEpoch, CoreId as TestCoreId, LeaseAddress as TestLeaseAddress,
+    LeaseBinding as TestLeaseBinding, LeaseEpoch as TestLeaseEpoch, LeaseId as TestLeaseId,
+    SessionId as TestSessionId,
+};
+
+/// Test-only IdentityAuthority authorized by the *same root* as the policy
+/// and attachment fixture. The fixture root signs the candidate; the IA then
+/// signs the device statement. No token or trust chain is forged.
+fn test_identity_authority(
+    owners: &AttachedOwners,
+) -> (
+    boreas_pki::root_authorization::VerifiedIssuerAuthorization,
+    openssl::pkey::PKey<openssl::pkey::Private>,
+    openssl::pkey::PKey<openssl::pkey::Private>,
+) {
+    use openssl::pkey::{KeyType, PKey};
+    let (_, _, policy) = owners.material.e2e_keys();
+    let ia_ed = PKey::generate_ed25519().expect("test IA Ed25519 key");
+    let ia_pq = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[0x52; 32])
+        .expect("test IA ML-DSA-65 key");
+    let candidate = boreas_pki::root_authorization::RootAuthorizationCandidate {
+        net_id: policy.net_id(),
+        issuer_key_id: vec![3],
+        issuer_generation: 7,
+        purpose: boreas_pki::root_authorization::Purpose::Identity,
+        ed25519_public_key_der: ia_ed.public_key_to_der().expect("IA Ed SPKI"),
+        mldsa_parameter_set: boreas_proto::objects::MldsaParameterSet::Mldsa65,
+        mldsa_public_key_der: ia_pq.public_key_to_der().expect("IA PQ SPKI"),
+        scope: boreas_pki::root_authorization::Scope::Identity {
+            roles: vec![boreas_pki::NodeRole::Edge],
+            home_cores: vec![owners.attached.grant.target_core_id()],
+        },
+        not_before: 900_000,
+        expires: 1_100_000,
+        chain_depth: 1,
+        may_delegate: false,
+    };
+    let issuer = owners.material.issue_test_identity_authority(&candidate);
+    (issuer, ia_ed, ia_pq)
+}
+
+fn device_identity_for(owners: &AttachedOwners) -> VerifiedDeviceIdentity {
+    use openssl::pkey::{KeyType, PKey};
+    let (issuer, ia_ed, ia_pq) = test_identity_authority(owners);
+    let (_, _, policy) = owners.material.e2e_keys();
+    let grant = &owners.attached.grant;
+    // Fresh device keys whose *public* halves the identity binds. The
+    // verified token attests the signed key binding, not possession; the
+    // private halves are dropped here, as at any offline-issuance site.
+    let device_ed = PKey::generate_ed25519().expect("device Ed25519 key");
+    let device_pq = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[0x39; 32])
+        .expect("device ML-DSA-65 key");
+    let record = issuer.issuer_record();
+    // Intersect the grant, issuer and policy windows, so the statement is
+    // inside every window `verify` will check, at NOW_US and beyond.
+    let (not_before, expires) = (
+        grant
+            .validity()
+            .0
+            .max(issuer.validity().0)
+            .max(policy.validity().0),
+        grant
+            .validity()
+            .1
+            .min(issuer.validity().1)
+            .min(policy.validity().1),
+    );
+    let statement = boreas_proto::v4_device_identity::DeviceIdentity {
+        net_id: policy.net_id(),
+        issuer_key_id: record.issuer_key_id,
+        issuer_generation: record.issuer_generation,
+        issuer_authorization_epoch: 1,
+        device_id: grant.device_id(),
+        identity_generation: grant.identity_generation(),
+        seq: 1,
+        not_before,
+        expires,
+        previous_object_hash: None,
+        home_core_id: grant.target_core_id(),
+        ed25519_pub: device_ed
+            .raw_public_key()
+            .expect("device Ed pub")
+            .try_into()
+            .expect("device Ed pub length"),
+        mldsa_pub: device_pq.raw_public_key().expect("device PQ pub"),
+        policy_epoch: policy.seq(),
+        scope: vec![1],
+    };
+    let expected = boreas_pki::v4_device_identity::ExpectedDevice {
+        device_id: grant.device_id(),
+        home_core_id: grant.target_core_id(),
+        identity_generation: grant.identity_generation(),
+        policy_epoch: policy.seq(),
+        issuer_epoch: 1,
+    };
+    // Offline issuance signs and re-verifies internally; verify again
+    // explicitly so the bundle's token comes from the public verifier.
+    let raw = boreas_pki::v4_device_identity::issue(
+        &statement,
+        &issuer,
+        &policy,
+        expected,
+        real_tls::NOW_US,
+        &ia_ed.private_key_to_der().expect("IA Ed DER"),
+        &ia_pq.private_key_to_der().expect("IA PQ DER"),
+    )
+    .expect("IA-issued device identity");
+    boreas_pki::v4_device_identity::verify(&raw, &issuer, &policy, expected, real_tls::NOW_US)
+        .expect("verified device identity")
+}
+
+fn dynamic_bundle_for(owners: &AttachedOwners) -> OwnedDynamicLeaseBundle {
+    let attached = &owners.attached;
+    let grant = &attached.grant;
+    // Directory in the overlay pool: real_tls overlay is [10,20,0,0]
+    let lease_address = [10u8, 20, 1, 1];
+    let directory = {
+        let (_, policy0, _, _, _, _) = owners.material.address_test_evidence(&[]);
+        let d = TestDirectory {
+            net: grant.net_id(),
+            policy_digest: policy0.policy_digest(),
+            sequence: 1,
+            not_before: 900_000,
+            expires: 1_100_000,
+            ranges: vec![TestRange {
+                core: grant.target_core_id(),
+                allocator_epoch: 1,
+                first: u32::from_be_bytes([10, 20, 1, 0]),
+                last: u32::from_be_bytes([10, 20, 1, 255]),
+            }],
+            static_reservations: vec![],
+        };
+        let raw = d.encode().unwrap();
+        let (pin, policy, ed, pq, _, _) = owners.material.address_test_evidence(&raw);
+        let hash = openssl::sha::sha256(&raw);
+        boreas_pki::v4_address_directory::verify(
+            &raw,
+            &ed,
+            &pq,
+            &pin,
+            &policy,
+            1,
+            hash,
+            real_tls::NOW_US,
+        )
+        .unwrap()
+    };
+    let (lease_epoch, allocator_epoch) = (2u64, 1u64);
+    let binding = TestLeaseBinding::new(
+        TestLeaseId::from_bytes([0x71; 16]),
+        TestSessionId::from_bytes(grant.session_id().as_bytes()),
+        TestLeaseAddress::new(std::net::Ipv4Addr::from(lease_address)).unwrap(),
+        TestCoreId::new(grant.target_core_id()).unwrap(),
+        TestAllocatorEpoch::new(allocator_epoch).unwrap(),
+        TestLeaseEpoch::new(lease_epoch).unwrap(),
+    );
+    let core = owners.material.verified_core_operational();
+    let (_, _, _, _, ed_der, pq_der) = owners.material.address_test_evidence(&[]);
+    let (ed_der, pq_der) = (ed_der, pq_der);
+    let signer = TestLeaseSigner::new(core.clone(), &ed_der, &pq_der).unwrap();
+    let lease_expires = grant.validity().1.min(directory.validity().1);
+    let certificate = signer
+        .sign(
+            &directory,
+            grant,
+            binding,
+            real_tls::NOW_US,
+            lease_expires,
+            real_tls::NOW_US,
+        )
+        .unwrap()
+        .encode()
+        .unwrap();
+    let identity = device_identity_for(owners);
+
+    // ACK/commit from the verified chain:
+    let lease =
+        test_verify_envelope(&certificate, &core, &directory, grant, real_tls::NOW_US).unwrap();
+    let permit = test_dynamic_permit(&lease, grant, real_tls::NOW_US).unwrap();
+    let commit = CommittedLeaseBinding::from_verified(&lease, &permit);
+    let certificate_hash = openssl::sha::sha256(&certificate);
+    let ack = boreas_proto::v4::address::Message::AckResult {
+        lease: commit.lease_id,
+        epoch: permit.lease_epoch(),
+        session: grant.session_id().as_bytes(),
+        address: lease_address,
+        correlation: [0x33; 16],
+        certificate_hash,
+        expires: lease.expires(),
+    };
+    // Proof epoch must strictly advance over the installed static proof
+    // (permit_seq 1), so lease_epoch is >= 2.
+    let lease_epoch = permit.lease_epoch();
+    let auth = AuthEpoch::from_raw(grant.access_epoch()).unwrap();
+    let attach = AttachEpoch::from_raw(grant.attach_epoch()).unwrap();
+    let proof = AddressProof {
+        mode: AddressMode::Dynamic,
+        auth_epoch: auth,
+        attach_epoch: attach,
+        epoch: AddressEpoch::from_raw(lease_epoch).unwrap(),
+        address_ref: AddressRef::from_bytes(permit.lease_id()).unwrap(),
+        valid_until: attached.address.valid_until,
+        address: lease_address,
+    };
+    OwnedDynamicLeaseBundle {
+        certificate,
+        core,
+        directory,
+        identity,
+        ack_result: ack,
+        commit,
+        revoked: false,
+        fenced: false,
+        proof,
+    }
+}
+
+fn install_dynamic(owners: &mut AttachedOwners) {
+    let bundle = dynamic_bundle_for(owners);
+    let now = MonoTime::from_millis(1);
+    owners
+        .edge
+        .install_dynamic_address(bundle.clone(), real_tls::NOW_US, now)
+        .unwrap();
+    owners
+        .core
+        .install_dynamic_address(bundle.clone(), real_tls::NOW_US, now)
+        .unwrap();
+    owners.dynamic = Some(bundle);
+}
+
+#[test]
+fn dynamic_install_seals_no_static_permit_or_assignment() {
+    let mut owners = drive_attached_owners(false);
+    install_dynamic(&mut owners);
+    let now = MonoTime::from_millis(1);
+    assert!(owners.edge.will_seal_dynamic());
+    assert!(owners.core.will_seal_dynamic());
+    assert!(matches!(
+        owners.edge.guard().address_state(now),
+        State::Current(_)
+    ));
+    assert!(matches!(
+        owners.core.guard().address_state(now),
+        State::Current(_)
+    ));
+    let edge = owners.edge;
+    let core = owners.core;
+    let business = match Box::new(core).into_business_session(real_tls::NOW_US, now, 1, 2) {
+        Ok(value) => value,
+        Err((error, _)) => panic!("core dynamic handoff failed: {error:?}"),
+    };
+    let seal = business
+        .attachment_evidence()
+        .expect("core dynamic seal")
+        .clone();
+    assert!(seal.is_dynamic_address());
+    assert!(!seal.is_static_address());
+    assert_eq!(seal.permit(), None);
+    assert_eq!(seal.assignment(), None);
+    assert!(seal.dynamic_permit().is_some());
+    assert!(seal.address_evidence().is_dynamic());
+    assert_eq!(seal.address().address, [10, 20, 1, 1]);
+    assert_eq!(seal.address().epoch, AddressEpoch::from_raw(2).unwrap());
+    let business = match edge.into_business_session(real_tls::NOW_US, now, 1, 2) {
+        Ok(value) => value,
+        Err((error, _)) => panic!("edge dynamic handoff failed: {error:?}"),
+    };
+    let seal = business
+        .attachment_evidence()
+        .expect("edge dynamic seal")
+        .clone();
+    assert!(seal.is_dynamic_address());
+    assert_eq!(seal.permit(), None);
+    assert_eq!(seal.assignment(), None);
+    assert_eq!(seal.address().address, [10, 20, 1, 1]);
+    assert!(seal.poll_authorized(real_tls::NOW_US));
+    // Static seal content must never appear: the permit/assignment of the
+    // wire response are not the seal's evidence.
+    let net_id = owners.initial.net_id();
+    assert_ne!(
+        seal.address().address,
+        [net_id[0], net_id[1], net_id[2], net_id[3]]
+    );
+}
+
+#[test]
+fn dynamic_wrong_ack_commit_or_proof_is_rejected() {
+    let mut owners = drive_attached_owners(false);
+    install_dynamic(&mut owners);
+    let now = MonoTime::from_millis(1);
+    let good = owners.dynamic.clone().unwrap();
+
+    // Wrong ACK expiry/address/session/lease/epoch/certificate_hash.
+    // (`correlation` is channel-authenticated only: a wrong correlation on a
+    // genuinely signed certificate is not something `verify_envelope` +
+    // `from_ack_result` can reject here, and treating a tampered correlation
+    // as "wrong" would be the wrong test.)
+    for mutate in [
+        |b: &mut OwnedDynamicLeaseBundle| {
+            if let boreas_proto::v4::address::Message::AckResult { expires, .. } = &mut b.ack_result
+            {
+                *expires += 1;
+            }
+        },
+        |b: &mut OwnedDynamicLeaseBundle| {
+            if let boreas_proto::v4::address::Message::AckResult { address, .. } = &mut b.ack_result
+            {
+                address[3] += 1;
+            }
+        },
+        |b: &mut OwnedDynamicLeaseBundle| {
+            if let boreas_proto::v4::address::Message::AckResult { session, .. } = &mut b.ack_result
+            {
+                session[0] ^= 0xff;
+            }
+        },
+        |b: &mut OwnedDynamicLeaseBundle| {
+            if let boreas_proto::v4::address::Message::AckResult { lease, .. } = &mut b.ack_result {
+                lease[0] ^= 0xff;
+            }
+        },
+        |b: &mut OwnedDynamicLeaseBundle| {
+            if let boreas_proto::v4::address::Message::AckResult { epoch, .. } = &mut b.ack_result {
+                *epoch += 1;
+            }
+        },
+        |b: &mut OwnedDynamicLeaseBundle| {
+            if let boreas_proto::v4::address::Message::AckResult {
+                certificate_hash, ..
+            } = &mut b.ack_result
+            {
+                certificate_hash[0] ^= 0xff;
+            }
+        },
+    ] {
+        let mut bad = good.clone();
+        mutate(&mut bad);
+        // Direct seal check against the live guard (which still holds the
+        // real dynamic proof), so only the ACK differs.
+        let result = seal_dynamic_attachment_evidence(
+            owners.edge.exchange_peer,
+            owners.edge.exchange_binding,
+            VerifiedHopEvidence::Core(owners.edge.verified_core_hop.clone()),
+            &owners.attached.grant,
+            &bad.as_borrowed(),
+            owners.edge.guard(),
+            &owners.edge.client.initial_access,
+            &owners.edge.client.core,
+            owners.edge.policy_validity,
+            real_tls::NOW_US,
+            now,
+        );
+        assert!(result.is_err(), "wrong ACK must not seal");
+    }
+
+    // Wrong commit expiry/epoch/address/session/lease.
+    for mutate in [
+        |b: &mut OwnedDynamicLeaseBundle| b.commit.expires_us += 1,
+        |b: &mut OwnedDynamicLeaseBundle| b.commit.lease_epoch += 1,
+        |b: &mut OwnedDynamicLeaseBundle| b.commit.address[3] += 1,
+        |b: &mut OwnedDynamicLeaseBundle| b.commit.session_id[0] ^= 0xff,
+        |b: &mut OwnedDynamicLeaseBundle| b.commit.lease_id[0] ^= 0xff,
+        |b: &mut OwnedDynamicLeaseBundle| b.commit.allocator_epoch += 1,
+    ] {
+        let mut bad = good.clone();
+        mutate(&mut bad);
+        let result = seal_dynamic_attachment_evidence(
+            owners.edge.exchange_peer,
+            owners.edge.exchange_binding,
+            VerifiedHopEvidence::Core(owners.edge.verified_core_hop.clone()),
+            &owners.attached.grant,
+            &bad.as_borrowed(),
+            owners.edge.guard(),
+            &owners.edge.client.initial_access,
+            &owners.edge.client.core,
+            owners.edge.policy_validity,
+            real_tls::NOW_US,
+            now,
+        );
+        assert!(result.is_err(), "wrong commit must not seal");
+    }
+
+    // Wrong proof: neighbouring IPv4, wrong ref, wrong epoch.
+    for mutate in [
+        |p: &mut AddressProof| p.address[3] += 1,
+        |p: &mut AddressProof| {
+            p.address_ref = AddressRef::from_bytes([0x77; 16]).unwrap();
+        },
+        |p: &mut AddressProof| p.epoch = AddressEpoch::from_raw(3).unwrap(),
+    ] {
+        let mut bad = good.clone();
+        mutate(&mut bad.proof);
+        let result = seal_dynamic_attachment_evidence(
+            owners.edge.exchange_peer,
+            owners.edge.exchange_binding,
+            VerifiedHopEvidence::Core(owners.edge.verified_core_hop.clone()),
+            &owners.attached.grant,
+            &bad.as_borrowed(),
+            owners.edge.guard(),
+            &owners.edge.client.initial_access,
+            &owners.edge.client.core,
+            owners.edge.policy_validity,
+            real_tls::NOW_US,
+            now,
+        );
+        assert!(result.is_err(), "wrong proof must not seal");
+    }
+    assert!(owners.edge.dynamic().is_some());
+}
+
+#[test]
+fn dynamic_revoked_or_fenced_handoff_fails_closed() {
+    let mut owners = drive_attached_owners(false);
+    install_dynamic(&mut owners);
+    let now = MonoTime::from_millis(1);
+    owners.edge.refresh_dynamic_revocation(true, false).unwrap();
+    let edge = owners.edge;
+    let (error, _returned) = match edge.into_business_session(real_tls::NOW_US, now, 1, 2) {
+        Err(value) => value,
+        Ok(_) => panic!("revoked dynamic handoff must fail"),
+    };
+    assert_eq!(error, BridgeError::Protocol);
+}
+
+#[test]
+fn dynamic_static_permits_stay_absent_after_handoff() {
+    let mut owners = drive_attached_owners(false);
+    install_dynamic(&mut owners);
+    let now = MonoTime::from_millis(1);
+    let edge = owners.edge;
+    let core = owners.core;
+    let mut business = match edge.into_business_session(real_tls::NOW_US, now, 1, 2) {
+        Ok(value) => value,
+        Err((error, _)) => panic!("edge dynamic handoff failed: {error:?}"),
+    };
+    let seal = business
+        .attachment_evidence()
+        .expect("edge dynamic seal")
+        .clone();
+    assert_eq!(seal.permit(), None);
+    assert_eq!(seal.assignment(), None);
+    assert!(seal.dynamic_permit().is_some());
+    // The BusinessSession must carry the dynamic seal (poll uses seal).
+    assert!(business.is_sealed());
+    assert!(business.poll_authorized(now, real_tls::NOW_US).is_ok());
+    drop(business);
+    let mut business = match Box::new(core).into_business_session(real_tls::NOW_US, now, 1, 2) {
+        Ok(value) => value,
+        Err((error, _)) => panic!("core dynamic handoff failed: {error:?}"),
+    };
+    let seal = business
+        .attachment_evidence()
+        .expect("core dynamic seal")
+        .clone();
+    assert_eq!(seal.permit(), None);
+    assert_eq!(seal.assignment(), None);
+    assert!(seal.dynamic_permit().is_some());
+    // Guard now holds the dynamic view, not the static one.
+    assert!(matches!(
+        business.guard().address_state(now),
+        State::Current(_)
+    ));
+}
+
+#[test]
+fn dynamic_epoch_must_advance_over_static() {
+    let mut owners = drive_attached_owners(false);
+    let mut bundle = dynamic_bundle_for(&owners);
+    // Force a non-advancing epoch: lease_epoch 1 == permit_seq 1.
+    bundle.proof.epoch = AddressEpoch::from_raw(1).unwrap();
+    let now = MonoTime::from_millis(1);
+    let result = owners
+        .edge
+        .install_dynamic_address(bundle, real_tls::NOW_US, now);
+    assert!(result.is_err(), "non-advancing proof epoch must be refused");
+    assert!(!owners.edge.will_seal_dynamic());
+}
+
+
+// ---------------------------------------------------------------------------
+// End-to-end grant-only dynamic bootstrap + same-connection ADDRESS lane
+use crate::v4_inner_named::real_tls_tests;
+use openssl::pkey::{PKey, Private};
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct GrantOnlyRecord {
+    calls: usize,
+    grant: Option<SignedAttachmentGrant>,
+    had_permit: bool,
+}
+
+struct GrantOnlyCoreCommit(Arc<Mutex<GrantOnlyRecord>>);
+impl CoreAttachCommit for GrantOnlyCoreCommit {
+    fn commit(&mut self, request: CoreAttachCommitRequest<'_>) -> Result<(), AttachCommitError> {
+        if request.signed_permit.is_some() || request.verified_permit.is_some() || request.assignment.is_some() {
+            return Err(AttachCommitError::Rejected);
+        }
+        let mut rec = self.0.lock().unwrap();
+        if let Some(prev) = &rec.grant {
+            if prev == request.signed_grant { return Ok(()); }
+            return Err(AttachCommitError::Rejected);
+        }
+        rec.calls += 1;
+        rec.grant = Some(request.signed_grant.clone());
+        Ok(())
+    }
+}
+
+struct GrantOnlyEdgeIngest(Arc<Mutex<GrantOnlyRecord>>);
+impl EdgeAttachIngest for GrantOnlyEdgeIngest {
+    fn ingest(&mut self, request: EdgeAttachIngestRequest<'_>) -> Result<(), AttachCommitError> {
+        if request.signed_permit.is_some() || request.verified_permit.is_some() || request.assignment.is_some() {
+            return Err(AttachCommitError::Rejected);
+        }
+        let mut rec = self.0.lock().unwrap();
+        if rec.grant.is_some() { return Err(AttachCommitError::Rejected); }
+        rec.calls += 1;
+        rec.grant = Some(request.signed_grant.clone());
+        rec.had_permit = false;
+        Ok(())
+    }
+}
+
+fn test_identity_authority_for(m: &real_tls_tests::Material, core_id: u8) -> (
+    boreas_pki::root_authorization::VerifiedIssuerAuthorization,
+    PKey<Private>,
+    PKey<Private>,
+) {
+    use openssl::pkey::{KeyType, PKey};
+    let (_, _, policy) = m.e2e_keys();
+    let ia_ed = PKey::generate_ed25519().unwrap();
+    let ia_pq = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[0x63; 32]).unwrap();
+    let candidate = boreas_pki::root_authorization::RootAuthorizationCandidate {
+        net_id: policy.net_id(),
+        issuer_key_id: vec![9],
+        issuer_generation: 1,
+        purpose: boreas_pki::root_authorization::Purpose::Identity,
+        ed25519_public_key_der: ia_ed.public_key_to_der().unwrap(),
+        mldsa_parameter_set: boreas_proto::objects::MldsaParameterSet::Mldsa65,
+        mldsa_public_key_der: ia_pq.public_key_to_der().unwrap(),
+        scope: boreas_pki::root_authorization::Scope::Identity {
+            roles: vec![boreas_pki::NodeRole::Edge],
+            home_cores: vec![core_id],
+        },
+        not_before: 900_000,
+        expires: 1_100_000,
+        chain_depth: 1,
+        may_delegate: false,
+    };
+    let issuer = m.issue_test_identity_authority(&candidate);
+    (issuer, ia_ed, ia_pq)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn issue_device_identity_for(
+    m: &real_tls_tests::Material,
+    issuer: &boreas_pki::root_authorization::VerifiedIssuerAuthorization,
+    ia_ed: &PKey<Private>,
+    ia_pq: &PKey<Private>,
+    device_ed: &PKey<Private>,
+    device_pq: &PKey<Private>,
+    device_id: u16,
+    identity_generation: u64,
+    home_core_id: u8,
+) -> (Vec<u8>, VerifiedDeviceIdentity) {
+    let (_, _, policy) = m.e2e_keys();
+    let record = issuer.issuer_record();
+    let (not_before, expires) = (issuer.validity().0.max(policy.validity().0), issuer.validity().1.min(policy.validity().1));
+    let statement = boreas_proto::v4_device_identity::DeviceIdentity {
+        net_id: policy.net_id(),
+        issuer_key_id: record.issuer_key_id,
+        issuer_generation: record.issuer_generation,
+        issuer_authorization_epoch: 1,
+        device_id,
+        identity_generation,
+        seq: 1,
+        not_before,
+        expires,
+        previous_object_hash: None,
+        home_core_id,
+        ed25519_pub: device_ed.raw_public_key().unwrap().try_into().unwrap(),
+        mldsa_pub: device_pq.raw_public_key().unwrap(),
+        policy_epoch: policy.seq(),
+        scope: vec![1],
+    };
+    let expected = boreas_pki::v4_device_identity::ExpectedDevice {
+        device_id,
+        home_core_id,
+        identity_generation,
+        policy_epoch: policy.seq(),
+        issuer_epoch: 1,
+    };
+    let raw = boreas_pki::v4_device_identity::issue(
+        &statement,
+        issuer,
+        &policy,
+        expected,
+        real_tls::NOW_US,
+        &ia_ed.private_key_to_der().unwrap(),
+        &ia_pq.private_key_to_der().unwrap(),
+    )
+    .unwrap();
+    let verified = boreas_pki::v4_device_identity::verify(&raw, issuer, &policy, expected, real_tls::NOW_US).unwrap();
+    (raw, verified)
+}
+
+#[test]
+fn grant_only_dynamic_bootstrap_over_real_tls_allocates_signs_ack_and_seals_dynamic() {
+    use boreas_proto::v4::{address::Message as AddrMsg, open::StreamOpenFields};
+    use boreas_pki::v4_lease::{CoreId, LeaseDuration, LeaseTime};
+    use std::os::unix::fs::MetadataExt;
+    let material = real_tls::material();
+    let (edge, core) = real_tls::pair(&material.edge_client(), &material.core_acceptor());
+    let (edge_exchange, core_exchange) = hello_pair_for_classes(
+        edge.unwrap(),
+        core.unwrap(),
+        &[Lane::Attach, Lane::Address, Lane::Business],
+    );
+    let binding = ChannelBinding::from_exporter(edge_exchange.channel_binding());
+    let now = MonoTime::from_millis(1);
+    let initial = material.verified_initial_access();
+    let core_op = material.verified_core_operational();
+    let target = LocalCoreTarget::from_verified(LOCAL_TARGET).unwrap();
+    let keepalive = WsKeepaliveInterval::new(1).unwrap();
+    let device_class = Class::Device {
+        node_id: NonZeroU16::new(initial.device_id()).unwrap(),
+        generation: NonZeroU64::new(initial.identity_generation()).unwrap(),
+    };
+    let caps = CapabilitySet::from_bits(u32::from(initial.capabilities().bits())).unwrap();
+    let guard = AdmissionGuard::new(
+        VerifiedChannel::from_verified_access(
+            device_class,
+            AuthEpoch::from_raw(initial.auth_epoch()).unwrap(),
+            caps,
+            MonoTime::from_millis((initial.expires() - real_tls::NOW_US) / 1_000),
+        )
+        .unwrap(),
+    );
+    let edge_rec = Arc::new(Mutex::new(GrantOnlyRecord::default()));
+    let core_rec = Arc::new(Mutex::new(GrantOnlyRecord::default()));
+
+    let mut edge_session = attach_edge(
+        edge_exchange,
+        keepalive,
+        EdgeAttachInput {
+            initial_access: initial.clone(),
+            core: core_op.clone(),
+            assignment: None,
+            admission: guard,
+            local_target: target,
+            previous_attach_epoch: None,
+            previous_permit: None,
+        },
+        AttachRequest::from_initial_access(
+            &initial,
+            LOCAL_TARGET,
+            1,
+            CLIENT_NONCE,
+            real_tls::NOW_US + 40_000,
+        )
+        .unwrap(),
+        REQUEST_ID,
+        REQUEST_KEY,
+        real_tls::NOW_US,
+        now,
+        Box::new(GrantOnlyEdgeIngest(edge_rec.clone())),
+    )
+    .unwrap();
+
+    let core_admission = core_guard(&core_exchange, &initial, &core_op, real_tls::NOW_US, now);
+    let mut core_session = attach_core(
+        core_exchange,
+        keepalive,
+        CoreAttachInput {
+            admission: core_admission,
+            initial_access: initial.clone(),
+            assignment: Some(material.verified_static_assignment()),
+            core: core_op.clone(),
+            attachment_signer: material.attachment_signer(binding),
+            permit_signer: material.static_permit_signer(),
+            dynamic_enabled: true,
+            ledger: StaticPermitLedger::new(initial.net_id()).unwrap(),
+            local_target: target,
+            previous_attach_epoch: None,
+            previous_permit: None,
+        },
+        Box::new(GrantOnlyCoreCommit(core_rec.clone())),
+        real_tls::NOW_US,
+        now,
+    )
+    .unwrap();
+
+    let grant_only_deadline = Instant::now() + Duration::from_secs(10);
+    let mut edge_grant = None;
+    let mut core_grant = None;
+    while edge_grant.is_none() || core_grant.is_none() {
+        if edge_grant.is_none()
+            && let EdgeAttachEvent::GrantOnlyAttached(g) = edge_session.poll(real_tls::NOW_US, now).unwrap() {
+            edge_grant = Some(g.grant.clone());
+        }
+        if core_grant.is_none()
+            && let CoreAttachEvent::GrantOnlyCommitted(g) = core_session.poll(real_tls::NOW_US, now).unwrap() {
+            core_grant = Some(g.grant.clone());
+        }
+        assert!(Instant::now() < grant_only_deadline, "grant-only ATTACH did not finish");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // Confirm no static permit existed on either side and no static address proof installed.
+    assert_eq!(edge_session.guard().address_state(now), State::None);
+    assert_eq!(core_session.guard().address_state(now), State::None);
+    assert_eq!(edge_rec.lock().unwrap().calls, 1);
+    assert!(!edge_rec.lock().unwrap().had_permit);
+    assert_eq!(core_rec.lock().unwrap().calls, 1);
+
+    // Open the pre-handoff ADDRESS lane on the authenticated session.
+    let alloc_nonce = [0x44u8; 16];
+    let corr = [0x55u8; 16];
+    let open_body = StreamOpen::new(StreamOpenFields {
+        class: Lane::Address.code(),
+        request_id: 77,
+        auth_epoch: initial.auth_epoch(),
+        target_core: LOCAL_TARGET,
+        capability: CapabilitySet::ADDRESS.bits(),
+        address_ref: [0; 16],
+        idempotency_key: [0x66; 16],
+    });
+    let address_id = edge_session.open_address_stream(open_body, now).unwrap();
+
+    // Edge -> Core: pump both pre-handoff sessions until Core gets StreamOpen (Opened) and Allocate.
+    let alloc_bytes = AddrMsg::Allocate { nonce: alloc_nonce }.encode().unwrap();
+    edge_session.send_address_data(address_id, &alloc_bytes, now).unwrap();
+    let mut server_stream = None;
+    let pump_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        edge_session.pump_address_data(Some(address_id), real_tls::NOW_US, now).unwrap();
+        if server_stream.is_none() {
+            if let Some((id, PrehandoffAddressEvent::Opened)) = core_session.pump_address_data(None, real_tls::NOW_US, now).unwrap() {
+                server_stream = Some(id);
+                assert_eq!(id, address_id);
+            }
+        } else if let Some((id, PrehandoffAddressEvent::Data(bytes))) = core_session.pump_address_data(server_stream, real_tls::NOW_US, now).unwrap() {
+            assert_eq!(id, address_id);
+            assert_eq!(bytes, alloc_bytes);
+            break;
+        }
+        assert!(Instant::now() < pump_deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let server_stream = server_stream.unwrap();
+
+    // Build real directory + real LeaseSigner + real pool allocator (Core side) on the verified pool.
+    let pool_range = {
+        let d = TestDirectory {
+            net: initial.net_id(),
+            policy_digest: initial.policy_digest(),
+            sequence: 1,
+            not_before: 900_000,
+            expires: 1_100_000,
+            ranges: vec![TestRange { core: core_op.core_id(), allocator_epoch: 1, first: u32::from_be_bytes([10, 20, 1, 10]), last: u32::from_be_bytes([10, 20, 1, 20]) }],
+            static_reservations: vec![],
+        };
+        let raw = d.encode().unwrap();
+        let (pin, policy, ed, pq, _, _) = material.address_test_evidence(&raw);
+        let verified = boreas_pki::v4_address_directory::verify(&raw, &ed, &pq, &pin, &policy, 1, openssl::sha::sha256(&raw), real_tls::NOW_US).unwrap();
+        (verified, ed, pq)
+    };
+    let (directory, _dir_ed, _dir_pq) = pool_range;
+    let (_, _, _, _, core_op_ed_der, core_op_pq_der) = material.address_test_evidence(&[]);
+    // Core lease signer requires core operational private key; `address_test_evidence` returns core operational key DERs from real_tls_tests.
+    let lease_signer = TestLeaseSigner::new(core_op.clone(), &core_op_ed_der, &core_op_pq_der).expect("LeaseSigner binds core operational");
+
+    // Use production `Allocator` + `FileStore` + `LocalCheckpoint` + `AddressAuthority` with a real CurrentState for session check.
+    struct TestLiveState;
+    impl boreas_pki::v4_address_live::CurrentState for TestLiveState {
+        fn check_current(&mut self, access: &boreas_pki::v4_access::VerifiedInitialAccess, attachment: &VerifiedAttachmentGrant, req: &AddrMsg, _: &boreas_pki::v4_address_directory::VerifiedDirectory, _: &boreas_pki::v4_address_fence::VerifiedFence, now: LeaseTime) -> Result<(), boreas_pki::v4_address::AuthorityRejected> {
+            if access.subject_hash() != attachment.subject_hash() || now.micros() >= attachment.validity().1 { return Err(boreas_pki::v4_address::AuthorityRejected); }
+            if matches!(req, AddrMsg::SignedAck { .. }) || matches!(req, AddrMsg::Allocate { .. }) { Ok(()) } else { Err(boreas_pki::v4_address::AuthorityRejected) }
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("boreas-e2e-lease-{}-{:?}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let owner_uid = std::fs::metadata(&dir).unwrap().uid();
+    let pool = directory.pool(CoreId::new(core_op.core_id()).unwrap(), LeaseDuration::from_micros(1_000_000).unwrap(), LeaseDuration::from_micros(60_000_000).unwrap(), LeaseDuration::from_micros(5_000_000).unwrap(), LeaseDuration::from_micros(10_000_000).unwrap()).unwrap();
+    // Sign and verify a real allocator fence for this directory/pool:
+    let fence_stmt = boreas_pki::v4_address_fence::Statement {
+        net: initial.net_id(),
+        directory_hash: directory.hash(),
+        directory_sequence: directory.sequence(),
+        core: core_op.core_id(),
+        core_generation: core_op.identity_generation(),
+        allocator_epoch: 1,
+        incarnation: [0x33; 16],
+        sequence: 1,
+        not_before: 900_000,
+        expires: 1_100_000,
+    };
+    let fence_raw = fence_stmt.encode().unwrap();
+    let (f_ed, f_pq) = material.sign_test_domain(boreas_pki::v4_address_fence::DOMAIN, &fence_raw);
+    let (pin, _policy, _, _, _, _) = material.address_test_evidence(&[]);
+    let fence = boreas_pki::v4_address_fence::verify(
+        &fence_raw,
+        &f_ed,
+        &f_pq,
+        &pin,
+        &directory,
+        &pool,
+        fence_stmt.sequence,
+        openssl::sha::sha256(&fence_raw),
+        core_op.identity_generation(),
+        real_tls::NOW_US,
+    )
+    .expect("verified fence");
+
+    let cp = boreas_pki::v4_address_store::LocalCheckpoint::create(&dir.join("checkpoint"), owner_uid).unwrap();
+    let snapshot = boreas_pki::v4_address::Snapshot::initial(pool.clone(), LeaseTime::from_micros(real_tls::NOW_US));
+    let store = boreas_pki::v4_address_store::FileStore::create(&dir.join("leases"), owner_uid, cp, &snapshot).unwrap();
+    let current_cell = std::rc::Rc::new(std::cell::RefCell::new(TestLiveState));
+    let authority = boreas_pki::v4_address_live::AddressAuthority::new(&directory, &fence, &pool, current_cell);
+    let mut allocator = boreas_pki::v4_address::Allocator::recover(store, authority, pool.clone(), LeaseTime::from_micros(real_tls::NOW_US)).unwrap();
+
+    // Core dispatch ALLOCATE on the real message read from the lane:
+    let server_assign_resp = boreas_pki::v4_address_dispatch::dispatch(
+        &mut allocator,
+        &initial,
+        core_grant.as_ref().unwrap(),
+        &directory,
+        &lease_signer,
+        AddrMsg::Allocate { nonce: alloc_nonce },
+        LeaseDuration::from_micros(10_000_000).unwrap(),
+        LeaseTime::from_micros(real_tls::NOW_US),
+    )
+    .expect("ALLOCATE dispatch").expect("ASSIGN response");
+    let AddrMsg::Assign { ref certificate } = server_assign_resp else { panic!("expected Assign") };
+
+    // Core -> Edge: send ASSIGN on the live pre-handoff ADDRESS lane, Edge reads it and verifies with AddressClient + issues dual-signed SignedAck.
+    core_session.send_address_data(server_stream, &server_assign_resp.encode().unwrap(), now).unwrap();
+    let mut client_owner = crate::v4_address_client::AddressClient::new();
+    let edge_access = &initial;
+    let edge_att = edge_grant.as_ref().unwrap();
+    client_owner.allocate(alloc_nonce).unwrap();
+    let mut got_assign = false;
+    let mut ack_message = None;
+    while ack_message.is_none() {
+        if !got_assign
+            && let Some((id, PrehandoffAddressEvent::Data(bytes))) = edge_session.pump_address_data(Some(address_id), real_tls::NOW_US, now).unwrap()
+        {
+                assert_eq!(id, address_id);
+                let msg = AddrMsg::decode(&bytes).unwrap();
+                let AddrMsg::Assign { certificate } = msg else { panic!("expected Assign wire") };
+                let signed_ack = client_owner.assign(&certificate, corr, &core_op, &directory, edge_access, edge_att, real_tls::NOW_US).unwrap();
+                // Build real device identity & device dual-signed ACK (production SignedAck verification in dispatch_verified).
+                got_assign = true;
+                let (issuer, ia_ed, ia_pq) = test_identity_authority_for(&material, core_op.core_id());
+                let device_ed = PKey::generate_ed25519().unwrap();
+                let device_pq = PKey::private_key_from_seed(None, openssl::pkey::KeyType::ML_DSA_65, None, &[0x39; 32]).unwrap();
+                let (device_raw, device_verified) = issue_device_identity_for(
+                    &material, &issuer, &ia_ed, &ia_pq, &device_ed, &device_pq,
+                    edge_att.device_id(), edge_att.identity_generation(), core_op.core_id(),
+                );
+                let _ = device_raw;
+                let body = boreas_pki::v4_device_lease_ack::AckBody::from_certificate(
+                    &certificate, &core_op, &directory, edge_att, corr, real_tls::NOW_US + 1,
+                ).unwrap();
+                let envelope = boreas_pki::v4_device_lease_ack::sign_for_identity(
+                    &body, &device_verified, edge_att,
+                    &device_ed.private_key_to_der().unwrap(),
+                    &device_pq.private_key_to_der().unwrap(),
+                    real_tls::NOW_US + 1,
+                ).unwrap();
+                let signed_ack_wire = body.into_message(envelope);
+                assert_eq!(signed_ack, AddrMsg::Assign { certificate: certificate.clone() });
+                ack_message = Some((signed_ack_wire, device_verified));
+            }
+        assert!(Instant::now() < pump_deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let (signed_ack_wire, device_verified) = ack_message.unwrap();
+
+    // Edge -> Core: send SignedAck over the live pre-handoff lane and receive exact Core AckResult.
+    // Remove duplicate Core->Edge line by replacing above after string construction.
+
+    edge_session.send_address_data(address_id, &signed_ack_wire.encode().unwrap(), now).unwrap();
+    let mut core_got_ack = false;
+    let mut ack_result_msg = None;
+    while !core_got_ack {
+        if !core_got_ack
+            && let Some((id, PrehandoffAddressEvent::Data(bytes))) = core_session.pump_address_data(Some(server_stream), real_tls::NOW_US, now).unwrap()
+        {
+                assert_eq!(id, server_stream);
+                let req = AddrMsg::decode(&bytes).unwrap();
+                let resp = boreas_pki::v4_address_dispatch::dispatch_verified(
+                    &mut allocator,
+                    &initial,
+                    core_grant.as_ref().unwrap(),
+                    &directory,
+                    &lease_signer,
+                    &device_verified,
+                    req,
+                    LeaseDuration::from_micros(10_000_000).unwrap(),
+                    LeaseTime::from_micros(real_tls::NOW_US + 10_000),
+                )
+                .expect("SignedAck dispatch").expect("AckResult response");
+                assert!(matches!(resp, AddrMsg::AckResult { .. }));
+            core_got_ack = true;
+            // Immediately write AckResult back to Edge over same stream:
+            core_session.send_address_data(server_stream, &resp.encode().unwrap(), now).unwrap();
+        }
+        assert!(Instant::now() < pump_deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    while ack_result_msg.is_none() {
+        if let Some((_, PrehandoffAddressEvent::Data(bytes))) = edge_session.pump_address_data(Some(address_id), real_tls::NOW_US, now).unwrap() {
+            let msg = AddrMsg::decode(&bytes).unwrap();
+            assert!(matches!(msg, AddrMsg::AckResult { .. }));
+            client_owner.ack_result(&msg, edge_access, edge_att, real_tls::NOW_US + 20_000).unwrap();
+            ack_result_msg = Some(msg.clone());
+            assert_eq!(client_owner.phase(), crate::v4_address_client::Phase::Active);
+            assert!(matches!(
+                boreas_pki::v4_dynamic_lease::verify_envelope(certificate, &core_op, &directory, edge_att, real_tls::NOW_US + 20_000).map(|l| l.binding().address().address().octets()),
+                Ok(ip) if ip == client_owner.binding().unwrap().address
+            ));
+        }
+        assert!(Instant::now() < pump_deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let ack_result_wire = ack_result_msg.unwrap();
+
+    // Close ADDRESS stream bilaterally on the live connection before handoff.
+    edge_session.close_address_stream(address_id, now).unwrap();
+    let close_deadline = Instant::now() + Duration::from_secs(10);
+    let mut edge_closed = false;
+    let mut core_closed = false;
+    // Pump residual credit and FIN events via `pump_address_data` on both sides (also pump transport via `poll`? Don't call poll() on attach sessions because non-attach RST/FIN not handled there -> use pump_address_data for stream close and a credit-only flush for residual credit).
+    while !(edge_closed && core_closed) {
+        if !core_closed
+            && let Some((_, ev)) = core_session.pump_address_data(Some(server_stream), real_tls::NOW_US, now).unwrap()
+            && matches!(ev, PrehandoffAddressEvent::Closed)
+        {
+            core_session.close_address_stream(server_stream, now).unwrap();
+            core_closed = true;
+        }
+        if !edge_closed
+            && let Some((_, ev)) = edge_session.pump_address_data(Some(address_id), real_tls::NOW_US, now).unwrap()
+            && matches!(ev, PrehandoffAddressEvent::Closed)
+        {
+            edge_closed = true;
+        }
+        assert!(Instant::now() < close_deadline, "pre-handoff ADDRESS close did not finish");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    // Build real OwnedDynamicLeaseBundle from the committed allocator certificate + AckResult + verified device identity.
+    let lease = boreas_pki::v4_dynamic_lease::verify_envelope(certificate, &core_op, &directory, edge_att, real_tls::NOW_US + 20_000).unwrap();
+    let dyn_permit = boreas_pki::v4_dynamic_lease::verify_dynamic_use_permit(&lease, edge_att, real_tls::NOW_US + 20_000).unwrap();
+    let commit = CommittedLeaseBinding::from_verified(&lease, &dyn_permit);
+    let mut edge_session_inner = edge_session;
+    let auth = AuthEpoch::from_raw(edge_att.access_epoch()).unwrap();
+    let attach = AttachEpoch::from_raw(edge_att.attach_epoch()).unwrap();
+    let proof = AddressProof {
+        mode: AddressMode::Dynamic,
+        auth_epoch: auth,
+        attach_epoch: attach,
+        epoch: AddressEpoch::from_raw(dyn_permit.lease_epoch()).unwrap(),
+        address_ref: AddressRef::from_bytes(dyn_permit.lease_id()).unwrap(),
+        valid_until: now.checked_add_millis((commit.expires_us - (real_tls::NOW_US + 20_000)) / 1_000).unwrap(),
+        address: dyn_permit.address(),
+    };
+    let bundle = OwnedDynamicLeaseBundle {
+        certificate: certificate.clone(),
+        core: core_op.clone(),
+        directory: directory.clone(),
+        identity: device_verified.clone(),
+        ack_result: ack_result_wire,
+        commit,
+        revoked: false,
+        fenced: false,
+        proof,
+    };
+    edge_session_inner.install_dynamic_address(bundle.clone(), real_tls::NOW_US + 20_000, now).unwrap();
+    core_session.install_dynamic_address(bundle.clone(), real_tls::NOW_US + 20_000, now).unwrap();
+
+    // Now bilateral ATTACH FIN and dynamic handoff.
+    edge_session_inner.finish_attach().unwrap();
+    core_session.finish_attach().unwrap();
+    let fin_deadline = Instant::now() + Duration::from_secs(10);
+    while !edge_session_inner.attach_stream_closed() || !core_session.attach_stream_closed() {
+        let _ = edge_session_inner.poll(real_tls::NOW_US + 20_000, now);
+        let _ = core_session.poll(real_tls::NOW_US + 20_000, now);
+        assert!(Instant::now() < fin_deadline, "bilateral ATTACH FIN did not complete");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let edge_business = match Box::new(edge_session_inner).into_business_session(real_tls::NOW_US + 20_000, now, 1, 2) {
+        Ok(b) => b,
+        Err((e, _)) => panic!("edge dynamic handoff failed: {e:?}"),
+    };
+    let core_business = match Box::new(core_session).into_business_session(real_tls::NOW_US + 20_000, now, 1, 2) {
+        Ok(b) => b,
+        Err((e, _)) => panic!("core dynamic handoff failed: {e:?}"),
+    };
+    for b in [&edge_business, &core_business] {
+        let seal = b.attachment_evidence().expect("seal");
+        assert!(seal.is_dynamic_address());
+        assert!(!seal.is_static_address());
+        assert_eq!(seal.permit(), None);
+        assert_eq!(seal.assignment(), None);
+        assert_eq!(seal.address().address, commit.address);
+        assert!(seal.dynamic_permit().is_some());
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -742,6 +742,15 @@ impl<C: Checkpoint> AuthorityView<C> {
         }
         Ok(namespace)
     }
+
+    /// Read the exact manifest head only while the backing checkpoint, trusted
+    /// clock and in-memory pinned view still agree. This is the live counterpart
+    /// to `head()` on non-authorizing offline metadata.
+    pub fn pinned_head(&self, now: u64) -> io::Result<Head> {
+        let mut state = self.state.lock().map_err(|_| bad())?;
+        Self::check_state(&mut state, now)?;
+        Ok(state.head)
+    }
 }
 impl<C: Checkpoint> CurrentPeerGrant for AuthorityView<C> {
     fn current(&self, core: u8, now: u64) -> io::Result<VerifiedIssuerAuthorization> {

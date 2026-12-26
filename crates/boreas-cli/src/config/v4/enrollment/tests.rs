@@ -30,6 +30,7 @@ fn online_enrollment() -> Enrollment {
 
 fn core_config(enrollment: Enrollment, grant: bool) -> Config {
     Config {
+        business: crate::config::v4::model::BusinessConfig::default(),
         role: Role::Core,
         instance: "test-core".to_owned(),
         wss_ping_interval: None,

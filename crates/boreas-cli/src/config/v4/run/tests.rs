@@ -13,14 +13,19 @@ use std::{
 use super::super::super::model::Config;
 use super::super::super::{load, merge, source};
 use super::{
-    CORE_CLASSES, DIAL_BUDGET, DEFAULT_STREAMS_PER_SESSION, DurableStore, EDGE_CLASSES,
-    HELLO_CONN_WINDOW, HELLO_MAX_FRAME, REJECT_BACKOFF, RunError, StateRoot, accept_bounded,
-    admission_expiry, advance_time, gate, handshake_deadline, is_attach_fin, is_core_attach_fin,
-    classify_peer_role, limits_for, peer_ingress_rejection, peer_named_rejection, reject_pause,
-    retryable_establishment, sockets_overlap, time_before_expiry, time_not_before, transport_name,
-    PeerEntrance,
+    CORE_CLASSES, DEFAULT_STREAMS_PER_SESSION, DIAL_BUDGET, DurableStore, EDGE_CLASSES,
+    HELLO_CONN_WINDOW, HELLO_MAX_FRAME, PeerEntrance, REJECT_BACKOFF, RunError, StateRoot,
+    accept_bounded, admission_expiry, advance_time, classify_peer_role, gate, handshake_deadline,
+    is_attach_fin, is_core_attach_fin, limits_for, peer_ingress_rejection, peer_named_rejection,
+    reject_pause, retryable_establishment, sockets_overlap, time_before_expiry, time_not_before,
+    transport_name,
 };
 use boreas_tunnel::v4_endpoint::V4Transport;
+
+mod dynamic_live {
+    use super::*;
+    include!("dynamic_live_owner_tests.rs");
+}
 
 fn load_error_is_bind(text: &str) -> bool {
     match load::validate(
@@ -161,9 +166,15 @@ fn startup_clock_must_never_recede_below_its_trusted_floor() {
     assert!(matches!(time_not_before(99, 100), Err(RunError::Time)));
     let mut floor = 100;
     assert_eq!(advance_time(&mut floor, 150, 100).unwrap(), 150);
-    assert!(matches!(advance_time(&mut floor, 120, 100), Err(RunError::Time)));
+    assert!(matches!(
+        advance_time(&mut floor, 120, 100),
+        Err(RunError::Time)
+    ));
     assert_eq!(floor, 150);
-    assert!(matches!(advance_time(&mut floor, 160, 170), Err(RunError::Time)));
+    assert!(matches!(
+        advance_time(&mut floor, 160, 170),
+        Err(RunError::Time)
+    ));
     assert_eq!(floor, 150);
     assert_eq!(advance_time(&mut floor, 170, 170).unwrap(), 170);
 }
@@ -256,22 +267,42 @@ fn retry_is_limited_to_transient_pre_attach_failures() {
     use boreas_tunnel::v4_hello_exchange::HelloExchangeError as Hello;
     use boreas_tunnel::v4_inner_named::NamedInnerError as Named;
     use boreas_tunnel::v4_transport::V4TransportError as Transport;
-    assert!(retryable_establishment(&RunError::Dial(Transport::Dial(std::io::ErrorKind::ConnectionRefused))));
-    assert!(retryable_establishment(&RunError::Dial(Transport::Io(std::io::ErrorKind::ConnectionReset))));
-    assert!(!retryable_establishment(&RunError::Dial(Transport::Dial(std::io::ErrorKind::PermissionDenied))));
-    assert!(!retryable_establishment(&RunError::Dial(Transport::Io(std::io::ErrorKind::InvalidData))));
+    assert!(retryable_establishment(&RunError::Dial(Transport::Dial(
+        std::io::ErrorKind::ConnectionRefused
+    ))));
+    assert!(retryable_establishment(&RunError::Dial(Transport::Io(
+        std::io::ErrorKind::ConnectionReset
+    ))));
+    assert!(!retryable_establishment(&RunError::Dial(Transport::Dial(
+        std::io::ErrorKind::PermissionDenied
+    ))));
+    assert!(!retryable_establishment(&RunError::Dial(Transport::Io(
+        std::io::ErrorKind::InvalidData
+    ))));
     assert!(retryable_establishment(&RunError::Named(Named::Deadline)));
     assert!(!retryable_establishment(&RunError::Named(Named::Transport)));
     assert!(retryable_establishment(&RunError::Hello(Hello::Closed)));
-    assert!(!retryable_establishment(&RunError::Dial(Transport::Redirect(
-        boreas_tunnel::WsEndpointError::RedirectLoop
+    assert!(!retryable_establishment(&RunError::Dial(
+        Transport::Redirect(boreas_tunnel::WsEndpointError::RedirectLoop)
+    )));
+    assert!(!retryable_establishment(&RunError::Named(
+        Named::CoreBinding
+    )));
+    assert!(!retryable_establishment(&RunError::Hello(Hello::Io(
+        std::io::ErrorKind::InvalidData
     ))));
-    assert!(!retryable_establishment(&RunError::Named(Named::CoreBinding)));
-    assert!(!retryable_establishment(&RunError::Hello(Hello::Io(std::io::ErrorKind::InvalidData))));
-    assert!(!retryable_establishment(&RunError::Attach(super::AttachError::Io)));
-    assert!(!retryable_establishment(&RunError::Business(super::SessionError::TransportLost)));
-    assert!(!retryable_establishment(&RunError::Business(super::SessionError::Authorization)));
-    assert!(!retryable_establishment(&RunError::Business(super::SessionError::Protocol)));
+    assert!(!retryable_establishment(&RunError::Attach(
+        super::AttachError::Io
+    )));
+    assert!(!retryable_establishment(&RunError::Business(
+        super::SessionError::TransportLost
+    )));
+    assert!(!retryable_establishment(&RunError::Business(
+        super::SessionError::Authorization
+    )));
+    assert!(!retryable_establishment(&RunError::Business(
+        super::SessionError::Protocol
+    )));
     assert!(!retryable_establishment(
         &super::missing_business_prerequisite(super::BusinessPrerequisite::PacketAuthority)
     ));
@@ -280,62 +311,62 @@ fn retry_is_limited_to_transient_pre_attach_failures() {
     assert!(!retryable_establishment(&RunError::DurableConflict));
 }
 
-    #[test]
-    fn gate_refuses_dynamic_edge_and_multiple_listeners() {
-        assert!(matches!(
-            gate(&edge_config(true)),
-            Err(RunError::DynamicAddressOwnerMissing)
-        ));
-        assert_eq!(
-            RunError::DynamicAddressOwnerMissing.code(),
-            "E_RUNTIME_DYNAMIC_OWNER_MISSING"
-        );
-        assert!(
-            RunError::DynamicAddressOwnerMissing
-                .to_string()
-                .contains("no production ADDRESS/allocator owner")
-        );
-        assert!(gate(&edge_config(false)).is_ok());
+#[test]
+fn gate_admits_dynamic_edge_shape_but_runtime_owner_fails_closed() {
+    let dynamic = edge_config(true);
+    assert!(gate(&dynamic).is_ok());
+    assert!(super::is_dynamic_edge(&dynamic));
+    assert!(!super::is_dynamic_edge(&edge_config(false)));
+    assert_eq!(
+        RunError::DynamicAddressLiveOwnerMissing.code(),
+        "E_RUNTIME_DYNAMIC_LIVE_OWNER_MISSING"
+    );
+    assert!(
+        RunError::DynamicAddressLiveOwnerMissing
+            .to_string()
+            .contains("production allocator and CurrentState owner")
+    );
+    assert!(gate(&edge_config(false)).is_ok());
 
-        let core = config_from(&core_text(false, false));
-        assert!(gate(&core).is_ok());
-        let core = config_from(&core_text(false, true));
-        assert!(
-            gate(&core).is_ok(),
-            "Direct and WSS on distinct sockets are the proposal's two-entry Core"
-        );
-        let mixed = core_text(false, false)
-            .replace("address = \"127.0.0.1:7443\"", "address = \"0.0.0.0:7443\"")
-            + "\
+    let core = config_from(&core_text(false, false));
+    assert!(gate(&core).is_ok());
+    let core = config_from(&core_text(false, true));
+    assert!(
+        gate(&core).is_ok(),
+        "Direct and WSS on distinct sockets are the proposal's two-entry Core"
+    );
+    let mixed = core_text(false, false)
+        .replace("address = \"127.0.0.1:7443\"", "address = \"0.0.0.0:7443\"")
+        + "\
          [[listen]]\n\
          transport = \"wss\"\n\
          address = \"0.0.0.0:7443\"\n\
          advertise = \"wss://core.example.test/tunnel\"\n\
          certificate-chain = \"fixture-chain\"\n\
          private-key = \"fixture-key\"\n";
-        // Schema refuses the unproven same-port overlap before the runtime gate.
-        // The classifier itself is covered by `same_socket_never_shares_a_transport`.
-        assert!(load_error_is_bind(&mixed));
-        // The schema never emits two listeners of one transport. A hand-built
-        // model still has to be refused here, or both sockets would be Direct.
-        let mut doubled = core.clone();
-        if let super::super::super::model::Body::Core(body) = &mut doubled.body {
-            body.listeners.push(body.listeners[0].clone());
-        }
-        assert!(matches!(gate(&doubled), Err(RunError::ListenerTransport)));
-        let core = config_from(&core_text(true, false));
-        assert!(matches!(gate(&core), Err(RunError::EnrollmentUnsupported)));
-        let mut online = core_text(true, false);
-        online.push_str(
-            "mode = \"online\"\nstate = \"enrollment.journal\"\n\
-         csr-pop-oid = \"1.3.6.1.4.1.55555.1.1\"\nidentity-ttl-seconds = 3600\n",
-        );
-        let core = config_from(&online);
-        assert!(matches!(
-            gate(&core),
-            Err(RunError::EnrollmentNotProvisioned)
-        ));
+    // Schema refuses the unproven same-port overlap before the runtime gate.
+    // The classifier itself is covered by `same_socket_never_shares_a_transport`.
+    assert!(load_error_is_bind(&mixed));
+    // The schema never emits two listeners of one transport. A hand-built
+    // model still has to be refused here, or both sockets would be Direct.
+    let mut doubled = core.clone();
+    if let super::super::super::model::Body::Core(body) = &mut doubled.body {
+        body.listeners.push(body.listeners[0].clone());
     }
+    assert!(matches!(gate(&doubled), Err(RunError::ListenerTransport)));
+    let core = config_from(&core_text(true, false));
+    assert!(matches!(gate(&core), Err(RunError::EnrollmentUnsupported)));
+    let mut online = core_text(true, false);
+    online.push_str(
+        "mode = \"online\"\nstate = \"enrollment.journal\"\n\
+         csr-pop-oid = \"1.3.6.1.4.1.55555.1.1\"\nidentity-ttl-seconds = 3600\n",
+    );
+    let core = config_from(&online);
+    assert!(matches!(
+        gate(&core),
+        Err(RunError::EnrollmentNotProvisioned)
+    ));
+}
 #[test]
 fn state_root_is_derived_from_config_only() {
     let root = TempRoot::new("derive");
@@ -382,9 +413,15 @@ fn durable_store_instance_lock_rejects_a_second_owner() {
     derived.ensure().expect("secured state root");
     let first = DurableStore::open(&derived).expect("first owner");
     let fork = first.fork().expect("shared lock");
-    assert!(matches!(DurableStore::open(&derived), Err(RunError::StateBusy)));
+    assert!(matches!(
+        DurableStore::open(&derived),
+        Err(RunError::StateBusy)
+    ));
     drop(first);
-    assert!(matches!(DurableStore::open(&derived), Err(RunError::StateBusy)));
+    assert!(matches!(
+        DurableStore::open(&derived),
+        Err(RunError::StateBusy)
+    ));
     drop(fork);
     assert!(DurableStore::open(&derived).is_ok());
 }
@@ -398,7 +435,10 @@ fn durable_store_rejects_symlink_lock() {
     let outside = root.0.join("outside-lock");
     fs::write(&outside, b"unchanged").expect("outside file");
     std::os::unix::fs::symlink(&outside, derived.path.join("runtime.lock")).unwrap();
-    assert!(matches!(DurableStore::open(&derived), Err(RunError::StateIo)));
+    assert!(matches!(
+        DurableStore::open(&derived),
+        Err(RunError::StateIo)
+    ));
     assert_eq!(fs::read(outside).unwrap(), b"unchanged");
 }
 
@@ -409,8 +449,14 @@ fn durable_store_read_enforces_size_limit() {
     derived.ensure().unwrap();
     let store = DurableStore::open(&derived).unwrap();
     store.write_atomic("record", b"12345").unwrap();
-    assert!(matches!(store.read_if_present("record", 4), Err(RunError::DurableShape)));
-    assert_eq!(store.read_if_present("record", 5).unwrap(), Some(b"12345".to_vec()));
+    assert!(matches!(
+        store.read_if_present("record", 4),
+        Err(RunError::DurableShape)
+    ));
+    assert_eq!(
+        store.read_if_present("record", 5).unwrap(),
+        Some(b"12345".to_vec())
+    );
 }
 
 #[test]
@@ -423,7 +469,10 @@ fn durable_store_rejects_fifo_without_blocking() {
     let path = derived.path.join("fifo-record");
     let name = CString::new(path.as_os_str().as_bytes()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
-    assert!(matches!(store.read_if_present("fifo-record", 1024), Err(RunError::DurableShape)));
+    assert!(matches!(
+        store.read_if_present("fifo-record", 1024),
+        Err(RunError::DurableShape)
+    ));
 }
 
 #[test]
@@ -433,24 +482,51 @@ fn attachment_snapshot_reconnect_is_atomic_and_replay_protected() {
     let derived = StateRoot::derive_under(&root.0, &config).unwrap();
     derived.ensure().unwrap();
     let first = super::PermitPosition {
-        assignment_id: [1; 16], assignment_epoch: 1,
-        permit_id: [2; 16], permit_seq: 1,
+        assignment_id: [1; 16],
+        assignment_epoch: 1,
+        permit_id: [2; 16],
+        permit_seq: 1,
     };
-    let second = super::PermitPosition { permit_id: [3; 16], permit_seq: 2, ..first };
+    let second = super::PermitPosition {
+        permit_id: [3; 16],
+        permit_seq: 2,
+        ..first
+    };
     {
         let store = DurableStore::open(&derived).unwrap();
-        store.commit_attachment([4; 16], 1, first, b"signed-first").unwrap();
-        store.commit_attachment([4; 16], 1, first, b"signed-first").unwrap();
-        assert!(matches!(store.commit_attachment([4; 16], 1, first, b"changed"), Err(RunError::DurableConflict)));
-        assert!(matches!(store.commit_attachment([5; 16], 1, second, b"replay"), Err(RunError::DurableConflict)));
-        assert!(matches!(store.commit_attachment([5; 16], 2, first, b"replay"), Err(RunError::DurableConflict)));
-        store.commit_attachment([5; 16], 2, second, b"signed-second").unwrap();
+        store
+            .commit_attachment([4; 16], 1, Some(first), b"signed-first")
+            .unwrap();
+        store
+            .commit_attachment([4; 16], 1, Some(first), b"signed-first")
+            .unwrap();
+        assert!(matches!(
+            store.commit_attachment([4; 16], 1, Some(first), b"changed"),
+            Err(RunError::DurableConflict)
+        ));
+        assert!(matches!(
+            store.commit_attachment([5; 16], 1, Some(second), b"replay"),
+            Err(RunError::DurableConflict)
+        ));
+        assert!(matches!(
+            store.commit_attachment([5; 16], 2, Some(first), b"replay"),
+            Err(RunError::DurableConflict)
+        ));
+        store
+            .commit_attachment([5; 16], 2, Some(second), b"signed-second")
+            .unwrap();
     }
     let reopened = DurableStore::open(&derived).unwrap();
     assert_eq!(reopened.read_attach_epoch().unwrap(), Some(2));
     assert_eq!(reopened.read_permit_position().unwrap(), Some(second));
-    assert_eq!(reopened.read_attachment_state().unwrap().unwrap().payload, b"signed-second");
-    assert!(matches!(reopened.commit_attachment([4; 16], 1, first, b"signed-first"), Err(RunError::DurableConflict)));
+    assert_eq!(
+        reopened.read_attachment_state().unwrap().unwrap().payload,
+        b"signed-second"
+    );
+    assert!(matches!(
+        reopened.commit_attachment([4; 16], 1, Some(first), b"signed-first"),
+        Err(RunError::DurableConflict)
+    ));
 }
 
 #[test]
@@ -462,17 +538,26 @@ fn durable_store_serializes_competing_idempotency_keys() {
     let first = store.fork().unwrap();
     let second = store.fork().unwrap();
     let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
-    let handles: Vec<_> = [(first, [1; 16]), (second, [2; 16])].into_iter().map(|(store, key)| {
-        let barrier = barrier.clone();
-        std::thread::spawn(move || {
-            barrier.wait();
-            store.commit_idempotent("record", key, b"payload")
+    let handles: Vec<_> = [(first, [1; 16]), (second, [2; 16])]
+        .into_iter()
+        .map(|(store, key)| {
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                store.commit_idempotent("record", key, b"payload")
+            })
         })
-    }).collect();
+        .collect();
     barrier.wait();
     let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
     assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
-    assert_eq!(results.iter().filter(|result| matches!(result, Err(RunError::DurableConflict))).count(), 1);
+    assert_eq!(
+        results
+            .iter()
+            .filter(|result| matches!(result, Err(RunError::DurableConflict)))
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -483,11 +568,25 @@ fn durable_idempotent_commit_rejects_oversize_before_writing() {
     let store = DurableStore::open(&derived).unwrap();
     let header = 8 + 16 + 4;
     let too_large = vec![7; super::MAX_DURABLE_RECORD - header + 1];
-    assert!(matches!(store.commit_idempotent("record", [1; 16], &too_large), Err(RunError::DurableShape)));
-    assert!(store.read_if_present("record", super::MAX_DURABLE_RECORD).unwrap().is_none());
+    assert!(matches!(
+        store.commit_idempotent("record", [1; 16], &too_large),
+        Err(RunError::DurableShape)
+    ));
+    assert!(
+        store
+            .read_if_present("record", super::MAX_DURABLE_RECORD)
+            .unwrap()
+            .is_none()
+    );
     let max = vec![8; super::MAX_DURABLE_RECORD - header];
     store.commit_idempotent("record", [1; 16], &max).unwrap();
-    assert_eq!(store.read_bounded("record", super::MAX_DURABLE_RECORD).unwrap().len(), super::MAX_DURABLE_RECORD);
+    assert_eq!(
+        store
+            .read_bounded("record", super::MAX_DURABLE_RECORD)
+            .unwrap()
+            .len(),
+        super::MAX_DURABLE_RECORD
+    );
 }
 
 #[test]
@@ -501,19 +600,31 @@ fn attachment_snapshot_serializes_concurrent_competing_commits() {
     let b = store.fork().unwrap();
     let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
     let position = super::PermitPosition {
-        assignment_id: [1; 16], assignment_epoch: 1, permit_id: [2; 16], permit_seq: 1,
+        assignment_id: [1; 16],
+        assignment_epoch: 1,
+        permit_id: [2; 16],
+        permit_seq: 1,
     };
-    let handles: Vec<_> = [(a, [3; 16]), (b, [4; 16])].into_iter().map(|(store, key)| {
-        let barrier = barrier.clone();
-        std::thread::spawn(move || {
-            barrier.wait();
-            store.commit_attachment(key, 1, position, b"same-payload")
+    let handles: Vec<_> = [(a, [3; 16]), (b, [4; 16])]
+        .into_iter()
+        .map(|(store, key)| {
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                store.commit_attachment(key, 1, Some(position), b"same-payload")
+            })
         })
-    }).collect();
+        .collect();
     barrier.wait();
     let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
     assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
-    assert_eq!(results.iter().filter(|r| matches!(r, Err(RunError::DurableConflict))).count(), 1);
+    assert_eq!(
+        results
+            .iter()
+            .filter(|r| matches!(r, Err(RunError::DurableConflict)))
+            .count(),
+        1
+    );
     assert_eq!(store.read_attach_epoch().unwrap(), Some(1));
 }
 
@@ -524,11 +635,23 @@ fn attachment_snapshot_fails_closed_on_truncation_or_legacy_partial_state() {
     let derived = StateRoot::derive_under(&root.0, &config).unwrap();
     derived.ensure().unwrap();
     let store = DurableStore::open(&derived).unwrap();
-    store.write_atomic("attach-epoch", &1u64.to_be_bytes()).unwrap();
-    assert!(matches!(store.read_attachment_state(), Err(RunError::DurableConflict)));
+    store
+        .write_atomic("attach-epoch", &1u64.to_be_bytes())
+        .unwrap();
+    assert!(matches!(
+        store.read_attachment_state(),
+        Err(RunError::DurableConflict)
+    ));
     fs::remove_file(derived.path.join("attach-epoch")).unwrap();
-    let position = super::PermitPosition { assignment_id: [1; 16], assignment_epoch: 1, permit_id: [2; 16], permit_seq: 1 };
-    store.commit_attachment([3; 16], 1, position, b"signed").unwrap();
+    let position = super::PermitPosition {
+        assignment_id: [1; 16],
+        assignment_epoch: 1,
+        permit_id: [2; 16],
+        permit_seq: 1,
+    };
+    store
+        .commit_attachment([3; 16], 1, Some(position), b"signed")
+        .unwrap();
     let bytes = store.read_bounded("attachment-state", 1024).unwrap();
     for length in 0..bytes.len() {
         assert!(super::AttachmentState::decode(&bytes[..length]).is_err());
@@ -536,8 +659,13 @@ fn attachment_snapshot_fails_closed_on_truncation_or_legacy_partial_state() {
     let mut trailing = bytes;
     trailing.push(0);
     assert!(super::AttachmentState::decode(&trailing).is_err());
-    store.write_atomic("attachment-state", b"truncated").unwrap();
-    assert!(matches!(store.read_attachment_state(), Err(RunError::DurableShape)));
+    store
+        .write_atomic("attachment-state", b"truncated")
+        .unwrap();
+    assert!(matches!(
+        store.read_attachment_state(),
+        Err(RunError::DurableShape)
+    ));
 }
 
 #[test]
@@ -590,96 +718,95 @@ fn durable_store_is_atomic_and_refuses_symlink_target() {
     ));
 }
 
-    #[test]
-    fn hello_limits_match_the_class_bitmap_exactly() {
-        let limits = limits_for(EDGE_CLASSES).expect("edge limits");
-        let lanes = limits.lanes().as_array();
-        assert_eq!(limits.max_streams(), DEFAULT_STREAMS_PER_SESSION);
-        assert_eq!(limits.max_frame(), HELLO_MAX_FRAME);
-        assert_eq!(limits.conn_window(), HELLO_CONN_WINDOW);
-        let mut mask = 0u16;
-        for (index, ceiling) in lanes.iter().enumerate() {
-            if *ceiling != 0 {
-                mask |= 1u16 << index;
-            }
-        }
-        assert_eq!(mask, EDGE_CLASSES);
-        // Direct and WSS share this bitmap. `core_hello` intersects the peer's
-        // classes with EDGE_CLASSES and never consults which listener accepted,
-        // so a second entry cannot drop a stream class the first one carries.
-        let both = limits_for(EDGE_CLASSES | CORE_CLASSES).expect("both");
-        // Lane 0 is in both bitmaps. Lane 7 is Core-only (0x00E5) and must stay
-        // open on whichever listener accepted the peer.
-        assert_eq!(both.lanes().as_array()[0], lanes[0]);
-        assert_ne!(both.lanes().as_array()[7], 0);
-        assert_eq!(lanes[7], 0);
-        assert!(
-            usize::try_from(lanes[3]).unwrap()
-                >= boreas_tunnel::v4_attach_session::ATTACH_RESPONSE_LEN
-        );
-        assert!(limits.lanes().total() <= u64::from(limits.conn_window()));
-    }
 #[test]
-    fn same_socket_never_shares_a_transport() {
-        use std::net::SocketAddr;
-        let parse = |text: &str| text.parse::<SocketAddr>().unwrap();
-        let direct = parse("203.0.113.10:7443");
-        let wss = parse("203.0.113.10:443");
-        let mapped = parse("[::ffff:203.0.113.10]:7443");
-        let wild_v4 = parse("0.0.0.0:7443");
-        let wild_v6 = parse("[::]:7443");
-        let mapped_wild = parse("[::ffff:0.0.0.0]:7443");
-        let other = parse("203.0.113.11:7443");
-        let other_v6 = parse("[2001:db8::1]:7443");
-        assert!(!sockets_overlap(direct, wss));
-        assert!(sockets_overlap(direct, mapped));
-        assert!(sockets_overlap(direct, wild_v4));
-        assert!(sockets_overlap(direct, wild_v6));
-        assert!(sockets_overlap(wild_v4, wild_v6));
-        // `::ffff:0.0.0.0` is unspecified. Equality after mapping it to 0.0.0.0
-        // would call the next pair distinct and let two transports share one port.
-        assert!(sockets_overlap(wild_v6, mapped_wild));
-        assert!(sockets_overlap(wild_v4, mapped_wild));
-        assert!(sockets_overlap(direct, mapped_wild));
-        // A specified address against the mapped spelling of 0.0.0.0 is still one
-        // port with a wildcard. `is_unspecified` is false for that spelling.
-        assert!(sockets_overlap(direct, parse("[::ffff:0.0.0.0]:7443")));
-        assert!(!sockets_overlap(direct, other));
-        assert!(!sockets_overlap(direct, other_v6));
-        assert!(sockets_overlap(direct, direct));
-        assert!(!sockets_overlap(wild_v4, parse("0.0.0.0:443")));
-        let conflict = |left: SocketAddr, right: SocketAddr| {
-            !matches!(
-                crate::config::v4::schema::bind_conflict(left, right),
-                crate::config::v4::schema::BindConflict::None
-            )
-        };
-        for (left, right) in [
-            (direct, wss),
-            (direct, mapped),
-            (direct, wild_v4),
-            (direct, wild_v6),
-            (wild_v4, wild_v6),
-            (wild_v6, mapped_wild),
-            (wild_v4, mapped_wild),
-            (direct, mapped_wild),
-            (direct, other),
-            (direct, other_v6),
-            (direct, direct),
-            (mapped, mapped_wild),
-            (other_v6, wild_v6),
-            (
-                parse("[::ffff:203.0.113.10]:443"),
-                parse("203.0.113.11:443"),
-            ),
-        ] {
-            assert_eq!(
-                sockets_overlap(left, right),
-                conflict(left, right),
-                "{left} vs {right}"
-            );
+fn hello_limits_match_the_class_bitmap_exactly() {
+    let limits = limits_for(EDGE_CLASSES).expect("edge limits");
+    let lanes = limits.lanes().as_array();
+    assert_eq!(limits.max_streams(), DEFAULT_STREAMS_PER_SESSION);
+    assert_eq!(limits.max_frame(), HELLO_MAX_FRAME);
+    assert_eq!(limits.conn_window(), HELLO_CONN_WINDOW);
+    let mut mask = 0u16;
+    for (index, ceiling) in lanes.iter().enumerate() {
+        if *ceiling != 0 {
+            mask |= 1u16 << index;
         }
     }
+    assert_eq!(mask, EDGE_CLASSES);
+    // Direct and WSS share this bitmap. `core_hello` intersects the peer's
+    // classes with EDGE_CLASSES and never consults which listener accepted,
+    // so a second entry cannot drop a stream class the first one carries.
+    let both = limits_for(EDGE_CLASSES | CORE_CLASSES).expect("both");
+    // Lane 0 is in both bitmaps. Lane 7 is Core-only (0x00E5) and must stay
+    // open on whichever listener accepted the peer.
+    assert_eq!(both.lanes().as_array()[0], lanes[0]);
+    assert_ne!(both.lanes().as_array()[7], 0);
+    assert_eq!(lanes[7], 0);
+    assert!(
+        usize::try_from(lanes[3]).unwrap() >= boreas_tunnel::v4_attach_session::ATTACH_RESPONSE_LEN
+    );
+    assert!(limits.lanes().total() <= u64::from(limits.conn_window()));
+}
+#[test]
+fn same_socket_never_shares_a_transport() {
+    use std::net::SocketAddr;
+    let parse = |text: &str| text.parse::<SocketAddr>().unwrap();
+    let direct = parse("203.0.113.10:7443");
+    let wss = parse("203.0.113.10:443");
+    let mapped = parse("[::ffff:203.0.113.10]:7443");
+    let wild_v4 = parse("0.0.0.0:7443");
+    let wild_v6 = parse("[::]:7443");
+    let mapped_wild = parse("[::ffff:0.0.0.0]:7443");
+    let other = parse("203.0.113.11:7443");
+    let other_v6 = parse("[2001:db8::1]:7443");
+    assert!(!sockets_overlap(direct, wss));
+    assert!(sockets_overlap(direct, mapped));
+    assert!(sockets_overlap(direct, wild_v4));
+    assert!(sockets_overlap(direct, wild_v6));
+    assert!(sockets_overlap(wild_v4, wild_v6));
+    // `::ffff:0.0.0.0` is unspecified. Equality after mapping it to 0.0.0.0
+    // would call the next pair distinct and let two transports share one port.
+    assert!(sockets_overlap(wild_v6, mapped_wild));
+    assert!(sockets_overlap(wild_v4, mapped_wild));
+    assert!(sockets_overlap(direct, mapped_wild));
+    // A specified address against the mapped spelling of 0.0.0.0 is still one
+    // port with a wildcard. `is_unspecified` is false for that spelling.
+    assert!(sockets_overlap(direct, parse("[::ffff:0.0.0.0]:7443")));
+    assert!(!sockets_overlap(direct, other));
+    assert!(!sockets_overlap(direct, other_v6));
+    assert!(sockets_overlap(direct, direct));
+    assert!(!sockets_overlap(wild_v4, parse("0.0.0.0:443")));
+    let conflict = |left: SocketAddr, right: SocketAddr| {
+        !matches!(
+            crate::config::v4::schema::bind_conflict(left, right),
+            crate::config::v4::schema::BindConflict::None
+        )
+    };
+    for (left, right) in [
+        (direct, wss),
+        (direct, mapped),
+        (direct, wild_v4),
+        (direct, wild_v6),
+        (wild_v4, wild_v6),
+        (wild_v6, mapped_wild),
+        (wild_v4, mapped_wild),
+        (direct, mapped_wild),
+        (direct, other),
+        (direct, other_v6),
+        (direct, direct),
+        (mapped, mapped_wild),
+        (other_v6, wild_v6),
+        (
+            parse("[::ffff:203.0.113.10]:443"),
+            parse("203.0.113.11:443"),
+        ),
+    ] {
+        assert_eq!(
+            sockets_overlap(left, right),
+            conflict(left, right),
+            "{left} vs {right}"
+        );
+    }
+}
 #[test]
 fn transport_names_are_stable_and_never_include_a_locator() {
     assert_eq!(transport_name(V4Transport::Direct), "direct");
@@ -698,15 +825,20 @@ fn admission_deadline_never_rounds_past_signed_expiry() {
     assert!(admission_expiry(10_000, 10_000).is_err());
     assert!(admission_expiry(10_999, 10_000).is_err());
     assert!(admission_expiry(11_000, 10_000).is_ok());
-    assert_eq!(admission_expiry(11_999, 10_000).unwrap(),
-               boreas_tunnel::v4_admission::MonoTime::from_millis(1));
+    assert_eq!(
+        admission_expiry(11_999, 10_000).unwrap(),
+        boreas_tunnel::v4_admission::MonoTime::from_millis(1)
+    );
 }
 
 #[test]
 fn production_handoff_only_accepts_fin_for_the_attach_stream() {
     use boreas_proto::v4::frame::{Decoder, FrameHeader, FrameKind};
     let decode = |kind, id, payload: &[u8]| {
-        let mut bytes = FrameHeader::new(kind, id, payload.len() as u32).unwrap().encode().to_vec();
+        let mut bytes = FrameHeader::new(kind, id, payload.len() as u32)
+            .unwrap()
+            .encode()
+            .to_vec();
         bytes.extend_from_slice(payload);
         Decoder::new().push(&bytes).unwrap().into_frame().unwrap()
     };
@@ -719,73 +851,87 @@ fn production_handoff_only_accepts_fin_for_the_attach_stream() {
     use boreas_tunnel::v4_stream::{FinOutcome, StreamId};
     let attach = StreamId::from_wire(1).unwrap();
     let other = StreamId::from_wire(3).unwrap();
-    assert!(is_core_attach_fin(attach, FinOutcome::HalfClosedRemote, Some(attach)));
+    assert!(is_core_attach_fin(
+        attach,
+        FinOutcome::HalfClosedRemote,
+        Some(attach)
+    ));
     assert!(is_core_attach_fin(attach, FinOutcome::Closed, Some(attach)));
     assert!(!is_core_attach_fin(other, FinOutcome::Closed, Some(attach)));
     assert!(!is_core_attach_fin(attach, FinOutcome::Closed, None));
-    assert!(!is_core_attach_fin(attach, FinOutcome::Ignored, Some(attach)));
+    assert!(!is_core_attach_fin(
+        attach,
+        FinOutcome::Ignored,
+        Some(attach)
+    ));
 }
 
-    #[test]
-    fn listener_selection_accepts_either_socket_and_enforces_deadline() {
-        use std::{
-            net::{TcpListener, TcpStream},
-            time::{Duration, Instant},
-        };
-        let first = TcpListener::bind("127.0.0.1:0").unwrap();
-        let second = TcpListener::bind("127.0.0.1:0").unwrap();
-        first.set_nonblocking(true).unwrap();
-        second.set_nonblocking(true).unwrap();
-        let listeners = [first, second];
-        let _client = TcpStream::connect(listeners[1].local_addr().unwrap()).unwrap();
-        let (index, _accepted) =
-            accept_bounded(&listeners, 0, Instant::now() + Duration::from_secs(1)).unwrap();
-        assert_eq!(index, 1);
-        let _client = TcpStream::connect(listeners[0].local_addr().unwrap()).unwrap();
-        let (index, _accepted) =
-            accept_bounded(&listeners, 0, Instant::now() + Duration::from_secs(1)).unwrap();
-        assert_eq!(index, 0);
-        assert!(matches!(
-            accept_bounded(&listeners, 0, Instant::now()),
-            Err(RunError::AcceptTimeout)
-        ));
-        assert!(matches!(
-            accept_bounded(&[], 0, Instant::now()),
-            Err(RunError::Bind)
-        ));
-    }
 #[test]
-    fn a_busy_listener_cannot_hide_the_other_socket() {
-        use std::{
-            net::{TcpListener, TcpStream},
-            time::{Duration, Instant},
-        };
-        let first = TcpListener::bind("127.0.0.1:0").unwrap();
-        let second = TcpListener::bind("127.0.0.1:0").unwrap();
-        first.set_nonblocking(true).unwrap();
-        second.set_nonblocking(true).unwrap();
-        let busy = first.local_addr().unwrap();
-        let quiet = second.local_addr().unwrap();
-        // Two queued peers on listener 0, one on listener 1. A scan that always
-        // starts at 0 returns listener 0 twice and never observes listener 1.
-        let _busy_a = TcpStream::connect(busy).unwrap();
-        let _busy_b = TcpStream::connect(busy).unwrap();
-        let _quiet = TcpStream::connect(quiet).unwrap();
-        let listeners = [first, second];
-        let deadline = Instant::now() + Duration::from_secs(1);
-        let (first_index, _) = accept_bounded(&listeners, 0, deadline).unwrap();
-        assert_eq!(first_index, 0);
-        let (second_index, _) = accept_bounded(&listeners, first_index + 1, deadline).unwrap();
-        assert_eq!(
-            second_index, 1,
-            "listener 1 must be served before listener 0's backlog"
-        );
-    }
+fn listener_selection_accepts_either_socket_and_enforces_deadline() {
+    use std::{
+        net::{TcpListener, TcpStream},
+        time::{Duration, Instant},
+    };
+    let first = TcpListener::bind("127.0.0.1:0").unwrap();
+    let second = TcpListener::bind("127.0.0.1:0").unwrap();
+    first.set_nonblocking(true).unwrap();
+    second.set_nonblocking(true).unwrap();
+    let listeners = [first, second];
+    let _client = TcpStream::connect(listeners[1].local_addr().unwrap()).unwrap();
+    let (index, _accepted) =
+        accept_bounded(&listeners, 0, Instant::now() + Duration::from_secs(1)).unwrap();
+    assert_eq!(index, 1);
+    let _client = TcpStream::connect(listeners[0].local_addr().unwrap()).unwrap();
+    let (index, _accepted) =
+        accept_bounded(&listeners, 0, Instant::now() + Duration::from_secs(1)).unwrap();
+    assert_eq!(index, 0);
+    assert!(matches!(
+        accept_bounded(&listeners, 0, Instant::now()),
+        Err(RunError::AcceptTimeout)
+    ));
+    assert!(matches!(
+        accept_bounded(&[], 0, Instant::now()),
+        Err(RunError::Bind)
+    ));
+}
+#[test]
+fn a_busy_listener_cannot_hide_the_other_socket() {
+    use std::{
+        net::{TcpListener, TcpStream},
+        time::{Duration, Instant},
+    };
+    let first = TcpListener::bind("127.0.0.1:0").unwrap();
+    let second = TcpListener::bind("127.0.0.1:0").unwrap();
+    first.set_nonblocking(true).unwrap();
+    second.set_nonblocking(true).unwrap();
+    let busy = first.local_addr().unwrap();
+    let quiet = second.local_addr().unwrap();
+    // Two queued peers on listener 0, one on listener 1. A scan that always
+    // starts at 0 returns listener 0 twice and never observes listener 1.
+    let _busy_a = TcpStream::connect(busy).unwrap();
+    let _busy_b = TcpStream::connect(busy).unwrap();
+    let _quiet = TcpStream::connect(quiet).unwrap();
+    let listeners = [first, second];
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let (first_index, _) = accept_bounded(&listeners, 0, deadline).unwrap();
+    assert_eq!(first_index, 0);
+    let (second_index, _) = accept_bounded(&listeners, first_index + 1, deadline).unwrap();
+    assert_eq!(
+        second_index, 1,
+        "listener 1 must be served before listener 0's backlog"
+    );
+}
 #[test]
 fn production_session_deadline_is_exclusive() {
     assert!(time_before_expiry(999, 1000).is_ok());
-    assert!(matches!(time_before_expiry(1000, 1000), Err(RunError::AttachExpiry)));
-    assert!(matches!(time_before_expiry(1001, 1000), Err(RunError::AttachExpiry)));
+    assert!(matches!(
+        time_before_expiry(1000, 1000),
+        Err(RunError::AttachExpiry)
+    ));
+    assert!(matches!(
+        time_before_expiry(1001, 1000),
+        Err(RunError::AttachExpiry)
+    ));
 }
 
 #[test]
@@ -875,11 +1021,10 @@ fn core_peer_role_is_never_edge_attachable() {
         RunError::CorePeerRoleUnsupported.code(),
         "E_RUNTIME_CORE_PEER_ROLE"
     );
-    assert!(RunError::CorePeerRoleUnsupported
-        .render()
-        .contains("neither the named Edge nor a configured member Core"));
-    assert_eq!(
-        RunError::NamedCoreHop.code(),
-        "E_RUNTIME_NAMED_CORE_HOP"
+    assert!(
+        RunError::CorePeerRoleUnsupported
+            .render()
+            .contains("neither the named Edge nor a configured member Core")
     );
+    assert_eq!(RunError::NamedCoreHop.code(), "E_RUNTIME_NAMED_CORE_HOP");
 }

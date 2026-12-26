@@ -10,7 +10,8 @@ use super::{
     source::Shape,
 };
 
-const USAGE: &str = "boreas config sign-revocation <core-config> <event.tbs> <binding> <root-ed.sig> <root-pq.sig> <ed.der> <pq.der> (openssl-inner-tls; hex envelope)\n\
+const USAGE: &str = "boreas config provision-core <out-dir> <core-state-dir> [--port <port>]
+                     boreas config sign-revocation <core-config> <event.tbs> <binding> <root-ed.sig> <root-pq.sig> <ed.der> <pq.der> (openssl-inner-tls; hex envelope)\n\
                      boreas config check <path>\n\
                      boreas config show <path> --redacted\n\
                      boreas config digest <path>\n\
@@ -34,6 +35,9 @@ pub(crate) fn run(args: &[String]) -> (u8, String, String) {
         && action == "sign-revocation"
     {
         return super::sign::run(paths);
+    }
+    if let Some(rest) = args.strip_prefix(&["provision-core".to_owned()]) {
+        return run_provision_core(rest);
     }
     if args.first().is_some_and(|action| action == "legacy-verify") {
         return super::migration::run(args);
@@ -152,6 +156,28 @@ fn fail_load(command: Command, error: &LoadError) -> (u8, String, String) {
         ),
         LoadError::EdgeDirectory => fail(command, "E_DIR_EDGE_SINGLE_FILE"),
     }
+}
+
+#[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
+fn run_provision_core(args: &[String]) -> (u8, String, String) {
+    let (out_dir, state_dir, port) = match args {
+        [out, state] => (out.as_str(), state.as_str(), 19443u16),
+        [out, state, flag, p] if flag == "--port" => {
+            let Ok(port) = p.parse::<u16>() else { return (2, String::new(), "E_PROVISION_INVALID_PORT".into()) };
+            if port == 0 { return (2, String::new(), "E_PROVISION_INVALID_PORT".into()) }
+            (out.as_str(), state.as_str(), port)
+        }
+        _ => return (2, String::new(), "E_PROVISION_USAGE".into()),
+    };
+    match super::control_provision::provision_to_dir(Path::new(out_dir), Path::new(state_dir), port, 300) {
+        Ok((core, edge)) => (0, format!("core={}\nedge={}\n", core.display(), edge.display()), String::new()),
+        Err(e) => (1, String::new(), format!("E_PROVISION_FAILED: {e}")),
+    }
+}
+
+#[cfg(not(all(target_os = "linux", feature = "openssl-inner-tls")))]
+fn run_provision_core(_args: &[String]) -> (u8, String, String) {
+    (2, String::new(), "E_PROVISION_PLATFORM_UNSUPPORTED".into())
 }
 
 #[cfg(test)]

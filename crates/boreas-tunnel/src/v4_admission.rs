@@ -777,7 +777,13 @@ impl AdmissionGuard {
             if current == proof {
                 return Ok(());
             }
-            if proof.epoch <= current.epoch {
+            // Numeric `epoch` is `permit_seq` for static proofs and
+            // `lease_epoch` for dynamic proofs: the two sequences are issued by
+            // independent ledgers, so comparing them across modes is invalid.
+            // Within the same mode epochs must strictly advance; a mode change
+            // is accepted only after `mode` differs (and all binding/expiry
+            // checks above still hold). Same-mode stale proofs stay refused.
+            if current.mode == proof.mode && proof.epoch <= current.epoch {
                 return Err(AdmissionError::StaleAddressProof);
             }
         }

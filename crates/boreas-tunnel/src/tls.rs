@@ -60,7 +60,7 @@ impl PeerIdentity {
     /// Callers cannot supply a raw digest or prefix; they must hold the opaque
     /// context produced by successful NetworkRoot-pinned verification.
     #[cfg(feature = "openssl-inner-tls")]
-    pub(crate) fn policy_bound(
+    pub fn policy_bound(
         net_id: [u8; 16],
         node_id: u16,
         identity_generation: u64,
@@ -99,7 +99,7 @@ impl PeerIdentity {
     }
 
     #[cfg(feature = "openssl-inner-tls")]
-    pub(crate) fn policy(&self) -> Option<VerifiedNetworkContext> {
+    pub fn policy(&self) -> Option<VerifiedNetworkContext> {
         self.policy
     }
     #[cfg(feature = "openssl-inner-tls")]

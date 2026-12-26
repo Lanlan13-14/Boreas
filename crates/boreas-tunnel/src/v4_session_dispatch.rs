@@ -376,6 +376,32 @@ impl SessionDispatch {
         self.policy.guard_mut()
     }
 
+    /// Local verified target for the session this policy guards.
+    #[must_use]
+    pub const fn local_target(&self) -> crate::v4_session_policy::LocalCoreTarget {
+        self.policy.local_target()
+    }
+
+    /// Read-only admission guard; for a mutable lifecycle update use
+    /// `guard_mut`, which is intentionally private to trusted owner code.
+    #[must_use]
+    pub const fn guard(&self) -> &crate::v4_admission::AdmissionGuard {
+        self.policy.guard()
+    }
+
+    /// The exact admitted stream request, if still active.
+    #[must_use]
+    pub fn stream_lane(&self, id: StreamId) -> Option<Lane> {
+        self.policy.requested(id).map(|r| r.lane)
+    }
+
+    pub fn requested(
+        &self,
+        id: StreamId,
+    ) -> Option<crate::v4_admission::StreamRequest> {
+        self.policy.requested(id)
+    }
+
     /// Open one locally initiated stream under the same verified policy used
     /// for inbound opens.
     ///
@@ -431,7 +457,6 @@ impl SessionDispatch {
         }
         self.policy.recheck_data(id, now)
     }
-
     /// Feed one input slice and resolve at most one frame.
     ///
     /// While a complete `STREAM_OPEN` is being resolved, no other byte is

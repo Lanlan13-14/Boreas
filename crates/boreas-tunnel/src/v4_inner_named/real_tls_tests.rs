@@ -709,6 +709,29 @@ impl Material {
         )
     }
 
+    pub(crate) fn issue_test_identity_authority(
+        &self,
+        candidate: &boreas_pki::root_authorization::RootAuthorizationCandidate,
+    ) -> boreas_pki::root_authorization::VerifiedIssuerAuthorization {
+        let raw = candidate.encode_candidate().expect("test IA authorization");
+        let (ed_signature, mldsa_signature) = self
+            .keys
+            .sign_domain(b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE\0", &raw);
+        boreas_pki::root_authorization::verify_raw(
+            &raw,
+            &ed_signature,
+            &mldsa_signature,
+            &self.keys.pin(),
+            self.policy.net_id(),
+            NOW_US,
+        )
+        .expect("fixture-root-authorized test IA")
+    }
+
+    pub(crate) fn sign_test_domain(&self, domain: &[u8], message: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        self.keys.sign_domain(domain, message)
+    }
+
     pub(crate) fn verified_core_operational(&self) -> VerifiedCoreOperational {
         self.core_operational.clone()
     }

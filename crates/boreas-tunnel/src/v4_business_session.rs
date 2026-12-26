@@ -127,9 +127,95 @@ impl BusinessSession {
         Ok(())
     }
 
-    pub(crate) fn is_business(&self, id: StreamId) -> bool {
+    pub fn is_business(&self, id: StreamId) -> bool {
         self.bridge.lane(id) == Some(Lane::Business)
     }
+
+    /// Whether `id` is a currently tracked ADDRESS lane on this same bridge.
+    pub fn is_address(&self, id: StreamId) -> bool {
+        self.bridge.lane(id) == Some(Lane::Address)
+    }
+
+    /// Reset an ADDRESS stream through the serialized bridge owner. Unlike
+    /// `reset`, this rejects BUSINESS lanes so an ADDRESS owner cannot touch
+    /// another lane's worker.
+    pub fn reset_address(&mut self, id: StreamId, code: u16) -> Result<(), SessionError> {
+        if !self.is_address(id) {
+            return Err(BridgeError::Authorization);
+        }
+        self.bridge.reset(id, code)
+    }
+    /// Apply a fully verified `Renew` -> `SignedAck` -> `AckResult` successor
+    /// lease bundle to this sealed session: re-verifies the signed certificate
+    /// and use permit against this session's guard, installs the new dynamic
+    /// address proof in the guard, and atomically advances the seal's lease epoch.
+    /// Same ATTACH grant and channel binding are preserved.
+    pub fn renew_dynamic_lease(
+        &mut self,
+        bundle: &crate::v4_attach_session::OwnedDynamicLeaseBundle,
+        now_us: u64,
+        now: MonoTime,
+    ) -> Result<(), SessionError> {
+        self.check_time(now)?;
+        if !self.check_authorized(now, now_us)? {
+            self.failed = true;
+            self.workers.clear();
+            return Err(BridgeError::Authorization);
+        }
+        let Some(seal) = self.attachment.as_ref() else {
+            return Err(BridgeError::Authorization);
+        };
+        let grant = seal.grant().clone();
+        // 1. Verify the Core-signed lease certificate, derive the exact use permit,
+        //    and cross-check the Core's committed `AckResult` bytes.
+        let lease = boreas_pki::v4_dynamic_lease::verify_envelope(
+            &bundle.certificate,
+            &bundle.core,
+            &bundle.directory,
+            &grant,
+            now_us,
+        )
+        .map_err(|_| BridgeError::Authorization)?;
+        let permit = boreas_pki::v4_dynamic_lease::verify_dynamic_use_permit(&lease, &grant, now_us)
+            .map_err(|_| BridgeError::Authorization)?;
+        let commit = crate::v4_attach_session::CommittedLeaseBinding::from_verified(&lease, &permit);
+        if commit != bundle.commit || bundle.revoked || bundle.fenced {
+            return Err(BridgeError::Authorization);
+        }
+        let _ack = crate::v4_attach_session::AddressLeaseAck::from_ack_result(
+            &bundle.ack_result,
+            &lease,
+            &permit,
+        )
+        .map_err(|_| BridgeError::Authorization)?;
+        // 2. Compute the guard's dynamic AddressProof from permit + session monotonic clock.
+        let now_us_safe = now_us.max(1);
+        if permit.validity().1 <= now_us_safe || permit.validity().0 > now_us_safe {
+            return Err(BridgeError::Authorization);
+        }
+        let rem_ms = (permit.validity().1 - now_us_safe) / 1_000;
+        let valid_until = now.checked_add_millis(rem_ms).ok_or(BridgeError::Authorization)?;
+        let proof = crate::v4_admission::AddressProof {
+            mode: crate::v4_admission::AddressMode::Dynamic,
+            auth_epoch: crate::v4_admission::AuthEpoch::from_raw(grant.access_epoch()).ok_or(BridgeError::Authorization)?,
+            attach_epoch: crate::v4_admission::AttachEpoch::from_raw(grant.attach_epoch()).ok_or(BridgeError::Authorization)?,
+            epoch: crate::v4_admission::AddressEpoch::from_raw(permit.lease_epoch()).ok_or(BridgeError::Authorization)?,
+            address_ref: crate::v4_admission::AddressRef::from_bytes(permit.lease_id()).ok_or(BridgeError::Authorization)?,
+            valid_until,
+            address: permit.address(),
+        };
+        // 3. Install in guard first, then atomically rebind the seal's dynamic permit.
+        self.bridge
+            .guard_mut()
+            .install_address(proof, now)
+            .map_err(|_| BridgeError::Authorization)?;
+        if let Some(seal) = self.attachment.as_mut() {
+            seal.rebind_dynamic(permit, proof)
+                .map_err(|_| BridgeError::Authorization)?;
+        }
+        Ok(())
+    }
+
     pub fn guard(&mut self) -> &mut AdmissionGuard {
         self.bridge.guard_mut()
     }
@@ -392,14 +478,15 @@ fn guard_matches_seal(
     seal: &AttachmentEvidenceSeal,
     now: MonoTime,
 ) -> bool {
-    use crate::v4_admission::{AddressMode, State};
+    use crate::v4_admission::State;
     let grant = seal.grant();
     let address = seal.address();
     matches!(guard.attachment_state(now), State::Current(view)
         if view.epoch.raw() == grant.attach_epoch())
         && matches!(guard.address_state(now), State::Current(view)
-            if view.mode == AddressMode::Static
+            if view.mode == address.mode
                 && view.address_ref == address.address_ref
+                && view.address == address.address
                 && view.epoch == address.epoch
                 && view.expires_at == address.valid_until)
         && now < address.valid_until
