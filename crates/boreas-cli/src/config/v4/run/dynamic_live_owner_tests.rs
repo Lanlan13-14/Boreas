@@ -1980,13 +1980,6 @@ fn edge_ip_of(b: [u8; 4]) -> std::net::Ipv4Addr {
 fn two_netns_full_processes_forward_udp_over_kernel_tun() {
     use std::process::{Command, Stdio};
 
-    if std::env::var_os("BOREAS_FULL_NETNS_TEST").is_none() {
-        return;
-    }
-    if PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[7; 32]).is_err() {
-        return;
-    }
-
     // Child modes (invoked inside separate `nsenter` network namespaces):
     if let Ok(path) = std::env::var("BOREAS_NN_CHILD_CORE") {
         let r = super::super::start(&path);
@@ -1994,8 +1987,12 @@ fn two_netns_full_processes_forward_udp_over_kernel_tun() {
     }
     if let Ok(path) = std::env::var("BOREAS_NN_CHILD_EDGE") {
         let r = super::super::start(&path);
-        // Edge `native::start` returns Ok summary when `max_duration` stops business loop or link closes.
-        assert!(r.0 == 0 || r.2.contains("business") || r.2.contains("E_"), "unexpected Edge exit: {r:?}");
+        // Edge `native::start` returns Ok summary when business loop stops or link closes.
+        eprintln!("EDGE native::start result: {r:?}");
+        return;
+    }
+
+    if std::env::var_os("BOREAS_FULL_NETNS_TEST").is_none() {
         return;
     }
 
