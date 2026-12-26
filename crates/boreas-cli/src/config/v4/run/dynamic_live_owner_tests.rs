@@ -2116,13 +2116,15 @@ fn two_netns_full_processes_forward_udp_over_kernel_tun() {
                &format!("BOREAS_TEST_STATE_BASE={}", core_base.display()),
                "BOREAS_BUSINESS_TEST_DURATION_SECS=12",
                exe.to_str().unwrap(), "--exact", test_exact])
-        .stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+        .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
 
     thread::sleep(Duration::from_secs(2));
     if core_child.try_wait().unwrap().is_some() {
         let mut se = String::new();
         if let Some(mut s) = core_child.stderr.take() { use std::io::Read; let _ = s.read_to_string(&mut se); }
-        panic!("Core process died before Edge connected; Core stderr:\n{se}");
+        let mut so = String::new();
+        if let Some(mut s) = core_child.stdout.take() { use std::io::Read; let _ = s.read_to_string(&mut so); }
+        panic!("Core process died before Edge connected;\nCore stdout:\n{so}\nCore stderr:\n{se}");
     }
 
     // Start Edge process inside edge netns (Edge will install TUN, lease IP and routes and run E2E BUSINESS pump):
@@ -2132,7 +2134,7 @@ fn two_netns_full_processes_forward_udp_over_kernel_tun() {
                &format!("BOREAS_TEST_STATE_BASE={}", edge_base.display()),
                "BOREAS_BUSINESS_TEST_DURATION_SECS=10",
                exe.to_str().unwrap(), "--exact", test_exact])
-        .stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+        .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
 
     // Wait for Edge TUN interface and lease address to appear (poll `ip -4 -o addr` inside edge netns):
     let mut lease_ip: Option<String> = None;
@@ -2157,7 +2159,9 @@ fn two_netns_full_processes_forward_udp_over_kernel_tun() {
         if let Some(st) = edge_child.try_wait().unwrap() {
             let mut se = String::new();
             if let Some(mut s) = edge_child.stderr.take() { use std::io::Read; let _ = s.read_to_string(&mut se); }
-            panic!("Edge process exited before TUN route appeared ({st}): {se}");
+            let mut so = String::new();
+            if let Some(mut s) = edge_child.stdout.take() { use std::io::Read; let _ = s.read_to_string(&mut so); }
+            panic!("Edge process exited before TUN route appeared ({st});\nEdge stdout:\n{so}\nEdge stderr:\n{se}");
         }
         thread::sleep(Duration::from_millis(200));
     }
@@ -2184,6 +2188,10 @@ fn two_netns_full_processes_forward_udp_over_kernel_tun() {
     let _ = edge_child.wait();
     let _ = core_child.kill();
     let _ = core_child.wait();
+    let mut core_out_log = String::new();
+    if let Some(mut s) = core_child.stdout.take() { use std::io::Read; let _ = s.read_to_string(&mut core_out_log); }
+    let mut edge_out_log = String::new();
+    if let Some(mut s) = edge_child.stdout.take() { use std::io::Read; let _ = s.read_to_string(&mut edge_out_log); }
     let _ = edge_ns.kill();
     let _ = edge_ns.wait();
     let _ = core_ns.kill();
@@ -2192,7 +2200,7 @@ fn two_netns_full_processes_forward_udp_over_kernel_tun() {
     let stdout = String::from_utf8_lossy(&client_out.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&client_out.stderr).into_owned();
     assert!(client_out.status.success() && stdout.contains("ECHO_OK=") && !stdout.contains("ECHO_OK=0"),
-        "UDP E2E echo over real kernel TUN failed!\nstatus={}\nstdout={}\nstderr={}\nlease_ip={lease_ip}",
+        "UDP E2E echo over real kernel TUN failed!\nstatus={}\nstdout={}\nstderr={}\nlease_ip={lease_ip}\nCore stdout:\n{core_out_log}\nEdge stdout:\n{edge_out_log}",
         client_out.status, stdout, stderr);
     let _ = echo_handle;
     let _ = fs::remove_dir_all(&base);
