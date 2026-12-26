@@ -744,12 +744,12 @@ impl LBundle {
 
 }
 
-#[allow(clippy::too_many_arguments)]
 fn dyn_ip_valid_at(outcome: &AttachedSession, now_us: u64) -> bool {
     let p = outcome.dynamic_use_permit().unwrap();
     now_us >= p.validity().0 && now_us < p.validity().1
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_edge_session(
     _b: &LBundle,
     pool_lease_path: &Path,
