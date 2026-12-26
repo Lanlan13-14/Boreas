@@ -1082,7 +1082,7 @@ fn dynamic_apply_network_installs_real_tun_lease_ip_and_cleans_up() {
         let status = std::process::Command::new("unshare")
             .args([
                 "--net", "--mount", "--fork", "sh", "-c",
-                "mount --make-rprivate / && mount -t sysfs sysfs /sys && exec \"$@\"",
+                "mount --make-rprivate / && mount -t sysfs sysfs /sys && ip link set lo up && exec \"$@\"",
                 "sh",
             ])
             .arg(std::env::current_exe().unwrap())
