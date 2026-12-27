@@ -49,7 +49,7 @@ accept = []
 advertise = []
 ```
 
-`endpoint` 使用 `direct://IP:port` 或 `wss://host[:port]/path`。WSS 允许 hostname；Direct locator 必须是 IP 字面量。Core 侧的详细监听地址、DNS/CNAME、多 IP 竞速、WSS HTTP 重定向、fallback 页与字段对照见[详细 v4 配置参考](config/README.md)。Edge 使用网络管理员签发的静态 IPv4 `/32` 地址和对应分配材料。
+Edge 使用网络管理员签发的静态 IPv4 `/32` 地址和对应 `static-assignment` 材料；若省略顶层 `address`，则选择动态租约模式，此时不写 `static-assignment*`，改为在 `[hop]` 提供完整 21 键签名动态束（directory/fence/device-identity/issuer 授权、epoch、租约时长和防回滚 head），并在 `[credential]` 提供匹配的 `device-ed25519-private` 与 `device-mldsa65-private`。
 
 ## Core
 
@@ -93,9 +93,15 @@ enabled = false
 
 Core 至少配置一个 `[[listen]]`，最多两个且每种传输各一个。`transport` 为 `direct` 或 `wss`，分别填写本地 `address` 与对外 `advertise`。每个 socket 只承担一种传输，禁止在同一 TCP 端口嗅探 Direct 与 WSS；Direct 和 WSS 使用不同 socket。运行时 `gate` 接受 1 或 2 个 listener，并检查传输重复与 socket 重叠。每个入口都承载所有已定义的 stream class。WSS listener 还需 `certificate-chain` 和 `private-key`。网络签发的公开 manifest、grant、revoker、key binding、status、peer-hop、peer 和 fence 证据放在 `[core.control]`。
 
-## 路由与入网
+## 地址模式、BUSINESS 与路由
 
-`[routing].accept` 与 `[routing].advertise` 填写 IPv4 前缀，当前 Edge 对非空路由/`accept-overlay=true` 以 `E_RUNTIME_ROUTE_AUTHORITY` 拒绝启动，Core 也不会将其转为实时通告。`[enrollment]` 保存入网开关及签发参数；当前 `enabled=true` 也会在启动路径被拒绝。
+Core 设 `[addressing].dynamic = true` 并提供非空规范 `pool`（IPv4 CIDR，主机位为零、`8..=32`、至多 16 个且互不重叠）时启用动态地址池；Core 进程级地址池 owner 负责分配、ACK、续租、释放与隔离回收，静态预留地址不能落入动态池。静态模式使用 `dynamic = false` 和 `static = ["<ip>/32=<device>"]`，Edge 的 `address` 必须与预留和签名指派一致。
+
+`[business]` 在 Core 和 Edge 上启用 ATTACH 后的加密 IPv4 UDP/TCP 数据面，默认 `enabled = false`。`enabled = true` 时 `allowed-udp-ports` / `allowed-tcp-ports` 至少一个非空（每项 `1..=65535`，各至多 64 项）；当前 ACL 对每个列出端口 `P` 放行双向 `sport=P,dport=P` 流量，未列出端口、协议和 IP 分片不转发。`renew-before-seconds` 默认 `20`（`1..=3600`），控制动态 Edge 提前续租窗口。
+
+`route-grant`、`route-grant-authorization`、`route-grant-ed25519`、`route-grant-mldsa65` 是四键一组的可选签名路由授权（base64 envelope/根授权候选 + 小写 hex 根授权签名），由 RouteAuthority 签发并在运行时验签后生成路由计划。`[routing]` 的 `accept`/`advertise`（规范 IPv4 前缀 `8..=32`，各至多 64 条）和 `accept-overlay` 表达本地路由意图并配合已验证 `RouteGrant` 使用；`allow-default = true` 与 `0.0.0.0/0` 仍被拒绝。地址和路由由会话绑定的 Linux guard 负责安装、回滚与退出清理。
+
+`[enrollment]` 的在线模式需 `enabled = true`、`mode = "online"` 和 `[node].enrollment-grant` 及对应 journal/OID/TTL 字段成组出现；标准离线预签发部署保持默认 `enabled = false`。
 
 ## 命令
 
@@ -107,3 +113,5 @@ boreas /etc/boreas/node.toml
 ```
 
 `check` 校验配置结构、字段和类型；`show --redacted` 输出脱敏配置；`digest` 输出规范化摘要。使用配置文件路径作为唯一启动参数。
+
+快速生成一套隔离的单 Core + 动态 Edge 实验材料（每次生成全新测试根，仅用于实验环境）：`boreas config provision-core <out-dir> <core-state-dir> [--port <port>]`（仅 Linux `openssl-inner-tls` 构建；`<core-state-dir>` 须对应 Core 实际状态根）。

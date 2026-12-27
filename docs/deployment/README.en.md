@@ -1,24 +1,78 @@
-# Boreas v4 two-host deployment
+# Boreas v4 two-host deployment and verification
 
-This guide connects two Linux hosts with a Boreas v4 tunnel. The Core provides a listener and the Edge connects to it.
+This guide deploys Boreas v4 between two Linux hosts: a Core providing the encrypted entry point, address-pool and route management, and an Edge connecting to it using a private tunnel address. Both **static address assignment** and **dynamic pool leasing** are supported; application traffic runs over the `[business]` data plane.
 
 ```text
-Edge 10.20.1.20 ───── encrypted tunnel ───── Core 10.20.1.1
-                                                 direct://203.0.113.10:7443
+Edge (static 10.20.1.20 or dynamic lease 10.20.50.x) ───── encrypted tunnel ───── Core (VIP 10.20.1.1)
+                                                                                    direct://203.0.113.10:7443
 ```
 
-## 1. Prepare the hosts
+## 1. Prepare hosts and binary
 
-Both hosts need Linux and `/dev/net/tun`. Allow the Edge to reach the Core listener; this example uses TCP port `7443`. Install a Boreas binary built for the host architecture with `openssl-inner-tls` enabled:
+Both hosts need:
+
+- Linux with the TUN module loaded and `/dev/net/tun` present (`ls -l /dev/net/tun`);
+- `iproute2` (`ip`), used by Boreas to install addresses and routes transactionally;
+- a `boreas` binary for the host CPU architecture built with the `openssl-inner-tls` feature (required for dynamic signatures, ML-DSA-65 and PQ E2E).
 
 ```sh
 sudo install -m 0755 boreas /usr/local/bin/boreas
 boreas --version
+sudo modprobe tun 2>/dev/null || true
+ls -l /dev/net/tun
 ```
+
+Configuration permission rules are strict:
+
+- the parent directory must be mode `0700`, owned by root (or the effective user running Boreas);
+- a single TOML file must be `0600` (an Edge accepts a single file, not directory shards);
+- no path component may be an unsafe symlink.
+
+```sh
+sudo install -d -m 0700 /etc/boreas
+```
+
+### Optional: built-in lab bundle generator
+
+To bring up dynamic leasing plus the encrypted data plane quickly in a lab on a Linux `openssl-inner-tls` binary, generate a complete self-consistent bundle:
+
+```sh
+# The lab generator uses fixed net_id = 52...52 and Core instance = "default",
+# so the Core production state root is fixed to this exact path.
+# Pre-created checkpoint/log state must be written into that directory.
+CORE_STATE=/var/lib/boreas/v4/52525252525252525252525252525252/core/default
+sudo boreas config provision-core /etc/boreas-lab "$CORE_STATE" --port 7443
+# The generator chmods only the leaf directory; intermediate directories created by
+# create_dir_all may be 0755. Boreas requires 0700 below /var/lib/boreas, so tighten them:
+sudo chmod 0700 /var/lib/boreas /var/lib/boreas/v4 \
+  /var/lib/boreas/v4/52525252525252525252525252525252 \
+  /var/lib/boreas/v4/52525252525252525252525252525252/core "$CORE_STATE"
+```
+
+Outputs:
+
+- `/etc/boreas-lab/core.toml` and `/etc/boreas-lab/edge.toml` (files `0600`, directory `0700`), created with `create_new` (use a fresh directory if they already exist);
+- pre-created Core checkpoints and revocation-log state in `$CORE_STATE` (owner is the invoking user — root under `sudo` — mode `0700`);
+- the Core and Edge configs include `[addressing].dynamic = true`, pool `10.20.50.0/26` (leases drawn from `10.20.50.10`–`10.20.50.40`), the complete 21-key dynamic `[hop]` bundle, Edge `device-ed25519-private` / `device-mldsa65-private`, and `[business]` enabled for UDP `51820` with a signed `RouteGrant` covering `10.20.0.0/16`;
+- default listener and dial locator are `127.0.0.1:7443`. For two physical hosts, edit `core.toml` (`[[listen]].address` and `advertise`) and `edge.toml` (`endpoint`) to use Core's reachable IP (for example `0.0.0.0:7443`, `direct://203.0.113.10:7443`).
+
+> **Lab-material scope:** `provision-core` generates a **brand-new network root key pair on every run**, a fixed lab `net_id`, 24-hour material validity and fixed address ranges. It is intended for functional verification and integration testing. For a production network, issue material from your existing offline network CA and use a controlled offline signing process for the dynamic bundle and `RouteGrant` (see the [engineering backlog](../engineering/dynamic-business-dataplane-backlog.md) for the remaining operator-CLI tooling items).
+
+For cross-host lab testing, after setting Core's listener/advertised addresses and the Edge's `endpoint`, copy `edge.toml` to the Edge securely (it contains private keys) and set mode `0600` and owner `root`:
+
+```sh
+sudo install -m 0600 -o root -g root edge.toml /etc/boreas/edge.toml
+```
+
+Then jump to [section 4: validate, start and verify](#4-validate-start-and-verify).
+
+---
 
 ## 2. Configure the Core
 
-Create `/etc/boreas/core.toml` on the Core and replace the example values with material issued for the network:
+Create `/etc/boreas/core.toml` on the Core and replace `<...>` with real material issued for the same network.
+
+### 2.1 Static reservation example
 
 ```toml
 version = 4
@@ -27,13 +81,15 @@ instance = "core-a"
 [node]
 role = "core"
 private = "<core-private-credential>"
+certificate = "<core-hop-certificate-pem>"
 root-grant = "<signed-core-grant>"
 revocation-grant = "<signed-revocation-grant>"
+operational-ed25519-private = "<core-operational-ed25519-private-pem>"
 
 [trust]
 network = "00112233445566778899aabbccddeeff"
 root-pin = "<64 lowercase hex network root fingerprint>"
-policy = "<base64 signed policy>"
+policy = "<base64 signed policy TBS>"
 
 [[listen]]
 transport = "direct"
@@ -59,9 +115,44 @@ streams-per-session = 64
 buffer-bytes = 33554432
 ```
 
-Add `[core.control]` to the same file when the network supplies control evidence; see the [configuration reference](../config/README.en.md). `[[listen]].address` is the local bind address and `advertise` is used by Edge. **The data plane is not wired yet:** Edge refuses any non-empty `[routing].accept`/`advertise` or `accept-overlay = true` with `E_RUNTIME_ROUTE_AUTHORITY` (no independently verified `RouteGrant`/`RouteOwnership`); Core does not turn these fields into live route announcements. The empty-array values below are safe structural defaults, not proof of working Edge-to-Edge forwarding.
+Add `[core.control]` when the network supplies control evidence (signed manifest, grants, revokers, key bindings, status, fence, etc.). `[[listen]].address` is Core's local bind socket; `advertise` is the locator Edges dial.
+
+### 2.2 Enable dynamic address leasing
+
+Replace `[addressing]` with:
+
+```toml
+[addressing]
+dynamic = true
+pool = ["10.20.50.0/26"]
+static = ["10.20.1.20/32=edge-a"]
+```
+
+With dynamic leasing enabled, Core's `[hop]` also carries the complete **21-key signed dynamic bundle** alongside its normal named-hop material: root-signed address `directory` (+ dual signatures), allocator `fence` (+ dual signatures), `device-identity`, `issuer-authorization` (+ dual signatures), `allocator-epoch`, five lease duration fields in seconds, `issuer-epoch`, and the pinned `directory-head-sequence/hash` and `fence-head-sequence/digest` anti-rollback heads.
+
+### 2.3 Enable `[business]` forwarding
+
+Append this block to **both** `core.toml` and `edge.toml` (adjust ports to your service; note the ACL matches source and destination ports):
+
+```toml
+[business]
+enabled = true
+allowed-udp-ports = [51820]
+allowed-tcp-ports = []
+renew-before-seconds = 8
+route-grant = "<base64 RouteGrant envelope>"
+route-grant-authorization = "<base64 root authorization candidate>"
+route-grant-ed25519 = "<lowercase hex root-auth Ed25519 signature>"
+route-grant-mldsa65 = "<lowercase hex root-auth ML-DSA-65 signature>"
+```
+
+The four `route-grant*` keys are an optional all-four-or-none group of signed route-authorization material issued by RouteAuthority.
+
+---
 
 ## 3. Configure the Edge
+
+### 3.1 Static-address Edge
 
 Create `/etc/boreas/edge.toml` on the Edge:
 
@@ -73,43 +164,164 @@ address = "10.20.1.20/32"
 
 [credential]
 private = "<edge-private-credential>"
+certificate = "<edge-certificate-pem>"
 
 [trust]
 network = "00112233445566778899aabbccddeeff"
 root-pin = "<64 lowercase hex network root fingerprint>"
-policy = "<base64 signed policy>"
+policy = "<base64 signed policy TBS>"
+
+[hop]
+roots = "<base64 roots bundle>"
+identity-ca = "<identity CA certificate PEM>"
+policy-ed25519 = "<64 lowercase hex signature>"
+policy-mldsa65 = "<lowercase hex signature>"
+core-id = 1
+core-generation = 1
+core-hop = "<base64 core-hop TBS>"
+core-hop-ed25519 = "<lowercase hex signature>"
+core-hop-mldsa65 = "<lowercase hex signature>"
+access = "<base64 initial-access TBS>"
+access-ed25519 = "<lowercase hex signature>"
+access-mldsa65 = "<lowercase hex signature>"
+edge-device-id = 2
+edge-identity-generation = 1
+core-operational = "<base64 Core operational grant>"
+operational-ed25519 = "<lowercase hex signature>"
+operational-mldsa65 = "<lowercase hex signature>"
+edge-hop = "<base64 edge-hop TBS>"
+edge-hop-ed25519 = "<lowercase hex signature>"
+edge-hop-mldsa65 = "<lowercase hex signature>"
+static-assignment = "<base64 static assignment TBS>"
+static-assignment-ed25519 = "<lowercase hex signature>"
+static-assignment-mldsa65 = "<lowercase hex signature>"
 
 [routing]
 accept-overlay = false
 accept = []
 advertise = []
+
+[business]
+enabled = true
+allowed-udp-ports = [51820]
+allowed-tcp-ports = []
+renew-before-seconds = 8
+route-grant = "<base64 RouteGrant envelope>"
+route-grant-authorization = "<base64 root authorization candidate>"
+route-grant-ed25519 = "<lowercase hex signature>"
+route-grant-mldsa65 = "<lowercase hex signature>"
 ```
 
-`[addressing].static` is a reservation table using `"address/32=device-name"` (for example `"10.20.1.20/32=edge-a"`); the suffix is a lowercase device label, not the numeric signed `[hop].edge-device-id`. Static assignments are what the current named-material path supports. Although the schema accepts `[addressing].pool` and `dynamic = true`, no ADDRESS allocator/lease owner is wired: an Edge without a static `address` is refused at startup. Likewise, enrollment settings can pass structural validation but `enabled = true` is refused by the current startup material path. See the [full v4 config field guide](../config/README.en.md) before deploying; schema-valid does not imply operational.
+In Core's `[addressing].static` entry `"10.20.1.20/32=edge-a"`, the part after `=` is a lowercase device label (`edge-a`), not the numeric signed `[hop].edge-device-id`. Edge `address` must match both Core's reservation and the address covered by the signed `static-assignment`.
 
-## 4. Validate and start
+### 3.2 Dynamic-lease Edge
 
-The `root-pin`, policy signatures, Core/Edge credentials, and address assignment must be issued for the same network. The placeholder values above are examples, not usable credentials. First run structure-only validation (`check` does not verify signatures, credential encodings, authorization or runtime readiness); signatures are decoded (Material::from_config) and cryptographically verified (provision(now_us)) at `boreas <path>` startup:
+Differences from a static Edge:
 
-```sh
-boreas config check /etc/boreas/core.toml
-boreas config check /etc/boreas/edge.toml
-boreas config show /etc/boreas/core.toml --redacted
-boreas config digest /etc/boreas/core.toml
+- **omit** top-level `address`, and **omit** `static-assignment`, `static-assignment-ed25519` and `static-assignment-mldsa65` from `[hop]`;
+- include the complete 21-key dynamic `[hop]` bundle bound to the same network, target Core, Edge `device_id` and identity generation;
+- add the two device signing private keys to `[credential]` (PKCS#8 PEM, public keys matching `device-identity`), used to sign ACK proofs of possession:
+
+```toml
+[credential]
+private = "<edge-hop-private-credential>"
+certificate = "<edge-certificate-pem>"
+device-ed25519-private = "<device-ed25519-pkcs8-pem>"
+device-mldsa65-private = "<device-mldsa65-pkcs8-pem>"
 ```
 
-`check` failures are JSON (`{"errors":[...]}` without echoing input); fix by error code and field path. `show` requires the explicit `--redacted` flag (refused before reading the file otherwise) and lets you inspect the role, listener, address, and routes without displaying private keys. `digest` prints `sha256:<hex>` over the canonicalized document including the real bytes of every secret; it is an equality oracle for secrets — never publish or exfiltrate it, keep it local for change records. A passing `check` means structure-only validation, not verified signatures or a runnable node. Core `address` is its local bind socket; `advertise` and the Edge `endpoint` are the reachable address used for dialing.
+At startup the Core's process-wide pool owner allocates a lease from its signed address directory. The Edge verifies the lease and use permit, signs `SignedAck` with its device keys, persists its Active client state durably, installs the TUN lease address and authorized routes, and renews automatically according to `renew-before-seconds`.
 
-Before startup, allow TCP `7443` through the Core firewall, verify the Edge can route to the advertised address, and make `/dev/net/tun` available. Start the Core first, then the Edge:
+Keep `[enrollment].enabled = false` for standard offline-provisioned deployments.
+
+---
+
+## 4. Validate, start and verify
+
+### 4.1 Structural check and preflight
+
+`root-pin`, policy signatures, credentials and address material must all belong to the same network. `boreas config check` validates **structure only** (it does not verify signatures or start a node); cryptographic verification runs at `boreas <path>` startup.
 
 ```sh
+sudo boreas config check /etc/boreas/core.toml
+sudo boreas config check /etc/boreas/edge.toml
+sudo boreas config show /etc/boreas/core.toml --redacted
+```
+
+> `check` JSON may include `config_hash`, which is a secret-equality oracle. Keep it local; do not paste it into public tickets or logs.
+
+Before starting:
+
+1. Allow Core's TCP listener port (`7443` in the example) through the host firewall and cloud security group;
+2. Verify the Edge can reach Core's `advertise` address (`nc -vz 203.0.113.10 7443`);
+3. Ensure both hosts have accurate system time (NTP), since validity windows and lease checks use trusted UTC;
+4. Confirm `/dev/net/tun` is writable and `ip` is installed.
+
+### 4.2 Start Core and Edge
+
+Start Core first, then Edge (run in the foreground initially to watch logs):
+
+```sh
+# On Core (use /etc/boreas-lab/core.toml if you used the lab generator)
 sudo boreas /etc/boreas/core.toml
+
+# On Edge, in another terminal
 sudo boreas /etc/boreas/edge.toml
 ```
 
-## 5. systemd
+On the Edge, inspect installed TUN addresses and routes (production interfaces are named `boreas0`, `boreas1`, ... rather than `tun*`):
 
-Use the same service unit on both hosts and change the configuration path:
+```sh
+ip -4 -o address show scope global
+ip -4 route show 10.20.0.0/16
+```
+
+You should see the Core overlay VIP (for Core ID 1 under the default policy: `10.20.1.1`) and the Edge's own tunnel address (static example `10.20.1.20`, or a dynamic lease in `10.20.50.10`–`10.20.50.40`) on the `boreas*` interface, plus the overlay route pointing to that interface.
+
+### 4.3 Verify encrypted UDP forwarding and ACLs
+
+This test mirrors the repository's real two-netns kernel-TUN CI acceptance. Replace `<edge-lease-ip>` with the tunnel IPv4 shown on the Edge.
+
+On **Core**, run a UDP echo server bound to Core's overlay VIP `10.20.1.1:51820`:
+
+```sh
+python3 - <<'PY'
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("10.20.1.1", 51820))
+print("echo listening on 10.20.1.1:51820", flush=True)
+while True:
+    data, addr = s.recvfrom(2048)
+    s.sendto(b"ECHO:" + data, addr)
+PY
+```
+
+On **Edge**, run a client socket **bound to the lease IP and authorized port**:
+
+```sh
+EDGE_IP=<edge-lease-ip> python3 - <<'PY'
+import os, socket
+edge_ip = os.environ["EDGE_IP"]
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind((edge_ip, 51820))
+s.settimeout(8)
+ok = 0
+for i in range(5):
+    s.sendto(f"ping-{i}".encode(), ("10.20.1.1", 51820))
+    data, _ = s.recvfrom(2048)
+    if data.startswith(b"ECHO:"):
+        ok += 1
+print(f"ECHO_OK={ok}/5")
+PY
+```
+
+Seeing `ECHO_OK=5/5` proves outer transport, named inner TLS, HELLO/ATTACH, (for dynamic mode) ADDRESS allocation and signed ACK, TUN address/route installation, PQ E2E encrypted BUSINESS transport and ACL admission all worked end to end. Sending from an unauthorized port such as `9999` should produce **no** echo reply.
+
+---
+
+## 5. systemd service
+
+Create `/etc/systemd/system/boreas.service` on each host, changing only the config path in `ExecStart`:
 
 ```ini
 [Unit]
@@ -122,37 +334,44 @@ Type=simple
 ExecStart=/usr/local/bin/boreas /etc/boreas/core.toml
 Restart=on-failure
 RestartSec=3
+LimitNOFILE=65536
 
 [Install]
 WantedBy=multi-user.target
 ```
 
+On Edge use `/usr/local/bin/boreas /etc/boreas/edge.toml` (or `/etc/boreas-lab/edge.toml` for the lab file).
+
 ```sh
 sudo systemctl daemon-reload
 sudo systemctl enable --now boreas
 sudo systemctl status boreas
+journalctl -u boreas -f
 ```
 
-Use `/etc/boreas/edge.toml` in the Edge `ExecStart`.
+Operational notes:
 
-## 6. Use the tunnel addresses
+- Running as root, per-node state lives under `/var/lib/boreas/v4/<network-hex>/<core|edge>/<instance>` (`0700`), including durable lease client state and pool lease state;
+- do **not** set `BOREAS_BUSINESS_TEST_DURATION_SECS` in production units — it is a test-only timer that stops the BUSINESS loop after N seconds;
+- after changing configuration or certificates, run `sudo systemctl restart boreas`.
 
-Use the assigned overlay address to reach allowed SSH, database, or internal HTTP services:
+## 6. WSS mode
 
-```sh
-ssh user@10.20.1.1
-```
+Set Core's listener `transport = "wss"`, bind `address` to the local TLS port, set `advertise = "wss://vpn.example.com/tunnel"`, and supply PEM `certificate-chain` and `private-key`. Set Edge `endpoint` to the exact same URL (`wss://vpn.example.com/tunnel`).
 
-## WSS mode
+- `fallback-page = true` serves a built-in page to ordinary browser GET/HEAD requests without `Upgrade` (useful for checking TLS and port reachability); the tunnel uses the WebSocket upgrade path.
+- `random-path` is accepted only as `false` (or omitted) on WSS; `true`, or any value on Direct, is refused by schema validation.
 
-Set the Core listener to `transport = "wss"`, bind its local `address`, set the advertised `wss://host/path`, and provide PEM chain/key content. The Edge endpoint uses the same path. An optional built-in page answers ordinary browser GET/HEAD without an Upgrade header; the WebSocket tunnel uses the configured path. See the [full WSS tutorial](wss.en.md) for DNS, certificates, both configurations, validation and troubleshooting.
+See the [WSS deployment guide](wss.en.md) for DNS, certificates and full verification steps.
 
-## Troubleshooting
+## 7. Troubleshooting
 
-- **Config check fails:** replace placeholders with network-issued values and check TOML key spelling.
-- **Edge times out:** compare Core `advertise` with Edge `endpoint` including host, port and path; allow the listener port in firewalls.
-- **TLS fails:** check certificate SAN, validity, full chain and private-key match.
-- **Session is connected but a target is unreachable:** compare signed static assignments and both `[routing].accept` lists.
-- **TUN is missing:** enable Linux TUN support and give the service access to `/dev/net/tun`.
+- **Permission errors on config:** ensure directory `0700`, file `0600`, owned by the runtime user (normally root); pass a single file path on Edge.
+- **`check` unknown key or group errors:** follow the JSON `code` and `path`; the dynamic bundle is 21 all-or-nothing keys; `route-grant*` is an all-four group; static Edges must not carry dynamic-bundle keys or `device-*-private`.
+- **`check` passes but startup reports material/signature errors:** `check` does not verify signatures. Replace every `<...>` with real issued material, embed PEM/base64 contents (not file paths), use padded standard base64 and lowercase hex, keep `root-pin` 64 lowercase hex chars, and sync system clocks.
+- **Dynamic lease allocation fails:** check Core `addressing.dynamic = true` with a non-empty `pool`, matching 21-key dynamic bundles from the same directory/fence/epoch on both ends, Edge device private keys matching `device-identity`, and accurate time.
+- **Connection timeout or WSS failure:** `advertise` and `endpoint` must match host/port/path; TCP port must be reachable; for WSS check certificate SAN, chain and Upgrade proxying.
+- **Session connects but UDP test gets no replies:** both configs must have `business.enabled = true`; bind the test client's source socket to `<lease-ip>:51820` (current ACL requires both source and destination ports to be authorized); verify TUN address and `10.20.0.0/16` route with `ip`.
+- **Missing TUN or `ip` errors:** `sudo modprobe tun`, verify `/dev/net/tun`, and install `iproute2`.
 
-See [Core and multi-Core topology](linux-core-mesh-topology.en.md) for additional nodes.
+For multi-Edge and multi-Core layouts see the [Core topology guide](linux-core-mesh-topology.en.md). Engineering follow-ups for broader scenarios are tracked in the [engineering backlog](../engineering/dynamic-business-dataplane-backlog.md).

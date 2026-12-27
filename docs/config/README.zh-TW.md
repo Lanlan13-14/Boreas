@@ -73,7 +73,9 @@ boreas /etc/boreas/node.toml
 | Direct 用域名 | 不支持：`direct://` 只接受 IP 字面量 `direct://IP:port` | — |
 | Core 監聽寫域名 | 不支持：`listen.address` 只接受 IP:port 字面量 | — |
 | 隧道路徑隨機化/輪換 | 不支持：沒有 `random-path` 路徑控制；路徑只由 `advertise`/`endpoint` 決定 | — |
-| 靜態地址分配 | 支持靜態指派；動態池目前無分配器，動態 Edge 啟動被拒 | Edge `address`、Core `[addressing]` |
+| 靜態位址分配 | 支援：Edge `address` 與 Core `[addressing].static` 預留及簽章指派一致 | Edge `address`、Core `[addressing]`、`[hop]` 靜態指派 |
+| 動態位址租約 | 支援：Core 進程級位址池 owner 負責分配、簽章 ACK、持久化、續租與釋放 | Core `[addressing].dynamic`/`pool`、雙端動態 `[hop]` 材料 |
+| BUSINESS IPv4 轉發 | 支援：明確啟用 `[business]` 後，經 E2E 加密、ACL 與簽章 `RouteGrant` 在 Linux TUN 轉發 UDP/TCP | `[business]`、`RouteGrant`、Linux TUN |
 
 > 域名 / DNS / 重定向屬於 **endpoint 連接層**（`advertise`/`endpoint` locator）；
 > Edge 的 `address = "10.20.1.20/32"` 始終是 overlay 地址。
@@ -99,10 +101,8 @@ policy = "fixture-policy"
 
 - `endpoint` (Edge 必填、Core 禁止)：`direct://IP:port` 只接受 IP 字面值，`wss://host[:port][/path]` 接受 DNS hostname 或 IP；WSS 默认端口 443。DNS 由系统 resolver 解析 A/AAAA，CNAME 在 DNS 控制台配置，TOML 没有 CNAME 字段。TLS 以原 hostname 校验证书；IP 字面值按 IP SAN 校验。locator 最长 1024 ASCII 字节；禁止 query、fragment、userinfo。必须与 Core 的 `advertise` 完全相同。
 - `address`（可選）：靜態 overlay 地址，須為規範化 `/32` 主機地址
-  （`E_ADDRESS_NOT_HOST32`）。省略即動態地址 —— 目前啟動路徑無地址分配器，
-  動態 Edge 在啟動時被拒（`DynamicAddressOwnerMissing`，fail-closed），只有帶
-  `address` 的具名靜態 Edge 能啟動。必須與 Core `[addressing].static` 中簽發的
-  同一地址條目一致（見「靜態地址與 device id」）。
+  （`E_ADDRESS_NOT_HOST32`）。填寫時必須與 Core `[addressing].static` 中同一簽章指派條目一致；
+  省略時走動態租約路徑，Edge 攜帶完整簽章動態 `[hop]` 束與 `[credential]` 裝置私鑰，由 Core 進程級位址池 owner 發放租約。
 - `instance`（可選，預設 `"default"`）：≤32 字元，首字元為小寫字母或數字，其餘小寫
   字母/數字/`-`（`E_CANONICAL_FORM`）。
 - `wss-ping-interval-seconds` / `direct-ping-interval-seconds`（可選）：保活間隔，
@@ -119,7 +119,8 @@ policy = "fixture-policy"
 - `[trust].policy`：公開 blob，上限 32 KiB；`Material::from_config` 在上限內按
   base64 解碼策略 TBS（解碼/結構驗證，不驗簽）；結構層不解析；簽名驗算在
   `provision(now_us)`。
-- `[routing]`：見「路由」。
+- `[business]`：可選，Core 與 Edge 皆可設定，預設 `enabled = false`；啟用加密 UDP/TCP 資料面、ACL 與 `RouteGrant`，見「BUSINESS 資料面與路由」。
+- `[routing]`：見「BUSINESS 資料面與路由」。
 - `[hop]`：公開簽名材料（鍵白名單按角色），見「`[hop]` 材料」。
 
 Edge 禁止出現 `[[listen]]`、`[addressing]`、`[enrollment]`、`[limits]`、`[core]`
@@ -191,7 +192,8 @@ padding 標準 base64、定長小寫十六進位簽名與 root-pin、單一有�
 bundle 結構、root-pin 相等性、陳述形狀），**不驗任何簽名**；`provision(now_us)`
 以 caller 提供之可信時間做簽名/授權檢查（網路策略與策略摘要、roots bundle、
 identity CA 錨、initial access、雙 hop 綁定、CoreOperational grant 範圍、
-revocation 範圍與靜態地址指派含有效窗）。**`check` 不驗算其中任何一項。**
+revocation 範圍、靜態地址指派或動態位址束含有效窗）。**`check` 不驗算其中任何一項。**
+動態 Edge 省略 `static-assignment*`，改帶完整 21 鍵動態束；完整鍵名與編碼見 [v4 設定契約](../config-v4-contract.zh-TW.md) 與英文詳表。
 
 鍵集按角色不同 —— Edge 表含 `roots`、`identity-ca`、`policy-ed25519/mldsa65`、
 `core-id`、`core-generation`、三個 `core-hop-*`、`access*`、`edge-device-id`、
@@ -200,7 +202,7 @@ revocation 範圍與靜態地址指派含有效窗）。**`check` 不驗算其�
 與 `identity-authority*`（後五者要嘛全有要嘛全無）。已簽靜態地址指派 TBS 必須
 覆蓋 Edge 自身地址（Edge 側驗算器由所設 `address` 餵給）；未簽地址不予替代。
 
-## 靜態地址與 device id
+## 地址分配與 device id
 
 - **Edge** 自宣告靜態地址：`address = "10.20.1.20/32"`（`/32` 後綴必填）。
 - **Core** 以 `[addressing].static` 中的 `<address>=<device>` 字串預留 —— 例如
@@ -216,8 +218,7 @@ revocation 範圍與靜態地址指派含有效窗）。**`check` 不驗算其�
 - `[addressing].pool` 為規範 IPv4 CIDR（host bits 為零、前綴 8..=32、至多 16 筆、
   兩兩不交，`E_POOL_*`）；pool 僅在 `dynamic = true` 時有意義
   （`E_POOL_REQUIRES_DYNAMIC` / `E_MISSING_FIELD`），static 條目不可落入 pool
-  （`E_STATIC_IN_POOL`）。目前啟動路徑無分配器，動態地址監聽器 fail-closed 拒絕
-  （`DynamicAddressOwnerMissing`）；只准入具名靜態指派。
+  （`E_STATIC_IN_POOL`）。Core 啟用 `dynamic = true` 時須配置非空 `pool`；Core 與動態 Edge 的 `[hop]` 必須攜帶完整的 21 鍵簽章動態束（directory、fence、device-identity、issuer 授權、epoch、租約時長與獨立 pin 的防回滾 head），動態 Edge 另需 `[credential].device-ed25519-private` 與 `device-mldsa65-private`。
 
 ## WSS 回落頁
 
@@ -244,17 +245,36 @@ HTTP **GET 或 HEAD**（任意合法路徑，排查常用 `/`）可取得編譯�
 - 部署步驟（DNS、憑證、WSS listener、curl 除錯）見
   [完整 WSS 教程](../deployment/wss.zh-TW.md)。
 
-## 路由
+## BUSINESS 資料面與路由
 
-- `[routing].accept` / `[routing].advertise`：IPv4 前綴陣列，須規範（host bits
-  為零、前綴 8..=32），各至多 64 筆、不可重複；預設皆為空，`[routing]` 本身
-  可選（預設空）。
-- `accept-overlay`（預設 `false`）：overlay 側是否接受此路由策略封包；兩清單中的
-  宣告為意圖。當前 Edge 設 `accept-overlay = true` 或任一非空 `accept`/`advertise`，因缺少 `RouteGrant`/`RouteOwnership` 以 `E_RUNTIME_ROUTE_AUTHORITY` 拒絕啟動；Core 也不轉成即時通告。
-- `allow-default` **不可啟用**：為 `true` 時文件被拒
-  `E_DEFAULT_ROUTE_UNSUPPORTED`（預設路由可能切斷管理存取）。
-- `0.0.0.0/0` 同時被前綴下限（前綴 < 8 → `E_ROUTE_PREFIX`）與 `allow-default`
-  規則否決。
+### `[business]`（Core 與 Edge 可選，預設關閉）
+
+`[business]` 啟用 ATTACH 完成後的加密 TUN 資料面。`enabled = true` 時，Core 與 Edge 在租約/位址許可提交與 TUN 安裝後建立 PQ E2E 加密的 BUSINESS 會話轉發 IPv4 UDP/TCP；省略 `[business]` 或 `enabled = false` 時不轉發業務封包。
+
+```toml
+[business]
+enabled = true
+allowed-udp-ports = [51820]
+allowed-tcp-ports = []
+renew-before-seconds = 8
+route-grant = "<base64 RouteGrant envelope>"
+route-grant-authorization = "<base64 root authorization>"
+route-grant-ed25519 = "<lowercase hex signature>"
+route-grant-mldsa65 = "<lowercase hex signature>"
+```
+
+- `enabled`：布林，預設 `false`。
+- `allowed-udp-ports` / `allowed-tcp-ports`：整數陣列，每項 `1..=65535`、各至多 64 個並自動去重；`enabled = true` 時至少一個非空。ACL 精確匹配會話雙端 overlay IP、協定與連接埠；目前每個列出連接埠 `P` 會展開為雙向 `sport=P,dport=P` 規則，因此客戶端 socket 也需綁定該來源連接埠（例如 UDP 綁 `租約IP:51820` 連對端 `51820`）。未列出的連接埠/協定、非 IPv4 與 IP 分片封包不轉發。
+- `renew-before-seconds`：整數秒，`1..=3600`，預設 `20`。動態 Edge 在租約接近到期時經同一加密會話的 ADDRESS lane 續租，先持久化新狀態再更新會話綁定；釋放或租約到期會觸發清理。
+- `route-grant`：可選的 base64 `RouteGrant` envelope。一旦填寫，必須同時填齊四個鍵：`route-grant`（envelope）、`route-grant-authorization`（base64 根授權候選）、`route-grant-ed25519` 與 `route-grant-mldsa65`（小寫 hex 根授權簽名）；由網路 RouteAuthority 簽發。運行時會重新驗根授權與 `RouteGrant` 雙簽、issuer 權限、有效期與 IPv4 前綴，並據此產生路由計畫。預設路由 `0.0.0.0/0` 永不作為轉發路由安裝。
+
+### `[routing]`
+
+- `accept-overlay`（布林，預設 `false`）：是否接受覆蓋本機 overlay 的路由意圖。
+- `accept` / `advertise`（規範 IPv4 CIDR 陣列，host bits 為零、前綴 `8..=32`，各至多 64 筆且不可重複，預設空）：本機希望接收或公布的前綴意圖，配合已簽章 `RouteGrant` 使用。
+- `allow-default` 必須維持 `false`（`true` 報 `E_DEFAULT_ROUTE_UNSUPPORTED`）；`0.0.0.0/0` 同時被前綴下限拒絕（`E_ROUTE_PREFIX`）。
+
+位址與路由由綁定會話的 Linux 路由 owner（`LinuxNetGuard`）管理，負責安裝、失敗回滾與退出清理。所有 `<...>` 必須換成同一 `network`、Core、Edge 身分對應的真實簽章材料；`config check` 只驗結構，簽章驗算在 `boreas <config>` 啟動時進行。
 
 ## Enrollment
 
@@ -269,9 +289,7 @@ HTTP **GET 或 HEAD**（任意合法路徑，排查常用 `/`）可取得編譯�
   `enabled = false` 卻有 `[node].enrollment-grant` → `E_UNUSED_SECRET`；
   `enabled = true` 但無 `mode = "online"`（含省略 `mode`）→ `E_ENUM`；
   `enabled = true ∧ mode = "online"` 卻無 `[node].enrollment-grant` → `E_MISSING_FIELD`。
-- **可用性但書**：目前啟動/材料路徑對 `enrollment.enabled = true` 以
-  `EnrollmentUnsupported` 拒絕 —— 結構驗證通過不代表功能已啟用。
-  部署/簽發步驟見[身分與網路材料](../enrollment/README.zh-TW.md)。
+- 標準部署使用 `enabled = false` 走離線預簽發材料路徑。線上入網材料與簽發端部署見[身分與網路材料](../enrollment/README.zh-TW.md)。
 
 ## 常見誤配
 
@@ -283,7 +301,9 @@ HTTP **GET 或 HEAD**（任意合法路徑，排查常用 `/`）可取得編譯�
 | 啟動報簽名/授權錯 | 簽名不符、有效期外、grant 範圍錯、靜態指派蓋錯地址 |
 | WSS 能連 Edge 連不上 | `advertise` 與 `endpoint` 主機/路徑不一致；憑證 SAN 未覆蓋域名；代理改寫 Upgrade 頭 |
 | 域名解析不到或連錯機器 | DNS A/AAAA/CNAME 未指向可達 Core；先用系統工具驗證解析結果 |
-| 瀏覽器有頁面但隧道不通 | 頁面與隧道無關；查 `[hop]` 簽名、policy、地址指派、HELLO 身份 |
+| 瀏覽器有頁面但隧道不通 | 頁面與隧道無關；查 `[hop]` 簽名、policy、位址材料、HELLO 身分 |
+| 隧道已連但業務封包不通 | 確認兩端 `business.enabled = true`、ACL 連接埠與來源/目的埠匹配、TUN 位址與路由已安裝、`RouteGrant` 有效 |
+| 動態租約分配失敗 | 檢查 Core `dynamic = true` 與非空 `pool`、雙端 21 鍵動態束完整且綁定一致、Edge 裝置私鑰匹配、系統時鐘準確 |
 
 ## 參考
 
@@ -297,5 +317,5 @@ HTTP **GET 或 HEAD**（任意合法路徑，排查常用 `/`）可取得編譯�
   或編碼主張。
 - 本頁每個鍵名已對 `schema.rs`、`material.rs`、`canonical.rs`、`cli.rs` 與
   `schema/tests.rs` fixture 在原始碼提交 `8bdfecf` 逐一核對；狀態性主張（如
-  「fallback-page 已實作」、「動態地址/enrollment 啟動時准入」）對實作核對，
+  「fallback-page 已實作」、「動態地址與 `[business]` 轉發已接線」）對含 PR #11 的實作核對，
   非按計畫宣稱。

@@ -1,24 +1,77 @@
-# Boreas v4 双机部署
+# Boreas v4 双机部署与验证
 
-本教程在两台 Linux 主机之间建立 Boreas v4 隧道：Core 提供入口，Edge 连接 Core。
+本教程在两台 Linux 主机之间部署 Boreas v4：Core 提供加密入口、地址池与路由管理，Edge 连接 Core 并通过隧道地址通信。支持**静态地址指派**与**动态地址池租约**两种模式，业务流量通过 `[business]` 数据面承载。
 
 ```text
-Edge 10.20.1.20  ───── 加密隧道 ─────>  Core 10.20.1.1
-                                         direct://203.0.113.10:7443
+Edge（静态 10.20.1.20 或动态租约 10.20.50.x） ───── 加密隧道 ───── Core（VIP 10.20.1.1）
+                                                                     direct://203.0.113.10:7443
 ```
 
-## 1. 准备主机
+## 1. 准备主机与二进制
 
-两台主机需要 Linux 和 `/dev/net/tun`。Core 主机放行 Edge 访问的 TCP 端口，本例使用 `7443`。安装与主机架构匹配、启用 `openssl-inner-tls` 的 Boreas 二进制：
+两台主机都需要：
+
+- Linux，已加载 TUN 模块且存在 `/dev/net/tun`（可用 `ls -l /dev/net/tun` 检查）；
+- `iproute2`（提供 `ip` 命令，Boreas 用它在事务内安装地址与路由）；
+- 与主机 CPU 架构匹配、编译时启用 `openssl-inner-tls` feature 的 `boreas` 二进制（动态签名、ML-DSA-65 与 PQ E2E 都需要它）。
 
 ```sh
 sudo install -m 0755 boreas /usr/local/bin/boreas
 boreas --version
+sudo modprobe tun 2>/dev/null || true
+ls -l /dev/net/tun
 ```
+
+配置目录权限要求严格：
+
+- 配置父目录使用 `0700`、属主为 root（或运行 Boreas 的有效用户）；
+- 单个 TOML 文件必须是 `0600`（Edge 只接受单文件配置，不接受目录分片）；
+- 路径各级不能是指向不受信位置的符号链接。
+
+```sh
+sudo install -d -m 0700 /etc/boreas
+```
+
+### 内置快速实验材料生成器（可选）
+
+如果想先在实验环境中立刻跑通“动态租约 + 加密数据面”，且使用**启用 `openssl-inner-tls` 的 Linux 二进制**，可以直接生成一整套自洽材料：
+
+```sh
+# 实验生成器固定使用 net_id = 52...52、Core instance = "default"，
+# Core 生产状态根因此固定为下面这个路径；必须把预置 checkpoint/log 直接写进该目录。
+CORE_STATE=/var/lib/boreas/v4/52525252525252525252525252525252/core/default
+sudo boreas config provision-core /etc/boreas-lab "$CORE_STATE" --port 7443
+# 生成器只对最后一级目录 chmod 0700；用 create_dir_all 新建的上层目录默认可能是 0755，
+# 而 Boreas 要求 /var/lib/boreas 以下各级都为 0700，因此显式收紧整条链：
+sudo chmod 0700 /var/lib/boreas /var/lib/boreas/v4 \
+  /var/lib/boreas/v4/52525252525252525252525252525252 \
+  /var/lib/boreas/v4/52525252525252525252525252525252/core "$CORE_STATE"
+```
+
+生成结果：
+
+- `/etc/boreas-lab/core.toml` 与 `/etc/boreas-lab/edge.toml`（权限 `0600`，目录 `0700`），`create_new` 写入（目录里已有同名文件时会报错，换个新目录即可）；
+- 预置好的 Core checkpoint / 撤销日志状态文件位于 `$CORE_STATE`，owner 为执行命令的用户（用 `sudo` 即为 root，`0700`）；
+- 配置已包含：`[addressing].dynamic = true`、动态池 `10.20.50.0/26`（租约范围 `10.20.50.10`–`10.20.50.40`）、完整的 21 键动态 `[hop]` 材料、Edge 的 `device-ed25519-private` / `device-mldsa65-private`、以及启用的 `[business]`（UDP `51820`，含签名 `RouteGrant` 覆盖 `10.20.0.0/16`）；
+- 默认监听与拨号地址都是 `127.0.0.1:7443`。跨两台主机部署时，把 `core.toml` 中 `[[listen]]` 的 `address` 和 `advertise`、以及 `edge.toml` 的 `endpoint` 改成 Core 的可达 IP（例如 `0.0.0.0:7443`、`direct://203.0.113.10:7443` 与 `direct://203.0.113.10:7443`）。
+
+> **实验材料边界**：`provision-core` 每次运行都会**新生成一对网络根密钥**、固定实验 `net_id`、24 小时材料有效期和固定地址段，适合功能验证与联调。正式生产网络请按下一节用离线网络 CA 为既有根体系签发材料，并使用正式离线签发流程生成动态束与 `RouteGrant`（工程化签发入口的完善项见[工程待办清单](../engineering/dynamic-business-dataplane-backlog.md)）。
+
+跨机使用快速实验配置时，在 Core 上改好 `core.toml` 的监听/公布地址与 `edge.toml` 的 `endpoint` 后，安全地把 `edge.toml` 复制到 Edge（其中含有该 Edge 的私钥）：
+
+```sh
+sudo install -m 0600 -o root -g root edge.toml /etc/boreas/edge.toml
+```
+
+然后直接跳到[第 4 节：校验、启动与连通性验证](#4-校验启动与连通性验证)。
+
+---
 
 ## 2. Core 配置
 
-在 Core 创建 `/etc/boreas/core.toml`，把示例值替换为网络管理员签发的实际材料：
+在 Core 创建 `/etc/boreas/core.toml`，把 `<...>` 替换为同一网络离线签发的真实材料。
+
+### 2.1 静态预留示例
 
 ```toml
 version = 4
@@ -27,13 +80,15 @@ instance = "core-a"
 [node]
 role = "core"
 private = "<core-private-credential>"
+certificate = "<core-hop-certificate-pem>"
 root-grant = "<signed-core-grant>"
 revocation-grant = "<signed-revocation-grant>"
+operational-ed25519-private = "<core-operational-ed25519-private-pem>"
 
 [trust]
 network = "00112233445566778899aabbccddeeff"
 root-pin = "<64 位小写十六进制网络根指纹>"
-policy = "<base64 签名策略>"
+policy = "<base64 签名策略 TBS>"
 
 [[listen]]
 transport = "direct"
@@ -59,9 +114,44 @@ streams-per-session = 64
 buffer-bytes = 33554432
 ```
 
-需要控制证据时，在同一文件中加入 `[core.control]`，字段见[配置参考](../config/README.md)。`[[listen]].address` 是本机绑定地址，`advertise` 是 Edge 连接使用的地址。**目前网络面未接通：** Edge 上任何非空 `[routing].accept`/`advertise` 或 `accept-overlay = true` 会因缺少独立 `RouteGrant`/`RouteOwnership` 以 `E_RUNTIME_ROUTE_AUTHORITY` 拒绝启动，Core 也不会把配置路由实时发布；空数组为中性默认值。
+### 2.2 开启动态地址池
+
+把上面的 `[addressing]` 改为：
+
+```toml
+[addressing]
+dynamic = true
+pool = ["10.20.50.0/26"]
+static = ["10.20.1.20/32=edge-a"]
+```
+
+动态模式下 Core 的 `[hop]` 除了常规 named-hop 材料（`roots`、`identity-ca`、`policy-*`、`core-id`、`core-generation`、`core-hop*`、`access*`、`edge-device-id`、`edge-identity-generation`、`operational-*`、`revocation-*` 及 Core 控制证据等）外，还必须包含完整 **21 键动态材料束**（地址目录 `directory` 及双签、allocator `fence` 及双签、`device-identity`、`issuer-authorization` 及双签、`allocator-epoch`、5 个租约时长秒数、`issuer-epoch`、`directory-head-sequence/hash`、`fence-head-sequence/digest`）。
+
+`[hop]` 和 `[core.control]` 键白名单按角色区分，具体字段、编码与互斥关系见[v4 配置参考](../config/README.md)与[身份与网络材料](../enrollment/README.md)。`[[listen]].address` 是 Core 本机绑定的 socket，`advertise` 是 Edge 实际拨号使用的可达 locator。
+
+### 2.3 启用 `[business]` 数据面
+
+在 Core 和 Edge 的配置文件末尾都加上相同的业务段（端口按你的业务调整；注意当前 ACL 同时匹配源端口和目的端口）：
+
+```toml
+[business]
+enabled = true
+allowed-udp-ports = [51820]
+allowed-tcp-ports = []
+renew-before-seconds = 8
+route-grant = "<base64 RouteGrant envelope>"
+route-grant-authorization = "<base64 root authorization candidate>"
+route-grant-ed25519 = "<lowercase hex root-auth Ed25519 signature>"
+route-grant-mldsa65 = "<lowercase hex root-auth ML-DSA-65 signature>"
+```
+
+`route-grant*` 四键是可选的签名路由授权组；使用时四键必须齐全，由 RouteAuthority 离线签发。
+
+---
 
 ## 3. Edge 配置
+
+### 3.1 静态地址 Edge
 
 在 Edge 创建 `/etc/boreas/edge.toml`：
 
@@ -73,43 +163,166 @@ address = "10.20.1.20/32"
 
 [credential]
 private = "<edge-private-credential>"
+certificate = "<edge-certificate-pem>"
 
 [trust]
 network = "00112233445566778899aabbccddeeff"
 root-pin = "<64 位小写十六进制网络根指纹>"
-policy = "<base64 签名策略>"
+policy = "<base64 签名策略 TBS>"
+
+[hop]
+roots = "<base64 roots bundle>"
+identity-ca = "<identity CA certificate PEM>"
+policy-ed25519 = "<64 位小写 hex 签名>"
+policy-mldsa65 = "<小写 hex 签名>"
+core-id = 1
+core-generation = 1
+core-hop = "<base64 core-hop TBS>"
+core-hop-ed25519 = "<小写 hex 签名>"
+core-hop-mldsa65 = "<小写 hex 签名>"
+access = "<base64 initial-access TBS>"
+access-ed25519 = "<小写 hex 签名>"
+access-mldsa65 = "<小写 hex 签名>"
+edge-device-id = 2
+edge-identity-generation = 1
+core-operational = "<base64 Core operational grant>"
+operational-ed25519 = "<小写 hex 签名>"
+operational-mldsa65 = "<小写 hex 签名>"
+edge-hop = "<base64 edge-hop TBS>"
+edge-hop-ed25519 = "<小写 hex 签名>"
+edge-hop-mldsa65 = "<小写 hex 签名>"
+static-assignment = "<base64 static assignment TBS>"
+static-assignment-ed25519 = "<小写 hex 签名>"
+static-assignment-mldsa65 = "<小写 hex 签名>"
 
 [routing]
 accept-overlay = false
 accept = []
 advertise = []
+
+[business]
+enabled = true
+allowed-udp-ports = [51820]
+allowed-tcp-ports = []
+renew-before-seconds = 8
+route-grant = "<base64 RouteGrant envelope>"
+route-grant-authorization = "<base64 root authorization candidate>"
+route-grant-ed25519 = "<lowercase hex signature>"
+route-grant-mldsa65 = "<lowercase hex signature>"
 ```
 
-`[addressing].static` 用 `"address/32=device-name"` 保留地址，例如 `"10.20.1.20/32=edge-a"`；等号后是小写 device 标签，不是签名 `[hop].edge-device-id` 数字。当前具名材料路径支持静态指派。虽然 schema 接受 `[addressing].pool` 和 `dynamic = true`，生产 ADDRESS allocator/lease owner 尚未接线；Edge 没有静态 `address` 会在启动时拒绝。Enrollment 字段也可以通过结构检查，但 `enabled = true` 当前会在启动材料路径被拒绝。部署前请看[完整 v4 配置字段指南](../config/README.md)。
+`[addressing].static`（Core 侧）的 `"10.20.1.20/32=edge-a"` 中，`=` 后是小写 device 标识字符串（如 `edge-a`），与 `[hop].edge-device-id` 的数字 ID 是两个不同字段。Edge 顶层 `address` 必须与 Core 预留和签名 `static-assignment` 覆盖的地址一致。
 
-## 4. 验证并启动
+### 3.2 动态租约 Edge
 
-配置中的 `root-pin`、策略签名、Core/Edge 凭据和地址许可必须来自同一网络管理员签发的材料，不能用示例占位符直接启动。先做结构校验（仅 `check`，不验证签名/凭据编码/授权/运行就绪）：
+动态 Edge 与静态 Edge 的差异：
 
-```sh
-boreas config check /etc/boreas/core.toml
-boreas config check /etc/boreas/edge.toml
-boreas config show /etc/boreas/core.toml --redacted
-boreas config digest /etc/boreas/core.toml
+- **省略**顶层 `address`，**不写** `[hop]` 里的 `static-assignment` / `static-assignment-ed25519` / `static-assignment-mldsa65`；
+- `[hop]` 写入完整 21 键动态材料束（绑定同一网络、目标 Core、Edge `device_id` 与代际）；
+- `[credential]` 增加两个用于动态租约 ACK 持有证明的私钥（PKCS#8 PEM，公钥须与 `device-identity` 一致）：
+
+```toml
+[credential]
+private = "<edge-hop-private-credential>"
+certificate = "<edge-certificate-pem>"
+device-ed25519-private = "<device-ed25519-pkcs8-pem>"
+device-mldsa65-private = "<device-mldsa65-pkcs8-pem>"
 ```
 
-`check` 失败为 JSON（`{"errors":[...]}`，无输入回显），按错误码与字段路径补全；`show --redacted` 须显式带 `--redacted`（不带则在读文件前即拒绝），用于确认角色、listener、地址和路由，不会展开私钥；`digest` 输出 `sha256:<hex>`（规范化全文含 secret 真实字节），对 secret 为等值判据，不得发布/外传，仅本地记录。`check` 通过只代表结构合法，不代表签名已验算或节点可运行。Core 的 `address` 是本机监听 socket，`advertise` 和 Edge 的 `endpoint` 是 Edge 实际拨号的公网或可路由地址，不能互换。
+启动后 Core 的进程级地址池 owner 从签名地址目录的池中分配租约，Edge 验证租约与使用许可、用设备私钥签 `SignedAck`、把 Active 客户端状态持久化到本地 `DurableStore`，随后安装 TUN 地址和已授权路由，并在运行期间按 `renew-before-seconds` 自动续租。
 
-启动前确认 Core 防火墙放行 TCP `7443`，Edge 到该地址的 DNS/路由可达，Linux TUN 已可用。先启动 Core，再启动 Edge：
+标准离线部署保持 `[enrollment].enabled = false`（预签发材料入网）。
+
+---
+
+## 4. 校验、启动与连通性验证
+
+### 4.1 结构校验与启动前检查
+
+`root-pin`、策略签名、凭据、地址材料必须属于同一个网络。`boreas config check` 只做**结构校验**（不验签、不启动节点），签名与授权在 `boreas <path>` 启动时验算。
 
 ```sh
+sudo boreas config check /etc/boreas/core.toml
+sudo boreas config check /etc/boreas/edge.toml
+sudo boreas config show /etc/boreas/core.toml --redacted
+```
+
+> `check` 输出的 JSON 可能带有 `config_hash`（敏感等值指纹），不要粘贴到公开工单或公网日志；本地记录通过/失败与错误码即可。
+
+启动前确认：
+
+1. Core 防火墙/安全组放行 listener TCP 端口（示例 `7443`）；
+2. Edge 能访问 Core 的 `advertise` 地址（`nc -vz 203.0.113.10 7443` 或 `curl -v` 测 TCP）；
+3. 两台机器系统时间准确（NTP 同步），因为签名有效期和租约窗口按可信 UTC 检查；
+4. `/dev/net/tun` 可读写，`ip` 命令可用。
+
+### 4.2 启动节点
+
+先启动 Core，再启动 Edge（调试时可先前台运行看日志）：
+
+```sh
+# Core 主机（用快速实验配置时路径为 /etc/boreas-lab/core.toml）
 sudo boreas /etc/boreas/core.toml
+
+# Edge 主机（另开终端；快速实验配置路径为 /etc/boreas/edge.toml）
 sudo boreas /etc/boreas/edge.toml
 ```
 
-## 5. systemd
+在 Edge 上检查隧道接口与租约地址是否已安装（生产默认接口名形如 `boreas0`，不是 `tun0`）：
 
-Core 和 Edge 使用相同的 service 文件，只替换配置路径：
+```sh
+ip -4 -o address show scope global
+ip -4 route show 10.20.0.0/16
+```
+
+你会看到 Core 的 overlay VIP（默认策略下 Core ID 1 为 `10.20.1.1`）和 Edge 的地址（静态示例 `10.20.1.20`，动态示例为 `10.20.50.10`–`10.20.50.40` 之一），以及指向对应 `boreas*` 接口的 overlay 路由。
+
+### 4.3 验证加密 UDP 业务与 ACL
+
+下面的验证方式与仓库 CI 的真实双网络命名空间内核 TUN E2E 一致。把 `<edge-lease-ip>` 换成你在 Edge 上看到的隧道 IPv4：
+
+在 **Core** 主机启动 UDP echo 服务（绑定 Core overlay VIP `10.20.1.1:51820`）：
+
+```sh
+python3 - <<'PY'
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("10.20.1.1", 51820))
+print("echo listening on 10.20.1.1:51820", flush=True)
+while True:
+    data, addr = s.recvfrom(2048)
+    s.sendto(b"ECHO:" + data, addr)
+PY
+```
+
+在 **Edge** 主机用**绑定到租约 IP 与已授权端口**的 socket 发包（例如 `51820`）：
+
+```sh
+EDGE_IP=<edge-lease-ip> python3 - <<'PY'
+import os, socket
+edge_ip = os.environ["EDGE_IP"]
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind((edge_ip, 51820))
+s.settimeout(8)
+ok = 0
+for i in range(5):
+    s.sendto(f"ping-{i}".encode(), ("10.20.1.1", 51820))
+    data, _ = s.recvfrom(2048)
+    if data.startswith(b"ECHO:"):
+        ok += 1
+print(f"ECHO_OK={ok}/5")
+PY
+```
+
+收到 `ECHO_OK=5/5` 说明：Outer 传输 → 命名内层 TLS → HELLO/ATTACH →（动态时 ADDRESS 分配与签名 ACK）→ TUN 安装与路由 → PQ E2E 加密 BUSINESS 通道 → ACL 检查 的整条链路已打通。
+
+你也可以在 Edge 上发一个**未授权端口**的包（例如 `9999`）确认它不会收到 echo 回包（ACL 丢包）。
+
+---
+
+## 5. systemd 常驻
+
+两台主机分别创建 `/etc/systemd/system/boreas.service`，只改 `ExecStart` 的配置路径：
 
 ```ini
 [Unit]
@@ -122,37 +335,44 @@ Type=simple
 ExecStart=/usr/local/bin/boreas /etc/boreas/core.toml
 Restart=on-failure
 RestartSec=3
+LimitNOFILE=65536
 
 [Install]
 WantedBy=multi-user.target
 ```
 
+Edge 上将 `ExecStart` 改为 `/usr/local/bin/boreas /etc/boreas/edge.toml`（使用快速实验 Core 配置则为 `/etc/boreas-lab/core.toml`）。
+
 ```sh
 sudo systemctl daemon-reload
 sudo systemctl enable --now boreas
 sudo systemctl status boreas
+journalctl -u boreas -f
 ```
 
-Edge 的 `ExecStart` 使用 `/etc/boreas/edge.toml`。
+注意：
 
-## 6. 使用隧道地址
+- 服务以 root 运行时，状态根在 `/var/lib/boreas/v4/<network-hex>/<core|edge>/<instance>`（`0700`），动态租约客户端状态与地址池租约状态会持久化在其中；
+- 不要给生产 systemd unit 设置 `BOREAS_BUSINESS_TEST_DURATION_SECS` —— 它是测试用来让 BUSINESS 循环定时退出的专用变量；
+- 修改配置或证书后执行 `sudo systemctl restart boreas`。
 
-使用分配给节点的 overlay 地址访问允许的 SSH、数据库或内部 HTTP 服务：
+## 6. WSS 模式
 
-```sh
-ssh user@10.20.1.1
-```
+Core listener 设 `transport = "wss"`，本机 `address` 绑定 TLS 端口，对外 `advertise` 写 `wss://域名/路径` 并填入 PEM `certificate-chain` / `private-key`；Edge `endpoint` 路径与 `advertise` 路径完全一致即可（例如 `wss://vpn.example.com/tunnel`）。
 
-## WSS 模式
+- `fallback-page = true` 让浏览器访问域名时看到内置页面（方便确认 443 端口与证书正常）；隧道本身仍走 WebSocket 升级路径；
+- `random-path` 只在 WSS 上接受 `false`（或不写），`true` 与 Direct 上的该键都会被结构校验拒绝。
 
-Core listener 设 `transport = "wss"`，`address` 为本机 TLS socket，`advertise` 为 Edge 可访问的 `wss://域名/路径`；填写 PEM 证书链和私钥。Edge 的 `endpoint` 路径必须与 Core `advertise` 中 URL 的路径一致；`random-path` 仅 WSS 可设 `false`（`true` 拒绝；Direct 上任何值都拒绝），隧道路径只由 `advertise` 与 `endpoint` 决定。浏览器不带 Upgrade 头的普通 GET/HEAD（常用 `/`）内置回落页通过 `fallback-page = true` 启用；隧道仍走 WebSocket 路径。完整 DNS、证书和两端配置见[WSS 双机教程](wss.md)。
+完整 DNS、TLS 证书与 WSS 验收步骤见[WSS 双机教程](wss.md)。
 
-## 常见问题
+## 7. 常见问题排查
 
-- **配置检查报 listener 或签名错误：**用网络签发材料替换 `<...>` 占位值，并检查 TOML 键名与大小写。
-- **Edge 连接超时：**核对 Core `advertise` 与 Edge `endpoint` 的主机、端口和 `/tunnel` 路径，并放行 TCP 端口。
-- **TLS 证书错误：**检查 SAN、有效期、完整证书链和私钥匹配。
-- **隧道连接但目标不可达：**核对 Edge 地址与 Core 静态许可，以及双方 `[routing].accept` 前缀。
-- **TUN 设备缺失：**启用 Linux TUN 支持，并确认服务可访问 `/dev/net/tun`。
+- **配置目录或文件权限报错：** 确认配置目录 `0700`、文件 `0600`、属主为运行用户（通常 root），Edge 使用单文件路径而非目录。
+- **`check` 报未知字段或键组合错误：** 按 JSON 中的 `code` 与 `path` 修改；动态束 21 键必须全写或全不写；`route-grant*` 四键必须成组；静态 Edge 不要写动态束或 `device-*-private`。
+- **`check` 通过但启动报材料/签名错误：** `check` 不验签。检查 `<...>` 是否都已替换为真实材料、PEM 是否为内容而非文件路径、base64 是否带标准 padding、hex 是否小写、`root-pin` 是否 64 位小写 hex、系统时钟是否在有效期内。
+- **动态分配失败：** 核对 Core `[addressing].dynamic = true` 且 `pool` 非空、Core 与动态 Edge 的动态束来自同一 directory/fence/epoch、Edge 两个 device 私钥与 `device-identity` 公钥匹配。
+- **Edge 连接超时或 WSS 失败：** 核对 `advertise` 与 `endpoint` 的 IP/域名、端口与路径一致，防火墙放行 TCP 端口；WSS 另查证书 SAN 是否覆盖域名、完整证书链是否正确。
+- **隧道已建立但业务测试无回包：** 确认两端 `business.enabled = true`；测试客户端 socket **源端口也绑定为 51820**（当前 ACL 要求 `sport` 与 `dport` 都在允许列表语义内）；`ip -4 addr` 与 `ip -4 route` 确认隧道接口有对应地址和 `10.20.0.0/16` 路由。
+- **找不到 TUN 或 `ip` 报错：** `sudo modprobe tun`，确认 `/dev/net/tun` 存在且可写，安装 `iproute2`。
 
-多节点和多 Core 请看 [Core 拓扑教程](linux-core-mesh-topology.md)。
+多 Edge 与多 Core 拓扑见 [Core 拓扑教程](linux-core-mesh-topology.md)，工程实现层面的待完善项集中记录在[工程待办清单](../engineering/dynamic-business-dataplane-backlog.md)供开发团队跟踪。

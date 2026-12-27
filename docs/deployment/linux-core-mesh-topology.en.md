@@ -1,6 +1,6 @@
 # Boreas v4 Core topology
 
-This page describes a Core as the network entry point and the connection from each Edge to its selected Core. The user-facing topology uses one Core with multiple Edges; each Edge connects to the Core named by its `endpoint`.
+This guide explains Core as a network entry point, how Edges attach to a Core, and how static assignments and dynamic address pools are configured in multi-node layouts.
 
 ```text
                     ┌──────────────┐
@@ -9,12 +9,35 @@ This page describes a Core as the network entry point and the connection from ea
                     └───┬──────┬───┘
                         │      │
                     Edge 1  Edge 2
-                    10.20.1.20 10.20.1.21
+                  static/pool  static/pool
 ```
 
-## Core
+## One Core and address assignment
 
-A Core needs an accessible listener, Core node material, network trust material, address settings and routing policy. Single-listener Direct example:
+A Core supplies listeners, network trust, address allocation and routing policy. Each Edge selects its Core through `endpoint`.
+
+### Static address mode
+
+- Core `[addressing]`: `dynamic = false`, reserving one unique `/32` per Edge in `static`, e.g. `static = ["10.20.1.20/32=edge-a", "10.20.1.21/32=edge-b"]` (the text after `=` is a lowercase device label).
+- Each Edge sets `address = "10.20.1.20/32"` (or `.21`) and carries its own credentials plus the signed `static-assignment` covering that address in `[hop]`.
+
+### Dynamic pool mode
+
+- Configure Core:
+
+```toml
+[addressing]
+dynamic = true
+pool = ["10.20.50.0/26"]
+static = ["10.20.1.20/32=edge-a"]
+```
+
+- Core's process-wide `DynamicPoolRuntime` pool owner is opened once per Core process (backed by persistent on-disk allocator state under Core's state root) and serves lease allocation, signed ACK, renewal, release, quarantine and reclamation.
+- Each dynamic Edge omits top-level `address` and `static-assignment*`, carries the complete 21-key signed dynamic `[hop]` bundle bound to its own `device_id` / `identity_generation`, and sets `[credential].device-ed25519-private` and `device-mldsa65-private`.
+- A Core may keep static reservations while also offering a dynamic pool; static reservations must not overlap pool CIDRs (`E_STATIC_IN_POOL`).
+- Give every Edge its own credential and device identity — never share `device-identity` or private keys across Edges.
+
+## Core configuration structure example (Direct)
 
 ```toml
 version = 4
@@ -31,48 +54,48 @@ network = "00112233445566778899aabbccddeeff"
 root-pin = "<64 lowercase hex network root fingerprint>"
 policy = "<base64 signed policy>"
 
-[core.control]
-manifest = "<signed-control-manifest>"
-manifest-ed25519 = "<ed25519-signature>"
-manifest-mldsa65 = "<mldsa65-signature>"
-grants = ["<signed-grant>"]
-revokers = ["<signed-revoker>"]
-key-bindings = ["<signed-key-binding>"]
-status = ["<signed-status>"]
-peer-hops = []
-peers = []
-fence = "<signed-fence>"
-
 [[listen]]
 transport = "direct"
 address = "0.0.0.0:7443"
 advertise = "direct://203.0.113.10:7443"
 
 [addressing]
-dynamic = false
-pool = []
-static = ["10.20.1.20/32=edge-a", "10.20.1.21/32=edge-b"]
+dynamic = true
+pool = ["10.20.50.0/26"]
+static = ["10.20.1.20/32=edge-a"]
 
 [routing]
 accept-overlay = false
 accept = []
 advertise = []
+
+[business]
+enabled = true
+allowed-udp-ports = [51820]
+allowed-tcp-ports = []
+renew-before-seconds = 8
+route-grant = "<base64 RouteGrant envelope>"
+route-grant-authorization = "<base64 root authorization>"
+route-grant-ed25519 = "<lowercase hex signature>"
+route-grant-mldsa65 = "<lowercase hex signature>"
 ```
 
-`[core.control]` contains signed public control material supplied by the network administrator. Set `advertise` to a host name or IP address reachable by the other nodes.
+Add `[core.control]` with network-issued signed manifest, grants, revokers, key bindings, status and fence evidence, and `[hop]` with Core's role-specific named-hop and dynamic-address material; see the [configuration reference](../config/README.en.md).
 
-## Edge
+## Edge configuration structure example
 
-The network administrator issues a signed static address assignment for each Edge. Configure the same address in the Edge's `address` and the Core's `[addressing].static` table.
+A static Edge writes `address` and `static-assignment*`; a dynamic Edge omits them and supplies its dynamic bundle and device private keys. Common fields:
 
 ```toml
 version = 4
 instance = "edge-a"
 endpoint = "direct://203.0.113.10:7443"
-address = "10.20.0.10/32"
+# Static Edges set their unique /32 here; dynamic Edges omit it:
+# address = "10.20.1.20/32"
 
 [credential]
 private = "<edge-private-credential>"
+# Dynamic Edges also set device-ed25519-private and device-mldsa65-private.
 
 [trust]
 network = "00112233445566778899aabbccddeeff"
@@ -83,28 +106,52 @@ policy = "<base64 signed policy>"
 accept-overlay = false
 accept = []
 advertise = []
+
+[business]
+enabled = true
+allowed-udp-ports = [51820]
+allowed-tcp-ports = []
+renew-before-seconds = 8
+route-grant = "<base64 RouteGrant envelope>"
+route-grant-authorization = "<base64 root authorization>"
+route-grant-ed25519 = "<lowercase hex signature>"
+route-grant-mldsa65 = "<lowercase hex signature>"
 ```
 
 ## WSS mode
 
-Set the listener's `transport` to `wss`, bind `address` to the Core TLS socket, and set `advertise` to the WSS URL reachable by Edges. Supply `certificate-chain` and `private-key`; the Edge `endpoint` path must match the `advertise` URL path; there is no usable `random-path` control (WSS `false` only; `true` refused; any value on Direct refused). Set `fallback-page = true` only when browsers should receive the built-in page (commonly probed at `/`). See the complete [WSS setup guide](wss.en.md) for DNS, certificates, both node configs and troubleshooting.
+Set the listener's `transport = "wss"`, bind `address` to the Core TLS port, set `advertise` to `wss://hostname/path`, and provide PEM `certificate-chain` / `private-key`. Each connecting Edge uses `endpoint = "wss://hostname/path"` with the exact same path.
 
-## Multi-Core topology
+- `fallback-page = true` serves the built-in page to ordinary browser GET/HEAD requests (useful for checking DNS, TLS and port reachability) separately from WebSocket tunnel upgrades.
+- `random-path` accepts `false` (or omission) on WSS only; `true`, or any value on Direct, is refused.
 
-A Core-to-Core mesh is not created by adding another Edge URL. Each Core needs its own Core identity and authorized `[core.control]` peer entry, with peer-hop and peer evidence plus matching fence/revocation state issued by the network authority. Use the offline PKI commands `core-request`, `core-authorize` and `core-sign-lsa` shown by `boreas pki --help`; their arguments describe the actual request, authorized peer grant and signed link-state advertisement formats. Keep each Core's private credential local, distribute the corresponding signed public evidence, and use one v4 config per Core. Start required Cores before Edges and inspect reconciliation/LSA readiness before relying on cross-Core routes. An Edge `endpoint` selects one Core; listing addresses does not provide automatic failover.
+See the [WSS guide](wss.en.md) for DNS, certificates and verification.
 
-## Per-node rollout
+## Multi-Core control material and topology
 
-1. Prepare a unique Core identity and network-issued control material for every Core.
-2. Reserve a unique static overlay address per Edge and issue the matching signed permit.
-3. Keep private credentials on their own nodes; distribute signed public evidence.
-4. Run `boreas config check` on every file.
-5. Open each advertised TCP port, start Cores, then Edges.
-6. `[routing]` is schema-only for now: Edge startup refuses non-empty route intent without `RouteGrant`/`RouteOwnership` (`E_RUNTIME_ROUTE_AUTHORITY`), and Core does not advertise configured routes live. Do not use this guide as a claim that Edge-to-Edge forwarding works.
+Multi-Core is not created merely by listing several addresses in Edge `endpoint`. Each Core needs its own Core identity, unique Core ID and network-authorized peer/peer-hop, fence and revocation evidence at matching generations. Endpoints locate peers; signed evidence authorizes membership.
+
+Offline PKI flow:
+
+```sh
+boreas pki core-request /secure/core-b-private 00112233445566778899aabbccddeeff 12 7 30
+boreas pki core-authorize /secure/offline-ca /secure/previous-roots.pem core.request /out/authorized-roots.pem 12
+boreas pki core-sign-lsa /secure/core-b-private /etc/boreas/roots.pem /out/core-b.lsa 7 1 300 11:12:500
+```
+
+Check exact syntax with `boreas pki --help` and the [identity-material guide](../enrollment/README.en.md). Keep private keys on their own Core and distribute only signed public grants/LSAs and `[core.control]` evidence.
+
+- At startup Core binds its listener(s) once and, for multi-member directories, drives the reconciliation scheduler until the startup gate proves `synchronized` before serving peers; single-member directories pass the single-member gate directly.
+- An Edge config selects one Core `endpoint`; it does not imply automatic failover from a list of addresses. Use explicit instance/operational failover procedures where required.
+- Cross-Core business route distribution, shared dynamic-pool consensus across Cores, and concurrent multi-session BUSINESS pumps are tracked as engineering items in the [engineering backlog](../engineering/dynamic-business-dataplane-backlog.md) — do not equate control-plane reconciliation with cross-Core LAN forwarding acceptance.
+
+## Per-node rollout and verification
+
+1. Prepare unique Core identities, listeners, `[core.control]` evidence and choose static reservations, a dynamic pool, or both.
+2. Issue separate credentials and distinct `device_id` values per Edge: `static-assignment` for static Edges, or `device-identity`, device private keys and matching dynamic bundles for dynamic Edges.
+3. Set consistent `[business]` allowed ports and `RouteGrant` material on Core and Edges, matching socket port binding to the ACL semantics.
+4. Keep files `0600` and directories `0700`; run `boreas config check <file>` on every file.
+5. Allow listener TCP ports through firewalls; start Cores first, then Edges.
+6. On each Edge, locate its `boreas*` interface and tunnel IPv4 with `ip -4 -o address show scope global`, then verify encrypted echo to the Core VIP using a socket bound to that IP and an allowed source port as shown in [two-host deployment §4.3](README.en.md#43-verify-encrypted-udp-forwarding-and-acls).
 
 See the [configuration reference](../config/README.en.md), [WSS guide](wss.en.md), [two-host deployment](README.en.md), and [installation](INSTALL.en.md).
-
-
-## Generating Core mesh material
-
-Give every Core its own private credential, Core ID and generation. In the new Core's protected environment run `boreas pki core-request ...`; send only the public request to the offline network CA. The CA runs `core-authorize` to issue roots/grant, then the new Core runs `core-sign-lsa` to create public link-state evidence. The [identity-material guide](../enrollment/README.en.md) has exact sample arguments and explanations. Never copy private keys with the request or LSA. Put peer-hop, peer, fence, revocation and generation-matched evidence into every Core's `[core.control]`, check every file, start Core nodes and inspect reconciliation/LSA state before starting Edges.

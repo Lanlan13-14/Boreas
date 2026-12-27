@@ -13,9 +13,19 @@ network = "00112233445566778899aabbccddeeff"
 root-pin = "<64 位小写十六进制网络根指纹>"
 policy = "<base64 签名策略>"
 
-# Route statements are schema-valid, but the Edge runtime rejects non-empty
-# route intents until RouteGrant/RouteOwnership are wired (E_RUNTIME_ROUTE_AUTHORITY).
+# Route intents are used together with signed [business].route-grant material.
+# Leave empty for basic overlay IP connectivity, or fill prefixes covered by your RouteGrant.
 [routing]
 accept-overlay = false
 accept = []
 advertise = []
+
+# Optional encrypted IPv4 UDP/TCP data plane (off by default).
+# [business]
+# enabled = true
+# allowed-udp-ports = [51820]
+# renew-before-seconds = 8
+# route-grant = "<base64 RouteGrant envelope>"
+# route-grant-authorization = "<base64 root authorization>"
+# route-grant-ed25519 = "<lowercase hex signature>"
+# route-grant-mldsa65 = "<lowercase hex signature>"

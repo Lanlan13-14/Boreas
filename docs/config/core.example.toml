@@ -36,9 +36,9 @@ accept-overlay = false
 accept = []
 advertise = []
 
-# Route statements are schema-valid but are not installed by the current
-# runtime unless independently authorized RouteGrant/RouteOwnership exist;
-# keep defaults until that authority path is wired.
+# Local route policy. For dynamic pool allocation set dynamic = true and a canonical pool CIDR,
+# and provide the 21-key signed dynamic material in [hop].
+# Optional [business] enables the encrypted IPv4 UDP/TCP data plane with signed RouteGrant.
 
 [enrollment]
 enabled = false

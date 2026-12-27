@@ -42,7 +42,9 @@ boreas /etc/boreas/node.toml
 | Direct 用域名 | 不支持：`direct://` 只接受 IP 字面量 `direct://IP:port` | — |
 | Core 监听写域名 | 不支持：`listen.address` 只接受 IP:port 字面量 | — |
 | 隧道路径随机化/轮换 | 不支持：没有 `random-path` 路径控制；路径只由 `advertise`/`endpoint` 决定 | — |
-| 静态地址分配 | 支持静态指派；动态池当前无分配器，动态 Edge 启动被拒 | Edge `address`、Core `[addressing]` |
+| 静态地址分配 | 支持静态指派；动态地址池支持经签名材料校验的租约分配 | Edge `address`、Core `[addressing]`、`[hop]` 动态材料 |
+| 动态地址生命周期 | 支持首次分配、签名确认、持久化客户端状态、续租与释放；Core 地址池 owner 按进程常驻 | Core/Edge `[hop]` 动态材料、`[business].renew-before-seconds` |
+| BUSINESS IPv4 转发 | 支持 Linux TUN 上经 E2E 加密、ACL 和有效期检查的 UDP/TCP 转发；未显式启用 `[business]` 时不启动 | `[business]`、`RouteGrant`、TUN |
 
 > 域名 / DNS / 重定向属于 **endpoint 连接层**（`advertise`/`endpoint` locator）；
 > Edge 的 `address = "10.20.1.20/32"` 始终是 overlay 地址。
@@ -172,9 +174,11 @@ Core 的 fallback 页也不发重定向。排错：日志/抓包看 Location 指
 ### `address` — 字符串 / Edge 可选、Core 顶层禁止 / 默认省略（动态）
 
 Edge 的静态 overlay 地址，必须是规范 `/32` 主机地址，如 `10.20.1.20/32`。
-写了就是具名静态 Edge，需要 Core `[addressing].static` 里同一签名指派预留；
-省略即动态地址 —— 当前启动路径无分配器，动态 Edge 会被拒绝。文本一致只是
-必要条件，授权来自签名指派。误配：缺 `/32`、写网段、Core 未预留。
+写了就是具名静态 Edge，需要 Core `[addressing].static` 里同一签名指派预留；省略即动态地址，
+此时 Edge 必须携带管理员签发且绑定到 Core、网络和设备身份的动态 `[hop]` 材料，启动时由
+Core 的进程级地址池 owner 分配租约，并在 Edge 侧持久化客户端状态。文本一致只是必要条件，
+授权来自签名材料。动态租约不是静态 permit；首次分配、ACK、续租、释放和回收都会检查
+租约有效期、撤销/围栏状态与会话绑定。误配：缺 `/32`、写网段、动态材料不完整或与 Core 不匹配。
 
 ### `wss-ping-interval-seconds` / `direct-ping-interval-seconds` — 整数秒 / 可选 / 默认 120
 
@@ -271,14 +275,19 @@ direct 出现任一个也拒绝。换证书后重启 Core；证书 SAN 须覆盖
 当前无路径控制 runtime：WSS 上 `false` 是唯一接受值，`true` 拒绝（`E_FEATURE_PENDING`）；Direct 上该键不可出现（`E_LISTENER_FIELD_SCOPE`）。
 隧道路径只由 `advertise` 与 Edge `endpoint` 决定，两端必须相同。（旧字符串写法 `random-path = "/tunnel"` 已无效。）
 
-## 静态地址：Edge `address` / `[addressing]` / `[hop]`
+## 地址分配：Edge `address` / `[addressing]` / `[hop]`
 
-三者是同一件事的三面：Edge 声明、Core 预留、签名指派授权。只对齐文本不够，
-启动时由签名指派决定准入（`provision` 验签）。
+Boreas v4 支持两种互斥的地址模式，启动时由签名材料授权（`provision` 验签）：
+
+- **静态指派**：Edge 写规范 `/32` 的 `address`，Core 在 `[addressing].static` 预留相同地址，Edge 的 `[hop]` 携带覆盖该地址的签名 `static-assignment`。
+- **动态租约**：Edge 省略顶层 `address`，Core 设 `[addressing].dynamic = true` 并配置 `pool`；Core 与 Edge 的 `[hop]` 都携带同一网络签发的完整动态地址材料（地址目录、allocator fence、设备身份、issuer 授权与防回滚 head），Core 进程级地址池 owner 统一分配、确认、续租、回收租约。
 
 ### `[addressing].dynamic` — 布尔 / 可选 / 默认 `false`
 
-是否启用动态地址池。当前无分配器，动态 listener 启动仍会被拒；日常先用静态。
+是否启用动态地址池。启用后，Core 必须携带完整、经签名校验的动态 `[hop]` 材料，
+Edge 省略顶层 `address` 并携带与同一 Core 绑定的动态材料；Core 的进程级地址池 owner
+负责租约的分配、确认、续租、释放和回收。单独填写 `dynamic = true` 或 `pool` 不会产生
+授权，也不能替代签名材料。
 
 ### `[addressing].pool` — 字符串数组 / 可选 / 默认空
 
@@ -319,7 +328,18 @@ schema 允许不写 `[hop]`，因此 `config check` 的最小 fixture 可以省�
   `identity-authority-ed25519` / `identity-authority-mldsa65`（Core，可选整组）—
   字符串。Core 身份授权候选，五个要么全有要么全无；`provision` 验签。
 - `static-assignment` / `static-assignment-ed25519` / `static-assignment-mldsa65` —
-  字符串。静态地址指派签名，`provision` 验其覆盖 Edge `address`。
+  字符串（仅静态 Edge）。静态地址指派签名，`provision` 验其覆盖 Edge `address`；动态 Edge 不写这三个键。
+- 动态地址束（Core 开 `dynamic = true` 或 Edge 省略 `address` 时 21 键全部必填、静态路径一个都不能写）：
+  `directory` / `directory-ed25519` / `directory-mldsa65`（根签地址目录）、
+  `fence` / `fence-ed25519` / `fence-mldsa65`（allocator fence 陈述与双签）、
+  `device-identity`（签名的设备身份 envelope）、
+  `issuer-authorization` / `issuer-ed25519` / `issuer-mldsa65`（IdentityAuthority 根授权与双签）、
+  整数 `allocator-epoch`、`issuer-epoch`（非零）以及正整数秒 `ack-timeout-seconds`、`lease-ttl-seconds`、
+  `hold-floor-seconds`、`hold-ceiling-seconds`、`release-hold-seconds`，
+  以及独立 pin 的防回滚头 `directory-head-sequence` / `directory-head-hash`（64 位小写 hex）和
+  `fence-head-sequence` / `fence-head-digest`（64 位小写 hex）。
+  动态 Edge 还必须在 `[credential]` 配 `device-ed25519-private` 和 `device-mldsa65-private`
+  （与该 Edge `device-identity` 中公钥匹配的 PKCS#8 PEM 私钥），用于对动态租约 SignedAck 做持有证明签名。
 
 ```toml
 [hop]
@@ -360,32 +380,49 @@ Core 自包含的公开控制证据（替代旧独立 control 文件），只放
 证据）。未知键会被拒；语义解码在启动材料层做。缺失时 revocation 门不就绪，
 多 Core 部署从管理员处取整份证据。
 
-## 路由 `[routing]`
+## BUSINESS 数据面与路由 `[business]` / `[routing]`
 
-意图声明，最终准入按已签策略与 grant 判断。
+### `[business]` — 表 / Core 与 Edge 可选 / 默认关闭
 
-### `accept-overlay` — 布尔 / 可选 / 默认 `false`
+`[business]` 配置 ATTACH 完成后的加密 TUN 业务数据面。`enabled = true` 后，Core 与 Edge 在完成握手、地址许可或动态租约提交和 TUN 安装后建立 PQ E2E 加密的 BUSINESS 会话，转发 IPv4 UDP/TCP 报文。未写 `[business]` 或 `enabled = false` 时只做接入与控制面会话，不转发业务流量。
 
-overlay 侧是否接受该路由策略报文，按规划开启。
+```toml
+[business]
+enabled = true
+allowed-udp-ports = [51820]
+allowed-tcp-ports = []
+renew-before-seconds = 8
+route-grant = "<base64 RouteGrant envelope>"
+route-grant-authorization = "<base64 root authorization>"
+route-grant-ed25519 = "<lowercase hex signature>"
+route-grant-mldsa65 = "<lowercase hex signature>"
+```
 
-### `accept` / `advertise` — 字符串数组 / 可选 / 默认空
+字段规则：
 
-IPv4 前缀，各至多 64 条，须规范（主机位零、前缀 8..=32）、不可重复。
-`accept` 为接收范围，`advertise` 为公布范围。
+- `enabled`：布尔，默认 `false`。
+- `allowed-udp-ports` / `allowed-tcp-ports`：整数数组，每项 `1..=65535`，各最多 64 个、自动去重。`enabled = true` 时两个列表至少一个非空。ACL 按会话两端的 overlay 地址精确匹配源/目的地址、协议与端口；当前实现为列表中的每个端口 `P` 同时放行 `sport=P,dport=P` 的两个方向规则，因此需要客户端也以该端口作为源端口通信（例如 UDP socket 绑定 `租约IP:51820` 后访问对端 `51820`）。不在列表中的端口、非 IPv4、IP 分片报文均不进入转发。
+- `renew-before-seconds`：整数秒，`1..=3600`，默认 `20`。动态 Edge 在租约剩余有效期进入该窗口（或达到内部检查周期）时通过同一加密会话的 ADDRESS lane 发起续租，并原子持久化新状态后再推进会话绑定；释放或租约失效会触发对应状态清理。
+- `route-grant`：可选字符串，base64 编码的签名 `RouteGrant` envelope。它与 `route-grant-authorization`、`route-grant-ed25519`、`route-grant-mldsa65` 组成四字段集合：写了 `route-grant` 就必须四个键全部写齐；全部不写表示不携带额外路由授权。四键由网络管理员用 RouteAuthority 签发，分别表示授权对象 envelope、签发者根授权候选、根授权的 Ed25519/ML-DSA-65 签名（小写 hex）。
+- 运行时会重新验证 `route-grant-authorization` 的根签名与范围，并通过 `ManagementTrust` 验证 `RouteGrant` 的双签名、issuer 权限（必须是 `RouteAuthority`）、有效期与前缀合法性，据此生成 overlay route plan。默认路由（`0.0.0.0/0`）永远不作为转发路由安装。
 
-`accept`/`advertise` 通过 schema 校验不代表路由已安装：当前 Edge 在 `accept-overlay = true` 或任一非空 `accept`/`advertise` 时因缺少 `RouteGrant`/`RouteOwnership` 以 `E_RUNTIME_ROUTE_AUTHORITY` 拒绝；未取得授权前保持默认 `accept-overlay = false`、数组为空。
+### `[routing]` — 本地路由意图
 
-### `allow-default` — 布尔 / 可选 / 必须 `false`
+`[routing]` 表达本机希望接收或公布的前缀意图，需与已签发的 `RouteGrant` 授权范围配合：
 
-设 `true` 拒绝（`E_DEFAULT_ROUTE_UNSUPPORTED`）。`0.0.0.0/0` 同样被前缀下限挡下；默认出口在宿主机路由层解决。
+- `accept-overlay`：布尔，默认 `false`。表示希望接受覆盖本机 overlay 地址段的路由。
+- `accept` / `advertise`：IPv4 CIDR 字符串数组，须规范（主机位为零、前缀 `8..=32`），各至多 64 条、不可重复；默认均为空。`accept` 表示希望安装/接收的前缀，`advertise` 表示希望向网络公布的前缀意图。
+- `allow-default`：必须保持默认 `false`；写 `true` 会在结构校验时报 `E_DEFAULT_ROUTE_UNSUPPORTED`，`0.0.0.0/0` 也会因前缀小于 `/8` 被拒（`E_ROUTE_PREFIX`）。
+
+安装与清理绑定到会话的 Linux 路由 owner（`LinuxNetGuard`），地址和路由在退出或失败回滚时按归属清理。生产配置中所有 `<...>` 占位符都必须替换为网络管理员为同一 `network`、Core、Edge 身份签发的真实材料；`config check` 只做结构校验，签名验算在 `boreas <config>` 启动阶段执行。
+
 
 ## Enrollment
 
 ### `[enrollment].enabled` — 布尔 / 可选 / 默认 `false`；`mode` — 字符串 / 可选 / 默认 `"disabled"`
 
 启用必须同时 `enabled = true` 与 `mode = "online"`，且存在
-`[node].enrollment-grant`。当前启动/材料路径对 `enabled = true` 以
-`EnrollmentUnsupported` 拒绝，`check` 通过不代表 enrollment 已开。
+`[node].enrollment-grant`。离线预签发部署保持默认 `enabled = false`；在线入网材料与签发端配置见[身份与网络材料](../enrollment/README.md)。
 
 ### `[enrollment].state` — 字符串 / online 必填 / 无默认
 
@@ -428,17 +465,18 @@ identity-ttl-seconds = 3600
 | 现象 | 多半错在哪 |
 |---|---|
 | `check` 报未知字段 | 拼写/大小写错，或字段放错角色/层级 |
-| `check` 报地址/前缀不规范 | 缺 `/32`、主机位非零、域名当绑定地址、port 0 |
+| `check` 报地址/前缀不规范 | 缺 `/32`、主机位非零、域名当绑定地址、port 0、动态束只写一部分 |
 | `check` 过但启动报材料错 | `[hop]` 解码失败（base64/hex/PEM、缺字段、root-pin 对不上） |
 | 启动报签名/授权错 | 签名不符、有效期外、grant 范围错、静态指派盖错地址 |
 | WSS 能连 Edge 连不上 | `advertise` 与 `endpoint` 路径/域名不一致；证书 SAN 未覆盖域名；代理改写 Upgrade 头 |
 | 域名解析不到或连错机器 | 运营方 DNS 的 A/AAAA/CNAME 未指向可达 Core；先用系统解析器验证域名解析结果 |
-| 浏览器有页面但隧道不通 | 页面与隧道无关；查 `[hop]` 签名、policy、地址指派、HELLO 身份 |
+| 浏览器有页面但隧道不通 | 页面与隧道无关；查 `[hop]` 签名、policy、地址材料、HELLO 身份 |
+| 隧道已连接但业务包不通 | 确认两端 `business.enabled = true`、端口 ACL 与源/目的端口匹配、TUN 地址与已安装路由、RouteGrant 有效且属于同一网络 |
+| 动态租约分配失败 | 检查 Core `addressing.dynamic = true` 与 `pool`、双方 21 键动态束完整且属于同一目录/fence/epoch、Edge 两个 device 私钥与 `device-identity` 匹配、系统时钟准确 |
 | 改路径/证书没生效 | 只改一端；路径以 `advertise`/`endpoint` 为准，证书改后重启 Core |
 
 配套：[v4 配置合同](../config-v4-contract.zh-CN.md)、[Core 与 Edge 部署](../deployment/README.md)、
 [身份与网络材料](../enrollment/README.md)、[WSS 双机教程](../deployment/wss.md)。
 
-样例假值为 fixture-only 占位符，不可运行。字段与默认值按 `schema.rs`、
-`material.rs`、`canonical.rs`、`cli.rs`、`schema/tests.rs` 在 `8bdfecf` 核对；
-当前 `main`（`62b31a3`）未改动这些合同。
+样例假值为 fixture-only 占位符，不可运行。字段与默认值已按当前 `main`（含 PR #11 动态地址与 BUSINESS 运行时）的
+`schema.rs`、`model.rs`、`material.rs`、`business_live.rs`、`route_authority.rs` 核对。

@@ -110,3 +110,9 @@ boreas pki verify-bundle --material-dir /out/edge-a --roots /out/roots.pem
 ```
 
 `init-ca` 建立根密钥及初始 roots；`sign-policy` 签发网络策略和 overlay 前缀；`issue-node` 根据角色、Core ID 和 VIP 尾段生成节点包；`sign-status` 签署带序列号和 TTL 的网络状态；`verify-bundle` 验证输出材料。以上使用已实现 CLI 的真实 flag 格式。CA 私钥只留离线签发环境，节点只拿对应私有凭据；公开签名材料填入其 v4 配置。额外参数见 `boreas pki --help`。
+
+## 动态地址与 BUSINESS 路由授权材料
+
+静态 Edge 的地址授权是签名 `static-assignment`（填入 `[hop].static-assignment*`）。动态地址租约使用另一组离线签发对象：`AddressDirectory`（限定池 CIDR 与 allocator epoch）、121 字节 allocator `Fence` statement、Edge 的 `DeviceIdentity` envelope、IdentityAuthority 的 `issuer-authorization` 双签，以及四个时长参数、epoch 和独立 pin 的 directory/fence head；这些对应动态 `[hop]` 的 21 个键（见[配置参考](../config/README.md)）。动态 Edge 还持有与 `device-identity` 公钥匹配的两把设备签名私钥（`device-ed25519-private`、`device-mldsa65-private`）用于 ACK PoP。
+
+安装 overlay 路由需要 RouteAuthority 签发的签名 `RouteGrant` 及其根授权（`[business].route-grant` 四键组）。私钥与根授权密钥留在离线环境，节点配置只放本节点必需的私钥和公开签名证据。工程侧一键实验生成器 `boreas config provision-core` 可生成自洽的实验根与全套样例，正式批量签发 CLI 的扩展项见[工程待办清单](../engineering/dynamic-business-dataplane-backlog.md)。

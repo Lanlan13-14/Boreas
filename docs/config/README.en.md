@@ -28,17 +28,7 @@ Run them in `check → show --redacted → digest → start` order.
   `runtime_started: false`, `ready: null`, and `not_verified` listing
   `credential-encoding`, `signature`, `grant-scope`, `policy-authorization`,
   `runtime`. A successful `check` JSON contains `config_hash` when a SHA-256 backend exists — that output is itself local-sensitive: do not upload it to public CI artifacts or logs; record only pass/fail plus error code and path. It does not validate the encoding completeness or signatures of `[hop]` material, nor the contents of credentials.
-- **Material decoding and verification happen on the startup path**:
-  `boreas <path>` first runs the same structural validation, then in
-  `material.rs` `Material::from_config` only **decodes and structurally validates**
-  `[hop]` (strict base64/hex/PEM decoding, role-scoped key sets, PEM envelopes,
-  roots-bundle structure, root-pin equality, Core/Edge statement shape) — it
-  performs **no cryptographic verification**; `provision(now_us)` performs the
-  signature/authorization checks (network policy, identity CA anchor, initial
-  access, both hop bindings, CoreOperational grant scope, revocation scope,
-  static assignment and validity windows) against caller-supplied trusted time.
-  The resulting readiness is `MaterialOnly`: named-hop clients are constructed. A
-  dynamic-address Edge and enrollment are refused by the startup gate (see below).
+- **Material decoding and verification happen on the startup path**: `boreas <path>` first runs the same structural validation, then `Material::from_config` decodes and structurally validates `[hop]`; `provision(now_us)` verifies signatures, authorization, validity windows and the complete dynamic-address bundle when configured. A dynamic Edge can obtain its lease from a Core with a process-owned allocator; the Edge persists client state and renews/releases through ADDRESS. Static or dynamic addressing still requires complete role-bound signed material. `config check` does not prove runtime readiness.
 - **`show` requires the explicit `--redacted` flag**; without it the command is
   refused (`E_CONFIG_USAGE`) before even reading the file. The redacted output has
   the fixed first line
@@ -86,7 +76,8 @@ input; `show`/`digest` refusals go to stderr. See the error index at the end.
 | Hostname on Direct | No: `direct://` takes IP literals only | — |
 | Hostname on Core bind | No: `listen.address` takes IP:port literals only | — |
 | Random/rotating tunnel path | No: no `random-path` control; path comes from `advertise`/`endpoint` | — |
-| Static addresses | Static assignment supported; dynamic pool has no allocator yet, dynamic Edges are refused at startup | Edge `address`, Core `[addressing]` |
+| Static or dynamic addresses | Static assignments and signed dynamic lease allocation are supported; dynamic Edges need complete verified dynamic `[hop]` material | Edge `address`, Core `[addressing]`, dynamic `[hop]` |
+| BUSINESS IPv4 forwarding | Explicit `[business]` enables ACL-limited encrypted UDP/TCP forwarding over Linux TUN; it remains off by default | `[business]`, signed `RouteGrant`, TUN |
 
 > Hostnames / DNS / redirects are **endpoint**-layer capabilities (the
 > `advertise`/`endpoint` locators); Edge `address = "10.20.1.20/32"` is always an overlay address.
@@ -112,11 +103,12 @@ policy = "fixture-policy"
 The TOML shape is identical to the schema test's positive fixture. The `fixture-*` values above are test labels, not signed network material, so `check` passes structure validation but startup cannot use this sample as a real node.
 
 - `endpoint` (required on Edge; forbidden on Core): `direct://IP:port` accepts IP literals only; `wss://host[:port][/path]` accepts a DNS hostname or IP literal (default port 443). The system resolver handles A/AAAA records; CNAME is configured at DNS, not TOML. TLS verifies against the original hostname; IP literals are checked against an IP SAN. Maximum locator length is 1024 ASCII bytes; query, fragment and userinfo are refused. Must exactly match a Core `advertise`.
-- `address` (optional): the static overlay address, which must be a canonical `/32`
-  host address (`E_ADDRESS_NOT_HOST32`). Omitting it means a dynamic address —
-  the current startup path has no address allocator, so a dynamic Edge is refused
-  at startup (`DynamicAddressOwnerMissing`, fail-closed); only a named static Edge
-  carrying `address` can start. It must match the same signed entry in the Core's
+- `address` (optional): a static overlay address, which must be a canonical `/32`
+  host address (`E_ADDRESS_NOT_HOST32`). If omitted, the Edge selects the dynamic path:
+  it must carry complete administrator-issued `[hop]` dynamic material bound to the
+  same Core, network and device identity. The Core's process-owned allocator issues
+  the lease; the Edge persists the client state and renews/releases it through the
+  ADDRESS lane. A static `address` must match the same signed entry in Core's
   `[addressing].static` (see "Static addresses and device ids").
 - `instance` (optional, default `"default"`): at most 32 characters; first character
   a lowercase letter or digit, the rest lowercase letters/digits/`-`
@@ -141,9 +133,12 @@ The TOML shape is identical to the schema test's positive fixture. The `fixture-
   verification happens in `provision(now_us)`.
 - `[routing]`: see "Routing".
 - `[hop]`: public signed material (role-wise key allowlists); see "`[hop]` material".
+- `[business]`: post-ATTACH encrypted UDP/TCP forwarding, port ACL, dynamic renewal timing and signed `RouteGrant` material; see "BUSINESS data plane and routing".
 
 An Edge must not contain `[[listen]]`, `[addressing]`, `[enrollment]`, `[limits]` or
 `[core]` (`E_ROLE_SECTION_FORBIDDEN`).
+
+- `[business]` (optional, Core and Edge; default `enabled = false`): enables the post-ATTACH encrypted IPv4 UDP/TCP data plane over Linux TUN. See "BUSINESS data plane and routing" below.
 
 ## Minimal Core sample (schema fixture)
 
@@ -237,8 +232,16 @@ Key sets differ by role — the Edge table carries `roots`, `identity-ca`,
 additionally carries `revocation-*`, `membership`, `local-identity` and
 `identity-authority*` (all five `identity-authority` set fields must appear
 together or not at all). The signed static-assignment TBS must cover the Edge's
-own address (the Edge-side verifier is fed the configured `address`); a static
-address without a signed assignment is never substituted by an unsigned one.
+own address on static Edges; dynamic Edges omit `static-assignment*` and carry the complete 21-key dynamic bundle instead:
+
+- `directory`, `directory-ed25519`, `directory-mldsa65`: root-signed address directory TBS and dual signatures.
+- `fence`, `fence-ed25519`, `fence-mldsa65`: 121-byte allocator fence statement and dual signatures.
+- `device-identity`: signed device-identity envelope for this Edge.
+- `issuer-authorization`, `issuer-ed25519`, `issuer-mldsa65`: root authorization of the IdentityAuthority and dual signatures.
+- Non-zero integers `allocator-epoch`, `issuer-epoch`, and positive durations in seconds `ack-timeout-seconds`, `lease-ttl-seconds`, `hold-floor-seconds`, `hold-ceiling-seconds`, `release-hold-seconds`.
+- Independently pinned anti-rollback heads `directory-head-sequence` / `directory-head-hash` (64 lowercase hex) and `fence-head-sequence` / `fence-head-digest` (64 lowercase hex).
+
+The bundle is all-or-nothing (21 keys): static documents carry none of them. Dynamic Edges also require `device-ed25519-private` and `device-mldsa65-private` in `[credential]` (PKCS#8 PEM private keys matching the public keys in `device-identity`) to sign lease ACK proofs of possession.
 
 ## Static addresses and device ids
 
@@ -264,9 +267,10 @@ address without a signed assignment is never substituted by an unsigned one.
 - `[addressing].pool` holds canonical IPv4 CIDRs (host bits zero, prefix 8..=32,
   at most 16, pairwise disjoint, `E_POOL_*`); a pool is meaningful only with
   `dynamic = true` (`E_POOL_REQUIRES_DYNAMIC` / `E_MISSING_FIELD`), and a static
-  entry must not fall inside the pool (`E_STATIC_IN_POOL`). The current startup
-  path has no allocator, so a dynamic-address listener is refused fail-closed
-  (`DynamicAddressOwnerMissing`); only named static assignments are admitted.
+  entry must not fall inside the pool (`E_STATIC_IN_POOL`). Dynamic startup also
+  requires the complete signed directory, fence, device-identity and issuer
+  material in `[hop]`; the Core process-owned allocator then handles allocation,
+  ACK, renewal, release and quarantine. A config-only pool never authorizes a lease.
 
 ## WSS fallback page
 
@@ -304,22 +308,41 @@ Characteristics, all from the implementation (`http_fallback.rs`, `ws.rs`):
 - Deployment steps (DNS, certificate, WSS listener, curl debugging) are in the
   [WSS tutorial](../deployment/wss.en.md).
 
-## Routing
+## BUSINESS data plane and routing
 
-- `[routing].accept` / `[routing].advertise`: arrays of IPv4 prefixes, canonical
-  (host bits zero, prefix 8..=32), at most 64 each, no duplicates; both default to
-  empty and `[routing]` itself is optional (empty by default).
-- `accept-overlay` (default `false`): whether the overlay side accepts packets of
-  this route policy. These declarations are **intent**, not live interface
-  advertisement. On Edge, `accept-overlay = true` or any non-empty `accept` /
-  `advertise` currently fails startup with `E_RUNTIME_ROUTE_AUTHORITY` because
-  independently issued `RouteGrant` / `RouteOwnership` are not wired; no partial
-  route install is attempted. Do not treat schema acceptance as route support.
-  Core does not currently turn these fields into live announcements either.
-- `allow-default` **must not be enabled**: when `true` the document is refused with
-  `E_DEFAULT_ROUTE_UNSUPPORTED` ("a default route can cut management access").
-- A prefix `0.0.0.0/0` is refused by both the prefix window (prefix < 8 →
-  `E_ROUTE_PREFIX`) and the `allow-default` rule.
+### `[business]`
+
+`[business]` enables the encrypted TUN data plane after ATTACH. When `enabled = true`, Core and Edge establish a PQ E2E-encrypted BUSINESS session after lease/permit commit and TUN installation, and forward IPv4 UDP/TCP packets. When the section is omitted or `enabled = false`, nodes complete their control/attachment session without forwarding business packets.
+
+```toml
+[business]
+enabled = true
+allowed-udp-ports = [51820]
+allowed-tcp-ports = []
+renew-before-seconds = 8
+route-grant = "<base64 RouteGrant envelope>"
+route-grant-authorization = "<base64 root authorization>"
+route-grant-ed25519 = "<lowercase hex signature>"
+route-grant-mldsa65 = "<lowercase hex signature>"
+```
+
+Field rules:
+
+- `enabled`: bool, default `false`.
+- `allowed-udp-ports` / `allowed-tcp-ports`: integer arrays, each port `1..=65535`, at most 64 entries per list (duplicates removed). When `enabled = true`, at least one list must be non-empty. The packet ACL matches exact session endpoints (local IP, remote IP, protocol and ports) and currently expands each listed port `P` into bidirectional rules with **both source and destination port equal to `P`**. Clients therefore communicate with sockets bound to that port (for example, bind UDP to `<lease-ip>:51820` to reach the peer's `51820`). Unlisted ports/protocols, non-IPv4 packets and IP fragments are not forwarded.
+- `renew-before-seconds`: integer seconds, `1..=3600`, default `20`. A dynamic Edge starts lease renewal on the ADDRESS lane of the established session as lease expiry approaches; new durable client state is persisted before the session binding advances. Release or lease expiry triggers the corresponding cleanup.
+- `route-grant`: optional base64 `RouteGrant` envelope. It forms an all-four-or-none group with `route-grant-authorization` (base64 root authorization candidate), `route-grant-ed25519` and `route-grant-mldsa65` (lowercase hex root-authorization signatures). Write all four when supplying signed route authorization, or omit all four for address-only/point-to-point operation without extra route prefixes. Material is issued by the network's RouteAuthority.
+- At runtime the root authorization signature and scope are re-verified, and `ManagementTrust` verifies the `RouteGrant` dual signatures, `RouteAuthority` issuer authority, validity window and canonical IPv4 prefix before deriving a route plan. Default routes (`0.0.0.0/0`) are never installed for forwarding.
+
+### `[routing]`
+
+`[routing]` expresses local route intent alongside signed route authorization:
+
+- `accept-overlay` (bool, default `false`): accept overlay-covering route intent.
+- `accept` / `advertise` (arrays of canonical IPv4 CIDRs, host bits zero, prefix `8..=32`, at most 64 each, no duplicates; default empty): prefixes the node wants to receive/accept or advertise.
+- `allow-default` must stay `false` (`true` is `E_DEFAULT_ROUTE_UNSUPPORTED`); `0.0.0.0/0` is refused by the prefix lower bound (`E_ROUTE_PREFIX`).
+
+Installed addresses and routes are owned by a session-bound Linux guard (`LinuxNetGuard`) with transactional install, rollback and cleanup on exit. Every `<...>` value in production must come from material signed by the administrator for the same network, Core and Edge identity. `config check` validates structure only; signature verification runs during `boreas <config>` startup.
 
 ## Enrollment
 
@@ -339,9 +362,8 @@ The exact coupling between `[enrollment]` and `[node].enrollment-grant`
   omitted `mode`) → `E_ENUM`; `enabled = true ∧ mode = "online"` without
   `[node].enrollment-grant` → `E_MISSING_FIELD`.
 - **Availability disclaimer**: the current startup/material path refuses
-  `enrollment.enabled = true` with `EnrollmentUnsupported` — enrollment structure
-  validation passing does not mean the feature is enabled.
-  Deployment/issuance steps are in the [identity and network materials](../enrollment/README.en.md).
+  `enrollment.enabled = true` unless the online enrollment service is provisioned.
+  Standard offline-provisioned deployments keep `enabled = false`; issuance and material layout are covered in the [identity and network materials](../enrollment/README.en.md).
 
 ## Common misconfigurations
 
@@ -353,7 +375,9 @@ The exact coupling between `[enrollment]` and `[node].enrollment-grant`
 | Startup fails on signature/authorization | Bad signature, expired, wrong grant scope, static assignment covers the wrong address |
 | WSS connects but Edge cannot | `advertise` vs `endpoint` host/path mismatch; cert SAN does not cover the hostname; proxy rewrote Upgrade |
 | Hostname resolves to nothing / wrong Core | DNS A/AAAA/CNAME does not point at a reachable Core; verify with system tools first |
-| Browser page works but tunnel does not | The page is unrelated to the tunnel; check `[hop]` signatures, policy, address assignment, HELLO identity |
+| Browser page works but tunnel does not | The page is unrelated to the tunnel; check `[hop]` signatures, policy, address material, HELLO identity |
+| Session connects but business traffic does not flow | Check `business.enabled = true` on both ends, allowed port lists and source/destination port matching, installed TUN addresses/routes, and RouteGrant validity |
+| Dynamic allocation fails | Check Core `addressing.dynamic = true` and non-empty `pool`, all 21 dynamic `[hop]` keys on both sides from the same directory/fence/epoch, matching Edge device private keys, and accurate system clocks |
 
 ## References
 
@@ -368,5 +392,5 @@ The exact coupling between `[enrollment]` and `[node].enrollment-grant`
 - Every key named in this page has been verified against `schema.rs`,
   `material.rs`, `canonical.rs`, `cli.rs` and the `schema/tests.rs` fixtures at
   source commit `8bdfecf`. Status claims (e.g. "fallback-page is implemented",
-  "dynamic addressing / enrollment are admitted at startup") were verified against
-  the implementation, not the plan.
+  "dynamic addressing and `[business]` forwarding") were verified against the
+  current implementation including PR #11, not the plan.
