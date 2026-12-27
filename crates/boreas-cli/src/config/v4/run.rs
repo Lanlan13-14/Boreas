@@ -1210,6 +1210,12 @@ mod native {
                 scheduler,
             )?;
         }
+        // Dynamic allocation can take several milliseconds and its lease is
+        // issued after the bootstrap ATTACH timestamp. Refresh the trusted
+        // clock before validating/installing that permit; reusing the earlier
+        // timestamp makes a correctly signed lease appear not-yet-valid.
+        let install_now_us = observe_at_least(utc_floor, install_now_us)?;
+        time_before_expiry(install_now_us, outcome.trusted_until_us)?;
         let applied = apply_after_attach(&mut outcome, &config, install_now_us, &store)?;
         let _summary = outcome.report(&config, applied);
         // The guard and session remain owned for the whole pump. Until a
@@ -1455,7 +1461,7 @@ mod native {
                                     .map_err(RunError::Attach)?;
                                 closed = true;
                             }
-                            _ => return Err(RunError::Permit("> return Err(RunError::Permit=pump-unexpected-message")),
+                            _ => return Err(RunError::Permit("pump-unexpected-message")),
                         }
                     }
                 }
@@ -4636,14 +4642,23 @@ mod native {
             return Err(RunError::Permit("validate-dyn-but-static"));
         }
         let (not_before, expires) = permit.validity();
-        if permit.net_id() != config.trust.network.octets()
-            || now_us < not_before
-            || now_us >= expires
-            || permit.session_id().iter().all(|byte| *byte == 0)
-            || permit.attach_epoch() == 0
-            || permit.lease_epoch() == 0
-        {
-            return Err(RunError::Permit("validate-dyn-header"));
+        if permit.net_id() != config.trust.network.octets() {
+            return Err(RunError::Permit("validate-dyn-network"));
+        }
+        if now_us < not_before {
+            return Err(RunError::Permit("validate-dyn-not-yet-valid"));
+        }
+        if now_us >= expires {
+            return Err(RunError::Permit("validate-dyn-expired"));
+        }
+        if permit.session_id().iter().all(|byte| *byte == 0) {
+            return Err(RunError::Permit("validate-dyn-zero-session"));
+        }
+        if permit.attach_epoch() == 0 {
+            return Err(RunError::Permit("validate-dyn-zero-attach-epoch"));
+        }
+        if permit.lease_epoch() == 0 {
+            return Err(RunError::Permit("validate-dyn-zero-lease-epoch"));
         }
         match (&config.body, config.role) {
             (Body::Edge(edge), Role::Edge) => {
