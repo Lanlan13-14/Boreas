@@ -8,7 +8,7 @@ use crate::{
     v4_admission::MonoTime,
     v4_business_crypto::{BusinessCrypto, HandshakeError, VerifiedBusinessCrypto},
     v4_business_packet::{BusinessPackets, PacketAuthority},
-    v4_business_session::{BusinessSession, SessionError, SessionEvent},
+    v4_business_session::{BusinessSession, Readiness, SessionError, SessionEvent},
     v4_business_tun::{BusinessTun, TunOwnerError},
     v4_credit::Lane,
     v4_stream::StreamId,
@@ -24,6 +24,9 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+
+/// Frames one runtime turn may move before it serves packets again.
+const SESSION_BURST: usize = 64;
 
 /// Implemented by the owner of the same synchronization gate used to apply
 /// revocations, replace ACL/policy, change ownership and expire credentials.
@@ -68,6 +71,7 @@ pub struct BusinessRuntime<P, A, F> {
     pending: Option<Pending>,
     control_outstanding: bool,
     failed: bool,
+    route_all: bool,
 }
 impl<P: PacketIo, A: PacketAuthority, F: TransportFence> BusinessRuntime<P, A, F> {
     /// Compatibility constructor for owners without trusted UTC. A sealed
@@ -139,7 +143,15 @@ impl<P: PacketIo, A: PacketAuthority, F: TransportFence> BusinessRuntime<P, A, F
             pending: None,
             control_outstanding: false,
             failed: false,
+            route_all: false,
         })
+    }
+
+    /// Hand every host packet to this runtime's single worker, not only
+    /// packets for `destination`. Routing is selection only: the worker's
+    /// [`PacketAuthority`] still verifies each packet's exact addresses.
+    pub fn route_all_destinations(&mut self) {
+        self.route_all = true;
     }
 
     /// Initiate exactly one stream over the original ATTACH connection.
@@ -376,24 +388,41 @@ impl<P: PacketIo, A: PacketAuthority, F: TransportFence> BusinessRuntime<P, A, F
         now_us: u64,
         deadline: Instant,
     ) -> Result<(bool, Option<SessionEvent>), RuntimeError> {
-        let event = self
-            .fence
-            .with_live(|| {
-                self.session
-                    .as_mut()
-                    .expect("live session")
-                    .poll_authorized(now, now_us)
-            })
-            .ok_or(RuntimeError::Authorization)?
-            .map_err(RuntimeError::Session)?;
-        let mut progress = event.is_some();
+        // One poll moves at most one frame each way. Take a bounded burst so a
+        // turn is limited by work, not by its own overhead; every poll repeats
+        // the full authorization check, and any event the owner must see ends
+        // the burst at once.
+        let mut progress = false;
+        let mut event = None;
+        for _ in 0..SESSION_BURST {
+            let polled = self
+                .fence
+                .with_live(|| {
+                    self.session
+                        .as_mut()
+                        .expect("live session")
+                        .poll_authorized(now, now_us)
+                })
+                .ok_or(RuntimeError::Authorization)?
+                .map_err(RuntimeError::Session)?;
+            let moved = self.session.as_mut().expect("live session").take_progress();
+            progress |= moved || polled.is_some();
+            match polled {
+                None if !moved => break,
+                None => (),
+                Some(SessionEvent::DataReady { id }) if self.stream == Some(id) => (),
+                Some(other) => {
+                    event = Some(other);
+                    break;
+                }
+            }
+        }
         let mut other = None;
         match event {
             Some(SessionEvent::Open {
                 id,
                 lane: Lane::Business,
             }) => self.begin(id, deadline, false, now, now_us)?,
-            Some(SessionEvent::DataReady { id }) if self.stream == Some(id) => (),
             Some(SessionEvent::Fin { id } | SessionEvent::Reset { id, .. })
                 if self.stream == Some(id) =>
             {
@@ -432,6 +461,11 @@ impl<P: PacketIo, A: PacketAuthority, F: TransportFence> BusinessRuntime<P, A, F
                     self.tun
                         .install(self.destination, packets)
                         .map_err(RuntimeError::Tun)?;
+                    if self.route_all {
+                        self.tun
+                            .set_default_route(self.destination)
+                            .map_err(RuntimeError::Tun)?;
+                    }
                     progress = true;
                 }
                 Err(TryRecvError::Empty) => (),
@@ -577,6 +611,22 @@ impl<P: PacketIo, A: PacketAuthority, F: TransportFence> BusinessRuntime<P, A, F
             return Err(RuntimeError::Protocol);
         }
         Ok(self.session.as_mut().expect("live session"))
+    }
+
+    /// What to poll for before another turn can do anything new. While the E2E
+    /// handshake runs on its worker thread there is no descriptor for that
+    /// worker's output, so the wake time is kept short.
+    pub fn readiness(&self, now: Instant) -> Readiness {
+        let Some(session) = self.session.as_ref() else {
+            return Readiness { fd: None, write: false, ready: true, wake: None };
+        };
+        let mut readiness = session.readiness(now);
+        readiness.ready |= self.failed || self.control_outstanding;
+        if self.pending.is_some() {
+            let soon = now + Duration::from_millis(1);
+            readiness.wake = Some(readiness.wake.map_or(soon, |wake| wake.min(soon)));
+        }
+        readiness
     }
 
     pub fn wait(&mut self, duration: Duration) -> Result<(), RuntimeError> {

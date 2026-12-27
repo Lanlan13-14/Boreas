@@ -66,7 +66,16 @@ sudo boreas config provision-core /etc/boreas-lab --port 7443
 sudo boreas config issue-dynamic-edge /etc/boreas-lab/core.toml /etc/boreas-lab/edges \
   --signing-dir /etc/boreas-lab --device-id 17
 # 可選：--validity-hours 24 --lease-ttl-seconds 300（僅限與 Core 相同；預設即繼承 Core TTL） --udp-port 51820 --force
+
+# 在 Core 主機上登記這台 Edge（Core 可保持運行）：
+sudo boreas config admit-edge /etc/boreas-lab/core.toml /etc/boreas-lab/edges/edge-17.admission.toml
 ```
+
+**必須執行 `admit-edge`**：Core 文件只指名一台 Edge，其餘 Edge 要先登記才能接入。`edge-<device-id>.admission.toml` 只含公開的已簽章物件、不含私鑰；`admit-edge` 會完整驗簽後寫入 Core 狀態目錄，運行中的 Core 會在該 Edge 下次連線時讀取，無需重啟。刪除登記檔只會阻止新連線；撤銷仍須使用簽章撤銷。
+
+Edge 檔案預設為**極簡格式**：只有 `endpoint`、`[credential].private`、`[trust]`（靜態位址另加一行 `address`），全部簽章材料與裝置私鑰打包在 `bvc1:` 憑據中，因此整個檔案都要按私鑰保管。`--full-materials` 輸出逐項展開的舊格式；既有完整格式可用 `boreas config minimize-edge <edge.toml> <新檔案>` 轉換。不寫 `--udp-port` 表示允許 overlay 成員間的全部 IPv4 流量。
+
+加 `--static-address 10.20.3.20` 可簽發**靜態位址** Edge：檔案只多一行 `address`，同樣需要 `admit-edge`。位址必須在 overlay 網段內，且不能與位址池、Core 或其他裝置衝突。同一裝置換網路後會立即接管自己的位址，其他裝置不能接管。
 
 輸出為 `<out-dir>/edge-<device-id>.toml`（檔案 `0600`、目錄 `0700`；已存在時預設報錯，`--force` 才覆寫）。簽發時會校驗 signing 根公鑰 pin 與 Core `[trust].root-pin` 完全一致、4 個私鑰檔案均為 `0600` 且非 symlink，並在進程內對產生檔案跑真實 `load` + `Material::from_config` + `provision(now_us)` 驗簽，通過才寫盤。產生的 Edge 頂層無 `address`，`RouteGrant` 的 `subject_node_id` 等於 `--device-id`。
 

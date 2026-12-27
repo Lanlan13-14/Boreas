@@ -47,9 +47,14 @@ pub struct IssueEdgeArgs {
     #[allow(dead_code)]
     pub device_label: Option<String>,
     pub static_reserve_ip: Option<Ipv4Addr>,
+    /// Issue a static Edge with this root-signed address instead of a lease.
+    pub static_address: Option<Ipv4Addr>,
     pub validity_hours: u64,
     pub lease_ttl_seconds: Option<u64>,
+    /// Allowed UDP service ports. Empty: any overlay traffic.
     pub udp_ports: Vec<u16>,
+    /// Spell out every signed object instead of the minimal bundled form.
+    pub full_materials: bool,
     pub force: bool,
 }
 
@@ -64,9 +69,11 @@ impl IssueEdgeArgs {
         let mut device_id: Option<u16> = None;
         let mut device_label: Option<String> = None;
         let mut static_reserve_ip: Option<Ipv4Addr> = None;
+        let mut static_address: Option<Ipv4Addr> = None;
         let mut validity_hours: u64 = 24;
         let mut lease_ttl_seconds: Option<u64> = None;
-        let mut udp_ports: Vec<u16> = vec![51820];
+        let mut udp_ports: Vec<u16> = Vec::new();
+        let mut full_materials = false;
         let mut force = false;
         let mut i = 0usize;
         while i < args.len() {
@@ -103,6 +110,16 @@ impl IssueEdgeArgs {
                             .map_err(|_| "E_ISSUE_INVALID_IP".to_owned())?,
                     );
                 }
+                "--static-address" => {
+                    let v = take(&mut i)?;
+                    // Accept the exact form the Edge document uses, too.
+                    static_address = Some(
+                        v.strip_suffix("/32")
+                            .unwrap_or(&v)
+                            .parse::<Ipv4Addr>()
+                            .map_err(|_| "E_ISSUE_INVALID_IP".to_owned())?,
+                    );
+                }
                 "--validity-hours" => {
                     let v = take(&mut i)?;
                     validity_hours = v
@@ -128,23 +145,13 @@ impl IssueEdgeArgs {
                     }
                     udp_ports.push(p);
                 }
+                "--full-materials" => full_materials = true,
+                "--minimal" => full_materials = false,
                 "--force" => force = true,
                 _ if a.starts_with('-') => return Err("E_ISSUE_USAGE".into()),
                 _ => positional.push(a.to_owned()),
             }
             i += 1;
-        }
-        // Deduplicate the implicit default when explicit ports were given:
-        // if the user supplied any --udp-port, drop the seeded default.
-        let explicit_udp = args.iter().any(|a| a == "--udp-port");
-        if explicit_udp {
-            let seeded = udp_ports.first().copied() == Some(51820) && udp_ports.len() > 1;
-            if seeded {
-                udp_ports.remove(0);
-            }
-            if udp_ports.is_empty() {
-                udp_ports = vec![51820];
-            }
         }
         if positional.len() != 2 {
             return Err("E_ISSUE_USAGE".into());
@@ -177,9 +184,11 @@ impl IssueEdgeArgs {
             device_id,
             device_label,
             static_reserve_ip,
+            static_address,
             validity_hours,
             lease_ttl_seconds,
             udp_ports,
+            full_materials,
             force,
         })
     }
@@ -491,8 +500,12 @@ pub fn issue_dynamic_edge(args: &IssueEdgeArgs) -> Result<PathBuf, String> {
     };
     let ia_cert = X509::from_pem(ia_cert_pem.as_bytes())
         .map_err(|e| format!("E_ISSUE_IA_CERT: {e}"))?;
+    if args.static_address.is_some() && args.static_reserve_ip.is_some() {
+        return Err("E_ISSUE_USAGE".into());
+    }
     let static_ip = args
-        .static_reserve_ip
+        .static_address
+        .or(args.static_reserve_ip)
         .map_or(first_oct, |ip| ip.octets());
     let slot = issue_edge_bootstrap_slot(
         &keys.root_ed,
@@ -541,8 +554,13 @@ pub fn issue_dynamic_edge(args: &IssueEdgeArgs) -> Result<PathBuf, String> {
         .map(u16::to_string)
         .collect::<Vec<_>>()
         .join(", ");
+    let ports = if port_list.is_empty() {
+        String::new()
+    } else {
+        format!("allowed-udp-ports = [{port_list}]\n")
+    };
     let biz = format!(
-        "\n[business]\nenabled = true\nallowed-udp-ports = [{port_list}]\nrenew-before-seconds = 8\nroute-grant = \"{}\"\nroute-grant-authorization = \"{}\"\nroute-grant-ed25519 = \"{}\"\nroute-grant-mldsa65 = \"{}\"\n",
+        "\n[business]\nenabled = true\n{ports}route-grant = \"{}\"\nroute-grant-authorization = \"{}\"\nroute-grant-ed25519 = \"{}\"\nroute-grant-mldsa65 = \"{}\"\n",
         b64_std(&grant_env),
         b64_std(&ra_raw),
         hex_lo(&ra_ed),
@@ -575,17 +593,22 @@ pub fn issue_dynamic_edge(args: &IssueEdgeArgs) -> Result<PathBuf, String> {
     let mut text = String::new();
     text.push_str("version = 4\n");
     text.push_str(&format!("endpoint = {}\n", toml_q(&endpoint)));
+    if let Some(address) = args.static_address {
+        text.push_str(&format!("address = \"{address}/32\"\n"));
+    }
     text.push_str("[credential]\n");
     text.push_str(&format!("private = {}\n", toml_q(&slot.edge_tls_key_pem)));
     text.push_str(&format!("certificate = {}\n", toml_q(&slot.edge_tls_cert_pem)));
-    text.push_str(&format!(
-        "device-ed25519-private = {}\n",
-        toml_q(&dev_keys.1)
-    ));
-    text.push_str(&format!(
-        "device-mldsa65-private = {}\n",
-        toml_q(&dev_keys.2)
-    ));
+    if args.static_address.is_none() {
+        text.push_str(&format!(
+            "device-ed25519-private = {}\n",
+            toml_q(&dev_keys.1)
+        ));
+        text.push_str(&format!(
+            "device-mldsa65-private = {}\n",
+            toml_q(&dev_keys.2)
+        ));
+    }
     text.push_str("[trust]\n");
     text.push_str(&format!("network = \"{}\"\n", hex(&net_id)));
     text.push_str(&format!(
@@ -631,38 +654,42 @@ pub fn issue_dynamic_edge(args: &IssueEdgeArgs) -> Result<PathBuf, String> {
     text.push_str(&format!("edge-hop = \"{}\"\n", b64_std(&slot.edge_hop_tbs)));
     text.push_str(&format!("edge-hop-ed25519 = \"{}\"\n", slot.edge_hop_ed_hex));
     text.push_str(&format!("edge-hop-mldsa65 = \"{}\"\n", slot.edge_hop_pq_hex));
-    // dynamic bundle: copied verbatim except device-identity
-    for key in [
-        "directory",
-        "directory-ed25519",
-        "directory-mldsa65",
-        "fence",
-        "fence-ed25519",
-        "fence-mldsa65",
-        "issuer-authorization",
-        "issuer-ed25519",
-        "issuer-mldsa65",
-        "directory-head-hash",
-        "fence-head-digest",
-    ] {
-        text.push_str(&format!("{key} = \"{}\"\n", get_str(key)?));
+    if args.static_address.is_some() {
+        text.push_str(&super::control_provision::render_static_assignment_hop(&slot));
+    } else {
+        // dynamic bundle: copied verbatim except device-identity
+        for key in [
+            "directory",
+            "directory-ed25519",
+            "directory-mldsa65",
+            "fence",
+            "fence-ed25519",
+            "fence-mldsa65",
+            "issuer-authorization",
+            "issuer-ed25519",
+            "issuer-mldsa65",
+            "directory-head-hash",
+            "fence-head-digest",
+        ] {
+            text.push_str(&format!("{key} = \"{}\"\n", get_str(key)?));
+        }
+        text.push_str(&format!("device-identity = \"{device_identity_b64}\"\n"));
+        text.push_str(&format!("allocator-epoch = {}\n", get_u64("allocator-epoch")?));
+        text.push_str(&format!("ack-timeout-seconds = {}\n", get_u64("ack-timeout-seconds")?));
+        text.push_str(&format!("lease-ttl-seconds = {}\n", lease_policy.lease_ttl_seconds));
+        text.push_str(&format!("hold-floor-seconds = {}\n", get_u64("hold-floor-seconds")?));
+        text.push_str(&format!("hold-ceiling-seconds = {}\n", get_u64("hold-ceiling-seconds")?));
+        text.push_str(&format!("release-hold-seconds = {}\n", get_u64("release-hold-seconds")?));
+        text.push_str(&format!("issuer-epoch = {}\n", issuer_epoch));
+        text.push_str(&format!(
+            "directory-head-sequence = {}\n",
+            get_u64("directory-head-sequence")?
+        ));
+        text.push_str(&format!(
+            "fence-head-sequence = {}\n",
+            get_u64("fence-head-sequence")?
+        ));
     }
-    text.push_str(&format!("device-identity = \"{device_identity_b64}\"\n"));
-    text.push_str(&format!("allocator-epoch = {}\n", get_u64("allocator-epoch")?));
-    text.push_str(&format!("ack-timeout-seconds = {}\n", get_u64("ack-timeout-seconds")?));
-    text.push_str(&format!("lease-ttl-seconds = {}\n", lease_policy.lease_ttl_seconds));
-    text.push_str(&format!("hold-floor-seconds = {}\n", get_u64("hold-floor-seconds")?));
-    text.push_str(&format!("hold-ceiling-seconds = {}\n", get_u64("hold-ceiling-seconds")?));
-    text.push_str(&format!("release-hold-seconds = {}\n", get_u64("release-hold-seconds")?));
-    text.push_str(&format!("issuer-epoch = {}\n", issuer_epoch));
-    text.push_str(&format!(
-        "directory-head-sequence = {}\n",
-        get_u64("directory-head-sequence")?
-    ));
-    text.push_str(&format!(
-        "fence-head-sequence = {}\n",
-        get_u64("fence-head-sequence")?
-    ));
     text.push_str(&biz);
 
     // 7. Stage inside the private out_dir (never /tmp, which is 01777 and
@@ -672,7 +699,15 @@ pub fn issue_dynamic_edge(args: &IssueEdgeArgs) -> Result<PathBuf, String> {
     let out_path = args
         .out_dir
         .join(format!("edge-{}.toml", args.device_id));
+    if !args.full_materials {
+        let full: toml::Table = text.parse().map_err(|_| "E_ISSUE_RENDER")?;
+        text = super::credential_bundle::minimize(&full).map_err(|e| e.to_string())?;
+    }
+    // Verify the Core's side of this Edge before leaving any file behind.
+    let record = admission_record(config, &text, &slot.edge_tls_cert_pem, now)?;
     write_verified_edge(&args.out_dir, &out_path, &text, now, args.force)?;
+    super::edge_admission::write_private(&admission_path(&out_path), &record.encode())
+        .map_err(|e| format!("E_ISSUE_ADMISSION: {e}"))?;
     Ok(out_path)
 }
 
@@ -751,9 +786,9 @@ fn write_verified_edge(
     // Self-verify the exact staged bytes through the real loader (0600 file in
     // 0700 private directory chain) and Material::from_config + provision.
     let verify_result = (|| -> Result<(), String> {
-        let loaded = load(&staging).map_err(|e| e.to_string())?;
+        let config = load(&staging).map_err(|e| e.to_string())?.into_runtime();
         let material =
-            Material::from_config(&loaded.config).map_err(|e| format!("{e:?}"))?;
+            Material::from_config(&config).map_err(|e| format!("{e:?}"))?;
         let provisioned = material
             .provision(now)
             .map_err(|e| format!("E_ISSUE_SELF_VERIFY: {e:?}"))?;
@@ -785,6 +820,64 @@ fn write_verified_edge(
     Ok(())
 }
 
+/// Path of the public admission record written beside `edge-<id>.toml`.
+pub fn admission_path(edge_toml: &Path) -> PathBuf {
+    edge_toml.with_extension("admission.toml")
+}
+
+/// Derive the public record from the finished Edge document and verify it
+/// exactly as the target Core will.
+fn admission_record(
+    core: &super::model::Config,
+    edge_text: &str,
+    edge_cert_pem: &str,
+    now: u64,
+) -> Result<super::edge_admission::EdgeAdmission, String> {
+    let edge = super::load::runtime_from_text(edge_text)
+        .map_err(|e| format!("E_ISSUE_ADMISSION: {e}"))?;
+    let address = match &edge.body {
+        Body::Edge(body) => body.address,
+        Body::Core(_) => return Err("E_ISSUE_ADMISSION: role".into()),
+    };
+    let spki = X509::from_pem(edge_cert_pem.as_bytes())
+        .and_then(|cert| cert.public_key())
+        .and_then(|key| key.public_key_to_der())
+        .map_err(|_| "E_ISSUE_ADMISSION: certificate")?;
+    let record = edge
+        .hop
+        .as_ref()
+        .and_then(|hop| super::edge_admission::EdgeAdmission::from_edge_hop(hop, &spki, address))
+        .ok_or("E_ISSUE_ADMISSION: evidence")?;
+    record
+        .verify(core, now)
+        .map_err(|e| format!("E_ISSUE_ADMISSION: {e}"))?;
+    Ok(record)
+}
+
+/// `minimize-edge <edge.toml> <out.toml>`: rewrite a full Edge document in the
+/// minimal form. The result is verified like a newly issued one; the source
+/// file is left untouched.
+pub fn run_minimize(args: &[String]) -> (u8, String, String) {
+    let [source, target] = args else {
+        return (2, String::new(), "E_MINIMIZE_USAGE: minimize-edge <edge-toml> <out-toml>".into());
+    };
+    let (source, target) = (Path::new(source), Path::new(target));
+    let result = (|| {
+        load(source).map_err(|e| e.to_string())?;
+        let full: toml::Table = fs::read_to_string(source)
+            .map_err(|e| format!("E_MINIMIZE_READ: {e}"))?
+            .parse()
+            .map_err(|_| "E_MINIMIZE_READ")?;
+        let text = super::credential_bundle::minimize(&full).map_err(|e| e.to_string())?;
+        let out_dir = target.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        write_verified_edge(out_dir, target, &text, now_us()?, false)
+    })();
+    match result {
+        Ok(()) => (0, format!("edge={}\n", target.display()), String::new()),
+        Err(error) => (1, String::new(), error),
+    }
+}
+
 /// CLI entrypoint: `issue-dynamic-edge <core.toml> <out-dir> --signing-dir ..`.
 pub fn run(args: &[String]) -> (u8, String, String) {
     let parsed = match IssueEdgeArgs::parse(args) {
@@ -792,7 +885,11 @@ pub fn run(args: &[String]) -> (u8, String, String) {
         Err(code) => return (2, String::new(), code),
     };
     match issue_dynamic_edge(&parsed) {
-        Ok(path) => (0, format!("edge={}\n", path.display()), String::new()),
+        Ok(path) => (
+            0,
+            format!("edge={}\nadmission={}\n", path.display(), admission_path(&path).display()),
+            String::new(),
+        ),
         Err(e) => {
             if let Some(code) = e.split(':').next().filter(|c| c.starts_with("E_ISSUE")) {
                 (1, String::new(), format!("{code}: {e}"))

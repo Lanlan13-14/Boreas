@@ -77,7 +77,7 @@ input; `show`/`digest` refusals go to stderr. See the error index at the end.
 | Hostname on Core bind | No: `listen.address` takes IP:port literals only | — |
 | Random/rotating tunnel path | No: no `random-path` control; path comes from `advertise`/`endpoint` | — |
 | Static or dynamic addresses | Static assignments and signed dynamic lease allocation are supported; dynamic Edges need complete verified dynamic `[hop]` material | Edge `address`, Core `[addressing]`, dynamic `[hop]` |
-| BUSINESS IPv4 forwarding | Explicit `[business]` enables ACL-limited encrypted UDP/TCP forwarding over Linux TUN; it remains off by default | `[business]`, signed `RouteGrant`, TUN |
+| BUSINESS IPv4 forwarding | Explicit `[business]` enables ACL-limited encrypted UDP/TCP forwarding over Linux TUN; on by default, `[business].enabled = false` turns it off | `[business]`, signed `RouteGrant`, TUN |
 
 > Hostnames / DNS / redirects are **endpoint**-layer capabilities (the
 > `advertise`/`endpoint` locators); Edge `address = "10.20.1.20/32"` is always an overlay address.
@@ -138,7 +138,7 @@ The TOML shape is identical to the schema test's positive fixture. The `fixture-
 An Edge must not contain `[[listen]]`, `[addressing]`, `[enrollment]`, `[limits]` or
 `[core]` (`E_ROLE_SECTION_FORBIDDEN`).
 
-- `[business]` (optional, Core and Edge; default `enabled = false`): enables the post-ATTACH encrypted IPv4 UDP/TCP data plane over Linux TUN. See "BUSINESS data plane and routing" below.
+- `[business]` (optional, Core and Edge; default `enabled = true`): enables the post-ATTACH encrypted IPv4 UDP/TCP data plane over Linux TUN. See "BUSINESS data plane and routing" below.
 
 ## Minimal Core sample (schema fixture)
 
@@ -312,7 +312,7 @@ Characteristics, all from the implementation (`http_fallback.rs`, `ws.rs`):
 
 ### `[business]`
 
-`[business]` enables the encrypted TUN data plane after ATTACH. When `enabled = true`, Core and Edge establish a PQ E2E-encrypted BUSINESS session after lease/permit commit and TUN installation, and forward IPv4 UDP/TCP packets. When the section is omitted or `enabled = false`, nodes complete their control/attachment session without forwarding business packets.
+`[business]` enables the encrypted TUN data plane after ATTACH. It is on by default: Core and Edge establish a PQ E2E-encrypted BUSINESS session after lease/permit commit and TUN installation, and forward IPv4 UDP/TCP packets. Only an explicit `enabled = false` makes nodes complete their control/attachment session without forwarding business packets.
 
 ```toml
 [business]
@@ -328,10 +328,10 @@ route-grant-mldsa65 = "<lowercase hex signature>"
 
 Field rules:
 
-- `enabled`: bool, default `false`.
-- `allowed-udp-ports` / `allowed-tcp-ports`: integer arrays, each port `1..=65535`, at most 64 entries per list (duplicates removed). When `enabled = true`, at least one list must be non-empty. The packet ACL matches exact session endpoints (local IP, remote IP and protocol) and treats each listed port `P` as a service port: either endpoint may connect to the peer's port `P` from any non-zero source port. Admitted requests are recorded in a bounded flow table (up to 4096 entries, FIFO eviction of the oldest on overflow) and only exact reverse five-tuples of admitted requests are allowed back. Spoofed `sport=P` packets to unrequested destination ports (such as `9999`), unlisted ports/protocols, non-IPv4 packets and IP fragments are all denied.
+- `enabled`: bool, default `true`.
+- `allowed-udp-ports` / `allowed-tcp-ports`: integer arrays, each port `1..=65535`, at most 64 entries per list (duplicates removed). **With both lists empty (the default), all non-fragmented IPv4 traffic between overlay members is allowed**; any listed port turns both lists into a strict service allow-list, so deployments that must restrict ports have to list them. The packet ACL matches exact session endpoints (local IP, remote IP and protocol) and treats each listed port `P` as a service port: either endpoint may connect to the peer's port `P` from any non-zero source port. Admitted requests are recorded in a bounded flow table (up to 4096 entries, FIFO eviction of the oldest on overflow) and only exact reverse five-tuples of admitted requests are allowed back. Spoofed `sport=P` packets to unrequested destination ports (such as `9999`), unlisted ports/protocols, non-IPv4 packets and IP fragments are all denied.
 - `renew-before-seconds`: integer seconds, `1..=3600`, default `20`. A dynamic Edge starts lease renewal on the ADDRESS lane of the established session as lease expiry approaches; new durable client state is persisted before the session binding advances. Release or lease expiry triggers the corresponding cleanup.
-- `route-grant`: optional base64 `RouteGrant` envelope. It forms an all-four-or-none group with `route-grant-authorization` (base64 root authorization candidate), `route-grant-ed25519` and `route-grant-mldsa65` (lowercase hex root-authorization signatures). Write all four when supplying signed route authorization, or omit all four for address-only/point-to-point operation without extra route prefixes. Material is issued by the network's RouteAuthority.
+- `route-grant`: optional base64 `RouteGrant` envelope. It forms an all-four-or-none group with `route-grant-authorization` (base64 root authorization candidate), `route-grant-ed25519` and `route-grant-mldsa65` (lowercase hex root-authorization signatures). Write all four when supplying signed route authorization, or omit all four: then only the overlay route named by the root-signed network policy is installed, and any other prefix still needs a `RouteGrant`. Material is issued by the network's RouteAuthority.
 - At runtime the root authorization signature and scope are re-verified, and `ManagementTrust` verifies the `RouteGrant` dual signatures, `RouteAuthority` issuer authority, validity window and canonical IPv4 prefix before deriving a route plan. Default routes (`0.0.0.0/0`) are never installed for forwarding.
 
 ### `[routing]`

@@ -44,7 +44,7 @@ boreas /etc/boreas/node.toml
 | 隧道路径随机化/轮换 | 不支持：没有 `random-path` 路径控制；路径只由 `advertise`/`endpoint` 决定 | — |
 | 静态地址分配 | 支持静态指派；动态地址池支持经签名材料校验的租约分配 | Edge `address`、Core `[addressing]`、`[hop]` 动态材料 |
 | 动态地址生命周期 | 支持首次分配、签名确认、持久化客户端状态、续租与释放；Core 地址池 owner 按进程常驻 | Core/Edge `[hop]` 动态材料、`[business].renew-before-seconds` |
-| BUSINESS IPv4 转发 | 支持 Linux TUN 上经 E2E 加密、ACL 和有效期检查的 UDP/TCP 转发；未显式启用 `[business]` 时不启动 | `[business]`、`RouteGrant`、TUN |
+| BUSINESS IPv4 转发 | 支持 Linux TUN 上经 E2E 加密、ACL 和有效期检查的 UDP/TCP 转发；默认启用，`[business].enabled = false` 可关闭 | `[business]`、`RouteGrant`、TUN |
 
 > 域名 / DNS / 重定向属于 **endpoint 连接层**（`advertise`/`endpoint` locator）；
 > Edge 的 `address = "10.20.1.20/32"` 始终是 overlay 地址。
@@ -382,9 +382,9 @@ Core 自包含的公开控制证据（替代旧独立 control 文件），只放
 
 ## BUSINESS 数据面与路由 `[business]` / `[routing]`
 
-### `[business]` — 表 / Core 与 Edge 可选 / 默认关闭
+### `[business]` — 表 / Core 与 Edge 可选 / 默认开启
 
-`[business]` 配置 ATTACH 完成后的加密 TUN 业务数据面。`enabled = true` 后，Core 与 Edge 在完成握手、地址许可或动态租约提交和 TUN 安装后建立 PQ E2E 加密的 BUSINESS 会话，转发 IPv4 UDP/TCP 报文。未写 `[business]` 或 `enabled = false` 时只做接入与控制面会话，不转发业务流量。
+`[business]` 配置 ATTACH 完成后的加密 TUN 业务数据面。默认启用：Core 与 Edge 在完成握手、地址许可或动态租约提交和 TUN 安装后建立 PQ E2E 加密的 BUSINESS 会话，转发 IPv4 UDP/TCP 报文。只有显式写 `enabled = false` 时才只做接入与控制面会话，不转发业务流量。Edge 之间经 Core 互通；Core 逐包核对源地址归属。
 
 ```toml
 [business]
@@ -400,10 +400,10 @@ route-grant-mldsa65 = "<lowercase hex signature>"
 
 字段规则：
 
-- `enabled`：布尔，默认 `false`。
-- `allowed-udp-ports` / `allowed-tcp-ports`：整数数组，每项 `1..=65535`，各最多 64 个、自动去重。`enabled = true` 时两个列表至少一个非空。ACL 按会话两端的 overlay 地址精确匹配地址、协议与端口，并把列表中的每个端口 `P` 视为服务端口：任一端可用任意非零源端口向对端服务端口 `P` 发起连接，ACL 内部维护容量有界（最多 4096 条）的已放行请求流表，只放行这些已登记请求的精确反向四元组回包（幂等登记，溢出时淘汰最旧流而非拒绝新流）。伪造 `sport=P` 发往未请求的目的端口 `9999` 或任何未授权目的端口都会被拒绝；非 IPv4、IP 分片报文也不进入转发。
+- `enabled`：布尔，默认 `true`。
+- `allowed-udp-ports` / `allowed-tcp-ports`：整数数组，每项 `1..=65535`，各最多 64 个、自动去重。**两个列表都为空（默认）表示允许 overlay 成员之间的全部非分片 IPv4 流量**；任一列表非空即变为严格的服务端口白名单。需要限制端口的部署必须显式写出列表。ACL 按会话两端的 overlay 地址精确匹配地址、协议与端口，并把列表中的每个端口 `P` 视为服务端口：任一端可用任意非零源端口向对端服务端口 `P` 发起连接，ACL 内部维护容量有界（最多 4096 条）的已放行请求流表，只放行这些已登记请求的精确反向四元组回包（幂等登记，溢出时淘汰最旧流而非拒绝新流）。伪造 `sport=P` 发往未请求的目的端口 `9999` 或任何未授权目的端口都会被拒绝；非 IPv4、IP 分片报文也不进入转发。
 - `renew-before-seconds`：整数秒，`1..=3600`，默认 `20`。动态 Edge 在租约剩余有效期进入该窗口（或达到内部检查周期）时通过同一加密会话的 ADDRESS lane 发起续租，并原子持久化新状态后再推进会话绑定；释放或租约失效会触发对应状态清理。
-- `route-grant`：可选字符串，base64 编码的签名 `RouteGrant` envelope。它与 `route-grant-authorization`、`route-grant-ed25519`、`route-grant-mldsa65` 组成四字段集合：写了 `route-grant` 就必须四个键全部写齐；全部不写表示不携带额外路由授权。四键由网络管理员用 RouteAuthority 签发，分别表示授权对象 envelope、签发者根授权候选、根授权的 Ed25519/ML-DSA-65 签名（小写 hex）。
+- `route-grant`：可选字符串，base64 编码的签名 `RouteGrant` envelope。它与 `route-grant-authorization`、`route-grant-ed25519`、`route-grant-mldsa65` 组成四字段集合：写了 `route-grant` 就必须四个键全部写齐；全部不写时，仅安装根签名网络策略中的 overlay 网段路由；其他前缀一律需要 `RouteGrant`。四键由网络管理员用 RouteAuthority 签发，分别表示授权对象 envelope、签发者根授权候选、根授权的 Ed25519/ML-DSA-65 签名（小写 hex）。
 - 运行时会重新验证 `route-grant-authorization` 的根签名与范围，并通过 `ManagementTrust` 验证 `RouteGrant` 的双签名、issuer 权限（必须是 `RouteAuthority`）、有效期与前缀合法性，据此生成 overlay route plan。默认路由（`0.0.0.0/0`）永远不作为转发路由安装。
 
 ### `[routing]` — 本地路由意图

@@ -30,7 +30,8 @@ use crate::{
     ws::{WsKeepaliveInterval, heartbeat::HeartbeatError},
 };
 
-const READ_CHUNK: usize = 4096;
+/// One full TLS record, so a maximal frame takes two reads instead of five.
+const READ_CHUNK: usize = 16 * 1024;
 const FRAME_IO_BUDGET: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -66,6 +67,19 @@ impl From<InnerProgressError> for SessionIoError {
     }
 }
 
+/// Wait description of one session, for an owner that polls several together.
+#[derive(Clone, Copy, Debug)]
+pub struct Readiness {
+    /// Descriptor to poll; `None` means only a timed wait is possible.
+    pub fd: Option<i32>,
+    /// Output is queued: also wait for writability.
+    pub write: bool,
+    /// Input is already buffered above the socket: do not wait at all.
+    pub ready: bool,
+    /// Earliest protocol timer (heartbeat or I/O deadline).
+    pub wake: Option<Instant>,
+}
+
 struct Outbound {
     control: Option<Control>,
     deadline: Instant,
@@ -85,7 +99,7 @@ pub(crate) struct SessionIo {
     io: InnerProgress,
     direct: Option<DirectHeartbeat>,
     decoder: Decoder,
-    input: [u8; READ_CHUNK],
+    input: Vec<u8>,
     start: usize,
     end: usize,
     read_deadline: Option<Instant>,
@@ -159,7 +173,7 @@ impl SessionIo {
             io,
             direct,
             decoder: Decoder::new(),
-            input: [0; READ_CHUNK],
+            input: vec![0; READ_CHUNK],
             start: 0,
             end: 0,
             read_deadline: None,
@@ -290,26 +304,33 @@ impl SessionIo {
         self.schedule_control(now)?;
         self.drive_output(now)?;
 
-        if self.start == self.end {
-            self.start = 0;
-            // An idle read must not reuse the previous chunk on the next turn.
-            self.end = 0;
-            self.end = match self.io.read_plaintext(&mut self.input, None)? {
-                ReadOutcome::Data(count) => count,
-                ReadOutcome::Idle { .. } => return Ok(None),
-                ReadOutcome::Closed => return Err(SessionIoError::Closed),
-            };
-        }
-        self.read_deadline
-            .get_or_insert_with(|| now + FRAME_IO_BUDGET);
-        let (frame, consumed) = self
-            .decoder
-            .push(&self.input[self.start..self.end])
-            .map_err(SessionIoError::Frame)?
-            .into_parts();
-        self.start += consumed;
-        let Some(frame) = frame else {
-            return Ok(None);
+        // Decode one whole frame when its bytes are already here; the decoder
+        // bounds a frame, so this loop is bounded too.
+        let frame = loop {
+            if self.start == self.end {
+                self.start = 0;
+                // An idle read must not reuse the previous chunk on the next turn.
+                self.end = 0;
+                self.end = match self.io.read_plaintext(&mut self.input, None)? {
+                    ReadOutcome::Data(count) => count,
+                    ReadOutcome::Idle { .. } => return Ok(None),
+                    ReadOutcome::Closed => return Err(SessionIoError::Closed),
+                };
+            }
+            self.read_deadline
+                .get_or_insert_with(|| now + FRAME_IO_BUDGET);
+            let (frame, consumed) = self
+                .decoder
+                .push(&self.input[self.start..self.end])
+                .map_err(SessionIoError::Frame)?
+                .into_parts();
+            self.start += consumed;
+            if let Some(frame) = frame {
+                break frame;
+            }
+            if consumed == 0 {
+                return Ok(None);
+            }
         };
         self.read_deadline = None;
         if !matches!(frame.header().kind(), FrameKind::Ping | FrameKind::Pong) {
@@ -474,6 +495,16 @@ impl SessionIo {
             return Ok(WaitOutcome::TimedOut);
         }
         Ok(self.io.wait_progress(wait, self.output.is_some())?)
+    }
+
+    /// What to poll for before the next turn can do anything new.
+    pub(crate) fn readiness(&self, now: Instant) -> Readiness {
+        Readiness {
+            fd: self.io.readiness_fd(),
+            write: self.output.is_some() || self.io.needs_write(),
+            ready: self.failed || self.start < self.end || self.io.has_buffered_input(),
+            wake: self.next_wake(now),
+        }
     }
 
     fn ensure_live(&self) -> Result<(), SessionIoError> {

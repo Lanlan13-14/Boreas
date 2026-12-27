@@ -60,6 +60,13 @@ pub trait Duplex: Read + Write + Send {
     fn wait_progress(&self, _timeout: Duration, _write: bool) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())
     }
+    /// Descriptor whose readiness means this stream may progress, so one owner
+    /// can poll many streams together. Readiness only: the descriptor must
+    /// never be read, written, configured or closed by the caller. `None` for
+    /// streams without a socket.
+    fn readiness_fd(&self) -> Option<i32> {
+        None
+    }
 
     /// Internal v4 transport hook. The caller must have authenticated the
     /// roles before activating an interval. This operation does not verify a peer.
@@ -117,6 +124,10 @@ pub trait Duplex: Read + Write + Send {
 }
 
 impl Duplex for TcpStream {
+    #[cfg(unix)]
+    fn readiness_fd(&self) -> Option<i32> {
+        Some(std::os::fd::AsRawFd::as_raw_fd(self))
+    }
     fn wait_progress(&self, timeout: Duration, write: bool) -> io::Result<()> {
         #[cfg(target_os = "linux")]
         {
@@ -188,6 +199,9 @@ impl Duplex for TcpStream {
 }
 
 impl<T: Duplex + ?Sized> Duplex for Box<T> {
+    fn readiness_fd(&self) -> Option<i32> {
+        (**self).readiness_fd()
+    }
     fn send_close_notify(&mut self) -> io::Result<()> {
         (**self).send_close_notify()
     }
@@ -248,6 +262,9 @@ impl Duplex for Cursor<Vec<u8>> {
 }
 
 impl<T: Duplex> Duplex for WsStream<T> {
+    fn readiness_fd(&self) -> Option<i32> {
+        self.transport_readiness_fd()
+    }
     fn has_pending_output(&self) -> bool {
         self.transport_output_pending()
     }
@@ -296,6 +313,9 @@ impl<T: Duplex> Duplex for WsStream<T> {
 
 #[cfg(feature = "openssl-inner-tls")]
 impl<S: Duplex> Duplex for EstablishedStream<S> {
+    fn readiness_fd(&self) -> Option<i32> {
+        self.get_ref().readiness_fd()
+    }
     fn has_buffered_input(&self) -> bool {
         self.ssl_pending() > 0 || self.get_ref().has_buffered_input()
     }
@@ -326,6 +346,9 @@ impl<S: Duplex> Duplex for EstablishedStream<S> {
 
 #[cfg(feature = "openssl-inner-tls")]
 impl<S: Duplex> Duplex for boreas_crypto::pq_wg::PqWgStream<S> {
+    fn readiness_fd(&self) -> Option<i32> {
+        self.get_ref().readiness_fd()
+    }
     fn has_pending_output(&self) -> bool {
         self.has_pending_output() || self.get_ref().has_pending_output()
     }
@@ -399,6 +422,9 @@ impl Duplex for CircuitStream<'_> {
 
 #[cfg(feature = "openssl-inner-tls")]
 impl<S: Duplex> Duplex for openssl::ssl::SslStream<S> {
+    fn readiness_fd(&self) -> Option<i32> {
+        self.get_ref().readiness_fd()
+    }
     fn send_close_notify(&mut self) -> io::Result<()> {
         // The first SSL_shutdown sends close_notify and returns Sent. Do not
         // call it again: an unauthenticated browser need not reply promptly.
@@ -589,6 +615,9 @@ impl<T: Duplex> Write for DeadlineIo<T> {
 }
 
 impl<T: Duplex> Duplex for DeadlineIo<T> {
+    fn readiness_fd(&self) -> Option<i32> {
+        self.inner.readiness_fd()
+    }
     fn send_close_notify(&mut self) -> io::Result<()> {
         self.prepare()?;
         self.inner

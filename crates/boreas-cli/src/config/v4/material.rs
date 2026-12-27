@@ -328,6 +328,8 @@ pub struct Material {
     /// without a verified bundle fails closed in `provision`, so a plain
     /// parse can never be mistaken for address authority.
     dynamic_path: bool,
+    /// Built by [`Self::for_admitted_edge`]: no static assignment exists.
+    admitted_edge: bool,
 }
 
 impl Material {
@@ -536,7 +538,64 @@ impl Material {
             static_assignment,
             dynamic,
             dynamic_path: dynamic_path_of(config),
+            admitted_edge: false,
         })
+    }
+
+    /// Core material viewed for one Edge admitted by record.
+    ///
+    /// Only the Edge-specific signed objects of the Core document are
+    /// replaced, by those of a locally installed admission record. Nothing is
+    /// verified here and nothing is trusted: [`Self::provision`] then runs the
+    /// same root, IdentityAuthority, policy, binding and time checks as for
+    /// the Edge named in the Core document.
+    ///
+    /// A record grants exactly one way to an address. With a static assignment
+    /// the Edge gets that root-signed address and no lease; without one it can
+    /// only bootstrap a pool lease, never claim a fixed address.
+    pub fn for_admitted_edge(
+        config: &Config,
+        record: &super::edge_admission::EdgeAdmission,
+    ) -> Result<Self, MaterialError> {
+        let mut material = Self::from_config(config)?;
+        if material.role != Role::Core {
+            return Err(MaterialError::RoleBodyMismatch);
+        }
+        let table = record.evidence();
+        let expected_edge = parse_expected_edge(table)?;
+        let core_id = material.expected_core.core_id();
+        if expected_edge.home_core_id() != core_id {
+            return Err(MaterialError::EdgeEvidence);
+        }
+        let (statement, edge_hop) =
+            parse_edge_hop(table, material.network, core_id, expected_edge)?;
+        match record.static_address() {
+            Some(address) => {
+                material.static_assignment = Some(
+                    StaticAssignmentBytes::parse_optional(table)?
+                        .ok_or(MaterialError::StaticAssignmentMissing)?,
+                );
+                material.static_address = Some(address.octets());
+                material.dynamic = None;
+                material.dynamic_path = false;
+            }
+            None => {
+                let dynamic = material
+                    .dynamic
+                    .as_mut()
+                    .ok_or(MaterialError::DynamicMaterial)?;
+                dynamic.device_identity =
+                    decode_base64(required_str(table, "device-identity")?, MAX_DEVICE_IDENTITY)?;
+                material.static_address = None;
+                material.static_assignment = None;
+            }
+        }
+        material.access = AccessBytes::parse(table)?;
+        material.expected_edge = expected_edge;
+        material.edge_statement = Some(statement);
+        material.edge_hop = Some(edge_hop);
+        material.admitted_edge = true;
+        Ok(material)
     }
 
     /// Verify the policy, provision the authorized identity anchor, and return
@@ -725,8 +784,9 @@ impl Material {
                     return Err(MaterialError::EdgeEvidence);
                 }
                 let expected_edge = self.expected_edge;
-                let static_assignment =
-                    static_assignment.ok_or(MaterialError::StaticAssignmentMissing)?;
+                if static_assignment.is_none() && !self.admitted_edge {
+                    return Err(MaterialError::StaticAssignmentMissing);
+                }
                 Ok(ProvisionedMaterial::Core(Box::new(ProvisionedCore {
                     anchor,
                     policy,
@@ -741,6 +801,7 @@ impl Material {
                     operational_authorization,
                     access,
                     static_assignment,
+                    admitted_edge: self.admitted_edge,
                     dynamic,
                     operational: ProvisionedOperationalGrant {
                         verified: verified_operational,
@@ -1013,7 +1074,10 @@ pub struct ProvisionedCore {
     reconciliation: Option<ProvisionedReconciliation>,
     operational_authorization: VerifiedIssuerAuthorization,
     access: VerifiedInitialAccess,
-    static_assignment: VerifiedStaticAssignment,
+    /// `None` only for an Edge admitted by record without one, which may never
+    /// attach statically; see [`Material::for_admitted_edge`].
+    static_assignment: Option<VerifiedStaticAssignment>,
+    admitted_edge: bool,
     /// Verified dynamic-address context; `Some` only when the Core's
     /// `addressing.dynamic` is set. The named-Edge static assignment above
     /// is retained for the existing attach handoff.
@@ -1090,8 +1154,48 @@ impl ProvisionedCore {
         &self.access
     }
 
-    pub fn static_assignment(&self) -> &VerifiedStaticAssignment {
-        &self.static_assignment
+    pub fn static_assignment(&self) -> Option<&VerifiedStaticAssignment> {
+        self.static_assignment.as_ref()
+    }
+
+    /// Whether this material was verified from an admission record instead of
+    /// the Edge the Core document names.
+    pub fn is_admitted_edge(&self) -> bool {
+        self.admitted_edge
+    }
+
+    /// Verify the root signature binding `spki_der` to this material's Edge.
+    /// Returns the key's SHA-256.
+    pub fn verify_edge_key(&self, spki_der: &[u8], now_us: u64) -> Result<[u8; 32], MaterialError> {
+        let proof = verify_named_edge_hop_binding(&NamedEdgeHopVerification {
+            statement: &self.edge_hop.statement,
+            ed25519_signature: &self.edge_hop.ed25519,
+            mldsa65_signature: &self.edge_hop.mldsa65[..],
+            root: &self.root_pin,
+            expected_edge: self.expected_edge,
+            policy: &self.policy,
+            verified_peer_spki_der: spki_der,
+            now_us,
+        })
+        .map_err(|_| MaterialError::EdgeEvidence)?;
+        if proof.home_core_id() != self.own_core.core_id() {
+            return Err(MaterialError::EdgeEvidence);
+        }
+        Ok(proof.hop_spki_sha256())
+    }
+
+    /// The Edge this material was verified for, with the evidence the named
+    /// acceptor re-verifies against the real TLS key.
+    pub fn edge_hop_evidence(
+        &self,
+    ) -> Result<(ExpectedNamedEdgeHop, EdgeHopEvidence), MaterialError> {
+        let evidence = EdgeHopEvidence::new(
+            &self.edge_hop.statement,
+            &self.edge_hop.ed25519,
+            &self.edge_hop.mldsa65[..],
+        )
+        .map_err(MaterialError::NamedHop)?;
+        Ok((self.expected_edge, evidence))
     }
 
     /// Verified dynamic-address context. A static Core returns `None`

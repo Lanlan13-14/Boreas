@@ -16,7 +16,7 @@ use super::{
     CORE_CLASSES, DEFAULT_STREAMS_PER_SESSION, DIAL_BUDGET, DurableStore, EDGE_CLASSES,
     HELLO_CONN_WINDOW, HELLO_MAX_FRAME, PeerEntrance, REJECT_BACKOFF, RunError, StateRoot,
     accept_bounded, admission_expiry, advance_time, classify_peer_role, gate, handshake_deadline,
-    is_attach_fin, is_core_attach_fin, limits_for, peer_ingress_rejection, peer_named_rejection,
+    ATTACHMENT_STATE, is_attach_fin, is_core_attach_fin, limits_for, peer_ingress_rejection, peer_named_rejection,
     reject_pause, retryable_establishment, sockets_overlap, time_before_expiry, time_not_before,
     transport_name,
 };
@@ -495,36 +495,36 @@ fn attachment_snapshot_reconnect_is_atomic_and_replay_protected() {
     {
         let store = DurableStore::open(&derived).unwrap();
         store
-            .commit_attachment([4; 16], 1, Some(first), b"signed-first")
+            .commit_attachment(ATTACHMENT_STATE, [4; 16], 1, Some(first), b"signed-first")
             .unwrap();
         store
-            .commit_attachment([4; 16], 1, Some(first), b"signed-first")
+            .commit_attachment(ATTACHMENT_STATE, [4; 16], 1, Some(first), b"signed-first")
             .unwrap();
         assert!(matches!(
-            store.commit_attachment([4; 16], 1, Some(first), b"changed"),
+            store.commit_attachment(ATTACHMENT_STATE, [4; 16], 1, Some(first), b"changed"),
             Err(RunError::DurableConflict)
         ));
         assert!(matches!(
-            store.commit_attachment([5; 16], 1, Some(second), b"replay"),
+            store.commit_attachment(ATTACHMENT_STATE, [5; 16], 1, Some(second), b"replay"),
             Err(RunError::DurableConflict)
         ));
         assert!(matches!(
-            store.commit_attachment([5; 16], 2, Some(first), b"replay"),
+            store.commit_attachment(ATTACHMENT_STATE, [5; 16], 2, Some(first), b"replay"),
             Err(RunError::DurableConflict)
         ));
         store
-            .commit_attachment([5; 16], 2, Some(second), b"signed-second")
+            .commit_attachment(ATTACHMENT_STATE, [5; 16], 2, Some(second), b"signed-second")
             .unwrap();
     }
     let reopened = DurableStore::open(&derived).unwrap();
-    assert_eq!(reopened.read_attach_epoch().unwrap(), Some(2));
-    assert_eq!(reopened.read_permit_position().unwrap(), Some(second));
+    assert_eq!(reopened.read_attach_epoch(ATTACHMENT_STATE).unwrap(), Some(2));
+    assert_eq!(reopened.read_permit_position(ATTACHMENT_STATE).unwrap(), Some(second));
     assert_eq!(
-        reopened.read_attachment_state().unwrap().unwrap().payload,
+        reopened.read_attachment_state(ATTACHMENT_STATE).unwrap().unwrap().payload,
         b"signed-second"
     );
     assert!(matches!(
-        reopened.commit_attachment([4; 16], 1, Some(first), b"signed-first"),
+        reopened.commit_attachment(ATTACHMENT_STATE, [4; 16], 1, Some(first), b"signed-first"),
         Err(RunError::DurableConflict)
     ));
 }
@@ -611,7 +611,7 @@ fn attachment_snapshot_serializes_concurrent_competing_commits() {
             let barrier = barrier.clone();
             std::thread::spawn(move || {
                 barrier.wait();
-                store.commit_attachment(key, 1, Some(position), b"same-payload")
+                store.commit_attachment(ATTACHMENT_STATE, key, 1, Some(position), b"same-payload")
             })
         })
         .collect();
@@ -625,7 +625,7 @@ fn attachment_snapshot_serializes_concurrent_competing_commits() {
             .count(),
         1
     );
-    assert_eq!(store.read_attach_epoch().unwrap(), Some(1));
+    assert_eq!(store.read_attach_epoch(ATTACHMENT_STATE).unwrap(), Some(1));
 }
 
 #[test]
@@ -639,7 +639,7 @@ fn attachment_snapshot_fails_closed_on_truncation_or_legacy_partial_state() {
         .write_atomic("attach-epoch", &1u64.to_be_bytes())
         .unwrap();
     assert!(matches!(
-        store.read_attachment_state(),
+        store.read_attachment_state(ATTACHMENT_STATE),
         Err(RunError::DurableConflict)
     ));
     fs::remove_file(derived.path.join("attach-epoch")).unwrap();
@@ -650,7 +650,7 @@ fn attachment_snapshot_fails_closed_on_truncation_or_legacy_partial_state() {
         permit_seq: 1,
     };
     store
-        .commit_attachment([3; 16], 1, Some(position), b"signed")
+        .commit_attachment(ATTACHMENT_STATE, [3; 16], 1, Some(position), b"signed")
         .unwrap();
     let bytes = store.read_bounded("attachment-state", 1024).unwrap();
     for length in 0..bytes.len() {
@@ -663,7 +663,7 @@ fn attachment_snapshot_fails_closed_on_truncation_or_legacy_partial_state() {
         .write_atomic("attachment-state", b"truncated")
         .unwrap();
     assert!(matches!(
-        store.read_attachment_state(),
+        store.read_attachment_state(ATTACHMENT_STATE),
         Err(RunError::DurableShape)
     ));
 }

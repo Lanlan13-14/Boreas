@@ -119,7 +119,7 @@ policy = "fixture-policy"
 - `[trust].policy`：公開 blob，上限 32 KiB；`Material::from_config` 在上限內按
   base64 解碼策略 TBS（解碼/結構驗證，不驗簽）；結構層不解析；簽名驗算在
   `provision(now_us)`。
-- `[business]`：可選，Core 與 Edge 皆可設定，預設 `enabled = false`；啟用加密 UDP/TCP 資料面、ACL 與 `RouteGrant`，見「BUSINESS 資料面與路由」。
+- `[business]`：可選，Core 與 Edge 皆可設定，預設 `enabled = true`；啟用加密 UDP/TCP 資料面、ACL 與 `RouteGrant`，見「BUSINESS 資料面與路由」。
 - `[routing]`：見「BUSINESS 資料面與路由」。
 - `[hop]`：公開簽名材料（鍵白名單按角色），見「`[hop]` 材料」。
 
@@ -247,9 +247,9 @@ HTTP **GET 或 HEAD**（任意合法路徑，排查常用 `/`）可取得編譯�
 
 ## BUSINESS 資料面與路由
 
-### `[business]`（Core 與 Edge 可選，預設關閉）
+### `[business]`（Core 與 Edge 可選，預設開啟）
 
-`[business]` 啟用 ATTACH 完成後的加密 TUN 資料面。`enabled = true` 時，Core 與 Edge 在租約/位址許可提交與 TUN 安裝後建立 PQ E2E 加密的 BUSINESS 會話轉發 IPv4 UDP/TCP；省略 `[business]` 或 `enabled = false` 時不轉發業務封包。
+`[business]` 啟用 ATTACH 完成後的加密 TUN 資料面。預設啟用：Core 與 Edge 在租約/位址許可提交與 TUN 安裝後建立 PQ E2E 加密的 BUSINESS 會話轉發 IPv4 UDP/TCP；只有明確寫 `enabled = false` 時才不轉發業務封包。
 
 ```toml
 [business]
@@ -263,10 +263,10 @@ route-grant-ed25519 = "<lowercase hex signature>"
 route-grant-mldsa65 = "<lowercase hex signature>"
 ```
 
-- `enabled`：布林，預設 `false`。
-- `allowed-udp-ports` / `allowed-tcp-ports`：整數陣列，每項 `1..=65535`、各至多 64 個並自動去重；`enabled = true` 時至少一個非空。ACL 精確匹配會話雙端 overlay IP 與協定，並將每個列出連接埠 `P` 視為服務連接埠：任一端可用任意非零來源連接埠連向對端 `P`；已放行請求記錄在有界流表（最多 4096 筆，滿時淘汰最舊）中，只放行這些已放行請求的精確反向四元組回包。偽造 `sport=P` 發往未請求目的連接埠（如 `9999`）、未列出連接埠/協定、非 IPv4 與 IP 分片封包皆拒絕。
+- `enabled`：布林，預設 `true`。
+- `allowed-udp-ports` / `allowed-tcp-ports`：整數陣列，每項 `1..=65535`、各至多 64 個並自動去重；**兩個列表都為空（預設）表示允許 overlay 成員之間的全部非分片 IPv4 流量**；任一列表非空即成為嚴格的服務連接埠白名單，需要限制連接埠的部署必須明確列出。ACL 精確匹配會話雙端 overlay IP 與協定，並將每個列出連接埠 `P` 視為服務連接埠：任一端可用任意非零來源連接埠連向對端 `P`；已放行請求記錄在有界流表（最多 4096 筆，滿時淘汰最舊）中，只放行這些已放行請求的精確反向四元組回包。偽造 `sport=P` 發往未請求目的連接埠（如 `9999`）、未列出連接埠/協定、非 IPv4 與 IP 分片封包皆拒絕。
 - `renew-before-seconds`：整數秒，`1..=3600`，預設 `20`。動態 Edge 在租約接近到期時經同一加密會話的 ADDRESS lane 續租，先持久化新狀態再更新會話綁定；釋放或租約到期會觸發清理。
-- `route-grant`：可選的 base64 `RouteGrant` envelope。一旦填寫，必須同時填齊四個鍵：`route-grant`（envelope）、`route-grant-authorization`（base64 根授權候選）、`route-grant-ed25519` 與 `route-grant-mldsa65`（小寫 hex 根授權簽名）；由網路 RouteAuthority 簽發。運行時會重新驗根授權與 `RouteGrant` 雙簽、issuer 權限、有效期與 IPv4 前綴，並據此產生路由計畫。預設路由 `0.0.0.0/0` 永不作為轉發路由安裝。
+- `route-grant`：可選的 base64 `RouteGrant` envelope。不填時僅安裝根簽章網路策略中的 overlay 網段路由，其他前綴一律需要 `RouteGrant`。一旦填寫，必須同時填齊四個鍵：`route-grant`（envelope）、`route-grant-authorization`（base64 根授權候選）、`route-grant-ed25519` 與 `route-grant-mldsa65`（小寫 hex 根授權簽名）；由網路 RouteAuthority 簽發。運行時會重新驗根授權與 `RouteGrant` 雙簽、issuer 權限、有效期與 IPv4 前綴，並據此產生路由計畫。預設路由 `0.0.0.0/0` 永不作為轉發路由安裝。
 
 ### `[routing]`
 

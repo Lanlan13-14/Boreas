@@ -1,14 +1,5 @@
 // Included inside `mod native` in `run.rs` (shares `native` scope and imports).
 
-fn dynamic_pool_for_core_role(
-    provisioned: &super::super::material::ProvisionedMaterial,
-) -> Option<&super::super::material::ProvisionedDynamic> {
-    match provisioned {
-        super::super::material::ProvisionedMaterial::Core(c) => c.dynamic_context(),
-        super::super::material::ProvisionedMaterial::Edge(e) => e.dynamic_context(),
-    }
-}
-
 fn root_pin_and_policy_at(
     config: &Config,
     net_id: [u8; 16],
@@ -70,225 +61,130 @@ fn business_test_max_duration() -> Option<Duration> {
         .map(Duration::from_secs)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn drive_business_live<C, F>(
-    business: BusinessSession,
+/// What one attached Edge runs its BUSINESS session with, apart from its TUN.
+struct EdgeSessionStart {
+    spec: super::super::business_live::SessionLoopSpec,
+    renew: Option<super::super::business_live::EdgeRenewContext>,
+    store: Option<super::super::business_live::RenewStore>,
+}
+
+fn edge_session_start(
+    business: &BusinessSession,
     outcome: &mut AttachedSession,
     config: &Config,
-    provisioned: &super::super::material::ProvisionedMaterial,
-    dynamic_pool: Option<&DynamicPoolRuntime>,
-    startup: Option<&super::super::revocation_runtime::CoreStartup<C, F>>,
-    scheduler: &mut Option<&mut dyn ReconciliationDriver>,
-) -> Result<String, RunError>
-where
-    C: boreas_pki::v4_address_store::Checkpoint + Send + 'static,
-    F: FnMut(
-            &boreas_proto::v4_revocation::Statement,
-            &boreas_pki::v4_revoke_fence::Impact,
-            u64,
-        ) -> io::Result<boreas_pki::v4_revocation_log::FenceState>
-        + Send
-        + 'static,
-{
+    provisioned: &super::super::material::ProvisionedEdge,
+) -> Result<EdgeSessionStart, RunError> {
     use super::super::business_live as bl;
 
-    let is_edge = outcome.core_hop.is_some();
-    let policy = match provisioned {
-        super::super::material::ProvisionedMaterial::Edge(e) => e.policy(),
-        super::super::material::ProvisionedMaterial::Core(c) => c.policy(),
-    };
+    let policy = provisioned.policy();
     let seal = business.attachment_evidence().ok_or(RunError::Permit("unspecified"))?;
     let peer_identity = seal.peer().identity();
     let peer_spki = outcome.peer_spki_der.clone().ok_or(RunError::Permit("unspecified"))?;
     let business_address_ref = seal.address().address_ref.as_bytes();
-
-    if is_edge {
-        let pq_pem = match provisioned {
-            super::super::material::ProvisionedMaterial::Edge(e) => e.local_private_key_pem().to_vec(),
-            _ => return Err(RunError::RoleMismatch),
-        };
-        let local_identity = boreas_tunnel::PeerIdentity::policy_bound(
-            outcome.grant.net_id(),
-            outcome.grant.device_id(),
-            outcome.grant.identity_generation(),
-            boreas_crypto::NodeRole::Edge,
-            policy,
-        )
-        .ok_or(RunError::Permit("unspecified"))?;
-
-        let dyn_permit_info = outcome.dynamic_use_permit().map(|dp| (dp.address(), dp.validity().1));
-        let edge_ip = if let Some((addr, _)) = dyn_permit_info {
-            std::net::Ipv4Addr::from(addr)
-        } else {
-            std::net::Ipv4Addr::from(outcome.permit.as_ref().ok_or(RunError::Permit("unspecified"))?.address())
-        };
-        let core_id_u8 = outcome.grant.target_core_id();
-        let core_vip_octets = boreas_pki::expected_vip(core_id_u8, 1, boreas_pki::NodeRole::Core)
-            .map_err(|_| RunError::Permit("unspecified"))?;
-        let core_vip = std::net::Ipv4Addr::from(core_vip_octets);
-
-        let queue = outcome
-            ._network
-            .as_mut()
-            .and_then(LinuxNetGuard::take_queue)
-            .ok_or(RunError::BusinessPrerequisite(BusinessPrerequisite::TunAndRoute))?;
-        let tun = bl::linux_tun_from_queue(queue)
-            .map_err(|_| RunError::BusinessPrerequisite(BusinessPrerequisite::TunAndRoute))?;
-        let hub = bl::CoreTunHub::new(tun, MAX_LINUX_TUN_MTU);
-
-        let acl = bl::build_acl(
-            edge_ip,
-            core_vip,
-            &config.business.allowed_udp_ports,
-            &config.business.allowed_tcp_ports,
-        )
-        .map_err(RunError::BusinessText)?;
-
-        let access = match provisioned {
-            super::super::material::ProvisionedMaterial::Edge(e) => e.initial_access().clone(),
-            _ => return Err(RunError::RoleMismatch),
-        };
-        let initial_expires_us = dyn_permit_info.map_or_else(
-            || {
-                outcome
-                    .permit
-                    .as_ref()
-                    .map(|p| p.validity().1)
-                    .unwrap_or(outcome.trusted_until_us)
-            },
-            |(_, exp)| exp,
-        );
-
-        let mut renew_ctx = None;
-        let mut renew_store = None;
-        if let (Some(holder), super::super::material::ProvisionedMaterial::Edge(e)) =
-            (outcome.edge_renew_state.take(), provisioned)
-            && let Some(dyn_prov) = e.dynamic_context()
-        {
-                    let store_for_save = holder.client_store.fork()?;
-                    let store_for_clear = holder.client_store.fork()?;
-                    renew_store = Some(bl::RenewStore {
-                        mirror: Some(boreas_tunnel::v4_address_client::Durable {
-                            binding: holder.active_client.binding().ok_or(RunError::Permit("unspecified"))?,
-                            phase: boreas_tunnel::v4_address_client::Phase::Active,
-                        }),
-                        persist_external: Box::new(move |img| {
-                            let bytes = super::super::address_owner::encode_durable(img)
-                                .map_err(|_| "encode durable failed".to_owned())?;
-                            store_for_save
-                                .write_raw_atomic_public("address-client-image", &bytes)
-                                .map_err(|e| format!("persist: {e:?}"))
-                        }),
-                        clear_external: Box::new(move || {
-                            store_for_clear
-                                .remove_raw_public("address-client-image")
-                                .map_err(|e| format!("clear: {e:?}"))
-                        }),
-                    });
-                    renew_ctx = Some(bl::EdgeRenewContext {
-                        core: holder.core,
-                        directory: dyn_prov.directory().clone(),
-                        identity: dyn_prov.identity().clone(),
-                        device_ed_der: holder.device_ed_der,
-                        device_pq_der: holder.device_pq_der,
-                        renew_before_us: config.business.renew_before_seconds.saturating_mul(1_000_000),
-                        active_client: holder.active_client,
-                    });
-        }
-
-        let spec = bl::SessionLoopSpec {
-            is_edge: true,
-            is_dynamic: dyn_permit_info.is_some(),
-            destination: core_vip,
-            local_src_ip: edge_ip,
-            remote_dst_ip: core_vip,
-            local_identity,
-            peer_identity,
-            peer_spki,
-            pq_pem,
-            acl,
-            grant: outcome.grant.clone(),
-            access,
-            trusted_until_us: outcome.trusted_until_us,
-            initial_expires_us,
-            max_duration: business_test_max_duration(),
-            business_address_ref,
-            epoch: outcome.started,
-        };
-        let mut sched_fn = || -> Result<(), String> {
-            drive_scheduler_turn(scheduler).map_err(|e| format!("scheduler: {e:?}"))
-        };
-        return bl::run_session_loop(
-            business, &hub, &config.business, spec, renew_ctx, renew_store, None,
-            Some(&mut sched_fn), None, None,
-        )
-        .map_err(RunError::BusinessText);
-    }
-
-    // Core side:
-    let (pq_pem, core_vip_octets, core_local_identity, own_core_gen) = match provisioned {
-        super::super::material::ProvisionedMaterial::Core(c) => {
-            let own = c.own_core();
-            let core_id = own.core_id();
-            let vip = boreas_pki::expected_vip(core_id, 1, boreas_pki::NodeRole::Core)
-                .map_err(|_| RunError::Permit("unspecified"))?;
-            let core_node_id = boreas_pki::node_id(core_id, 1, boreas_pki::NodeRole::Core)
-                .map_err(|_| RunError::Permit("unspecified"))?;
-            let local_id = boreas_tunnel::PeerIdentity::policy_bound(
-                c.operational_grant().verified().net_id(),
-                core_node_id,
-                own.identity_generation(),
-                boreas_crypto::NodeRole::Core,
-                policy,
-            )
-            .ok_or(RunError::Permit("unspecified"))?;
-            (
-                c.local_private_key_pem().to_vec(),
-                vip,
-                local_id,
-                own.identity_generation(),
-            )
-        }
-        _ => return Err(RunError::RoleMismatch),
+    let local_identity = boreas_tunnel::PeerIdentity::policy_bound(
+        outcome.grant.net_id(),
+        outcome.grant.device_id(),
+        outcome.grant.identity_generation(),
+        boreas_crypto::NodeRole::Edge,
+        policy,
+    )
+    .ok_or(RunError::Permit("unspecified"))?;
+    let lease = outcome.dynamic_use_permit().map(|permit| (permit.address(), permit.validity().1));
+    let (address, initial_expires_us) = match (lease, outcome.permit.as_ref()) {
+        (Some(lease), _) => lease,
+        (None, Some(permit)) => (permit.address(), permit.validity().1),
+        (None, None) => return Err(RunError::Permit("unspecified")),
     };
-    let _ = own_core_gen;
-    let core_vip = std::net::Ipv4Addr::from(core_vip_octets);
-    let edge_ip = seal
-        .dynamic_permit()
-        .map(|dp| std::net::Ipv4Addr::from(dp.address()))
-        .or_else(|| outcome.permit.as_ref().map(|p| std::net::Ipv4Addr::from(p.address())))
-        .ok_or(RunError::Permit("unspecified"))?;
-
-    if outcome._network.is_none() {
-        let guard = if config.business.route_grant.is_some() {
-            let net_id = config.trust.network.octets();
-            let (pin, pol) = root_pin_and_policy_at(config, net_id, observe_time(&mut 0)?)?;
-            let instance_id = route_instance_id(config, outcome);
-            let core_id_u8 = outcome.grant.target_core_id();
-            let plan = super::super::route_authority::build_verified_route_plan(
-                &config.business, &config.routing, &pol, &pin, net_id,
-                core_id_u8, core_vip, instance_id, outcome.grant.access_epoch(), observe_time(&mut 0)?,
-            ).map_err(RunError::BusinessText)?;
-            super::super::linux_net::apply_core_overlay_network(
-                core_vip,
-                &plan,
-                net_id,
-                instance_id,
-                outcome.grant.session_id().as_bytes(),
-                pol.seq(),
-                outcome.grant.access_epoch(),
-                LinuxTunSettings::create(None, MAX_LINUX_TUN_MTU),
-            )
-            .map_err(RunError::LinuxNet)?
-        } else {
-            super::super::linux_net::install_overlay_vip_tun(
-                core_vip,
-                LinuxTunSettings::create(None, MAX_LINUX_TUN_MTU),
-            )
-            .map_err(RunError::LinuxNet)?
-        };
-        outcome.install_network(guard);
+    let edge_ip = std::net::Ipv4Addr::from(address);
+    let core_vip = std::net::Ipv4Addr::from(
+        boreas_pki::expected_vip(outcome.grant.target_core_id(), 1, boreas_pki::NodeRole::Core)
+            .map_err(|_| RunError::Permit("unspecified"))?,
+    );
+    // An Edge reaches every overlay member through its Core; the Core binds
+    // each relayed packet to the sending member's own address.
+    let overlay = bl::overlay_from_policy(&policy).ok_or(RunError::Permit("overlay-prefix"))?;
+    let acl = bl::build_session_acl(
+        edge_ip,
+        core_vip,
+        &config.business.allowed_udp_ports,
+        &config.business.allowed_tcp_ports,
+        true,
+    )
+    .map_err(RunError::BusinessText)?;
+    let mut renew_ctx = None;
+    let mut renew_store = None;
+    if let Some(holder) = outcome.edge_renew_state.take()
+        && let Some(dyn_prov) = provisioned.dynamic_context()
+    {
+                let store_for_save = holder.client_store.fork()?;
+                let store_for_clear = holder.client_store.fork()?;
+                renew_store = Some(bl::RenewStore {
+                    mirror: Some(boreas_tunnel::v4_address_client::Durable {
+                        binding: holder.active_client.binding().ok_or(RunError::Permit("unspecified"))?,
+                        phase: boreas_tunnel::v4_address_client::Phase::Active,
+                    }),
+                    persist_external: Box::new(move |img| {
+                        let bytes = super::super::address_owner::encode_durable(img)
+                            .map_err(|_| "encode durable failed".to_owned())?;
+                        store_for_save
+                            .write_raw_atomic_public("address-client-image", &bytes)
+                            .map_err(|e| format!("persist: {e:?}"))
+                    }),
+                    clear_external: Box::new(move || {
+                        store_for_clear
+                            .remove_raw_public("address-client-image")
+                            .map_err(|e| format!("clear: {e:?}"))
+                    }),
+                });
+                renew_ctx = Some(bl::EdgeRenewContext {
+                    core: holder.core,
+                    directory: dyn_prov.directory().clone(),
+                    identity: dyn_prov.identity().clone(),
+                    device_ed_der: holder.device_ed_der,
+                    device_pq_der: holder.device_pq_der,
+                    renew_before_us: config.business.renew_before_seconds.saturating_mul(1_000_000),
+                    active_client: holder.active_client,
+                });
     }
+
+    let spec = bl::SessionLoopSpec {
+        is_edge: true,
+        is_dynamic: lease.is_some(),
+        destination: core_vip,
+        local_src_ip: edge_ip,
+        remote_dst_ip: core_vip,
+        local_identity,
+        peer_identity,
+        peer_spki,
+        pq_pem: provisioned.local_private_key_pem().to_vec(),
+        acl,
+        grant: outcome.grant.clone(),
+        access: provisioned.initial_access().clone(),
+        trusted_until_us: outcome.trusted_until_us,
+        initial_expires_us,
+        max_duration: business_test_max_duration(),
+        business_address_ref,
+        epoch: outcome.started,
+        relay: Some(bl::RelayScope::EdgeMember { overlay }),
+        mtu: MAX_LINUX_TUN_MTU,
+    };
+    Ok(EdgeSessionStart { spec, renew: renew_ctx, store: renew_store })
+}
+
+/// Run one attached Edge's BUSINESS session on its own TUN until it ends.
+fn drive_business_live(
+    business: BusinessSession,
+    outcome: &mut AttachedSession,
+    config: &Config,
+    provisioned: &super::super::material::ProvisionedMaterial,
+    scheduler: &mut Option<&mut dyn ReconciliationDriver>,
+) -> Result<String, RunError> {
+    use super::super::business_live as bl;
+    // A BUSINESS Core never drives a session here: `run_core_multi` owns every
+    // Edge session together with the one shared TUN.
+    let super::super::material::ProvisionedMaterial::Edge(provisioned) = provisioned else {
+        return Err(RunError::RoleMismatch);
+    };
     let queue = outcome
         ._network
         .as_mut()
@@ -296,83 +192,21 @@ where
         .ok_or(RunError::BusinessPrerequisite(BusinessPrerequisite::TunAndRoute))?;
     let tun = bl::linux_tun_from_queue(queue)
         .map_err(|_| RunError::BusinessPrerequisite(BusinessPrerequisite::TunAndRoute))?;
-    let hub = bl::CoreTunHub::new(tun, MAX_LINUX_TUN_MTU);
-
-    let acl = bl::build_acl(
-        core_vip,
-        edge_ip,
-        &config.business.allowed_udp_ports,
-        &config.business.allowed_tcp_ports,
-    )
-    .map_err(RunError::BusinessText)?;
-
-    let access = match provisioned {
-        super::super::material::ProvisionedMaterial::Core(c) => c.initial_access().clone(),
-        _ => return Err(RunError::RoleMismatch),
-    };
-    let initial_expires_us = seal
-        .dynamic_permit()
-        .map(|dp| dp.validity().1)
-        .or_else(|| seal.permit().map(|p| p.validity().1))
-        .unwrap_or(outcome.trusted_until_us);
-
-    let mut pool_handler = match (dynamic_pool, dynamic_pool_for_core_role(provisioned), startup) {
-        (Some(pool_rt), Some(dyn_prov), Some(st)) => Some(CoreBusinessPoolHandler {
-            pool: pool_rt,
-            startup: st,
-            access: access.clone(),
-            directory: dyn_prov.directory().clone(),
-            identity: dyn_prov.identity().clone(),
-        }),
-        _ => None,
-    };
-
-    let spec = bl::SessionLoopSpec {
-        is_edge: false,
-        is_dynamic: dynamic_pool.is_some(),
-        destination: edge_ip,
-        local_src_ip: core_vip,
-        remote_dst_ip: edge_ip,
-        local_identity: core_local_identity,
-        peer_identity,
-        peer_spki,
-        pq_pem,
-        acl,
-        grant: outcome.grant.clone(),
-        access,
-        trusted_until_us: outcome.trusted_until_us,
-        initial_expires_us,
-        max_duration: business_test_max_duration(),
-        business_address_ref,
-        epoch: outcome.started,
-    };
+    let EdgeSessionStart { spec, renew, store } =
+        edge_session_start(&business, outcome, config, provisioned)?;
     let mut sched_fn = || -> Result<(), String> {
         drive_scheduler_turn(scheduler).map_err(|e| format!("scheduler: {e:?}"))
     };
-    let (halt, registration) = bl::register_business_revoke(
-        outcome.grant.device_id(), outcome.grant.identity_generation(),
-        outcome.grant.session_id().as_bytes(),
-    );
-    let revoke_options = bl::LiveAuthorityOptions { halt, registration: Some(Box::new(registration)) };
-    let st = startup.ok_or(RunError::BusinessText("Core freshness owner missing".into()))?;
-    let grant_probe = outcome.grant.clone();
-    let mut freshness_probe = move |utc: u64| -> bool {
-        if !st.synchronized(utc, std::time::Instant::now()).unwrap_or(false) { return false; }
-        let principal = boreas_pki::v4_revoke_fence::Principal::Device {
-            id: grant_probe.device_id(), generation: grant_probe.identity_generation(),
-        };
-        let sid = grant_probe.session_id().as_bytes();
-        let mut check = |index: &boreas_pki::v4_revoke_fence::FenceIndex, log: &boreas_pki::v4_revocation_log::RevocationLog, _head: &boreas_pki::v4_address_store::Head| {
-            Ok(bl::core_revocation_current(index, log, &principal, sid, grant_probe.access_epoch()))
-        };
-        super::super::dynamic_runtime::DynamicAddressGate::with_address_gate(
-            st, utc, &principal, sid, grant_probe.access_epoch(), &mut check,
-        ).unwrap_or(false)
-    };
     bl::run_session_loop(
-        business, &hub, &config.business, spec, None, None,
-        pool_handler.as_mut().map(|h| h as &mut (dyn bl::CorePoolHandler + '_)),
-        Some(&mut sched_fn), Some(&mut freshness_probe), Some(revoke_options),
+        business,
+        bl::TunView::linux(tun),
+        spec,
+        renew,
+        store,
+        None,
+        Some(&mut sched_fn),
+        None,
+        None,
     )
     .map_err(RunError::BusinessText)
 }
@@ -502,11 +336,17 @@ where
             .lock()
             .map_err(|_| "mutex poisoned".to_owned())?;
         let st = guard.lease_state_of(addr).map_err(|e| format!("state: {e:?}"))?;
-        Ok(match st {
-            LeaseState::Quarantined { .. } | LeaseState::Free => true,
+        let lapsed = match st {
+            LeaseState::Quarantined { .. } | LeaseState::Free => return Ok(true),
             LeaseState::Active { expires, .. } => now_us >= expires.micros(),
             LeaseState::Committed { ack_deadline, .. } => now_us >= ack_deadline.micros(),
-        })
+        };
+        if lapsed {
+            // A tick durably commits even when nothing changed, so only move
+            // the state machine once a deadline has really passed.
+            let _ = guard.tick_address(addr, now_us);
+        }
+        Ok(lapsed)
     }
 
     fn tick_pool(&mut self, addresses: &[std::net::Ipv4Addr], now_us: u64) {
@@ -528,3 +368,4 @@ where
         }
     }
 }
+

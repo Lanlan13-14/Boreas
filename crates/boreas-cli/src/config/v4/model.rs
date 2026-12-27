@@ -636,8 +636,10 @@ impl Default for Limits {
 
 
 /// Explicitly configured post-handoff BUSINESS data-plane policy.
-/// `enabled` defaults to `false`: a configuration without an explicit
-/// `[business]` section never starts packet forwarding.
+/// `enabled` defaults to `true`: joining the network is what an Edge or Core
+/// is for, and `enabled = false` opts out. Without port lists every
+/// non-fragmented IPv4 packet between signed overlay members is allowed; any
+/// listed port turns both lists into a strict service allow-list.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BusinessConfig {
     pub enabled: bool,
@@ -661,7 +663,7 @@ pub struct RouteGrantConfig {
 impl Default for BusinessConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             allowed_udp_ports: Vec::new(),
             allowed_tcp_ports: Vec::new(),
             renew_before_seconds: 20,

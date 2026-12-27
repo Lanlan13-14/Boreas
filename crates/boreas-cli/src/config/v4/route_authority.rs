@@ -241,6 +241,48 @@ pub fn verify_route_grant_for_plan_bound(
     ))
 }
 
+/// The overlay route authorized by the root-signed network policy itself.
+///
+/// The policy names the one overlay prefix every member address comes from, so
+/// reaching it needs no separate `RouteGrant`. The prefix and epoch are taken
+/// from the verified policy token and from nothing configured; any prefix
+/// outside the overlay still requires a signed grant.
+fn overlay_route_from_policy(
+    policy: &boreas_pki::VerifiedNetworkContext,
+    owner_core: u8,
+) -> Result<(RouteGrant, RouteOwnership), String> {
+    let prefix = V4Prefix::new(
+        Ipv4Addr::from(policy.overlay_base()),
+        boreas_pki::OverlayPrefix::PREFIX_LEN,
+    )
+    .map_err(|e| format!("overlay prefix: {e:?}"))?;
+    let ownership_hash = policy.policy_digest();
+    let id = |label: &[u8]| -> [u8; 16] {
+        let digest = openssl::sha::sha256(&[label, &ownership_hash[..]].concat());
+        std::array::from_fn(|i| digest[i])
+    };
+    let route_epoch = policy.seq().max(1);
+    Ok((
+        RouteGrant {
+            grant_id: id(b"boreas-policy-overlay-grant"),
+            prefix,
+            direction: RouteDirection::Accept,
+            owner_core,
+            ownership_hash,
+            route_epoch,
+            policy_epoch: policy.seq(),
+            metric: 0,
+        },
+        RouteOwnership {
+            ownership_id: id(b"boreas-policy-overlay-ownership"),
+            prefix,
+            owner_core,
+            route_epoch,
+            ownership_hash,
+        },
+    ))
+}
+
 /// Caller-verified context for one planning pass. Nothing here is defaulted
 /// to "valid": the caller must state the real session/access/address state and
 /// the observed route table plus protected prefixes.
@@ -355,34 +397,35 @@ pub fn build_verified_route_plan_checked(
     if local_core_id == 0 {
         return Err("route plan owner core id must be non-zero".into());
     }
-    let rg_cfg = biz
-        .route_grant
-        .as_ref()
-        .ok_or("route_grant config missing")?;
-    // Re-verify root authorization signature (never trust cached parse):
-    let cand = boreas_pki::root_authorization::RootAuthorizationCandidate::decode_candidate(
-        &rg_cfg.root_auth_raw,
-    )
-    .map_err(|e| format!("decode root auth candidate: {e:?}"))?;
-    let root_auth = boreas_pki::root_authorization::verify(
-        &cand,
-        &rg_cfg.root_auth_raw,
-        &rg_cfg.root_auth_ed,
-        &rg_cfg.root_auth_pq,
-        pin,
-        net_id,
-        now_us,
-    )
-    .map_err(|e| format!("verify root route authorization: {e:?}"))?;
+    let (grant, ownership) = match biz.route_grant.as_ref() {
+        Some(rg_cfg) => {
+            // Re-verify root authorization signature (never trust cached parse):
+            let cand = boreas_pki::root_authorization::RootAuthorizationCandidate::decode_candidate(
+                &rg_cfg.root_auth_raw,
+            )
+            .map_err(|e| format!("decode root auth candidate: {e:?}"))?;
+            let root_auth = boreas_pki::root_authorization::verify(
+                &cand,
+                &rg_cfg.root_auth_raw,
+                &rg_cfg.root_auth_ed,
+                &rg_cfg.root_auth_pq,
+                pin,
+                net_id,
+                now_us,
+            )
+            .map_err(|e| format!("verify root route authorization: {e:?}"))?;
 
-    let (grant, ownership) = verify_route_grant_for_plan_bound(
-        &root_auth,
-        &rg_cfg.envelope,
-        policy,
-        local_core_id,
-        context.expected_subject_node_id,
-        now_us,
-    )?;
+            verify_route_grant_for_plan_bound(
+                &root_auth,
+                &rg_cfg.envelope,
+                policy,
+                local_core_id,
+                context.expected_subject_node_id,
+                now_us,
+            )?
+        }
+        None => overlay_route_from_policy(policy, local_core_id)?,
+    };
     let grant_prefix = grant.prefix;
     if grant_prefix.is_default() {
         return Err("refusing default route grant (/0) for local forwarding".into());

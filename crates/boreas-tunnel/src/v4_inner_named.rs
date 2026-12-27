@@ -976,6 +976,8 @@ impl NamedEdgeClient {
 ///
 /// The provisioned Edge ID and signed evidence are never read from HELLO. The
 /// actual TLS peer must match them before any application frame is consumed.
+/// Edges admitted later come from local records through
+/// [`Self::accept_with_admitted_edges`], under the same checks.
 pub struct NamedCoreAcceptor {
     acceptor: OpenSslAcceptor,
     anchor: AuthorizedTrustAnchor,
@@ -988,6 +990,11 @@ pub struct NamedCoreAcceptor {
     /// certificate, exactly as [`Self::new_core`] does. It is never exposed.
     local_certificate_pem: Vec<u8>,
 }
+
+/// Local lookup of an independently provisioned Edge by the SHA-256 of its
+/// chain-verified TLS SPKI; see [`NamedCoreAcceptor::accept_with_admitted_edges`].
+pub type AdmittedEdgeLookup<'a> =
+    dyn Fn([u8; 32]) -> Option<(ExpectedNamedEdgeHop, EdgeHopEvidence)> + 'a;
 
 /// Maximum number of remotely expected Core peers served by one shared
 /// entrance built with [`NamedCoreAcceptor::with_core_peers`].
@@ -1171,12 +1178,50 @@ impl NamedCoreAcceptor {
         transport: TransportSession,
         now_us: u64,
     ) -> Result<VerifiedNamedInner, NamedInnerError> {
+        self.accept_with_admitted_edges(transport, now_us, &|_| None)
+    }
+
+    /// [`Self::accept`], additionally serving Edges admitted after this
+    /// acceptor was built.
+    ///
+    /// `admitted` is consulted only once the strict mTLS handshake completed,
+    /// and only when no provisioned candidate names the peer key. It receives
+    /// the SHA-256 of the chain-verified peer SPKI and must answer from
+    /// independently provisioned local records, never from peer-sent bytes.
+    /// Its answer is evidence, not trust: it passes the same root-signature,
+    /// scope, policy, time and SPKI checks as the provisioned named Edge.
+    /// An acceptor built with [`Self::new_core`] never consults it.
+    pub fn accept_with_admitted_edges(
+        &self,
+        transport: TransportSession,
+        now_us: u64,
+        admitted: &AdmittedEdgeLookup<'_>,
+    ) -> Result<VerifiedNamedInner, NamedInnerError> {
         let class = transport.class();
         let established = self
             .acceptor
             .accept(transport.into_stream())
             .map_err(|_| NamedInnerError::Handshake)?;
-        self.authorize(established, class, now_us)
+        self.authorize(established, class, now_us, admitted)
+    }
+
+    /// Whether a provisioned candidate's statement names this peer key.
+    fn provisions_key(&self, spki_sha256: [u8; 32]) -> bool {
+        let edge_named = |evidence: &EdgeHopEvidence| {
+            NamedEdgeHopStatement::decode_tbs(&evidence.statement)
+                .is_ok_and(|statement| statement.hop_spki_sha256 == spki_sha256)
+        };
+        match &self.peer {
+            ExpectedNamedPeer::Edge(_, evidence) => edge_named(evidence),
+            ExpectedNamedPeer::Core(..) => true,
+            ExpectedNamedPeer::Mixed { edge, cores } => {
+                edge_named(&edge.1)
+                    || cores.iter().any(|(_, evidence)| {
+                        CoreHopStatement::decode_tbs(evidence.statement())
+                            .is_ok_and(|statement| statement.hop_spki_sha256 == spki_sha256)
+                    })
+            }
+        }
     }
 
     fn authorize(
@@ -1184,6 +1229,7 @@ impl NamedCoreAcceptor {
         established: EstablishedStream<Box<dyn Duplex>>,
         class: V4Transport,
         now_us: u64,
+        admitted: &AdmittedEdgeLookup<'_>,
     ) -> Result<VerifiedNamedInner, NamedInnerError> {
         let negotiated = established.negotiated();
         require_profile(negotiated)?;
@@ -1207,7 +1253,26 @@ impl NamedCoreAcceptor {
             })
             .transpose()?;
         let peer_spki = verified_peer_spki(&established)?;
+        let peer_key = sha256(&peer_spki);
+        let admitted_edge = if self.provisions_key(peer_key) {
+            None
+        } else {
+            admitted(peer_key)
+        };
         let (peer, verified_core_hop, verified_edge_hop) = match &self.peer {
+            _ if admitted_edge.is_some() => {
+                let (expected_edge, evidence) =
+                    admitted_edge.as_ref().ok_or(NamedInnerError::PeerKey)?;
+                let (peer, verified) = authorize_edge_peer(
+                    &self.anchor,
+                    &self.policy,
+                    *expected_edge,
+                    evidence,
+                    &peer_spki,
+                    now_us,
+                )?;
+                (peer, None, Some(verified))
+            }
             ExpectedNamedPeer::Edge(expected_edge, evidence) => {
                 let (peer, verified) = authorize_edge_peer(
                     &self.anchor,
@@ -2634,6 +2699,73 @@ mod core_core_tests {
             Some(NamedInnerError::PeerKey),
             "a handshake key named by no statement must be refused"
         );
+    }
+
+    /// Edge-only and shared entrances behave the same for admitted Edges.
+    fn both_entrances(f: &MixedFixture) -> [NamedCoreAcceptor; 2] {
+        let edge_only = NamedCoreAcceptor::new(
+            &f.base.server.certificate_pem,
+            &f.base.server.private_key_pem,
+            f.base.anchor.clone(),
+            f.base.policy,
+            f.own(),
+            ExpectedNamedEdgeHop::new(EDGE2_DEVICE_ID, EDGE2_GENERATION).expect("Edge slot"),
+            f.edge_evidence(&f.edge.spki_der, EDGE_SIGNING_DOMAIN),
+        )
+        .expect("Edge-built acceptor");
+        [edge_only, f.mixed_acceptor(vec![f.peer_core()]).expect("shared entrance")]
+    }
+
+    #[test]
+    fn admitted_edge_is_served_only_with_root_signed_evidence_for_its_real_key() {
+        let f = MixedFixture::new();
+        let slot = || ExpectedNamedEdgeHop::new(EDGE2_DEVICE_ID, EDGE2_GENERATION).expect("slot");
+        let good = || f.edge_evidence(&f.stranger.spki_der, EDGE_SIGNING_DOMAIN);
+        for acceptor in both_entrances(&f) {
+            let served = |evidence: &(dyn Fn() -> Option<EdgeHopEvidence> + Sync)| {
+                real_tls_tests::pair_admitting(&f.stranger_client(), &acceptor, &|key| {
+                    assert_eq!(key, openssl::sha::sha256(&f.stranger.spki_der));
+                    evidence().map(|evidence| (slot(), evidence))
+                })
+                .1
+            };
+            let inner = served(&|| Some(good())).expect("admitted Edge");
+            assert_eq!(inner.peer().identity().node_id, EDGE2_DEVICE_ID);
+            assert!(inner.verified_edge_hop().is_some());
+
+            assert!(served(&|| None).is_err(), "no record, no admission");
+            // Evidence for another key, a wrong signing domain, or one flipped
+            // signature bit never admits the peer that is really connected.
+            assert_eq!(
+                served(&|| Some(f.edge_evidence(&f.edge.spki_der, EDGE_SIGNING_DOMAIN))).err(),
+                Some(NamedInnerError::EdgeBinding)
+            );
+            assert_eq!(
+                served(&|| Some(f.edge_evidence(&f.stranger.spki_der, b"OTHER-DOMAIN\0"))).err(),
+                Some(NamedInnerError::EdgeBinding)
+            );
+            assert_eq!(
+                served(&|| {
+                    let mut bad = good();
+                    bad.mldsa65_signature[100] ^= 1;
+                    Some(bad)
+                })
+                .err(),
+                Some(NamedInnerError::EdgeBinding)
+            );
+        }
+    }
+
+    #[test]
+    fn admission_lookup_never_overrides_a_provisioned_peer() {
+        let f = MixedFixture::new();
+        for acceptor in both_entrances(&f) {
+            let (_, server) =
+                real_tls_tests::pair_admitting(&f.edge_client(), &acceptor, &|_| {
+                    panic!("the named Edge must not reach the admission lookup")
+                });
+            assert!(server.is_ok());
+        }
     }
 
     #[test]
