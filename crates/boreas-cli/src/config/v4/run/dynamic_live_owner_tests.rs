@@ -1771,6 +1771,17 @@ fn full_native_start_core_cold_boots_offline_state_and_binds_listener() {
     crate::config::v4::control_provision::ensure_0700_chain(&sr.path).unwrap();
 
     let (core_toml_path, _edge) = provision_to_dir(&cfg_dir, &sr.path, free_port, 300).unwrap();
+    // This test verifies cold-boot durable state recovery and listener binding only;
+    // disable BUSINESS packet forwarding here so non-root CI unit runs do not
+    // require CAP_NET_ADMIN to create a kernel TUN. Kernel TUN paths are covered
+    // by the dedicated sudo netns steps in linux-system.yml.
+    {
+        let text = fs::read_to_string(&core_toml_path).unwrap();
+        let mut tbl: toml::Table = toml::from_str(&text).unwrap();
+        let biz = tbl.entry("business".to_owned()).or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        biz.as_table_mut().unwrap().insert("enabled".to_owned(), toml::Value::Boolean(false));
+        fs::write(&core_toml_path, toml::to_string(&tbl).unwrap()).unwrap();
+    }
 
     let exe = std::env::current_exe().unwrap();
     let mut child = std::process::Command::new(exe)
