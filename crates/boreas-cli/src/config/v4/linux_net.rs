@@ -1267,7 +1267,10 @@ fn open_tun(
             vnet_header: false,
         })
     };
-    let (device, queue) = result.map_err(|_| LinuxNetError::Tun)?;
+    let (device, queue) = result.map_err(|err| {
+        eprintln!("Boreas Linux TUN creation failed: {err:?}");
+        LinuxNetError::Tun
+    })?;
     if device.mtu() != settings.mtu {
         return Err(LinuxNetError::Tun);
     }
