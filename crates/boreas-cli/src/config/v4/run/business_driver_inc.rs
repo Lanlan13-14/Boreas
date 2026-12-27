@@ -219,14 +219,8 @@ where
             drive_scheduler_turn(scheduler).map_err(|e| format!("scheduler: {e:?}"))
         };
         return bl::run_session_loop(
-            business,
-            &hub,
-            &config.business,
-            spec,
-            renew_ctx,
-            renew_store,
-            None,
-            Some(&mut sched_fn),
+            business, &hub, &config.business, spec, renew_ctx, renew_store, None,
+            Some(&mut sched_fn), None, None,
         )
         .map_err(RunError::BusinessText);
     }
@@ -355,17 +349,30 @@ where
     let mut sched_fn = || -> Result<(), String> {
         drive_scheduler_turn(scheduler).map_err(|e| format!("scheduler: {e:?}"))
     };
+    let (halt, registration) = bl::register_business_revoke(
+        outcome.grant.device_id(), outcome.grant.identity_generation(),
+        outcome.grant.session_id().as_bytes(),
+    );
+    let revoke_options = bl::LiveAuthorityOptions { halt, registration: Some(Box::new(registration)) };
+    let st = startup.ok_or(RunError::BusinessText("Core freshness owner missing".into()))?;
+    let grant_probe = outcome.grant.clone();
+    let mut freshness_probe = move |utc: u64| -> bool {
+        if !st.synchronized(utc, std::time::Instant::now()).unwrap_or(false) { return false; }
+        let principal = boreas_pki::v4_revoke_fence::Principal::Device {
+            id: grant_probe.device_id(), generation: grant_probe.identity_generation(),
+        };
+        let sid = grant_probe.session_id().as_bytes();
+        let mut check = |index: &boreas_pki::v4_revoke_fence::FenceIndex, log: &boreas_pki::v4_revocation_log::RevocationLog, _head: &boreas_pki::v4_address_store::Head| {
+            Ok(bl::core_revocation_current(index, log, &principal, sid, grant_probe.access_epoch()))
+        };
+        super::super::dynamic_runtime::DynamicAddressGate::with_address_gate(
+            st, utc, &principal, sid, grant_probe.access_epoch(), &mut check,
+        ).unwrap_or(false)
+    };
     bl::run_session_loop(
-        business,
-        &hub,
-        &config.business,
-        spec,
-        None,
-        None,
-        pool_handler
-            .as_mut()
-            .map(|h| h as &mut (dyn bl::CorePoolHandler + '_)),
-        Some(&mut sched_fn),
+        business, &hub, &config.business, spec, None, None,
+        pool_handler.as_mut().map(|h| h as &mut (dyn bl::CorePoolHandler + '_)),
+        Some(&mut sched_fn), Some(&mut freshness_probe), Some(revoke_options),
     )
     .map_err(RunError::BusinessText)
 }
@@ -509,6 +516,15 @@ where
                     let _ = guard.tick_address(addr, now_us);
                 }
             }
+        }
+    }
+
+    fn committed_lease_expiry_us(&mut self, edge_ip: std::net::Ipv4Addr) -> Option<u64> {
+        let address = boreas_pki::v4_lease::LeaseAddress::new(edge_ip).ok()?;
+        let mut guard = self.pool.owner.lock().ok()?;
+        match guard.lease_state_of(address).ok()? {
+            boreas_pki::v4_lease::LeaseState::Active { expires, acknowledged: true, .. } => Some(expires.micros()),
+            _ => None,
         }
     }
 }
