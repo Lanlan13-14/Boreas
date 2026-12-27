@@ -1834,7 +1834,23 @@ impl RouteOsAdapter for IpRouteAdapter {
         }
         match self.route_present(route, marker) {
             Ok(true) => Ok(()),
-            Ok(false) => Err(AdapterError::PostconditionFailed),
+            Ok(false) => {
+                // Diagnostic only (fail-closed behavior unchanged): dump the
+                // observed route rows for this prefix so a realm/metric/proto
+                // presentation mismatch is visible in CI logs.
+                if let Ok(routes) = self.runner.read_routes() {
+                    for row in routes
+                        .iter()
+                        .filter(|row| row.prefix == prefix || row.dev.as_deref() == Some(self.tun_name.as_str()))
+                    {
+                        eprintln!(
+                            "Boreas route_add postcondition miss: tun={} wanted_metric={} marker={} observed={:?}",
+                            self.tun_name, route.route.metric, marker, row
+                        );
+                    }
+                }
+                Err(AdapterError::PostconditionFailed)
+            }
             Err(error) => Err(error),
         }
     }
