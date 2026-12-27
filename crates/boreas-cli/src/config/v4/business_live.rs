@@ -36,6 +36,56 @@ pub trait BusinessFreshnessGate: Send + Sync {
     fn is_current(&self) -> bool;
 }
 
+/// Atomic state read by packet authorization; owner locks are only touched by
+/// the outer session loop, never while the packet I/O mutex is held.
+struct LiveBusinessFreshnessGate {
+    halt: Arc<AtomicBool>,
+    owner_ok: Arc<AtomicBool>,
+    poisoned: Arc<AtomicBool>,
+}
+impl BusinessFreshnessGate for LiveBusinessFreshnessGate {
+    fn is_current(&self) -> bool {
+        !self.halt.load(Ordering::SeqCst)
+            && !self.poisoned.load(Ordering::Acquire)
+            && self.owner_ok.load(Ordering::Acquire)
+    }
+}
+
+/// Session-specific revocation controls supplied independently of the spec.
+pub struct LiveAuthorityOptions {
+    pub halt: Arc<AtomicBool>,
+    pub registration: Option<Box<dyn Send>>,
+}
+
+#[derive(Clone)]
+struct BusinessRevokeEntry { device_id: u16, generation: u64, session_id: [u8; 16], halt: Arc<AtomicBool> }
+static BUSINESS_REVOKE_REGISTRY: std::sync::OnceLock<Mutex<std::collections::BTreeMap<[u8; 16], BusinessRevokeEntry>>> = std::sync::OnceLock::new();
+fn revoke_registry() -> &'static Mutex<std::collections::BTreeMap<[u8; 16], BusinessRevokeEntry>> {
+    BUSINESS_REVOKE_REGISTRY.get_or_init(|| Mutex::new(std::collections::BTreeMap::new()))
+}
+
+pub struct BusinessRevokeRegistration { session_id: [u8; 16], halt: Arc<AtomicBool> }
+impl Drop for BusinessRevokeRegistration {
+    fn drop(&mut self) {
+        if let Ok(mut entries) = revoke_registry().lock() {
+            if entries.get(&self.session_id).is_some_and(|e| Arc::ptr_eq(&e.halt, &self.halt)) { entries.remove(&self.session_id); }
+        }
+    }
+}
+pub fn register_business_revoke(device_id: u16, generation: u64, session_id: [u8; 16]) -> (Arc<AtomicBool>, BusinessRevokeRegistration) {
+    let halt = Arc::new(AtomicBool::new(false));
+    if let Ok(mut entries) = revoke_registry().lock() { entries.insert(session_id, BusinessRevokeEntry { device_id, generation, session_id, halt: halt.clone() }); }
+    (halt.clone(), BusinessRevokeRegistration { session_id, halt })
+}
+pub fn halt_business_impact(impact: &boreas_pki::v4_revoke_fence::Impact) {
+    if let Ok(entries) = revoke_registry().lock() {
+        for entry in entries.values() {
+            let principal_match = impact.principal.as_ref().is_some_and(|p| matches!(p, boreas_pki::v4_revoke_fence::Principal::Device { id, generation } if *id == entry.device_id && *generation == entry.generation));
+            if principal_match || impact.session == Some(entry.session_id) { entry.halt.store(true, Ordering::SeqCst); }
+        }
+    }
+}
+
 /// Current per-session packet facts. `local_ip` is always the local endpoint's
 /// source IP on `ToPeer`; `remote_ip` is always the remote endpoint's IP.
 pub struct SessionPacketFacts {
@@ -422,8 +472,7 @@ pub fn pump_address_transport(live: &mut LiveSession, now_us: u64) -> Result<(),
         if let Err(pe) = session.poll_authorized(now, now_us) {
             return Err(format!("poll_authorized in address pump: {pe:?}"));
         }
-        if let Err(_we) = live.address_streams[i].write(session) {
-        }
+        live.address_streams[i].write(session).map_err(|e| format!("write address stream: {e:?}"))?;
     }
     Ok(())
 }
@@ -440,8 +489,11 @@ pub fn read_address_message(live: &mut LiveSession, id: StreamId, now_us: u64) -
     let now = mono_ms(live.epoch);
     let pos = live.address_streams.iter().position(|s| s.stream_id() == id).ok_or("no address stream")?;
     let session = live.runtime.session_mut().map_err(|e| format!("{e:?}"))?;
-    let _ = session.poll_authorized(now, now_us);
-    let _ = live.address_streams[pos].write(session);
+    match session.poll_authorized(now, now_us) {
+        Ok(_) | Err(boreas_tunnel::v4_business_session::SessionError::Busy) => {},
+        Err(e) => return Err(format!("poll authorized address read: {e:?}")),
+    }
+    live.address_streams[pos].write(session).map_err(|e| format!("write address stream: {e:?}"))?;
     live.address_streams[pos].read(session).map_err(|e| format!("read address: {e:?}"))
 }
 
@@ -484,6 +536,7 @@ pub trait CorePoolHandler {
     fn handle_address(&mut self, grant: &boreas_pki::v4_attach::VerifiedAttachmentGrant, msg: &AddrMsg, now_us: u64) -> Result<Option<AddrMsg>, String>;
     fn is_quarantined_or_expired(&mut self, edge_ip: Ipv4Addr, grant: &boreas_pki::v4_attach::VerifiedAttachmentGrant, now_us: u64) -> Result<bool, String>;
     fn tick_pool(&mut self, addresses: &[Ipv4Addr], now_us: u64);
+    fn committed_lease_expiry_us(&mut self, _edge_ip: Ipv4Addr) -> Option<u64> { None }
 }
 
 /// Edge-side dynamic lease renewal context (all verified tokens).
@@ -640,14 +693,13 @@ pub fn run_session_loop(
     mut renew_store: Option<RenewStore>,
     mut core_pool: Option<&mut (dyn CorePoolHandler + '_)>,
     mut scheduler: Option<&mut dyn FnMut() -> Result<(), String>>,
+    mut freshness_probe: Option<&mut dyn FnMut(u64) -> bool>,
+    authority: Option<LiveAuthorityOptions>,
 ) -> Result<String, String> {
-
-    struct AlwaysLiveGate;
-    impl BusinessFreshnessGate for AlwaysLiveGate {
-        fn is_current(&self) -> bool {
-            true
-        }
-    }
+    let halt = authority.as_ref().map(|a| a.halt.clone()).unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+    let _registration = authority.and_then(|a| a.registration);
+    let owner_ok = Arc::new(AtomicBool::new(true));
+    let poisoned = Arc::new(AtomicBool::new(false));
 
     let crypto = make_business_crypto(&spec.pq_pem, spec.local_identity, spec.peer_identity, spec.peer_spki)?;
     let acl = spec.acl.clone();
@@ -690,7 +742,7 @@ pub fn run_session_loop(
         remote_ip,
         local_identity,
         peer_identity,
-        Arc::new(AlwaysLiveGate),
+        Arc::new(LiveBusinessFreshnessGate { halt: halt.clone(), owner_ok: owner_ok.clone(), poisoned: poisoned.clone() }),
         binding_check,
         1400,
         wall_now_us(&mut 0)?,
@@ -699,6 +751,9 @@ pub fn run_session_loop(
 
     let mut utc_floor = wall_now_us(&mut 0)?;
     let now_us_init = utc_floor;
+    if let Some(probe) = freshness_probe.as_deref_mut() {
+        if !probe(now_us_init) { owner_ok.store(false, Ordering::Release); return Err("business freshness owner denied session".into()); }
+    }
     let grant_clone = spec.grant.clone();
 
     if spec.is_edge {
@@ -727,9 +782,19 @@ pub fn run_session_loop(
     let mut renew_start_us = 0u64;
     let mut last_pool_tick_us = now_us_init;
     let mut renew_cert: Option<Vec<u8>> = None;
+    let mut last_freshness_probe = Instant::now();
 
     loop {
+        if halt.load(Ordering::SeqCst) { return Ok("business-revoked".to_owned()); }
         let now_us = wall_now_us(&mut utc_floor)?;
+        if last_freshness_probe.elapsed() >= Duration::from_millis(100) {
+            last_freshness_probe = Instant::now();
+            if let Some(probe) = freshness_probe.as_deref_mut() {
+                let current = probe(now_us);
+                if !current { owner_ok.store(false, Ordering::Release); return Ok("business-revoked".to_owned()); }
+                if owner_ok.load(Ordering::Acquire) { owner_ok.store(true, Ordering::Release); }
+            }
+        }
         if spec.max_duration.is_some_and(|d| start.elapsed() >= d) {
             break;
         }
@@ -785,8 +850,9 @@ pub fn run_session_loop(
                                 if let Some(reply) = pool.handle_address(&grant_clone, &msg, now_us)? {
                                     // New epoch from renewal commit:
                                     if let AddrMsg::Assign { .. } = &reply {
-                                        // Lease remains the same IP; epoch advances. Packet binding
-                                        // stays the same lease IP. `routable` on new epoch passes.
+                                        if let Some(expiry) = pool.committed_lease_expiry_us(edge_lease_ip) {
+                                            expires_cell.store(expiry.min(spec.trusted_until_us), Ordering::Release);
+                                        }
                                     }
                                     send_address(&mut live, id, &reply)?;
                                     pump_address_transport(&mut live, now_us)?;

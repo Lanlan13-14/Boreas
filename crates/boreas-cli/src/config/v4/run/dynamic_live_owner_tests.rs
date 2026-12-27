@@ -1575,7 +1575,7 @@ fn post_handoff_business_forwards_e2e_packets_enforces_acl_and_renews_lease() {
             };
             let r = bl::run_session_loop(
                 business, &edge_hub, &edge_cfg.business, spec, Some(rctx), Some(rstore),
-                None, None,
+                None, None, None, None,
             );
             let final_image = store.load_client_slot().unwrap();
             outcome.retire().unwrap();
@@ -1641,7 +1641,7 @@ fn post_handoff_business_forwards_e2e_packets_enforces_acl_and_renews_lease() {
         };
         let core_r = bl::run_session_loop(
             business, &hub, &core_cfg.business, spec, None, None,
-            Some(&mut pool_h), None,
+            Some(&mut pool_h), None, None, None,
         );
         outcome.retire().unwrap();
 
