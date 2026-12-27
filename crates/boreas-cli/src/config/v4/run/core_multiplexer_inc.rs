@@ -463,6 +463,42 @@ fn core_handshake_worker(
                 })?
         }
     };
+    // Online invitation multiplexing over WSS (after outer TLS + WebSocket upgrade):
+    // Clients on wss:// links run PskStream inside the WebSocket byte stream; the first
+    // application byte is 0x42 ('B'). Normal tunnel clients start inner TLS with 0x16.
+    let transport = if class == V4Transport::Wss {
+        let keepalive = transport.keepalive();
+        let mut raw = transport.into_stream();
+        let mut first = [0u8; 1];
+        let mut read_n = 0usize;
+        let deadline_read = Instant::now() + std::time::Duration::from_secs(3);
+        while Instant::now() < deadline_read {
+            match raw.read(&mut first) {
+                Ok(1) => { read_n = 1; break; }
+                Ok(0) => break,
+                Ok(_) => break,
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut || e.kind() == std::io::ErrorKind::Interrupted => {
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                }
+                Err(_) => break,
+            }
+        }
+        let adapter = crate::next_p2::online_invite_runtime::DuplexStreamAdapter {
+            inner: raw,
+            prefix: if read_n == 1 { first.to_vec() } else { Vec::new() },
+            prefix_pos: 0,
+        };
+        if read_n == 1 && first[0] == crate::next_p2::psk_transport::PSK_MAGIC_BYTE {
+            let io = crate::next_p2::online_invite_runtime::InviteIo(Box::new(adapter));
+            let invite_root = StateRoot::derive(config).map(|r| r.path).unwrap_or_default();
+            let _ = crate::next_p2::online_invite_runtime::serve_invitation_io(io, &invite_root);
+            return Err(RunError::HttpComplete);
+        }
+        let boxed: Box<dyn boreas_tunnel::stream::Duplex> = Box::new(adapter);
+        boreas_tunnel::v4_transport::TransportSession::wrap_stream(boxed, class, keepalive)
+    } else {
+        transport
+    };
     // Consulted only for a key that completed mTLS and that the Core document
     // does not name. The record is fully re-verified at this instant, and the
     // acceptor then binds it to the real handshake key.
