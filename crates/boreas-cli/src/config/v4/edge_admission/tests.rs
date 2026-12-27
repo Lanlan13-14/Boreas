@@ -41,6 +41,7 @@ impl Lab {
             validity_hours: 1,
             lease_ttl_seconds: None,
             udp_ports: vec![51820],
+            full_materials: false,
             force: false,
         })
         .unwrap()

@@ -939,7 +939,7 @@ mod native {
         loop {
             let now = time_not_before(trusted_now_us()?, utc_floor)?;
             utc_floor = now;
-            let loaded_config = load::load(path).map_err(RunError::Load)?.config;
+            let loaded_config = load::load(path).map_err(RunError::Load)?.into_runtime();
             let role = loaded_config.role;
             // A Core listener is reachable only through start_configured, which
             // always installs the startup gate. None is the Edge path.
@@ -1080,8 +1080,7 @@ mod native {
             + Send
             + 'static,
     {
-        let loaded = load::load(path).map_err(RunError::Load)?;
-        let config = loaded.config;
+        let config = load::load(path).map_err(RunError::Load)?.into_runtime();
         gate(&config)?;
         // Startup gate: identical fail-closed semantics to
         // `RevocationFence::with_provider(...).check(Action::Startup)` /
@@ -4853,11 +4852,14 @@ mod native {
         // Local routing intent needs independently verified RouteGrant and
         // RouteOwnership objects; the static assignment/permit does not carry
         // them. Refuse rather than silently installing only part of the intent.
-        let has_route_grant = config.business.route_grant.is_some();
-        if !has_route_grant
+        // The overlay prefix itself is part of the root-signed network policy,
+        // so an Edge that forwards business traffic needs no extra grant for
+        // it. Any other prefix still does.
+        let has_route_grant = config.business.route_grant.is_some() || config.business.enabled;
+        if config.business.route_grant.is_none()
             && (!config.routing.accept.is_empty()
                 || !config.routing.advertise.is_empty()
-                || config.routing.accept_overlay)
+                || (config.routing.accept_overlay && !config.business.enabled))
         {
             return Err(RunError::RouteAuthorityUnavailable);
         }

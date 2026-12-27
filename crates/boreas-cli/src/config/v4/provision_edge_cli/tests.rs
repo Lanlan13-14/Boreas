@@ -108,6 +108,7 @@ fn issue_args(core_toml: &Path, out_dir: &Path, signing_dir: &Path, device_id: u
         validity_hours: 24,
         lease_ttl_seconds: None,
         udp_ports: vec![51820],
+            full_materials: true,
         force: false,
     }
 }

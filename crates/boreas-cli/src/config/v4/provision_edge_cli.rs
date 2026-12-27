@@ -49,7 +49,10 @@ pub struct IssueEdgeArgs {
     pub static_reserve_ip: Option<Ipv4Addr>,
     pub validity_hours: u64,
     pub lease_ttl_seconds: Option<u64>,
+    /// Allowed UDP service ports. Empty: any overlay traffic.
     pub udp_ports: Vec<u16>,
+    /// Spell out every signed object instead of the minimal bundled form.
+    pub full_materials: bool,
     pub force: bool,
 }
 
@@ -66,7 +69,8 @@ impl IssueEdgeArgs {
         let mut static_reserve_ip: Option<Ipv4Addr> = None;
         let mut validity_hours: u64 = 24;
         let mut lease_ttl_seconds: Option<u64> = None;
-        let mut udp_ports: Vec<u16> = vec![51820];
+        let mut udp_ports: Vec<u16> = Vec::new();
+        let mut full_materials = false;
         let mut force = false;
         let mut i = 0usize;
         while i < args.len() {
@@ -128,23 +132,13 @@ impl IssueEdgeArgs {
                     }
                     udp_ports.push(p);
                 }
+                "--full-materials" => full_materials = true,
+                "--minimal" => full_materials = false,
                 "--force" => force = true,
                 _ if a.starts_with('-') => return Err("E_ISSUE_USAGE".into()),
                 _ => positional.push(a.to_owned()),
             }
             i += 1;
-        }
-        // Deduplicate the implicit default when explicit ports were given:
-        // if the user supplied any --udp-port, drop the seeded default.
-        let explicit_udp = args.iter().any(|a| a == "--udp-port");
-        if explicit_udp {
-            let seeded = udp_ports.first().copied() == Some(51820) && udp_ports.len() > 1;
-            if seeded {
-                udp_ports.remove(0);
-            }
-            if udp_ports.is_empty() {
-                udp_ports = vec![51820];
-            }
         }
         if positional.len() != 2 {
             return Err("E_ISSUE_USAGE".into());
@@ -180,6 +174,7 @@ impl IssueEdgeArgs {
             validity_hours,
             lease_ttl_seconds,
             udp_ports,
+            full_materials,
             force,
         })
     }
@@ -541,8 +536,13 @@ pub fn issue_dynamic_edge(args: &IssueEdgeArgs) -> Result<PathBuf, String> {
         .map(u16::to_string)
         .collect::<Vec<_>>()
         .join(", ");
+    let ports = if port_list.is_empty() {
+        String::new()
+    } else {
+        format!("allowed-udp-ports = [{port_list}]\n")
+    };
     let biz = format!(
-        "\n[business]\nenabled = true\nallowed-udp-ports = [{port_list}]\nrenew-before-seconds = 8\nroute-grant = \"{}\"\nroute-grant-authorization = \"{}\"\nroute-grant-ed25519 = \"{}\"\nroute-grant-mldsa65 = \"{}\"\n",
+        "\n[business]\nenabled = true\n{ports}route-grant = \"{}\"\nroute-grant-authorization = \"{}\"\nroute-grant-ed25519 = \"{}\"\nroute-grant-mldsa65 = \"{}\"\n",
         b64_std(&grant_env),
         b64_std(&ra_raw),
         hex_lo(&ra_ed),
@@ -672,6 +672,10 @@ pub fn issue_dynamic_edge(args: &IssueEdgeArgs) -> Result<PathBuf, String> {
     let out_path = args
         .out_dir
         .join(format!("edge-{}.toml", args.device_id));
+    if !args.full_materials {
+        let full: toml::Table = text.parse().map_err(|_| "E_ISSUE_RENDER")?;
+        text = super::credential_bundle::minimize(&full).map_err(|e| e.to_string())?;
+    }
     write_verified_edge(&args.out_dir, &out_path, &text, now, args.force)?;
     write_admission_record(config, &out_path, &slot.edge_tls_cert_pem, now)?;
     Ok(out_path)
@@ -752,9 +756,9 @@ fn write_verified_edge(
     // Self-verify the exact staged bytes through the real loader (0600 file in
     // 0700 private directory chain) and Material::from_config + provision.
     let verify_result = (|| -> Result<(), String> {
-        let loaded = load(&staging).map_err(|e| e.to_string())?;
+        let config = load(&staging).map_err(|e| e.to_string())?.into_runtime();
         let material =
-            Material::from_config(&loaded.config).map_err(|e| format!("{e:?}"))?;
+            Material::from_config(&config).map_err(|e| format!("{e:?}"))?;
         let provisioned = material
             .provision(now)
             .map_err(|e| format!("E_ISSUE_SELF_VERIFY: {e:?}"))?;
@@ -800,7 +804,9 @@ fn write_admission_record(
     now: u64,
 ) -> Result<(), String> {
     use super::edge_admission::{EdgeAdmission, write_private};
-    let edge = load(edge_toml).map_err(|e| format!("E_ISSUE_ADMISSION: {e}"))?.config;
+    let edge = load(edge_toml)
+        .map_err(|e| format!("E_ISSUE_ADMISSION: {e}"))?
+        .into_runtime();
     let spki = X509::from_pem(edge_cert_pem.as_bytes())
         .and_then(|cert| cert.public_key())
         .and_then(|key| key.public_key_to_der())
@@ -815,6 +821,30 @@ fn write_admission_record(
         .map_err(|e| format!("E_ISSUE_ADMISSION: {e}"))?;
     write_private(&admission_path(edge_toml), &record.encode())
         .map_err(|e| format!("E_ISSUE_ADMISSION: {e}"))
+}
+
+/// `minimize-edge <edge.toml> <out.toml>`: rewrite a full Edge document in the
+/// minimal form. The result is verified like a newly issued one; the source
+/// file is left untouched.
+pub fn run_minimize(args: &[String]) -> (u8, String, String) {
+    let [source, target] = args else {
+        return (2, String::new(), "E_MINIMIZE_USAGE: minimize-edge <edge-toml> <out-toml>".into());
+    };
+    let (source, target) = (Path::new(source), Path::new(target));
+    let result = (|| {
+        load(source).map_err(|e| e.to_string())?;
+        let full: toml::Table = fs::read_to_string(source)
+            .map_err(|e| format!("E_MINIMIZE_READ: {e}"))?
+            .parse()
+            .map_err(|_| "E_MINIMIZE_READ")?;
+        let text = super::credential_bundle::minimize(&full).map_err(|e| e.to_string())?;
+        let out_dir = target.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        write_verified_edge(out_dir, target, &text, now_us()?, false)
+    })();
+    match result {
+        Ok(()) => (0, format!("edge={}\n", target.display()), String::new()),
+        Err(error) => (1, String::new(), error),
+    }
 }
 
 /// CLI entrypoint: `issue-dynamic-edge <core.toml> <out-dir> --signing-dir ..`.

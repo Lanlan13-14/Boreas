@@ -10,6 +10,12 @@ mod canonical;
 mod cli;
 #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
 pub(crate) mod control_provision;
+#[cfg(feature = "openssl-inner-tls")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(dead_code, reason = "issuing minimal documents is Linux-only")
+)]
+pub(crate) mod credential_bundle;
 pub(crate) mod dynamic_runtime;
 #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
 pub(crate) mod edge_admission;

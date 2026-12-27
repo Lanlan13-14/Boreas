@@ -11,7 +11,8 @@ use super::{
 };
 
 const USAGE: &str = "boreas config provision-core <out-dir> [<core-state-dir>] [--port <port>] [--force]
-                     boreas config issue-dynamic-edge <existing-core-toml> <out-dir> --signing-dir <dir> --device-id <u16> [--device-label <label>] [--static-reserve-ip <ipv4>] [--validity-hours <N>] [--lease-ttl-seconds <S>] [--udp-port <port>] [--root-keys-dir <dir>] [--ia-keys-dir <dir>] [--force]
+                     boreas config issue-dynamic-edge <existing-core-toml> <out-dir> --signing-dir <dir> --device-id <u16> [--device-label <label>] [--static-reserve-ip <ipv4>] [--validity-hours <N>] [--lease-ttl-seconds <S>] [--udp-port <port>] [--root-keys-dir <dir>] [--ia-keys-dir <dir>] [--full-materials] [--force]
+                     boreas config minimize-edge <edge-toml> <out-toml>
                      boreas config admit-edge <core-toml> <edge-N.admission.toml>
                      boreas config sign-revocation <core-config> <event.tbs> <binding> <root-ed.sig> <root-pq.sig> <ed.der> <pq.der> (openssl-inner-tls; hex envelope)\n\
                      boreas config check <path>\n\
@@ -52,6 +53,10 @@ pub(crate) fn run(args: &[String]) -> (u8, String, String) {
             let _ = rest;
             return (2, String::new(), "E_ISSUE_PLATFORM_UNSUPPORTED".into());
         }
+    }
+    #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
+    if let Some(rest) = args.strip_prefix(&["minimize-edge".to_owned()]) {
+        return super::provision_edge_cli::run_minimize(rest);
     }
     if let Some(rest) = args.strip_prefix(&["admit-edge".to_owned()]) {
         #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
@@ -179,6 +184,8 @@ fn fail_load(command: Command, error: &LoadError) -> (u8, String, String) {
             ),
             String::new(),
         ),
+        #[cfg(feature = "openssl-inner-tls")]
+        LoadError::Credential(_) => fail(command, "E_CREDENTIAL_BUNDLE"),
         LoadError::EdgeDirectory => fail(command, "E_DIR_EDGE_SINGLE_FILE"),
     }
 }
@@ -328,6 +335,7 @@ policy = "fixture-policy"
         let config = validate(shape, &[Part::new(0, "<single>", file)]).unwrap();
         let stdout = check(&Loaded {
             config,
+            runtime: None,
             shape,
             shards: 1,
             ignored_entries: 0,

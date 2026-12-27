@@ -552,6 +552,12 @@ fn shape(table: &Table) -> Result<Role, ConfigError> {
     }
 }
 
+/// A self-contained Edge credential (see `credential_bundle`), which holds the
+/// signed material a full document spells out and is therefore much larger
+/// than a single private key.
+const CREDENTIAL_BUNDLE_PREFIX: &str = "bvc1:";
+const CREDENTIAL_BUNDLE_MAX: usize = 131_072 + CREDENTIAL_BUNDLE_PREFIX.len();
+
 fn parse_edge_document(table: &Table) -> Result<Config, ConfigError> {
     if table.get("node").is_some() {
         return Err(fail(ErrorCode::RoleForbiddenSection, top("node")));
@@ -612,11 +618,15 @@ fn parse_edge_document(table: &Table) -> Result<Config, ConfigError> {
     };
     let credential = required_table(table, "credential", top("credential"))?;
     reject_unknown(credential, CREDENTIAL_KEYS, "credential")?;
+    let bundled = credential
+        .get("private")
+        .and_then(Value::as_str)
+        .is_some_and(|text| text.starts_with(CREDENTIAL_BUNDLE_PREFIX));
     let private = secret_field(
         credential,
         "private",
         child("credential", "private"),
-        PRIVATE_CREDENTIAL_MAX,
+        if bundled { CREDENTIAL_BUNDLE_MAX } else { PRIVATE_CREDENTIAL_MAX },
     )?;
     let certificate = optional_public_blob(
         credential,
@@ -1819,7 +1829,9 @@ fn business_section(table: &Table) -> Result<super::model::BusinessConfig, Confi
     };
     let bt = table_at(value, top("business"))?;
     reject_unknown(bt, BUSINESS_KEYS, "business")?;
-    out.enabled = optional_bool(bt, "enabled", child("business", "enabled"))?;
+    if bt.contains_key("enabled") {
+        out.enabled = optional_bool(bt, "enabled", child("business", "enabled"))?;
+    }
     for (key, target) in [
         ("allowed-udp-ports", &mut out.allowed_udp_ports),
         ("allowed-tcp-ports", &mut out.allowed_tcp_ports),
@@ -1862,9 +1874,6 @@ fn business_section(table: &Table) -> Result<super::model::BusinessConfig, Confi
             root_auth_ed: ed_bytes,
             root_auth_pq: pq_bytes,
         });
-    }
-    if out.enabled && out.allowed_udp_ports.is_empty() && out.allowed_tcp_ports.is_empty() {
-        return Err(fail(ErrorCode::MissingField, child("business", "allowed-udp-ports")));
     }
     Ok(out)
 }

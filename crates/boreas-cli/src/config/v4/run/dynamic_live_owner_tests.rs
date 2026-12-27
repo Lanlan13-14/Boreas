@@ -2496,6 +2496,12 @@ fn multi_edge_shared_tun_and_peer_forwarding() {
                 out.push_str(&format!("address = \"10.200.1.1:{port}\"\n"));
             } else if core && line.starts_with("advertise = \"") {
                 out.push_str(&format!("advertise = \"direct://10.200.1.1:{port}\"\n"));
+            } else if line.starts_with("allowed-udp-ports")
+                || line.starts_with("route-grant")
+                || line.starts_with("renew-before-seconds")
+            {
+                // Defaults only: any overlay traffic, and the overlay route
+                // authorized by the signed network policy.
             } else if !core && line.starts_with("endpoint = ") {
                 out.push_str(&format!("endpoint = \"direct://10.200.1.1:{port}\"\n"));
             } else {
@@ -2507,6 +2513,13 @@ fn multi_edge_shared_tun_and_peer_forwarding() {
     };
     rewrite(&core_cfg_path, true);
     rewrite(&a_cfg_path, false);
+    let a_full_path = a_cfg_path;
+    let a_cfg_path = cfg_out.join("edge-a-minimal.toml");
+    let minimized = crate::config::v4::provision_edge_cli::run_minimize(&[
+        a_full_path.display().to_string(),
+        a_cfg_path.display().to_string(),
+    ]);
+    assert_eq!(minimized.0, 0, "minimize-edge failed: {minimized:?}");
     // Second Edge from the same offline root, issued after the Core exists.
     let b_cfg_path = crate::config::v4::provision_edge_cli::issue_dynamic_edge(
         &crate::config::v4::provision_edge_cli::IssueEdgeArgs {
@@ -2520,12 +2533,19 @@ fn multi_edge_shared_tun_and_peer_forwarding() {
             static_reserve_ip: None,
             validity_hours: 1,
             lease_ttl_seconds: None,
-            udp_ports: vec![51820],
+            udp_ports: Vec::new(),
+            full_materials: false,
             force: false,
         },
     )
     .expect("issue second dynamic edge");
     rewrite(&b_cfg_path, false);
+    for path in [&a_cfg_path, &b_cfg_path] {
+        let text = fs::read_to_string(path).unwrap();
+        for section in ["[hop]", "[business]", "route-grant", "device-ed25519-private"] {
+            assert!(!text.contains(section), "minimal Edge document shows {section}");
+        }
+    }
 
     let exe = std::env::current_exe().unwrap();
     let spawn = |pid: u32, var: &str, cfg: &Path, state: &Path| -> u32 {
@@ -2612,6 +2632,11 @@ fn multi_edge_shared_tun_and_peer_forwarding() {
     let a_core = ping(a_pid, &a_ip, "10.20.1.1", 5);
     let b_core = ping(b_pid, &b_ip, "10.20.1.1", 5);
     let a_b = ping(a_pid, &a_ip, &b_ip, 20);
+    let icmp = Command::new("nsenter")
+        .args(["--target", &a_pid.to_string(), "--net", "--mount", "--", "ping", "-c", "3", "-W", "2", &b_ip])
+        .output()
+        .unwrap();
+    if !icmp.status.success() { failures.push("A->B ICMP".into()); }
     udp_echo(a_pid, &a_ip);
     thread::sleep(Duration::from_millis(300));
     let b_a = ping(b_pid, &b_ip, &a_ip, 20);

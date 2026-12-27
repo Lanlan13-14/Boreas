@@ -331,17 +331,14 @@ fn core_handshake_worker(
     Ok(CoreHandshake { exchange, class, entrance, admitted })
 }
 
-/// One Core process-wide TUN carrying the Core VIP and, with a signed
-/// RouteGrant, the overlay routes. Sessions never create their own device.
+/// One Core process-wide TUN carrying the Core VIP and the overlay route, which
+/// a signed RouteGrant or else the root-signed network policy authorizes. Sessions never create their own device.
 fn core_shared_network(
     config: &Config,
     provisioned: &super::super::material::ProvisionedCore,
     core_vip: std::net::Ipv4Addr,
 ) -> Result<LinuxNetGuard, RunError> {
     let tun = LinuxTunSettings::create(None, MAX_LINUX_TUN_MTU);
-    if config.business.route_grant.is_none() {
-        return super::super::linux_net::install_overlay_vip_tun(core_vip, tun).map_err(RunError::LinuxNet);
-    }
     let net_id = config.trust.network.octets();
     let now_us = trusted_now_us()?;
     let (pin, policy) = root_pin_and_policy_at(config, net_id, now_us)?;
@@ -611,8 +608,7 @@ where
         + 'static,
 {
     use super::super::business_live as bl;
-    let loaded = load::load(path).map_err(RunError::Load)?;
-    let config = loaded.config;
+    let config = load::load(path).map_err(RunError::Load)?.into_runtime();
     gate(&config)?;
     // Same fail-closed startup gate as `run_path`, before any socket work.
     match provider.map(StartupProvider::check) {

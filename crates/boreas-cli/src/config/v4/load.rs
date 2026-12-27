@@ -11,6 +11,8 @@ pub(super) enum LoadError {
     Merge(merge::Error),
     Schema(schema::ConfigError),
     EdgeDirectory,
+    #[cfg(feature = "openssl-inner-tls")]
+    Credential(super::credential_bundle::BundleError),
 }
 
 impl fmt::Display for LoadError {
@@ -19,6 +21,8 @@ impl fmt::Display for LoadError {
             Self::Source(error) => fmt::Display::fmt(error, f),
             Self::Merge(error) => fmt::Display::fmt(error, f),
             Self::Schema(error) => fmt::Display::fmt(error, f),
+            #[cfg(feature = "openssl-inner-tls")]
+            Self::Credential(error) => fmt::Display::fmt(error, f),
             Self::EdgeDirectory => {
                 f.write_str("E_DIR_EDGE_SINGLE_FILE: Edge requires a single file")
             }
@@ -27,10 +31,27 @@ impl fmt::Display for LoadError {
 }
 
 pub(super) struct Loaded {
+    /// The document exactly as written: what `show` and `digest` describe.
     pub(super) config: model::Config,
+    #[cfg_attr(
+        not(all(target_os = "linux", feature = "openssl-inner-tls")),
+        allow(dead_code, reason = "only the Linux OpenSSL runtime consumes it")
+    )]
+    pub(super) runtime: Option<model::Config>,
     pub(super) shape: source::Shape,
     pub(super) shards: usize,
     pub(super) ignored_entries: usize,
+}
+
+impl Loaded {
+    /// The configuration to run or verify, with a bundled credential expanded.
+    #[cfg_attr(
+        not(all(target_os = "linux", feature = "openssl-inner-tls")),
+        allow(dead_code, reason = "only the Linux OpenSSL runtime consumes it")
+    )]
+    pub(super) fn into_runtime(self) -> model::Config {
+        self.runtime.unwrap_or(self.config)
+    }
 }
 
 pub(super) fn load(path: &Path) -> Result<Loaded, LoadError> {
@@ -43,25 +64,43 @@ pub(super) fn load(path: &Path) -> Result<Loaded, LoadError> {
         .zip(0u8..)
         .map(|(member, slot)| merge::Part::new(slot, member.name().label(), member.text()))
         .collect::<Vec<_>>();
-    let config = validate(loaded.shape(), &parts)?;
+    let (config, runtime) = validate_expanded(loaded.shape(), &parts)?;
     Ok(Loaded {
         config,
+        runtime,
         shape: loaded.shape(),
         shards: parts.len(),
         ignored_entries: loaded.ignored_entries(),
     })
 }
 
+#[cfg(any(test, feature = "openssl-inner-tls"))]
 pub(super) fn validate(
     shape: source::Shape,
     parts: &[merge::Part<'_>],
 ) -> Result<model::Config, LoadError> {
+    validate_expanded(shape, parts).map(|(config, _)| config)
+}
+
+/// The document as written, and the one the runtime uses when a bundled
+/// credential expands to more than what is written. Both pass the schema.
+fn validate_expanded(
+    shape: source::Shape,
+    parts: &[merge::Part<'_>],
+) -> Result<(model::Config, Option<model::Config>), LoadError> {
     let table = merge::merge(parts).map_err(LoadError::Merge)?;
     let config = schema::parse_document(&table).map_err(LoadError::Schema)?;
     if shape == source::Shape::Directory && config.role == model::Role::Edge {
         return Err(LoadError::EdgeDirectory);
     }
-    Ok(config)
+    #[cfg(feature = "openssl-inner-tls")]
+    if config.role == model::Role::Edge
+        && let Some(full) = super::credential_bundle::expand(&table).map_err(LoadError::Credential)?
+    {
+        let runtime = schema::parse_document(&full).map_err(LoadError::Schema)?;
+        return Ok((config, Some(runtime)));
+    }
+    Ok((config, None))
 }
 
 #[cfg(test)]
