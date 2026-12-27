@@ -51,6 +51,17 @@ impl BusinessFreshnessGate for LiveBusinessFreshnessGate {
     }
 }
 
+/// Shared production decision used by the Core owner probe and disk-backed tests.
+pub(crate) fn core_revocation_current(
+    index: &boreas_pki::v4_revoke_fence::FenceIndex,
+    log: &boreas_pki::v4_revocation_log::RevocationLog,
+    principal: &boreas_pki::v4_revoke_fence::Principal,
+    session_id: [u8; 16],
+    access_epoch: u64,
+) -> bool {
+    !log.local_gap_or_conflict() && index.check(principal, session_id, access_epoch, &[]).is_ok()
+}
+
 /// Session-specific revocation controls supplied independently of the spec.
 pub struct LiveAuthorityOptions {
     pub halt: Arc<AtomicBool>,
@@ -67,9 +78,9 @@ fn revoke_registry() -> &'static Mutex<std::collections::BTreeMap<[u8; 16], Busi
 pub struct BusinessRevokeRegistration { session_id: [u8; 16], halt: Arc<AtomicBool> }
 impl Drop for BusinessRevokeRegistration {
     fn drop(&mut self) {
-        if let Ok(mut entries) = revoke_registry().lock() {
-            if entries.get(&self.session_id).is_some_and(|e| Arc::ptr_eq(&e.halt, &self.halt)) { entries.remove(&self.session_id); }
-        }
+        if let Ok(mut entries) = revoke_registry().lock()
+            && entries.get(&self.session_id).is_some_and(|e| Arc::ptr_eq(&e.halt, &self.halt))
+        { entries.remove(&self.session_id); }
     }
 }
 pub fn register_business_revoke(device_id: u16, generation: u64, session_id: [u8; 16]) -> (Arc<AtomicBool>, BusinessRevokeRegistration) {
@@ -751,9 +762,8 @@ pub fn run_session_loop(
 
     let mut utc_floor = wall_now_us(&mut 0)?;
     let now_us_init = utc_floor;
-    if let Some(probe) = freshness_probe.as_deref_mut() {
-        if !probe(now_us_init) { owner_ok.store(false, Ordering::Release); return Err("business freshness owner denied session".into()); }
-    }
+    if let Some(probe) = freshness_probe.as_deref_mut()
+        && !probe(now_us_init) { owner_ok.store(false, Ordering::Release); return Err("business freshness owner denied session".into()); }
     let grant_clone = spec.grant.clone();
 
     if spec.is_edge {
@@ -849,10 +859,9 @@ pub fn run_session_loop(
                             AddrMsg::Renew { .. } => {
                                 if let Some(reply) = pool.handle_address(&grant_clone, &msg, now_us)? {
                                     // New epoch from renewal commit:
-                                    if let AddrMsg::Assign { .. } = &reply {
-                                        if let Some(expiry) = pool.committed_lease_expiry_us(edge_lease_ip) {
-                                            expires_cell.store(expiry.min(spec.trusted_until_us), Ordering::Release);
-                                        }
+                                    if let AddrMsg::Assign { .. } = &reply
+                                        && let Some(expiry) = pool.committed_lease_expiry_us(edge_lease_ip) {
+                                        expires_cell.store(expiry.min(spec.trusted_until_us), Ordering::Release);
                                     }
                                     send_address(&mut live, id, &reply)?;
                                     pump_address_transport(&mut live, now_us)?;
@@ -1035,4 +1044,29 @@ pub fn close_address(live: &mut LiveSession, id: StreamId) -> Result<(), String>
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod freshness_tests {
+    use super::*;
+    use boreas_pki::v4_revoke_fence::{Impact, Principal};
+
+    #[test]
+    fn cleanup_halt_is_sticky_for_live_gate() {
+        let session_id = [0x59; 16];
+        let (halt, _guard) = register_business_revoke(7, 3, session_id);
+        let gate = LiveBusinessFreshnessGate {
+            halt: halt.clone(), owner_ok: Arc::new(AtomicBool::new(true)),
+            poisoned: Arc::new(AtomicBool::new(false)),
+        };
+        assert!(gate.is_current());
+        halt_business_impact(&Impact {
+            principal: Some(Principal::Device { id: 7, generation: 3 }),
+            session: None, fence_generation: 1, duplicate: false,
+        });
+        assert!(!gate.is_current());
+        gate.owner_ok.store(true, Ordering::Release);
+        gate.poisoned.store(false, Ordering::Release);
+        assert!(!gate.is_current(), "revoked session must never revive");
+    }
 }

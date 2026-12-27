@@ -363,7 +363,7 @@ where
         };
         let sid = grant_probe.session_id().as_bytes();
         let mut check = |index: &boreas_pki::v4_revoke_fence::FenceIndex, log: &boreas_pki::v4_revocation_log::RevocationLog, _head: &boreas_pki::v4_address_store::Head| {
-            Ok(!log.local_gap_or_conflict() && index.check(&principal, sid, grant_probe.access_epoch(), &[]).is_ok())
+            Ok(bl::core_revocation_current(index, log, &principal, sid, grant_probe.access_epoch()))
         };
         super::super::dynamic_runtime::DynamicAddressGate::with_address_gate(
             st, utc, &principal, sid, grant_probe.access_epoch(), &mut check,
