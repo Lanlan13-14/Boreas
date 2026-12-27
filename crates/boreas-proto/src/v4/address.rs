@@ -6,6 +6,11 @@
 //! runtime. This candidate format is not a frozen interoperable wire registry.
 
 const MAGIC: &[u8; 4] = b"BADD";
+/// SignedAck bytes outside the variable-length body: header and binding
+/// (66) plus both signatures.
+const SIGNED_ACK_SIGNATURES: usize =
+    crate::v4_device_lease_ack::ED_SIGNATURE_LEN + crate::v4_device_lease_ack::PQ_SIGNATURE_LEN;
+const SIGNED_ACK_FIXED: usize = 66 + SIGNED_ACK_SIGNATURES;
 pub const MAX_MESSAGE: usize = 4096;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Error;
@@ -105,7 +110,9 @@ impl Message {
             Self::SignedAck { lease, epoch, session, address, correlation,
                 tbs, ed25519, mldsa65 } => {
                 if *correlation == [0; 16]
-                    || tbs.len() != crate::v4_device_lease_ack::TBS_LEN
+                    || !(crate::v4_device_lease_ack::TBS_MIN_LEN
+                        ..=crate::v4_device_lease_ack::TBS_MAX_LEN)
+                        .contains(&tbs.len())
                     || ed25519.len() != crate::v4_device_lease_ack::ED_SIGNATURE_LEN
                     || mldsa65.len() != crate::v4_device_lease_ack::PQ_SIGNATURE_LEN
                 { return Err(Error); }
@@ -164,8 +171,15 @@ impl Message {
                 correlation: fixed(50)?, certificate_hash: raw[66..98].try_into().map_err(|_| Error)?,
                 expires: u64::from_be_bytes(raw[98..106].try_into().map_err(|_| Error)?),
             },
-            7 if raw.len() == 3649 => {
-                let body = crate::v4_device_lease_ack::AckBody::decode(&raw[66..276])
+            // Fixed fields, then the canonical body, then both fixed-size
+            // signatures: the body length follows from the total length.
+            7 if (SIGNED_ACK_FIXED + crate::v4_device_lease_ack::TBS_MIN_LEN
+                ..=SIGNED_ACK_FIXED + crate::v4_device_lease_ack::TBS_MAX_LEN)
+                .contains(&raw.len()) =>
+            {
+                let tbs_end = raw.len() - SIGNED_ACK_SIGNATURES;
+                let ed_end = tbs_end + crate::v4_device_lease_ack::ED_SIGNATURE_LEN;
+                let body = crate::v4_device_lease_ack::AckBody::decode(&raw[66..tbs_end])
                     .map_err(|_| Error)?;
                 let lease = fixed(6)?;
                 let epoch = u64::from_be_bytes(raw[22..30].try_into().map_err(|_| Error)?);
@@ -178,8 +192,8 @@ impl Message {
                     || body.address != address || body.nonce != correlation
                 { return Err(Error); }
                 Self::SignedAck { lease, epoch, session, address, correlation,
-                    tbs: raw[66..276].to_vec(), ed25519: raw[276..340].to_vec(),
-                    mldsa65: raw[340..3649].to_vec() }
+                    tbs: raw[66..tbs_end].to_vec(), ed25519: raw[tbs_end..ed_end].to_vec(),
+                    mldsa65: raw[ed_end..].to_vec() }
             }
     tag @ (3..=5 | 8) if raw.len() == if tag == 3 { 66 } else { 50 } => {
                 let lease = fixed(6)?;
@@ -250,6 +264,30 @@ mod tests {
             assert!(Message::decode(&bad).is_err());
         }
         assert_eq!(Message::decode(&raw).unwrap(), message);
+    }
+    #[test]
+    fn signed_ack_carries_bodies_with_wide_epochs() {
+        // Long-lived pools pass epoch 23: the canonical body grows by one byte
+        // per wide integer and must still round-trip exactly.
+        for (allocator_epoch, lease_epoch) in [(24u64, 1u64), (300, 70_000), (u64::MAX, u64::MAX)] {
+            let tbs = crate::v4_device_lease_ack::AckBody {
+                network: [1; 16], policy: [2; 32], subject: [3; 32], attachment: [4; 16],
+                core: 2, core_generation: 7, allocator_epoch, lease: [1; 16],
+                lease_epoch, session: [2; 16], address: [10, 1, 1, 1],
+                nonce: [3; 16], certificate_hash: [8; 32],
+            }.encode().unwrap();
+            assert!(tbs.len() > crate::v4_device_lease_ack::TBS_LEN);
+            let message = Message::SignedAck { lease: [1; 16], epoch: lease_epoch, session: [2; 16],
+                address: [10, 1, 1, 1], correlation: [3; 16], tbs,
+                ed25519: vec![4; 64], mldsa65: vec![5; 3309] };
+            let raw = message.encode().unwrap();
+            assert_eq!(Message::decode(&raw).unwrap(), message);
+            for n in [raw.len() - 1, raw.len() + 1] {
+                let mut bad = raw.clone();
+                bad.resize(n, 0);
+                assert!(Message::decode(&bad).is_err());
+            }
+        }
     }
     #[test]
     fn bounded_exact_roundtrip_and_reject_noncanonical() {
