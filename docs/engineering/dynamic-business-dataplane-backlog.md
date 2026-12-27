@@ -46,7 +46,7 @@
 
 - `native::start` 的 Core 接受循环在 `run.rs` 中按顺序 accept 并进入 `drive_live` -> `handoff_and_drive` -> `drive_business_live` -> `run_session_loop`；`run_session_loop` 一旦建立 BUSINESS 会话就会长期运行到租约过期、对端关闭或错误才返回。Core 安装的是按 `core_vip` 组织的单个 `CoreTunHub`/`outcome._network`，Edge 的目的地址在 `SessionLoopSpec` 中被限制为单个 `core_vip`。
 - 这意味着“单 Core 同时给多台 Edge 各自独立做长期 BUSINESS 包转发”“Core 一边维持多条 Edge 会话一边继续 accept 新 Edge”并没有被当前顺序会话循环完整实现；现有真实 E2E 只验证了 **1 Core + 1 Edge**。
-- `route_authority.rs` 的 `RouteGrant` 验证调用 `verify_route_grant_for_plan(..., local_core_id, ...)` 时**没有把 RouteGrant 的 `subject_node_id` / `SubjectIdentity` 与当前 Edge 的真实 node/device ID 做绑定校验**（`verify_and_authorize` 验证了 issuer 权限和对象签名，但返回值转 `boreas_tun::RouteGrant` 时丢掉了 `subject_node_id`）。`control_provision.rs` 里签的 subject 是固定 `node_id(1, 7, Edge)=7`，而生成器签发的 Edge `device_id` 也是 `0x0007`，测试只是恰好对齐；换真实动态租约 IP（`10.20.50.x`）后并没有按 lease IP/真实 node_id 重新核对 subject。
+- `route_authority.rs` 的 `RouteGrant` 验证调用 `verify_route_grant_for_plan(..., local_core_id, ...)` 时**没有把 RouteGrant 的 `subject_node_id` / `SubjectIdentity` 与当前会话真实主体绑定**（验证后转 `boreas_tun::RouteGrant` 时丢掉了 `subject_node_id`）。精确语义：ATTACH 中 `peer.node_id()` 等于 `initial_access.device_id()`（即 `[hop].edge-device-id`，且须等于 `grant.device_id()`，见 `v4_attach_session.rs:1077-1080`），**不是**动态租约 IPv4 尾段。`control_provision.rs` 签的 subject 是 `node_id(core_id, 7, Edge)`，只是在 `core_id=1`、`device_id=0x0007` 时恰好等于 `device_id`；一旦 `edge-device-id` 不是该值，grant 主体就对不上。绑定必须以当前已验证会话主体（Edge 侧 `grant.device_id()`、Core 侧被接纳会话的 `device_id()` 及 `SubjectIdentity::Node(...)`）为准并用测试钉死。
 
 **工程师要做的事**
 
@@ -97,7 +97,7 @@
 
 1. 统一静态与动态 Edge 的已验证路由规划入口：只要 `routing` 非空或需要安装授权路由，就从当前已验证的签名 `RouteGrant` 集合构造真实 `RoutePlan`，静态 Edge 同样走 `plan_local_routes` -> `apply_static_network`，不再传空 plan。
 2. 本地意图取交集：最终可安装前缀必须是 `本地 routing.accept（或明确的 accept-overlay 语义） ∩ 签名 RouteGrant.prefix ∩ 网络策略 allowed_prefixes ∩ 当前 session/access 允许范围`，且满足 `linux_net::validate_intent`。绝不能把 grant 前缀直接伪装成本地 intent。
-3. `RouteOwnership` 必须来自独立验证的所有权/委派证据（或与协议规范一致的已签名对象），不能只用 grant 字节 SHA-256 自造；把 `ownership_hash` 与真实签名对象绑定，处理 epoch、撤销、owner Core 迁移与冲突。
+3. 在现有 wire 契约下明确 ownership 映射与冲突规则：同一 `RoutePlan` 中同一 prefix 不得出现多个冲突 owner 同时安装；`owner_core` 与目标 Core 一致，ownership 哈希与 `route_instance_id`（绑定真实 `session_id`）共同参与安装归属；处理 epoch、撤销与 owner 冲突。
 4. 规划时使用真实的当前 session/access/address permit 有效性、规划前真实 OS 路由快照，以及完整探测出的 protected prefixes（管理网段、物理 LAN 网段、本机地址、策略路由等，不能只给空 Vec）。`CoreAuthenticatedSession` 和 Edge 的 `SessionGuard` 都要接真实存活/撤销状态，不能恒 `true`。
 5. 清理不再使用的恒拒 helper、误导性 `dead_code` reason、过时错误文案和注释；更新 `run/tests.rs` 中专门断言“缺 owner 报错”的旧单测，使其改为断言“已装配真实 owner；仅在真实材料缺失/撤销/冲突时拒绝”。
 6. 验收测试：静态 Edge 带有效 grant + 非空 accept 成功安装精确前缀；无 grant 的非空 accept 按明确规则处理（或作为未授权意图明确报配置错误，而不是伪装支持）；grant 比 accept 宽时只装交集；grant 比 accept 窄或不含目标时不装越界路由；foreign 路由冲突不覆盖、退出/重启只清理本实例 cookie 路由；`/0` 与 `allow-default` 仍拒绝。
