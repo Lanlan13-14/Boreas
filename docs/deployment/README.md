@@ -427,4 +427,6 @@ Boreas 支持“一个 TOML + `boreas <toml>` 启动”之外的**在线一次�
    - `boreas migrate inspect <旧配置文件或目录>` 列出哪些项可保留、哪些必须离线重签（输出自动脱敏私钥）；
    - `boreas migrate plan <源> --out-dir <目录>` 输出 `core.draft.toml`、`edge.draft.toml` 与 `MIGRATION-REVIEW.md`（带“草稿未激活”标记，绝不覆盖已有草稿）。
 
-> 邀请会话使用首字节 `0x42` 的 PSK 认证加密通道（AES-256-GCM + HKDF），与普通 TLS ClientHello（首字节 `0x16`）共享同一监听端口，**无需额外开放端口**。
+> 邀请会话使用首字节 `0x42` 的 PSK 认证加密通道（AES-256-GCM + HKDF）。`direct://` 邀请与普通 TLS ClientHello（首字节 `0x16`）共享同一 TCP 监听端口；`wss://` 邀请在完成标准外层 TLS 与 WebSocket Upgrade 后（同样走正常配置的隧道路径，可直接经过 CDN 回源），在 WebSocket 数据帧里传输加密邀请流（首字节同为 `0x42`，而普通隧道首字节为内层 TLS 的 `0x16`），**同样无需额外开放端口**。若使用私有 CA 签发的 WSS 证书，可设环境变量 `BOREAS_ENROLL_CA_FILE=/path/to/ca.pem` 指定信任的根证书。
+>
+> **旧运行时命令已退役**：`boreas node`、`boreas daemon`、`boreas ctl`、`boreas config-save-candidate` 和 `boreas pki v3-prepare` 已退役（返回退出码 `2` 并提示使用 `boreas <v4-config>` 或 `boreas migrate inspect`）。离线只读检查 `config-check` 与旧配置迁移审核 `migrate inspect` / `migrate plan` 保持可用。

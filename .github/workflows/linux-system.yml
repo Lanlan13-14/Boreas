@@ -102,7 +102,7 @@ jobs:
 
       - name: Verify online invitation enrollment and revocation persistence
         run: |
-          sudo -E env "PATH=$PATH"             cargo test --locked -p boreas-cli --bin boreas               --features openssl-inner-tls               next_p2::online_invite_runtime::tests::end_to_end_online_enrollment_over_real_tcp_loopback -- --nocapture --test-threads=1
+          sudo -E env "PATH=$PATH"             cargo test --locked -p boreas-cli --bin boreas               --features openssl-inner-tls               next_p2::online_invite_runtime::tests::end_to_end_online_enrollment_over_real_ -- --nocapture --test-threads=1
           sudo -E env "PATH=$PATH" cargo test --locked -p boreas-cli --bin boreas               next_exec::tests -- --test-threads=1
 
       - name: Exercise authenticated network

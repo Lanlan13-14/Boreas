@@ -1,0 +1,418 @@
+{
+  "reviewed_pins": [
+    {
+      "where": ".github/workflows/ci.yml:45",
+      "action": "actions/checkout",
+      "version": "v7",
+      "commit": "3d3c42e5aac5ba805825da76410c181273ba90b1"
+    },
+    {
+      "where": ".github/workflows/ci.yml:46",
+      "action": "dtolnay/rust-toolchain",
+      "version": "stable",
+      "commit": "39008827e6b4319a349e9a42dfc90579dd25f1ca"
+    },
+    {
+      "where": ".github/workflows/ci.yml:70",
+      "action": "actions/checkout",
+      "version": "v7",
+      "commit": "3d3c42e5aac5ba805825da76410c181273ba90b1"
+    },
+    {
+      "where": ".github/workflows/ci.yml:71",
+      "action": "dtolnay/rust-toolchain",
+      "version": "stable",
+      "commit": "39008827e6b4319a349e9a42dfc90579dd25f1ca"
+    },
+    {
+      "where": ".github/workflows/ci.yml:88",
+      "action": "actions/upload-artifact",
+      "version": "v7",
+      "commit": "cf430e030ddbb5b0abf93d22962f4752f3646cd9"
+    },
+    {
+      "where": ".github/workflows/ci.yml:111",
+      "action": "actions/checkout",
+      "version": "v7",
+      "commit": "3d3c42e5aac5ba805825da76410c181273ba90b1"
+    },
+    {
+      "where": ".github/workflows/ci.yml:113",
+      "action": "actions/setup-python",
+      "version": "v7",
+      "commit": "6d4fd22b20465ccc0f7354476588e8df7c9ca0e0"
+    },
+    {
+      "where": ".github/workflows/linux-system.yml:48",
+      "action": "actions/checkout",
+      "version": "v7",
+      "commit": "3d3c42e5aac5ba805825da76410c181273ba90b1"
+    },
+    {
+      "where": ".github/workflows/linux-system.yml:49",
+      "action": "dtolnay/rust-toolchain",
+      "version": "stable",
+      "commit": "39008827e6b4319a349e9a42dfc90579dd25f1ca"
+    },
+    {
+      "where": ".github/workflows/perf-acceptance.yml:36",
+      "action": "actions/checkout",
+      "version": "v7",
+      "commit": "3d3c42e5aac5ba805825da76410c181273ba90b1"
+    },
+    {
+      "where": ".github/workflows/perf-acceptance.yml:37",
+      "action": "dtolnay/rust-toolchain",
+      "version": "stable",
+      "commit": "39008827e6b4319a349e9a42dfc90579dd25f1ca"
+    },
+    {
+      "where": ".github/workflows/perf-acceptance.yml:67",
+      "action": "actions/upload-artifact",
+      "version": "v7",
+      "commit": "cf430e030ddbb5b0abf93d22962f4752f3646cd9"
+    },
+    {
+      "where": ".github/workflows/release.yml:71",
+      "action": "actions/checkout",
+      "version": "v7",
+      "commit": "3d3c42e5aac5ba805825da76410c181273ba90b1"
+    },
+    {
+      "where": ".github/workflows/release.yml:72",
+      "action": "dtolnay/rust-toolchain",
+      "version": "stable",
+      "commit": "39008827e6b4319a349e9a42dfc90579dd25f1ca"
+    },
+    {
+      "where": ".github/workflows/release.yml:108",
+      "action": "actions/upload-artifact",
+      "version": "v7",
+      "commit": "cf430e030ddbb5b0abf93d22962f4752f3646cd9"
+    },
+    {
+      "where": ".github/workflows/release.yml:121",
+      "action": "actions/checkout",
+      "version": "v7",
+      "commit": "3d3c42e5aac5ba805825da76410c181273ba90b1"
+    },
+    {
+      "where": ".github/workflows/release.yml:122",
+      "action": "actions/download-artifact",
+      "version": "v8",
+      "commit": "9000827ccba6bdab643e8b6fd33ac0654aef8333"
+    },
+    {
+      "where": ".github/workflows/security.yml:31",
+      "action": "actions/checkout",
+      "version": "v7",
+      "commit": "3d3c42e5aac5ba805825da76410c181273ba90b1"
+    },
+    {
+      "where": ".github/workflows/security.yml:32",
+      "action": "dtolnay/rust-toolchain",
+      "version": "stable",
+      "commit": "39008827e6b4319a349e9a42dfc90579dd25f1ca"
+    }
+  ],
+  "unpinned_debt": [
+    {
+      "workflow": ".github/workflows/ci.yml",
+      "uses": "actions/checkout@v7",
+      "occurrences": 0,
+      "ceiling": 3,
+      "first_line": null,
+      "settled": true
+    },
+    {
+      "workflow": ".github/workflows/ci.yml",
+      "uses": "actions/setup-python@v7",
+      "occurrences": 0,
+      "ceiling": 1,
+      "first_line": null,
+      "settled": true
+    },
+    {
+      "workflow": ".github/workflows/ci.yml",
+      "uses": "actions/upload-artifact@v7",
+      "occurrences": 0,
+      "ceiling": 1,
+      "first_line": null,
+      "settled": true
+    },
+    {
+      "workflow": ".github/workflows/ci.yml",
+      "uses": "dtolnay/rust-toolchain@stable",
+      "occurrences": 0,
+      "ceiling": 3,
+      "first_line": null,
+      "settled": true
+    },
+    {
+      "workflow": ".github/workflows/deploy.yml",
+      "uses": "actions/checkout@v7",
+      "occurrences": 0,
+      "ceiling": 2,
+      "first_line": null,
+      "settled": true
+    },
+    {
+      "workflow": ".github/workflows/deploy.yml",
+      "uses": "actions/download-artifact@v8",
+      "occurrences": 0,
+      "ceiling": 1,
+      "first_line": null,
+      "settled": true
+    },
+    {
+      "workflow": ".github/workflows/deploy.yml",
+      "uses": "actions/upload-artifact@v7",
+      "occurrences": 0,
+      "ceiling": 2,
+      "first_line": null,
+      "settled": true
+    },
+    {
+      "workflow": ".github/workflows/linux-system.yml",
+      "uses": "actions/checkout@v7",
+      "occurrences": 0,
+      "ceiling": 1,
+      "first_line": null,
+      "settled": true
+    },
+    {
+      "workflow": ".github/workflows/linux-system.yml",
+      "uses": "actions/setup-python@v7",
+      "occurrences": 0,
+      "ceiling": 1,
+      "first_line": null,
+      "settled": true
+    },
+    {
+      "workflow": ".github/workflows/linux-system.yml",
+      "uses": "actions/upload-artifact@v7",
+      "occurrences": 0,
+      "ceiling": 1,
+      "first_line": null,
+      "settled": true
+    },
+    {
+      "workflow": ".github/workflows/linux-system.yml",
+      "uses": "dtolnay/rust-toolchain@stable",
+      "occurrences": 0,
+      "ceiling": 1,
+      "first_line": null,
+      "settled": true
+    },
+    {
+      "workflow": ".github/workflows/native-device.yml",
+      "uses": "actions/checkout@v7",
+      "occurrences": 0,
+      "ceiling": 2,
+      "first_line": null,
+      "settled": true
+    },
+    {
+      "workflow": ".github/workflows/native-device.yml",
+      "uses": "actions/setup-python@v7",
+      "occurrences": 0,
+      "ceiling": 2,
+      "first_line": null,
+      "settled": true
+    },
+    {
+      "workflow": ".github/workflows/native-device.yml",
+      "uses": "actions/upload-artifact@v7",
+      "occurrences": 0,
+      "ceiling": 2,
+      "first_line": null,
+      "settled": true
+    },
+    {
+      "workflow": ".github/workflows/native-device.yml",
+      "uses": "dtolnay/rust-toolchain@stable",
+      "occurrences": 0,
+      "ceiling": 2,
+      "first_line": null,
+      "settled": true
+    },
+    {
+      "workflow": ".github/workflows/performance.yml",
+      "uses": "actions/checkout@v7",
+      "occurrences": 0,
+      "ceiling": 3,
+      "first_line": null,
+      "settled": true
+    },
+    {
+      "workflow": ".github/workflows/performance.yml",
+      "uses": "actions/download-artifact@v8",
+      "occurrences": 0,
+      "ceiling": 3,
+      "first_line": null,
+      "settled": true
+    },
+    {
+      "workflow": ".github/workflows/performance.yml",
+      "uses": "actions/setup-python@v7",
+      "occurrences": 0,
+      "ceiling": 3,
+      "first_line": null,
+      "settled": true
+    },
+    {
+      "workflow": ".github/workflows/performance.yml",
+      "uses": "actions/upload-artifact@v7",
+      "occurrences": 0,
+      "ceiling": 3,
+      "first_line": null,
+      "settled": true
+    },
+    {
+      "workflow": ".github/workflows/platforms.yml",
+      "uses": "actions/checkout@v7",
+      "occurrences": 0,
+      "ceiling": 3,
+      "first_line": null,
+      "settled": true
+    },
+    {
+      "workflow": ".github/workflows/platforms.yml",
+      "uses": "actions/download-artifact@v8",
+      "occurrences": 0,
+      "ceiling": 6,
+      "first_line": null,
+      "settled": true
+    },
+    {
+      "workflow": ".github/workflows/platforms.yml",
+      "uses": "actions/setup-python@v7",
+      "occurrences": 0,
+      "ceiling": 2,
+      "first_line": null,
+      "settled": true
+    },
+    {
+      "workflow": ".github/workflows/platforms.yml",
+      "uses": "actions/upload-artifact@v7",
+      "occurrences": 0,
+      "ceiling": 4,
+      "first_line": null,
+      "settled": true
+    },
+    {
+      "workflow": ".github/workflows/platforms.yml",
+      "uses": "dtolnay/rust-toolchain@stable",
+      "occurrences": 0,
+      "ceiling": 2,
+      "first_line": null,
+      "settled": true
+    },
+    {
+      "workflow": ".github/workflows/refresh-lock.yml",
+      "uses": "actions/checkout@v7",
+      "occurrences": 0,
+      "ceiling": 2,
+      "first_line": null,
+      "settled": true
+    },
+    {
+      "workflow": ".github/workflows/refresh-lock.yml",
+      "uses": "actions/download-artifact@v8",
+      "occurrences": 0,
+      "ceiling": 1,
+      "first_line": null,
+      "settled": true
+    },
+    {
+      "workflow": ".github/workflows/refresh-lock.yml",
+      "uses": "actions/upload-artifact@v7",
+      "occurrences": 0,
+      "ceiling": 1,
+      "first_line": null,
+      "settled": true
+    },
+    {
+      "workflow": ".github/workflows/refresh-lock.yml",
+      "uses": "dtolnay/rust-toolchain@stable",
+      "occurrences": 0,
+      "ceiling": 2,
+      "first_line": null,
+      "settled": true
+    },
+    {
+      "workflow": ".github/workflows/refresh-vectors.yml",
+      "uses": "actions/checkout@v7",
+      "occurrences": 0,
+      "ceiling": 1,
+      "first_line": null,
+      "settled": true
+    },
+    {
+      "workflow": ".github/workflows/refresh-vectors.yml",
+      "uses": "actions/setup-python@v7",
+      "occurrences": 0,
+      "ceiling": 1,
+      "first_line": null,
+      "settled": true
+    },
+    {
+      "workflow": ".github/workflows/refresh-vectors.yml",
+      "uses": "actions/upload-artifact@v7",
+      "occurrences": 0,
+      "ceiling": 1,
+      "first_line": null,
+      "settled": true
+    },
+    {
+      "workflow": ".github/workflows/release-promotion-gate.yml",
+      "uses": "actions/checkout@v7",
+      "occurrences": 0,
+      "ceiling": 2,
+      "first_line": null,
+      "settled": true
+    },
+    {
+      "workflow": ".github/workflows/release-promotion-gate.yml",
+      "uses": "actions/download-artifact@v8",
+      "occurrences": 0,
+      "ceiling": 1,
+      "first_line": null,
+      "settled": true
+    },
+    {
+      "workflow": ".github/workflows/release-promotion-gate.yml",
+      "uses": "actions/setup-python@v7",
+      "occurrences": 0,
+      "ceiling": 2,
+      "first_line": null,
+      "settled": true
+    },
+    {
+      "workflow": ".github/workflows/release-promotion-gate.yml",
+      "uses": "actions/upload-artifact@v7",
+      "occurrences": 0,
+      "ceiling": 2,
+      "first_line": null,
+      "settled": true
+    },
+    {
+      "workflow": ".github/workflows/sandbox-diagnostics.yml",
+      "uses": "actions/checkout@v7",
+      "occurrences": 0,
+      "ceiling": 1,
+      "first_line": null,
+      "settled": true
+    },
+    {
+      "workflow": ".github/workflows/sandbox-diagnostics.yml",
+      "uses": "actions/upload-artifact@v7",
+      "occurrences": 0,
+      "ceiling": 1,
+      "first_line": null,
+      "settled": true
+    }
+  ],
+  "remote_notes": [],
+  "errors": []
+}
