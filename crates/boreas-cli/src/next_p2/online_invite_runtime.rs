@@ -82,11 +82,18 @@ fn get_or_load_issuer(state_dir: &Path) -> Result<Arc<OfflineAuthorityMaterial>,
 pub fn serve_invitation_socket(tcp: TcpStream, core_state_dir: &Path) -> Result<(), String> {
     tcp.set_read_timeout(Some(Duration::from_secs(30))).ok();
     tcp.set_write_timeout(Some(Duration::from_secs(30))).ok();
+    let io = InviteIo(Box::new(tcp));
+    serve_invitation_io(io, core_state_dir)
+}
+
+fn handle_psk_conversation<S: std::io::Read + std::io::Write>(
+    stream: &mut super::psk_transport::PskStream<S>,
+    invite_id: [u8; 16],
+    core_state_dir: &Path,
+    coord: &Arc<Mutex<ServerInviteCoordinator>>,
+) -> Result<(), String> {
     let dir = invite_state_dir(core_state_dir);
-    let secret_store = InviteSecretStore::open(&dir)?;
-    let coord = coordinator_for_dir(&dir)?;
-    let secrets_for_lookup = move |invite_id: &[u8; 16]| -> Option<[u8; 32]> { secret_store.get_secret(invite_id) };
-    let (mut stream, invite_id) = super::psk_transport::PskStream::accept_server(tcp, secrets_for_lookup)?;
+    let _ = dir;
     let plaintext = stream.read_msg()?;
     let req = WireMessage::from_frame(&plaintext)?;
     let WireMessage::EnrollRequest {
@@ -119,36 +126,18 @@ pub fn serve_invitation_socket(tcp: TcpStream, core_state_dir: &Path) -> Result<
     let (status, reference_ordinal, result_digest, artifact_bytes, error_message_code) = {
         let mut c = coord.lock().map_err(|_| "coordinator lock poisoned".to_owned())?;
         c.handle_enroll_request(
-            now,
-            invite_id,
-            transaction_id,
-            request_digest,
-            ed_pub_der.clone(),
-            mldsa_pub_der.clone(),
-            pop_ed,
-            pop_mldsa,
-            secret_proof,
+            now, invite_id, transaction_id, request_digest,
+            ed_pub_der.clone(), mldsa_pub_der.clone(),
+            pop_ed, pop_mldsa, secret_proof,
             &move |ordinal: u64| -> Result<Vec<u8>, String> {
-                // Deterministic distinct device_id in host range [2..=251] from ordinal.
                 let host = 2u16 + ((ordinal.wrapping_sub(1) * 7) % 240) as u16;
-                let b = issuer.issue_for_client_keys(
-                    &ed_pub_der,
-                    &mldsa_pub_der,
-                    host,
-                    1,
-                    None,
-                    now,
-                )?;
+                let b = issuer.issue_for_client_keys(&ed_pub_der, &mldsa_pub_der, host, 1, None, now)?;
                 Ok(b.artifact_bytes)
             },
         )
     };
     let reply = WireMessage::EnrollReply {
-        status,
-        reference_ordinal,
-        result_digest,
-        artifact_bytes,
-        error_message_code,
+        status, reference_ordinal, result_digest, artifact_bytes, error_message_code,
     };
     stream.write_msg(&reply.to_frame()?)?;
     Ok(())
@@ -166,10 +155,8 @@ pub fn client_enroll_online(
     let invite_id = hex_decode_16(&params.invite_id_hex)?;
     let link_id_hex = params.invite_id_hex.clone();
 
-    let tcp = connect_tcp_endpoint(&params.endpoint)?;
-    tcp.set_read_timeout(Some(Duration::from_secs(30))).ok();
-    tcp.set_write_timeout(Some(Duration::from_secs(30))).ok();
-    let mut stream = super::psk_transport::PskStream::connect_client(tcp, invite_id, &secret32)?;
+    let io = connect_transport_endpoint(&params.endpoint)?;
+    let mut stream = super::psk_transport::PskStream::connect_client(io, invite_id, &secret32)?;
 
     let inflight = super::enroll_client_core::load_or_create_inflight(
         state_dir, invite_id, &link_id_hex, &secret32, now_us()?,
@@ -281,16 +268,104 @@ fn write_output_toml(output: &Path, bytes: &[u8], force: bool) -> Result<(), Str
     Ok(())
 }
 
-fn connect_tcp_endpoint(endpoint: &str) -> Result<TcpStream, String> {
-    if let Some(rest) = endpoint.strip_prefix("direct://") {
-        let mut addrs = rest.to_socket_addrs().map_err(|e| format!("resolve endpoint: {e}"))?;
-        let addr = addrs.next().ok_or("endpoint resolved to no addresses")?;
-        return TcpStream::connect_timeout(&addr, Duration::from_secs(15)).map_err(|e| format!("connect {addr}: {e}"));
+pub trait ReadWrite: std::io::Read + std::io::Write + Send {}
+impl<T: std::io::Read + std::io::Write + Send> ReadWrite for T {}
+
+/// Stream wrapper used by invitation transport (works for both raw TCP and WebSocket-over-TLS streams).
+pub struct InviteIo(pub Box<dyn ReadWrite>);
+
+impl std::io::Read for InviteIo {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> { self.0.read(buf) }
+}
+impl std::io::Write for InviteIo {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> { self.0.write(buf) }
+    fn flush(&mut self) -> std::io::Result<()> { self.0.flush() }
+}
+
+/// Read/Write adapter over `Box<dyn Duplex>` so `PskStream<S>` can run over WebSocket streams too.
+pub struct DuplexStreamAdapter {
+    pub inner: Box<dyn boreas_tunnel::stream::Duplex>,
+    pub prefix: Vec<u8>,
+    pub prefix_pos: usize,
+}
+impl std::io::Read for DuplexStreamAdapter {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        if self.prefix_pos < self.prefix.len() {
+            let n = (self.prefix.len() - self.prefix_pos).min(b.len());
+            b[..n].copy_from_slice(&self.prefix[self.prefix_pos..self.prefix_pos + n]);
+            self.prefix_pos += n;
+            return Ok(n);
+        }
+        self.inner.read(b)
+    }
+}
+impl std::io::Write for DuplexStreamAdapter {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> { self.inner.write(b) }
+    fn flush(&mut self) -> std::io::Result<()> { self.inner.flush() }
+}
+impl boreas_tunnel::stream::Duplex for DuplexStreamAdapter {
+    fn has_buffered_input(&self) -> bool {
+        self.prefix_pos < self.prefix.len() || self.inner.has_buffered_input()
+    }
+}
+
+pub fn connect_transport_endpoint(endpoint: &str) -> Result<InviteIo, String> {
+    use std::time::Instant;
+    if endpoint.starts_with("direct://") {
+        let rest = endpoint.strip_prefix("direct://").unwrap_or(endpoint);
+        let addr = rest.to_socket_addrs().map_err(|e| format!("resolve {endpoint}: {e}"))?.next()
+            .ok_or_else(|| format!("endpoint resolved to no address: {endpoint}"))?;
+        let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(15)).map_err(|e| format!("connect {addr}: {e}"))?;
+        tcp.set_nodelay(true).ok();
+        return Ok(InviteIo(Box::new(tcp)));
     }
     if endpoint.starts_with("wss://") {
-        return Err("enroll over wss:// requires TLS handshake wrapping; direct:// endpoints are supported directly in this build".into());
+        let ep = boreas_tunnel::ws_endpoint::WsEndpoint::parse(endpoint).map_err(|e| format!("bad wss endpoint: {e:?}"))?;
+        // Optional private CA roots (for private WSS deployments / CDN origin certs):
+        // 1) Explicit env BOREAS_ENROLL_CA_FILE pointing to a PEM CA file; or
+        // 2) Default public Web PKI roots.
+        let connector = match std::env::var_os("BOREAS_ENROLL_CA_FILE") {
+            Some(path) => {
+                let pem = std::fs::read(&path).map_err(|e| format!("read CA file {:?}: {e}", path))?;
+                boreas_tunnel::openssl_inner_tls::OpenSslOuterTlsConnector::with_root_certificates(&pem)
+                    .map_err(|e| format!("outer CA trust init failed: {e:?}"))?
+            }
+            None => boreas_tunnel::openssl_inner_tls::OpenSslOuterTlsConnector::web_pki()
+                .map_err(|e| format!("outer TLS init failed: {e:?}"))?,
+        };
+        let keepalive = boreas_tunnel::ws::WsKeepaliveInterval::new(30)
+            .map_err(|e| format!("keepalive config: {e:?}"))?;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let session = boreas_tunnel::v4_transport::dial_wss(
+            &boreas_tunnel::v4_transport::SystemDialer,
+            &boreas_tunnel::ws_endpoint::SystemWsEndpointResolver,
+            &ep,
+            &connector,
+            keepalive,
+            deadline,
+        ).map_err(|e| format!("WSS dial failed: {e:?}"))?;
+        let inner = session.into_stream();
+        return Ok(InviteIo(Box::new(DuplexStreamAdapter { inner, prefix: Vec::new(), prefix_pos: 0 })));
     }
-    Err("endpoint must start with direct://".into())
+    Err(format!("unsupported endpoint scheme (expected direct:// or wss://): {endpoint}"))
+}
+
+/// Handle an already-established transport session (Direct TCP or post-Upgrade WSS stream) for invitations.
+pub fn serve_invitation_transport(
+    inner: Box<dyn boreas_tunnel::stream::Duplex>,
+    core_state_dir: &Path,
+) -> Result<(), String> {
+    let io = InviteIo(Box::new(DuplexStreamAdapter { inner, prefix: Vec::new(), prefix_pos: 0 }));
+    serve_invitation_io(io, core_state_dir)
+}
+
+pub fn serve_invitation_io(io: InviteIo, core_state_dir: &Path) -> Result<(), String> {
+    let dir = invite_state_dir(core_state_dir);
+    let secret_store = InviteSecretStore::open(&dir)?;
+    let coord = coordinator_for_dir(&dir)?;
+    let secrets_for_lookup = move |invite_id: &[u8; 16]| -> Option<[u8; 32]> { secret_store.get_secret(invite_id) };
+    let (mut stream, invite_id) = super::psk_transport::PskStream::accept_server(io, secrets_for_lookup)?;
+    handle_psk_conversation(&mut stream, invite_id, core_state_dir, &coord)
 }
 
 fn hex_decode_16(s: &str) -> Result<[u8; 16], String> {
@@ -411,6 +486,155 @@ mod tests {
         assert!(r2.is_err(), "second client on max_successes=1 invite must be refused");
 
         // Wait briefly for server threads to finish then cleanup.
+        let _ = server_handle.join();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn end_to_end_online_enrollment_over_real_wss_tls() {
+        use crate::config::v4::control_provision::{ensure_0700_chain, provision_to_dir_opts};
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        use openssl::ssl::{SslAcceptor, SslMethod};
+        use openssl::x509::X509NameBuilder;
+        use std::io::Read;
+
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let euid = unsafe { libc::geteuid() };
+        let base_dir = [if euid == 0 { "/root".to_owned() } else { String::new() }, std::env::var("HOME").unwrap_or_default()]
+            .into_iter().find(|c| !c.is_empty() && std::fs::metadata(c).map(|m| m.uid() == euid && (m.mode() & 0o022) == 0).unwrap_or(false))
+            .expect("private home");
+        let root = PathBuf::from(base_dir).join(format!(".boreas-wss-e2e-{}-{}", std::process::id(), seq));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&root).unwrap();
+
+        // 1. Provision lab Core offline authority files.
+        let state_dir = root.join("core-state");
+        ensure_0700_chain(&state_dir).unwrap();
+        let free_port = {
+            let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let cfg_dir = root.join("cfg");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let (core_toml, _) = provision_to_dir_opts(&cfg_dir, &state_dir, free_port, 300, false).unwrap();
+
+        // 2. Self-signed outer TLS cert with SAN=IP:127.0.0.1 + DNS:localhost, and CA trust for client.
+        let ec_pkey = openssl::ec::EcKey::generate(&openssl::ec::EcGroup::from_curve_name(openssl::nid::Nid::X9_62_PRIME256V1).unwrap()).unwrap();
+        let pkey = openssl::pkey::PKey::from_ec_key(ec_pkey).unwrap();
+        let mut name = X509NameBuilder::new().unwrap();
+        name.append_entry_by_text("CN", "localhost").unwrap();
+        let name = name.build();
+        let mut builder = openssl::x509::X509Builder::new().unwrap();
+        builder.set_version(2).unwrap();
+        builder.set_serial_number(&openssl::bn::BigNum::from_u32(1001).unwrap().to_asn1_integer().unwrap()).unwrap();
+        builder.set_subject_name(&name).unwrap();
+        builder.set_issuer_name(&name).unwrap();
+        builder.set_pubkey(&pkey).unwrap();
+        let not_before = openssl::asn1::Asn1Time::days_from_now(0).unwrap();
+        let not_after = openssl::asn1::Asn1Time::days_from_now(2).unwrap();
+        builder.set_not_before(&not_before).unwrap();
+        builder.set_not_after(&not_after).unwrap();
+        let mut san = openssl::x509::extension::SubjectAlternativeName::new();
+        san.dns("localhost").ip("127.0.0.1");
+        let san_ext = san.build(&builder.x509v3_context(None, None)).unwrap();
+        builder.append_extension(san_ext).unwrap();
+        let bc = openssl::x509::extension::BasicConstraints::new().critical().ca().build().unwrap();
+        builder.append_extension(bc).unwrap();
+        builder.sign(&pkey, openssl::hash::MessageDigest::sha256()).unwrap();
+        let cert = builder.build();
+        let cert_pem = cert.to_pem().unwrap();
+
+        let mut acceptor_b = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+        acceptor_b.set_certificate(&cert).unwrap();
+        acceptor_b.set_private_key(&pkey).unwrap();
+        acceptor_b.check_private_key().unwrap();
+        let acceptor = acceptor_b.build();
+
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_root = root.join("server-invites");
+        std::fs::create_dir_all(&server_root).unwrap();
+        std::fs::set_permissions(&server_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Use IP in wss URL so rustls/openssl SNI & SAN match 127.0.0.1 SAN IP.
+        let endpoint = format!("wss://127.0.0.1:{port}/tunnel-wss");
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_micros() as u64;
+        let link = {
+            let coord = coordinator_for_dir(&invite_state_dir(&server_root)).unwrap();
+            let mut c = coord.lock().unwrap();
+            c.create_invitation(&endpoint, "52525252525252525252525252525252", &"a".repeat(64), super::super::enroll_state_machine::InviteMode::Device, 1, 3600, now).unwrap()
+        };
+        std::fs::write(server_root.join("issuer-meta.txt"), format!("{}\n{}\n", core_toml.display(), cfg_dir.display())).unwrap();
+
+        let server_handle = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(25);
+            let mut handled = 0;
+            while handled < 2 && std::time::Instant::now() < deadline {
+                if let Ok((tcp, _)) = listener.accept() {
+                    handled += 1;
+                    let acc = acceptor.clone();
+                    let sr = server_root.clone();
+                    std::thread::spawn(move || {
+                        tcp.set_read_timeout(Some(Duration::from_secs(10))).ok();
+                        tcp.set_write_timeout(Some(Duration::from_secs(10))).ok();
+                        if let Ok(tls_stream) = acc.accept(tcp) {
+                            // Outer WebSocket HTTP Upgrade on /tunnel-wss via ws::server_handshake_path:
+                            let ws_stream = boreas_tunnel::ws::server_handshake(tls_stream);
+                            if let Ok(mut ws_io) = ws_stream {
+                                // Inside WebSocket frames: first byte decides invite (0x42) vs tunnel (0x16).
+                                let mut first = [0u8; 1];
+                                if matches!(ws_io.read(&mut first), Ok(1)) {
+                                    // Reconstruct prefix stream with magic byte for PskStream::accept_server
+                                    struct WsPrefix<RW: std::io::Read + std::io::Write> { head: Vec<u8>, pos: usize, inner: RW }
+                                    impl<RW: std::io::Read + std::io::Write> std::io::Read for WsPrefix<RW> {
+                                        fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+                                            if self.pos < self.head.len() {
+                                                let n = (self.head.len() - self.pos).min(b.len());
+                                                b[..n].copy_from_slice(&self.head[self.pos..self.pos + n]);
+                                                self.pos += n;
+                                                return Ok(n);
+                                            }
+                                            self.inner.read(b)
+                                        }
+                                    }
+                                    impl<RW: std::io::Read + std::io::Write> std::io::Write for WsPrefix<RW> {
+                                        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> { self.inner.write(b) }
+                                        fn flush(&mut self) -> std::io::Result<()> { self.inner.flush() }
+                                    }
+                                    if first[0] == super::super::psk_transport::PSK_MAGIC_BYTE {
+                                        let prefixed = WsPrefix { head: first.to_vec(), pos: 0, inner: ws_io };
+                                        let io = InviteIo(Box::new(prefixed));
+                                        let _ = serve_invitation_io(io, &sr);
+                                    }
+                                }
+                            }
+                        }
+                    });
+                } else {
+                    std::thread::sleep(Duration::from_millis(30));
+                }
+            }
+        });
+
+        // Point client connector to our test root CA via BOREAS_ENROLL_CA_FILE
+        let ca_path = root.join("test-ca.pem");
+        std::fs::write(&ca_path, &cert_pem).unwrap();
+        unsafe { std::env::set_var("BOREAS_ENROLL_CA_FILE", &ca_path); }
+
+        let client_state = root.join("client1");
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&client_state).unwrap();
+        let out1 = root.join("edge-wss1.toml");
+        let r1 = client_enroll_online(&link, &out1, &client_state, false);
+        assert!(r1.is_ok(), "first wss enrollment failed: {:?}", r1.err());
+        assert!(out1.exists());
+
+        // Second client on the single-use wss link must be refused.
+        let client2_state = root.join("client2");
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&client2_state).unwrap();
+        let out2 = root.join("edge-wss2.toml");
+        let r2 = client_enroll_online(&link, &out2, &client2_state, false);
+        assert!(r2.is_err(), "second client on 1-use wss invite must fail");
+
+        unsafe { std::env::remove_var("BOREAS_ENROLL_CA_FILE"); }
         let _ = server_handle.join();
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -436,6 +436,12 @@ impl TransportSession {
     pub fn into_stream(self) -> Box<dyn Duplex> {
         self.stream
     }
+
+    /// Wrap an already-established byte stream into a `TransportSession` with the same class and keepalive policy.
+    /// Used by upper-layer multiplexer wrappers (e.g. replaying a peeked byte for online invitation probing).
+    pub fn wrap_stream(stream: Box<dyn Duplex>, class: V4Transport, keepalive: Option<WsKeepaliveInterval>) -> Self {
+        Self { stream, class, keepalive }
+    }
 }
 
 impl fmt::Debug for TransportSession {
