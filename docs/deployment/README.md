@@ -37,25 +37,38 @@ sudo install -d -m 0700 /etc/boreas
 如果想先在实验环境中立刻跑通“动态租约 + 加密数据面”，且使用**启用 `openssl-inner-tls` 的 Linux 二进制**，可以直接生成一整套自洽材料：
 
 ```sh
-# 实验生成器固定使用 net_id = 52...52、Core instance = "default"，
-# Core 生产状态根因此固定为下面这个路径；必须把预置 checkpoint/log 直接写进该目录。
-CORE_STATE=/var/lib/boreas/v4/52525252525252525252525252525252/core/default
-sudo boreas config provision-core /etc/boreas-lab "$CORE_STATE" --port 7443
-# 生成器只对最后一级目录 chmod 0700；用 create_dir_all 新建的上层目录默认可能是 0755，
-# 而 Boreas 要求 /var/lib/boreas 以下各级都为 0700，因此显式收紧整条链：
-sudo chmod 0700 /var/lib/boreas /var/lib/boreas/v4 \
-  /var/lib/boreas/v4/52525252525252525252525252525252 \
-  /var/lib/boreas/v4/52525252525252525252525252525252/core "$CORE_STATE"
+# 实验生成器固定使用 net_id = 52...52、Core instance = "default"。
+# 省略 <core-state-dir> 时，生成器自动把预置 Core 状态直接写到生产状态根
+# /var/lib/boreas/v4/52525252525252525252525252525252/core/default，
+# 并把整条目录链收紧为 0700（无需再手工推算路径或逐级 chmod）。
+sudo boreas config provision-core /etc/boreas-lab --port 7443
 ```
+
+旧两参数形式仍兼容：`boreas config provision-core <out-dir> <core-state-dir> [--port <port>] [--force]`，但显式传入的 `<core-state-dir>` 必须恰等于上面的生产路径，否则明确报 `E_PROVISION_STATE_PATH_MISMATCH` 并打印期望路径（不会静默写到运行时不读的目录）。新增 `--force` 时允许覆盖已存在的 `core.toml`/`edge.toml` 与密钥文件；默认不覆盖。
 
 生成结果：
 
 - `/etc/boreas-lab/core.toml` 与 `/etc/boreas-lab/edge.toml`（权限 `0600`，目录 `0700`），`create_new` 写入（目录里已有同名文件时会报错，换个新目录即可）；
-- 预置好的 Core checkpoint / 撤销日志状态文件位于 `$CORE_STATE`，owner 为执行命令的用户（用 `sudo` 即为 root，`0700`）；
+- 预置好的 Core checkpoint / 撤销日志状态文件位于 `/var/lib/boreas/v4/52525252525252525252525252525252/core/default`，owner 为执行命令的用户（用 `sudo` 即为 root，整条链 `0700`）；
+- 本次实验的根私钥与 IdentityAuthority 私钥落盘在 `/etc/boreas-lab/root-keys/`（`network-root-ed25519.pem`、`network-root-mldsa65.pem`）与 `/etc/boreas-lab/ia-keys/`（`identity-authority-ed25519.pem`、`identity-authority-mldsa65.pem`），目录 `0700`、文件 `0600`。这是本实验网络的离线签发根，请离线保管；后续追加 Edge 时复用同一目录，不要每次换根；
 - 配置已包含：`[addressing].dynamic = true`、动态池 `10.20.50.0/26`（租约范围 `10.20.50.10`–`10.20.50.40`）、完整的 21 键动态 `[hop]` 材料、Edge 的 `device-ed25519-private` / `device-mldsa65-private`、以及启用的 `[business]`（UDP `51820`，含签名 `RouteGrant` 覆盖 `10.20.0.0/16`）；
 - 默认监听与拨号地址都是 `127.0.0.1:7443`。跨两台主机部署时，把 `core.toml` 中 `[[listen]]` 的 `address` 和 `advertise`、以及 `edge.toml` 的 `endpoint` 改成 Core 的可达 IP（例如 `0.0.0.0:7443`、`direct://203.0.113.10:7443` 与 `direct://203.0.113.10:7443`）。
 
-> **实验材料边界**：`provision-core` 每次运行都会**新生成一对网络根密钥**、固定实验 `net_id`、24 小时材料有效期和固定地址段，适合功能验证与联调。正式生产网络请按下一节用离线网络 CA 为既有根体系签发材料，并使用正式离线签发流程生成动态束与 `RouteGrant`（工程化签发入口的完善项见[工程待办清单](../engineering/dynamic-business-dataplane-backlog.md)）。
+> **实验材料边界**：`provision-core` 每次运行都会**新生成一对网络根密钥**（并连同 IdentityAuthority 私钥一起落盘到 `root-keys/`/`ia-keys/` 供后续复用）、固定实验 `net_id`、24 小时材料有效期和固定地址段，适合功能验证与联调。正式生产网络请按下一节用离线网络 CA 为既有根体系签发材料。
+
+### 追加签发新的动态 Edge（不换根、不重启 Core）
+
+已有一台按上一步生成的 Core 时，可用同一套离线根/IA 密钥再签发新的动态 Edge，无需换根、**Core 无需为纯动态 Edge 修改 `static` 列表，也无需重启 Core**（只要 Core 的 directory/fence/epoch 未变）：
+
+```sh
+# --signing-dir 可直接指向 provision-core 的输出目录（自动识别 root-keys/ 与 ia-keys/），
+# 也可指向扁平放着 4 个 PEM 的目录，或用 --root-keys-dir/--ia-keys-dir 分别指定。
+sudo boreas config issue-dynamic-edge /etc/boreas-lab/core.toml /etc/boreas-lab/edges \
+  --signing-dir /etc/boreas-lab --device-id 17
+# 可选：--validity-hours 24 --lease-ttl-seconds 300 --udp-port 51820 --force
+```
+
+输出为 `<out-dir>/edge-<device-id>.toml`（文件 `0600`、目录 `0700`；已存在时默认报错，`--force` 才覆盖）。签发时会校验 signing 根公钥 pin 与 Core `[trust].root-pin` 完全一致、4 个私钥文件均为 `0600` 且非 symlink，并在进程内对生成文件跑真实 `load` + `Material::from_config` + `provision(now_us)` 验签，通过才写盘。生成的 Edge 顶层无 `address`，`RouteGrant` 的 `subject_node_id` 等于 `--device-id`。
 
 跨机使用快速实验配置时，在 Core 上改好 `core.toml` 的监听/公布地址与 `edge.toml` 的 `endpoint` 后，安全地把 `edge.toml` 复制到 Edge（其中含有该 Edge 的私钥）：
 

@@ -23,6 +23,8 @@ mod migration;
 mod model;
 mod plan;
 #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
+pub(crate) mod provision_edge_cli;
+#[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
 pub(crate) mod revocation_fence;
 #[cfg(all(target_os = "linux", feature = "openssl-inner-tls", test))]
 pub mod revocation_provider;

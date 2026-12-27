@@ -24,7 +24,7 @@ fn sign_one(key: &PKey<Private>, msg: &[u8]) -> Result<Vec<u8>, String> {
 /// Root-authorize a `RouteAuthority` issuer and produce one signed
 /// `RouteGrant` management object covering `prefix_ip/prefix_len` for
 /// `subject_node_id`. Returns `(root_authorization, route_grant_envelope)`.
-type IssuedRouteGrant = (VerifiedIssuerAuthorization, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
+pub type IssuedRouteGrant = (VerifiedIssuerAuthorization, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
 
 #[allow(clippy::too_many_arguments)]
 pub fn issue_route_authority_and_grant(
