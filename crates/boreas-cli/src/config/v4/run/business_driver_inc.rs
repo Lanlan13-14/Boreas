@@ -1,14 +1,5 @@
 // Included inside `mod native` in `run.rs` (shares `native` scope and imports).
 
-fn dynamic_pool_for_core_role(
-    provisioned: &super::super::material::ProvisionedMaterial,
-) -> Option<&super::super::material::ProvisionedDynamic> {
-    match provisioned {
-        super::super::material::ProvisionedMaterial::Core(c) => c.dynamic_context(),
-        super::super::material::ProvisionedMaterial::Edge(e) => e.dynamic_context(),
-    }
-}
-
 fn root_pin_and_policy_at(
     config: &Config,
     net_id: [u8; 16],
@@ -70,26 +61,13 @@ fn business_test_max_duration() -> Option<Duration> {
         .map(Duration::from_secs)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn drive_business_live<C, F>(
+fn drive_business_live(
     business: BusinessSession,
     outcome: &mut AttachedSession,
     config: &Config,
     provisioned: &super::super::material::ProvisionedMaterial,
-    dynamic_pool: Option<&DynamicPoolRuntime>,
-    startup: Option<&super::super::revocation_runtime::CoreStartup<C, F>>,
     scheduler: &mut Option<&mut dyn ReconciliationDriver>,
-) -> Result<String, RunError>
-where
-    C: boreas_pki::v4_address_store::Checkpoint + Send + 'static,
-    F: FnMut(
-            &boreas_proto::v4_revocation::Statement,
-            &boreas_pki::v4_revoke_fence::Impact,
-            u64,
-        ) -> io::Result<boreas_pki::v4_revocation_log::FenceState>
-        + Send
-        + 'static,
-{
+) -> Result<String, RunError> {
     use super::super::business_live as bl;
 
     let is_edge = outcome.core_hop.is_some();
@@ -134,13 +112,16 @@ where
             .ok_or(RunError::BusinessPrerequisite(BusinessPrerequisite::TunAndRoute))?;
         let tun = bl::linux_tun_from_queue(queue)
             .map_err(|_| RunError::BusinessPrerequisite(BusinessPrerequisite::TunAndRoute))?;
-        let hub = bl::CoreTunHub::new(tun, MAX_LINUX_TUN_MTU);
-
-        let acl = bl::build_acl(
+        let tun_view = bl::TunView::direct(tun);
+        // An Edge reaches every overlay member through its Core; the Core
+        // binds each relayed packet to the sending member's own address.
+        let overlay = bl::overlay_from_policy(&policy).ok_or(RunError::Permit("overlay-prefix"))?;
+        let acl = bl::build_session_acl(
             edge_ip,
             core_vip,
             &config.business.allowed_udp_ports,
             &config.business.allowed_tcp_ports,
+            true,
         )
         .map_err(RunError::BusinessText)?;
 
@@ -214,167 +195,22 @@ where
             max_duration: business_test_max_duration(),
             business_address_ref,
             epoch: outcome.started,
+            relay: Some(bl::RelayScope::EdgeMember { overlay }),
+            mtu: MAX_LINUX_TUN_MTU,
         };
         let mut sched_fn = || -> Result<(), String> {
             drive_scheduler_turn(scheduler).map_err(|e| format!("scheduler: {e:?}"))
         };
         return bl::run_session_loop(
-            business, &hub, &config.business, spec, renew_ctx, renew_store, None,
+            business, tun_view, spec, renew_ctx, renew_store, None,
             Some(&mut sched_fn), None, None,
         )
         .map_err(RunError::BusinessText);
     }
 
-    // Core side:
-    let (pq_pem, core_vip_octets, core_local_identity, own_core_gen) = match provisioned {
-        super::super::material::ProvisionedMaterial::Core(c) => {
-            let own = c.own_core();
-            let core_id = own.core_id();
-            let vip = boreas_pki::expected_vip(core_id, 1, boreas_pki::NodeRole::Core)
-                .map_err(|_| RunError::Permit("unspecified"))?;
-            let core_node_id = boreas_pki::node_id(core_id, 1, boreas_pki::NodeRole::Core)
-                .map_err(|_| RunError::Permit("unspecified"))?;
-            let local_id = boreas_tunnel::PeerIdentity::policy_bound(
-                c.operational_grant().verified().net_id(),
-                core_node_id,
-                own.identity_generation(),
-                boreas_crypto::NodeRole::Core,
-                policy,
-            )
-            .ok_or(RunError::Permit("unspecified"))?;
-            (
-                c.local_private_key_pem().to_vec(),
-                vip,
-                local_id,
-                own.identity_generation(),
-            )
-        }
-        _ => return Err(RunError::RoleMismatch),
-    };
-    let _ = own_core_gen;
-    let core_vip = std::net::Ipv4Addr::from(core_vip_octets);
-    let edge_ip = seal
-        .dynamic_permit()
-        .map(|dp| std::net::Ipv4Addr::from(dp.address()))
-        .or_else(|| outcome.permit.as_ref().map(|p| std::net::Ipv4Addr::from(p.address())))
-        .ok_or(RunError::Permit("unspecified"))?;
-
-    if outcome._network.is_none() {
-        let guard = if config.business.route_grant.is_some() {
-            let net_id = config.trust.network.octets();
-            let (pin, pol) = root_pin_and_policy_at(config, net_id, observe_time(&mut 0)?)?;
-            let instance_id = route_instance_id(config, outcome);
-            let core_id_u8 = outcome.grant.target_core_id();
-            let plan = super::super::route_authority::build_verified_route_plan(
-                &config.business, &config.routing, &pol, &pin, net_id,
-                core_id_u8, core_vip, instance_id, outcome.grant.access_epoch(), observe_time(&mut 0)?,
-            ).map_err(RunError::BusinessText)?;
-            super::super::linux_net::apply_core_overlay_network(
-                core_vip,
-                &plan,
-                net_id,
-                instance_id,
-                outcome.grant.session_id().as_bytes(),
-                pol.seq(),
-                outcome.grant.access_epoch(),
-                LinuxTunSettings::create(None, MAX_LINUX_TUN_MTU),
-            )
-            .map_err(RunError::LinuxNet)?
-        } else {
-            super::super::linux_net::install_overlay_vip_tun(
-                core_vip,
-                LinuxTunSettings::create(None, MAX_LINUX_TUN_MTU),
-            )
-            .map_err(RunError::LinuxNet)?
-        };
-        outcome.install_network(guard);
-    }
-    let queue = outcome
-        ._network
-        .as_mut()
-        .and_then(LinuxNetGuard::take_queue)
-        .ok_or(RunError::BusinessPrerequisite(BusinessPrerequisite::TunAndRoute))?;
-    let tun = bl::linux_tun_from_queue(queue)
-        .map_err(|_| RunError::BusinessPrerequisite(BusinessPrerequisite::TunAndRoute))?;
-    let hub = bl::CoreTunHub::new(tun, MAX_LINUX_TUN_MTU);
-
-    let acl = bl::build_acl(
-        core_vip,
-        edge_ip,
-        &config.business.allowed_udp_ports,
-        &config.business.allowed_tcp_ports,
-    )
-    .map_err(RunError::BusinessText)?;
-
-    let access = match provisioned {
-        super::super::material::ProvisionedMaterial::Core(c) => c.initial_access().clone(),
-        _ => return Err(RunError::RoleMismatch),
-    };
-    let initial_expires_us = seal
-        .dynamic_permit()
-        .map(|dp| dp.validity().1)
-        .or_else(|| seal.permit().map(|p| p.validity().1))
-        .unwrap_or(outcome.trusted_until_us);
-
-    let mut pool_handler = match (dynamic_pool, dynamic_pool_for_core_role(provisioned), startup) {
-        (Some(pool_rt), Some(dyn_prov), Some(st)) => Some(CoreBusinessPoolHandler {
-            pool: pool_rt,
-            startup: st,
-            access: access.clone(),
-            directory: dyn_prov.directory().clone(),
-            identity: dyn_prov.identity().clone(),
-        }),
-        _ => None,
-    };
-
-    let spec = bl::SessionLoopSpec {
-        is_edge: false,
-        is_dynamic: dynamic_pool.is_some(),
-        destination: edge_ip,
-        local_src_ip: core_vip,
-        remote_dst_ip: edge_ip,
-        local_identity: core_local_identity,
-        peer_identity,
-        peer_spki,
-        pq_pem,
-        acl,
-        grant: outcome.grant.clone(),
-        access,
-        trusted_until_us: outcome.trusted_until_us,
-        initial_expires_us,
-        max_duration: business_test_max_duration(),
-        business_address_ref,
-        epoch: outcome.started,
-    };
-    let mut sched_fn = || -> Result<(), String> {
-        drive_scheduler_turn(scheduler).map_err(|e| format!("scheduler: {e:?}"))
-    };
-    let (halt, registration) = bl::register_business_revoke(
-        outcome.grant.device_id(), outcome.grant.identity_generation(),
-        outcome.grant.session_id().as_bytes(),
-    );
-    let revoke_options = bl::LiveAuthorityOptions { halt, registration: Some(Box::new(registration)) };
-    let st = startup.ok_or(RunError::BusinessText("Core freshness owner missing".into()))?;
-    let grant_probe = outcome.grant.clone();
-    let mut freshness_probe = move |utc: u64| -> bool {
-        if !st.synchronized(utc, std::time::Instant::now()).unwrap_or(false) { return false; }
-        let principal = boreas_pki::v4_revoke_fence::Principal::Device {
-            id: grant_probe.device_id(), generation: grant_probe.identity_generation(),
-        };
-        let sid = grant_probe.session_id().as_bytes();
-        let mut check = |index: &boreas_pki::v4_revoke_fence::FenceIndex, log: &boreas_pki::v4_revocation_log::RevocationLog, _head: &boreas_pki::v4_address_store::Head| {
-            Ok(bl::core_revocation_current(index, log, &principal, sid, grant_probe.access_epoch()))
-        };
-        super::super::dynamic_runtime::DynamicAddressGate::with_address_gate(
-            st, utc, &principal, sid, grant_probe.access_epoch(), &mut check,
-        ).unwrap_or(false)
-    };
-    bl::run_session_loop(
-        business, &hub, &config.business, spec, None, None,
-        pool_handler.as_mut().map(|h| h as &mut (dyn bl::CorePoolHandler + '_)),
-        Some(&mut sched_fn), Some(&mut freshness_probe), Some(revoke_options),
-    )
-    .map_err(RunError::BusinessText)
+    // A BUSINESS Core never drives a session here: `run_core_multi` owns every
+    // Edge session together with the one shared TUN.
+    Err(RunError::RoleMismatch)
 }
 
 struct CoreBusinessPoolHandler<'a, C, F>
@@ -528,3 +364,4 @@ where
         }
     }
 }
+

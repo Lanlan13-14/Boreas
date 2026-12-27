@@ -111,6 +111,14 @@ pub(crate) fn start_with_provider(
 /// shapes are an absolute path, anything containing a separator (including
 /// `./`), or a lower-case `.toml` file name. The guarded source layer still
 /// rejects parent components, the bare root and an empty path.
+/// Private directory holding the admission records of the Core `config` names.
+#[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
+pub(crate) fn admitted_edges_directory(
+    config: &super::model::Config,
+) -> Option<std::path::PathBuf> {
+    native::admitted_edges_directory(config).ok()
+}
+
 pub(crate) fn path_argument(args: &[String]) -> Option<&str> {
     let [argument] = args else {
         return None;
@@ -629,6 +637,7 @@ mod native {
         core: boreas_pki::v4_attach::VerifiedCoreOperational,
         ed_der: Vec<u8>,
         pq_der: Vec<u8>,
+        #[cfg(test)]
         bundle: Arc<super::super::material::ProvisionedDynamic>,
         policy: boreas_pki::VerifiedNetworkContext,
     }
@@ -772,10 +781,12 @@ mod native {
                 core: core.clone(),
                 ed_der: ed_der.to_vec(),
                 pq_der: pq_der.to_vec(),
+                #[cfg(test)]
                 bundle: Arc::new(dynamic),
                 policy,
             })
         }
+        #[cfg(test)]
         fn bundle_ref(&self) -> &super::super::material::ProvisionedDynamic {
             &self.bundle
         }
@@ -913,13 +924,32 @@ mod native {
         loop {
             let now = time_not_before(trusted_now_us()?, utc_floor)?;
             utc_floor = now;
-            let role = load::load(path).map_err(RunError::Load)?.config.role;
+            let loaded_config = load::load(path).map_err(RunError::Load)?.config;
+            let role = loaded_config.role;
             // A Core listener is reachable only through start_configured, which
             // always installs the startup gate. None is the Edge path.
             if role == Role::Core && provider.is_none() {
                 return Err(RunError::RevocationStartup(
                     super::super::revocation_runtime::StartupError::Unsynchronized,
                 ));
+            }
+            // A BUSINESS Core serves every Edge concurrently on one shared TUN.
+            // The business-disabled Core keeps the single-session refusal path.
+            if role == Role::Core && loaded_config.business.enabled {
+                let startup = startup.ok_or(RunError::RevocationStartup(
+                    super::super::revocation_runtime::StartupError::Unsynchronized,
+                ))?;
+                return run_core_multi(
+                    path,
+                    &mut utc_floor,
+                    provider.as_ref(),
+                    startup,
+                    dynamic_pool.as_ref(),
+                    acceptor.ok_or(RunError::NamedCoreHop)?,
+                    listeners.ok_or(RunError::NamedCoreHop)?,
+                    outer.ok_or(RunError::HelloProfile)?,
+                    scheduler,
+                );
             }
             match run_path(
                 path,
@@ -1220,7 +1250,7 @@ mod native {
         // frame is terminal rather than forwarded without authorization.
         // bounded idle/wait turn inside `drive_live`, so Core peers keep
         // reconciling while this Edge session is alive.
-        drive_live(outcome, utc_floor, install_now_us, scheduler, &config, &provisioned, dynamic_pool, startup)
+        drive_live(outcome, utc_floor, install_now_us, scheduler, &config, &provisioned)
     }
 
     fn is_dynamic_edge(config: &Config) -> bool {
@@ -1694,6 +1724,7 @@ mod native {
         fn serve_dynamic_core<G: super::super::dynamic_runtime::DynamicAddressGate>(
             &mut self,
             pool: &DynamicPoolRuntime,
+            bundle: &super::super::material::ProvisionedDynamic,
             startup: &G,
             utc_floor: &mut u64,
             time_floor: u64,
@@ -1772,9 +1803,8 @@ mod native {
                             // the peer device's identity BEFORE passing to `dispatch_verified`.
                             // `dispatch_for_session` requires `identity: &VerifiedDeviceIdentity`.
                             // Compute verified device identity for this `grant` from
-                            // `pool.bundle_ref().reverify_identity_for` matching `grant.device_id`!
-                            let identity = pool
-                                .bundle_ref()
+                            // this Edge's own `bundle`, never from another device's.
+                            let identity = bundle
                                 .reverify_identity_for(
                                     &pool.policy,
                                     grant.device_id(),
@@ -1784,8 +1814,7 @@ mod native {
                                 .map_err(RunError::Material)?;
                             device_identity = Some(identity.clone());
                         }
-                        let identity_for_dispatch = pool
-                            .bundle_ref()
+                        let identity_for_dispatch = bundle
                             .reverify_identity_for(
                                 &pool.policy,
                                 grant.device_id(),
@@ -1992,21 +2021,15 @@ mod native {
     /// never a `PacketAuthority`: it cannot authorize a packet, a lane, a
     /// TUN route or an address.
     #[allow(clippy::too_many_arguments)]
-    fn drive_live<C, F>(
+    fn drive_live(
         mut outcome: AttachedSession,
         utc_floor: &mut u64,
         time_floor: u64,
         scheduler: &mut Option<&mut dyn ReconciliationDriver>,
         config: &Config,
         provisioned: &super::super::material::ProvisionedMaterial,
-        dynamic_pool: Option<&DynamicPoolRuntime>,
-        startup: Option<&super::super::revocation_runtime::CoreStartup<C, F>>,
-    ) -> Result<String, RunError>
-    where
-        C: boreas_pki::v4_address_store::Checkpoint + Send + 'static,
-        F: FnMut(&boreas_proto::v4_revocation::Statement, &boreas_pki::v4_revoke_fence::Impact, u64) -> io::Result<boreas_pki::v4_revocation_log::FenceState> + Send + 'static,
-    {
-        let result = handoff_and_drive(&mut outcome, utc_floor, time_floor, scheduler, config, provisioned, dynamic_pool, startup);
+    ) -> Result<String, RunError> {
+        let result = handoff_and_drive(&mut outcome, utc_floor, time_floor, scheduler, config, provisioned);
         outcome.retire()?;
         result
     }
@@ -2128,20 +2151,14 @@ mod native {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn handoff_and_drive<C, F>(
+    fn handoff_and_drive(
         outcome: &mut AttachedSession,
         utc_floor: &mut u64,
         time_floor: u64,
         scheduler: &mut Option<&mut dyn ReconciliationDriver>,
         config: &Config,
         provisioned: &super::super::material::ProvisionedMaterial,
-        dynamic_pool: Option<&DynamicPoolRuntime>,
-        startup: Option<&super::super::revocation_runtime::CoreStartup<C, F>>,
-    ) -> Result<String, RunError>
-    where
-        C: boreas_pki::v4_address_store::Checkpoint + Send + 'static,
-        F: FnMut(&boreas_proto::v4_revocation::Statement, &boreas_pki::v4_revoke_fence::Impact, u64) -> io::Result<boreas_pki::v4_revocation_log::FenceState> + Send + 'static,
-    {
+    ) -> Result<String, RunError> {
         if !config.business.enabled {
             let mut business = handoff_session(outcome, utc_floor, time_floor, scheduler)?;
             let result = drive_business(&mut business, outcome, utc_floor, time_floor, scheduler);
@@ -2150,7 +2167,7 @@ mod native {
             return result;
         }
         let business = handoff_session(outcome, utc_floor, time_floor, scheduler)?;
-        drive_business_live(business, outcome, config, provisioned, dynamic_pool, startup, scheduler)
+        drive_business_live(business, outcome, config, provisioned, scheduler)
     }
 
     /// Long-lived business pump. Only `SessionEvent::Open` on the Event lane
@@ -2311,6 +2328,16 @@ mod native {
         Ok(now)
     }
 
+    /// Verified admission directory of the Core `config` describes.
+    pub(crate) fn admitted_edges_directory(config: &Config) -> Result<PathBuf, RunError> {
+        if config.role != Role::Core {
+            return Err(RunError::RoleMismatch);
+        }
+        let root = StateRoot::derive(config)?;
+        root.ensure()?;
+        Ok(root.admitted_edges())
+    }
+
     /// Fixed, derived, owner-bound state root.
     ///
     /// Production accepts only [`INSTALL_BASE`] plus
@@ -2331,6 +2358,12 @@ mod native {
                 return Self::derive_under(&override_base, config);
             }
             Self::derive_under(Path::new(INSTALL_BASE), config)
+        }
+
+        /// Admission records live below the root, outside `DurableStore`'s
+        /// lock, so `admit-edge` works while the Core is running.
+        fn admitted_edges(&self) -> PathBuf {
+            self.path.join(super::super::edge_admission::DIRECTORY)
         }
 
         fn derive_under(base: &Path, config: &Config) -> Result<Self, RunError> {
@@ -2690,6 +2723,7 @@ mod native {
 
         fn commit_dynamic_grant(
             &self,
+            name: &str,
             key: [u8; 16],
             epoch: u64,
             payload: &[u8],
@@ -2705,7 +2739,7 @@ mod native {
             record.extend_from_slice(&epoch.to_be_bytes());
             record.extend_from_slice(&(payload.len() as u32).to_be_bytes());
             record.extend_from_slice(payload);
-            if let Some(existing) = self.read_if_present("dynamic-attach-state", MAX_DURABLE_RECORD)? {
+            if let Some(existing) = self.read_if_present(name, MAX_DURABLE_RECORD)? {
                 if existing.len() < 36 || existing[..8] != MAGIC[..] {
                     return Err(RunError::DurableConflict);
                 }
@@ -2722,7 +2756,7 @@ mod native {
                     return Err(RunError::DurableConflict);
                 }
             }
-            self.write_atomic("dynamic-attach-state", &record)
+            self.write_atomic(name, &record)
         }
 
         fn write_raw_atomic(&self, name: &str, bytes: &[u8]) -> std::io::Result<()> {
@@ -2752,8 +2786,8 @@ mod native {
             Ok(())
         }
 
-        fn read_dynamic_attach_epoch(&self) -> Result<Option<u64>, RunError> {
-            match self.read_if_present("dynamic-attach-state", MAX_DURABLE_RECORD)? {
+        fn read_dynamic_attach_epoch(&self, name: &str) -> Result<Option<u64>, RunError> {
+            match self.read_if_present(name, MAX_DURABLE_RECORD)? {
                 None => Ok(None),
                 Some(bytes) if bytes.len() >= 36 && &bytes[..8] == b"BNDYNAT1" => {
                     let prev_len = u32::from_be_bytes(bytes[32..36].try_into().map_err(|_| RunError::DurableShape)?) as usize;
@@ -3995,7 +4029,7 @@ mod native {
         let local_target =
             LocalCoreTarget::from_verified(target_node).ok_or(RunError::AdmissionInput)?;
         let previous_attach_epoch = if edge.address.is_none() {
-            store.read_dynamic_attach_epoch()?.or(store.read_attach_epoch()?)
+            store.read_dynamic_attach_epoch(DYNAMIC_ATTACH_STATE)?.or(store.read_attach_epoch()?)
         } else {
             store.read_attach_epoch()?
         };
@@ -4093,7 +4127,8 @@ mod native {
         startup: Option<&G>,
     ) -> Result<AttachedSession, RunError> {
         let initial_access = provisioned.initial_access().clone();
-        let assignment = provisioned.static_assignment().clone();
+        // `None`: an Edge admitted by record, which can only bootstrap a lease.
+        let assignment = provisioned.static_assignment().cloned();
         let core = provisioned.operational_grant().verified().clone();
         let binding = ChannelBinding::from_exporter(exchange.channel_binding());
         let attachment_signer = provisioned
@@ -4107,8 +4142,20 @@ mod native {
         let target_node = core_node_id(provisioned.own_core().core_id())?;
         let local_target =
             LocalCoreTarget::from_verified(target_node).ok_or(RunError::AdmissionInput)?;
-        let previous_attach_epoch = store.read_attach_epoch()?;
-        let previous_permit = store.read_permit_position()?;
+        let admitted_record = assignment.is_none().then(|| {
+            AdmittedAttachCommit::record_name(
+                initial_access.device_id(),
+                initial_access.identity_generation(),
+            )
+        });
+        let (previous_attach_epoch, previous_permit) = match admitted_record.as_deref() {
+            Some(name) => (store.read_dynamic_attach_epoch(name)?, None),
+            None => (store.read_attach_epoch()?, store.read_permit_position()?),
+        };
+        let commit: Box<dyn CoreAttachCommit> = match admitted_record {
+            Some(name) => Box::new(AdmittedAttachCommit { store: store.fork()?, name }),
+            None => Box::new(store.fork()?),
+        };
         // The snapshot preserves replay counters, not release/expiry fencing.
         // A freshly-created ledger cannot prove that an earlier session has
         // stopped using this address; never issue a second active permit.
@@ -4158,7 +4205,7 @@ mod native {
         let input = CoreAttachInput {
             admission,
             initial_access,
-            assignment: Some(assignment),
+            assignment,
             core,
             attachment_signer,
             permit_signer,
@@ -4175,7 +4222,7 @@ mod native {
             exchange,
             keepalive,
             input,
-            Box::new(store.fork()?),
+            commit,
             now_us,
             MonoTime::from_millis(0),
         )
@@ -4215,7 +4262,8 @@ mod native {
                 );
                 let startup = startup.ok_or(RunError::DynamicAddressLiveOwnerMissing)?;
                 let tf = *utc_floor;
-                outcome.serve_dynamic_core(pool, startup, utc_floor, tf, &mut None)?;
+                let bundle = provisioned.require_dynamic_context().map_err(RunError::Material)?;
+                outcome.serve_dynamic_core(pool, bundle, startup, utc_floor, tf, &mut None)?;
                 outcome.set_peer_transport_info(exchange_spki, exchange_peer_id);
                 Ok(outcome)
             }
@@ -4398,6 +4446,7 @@ mod native {
                         None,
                     )?;
                     self.commit_dynamic_grant(
+                        DYNAMIC_ATTACH_STATE,
                         request.verified_grant.attachment_id(),
                         request.verified_grant.attach_epoch(),
                         &payload,
@@ -4406,6 +4455,51 @@ mod native {
                 }
                 _ => Err(AttachCommitError::Rejected),
             }
+        }
+    }
+
+    /// Replay record of the one Edge a document names (and of an Edge itself).
+    const DYNAMIC_ATTACH_STATE: &str = "dynamic-attach-state";
+
+    /// Core commit for an Edge admitted by record. Devices count their attach
+    /// epochs independently, so each identity owns its replay record; sharing
+    /// one would refuse every device behind the highest counter. A static
+    /// permit is never accepted here.
+    struct AdmittedAttachCommit {
+        store: DurableStore,
+        name: String,
+    }
+
+    impl AdmittedAttachCommit {
+        fn record_name(device_id: u16, identity_generation: u64) -> String {
+            format!("dynamic-attach-{device_id:04x}-{identity_generation:016x}")
+        }
+    }
+
+    impl CoreAttachCommit for AdmittedAttachCommit {
+        fn commit(&mut self, request: CoreAttachCommitRequest<'_>) -> Result<(), AttachCommitError> {
+            if request.signed_permit.is_some()
+                || request.verified_permit.is_some()
+                || request.assignment.is_some()
+            {
+                return Err(AttachCommitError::Rejected);
+            }
+            let payload = encode_attachment(
+                request.signed_grant,
+                None,
+                None,
+                request.attachment_expires_us,
+                request.permit_expires_us,
+                Some(request.request_id),
+            )?;
+            self.store
+                .commit_dynamic_grant(
+                    &self.name,
+                    request.idempotency_key,
+                    request.verified_grant.attach_epoch(),
+                    &payload,
+                )
+                .map_err(map_commit)
         }
     }
 
@@ -4446,6 +4540,7 @@ mod native {
                         Some(request.request_id),
                     )?;
                     self.commit_dynamic_grant(
+                        DYNAMIC_ATTACH_STATE,
                         request.idempotency_key,
                         request.verified_grant.attach_epoch(),
                         &payload,
@@ -5207,6 +5302,7 @@ mod native {
     impl std::error::Error for RunError {}
 
     include!("run/business_driver_inc.rs");
+    include!("run/core_multiplexer_inc.rs");
 
     #[cfg(test)]
     mod tests {

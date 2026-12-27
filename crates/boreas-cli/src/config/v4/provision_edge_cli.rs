@@ -673,6 +673,7 @@ pub fn issue_dynamic_edge(args: &IssueEdgeArgs) -> Result<PathBuf, String> {
         .out_dir
         .join(format!("edge-{}.toml", args.device_id));
     write_verified_edge(&args.out_dir, &out_path, &text, now, args.force)?;
+    write_admission_record(config, &out_path, &slot.edge_tls_cert_pem, now)?;
     Ok(out_path)
 }
 
@@ -785,6 +786,37 @@ fn write_verified_edge(
     Ok(())
 }
 
+/// Path of the public admission record written beside `edge-<id>.toml`.
+pub fn admission_path(edge_toml: &Path) -> PathBuf {
+    edge_toml.with_extension("admission.toml")
+}
+
+/// Derive the public record from the Edge file just written, verify it exactly
+/// as the target Core will, and store it beside that file.
+fn write_admission_record(
+    core: &super::model::Config,
+    edge_toml: &Path,
+    edge_cert_pem: &str,
+    now: u64,
+) -> Result<(), String> {
+    use super::edge_admission::{EdgeAdmission, write_private};
+    let edge = load(edge_toml).map_err(|e| format!("E_ISSUE_ADMISSION: {e}"))?.config;
+    let spki = X509::from_pem(edge_cert_pem.as_bytes())
+        .and_then(|cert| cert.public_key())
+        .and_then(|key| key.public_key_to_der())
+        .map_err(|_| "E_ISSUE_ADMISSION: certificate")?;
+    let record = edge
+        .hop
+        .as_ref()
+        .and_then(|hop| EdgeAdmission::from_edge_hop(hop, &spki))
+        .ok_or("E_ISSUE_ADMISSION: evidence")?;
+    record
+        .verify(core, now)
+        .map_err(|e| format!("E_ISSUE_ADMISSION: {e}"))?;
+    write_private(&admission_path(edge_toml), &record.encode())
+        .map_err(|e| format!("E_ISSUE_ADMISSION: {e}"))
+}
+
 /// CLI entrypoint: `issue-dynamic-edge <core.toml> <out-dir> --signing-dir ..`.
 pub fn run(args: &[String]) -> (u8, String, String) {
     let parsed = match IssueEdgeArgs::parse(args) {
@@ -792,7 +824,11 @@ pub fn run(args: &[String]) -> (u8, String, String) {
         Err(code) => return (2, String::new(), code),
     };
     match issue_dynamic_edge(&parsed) {
-        Ok(path) => (0, format!("edge={}\n", path.display()), String::new()),
+        Ok(path) => (
+            0,
+            format!("edge={}\nadmission={}\n", path.display(), admission_path(&path).display()),
+            String::new(),
+        ),
         Err(e) => {
             if let Some(code) = e.split(':').next().filter(|c| c.starts_with("E_ISSUE")) {
                 (1, String::new(), format!("{code}: {e}"))

@@ -11,6 +11,8 @@ mod cli;
 #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
 pub(crate) mod control_provision;
 pub(crate) mod dynamic_runtime;
+#[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
+pub(crate) mod edge_admission;
 #[cfg(feature = "openssl-inner-tls")]
 pub mod enrollment;
 #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
