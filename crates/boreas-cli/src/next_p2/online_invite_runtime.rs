@@ -321,11 +321,15 @@ mod tests {
     fn end_to_end_online_enrollment_over_real_tcp_loopback() {
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         let base_dir = {
-            let cand = ["/root".to_owned(), std::env::var("HOME").unwrap_or_default(), "/var/tmp".to_owned()];
+            let euid = unsafe { libc::geteuid() };
+            let cand = [
+                if euid == 0 { "/root".to_owned() } else { String::new() },
+                std::env::var("HOME").unwrap_or_default(),
+            ];
             cand.into_iter().find(|c| {
                 if c.is_empty() { return false; }
-                std::fs::metadata(c).map(|m| m.is_dir() && (m.mode() & 0o022) == 0).unwrap_or(false)
-            }).unwrap()
+                std::fs::metadata(c).map(|m| m.is_dir() && m.uid() == euid && (m.mode() & 0o022) == 0).unwrap_or(false)
+            }).expect("no euid-owned private home directory")
         };
         let root = PathBuf::from(base_dir).join(format!(".boreas-online-e2e-{}-{}", std::process::id(), seq));
         let _ = std::fs::remove_dir_all(&root);

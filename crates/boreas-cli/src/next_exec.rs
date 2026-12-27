@@ -325,6 +325,19 @@ fn resolve_core_state_dir(core_config: &Path) -> Result<PathBuf, String> {
 }
 
 
+fn trusted_test_home() -> PathBuf {
+    let euid = unsafe { libc::geteuid() };
+    for c in [if euid == 0 { "/root".to_owned() } else { String::new() }, std::env::var("HOME").unwrap_or_default()] {
+        if c.is_empty() { continue; }
+        if let Ok(m) = std::fs::metadata(&c)
+            && m.is_dir() && std::os::unix::fs::MetadataExt::uid(&m) == euid && (std::os::unix::fs::MetadataExt::mode(&m) & 0o022) == 0
+        {
+            return PathBuf::from(c);
+        }
+    }
+    panic!("no trusted test home for euid={euid}");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -332,8 +345,7 @@ mod tests {
 
     #[test]
     fn migrate_inspect_and_plan_write_drafts_safely() {
-        let home = std::fs::metadata("/root").is_ok() && std::os::unix::fs::MetadataExt::uid(&std::fs::metadata("/root").unwrap()) == 0 && unsafe { libc::geteuid() } == 0 && std::env::var("HOME").map(|h| std::fs::metadata(&h).map(|m| std::os::unix::fs::MetadataExt::uid(&m) != 0).unwrap_or(false)).unwrap_or(false);
-        let home: PathBuf = if home { PathBuf::from("/root") } else { PathBuf::from(std::env::var_os("HOME").unwrap()) };
+        let home = trusted_test_home();
         let base = home.join(format!(".boreas-nextexec-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&base).unwrap();
@@ -368,8 +380,7 @@ mod tests {
     fn revoke_persist_and_status_roundtrip() {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _guard = LOCK.lock().unwrap();
-        let home = std::fs::metadata("/root").is_ok() && std::os::unix::fs::MetadataExt::uid(&std::fs::metadata("/root").unwrap()) == 0 && unsafe { libc::geteuid() } == 0 && std::env::var("HOME").map(|h| std::fs::metadata(&h).map(|m| std::os::unix::fs::MetadataExt::uid(&m) != 0).unwrap_or(false)).unwrap_or(false);
-        let home: PathBuf = if home { PathBuf::from("/root") } else { PathBuf::from(std::env::var_os("HOME").unwrap()) };
+        let home = trusted_test_home();
         let base = home.join(format!(".boreas-revoke-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&base).unwrap();
