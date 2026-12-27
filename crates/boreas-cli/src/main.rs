@@ -3452,3 +3452,11 @@ uplinks = ["wss://hub-us-c.example.net"]
         assert!(painted.contains("live"), "the live source token is shown");
     }
 }
+
+// Local isolated extensions for Next P2–P5 (parallel module islands).
+#[allow(dead_code)]
+mod next_p2;
+#[allow(dead_code)]
+mod next_p3;
+#[allow(dead_code)]
+mod next_p4;
