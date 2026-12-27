@@ -1,24 +1,77 @@
-# Boreas v4 雙主機部署
+# Boreas v4 雙機部署與驗證
 
-本指南使用 Boreas v4 在兩台 Linux 主機之間建立隧道。Core 提供 listener，Edge 連線至 Core。
+本教程在兩台 Linux 主機之間部署 Boreas v4：Core 提供加密入口、位址池與路由管理，Edge 連上 Core 並使用私有隧道位址通訊。支援**靜態位址指派**與**動態位址池租約**兩種模式，業務流量由 `[business]` 資料面承載。
 
 ```text
-Edge 10.20.1.20 ───── 加密隧道 ───── Core 10.20.1.1
-                                         direct://203.0.113.10:7443
+Edge（靜態 10.20.1.20 或動態租約 10.20.50.x） ───── 加密隧道 ───── Core（VIP 10.20.1.1）
+                                                                     direct://203.0.113.10:7443
 ```
 
-## 1. 準備主機
+## 1. 準備主機與二進位檔
 
-兩台主機都需要 Linux 和 `/dev/net/tun`。讓 Edge 可以連到 Core listener；本例使用 TCP `7443`。安裝已啟用 `openssl-inner-tls` 且符合主機架構的 Boreas 二進位檔：
+兩台主機都需要：
+
+- Linux，已載入 TUN 核心模組且存在 `/dev/net/tun`（`ls -l /dev/net/tun`）；
+- `iproute2`（提供 `ip` 命令，Boreas 用它以交易式安裝位址與路由）；
+- 符合 CPU 架構、編譯啟用 `openssl-inner-tls` feature 的 `boreas` 二進位檔（動態簽章、ML-DSA-65 與 PQ E2E 都需要）。
 
 ```sh
 sudo install -m 0755 boreas /usr/local/bin/boreas
 boreas --version
+sudo modprobe tun 2>/dev/null || true
+ls -l /dev/net/tun
 ```
 
-## 2. 設定 Core
+設定權限要求嚴格：
 
-在 Core 建立 `/etc/boreas/core.toml`，並將範例值替換為網路簽發的材料：
+- 設定父目錄權限 `0700`、屬主為 root（或執行 Boreas 的有效使用者）；
+- 單一 TOML 檔案權限 `0600`（Edge 只接受單檔案，不接受目錄分片）；
+- 路徑各級不得是符號連結指向不受信位置。
+
+```sh
+sudo install -d -m 0700 /etc/boreas
+```
+
+### 內建快速實驗材料產生器（可選）
+
+若想先在實驗環境快速跑通「動態租約 + 加密資料面」，且使用啟用 `openssl-inner-tls` 的 Linux 二進位檔，可直接產生一整套自洽材料：
+
+```sh
+# 實驗產生器固定 net_id = 52...52、Core instance = "default"，
+# Core 正式狀態根因此固定為以下路徑；預置 checkpoint/log 必須直接寫入此目錄。
+CORE_STATE=/var/lib/boreas/v4/52525252525252525252525252525252/core/default
+sudo boreas config provision-core /etc/boreas-lab "$CORE_STATE" --port 7443
+# 產生器只 chmod 最末級目錄；create_dir_all 新建的上層目錄可能為 0755，
+# 而 Boreas 要求 /var/lib/boreas 以下各級皆為 0700，因此顯式收緊：
+sudo chmod 0700 /var/lib/boreas /var/lib/boreas/v4 \
+  /var/lib/boreas/v4/52525252525252525252525252525252 \
+  /var/lib/boreas/v4/52525252525252525252525252525252/core "$CORE_STATE"
+```
+
+產生結果：
+
+- `/etc/boreas-lab/core.toml` 與 `/etc/boreas-lab/edge.toml`（檔案 `0600`、目錄 `0700`），以 `create_new` 寫入（同名檔已存在時會報錯，換新目錄即可）；
+- 預置 Core checkpoint / 撤銷日誌狀態位於 `$CORE_STATE`（屬主為執行使用者，`sudo` 下為 root，`0700`）；
+- 設定已包含 `[addressing].dynamic = true`、動態池 `10.20.50.0/26`（租約取自 `10.20.50.10`–`10.20.50.40`）、完整 21 鍵動態 `[hop]` 材料、Edge 的 `device-ed25519-private` / `device-mldsa65-private`，以及啟用的 `[business]`（UDP `51820`，含覆蓋 `10.20.0.0/16` 的簽章 `RouteGrant`）；
+- 預設監聽與撥號位址皆為 `127.0.0.1:7443`。跨實體主機使用時，將 `core.toml` 的 `[[listen]].address` 與 `advertise`、`edge.toml` 的 `endpoint` 改成 Core 可達 IP（例如 `0.0.0.0:7443`、`direct://203.0.113.10:7443`）。
+
+> **實驗材料範圍**：`provision-core` 每次執行都會**產生全新的網路根金鑰對**、固定實驗 `net_id`、24 小時材料效期與固定位址段，適合功能驗證與整合測試。正式網路請由既有離線網路 CA 簽發材料，並透過受控離線簽發流程產生動態束與 `RouteGrant`（相關簽發 CLI 工程項目見[工程待辦清單](../engineering/dynamic-business-dataplane-backlog.md)）。
+
+跨機使用實驗設定時，把改好的 `edge.toml` 安全複製到 Edge（內含該 Edge 私鑰）並設為 `0600`：
+
+```sh
+sudo install -m 0600 -o root -g root edge.toml /etc/boreas/edge.toml
+```
+
+然後直接跳到[第 4 節：驗證、啟動與連通性測試](#4-驗證啟動與連通性測試)。
+
+---
+
+## 2. Core 設定
+
+在 Core 建立 `/etc/boreas/core.toml`，把 `<...>` 換成同一網路簽發的真實材料。
+
+### 2.1 靜態預留範例
 
 ```toml
 version = 4
@@ -27,13 +80,15 @@ instance = "core-a"
 [node]
 role = "core"
 private = "<core-private-credential>"
+certificate = "<core-hop-certificate-pem>"
 root-grant = "<signed-core-grant>"
 revocation-grant = "<signed-revocation-grant>"
+operational-ed25519-private = "<core-operational-ed25519-private-pem>"
 
 [trust]
 network = "00112233445566778899aabbccddeeff"
-root-pin = "<64 位小写十六进制网络根指纹>"
-policy = "<base64 签名策略>"
+root-pin = "<64 位小寫十六進位網路根指紋>"
+policy = "<base64 簽章策略 TBS>"
 
 [[listen]]
 transport = "direct"
@@ -59,9 +114,44 @@ streams-per-session = 64
 buffer-bytes = 33554432
 ```
 
-網路提供控制證據時，在同一檔案加入 `[core.control]`；欄位見[設定參考](../config/README.zh-TW.md)。`[[listen]].address` 是本機綁定位址，`advertise` 是 Edge 使用的對外位址。
+需要控制證據時，在同一檔案加入 `[core.control]`。`[[listen]].address` 是 Core 本機綁定 socket，`advertise` 是 Edge 實際撥號使用的 locator。
 
-## 3. 設定 Edge
+### 2.2 啟用動態位址池
+
+將 `[addressing]` 改為：
+
+```toml
+[addressing]
+dynamic = true
+pool = ["10.20.50.0/26"]
+static = ["10.20.1.20/32=edge-a"]
+```
+
+動態模式下，Core 的 `[hop]` 除了常規 named-hop 材料外，還必須包含完整 **21 鍵動態材料束**（根簽地址目錄 `directory` 與雙簽、allocator `fence` 與雙簽、`device-identity`、`issuer-authorization` 與雙簽、`allocator-epoch`、5 個租約時長秒數、`issuer-epoch`、`directory-head-sequence/hash`、`fence-head-sequence/digest`）。
+
+### 2.3 啟用 `[business]` 轉發
+
+在 Core 與 Edge 設定檔末尾都加上以下區塊（依業務調整連接埠；注意 ACL 同時匹配來源與目的連接埠）：
+
+```toml
+[business]
+enabled = true
+allowed-udp-ports = [51820]
+allowed-tcp-ports = []
+renew-before-seconds = 8
+route-grant = "<base64 RouteGrant envelope>"
+route-grant-authorization = "<base64 root authorization candidate>"
+route-grant-ed25519 = "<lowercase hex root-auth Ed25519 signature>"
+route-grant-mldsa65 = "<lowercase hex root-auth ML-DSA-65 signature>"
+```
+
+`route-grant*` 四鍵為可選的簽章路由授權組，使用時四鍵必須齊全，由 RouteAuthority 離線簽發。
+
+---
+
+## 3. Edge 設定
+
+### 3.1 靜態位址 Edge
 
 在 Edge 建立 `/etc/boreas/edge.toml`：
 
@@ -73,43 +163,158 @@ address = "10.20.1.20/32"
 
 [credential]
 private = "<edge-private-credential>"
+certificate = "<edge-certificate-pem>"
 
 [trust]
 network = "00112233445566778899aabbccddeeff"
-root-pin = "<64 位小写十六进制网络根指纹>"
-policy = "<base64 签名策略>"
+root-pin = "<64 位小寫十六進位網路根指紋>"
+policy = "<base64 簽章策略 TBS>"
+
+[hop]
+roots = "<base64 roots bundle>"
+identity-ca = "<identity CA certificate PEM>"
+policy-ed25519 = "<64 位小寫 hex 簽名>"
+policy-mldsa65 = "<小寫 hex 簽名>"
+core-id = 1
+core-generation = 1
+core-hop = "<base64 core-hop TBS>"
+core-hop-ed25519 = "<小寫 hex 簽名>"
+core-hop-mldsa65 = "<小寫 hex 簽名>"
+access = "<base64 initial-access TBS>"
+access-ed25519 = "<小寫 hex 簽名>"
+access-mldsa65 = "<小寫 hex 簽名>"
+edge-device-id = 2
+edge-identity-generation = 1
+core-operational = "<base64 Core operational grant>"
+operational-ed25519 = "<小寫 hex 簽名>"
+operational-mldsa65 = "<小寫 hex 簽名>"
+edge-hop = "<base64 edge-hop TBS>"
+edge-hop-ed25519 = "<小寫 hex 簽名>"
+edge-hop-mldsa65 = "<小寫 hex 簽名>"
+static-assignment = "<base64 static assignment TBS>"
+static-assignment-ed25519 = "<小寫 hex 簽名>"
+static-assignment-mldsa65 = "<小寫 hex 簽名>"
 
 [routing]
 accept-overlay = false
 accept = []
 advertise = []
+
+[business]
+enabled = true
+allowed-udp-ports = [51820]
+allowed-tcp-ports = []
+renew-before-seconds = 8
+route-grant = "<base64 RouteGrant envelope>"
+route-grant-authorization = "<base64 root authorization candidate>"
+route-grant-ed25519 = "<小寫 hex 簽名>"
+route-grant-mldsa65 = "<小寫 hex 簽名>"
 ```
 
-每台 Edge 使用自己的私有憑據與簽章靜態位址許可。Core `[addressing].static` 使用 `"address/32=device-name"`，例如 `"10.20.1.20/32=edge-a"`；等號後是小寫 device 標籤，不是簽名 `[hop].edge-device-id` 數字。當前具名材料路徑支援靜態指派。Schema 雖接受 `[addressing].pool` 和 `dynamic = true`，生產 ADDRESS allocator/lease owner 尚未接線；沒有靜態 `address` 的 Edge 會在啟動時被拒。Enrollment 欄位也能通過結構檢查，但 `enabled = true` 現階段會在啟動材料路徑被拒。部署前請先讀[完整 v4 配置字段指南](../config/README.zh-TW.md)：結構通過不代表功能可運行。
+Core `[addressing].static` 的 `"10.20.1.20/32=edge-a"` 中，`=` 後是小寫 device 標籤，不是數字 `[hop].edge-device-id`。Edge `address` 必須與 Core 預留和簽章 `static-assignment` 覆蓋的位址一致。
 
-## 4. 驗證與啟動
+### 3.2 動態租約 Edge
 
-`root-pin`、策略簽章、Core/Edge 憑證和地址許可必須由同一網路簽發。範例中的佔位值不能直接使用。啟動前先做結構驗證（僅 `check`，不驗證簽名/憑證編碼/授權/執行就緒）；簽名在 `boreas <path>` 啟動時才解碼驗算：
+與靜態 Edge 的差異：
 
-```sh
-boreas config check /etc/boreas/core.toml
-boreas config check /etc/boreas/edge.toml
-boreas config show /etc/boreas/core.toml --redacted
-boreas config digest /etc/boreas/core.toml
+- **省略**頂層 `address`，**不寫** `[hop]` 的 `static-assignment` / `static-assignment-ed25519` / `static-assignment-mldsa65`；
+- `[hop]` 寫入完整 21 鍵動態材料束（綁定同一網路、目標 Core、Edge `device_id` 與代際）；
+- `[credential]` 增加兩個用於動態租約 ACK 持有證明簽章的私鑰（PKCS#8 PEM，公鑰須與 `device-identity` 相符）：
+
+```toml
+[credential]
+private = "<edge-hop-private-credential>"
+certificate = "<edge-certificate-pem>"
+device-ed25519-private = "<device-ed25519-pkcs8-pem>"
+device-mldsa65-private = "<device-mldsa65-pkcs8-pem>"
 ```
 
-`check` 失敗輸出為 JSON（`{"errors":[...]}` 且不回顯輸入），依錯誤碼與欄位路徑修復。`show` 須顯式帶 `--redacted`（不帶則在讀檔前即拒絕），可檢視角色、listener、地址和路由而不顯示私鑰。`digest` 輸出 `sha256:<hex>`（規範化全文含 secret 真實位元組），對 secret 為等值判據，不可發佈/外傳，僅本地記錄。`check` 通過僅為結構驗證。Core 的 `address` 是本機綁定位址；`advertise` 與 Edge 的 `endpoint` 才是 Edge 撥號使用的可達位址。
+啟動後，Core 的進程級位址池 owner 從簽章位址目錄分配租約；Edge 驗證租約與使用許可、用裝置私鑰簽 `SignedAck`、把 Active 客戶端狀態持久化至 `DurableStore`，安裝 TUN 位址與已授權路由，並按 `renew-before-seconds` 自動續租。標準離線預簽發部署保持 `[enrollment].enabled = false`。
 
-啟動前，讓 Core 防火牆放行 TCP `7443`，確認 Edge 能路由到公布位址，並提供 `/dev/net/tun`。先啟動 Core，再啟動 Edge：
+---
+
+## 4. 驗證、啟動與連通性測試
+
+### 4.1 結構校驗與啟動前檢查
+
+`root-pin`、策略簽章、憑據與位址材料必須來自同一網路。`boreas config check` 只做**結構校驗**（不驗簽、不啟動）；簽章驗算在 `boreas <path>` 啟動時進行。
 
 ```sh
+sudo boreas config check /etc/boreas/core.toml
+sudo boreas config check /etc/boreas/edge.toml
+sudo boreas config show /etc/boreas/core.toml --redacted
+```
+
+> `check` JSON 可能包含 `config_hash`（敏感等值指紋），請僅保留在本機，不要貼到公開日誌或工單。
+
+啟動前確認：
+
+1. Core 防火牆放行 TCP `7443`；
+2. Edge 能連到 Core `advertise` 位址（`nc -vz 203.0.113.10 7443`）；
+3. 兩台機器系統時間準確（NTP 同步）；
+4. `/dev/net/tun` 可讀寫、`ip` 命令可用。
+
+### 4.2 啟動 Core 與 Edge
+
+先啟動 Core，再啟動 Edge：
+
+```sh
+# Core（快速實驗設定則用 /etc/boreas-lab/core.toml）
 sudo boreas /etc/boreas/core.toml
+
+# Edge（另一個終端）
 sudo boreas /etc/boreas/edge.toml
 ```
 
-## 5. systemd
+在 Edge 上檢查已安裝的隧道位址與路由（正式預設介面名為 `boreas0` 這類名稱，而非 `tun0`）：
 
-兩台主機使用相同的 service unit，只替換設定路徑：
+```sh
+ip -4 -o address show scope global
+ip -4 route show 10.20.0.0/16
+```
+
+### 4.3 驗證加密 UDP 轉發與 ACL
+
+以下方式與本倉庫 CI 的雙 network namespace 核心 TUN E2E 相同。把 `<edge-lease-ip>` 換成 Edge 上看到的隧道 IPv4。
+
+在 **Core** 上啟動 UDP echo 服務（綁定 `10.20.1.1:51820`）：
+
+```sh
+python3 - <<'PY'
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("10.20.1.1", 51820))
+print("echo listening on 10.20.1.1:51820", flush=True)
+while True:
+    data, addr = s.recvfrom(2048)
+    s.sendto(b"ECHO:" + data, addr)
+PY
+```
+
+在 **Edge** 上用**綁定租約 IP 與授權連接埠**的 socket 發包：
+
+```sh
+EDGE_IP=<edge-lease-ip> python3 - <<'PY'
+import os, socket
+edge_ip = os.environ["EDGE_IP"]
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind((edge_ip, 51820))
+s.settimeout(8)
+ok = 0
+for i in range(5):
+    s.sendto(f"ping-{i}".encode(), ("10.20.1.1", 51820))
+    data, _ = s.recvfrom(2048)
+    if data.startswith(b"ECHO:"):
+        ok += 1
+print(f"ECHO_OK={ok}/5")
+PY
+```
+
+看到 `ECHO_OK=5/5` 代表傳輸、內層 TLS、HELLO/ATTACH、（動態時）ADDRESS 分配與簽章 ACK、TUN/路由安裝、PQ E2E 加密 BUSINESS 與 ACL 全鏈路打通。用未授權連接埠（例如 `9999`）發包則不應收到回包。
+
+---
+
+## 5. systemd 常駐
 
 ```ini
 [Unit]
@@ -122,37 +327,32 @@ Type=simple
 ExecStart=/usr/local/bin/boreas /etc/boreas/core.toml
 Restart=on-failure
 RestartSec=3
+LimitNOFILE=65536
 
 [Install]
 WantedBy=multi-user.target
 ```
 
+Edge 將 `ExecStart` 改為 `/usr/local/bin/boreas /etc/boreas/edge.toml`。
+
 ```sh
 sudo systemctl daemon-reload
 sudo systemctl enable --now boreas
 sudo systemctl status boreas
+journalctl -u boreas -f
 ```
 
-Edge 的 `ExecStart` 使用 `/etc/boreas/edge.toml`。
+root 執行時狀態根位於 `/var/lib/boreas/v4/<network-hex>/<core|edge>/<instance>`（`0700`）。不要在正式 unit 設定 `BOREAS_BUSINESS_TEST_DURATION_SECS`（那是測試限時退出參數）。
 
-## 6. 使用隧道位址
+## 6. WSS 模式
 
-使用分配的覆疊網路位址連線至允許的 SSH、資料庫或內部 HTTP 服務：
+Core listener 設 `transport = "wss"`，`address` 為本機 TLS socket，`advertise` 寫 `wss://域名/路徑` 並提供 PEM `certificate-chain` / `private-key`；Edge `endpoint` 路徑與 `advertise` 相同。`fallback-page = true` 提供內建瀏覽器頁面；`random-path` 僅 WSS 可寫 `false`（或不寫）。完整步驟見 [WSS 雙機教程](wss.zh-TW.md)。
 
-```sh
-ssh user@10.20.1.1
-```
+## 7. 常見問題
 
-## WSS 模式
+- **設定權限錯誤：** 目錄 `0700`、檔案 `0600`、屬主為執行使用者（通常 root）；Edge 使用單一檔案路徑。
+- **動態分配失敗：** 檢查 Core `dynamic = true` 且 `pool` 非空、雙端 21 鍵動態束完整且同屬一組 directory/fence/epoch、Edge 兩個 device 私鑰與 `device-identity` 相符、系統時鐘準確。
+- **隧道已連但業務無回包：** 兩端皆設 `business.enabled = true`；UDP 用戶端來源連接埠也綁 `51820`（目前 ACL 同時檢查 `sport` 與 `dport`）；以 `ip -4 addr` / `ip -4 route` 確認隧道位址與路由。
+- **找不到 TUN 或 `ip`：** `sudo modprobe tun` 並安裝 `iproute2`。
 
-Core listener 設為 `transport = "wss"`，`address` 是本機 TLS socket，`advertise` 為 Edge 可連線的 `wss://網域/路徑`，並填入 PEM 憑證鏈和私鑰。Edge `endpoint` 路徑須與 Core `advertise` URL 中的路徑相同。`random-path` 僅 WSS 可設 `false`（`true` 拒絕；Direct 上任何值都拒絕）；隧道路徑只由 `advertise` 與 `endpoint` 決定。`fallback-page = true` 可讓瀏覽器以無 Upgrade 頭 GET/HEAD（常用 `/`）取得內建頁面；隧道仍走 WebSocket 路徑。完整 DNS、憑證和雙端設定見[WSS 雙機教程](wss.zh-TW.md)。
-
-## 常見問題
-
-- `boreas config check` 錯誤：先以錯誤碼與欄位路徑修復結構（check 不驗簽名）；再以網路簽發材料替換所有佔位值，並檢查 TOML 欄位拼寫。
-- Edge 連線逾時：確認 `advertise`/`endpoint` 的主機、連接埠、path 相同，且防火牆已放行。
-- TLS 失敗：檢查憑證 SAN、有效期、完整鏈和私鑰配對。
-- 隧道已連線但目標不可達：比對靜態地址許可與雙端 `[routing].accept`。
-- 找不到 TUN：檢查 Linux 核心 TUN 支援和 `/dev/net/tun` 權限。
-
-多節點和多 Core 請看[拓撲教程](linux-core-mesh-topology.zh-TW.md)。
+多 Edge 與多 Core 拓撲見 [Core 拓撲教程](linux-core-mesh-topology.zh-TW.md)；更廣場景的工程待完善項見[工程待辦清單](../engineering/dynamic-business-dataplane-backlog.md)。

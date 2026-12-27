@@ -123,3 +123,9 @@ boreas pki sign-status --ca-dir /secure/offline-ca --out /out/status.signed --se
 ```
 
 `init-ca` creates offline root material and initial roots; `issue-node` creates a node identity/material pack (the Core ID and final VIP octet are explicit); `sign-status` signs network status. Replace example IDs, generation, network ID, and lifetime with policy-assigned values. Exact options and all other signing commands are listed by `boreas pki --help`. Keep CA private keys offline, copy only the node's credential to that node, and put public signed records in the corresponding v4 fields. Run `verify-bundle` before deployment.
+
+## Dynamic-address and BUSINESS route authorization material
+
+A static Edge's address authority is the signed `static-assignment` (`[hop].static-assignment*`). Dynamic leases use a separate set of offline-issued objects: `AddressDirectory` (pool CIDR and allocator epoch), the 121-byte allocator `Fence` statement, the Edge's `DeviceIdentity` envelope, dual-signed IdentityAuthority `issuer-authorization`, lease duration parameters, epochs, and independently pinned directory/fence heads — corresponding to the 21 dynamic `[hop]` keys (see [configuration reference](../config/README.en.md)). A dynamic Edge also holds the two device signing private keys matching `device-identity` (`device-ed25519-private`, `device-mldsa65-private`) for ACK proofs of possession.
+
+Installing overlay routes requires a RouteAuthority-signed `RouteGrant` and its root authorization (the four-key `[business].route-grant` group). Keep root and issuer signing keys offline; ship each node only its own private keys and public signed evidence. `boreas config provision-core` can generate a self-consistent lab root and sample bundle; see the [engineering backlog](../engineering/dynamic-business-dataplane-backlog.md) for production bulk-signing CLI items.

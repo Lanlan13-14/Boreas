@@ -5,7 +5,7 @@ This guide maps user tasks to configuration, tutorials, CLI entry points and imp
 ## Set up a Core and Edge tunnel
 
 1. Install the Linux binary and prepare `/dev/net/tun` using [Installation](deployment/INSTALL.en.md).
-2. Follow [two-host deployment](deployment/README.en.md) to create Core and Edge v4 TOML files, check them, open the listener and start Core before Edge.
+2. Follow [two-host deployment](deployment/README.en.md) to configure Core and Edge with static assignments or dynamic pool leases, `[business]` data plane, and startup order.
 3. For WSS, use [the WSS deployment guide](deployment/wss.en.md): DNS, certificate chain/private key, Core listener, Edge endpoint, browser fallback page and troubleshooting.
 4. For more nodes or multiple Core peers, use [Core topology](deployment/linux-core-mesh-topology.en.md).
 5. Validate each file with `boreas config check <file>` and inspect safe output with `boreas config show <file> --redacted` before starting `sudo boreas <file>`.
@@ -16,6 +16,7 @@ This guide maps user tasks to configuration, tutorials, CLI entry points and imp
 - [v4 contract](config-v4-contract.en.md): schema, canonicalization, signed records and validation rules.
 - [Core example](config/core.example.toml), [Edge example](config/edge.example.toml): structural examples; replace all sample keys and policy records.
 - [Enrollment and PKI](enrollment/README.en.md): root pin, policy, node identity, address assignment, Core grants and control evidence.
+- `boreas config provision-core <out-dir> <core-state-dir> [--port <port>]` (Linux `openssl-inner-tls`) generates a self-contained **lab-only** Core + dynamic Edge bundle with a freshly generated root, 21-key dynamic material, device keys, `RouteGrant` and UDP `[business]`.
 - Use `boreas pki --help` for the command-specific syntax of offline CA creation, certificate and policy signing, pack inspection, verification, Core requests/authorization and LSA signing. The relevant PKI build uses the `openssl-inner-tls` feature and OpenSSL 3.6+ ML-DSA-65 support.
 
 ```sh
@@ -30,14 +31,14 @@ boreas config digest /etc/boreas/node.toml
 
 - **Direct TCP:** configure a `direct` listener and a reachable `direct://host:port` endpoint.
 - **WSS:** configure TLS certificate/private key and an advertised `wss://host/path`; the Edge uses the same path. The optional browser page handles ordinary HTTP separately from authenticated WebSocket tunnel upgrades.
-- **Keepalive and endpoint rules:** see [endpoint and redirect behavior](engineering/ws-redirects.en.md).
+- **Keepalive and endpoint rules:** see [endpoint and redirect behavior](engineering/ws-redirects.md).
 - **Tunnel records:** `boreas-crypto` implements authenticated encrypted records and frames; it is an internal library called by transports.
-- **Linux TUN and routes:** [TUN operations](engineering/tun-linux.en.md) covers `/dev/net/tun`, route setup and cleanup. Route planning lives in `boreas-tun::v4_route_plan`; only authorized overlay prefixes should be accepted.
-- **MTU, fragmentation, batching:** packet size and bounded packet processing are described in [batch design](engineering/bounded-batch-optimization.en.md) and [data plane](engineering/data-plane-design.en.md).
+- **Linux TUN and routes:** [TUN operations](engineering/tun-linux.md) covers `/dev/net/tun`, route setup and cleanup. Route planning lives in `boreas-tun::v4_route_plan`; only authorized overlay prefixes should be accepted.
+- **MTU, fragmentation, batching:** packet size and bounded packet processing are described in [batch design](engineering/bounded-batch-optimization.md) and [data plane](engineering/data-plane-design.md).
 
 ## DNS
 
-DNS functionality is split across packet parsing/service adapters, upstreams, service policy, authority and replica state, and runtime dispatch in `crates/boreas-dns`. Read [DNS deployment](engineering/dns-daemon-deployment.en.md) and [DNS runtime review](engineering/dns-runtime-review.en.md). Modules include `dns_packet_service`, `dns_runtime`, `dns_replica`, `dns_dispatch`, `dns_service_policy` and `secure_upstream`. A listener alone does not configure a DNS service: DNS behavior needs the matching network-issued service policy and runtime inputs.
+DNS functionality is split across packet parsing/service adapters, upstreams, service policy, authority and replica state, and runtime dispatch in `crates/boreas-dns`. Read [DNS deployment](engineering/dns-daemon-deployment.md) and [DNS runtime review](engineering/dns-runtime-review.md). Modules include `dns_packet_service`, `dns_runtime`, `dns_replica`, `dns_dispatch`, `dns_service_policy` and `secure_upstream`. A listener alone does not configure a DNS service: DNS behavior needs the matching network-issued service policy and runtime inputs.
 
 ### Set up DNS forwarding
 
@@ -48,8 +49,9 @@ Place the Core DNS service address and signed DNS service policy from the networ
 - **One Core and multiple Edges:** separate Edge credentials and address assignments; see [Core topology](deployment/linux-core-mesh-topology.en.md).
 - **Core mesh:** each Core requires its own Core identity and network-authorized peer-hop, peer, fence and revocation evidence at matching generations. Endpoint strings locate peers; signed evidence authorizes membership. Use `boreas pki --help` for exact request/authorization/LSA command syntax.
 - **HELLO and ATTACH:** the named inner TLS identity is validated before role/capability negotiation and session attachment. Use material issued for that specific Core or Edge.
-- **Revocation and reconciliation:** signed fences and owner/reconciliation state control acceptance; see protocol documents under `docs/protocol/` and [handshake-stage evidence](engineering/handshake-stage-evidence.en.md).
-- **Address owner and leases:** `boreas-pki::v4_address_*` models signed static/dynamic assignments, leases, owners and fences. A live allocation needs network authority and the runtime owner path; configuring a pool alone cannot issue a lease.
+- **Revocation and reconciliation:** signed fences and owner/reconciliation state control acceptance; see protocol documents under `docs/protocol/` and [handshake-stage evidence](engineering/handshake-stage-evidence.md).
+- **Static and dynamic addressing:** static Edges set `address`, match Core `[addressing].static` and carry signed `static-assignment`; dynamic Edges omit `address` and receive a lease from Core's process-wide `DynamicPoolRuntime` owner. After grant-only ATTACH on the same connection, Edge opens the ADDRESS lane and drives ALLOCATE → ASSIGN → SignedAck (device-key PoP) → AckResult, persists its Active client state, and renews/releases automatically when `[business]` is enabled (`renew-before-seconds`). Both sides must carry the complete 21-key signed dynamic bundle with pinned anti-rollback heads; `pool` alone never authorizes a lease.
+- **BUSINESS data plane and `RouteGrant`:** `[business]` is off by default; with `enabled = true` and non-empty allowed UDP/TCP ports, Core and Edge establish a PQ E2E-encrypted BUSINESS session after TUN setup. ACLs match session overlay IPs, protocol and ports (each listed port `P` currently maps to bidirectional `sport=P,dport=P` rules, so client source ports must match too). The four-key `route-grant` group carries RouteAuthority-signed authorization verified at runtime to build route plans. Kernel interfaces are named `boreas*`; verify traffic with the CI-equivalent UDP echo test in [two-host deployment §4.3](deployment/README.en.md#43-verify-encrypted-udp-forwarding-and-acls).
 - **Failover and convergence:** `boreas-tunnel::failover` plus `v4_reconcile` coordinate ownership and revocation checkpoints. See protocol docs under `docs/protocol/`; a local cache is not global authority.
 
 ## CLI and crate map

@@ -5,7 +5,7 @@
 ## 建立 Core–Edge 隧道
 
 1. 依[安裝指南](deployment/INSTALL.zh-TW.md)準備 Linux 執行檔、設定目錄和 TUN。
-2. 依[雙機部署](deployment/README.zh-TW.md)建立 Core、Edge v4 TOML、地址許可和啟動順序。
+2. 依[雙機部署](deployment/README.zh-TW.md)建立 Core 與 Edge（靜態指派或動態池租約）、`[business]` 資料面與啟動順序。
 3. 使用 WSS 時閱讀[WSS 模式教程](deployment/wss.zh-TW.md)，設定 DNS、TLS 憑證、Core listener、Edge endpoint、瀏覽器回落頁並按步驟驗收。
 4. 多台 Edge 或 Core mesh 請看[Core 拓撲](deployment/linux-core-mesh-topology.zh-TW.md)。
 5. 每台主機執行 `boreas config check <file>`，用 `show --redacted` 檢查脫敏設定，再執行 `sudo boreas <file>`。
@@ -16,6 +16,7 @@
 - [v4 設定契約](config-v4-contract.zh-TW.md)：schema、正規化、簽章物件和驗證規則。
 - [Core 範例](config/core.example.toml)、[Edge 範例](config/edge.example.toml)：結構範例，不含可直接使用的簽章憑證。
 - [註冊和 PKI](enrollment/README.zh-TW.md)：root pin、policy、節點身分、地址許可、Core grant 和控制證據。
+- `boreas config provision-core <out-dir> <core-state-dir> [--port <port>]`（Linux `openssl-inner-tls`）可產生全新隨機根的實驗 Core + 動態 Edge 材料（含 21 鍵動態束、裝置私鑰、`RouteGrant` 與 UDP `[business]`），僅供實驗室使用。
 - `boreas pki --help` 列出離線 CA、身分和 policy 簽發、材料檢查，以及 Core request/authorize/LSA 命令的確切參數。需要 PKI 功能時使用含 `openssl-inner-tls` 且具 ML-DSA-65 支援的 OpenSSL 3.6+ 建置。
 
 ```sh
@@ -30,14 +31,14 @@ boreas config digest /etc/boreas/node.toml
 
 - **Direct TCP：** Core 設定 `direct` listener，Edge 使用可連線的 `direct://主機:連接埠`。
 - **WSS：** Core 設定 TLS 憑證鏈、私鑰和 `wss://主機/路徑`；Edge 使用相同路徑。一般 HTTP 瀏覽器頁面與 WebSocket 隧道升級分開處理，參閱[教程](deployment/wss.zh-TW.md)。
-- **連線保活和 endpoint：** 見[endpoint/redirect 規則](engineering/ws-redirects.zh-TW.md)。
+- **連線保活和 endpoint：** 見[endpoint/redirect 規則](engineering/ws-redirects.md)。
 - **加密記錄：** `boreas-crypto` 實作認證加密記錄和 frame，由 transport 呼叫。
-- **Linux TUN 和路由：** [TUN 運作](engineering/tun-linux.zh-TW.md)說明 `/dev/net/tun`、路由安裝和清除；只接受授權的 overlay prefix。
-- **MTU、分片和批次：** 見[批次設計](engineering/bounded-batch-optimization.zh-TW.md)及[資料面設計](engineering/data-plane-design.zh-TW.md)。
+- **Linux TUN 和路由：** [TUN 運作](engineering/tun-linux.md)說明 `/dev/net/tun`、路由安裝和清除；只接受授權的 overlay prefix。
+- **MTU、分片和批次：** 見[批次設計](engineering/bounded-batch-optimization.md)及[資料面設計](engineering/data-plane-design.md)。
 
 ## DNS
 
-DNS 功能位於 `crates/boreas-dns`，分為 DNS 封包、service policy、upstream、authority/replica state 和 runtime dispatch。請看[DNS 部署](engineering/dns-daemon-deployment.zh-TW.md)及[DNS runtime review](engineering/dns-runtime-review.zh-TW.md)。模組包括 `dns_packet_service`、`dns_runtime`、`dns_replica`、`dns_dispatch`、`dns_service_policy` 和 `secure_upstream`。listener 本身不會建立 DNS 服務，還需網路簽發的 service policy 和 runtime 輸入。
+DNS 功能位於 `crates/boreas-dns`，分為 DNS 封包、service policy、upstream、authority/replica state 和 runtime dispatch。請看[DNS 部署](engineering/dns-daemon-deployment.md)及[DNS runtime review](engineering/dns-runtime-review.md)。模組包括 `dns_packet_service`、`dns_runtime`、`dns_replica`、`dns_dispatch`、`dns_service_policy` 和 `secure_upstream`。listener 本身不會建立 DNS 服務，還需網路簽發的 service policy 和 runtime 輸入。
 
 ### 設定與測試 DNS forwarding
 
@@ -48,8 +49,9 @@ DNS 功能位於 `crates/boreas-dns`，分為 DNS 封包、service policy、upst
 - **一台 Core 多台 Edge：** 每台 Edge 使用自己的 credential 和地址許可，見[拓撲教程](deployment/linux-core-mesh-topology.zh-TW.md)。
 - **多 Core mesh：** 每台 Core 都要有獨立 Core 身分，以及同一 generation 的網路授權 peer-hop、peer、fence 和撤銷證據。endpoint 只表示連線位置，簽章證據才授權成員關係。確切命令參數以 `boreas pki --help` 為準。
 - **HELLO/ATTACH：** 驗證命名 inner TLS 身分後協商角色和 capability，再建立 session。每台節點使用簽發給該節點的材料。
-- **撤銷和 reconciliation：** signed fence 和 owner 狀態會影響 session 接受，見 `docs/protocol/` 和[握手證據](engineering/handshake-stage-evidence.zh-TW.md)。
-- **地址 owner 與租約：** `boreas-pki::v4_address_*` 保存簽章靜態/動態地址物件、租約、owner 與 fence。線上發租需要網路 authority 和 runtime owner 路徑；只設定地址池不會自動發租。
+- **撤銷和 reconciliation：** signed fence 和 owner 狀態會影響 session 接受，見 `docs/protocol/` 和[握手證據](engineering/handshake-stage-evidence.md)。
+- **靜態與動態位址：** 靜態 Edge 設 `address`、對齊 Core `[addressing].static` 並攜帶簽章 `static-assignment`；動態 Edge 省略 `address`，由 Core 進程級 `DynamicPoolRuntime` owner 分配租約。同一連接完成 grant-only ATTACH 後，Edge 開啟 ADDRESS lane 執行 ALLOCATE → ASSIGN → SignedAck（裝置私鑰 PoP）→ AckResult、持久化 Active 狀態，啟用 `[business]` 時依 `renew-before-seconds` 自動續租與釋放。雙端 `[hop]` 必須帶完整 21 鍵簽章動態束與防回滾 head；單寫 `pool` 不會產生授權。
+- **BUSINESS 資料面與 `RouteGrant`：** `[business]` 預設關閉；設 `enabled = true` 並配置允許 UDP/TCP 連接埠後，Core 與 Edge 在 TUN 就緒後建立 PQ E2E 加密 BUSINESS 會話。ACL 匹配會話雙端 IP、協定與連接埠（目前每個列出連接埠 `P` 對應雙向 `sport=P,dport=P`，客戶端來源埠也需一致）。`route-grant` 四鍵組提供 RouteAuthority 簽章授權，啟動後驗簽產生路由計畫。核心 TUN 介面名為 `boreas*`，可用[雙機部署 §4.3](deployment/README.zh-TW.md#43-驗證加密-udp-轉發與-acl) 的 UDP 回顯腳本驗證。
 - **故障轉移與收斂：** `boreas-tunnel::failover` 和 `v4_reconcile` 協調 owner 與撤銷 checkpoint；協定格式見 `docs/protocol/`。單機快取不能代替全網 authority。
 
 ## CLI 和 crate 對照

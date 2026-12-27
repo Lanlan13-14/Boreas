@@ -49,6 +49,8 @@ accept = []
 advertise = []
 ```
 
+An Edge's `endpoint` uses `direct://IP:port` (IP literal only) or `wss://host[:port]/path` (hostname or IP). DNS/CNAME, multi-IP TCP racing, WSS HTTP redirects and listener options are documented in the [detailed v4 configuration reference](config/README.en.md). A static Edge uses a network-admin-issued IPv4 `/32` `address` plus matching `static-assignment` material. A dynamic Edge omits top-level `address` and `static-assignment*`, supplies the complete 21-key signed dynamic `[hop]` bundle (directory, fence, device identity, issuer authorization, epochs, lease durations and pinned anti-rollback heads), and provides matching `device-ed25519-private` / `device-mldsa65-private` keys in `[credential]`.
+
 ## Core
 
 ```toml
@@ -91,9 +93,15 @@ An Edge's `endpoint` uses `direct://IP:port` (IP literal only) or `wss://host[:p
 
 Each `[[listen]]` entry selects `direct` or `wss`, a local bind address, and an advertised locator. A Core supports one or two listeners, at most one per transport. Direct and WSS use separate sockets. A WSS listener also requires `certificate-chain` and `private-key`. The optional `[core.control]` table carries signed manifest, grant, revoker, key-binding, status, peer-hop, peer, and fence evidence supplied by the network administrator.
 
-## Routing and enrollment
+## Addressing, BUSINESS and routing
 
-`[routing].accept` and `[routing].advertise` contain IPv4 prefixes, Edge startup rejects a non-empty route / `accept-overlay = true` with `E_RUNTIME_ROUTE_AUTHORITY`, and Core does not turn these fields into live announcements. `[enrollment]` stores enablement and issuance settings; `enabled = true` is also refused on the current startup path.
+A Core enables dynamic leasing with `[addressing].dynamic = true` and a non-empty canonical `pool` (IPv4 CIDRs, host bits zero, prefix `8..=32`, at most 16 and pairwise disjoint). Its process-wide pool owner handles allocation, ACK, renewal, release and quarantine cleanup; static reservations cannot overlap the pool. Static mode uses `dynamic = false` and `static = ["<ip>/32=<device>"]` matching the Edge's `address` and signed assignment.
+
+`[business]` on Core and Edge enables the post-ATTACH encrypted IPv4 UDP/TCP data plane (default `enabled = false`). With `enabled = true`, `allowed-udp-ports` and/or `allowed-tcp-ports` must be non-empty (each port `1..=65535`, up to 64 per list). The current ACL expands each listed port `P` into bidirectional `sport=P,dport=P` rules; unlisted ports/protocols and IP fragments are not forwarded. `renew-before-seconds` (default `20`, range `1..=3600`) controls proactive lease renewal.
+
+`route-grant`, `route-grant-authorization`, `route-grant-ed25519` and `route-grant-mldsa65` form an optional four-key signed route-authorization group issued by RouteAuthority. `RouteGrant` dual signatures and root authorization are verified at runtime to derive route plans. `[routing].accept` / `advertise` (canonical IPv4 prefixes `8..=32`, up to 64 each) and `accept-overlay` express local route intent alongside verified `RouteGrant` authorization; `allow-default = true` and `0.0.0.0/0` remain refused. Addresses and routes are installed, rolled back and cleaned up by a session-bound Linux guard.
+
+`[enrollment]` online mode couples `enabled = true`, `mode = "online"`, `[node].enrollment-grant` and the journal/OID/TTL fields; standard offline-provisioned deployments keep `enabled = false`.
 
 ## Configuration commands
 
@@ -105,3 +113,5 @@ boreas /etc/boreas/node.toml
 ```
 
 `check` validates the TOML structure, field names, and types. `show --redacted` displays the parsed configuration with secret values redacted. `digest` prints its canonical digest. Start the node by passing the configuration path as the only positional argument.
+
+To generate a fresh isolated lab bundle (one dynamic Core plus one dynamic Edge, with a newly generated test root — lab use only): `boreas config provision-core <out-dir> <core-state-dir> [--port <port>]` (Linux `openssl-inner-tls` builds only; `<core-state-dir>` must match the Core's actual state root).

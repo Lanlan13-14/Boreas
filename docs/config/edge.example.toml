@@ -20,11 +20,22 @@ network = "00112233445566778899aabbccddeeff"
 root-pin = "<64 位小写十六进制网络根指纹>"
 policy = "<base64 签名策略>"
 
-# Current structural/shape example only: the Edge route example below passes
-# `config check` but its non-empty route intent cannot be started yet.
-# [routing].accept-overlay = true or a non-empty accept/advertise is refused
-# with E_RUNTIME_ROUTE_AUTHORITY until RouteGrant/RouteOwnership are wired.
+# Local route intent: fill prefixes covered by your signed RouteGrant, or keep empty
+# for point-to-point overlay reachability. For dynamic addressing, omit top-level
+# `address` and `static-assignment*` and supply the 21-key signed dynamic bundle
+# plus [credential].device-ed25519-private / device-mldsa65-private.
 [routing]
 accept-overlay = false
 accept = []
 advertise = []
+
+# Optional encrypted IPv4 UDP/TCP data plane:
+# [business]
+# enabled = true
+# allowed-udp-ports = [51820]
+# allowed-tcp-ports = []
+# renew-before-seconds = 8
+# route-grant = "<base64 RouteGrant envelope>"
+# route-grant-authorization = "<base64 root authorization>"
+# route-grant-ed25519 = "<lowercase hex signature>"
+# route-grant-mldsa65 = "<lowercase hex signature>"

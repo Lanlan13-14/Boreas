@@ -1,6 +1,6 @@
 # Boreas v4 Core 网络拓扑
 
-本页介绍 Core 作为统一网络入口的部署方式，以及 Edge 与 Core 之间的连接关系。当前用户配置以一台 Core 和多台 Edge 为主要形态；每台 Edge 通过自己的 `endpoint` 连接选定的 Core。
+本页介绍 Core 作为网络入口、Edge 接入 Core 的拓扑，以及静态地址与动态地址池在多节点场景下的配置方式。
 
 ```text
                     ┌──────────────┐
@@ -9,12 +9,36 @@
                     └───┬──────┬───┘
                         │      │
                     Edge 1  Edge 2
-                    10.20.1.20 10.20.1.21
+                 静态/动态租约   静态/动态租约
 ```
 
-## Core
+## 单 Core 与 Edge 地址分配
 
-Core 需要具备可访问的网络入口、Core 节点材料、网络信任材料、地址和路由策略。单入口 Direct 示例：
+Core 提供 listener、网络信任、地址池和路由策略；每台 Edge 通过 `endpoint` 选择要连接的 Core。
+
+### 静态地址模式
+
+- Core `[addressing]`：`dynamic = false`，在 `static` 中为每台 Edge 预留唯一 `/32` 地址，例如 `static = ["10.20.1.20/32=edge-a", "10.20.1.21/32=edge-b"]`（等号后为小写 device 标签）。
+- 每台 Edge 写对应的 `address = "10.20.1.20/32"`（或 `.21`），并在 `[hop]` 携带该地址的签名 `static-assignment` 与自身独立的身份凭据。
+- 需要加密业务流量时，Core 与各 Edge 配置 `[business]`（见[双机部署教程](README.md)）。
+
+### 动态地址池模式
+
+- Core 设置：
+
+```toml
+[addressing]
+dynamic = true
+pool = ["10.20.50.0/26"]
+static = ["10.20.1.20/32=edge-a"]
+```
+
+- Core 进程级 `DynamicPoolRuntime` 地址池 owner 在进程启动时打开一次（基于 Core 状态根和磁盘 allocator 持久化），负责池内地址的分配、签名确认、续租、释放、隔离期与回收，而不是每来一个 Edge 就重建一份分配器。
+- 每个动态 Edge 省略顶层 `address`、不写 `static-assignment*`，携带绑定到自身 `device_id` / `identity_generation` 的完整 21 键动态 `[hop]` 束以及 `[credential]` 的两个 device 签名私钥。
+- Core 也可以在同一网络中同时保留静态预留条目（`[addressing].static`）并允许其他 Edge 走动态池；静态预留地址与动态池 CIDR 不允许重叠（`E_STATIC_IN_POOL`）。
+- 每台 Edge 必须拥有独立凭据与独立设备身份，不要多台 Edge 共用同一份 `device-identity` 或同一私钥。
+
+## Core 配置结构示例（Direct）
 
 ```toml
 version = 4
@@ -49,30 +73,42 @@ address = "0.0.0.0:7443"
 advertise = "direct://203.0.113.10:7443"
 
 [addressing]
-dynamic = false
-pool = []
-static = ["10.20.1.20/32=edge-a", "10.20.1.21/32=edge-b"]
+dynamic = true
+pool = ["10.20.50.0/26"]
+static = ["10.20.1.20/32=edge-a"]
 
 [routing]
 accept-overlay = false
 accept = []
 advertise = []
+
+[business]
+enabled = true
+allowed-udp-ports = [51820]
+allowed-tcp-ports = []
+renew-before-seconds = 8
+route-grant = "<base64 RouteGrant envelope>"
+route-grant-authorization = "<base64 root authorization>"
+route-grant-ed25519 = "<lowercase hex signature>"
+route-grant-mldsa65 = "<lowercase hex signature>"
 ```
 
-`[core.control]` 放置网络管理员提供的签名公开控制材料。Core 对外公布的 `advertise` 应使用其他节点可以访问的主机名或 IP 地址。
+`[core.control]` 放置网络管理员签发的公开控制证据；Core 对外公布的 `advertise` 使用 Edge 可访问的 IP 或域名。`[hop]` 按角色填写 Core 的控制与动态地址材料（见[配置参考](../config/README.md)）。
 
-## Edge
+## Edge 配置结构示例
 
-网络管理员为每台 Edge 签发静态地址许可，并在 Core 的 `[addressing].static` 表中预留对应地址。Edge 的 `address` 必须与该许可一致。
+静态 Edge 写 `address` + `[hop]` 的 `static-assignment*`；动态 Edge 省略这两者之一切到动态材料。共同部分：
 
 ```toml
 version = 4
 instance = "edge-a"
 endpoint = "direct://203.0.113.10:7443"
-address = "10.20.1.20/32"
+# 静态 Edge 取消下一行注释并写专属地址；动态 Edge 保持省略
+# address = "10.20.1.20/32"
 
 [credential]
 private = "<edge-private-credential>"
+# 动态 Edge 另加 device-ed25519-private / device-mldsa65-private
 
 [trust]
 network = "00112233445566778899aabbccddeeff"
@@ -83,15 +119,33 @@ policy = "<base64 签名策略>"
 accept-overlay = false
 accept = []
 advertise = []
+
+[business]
+enabled = true
+allowed-udp-ports = [51820]
+allowed-tcp-ports = []
+renew-before-seconds = 8
+route-grant = "<base64 RouteGrant envelope>"
+route-grant-authorization = "<base64 root authorization>"
+route-grant-ed25519 = "<lowercase hex signature>"
+route-grant-mldsa65 = "<lowercase hex signature>"
 ```
 
 ## WSS 模式
 
-Core 将 listener `transport` 设为 `wss`，本机 `address` 绑定 TLS 端口，对外 `advertise` 写 `wss://主机名/路径`，并填入 PEM `certificate-chain`/`private-key`。Edge `endpoint` 须与 Core `advertise` 中的 URL 路径相同（`random-path` 仅 WSS 可设 `false`，`true` 拒绝；Direct 上任何值都拒绝）。普通浏览器不带 Upgrade 头 GET/HEAD（常用 `/`）的内置页面由 `fallback-page = true` 开启；它与 WebSocket 隧道路径分开，详细 DNS、证书和验收见 [WSS 双机教程](wss.md)。
+Core listener 设 `transport = "wss"`，本机 `address` 绑定 TLS 端口，`advertise` 写 `wss://主机名/路径`，并提供 PEM `certificate-chain` / `private-key`。所有连向该 Core 的 Edge 把 `endpoint` 写成同一路径的 `wss://主机名/路径`。
 
-## 多 Core mesh 配置
+- 多个 Edge 可以通过各自的 `endpoint` 路径或同一个域名入口接入 WSS listener；
+- `fallback-page = true` 让普通浏览器看到内置页面（便于确认域名解析、TLS 证书与端口可达），与隧道 WebSocket 升级互不冲突；
+- `random-path` 仅 WSS 可设 `false`（或不写），`true` 或 Direct 上任何值都会被结构校验拒绝。
 
-多 Core 不是把多个地址加到 Edge `endpoint`。每个 Core 需要唯一 Core ID、自己的私钥和 network-authorized `[core.control]` peer/peer-hop、fence、revocation、generation 一致的签名证据。端点地址只负责找到 peer，不能代替成员授权。离线生成流程是：
+详细 DNS、证书与验收步骤见 [WSS 双机教程](wss.md)。
+
+## 多 Core 拓扑与控制材料
+
+多 Core 不是只在 Edge `endpoint` 里多写几个地址。每个 Core 需要唯一 Core ID、自己的节点私钥，以及 network-authorized 的 peer/peer-hop、fence、revocation 和 generation 匹配的签名控制证据。端点地址只负责找到 peer，成员关系由签名证据授权。
+
+离线 PKI 命令生成流程：
 
 ```sh
 boreas pki core-request /secure/core-b-private 00112233445566778899aabbccddeeff 12 7 30
@@ -99,20 +153,19 @@ boreas pki core-authorize /secure/offline-ca /secure/previous-roots.pem core.req
 boreas pki core-sign-lsa /secure/core-b-private /etc/boreas/roots.pem /out/core-b.lsa 7 1 300 11:12:500
 ```
 
-确切参数和材料输入格式可运行 `boreas pki --help` 查阅；私钥留在对应 Core，跨节点分发签过名的公开 grant/LSA 和 peer 控制材料，并按配置契约放入每个 Core 的 `[core.control]`。先启动并确认 Core reconciliation/LSA 状态，再启动 Edge；每份 Edge 配置一次选择一个 Core，不能据此推断自动 failover。
+确切参数和材料格式运行 `boreas pki --help` 或查阅[身份材料教程](../enrollment/README.md)。私钥留在各自 Core，跨节点只分发签过名的公开 grant/LSA 与 `[core.control]` 证据。
 
-## 逐台部署与验收
+- Core 进程在启动时会绑定一次 listener，多成员目录下先驱动 `ReconciliationScheduler` 推进对账并确认 `synchronized` 后才开放业务接入；单成员目录直接通过对称启动门后服务 Edge。
+- 同一份 Edge 配置一次选择一个 Core `endpoint`；`endpoint` 字段本身不表示自动 failover。若要多入口备份，可在运维层配置多个 Edge 实例或按运维策略切换配置并重启。
+- 跨 Core 的业务路由分发、多 Core 共享动态池一致性以及多 Edge 并发长期数据泵的进一步工程闭环项，集中列在[工程待办清单](../engineering/dynamic-business-dataplane-backlog.md)，请勿把多 Core 控制面对账状态直接等同于跨 Core LAN 转发验收。
 
-1. 为每台 Core 建立唯一身份并取得 network-issued mesh 控制材料。
-2. 为每台 Edge 申请独立私钥、唯一静态地址和匹配签名许可。
-3. 每台机器只保存自己的私钥；公开签名证据按 peer 分发。
-4. 对每份 TOML 执行 `boreas config check <file>`。
-5. 放行 listener TCP 端口，先启动所有需要的 Core，再启动 Edge。
-6. `[routing]` 目前仅作结构字段：Edge 因缺少 `RouteGrant`/`RouteOwnership`，非空路由意图会以 `E_RUNTIME_ROUTE_AUTHORITY` 拒绝启动；Core 也不会将配置路由实时发布。Edge-to-Edge 转发尚未接通。
+## 逐台部署与验收步骤
+
+1. 为 Core 准备唯一身份、listener 和匹配 `[core.control]` 材料；决定使用静态预留池、动态池或两者并存。
+2. 为每台 Edge 签发独立凭据与独立 `device_id`：静态 Edge 签发 `static-assignment` 并在 Core `static` 中预留；动态 Edge 签发独立 `device-identity`、device 签名私钥及绑定同一地址目录/allocator epoch 的动态束。
+3. 在 Core 与每台 Edge 上配置一致的 `[business]` 允许端口与 `RouteGrant` 材料，并确认 ACL 的端口与业务 socket 绑定方式匹配。
+4. 保持文件权限 `0600`、目录 `0700`，逐台执行 `boreas config check <file>`。
+5. 防火墙放行各 Core 的 listener TCP 端口；先启动 Core（观察对账/监听就绪日志），再启动各 Edge。
+6. 在每台 Edge 上用 `ip -4 -o address show scope global` 找到 `boreas*` 接口的隧道地址，并用绑定该地址与授权源端口的 socket 按[双机教程第 4.3 节](README.md#43-验证加密-udp-业务与-acl)验证到 Core VIP 的加密回包。
 
 详见[配置参考](../config/README.md)、[身份与网络材料](../enrollment/README.md)、[WSS 教程](wss.md)、[双机部署](README.md)和[安装指南](INSTALL.md)。
-
-
-## 生成 Core mesh 材料
-
-每个 Core 用独立私钥、Core ID 和 generation。按[身份材料教程](../enrollment/README.md)在新 Core 私钥环境运行 `boreas pki core-request ...`，只把 `core.request` 交给离线网络 CA；CA 运行 `core-authorize` 签发 roots/grant；新 Core 再运行 `core-sign-lsa` 生成公开 LSA。具体可复制参数和字段解释见身份材料教程。私钥留在各自 Core，不随 request/LSA 分发。将签发的 peer-hop、peer、fence、revocation 与 generation 匹配材料配置到每个 Core 的 `[core.control]`，然后逐台运行 `boreas config check`。先启动 Core 并确认 reconciliation/LSA 状态，再启动 Edge。

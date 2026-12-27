@@ -5,7 +5,7 @@
 ## 先搭起一条 Core–Edge 隧道
 
 1. 按[安装指南](deployment/INSTALL.md)准备 Linux 二进制、TUN 和配置目录。
-2. 用[双机部署教程](deployment/README.md)配置 Core、Edge、静态地址许可和启动顺序。
+2. 用[双机部署教程](deployment/README.md)配置 Core 与 Edge（静态指派或动态地址池租约）、`[business]` 数据面和启动顺序。
 3. 选 WSS 时按[WSS 模式教程](deployment/wss.md)准备 DNS、TLS 证书、Core listener、Edge endpoint 和检查命令。
 4. 多台 Edge 接入一台 Core 或布置 Core mesh 时读[Core 拓扑教程](deployment/linux-core-mesh-topology.md)。
 5. 每台机器运行 `boreas config check <file>`，再启动 `sudo boreas <file>`；按教程中的 curl/openssl/SSH 步骤分别检查入口、TLS、隧道和已许可路由。
@@ -16,6 +16,7 @@
 - [规范配置契约](config-v4-contract.zh-CN.md)：字段类型、签名材料、归一化和验证规则；用于编写或审阅配置生成器。
 - [Core 配置示例](config/core.example.toml) 和 [Edge 配置示例](config/edge.example.toml)：结构示例，不是可直接启动的真实凭据。
 - [身份与网络材料](enrollment/README.md)：root pin、策略、节点私钥、地址许可、Core grants 与 `[core.control]` 公开证据用途。
+- `boreas config provision-core <out-dir> <core-state-dir> [--port <port>]`（Linux `openssl-inner-tls`）：生成一套全新随机根的实验 Core+动态 Edge 配置（含 21 键动态材料、device 私钥、`RouteGrant` 与 UDP `[business]`）。实验专用，正式 CA 签发见[双机部署](deployment/README.md)说明。
 - `boreas pki --help`：离线 CA/节点签发、状态与策略签名、材料包验证、Core mesh request/authorize/LSA 子命令；按功能要求使用支持 OpenSSL 3.6+ ML-DSA-65 的 `openssl-inner-tls` 构建。生产私钥应在签发环境内生成与保管。
 
 常用配置命令：
@@ -51,7 +52,8 @@ DNS 能力分为 DNS 封包解析、service policy、上游选择、权威/副�
 - **多 Core**：每个 Core 要有独立 Core 身份、network-issued Core peer-hop/peer/fence 证据和匹配代际；端口/endpoint 只是网络位置，不能替代签名成员关系。`boreas pki core-request`、`core-authorize`、`core-sign-lsa` 的实际参数见 `boreas pki --help`；安全地生成/分发控制材料后再按拓扑教程逐 Core 部署。
 - **HELLO/ATTACH**：命名内层 TLS 验证 peer identity，HELLO 协商角色/能力，ATTACH 建立有期限的节点会话；运维材料必须由签发端与目标 Core/Edge 对应。
 - **revocation/reconcile**：撤销 fence 与 owner 驱动用于判断 Core 控制面状态；相关协议在 `docs/protocol/` 的 revocation/reconcile 文档，运维设计见 `engineering/handshake-stage-evidence.md`。不要把已连通 TCP 当作 session 已授权。
-- **Addressing**：`boreas-pki::v4_address_*` 保存动态/静态地址对象、租约、owner、fence 与 ACK；相关维护材料在 `docs/protocol/` 和设计文档。在线分配要求 network-issued authority 与 runtime owner 路径，不能仅写一个地址池字段就产生租约。
+- **Addressing（静态与动态地址）**：静态 Edge 用 `address` + Core `[addressing].static` 预留 + 签名 `static-assignment`；动态 Edge 省略 `address`，Core 设 `dynamic = true` 与 `pool`，由 Core 进程级 `DynamicPoolRuntime` owner 统一分配租约。动态 Edge 通过同一连接的 grant-only ATTACH 后打开 ADDRESS lane，完成 ALLOCATE → ASSIGN → SignedAck（设备私钥 PoP）→ AckResult，持久化客户端 Active 状态，并在 `[business]` 启用后按 `renew-before-seconds` 自动续租、按 `release` 释放并进入隔离回收。双方 `[hop]` 必须携带同一网络签发的完整 21 键动态束与防回滚 head；只写 `pool` 字段本身不产生签名授权。
+- **BUSINESS 加密数据面与 `RouteGrant`**：`[business]` 默认关闭，设 `enabled = true` 并配置非空 `allowed-udp-ports`/`allowed-tcp-ports` 后，Core 与 Edge 在 TUN 安装完成后建立 PQ E2E 加密 BUSINESS 会话转发 IPv4 UDP/TCP。ACL 精确匹配会话两端 overlay IP、协议与端口（当前每个列出端口 `P` 展开为双向 `sport=P,dport=P` 规则，客户端源端口也需匹配）；`route-grant` 四键组提供 RouteAuthority 签名授权，运行时验签后生成路由计划。Linux 内核 TUN 接口名形如 `boreas0`；实测可用与 CI 一致的 UDP 回显脚本验证（见[双机部署 §4.3](deployment/README.md#43-验证加密-udp-业务与-acl)）。
 - **Convergence**：`v4_reconcile`、revocation checkpoint 和 owner 协调成员/撤销状态；编码与事务边界见 protocol 文档。消费方使用目标 Core 的 signed authority 和 checkpoint，不把某个 Core 的本地缓存当成全网状态。
 
 ## CLI、服务和系统集成

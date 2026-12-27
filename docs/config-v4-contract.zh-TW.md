@@ -49,6 +49,8 @@ accept = []
 advertise = []
 ```
 
+Edge 的 `endpoint` 使用 `direct://IP:port`（只接受 IP 字面值）或 `wss://host[:port]/path`（可用 hostname 或 IP）。DNS/CNAME、多 IP TCP 競速、WSS HTTP 重定向和 listener 選項，請看[詳細 v4 設定參考](config/README.zh-TW.md)。靜態 Edge 使用網路管理員簽發的 `/32` `address` 與對應 `static-assignment` 材料；動態 Edge 省略頂層 `address` 與 `static-assignment*`，改在 `[hop]` 提供完整 21 鍵簽章動態束（directory、fence、device identity、issuer 授權、epoch、租約時長與防回滾 head），並在 `[credential]` 提供相符的 `device-ed25519-private` 與 `device-mldsa65-private`。
+
 ## Core
 
 ```toml
@@ -91,9 +93,15 @@ Edge 的 `endpoint` 使用 `direct://IP:port`（只接受 IP 字面值）或 `ws
 
 每個 `[[listen]]` 選擇 `direct` 或 `wss`、本機綁定位址及對外 locator。Core 可設定一或兩個 listener，每種傳輸各一個；Direct 和 WSS 使用不同 socket。WSS listener 另需 `certificate-chain` 和 `private-key`。網路管理員提供的簽章 manifest、grant、revoker、key binding、status、peer-hop、peer 和 fence 證據放在可選的 `[core.control]`。
 
-## 路由與入網
+## 位址模式、BUSINESS 與路由
 
-`[routing].accept` 和 `[routing].advertise` 填寫 IPv4 前綴，當前 Edge 對非空路由/`accept-overlay=true` 以 `E_RUNTIME_ROUTE_AUTHORITY` 拒絕啟動，Core 也不會將其轉為即時通告。`[enrollment]` 儲存啟用設定與簽發參數；目前 `enabled=true` 同樣會在啟動路徑遭拒。
+Core 設定 `[addressing].dynamic = true` 並提供非空規範 `pool`（IPv4 CIDR、host bits 為零、`8..=32`、至多 16 筆且互不重叠）時啟用動態位址池；Core 進程級位址池 owner 負責分配、ACK、續租、釋放與隔離回收，靜態預留位址不可落入動態池。靜態模式使用 `dynamic = false` 與 `static = ["<ip>/32=<device>"]`。
+
+`[business]` 在 Core 和 Edge 上啟用 ATTACH 後的加密 IPv4 UDP/TCP 資料面，預設 `enabled = false`。`enabled = true` 時 `allowed-udp-ports` / `allowed-tcp-ports` 至少一個非空（每項 `1..=65535`，各至多 64 項）；目前 ACL 對每個列出連接埠 `P` 放行雙向 `sport=P,dport=P` 流量，未列出連接埠、協定與 IP 分片不轉發。`renew-before-seconds` 預設 `20`（`1..=3600`），控制動態 Edge 提前續租窗口。
+
+`route-grant`、`route-grant-authorization`、`route-grant-ed25519`、`route-grant-mldsa65` 是四鍵一組的可選簽章路由授權（base64 envelope/根授權候選 + 小寫 hex 根授權簽名），由 RouteAuthority 簽發並在運行時驗簽後產生路由計畫。`[routing]` 的 `accept`/`advertise`（規範 IPv4 前綴 `8..=32`，各至多 64 條）和 `accept-overlay` 表達本機路由意圖並配合已驗證 `RouteGrant` 使用；`allow-default = true` 與 `0.0.0.0/0` 仍會被拒絕。位址與路由由會話綁定的 Linux guard 負責安裝、回滾與退出清理。
+
+`[enrollment]` 線上模式需 `enabled = true`、`mode = "online"` 與 `[node].enrollment-grant` 以及對應 journal/OID/TTL 欄位成組出現；標準離線預簽發部署保持預設 `enabled = false`。
 
 ## 設定命令
 
@@ -105,3 +113,5 @@ boreas /etc/boreas/node.toml
 ```
 
 `check` 驗證 TOML 結構、欄位名稱和型別。`show --redacted` 顯示已遮蔽機密值的設定；`digest` 輸出標準化摘要。啟動節點時將設定路徑作為唯一位置參數。
+
+快速產生一套隔離的單 Core + 動態 Edge 實驗材料（每次產生全新測試根，僅供實驗環境）：`boreas config provision-core <out-dir> <core-state-dir> [--port <port>]`（僅 Linux `openssl-inner-tls` 建置；`<core-state-dir>` 須對應 Core 實際狀態根）。
