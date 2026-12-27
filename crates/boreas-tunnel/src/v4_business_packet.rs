@@ -43,7 +43,25 @@ pub trait PacketAuthority {
         packet: &[u8],
         action: impl FnOnce() -> R,
     ) -> Option<R>;
+    /// Run `action` only while the session itself is still current, for a
+    /// transport step that carries several packets each already authorized
+    /// individually (an aggregated E2E write or its flush). Implementations
+    /// that guard decisions with a lock must hold it across the check and the
+    /// action; the default is the plain [`Self::current`] predicate.
+    fn with_current<R>(
+        &self,
+        local: PeerIdentity,
+        peer: PeerIdentity,
+        action: impl FnOnce() -> R,
+    ) -> Option<R> {
+        self.current(local, peer).then(action)
+    }
 }
+
+/// Plaintext bytes aggregated into one E2E write: exactly one AEAD record.
+const AGGREGATE_LIMIT: usize = 16 * 1024;
+/// Upper bound of one decrypted read in the batch pump.
+const RX_CHUNK: usize = 64 * 1024;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PacketError {
     Closed,
@@ -61,6 +79,12 @@ pub struct BusinessPackets<A> {
     rx: Vec<u8>,
     rx_len: Option<usize>,
     delivery: Option<Vec<u8>>,
+    /// Batch mode: length-prefixed frames awaiting one aggregated E2E write.
+    batch_tx: Vec<u8>,
+    batch_tx_off: usize,
+    /// Batch mode: decrypted, not yet parsed frame bytes.
+    batch_rx: Vec<u8>,
+    batch_rx_pos: usize,
 }
 impl<A: PacketAuthority> BusinessPackets<A> {
     pub fn new(
@@ -82,6 +106,10 @@ impl<A: PacketAuthority> BusinessPackets<A> {
             rx: Vec::with_capacity(mtu + 2),
             rx_len: None,
             delivery: None,
+            batch_tx: Vec::new(),
+            batch_tx_off: 0,
+            batch_rx: Vec::new(),
+            batch_rx_pos: 0,
         })
     }
     pub fn is_open(&self) -> bool {
@@ -98,6 +126,16 @@ impl<A: PacketAuthority> BusinessPackets<A> {
         self.tx = None;
         self.rx.clear();
         self.delivery = None;
+        self.batch_tx = Vec::new();
+        self.batch_tx_off = 0;
+        self.batch_rx = Vec::new();
+        self.batch_rx_pos = 0;
+    }
+    fn batch_state_empty(&self) -> bool {
+        self.batch_tx.is_empty() && self.batch_rx_pos >= self.batch_rx.len()
+    }
+    fn single_state_empty(&self) -> bool {
+        self.tx.is_none() && self.rx.is_empty() && self.rx_len.is_none()
     }
     fn fail<T>(&mut self, e: PacketError) -> Result<T, PacketError> {
         self.close();
@@ -172,6 +210,10 @@ impl<A: PacketAuthority> BusinessPackets<A> {
     pub fn tick<P: PacketIo + ?Sized>(&mut self, tun: &P) -> Result<bool, PacketError> {
         if self.crypto.is_none() {
             return Err(PacketError::Closed);
+        }
+        if !self.batch_state_empty() {
+            // One framing owner per stream: never interleave two parsers.
+            return self.fail(PacketError::InvalidPacket);
         }
         if !self.live() {
             return self.fail(PacketError::Authorization);
@@ -307,6 +349,198 @@ impl<A: PacketAuthority> BusinessPackets<A> {
                 Some(Err(TunError::QueueFull)) => (),
                 Some(Err(_)) => return self.fail(PacketError::Tun),
             }
+        }
+        Ok(progressed)
+    }
+
+    /// High-throughput bounded turn: up to `max_tx` host packets are
+    /// individually authorized and aggregated into one E2E write (one AEAD
+    /// record of at most 16 KiB) with a single flush, and up to `max_rx`
+    /// complete inbound frames are parsed from one decrypted read and
+    /// delivered, each under its own [`PacketAuthority::with_authorized`].
+    ///
+    /// Security semantics are those of [`Self::tick`]: every packet is
+    /// authorized from its exact bytes; the aggregated write and its flush run
+    /// only while [`PacketAuthority::with_current`] holds, so losing
+    /// authorization at any point fails the whole worker closed and discards
+    /// every unsent byte. A full TUN keeps the exact datagram for the next
+    /// turn. Never interleave with [`Self::tick`] on the same worker.
+    pub fn pump_batch<P: PacketIo + ?Sized>(
+        &mut self,
+        tun: &P,
+        max_tx: usize,
+        max_rx: usize,
+    ) -> Result<bool, PacketError> {
+        if self.crypto.is_none() {
+            return Err(PacketError::Closed);
+        }
+        if !self.single_state_empty() {
+            return self.fail(PacketError::InvalidPacket);
+        }
+        if !self.live() {
+            return self.fail(PacketError::Authorization);
+        }
+        let sent = self.pump_tx(tun, max_tx)?;
+        let received = self.pump_rx(tun, max_rx)?;
+        Ok(sent || received)
+    }
+
+    fn pump_tx<P: PacketIo + ?Sized>(&mut self, tun: &P, max_tx: usize) -> Result<bool, PacketError> {
+        let mut progressed = false;
+        if !self.batch_tx.is_empty() {
+            progressed |= self.drain_batch_tx()?;
+            if !self.batch_tx.is_empty() {
+                return Ok(progressed);
+            }
+        }
+        let mut taken = 0;
+        while taken < max_tx && self.batch_tx.len() + 2 + self.mtu <= AGGREGATE_LIMIT {
+            match tun.read_packet() {
+                Ok(Some(packet)) => {
+                    if !self.authorized(Direction::ToPeer, &packet) {
+                        return self.fail(PacketError::Authorization);
+                    }
+                    let Ok(len) = u16::try_from(packet.len()) else {
+                        return self.fail(PacketError::InvalidPacket);
+                    };
+                    self.batch_tx.extend_from_slice(&len.to_be_bytes());
+                    self.batch_tx.extend_from_slice(&packet);
+                    taken += 1;
+                    progressed = true;
+                }
+                Ok(None) => break,
+                Err(_) => return self.fail(PacketError::Tun),
+            }
+        }
+        if !self.batch_tx.is_empty() {
+            progressed |= self.drain_batch_tx()?;
+        }
+        Ok(progressed)
+    }
+
+    /// Write and flush the aggregated frames. Partial progress is kept; the
+    /// exact plaintext stays owned here until the flush completes, so an
+    /// authorization loss before that poisons the worker.
+    fn drain_batch_tx(&mut self) -> Result<bool, PacketError> {
+        let mut progressed = false;
+        while self.batch_tx_off < self.batch_tx.len() {
+            let crypto = self.crypto.as_mut().expect("live");
+            let (local, peer) = (crypto.local, crypto.peer);
+            let pending = &self.batch_tx[self.batch_tx_off..];
+            match self
+                .authority
+                .with_current(local, peer, || crypto.stream.write(pending))
+            {
+                None => return self.fail(PacketError::Authorization),
+                Some(Ok(0)) => return self.fail(PacketError::Transport),
+                Some(Ok(n)) => {
+                    self.batch_tx_off += n;
+                    progressed = true;
+                }
+                Some(Err(e)) if transient(&e) => return Ok(progressed),
+                Some(Err(_)) => return self.fail(PacketError::Transport),
+            }
+        }
+        let crypto = self.crypto.as_mut().expect("live");
+        let (local, peer) = (crypto.local, crypto.peer);
+        match self
+            .authority
+            .with_current(local, peer, || crypto.stream.flush())
+        {
+            None => self.fail(PacketError::Authorization),
+            Some(Ok(())) => {
+                self.batch_tx.clear();
+                self.batch_tx_off = 0;
+                Ok(true)
+            }
+            Some(Err(e)) if transient(&e) => Ok(progressed),
+            Some(Err(_)) => self.fail(PacketError::Transport),
+        }
+    }
+
+    fn pump_rx<P: PacketIo + ?Sized>(&mut self, tun: &P, max_rx: usize) -> Result<bool, PacketError> {
+        let mut progressed = false;
+        let mut delivered = 0usize;
+        if let Some(packet) = self.delivery.take() {
+            match self.with_authorized(Direction::FromPeer, &packet, || tun.write_packet(&packet)) {
+                None => return self.fail(PacketError::Authorization),
+                Some(Ok(())) => {
+                    delivered += 1;
+                    progressed = true;
+                }
+                Some(Err(TunError::QueueFull)) => {
+                    self.delivery = Some(packet);
+                    return Ok(progressed);
+                }
+                Some(Err(_)) => return self.fail(PacketError::Tun),
+            }
+        }
+        let mut drained_transport = false;
+        while delivered < max_rx {
+            let available = self.batch_rx.len() - self.batch_rx_pos;
+            if available >= 2 {
+                let at = self.batch_rx_pos;
+                let n = usize::from(u16::from_be_bytes([self.batch_rx[at], self.batch_rx[at + 1]]));
+                if n == 0 || n > self.mtu {
+                    return self.fail(PacketError::InvalidPacket);
+                }
+                if available >= n + 2 {
+                    let range = at + 2..at + 2 + n;
+                    let packet = &self.batch_rx[range.clone()];
+                    let result =
+                        self.with_authorized(Direction::FromPeer, packet, || tun.write_packet(packet));
+                    match result {
+                        None => return self.fail(PacketError::Authorization),
+                        Some(Ok(())) => {
+                            self.batch_rx_pos = range.end;
+                            delivered += 1;
+                            progressed = true;
+                            continue;
+                        }
+                        Some(Err(TunError::QueueFull)) => {
+                            self.delivery = Some(self.batch_rx[range.clone()].to_vec());
+                            self.batch_rx_pos = range.end;
+                            progressed = true;
+                            break;
+                        }
+                        Some(Err(_)) => return self.fail(PacketError::Tun),
+                    }
+                }
+            }
+            if drained_transport {
+                break;
+            }
+            if self.batch_rx_pos > 0 {
+                self.batch_rx.drain(..self.batch_rx_pos);
+                self.batch_rx_pos = 0;
+            }
+            let start = self.batch_rx.len();
+            if start >= RX_CHUNK + self.mtu + 2 {
+                break;
+            }
+            self.batch_rx.resize(start + RX_CHUNK, 0);
+            let read = self
+                .crypto
+                .as_mut()
+                .expect("live")
+                .stream
+                .read_with_authenticated_eof(&mut self.batch_rx[start..]);
+            match read {
+                Ok(0) => return self.fail(PacketError::Closed),
+                Ok(n) => {
+                    self.batch_rx.truncate(start + n);
+                    progressed = true;
+                }
+                Err(e) if transient(&e) => {
+                    self.batch_rx.truncate(start);
+                    drained_transport = true;
+                }
+                Err(_) => return self.fail(PacketError::Transport),
+            }
+        }
+        if self.batch_rx_pos > 0 && self.batch_rx_pos == self.batch_rx.len() {
+            self.batch_rx.clear();
+            self.batch_rx_pos = 0;
         }
         Ok(progressed)
     }

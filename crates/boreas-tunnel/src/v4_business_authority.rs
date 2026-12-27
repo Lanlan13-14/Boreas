@@ -228,7 +228,7 @@ fn dynamic_peer_and_grant_current(
 /// One allowlist entry, always directional and exact in all five dimensions.
 /// Reverse traffic requires a separate rule; there is no implicit connection
 /// tracking. Port zero is not accepted. No prefixes or wildcard rules exist.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct AclRule {
     pub source: Ipv4Addr,
     pub destination: Ipv4Addr,
@@ -237,7 +237,7 @@ pub struct AclRule {
     pub destination_port: u16,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum TransportProtocol {
     Tcp,
     Udp,
@@ -264,6 +264,11 @@ pub enum TransportProtocol {
 pub struct PacketAcl {
     rules: Vec<AclRule>,
     service: Option<Arc<ServicePortAcl>>,
+    /// Prefix-authorized mode: the caller's authority has already bound the
+    /// exact source and destination addresses to signed ownership and the
+    /// authorized overlay prefix. Any non-fragmented IPv4 packet without
+    /// options between those addresses is admitted; no port policy applies.
+    permit_addressed: bool,
 }
 impl PacketAcl {
     pub const MAX_RULES: usize = 4096;
@@ -285,7 +290,28 @@ impl PacketAcl {
         Some(Self {
             rules,
             service: None,
+            permit_addressed: false,
         })
+    }
+
+    /// An ACL for the empty-port business policy: every packet whose exact
+    /// source and destination were already authorized by the session
+    /// authority is admitted, regardless of protocol and port. Fragments and
+    /// IPv4 options stay denied, exactly as in the port-based layers.
+    ///
+    /// This never widens address authority: [`PacketAcl::allows`] still
+    /// requires the packet header to carry the caller-verified addresses.
+    pub fn permit_addressed() -> Self {
+        Self {
+            rules: Vec::new(),
+            service: None,
+            permit_addressed: true,
+        }
+    }
+
+    /// Whether this ACL is the prefix-authorized (empty-port) policy.
+    pub fn is_permit_addressed(&self) -> bool {
+        self.permit_addressed
     }
 
     /// Build an ACL whose only permission is "clients may reach the operator's
@@ -302,30 +328,48 @@ impl PacketAcl {
         udp_ports: &[u16],
         tcp_ports: &[u16],
     ) -> Option<Self> {
-        let mut services = Vec::with_capacity(udp_ports.len() + tcp_ports.len());
-        for (protocol, ports) in [
-            (TransportProtocol::Udp, udp_ports),
-            (TransportProtocol::Tcp, tcp_ports),
-        ] {
+        Self::service_acl(Some((local_ip, remote_ip)), udp_ports, tcp_ports)
+    }
+
+    /// [`Self::with_service_ports`] for a relay session whose address pairs
+    /// are already bound by the session authority to signed ownership (for
+    /// example a Core relaying between two Edges). The service and
+    /// stateful-reply rules are unchanged; only the fixed endpoint pair is
+    /// replaced by the caller's per-packet address verification.
+    pub fn with_service_ports_any_endpoint(udp_ports: &[u16], tcp_ports: &[u16]) -> Option<Self> {
+        Self::service_acl(None, udp_ports, tcp_ports)
+    }
+
+    fn service_acl(
+        endpoints: Option<(Ipv4Addr, Ipv4Addr)>,
+        udp_ports: &[u16],
+        tcp_ports: &[u16],
+    ) -> Option<Self> {
+        if udp_ports.len() + tcp_ports.len() > Self::MAX_RULES {
+            return None;
+        }
+        let mut udp = PortSet::default();
+        let mut tcp = PortSet::default();
+        for (set, ports) in [(&mut udp, udp_ports), (&mut tcp, tcp_ports)] {
             for &port in ports {
                 if port == 0 {
                     return None;
                 }
-                services.push(ServicePort { protocol, port });
+                set.insert(port);
             }
         }
-        if services.is_empty() || services.len() > Self::MAX_RULES {
+        if udp.is_empty() && tcp.is_empty() {
             return None;
         }
-        services.dedup();
         Some(Self {
             rules: Vec::new(),
             service: Some(Arc::new(ServicePortAcl {
-                local_ip,
-                remote_ip,
-                services,
-                flows: Mutex::new(VecDeque::with_capacity(Self::MAX_TRACKED_FLOWS)),
+                endpoints,
+                udp,
+                tcp,
+                flows: Mutex::new(FlowTable::default()),
             })),
+            permit_addressed: false,
         })
     }
 
@@ -335,6 +379,9 @@ impl PacketAcl {
     }
 
     pub fn allows(&self, packet: &[u8], source: Ipv4Addr, destination: Ipv4Addr) -> bool {
+        if self.permit_addressed {
+            return addressed_packet(packet).is_some_and(|(src, dst)| src == source && dst == destination);
+        }
         let Some(rule) = packet_rule(packet) else {
             return false;
         };
@@ -350,11 +397,59 @@ impl PacketAcl {
     }
 }
 
-/// One operator-configured service port on one transport protocol.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct ServicePort {
-    protocol: TransportProtocol,
-    port: u16,
+/// Constant-time membership for one protocol's 65 536 ports (8 KiB).
+#[derive(Clone)]
+struct PortSet(Box<[u64; 1024]>);
+
+impl Default for PortSet {
+    fn default() -> Self {
+        Self(Box::new([0; 1024]))
+    }
+}
+
+impl std::fmt::Debug for PortSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let count: u32 = self.0.iter().map(|word| word.count_ones()).sum();
+        f.debug_struct("PortSet").field("ports", &count).finish()
+    }
+}
+
+impl PortSet {
+    fn insert(&mut self, port: u16) {
+        self.0[usize::from(port >> 6)] |= 1 << (port & 63);
+    }
+    fn contains(&self, port: u16) -> bool {
+        self.0[usize::from(port >> 6)] & (1 << (port & 63)) != 0
+    }
+    fn is_empty(&self) -> bool {
+        self.0.iter().all(|word| *word == 0)
+    }
+}
+
+/// Bounded FIFO of admitted request flows with constant-time lookup.
+#[derive(Debug, Default)]
+struct FlowTable {
+    set: std::collections::HashSet<AclRule>,
+    order: VecDeque<AclRule>,
+}
+
+impl FlowTable {
+    /// Idempotent: re-admitting a tracked flow consumes no slot.
+    fn admit(&mut self, rule: AclRule) {
+        if self.set.contains(&rule) {
+            return;
+        }
+        if self.order.len() >= PacketAcl::MAX_TRACKED_FLOWS
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.set.remove(&oldest);
+        }
+        self.set.insert(rule);
+        self.order.push_back(rule);
+    }
+    fn contains(&self, rule: &AclRule) -> bool {
+        self.set.contains(rule)
+    }
 }
 
 /// Bounded, deterministic request-flow tracker for service-port ACLs.
@@ -366,22 +461,28 @@ struct ServicePort {
 /// not consume two slots.
 #[derive(Debug)]
 struct ServicePortAcl {
-    local_ip: Ipv4Addr,
-    remote_ip: Ipv4Addr,
-    services: Vec<ServicePort>,
-    flows: Mutex<VecDeque<AclRule>>,
+    /// `Some` pins the ACL to exactly one address pair; `None` is the relay
+    /// form whose addresses the session authority verifies per packet.
+    endpoints: Option<(Ipv4Addr, Ipv4Addr)>,
+    udp: PortSet,
+    tcp: PortSet,
+    flows: Mutex<FlowTable>,
 }
 
 impl ServicePortAcl {
     fn is_service(&self, protocol: TransportProtocol, port: u16) -> bool {
-        self.services
-            .iter()
-            .any(|service| service.protocol == protocol && service.port == port)
+        match protocol {
+            TransportProtocol::Udp => self.udp.contains(port),
+            TransportProtocol::Tcp => self.tcp.contains(port),
+        }
     }
 
     fn endpoint_pair(&self, rule: &AclRule) -> bool {
-        (rule.source == self.local_ip && rule.destination == self.remote_ip)
-            || (rule.source == self.remote_ip && rule.destination == self.local_ip)
+        let Some((local_ip, remote_ip)) = self.endpoints else {
+            return rule.source != rule.destination;
+        };
+        (rule.source == local_ip && rule.destination == remote_ip)
+            || (rule.source == remote_ip && rule.destination == local_ip)
     }
 
     /// A request is a packet addressed to a configured service port from a
@@ -395,12 +496,7 @@ impl ServicePortAcl {
             let Ok(mut flows) = self.flows.lock() else {
                 return false;
             };
-            if !flows.iter().any(|flow| flow == rule) {
-                if flows.len() == PacketAcl::MAX_TRACKED_FLOWS {
-                    flows.pop_front();
-                }
-                flows.push_back(*rule);
-            }
+            flows.admit(*rule);
             return true;
         }
         // Not addressed to a service port: only an exact reverse of an
@@ -415,7 +511,7 @@ impl ServicePortAcl {
         };
         self.flows
             .lock()
-            .map(|flows| flows.iter().any(|flow| *flow == reverse))
+            .map(|flows| flows.contains(&reverse))
             .unwrap_or(false)
     }
 }
@@ -976,6 +1072,20 @@ fn endpoint_current(
         && active.instance_id().is_none()
 }
 
+/// Parse only the IPv4 addressing of a packet for the prefix-authorized ACL:
+/// fragments, IPv4 options and malformed headers are refused exactly as in
+/// [`packet_rule`]; the transport protocol is not restricted.
+fn addressed_packet(packet: &[u8]) -> Option<(Ipv4Addr, Ipv4Addr)> {
+    let info = inspect_packet(packet).ok()?;
+    if info.version != IpVersion::V4 || info.fragment.is_some() || info.header_len != 20 {
+        return None;
+    }
+    match (info.source, info.destination) {
+        (IpAddr::V4(source), IpAddr::V4(destination)) => Some((source, destination)),
+        _ => None,
+    }
+}
+
 /// Strictly parse the bytes independently of the caller. IPv4 options are
 /// rejected (in particular source-routing); fragmented, malformed and non-TCP/
 /// UDP packets are denied. Exact packet length and IPv4 checksum are checked by
@@ -1252,6 +1362,72 @@ mod tests {
         // The clone observes the flow admitted through the original: both
         // directions of one session share one tracker.
         assert!(clone.allows(&udp_between(core, edge, 51820, 53001), core, edge));
+    }
+
+    #[test]
+    fn permit_addressed_acl_admits_any_protocol_between_verified_addresses_only() {
+        let edge = Ipv4Addr::new(10, 20, 50, 7);
+        let core = Ipv4Addr::new(10, 20, 1, 1);
+        let acl = PacketAcl::permit_addressed();
+        assert!(acl.is_permit_addressed());
+        assert!(acl.allows(&udp_between(edge, core, 9999, 9999), edge, core));
+        assert!(acl.allows(&tcp_between(core, edge, 443, 50000), core, edge));
+        // ICMP echo (protocol 1) is admitted: port policy does not apply.
+        let icmp = with_addresses(ip_packet(1, &[8, 0, 0, 0, 0, 1, 0, 1], 0, &[]), edge, core);
+        assert!(acl.allows(&icmp, edge, core));
+        // The header must carry exactly the caller-verified addresses.
+        assert!(!acl.allows(&udp_between(edge, core, 1, 2), core, edge));
+        let other = Ipv4Addr::new(10, 20, 50, 8);
+        assert!(!acl.allows(&udp_between(other, core, 1, 2), edge, core));
+        // Fragments and IPv4 options stay denied.
+        let mut fragment = udp_between(edge, core, 53003, 51820);
+        fragment[6..8].copy_from_slice(&0x2000u16.to_be_bytes());
+        assert!(!acl.allows(&fragment, edge, core));
+        let options = with_addresses(ip_packet(17, &udp(), 0, &[1, 1, 1, 0]), edge, core);
+        assert!(!acl.allows(&options, edge, core));
+        assert!(!acl.allows(&[0x45, 0, 0], edge, core));
+    }
+
+    #[test]
+    fn relay_service_acl_keeps_service_and_reply_rules_for_any_verified_pair() {
+        let a = Ipv4Addr::new(10, 20, 50, 7);
+        let b = Ipv4Addr::new(10, 20, 50, 9);
+        let acl = PacketAcl::with_service_ports_any_endpoint(&[51820], &[22]).unwrap();
+        assert!(acl.allows(&udp_between(a, b, 40000, 51820), a, b));
+        assert!(acl.allows(&udp_between(b, a, 51820, 40000), b, a));
+        assert!(!acl.allows(&udp_between(b, a, 51820, 40001), b, a));
+        assert!(acl.allows(&tcp_between(b, a, 50000, 22), b, a));
+        assert!(!acl.allows(&tcp_between(b, a, 50000, 23), b, a));
+        assert!(!acl.allows(&udp_between(a, a, 40000, 51820), a, a));
+        assert!(PacketAcl::with_service_ports_any_endpoint(&[], &[]).is_none());
+        assert!(PacketAcl::with_service_ports_any_endpoint(&[0], &[]).is_none());
+    }
+
+    #[test]
+    fn service_port_lookup_scales_with_constant_time_tables() {
+        let edge = Ipv4Addr::new(10, 20, 50, 7);
+        let core = Ipv4Addr::new(10, 20, 1, 1);
+        let ports: Vec<u16> = (1..=PacketAcl::MAX_RULES as u16).collect();
+        let acl = PacketAcl::with_service_ports(edge, core, &ports, &[]).unwrap();
+        for index in 0..PacketAcl::MAX_TRACKED_FLOWS {
+            let sport = 10_000 + index as u16;
+            assert!(acl.allows(&udp_between(edge, core, sport, 4096), edge, core));
+        }
+        // 100 000 reply lookups against a full table: the previous linear
+        // scan needed ~4096 comparisons each; hashing keeps this fast even
+        // in an unoptimized test build.
+        let reply = udp_between(core, edge, 4096, 10_000);
+        let started = std::time::Instant::now();
+        for _ in 0..100_000 {
+            assert!(acl.allows(&reply, core, edge));
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "flow lookup too slow: {:?}",
+            started.elapsed()
+        );
+        assert!(acl.allows(&udp_between(edge, core, 1, PacketAcl::MAX_RULES as u16), edge, core));
+        assert!(!acl.allows(&udp_between(edge, core, 1, PacketAcl::MAX_RULES as u16 + 1), edge, core));
     }
 
     struct NoCheck;

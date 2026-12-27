@@ -68,6 +68,7 @@ pub struct BusinessRuntime<P, A, F> {
     pending: Option<Pending>,
     control_outstanding: bool,
     failed: bool,
+    route_all: bool,
 }
 impl<P: PacketIo, A: PacketAuthority, F: TransportFence> BusinessRuntime<P, A, F> {
     /// Compatibility constructor for owners without trusted UTC. A sealed
@@ -139,7 +140,15 @@ impl<P: PacketIo, A: PacketAuthority, F: TransportFence> BusinessRuntime<P, A, F
             pending: None,
             control_outstanding: false,
             failed: false,
+            route_all: false,
         })
+    }
+
+    /// Hand every host packet to this runtime's single worker, not only
+    /// packets for `destination`. Routing is selection only: the worker's
+    /// [`PacketAuthority`] still verifies each packet's exact addresses.
+    pub fn route_all_destinations(&mut self) {
+        self.route_all = true;
     }
 
     /// Initiate exactly one stream over the original ATTACH connection.
@@ -432,6 +441,11 @@ impl<P: PacketIo, A: PacketAuthority, F: TransportFence> BusinessRuntime<P, A, F
                     self.tun
                         .install(self.destination, packets)
                         .map_err(RuntimeError::Tun)?;
+                    if self.route_all {
+                        self.tun
+                            .set_default_route(self.destination)
+                            .map_err(RuntimeError::Tun)?;
+                    }
                     progress = true;
                 }
                 Err(TryRecvError::Empty) => (),

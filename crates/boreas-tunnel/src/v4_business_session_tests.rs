@@ -418,8 +418,8 @@ fn real_pq_two_business_streams_packets_bad_identity_revocation_and_tun_boundary
     let (first, ca) = ac.pop().unwrap();
     let pos = bc.iter().position(|(id, _)| *id == first).unwrap();
     let (_, cb) = bc.swap_remove(pos);
-    let (ta, ha) = VirtualTun::try_pair(4, 4, 1500).unwrap();
-    let (tb, hb) = VirtualTun::try_pair(4, 4, 1500).unwrap();
+    let (ta, ha) = VirtualTun::try_pair(64, 64, 1500).unwrap();
+    let (tb, hb) = VirtualTun::try_pair(64, 64, 1500).unwrap();
     let live = Arc::new(AtomicBool::new(true));
     let pa = BusinessPackets::new(
         ca,
@@ -465,6 +465,26 @@ fn real_pq_two_business_streams_packets_bad_identity_revocation_and_tun_boundary
     }
     assert_eq!(got_x, Some(x.clone()));
     assert_eq!(got_y, Some(y));
+    // A burst is aggregated into few E2E records and arrives complete and in
+    // order, each packet still authorized individually on both ends.
+    let burst: Vec<Vec<u8>> = (0..50u8)
+        .map(|i| packet([10, 1, 0, 2], [10, 1, 0, 1], &[i; 900]))
+        .collect();
+    for p in &burst {
+        ta.inject(p).unwrap();
+    }
+    let mut received = Vec::new();
+    while Instant::now() < deadline && received.len() < burst.len() {
+        a.poll_authorized(now, now_us).unwrap();
+        b.poll_authorized(now, now_us).unwrap();
+        oa.tick().unwrap();
+        ob.tick().unwrap();
+        while let Some(p) = hb.read_packet().unwrap() {
+            received.push(p);
+        }
+        thread::yield_now();
+    }
+    assert_eq!(received, burst);
     for _ in 0..64 {
         a.poll_authorized(now, now_us).unwrap();
         b.poll_authorized(now, now_us).unwrap();

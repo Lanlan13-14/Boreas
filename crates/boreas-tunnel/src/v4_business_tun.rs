@@ -57,7 +57,11 @@ impl PacketIo for LinuxTun {
 }
 
 const MAX_ROUTES: usize = 64;
-const PER_ROUTE: usize = 8;
+/// Bounded per-route queues in each direction. Saturation drops host packets
+/// (TCP above recovers) and keeps a peer packet inside its worker.
+const PER_ROUTE: usize = 256;
+/// Host packets read from the device per turn, and frames moved per worker.
+const TURN_BATCH: usize = 64;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TunOwnerError {
     Configuration,
@@ -96,6 +100,9 @@ struct Lane<A> {
 pub struct BusinessTun<P, A> {
     tun: P,
     routes: BTreeMap<Ipv4Addr, Lane<A>>,
+    /// Route that also receives destinations with no exact route. It selects
+    /// a worker only; that worker's authority still decides every packet.
+    default_route: Option<Ipv4Addr>,
     cursor: Option<Ipv4Addr>,
     mtu: usize,
     closed: bool,
@@ -108,10 +115,23 @@ impl<P: PacketIo, A: PacketAuthority> BusinessTun<P, A> {
         Ok(Self {
             tun,
             routes: BTreeMap::new(),
+            default_route: None,
             cursor: None,
             mtu,
             closed: false,
         })
+    }
+    /// Select the installed route that receives destinations without an
+    /// exact route. Refused unless `destination` is installed.
+    pub fn set_default_route(&mut self, destination: Ipv4Addr) -> Result<(), TunOwnerError> {
+        if self.closed {
+            return Err(TunOwnerError::Closed);
+        }
+        if !self.routes.contains_key(&destination) {
+            return Err(TunOwnerError::Configuration);
+        }
+        self.default_route = Some(destination);
+        Ok(())
     }
     /// `destination` must come from current verified address ownership, not a
     /// peer OPEN. Duplicate routes are refused; replacement requires retire.
@@ -140,18 +160,23 @@ impl<P: PacketIo, A: PacketAuthority> BusinessTun<P, A> {
         Ok(())
     }
     pub fn retire(&mut self, destination: Ipv4Addr) -> bool {
+        if self.default_route == Some(destination) {
+            self.default_route = None;
+        }
         self.routes.remove(&destination).is_some()
     }
     pub fn shutdown(&mut self) {
         self.closed = true;
+        self.default_route = None;
         self.routes.clear();
     }
     pub fn route_count(&self) -> usize {
         self.routes.len()
     }
-    /// Bounded turn: reads at most one host packet, then processes each lane
-    /// once. Saturated host queues drop that packet rather than growing memory.
-    /// A TUN write returning QueueFull retains the exact complete datagram.
+    /// Bounded turn: reads up to one batch of host packets, then processes
+    /// each lane once with the batch pump. Saturated host queues drop that
+    /// packet rather than growing memory. A TUN write returning QueueFull
+    /// retains the exact complete datagram.
     pub fn tick(&mut self) -> Result<bool, TunOwnerError> {
         self.tick_with_read(|tun| Some(tun.read_packet()))
     }
@@ -160,33 +185,40 @@ impl<P: PacketIo, A: PacketAuthority> BusinessTun<P, A> {
     /// latter acquires the same non-reentrant gate for the eventual packet I/O.
     pub(crate) fn tick_with_read(
         &mut self,
-        read: impl FnOnce(&P) -> Option<Result<Option<Vec<u8>>, TunError>>,
+        mut read: impl FnMut(&P) -> Option<Result<Option<Vec<u8>>, TunError>>,
     ) -> Result<bool, TunOwnerError> {
         if self.closed {
             return Err(TunOwnerError::Closed);
         }
         let mut progressed = false;
-        let Some(result) = read(&self.tun) else {
-            self.shutdown();
-            return Err(TunOwnerError::Authorization);
-        };
-        match result {
-            Ok(Some(packet)) => {
-                progressed = true;
-                if packet.len() <= self.mtu
-                    && let Ok(info) = inspect_packet(&packet)
-                    && let IpAddr::V4(dst) = info.destination
-                    && let Some(lane) = self.routes.get_mut(&dst)
-                    && lane.queues.outbound.len() < PER_ROUTE
-                    && lane.packets.authorized(Direction::ToPeer, &packet)
-                {
-                    lane.queues.outbound.push_back(packet);
-                }
-            }
-            Ok(None) => (),
-            Err(_) => {
+        for _ in 0..TURN_BATCH {
+            let Some(result) = read(&self.tun) else {
                 self.shutdown();
-                return Err(TunOwnerError::Tun);
+                return Err(TunOwnerError::Authorization);
+            };
+            match result {
+                Ok(Some(packet)) => {
+                    progressed = true;
+                    if packet.len() <= self.mtu
+                        && let Ok(info) = inspect_packet(&packet)
+                        && let IpAddr::V4(dst) = info.destination
+                        && let Some(key) = if self.routes.contains_key(&dst) {
+                            Some(dst)
+                        } else {
+                            self.default_route
+                        }
+                        && let Some(lane) = self.routes.get_mut(&key)
+                        && lane.queues.outbound.len() < PER_ROUTE
+                        && lane.packets.authorized(Direction::ToPeer, &packet)
+                    {
+                        lane.queues.outbound.push_back(packet);
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    self.shutdown();
+                    return Err(TunOwnerError::Tun);
+                }
             }
         }
         let mut keys: Vec<_> = self.routes.keys().copied().collect();
@@ -203,42 +235,42 @@ impl<P: PacketIo, A: PacketAuthority> BusinessTun<P, A> {
                 let port = Port {
                     queues: std::cell::RefCell::new(&mut lane.queues),
                 };
-                lane.packets.tick(&port)
+                lane.packets.pump_batch(&port, TURN_BATCH, TURN_BATCH)
             };
             match result {
                 Ok(p) => progressed |= p,
                 Err(_) => {
-                    self.routes.remove(&key);
+                    self.retire(key);
                     progressed = true;
                     continue;
                 }
             }
-            if let Some(packet) = lane.queues.inbound.front() {
-                if !lane.packets.authorized(Direction::FromPeer, packet) {
-                    self.routes.remove(&key);
-                    progressed = true;
-                    continue;
-                }
+            let mut denied = false;
+            while let Some(packet) = lane.queues.inbound.front() {
                 match lane
                     .packets
                     .with_authorized(Direction::FromPeer, packet, || {
                         self.tun.write_packet(packet)
                     }) {
                     None => {
-                        self.routes.remove(&key);
-                        progressed = true;
-                        continue;
+                        denied = true;
+                        break;
                     }
                     Some(Ok(())) => {
                         lane.queues.inbound.pop_front();
                         progressed = true;
                     }
-                    Some(Err(TunError::QueueFull)) => (),
+                    Some(Err(TunError::QueueFull)) => break,
                     Some(Err(_)) => {
                         self.shutdown();
                         return Err(TunOwnerError::Tun);
                     }
                 }
+            }
+            if denied {
+                self.retire(key);
+                progressed = true;
+                continue;
             }
         }
         Ok(progressed)
