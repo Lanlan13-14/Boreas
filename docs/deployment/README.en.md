@@ -37,26 +37,40 @@ sudo install -d -m 0700 /etc/boreas
 To bring up dynamic leasing plus the encrypted data plane quickly in a lab on a Linux `openssl-inner-tls` binary, generate a complete self-consistent bundle:
 
 ```sh
-# The lab generator uses fixed net_id = 52...52 and Core instance = "default",
-# so the Core production state root is fixed to this exact path.
-# Pre-created checkpoint/log state must be written into that directory.
-CORE_STATE=/var/lib/boreas/v4/52525252525252525252525252525252/core/default
-sudo boreas config provision-core /etc/boreas-lab "$CORE_STATE" --port 7443
-# The generator chmods only the leaf directory; intermediate directories created by
-# create_dir_all may be 0755. Boreas requires 0700 below /var/lib/boreas, so tighten them:
-sudo chmod 0700 /var/lib/boreas /var/lib/boreas/v4 \
-  /var/lib/boreas/v4/52525252525252525252525252525252 \
-  /var/lib/boreas/v4/52525252525252525252525252525252/core "$CORE_STATE"
+# The lab generator uses fixed net_id = 52...52 and Core instance = "default".
+# When <core-state-dir> is omitted, the generator writes the pre-pinned Core
+# state directly to the production state root
+# /var/lib/boreas/v4/52525252525252525252525252525252/core/default
+# and tightens the whole directory chain to 0700 (no manual path math or chmod chain).
+sudo boreas config provision-core /etc/boreas-lab --port 7443
 ```
+
+The legacy two-positional form is still accepted: `boreas config provision-core <out-dir> <core-state-dir> [--port <port>] [--force]`, but an explicit `<core-state-dir>` must equal the production path above or the command fails with `E_PROVISION_STATE_PATH_MISMATCH` and prints the expected path (it never silently writes to a directory the runtime does not read). `--force` allows overwriting existing `core.toml`/`edge.toml` and key files; by default nothing is overwritten.
 
 Outputs:
 
 - `/etc/boreas-lab/core.toml` and `/etc/boreas-lab/edge.toml` (files `0600`, directory `0700`), created with `create_new` (use a fresh directory if they already exist);
-- pre-created Core checkpoints and revocation-log state in `$CORE_STATE` (owner is the invoking user — root under `sudo` — mode `0700`);
+- pre-created Core checkpoints and revocation-log state in `/var/lib/boreas/v4/52525252525252525252525252525252/core/default` (owner is the invoking user — root under `sudo` — whole chain `0700`);
+- this run's lab root and IdentityAuthority private keys in `/etc/boreas-lab/root-keys/` (`network-root-ed25519.pem`, `network-root-mldsa65.pem`) and `/etc/boreas-lab/ia-keys/` (`identity-authority-ed25519.pem`, `identity-authority-mldsa65.pem`), directories `0700`, files `0600`. These are this lab network's offline signing keys: keep them offline and reuse the same directory for later Edges instead of rotating roots;
 - the Core and Edge configs include `[addressing].dynamic = true`, pool `10.20.50.0/26` (leases drawn from `10.20.50.10`–`10.20.50.40`), the complete 21-key dynamic `[hop]` bundle, Edge `device-ed25519-private` / `device-mldsa65-private`, and `[business]` enabled for UDP `51820` with a signed `RouteGrant` covering `10.20.0.0/16`;
 - default listener and dial locator are `127.0.0.1:7443`. For two physical hosts, edit `core.toml` (`[[listen]].address` and `advertise`) and `edge.toml` (`endpoint`) to use Core's reachable IP (for example `0.0.0.0:7443`, `direct://203.0.113.10:7443`).
 
-> **Lab-material scope:** `provision-core` generates a **brand-new network root key pair on every run**, a fixed lab `net_id`, 24-hour material validity and fixed address ranges. It is intended for functional verification and integration testing. For a production network, issue material from your existing offline network CA and use a controlled offline signing process for the dynamic bundle and `RouteGrant` (see the [engineering backlog](../engineering/dynamic-business-dataplane-backlog.md) for the remaining operator-CLI tooling items).
+> **Lab-material scope:** `provision-core` generates a **brand-new network root key pair on every run** (and persists it together with the IdentityAuthority private keys under `root-keys/`/`ia-keys/` for reuse), a fixed lab `net_id`, 24-hour material validity and fixed address ranges. It is intended for functional verification and integration testing. For a production network, issue material from your existing offline network CA.
+
+### Issuing another dynamic Edge (no root rotation, no Core restart)
+
+With a Core generated above, reuse the same offline root/IA keys to issue additional dynamic Edges. The Core needs **no `static` entry for pure dynamic Edges and no restart** (as long as its directory/fence/epoch are unchanged):
+
+```sh
+# --signing-dir may point straight at the provision-core output directory
+# (root-keys/ and ia-keys/ are auto-detected), at a flat directory holding
+# the four PEMs, or be replaced by --root-keys-dir/--ia-keys-dir.
+sudo boreas config issue-dynamic-edge /etc/boreas-lab/core.toml /etc/boreas-lab/edges \
+  --signing-dir /etc/boreas-lab --device-id 17
+# Optional: --validity-hours 24 --lease-ttl-seconds 300 --udp-port 51820 --force
+```
+
+Output is `<out-dir>/edge-<device-id>.toml` (file `0600`, directory `0700`; an existing file is an error unless `--force`). Issuance checks that the signing root pin equals the Core `[trust].root-pin`, that all four private-key files are `0600` and non-symlink, and self-verifies the result in-process (`load` + `Material::from_config` + `provision(now_us)`) before writing anything. The new Edge has no top-level `address`, and its `RouteGrant` `subject_node_id` equals `--device-id`.
 
 For cross-host lab testing, after setting Core's listener/advertised addresses and the Edge's `endpoint`, copy `edge.toml` to the Edge securely (it contains private keys) and set mode `0600` and owner `root`:
 

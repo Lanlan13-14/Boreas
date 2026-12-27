@@ -449,16 +449,12 @@ mod native {
     ) -> io::Result<boreas_pki::v4_revocation_log::FenceState>
     + Send
     + 'static {
-        |_statement, impact, generation| {
-            // BUSINESS owns denial of a live session. An empty impact is the
-            // only result this startup cleanup can acknowledge; any principal
-            // or session still fails closed.
-            if impact.principal.is_none() && impact.session.is_none() {
-                let _ = generation;
-                Ok(boreas_pki::v4_revocation_log::FenceState::Fenced)
-            } else {
-                Err(io::Error::other("revocation ledger commit or fence failed"))
-            }
+        |_statement, impact, _generation| {
+            // Owner callback only sets atomic halt flags while its lock is held;
+            // the session loop retires sockets/TUN/routes after observing halt.
+            super::super::business_live::halt_business_impact(impact)
+                .map_err(|_| io::Error::other("business revocation registry unavailable"))?;
+            Ok(boreas_pki::v4_revocation_log::FenceState::Fenced)
         }
     }
 

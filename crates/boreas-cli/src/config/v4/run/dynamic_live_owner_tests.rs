@@ -1575,7 +1575,7 @@ fn post_handoff_business_forwards_e2e_packets_enforces_acl_and_renews_lease() {
             };
             let r = bl::run_session_loop(
                 business, &edge_hub, &edge_cfg.business, spec, Some(rctx), Some(rstore),
-                None, None,
+                None, None, None, None,
             );
             let final_image = store.load_client_slot().unwrap();
             outcome.retire().unwrap();
@@ -1641,7 +1641,7 @@ fn post_handoff_business_forwards_e2e_packets_enforces_acl_and_renews_lease() {
         };
         let core_r = bl::run_session_loop(
             business, &hub, &core_cfg.business, spec, None, None,
-            Some(&mut pool_h), None,
+            Some(&mut pool_h), None, None, None,
         );
         outcome.retire().unwrap();
 
@@ -2275,4 +2275,47 @@ fn safe_test_base_dir(tag: &str) -> PathBuf {
         }
     }
     panic!("no safe test base dir writable");
+}
+
+
+#[test]
+fn business_freshness_probe_reads_disk_log_and_live_fence_index() {
+    let now_us = trusted_now_us().unwrap();
+    let root = TempRoot::new("business-freshness-revoke");
+    let dir = root.0.join("owner");
+    fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let log = boreas_pki::v4_revocation_log::RevocationLog::create(
+        &dir.join("revoke.log"), current_uid(), L_NET, L_CORE_ID, L_CORE_GEN, b"freshness-probe",
+    ).unwrap();
+    let principal = boreas_pki::v4_revoke_fence::Principal::Device {
+        id: L_DEVICE_ID, generation: L_DEVICE_GEN,
+    };
+    let session = [0x6a; 16];
+    let mut index = boreas_pki::v4_revoke_fence::FenceIndex::new(L_NET).unwrap();
+    assert!(crate::config::v4::business_live::core_revocation_current(
+        &index, &log, &principal, session, INITIAL_ACCESS_EPOCH,
+    ));
+    use boreas_proto::v4_revocation::{Body, EventBody, Operation, Statement, Subject};
+    let revoke = Statement {
+        net_id: L_NET,
+        issuer_core: L_CORE_ID,
+        issuer_key_id: vec![0x18; 16],
+        issuer_generation: 1,
+        issuer_authorization_epoch: 1,
+        subject: Subject::Device { device_id: L_DEVICE_ID, identity_generation: L_DEVICE_GEN },
+        seq: 1,
+        not_before: now_us.saturating_sub(1_000_000),
+        expires: now_us.saturating_add(3_600_000_000),
+        previous_object_hash: None,
+        body: Body::Event(EventBody {
+            event_id: [0x6b; 16], operation: Operation::RevokeAccess,
+            identity_generation: L_DEVICE_GEN,
+            revoked_access_epoch: Some(INITIAL_ACCESS_EPOCH),
+            previous_authorization_hash: None, reason: 0, session_subject_hash: None,
+        }),
+    };
+    index.apply([0x6c; 32], &revoke).unwrap();
+    assert!(!crate::config::v4::business_live::core_revocation_current(
+        &index, &log, &principal, session, INITIAL_ACCESS_EPOCH,
+    ));
 }

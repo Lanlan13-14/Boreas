@@ -10,7 +10,8 @@ use super::{
     source::Shape,
 };
 
-const USAGE: &str = "boreas config provision-core <out-dir> <core-state-dir> [--port <port>]
+const USAGE: &str = "boreas config provision-core <out-dir> [<core-state-dir>] [--port <port>] [--force]
+                     boreas config issue-dynamic-edge <existing-core-toml> <out-dir> --signing-dir <dir> --device-id <u16> [--device-label <label>] [--static-reserve-ip <ipv4>] [--validity-hours <N>] [--lease-ttl-seconds <S>] [--udp-port <port>] [--root-keys-dir <dir>] [--ia-keys-dir <dir>] [--force]
                      boreas config sign-revocation <core-config> <event.tbs> <binding> <root-ed.sig> <root-pq.sig> <ed.der> <pq.der> (openssl-inner-tls; hex envelope)\n\
                      boreas config check <path>\n\
                      boreas config show <path> --redacted\n\
@@ -20,7 +21,8 @@ const USAGE: &str = "boreas config provision-core <out-dir> <core-state-dir> [--
                      tools are retired from this v4 entry point. legacy-verify accepts only an\n\
                      independently reviewed v4 candidate and does not parse legacy sources.\n\
                      Offline tools; check/show/digest do not verify signatures or start a node.\n\
-                     Check and digest can include a local-sensitive fingerprint: do not publish it.";
+                     Check and digest can include a local-sensitive fingerprint: do not publish it.
+                     provision-core lab-only: without <core-state-dir> the Core checkpoint is written to the production state root /var/lib/boreas/v4/52525252525252525252525252525252/core/default (0700 chain). Every run generates a fresh random lab root + IdentityAuthority and persists their private keys under <out-dir>/root-keys/ and <out-dir>/ia-keys/ (0600) for later issue-dynamic-edge calls. An explicit <core-state-dir> must equal that production path or the command fails with E_PROVISION_STATE_PATH_MISMATCH. issue-dynamic-edge reuses the existing Core root/IA keys (--signing-dir may be the provision-core <out-dir>, a flat dir with the four PEMs, or --root-keys-dir/--ia-keys-dir); it never rotates the root, never needs a Core restart, and self-verifies the new Edge before writing (0600).";
 
 #[derive(Clone, Copy)]
 enum Command {
@@ -38,6 +40,17 @@ pub(crate) fn run(args: &[String]) -> (u8, String, String) {
     }
     if let Some(rest) = args.strip_prefix(&["provision-core".to_owned()]) {
         return run_provision_core(rest);
+    }
+    if let Some(rest) = args.strip_prefix(&["issue-dynamic-edge".to_owned()]) {
+        #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
+        {
+            return super::provision_edge_cli::run(rest);
+        }
+        #[cfg(not(all(target_os = "linux", feature = "openssl-inner-tls")))]
+        {
+            let _ = rest;
+            return (2, String::new(), "E_ISSUE_PLATFORM_UNSUPPORTED".into());
+        }
     }
     if args.first().is_some_and(|action| action == "legacy-verify") {
         return super::migration::run(args);
@@ -160,17 +173,74 @@ fn fail_load(command: Command, error: &LoadError) -> (u8, String, String) {
 
 #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
 fn run_provision_core(args: &[String]) -> (u8, String, String) {
-    let (out_dir, state_dir, port) = match args {
-        [out, state] => (out.as_str(), state.as_str(), 19443u16),
-        [out, state, flag, p] if flag == "--port" => {
-            let Ok(port) = p.parse::<u16>() else { return (2, String::new(), "E_PROVISION_INVALID_PORT".into()) };
-            if port == 0 { return (2, String::new(), "E_PROVISION_INVALID_PORT".into()) }
-            (out.as_str(), state.as_str(), port)
+    use std::path::{Path, PathBuf};
+    let expected_state = super::control_provision::default_core_state_dir();
+    let mut positional: Vec<&str> = Vec::new();
+    let mut port: u16 = 19443;
+    let mut force = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--port" => {
+                i += 1;
+                let Some(raw) = args.get(i) else {
+                    return (2, String::new(), "E_PROVISION_INVALID_PORT".into());
+                };
+                let Ok(parsed) = raw.parse::<u16>() else {
+                    return (2, String::new(), "E_PROVISION_INVALID_PORT".into());
+                };
+                if parsed == 0 {
+                    return (2, String::new(), "E_PROVISION_INVALID_PORT".into());
+                }
+                port = parsed;
+            }
+            "--force" => force = true,
+            other if other.starts_with('-') => {
+                return (2, String::new(), "E_PROVISION_USAGE".into());
+            }
+            other => positional.push(other),
         }
-        _ => return (2, String::new(), "E_PROVISION_USAGE".into()),
+        i += 1;
+    }
+    if positional.is_empty() || positional.len() > 2 {
+        return (2, String::new(), "E_PROVISION_USAGE".into());
+    }
+    let out_dir = PathBuf::from(positional[0]);
+    let state_dir: PathBuf = if positional.len() == 2 {
+        let given = PathBuf::from(positional[1]);
+        if given != expected_state {
+            return (
+                2,
+                String::new(),
+                format!(
+                    "E_PROVISION_STATE_PATH_MISMATCH: expected core state dir {}",
+                    expected_state.display()
+                ),
+            );
+        }
+        given
+    } else {
+        expected_state.clone()
     };
-    match super::control_provision::provision_to_dir(Path::new(out_dir), Path::new(state_dir), port, 300) {
-        Ok((core, edge)) => (0, format!("core={}\nedge={}\n", core.display(), edge.display()), String::new()),
+    match super::control_provision::provision_to_dir_opts(
+        Path::new(&out_dir),
+        Path::new(&state_dir),
+        port,
+        300,
+        force,
+    ) {
+        Ok((core, edge)) => (
+            0,
+            format!(
+                "core={}\nedge={}\ncore-state={}\nroot-keys={} ia-keys={} (offline lab root + IdentityAuthority private keys, 0600; keep offline and reuse with issue-dynamic-edge)\n",
+                core.display(),
+                edge.display(),
+                state_dir.display(),
+                out_dir.join("root-keys").display(),
+                out_dir.join("ia-keys").display(),
+            ),
+            String::new(),
+        ),
         Err(e) => (1, String::new(), format!("E_PROVISION_FAILED: {e}")),
     }
 }

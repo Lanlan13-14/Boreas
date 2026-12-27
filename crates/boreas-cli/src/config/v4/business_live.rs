@@ -36,6 +36,83 @@ pub trait BusinessFreshnessGate: Send + Sync {
     fn is_current(&self) -> bool;
 }
 
+/// Atomic state read by packet authorization; owner locks are only touched by
+/// the outer session loop, never while the packet I/O mutex is held.
+struct LiveBusinessFreshnessGate {
+    halt: Arc<AtomicBool>,
+    owner_ok: Arc<AtomicBool>,
+    poisoned: Arc<AtomicBool>,
+}
+impl BusinessFreshnessGate for LiveBusinessFreshnessGate {
+    fn is_current(&self) -> bool {
+        !self.halt.load(Ordering::SeqCst)
+            && !self.poisoned.load(Ordering::Acquire)
+            && self.owner_ok.load(Ordering::Acquire)
+    }
+}
+
+/// Shared production decision used by the Core owner probe and disk-backed tests.
+pub(crate) fn advance_committed_expiry(cell: &AtomicU64, expiry_us: u64, trusted_until_us: u64, now_us: u64) {
+    if expiry_us > now_us {
+        let candidate = expiry_us.min(trusted_until_us);
+        cell.fetch_max(candidate, Ordering::AcqRel);
+    }
+}
+
+pub(crate) fn core_revocation_current(
+    index: &boreas_pki::v4_revoke_fence::FenceIndex,
+    log: &boreas_pki::v4_revocation_log::RevocationLog,
+    principal: &boreas_pki::v4_revoke_fence::Principal,
+    session_id: [u8; 16],
+    access_epoch: u64,
+) -> bool {
+    !log.local_gap_or_conflict() && index.check(principal, session_id, access_epoch, &[]).is_ok()
+}
+
+/// Session-specific revocation controls supplied independently of the spec.
+pub struct LiveAuthorityOptions {
+    pub halt: Arc<AtomicBool>,
+    pub registration: Option<Box<dyn Send>>,
+}
+
+#[derive(Clone)]
+struct BusinessRevokeEntry { device_id: u16, generation: u64, session_id: [u8; 16], halt: Arc<AtomicBool> }
+static BUSINESS_REVOKE_REGISTRY: std::sync::OnceLock<Mutex<std::collections::BTreeMap<[u8; 16], BusinessRevokeEntry>>> = std::sync::OnceLock::new();
+fn revoke_registry() -> &'static Mutex<std::collections::BTreeMap<[u8; 16], BusinessRevokeEntry>> {
+    BUSINESS_REVOKE_REGISTRY.get_or_init(|| Mutex::new(std::collections::BTreeMap::new()))
+}
+
+pub struct BusinessRevokeRegistration { session_id: [u8; 16], halt: Arc<AtomicBool> }
+impl Drop for BusinessRevokeRegistration {
+    fn drop(&mut self) {
+        if let Ok(mut entries) = revoke_registry().lock()
+            && entries.get(&self.session_id).is_some_and(|e| Arc::ptr_eq(&e.halt, &self.halt))
+        { entries.remove(&self.session_id); }
+    }
+}
+pub fn register_business_revoke(device_id: u16, generation: u64, session_id: [u8; 16]) -> (Arc<AtomicBool>, BusinessRevokeRegistration) {
+    let halt = Arc::new(AtomicBool::new(false));
+    if let Ok(mut entries) = revoke_registry().lock() { entries.insert(session_id, BusinessRevokeEntry { device_id, generation, session_id, halt: halt.clone() }); }
+    (halt.clone(), BusinessRevokeRegistration { session_id, halt })
+}
+fn business_impact_matches(impact: &boreas_pki::v4_revoke_fence::Impact, entry: &BusinessRevokeEntry) -> bool {
+    let principal_match = match impact.principal.as_ref() {
+        Some(boreas_pki::v4_revoke_fence::Principal::Device { id, generation }) => *id == entry.device_id && *generation == entry.generation,
+        // The current registry has no group-membership proof. Stop all local
+        // BUSINESS sessions rather than acknowledging a possibly matching group.
+        Some(boreas_pki::v4_revoke_fence::Principal::Group { .. }) => true,
+        None => false,
+    };
+    principal_match || impact.session == Some(entry.session_id)
+}
+pub fn halt_business_impact(impact: &boreas_pki::v4_revoke_fence::Impact) -> Result<(), ()> {
+    let entries = revoke_registry().lock().map_err(|_| ())?;
+    for entry in entries.values() {
+        if business_impact_matches(impact, entry) { entry.halt.store(true, Ordering::SeqCst); }
+    }
+    Ok(())
+}
+
 /// Current per-session packet facts. `local_ip` is always the local endpoint's
 /// source IP on `ToPeer`; `remote_ip` is always the remote endpoint's IP.
 pub struct SessionPacketFacts {
@@ -410,11 +487,11 @@ pub fn pump_address_transport(live: &mut LiveSession, now_us: u64) -> Result<(),
     let now = mono_ms(live.epoch);
     for i in 0..live.address_streams.len() {
         let session = live.runtime.session_mut().map_err(|e| format!("{e:?}"))?;
-        if let Err(pe) = session.poll_authorized(now, now_us) {
-            return Err(format!("poll_authorized in address pump: {pe:?}"));
+        match session.poll_authorized(now, now_us) {
+            Ok(_) | Err(boreas_tunnel::v4_business_session::SessionError::Busy) => {}
+            Err(pe) => return Err(format!("poll_authorized in address pump: {pe:?}")),
         }
-        if let Err(_we) = live.address_streams[i].write(session) {
-        }
+        live.address_streams[i].write(session).map_err(|e| format!("write address stream: {e:?}"))?;
     }
     Ok(())
 }
@@ -431,8 +508,11 @@ pub fn read_address_message(live: &mut LiveSession, id: StreamId, now_us: u64) -
     let now = mono_ms(live.epoch);
     let pos = live.address_streams.iter().position(|s| s.stream_id() == id).ok_or("no address stream")?;
     let session = live.runtime.session_mut().map_err(|e| format!("{e:?}"))?;
-    let _ = session.poll_authorized(now, now_us);
-    let _ = live.address_streams[pos].write(session);
+    match session.poll_authorized(now, now_us) {
+        Ok(_) | Err(boreas_tunnel::v4_business_session::SessionError::Busy) => {},
+        Err(e) => return Err(format!("poll authorized address read: {e:?}")),
+    }
+    live.address_streams[pos].write(session).map_err(|e| format!("write address stream: {e:?}"))?;
     live.address_streams[pos].read(session).map_err(|e| format!("read address: {e:?}"))
 }
 
@@ -475,6 +555,7 @@ pub trait CorePoolHandler {
     fn handle_address(&mut self, grant: &boreas_pki::v4_attach::VerifiedAttachmentGrant, msg: &AddrMsg, now_us: u64) -> Result<Option<AddrMsg>, String>;
     fn is_quarantined_or_expired(&mut self, edge_ip: Ipv4Addr, grant: &boreas_pki::v4_attach::VerifiedAttachmentGrant, now_us: u64) -> Result<bool, String>;
     fn tick_pool(&mut self, addresses: &[Ipv4Addr], now_us: u64);
+    fn committed_lease_expiry_us(&mut self, _edge_ip: Ipv4Addr) -> Option<u64> { None }
 }
 
 /// Edge-side dynamic lease renewal context (all verified tokens).
@@ -631,14 +712,13 @@ pub fn run_session_loop(
     mut renew_store: Option<RenewStore>,
     mut core_pool: Option<&mut (dyn CorePoolHandler + '_)>,
     mut scheduler: Option<&mut dyn FnMut() -> Result<(), String>>,
+    mut freshness_probe: Option<&mut dyn FnMut(u64) -> bool>,
+    authority: Option<LiveAuthorityOptions>,
 ) -> Result<String, String> {
-
-    struct AlwaysLiveGate;
-    impl BusinessFreshnessGate for AlwaysLiveGate {
-        fn is_current(&self) -> bool {
-            true
-        }
-    }
+    let halt = authority.as_ref().map(|a| a.halt.clone()).unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+    let _registration = authority.and_then(|a| a.registration);
+    let owner_ok = Arc::new(AtomicBool::new(true));
+    let poisoned = Arc::new(AtomicBool::new(false));
 
     let crypto = make_business_crypto(&spec.pq_pem, spec.local_identity, spec.peer_identity, spec.peer_spki)?;
     let acl = spec.acl.clone();
@@ -681,7 +761,7 @@ pub fn run_session_loop(
         remote_ip,
         local_identity,
         peer_identity,
-        Arc::new(AlwaysLiveGate),
+        Arc::new(LiveBusinessFreshnessGate { halt: halt.clone(), owner_ok: owner_ok.clone(), poisoned: poisoned.clone() }),
         binding_check,
         1400,
         wall_now_us(&mut 0)?,
@@ -690,6 +770,8 @@ pub fn run_session_loop(
 
     let mut utc_floor = wall_now_us(&mut 0)?;
     let now_us_init = utc_floor;
+    if let Some(probe) = freshness_probe.as_deref_mut()
+        && !probe(now_us_init) { owner_ok.store(false, Ordering::Release); return Err("business freshness owner denied session".into()); }
     let grant_clone = spec.grant.clone();
 
     if spec.is_edge {
@@ -718,9 +800,19 @@ pub fn run_session_loop(
     let mut renew_start_us = 0u64;
     let mut last_pool_tick_us = now_us_init;
     let mut renew_cert: Option<Vec<u8>> = None;
+    let mut last_freshness_probe = Instant::now();
 
     loop {
+        if halt.load(Ordering::SeqCst) { return Ok("business-revoked".to_owned()); }
         let now_us = wall_now_us(&mut utc_floor)?;
+        if last_freshness_probe.elapsed() >= Duration::from_millis(100) {
+            last_freshness_probe = Instant::now();
+            if let Some(probe) = freshness_probe.as_deref_mut() {
+                let current = probe(now_us);
+                if !current { owner_ok.store(false, Ordering::Release); return Ok("business-revoked".to_owned()); }
+                if owner_ok.load(Ordering::Acquire) { owner_ok.store(true, Ordering::Release); }
+            }
+        }
         if spec.max_duration.is_some_and(|d| start.elapsed() >= d) {
             break;
         }
@@ -775,12 +867,11 @@ pub fn run_session_loop(
                             AddrMsg::Renew { .. } => {
                                 if let Some(reply) = pool.handle_address(&grant_clone, &msg, now_us)? {
                                     // New epoch from renewal commit:
-                                    if let AddrMsg::Assign { .. } = &reply {
-                                        // Lease remains the same IP; epoch advances. Packet binding
-                                        // stays the same lease IP. `routable` on new epoch passes.
-                                    }
                                     send_address(&mut live, id, &reply)?;
                                     pump_address_transport(&mut live, now_us)?;
+                                    if let Some(expiry) = pool.committed_lease_expiry_us(edge_lease_ip) {
+                                        advance_committed_expiry(&expires_cell, expiry, spec.trusted_until_us, now_us);
+                                    }
                                 }
                             }
                             _ => {
@@ -789,6 +880,9 @@ pub fn run_session_loop(
                                 if let Some(reply) = pool.handle_address(&grant_clone, &msg, now_us)? {
                                     send_address(&mut live, id, &reply)?;
                                     pump_address_transport(&mut live, now_us)?;
+                                    if let Some(expiry) = pool.committed_lease_expiry_us(edge_lease_ip) {
+                                        advance_committed_expiry(&expires_cell, expiry, spec.trusted_until_us, now_us);
+                                    }
                                 }
                             }
                         }
@@ -889,7 +983,7 @@ pub fn run_session_loop(
                         if let Some(next_client) = renew_client_from_owner(&edge_client_owner) {
                             updated_ctx_client = Some(next_client);
                         }
-                        expires_cell.store(b.expires.min(spec.trusted_until_us), Ordering::Release);
+                        advance_committed_expiry(&expires_cell, b.expires, spec.trusted_until_us, now_us);
                         let (_permit, new_bundle) = build_new_dynamic_bundle(
                             cert, ack_msg, rctx, &grant_clone, live.epoch, now_us,
                         )?;
@@ -960,4 +1054,43 @@ pub fn close_address(live: &mut LiveSession, id: StreamId) -> Result<(), String>
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod freshness_tests {
+    use super::*;
+    use boreas_pki::v4_revoke_fence::{Impact, Principal};
+
+    #[test]
+    fn cleanup_halts_exact_device_session_and_group_conservatively() {
+        let (halt7, _g7) = register_business_revoke(7, 3, [0x59; 16]);
+        let (halt8, _g8) = register_business_revoke(8, 1, [0x58; 16]);
+        halt_business_impact(&Impact {
+            principal: Some(Principal::Device { id: 7, generation: 3 }),
+            session: None, fence_generation: 1, duplicate: false,
+        }).unwrap();
+        assert!(halt7.load(Ordering::SeqCst));
+        assert!(!halt8.load(Ordering::SeqCst));
+        halt_business_impact(&Impact {
+            principal: None, session: Some([0x58; 16]), fence_generation: 2, duplicate: false,
+        }).unwrap();
+        assert!(halt8.load(Ordering::SeqCst));
+        let (halt9, _g9) = register_business_revoke(9, 1, [0x57; 16]);
+        halt_business_impact(&Impact {
+            principal: Some(Principal::Group { id: [0x44; 16], generation: 1 }),
+            session: None, fence_generation: 3, duplicate: false,
+        }).unwrap();
+        assert!(halt9.load(Ordering::SeqCst), "unknown group membership must fail closed");
+    }
+
+    #[test]
+    fn committed_expiry_only_moves_forward() {
+        let expires = AtomicU64::new(100);
+        advance_committed_expiry(&expires, 200, 500, 150);
+        assert_eq!(expires.load(Ordering::Acquire), 200);
+        advance_committed_expiry(&expires, 180, 500, 150);
+        assert_eq!(expires.load(Ordering::Acquire), 200);
+        advance_committed_expiry(&expires, 600, 500, 150);
+        assert_eq!(expires.load(Ordering::Acquire), 500);
+    }
 }
