@@ -1,3 +1,4 @@
+#![allow(clippy::type_complexity, clippy::needless_return)]
 //! Persistent invitation enrollment service: a write-ahead operation log
 //! wrapped around the in-memory [`InvitationLedger`] from `boreas-pki`.
 //!

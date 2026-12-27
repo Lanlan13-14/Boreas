@@ -1,3 +1,4 @@
+#![allow(clippy::collapsible_if, clippy::while_let_loop, clippy::len_zero)]
 //! `migration_core` — v1–v3 旧配置只读迁移审核（Phase G，P4）。
 //!
 //! 只读解析旧版本配置和材料，列出可保留项、必须重签项、无法自动转换项；

@@ -1,3 +1,4 @@
+#![allow(clippy::chunks_exact_to_as_chunks, clippy::manual_is_multiple_of, clippy::needless_return)]
 //! Client-side core for one-shot enrollment (proposal §10.3), offline-testable:
 //! device key generation (Ed25519 + ML-DSA-65), proof-of-possession (PoP)
 //! request encoding, and crash-safe persistence of the inflight transaction.
@@ -56,7 +57,7 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     }
     msg.extend_from_slice(&bit_len.to_be_bytes());
 
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -164,7 +165,7 @@ fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
     if bytes.is_empty() {
         return Ok(Vec::new());
     }
-    if bytes.len() % 4 != 0 {
+    if !bytes.len().is_multiple_of(4) {
         return Err("invalid base64 length".to_string());
     }
     let val = |c: u8| -> Result<u32, String> {
@@ -927,8 +928,7 @@ mod tests {
     #[test]
     fn state_bytes_roundtrip_and_corruption() {
         let mut state = fresh_state();
-        state.delivered_result_b64 = Some(b64_encode(b"result-bytes"))
-            .filter(|_| true);
+        state.delivered_result_b64 = Some(b64_encode(b"result-bytes"));
         let bytes = state.to_bytes();
         let back = InflightEnrollment::from_bytes(&bytes).unwrap();
         assert_eq!(back, state);

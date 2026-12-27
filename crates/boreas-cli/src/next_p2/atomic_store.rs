@@ -439,7 +439,7 @@ impl PrivateStateDir {
             };
             if rc == 0 {
                 let st = unsafe { stat.assume_init() };
-                let mode = st.st_mode as u32;
+                let mode = st.st_mode;
                 let is_symlink = (mode & libc::S_IFMT) == libc::S_IFLNK;
                 let is_regular = (mode & libc::S_IFMT) == libc::S_IFREG;
                 if is_symlink {
@@ -562,7 +562,7 @@ impl PrivateStateDir {
         }
         let mut buf = Vec::new();
         // 以 max_bytes+1 为上限读取，防御并发增长的截断检查。
-        let limit = max_bytes.checked_add(1).unwrap_or(usize::MAX);
+        let limit = max_bytes.saturating_add(1);
         std::io::Read::by_ref(&mut file)
             .take(limit as u64)
             .read_to_end(&mut buf)

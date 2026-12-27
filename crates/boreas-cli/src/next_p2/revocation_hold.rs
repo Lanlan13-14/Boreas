@@ -1,3 +1,4 @@
+#![allow(clippy::collapsible_if)]
 //! Edge 本地持久撤销封禁与重授权解锁规则（提案 §7A.2 / §7A.5）。
 //!
 //! 本模块只实现纯逻辑 + 纯 std 文件持久化，不依赖外部 crate：

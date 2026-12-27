@@ -1,3 +1,4 @@
+#![allow(clippy::useless_vec, clippy::bool_comparison, clippy::len_zero, clippy::manual_div_ceil, clippy::needless_return)]
 //! `boreas-enroll://` invite-link encoding/decoding and secret proofs.
 //!
 //! Link format (proposal §10.2 style, `v1`):
@@ -428,7 +429,7 @@ fn sha256(data: &[u8]) -> [u8; 32] {
     msg.extend_from_slice(&bitlen.to_be_bytes());
 
     let mut h = SHA256_H0;
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0.iter() {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -779,7 +780,7 @@ mod tests {
         let good = link_of(&p);
         for frag in ["%zz", "%2", "%", "%FF", "%C3%28", "%00abc"] {
             let bad = good.replacen("e=wss", &format!("e={frag}wss"), 1);
-            assert_eq!(frag.len() > 0, true);
+            assert!(!frag.is_empty());
             assert!(
                 InviteLinkParams::from_link(&bad).is_err(),
                 "bad escape {frag} in {bad}"

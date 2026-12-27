@@ -1,3 +1,4 @@
+#![allow(clippy::vec_init_then_push)]
 //! Shared-group session core (P3-A): uniqueness of credential sessions
 //! and static-IP conflict detection.
 //!
