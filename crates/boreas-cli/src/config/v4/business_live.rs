@@ -52,6 +52,13 @@ impl BusinessFreshnessGate for LiveBusinessFreshnessGate {
 }
 
 /// Shared production decision used by the Core owner probe and disk-backed tests.
+pub(crate) fn advance_committed_expiry(cell: &AtomicU64, expiry_us: u64, trusted_until_us: u64, now_us: u64) {
+    if expiry_us > now_us {
+        let candidate = expiry_us.min(trusted_until_us);
+        cell.fetch_max(candidate, Ordering::AcqRel);
+    }
+}
+
 pub(crate) fn core_revocation_current(
     index: &boreas_pki::v4_revoke_fence::FenceIndex,
     log: &boreas_pki::v4_revocation_log::RevocationLog,
@@ -88,11 +95,20 @@ pub fn register_business_revoke(device_id: u16, generation: u64, session_id: [u8
     if let Ok(mut entries) = revoke_registry().lock() { entries.insert(session_id, BusinessRevokeEntry { device_id, generation, session_id, halt: halt.clone() }); }
     (halt.clone(), BusinessRevokeRegistration { session_id, halt })
 }
+pub(crate) fn business_impact_matches(impact: &boreas_pki::v4_revoke_fence::Impact, entry: &BusinessRevokeEntry) -> bool {
+    let principal_match = match impact.principal.as_ref() {
+        Some(boreas_pki::v4_revoke_fence::Principal::Device { id, generation }) => *id == entry.device_id && *generation == entry.generation,
+        // The current registry has no group-membership proof. Stop all local
+        // BUSINESS sessions rather than acknowledging a possibly matching group.
+        Some(boreas_pki::v4_revoke_fence::Principal::Group { .. }) => true,
+        None => false,
+    };
+    principal_match || impact.session == Some(entry.session_id)
+}
 pub fn halt_business_impact(impact: &boreas_pki::v4_revoke_fence::Impact) {
     if let Ok(entries) = revoke_registry().lock() {
         for entry in entries.values() {
-            let principal_match = impact.principal.as_ref().is_some_and(|p| matches!(p, boreas_pki::v4_revoke_fence::Principal::Device { id, generation } if *id == entry.device_id && *generation == entry.generation));
-            if principal_match || impact.session == Some(entry.session_id) { entry.halt.store(true, Ordering::SeqCst); }
+            if business_impact_matches(impact, entry) { entry.halt.store(true, Ordering::SeqCst); }
         }
     }
 }
@@ -859,12 +875,11 @@ pub fn run_session_loop(
                             AddrMsg::Renew { .. } => {
                                 if let Some(reply) = pool.handle_address(&grant_clone, &msg, now_us)? {
                                     // New epoch from renewal commit:
-                                    if let AddrMsg::Assign { .. } = &reply
-                                        && let Some(expiry) = pool.committed_lease_expiry_us(edge_lease_ip) {
-                                        expires_cell.store(expiry.min(spec.trusted_until_us), Ordering::Release);
-                                    }
                                     send_address(&mut live, id, &reply)?;
                                     pump_address_transport(&mut live, now_us)?;
+                                    if let Some(expiry) = pool.committed_lease_expiry_us(edge_lease_ip) {
+                                        advance_committed_expiry(&expires_cell, expiry, spec.trusted_until_us, now_us);
+                                    }
                                 }
                             }
                             _ => {
@@ -873,6 +888,9 @@ pub fn run_session_loop(
                                 if let Some(reply) = pool.handle_address(&grant_clone, &msg, now_us)? {
                                     send_address(&mut live, id, &reply)?;
                                     pump_address_transport(&mut live, now_us)?;
+                                    if let Some(expiry) = pool.committed_lease_expiry_us(edge_lease_ip) {
+                                        advance_committed_expiry(&expires_cell, expiry, spec.trusted_until_us, now_us);
+                                    }
                                 }
                             }
                         }
@@ -973,7 +991,7 @@ pub fn run_session_loop(
                         if let Some(next_client) = renew_client_from_owner(&edge_client_owner) {
                             updated_ctx_client = Some(next_client);
                         }
-                        expires_cell.store(b.expires.min(spec.trusted_until_us), Ordering::Release);
+                        advance_committed_expiry(&expires_cell, b.expires, spec.trusted_until_us, now_us);
                         let (_permit, new_bundle) = build_new_dynamic_bundle(
                             cert, ack_msg, rctx, &grant_clone, live.epoch, now_us,
                         )?;
@@ -1052,21 +1070,35 @@ mod freshness_tests {
     use boreas_pki::v4_revoke_fence::{Impact, Principal};
 
     #[test]
-    fn cleanup_halt_is_sticky_for_live_gate() {
-        let session_id = [0x59; 16];
-        let (halt, _guard) = register_business_revoke(7, 3, session_id);
-        let gate = LiveBusinessFreshnessGate {
-            halt: halt.clone(), owner_ok: Arc::new(AtomicBool::new(true)),
-            poisoned: Arc::new(AtomicBool::new(false)),
-        };
-        assert!(gate.is_current());
+    fn cleanup_halts_exact_device_session_and_group_conservatively() {
+        let (halt7, _g7) = register_business_revoke(7, 3, [0x59; 16]);
+        let (halt8, _g8) = register_business_revoke(8, 1, [0x58; 16]);
         halt_business_impact(&Impact {
             principal: Some(Principal::Device { id: 7, generation: 3 }),
             session: None, fence_generation: 1, duplicate: false,
         });
-        assert!(!gate.is_current());
-        gate.owner_ok.store(true, Ordering::Release);
-        gate.poisoned.store(false, Ordering::Release);
-        assert!(!gate.is_current(), "revoked session must never revive");
+        assert!(halt7.load(Ordering::SeqCst));
+        assert!(!halt8.load(Ordering::SeqCst));
+        halt_business_impact(&Impact {
+            principal: None, session: Some([0x58; 16]), fence_generation: 2, duplicate: false,
+        });
+        assert!(halt8.load(Ordering::SeqCst));
+        let (halt9, _g9) = register_business_revoke(9, 1, [0x57; 16]);
+        halt_business_impact(&Impact {
+            principal: Some(Principal::Group { id: [0x44; 16], generation: 1 }),
+            session: None, fence_generation: 3, duplicate: false,
+        });
+        assert!(halt9.load(Ordering::SeqCst), "unknown group membership must fail closed");
+    }
+
+    #[test]
+    fn committed_expiry_only_moves_forward() {
+        let expires = AtomicU64::new(100);
+        advance_committed_expiry(&expires, 200, 500, 150);
+        assert_eq!(expires.load(Ordering::Acquire), 200);
+        advance_committed_expiry(&expires, 180, 500, 150);
+        assert_eq!(expires.load(Ordering::Acquire), 200);
+        advance_committed_expiry(&expires, 600, 500, 150);
+        assert_eq!(expires.load(Ordering::Acquire), 500);
     }
 }
