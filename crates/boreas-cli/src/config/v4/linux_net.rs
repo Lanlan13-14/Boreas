@@ -22,12 +22,21 @@
 //! its own objects, matched by exact instance, install id, owner, epoch, cookie,
 //! protocol, metric, realm marker, and TUN device.
 //!
-//! **Restart boundary:** the route realm marker is an in-process ownership
-//! marker. On a fresh process, routes carrying an unknown Boreas marker are
-//! observed as `Foreign`. They are never deleted or adopted. A plan that would
-//! need to remove such a route is refused before mutation. This is intentional:
-//! shutdown/restart reconciliation must leave another instance's routes alone,
-//! and must not guess ownership from a shared subnet.
+//! **Restart boundary:** on a fresh process, routes carrying our route
+//! protocol (207) on a Boreas TUN are observed as `Foreign` unless this
+//! process created them (ledger identity below). They are never deleted or
+//! adopted. A plan that would need to remove such a route is refused before
+//! mutation. This is intentional: shutdown/restart reconciliation must leave
+//! another instance's routes alone, and must not guess ownership from a
+//! shared subnet.
+//!
+//! The `realm` value passed to `ip route add` is a kernel-side marker only:
+//! on Linux, `ip route show -details` does not echo `realm:` for a route
+//! (verified in CI: the just-added route parses back with `realm: None`
+//! while dev/proto/metric match exactly). Observation therefore never keys
+//! identity on the parsed realm; ownership identity is the in-process
+//! ledger keyed by (prefix, device, protocol, metric), and the realm is a
+//! write-side discriminator retained for `ip route del` matching.
 //!
 //! The adapter refuses atomic replacement. A plan requiring a replace operation
 //! fails before any route mutation rather than deleting the old working route
@@ -1685,11 +1694,11 @@ impl IpRouteAdapter {
             .runner
             .read_routes()
             .map_err(|_| AdapterError::ObservationFailed)?;
+        let _ = marker; // realm is write-side only; see module docs.
         Ok(routes.iter().any(|route| {
             route.prefix == spec.route.audit_key.prefix
                 && route.dev.as_deref() == Some(self.tun_name.as_str())
                 && route.protocol == Some(BOREAS_ROUTE_PROTOCOL)
-                && route.realm == Some(marker)
                 && metric_matches(route.metric, spec.route.metric)
         }))
     }
@@ -1718,7 +1727,6 @@ impl IpRouteAdapter {
             route.prefix == spec.route.audit_key.prefix
                 && route.dev.as_deref() == Some(self.tun_name.as_str())
                 && route.protocol == Some(BOREAS_ROUTE_PROTOCOL)
-                && route.realm == Some(marker)
                 && metric_matches(route.metric, spec.route.metric)
         });
         if !present {
@@ -1739,7 +1747,6 @@ impl IpRouteAdapter {
             route.prefix == spec.route.audit_key.prefix
                 && route.dev.as_deref() == Some(self.tun_name.as_str())
                 && route.protocol == Some(BOREAS_ROUTE_PROTOCOL)
-                && route.realm == Some(marker)
                 && metric_matches(route.metric, spec.route.metric)
         });
         if still_present {
@@ -1778,19 +1785,22 @@ impl RouteOsAdapter for IpRouteAdapter {
             .map_err(|_| AdapterError::ObservationFailed)?;
         let mut installed = Vec::with_capacity(routes.len());
         for route in routes {
+            // Realm is not echoed by `ip route show` on Linux (route parses
+            // back with realm=None), so owned identity is resolved through
+            // the in-process ledger by (prefix, device, protocol, metric).
+            // A route this process did not create has no ledger entry and
+            // stays Foreign — never adopted, never deleted.
             let own = if route.dev.as_deref() == Some(self.tun_name.as_str())
                 && route.protocol == Some(BOREAS_ROUTE_PROTOCOL)
             {
-                route.realm.and_then(|marker| {
-                    self.entries.get(&marker).and_then(|entry| {
-                        if entry.spec.route.audit_key.prefix == route.prefix
-                            && metric_matches(route.metric, entry.spec.route.metric)
-                        {
-                            Some(entry.spec.installed_route())
-                        } else {
-                            None
-                        }
-                    })
+                self.entries.values().find_map(|entry| {
+                    if entry.spec.route.audit_key.prefix == route.prefix
+                        && metric_matches(route.metric, entry.spec.route.metric)
+                    {
+                        Some(entry.spec.installed_route())
+                    } else {
+                        None
+                    }
                 })
             } else {
                 None
