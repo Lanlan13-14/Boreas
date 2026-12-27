@@ -11,3 +11,4 @@ pub mod server_issuer;
 pub mod wire_codec;
 pub mod revoke_envelope;
 pub mod online_issuer_trust;
+pub mod enroll_session_sim;
