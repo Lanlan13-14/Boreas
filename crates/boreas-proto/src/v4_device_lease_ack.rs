@@ -9,7 +9,13 @@ use crate::validate_deterministic_cbor;
 pub const DOMAIN: &[u8] = b"BOREAS-V4-DEVICE-LEASE-ACK\0";
 pub const VERSION: u16 = 1;
 pub const OBJECT_TYPE: u8 = 1;
+/// Encoded body length when every integer field is below 24 (one CBOR byte).
 pub const TBS_LEN: usize = 210;
+/// Shortest canonical body: `TBS_LEN`.
+pub const TBS_MIN_LEN: usize = TBS_LEN;
+/// Longest canonical body: the three u64 fields at full 9-byte width
+/// (`core` is bounded to 1..=16 and always one byte).
+pub const TBS_MAX_LEN: usize = TBS_LEN + 3 * 8;
 pub const MAX_ENVELOPE: usize = 4096;
 pub const ED_SIGNATURE_LEN: usize = 64;
 pub const PQ_SIGNATURE_LEN: usize = 3309;
@@ -58,13 +64,13 @@ impl AckBody {
         for (key, value) in [(10, &self.session[..]), (11, &self.address[..]),
             (12, &self.nonce[..]), (13, &self.certificate_hash[..])]
         { uint(&mut out, key); bytes(&mut out, value); }
-        debug_assert_eq!(out.len(), TBS_LEN);
+        debug_assert!((TBS_MIN_LEN..=TBS_MAX_LEN).contains(&out.len()));
         Ok(out)
     }
 
     pub fn decode(raw: &[u8]) -> Result<Self, Error> {
-        if raw.len() != TBS_LEN { return Err(Error::Invalid); }
-        validate_deterministic_cbor(raw, 2, TBS_LEN).map_err(|_| Error::NonCanonical)?;
+        if !(TBS_MIN_LEN..=TBS_MAX_LEN).contains(&raw.len()) { return Err(Error::Invalid); }
+        validate_deterministic_cbor(raw, 2, TBS_MAX_LEN).map_err(|_| Error::NonCanonical)?;
         let mut r = Reader(raw);
         if r.map()? != 13 { return Err(Error::Invalid); }
         r.key(1)?; let network = r.array()?;
@@ -124,7 +130,7 @@ impl Envelope {
         validate_deterministic_cbor(raw, 2, MAX_ENVELOPE).map_err(|_| Error::NonCanonical)?;
         let mut r = Reader(raw);
         if r.map()? != 3 { return Err(Error::Invalid); }
-        r.key(0)?; let tbs = r.bytes(TBS_LEN)?.to_vec();
+        r.key(0)?; let tbs = r.bytes(TBS_MAX_LEN)?.to_vec();
         r.key(1)?; let ed25519 = r.bytes(ED_SIGNATURE_LEN)?.to_vec();
         r.key(2)?; let mldsa65 = r.bytes(PQ_SIGNATURE_LEN)?.to_vec();
         let envelope = Self { tbs, ed25519, mldsa65 };
@@ -213,6 +219,23 @@ mod tests {
         let input = body.signature_input().unwrap();
         assert!(input.starts_with(b"BOREAS-V4-DEVICE-LEASE-ACK\0\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\xd2"));
         assert!(input.ends_with(&raw));
+    }
+    #[test]
+    fn wide_integers_round_trip_and_padded_forms_are_rejected() {
+        let mut wide = body();
+        wide.allocator_epoch = 24;
+        wide.lease_epoch = u64::MAX;
+        let raw = wide.encode().unwrap();
+        assert_eq!(raw.len(), TBS_LEN + 1 + 8);
+        assert_eq!(AckBody::decode(&raw).unwrap(), wide);
+        let envelope = Envelope { tbs: raw, ed25519: vec![9; 64], mldsa65: vec![10; 3309] };
+        assert_eq!(Envelope::decode(&envelope.encode().unwrap()).unwrap(), envelope);
+        // A small value in a wider-than-needed head is never canonical.
+        let mut padded = body().encode().unwrap();
+        // core_generation (key 6) = 7, re-encoded as `0x18 0x07`.
+        let at = padded.windows(2).position(|w| w == [6, 7]).unwrap();
+        padded.splice(at + 1..at + 2, [0x18, 7]);
+        assert!(AckBody::decode(&padded).is_err());
     }
     #[test]
     fn exact_envelope_rejects_alternate_and_truncated_forms() {

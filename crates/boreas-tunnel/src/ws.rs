@@ -770,6 +770,9 @@ impl<T: crate::stream::Duplex> WsStream<T> {
             || !self.control_queue.is_empty()
             || self.io.has_pending_output()
     }
+    pub(crate) fn transport_readiness_fd(&self) -> Option<i32> {
+        self.io.readiness_fd()
+    }
     pub(crate) fn wait_transport_progress(&self, timeout: Duration, write: bool) -> io::Result<()> {
         let timeout = self.v4_wait_timeout(timeout);
         self.io

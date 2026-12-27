@@ -716,7 +716,6 @@ fn open_pool_runtime(
         &b.verified_core_op(now_us),
         &ed_der,
         &pq_der,
-        b.l.policy,
         bundle,
         now_us,
         || Ok(()),
@@ -1558,7 +1557,7 @@ fn post_handoff_business_forwards_e2e_packets_enforces_acl_and_renews_lease() {
                 boreas_crypto::NodeRole::Edge, edge_prov.policy(),
             ).unwrap();
             let peer_identity = business.attachment_evidence().unwrap().peer().identity();
-            let edge_hub = bl::CoreTunHub::new(edge_pump_tun, 1400);
+            let edge_hub = bl::TunView::direct(edge_pump_tun);
             let spec = bl::SessionLoopSpec {
                 is_edge: true, is_dynamic: true,
                 destination: core_vip, local_src_ip: edge_ip, remote_dst_ip: core_vip,
@@ -1572,9 +1571,11 @@ fn post_handoff_business_forwards_e2e_packets_enforces_acl_and_renews_lease() {
                 max_duration: Some(Duration::from_millis(8000)),
                 business_address_ref: business.attachment_evidence().unwrap().address().address_ref.as_bytes(),
                 epoch: outcome.started,
+                relay: None,
+                mtu: 1400,
             };
             let r = bl::run_session_loop(
-                business, &edge_hub, &edge_cfg.business, spec, Some(rctx), Some(rstore),
+                business, edge_hub, spec, Some(rctx), Some(rstore),
                 None, None, None, None,
             );
             let final_image = store.load_client_slot().unwrap();
@@ -1618,7 +1619,7 @@ fn post_handoff_business_forwards_e2e_packets_enforces_acl_and_renews_lease() {
             L_CORE_GEN, boreas_crypto::NodeRole::Core, core_prov.policy(),
         ).unwrap();
         let peer_identity = business.attachment_evidence().unwrap().peer().identity();
-        let hub = bl::CoreTunHub::new(core_pump_tun, 1400);
+        let hub = bl::TunView::direct(core_pump_tun);
         let spec = bl::SessionLoopSpec {
             is_edge: false, is_dynamic: true,
             destination: edge_ip, local_src_ip: core_vip, remote_dst_ip: edge_ip,
@@ -1632,6 +1633,8 @@ fn post_handoff_business_forwards_e2e_packets_enforces_acl_and_renews_lease() {
             max_duration: Some(Duration::from_millis(8000)),
                         business_address_ref: business.attachment_evidence().unwrap().address().address_ref.as_bytes(),
                 epoch: outcome.started,
+                relay: None,
+                mtu: 1400,
             };
         let mut pool_h = TestCorePool {
             pool: &pool_rt, gate: &gate,
@@ -1640,7 +1643,7 @@ fn post_handoff_business_forwards_e2e_packets_enforces_acl_and_renews_lease() {
             access,
         };
         let core_r = bl::run_session_loop(
-            business, &hub, &core_cfg.business, spec, None, None,
+            business, hub, spec, None, None,
             Some(&mut pool_h), None, None, None,
         );
         outcome.retire().unwrap();
@@ -2318,4 +2321,838 @@ fn business_freshness_probe_reads_disk_log_and_live_fence_index() {
     assert!(!crate::config::v4::business_live::core_revocation_current(
         &index, &log, &principal, session, INITIAL_ACCESS_EPOCH,
     ));
+}
+
+#[test]
+fn attach_epochs_stay_ahead_of_forgotten_attempts() {
+    let now = 1_798_000_000_000_000u64;
+    let first = next_attach_epoch(None, now).unwrap();
+    // The Core recorded `first`; the Edge died and remembers nothing.
+    assert!(next_attach_epoch(None, now + 1).unwrap() > first);
+    // A clock set back must not repeat a remembered epoch.
+    assert_eq!(next_attach_epoch(Some(first), now - 5_000_000).unwrap(), first + 1);
+    // Epochs counted from one by earlier versions continue upwards.
+    assert_eq!(next_attach_epoch(Some(7), now).unwrap(), now);
+    assert!(next_attach_epoch(Some(u64::MAX), now).is_err());
+}
+
+/// Each admitted device owns its replay counter: one device's epoch neither
+/// blocks another device nor lets that other device replay its own.
+#[test]
+fn admitted_edges_have_independent_attach_replay_counters() {
+    let base = safe_test_base_dir("attach-epochs");
+    let store = DurableStore::open(&StateRoot { path: base.clone(), base: base.clone() }).unwrap();
+    let a = AdmittedAttachCommit::record_name(false, 0x0011, 1);
+    let b = AdmittedAttachCommit::record_name(false, 0x0022, 1);
+    assert_ne!(a, b);
+    assert_ne!(a, AdmittedAttachCommit::record_name(false, 0x0011, 2));
+    store.commit_dynamic_grant(DYNAMIC_ATTACH_STATE, [9; 16], 100, b"named").unwrap();
+    store.commit_dynamic_grant(&a, [1; 16], 50, b"a").unwrap();
+    store.commit_dynamic_grant(&b, [2; 16], 1, b"b").unwrap();
+    assert_eq!(store.read_dynamic_attach_epoch(&a).unwrap(), Some(50));
+    assert_eq!(store.read_dynamic_attach_epoch(&b).unwrap(), Some(1));
+    assert_eq!(store.read_dynamic_attach_epoch(DYNAMIC_ATTACH_STATE).unwrap(), Some(100));
+    // Exact retry is idempotent; an equal or older epoch is a replay.
+    store.commit_dynamic_grant(&a, [1; 16], 50, b"a").unwrap();
+    assert!(store.commit_dynamic_grant(&a, [3; 16], 50, b"a").is_err());
+    assert!(store.commit_dynamic_grant(&b, [4; 16], 1, b"b").is_err());
+    store.commit_dynamic_grant(&b, [5; 16], 2, b"b").unwrap();
+    drop(store);
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// Kills and reaps every registered child when dropped, including on panic,
+/// so a failed netns test never leaves Core/Edge processes behind.
+struct ChildGuard(std::sync::Mutex<Vec<std::process::Child>>);
+impl ChildGuard {
+    fn keep(&self, child: std::process::Child) -> u32 {
+        let pid = child.id();
+        self.0.lock().unwrap().push(child);
+        pid
+    }
+    fn kill(&self, pid: u32) {
+        let mut children = self.0.lock().unwrap();
+        if let Some(index) = children.iter().position(|c| c.id() == pid) {
+            let mut child = children.swap_remove(index);
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+    fn exited(&self, pid: u32) -> Option<std::process::ExitStatus> {
+        let mut children = self.0.lock().unwrap();
+        children.iter_mut().find(|c| c.id() == pid).and_then(|c| c.try_wait().unwrap())
+    }
+}
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let children = self.0.get_mut().map(std::mem::take).unwrap_or_default();
+        for mut child in children {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Entry of every netns test: runs the child roles in their own processes and
+/// re-executes `test` inside an isolated outer namespace. `false`: skip.
+fn netns_test_body(test: &str) -> bool {
+    if let Ok(path) = std::env::var("BOREAS_NN_CHILD_CORE") {
+        let r = super::super::start(&path);
+        assert!(r.0 == 0 && r.1 == CORE_STOPPED, "Core process exited unexpectedly: {r:?}");
+        return false;
+    }
+    if let Ok(path) = std::env::var("BOREAS_NN_CHILD_EDGE") {
+        let r = super::super::start(&path);
+        assert_eq!(r.0, 0, "EDGE native::start failed: {r:?}");
+        return false;
+    }
+    // `admit-edge` as its own process, against the live Core's state root.
+    if let (Ok(core), Ok(record)) = (std::env::var("BOREAS_NN_ADMIT_CORE"), std::env::var("BOREAS_NN_ADMIT_RECORD")) {
+        let r = crate::config::v4::edge_admission::run(&[core, record]);
+        assert_eq!(r.0, 0, "admit-edge failed: {r:?}");
+        return false;
+    }
+    if std::env::var_os("BOREAS_FULL_NETNS_TEST").is_none() {
+        return false;
+    }
+    if std::env::var_os("BOREAS_NN_OUTER_DONE").is_none() {
+        let status = std::process::Command::new("unshare")
+            .args(["--net", "--mount", "--fork", "sh", "-c"])
+            .arg("mount --make-rprivate / && mount -t sysfs sysfs /sys && ip link set lo up && exec \"$@\"")
+            .arg("sh")
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env("BOREAS_FULL_NETNS_TEST", "1")
+            .env("BOREAS_NN_OUTER_DONE", "1")
+            .status()
+            .expect("unshare outer netns");
+        assert!(status.success(), "outer netns test failed: {status}");
+        return false;
+    }
+    true
+}
+
+/// One Core namespace bridged to several Edge namespaces, with real processes.
+struct NetLab {
+    test: &'static str,
+    children: ChildGuard,
+    base: PathBuf,
+    port: u16,
+    core_ns: u32,
+    edges: Vec<u32>,
+    core_cfg: PathBuf,
+    named_edge_cfg: PathBuf,
+}
+
+impl NetLab {
+    /// Core is 10.200.1.1; Edge namespace `i` is 10.200.1.(i + 2). Documents
+    /// carry defaults only: any overlay traffic, and the overlay route
+    /// authorized by the signed network policy.
+    fn new(test: &'static str, tag: &str, edges: usize) -> Self {
+        let children = ChildGuard(std::sync::Mutex::new(Vec::new()));
+        let keeper = || {
+            children.keep(
+                std::process::Command::new("unshare")
+                    .args(["--net", "--mount", "--fork", "sh", "-c", "mount --make-rprivate / && mount -t sysfs sysfs /sys && exec sleep 300"])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap(),
+            )
+        };
+        let core_ns = keeper();
+        let edge_ns: Vec<u32> = (0..edges).map(|_| keeper()).collect();
+        thread::sleep(Duration::from_millis(300));
+        ns_ok(core_ns, "ip link set lo up && ip link add br0 type bridge && ip addr add 10.200.1.1/24 dev br0 && ip link set br0 up");
+        for (index, pid) in edge_ns.iter().enumerate() {
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("ip link add c{index} type veth peer name e{index} && ip link set c{index} netns {core_ns} && ip link set e{index} netns {pid}"))
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "veth {index}: {}", String::from_utf8_lossy(&out.stderr));
+            ns_ok(core_ns, &format!("ip link set c{index} master br0 && ip link set c{index} up"));
+            ns_ok(*pid, &format!("ip link set lo up && ip addr add 10.200.1.{}/24 dev e{index} && ip link set e{index} up", index + 2));
+        }
+        let base = safe_test_base_dir(tag);
+        let port = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+        let private = |name: &str| {
+            let dir = base.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            dir
+        };
+        let (scratch, core_state, cfg) = (private("scratch"), private("core-state"), private("cfg"));
+        use crate::config::v4::control_provision::{ensure_0700_chain, provision_to_dir};
+        let (probe, _) = provision_to_dir(&base.join("probe-cfg"), &scratch, port, 300).unwrap();
+        let probe = crate::config::v4::load::load(&probe).unwrap().config;
+        let root = StateRoot::derive_under(&core_state, &probe).unwrap();
+        ensure_0700_chain(&root.path).unwrap();
+        let (core_cfg, named_edge_cfg) = provision_to_dir(&cfg, &root.path, port, 300).unwrap();
+        let lab = Self { test, children, base, port, core_ns, edges: edge_ns, core_cfg, named_edge_cfg };
+        lab.adapt(&lab.core_cfg, true);
+        lab.adapt(&lab.named_edge_cfg, false);
+        lab
+    }
+
+    /// Point a document at the lab addresses and strip it to the defaults.
+    fn adapt(&self, path: &Path, core: bool) {
+        let mut out = String::new();
+        for line in fs::read_to_string(path).unwrap().lines() {
+            let target = format!("10.200.1.1:{}", self.port);
+            if line.starts_with("allowed-udp-ports") || line.starts_with("route-grant") || line.starts_with("renew-before-seconds") {
+                continue;
+            } else if core && line.starts_with("address = \"") {
+                out.push_str(&format!("address = \"{target}\""));
+            } else if core && line.starts_with("advertise = \"") {
+                out.push_str(&format!("advertise = \"direct://{target}\""));
+            } else if !core && line.starts_with("endpoint = ") {
+                out.push_str(&format!("endpoint = \"direct://{target}\""));
+            } else {
+                out.push_str(line);
+            }
+            out.push('\n');
+        }
+        fs::write(path, out).unwrap();
+    }
+
+    fn issue(&self, device_id: u16, static_address: Option<std::net::Ipv4Addr>) -> PathBuf {
+        use crate::config::v4::provision_edge_cli::{IssueEdgeArgs, issue_dynamic_edge};
+        let path = issue_dynamic_edge(&IssueEdgeArgs {
+            core_toml: self.core_cfg.clone(),
+            out_dir: self.base.join("cfg/issued"),
+            signing_dir: self.base.join("cfg"),
+            root_keys_dir: None,
+            ia_keys_dir: None,
+            device_id,
+            device_label: None,
+            static_reserve_ip: None,
+            static_address,
+            validity_hours: 1,
+            lease_ttl_seconds: None,
+            udp_ports: Vec::new(),
+            full_materials: false,
+            force: false,
+        })
+        .expect("issue edge");
+        self.adapt(&path, false);
+        let text = fs::read_to_string(&path).unwrap();
+        for section in ["[hop]", "[business]", "route-grant", "device-ed25519-private"] {
+            assert!(!text.contains(section), "minimal Edge document shows {section}");
+        }
+        path
+    }
+
+    fn admit(&self, edge_cfg: &Path) {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", self.test, "--nocapture"])
+            .env("BOREAS_NN_ADMIT_CORE", &self.core_cfg)
+            .env("BOREAS_NN_ADMIT_RECORD", crate::config::v4::provision_edge_cli::admission_path(edge_cfg))
+            .env("BOREAS_TEST_STATE_BASE", self.base.join("core-state"))
+            .status()
+            .unwrap();
+        assert!(status.success(), "admit-edge failed");
+    }
+
+    fn spawn(&self, pid: u32, var: &str, cfg: &Path, state: &Path) -> u32 {
+        fs::create_dir_all(state).unwrap();
+        fs::set_permissions(state, fs::Permissions::from_mode(0o700)).unwrap();
+        self.children.keep(
+            std::process::Command::new("nsenter")
+                .args(["--target", &pid.to_string(), "--net", "--mount", "--", "env"])
+                .arg(format!("{var}={}", cfg.display()))
+                .arg(format!("BOREAS_TEST_STATE_BASE={}", state.display()))
+                .arg("BOREAS_BUSINESS_TEST_DURATION_SECS=120")
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", self.test, "--nocapture"])
+                .spawn()
+                .unwrap(),
+        )
+    }
+
+    fn start_core(&self) -> u32 {
+        let child = self.spawn(self.core_ns, "BOREAS_NN_CHILD_CORE", &self.core_cfg, &self.base.join("core-state"));
+        thread::sleep(Duration::from_secs(2));
+        assert!(self.children.exited(child).is_none(), "Core did not stay up");
+        child
+    }
+
+    /// Stop the Core the way a service manager does and require a clean end.
+    fn stop_core(&self, child: u32) {
+        // SAFETY: signals one child of this process that is still unreaped.
+        assert_eq!(unsafe { libc::kill(libc::pid_t::try_from(child).unwrap(), libc::SIGTERM) }, 0);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline {
+            if let Some(status) = self.children.exited(child) {
+                assert!(status.success(), "Core stopped with {status}");
+                assert_eq!(self.core_tuns(), 0, "the shared TUN is removed");
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        panic!("Core did not stop");
+    }
+
+    /// Start `cfg` in Edge namespace `index`; `state` survives restarts.
+    fn start_edge(&self, index: usize, cfg: &Path, state: &str) -> u32 {
+        self.spawn(self.edges[index], "BOREAS_NN_CHILD_EDGE", cfg, &self.base.join(state))
+    }
+
+    /// The overlay address of an Edge once its route is installed as well.
+    fn address(&self, index: usize) -> Option<String> {
+        let pid = self.edges[index];
+        let out = ns_exec_out(pid, "ip -4 -o address show scope global");
+        let line = out.lines().find(|line| line.contains(": boreas"))?;
+        let address = line.split_whitespace().nth(3)?.split('/').next()?.to_owned();
+        let routes = ns_exec_out(pid, "ip -4 -o route show 10.20.0.0/16");
+        (!routes.trim().is_empty()).then_some(address)
+    }
+
+    fn wait_address(&self, index: usize, child: u32) -> String {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            if let Some(address) = self.address(index) {
+                return address;
+            }
+            assert!(self.children.exited(child).is_none(), "Edge {index} exited before it had an address");
+            thread::sleep(Duration::from_millis(100));
+        }
+        let pid = self.edges[index];
+        panic!("Edge {index} got no address\n{}\n{}", ns_exec_out(pid, "ip -4 -o address show"), ns_exec_out(pid, "ip -4 route show"));
+    }
+
+    fn echo(&self, pid: u32, ip: &str) {
+        let script = format!(
+            "import socket\ns=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\ns.bind(('{ip}',51820))\ns.settimeout(120)\ntry:\n    while True:\n        d,a=s.recvfrom(4096)\n        s.sendto(b'ECHO:'+d,a)\nexcept Exception:\n    pass\n"
+        );
+        self.children.keep(
+            std::process::Command::new("nsenter")
+                .args(["--target", &pid.to_string(), "--net", "--mount", "--", "python3", "-c", &script])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        thread::sleep(Duration::from_millis(300));
+    }
+
+    /// How many of `count` datagrams came back echoed.
+    fn ping(&self, index: usize, src: &str, dst: &str, count: u32) -> u32 {
+        let script = format!(
+            "import socket\ns=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\ns.bind(('{src}',0))\ns.settimeout(2)\nok=0\nfor i in range({count}):\n    try:\n        s.sendto(('p-%d'%i).encode(),('{dst}',51820))\n        d,_=s.recvfrom(4096)\n        ok+=d==('ECHO:p-%d'%i).encode()\n    except Exception:\n        pass\nprint(ok)\n"
+        );
+        let pid = self.edges[index].to_string();
+        let out = std::process::Command::new("nsenter")
+            .args(["--target", &pid, "--net", "--mount", "--", "python3", "-c", &script])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(0)
+    }
+
+    /// Until Edge `index` reaches the Core again on whatever address it has.
+    fn recovered(&self, index: usize) -> Option<String> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
+            if let Some(ip) = self.address(index)
+                && self.ping(index, &ip, CORE_VIP, 2) == 2
+            {
+                return Some(ip);
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+        None
+    }
+
+    fn core_tuns(&self) -> usize {
+        ns_exec_out(self.core_ns, "ip -o link show").lines().filter(|l| l.contains(": boreas")).count()
+    }
+}
+
+impl Drop for NetLab {
+    fn drop(&mut self) {
+        // Processes first: they still write below `base`.
+        self.children.0.get_mut().map(std::mem::take).unwrap_or_default().into_iter().for_each(|mut child| {
+            let _ = child.kill();
+            let _ = child.wait();
+        });
+        let _ = fs::remove_dir_all(&self.base);
+    }
+}
+
+const CORE_VIP: &str = "10.20.1.1";
+
+fn ns_ok(pid: u32, cmd: &str) {
+    let out = std::process::Command::new("nsenter")
+        .args(["--target", &pid.to_string(), "--net", "--mount", "--", "sh", "-c", cmd])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "nsenter({pid}) failed: {cmd}\n{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// Collects shortfalls so one run reports every broken path at once.
+#[derive(Default)]
+struct Shortfalls(Vec<String>);
+
+impl Shortfalls {
+    fn at_least(&mut self, what: &str, got: u32, want: u32) {
+        if got < want {
+            self.0.push(format!("{what}: {got}, want {want}"));
+        }
+    }
+    fn check(&mut self, what: &str, ok: bool) {
+        if !ok {
+            self.0.push(what.to_owned());
+        }
+    }
+}
+
+/// One production Core serving two dynamic Edges at once on a single shared
+/// kernel TUN: Edge -> Core, Edge A <-> Edge B through the Core relay, an Edge
+/// restart while the other keeps working, and a Core restart that both Edges
+/// recover from on their own. Enabled only by `BOREAS_FULL_NETNS_TEST=1`
+/// (root, netns, /dev/net/tun).
+#[test]
+fn multi_edge_shared_tun_and_peer_forwarding() {
+    const TEST: &str = "config::v4::run::native::tests::dynamic_live::multi_edge_shared_tun_and_peer_forwarding";
+    if !netns_test_body(TEST) {
+        return;
+    }
+    let lab = NetLab::new(TEST, "nn-multi", 2);
+    let a_cfg = lab.base.join("cfg/edge-a-minimal.toml");
+    let minimized = crate::config::v4::provision_edge_cli::run_minimize(&[
+        lab.named_edge_cfg.display().to_string(),
+        a_cfg.display().to_string(),
+    ]);
+    assert_eq!(minimized.0, 0, "minimize-edge failed: {minimized:?}");
+    let b_cfg = lab.issue(0x0011, None);
+
+    let core = lab.start_core();
+    // Edge B is admitted while the Core is already running: no restart.
+    lab.admit(&b_cfg);
+    let a = lab.start_edge(0, &a_cfg, "a-state");
+    let b = lab.start_edge(1, &b_cfg, "b-state");
+    let (a_ip, b_ip) = (lab.wait_address(0, a), lab.wait_address(1, b));
+    assert_ne!(a_ip, b_ip, "two live Edges never share an address");
+    lab.echo(lab.core_ns, CORE_VIP);
+    lab.echo(lab.edges[0], &a_ip);
+    lab.echo(lab.edges[1], &b_ip);
+
+    let mut bad = Shortfalls::default();
+    bad.at_least("A->Core", lab.ping(0, &a_ip, CORE_VIP, 20), 19);
+    bad.at_least("B->Core", lab.ping(1, &b_ip, CORE_VIP, 20), 19);
+    bad.at_least("A->B", lab.ping(0, &a_ip, &b_ip, 20), 18);
+    bad.at_least("B->A", lab.ping(1, &b_ip, &a_ip, 20), 18);
+    // The default policy is not limited to one protocol.
+    let icmp = std::process::Command::new("nsenter")
+        .args(["--target", &lab.edges[0].to_string(), "--net", "--mount", "--", "ping", "-c", "3", "-W", "2", &b_ip])
+        .output()
+        .unwrap();
+    bad.check("A->B ICMP", icmp.status.success());
+    bad.check("exactly one TUN on the Core", lab.core_tuns() == 1);
+
+    // Restart Edge A; Edge B and the Core keep running.
+    lab.children.kill(a);
+    thread::sleep(Duration::from_secs(2));
+    bad.check("Core survives a leaving Edge", lab.children.exited(core).is_none());
+    bad.at_least("B->Core after A left", lab.ping(1, &b_ip, CORE_VIP, 5), 4);
+    let a = lab.start_edge(0, &a_cfg, "a-state");
+    let a_ip = lab.wait_address(0, a);
+    thread::sleep(Duration::from_millis(300));
+    bad.at_least("restarted A->B", lab.ping(0, &a_ip, &b_ip, 20), 18);
+    bad.check("still one TUN on the Core", lab.core_tuns() == 1);
+
+    // Restart the Core. Neither Edge process is touched: both must notice,
+    // authenticate from scratch and carry traffic again on their own.
+    lab.stop_core(core);
+    let core = lab.start_core();
+    // The old socket stays bound to the VIP that vanished with the old TUN.
+    lab.echo(lab.core_ns, CORE_VIP);
+    let (a_ip, b_ip) = (lab.recovered(0), lab.recovered(1));
+    bad.check("restarted Core stays up", lab.children.exited(core).is_none());
+    bad.check("Edges survive a Core restart", lab.children.exited(a).is_none() && lab.children.exited(b).is_none());
+    if let (Some(a_ip), Some(b_ip)) = (&a_ip, &b_ip) {
+        lab.echo(lab.edges[1], b_ip);
+        bad.at_least("A->B after Core restart", lab.ping(0, a_ip, b_ip, 20), 18);
+    } else {
+        bad.check("both Edges recover after the Core restart", false);
+    }
+    assert!(bad.0.is_empty(), "multi-Edge forwarding failed: {:?}", bad.0);
+}
+
+/// Several static Edges at once, next to a dynamic one, each keeping its own
+/// signed address across an Edge restart, a move to another network while the
+/// Core still believes the old connection is alive, and a Core restart.
+#[test]
+fn static_edges_coexist_and_keep_their_address_across_reconnects() {
+    const TEST: &str = "config::v4::run::native::tests::dynamic_live::static_edges_coexist_and_keep_their_address_across_reconnects";
+    if !netns_test_body(TEST) {
+        return;
+    }
+    // Namespaces: 0 = static A, 1 = static B, 2 = dynamic D, 3 = A's new network.
+    let lab = NetLab::new(TEST, "nn-static", 4);
+    let (a_ip, b_ip) = ("10.20.3.20", "10.20.3.21");
+    let a_cfg = lab.issue(0x0031, Some(a_ip.parse().unwrap()));
+    let b_cfg = lab.issue(0x0032, Some(b_ip.parse().unwrap()));
+    let d_cfg = lab.issue(0x0033, None);
+    let core = lab.start_core();
+    for cfg in [&a_cfg, &b_cfg, &d_cfg] {
+        lab.admit(cfg);
+    }
+    let a = lab.start_edge(0, &a_cfg, "a-state");
+    let b = lab.start_edge(1, &b_cfg, "b-state");
+    let d = lab.start_edge(2, &d_cfg, "d-state");
+    assert_eq!(lab.wait_address(0, a), a_ip);
+    assert_eq!(lab.wait_address(1, b), b_ip);
+    let d_ip = lab.wait_address(2, d);
+    lab.echo(lab.core_ns, CORE_VIP);
+    lab.echo(lab.edges[1], b_ip);
+    lab.echo(lab.edges[2], &d_ip);
+
+    let mut bad = Shortfalls::default();
+    bad.at_least("static A->Core", lab.ping(0, a_ip, CORE_VIP, 10), 9);
+    bad.at_least("static B->Core", lab.ping(1, b_ip, CORE_VIP, 10), 9);
+    bad.at_least("static A->static B", lab.ping(0, a_ip, b_ip, 20), 18);
+    bad.at_least("static A->dynamic D", lab.ping(0, a_ip, &d_ip, 20), 18);
+
+    // Plain restart: the same address works again.
+    lab.children.kill(a);
+    let a = lab.start_edge(0, &a_cfg, "a-state");
+    bad.check("restarted static A", lab.recovered(0).as_deref() == Some(a_ip));
+
+    // A vanishes without a word (its link is cut, so the Core sees no FIN) and
+    // comes back from another network. The Core must hand the address over
+    // instead of refusing it until some timeout.
+    ns_ok(lab.edges[0], "ip link set e0 down");
+    lab.children.kill(a);
+    let moved = Instant::now();
+    let a = lab.start_edge(3, &a_cfg, "a-state");
+    bad.check("moved static A", lab.recovered(3).as_deref() == Some(a_ip));
+    bad.check("address handed over quickly", moved.elapsed() < Duration::from_secs(8));
+    bad.at_least("B->Core during all this", lab.ping(1, b_ip, CORE_VIP, 5), 4);
+    bad.at_least("moved A->B", lab.ping(3, a_ip, b_ip, 20), 18);
+
+    lab.stop_core(core);
+    let core = lab.start_core();
+    lab.echo(lab.core_ns, CORE_VIP);
+    bad.check("static A after a Core restart", lab.recovered(3).as_deref() == Some(a_ip));
+    bad.check("static B after a Core restart", lab.recovered(1).as_deref() == Some(b_ip));
+    bad.check("Core and Edges stay up", [core, a, b, d].iter().all(|child| lab.children.exited(*child).is_none()));
+    assert!(bad.0.is_empty(), "static Edges failed: {:?}", bad.0);
+}
+
+/// Two complete sessions, attached by the production worker functions, are
+/// stepped alternately by one thread. Each packet arrives once, in order, at
+/// its exact destination and nowhere else.
+#[test]
+fn two_sessions_stepped_by_one_thread_never_mix_packets() {
+    use crate::config::v4::{business_live as bl, load, material, revocation_runtime};
+    use boreas_tun::{PacketIo as _, VirtualTun};
+    use std::net::Ipv4Addr;
+    PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[7; 32]).expect("ML-DSA-65 is required");
+
+    let base = safe_test_base_dir("two-pumps");
+    let private = |name: &str| {
+        let dir = base.join(name);
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).unwrap();
+        dir
+    };
+    use crate::config::v4::control_provision::{ensure_0700_chain, provision_to_dir};
+    let port = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+    let (probe, _) = provision_to_dir(&base.join("probe"), &private("scratch"), port, 300).unwrap();
+    let root = StateRoot::derive_under(&private("core-state"), &load::load(&probe).unwrap().config).unwrap();
+    ensure_0700_chain(&root.path).unwrap();
+    let (core_path, first_edge) = provision_to_dir(&private("cfg"), &root.path, port, 300).unwrap();
+    let second_edge = crate::config::v4::provision_edge_cli::issue_dynamic_edge(
+        &crate::config::v4::provision_edge_cli::IssueEdgeArgs {
+            core_toml: core_path.clone(),
+            out_dir: base.join("cfg/issued"),
+            signing_dir: base.join("cfg"),
+            root_keys_dir: None,
+            ia_keys_dir: None,
+            device_id: 0x0011,
+            device_label: None,
+            static_reserve_ip: None,
+            static_address: None,
+            validity_hours: 1,
+            lease_ttl_seconds: None,
+            udp_ports: Vec::new(),
+            full_materials: false,
+            force: false,
+        },
+    )
+    .unwrap();
+
+    let config = load::load(&core_path).unwrap().into_runtime();
+    let now_us = trusted_now_us().unwrap();
+    let provision = |config: &Config| material::Material::from_config(config).unwrap().provision(now_us).unwrap();
+    let material::ProvisionedMaterial::Core(named) = provision(&config) else { panic!("Core") };
+    let Body::Core(core) = &config.body else { panic!("Core") };
+    let record = crate::config::v4::edge_admission::EdgeAdmission::parse(
+        &fs::read_to_string(crate::config::v4::provision_edge_cli::admission_path(&second_edge)).unwrap(),
+    )
+    .unwrap();
+    let admissions = root.admitted_edges();
+    crate::config::v4::edge_admission::install(&admissions, record.verify(&config, now_us).unwrap(), &record).unwrap();
+
+    let manifest = boreas_pki::v4_address_store::LocalCheckpoint::open(&root.path.join("manifest.checkpoint"), current_uid()).unwrap();
+    let startup = revocation_runtime::open_core(&config, &root.path, current_uid(), manifest, core_cleanup(), now_us).unwrap();
+    let pool = DynamicPoolRuntime::open(&root.path, &startup, &named, now_us).unwrap();
+    let store = DurableStore::open(&root).unwrap();
+    let plan = RuntimePlan::new(&config).unwrap();
+    let plan = plan.as_core().unwrap();
+    let listeners = bind_listeners(plan).unwrap();
+    let outer = prebuild_outer_acceptors(plan.ingress()).unwrap();
+    let acceptor = shared_core_acceptor(&startup).unwrap();
+    let vip = Ipv4Addr::new(10, 20, 1, 1);
+    let scope = AttachScope {
+        config: &config,
+        named: &named,
+        store: &store,
+        core_vip: vip,
+        overlay: bl::overlay_from_policy(&named.policy()).unwrap(),
+    };
+    let (pool_tx, pool_rx) = std::sync::mpsc::channel::<AttachPoolMessage>();
+    let (control, _control_rx) = bl::Wake::pair().unwrap();
+
+    // Attach both devices at the same time; this thread owns the pool.
+    struct EdgeSide {
+        business: BusinessSession,
+        start: EdgeSessionStart,
+    }
+    let (edges, ready) = thread::scope(|threads| {
+        let edges: Vec<_> = [&first_edge, &second_edge]
+            .into_iter()
+            .enumerate()
+            .map(|(index, path)| {
+                let state = private(&format!("edge-state-{index}"));
+                threads.spawn(move || {
+                    let config = load::load(path).unwrap().into_runtime();
+                    let mut floor = trusted_now_us().unwrap();
+                    let material::ProvisionedMaterial::Edge(edge) =
+                        material::Material::from_config(&config).unwrap().provision(floor).unwrap()
+                    else {
+                        panic!("Edge")
+                    };
+                    let plan = RuntimePlan::new(&config).unwrap();
+                    let RuntimePlan::Edge(plan) = &plan else { panic!("Edge plan") };
+                    let root = StateRoot::derive_under(&state, &config).unwrap();
+                    root.ensure().unwrap();
+                    let store = DurableStore::open(&root).unwrap();
+                    let (inner, class) = dial_edge(plan.outgoing(), &edge.edge_client().unwrap(), &mut floor).unwrap();
+                    let (exchange, hop) = edge_hello(inner, &config, &edge).unwrap();
+                    let Body::Edge(body) = &config.body else { panic!("Edge body") };
+                    let keepalive = plan.outgoing().ping_interval();
+                    let mut outcome =
+                        attach_edge(exchange, hop.clone(), &config, body, &edge, class, keepalive, &store, &mut floor).unwrap();
+                    let operational = edge.verify_core_operational(&hop, floor).unwrap();
+                    let now = floor;
+                    promote_dynamic_edge_session(&mut outcome, &config, &edge, &operational, &store, &mut floor, now, &mut None)
+                        .unwrap();
+                    let business = handoff_session(&mut outcome, &mut floor, now, &mut None).unwrap();
+                    let start = edge_session_start(&business, &mut outcome, &config, &edge).unwrap();
+                    outcome.retire().unwrap();
+                    EdgeSide { business, start }
+                })
+            })
+            .collect();
+        let mut workers = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while workers.len() < 2 {
+            assert!(Instant::now() < deadline, "both Edges must connect");
+            let Ok((index, tcp)) = accept_scan(&listeners, 0) else {
+                thread::sleep(Duration::from_millis(1));
+                continue;
+            };
+            let dispatch = RemoteAddressDispatch { tx: pool_tx.clone(), owner: control.clone() };
+            let (acceptor, outer, config, named, admissions) = (&acceptor, &outer, &config, &named, &admissions);
+            workers.push(threads.spawn(move || {
+                let handshake =
+                    core_handshake_worker(plan, acceptor, outer, config, core, named, admissions, index, 0, tcp).unwrap();
+                core_attach_worker(scope, handshake, plan.direct_ping_interval(), Some(dispatch)).unwrap()
+            }));
+        }
+        while workers.iter().any(|worker| !worker.is_finished()) {
+            assert!(Instant::now() < deadline, "both attachments must finish");
+            if let Ok((request, reply)) = pool_rx.recv_timeout(Duration::from_millis(5)) {
+                let _ = reply.send(DirectAddressDispatch { pool: &pool, startup: &startup }.dispatch(request));
+            }
+        }
+        let ready: Vec<ReadyEdge> = workers.into_iter().map(|worker| worker.join().unwrap()).collect();
+        (edges.into_iter().map(|edge| edge.join().unwrap()).collect::<Vec<_>>(), ready)
+    });
+
+    // One router and four pumps, all on this thread.
+    let (physical, core_host) = VirtualTun::try_pair(1024, 1024, 1500).unwrap();
+    let mut router = bl::CoreRouter::new(physical, vip, std::sync::Arc::default(), control);
+    let mut core_side = Vec::new();
+    for ReadyEdge { start, edge_ip, admitted, .. } in ready {
+        let CoreSessionStart { business, spec, authority, stop, .. } = *start;
+        let evidence = admitted.as_deref().unwrap_or(&named);
+        let dynamic = evidence.dynamic_context().unwrap();
+        let handler = CoreBusinessPoolHandler {
+            pool: &pool,
+            startup: &startup,
+            access: evidence.initial_access().clone(),
+            directory: dynamic.directory().clone(),
+            identity: dynamic.identity().clone(),
+        };
+        let view = router.attach(edge_ip).unwrap();
+        let pump = bl::SessionPump::new(business, view, spec, None, None, bl::Freshness::None, Some(authority), Some(stop), None).unwrap();
+        core_side.push((pump, handler));
+    }
+    let mut hosts = Vec::new();
+    let mut edge_side = Vec::new();
+    for EdgeSide { business, start } in edges {
+        let (tun, host) = VirtualTun::try_pair(1024, 1024, 1500).unwrap();
+        hosts.push((start.spec.local_src_ip, host));
+        edge_side.push(
+            bl::SessionPump::new(business, bl::TunView::direct(tun), start.spec, start.renew, start.store, bl::Freshness::None, None, None, None)
+                .unwrap(),
+        );
+    }
+    let (a, b) = (hosts[0].0, hosts[1].0);
+    assert_ne!(a, b);
+
+    const EACH: u32 = 150;
+    const WARM_UP: u32 = u32::MAX;
+    let paths = [(a, b), (b, a), (a, vip), (b, vip), (vip, a), (vip, b)];
+    let send = |n: u32| {
+        for (src, dst) in paths {
+            let host = if src == a { &hosts[0].1 } else if src == b { &hosts[1].1 } else { &core_host };
+            // The provisioned documents restrict UDP to this service port.
+            host.write_packet(&make_udp_packet(src, dst, 4000, 51820, &n.to_be_bytes())).unwrap();
+        }
+    };
+    let mut seen: std::collections::HashMap<(Ipv4Addr, Ipv4Addr), Vec<u32>> = std::collections::HashMap::new();
+    let mut turn = |seen: &mut std::collections::HashMap<(Ipv4Addr, Ipv4Addr), Vec<u32>>| {
+        router.turn().unwrap();
+        for (pump, handler) in &mut core_side {
+            assert!(matches!(pump.step(Some(handler)), bl::Step::Alive(_)), "a Core session ended");
+        }
+        for pump in &mut edge_side {
+            assert!(matches!(pump.step(None), bl::Step::Alive(_)), "an Edge session ended");
+        }
+        for (place, host) in [(a, &hosts[0].1), (b, &hosts[1].1), (vip, &core_host)] {
+            while let Some(bytes) = host.read_packet().unwrap() {
+                let info = boreas_tun::inspect_packet(&bytes).unwrap();
+                let (std::net::IpAddr::V4(src), std::net::IpAddr::V4(dst)) = (info.source, info.destination) else { panic!() };
+                assert_eq!(dst, place, "a packet for {dst} surfaced at {place}");
+                seen.entry((src, dst)).or_default().push(u32::from_be_bytes(bytes[28..32].try_into().unwrap()));
+            }
+        }
+        thread::sleep(Duration::from_micros(100));
+    };
+    // Packets sent before the E2E handshake finished are dropped by design.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while seen.len() < paths.len() {
+        assert!(Instant::now() < deadline, "only {:?} came up", seen.keys());
+        send(WARM_UP);
+        for _ in 0..50 {
+            turn(&mut seen);
+        }
+    }
+    (0..EACH).for_each(send);
+    let complete = |seen: &std::collections::HashMap<_, Vec<u32>>| {
+        seen.values().all(|got| got.iter().filter(|n| **n != WARM_UP).count() >= EACH as usize)
+    };
+    while !complete(&seen) && Instant::now() < deadline {
+        turn(&mut seen);
+    }
+    for got in seen.values_mut() {
+        got.retain(|n| *n != WARM_UP);
+    }
+    let expected: Vec<u32> = (0..EACH).collect();
+    for path in paths {
+        assert_eq!(seen.get(&path), Some(&expected), "{path:?}");
+    }
+    assert_eq!(seen.len(), paths.len());
+    drop((core_side, edge_side));
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// Control traffic must not starve: while one Edge floods the Core, others
+/// attach promptly, and devices that freeze in the middle of attaching do not
+/// interrupt anyone.
+#[test]
+fn flooding_or_frozen_edges_do_not_hold_up_others() {
+    const TEST: &str = "config::v4::run::native::tests::dynamic_live::flooding_or_frozen_edges_do_not_hold_up_others";
+    if !netns_test_body(TEST) {
+        return;
+    }
+    let lab = NetLab::new(TEST, "nn-load", 3);
+    let (a_cfg, b_cfg, c_cfg) = (lab.issue(0x0061, None), lab.issue(0x0062, None), lab.issue(0x0063, None));
+    let core = lab.start_core();
+    for cfg in [&a_cfg, &b_cfg, &c_cfg] {
+        lab.admit(cfg);
+    }
+    let a = lab.start_edge(0, &a_cfg, "a-state");
+    let a_ip = lab.wait_address(0, a);
+    lab.echo(lab.core_ns, CORE_VIP);
+    let mut bad = Shortfalls::default();
+
+    // Longest gap between answers, 20 ms apart, while devices freeze at
+    // different points of TLS, HELLO and ATTACH.
+    let gap_probe = format!(
+        "import socket,time\ns=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\ns.bind(('{a_ip}',0))\ns.settimeout(0.02)\nlast=time.time()\nend=last+11\ngap=0\nwhile time.time()<end:\n    s.sendto(b'x',('{CORE_VIP}',51820))\n    try:\n        s.recvfrom(100)\n        now=time.time()\n        gap=max(gap,now-last)\n        last=now\n    except Exception:\n        pass\n    time.sleep(0.02)\nprint(int(max(gap,time.time()-last)*1000))\n"
+    );
+    let probe = std::process::Command::new("nsenter")
+        .args(["--target", &lab.edges[0].to_string(), "--net", "--mount", "--", "python3", "-c", &gap_probe])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    for delay in [40u64, 70, 100, 130, 170, 220] {
+        let c = lab.start_edge(2, &c_cfg, "c-state");
+        let connected = Instant::now() + Duration::from_secs(5);
+        while !ns_exec_out(lab.edges[2], "ss -tn state established").contains("10.200.1.1") && Instant::now() < connected {
+            thread::sleep(Duration::from_millis(2));
+        }
+        thread::sleep(Duration::from_millis(delay));
+        // The test process and the Edge below it.
+        let _ = std::process::Command::new("sh").arg("-c").arg(format!("kill -STOP {c} $(pgrep -P {c})")).status();
+        thread::sleep(Duration::from_millis(1100));
+        let _ = std::process::Command::new("sh").arg("-c").arg(format!("kill -KILL $(pgrep -P {c}) {c}")).status();
+        lab.children.kill(c);
+    }
+    // Freezing or dying in the middle never locks a device out for good.
+    let c = lab.start_edge(2, &c_cfg, "c-state");
+    lab.wait_address(2, c);
+    let out = probe.wait_with_output().unwrap();
+    let gap_ms: u64 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(u64::MAX);
+    bad.check(&format!("no interruption by frozen devices (longest gap {gap_ms} ms)"), gap_ms < 700);
+
+    // Edge A floods the Core; Edge B joins from scratch several times.
+    let flood = format!(
+        "import socket,time\ns=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\ns.bind(('{a_ip}',0))\nd=b'x'*1300\nend=time.time()+60\nwhile time.time()<end:\n    try:\n        s.sendto(d,('{CORE_VIP}',9))\n    except OSError:\n        time.sleep(0.0005)\n"
+    );
+    lab.children.keep(
+        std::process::Command::new("nsenter")
+            .args(["--target", &lab.edges[0].to_string(), "--net", "--mount", "--", "python3", "-c", &flood])
+            .spawn()
+            .unwrap(),
+    );
+    thread::sleep(Duration::from_millis(500));
+    let mut slowest = Duration::ZERO;
+    for _ in 0..4 {
+        let begin = Instant::now();
+        let b = lab.start_edge(1, &b_cfg, "b-state");
+        let b_ip = lab.wait_address(1, b);
+        slowest = slowest.max(begin.elapsed());
+        bad.at_least("B->Core under load", lab.ping(1, &b_ip, CORE_VIP, 10), 9);
+        lab.children.kill(b);
+        thread::sleep(Duration::from_millis(300));
+    }
+    bad.check(&format!("prompt attach under load (slowest {} ms)", slowest.as_millis()), slowest < Duration::from_secs(4));
+    bad.check("Core stays up", lab.children.exited(core).is_none());
+    // Stopping does not wait for a device that froze while connecting.
+    let c = lab.start_edge(1, &b_cfg, "b-state");
+    while !ns_exec_out(lab.edges[1], "ss -tn state established").contains("10.200.1.1") {
+        assert!(lab.children.exited(c).is_none());
+        thread::sleep(Duration::from_millis(2));
+    }
+    let _ = std::process::Command::new("sh").arg("-c").arg(format!("kill -STOP {c}")).status();
+    let begin = Instant::now();
+    lab.stop_core(core);
+    bad.check(&format!("prompt stop ({} ms)", begin.elapsed().as_millis()), begin.elapsed() < Duration::from_secs(3));
+    println!("frozen-device gap {gap_ms} ms, slowest attach under load {} ms", slowest.as_millis());
+    assert!(bad.0.is_empty(), "control plane starved: {:?}", bad.0);
 }

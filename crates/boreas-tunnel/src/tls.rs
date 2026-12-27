@@ -225,6 +225,14 @@ pub trait PeerIdentityExtractor: Send + Sync {
     fn resolve_spki_hash(&self, _spki_hash: &[u8; 32]) -> Option<(Vec<u8>, PeerIdentity)> {
         None
     }
+
+    /// Whether `spki_hash` resolves right now to exactly `spki` and
+    /// `identity`. Asked for every packet, so live implementations may answer
+    /// without copying the key; the answer must equal the default's.
+    fn confirms_spki(&self, spki_hash: &[u8; 32], spki: &[u8], identity: PeerIdentity) -> bool {
+        self.resolve_spki_hash(spki_hash)
+            .is_some_and(|(key, mapped)| key == spki && mapped == identity)
+    }
 }
 
 /// Client side of the outer HTTPS/WSS TLS layer.

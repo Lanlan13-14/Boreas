@@ -28,13 +28,18 @@ use boreas_proto::v4::{
     open::StreamOpen,
 };
 
-const MAX_INBOUND_FRAMES: usize = 256;
-const MAX_DIRECTION_CREDIT: u64 = 128 * 1024;
+/// Covers a full `MAX_DIRECTION_CREDIT` window of minimum-size E2E records, so
+/// a burst of tiny packets is bounded by credit and never closes the session.
+const MAX_INBOUND_FRAMES: usize = 32 * 1024;
+/// Accept ceiling for one direction's advertised credit, hence the bound on
+/// bytes one authenticated peer can make this session buffer.
+const MAX_DIRECTION_CREDIT: u64 = 1536 * 1024;
 const MAX_STREAMS: usize = 64;
 const MAX_QUEUED_PER_STREAM: usize = 8;
 const LANE_QUEUE_FRAMES: u64 = 64;
 // Queue byte accounting includes a 16-byte header for every frame.
-const LANE_QUEUE_BYTES: u64 = 16 * 1024 + 16 * LANE_QUEUE_FRAMES;
+// Eight maximal frames, the per-stream queue bound, may wait for the writer.
+const LANE_QUEUE_BYTES: u64 = 8 * 16 * 1024 + 16 * LANE_QUEUE_FRAMES;
 const CONTROL_BYTES: u64 = 16 * 1024;
 const CONTROL_FRAMES: u64 = 128;
 
@@ -168,6 +173,8 @@ pub(crate) struct SessionBridge {
     granted: u16,
     refusal_code: u16,
     failed: bool,
+    /// A frame entered or left the transport since `take_progress`.
+    progressed: bool,
 }
 
 impl SessionBridge {
@@ -376,6 +383,7 @@ impl SessionBridge {
             granted,
             refusal_code,
             failed: false,
+            progressed: false,
         })
     }
 
@@ -840,6 +848,7 @@ impl SessionBridge {
         let Some(frame) = self.pending_input.take() else {
             return Ok(None);
         };
+        self.progressed = true;
         let mut wire = Vec::with_capacity(16 + frame.payload().len());
         wire.extend_from_slice(&frame.header().encode());
         wire.extend_from_slice(frame.payload());
@@ -1001,6 +1010,7 @@ impl SessionBridge {
         // credit is *not* charged until the lower transport is fully flushed.
         selected.begin_write();
         self.in_flight = Some(selected.commit());
+        self.progressed = true;
         Ok(())
     }
 
@@ -1009,6 +1019,7 @@ impl SessionBridge {
             return Ok(());
         }
         let item = self.in_flight.take().ok_or(BridgeError::Protocol)?;
+        self.progressed = true;
         match item.kind {
             Kind::Data => {
                 let r = self
@@ -1061,6 +1072,17 @@ impl SessionBridge {
             Kind::Reset | Kind::Credit => {}
         }
         Ok(())
+    }
+
+    /// Whether any frame moved since the last call.
+    pub(crate) fn take_progress(&mut self) -> bool {
+        std::mem::take(&mut self.progressed)
+    }
+
+    pub(crate) fn readiness(&self, now: std::time::Instant) -> crate::v4_session_io::Readiness {
+        let mut readiness = self.io.readiness(now);
+        readiness.ready |= self.failed || self.pending_input.is_some();
+        readiness
     }
 
     pub(crate) fn wait(&mut self, duration: Duration) -> Result<(), BridgeError> {

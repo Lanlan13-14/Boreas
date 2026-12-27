@@ -2185,7 +2185,9 @@ impl AttachClient {
 pub struct AttachServer {
     peer: VerifiedNamedPeer,
     initial_access: VerifiedInitialAccess,
-    assignment: VerifiedStaticAssignment,
+    /// `None` for a peer that may only bootstrap a dynamic lease: a static
+    /// request is then refused before anything is signed or committed.
+    assignment: Option<VerifiedStaticAssignment>,
     dynamic_enabled: bool,
     core: VerifiedCoreOperational,
     binding: ChannelBinding,
@@ -2216,7 +2218,7 @@ impl AttachServer {
     pub fn new(
         peer: VerifiedNamedPeer,
         initial_access: VerifiedInitialAccess,
-        assignment: VerifiedStaticAssignment,
+        assignment: Option<VerifiedStaticAssignment>,
         core: VerifiedCoreOperational,
         binding: ChannelBinding,
         attachment_signer: CoreAttachmentSigner,
@@ -2244,20 +2246,24 @@ impl AttachServer {
         {
             return Err(AttachError::TargetMismatch);
         }
-        let subject = assignment.subject();
-        if assignment.net_id() != initial_access.net_id()
-            || subject.device_id != initial_access.device_id()
-            || subject.identity_generation != initial_access.identity_generation()
-            || assignment.anchor().core_id != core.core_id()
-            || assignment.anchor().generation != core.identity_generation()
-            || assignment.network_policy_digest() != core.policy_digest()
-            || assignment.root_fingerprint() != core.root_fingerprint()
-        {
-            return Err(AttachError::TargetMismatch);
+        if let Some(assignment) = assignment.as_ref() {
+            let subject = assignment.subject();
+            if assignment.net_id() != initial_access.net_id()
+                || subject.device_id != initial_access.device_id()
+                || subject.identity_generation != initial_access.identity_generation()
+                || assignment.anchor().core_id != core.core_id()
+                || assignment.anchor().generation != core.identity_generation()
+                || assignment.network_policy_digest() != core.policy_digest()
+                || assignment.root_fingerprint() != core.root_fingerprint()
+            {
+                return Err(AttachError::TargetMismatch);
+            }
+            ledger
+                .register_assignment(&assignment.to_ledger_assignment())
+                .map_err(AttachError::Static)?;
+        } else if !dynamic_enabled {
+            return Err(AttachError::InvalidRequest);
         }
-        ledger
-            .register_assignment(&assignment.to_ledger_assignment())
-            .map_err(AttachError::Static)?;
         if !initial_access.grants(AccessCapabilities::ATTACH) {
             return Err(AttachError::AccessMismatch);
         }
@@ -2425,7 +2431,7 @@ impl AttachServer {
         let assignment = if request.is_dynamic_bootstrap() {
             None
         } else {
-            Some(&self.assignment)
+            Some(self.assignment.as_ref().ok_or(AttachError::AccessMismatch)?)
         };
         let assignment_validity_end = assignment.map_or(u64::MAX, |a| a.validity().1);
         let max_expires = self
@@ -4269,7 +4275,7 @@ impl CoreAttachSession {
         // Same dynamic replacement as the Edge side: an installed dynamic
         // lease seals through the lease chain and holds no static permit or
         // assignment; failure fails the handoff closed, never a downgrade.
-        let static_assignment_ref = Some(&owner.server.assignment);
+        let static_assignment_ref = owner.server.assignment.as_ref();
         let seal_result = if let Some(bundle) = owner.dynamic.as_ref() {
             seal_dynamic_attachment_evidence(
                 owner.exchange_peer,
@@ -4716,7 +4722,7 @@ pub fn attach_core(
     let server = AttachServer::new(
         peer,
         input.initial_access,
-        input.assignment.ok_or(AttachError::InvalidRequest)?,
+        input.assignment,
         input.core,
         binding,
         input.attachment_signer,

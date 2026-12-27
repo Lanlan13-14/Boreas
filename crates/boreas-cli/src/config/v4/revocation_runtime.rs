@@ -1326,6 +1326,13 @@ pub fn arm_local_status<A>(
     status
         .accept_signed_snapshot(&snapshot, utc, mono)
         .map_err(|_| StartupError::StatusMissing)?;
+    // After a restart the same snapshot is a duplicate, which by design never
+    // renews anything, so this process would hold no deadline and refuse to
+    // start ever again. Re-derive it from the persisted, verified snapshot;
+    // an expired, frozen or rolled-back store is still refused here.
+    status
+        .current_fresh(utc, mono)
+        .map_err(|_| StartupError::StatusMissing)?;
     // A second trust with the same issuers accepts the identity into its
     // replay slot. verify_core_peer revalidates against this trust and checks
     // that the store was opened with the same issuers.

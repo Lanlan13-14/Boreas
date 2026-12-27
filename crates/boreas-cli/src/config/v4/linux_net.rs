@@ -109,6 +109,9 @@ pub struct LinuxTunSettings {
     pub name: Option<String>,
     pub mtu: usize,
     pub provisioned: bool,
+    /// Allow [`LinuxTunDevice::attach_queue`]: one interface, several queues
+    /// that different threads may read and write independently.
+    pub multi_queue: bool,
 }
 
 impl LinuxTunSettings {
@@ -117,6 +120,7 @@ impl LinuxTunSettings {
             name,
             mtu,
             provisioned: false,
+            multi_queue: false,
         }
     }
 
@@ -125,6 +129,7 @@ impl LinuxTunSettings {
             name: Some(name),
             mtu,
             provisioned: true,
+            multi_queue: false,
         }
     }
 }
@@ -1324,7 +1329,7 @@ fn open_tun(
         LinuxTunDevice::create(TunConfig {
             name: settings.name.clone(),
             mtu: settings.mtu,
-            multi_queue: false,
+            multi_queue: settings.multi_queue,
             vnet_header: false,
         })
     };

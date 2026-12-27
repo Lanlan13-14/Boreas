@@ -68,7 +68,16 @@ With a Core generated above, reuse the same offline root/IA keys to issue additi
 sudo boreas config issue-dynamic-edge /etc/boreas-lab/core.toml /etc/boreas-lab/edges \
   --signing-dir /etc/boreas-lab --device-id 17
 # Optional: --validity-hours 24 --lease-ttl-seconds 300 (must match Core TTL if given; by default inherits Core TTL) --udp-port 51820 --force
+
+# On the Core host, admit this Edge (the Core may keep running):
+sudo boreas config admit-edge /etc/boreas-lab/core.toml /etc/boreas-lab/edges/edge-17.admission.toml
 ```
+
+**`admit-edge` is required.** The Core document names exactly one Edge; every other Edge must be admitted before it can connect. `edge-<device-id>.admission.toml` holds public signed objects only, no private key. `admit-edge` verifies it completely and stores it in the Core state directory; a running Core reads it on that Edge's next connection. Deleting the record only stops new connections; revocation still needs a signed revocation.
+
+The Edge file is **minimal** by default: `endpoint`, `[credential].private` and `[trust]` (plus one `address` line when static). All signed material and the device keys are packed into the `bvc1:` credential, so treat the whole file as a private key. `--full-materials` writes the spelled-out form, and `boreas config minimize-edge <edge.toml> <new-file>` converts an existing file. Without `--udp-port`, all IPv4 traffic between overlay members is allowed.
+
+Add `--static-address 10.20.3.20` to issue an Edge with a **static address**: its document has one extra `address` line and needs `admit-edge` as well. The address must be inside the overlay and must not clash with the pool, the Core or another device. A device that returns from another network takes over its own address at once; no other device can.
 
 Output is `<out-dir>/edge-<device-id>.toml` (file `0600`, directory `0700`; an existing file is an error unless `--force`). Issuance checks that the signing root pin equals the Core `[trust].root-pin`, that all four private-key files are `0600` and non-symlink, and self-verifies the result in-process (`load` + `Material::from_config` + `provision(now_us)`) before writing anything. The new Edge has no top-level `address`, and its `RouteGrant` `subject_node_id` equals `--device-id`.
 
