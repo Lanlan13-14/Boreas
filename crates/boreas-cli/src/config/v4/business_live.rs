@@ -95,7 +95,7 @@ pub fn register_business_revoke(device_id: u16, generation: u64, session_id: [u8
     if let Ok(mut entries) = revoke_registry().lock() { entries.insert(session_id, BusinessRevokeEntry { device_id, generation, session_id, halt: halt.clone() }); }
     (halt.clone(), BusinessRevokeRegistration { session_id, halt })
 }
-pub(crate) fn business_impact_matches(impact: &boreas_pki::v4_revoke_fence::Impact, entry: &BusinessRevokeEntry) -> bool {
+fn business_impact_matches(impact: &boreas_pki::v4_revoke_fence::Impact, entry: &BusinessRevokeEntry) -> bool {
     let principal_match = match impact.principal.as_ref() {
         Some(boreas_pki::v4_revoke_fence::Principal::Device { id, generation }) => *id == entry.device_id && *generation == entry.generation,
         // The current registry has no group-membership proof. Stop all local
@@ -105,12 +105,12 @@ pub(crate) fn business_impact_matches(impact: &boreas_pki::v4_revoke_fence::Impa
     };
     principal_match || impact.session == Some(entry.session_id)
 }
-pub fn halt_business_impact(impact: &boreas_pki::v4_revoke_fence::Impact) {
-    if let Ok(entries) = revoke_registry().lock() {
-        for entry in entries.values() {
-            if business_impact_matches(impact, entry) { entry.halt.store(true, Ordering::SeqCst); }
-        }
+pub fn halt_business_impact(impact: &boreas_pki::v4_revoke_fence::Impact) -> Result<(), ()> {
+    let entries = revoke_registry().lock().map_err(|_| ())?;
+    for entry in entries.values() {
+        if business_impact_matches(impact, entry) { entry.halt.store(true, Ordering::SeqCst); }
     }
+    Ok(())
 }
 
 /// Current per-session packet facts. `local_ip` is always the local endpoint's
@@ -496,8 +496,9 @@ pub fn pump_address_transport(live: &mut LiveSession, now_us: u64) -> Result<(),
     let now = mono_ms(live.epoch);
     for i in 0..live.address_streams.len() {
         let session = live.runtime.session_mut().map_err(|e| format!("{e:?}"))?;
-        if let Err(pe) = session.poll_authorized(now, now_us) {
-            return Err(format!("poll_authorized in address pump: {pe:?}"));
+        match session.poll_authorized(now, now_us) {
+            Ok(_) | Err(boreas_tunnel::v4_business_session::SessionError::Busy) => {}
+            Err(pe) => return Err(format!("poll_authorized in address pump: {pe:?}")),
         }
         live.address_streams[i].write(session).map_err(|e| format!("write address stream: {e:?}"))?;
     }
@@ -1076,18 +1077,18 @@ mod freshness_tests {
         halt_business_impact(&Impact {
             principal: Some(Principal::Device { id: 7, generation: 3 }),
             session: None, fence_generation: 1, duplicate: false,
-        });
+        }).unwrap();
         assert!(halt7.load(Ordering::SeqCst));
         assert!(!halt8.load(Ordering::SeqCst));
         halt_business_impact(&Impact {
             principal: None, session: Some([0x58; 16]), fence_generation: 2, duplicate: false,
-        });
+        }).unwrap();
         assert!(halt8.load(Ordering::SeqCst));
         let (halt9, _g9) = register_business_revoke(9, 1, [0x57; 16]);
         halt_business_impact(&Impact {
             principal: Some(Principal::Group { id: [0x44; 16], generation: 1 }),
             session: None, fence_generation: 3, duplicate: false,
-        });
+        }).unwrap();
         assert!(halt9.load(Ordering::SeqCst), "unknown group membership must fail closed");
     }
 

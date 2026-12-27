@@ -452,7 +452,8 @@ mod native {
         |_statement, impact, _generation| {
             // Owner callback only sets atomic halt flags while its lock is held;
             // the session loop retires sockets/TUN/routes after observing halt.
-            super::super::business_live::halt_business_impact(impact);
+            super::super::business_live::halt_business_impact(impact)
+                .map_err(|_| io::Error::other("business revocation registry unavailable"))?;
             Ok(boreas_pki::v4_revocation_log::FenceState::Fenced)
         }
     }
