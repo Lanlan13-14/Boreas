@@ -2,16 +2,19 @@
 //! binary also serves as the `boreas-easy` console when invoked through
 //! that symlink name (argv[0] detection, §10.5).
 //!
-//! This slice contains the policy/config/console foundation. The target
-//! production entry point is `boreas <config>` (native v4, `version = 4`),
-//! but v4-only is NOT complete: the legacy online commands `node`
-//! (`serve` / `connect` / `run`), `daemon` (`serve` / `connect`) and
-//! `pki v3-prepare` remain wired in this binary (`node::run`,
-//! `daemon::run_daemon_command`, `pki_v3::prepare`; `daemon.rs` still
-//! consumes `node::OuterTransport`). They are deprecated legacy paths in
-//! help/docs only — no code was deleted in this pass, and they must not be
-//! removed until the v4 single entry passes Core/Edge real-communication
-//! acceptance. Do not read this file as "v4-only done":
+//! This slice contains the policy/config/console foundation. The production
+//! entry point is `boreas <config>` (native v4, `version = 4`). The legacy
+//! v1-v3 online runtime commands `node` (`serve` / `connect` / `run`),
+//! `daemon` (`serve` / `connect`), `ctl`, `config-save-candidate` and
+//! `pki v3-prepare` are retired at the dispatch layer (exit code 2 with a
+//! migration pointer) and never reach `node::run`,
+//! `daemon::run_daemon_command` / `run_ctl_command`, or `pki_v3::prepare`;
+//! their code remains behind those retired entries for internal reuse
+//! (`daemon.rs` still consumes `node::OuterTransport`). Offline read-only
+//! tools are kept and stay distinct from the retired runtime paths:
+//! `config-check` (native v4 structure validation only), `config-migrate`
+//! (read-only v1 -> v2 draft printing; prefer `migrate inspect` /
+//! `migrate plan`), and `config legacy-verify`. This module also provides:
 //!
 //! - a trilingual (`zh-CN` / `zh-TW` / `en`) rendering layer for the status
 //!   screen (`status`), the one-shot 9-entry screen (`menu`) and the
@@ -43,10 +46,20 @@
 
 mod config;
 mod console_inspect;
+// Retained after the Phase G retirement: `daemon` / `ctl` dispatch is gone,
+// but the control-socket client is still used by status/console and the
+// daemon runtime/tests still compile against this module. The entry
+// points are unreachable from the CLI; dead code here is deliberate.
+#[allow(dead_code)]
 mod daemon;
 mod i18n;
 mod network_policy_runtime;
+// Retained after the Phase G retirement: `node` dispatch is gone; the
+// module still provides transport types (e.g. `OuterTransport`) consumed
+// elsewhere. Dead code here is deliberate (see `mod daemon` above).
+#[allow(dead_code)]
 mod node;
+#[allow(dead_code)]
 mod outer_transport;
 mod pki_cmd;
 #[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
@@ -334,12 +347,35 @@ fn run(args: &[String], lang: Lang, stdout_tty: bool) -> (u8, String, String) {
 /// [`run`] with the measured terminal width supplied by the caller. Every
 /// screen decision (77-column frame, narrow list, JSON) is made from these two
 /// facts, which is what makes the degraded paths testable without a terminal.
+// Retired legacy v1-v3 runtime guidance (exit code 2): the old multi-port
+/// online runtime is gone; operators run a node from a native v4 config or
+/// audit a legacy config offline with `migrate`. Kept as one shared message
+/// so every retired entry point (and every test) asserts the same text.
+const LEGACY_RUNTIME_RETIRED_MESSAGE: &str = "error: legacy v1-v3 runtime commands are retired; use `boreas <v4-config.toml>` to run a node, or `boreas migrate inspect <old>` / `boreas migrate plan <old> --out-dir <dir>` to audit legacy configs";
+
 fn run_with_columns(
     args: &[String],
     lang: Lang,
     stdout_tty: bool,
     columns: Option<usize>,
 ) -> (u8, String, String) {
+    // Retired v1-v3 runtime entries (Phase G): `node` (all subcommands),
+    // `daemon`, `ctl`, `config-save-candidate` and `pki v3-prepare` never
+    // reach their former runtime implementations. They are intercepted
+    // before every other dispatch (including the v4 path-argument arm, so a
+    // bare retired word can never be stat'ed as a config path) and fail
+    // closed with the migration pointer. Offline read-only tools below
+    // (`config-check`, `config-migrate`, `config ...`, `migrate ...`) are
+    // unaffected.
+    match args.first().map(String::as_str) {
+        Some("node" | "daemon" | "ctl" | "config-save-candidate") => {
+            return (2, String::new(), LEGACY_RUNTIME_RETIRED_MESSAGE.into());
+        }
+        Some("pki") if args.get(1).map(String::as_str) == Some("v3-prepare") => {
+            return (2, String::new(), LEGACY_RUNTIME_RETIRED_MESSAGE.into());
+        }
+        _ => {}
+    }
     if let Some(result) = next_exec::try_dispatch(args) {
         return result;
     }
@@ -363,36 +399,13 @@ fn run_with_columns(
             String::new(),
         ),
         Some("confirm") => run_confirm(&args[1..]),
-        #[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
-        Some("node") => node::run(&args[1..]),
-        #[cfg(not(all(feature = "openssl-inner-tls", target_os = "linux")))]
-        Some("node") => (
-            2,
-            String::new(),
-            "error: node commands require the Linux openssl-inner-tls build; no daemon was started"
-                .into(),
-        ),
+        // `node`, `daemon`, `ctl` and `config-save-candidate` are retired
+        // above (see LEGACY_RUNTIME_RETIRED_MESSAGE); `pki v3-prepare` is
+        // retired there too, while the other `pki` subcommands stay live.
         Some("config") => config::v4::run(&args[1..]),
         Some("config-check") => run_config_check(&args[1..]),
         Some("config-migrate") => run_config_migrate(&args[1..]),
-        Some("config-save-candidate") => run_config_save_candidate(&args[1..]),
         Some("pki") => match pki_cmd::run_pki_command(&args[1..]) {
-            Ok(()) => (0, String::new(), String::new()),
-            Err(err) => (
-                2,
-                String::new(),
-                format!("error: {err}; no daemon was started"),
-            ),
-        },
-        Some("daemon") => match daemon::run_daemon_command(&args[1..]) {
-            Ok(()) => (0, String::new(), String::new()),
-            Err(err) => (
-                2,
-                String::new(),
-                format!("error: {err}; no daemon was started"),
-            ),
-        },
-        Some("ctl") => match daemon::run_ctl_command(&args[1..]) {
             Ok(()) => (0, String::new(), String::new()),
             Err(err) => (
                 2,
@@ -1580,11 +1593,13 @@ fn parse_danger_action(raw: &str) -> Result<DangerAction, String> {
 /// starts a daemon, opens a socket, reads key or trust-anchor contents,
 /// resolves an endpoint, verifies signatures, or establishes TLS, so success
 /// means only "the v4 structure is valid". The summary carries no path, key,
-/// secret or endpoint value. v1-v3 documents are rejected by the v4 validation
-/// (never parsed by the legacy runtime parser); use `config-migrate` for
-/// offline migration review which stays separate from this check. Output is
-/// machine-readable JSON in every language, so `--lang` intentionally does not
-/// change it; only human-facing console screens are localized (§10.4).
+/// secret or endpoint value. v1-v3 documents (`version = 1` / `2` / `3`) are
+/// rejected by the v4 validation (never parsed by any legacy parser); use
+/// `boreas migrate inspect` / `boreas migrate plan` (preferred) or the
+/// retained read-only `config-migrate` for offline migration review. Output
+/// is machine-readable JSON in every language, so `--lang` intentionally
+/// does not change it; only human-facing console screens are localized
+/// (§10.4).
 fn run_config_check(args: &[String]) -> (u8, String, String) {
     let [path] = args else {
         return (
@@ -1624,10 +1639,27 @@ fn run_config_check(args: &[String]) -> (u8, String, String) {
 /// `config-migrate <path>`: read a legacy (`version = 1`) document and print its
 /// canonical `version = 2` equivalent on stdout. The file on disk is never
 /// modified, so migration is explicit: the operator reviews and installs it.
+/// This is a retained offline, read-only aid only — prefer
+/// `boreas migrate inspect <old>` / `boreas migrate plan <old> --out-dir <dir>`
+/// to generate migration drafts (the v4 path); see the hint appended by
+/// `run_config_migrate` below.
 fn run_config_migrate(args: &[String]) -> (u8, String, String) {
-    config::migration::run_cli(args, runtime_capabilities())
+    let (code, stdout, stderr) = config::migration::run_cli(args, runtime_capabilities());
+    if code != 0 {
+        return (code, stdout, stderr);
+    }
+    let hint = "hint: prefer `boreas migrate inspect` / `boreas migrate plan` to generate migration drafts";
+    let stdout = if stdout.is_empty() {
+        hint.to_string()
+    } else if stdout.contains("migrate inspect") {
+        stdout
+    } else {
+        format!("{stdout}\n{hint}")
+    };
+    (code, stdout, stderr)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn run_config_save_candidate(args: &[String]) -> (u8, String, String) {
     let mut config_path = None;
     let mut primary = None;
@@ -1697,11 +1729,17 @@ fn run_config_save_candidate(args: &[String]) -> (u8, String, String) {
 }
 
 fn help_text() -> String {
-    "boreas (v4 target) — preferred production entry `boreas <config>` (v4-only incomplete: legacy entries below still wired)\n\n\
+    "boreas — production entry `boreas <config>` (native v4, `version = 4`)\n\n\
+     RUN A NODE (v4):\n\
+     \x20 boreas <v4-config.toml>    run a node from a native v4 config (Linux + openssl-inner-tls)\n\
+     \x20 boreas invite create ...   create an invite link for a new device\n\
+     \x20 boreas enroll <url> ...    enroll this device with an invite link\n\
+     \x20 boreas revoke ...          revoke a device / check revocation status\n\
+     \x20 boreas migrate inspect <old>                     audit a legacy config offline (read-only)\n\
+     \x20 boreas migrate plan <old> --out-dir <dir>        write v4 migration drafts under <dir>\n\n\
      USAGE:\n\
-     \x20 boreas <config>           native v4 startup (Linux + openssl-inner-tls); v4-only NOT complete, legacy entries still wired\n\
      \x20 boreas config --help      read-only v4 configuration tools (check/show/digest/sign-revocation/legacy-verify)\n\
-     \x20 boreas [doctor|self-check|status [--json]|menu [--json] [--narrow]|console [--json] [--socket <p>] [--config <f>] [--service <u>]|confirm <action> <typed...>|config-check <path>|config-migrate <path>|config-save-candidate ...|help]\n\
+     \x20 boreas [doctor|self-check|status [--json]|menu [--json] [--narrow]|console [--json] [--socket <p>] [--config <f>] [--service <u>]|confirm <action> <typed...>|config-check <path>|config-migrate <path>|help]\n\
      \x20 boreas-easy   (line-mode console: menu, service status/start/stop, updates)\n\
      \x20 boreas --version          local CLI build identity\n\
      \x20 boreas update-check [--channel stable|pre]  advisory discovery (default: stable)\n\
@@ -1722,24 +1760,24 @@ fn help_text() -> String {
      \x20 boreas pki init-ca|issue-node|sign-status|verify-bundle ...\n\
      \x20                          offline ML-DSA-65 PKI management (openssl-inner-tls)\n\
      \x20\n\
-     DEPRECATED legacy entries (still wired, NOT removed; v4-only incomplete):\n\
-     \x20 boreas node <verb> <config> <endpoint> <material-dir>        (legacy hop via node::run; verbs: serve / connect)\n\
-     \x20 boreas node run --config <node-v3.toml>                      (legacy v3 long-lived node; node_v3::run)\n\
-     \x20 boreas daemon serve|connect --config <path> --material-dir <dir> ...  (legacy pq768 E2E + Linux TUN daemon)\n\
-     \x20 boreas pki v3-prepare ...                                    (legacy v3 material assembly; pki_v3::prepare)\n\
-     \x20 boreas ctl status [--socket <path>] [--config <path>]\n\n\
+     RETIRED legacy runtime entries (v1-v3 are no longer runnable):\n\
+     \x20 boreas node ..., boreas daemon ..., boreas ctl ..., boreas config-save-candidate ...\n\
+     \x20 and boreas pki v3-prepare ... now exit 2 and print the migration pointer below;\n\
+     \x20 none of them starts a daemon. Use the v4 paths above instead.\n\n\
      `boreas <config>` accepts native v4 (`version = 4`) only; v1/v2/v3 documents\n\
      are rejected with E_VERSION_LEGACY and never converted or parsed as v4.\n\
      config-check validates native v4 (`version = 4`) only and rejects v1\n\
      `version = 1` / v2 `version = 2` / v3 `version = 3` without parsing\n\
      them. config-migrate understands legacy v1 (`version = 1`) and\n\
      canonical v2 (`version = 2`) only and prints v2; it never rewrites the\n\
-     file. Neither command starts a daemon, opens sockets, loads key or\n\
-     trust-anchor contents, or establishes TLS. `boreas config` is the v4 tool\n\
-     surface; legacy v1-v3 review/candidate commands are retired with\n\
-     E_LEGACY_PARSER_UNAVAILABLE and only legacy-verify of an independently\n\
-     signed v4 candidate remains. Production readiness is tracked in\n\
-     docs/engineering/gates.json; treat all 24 gates as open.\n"
+     file — prefer `boreas migrate inspect` / `boreas migrate plan` to\n\
+     generate migration drafts. Neither command starts a daemon, opens\n\
+     sockets, loads key or trust-anchor contents, or establishes TLS.\n\
+     `boreas config` is the v4 tool surface; legacy v1-v3 review/candidate\n\
+     commands are retired with E_LEGACY_PARSER_UNAVAILABLE and only\n\
+     legacy-verify of an independently signed v4 candidate remains.\n\
+     Production readiness is tracked in docs/engineering/gates.json;\n\
+     treat all 24 gates as open.\n"
         .to_string()
 }
 
@@ -1925,6 +1963,10 @@ uplinks = ["wss://hub-us-c.example.net"]
         assert_eq!(run(&args(&["self-check"]), Lang::En, false).0, 0);
     }
 
+    /// Expected retire message, duplicated on purpose (instead of importing
+    /// the private const) so a change to the user-facing text fails loudly.
+    const EXPECTED_RETIRED: &str = "legacy v1-v3 runtime commands are retired";
+
     #[test]
     fn daemon_and_unknown_commands_fail_without_starting() {
         let (code, stdout, stderr) = run(&args(&["made-up"]), Lang::En, false);
@@ -1932,18 +1974,14 @@ uplinks = ["wss://hub-us-c.example.net"]
         assert!(stdout.is_empty());
         assert!(stderr.contains("no daemon was started"));
 
-        #[cfg(not(feature = "openssl-inner-tls"))]
-        {
-            let (code, stdout, stderr) = run(&args(&["daemon"]), Lang::En, false);
-            assert_eq!(code, 2);
-            assert!(stdout.is_empty());
-            assert!(stderr.contains("no daemon was started"));
-        }
-        #[cfg(feature = "openssl-inner-tls")]
-        {
-            let (code, _, stderr) = run(&args(&["daemon", "bogus"]), Lang::En, false);
-            assert_eq!(code, 2);
-            assert!(stderr.contains("no daemon was started"));
+        // Retired `daemon` entry (Phase G): no runtime dispatch in either
+        // feature build; the stderr carries the retire/migrate pointer.
+        for daemon_args in [&["daemon"][..], &["daemon", "bogus"][..]] {
+            let (code, stdout, stderr) = run(&args(daemon_args), Lang::En, false);
+            assert_eq!(code, 2, "{daemon_args:?}");
+            assert!(stdout.is_empty(), "{daemon_args:?}");
+            assert!(stderr.contains(EXPECTED_RETIRED), "{daemon_args:?} {stderr}");
+            assert!(stderr.contains("migrate inspect"), "{daemon_args:?} {stderr}");
         }
     }
 
@@ -2066,6 +2104,25 @@ uplinks = ["wss://hub-us-c.example.net"]
     }
 
     #[test]
+    fn config_save_candidate_command_is_retired_at_dispatch() {
+        // The public `config-save-candidate` entry is retired (Phase G):
+        // dispatch returns the retire pointer for every argument shape,
+        // while the retained helper above stays directly testable.
+        let shapes: [&[&str]; 3] = [
+            &["config-save-candidate"],
+            &["config-save-candidate", "--config", "x.toml", "--primary", "h:443", "--confirm", "SAVE"],
+            &["config-save-candidate", "bogus"],
+        ];
+        for shape in shapes {
+            let (code, stdout, stderr) = run(&args(shape), Lang::En, false);
+            assert_eq!(code, 2, "{shape:?}");
+            assert!(stdout.is_empty(), "{shape:?}");
+            assert!(stderr.contains(EXPECTED_RETIRED), "{shape:?} {stderr}");
+            assert!(stderr.contains("migrate plan"), "{shape:?} {stderr}");
+        }
+    }
+
+    #[test]
     fn config_check_requires_path_and_never_starts_daemon() {
         let (code, stdout, stderr) = run(&args(&["config-check"]), Lang::En, false);
         assert_eq!(code, 2);
@@ -2174,35 +2231,42 @@ uplinks = ["wss://hub-us-c.example.net"]
         assert_eq!(code, 0);
         assert!(stdout.contains("config-check <path>"));
         assert!(stdout.contains("config-migrate <path>"));
-        assert!(stdout.contains("config-save-candidate"));
-        assert!(stdout.contains("node <verb>"));
+        // Retired entries are named only as retired, never as run paths.
+        assert!(stdout.contains("RETIRED"));
+        assert!(!stdout.contains("|config-save-candidate"));
+        assert!(!stdout.contains("node <verb>"));
+        assert!(!stdout.contains("node run --config"));
+        assert!(!stdout.contains("daemon serve|connect"));
+        assert!(!stdout.contains("boreas pki v3-prepare ... (legacy"));
         assert!(!stdout.contains("No daemon, TLS backend, or networking is implemented."));
+        // The three v4 paths are the ones the help leads with.
+        assert!(stdout.contains("boreas <v4-config.toml>"));
+        assert!(stdout.contains("boreas invite create"));
+        assert!(stdout.contains("boreas migrate inspect"));
         let (code, _, stderr) = run(&args(&["help", "extra"]), Lang::En, false);
         assert_eq!(code, 2);
         assert!(stderr.contains("unexpected argument"));
     }
 
-    #[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
     #[test]
-    fn node_commands_route_to_the_node_runtime_and_v4_still_dispatches() {
-        let (code, _, stderr) = run(&args(&["node"]), Lang::En, false);
-        assert_eq!(code, 2);
-        assert!(stderr.contains("node requires serve or connect"));
-        let (code, _, stderr) = run(&args(&["node", "serve"]), Lang::En, false);
-        assert_eq!(code, 2);
-        assert!(stderr.contains("node serve <config>"));
-        let (code, _, stderr) = run(&args(&["node", "connect"]), Lang::En, false);
-        assert_eq!(code, 2);
-        assert!(stderr.contains("node connect <config>"));
-
-        let extra = args(&["node", "serve", "c.toml", "127.0.0.1:443", "mat"]);
-        let (code, stdout, stderr) = run(&extra, Lang::En, false);
-        assert_eq!(code, 2, "{extra:?}");
-        assert!(stdout.is_empty(), "{extra:?}");
-        assert!(
-            stderr.contains("configuration rejected: configuration file could not be read"),
-            "{extra:?} {stderr}"
-        );
+    fn legacy_node_runtime_is_retired_and_v4_still_dispatches() {
+        // Retired `node` entry (Phase G): every subcommand shape fails with
+        // the retire pointer and never reaches the former runtime, in both
+        // the default and the openssl-inner-tls builds.
+        for node_args in [
+            &["node"][..],
+            &["node", "serve"][..],
+            &["node", "connect"][..],
+            &["node", "run", "--config", "node-v3.toml"][..],
+            &["node", "serve", "c.toml", "127.0.0.1:443", "mat"][..],
+            &["node", "bogus"][..],
+        ] {
+            let (code, stdout, stderr) = run(&args(node_args), Lang::En, false);
+            assert_eq!(code, 2, "{node_args:?}");
+            assert!(stdout.is_empty(), "{node_args:?}");
+            assert!(stderr.contains(EXPECTED_RETIRED), "{node_args:?} {stderr}");
+            assert!(stderr.contains("migrate inspect"), "{node_args:?} {stderr}");
+        }
 
         // The sole online runtime shape (one config path) still reaches the v4
         // run entry: it must not fall through to the unknown-command arm.
@@ -2213,6 +2277,103 @@ uplinks = ["wss://hub-us-c.example.net"]
         );
         assert_eq!(code, 2);
         assert!(!stderr.contains("unknown or unavailable command"));
+        assert!(!stderr.contains(EXPECTED_RETIRED));
+    }
+
+    #[test]
+    fn legacy_daemon_and_ctl_runtime_entries_are_retired() {
+        for retired in [
+            &["daemon"][..],
+            &["daemon", "serve"][..],
+            &["daemon", "connect", "--config", "c.toml"][..],
+            &["ctl"][..],
+            &["ctl", "status"][..],
+            &["ctl", "bogus"][..],
+        ] {
+            let (code, stdout, stderr) = run(&args(retired), Lang::En, false);
+            assert_eq!(code, 2, "{retired:?}");
+            assert!(stdout.is_empty(), "{retired:?}");
+            assert!(stderr.contains(EXPECTED_RETIRED), "{retired:?} {stderr}");
+            assert!(stderr.contains("<v4-config.toml>"), "{retired:?} {stderr}");
+            assert!(stderr.contains("migrate plan"), "{retired:?} {stderr}");
+        }
+    }
+
+    #[test]
+    fn pki_v3_prepare_is_retired_but_other_pki_paths_stay() {
+        // Retired `pki v3-prepare` (Phase G): exit 2 with the retire pointer
+        // in both feature builds; the material-assembly code never runs.
+        for shape in [
+            &["pki", "v3-prepare"][..],
+            &[
+                "pki",
+                "v3-prepare",
+                "--ca-dir",
+                "/boreas-tests/ca",
+                "--core-dir",
+                "/boreas-tests/core",
+                "--policy-dir",
+                "/boreas-tests/policy",
+                "--out-dir",
+                "/boreas-tests/out",
+            ][..],
+        ] {
+            let (code, stdout, stderr) = run(&args(shape), Lang::En, false);
+            assert_eq!(code, 2, "{shape:?}");
+            assert!(stdout.is_empty(), "{shape:?}");
+            assert!(stderr.contains(EXPECTED_RETIRED), "{shape:?} {stderr}");
+            assert!(stderr.contains("migrate inspect"), "{shape:?} {stderr}");
+        }
+
+        // The rest of the `pki` surface is untouched: help still prints and
+        // an unknown subcommand is an ordinary exit-2 usage error, not the
+        // retire message.
+        let (code, _, _) = run(&args(&["pki", "--help"]), Lang::En, false);
+        assert_eq!(code, 0);
+        let (code, _, stderr) = run(&args(&["pki", "bogus-subcommand"]), Lang::En, false);
+        assert_eq!(code, 2);
+        assert!(!stderr.contains(EXPECTED_RETIRED), "{stderr}");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn config_check_and_migrate_dispatch_stay_live() {
+        // Retained offline tools (Phase G boundary): a valid v4 structure
+        // still passes `config-check`, and `migrate inspect` / `migrate plan`
+        // still dispatch through the v4 next-exec path.
+        let path = write_fixture("retire-boundary", &config_v4_source());
+        let (code, stdout, stderr) = run(
+            &args(&["config-check", path.to_str().unwrap()]),
+            Lang::En,
+            false,
+        );
+        assert_eq!(code, 0, "{stderr}");
+        assert!(stdout.contains("\"schema\":\"boreas-config-v4\""));
+
+        let out_dir = path.with_extension("migrate-out");
+        let _ = std::fs::remove_dir_all(&out_dir);
+        let (code, _, stderr) = run(
+            &args(&["migrate", "inspect", path.to_str().unwrap()]),
+            Lang::En,
+            false,
+        );
+        assert_eq!(code, 0, "{stderr}");
+        let (code, _, stderr) = run(
+            &args(&[
+                "migrate",
+                "plan",
+                path.to_str().unwrap(),
+                "--out-dir",
+                out_dir.to_str().unwrap(),
+            ]),
+            Lang::En,
+            false,
+        );
+        assert_eq!(code, 0, "{stderr}");
+        assert!(out_dir.join("core.draft.toml").is_file());
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(&out_dir);
     }
 
     #[test]

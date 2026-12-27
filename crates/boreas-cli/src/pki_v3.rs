@@ -1,4 +1,11 @@
 //! Offline v3 node material assembly. Root and IA keys remain in the CA dir.
+//!
+//! Retired user entry (Phase G): `boreas pki v3-prepare` no longer reaches
+//! [`prepare`]; the dispatcher in `main.rs` rejects it with exit code 2 and
+//! the legacy-runtime-retired migration pointer (`boreas <v4-config.toml>`,
+//! `boreas migrate inspect` / `boreas migrate plan`). This module is kept
+//! only so the retired code path stays compilable/internal for now; it is
+//! not a supported way to provision a node.
 use boreas_pki::{NetworkRootPin, provisioning::RootsBundle, verify_network_policy};
 use boreas_proto::{
     messages::SignedObject,
@@ -38,6 +45,8 @@ fn arg(args: &[String], flag: &str) -> Result<PathBuf, String> {
 
 /// Assemble the extra, independently signed material required by `node run`.
 /// This is an offline provisioning command; it never starts a service.
+/// Retired entry point: unreachable from the CLI since Phase G (see the
+/// module docs); retained only to keep the legacy code compiling.
 pub fn prepare(args: &[String]) -> Result<(), String> {
     let ca = arg(args, "--ca-dir")?;
     let core = arg(args, "--core-dir")?;
