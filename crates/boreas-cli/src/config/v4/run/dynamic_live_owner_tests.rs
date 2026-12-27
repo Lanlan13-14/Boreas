@@ -2612,6 +2612,10 @@ fn multi_edge_shared_tun_and_peer_forwarding() {
     let a_core = ping(a_pid, &a_ip, "10.20.1.1", 5);
     let b_core = ping(b_pid, &b_ip, "10.20.1.1", 5);
     let a_b = ping(a_pid, &a_ip, &b_ip, 20);
+    udp_echo(a_pid, &a_ip);
+    thread::sleep(Duration::from_millis(300));
+    let b_a = ping(b_pid, &b_ip, &a_ip, 20);
+    if b_a < 18 { failures.push(format!("B->A {b_a}/20")); }
     if a_core < 4 { failures.push(format!("A->Core {a_core}/5")); }
     if b_core < 4 { failures.push(format!("B->Core {b_core}/5")); }
     if a_b < 18 { failures.push(format!("A->B {a_b}/20")); }
@@ -2631,6 +2635,41 @@ fn multi_edge_shared_tun_and_peer_forwarding() {
     if a_b2 < 18 { failures.push(format!("restarted A->B {a_b2}/20")); }
     let core_tuns = ns_exec_out(core_pid, "ip -o link show").lines().filter(|l| l.contains(": boreas")).count();
     if core_tuns != 1 { failures.push(format!("after restart Core has {core_tuns} boreas TUNs")); }
+
+    // Restart the Core. Neither Edge process is touched: both must notice,
+    // authenticate from scratch and carry traffic again on their own.
+    guard.kill(core_child);
+    thread::sleep(Duration::from_secs(1));
+    let core_child = spawn(core_pid, "BOREAS_NN_CHILD_CORE", &core_cfg_path, &core_base);
+    let recovered = |pid: u32| -> Option<String> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
+            if let Some(ip) = lease_of(pid)
+                && ping(pid, &ip, "10.20.1.1", 2) == 2
+            {
+                return Some(ip);
+            }
+            thread::sleep(Duration::from_millis(300));
+        }
+        None
+    };
+    // The old socket stays bound to the VIP that vanished with the old TUN.
+    thread::sleep(Duration::from_secs(1));
+    udp_echo(core_pid, "10.20.1.1");
+    let (a_ip3, b_ip3) = (recovered(a_pid), recovered(b_pid));
+    if guard.exited(core_child).is_some() { failures.push("restarted Core exited".into()); }
+    if guard.exited(a_child).is_some() || guard.exited(b_child).is_some() {
+        failures.push("an Edge exited when the Core restarted".into());
+    }
+    match (&a_ip3, &b_ip3) {
+        (Some(a), Some(b)) => {
+            udp_echo(b_pid, b);
+            thread::sleep(Duration::from_millis(300));
+            let again = ping(a_pid, a, b, 20);
+            if again < 18 { failures.push(format!("A->B after Core restart {again}/20")); }
+        }
+        _ => failures.push(format!("no recovery after Core restart: A={a_ip3:?} B={b_ip3:?}")),
+    }
 
     drop(guard);
     let _ = fs::remove_dir_all(&base);

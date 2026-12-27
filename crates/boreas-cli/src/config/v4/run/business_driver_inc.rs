@@ -112,7 +112,7 @@ fn drive_business_live(
             .ok_or(RunError::BusinessPrerequisite(BusinessPrerequisite::TunAndRoute))?;
         let tun = bl::linux_tun_from_queue(queue)
             .map_err(|_| RunError::BusinessPrerequisite(BusinessPrerequisite::TunAndRoute))?;
-        let tun_view = bl::TunView::direct(tun);
+        let tun_view = bl::TunView::linux(tun);
         // An Edge reaches every overlay member through its Core; the Core
         // binds each relayed packet to the sending member's own address.
         let overlay = bl::overlay_from_policy(&policy).ok_or(RunError::Permit("overlay-prefix"))?;
@@ -338,11 +338,17 @@ where
             .lock()
             .map_err(|_| "mutex poisoned".to_owned())?;
         let st = guard.lease_state_of(addr).map_err(|e| format!("state: {e:?}"))?;
-        Ok(match st {
-            LeaseState::Quarantined { .. } | LeaseState::Free => true,
+        let lapsed = match st {
+            LeaseState::Quarantined { .. } | LeaseState::Free => return Ok(true),
             LeaseState::Active { expires, .. } => now_us >= expires.micros(),
             LeaseState::Committed { ack_deadline, .. } => now_us >= ack_deadline.micros(),
-        })
+        };
+        if lapsed {
+            // A tick durably commits even when nothing changed, so only move
+            // the state machine once a deadline has really passed.
+            let _ = guard.tick_address(addr, now_us);
+        }
+        Ok(lapsed)
     }
 
     fn tick_pool(&mut self, addresses: &[std::net::Ipv4Addr], now_us: u64) {

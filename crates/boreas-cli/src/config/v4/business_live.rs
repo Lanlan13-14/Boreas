@@ -4,6 +4,7 @@
 #![cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
 #![allow(clippy::too_many_arguments)]
 
+use boreas_tunnel::v4_business_session::Readiness;
 use std::collections::{HashMap, VecDeque};
 
 use std::cell::RefCell;
@@ -395,29 +396,47 @@ pub struct SessionQueues {
 /// The device side of one live BUSINESS runtime.
 pub enum TunView {
     /// Single-session owner (an Edge): reads and writes the physical device.
-    Direct(Box<dyn PacketIo>),
+    Direct {
+        io: Box<dyn PacketIo>,
+        /// Descriptor to poll for host packets, when there is one.
+        fd: Option<i32>,
+    },
     /// One Edge session of a multi-session Core: the shared [`CoreRouter`]
     /// owns the physical device and moves packets between these queues.
     Routed(Rc<SessionQueues>),
 }
 
 impl TunView {
+    #[cfg(test)]
     pub fn direct<P: PacketIo + 'static>(tun: P) -> Self {
-        Self::Direct(Box::new(tun))
+        Self::Direct { io: Box::new(tun), fd: None }
+    }
+
+    /// The kernel device, pollable together with the session socket.
+    pub fn linux(tun: boreas_tunnel::v4_business_tun::LinuxTun) -> Self {
+        let fd = Some(tun.0.as_raw_fd());
+        Self::Direct { io: Box::new(tun), fd }
+    }
+
+    fn fd(&self) -> Option<i32> {
+        match self {
+            Self::Direct { fd, .. } => *fd,
+            Self::Routed(_) => None,
+        }
     }
 }
 
 impl PacketIo for TunView {
     fn read_packet(&self) -> Result<Option<Vec<u8>>, TunError> {
         match self {
-            Self::Direct(tun) => tun.read_packet(),
+            Self::Direct { io, .. } => io.read_packet(),
             Self::Routed(queues) => Ok(queues.to_peer.borrow_mut().pop_front()),
         }
     }
 
     fn write_packet(&self, packet: &[u8]) -> Result<(), TunError> {
         match self {
-            Self::Direct(tun) => tun.write_packet(packet),
+            Self::Direct { io, .. } => io.write_packet(packet),
             Self::Routed(queues) => {
                 let mut inbound = queues.from_peer.borrow_mut();
                 if inbound.len() >= SESSION_QUEUE_CAP {
@@ -511,6 +530,13 @@ impl CoreRouter {
     #[cfg(test)]
     pub fn stats(&self) -> RouterStats {
         self.stats
+    }
+
+    /// Whether packets wait to be sealed for this session.
+    pub fn has_queued(&self, edge_ip: Ipv4Addr) -> bool {
+        self.sessions
+            .get(&edge_ip)
+            .is_some_and(|queues| !queues.to_peer.borrow().is_empty())
     }
 
     fn enqueue_for(&mut self, destination: Ipv4Addr, packet: Vec<u8>) -> bool {
@@ -825,11 +851,28 @@ pub struct EdgeRenewContext {
     pub active_client: boreas_tunnel::v4_address_client::AddressClient,
 }
 
+/// The two verified keys of one session, each with its fixed SHA-256.
 struct SpkiResolver {
-    local_spki: Vec<u8>,
-    local: PeerIdentity,
-    peer_spki: Vec<u8>,
-    peer: PeerIdentity,
+    local: SpkiEntry,
+    peer: SpkiEntry,
+}
+
+struct SpkiEntry {
+    hash: [u8; 32],
+    spki: Vec<u8>,
+    identity: PeerIdentity,
+}
+
+impl SpkiEntry {
+    fn new(spki: Vec<u8>, identity: PeerIdentity) -> Self {
+        Self { hash: openssl::sha::sha256(&spki), spki, identity }
+    }
+}
+
+impl SpkiResolver {
+    fn entry(&self, hash: &[u8; 32]) -> Option<&SpkiEntry> {
+        [&self.peer, &self.local].into_iter().find(|entry| entry.hash == *hash)
+    }
 }
 
 impl boreas_tunnel::tls::PeerIdentityExtractor for SpkiResolver {
@@ -838,13 +881,12 @@ impl boreas_tunnel::tls::PeerIdentityExtractor for SpkiResolver {
     }
 
     fn resolve_spki_hash(&self, hash: &[u8; 32]) -> Option<(Vec<u8>, PeerIdentity)> {
-        if openssl::sha::sha256(&self.peer_spki).as_slice() == hash {
-            return Some((self.peer_spki.clone(), self.peer));
-        }
-        if openssl::sha::sha256(&self.local_spki).as_slice() == hash {
-            return Some((self.local_spki.clone(), self.local));
-        }
-        None
+        self.entry(hash).map(|entry| (entry.spki.clone(), entry.identity))
+    }
+
+    fn confirms_spki(&self, hash: &[u8; 32], spki: &[u8], identity: PeerIdentity) -> bool {
+        self.entry(hash)
+            .is_some_and(|entry| entry.spki == spki && entry.identity == identity)
     }
 }
 
@@ -862,10 +904,8 @@ pub fn make_business_crypto(
         local_peer,
         peer_peer,
         Arc::new(SpkiResolver {
-            local_spki,
-            local: local_peer,
-            peer_spki,
-            peer: peer_peer,
+            local: SpkiEntry::new(local_spki, local_peer),
+            peer: SpkiEntry::new(peer_spki, peer_peer),
         }),
     )
     .map(Arc::new)
@@ -1079,6 +1119,7 @@ pub struct SessionPump<'a> {
     last_freshness_probe: Instant,
     finished: bool,
     progressed: bool,
+    tun_fd: Option<i32>,
 }
 
 impl<'a> SessionPump<'a> {
@@ -1094,6 +1135,7 @@ impl<'a> SessionPump<'a> {
         stop: Option<StopFlag>,
         pool_port: Option<PoolPort>,
     ) -> Result<Self, String> {
+        let tun_fd = tun.fd();
         let halt = authority.as_ref().map(|a| a.halt.clone()).unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
         let registration = authority.and_then(|a| a.registration);
         let owner_ok = Arc::new(AtomicBool::new(true));
@@ -1192,6 +1234,7 @@ impl<'a> SessionPump<'a> {
             last_freshness_probe: Instant::now(),
             finished: false,
             progressed: false,
+            tun_fd,
         })
     }
 
@@ -1211,11 +1254,12 @@ impl<'a> SessionPump<'a> {
         Step::Finished(outcome)
     }
 
-    /// Readiness wait on the session transport only (no device readiness).
-    pub fn wait(&mut self, duration: Duration) {
-        if !self.finished {
-            let _ = self.live.runtime.wait(duration);
+    /// What to poll for before stepping this session again.
+    pub fn readiness(&self, now: Instant) -> Readiness {
+        if self.finished {
+            return Readiness { fd: None, write: false, ready: true, wake: None };
         }
+        self.live.runtime.readiness(now)
     }
 
     /// One bounded step. `core_pool` is the synchronous pool owner for a
@@ -1227,12 +1271,39 @@ impl<'a> SessionPump<'a> {
         match self.step_inner(&mut core_pool) {
             Ok(Some(done)) => self.finish(Ok(done)),
             Ok(None) => Step::Alive(self.progressed),
-            Err(error) => self.finish(Err(error)),
+            Err(error) => {
+                // A sealed window closes conservatively, slightly before its
+                // UTC end, and a lost connection may surface in any layer.
+                // Neither is a local fault; both simply end this session.
+                let outcome = if self.window_closing() {
+                    Ok(SESSION_EXPIRED.to_owned())
+                } else if connection_ended(&error) {
+                    Ok(SESSION_PEER_CLOSED.to_owned())
+                } else {
+                    Err(error)
+                };
+                self.finish(outcome)
+            }
         }
     }
 }
 
+/// The committed lease or the signed attachment window is over.
+pub const SESSION_EXPIRED: &str = "business-pump-finished";
+/// The authenticated connection is gone.
+pub const SESSION_PEER_CLOSED: &str = "business-peer-closed";
+
+fn connection_ended(error: &str) -> bool {
+    ["Protocol", "Closed", "Deadline", "Transport", "HeartbeatTimeout"]
+        .iter()
+        .any(|kind| error.contains(kind))
+}
+
 impl SessionPump<'_> {
+    fn window_closing(&self) -> bool {
+        self.utc_floor.saturating_add(1_000_000) >= self.expires_cell.load(Ordering::Acquire)
+    }
+
     #[allow(clippy::too_many_lines)]
     fn step_inner(&mut self, core_pool: &mut Option<&mut (dyn CorePoolHandler + '_)>) -> Result<Option<String>, String> {
         self.progressed = false;
@@ -1240,7 +1311,7 @@ impl SessionPump<'_> {
             return Ok(Some("business-revoked".to_owned()));
         }
         if self.stop.load(Ordering::Acquire) {
-            return Ok(Some("business-pump-finished".to_owned()));
+            return Ok(Some(SESSION_EXPIRED.to_owned()));
         }
         let now_us = wall_now_us(&mut self.utc_floor)?;
         match &mut self.freshness {
@@ -1270,11 +1341,11 @@ impl SessionPump<'_> {
             },
         }
         if self.spec.max_duration.is_some_and(|d| self.start.elapsed() >= d) {
-            return Ok(Some("business-pump-finished".to_owned()));
+            return Ok(Some("business-test-duration".to_owned()));
         }
         if now_us >= self.expires_cell.load(Ordering::Acquire) {
             // Lease validity expired and no renewal completed: stop forwarding.
-            return Ok(Some("business-pump-finished".to_owned()));
+            return Ok(Some(SESSION_EXPIRED.to_owned()));
         }
 
         let mono = mono_ms(self.live.epoch);
@@ -1286,9 +1357,6 @@ impl SessionPump<'_> {
             }
             Err(e) => {
                 let desc = format!("{e:?}");
-                if desc.contains("Protocol") || desc.contains("Closed") || desc.contains("Deadline") || desc.contains("Transport") {
-                    return Ok(Some("business-peer-closed".to_owned()));
-                }
                 return Err(format!("business runtime tick failed: {desc}"));
             }
         }
@@ -1296,7 +1364,7 @@ impl SessionPump<'_> {
         if !self.spec.is_edge {
             if let Some(pool) = core_pool.as_deref_mut() {
                 if self.core_address_sync(pool, now_us)? {
-                    return Ok(Some("business-pump-finished".to_owned()));
+                    return Ok(Some(SESSION_EXPIRED.to_owned()));
                 }
             } else if self.pool_port.is_some() {
                 self.core_address_async(now_us)?;
@@ -1509,20 +1577,83 @@ impl SessionPump<'_> {
                 self.renew_store = Some(owner.into_store());
             }
             self.renew_stream = None;
-            self.next_renew_check_us = now_us.saturating_add(2_000_000);
+            // Next at half the remaining lifetime: each renewal costs both ends
+            // post-quantum signatures and durable commits.
+            let remaining = self.expires_cell.load(Ordering::Acquire).saturating_sub(now_us);
+            self.next_renew_check_us = now_us.saturating_add((remaining / 2).max(2_000_000));
         }
         Ok(())
     }
 }
 
-/// Adaptive idle wait: short right after traffic, longer when quiet. Never a
-/// fixed sleep on a busy path: callers only wait after a step without work.
-pub fn idle_wait_for(last_activity: Instant) -> Duration {
-    if last_activity.elapsed() < Duration::from_millis(250) {
-        Duration::from_micros(500)
-    } else {
-        Duration::from_millis(5)
+/// Longest wait without any event. Packets, frames and control messages wake
+/// the owner through descriptors; this only bounds revocation, freshness and
+/// renewal checks, which are far slower.
+pub const IDLE_WAIT: Duration = Duration::from_millis(50);
+/// Wait for sources that have no descriptor (in-memory devices).
+const UNPOLLABLE_WAIT: Duration = Duration::from_millis(1);
+
+/// One wait over any number of descriptors.
+#[derive(Default)]
+pub struct Waiter {
+    fds: Vec<libc::pollfd>,
+    spurious: u32,
+}
+
+impl Waiter {
+    pub fn clear(&mut self) {
+        self.fds.clear();
     }
+
+    /// Returns the slot to pass to [`Self::is_ready`].
+    pub fn add(&mut self, fd: i32, write: bool) -> usize {
+        let events = libc::POLLIN | if write { libc::POLLOUT } else { 0 };
+        self.fds.push(libc::pollfd { fd, events, revents: 0 });
+        self.fds.len() - 1
+    }
+
+    pub fn is_ready(&self, slot: usize) -> bool {
+        self.fds.get(slot).is_some_and(|fd| fd.revents != 0)
+    }
+
+    /// Block until a descriptor is ready or `timeout` passes. `progressed`
+    /// tells whether the turn before this wait did any work: a descriptor that
+    /// stays readable while its data cannot be taken yet (backpressure) must
+    /// not turn the owner into a busy loop, so such waits back off up to 1 ms.
+    pub fn wait(&mut self, timeout: Duration, progressed: bool) {
+        if progressed {
+            self.spurious = 0;
+        } else if self.spurious > 1 {
+            std::thread::sleep(Duration::from_micros(100 * u64::from(self.spurious.min(10))));
+        }
+        let limit = libc::timespec {
+            tv_sec: timeout.as_secs() as libc::time_t,
+            tv_nsec: timeout.subsec_nanos().into(),
+        };
+        // SAFETY: `fds` is a live, exclusively borrowed array of its stated
+        // length, `limit` outlives the call and a null mask is allowed. The
+        // descriptors belong to devices and sockets their owners keep open.
+        let ready = unsafe {
+            libc::ppoll(self.fds.as_mut_ptr(), self.fds.len() as libc::nfds_t, &raw const limit, std::ptr::null())
+        };
+        if ready > 0 {
+            self.spurious = self.spurious.saturating_add(1);
+        } else {
+            self.spurious = 0;
+            for fd in &mut self.fds {
+                fd.revents = 0;
+            }
+        }
+    }
+}
+
+/// Time until `wake`, capped; zero when input is already buffered.
+pub fn wait_limit(readiness: Readiness, now: Instant, cap: Duration) -> Duration {
+    if readiness.ready {
+        return Duration::ZERO;
+    }
+    let cap = if readiness.fd.is_none() { cap.min(UNPOLLABLE_WAIT) } else { cap };
+    readiness.wake.map_or(cap, |wake| cap.min(wake.saturating_duration_since(now)))
 }
 
 /// Run one sealed `BusinessSession` until lease/session close, error, or
@@ -1545,7 +1676,7 @@ pub fn run_session_loop(
         None => Freshness::None,
     };
     let mut pump = SessionPump::new(session, tun, spec, edge_renew, renew_store, freshness, authority, None, None)?;
-    let mut last_activity = Instant::now();
+    let mut waiter = Waiter::default();
     loop {
         match pump.step(core_pool.as_deref_mut()) {
             Step::Finished(outcome) => return outcome,
@@ -1554,10 +1685,21 @@ pub fn run_session_loop(
                     (*sched)()?;
                 }
                 if progressed {
-                    last_activity = Instant::now();
-                } else {
-                    pump.wait(idle_wait_for(last_activity));
+                    waiter.spurious = 0;
+                    continue;
                 }
+                let now = Instant::now();
+                let readiness = pump.readiness(now);
+                let mut limit = wait_limit(readiness, now, IDLE_WAIT);
+                waiter.clear();
+                if let Some(fd) = readiness.fd {
+                    waiter.add(fd, readiness.write);
+                }
+                match pump.tun_fd {
+                    Some(fd) => _ = waiter.add(fd, false),
+                    None => limit = limit.min(UNPOLLABLE_WAIT),
+                }
+                waiter.wait(limit, false);
             }
         }
     }

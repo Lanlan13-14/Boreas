@@ -23,12 +23,14 @@
 /// Concurrent unauthenticated handshakes; further sockets wait in the kernel
 /// accept queue until a worker finishes.
 const MAX_PENDING_HANDSHAKES: usize = 16;
-/// Pool owner lifecycle check cadence for dynamic sessions.
-const POOL_TICK_INTERVAL: Duration = Duration::from_millis(100);
+/// Cadence of the pool owner's own look at each live lease. The data plane
+/// already stops at the committed expiry by itself, and releases and
+/// revocations arrive on their own paths; this is the independent backstop.
+const POOL_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Cadence of the control plane's per-session revocation/ownership check;
 /// well inside `SHARED_FRESHNESS_WINDOW_US`.
-const FRESHNESS_INTERVAL: Duration = Duration::from_millis(50);
+const FRESHNESS_INTERVAL: Duration = Duration::from_millis(100);
 
 /// A session handed from the control plane to the data plane.
 struct CoreSessionStart {
@@ -86,10 +88,7 @@ where
     if !startup.synchronized(utc, Instant::now()).unwrap_or(false) {
         return false;
     }
-    let principal = boreas_pki::v4_revoke_fence::Principal::Device {
-        id: grant.device_id(),
-        generation: grant.identity_generation(),
-    };
+    let principal = core_session_principal(grant);
     let sid = grant.session_id().as_bytes();
     let mut check = |index: &boreas_pki::v4_revoke_fence::FenceIndex,
                      log: &boreas_pki::v4_revocation_log::RevocationLog,
@@ -129,11 +128,58 @@ where
         + Send
         + 'static,
 {
-    for record in sessions.values() {
-        let utc = observe_time(utc_floor)?;
-        record.freshness.publish(utc, core_session_current(startup, &record.grant, utc));
+    if sessions.is_empty() {
+        return Ok(());
+    }
+    let utc = observe_time(utc_floor)?;
+    if !startup.synchronized(utc, Instant::now()).unwrap_or(false) {
+        for record in sessions.values() {
+            record.freshness.publish(utc, false);
+        }
+        return Ok(());
+    }
+    // Opening the owner's authorized view re-verifies and commits its durable
+    // state, so its cost must not grow with the number of sessions: one view
+    // answers for all of them. The owner refuses a view to a denied subject;
+    // that session alone is ended and the next one opens the view.
+    for (anchor_id, anchor) in sessions {
+        let principal = core_session_principal(&anchor.grant);
+        let mut check_all = |index: &boreas_pki::v4_revoke_fence::FenceIndex,
+                             log: &boreas_pki::v4_revocation_log::RevocationLog,
+                             _head: &boreas_pki::v4_address_store::Head| {
+            for (session_id, record) in sessions {
+                let current = super::super::business_live::core_revocation_current(
+                    index,
+                    log,
+                    &core_session_principal(&record.grant),
+                    *session_id,
+                    record.grant.access_epoch(),
+                );
+                record.freshness.publish(utc, current);
+            }
+            Ok(())
+        };
+        let opened = super::super::dynamic_runtime::DynamicAddressGate::with_address_gate(
+            startup,
+            utc,
+            &principal,
+            *anchor_id,
+            anchor.grant.access_epoch(),
+            &mut check_all,
+        );
+        if opened.is_ok() {
+            return Ok(());
+        }
+        anchor.freshness.publish(utc, false);
     }
     Ok(())
+}
+
+fn core_session_principal(grant: &VerifiedAttachmentGrant) -> boreas_pki::v4_revoke_fence::Principal {
+    boreas_pki::v4_revoke_fence::Principal::Device {
+        id: grant.device_id(),
+        generation: grant.identity_generation(),
+    }
 }
 
 /// Scheduler wrapper used while the control plane is busy with one new
@@ -427,12 +473,13 @@ fn core_data_plane(
     commands: mpsc::Receiver<DataPlaneCommand>,
     events: mpsc::Sender<DataPlaneEvent>,
     pool: super::super::business_live::PoolSender,
+    waker: std::os::unix::net::UnixStream,
 ) {
     use super::super::business_live as bl;
     let tun_fd = tun.0.as_raw_fd();
     let mut router = bl::CoreRouter::new(tun, core_vip);
-    let mut pumps: Vec<([u8; 16], bl::SessionPump<'static>)> = Vec::new();
-    let mut last_activity = Instant::now();
+    let mut pumps: Vec<LivePump> = Vec::new();
+    let mut waiter = bl::Waiter::default();
     loop {
         loop {
             match commands.try_recv() {
@@ -458,7 +505,7 @@ fn core_data_plane(
                     ) {
                         Ok(pump) => {
                             let _ = events.send(DataPlaneEvent::Started { session_id, expiry: pump.expiry_cell() });
-                            pumps.push((session_id, pump));
+                            pumps.push(LivePump { session_id, pump, due: Instant::now(), slot: None });
                         }
                         Err(_) => {
                             router.detach(edge_ip);
@@ -477,45 +524,66 @@ fn core_data_plane(
                 return;
             }
         };
+        // Step only sessions with something to do, so idle ones cost nothing
+        // while another is busy.
+        let now = Instant::now();
         let mut index = 0;
         while index < pumps.len() {
-            match pumps[index].1.step(None) {
-                super::super::business_live::Step::Alive(p) => {
-                    progressed |= p;
+            let live = &mut pumps[index];
+            let ready = live.slot.take().is_some_and(|slot| waiter.is_ready(slot));
+            if !ready && now < live.due && !router.has_queued(live.pump.edge_ip()) {
+                index += 1;
+                continue;
+            }
+            match live.pump.step(None) {
+                bl::Step::Alive(moved) => {
+                    progressed |= moved;
+                    live.due = if moved { now } else { now + bl::IDLE_WAIT };
                     index += 1;
                 }
-                super::super::business_live::Step::Finished(_) => {
-                    let (session_id, pump) = pumps.swap_remove(index);
-                    router.detach(pump.edge_ip());
-                    drop(pump);
+                bl::Step::Finished(_) => {
+                    let live = pumps.swap_remove(index);
+                    router.detach(live.pump.edge_ip());
                     progressed = true;
-                    let _ = events.send(DataPlaneEvent::Ended { session_id });
+                    let _ = events.send(DataPlaneEvent::Ended { session_id: live.session_id });
                 }
             }
         }
         match router.turn() {
-            Ok(p) => progressed |= p,
+            Ok(moved) => progressed |= moved,
             Err(error) => {
                 let _ = events.send(DataPlaneEvent::Fatal(format!("shared TUN failed: {error:?}")));
                 return;
             }
         }
-        if progressed {
-            last_activity = Instant::now();
-            continue;
+        // One readiness check over the device, every session socket and the
+        // control plane's waker; it only blocks after a turn without work.
+        let now = Instant::now();
+        let mut limit = if progressed { Duration::ZERO } else { bl::IDLE_WAIT };
+        waiter.clear();
+        waiter.add(tun_fd, false);
+        waiter.add(waker.as_raw_fd(), false);
+        for live in &mut pumps {
+            let readiness = live.pump.readiness(now);
+            let wait = bl::wait_limit(readiness, now, bl::IDLE_WAIT);
+            live.due = live.due.min(now + wait);
+            limit = limit.min(live.due.saturating_duration_since(now));
+            live.slot = readiness.fd.map(|fd| waiter.add(fd, readiness.write));
         }
-        // Idle: wait for host packets on the device; sessions' sockets are
-        // polled again after at most this bound.
-        let wait = super::super::business_live::idle_wait_for(last_activity);
-        let mut pfd = libc::pollfd { fd: tun_fd, events: libc::POLLIN, revents: 0 };
-        // Session sockets are not in this poll set: bound the wait so their
-        // traffic is picked up within one idle step.
-        let millis = i32::try_from(wait.as_millis().max(1)).unwrap_or(5);
-        // SAFETY: `pfd` is one valid, initialized pollfd for the duration of
-        // the call and the count matches; the descriptor stays owned by the
-        // router for the whole loop.
-        let _ = unsafe { libc::poll(&raw mut pfd, 1, millis) };
+        waiter.wait(limit, progressed);
+        let mut drained = [0u8; 64];
+        while matches!((&waker).read(&mut drained), Ok(n) if n > 0) {}
     }
+}
+
+/// One session on the data-plane thread.
+struct LivePump {
+    session_id: [u8; 16],
+    pump: super::super::business_live::SessionPump<'static>,
+    /// Step no later than this even without an event.
+    due: Instant,
+    /// Socket slot in the last readiness check.
+    slot: Option<usize>,
 }
 
 /// Multi-session Core run loop. Reached for a Core with BUSINESS enabled;
@@ -618,11 +686,18 @@ where
     let (event_tx, event_rx) = mpsc::channel::<DataPlaneEvent>();
     let (pool_tx, pool_rx) = mpsc::channel::<(bl::PoolRequest, mpsc::Sender<bl::PoolReply>)>();
     let (handshake_tx, handshake_rx) = mpsc::channel::<HandshakeResult>();
+    // Wakes the data plane out of its readiness wait after a channel send. A
+    // full pipe already means a wake-up is pending, so errors are ignored.
+    let (wake_tx, wake_rx) = std::os::unix::net::UnixStream::pair().map_err(|_| RunError::StateIo)?;
+    for end in [&wake_tx, &wake_rx] {
+        end.set_nonblocking(true).map_err(|_| RunError::StateIo)?;
+    }
+    let wake = || _ = (&wake_tx).write(&[1]);
 
     let result = thread::scope(|scope| -> Result<String, RunError> {
         let data_plane = thread::Builder::new()
             .name("boreas-core-dataplane".into())
-            .spawn_scoped(scope, move || core_data_plane(tun, core_vip, command_rx, event_tx, pool_tx))
+            .spawn_scoped(scope, move || core_data_plane(tun, core_vip, command_rx, event_tx, pool_tx, wake_rx))
             .map_err(|_| RunError::BusinessText("cannot start data plane".into()))?;
 
         let mut sessions: std::collections::HashMap<[u8; 16], CoreSessionRecord> = std::collections::HashMap::new();
@@ -633,6 +708,7 @@ where
         let mut idle_since = Instant::now();
         let mut last_pool_tick = Instant::now();
         let mut last_freshness = Instant::now();
+        let mut last_control = Instant::now();
         let outcome = 'run_core: loop {
             let mut progressed = false;
 
@@ -764,6 +840,7 @@ where
                         if command_tx.send(DataPlaneCommand::Add(start)).is_err() {
                             break 'run_core Err(RunError::BusinessText("data plane stopped".into()));
                         }
+                        wake();
                         sessions.insert(session_id, record);
                         ever_served = true;
                     }
@@ -796,6 +873,7 @@ where
                     None => bl::PoolReply { reply: Err("no dynamic ADDRESS owner for this session".into()), committed_expiry_us: None },
                 };
                 let _ = reply.send(answer);
+                wake();
             }
 
             // 4. Data-plane lifecycle events.
@@ -827,7 +905,7 @@ where
 
             // 6. Pool owner lifecycle: a lease that stopped being routable
             // stops its session, fail closed.
-            if last_pool_tick.elapsed() >= POOL_TICK_INTERVAL {
+            if last_pool_tick.elapsed() >= POOL_CHECK_INTERVAL {
                 last_pool_tick = Instant::now();
                 if let Some(handler) = pool_handler.as_mut() {
                     let now_us = match observe_time(utc_floor) {
@@ -835,7 +913,6 @@ where
                         Err(error) => break 'run_core Err(error),
                     };
                     for record in sessions.values().filter(|record| record.dynamic) {
-                        bl::CorePoolHandler::tick_pool(handler, &[record.edge_ip], now_us);
                         if bl::CorePoolHandler::is_quarantined_or_expired(handler, record.edge_ip, &record.grant, now_us)
                             .unwrap_or(true)
                         {
@@ -858,10 +935,14 @@ where
                     break 'run_core Err(error);
                 }
                 // Control-plane idle only; the data plane never waits on it.
-                std::thread::sleep(Duration::from_millis(2));
+                let quiet = pending_handshakes == 0 && last_control.elapsed() > Duration::from_secs(1);
+                std::thread::sleep(Duration::from_millis(if quiet { 20 } else { 2 }));
+            } else {
+                last_control = Instant::now();
             }
         };
         drop(command_tx);
+        wake();
         let _ = data_plane.join();
         for (_, mut record) in sessions.drain() {
             let _ = record.outcome.retire();

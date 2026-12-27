@@ -231,14 +231,29 @@ mod native {
     const ATTACH_DRIVE_BUDGET: Duration = Duration::from_secs(60);
     /// Longest idle wait between ATTACH polls.
     const ATTACH_IDLE_CAP: Duration = Duration::from_millis(50);
-    /// Requested attachment lifetime when the signed grant allows it.
-    const ATTACH_TTL_US: u64 = 300_000_000;
+    /// Requested attachment lifetime. Every signed window behind it (access,
+    /// policy, anchor, hop, Core authorization) still caps the grant, and the
+    /// Core checks revocation live, independent of this value. An attachment
+    /// cannot be extended in place, so a short one would force a new address
+    /// and break every connection through the tunnel when it ends.
+    const ATTACH_TTL_US: u64 = 24 * 3_600 * 1_000_000;
+    /// A session that lasted this long resets the reconnect backoff.
+    const STABLE_SESSION: Duration = Duration::from_secs(60);
 
     /// Session-contract windows. Configuration deliberately does not own these.
-    const HELLO_CONN_WINDOW: u32 = 131_072;
-    const HELLO_STREAM_WINDOW: u32 = 16_384;
+    /// The whole connection; must cover every lane ceiling below.
+    const HELLO_CONN_WINDOW: u32 = HELLO_BUSINESS_CEILING + 65_536;
+    const HELLO_STREAM_WINDOW: u32 = HELLO_BUSINESS_CEILING;
     const HELLO_MAX_FRAME: u32 = 16_384;
     const HELLO_LANE_CEILING: u32 = 4_096;
+    /// BUSINESS bytes in flight per direction. Throughput cannot exceed one
+    /// window per round trip, so this is sized for real WAN paths: 1 MiB
+    /// carries about 168 Mbit/s at 50 ms, where 4 KiB carried 0.65.
+    ///
+    /// A peer refuses limits above its own, so an Edge built with this value
+    /// needs a Core that has it too: upgrade Cores first. The Core answers
+    /// older Edges with their own smaller limits (see `clip_limits`).
+    const HELLO_BUSINESS_CEILING: u32 = 1_048_576;
     /// Bound on any one durable attachment record.
     const MAX_DURABLE_RECORD: usize = 128 * 1024;
     /// Distinguishes concurrent temp files in this process.
@@ -951,6 +966,7 @@ mod native {
                     scheduler,
                 );
             }
+            let attempt = Instant::now();
             match run_path(
                 path,
                 &mut utc_floor,
@@ -963,6 +979,16 @@ mod native {
                 scheduler,
             ) {
                 Err(error) if role == Role::Edge && retryable_establishment(&error) => {
+                    retry_wait(&mut retry_round)?;
+                }
+                // The session ended without a refusal: its window closed or
+                // the connection was lost. Start over with a completely fresh
+                // authentication; nothing of the old session is reused, and a
+                // Core that no longer accepts this Edge refuses it there.
+                Ok(ended) if role == Role::Edge && session_ended_normally(&ended) => {
+                    if attempt.elapsed() >= STABLE_SESSION {
+                        retry_round = 0;
+                    }
                     retry_wait(&mut retry_round)?;
                 }
                 result => return result,
@@ -986,6 +1012,11 @@ mod native {
         *retry_round = retry_round.saturating_add(1);
         std::thread::sleep(delay);
         Ok(())
+    }
+
+    fn session_ended_normally(summary: &str) -> bool {
+        use super::super::business_live::{SESSION_EXPIRED, SESSION_PEER_CLOSED};
+        summary == SESSION_EXPIRED || summary == SESSION_PEER_CLOSED
     }
 
     /// Security, protocol, revocation, state and ambiguous transport failures
@@ -3619,7 +3650,7 @@ mod native {
                 if granted == 0 {
                     return Err(boreas_tunnel::v4_hello_exchange::HelloExchangeError::AckBuild);
                 }
-                let limits = limits_for(granted)
+                let limits = clip_limits(granted, hello.limits())
                     .map_err(|_| boreas_tunnel::v4_hello_exchange::HelloExchangeError::AckBuild)?;
                 HelloAck::new(HelloAckFields {
                     version: HELLO_VERSION,
@@ -3641,7 +3672,7 @@ mod native {
                 if granted == 0 {
                     return Err(boreas_tunnel::v4_hello_exchange::HelloExchangeError::AckBuild);
                 }
-                let limits = limits_for(granted)
+                let limits = clip_limits(granted, hello.limits())
                     .map_err(|_| boreas_tunnel::v4_hello_exchange::HelloExchangeError::AckBuild)?;
                 HelloAck::new(HelloAckFields {
                     version: HELLO_VERSION,
@@ -3693,8 +3724,24 @@ mod native {
         limits_for(classes)
     }
 
-    /// One canonical lane array: every enabled class gets the same reviewed
-    /// ceiling, every other lane is exactly zero. The lane mask therefore equals
+    /// This Core's limits for `classes`, never above what the peer advertised
+    /// for itself. A conforming peer refuses an ACK that exceeds its own
+    /// limits, so this is what lets an older Edge keep connecting.
+    fn clip_limits(classes: u16, peer: Limits) -> Result<Limits, RunError> {
+        let own = limits_for(classes)?;
+        let (own_lanes, peer_lanes) = (own.lanes().as_array(), peer.lanes().as_array());
+        Limits::new(
+            own.conn_window().min(peer.conn_window()),
+            own.stream_window().min(peer.stream_window()),
+            own.max_streams().min(peer.max_streams()),
+            own.max_frame().min(peer.max_frame()),
+            LaneCeilings::from_array(std::array::from_fn(|i| own_lanes[i].min(peer_lanes[i]))),
+        )
+        .map_err(|_| RunError::HelloProfile)
+    }
+
+    /// One canonical lane array: every enabled control class gets the same
+    /// reviewed ceiling, BUSINESS its own, and every other lane exactly zero. The lane mask therefore equals
     /// the class bitmap by construction.
     fn limits_for(classes: u16) -> Result<Limits, RunError> {
         let lanes: [u32; 8] = std::array::from_fn(|index| {
@@ -3704,6 +3751,8 @@ mod native {
                 // The signed ATTACH response is ~7 KiB; a 4 KiB receive
                 // window would make a conforming peer refuse it.
                 8_192
+            } else if index == 5 {
+                HELLO_BUSINESS_CEILING
             } else {
                 HELLO_LANE_CEILING
             }
