@@ -62,7 +62,9 @@ use boreas_pki::{
     v4_static_permit::VerifiedStaticUsePermit,
 };
 use boreas_tun::{IpVersion, inspect_packet};
+use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::{Arc, Mutex};
 
 /// Exact endpoint evidence, never synthesized from an IP address. The identity
 /// passed to PacketAuthority is authenticated by VerifiedBusinessCrypto.
@@ -243,12 +245,32 @@ pub enum TransportProtocol {
 
 /// Explicit operator-supplied local ACL. Empty means deny all. This is NOT a
 /// signed network RouteGrant or proof that policy distribution is current.
+///
+/// An ACL has two independent layers, both deny-by-default:
+///
+/// 1. [`AclRule`] entries: stateless, exact five-tuple rules (kept unchanged
+///    for callers that only need fixed port pairs).
+/// 2. Service-port rules created by [`PacketAcl::with_service_ports`]: an
+///    operator-configured port `P` on one protocol is a *service*. A client
+///    may reach it from any non-zero ephemeral source port, and only a reply
+///    belonging to a request this ACL already admitted is admitted back.
+///    Return traffic is therefore **stateful**: a reverse-direction packet
+///    `(service_ip:P -> client_ip:ephemeral)` is allowed only when the exact
+///    reverse flow `(client_ip:ephemeral -> service_ip:P)` was admitted
+///    earlier. A packet whose source port is `P` but whose destination port
+///    was never requested (for example a spoofed `sport=P, dport=9999`) is
+///    never admitted by the service layer.
 #[derive(Clone, Debug)]
 pub struct PacketAcl {
     rules: Vec<AclRule>,
+    service: Option<Arc<ServicePortAcl>>,
 }
 impl PacketAcl {
     pub const MAX_RULES: usize = 4096;
+    /// Upper bound on concurrently tracked request flows per ACL. Admission of
+    /// a new flow beyond this bound evicts the oldest tracked flow; a return
+    /// packet for an evicted flow is denied (fail closed, never fail open).
+    pub const MAX_TRACKED_FLOWS: usize = 4096;
 
     /// Reject unreasonable or invalid configuration rather than silently
     /// broadening it. The trusted owner must replace the ACL atomically.
@@ -260,14 +282,141 @@ impl PacketAcl {
         {
             return None;
         }
-        Some(Self { rules })
+        Some(Self {
+            rules,
+            service: None,
+        })
+    }
+
+    /// Build an ACL whose only permission is "clients may reach the operator's
+    /// service ports, and replies to admitted requests come back".
+    ///
+    /// Both endpoints are treated symmetrically: `local_ip` may be a client of
+    /// a service on `remote_ip` and vice versa. Only `(protocol, port)` pairs
+    /// listed here are services; every other destination port — including a
+    /// destination port that happens to equal a *source* port of an admitted
+    /// request — stays denied.
+    pub fn with_service_ports(
+        local_ip: Ipv4Addr,
+        remote_ip: Ipv4Addr,
+        udp_ports: &[u16],
+        tcp_ports: &[u16],
+    ) -> Option<Self> {
+        let mut services = Vec::with_capacity(udp_ports.len() + tcp_ports.len());
+        for (protocol, ports) in [
+            (TransportProtocol::Udp, udp_ports),
+            (TransportProtocol::Tcp, tcp_ports),
+        ] {
+            for &port in ports {
+                if port == 0 {
+                    return None;
+                }
+                services.push(ServicePort { protocol, port });
+            }
+        }
+        if services.is_empty() || services.len() > Self::MAX_RULES {
+            return None;
+        }
+        services.dedup();
+        Some(Self {
+            rules: Vec::new(),
+            service: Some(Arc::new(ServicePortAcl {
+                local_ip,
+                remote_ip,
+                services,
+                flows: Mutex::new(VecDeque::with_capacity(Self::MAX_TRACKED_FLOWS)),
+            })),
+        })
+    }
+
+    /// Exact stateless rules of this ACL (empty for a service-port ACL).
+    pub fn rules(&self) -> &[AclRule] {
+        &self.rules
     }
 
     pub fn allows(&self, packet: &[u8], source: Ipv4Addr, destination: Ipv4Addr) -> bool {
         let Some(rule) = packet_rule(packet) else {
             return false;
         };
-        rule.source == source && rule.destination == destination && self.rules.contains(&rule)
+        if rule.source != source || rule.destination != destination {
+            return false;
+        }
+        if self.rules.contains(&rule) {
+            return true;
+        }
+        self.service
+            .as_ref()
+            .is_some_and(|service| service.allows(&rule))
+    }
+}
+
+/// One operator-configured service port on one transport protocol.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ServicePort {
+    protocol: TransportProtocol,
+    port: u16,
+}
+
+/// Bounded, deterministic request-flow tracker for service-port ACLs.
+///
+/// State is a FIFO of admitted request five-tuples, capped at
+/// [`PacketAcl::MAX_TRACKED_FLOWS`]. Re-admitting the same request is
+/// idempotent (no duplicate entry, no quota consumed), so an authority that
+/// evaluates the same packet twice (`authorize` plus `with_authorized`) does
+/// not consume two slots.
+#[derive(Debug)]
+struct ServicePortAcl {
+    local_ip: Ipv4Addr,
+    remote_ip: Ipv4Addr,
+    services: Vec<ServicePort>,
+    flows: Mutex<VecDeque<AclRule>>,
+}
+
+impl ServicePortAcl {
+    fn is_service(&self, protocol: TransportProtocol, port: u16) -> bool {
+        self.services
+            .iter()
+            .any(|service| service.protocol == protocol && service.port == port)
+    }
+
+    fn endpoint_pair(&self, rule: &AclRule) -> bool {
+        (rule.source == self.local_ip && rule.destination == self.remote_ip)
+            || (rule.source == self.remote_ip && rule.destination == self.local_ip)
+    }
+
+    /// A request is a packet addressed to a configured service port from a
+    /// non-zero source port of the *other* endpoint. The tracker then admits
+    /// exactly its reverse five-tuple and nothing else.
+    fn allows(&self, rule: &AclRule) -> bool {
+        if !self.endpoint_pair(rule) {
+            return false;
+        }
+        if self.is_service(rule.protocol, rule.destination_port) {
+            let Ok(mut flows) = self.flows.lock() else {
+                return false;
+            };
+            if !flows.iter().any(|flow| flow == rule) {
+                if flows.len() == PacketAcl::MAX_TRACKED_FLOWS {
+                    flows.pop_front();
+                }
+                flows.push_back(*rule);
+            }
+            return true;
+        }
+        // Not addressed to a service port: only an exact reverse of an
+        // already-admitted request may pass. A spoofed `sport=P, dport=Q`
+        // with an unrequested `Q` matches nothing here.
+        let reverse = AclRule {
+            source: rule.destination,
+            destination: rule.source,
+            protocol: rule.protocol,
+            source_port: rule.destination_port,
+            destination_port: rule.source_port,
+        };
+        self.flows
+            .lock()
+            .map(|flows| flows.iter().any(|flow| *flow == reverse))
+            .unwrap_or(false)
     }
 }
 
@@ -982,6 +1131,127 @@ mod tests {
         assert!(
             PacketAcl::new(vec![rule(TransportProtocol::Tcp); PacketAcl::MAX_RULES + 1]).is_none()
         );
+    }
+
+    /// Rewrite the IPv4 source/destination of a packet built by
+    /// [`ip_packet`] and recompute the header checksum.
+    fn with_addresses(mut packet: Vec<u8>, src: Ipv4Addr, dst: Ipv4Addr) -> Vec<u8> {
+        packet[12..16].copy_from_slice(&src.octets());
+        packet[16..20].copy_from_slice(&dst.octets());
+        packet[10..12].copy_from_slice(&[0, 0]);
+        let mut sum = 0u32;
+        for pair in packet[..20].as_chunks::<2>().0 {
+            sum += u32::from(u16::from_be_bytes([pair[0], pair[1]]));
+        }
+        while sum >> 16 != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        packet[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+        packet
+    }
+
+    /// Build a UDP datagram with explicit source/destination IP and ports.
+    fn udp_between(src: Ipv4Addr, dst: Ipv4Addr, sport: u16, dport: u16) -> Vec<u8> {
+        let mut payload = vec![0u8; 8];
+        payload[0..2].copy_from_slice(&sport.to_be_bytes());
+        payload[2..4].copy_from_slice(&dport.to_be_bytes());
+        payload[4..6].copy_from_slice(&8u16.to_be_bytes());
+        with_addresses(ip_packet(17, &payload, 0, &[]), src, dst)
+    }
+
+    /// Build a TCP segment with explicit source/destination IP and ports.
+    fn tcp_between(src: Ipv4Addr, dst: Ipv4Addr, sport: u16, dport: u16) -> Vec<u8> {
+        let mut payload = vec![0u8; 20];
+        payload[0..2].copy_from_slice(&sport.to_be_bytes());
+        payload[2..4].copy_from_slice(&dport.to_be_bytes());
+        payload[12] = 0x50;
+        with_addresses(ip_packet(6, &payload, 0, &[]), src, dst)
+    }
+
+    #[test]
+    fn service_port_acl_allows_ephemeral_client_and_its_reply_only() {
+        let edge = Ipv4Addr::new(10, 20, 50, 7);
+        let core = Ipv4Addr::new(10, 20, 1, 1);
+        let acl = PacketAcl::with_service_ports(edge, core, &[51820], &[]).unwrap();
+
+        // Ordinary client: random non-zero source port to the service port.
+        let request = udp_between(edge, core, 53001, 51820);
+        assert!(acl.allows(&request, edge, core));
+        // Idempotent re-evaluation must not consume a second flow slot.
+        assert!(acl.allows(&request, edge, core));
+
+        // Genuine reply from the service port back to that exact source port.
+        let reply = udp_between(core, edge, 51820, 53001);
+        assert!(acl.allows(&reply, core, edge));
+
+        // A reply to a source port that was never requested is a spoof.
+        let spoofed_reply = udp_between(core, edge, 51820, 53002);
+        assert!(!acl.allows(&spoofed_reply, core, edge));
+
+        // A new connection to an unauthorized destination port stays denied,
+        // even when the source port is the allowed service port.
+        let unauthorized = udp_between(edge, core, 51820, 9999);
+        assert!(!acl.allows(&unauthorized, edge, core));
+        let unauthorized_reverse = udp_between(core, edge, 51820, 9999);
+        assert!(!acl.allows(&unauthorized_reverse, core, edge));
+        assert!(!acl.allows(&udp_between(edge, core, 9999, 9999), edge, core));
+
+        // Wrong endpoint pair (a session that is not this one).
+        let other = Ipv4Addr::new(10, 20, 50, 8);
+        assert!(!acl.allows(&udp_between(other, core, 53001, 51820), other, core));
+
+        // Protocol not configured (only UDP 51820 is a service).
+        assert!(!acl.allows(&tcp_between(edge, core, 53001, 51820), edge, core));
+
+        // Fragments are never admitted by the service layer.
+        let mut fragment = udp_between(edge, core, 53003, 51820);
+        fragment[6..8].copy_from_slice(&0x2000u16.to_be_bytes());
+        assert!(!acl.allows(&fragment, edge, core));
+
+        // Symmetric: the peer may also be a client of a local service port.
+        let inbound = udp_between(core, edge, 40000, 51820);
+        assert!(acl.allows(&inbound, core, edge));
+        assert!(acl.allows(&udp_between(edge, core, 51820, 40000), edge, core));
+    }
+
+    #[test]
+    fn service_port_acl_rejects_empty_and_zero_port_configuration() {
+        let edge = Ipv4Addr::new(10, 20, 50, 7);
+        let core = Ipv4Addr::new(10, 20, 1, 1);
+        assert!(PacketAcl::with_service_ports(edge, core, &[], &[]).is_none());
+        assert!(PacketAcl::with_service_ports(edge, core, &[0], &[]).is_none());
+        assert!(PacketAcl::with_service_ports(edge, core, &[], &[51820]).is_some());
+    }
+
+    #[test]
+    fn service_port_flow_table_is_bounded_and_evicts_oldest() {
+        let edge = Ipv4Addr::new(10, 20, 50, 7);
+        let core = Ipv4Addr::new(10, 20, 1, 1);
+        let acl = PacketAcl::with_service_ports(edge, core, &[51820], &[]).unwrap();
+        // Admit exactly MAX_TRACKED_FLOWS distinct requests.
+        for index in 0..PacketAcl::MAX_TRACKED_FLOWS {
+            let sport = 1024 + (index % 60000) as u16;
+            let packet = udp_between(edge, core, sport, 51820);
+            assert!(acl.allows(&packet, edge, core));
+        }
+        // One more distinct flow evicts the oldest entry, which must no
+        // longer authorize its reply.
+        let evicted_sport = 1024u16;
+        assert!(acl.allows(&udp_between(edge, core, 65000, 51820), edge, core));
+        assert!(!acl.allows(&udp_between(core, edge, 51820, evicted_sport), core, edge));
+        assert!(acl.allows(&udp_between(core, edge, 51820, 65000), core, edge));
+    }
+
+    #[test]
+    fn service_port_acl_clone_shares_flow_state() {
+        let edge = Ipv4Addr::new(10, 20, 50, 7);
+        let core = Ipv4Addr::new(10, 20, 1, 1);
+        let acl = PacketAcl::with_service_ports(edge, core, &[51820], &[]).unwrap();
+        let clone = acl.clone();
+        assert!(acl.allows(&udp_between(edge, core, 53001, 51820), edge, core));
+        // The clone observes the flow admitted through the original: both
+        // directions of one session share one tracker.
+        assert!(clone.allows(&udp_between(core, edge, 51820, 53001), core, edge));
     }
 
     struct NoCheck;

@@ -528,19 +528,3 @@ where
         }
     }
 }
-
-fn routing_from_plan(plan: &boreas_tun::v4_route_plan::RoutePlan) -> super::super::model::Routing {
-    let mut accept = Vec::new();
-    for r in &plan.additions {
-        let p = r.audit_key.prefix;
-        if !p.is_default() {
-            let net = p.network().octets();
-            accept.push(super::super::model::Cidr::from_canonical(std::net::Ipv4Addr::from(net), p.prefix_len()));
-        }
-    }
-    super::super::model::Routing {
-        accept_overlay: false,
-        accept,
-        advertise: Vec::new(),
-    }
-}

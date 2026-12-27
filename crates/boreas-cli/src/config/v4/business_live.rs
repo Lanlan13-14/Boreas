@@ -21,7 +21,7 @@ use boreas_tunnel::v4_address_client::Phase as ClientPhase;
 use boreas_pki::v4_address_directory::VerifiedDirectory;
 use super::address_owner::ClientOwner;
 use boreas_tunnel::v4_address_stream::AddressStream;
-use boreas_tunnel::v4_business_authority::{AclRule, PacketAcl, TransportProtocol};
+use boreas_tunnel::v4_business_authority::PacketAcl;
 use boreas_tunnel::v4_business_crypto::BusinessCrypto;
 use boreas_tunnel::v4_business_packet::{Direction, PacketAuthority};
 use boreas_tunnel::v4_business_runtime::{BusinessRuntime, TransportFence};
@@ -123,6 +123,15 @@ pub struct SessionPacketFacts {
     pub acl: PacketAcl,
 }
 
+/// Build the operator ACL for one sealed Edge <-> Core session.
+///
+/// Each configured port `P` is a *service* port on its protocol: a client may
+/// reach `P` from any non-zero ephemeral source port, and only replies to
+/// requests this ACL already admitted come back (see
+/// [`PacketAcl::with_service_ports`]). Packets to any other destination port —
+/// including a spoofed `sport = P, dport = 9999` — stay denied, as do packets
+/// that are not between exactly this session's two addresses, wrong-protocol
+/// packets and IP fragments.
 pub fn build_acl(
     local_ip: Ipv4Addr,
     remote_ip: Ipv4Addr,
@@ -132,29 +141,11 @@ pub fn build_acl(
     if udp_ports.is_empty() && tcp_ports.is_empty() {
         return Err("business ACL must name at least one allowed port".into());
     }
-    let mut rules = Vec::new();
-    for (proto, ports) in [(TransportProtocol::Udp, udp_ports), (TransportProtocol::Tcp, tcp_ports)] {
-        for &port in ports {
-            if port == 0 {
-                return Err("business ACL port must be non-zero".into());
-            }
-            rules.push(AclRule {
-                source: local_ip,
-                destination: remote_ip,
-                protocol: proto,
-                source_port: port,
-                destination_port: port,
-            });
-            rules.push(AclRule {
-                source: remote_ip,
-                destination: local_ip,
-                protocol: proto,
-                source_port: port,
-                destination_port: port,
-            });
-        }
+    if udp_ports.contains(&0) || tcp_ports.contains(&0) {
+        return Err("business ACL port must be non-zero".into());
     }
-    PacketAcl::new(rules).ok_or_else(|| "business ACL exceeds rule budget".into())
+    PacketAcl::with_service_ports(local_ip, remote_ip, udp_ports, tcp_ports)
+        .ok_or_else(|| "business ACL exceeds rule budget".into())
 }
 
 /// Production `PacketAuthority` for sealed Edge <-> Core channels. Holds the

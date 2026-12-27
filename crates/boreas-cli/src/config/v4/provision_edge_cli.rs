@@ -16,7 +16,7 @@ use std::fs;
 use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::net::Ipv4Addr;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -24,8 +24,7 @@ use openssl::pkey::{PKey, Private};
 use openssl::x509::X509;
 
 use super::control_provision::{
-    DynamicBundleSet, DynamicLeasePolicy, ensure_0700_chain, hex,
-    issue_edge_bootstrap_slot,
+    DynamicBundleSet, DynamicLeasePolicy, hex, issue_edge_bootstrap_slot,
 };
 use super::load::load;
 use super::material::{Material, ProvisionedMaterial};
@@ -666,14 +665,14 @@ pub fn issue_dynamic_edge(args: &IssueEdgeArgs) -> Result<PathBuf, String> {
     ));
     text.push_str(&biz);
 
-    // 7. Self-verify before writing anything.
+    // 7. Stage inside the private out_dir (never /tmp, which is 01777 and
+    // shared with other users on real Linux hosts), self-verify the exact
+    // staged file through the real loader + Material::provision, then
+    // atomically rename into place on success.
     let out_path = args
         .out_dir
         .join(format!("edge-{}.toml", args.device_id));
-    ensure_private_out_dir(&args.out_dir, args.force)?;
-    verify_edge_text(&text, now)?;
-
-    write_edge_file(&out_path, &text, args.force)?;
+    write_verified_edge(&args.out_dir, &out_path, &text, now, args.force)?;
     Ok(out_path)
 }
 
@@ -683,56 +682,76 @@ fn ensure_private_out_dir(dir: &Path, _force: bool) -> Result<(), String> {
         return Err(format!("E_ISSUE_OUT_SYMLINK: {}", dir.display()));
     }
     if !dir.exists() {
-        ensure_0700_chain(dir)?;
-    } else {
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("chmod {}: {e}", dir.display()))?;
+        fs::create_dir_all(dir)
+            .map_err(|e| format!("E_ISSUE_OUT_DIR: mkdir: {e}"))?;
+    }
+    // Restrict only the output directory itself (and newly created missing
+    // parents under a private staging root) to 0700; never chmod system or
+    // pre-existing parent directories such as $HOME (0755 is safe for load()).
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("E_ISSUE_OUT_DIR: chmod: {e}"))?;
+    let md = fs::metadata(dir)
+        .map_err(|e| format!("E_ISSUE_OUT_DIR: metadata: {e}"))?;
+    let euid = unsafe { libc::geteuid() };
+    if md.uid() != euid {
+        return Err("E_ISSUE_OUT_DIR: directory not owned by current user".into());
     }
     Ok(())
 }
 
-fn write_edge_file(path: &Path, text: &str, force: bool) -> Result<(), String> {
-    if fs::symlink_metadata(path).is_ok_and(|md| md.file_type().is_symlink()) {
-        return Err(format!("E_ISSUE_OUT_SYMLINK: {}", path.display()));
+fn write_verified_edge(
+    out_dir: &Path,
+    out_path: &Path,
+    text: &str,
+    now: u64,
+    force: bool,
+) -> Result<(), String> {
+    ensure_private_out_dir(out_dir, force)?;
+    if fs::symlink_metadata(out_path).is_ok_and(|md| md.file_type().is_symlink()) {
+        return Err("E_ISSUE_OUT_SYMLINK".into());
     }
-    let mut opts = OpenOptions::new();
-    opts.write(true).mode(0o600);
-    if force {
-        opts.create(true).truncate(true);
-    } else {
-        opts.create_new(true);
+    if !force && fs::symlink_metadata(out_path).is_ok() {
+        return Err(format!(
+            "E_ISSUE_WRITE: target exists (pass --force to replace): {}",
+            out_path.display()
+        ));
     }
-    let mut f = opts
-        .open(path)
-        .map_err(|e| format!("E_ISSUE_WRITE: create {}: {e}", path.display()))?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-        .map_err(|e| format!("chmod {}: {e}", path.display()))?;
-    f.write_all(text.as_bytes())
-        .map_err(|e| format!("write {}: {e}", path.display()))?;
-    f.sync_all().map_err(|e| e.to_string())?;
-    Ok(())
-}
 
-/// In-process verification of a rendered Edge document through the real
-/// file loader + material provisioning path.
-fn verify_edge_text(text: &str, now: u64) -> Result<(), String> {
-    let probe_dir = std::env::temp_dir().join(format!(
-        "boreas-issue-probe-{}-{}",
-        std::process::id(),
-        now
-    ));
-    let _ = fs::remove_dir_all(&probe_dir);
-    ensure_0700_chain(&probe_dir)?;
-    let probe = probe_dir.join("edge.toml");
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true).mode(0o600);
-    let mut f = opts
-        .open(&probe)
-        .map_err(|e| format!("probe create: {e}"))?;
-    f.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
-    drop(f);
-    let result = (|| -> Result<(), String> {
-        let loaded = load(&probe).map_err(|e| e.to_string())?;
+    // Random 128-bit name inside the already-private 0700 out_dir; create_new
+    // plus O_NOFOLLOW prevents pre-creation, symlink redirection and collisions.
+    let mut rand_bytes = [0u8; 16];
+    openssl::rand::rand_bytes(&mut rand_bytes)
+        .map_err(|e| format!("E_ISSUE_WRITE: rng: {e}"))?;
+    let rand_hex: String = rand_bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let staging = out_dir.join(format!(".edge-staging-{rand_hex}.toml"));
+
+    let cleanup = |path: &Path| {
+        let _ = fs::remove_file(path);
+    };
+
+    let write_result = (|| -> Result<(), String> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true).mode(0o600);
+        opts.custom_flags(libc::O_NOFOLLOW);
+        let mut f = opts
+            .open(&staging)
+            .map_err(|e| format!("E_ISSUE_WRITE: staging create: {e}"))?;
+        f.write_all(text.as_bytes())
+            .map_err(|e| format!("E_ISSUE_WRITE: write: {e}"))?;
+        f.sync_all()
+            .map_err(|e| format!("E_ISSUE_WRITE: sync: {e}"))?;
+        drop(f);
+        Ok(())
+    })();
+    if let Err(e) = write_result {
+        cleanup(&staging);
+        return Err(e);
+    }
+
+    // Self-verify the exact staged bytes through the real loader (0600 file in
+    // 0700 private directory chain) and Material::from_config + provision.
+    let verify_result = (|| -> Result<(), String> {
+        let loaded = load(&staging).map_err(|e| e.to_string())?;
         let material =
             Material::from_config(&loaded.config).map_err(|e| format!("{e:?}"))?;
         let provisioned = material
@@ -740,11 +759,30 @@ fn verify_edge_text(text: &str, now: u64) -> Result<(), String> {
             .map_err(|e| format!("E_ISSUE_SELF_VERIFY: {e:?}"))?;
         match provisioned {
             ProvisionedMaterial::Edge(_) => Ok(()),
-            ProvisionedMaterial::Core(_) => Err("E_ISSUE_SELF_VERIFY: not an Edge".into()),
+            ProvisionedMaterial::Core(_) => {
+                Err("E_ISSUE_SELF_VERIFY: not an Edge".into())
+            }
         }
     })();
-    let _ = fs::remove_dir_all(&probe_dir);
-    result
+    if let Err(e) = verify_result {
+        cleanup(&staging);
+        return Err(e);
+    }
+
+    if !force && fs::symlink_metadata(out_path).is_ok() {
+        cleanup(&staging);
+        return Err(format!(
+            "E_ISSUE_WRITE: target exists (pass --force to replace): {}",
+            out_path.display()
+        ));
+    }
+    fs::rename(&staging, out_path).map_err(|e| {
+        cleanup(&staging);
+        format!("E_ISSUE_WRITE: rename: {e}")
+    })?;
+    fs::set_permissions(out_path, fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("E_ISSUE_WRITE: chmod: {e}"))?;
+    Ok(())
 }
 
 /// CLI entrypoint: `issue-dynamic-edge <core.toml> <out-dir> --signing-dir ..`.

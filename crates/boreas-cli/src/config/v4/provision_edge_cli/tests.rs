@@ -1,5 +1,5 @@
 use super::*;
-use crate::config::v4::control_provision::provision_to_dir_opts;
+use crate::config::v4::control_provision::{ensure_0700_chain, provision_to_dir_opts};
 use crate::config::v4::material::ProvisionedMaterial;
 use std::os::unix::fs::PermissionsExt;
 
@@ -11,15 +11,36 @@ fn now_utc_us() -> u64 {
 }
 
 fn tmp_root(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "boreas-issue-test-{tag}-{}-{}",
-        std::process::id(),
-        now_utc_us()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("create tmp root");
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod tmp root");
-    dir
+    // `load()` rejects group/world-writable ancestors (`source.rs::check_ancestor`),
+    // and `/tmp` is 01777 on real Linux runners. Use `$HOME` (or `/var/lib`) like
+    // `main.rs::fixture_root` so every ancestor is owner-only writable.
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    for base in [
+        std::env::var_os("HOME").map(PathBuf::from),
+        Some(PathBuf::from("/var/lib")),
+        Some(std::env::current_dir().unwrap()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let parent = base.join(format!(".boreas-test-fixtures-{}", std::process::id()));
+        if fs::create_dir_all(&parent).is_err() {
+            continue;
+        }
+        let _ = fs::set_permissions(&parent, fs::Permissions::from_mode(0o700));
+        let dir = parent.join(format!("boreas-issue-test-{tag}-{unique}-{seq}"));
+        if fs::create_dir_all(&dir).is_err() {
+            continue;
+        }
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod tmp root");
+        return dir;
+    }
+    panic!("no trusted test fixture base directory available");
 }
 
 fn set_mode(path: &Path, mode: u32) {

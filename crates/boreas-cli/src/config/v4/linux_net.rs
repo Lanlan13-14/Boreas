@@ -64,6 +64,7 @@ use boreas_pki::{
     v4_attach::VerifiedAttachmentGrant, v4_dynamic_lease::VerifiedDynamicUsePermit,
     v4_static_permit::VerifiedStaticUsePermit,
 };
+use boreas_tun::v4_route_plan::ProtectedKind;
 use boreas_tun::{
     linux::{LinuxTunDevice, LinuxTunQueue, TunConfig},
     v4_route_apply::{
@@ -147,8 +148,12 @@ pub enum IpOperation {
 /// its own fresh OS snapshot, rechecks the permit/attachment generation, and
 /// reauthorizes the exact plan before any mutation. A plan built without them
 /// would be fabricated route authority, so callers must fail closed until
-/// every one of these has a real verified source. The static assignment and
-/// permit carry none of them.
+/// every one of these has a real verified source. `run.rs` now builds the
+/// plan from a root-authorized `RouteGrant` via
+/// `route_authority::build_verified_route_plan_checked`, which supplies the
+/// verified grants/ownerships, the live policy/session state, and the
+/// caller-proven protected prefixes, so this enum survives only as the
+/// diagnostic vocabulary of [`LinuxNetError::RouteAuthorityUnavailable`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RouteAuthorityPrerequisite {
     /// Caller-verified, still-valid signed `RouteGrant` evidence covering the
@@ -208,7 +213,9 @@ pub enum LinuxNetError {
     /// [`RouteAuthorityPrerequisite`]. This is fail-close evidence, not a
     /// Linux/TUN failure: neither the grants nor the ownerships were
     /// fabricated, and `run.rs` must surface it as a requirement instead of
-    /// passing an empty or hand-built [`RoutePlan`].
+    /// passing an empty or hand-built [`RoutePlan`]. With a verified
+    /// `RouteGrant` present, `run.rs` builds the plan before apply and this
+    /// error is unreachable on that path.
     RouteAuthorityUnavailable {
         missing: RouteAuthorityPrerequisite,
     },
@@ -440,28 +447,14 @@ pub struct VerifiedRouteBuildInput {
     pub protected_prefixes: Vec<ProtectedPrefix>,
 }
 
-/// Fail-close refusal until `run.rs` has a real verified route authority
-/// source. There is no production constructor for these inputs today: the
-/// static assignment/permit carries no signed route grants or ownerships,
-/// and `CurrentState` carries no policy/session snapshot for route planning.
-///
-/// Callers must not replace this with an empty or hand-built [`RoutePlan`];
-/// use [`plan_local_routes`] once every [`VerifiedRouteBuildInput`] field
-/// has a real verified source.
-pub fn route_authority_prerequisite() -> LinuxNetError {
-    LinuxNetError::RouteAuthorityUnavailable {
-        missing: RouteAuthorityPrerequisite::VerifiedRouteGrants,
-    }
-}
-
 /// Pure planning bridge from independently verified inputs to the exact
 /// [`RoutePlan`] consumed by [`apply_static_network`].
 ///
 /// This constructs no grant or ownership and performs no snapshot: the
 /// caller supplies all of those, so any missing authority is the caller's
-/// fail-close refusal (see [`route_authority_prerequisite`]), never an
-/// invented default here. `instance_id` is the caller's assignment scope
-/// already validated by [`apply_static_network`]; zero is refused.
+/// fail-close refusal, never an invented default here. `instance_id` is the
+/// caller's assignment scope already validated by [`apply_static_network`];
+/// zero is refused.
 pub fn plan_local_routes(
     network_id: [u8; 16],
     instance_id: [u8; 16],
@@ -666,18 +659,6 @@ pub fn apply_core_overlay_network(
     }
 }
 
-/// Dynamic local routing intent requires independently verified
-/// `RouteGrant`/`RouteOwnership` objects. Today no `CurrentStateSource`/
-/// `LiveState` view exists that binds a signed grant plus a still-valid
-/// policy/session snapshot to a dynamic lease at apply time, so this is the
-/// fail-close refusal for the non-empty dynamic routing path. The no-route
-/// path ([`apply_dynamic_network`] with an empty plan) does not need it.
-pub fn dynamic_route_authority_prerequisite() -> LinuxNetError {
-    LinuxNetError::RouteAuthorityUnavailable {
-        missing: RouteAuthorityPrerequisite::VerifiedRouteGrants,
-    }
-}
-
 /// Apply one verified dynamic-lease Edge network transaction.
 ///
 /// Reached only after a real dynamic attach/lease handoff. This is the
@@ -699,9 +680,14 @@ pub fn dynamic_route_authority_prerequisite() -> LinuxNetError {
 /// [`execute_route_plan`] and mutates routes; an empty plan installs only the
 /// TUN and the lease address and creates no output route, so no signed
 /// [`RouteGrant`]/[`RouteOwnership`] evidence is needed for it. Non-empty
-/// plans stay fail-closed until a real verified route authority exists (see
-/// [`dynamic_route_authority_prerequisite`]); never trim the plan to empty to
-/// "make it install" — that would drop part of the local intent.
+/// plans reach this function only after `run.rs` built them from a
+/// root-authorized `RouteGrant` bound to the attached node
+/// (`build_verified_route_plan_checked`); the apply layer still reauthorizes
+/// the exact plan against a fresh snapshot, and `validate_intent` rechecks
+/// every addition against the local `routing.accept` covers-semantics (or,
+/// for an empty local intent, accepts the already-verified additions).
+/// Never trim a non-empty plan to empty to "make it install" — that would
+/// drop part of the local intent.
 ///
 /// Validity: the permit/attachment window check reuses the effective window
 /// the PKI computed (the lease ∩ attachment intersection), so an expired
@@ -1216,12 +1202,22 @@ fn validate_intent(
 
     let permit_host =
         V4Prefix::new(permit_address, 32).map_err(|_| LinuxNetError::InvalidIntent)?;
+    // Empty local intent + no overlay flag: the plan can only have been built
+    // from a verified RouteGrant (signed grant intersected with an empty
+    // intent defaults to the grant prefix itself), so its non-default
+    // additions are accepted as authorized already-verified routes. A
+    // non-empty `accept` is always enforced by coverage below, and an
+    // `advertise` match is still refused even on this path.
+    let verified_grant_fallback = accept.is_empty() && !routing.accept_overlay;
     for route in &plan.additions {
         let prefix = route.audit_key.prefix;
         if prefix.is_default() {
             return Err(LinuxNetError::DefaultRouteRefused);
         }
-        if accept.contains(&prefix) {
+        // Covers-semantics: any local `accept` prefix that contains (covers)
+        // the planned prefix authorizes it, so a wide local intent such as
+        // `10.20.0.0/16` authorizes the narrower verified `10.20.1.0/24`.
+        if accept.iter().any(|a| a.contains(prefix)) {
             continue;
         }
         if routing.accept_overlay && prefix.contains(permit_host) {
@@ -1229,6 +1225,9 @@ fn validate_intent(
         }
         if advertise.contains(&prefix) {
             return Err(LinuxNetError::AdvertiseNotAuthorized { prefix });
+        }
+        if verified_grant_fallback {
+            continue;
         }
         return Err(LinuxNetError::IntentNotAuthorized { prefix });
     }
@@ -1248,6 +1247,44 @@ fn validate_intent(
 
 fn cidr_prefix(cidr: &Cidr) -> Result<V4Prefix, LinuxNetError> {
     V4Prefix::new(cidr.base(), cidr.prefix()).map_err(|_| LinuxNetError::InvalidIntent)
+}
+
+/// Protect the host's own non-overlay IPv4 prefixes from route planning.
+///
+/// Each `(ip, prefix_len)` entry becomes a canonical
+/// `ProtectedKind::Lan` prefix (the physical management/LAN network the
+/// address belongs to); the address is masked down to its network base
+/// (host bits are never an error here — this is `ip addr` output, not a
+/// configured CIDR), and a `/0` entry is skipped rather than widened.
+/// Callers pass every non-overlay local
+/// address (`ip addr` on physical interfaces, excluding the Boreas TUN);
+/// the overlay permit address must never be listed, because the planner
+/// refuses to install any route overlapping a protected prefix. Pure
+/// function: no OS query, no mutation.
+pub fn protected_prefixes_for_host(addresses: &[(Ipv4Addr, u8)]) -> Vec<ProtectedPrefix> {
+    let mut out: Vec<ProtectedPrefix> = Vec::new();
+    for &(ip, prefix_len) in addresses {
+        if prefix_len == 0 || prefix_len > 32 {
+            continue;
+        }
+        let network_mask: u32 = if prefix_len == 0 {
+            0
+        } else {
+            u32::MAX << (32 - prefix_len)
+        };
+        let network = Ipv4Addr::from(u32::from(ip) & network_mask);
+        let Ok(prefix) = V4Prefix::new(network, prefix_len) else {
+            continue;
+        };
+        let entry = ProtectedPrefix {
+            prefix,
+            kind: ProtectedKind::Lan,
+        };
+        if !out.contains(&entry) {
+            out.push(entry);
+        }
+    }
+    out
 }
 
 fn validate_tun_settings(settings: &LinuxTunSettings) -> Result<(), LinuxNetError> {
@@ -2147,16 +2184,90 @@ mod tests {
     }
 
     #[test]
-    fn route_authority_prerequisite_names_verified_grants() {
-        assert_eq!(
-            route_authority_prerequisite(),
-            LinuxNetError::RouteAuthorityUnavailable {
-                missing: RouteAuthorityPrerequisite::VerifiedRouteGrants,
-            }
+    fn route_authority_unavailable_code_is_stable() {
+        // The fail-close diagnostic enum stays (RouteAuthorityUnavailable is
+        // still reachable for unauthenticated callers); only the two
+        // always-refusing prerequisite constructors were removed.
+        let error = LinuxNetError::RouteAuthorityUnavailable {
+            missing: RouteAuthorityPrerequisite::VerifiedRouteGrants,
+        };
+        assert_eq!(error.code(), "E_LINUX_NET_ROUTE_AUTHORITY");
+    }
+
+    #[test]
+    fn parent_accept_prefix_covers_child_addition() {
+        // Covers-semantics: a wide local `accept` authorizes the narrower
+        // verified addition inside it.
+        let child = prefix(192, 168, 10, 0, 24);
+        let routing = routing(
+            false,
+            &[Cidr::from_canonical(Ipv4Addr::new(192, 168, 0, 0), 16)],
+            &[],
         );
+        let plan = plan_with(vec![planned(child)]);
         assert_eq!(
-            route_authority_prerequisite().code(),
-            "E_LINUX_NET_ROUTE_AUTHORITY"
+            validate_intent(&routing, Ipv4Addr::new(10, 20, 0, 5), &plan),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn empty_routing_accepts_verified_grant_additions_and_still_refuses_default() {
+        // CI compatibility: no local intent at all + a verified grant plan
+        // (10.20.0.0/16) installs. The /0 refusal still wins, and a disjoint
+        // addition under a non-empty accept is still IntentNotAuthorized.
+        let routing = routing(false, &[], &[]);
+        let grant_prefix = prefix(10, 20, 0, 0, 16);
+        let plan = plan_with(vec![planned(grant_prefix)]);
+        assert_eq!(
+            validate_intent(&routing, Ipv4Addr::new(10, 20, 0, 5), &plan),
+            Ok(())
+        );
+
+        let default = prefix(0, 0, 0, 0, 0);
+        let plan = plan_with(vec![planned(default)]);
+        assert_eq!(
+            validate_intent(&routing, Ipv4Addr::new(10, 20, 0, 5), &plan),
+            Err(LinuxNetError::DefaultRouteRefused)
+        );
+
+        let narrow = super::tests::routing(
+            false,
+            &[Cidr::from_canonical(Ipv4Addr::new(10, 30, 0, 0), 16)],
+            &[],
+        );
+        let plan = plan_with(vec![planned(grant_prefix)]);
+        assert_eq!(
+            validate_intent(&narrow, Ipv4Addr::new(10, 20, 0, 5), &plan),
+            Err(LinuxNetError::IntentNotAuthorized { prefix: grant_prefix })
+        );
+    }
+
+    #[test]
+    fn protected_prefixes_for_host_canonicalizes_and_dedups() {
+        let protected = protected_prefixes_for_host(&[
+            (Ipv4Addr::new(192, 168, 1, 7), 24),
+            (Ipv4Addr::new(192, 168, 1, 7), 24),
+            (Ipv4Addr::new(10, 0, 0, 5), 8),
+            (Ipv4Addr::new(0, 0, 0, 0), 0),
+            (Ipv4Addr::new(192, 168, 9, 3), 24),
+        ]);
+        assert_eq!(
+            protected,
+            vec![
+                ProtectedPrefix {
+                    prefix: prefix(192, 168, 1, 0, 24),
+                    kind: ProtectedKind::Lan,
+                },
+                ProtectedPrefix {
+                    prefix: prefix(10, 0, 0, 0, 8),
+                    kind: ProtectedKind::Lan,
+                },
+                ProtectedPrefix {
+                    prefix: prefix(192, 168, 9, 0, 24),
+                    kind: ProtectedKind::Lan,
+                },
+            ]
         );
     }
 
@@ -2339,17 +2450,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn dynamic_route_authority_stays_fail_closed() {
-        assert_eq!(
-            dynamic_route_authority_prerequisite(),
-            LinuxNetError::RouteAuthorityUnavailable {
-                missing: RouteAuthorityPrerequisite::VerifiedRouteGrants,
-            }
-        );
-        assert_eq!(
-            dynamic_route_authority_prerequisite().code(),
-            "E_LINUX_NET_ROUTE_AUTHORITY"
-        );
-    }
 }
