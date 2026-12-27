@@ -2123,7 +2123,7 @@ fn two_netns_full_processes_forward_udp_over_kernel_tun() {
         .args(["--target", &core_pid.to_string(), "--net", "--mount", "--", "env",
                &format!("BOREAS_NN_CHILD_CORE={}", core_cfg_path.display()),
                &format!("BOREAS_TEST_STATE_BASE={}", core_base.display()),
-               "BOREAS_BUSINESS_TEST_DURATION_SECS=12",
+               "BOREAS_BUSINESS_TEST_DURATION_SECS=60",
                exe.to_str().unwrap(), "--exact", test_exact, "--nocapture"])
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
@@ -2144,7 +2144,7 @@ fn two_netns_full_processes_forward_udp_over_kernel_tun() {
         .args(["--target", &edge_pid.to_string(), "--net", "--mount", "--", "env",
                &format!("BOREAS_NN_CHILD_EDGE={}", edge_cfg_path.display()),
                &format!("BOREAS_TEST_STATE_BASE={}", edge_base.display()),
-               "BOREAS_BUSINESS_TEST_DURATION_SECS=10",
+               "BOREAS_BUSINESS_TEST_DURATION_SECS=60",
                exe.to_str().unwrap(), "--exact", test_exact, "--nocapture"])
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
@@ -2164,10 +2164,20 @@ fn two_netns_full_processes_forward_udp_over_kernel_tun() {
                 lease_ip = Some(inet.split('/').next().unwrap().to_string());
             }
         }
-        if lease_ip.is_some() {
-            // Also verify route to 10.20.0.0/16 exists via a TUN device on Edge:
-            let routes = ns_exec_out(edge_pid, "ip route show | grep 10.20.0.0/16 || true");
-            if routes.contains("tun") {
+        if let Some(ip) = lease_ip.as_deref() {
+            // Confirm the authorized route to the Core overlay is installed on
+            // the same device that owns the lease address. Production names
+            // interfaces `boreas%d`, not `tun*`.
+            let routes = ns_exec_out(edge_pid, "ip -4 -o route show 10.20.0.0/16");
+            let lease_if = out
+                .lines()
+                .find(|line| line.contains(ip))
+                .and_then(|line| line.split_whitespace().nth(1));
+            if lease_if.is_some_and(|ifname| {
+                routes.lines().any(|line| {
+                    line.split_whitespace().any(|field| field == ifname)
+                })
+            }) {
                 break;
             }
         }
@@ -2194,6 +2204,19 @@ fn two_netns_full_processes_forward_udp_over_kernel_tun() {
         thread::sleep(Duration::from_millis(200));
     }
     let lease_ip = lease_ip.expect("Edge TUN lease IP (10.20.50.x) must be installed on kernel TUN");
+    // Keep production Core and Edge sessions alive until the UDP assertion
+    // has completed. A generous timeout guards against hung CI jobs without
+    // ending either peer before the packets are sent.
+    if let Some(status) = edge_child.try_wait().unwrap() {
+        let _ = core_child.kill();
+        let _ = core_child.wait();
+        panic!("Edge exited after route installation but before UDP assertion: {status}");
+    }
+    if let Some(status) = core_child.try_wait().unwrap() {
+        let _ = edge_child.kill();
+        let _ = edge_child.wait();
+        panic!("Core exited after route installation but before UDP assertion: {status}");
+    }
 
     // Start a UDP echo server on Core's TUN VIP 10.20.1.1:51820 inside Core's netns:
     let echo_script = "import socket\ns=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\ns.bind(('10.20.1.1',51820))\ns.settimeout(10)\nimport sys\ntry:\n    while True:\n        d,a=s.recvfrom(2048)\n        s.sendto(b'ECHO:'+d,a)\nexcept Exception as e:\n    sys.exit(0)\n";
