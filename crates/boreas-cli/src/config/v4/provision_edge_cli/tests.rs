@@ -1,5 +1,5 @@
 use super::*;
-use crate::config::v4::control_provision::provision_to_dir_opts;
+use crate::config::v4::control_provision::{ensure_0700_chain, provision_to_dir_opts};
 use crate::config::v4::material::ProvisionedMaterial;
 use std::os::unix::fs::PermissionsExt;
 
