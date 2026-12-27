@@ -2228,7 +2228,7 @@ fn two_netns_full_processes_forward_udp_over_kernel_tun() {
 
     // Send UDP datagrams from Edge's lease IP to Core VIP 10.20.1.1:51820 inside Edge's netns and read echo replies:
     let client_script = format!(
-        "import socket,sys\ns=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\ns.bind(('{}',0))\ns.settimeout(8)\nok=0\nfor i in range(5):\n    try:\n        s.sendto(('ping-%d'%i).encode(),('10.20.1.1',51820))\n        d,_=s.recvfrom(2048)\n        if d.startswith(b'ECHO:'):\n            ok+=1\n    except Exception as e:\n        sys.stderr.write(str(e)+'\\n')\nprint('ECHO_OK='+str(ok))\nsys.exit(0 if ok>=3 else 1)\n",
+        "import socket,sys\ns=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\ns.bind(('{}',51820))\ns.settimeout(8)\nok=0\nfor i in range(5):\n    try:\n        s.sendto(('ping-%d'%i).encode(),('10.20.1.1',51820))\n        d,_=s.recvfrom(2048)\n        if d.startswith(b'ECHO:'):\n            ok+=1\n    except Exception as e:\n        sys.stderr.write(str(e)+'\\n')\nprint('ECHO_OK='+str(ok))\nsys.exit(0 if ok>=3 else 1)\n",
         lease_ip
     );
     let client_out = Command::new("nsenter")
