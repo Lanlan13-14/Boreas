@@ -332,7 +332,8 @@ mod tests {
 
     #[test]
     fn migrate_inspect_and_plan_write_drafts_safely() {
-        let home = std::env::var_os("HOME").unwrap();
+        let home = std::fs::metadata("/root").is_ok() && std::os::unix::fs::MetadataExt::uid(&std::fs::metadata("/root").unwrap()) == 0 && unsafe { libc::geteuid() } == 0 && std::env::var("HOME").map(|h| std::fs::metadata(&h).map(|m| std::os::unix::fs::MetadataExt::uid(&m) != 0).unwrap_or(false)).unwrap_or(false);
+        let home: PathBuf = if home { PathBuf::from("/root") } else { PathBuf::from(std::env::var_os("HOME").unwrap()) };
         let base = PathBuf::from(home).join(format!(".boreas-nextexec-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&base).unwrap();
@@ -367,7 +368,8 @@ mod tests {
     fn revoke_persist_and_status_roundtrip() {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _guard = LOCK.lock().unwrap();
-        let home = std::env::var_os("HOME").unwrap();
+        let home = std::fs::metadata("/root").is_ok() && std::os::unix::fs::MetadataExt::uid(&std::fs::metadata("/root").unwrap()) == 0 && unsafe { libc::geteuid() } == 0 && std::env::var("HOME").map(|h| std::fs::metadata(&h).map(|m| std::os::unix::fs::MetadataExt::uid(&m) != 0).unwrap_or(false)).unwrap_or(false);
+        let home: PathBuf = if home { PathBuf::from("/root") } else { PathBuf::from(std::env::var_os("HOME").unwrap()) };
         let base = PathBuf::from(home).join(format!(".boreas-revoke-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&base).unwrap();

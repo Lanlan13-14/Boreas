@@ -308,6 +308,8 @@ fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
 
 #[cfg(all(test, feature = "openssl-inner-tls"))]
 mod tests {
+    #[allow(unused_imports)]
+    use std::os::unix::fs::MetadataExt;
     use super::*;
     use crate::config::v4::control_provision::{ensure_0700_chain, provision_to_dir_opts};
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -318,8 +320,14 @@ mod tests {
     #[test]
     fn end_to_end_online_enrollment_over_real_tcp_loopback() {
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
-        let root = home.join(format!(".boreas-online-e2e-{}-{}", std::process::id(), seq));
+        let base_dir = {
+            let cand = ["/root".to_owned(), std::env::var("HOME").unwrap_or_default(), "/var/tmp".to_owned()];
+            cand.into_iter().find(|c| {
+                if c.is_empty() { return false; }
+                std::fs::metadata(c).map(|m| m.is_dir() && (m.mode() & 0o022) == 0).unwrap_or(false)
+            }).unwrap()
+        };
+        let root = PathBuf::from(base_dir).join(format!(".boreas-online-e2e-{}-{}", std::process::id(), seq));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&root).unwrap();
 
