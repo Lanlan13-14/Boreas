@@ -2021,12 +2021,23 @@ fn two_netns_full_processes_forward_udp_over_kernel_tun() {
         assert!(out.status.success(), "cmd failed: {cmd}\nstderr={}", String::from_utf8_lossy(&out.stderr));
     };
 
-    // Spawn two netns keepers (sleep 60) and bring up their loopbacks:
+    // Spawn two netns keepers (sleep 60) and bring up their loopbacks.
+    // Each keeper owns a private *mount* namespace too and mounts a fresh
+    // sysfs inside it *after* entering its own network namespace. A plain
+    // `unshare --net` keeper would inherit the outer mount namespace, whose
+    // sysfs was mounted for the outer netns; `LinuxTunDevice::create` then
+    // fails writing `/sys/class/net/<tun>/mtu` with ENOENT because sysfs
+    // stays pinned to the outer netns and has no entry for a TUN created in
+    // the nested Core/Edge netns. Children are launched with
+    // `nsenter --net --mount` so they share the keeper's mount namespace
+    // and see the per-netns sysfs (the pattern `netns_daemon_smoke.sh`
+    // uses: setns into the netns, then `unshare --mount` + remount sysfs).
+    let mount_sysfs_sleep = "mount --make-rprivate / && mount -t sysfs sysfs /sys && exec sleep 60";
     let mut core_ns = Command::new("unshare")
-        .args(["--net", "sleep", "60"])
+        .args(["--net", "--mount", "--fork", "sh", "-c", mount_sysfs_sleep])
         .stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
     let mut edge_ns = Command::new("unshare")
-        .args(["--net", "sleep", "60"])
+        .args(["--net", "--mount", "--fork", "sh", "-c", mount_sysfs_sleep])
         .stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
     thread::sleep(Duration::from_millis(300));
     let core_pid = core_ns.id();
@@ -2037,7 +2048,7 @@ fn two_netns_full_processes_forward_udp_over_kernel_tun() {
     sh_ok(&format!("ip link set veth-edge netns {edge_pid}"));
     let ns_run = |pid: u32, cmd: &str| -> String {
         let out = Command::new("nsenter")
-            .args(["--target", &pid.to_string(), "--net", "--", "sh", "-c", cmd])
+            .args(["--target", &pid.to_string(), "--net", "--mount", "--", "sh", "-c", cmd])
             .output().unwrap();
         assert!(out.status.success(), "nsenter({pid}) failed: {cmd}\n{}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8_lossy(&out.stdout).to_string()
@@ -2109,7 +2120,7 @@ fn two_netns_full_processes_forward_udp_over_kernel_tun() {
     let exe = std::env::current_exe().unwrap();
     let test_exact = "config::v4::run::native::tests::dynamic_live::two_netns_full_processes_forward_udp_over_kernel_tun";
     let mut core_child = Command::new("nsenter")
-        .args(["--target", &core_pid.to_string(), "--net", "--", "env",
+        .args(["--target", &core_pid.to_string(), "--net", "--mount", "--", "env",
                &format!("BOREAS_NN_CHILD_CORE={}", core_cfg_path.display()),
                &format!("BOREAS_TEST_STATE_BASE={}", core_base.display()),
                "BOREAS_BUSINESS_TEST_DURATION_SECS=12",
@@ -2130,7 +2141,7 @@ fn two_netns_full_processes_forward_udp_over_kernel_tun() {
 
     // Start Edge process inside edge netns (Edge will install TUN, lease IP and routes and run E2E BUSINESS pump):
     let mut edge_child = Command::new("nsenter")
-        .args(["--target", &edge_pid.to_string(), "--net", "--", "env",
+        .args(["--target", &edge_pid.to_string(), "--net", "--mount", "--", "env",
                &format!("BOREAS_NN_CHILD_EDGE={}", edge_cfg_path.display()),
                &format!("BOREAS_TEST_STATE_BASE={}", edge_base.display()),
                "BOREAS_BUSINESS_TEST_DURATION_SECS=10",
@@ -2183,7 +2194,7 @@ fn two_netns_full_processes_forward_udp_over_kernel_tun() {
     // Start a UDP echo server on Core's TUN VIP 10.20.1.1:51820 inside Core's netns:
     let echo_script = "import socket\ns=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\ns.bind(('10.20.1.1',51820))\ns.settimeout(10)\nimport sys\ntry:\n    while True:\n        d,a=s.recvfrom(2048)\n        s.sendto(b'ECHO:'+d,a)\nexcept Exception as e:\n    sys.exit(0)\n";
     let echo_handle = Command::new("nsenter")
-        .args(["--target", &core_pid.to_string(), "--net", "--", "python3", "-c", echo_script])
+        .args(["--target", &core_pid.to_string(), "--net", "--mount", "--", "python3", "-c", echo_script])
         .stdout(Stdio::null()).stderr(Stdio::null()).spawn();
 
     thread::sleep(Duration::from_millis(500));
@@ -2194,7 +2205,7 @@ fn two_netns_full_processes_forward_udp_over_kernel_tun() {
         lease_ip
     );
     let client_out = Command::new("nsenter")
-        .args(["--target", &edge_pid.to_string(), "--net", "--", "python3", "-c", &client_script])
+        .args(["--target", &edge_pid.to_string(), "--net", "--mount", "--", "python3", "-c", &client_script])
         .output().unwrap();
 
     let _ = edge_child.kill();
@@ -2221,7 +2232,7 @@ fn two_netns_full_processes_forward_udp_over_kernel_tun() {
 
 fn ns_exec_out(pid: u32, cmd: &str) -> String {
     let out = std::process::Command::new("nsenter")
-        .args(["--target", &pid.to_string(), "--net", "--", "sh", "-c", cmd])
+        .args(["--target", &pid.to_string(), "--net", "--mount", "--", "sh", "-c", cmd])
         .output()
         .unwrap();
     String::from_utf8_lossy(&out.stdout).into_owned()
