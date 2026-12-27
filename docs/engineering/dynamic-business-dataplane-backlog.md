@@ -1,164 +1,111 @@
-# Boreas v4 文档缺口与工程待办清单（供工程师使用）
+# Boreas v4 工程待办清单（更新于 2026-12-27，PR #13 / #14 / #15 已合入 `main`）
 
-> 用途：本文是**交给工程团队补齐的实现/验证清单**，不是面向普通用户的部署限制说明。目标形态是：已获授权、材料与拓扑匹配的合法配置能够完整完成静态/动态地址接入、路由下发与清理、在线身份/撤销同步、BUSINESS 数据转发与运维生命周期，不需要用户靠关闭检查或绕过校验来“避坑”。
->
-> **底线不混淆：** 用户要求消除“功能未接通/未装配/材料不全就无法工作”的工程缺口，不是取消密码学与权限校验。无效签名、伪造身份、过期租约、真实撤销、越权路由、时钟回滚和持久化损坏仍必须拒绝并安全清理；这叫正常授权结果，不叫“遗留 fail-closed 边界”。
+> 本文供工程团队跟踪“消除功能未接线类缺口”的剩余实现与验收工作。
+> **底线不混淆：** 消除的是“材料或代码没接线导致合法配置无法工作”的工程缺口；无效签名、伪造身份、过期租约、真实撤销、越权路由、时钟回滚和持久化损坏仍必须拒绝，这是正常的安全授权结果。
 
-## 0. 当前已完成的真实基线（不要把已完成项重做或再写成“没实现”）
+## 0. 本轮已合并并验收通过的成果（不要再重做，也不要在文档里写成“未实现”）
 
-- 基线合并提交：`7a9b7eab742e8ad3f066b6486eab55643a60e55f`（PR #11 合入 `main`）。关键验证分支提交：`3be92118cea766ad638a81fbcd54a26d50df14e4`。
-- 已通过的 GitHub Actions：
-  - Linux tunnel and network acceptance：[`52048704059`](https://github.com/Lanlan13-14/Boreas/actions/runs/52048704059)（OpenSSL 构建、`boreas-cli/openssl-inner-tls` + `boreas-dns/secure-upstream` Clippy 与全量 workspace 测试、真实 Linux TUN 租约安装/清理、release binary、双 netns 全进程内核 TUN UDP E2E、authenticated network）。
-  - Workspace CI：[`52048707518`](https://github.com/Lanlan13-14/Boreas/actions/runs/52048707518)。
-  - Security audit：[`52048707507`](https://github.com/Lanlan13-14/Boreas/actions/runs/52048707507)。
-- 已通过的关键 E2E：`config::v4::run::native::tests::dynamic_live::two_netns_full_processes_forward_udp_over_kernel_tun`（`crates/boreas-cli/src/config/v4/run/dynamic_live_owner_tests.rs`，测试要求 `BOREAS_FULL_NETNS_TEST=1`，CI 已在 `.github/workflows/linux-system.yml` 显式设置）。
-  - 测试在隔离外层 netns 下建 Core/Edge 两个独立 network+mount namespace 与独立 sysfs，通过 veth 连接。
-  - 双方均调用真实 `native::start` 完整进程入口（非直接调内部 helper），跑过材料验签、HELLO、grant-only ATTACH、同连接 ADDRESS 分配、租约验证/签名 ACK/持久化、Core 进程级 `DynamicPoolRuntime`、Linux 内核 TUN（接口名形如 `boreas0`）、安装 Edge 租约 IP 与授权 overlay 路由、Core overlay VIP、E2E PQ 加密 BUSINESS 会话与 UDP 回显。
-  - 另有 `post_handoff_business_forwards_e2e_packets_enforces_acl_and_renews_lease`（VirtualTun、15s TTL、多次续租与 ACL 丢包验证）和 `address_lease_release_quarantines_server_row_and_clears_client_active`（释放后进入 Quarantined、不复用）。
-- 因此旧文档中以下说法**已过时，本次已全部删除/改写**：动态池“没有分配器”、无静态 `address` 的动态 Edge“启动必拒 `DynamicAddressOwnerMissing`”、ADDRESS allocator/`CurrentState` “未接入 `run.rs`”、TUN 队列“无法移交 BUSINESS”、BUSINESS 数据面整体“未接线”。
-- `docs/engineering/gates.json` 仍为 `production_approved: false`、24 个 gate 全 `open`。该生产准入账本与“某个 Linux 单 Core 单 Edge 流程已跑通”是两回事，工程师不得因为本文档写成目标形态就擅自改 `gates.json`；只有按各 gate 定义补齐证据后才更新。
+**当前 `main` 提交：`522bb1064e4ffb204de0c28885e2a734050fb889`**（含 PR #11 动态地址、PR #12 文档、PR #13 离线签发 CLI、PR #14 实时 freshness/撤销 halt、PR #15 路由授权与 ACL 修正）。
+
+### `main` 最新真实全绿 CI 证据（提交 `522bb10` 精确匹配）
+
+- **Workspace CI**：run [`52072260321`](https://github.com/Lanlan13-14/Boreas/actions/runs/52072260321) —— 全部 job `success`（`Cargo.lock`、`Rust / Linux`：默认特性 `clippy --workspace --all-targets -- -D warnings` 与 `cargo test --workspace --locked`、Tools/Vectors/packaging）。
+- **Linux tunnel and network acceptance**：run [`52072260333`](https://github.com/Lanlan13-14/Boreas/actions/runs/52072260333) —— **全部步骤 `success`**：
+  - `Lint and test OpenSSL feature set`：pinned OpenSSL 4.1.1 下 `--features boreas-cli/openssl-inner-tls,boreas-dns/secure-upstream` 的全 workspace `clippy -D warnings` 与全量 `cargo test`（非 root `runner` 用户、`nproc` 并发）通过；
+  - `Verify dynamic ADDRESS TUN installation in isolated netns`：`dynamic_apply_network_installs_real_tun_lease_ip_and_cleans_up`（`BOREAS_DYNAMIC_NET_TEST=1`）在真实内核 TUN 上安装租约 IP 并清理通过；
+  - `Verify two-netns full Core/Edge processes forward UDP over kernel TUN`：`two_netns_full_processes_forward_udp_over_kernel_tun`（`BOREAS_FULL_NETNS_TEST=1`）真实双 network namespace + 独立 mount/sysfs、两个 `native::start` 完整进程、内核 TUN、动态租约、RouteGrant 路由与 PQ E2E UDP 回显通过；
+  - `Build OpenSSL release binary` 与 `Exercise authenticated network`（`netns_daemon_smoke.sh`）均通过。
+- `docs/engineering/gates.json` 保持 `production_approved: false`、各 `G-*` 仍为 `open`——本阶段是**功能接线闭环与指定场景验收**，不等于生产 24 门禁全部关闭（见第 4 节）。
+
+### 本轮具体合入的代码改动
+
+1. **离线材料签发与实验 provisioning 自洽（PR #13，另含主控修正与 #15 加固）**
+   - `boreas config provision-core <out-dir> [<core-state-dir>] [--port <port>] [--force]`：
+     - 省略 `<core-state-dir>` 时自动写入生产派生路径 `/var/lib/boreas/v4/52525252525252525252525252525252/core/default`，并对目录链 `chmod 0700`；
+     - 显式传入错误的 `<core-state-dir>` 会报 `E_PROVISION_STATE_PATH_MISMATCH` 并提示期望路径，不再静默写错位置；
+     - 将根私钥与 IdentityAuthority 私钥分别持久化到 `<out-dir>/root-keys/` 和 `<out-dir>/ia-keys/`（`0700`/`0600`、防 symlink），支持 `--force` 受控覆盖；
+     - 实验 `RouteGrant` 的 `subject_node_id` 固定取 `slot.device_id`（与 ATTACH 会话主体一致）。
+   - 新增离线追加签发命令：
+     `boreas config issue-dynamic-edge <existing-core-toml> <out-dir> --signing-dir <dir> --device-id <u16> [--udp-port <port>] [--validity-hours <N>] [--lease-ttl-seconds <S>] [--root-keys-dir <dir>] [--ia-keys-dir <dir>] [--force]`
+     - 校验根 pin 与现有 Core 完全一致（错根报 `E_ISSUE_ROOT_PIN_MISMATCH`）、私钥权限 `0600` 非 symlink；
+     - 池上下文（含租约 TTL）与 Core 已验证的 `Pool` 严格一致：默认继承 Core 的 TTL，显式指定不同 TTL 报 `E_ISSUE_TTL_MISMATCH`，避免两端 allocator 上下文不一致；
+     - **写盘安全加固（#15）**：新 Edge TOML（含私钥）的写盘前自验改为**在目标私有目录 `out_dir`（`0700`）内生成随机名 `0600` 暂存文件、`O_NOFOLLOW` + `create_new`、经真实 `load` + `Material::from_config` + `provision(now_us)` 验签通过后原子 `rename` 落盘**，不再把含私钥的临时文件写到 `1777` 的公共 `/tmp`（消除了非 root 下 `E_ANCESTOR_UNSAFE` 失败和 `/tmp` 目录预建攻击风险）。
+
+2. **BUSINESS 在线 freshness gate 与撤销清理闭环（PR #14）**
+   - `business_live.rs` 中原来的 `AlwaysLiveGate { is_current() -> true }` 已删除，替换为 `LiveBusinessFreshnessGate`（只读原子 `halt` / `owner_ok` / `poisoned`，**不在持包锁时获取 owner 锁，无 AB-BA 死锁**）。
+   - **Core 侧实时核验**：在 `business_driver_inc.rs` 构造真实的 `freshness_probe` 闭包，通过 `startup.synchronized(utc, now)` 与 `DynamicAddressGate::with_address_gate` 检查真实 `FenceIndex` / `RevocationLog`（调用 `core_revocation_current`：本地账本 gap/conflict 或有未 ACK 撤销提交时停包，且 `index.check` 拒绝已撤销主体/session/过期 access epoch 或未出示必要撤销引用）。`run_session_loop` 启动前先跑一次 probe（不通过则拒绝进入转发），运行中每 **100ms** 在非 I/O 锁上下文执行一次 probe，失败立即将 `owner_ok` 置 false 并结束会话（返回 `"business-revoked"`）。
+   - **撤销事件原子 halt 清理**：`core_cleanup` 不再对非空 `Impact` 返回 `Err`。它通过全局活跃会话注册表把匹配的会话 `halt` 原子标志置 `true`（Device principal/session 精确匹配；无法证明组归属的 `Principal::Group` 撤销保守 halt 本机全部活跃 BUSINESS 会话；注册表锁中毒时返回错误而非假报 `Fenced`），随后由会话主循环观察到 halt 退出并经 `outcome.retire()` / `LinuxNetGuard` 回收 TUN、地址和路由。会话结束通过 RAII guard 自动注销注册表项。
+   - **修掉 Core 续租不刷新过期时间 bug**：新增 `CorePoolHandler::committed_lease_expiry_us`（查询 `LeaseState::Active { acknowledged: true }` 的真实租约有效期）与 `advance_committed_expiry`（单调向前推进、上限 `trusted_until_us`）。Core 在处理 `Renew` 和收到 `AckResult` 的地址消息分支后都会推进 `expires_cell`；Edge 侧续租成功也用单调 `fetch_max` 更新，避免时间回退。
+   - **不再静默吞流错误**：`pump_address_transport` 与 `read_address_message` 中的 `poll_authorized` 忽略非阻塞 `Busy`，其余错误传播；`AddressStream::write` 的错误显式传播。
+   - **已有测试证明（非 skip）**：沙箱内用 `/tmp/pr10-prefix` 的 OpenSSL 4.1.1（ML-DSA-65 已硬断言可用）真跑了 `dynamic_live` 测试与新增 freshness/撤销测试并通过；`main` CI `52072260333` 在真 Linux runner 上全套通过。
+
+3. **RouteGrant 主体绑定、意图交集、静态/动态统一路由与 ACL 修正（PR #15）**
+   - `route_authority.rs`：
+     - 新增 `verify_route_grant_for_plan_bound` 与 `RoutePlanContext` / `build_verified_route_plan_checked`：验证 `RouteGrant.subject_node_id` 与 `ManagementObject.subject_identity` 一致，并可强制要求等于当前会话的 `expected_subject_node_id`（Edge 安装时传 `attached.grant.device_id()`，不是租约 IP 尾段）；`owner_core == 0` 拒绝，不再 `.max(1)` 静默修正。
+     - 新增 `intersect_with_grant`：`routing.accept` 非空时计算**本地意图与 `grant.prefix` 的子前缀交集**（`grant` 宽则保留本地 `intent`，`intent` 宽则收窄为 `grant.prefix`），不相交直接报错；不再丢弃本地意图安装整个 `grant.prefix`。`routing` 默认全空时回退为已验证的 `grant.prefix`（与现有 CI 配置兼容）。原 10 参数 `build_verified_route_plan` 保留签名委托给 `checked` 版，供 Core 侧 `business_driver_inc.rs` 调用（Core 侧可复用配置里的 grant，主体参数传 `None`）。
+   - `linux_net.rs` 与 `run.rs::install_tun_and_routes`：
+     - `validate_intent` 改为**前缀覆盖包含语义**（`routing.accept` 中任意前缀 `contains` 待装前缀即通过），本地显式 `routing.accept` 现在真正约束安装的路由；删除不再使用的 `routing_from_plan` 自证明回环；动态安装改为把真实 `&config.routing` 传给 `apply_dynamic_network`。
+     - **静态 Edge 有 `RouteGrant` 时也生成真实 `RoutePlan` 传给 `apply_static_network`**（不再传空 plan 丢弃意图）；无 `route_grant` 且 `routing` 非空仍返回 `E_RUNTIME_ROUTE_AUTHORITY`（提示缺少路由授权材料），无 `route_grant` 且 `routing` 为空时安装 TUN 与本机地址。
+     - 清理了恒拒 helper `route_authority_prerequisite` / `dynamic_route_authority_prerequisite` 及对应旧测试，更新了过时注释；新增纯函数 `protected_prefixes_for_host` 与测试（当前 `install_tun_and_routes` 传入的 `protected_prefixes` 仍为空 Vec、apply 层实时观测快照做二次 foreign route 冲突拦截，见剩余项 2.2）。
+   - **ACL 服务端口流跟踪（`v4_business_authority.rs`）**：
+     - 新增 `PacketAcl::with_service_ports` 与内部 `ServicePortAcl`，`business_live::build_acl` 已改用它。每个配置的端口 `P` 作为服务端口：允许任一端用**任意非零源端口**访问对端端口 `P`，并把已放行请求五元组记入容量上限 `MAX_TRACKED_FLOWS = 4096` 的有界队列（重复登记幂等、不重复占名额；满时淘汰最旧流，被淘汰流的回程包会被拒绝）；只允许精确匹配的反向五元组通过。
+     - 效果：普通客户端绑随机源端口即可访问 `51820` 等服务端口并收到回包；伪造 `sport=P, dport=9999`、未授权目的端口、错源/目的 IP、未放行协议和 IP 分片全部拒绝。原有 VirtualTun 回归 `post_handoff_business_forwards_e2e_packets_enforces_acl_and_renews_lease`（含 `9999->9999` 丢包断言）在真 ML-DSA 环境下通过。
 
 ---
 
-## 1. P0：材料签发与用户可复现开通链路（当前最大操作断层）
+## 1. 剩余未闭环项（下一轮工程目标，按优先级）
 
-### 1.1 动态 `[hop]` 21 键与签名 `RouteGrant` 缺少正式生产签发 CLI
+### 1.1 P0 — 单 Core 同时并发服务多台 Edge 的长期 BUSINESS 会话泵
 
 **现状证据**
 
-- 动态材料全集由 `material.rs::DynamicMaterialBytes` 校验：21 个键必须全部存在或全部不存在；除基础 named-hop 材料外，还需要 `directory`(+双签)、`fence`(+双签)、`device-identity`、`issuer-authorization`(+双签)、`allocator-epoch`、5 个时长字段、`issuer-epoch`、`directory-head-sequence/hash`、`fence-head-sequence/digest`；动态 Edge 还需要 `[credential].device-ed25519-private` 与 `device-mldsa65-private` 用于签名 ACK 的 PoP。
-- `control_provision.rs` 有 `DynamicBundleSet::generate_with_lease_policy`、`render_dynamic_hop`、`render_core_toml`、`render_edge_toml`、`issue_route_authority_and_grant`、`provision_to_dir` 等内部 Rust 生成器；CLI 只暴露了 `boreas config provision-core <out-dir> <core-state-dir> [--port <port>]`（`crates/boreas-cli/src/config/v4/cli.rs`）。
-- `boreas pki --help`（`pki_cmd.rs`）目前没有一条正式命令能基于既有离线 CA/Root 私钥给指定网络、Core、Edge 签发上述动态材料包与 `RouteGrant`。`issue_route_authority_and_grant` 甚至只在 `provision_to_dir` 内被调用。
-- `provision_to_dir` 每次运行都**新生成一对 Ed25519 + ML-DSA-65 NetworkRoot 密钥**、固定 `net_id = [0x52;16]`、生成自签根体系与 24h 有效期的实验材料，监听写死 `127.0.0.1:<port>`，动态池范围固定 `10.20.50.10..10.20.50.40`（配置 CIDR `10.20.50.0/26`），静态预留写 `10.20.3.7/32=edge1`，`RouteGrant` 固定发给 `node_id(core_id, 7, Edge)` 并覆盖 `10.20.0.0/16`。根私钥不单独持久化成可复用 CA 目录；`out_dir` 下用 `create_new(true)` 写 `core.toml`/`edge.toml`（重复对同一目录运行会失败），并把 `core-state` 预置在**传入的精确路径**中。
-- `run.rs::StateRoot::derive` 在生产二进制中把状态根固定推导为 `/var/lib/boreas/v4/<network-hex>/core/default`（`BOREAS_TEST_STATE_BASE` 覆盖只在 `#[cfg(test)]` 生效）。因此直接跑 `boreas config provision-core /tmp/out /tmp/state` 后再 `boreas /tmp/out/core.toml`，生产 `start()` 去找的是 `/var/lib/boreas/v4/<network>/core/default`，看不到 `/tmp/state` 里预生成的 `manifest.checkpoint`/`revocation.log`/anchor，导致启动失败。此外 `provision_to_dir` 内部只对最后一级 `state_dir` 调 `ensure_private_dir`（chmod `0700`），用 `create_dir_all` 顺带创建的上层目录（`/var/lib/boreas`、`/var/lib/boreas/v4/...`）默认是 `0755`，而 `StateRoot::verify_dir` 对 `/var/lib/boreas` 以下所有层级都要求 `private=true`（必须 `0700` 且属主等于 euid），所以直接跑 `provision-core` 后还需手动把整条中间目录链 chmod 成 `0700` 才能启动。现有双 netns 测试是先显式调 `ensure_0700_chain(&core_sr.path)` 并把 state_dir 传成正式派生路径才跑通的。**先算正式派生路径、把 state_dir 参数直接传成该路径**（测试还用 `BOREAS_TEST_STATE_BASE`）才跑通的。
+- `run.rs` 的 `accept_core` / `run_core_accept_turn` / `drive_live` 仍在**同一个线程**里顺序执行 `accept -> HELLO -> attach_core -> handoff_and_drive -> run_session_loop`。一旦第一台 Edge 建立了 BUSINESS 会话进入 `run_session_loop`，Core 在第一个会话结束前不会回到 accept 循环接收第二台 Edge。
+- 现有双 netns CI（`two_netns_full_processes_forward_udp_over_kernel_tun`）与新增代码都没有改变这一串行模型：本阶段验收的是 **1 Core + 1 Edge** 的完整闭环。
 
-**工程师要做的事**
+**要做的改动**
 
-1. 提供正式离线签发 CLI（例如 `boreas pki v4-provision-core` / `v4-issue-dynamic-edge` / `v4-issue-route-grant`，命名由项目定），输入**既有**离线 CA/Root 密钥目录、`net_id`、策略、Core ID/generation、Edge device ID/identity generation、动态池范围、租约参数与授权前缀；不得偷偷每次换新根。
-2. 生成并明确导出/部署 Core 的持久化 state（`manifest.checkpoint`、`reconcile.*`、`revocation.log`、`ledger.anchor`、status 文件、allocator checkpoint/lease store）与 Edge 私有 device 签名密钥，权限 `0700`/`0600`、owner 与运行用户一致、路径无 symlink；说明与 `run.rs::StateRoot` 默认路径的精确映射，或增加受控的显式 state 路径配置项（不要把测试环境变量当生产开关）。
-3. `provision-core` 作为实验/快速体验工具必须在 `--help` 和文档里明示“每次生成全新隔离测试根，仅用于全新实验网络”，或者拆成明确的 `--lab` 模式；重复生成要支持安全的 `--force`/新目录策略而不是晦涩的 `E_PROVISION_FAILED`。
-4. 离线 head pin（`directory-head-*`、`fence-head-*`）必须来自独立已认证的控制面发布值，不能只是“把刚签的 bytes 哈希填进去”就算抗回滚；写明轮换和更新流程。
-5. 提供一份由公开 CLI 从 0 生成、拷贝到两台机器、启动并跑通业务的可重复脚本与 CI 用例（不准只靠 `control_provision.rs` 私有函数在测试进程内拼材料）。
+1. Core 在 listener 主线程维持 `accept`、HELLO 握手与调度（或 accept 后在 worker 线程做完整 attach），把建立好会话后的 `handoff_and_drive`/`drive_live` 放到**有上限的会话 worker 任务**（有界线程池或受 `limits.sessions` 约束的受控线程集）执行，让 accept 循环立即回去接下一台 Edge。注意：`BusinessSession`、socket transport、`LinuxNetGuard`、`DynamicPoolRuntime` 线程安全性（`Send`/`Sync`）需先确认：若 `BusinessSession` 或 `DynamicPoolRuntime` 非 `Send`，用**共享通道/有界 actor 任务在单个 driver 线程 multiplex 多个 `run_session_loop` 的轮次（把单会话阻塞循环拆成非阻塞 `tick_one_turn`）**比直接跨线程 `spawn` 更安全。
+2. Core 的 TUN 入口改为按**多台 Edge 的目的租约 IP 集合**做 `TunView` 分流（目前每个 `AttachedSession` 在 `outcome._network` 自持一个 TUN 或在 Core 侧用 `install_overlay_vip_tun(core_vip)` 安装单一 VIP TUN，多 Edge 各自打开独立 TUN 会互相抢地址和路由）。需要一个 **Core 进程级共享 TUN 设备 + 多会话 `TunView` 路由分发器**（`CoreTunHub` 扩展为多 `destination` 会话注册表），由它统一持有物理 TUN fd、地址 `core_vip` 和租约路由。
+3. `DynamicPoolRuntime` 当前在 `run.rs` 中已用 `Mutex` 串行访问，但内部包含非 `Send` 闭包组件时需拆出 `Send` 的事务入口供多会话复用；确认续租/释放只更新对应 `session_id` 的租约，互不串线。
+4. 新增真实双 netns 多进程测试：`1 Core + 3 台不同 device_id 的动态 Edge`（可用 `issue-dynamic-edge` 或测试 fixture 签发不同 `device_id`）同时在线转发各自 ACL 允许的 UDP/TCP 流量，单独断开/撤销其中 1 台时另外 2 台持续收发不断流；Core 重启后 3 台租约状态从磁盘恢复且不重复发放同一 IP。
 
-### 1.2 Core 单进程多 Edge / 多 Core 的会话模型缺口
+### 1.2 P1 — Edge 侧 freshness 来源与路由规划输入完善
 
-**现状证据**
+1. **Edge 侧 freshness 目前主要依赖本地状态**：PR #14 的 Core 侧 freshness 已经实时查 `RevocationOwner`/`FenceIndex`/`RevocationLog`，而 Edge 侧（`freshness_probe` 传 `None`）目前靠 `LiveBusinessFreshnessGate` 的原子 `halt`/`owner_ok`（默认 true）加 `binding_check`（`released_cell`、租约过期时间与 `grant.validity()`）以及 `BusinessRuntime` 的 seal 有效期检查。
+   - 若要求 **Edge 在 Core 被撤销或远端身份被吊销时也不依赖对端断开、本地限期停发**：为 Edge 增加轻量认证状态同步（例如在现有 `Lane::Control` 或 `Lane::Address` 上由 Core 周期性发送带根/StatusAuthority 签名且绑定当前 session/lease_epoch 的短时状态证明，`FreshnessProof { not_after, status_seq, lease_epoch }`，Edge gate 在证明超过最大宽限期（如 2×租约 tick 间隔或固定 10s）未刷新时自动置 `owner_ok=false`）。补齐对应的 Edge 侧断网/超宽限期停包测试。
+2. **路由规划 `protected_prefixes` 与规划前快照传入**：
+   - `protected_prefixes_for_host` 纯函数已实现，但 `run.rs::install_tun_and_routes` 目前给 `RoutePlanContext.protected_prefixes` 传的是空 `Vec::new()`，`existing_routes` 也是空 `Vec::new()`（应用层 `apply_dynamic_network`/`apply_static_network` 内部仍会实时 `observe_routes` 并检查 `ForeignRoutePresent` 和拒绝 `/0`）。
+   - 建议在 `install_tun_and_routes` 调规划器前通过 `IpRunner` 读出本机非 `boreas*` 接口的 IPv4 地址与直连 CIDR 填进 `protected_prefixes_for_host`，并把真实路由快照转为 `InstalledRoute` 传给 `existing_routes`，让 `plan_route_changes` 在规划期就显式报告 protected/冲突拒绝原因，而不只依赖 apply 阶段。
+3. **TCP 与随机源端口的真内核 TUN E2E 覆盖**：
+   - 单元层 `PacketAcl` 的随机源端口、回程匹配与 `TCP`/`UDP` 协议区分已有测试，VirtualTun 会话测试已验证；CI 的 `linux-system.yml` 双 netns 测试目前客户端脚本仍以固定源端口 `51820` 测 UDP 回显。
+   - 建议扩展 `linux-system.yml` 双 netns 步骤：客户端使用**随机源端口**（不绑 `51820` 而绑 `0`）发包验证新流表规则、再跑一轮 `allowed-tcp-ports` 的 TCP echo 双向收发、分片包丢弃与未授权目的端口拒绝。ACL 和 probe 代码已具备条件，只差把这个真 TUN 测试加进 CI。
 
-- `native::start` 的 Core 接受循环在 `run.rs` 中按顺序 accept 并进入 `drive_live` -> `handoff_and_drive` -> `drive_business_live` -> `run_session_loop`；`run_session_loop` 一旦建立 BUSINESS 会话就会长期运行到租约过期、对端关闭或错误才返回。Core 安装的是按 `core_vip` 组织的单个 `CoreTunHub`/`outcome._network`，Edge 的目的地址在 `SessionLoopSpec` 中被限制为单个 `core_vip`。
-- 这意味着“单 Core 同时给多台 Edge 各自独立做长期 BUSINESS 包转发”“Core 一边维持多条 Edge 会话一边继续 accept 新 Edge”并没有被当前顺序会话循环完整实现；现有真实 E2E 只验证了 **1 Core + 1 Edge**。
-- `route_authority.rs` 的 `RouteGrant` 验证调用 `verify_route_grant_for_plan(..., local_core_id, ...)` 时**没有把 RouteGrant 的 `subject_node_id` / `SubjectIdentity` 与当前会话真实主体绑定**（验证后转 `boreas_tun::RouteGrant` 时丢掉了 `subject_node_id`）。精确语义：ATTACH 中 `peer.node_id()` 等于 `initial_access.device_id()`（即 `[hop].edge-device-id`，且须等于 `grant.device_id()`，见 `v4_attach_session.rs:1077-1080`），**不是**动态租约 IPv4 尾段。`control_provision.rs` 签的 subject 是 `node_id(core_id, 7, Edge)`，只是在 `core_id=1`、`device_id=0x0007` 时恰好等于 `device_id`；一旦 `edge-device-id` 不是该值，grant 主体就对不上。绑定必须以当前已验证会话主体（Edge 侧 `grant.device_id()`、Core 侧被接纳会话的 `device_id()` 及 `SubjectIdentity::Node(...)`）为准并用测试钉死。
+### 1.3 P1 — 在线 enrollment、多 Core 业务路由与旧入口退役
 
-**工程师要做的事**
-
-1. Core 改为会话注册表/多会话并发泵：每个已接纳 Edge 有独立 `BusinessSession`/`LiveRuntime`/租约绑定与 TUN view，共享同一物理 TUN/路由表但按目的 IP 精确分流；`CoreTunHub` 支持多活动目的地址、队列公平性与每会话额度，不能一个会话阻塞其他 Edge 的 accept/HELLO/ADDRESS/对账。
-2. `RouteGrant` 验证必须把签名对象里的 `subject_node_id`（以及 `subject_identity`）绑定到当前会话已验证的 Edge node ID / 租约主体；Core 自身使用该 grant 时也要明确它代表的是哪一端、哪个方向，不能仅凭“签名有效”就把任意 grant 装到任意会话上。
-3. 为单 Core 多 Edge（至少 3 台 Edge 同时在线、不同动态租约、各自 ACL、单独断开一条不影响其余）补真实双进程/多进程内核 TUN CI。
-
----
-
-## 2. P0：BUSINESS 实时安全状态源目前用 `AlwaysLiveGate` 顶替
-
-**现状证据（重要，不要把这条写成“已经逐包查撤销”）**
-
-- `crates/boreas-cli/src/config/v4/business_live.rs::run_session_loop`（约 645 行）内部定义：
-  `struct AlwaysLiveGate; impl BusinessFreshnessGate for AlwaysLiveGate { fn is_current(&self) -> bool { true } }`，并把它传给 `build_live_session_full`。
-- `LivePacketAuthority` / `LiveFence` 确实在每次 `current`/`authorize`/`with_authorized`/`with_live` 时调用 `gate.is_current()` 并加同一把 `Mutex`，也调用 `binding_check()`；但当前 `binding_check` **只检查** `released_cell`（本进程收到 release 时置位）、`expires_cell`（租约/信任截止时间在内存中的数值）和 `grant.validity()` 的墙钟区间。它**没有**查询 `RevocationLog`、`FenceIndex`、`StatusStore` 的撤销/冻结/时钟 latch、authority checkpoint 或远端身份撤销状态。
-- 已有的 `dynamic_runtime.rs::DynamicBusinessStateSource`（约 432–650 行）本来想做更完整的 `CurrentStateSource`，但它依赖 `StaticPermitLedger` 与 `StaticEndpoint` 三元组，并且在 `sealed.is_dynamic_address()` 时直接 `return false`（注释写明只接受 static seal）；它也没有接入 `business_live.rs`。
-- `run.rs` 里 `core_cleanup()`（约 445 行）对 `impact.principal.is_some() || impact.session.is_some()` 一律返回 `Err("revocation ledger commit or fence failed")`，注释仍写“BUSINESS owns denial of a live session”。这意味着一旦撤销事件需要按 principal/session 清理活跃 BUSINESS 会话，当前 cleanup 回调并不能真正关闭对应 BUSINESS session/TUN/路由句柄。
-- `handle_runtime_event`（`business_live.rs` 约 383 行）只特殊处理 `Lane::Address` 的 `Open`；其他 lane 的 `Open` 直接 `reset_control(..., 0x0201)`，其他事件分支为空随后 `control_dispatched()`。对于控制/撤销/状态同步 lane 的入站帧没有完整生产 dispatcher。
-- `business_live.rs` 的 `pump_address_transport` 与 `read_address_message` 中忽略了部分 `AddressStream::write` / `poll_authorized` 错误（`if let Err(_we) ... {}` / `let _ = ...`），可能掩盖写失败或状态机错误。
-
-**工程师要做的事**
-
-1. 用真实的每会话 `BusinessFreshnessGate` / `CurrentStateSource` 替换 `AlwaysLiveGate`：
-   - 绑定当前会话的 `AttachmentEvidenceSeal`（支持 dynamic lease 与 static permit 两种分支，不能把 dynamic permit 伪装成 static permit）、access epoch、identity generation、双方 `PeerIdentity` 与 SPKI、租约当前 committed epoch/binding；
-   - 在 owner 的同一把锁/事务视图内核对 `FenceIndex`、`RevocationLog`（无 gap/conflict）、`StatusStore`（未过期、未冻结、未 poison、未 clock-latch）、已 pin 的 authority manifest head 与 ACL 版本；
-   - 可信 UTC 必须走带单调 floor 的时间源，时钟回退立即关闭会话；`lease_epoch` 在续租提交新 binding 后要原子推进（现在 `expires_cell` 会更新，但要核对 epoch/lease_id 同步，注释提到的 `lease_epoch_cell` 实际并未实现）。
-2. 打通 `CoreStartup` / `RevocationOwner` 的撤销清理回调到真实活跃 BUSINESS session 注册表：收到匹配 device/session/Core 的撤销时，先持久化 fence/ledger，再在同一线性化点禁止新包、关闭对应 `BusinessSession`、撤销 TUN 路由与地址 ownership，最后 ACK fence 完成。现在 `core_cleanup` 直接报错会导致撤销无法确认。
-3. Edge 侧也要有可验证的撤销/状态新鲜度来源（例如经过认证的 status 同步或 Core 签名的短周期状态票据，附离线/断连最大宽限期策略），不能只有 Core 单方知道撤销而 Edge 一直发到租约自然到期。
-4. 完整实现 post-handoff `ControlDispatcher`：区分 BUSINESS 数据流、ADDRESS 流、撤销/控制流、未知 lane；对撤销/控制帧必须先持久提交再 `control_dispatched()`；所有 `poll_authorized`/`AddressStream::write/read` 错误显式传播，禁止吞错。
-5. 增加在线负向测试：会话已成功转发后，分别注入 device revoke、session revoke、Core revoke、status 过期/冻结、时钟回退、租约释放、续租持久化失败、authority head 回退，验证**后续 0 个业务包发出/写入 TUN**、路由和会话被回收、重启后不会复活旧权限。
+- **在线 enrollment**：`run.rs::gate` 对 `core.enrollment.is_online()` 仍返回 `E_RUNTIME_ENROLLMENT_NOT_PROVISIONED`、对 `enrollment.enabled` 返回 `E_RUNTIME_ENROLLMENT_UNSUPPORTED`。库层 `enrollment.rs` 已有策略与 journal/admit 组件，需装配 listener/stream/store/issuer 与撤销联动才能开启 `[enrollment].enabled = true`。当前标准部署继续使用离线预签发材料（含新增的 `issue-dynamic-edge`）。
+- **多 Core 跨域 BUSINESS 路由与动态池**：Core 多成员控制面对账、`shared_core_acceptor` 和 `ReconciliationScheduler` 已在运行；但跨 Core 的 LAN 路由分发、多 Core 共享同一动态池的防双占一致性、以及 Edge 对多个 Core 的自动 failover 尚未实现/验收。用户文档保持“一份 Edge 配置选择一个 `endpoint`”的准确说明。
+- **旧 v1–v3 CLI 入口退役**：`node`、`daemon`/`ctl`、旧 `config-check`/`config-migrate`、`pki_v3` 仍在 `main.rs` 分发。待 1.1（多 Edge 并发）和 1.3 必要业务闭环验收后，再按退役清单移除并跑全仓测试。
+- **跨平台 BUSINESS**：v4 生产 `native::start` 的 TUN/BUSINESS 数据面为 **Linux**（`linux_net.rs`/`business_live.rs` 为 `target_os = "linux"`）；Windows Wintun、macOS utun 只有库和设备测试，不要在用户文档宣称 Windows/macOS 已支持 v4 业务转发。
 
 ---
 
-## 3. P0：路由意图、`RouteGrant`/`RouteOwnership` 与静态地址路由的真实接线
+## 2. 生产发布门禁（`docs/engineering/gates.json`）
 
-**现状证据**
+`gates.json` 当前仍为 `production_approved: false`、24 个 `G-*` 全部 `open`。要变更它们，必须按 `docs/engineering/platform-release-gates.md` 对**同一冻结 commit** 取得完整门禁证据并走离线双人签名的发布流程：
 
-1. **静态 Edge 的非空路由仍然必拒。** `run.rs::install_tun_and_routes`（约 4702 行）对 Core 直接返回 `not-applicable`；对 Edge：
-   - 若 `config.business.route_grant.is_none()` 且 `routing.accept`/`advertise` 非空或 `accept-overlay = true`，直接 `Err(RouteAuthorityUnavailable)`（机器码 `E_RUNTIME_ROUTE_AUTHORITY`）。
-   - 若是**静态地址 Edge**（`attached.static_permit()` 为 `Some`），函数根本不看 `config.business.route_grant` 分支，直接构造**空的 `RoutePlan`** 调 `apply_static_network`（约 4787–4797 行）。也就是说静态 Edge 即使配了有效 `RouteGrant` 和非空 `accept`，也不会安装那些授权前缀。
-2. **有 `RouteGrant` 时的 plan 忽略本地 `routing` 意图。** `route_authority.rs::build_verified_route_plan`（约 186–270 行）虽然接收 `routing: &Routing` 并计算了 `intent_prefixes`，但随后 `let _ = (local_ip, intent_prefixes);` 把它丢掉，直接把 `plan_prefixes = vec![grant.prefix]` 同时塞进 `LocalIntent.accept` 和 `SessionAccess.allowed_prefixes`。然后 `install_tun_and_routes` 用 `routing_from_plan(&plan)`（从 plan additions 反推 `Routing.accept`）传给 `apply_dynamic_network`，等于用 grant 自己证明自己符合本地 intent，本地管理员配置的 `routing.accept` 限制被绕开。
-3. **路由归属映射与运行时输入存在硬编码/合成。** 注意协议现状：`boreas_proto` 当前 `ObjectType` 只有 `NodeIdentity/AttachmentLease/CoreLsa/RouteGrant/DirectGrant/StatusSnapshot`，**没有独立 `RouteOwnership` wire 对象**；`v4_route_plan::RouteOwnership` 是 planner 内部同组所有权视图。当前 `verify_route_grant_for_plan` 用 `ownership_hash = sha256(route_grant_envelope)`、`ownership_id = sha256(grant_id)[..16]` 填入 planner 结构，并硬编码 `SessionAccess { session_valid: true, access_valid: true }`、`AddressPermit { valid: true }`、`existing_routes: Vec::new()`、`protected_prefixes: Vec::new()`。不要求凭空发明一个不存在的 proto 对象；要求明确映射与冲突规则、绑定真实 session/permit、真实规划前路由快照与完整 protected 列表（若将来要引入正式 `RouteOwnership` 协议对象，须单独立项改 wire 契约，不阻塞本阶段路由闭环）。
-4. **Core 侧 route guard 的身份。** `business_driver_inc.rs` Core 分支在没有 `_network` 且 `route_grant.is_some()` 时调用 `apply_core_overlay_network`；该函数里的 `CoreAuthenticatedSession::is_current()` 固定返回 `true`。路由清理 guard 存在 `outcome._network` 中随会话退出析构清理，这点已有基础，但 lease 续租换 epoch、路由前缀变更或撤销时缺少主动 reconcile 计划（目前主要依赖进程/会话结束清理）。
-5. `linux_net.rs` 还留着 `route_authority_prerequisite()` / `dynamic_route_authority_prerequisite()` 恒返回 `RouteAuthorityUnavailable { VerifiedRouteGrants }` 的旧 helper 和对应“非空 plan 必拒”的文档注释/单测；`run.rs` 顶部模块注释、`BusinessPrerequisite` 枚举、`DynamicAddressLiveOwnerMissing` 错误文案、`address_owner.rs` 顶部 `dead_code` reason 也还写着“动态地址无 allocator / BUSINESS 未接线”。这些不再反映主路径，但必须清理以免误导后续开发。
+- `G-DATA`（VirtualTun/真 LinuxTun 1 GiB 传输哈希与断连/拥塞/重连矩阵）、`G-AUTHZ`/`G-REVOKE`（权限/重放/分歧与在线撤销清理重启分区矩阵，本轮 PR #14 已打基础但未跑完 gate 矩阵）、`G-RESOURCE`/`G-PERF`/`G-DOS`（规定连接规模与长时间 RSS/PSS、RTT/丢包/速率拓扑与洪泛公平性）、`G-TUN`/`G-MTU`/`G-NO-DOWNGRADE`/`G-E2E`/`G-E2E-COST`、`G-CONVERGE`/`G-FAILOVER`/`G-PREFIX`/`G-ENROLL`/`G-SANDBOX`/`G-UPGRADE`/`G-SUPPLY`/`G-UI`/`G-OPERATIONS`，以及 `G-EXTERNAL-REVIEW`（独立第三方密码学/协议审计与问题闭环）。
 
-**工程师要做的事**
+## 3. 下轮验收参考命令
 
-1. 统一静态与动态 Edge 的已验证路由规划入口：只要 `routing` 非空或需要安装授权路由，就从当前已验证的签名 `RouteGrant` 集合构造真实 `RoutePlan`，静态 Edge 同样走 `plan_local_routes` -> `apply_static_network`，不再传空 plan。
-2. 本地意图取交集：最终可安装前缀必须是 `本地 routing.accept（或明确的 accept-overlay 语义） ∩ 签名 RouteGrant.prefix ∩ 网络策略 allowed_prefixes ∩ 当前 session/access 允许范围`，且满足 `linux_net::validate_intent`。绝不能把 grant 前缀直接伪装成本地 intent。
-3. 在现有 wire 契约下明确 ownership 映射与冲突规则：同一 `RoutePlan` 中同一 prefix 不得出现多个冲突 owner 同时安装；`owner_core` 与目标 Core 一致，ownership 哈希与 `route_instance_id`（绑定真实 `session_id`）共同参与安装归属；处理 epoch、撤销与 owner 冲突。
-4. 规划时使用真实的当前 session/access/address permit 有效性、规划前真实 OS 路由快照，以及完整探测出的 protected prefixes（管理网段、物理 LAN 网段、本机地址、策略路由等，不能只给空 Vec）。`CoreAuthenticatedSession` 和 Edge 的 `SessionGuard` 都要接真实存活/撤销状态，不能恒 `true`。
-5. 清理不再使用的恒拒 helper、误导性 `dead_code` reason、过时错误文案和注释；更新 `run/tests.rs` 中专门断言“缺 owner 报错”的旧单测，使其改为断言“已装配真实 owner；仅在真实材料缺失/撤销/冲突时拒绝”。
-6. 验收测试：静态 Edge 带有效 grant + 非空 accept 成功安装精确前缀；无 grant 的非空 accept 按明确规则处理（或作为未授权意图明确报配置错误，而不是伪装支持）；grant 比 accept 宽时只装交集；grant 比 accept 窄或不含目标时不装越界路由；foreign 路由冲突不覆盖、退出/重启只清理本实例 cookie 路由；`/0` 与 `allow-default` 仍拒绝。
-
----
-
-## 4. P1：ACL 语义与业务协议覆盖
-
-**现状证据**
-
-- `business_live.rs::build_acl(local_ip, remote_ip, udp_ports, tcp_ports)` 对每个配置端口 `p` 生成两条规则：`(local_ip -> remote_ip, sport=p, dport=p)` 和 `(remote_ip -> local_ip, sport=p, dport=p)`。
-- 也就是说源端口**和**目的端口都必须等于列表中的端口。真实 Linux E2E 之所以能通，是因为测试客户端专门写了 `s.bind((lease_ip, 51820))`；普通应用（例如客户端随机源端口 `53000` 访问服务端 `51820`）会被 ACL 丢弃。
-- `schema.rs::business_section`：`enabled = true` 时 `allowed-udp-ports` 和 `allowed-tcp-ports` 至少一个非空，否则报 `E_MISSING_FIELD`（路径 `business.allowed-udp-ports`）；每个列表最多 64 项，端口范围 `1..=65535` 自动去重。`renew-before-seconds` 范围 `1..=3600`，默认 `20`（`model.rs`）。
-- `route-grant` 是可选键，但一旦写了 `route-grant`，另外三个键 `route-grant-authorization`、`route-grant-ed25519`、`route-grant-mldsa65` 必须同时存在（base64 / 小写 hex 规范检查在 schema 层，签名验算在 `route_authority.rs` 运行建 plan 时）。
-- 代码支持解析 `allowed-tcp-ports` 并把 `TransportProtocol::Tcp` 加入 ACL，`LivePacketAuthority` 也会检查，但真实内核 TUN 全进程 CI 目前只测了 **UDP 51820 回显**；TCP 握手/重传/并发流/关闭、分片拒绝（代码 `info.fragment.is_some()` 直接拒）、MTU 边界尚未在完整进程 TUN CI 验收。
-- `run_session_loop` 的会话打开方向：Edge 主动 `initiate_authorized` 一条 BUSINESS stream，所有 IP 包封装在这条会话流里；`handle_runtime_event` 会对其他非 ADDRESS 的 `Open` 发 reset。多流/跨会话并发没有作为用户面能力验收。
-
-**工程师要做的事**
-
-1. 把 ACL 改成清晰的“本地/远端服务端口”语义或增加显式规则结构（例如允许 `local-port -> remote-port` 或“远端目的端口集合 + 回程源端口匹配”），使用普通随机源端口的客户端也能访问已授权服务端口，同时仍然拒绝未授权端口/协议。更新测试不要靠强制客户端绑定 51820 掩盖语义问题。
-2. 在真实双 netns 内核 TUN CI 中增加 TCP echo/批量传输、非特权随机源端口访问允许端口、未授权端口/协议丢弃、IP 分片拒绝、MTU/大包边界、双向并发流量测试。
-3. 明确动态租约续租与 BUSINESS 的耦合行为：当前续租失败在租约到期时会停止转发并结束 `run_session_loop`；若产品目标是长期守护进程，应在 `run_path` 外层实现会话重连/重新 ATTACH/重新租约的受控退避恢复（当前 Edge `run_with_retry` 在 `drive_live` 返回 Err 后是否重试取决于错误分类，需核对并测试断线重连不会卡死或重用旧 epoch）。另外 `BOREAS_BUSINESS_TEST_DURATION_SECS` 是测试限时退出开关，生产部署不得设置，文档应明确它是测试专用变量。
-
----
-
-## 5. P1：在线入网（enrollment）、多 Core/旧入口与跨平台范围
-
-- **在线 enrollment 仍未接入启动路径**：`run.rs::gate`（约 2227–2230 行）对 `core.enrollment.is_online()` 返回 `EnrollmentNotProvisioned`（`E_RUNTIME_ENROLLMENT_NOT_PROVISIONED`），对 `enrollment.enabled` 返回 `EnrollmentUnsupported`（`E_RUNTIME_ENROLLMENT_UNSUPPORTED`）。`enrollment.rs` 有策略/journal/admit 库组件，但没有在 `run.rs` 装配 listener/stream/store/issuer。本次用户教程应继续写 `enrollment.enabled = false`（静态/离线预签发材料路径可用），工程师若要把 online enrollment 也纳入“无边界”目标，需补齐在线邀请/CSR PoP/签发/撤销全链路和 `G-ENROLL` 证据。
-- **多 Core mesh 路由与 failover**：Core 启动已有多成员对账调度器、`shared_core_acceptor` 与启动 gate（`run.rs` `start_configured`），`boreas pki core-request/core-authorize/core-sign-lsa` 可用；但跨 Core 的 BUSINESS 路由分发、多 Core 动态地址池一致性/防双占、Edge 自动 failover 没有经过端到端验收。教程不能把多 Core 控制面材料配置等同于跨 Core 业务转发已可用。`core_cleanup` 对非空 impact 返回错误的问题在多 Core 撤销传播中同样会卡住。
-- **旧 v1–v3 CLI 入口仍在**：`node`、`daemon`/`ctl`、旧 `config-check`/`config-migrate`、`pki_v3` 仍从 `main.rs` 分发。按 `multicore-closure-checklist.zh-CN.md` 的退役条件，应在 v4 完整闭环验收后再删除/禁用并跑全仓回归，不能提前删到没有可用路径。
-- **跨平台 BUSINESS 数据面**：v4 生产 `native::start` 的 TUN/BUSINESS 路径是 Linux 专用（`linux_net.rs`、`business_live.rs` 的 `#[cfg(target_os = "linux")]`）；Windows Wintun、macOS utun 只有库/设备测试，不要在用户文档宣称 Windows/macOS 已支持 v4 隧道转发。
-
----
-
-## 6. 生产发布门禁（`gates.json` / `platform-release-gates.md`）
-
-即便上面 P0/P1 全部完成，也只能说明功能闭环可用；要改 `docs/engineering/gates.json` 的 `production_approved` 与各 `G-*` 状态，必须按 `docs/engineering/platform-release-gates.md` 的正式流程提供**同一冻结 commit** 的证据并由独立审批：
-
-- `G-DATA`：VirtualTun 与真实 LinuxTun 的 1 GiB 传输、哈希、断连/拥塞/重连矩阵（现在的 UDP echo 远不等于 1 GiB 哈希验收）。
-- `G-AUTHZ` / `G-REVOKE`：完整权限链、重放/分歧、在线撤销与真实句柄清理、重启/分区/时钟回滚矩阵。
-- `G-RESOURCE` / `G-PERF` / `G-DOS`：规定规模（195/291 连接等）长时 RSS/PSS/cgroup、规定 RTT/丢包/速率拓扑、分阶段洪泛与公平性。
-- `G-TUN` / `G-MTU` / `G-NO-DOWNGRADE` / `G-E2E` / `G-E2E-COST`：队列/GSO/checksum/回退、DF/PTB/MTU 矩阵、严格模式失败抓包证明绝不降级发 hop-only 明文、跨场景 E2E 身份绑定及成本复测。
-- `G-CONVERGE` / `G-FAILOVER` / `G-PREFIX` / `G-ENROLL` / `G-SANDBOX` / `G-UPGRADE` / `G-SUPPLY` / `G-UI` / `G-OPERATIONS` / `G-EXTERNAL-REVIEW`：各自对应的收敛/四 Core failover/前缀属性、16 路入网竞争与故障幂等、seccomp/ABI 审计、崩溃断电升级恢复、SBOM/离线双签供应链、终端安全矩阵、备份恢复/密钥吊销/过载演练，以及**独立第三方密码学/协议审计与发现闭环**。
-
----
-
-## 7. 工程师交付验收清单（建议按 PR 顺序）
-
-1. **PR A（材料与 CLI）**：正式离线动态材料/RouteGrant 签发命令 + state 目录自动对齐 + 实验 `provision-core` 明确标注/隔离 + 文档命令实测脚本。
-2. **PR B（路由正确性）**：静态/动态统一 grant 规划、intent 取交集、真实 ownership/session/protected/snapshot、subject 绑定、移除恒拒 helper 和过时注释；Linux TUN 路由矩阵测试全绿。
-3. **PR C（实时授权与撤销闭环）**：替换 `AlwaysLiveGate`，接 `RevocationLog`/`FenceIndex`/`StatusStore`/authority/lease epoch，接 `core_cleanup` 与 post-handoff control dispatcher，消除吞错；在线撤销/时钟回退/续租失败零泄漏测试通过。
-4. **PR D（多会话与协议覆盖）**：Core 并发多 Edge 会话泵与共享 TUN 分流、TCP 与随机源端口 ACL、长期续租/释放/断线重连、多 Edge 隔离测试。
-5. **PR E（生产门禁证据）**：按冻结 commit 跑齐各 gate 工作流，留存不可变 run URL/报告 SHA-256/独立评审，最后才更新 `gates.json` 并清理本次所有用户文档中的工程备注链接（如果届时所有项已闭环）。
-
-每个 PR 最低检查：
+本地（PRoot 沙箱不能 `unshare --net`）可用统一包装器 `/usr/local/bin/boreas-wt-cargo`（内置 Rust 1.100 + `/tmp/pr10-prefix` OpenSSL 4.1.1 ML-DSA 支持）跑非 netns 测试；内核 TUN 验收必须用 GitHub runner（push `crates/**` 到 `main` 自动触发，或在分支手动 dispatch）：
 
 ```sh
-cargo clippy --workspace --all-targets --locked --features boreas-cli/openssl-inner-tls,boreas-dns/secure-upstream -- -D warnings
+# GitHub runner 上自动执行（.github/workflows/linux-system.yml）：
+cargo clippy --locked --workspace --all-targets --features boreas-cli/openssl-inner-tls,boreas-dns/secure-upstream -- -D warnings
 cargo test --locked --workspace --features boreas-cli/openssl-inner-tls,boreas-dns/secure-upstream
-sudo -E env PATH="$PATH" BOREAS_DYNAMIC_NET_TEST=1 cargo test --locked -p boreas-cli --features openssl-inner-tls --bin boreas dynamic_apply_network_installs_real_tun_lease_ip_and_cleans_up -- --test-threads=1
-sudo -E env PATH="$PATH" BOREAS_FULL_NETNS_TEST=1 cargo test --locked -p boreas-cli --bin boreas --features openssl-inner-tls config::v4::run::native::tests::dynamic_live::two_netns_full_processes_forward_udp_over_kernel_tun -- --nocapture --test-threads=1
+sudo -E env "PATH=$PATH" BOREAS_REQUIRE_TUN=1 cargo test --locked -p boreas-tun --test linux_device -- --test-threads=1
+sudo -E env "PATH=$PATH" BOREAS_DYNAMIC_NET_TEST=1 cargo test --locked -p boreas-cli --features openssl-inner-tls --bin boreas dynamic_apply_network_installs_real_tun_lease_ip_and_cleans_up -- --test-threads=1
+sudo -E env "PATH=$PATH" BOREAS_FULL_NETNS_TEST=1 cargo test --locked -p boreas-cli --bin boreas --features openssl-inner-tls config::v4::run::native::tests::dynamic_live::two_netns_full_processes_forward_udp_over_kernel_tun -- --nocapture --test-threads=1
 ```
 
-> 注意：本地不设 `BOREAS_FULL_NETNS_TEST=1` 时该测试函数会直接 `return` 并显示 `ok`，**不算跑过 E2E**；验收必须看 CI 中对应 step 实际执行并输出 `ECHO_OK` / 测试断言成功的日志。
+> 测试编写纪律提醒：凡使用 `load()` 读取临时 TOML 的测试，临时目录必须建在 `$HOME`（或 `/var/lib`）等**祖先目录没有 group/world 写权限**的位置（`/tmp` 是 `1777`，非 root Linux runner 上会被 `source.rs::check_ancestor` 拒绝）；严禁在测试中写 `if ML-DSA keygen 失败 { return; }` 静默跳过冒充通过，应直接 `.expect()` 断言环境支持。

@@ -401,7 +401,7 @@ route-grant-mldsa65 = "<lowercase hex signature>"
 字段规则：
 
 - `enabled`：布尔，默认 `false`。
-- `allowed-udp-ports` / `allowed-tcp-ports`：整数数组，每项 `1..=65535`，各最多 64 个、自动去重。`enabled = true` 时两个列表至少一个非空。ACL 按会话两端的 overlay 地址精确匹配源/目的地址、协议与端口；当前实现为列表中的每个端口 `P` 同时放行 `sport=P,dport=P` 的两个方向规则，因此需要客户端也以该端口作为源端口通信（例如 UDP socket 绑定 `租约IP:51820` 后访问对端 `51820`）。不在列表中的端口、非 IPv4、IP 分片报文均不进入转发。
+- `allowed-udp-ports` / `allowed-tcp-ports`：整数数组，每项 `1..=65535`，各最多 64 个、自动去重。`enabled = true` 时两个列表至少一个非空。ACL 按会话两端的 overlay 地址精确匹配地址、协议与端口，并把列表中的每个端口 `P` 视为服务端口：任一端可用任意非零源端口向对端服务端口 `P` 发起连接，ACL 内部维护容量有界（最多 4096 条）的已放行请求流表，只放行这些已登记请求的精确反向四元组回包（幂等登记，溢出时淘汰最旧流而非拒绝新流）。伪造 `sport=P` 发往未请求的目的端口 `9999` 或任何未授权目的端口都会被拒绝；非 IPv4、IP 分片报文也不进入转发。
 - `renew-before-seconds`：整数秒，`1..=3600`，默认 `20`。动态 Edge 在租约剩余有效期进入该窗口（或达到内部检查周期）时通过同一加密会话的 ADDRESS lane 发起续租，并原子持久化新状态后再推进会话绑定；释放或租约失效会触发对应状态清理。
 - `route-grant`：可选字符串，base64 编码的签名 `RouteGrant` envelope。它与 `route-grant-authorization`、`route-grant-ed25519`、`route-grant-mldsa65` 组成四字段集合：写了 `route-grant` 就必须四个键全部写齐；全部不写表示不携带额外路由授权。四键由网络管理员用 RouteAuthority 签发，分别表示授权对象 envelope、签发者根授权候选、根授权的 Ed25519/ML-DSA-65 签名（小写 hex）。
 - 运行时会重新验证 `route-grant-authorization` 的根签名与范围，并通过 `ManagementTrust` 验证 `RouteGrant` 的双签名、issuer 权限（必须是 `RouteAuthority`）、有效期与前缀合法性，据此生成 overlay route plan。默认路由（`0.0.0.0/0`）永远不作为转发路由安装。
@@ -411,7 +411,7 @@ route-grant-mldsa65 = "<lowercase hex signature>"
 `[routing]` 表达本机希望接收或公布的前缀意图，需与已签发的 `RouteGrant` 授权范围配合：
 
 - `accept-overlay`：布尔，默认 `false`。表示希望接受覆盖本机 overlay 地址段的路由。
-- `accept` / `advertise`：IPv4 CIDR 字符串数组，须规范（主机位为零、前缀 `8..=32`），各至多 64 条、不可重复；默认均为空。`accept` 表示希望安装/接收的前缀，`advertise` 表示希望向网络公布的前缀意图。
+- `accept` / `advertise`：IPv4 CIDR 字符串数组，须规范（主机位为零、前缀 `8..=32`），各至多 64 条、不可重复；默认均为空。`accept` 表示希望安装/接收的前缀，`advertise` 表示希望向网络公布的前缀意图。安装路由时会与已验证的 `RouteGrant` 授权前缀求**子前缀交集**（`accept` 宽时收窄为已授权范围，`accept` 窄时只装落在 `accept` 覆盖范围内的部分，互不相交则拒绝），静态 Edge 与动态 Edge 共用这一规则；`RouteGrant` 必须与当前接入会话的主体 `device_id` 匹配。
 - `allow-default`：必须保持默认 `false`；写 `true` 会在结构校验时报 `E_DEFAULT_ROUTE_UNSUPPORTED`，`0.0.0.0/0` 也会因前缀小于 `/8` 被拒（`E_ROUTE_PREFIX`）。
 
 安装与清理绑定到会话的 Linux 路由 owner（`LinuxNetGuard`），地址和路由在退出或失败回滚时按归属清理。生产配置中所有 `<...>` 占位符都必须替换为网络管理员为同一 `network`、Core、Edge 身份签发的真实材料；`config check` 只做结构校验，签名验算在 `boreas <config>` 启动阶段执行。

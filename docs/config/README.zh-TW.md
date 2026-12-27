@@ -264,14 +264,14 @@ route-grant-mldsa65 = "<lowercase hex signature>"
 ```
 
 - `enabled`：布林，預設 `false`。
-- `allowed-udp-ports` / `allowed-tcp-ports`：整數陣列，每項 `1..=65535`、各至多 64 個並自動去重；`enabled = true` 時至少一個非空。ACL 精確匹配會話雙端 overlay IP、協定與連接埠；目前每個列出連接埠 `P` 會展開為雙向 `sport=P,dport=P` 規則，因此客戶端 socket 也需綁定該來源連接埠（例如 UDP 綁 `租約IP:51820` 連對端 `51820`）。未列出的連接埠/協定、非 IPv4 與 IP 分片封包不轉發。
+- `allowed-udp-ports` / `allowed-tcp-ports`：整數陣列，每項 `1..=65535`、各至多 64 個並自動去重；`enabled = true` 時至少一個非空。ACL 精確匹配會話雙端 overlay IP 與協定，並將每個列出連接埠 `P` 視為服務連接埠：任一端可用任意非零來源連接埠連向對端 `P`；已放行請求記錄在有界流表（最多 4096 筆，滿時淘汰最舊）中，只放行這些已放行請求的精確反向四元組回包。偽造 `sport=P` 發往未請求目的連接埠（如 `9999`）、未列出連接埠/協定、非 IPv4 與 IP 分片封包皆拒絕。
 - `renew-before-seconds`：整數秒，`1..=3600`，預設 `20`。動態 Edge 在租約接近到期時經同一加密會話的 ADDRESS lane 續租，先持久化新狀態再更新會話綁定；釋放或租約到期會觸發清理。
 - `route-grant`：可選的 base64 `RouteGrant` envelope。一旦填寫，必須同時填齊四個鍵：`route-grant`（envelope）、`route-grant-authorization`（base64 根授權候選）、`route-grant-ed25519` 與 `route-grant-mldsa65`（小寫 hex 根授權簽名）；由網路 RouteAuthority 簽發。運行時會重新驗根授權與 `RouteGrant` 雙簽、issuer 權限、有效期與 IPv4 前綴，並據此產生路由計畫。預設路由 `0.0.0.0/0` 永不作為轉發路由安裝。
 
 ### `[routing]`
 
 - `accept-overlay`（布林，預設 `false`）：是否接受覆蓋本機 overlay 的路由意圖。
-- `accept` / `advertise`（規範 IPv4 CIDR 陣列，host bits 為零、前綴 `8..=32`，各至多 64 筆且不可重複，預設空）：本機希望接收或公布的前綴意圖，配合已簽章 `RouteGrant` 使用。
+- `accept` / `advertise`（規範 IPv4 CIDR 陣列，host bits 為零、前綴 `8..=32`，各至多 64 筆且不可重複，預設空）：本機希望接收或公布的前綴意圖。實際安裝路由取本地 `accept` 與已驗證 `RouteGrant` 前綴的**子前綴交集**（互不相交則拒絕），並綁定當前會話主體 `device_id`，靜態與動態 Edge 共用此規則。
 - `allow-default` 必須維持 `false`（`true` 報 `E_DEFAULT_ROUTE_UNSUPPORTED`）；`0.0.0.0/0` 同時被前綴下限拒絕（`E_ROUTE_PREFIX`）。
 
 位址與路由由綁定會話的 Linux 路由 owner（`LinuxNetGuard`）管理，負責安裝、失敗回滾與退出清理。所有 `<...>` 必須換成同一 `network`、Core、Edge 身分對應的真實簽章材料；`config check` 只驗結構，簽章驗算在 `boreas <config>` 啟動時進行。

@@ -97,7 +97,7 @@ Edge 的 `endpoint` 使用 `direct://IP:port`（只接受 IP 字面值）或 `ws
 
 Core 設定 `[addressing].dynamic = true` 並提供非空規範 `pool`（IPv4 CIDR、host bits 為零、`8..=32`、至多 16 筆且互不重叠）時啟用動態位址池；Core 進程級位址池 owner 負責分配、ACK、續租、釋放與隔離回收，靜態預留位址不可落入動態池。靜態模式使用 `dynamic = false` 與 `static = ["<ip>/32=<device>"]`。
 
-`[business]` 在 Core 和 Edge 上啟用 ATTACH 後的加密 IPv4 UDP/TCP 資料面，預設 `enabled = false`。`enabled = true` 時 `allowed-udp-ports` / `allowed-tcp-ports` 至少一個非空（每項 `1..=65535`，各至多 64 項）；目前 ACL 對每個列出連接埠 `P` 放行雙向 `sport=P,dport=P` 流量，未列出連接埠、協定與 IP 分片不轉發。`renew-before-seconds` 預設 `20`（`1..=3600`），控制動態 Edge 提前續租窗口。
+`[business]` 在 Core 和 Edge 上啟用 ATTACH 後的加密 IPv4 UDP/TCP 資料面，預設 `enabled = false`。`enabled = true` 時 `allowed-udp-ports` / `allowed-tcp-ports` 至少一個非空（每項 `1..=65535`，各至多 64 項）；ACL 允許非零來源連接埠存取列出的服務連接埠 `P` 並只放行已放行請求的反向流（有界流表追蹤），未授權目的連接埠與偽造回程拒絕，未列出連接埠、協定與 IP 分片不轉發。`renew-before-seconds` 預設 `20`（`1..=3600`），控制動態 Edge 提前續租窗口。
 
 `route-grant`、`route-grant-authorization`、`route-grant-ed25519`、`route-grant-mldsa65` 是四鍵一組的可選簽章路由授權（base64 envelope/根授權候選 + 小寫 hex 根授權簽名），由 RouteAuthority 簽發並在運行時驗簽後產生路由計畫。`[routing]` 的 `accept`/`advertise`（規範 IPv4 前綴 `8..=32`，各至多 64 條）和 `accept-overlay` 表達本機路由意圖並配合已驗證 `RouteGrant` 使用；`allow-default = true` 與 `0.0.0.0/0` 仍會被拒絕。位址與路由由會話綁定的 Linux guard 負責安裝、回滾與退出清理。
 

@@ -65,7 +65,7 @@ sudo boreas config provision-core /etc/boreas-lab --port 7443
 # 也可指向扁平放着 4 个 PEM 的目录，或用 --root-keys-dir/--ia-keys-dir 分别指定。
 sudo boreas config issue-dynamic-edge /etc/boreas-lab/core.toml /etc/boreas-lab/edges \
   --signing-dir /etc/boreas-lab --device-id 17
-# 可选：--validity-hours 24 --lease-ttl-seconds 300 --udp-port 51820 --force
+# 可选：--validity-hours 24 --lease-ttl-seconds 300（仅当与 Core 一致时；默认即继承 Core 的 TTL，传不同值会报 E_ISSUE_TTL_MISMATCH） --udp-port 51820 --force
 ```
 
 输出为 `<out-dir>/edge-<device-id>.toml`（文件 `0600`、目录 `0700`；已存在时默认报错，`--force` 才覆盖）。签发时会校验 signing 根公钥 pin 与 Core `[trust].root-pin` 完全一致、4 个私钥文件均为 `0600` 且非 symlink，并在进程内对生成文件跑真实 `load` + `Material::from_config` + `provision(now_us)` 验签，通过才写盘。生成的 Edge 顶层无 `address`，`RouteGrant` 的 `subject_node_id` 等于 `--device-id`。
@@ -144,7 +144,7 @@ static = ["10.20.1.20/32=edge-a"]
 
 ### 2.3 启用 `[business]` 数据面
 
-在 Core 和 Edge 的配置文件末尾都加上相同的业务段（端口按你的业务调整；注意当前 ACL 同时匹配源端口和目的端口）：
+在 Core 和 Edge 的配置文件末尾都加上相同的业务段（端口按你的业务调整；注意ACL 按服务端口放行（允许客户端随机源端口访问已授权服务端口，回程按已放行流四元组精确匹配））：
 
 ```toml
 [business]
@@ -385,7 +385,7 @@ Core listener 设 `transport = "wss"`，本机 `address` 绑定 TLS 端口，对
 - **`check` 通过但启动报材料/签名错误：** `check` 不验签。检查 `<...>` 是否都已替换为真实材料、PEM 是否为内容而非文件路径、base64 是否带标准 padding、hex 是否小写、`root-pin` 是否 64 位小写 hex、系统时钟是否在有效期内。
 - **动态分配失败：** 核对 Core `[addressing].dynamic = true` 且 `pool` 非空、Core 与动态 Edge 的动态束来自同一 directory/fence/epoch、Edge 两个 device 私钥与 `device-identity` 公钥匹配。
 - **Edge 连接超时或 WSS 失败：** 核对 `advertise` 与 `endpoint` 的 IP/域名、端口与路径一致，防火墙放行 TCP 端口；WSS 另查证书 SAN 是否覆盖域名、完整证书链是否正确。
-- **隧道已建立但业务测试无回包：** 确认两端 `business.enabled = true`；测试客户端 socket **源端口也绑定为 51820**（当前 ACL 要求 `sport` 与 `dport` 都在允许列表语义内）；`ip -4 addr` 与 `ip -4 route` 确认隧道接口有对应地址和 `10.20.0.0/16` 路由。
+- **隧道已建立但业务测试无回包：** 确认两端 `business.enabled = true`；确认目标端口在 `allowed-udp-ports` 列表内（源端口可为随机端口，ACL 会自动放行对应回程四元组；端口 0 与未授权目的端口会被拒绝）；`ip -4 addr` 与 `ip -4 route` 确认隧道接口有对应地址和 `10.20.0.0/16` 路由。
 - **找不到 TUN 或 `ip` 报错：** `sudo modprobe tun`，确认 `/dev/net/tun` 存在且可写，安装 `iproute2`。
 
 多 Edge 与多 Core 拓扑见 [Core 拓扑教程](linux-core-mesh-topology.md)，工程实现层面的待完善项集中记录在[工程待办清单](../engineering/dynamic-business-dataplane-backlog.md)供开发团队跟踪。

@@ -67,7 +67,7 @@ With a Core generated above, reuse the same offline root/IA keys to issue additi
 # the four PEMs, or be replaced by --root-keys-dir/--ia-keys-dir.
 sudo boreas config issue-dynamic-edge /etc/boreas-lab/core.toml /etc/boreas-lab/edges \
   --signing-dir /etc/boreas-lab --device-id 17
-# Optional: --validity-hours 24 --lease-ttl-seconds 300 --udp-port 51820 --force
+# Optional: --validity-hours 24 --lease-ttl-seconds 300 (must match Core TTL if given; by default inherits Core TTL) --udp-port 51820 --force
 ```
 
 Output is `<out-dir>/edge-<device-id>.toml` (file `0600`, directory `0700`; an existing file is an error unless `--force`). Issuance checks that the signing root pin equals the Core `[trust].root-pin`, that all four private-key files are `0600` and non-symlink, and self-verifies the result in-process (`load` + `Material::from_config` + `provision(now_us)`) before writing anything. The new Edge has no top-level `address`, and its `RouteGrant` `subject_node_id` equals `--device-id`.
@@ -146,7 +146,7 @@ With dynamic leasing enabled, Core's `[hop]` also carries the complete **21-key 
 
 ### 2.3 Enable `[business]` forwarding
 
-Append this block to **both** `core.toml` and `edge.toml` (adjust ports to your service; note the ACL matches source and destination ports):
+Append this block to **both** `core.toml` and `edge.toml` (adjust ports to your service; the ACL admits client traffic from any non-zero source port to allowed service ports and tracks admitted request flows for return traffic):
 
 ```toml
 [business]
@@ -385,7 +385,7 @@ See the [WSS deployment guide](wss.en.md) for DNS, certificates and full verific
 - **`check` passes but startup reports material/signature errors:** `check` does not verify signatures. Replace every `<...>` with real issued material, embed PEM/base64 contents (not file paths), use padded standard base64 and lowercase hex, keep `root-pin` 64 lowercase hex chars, and sync system clocks.
 - **Dynamic lease allocation fails:** check Core `addressing.dynamic = true` with a non-empty `pool`, matching 21-key dynamic bundles from the same directory/fence/epoch on both ends, Edge device private keys matching `device-identity`, and accurate time.
 - **Connection timeout or WSS failure:** `advertise` and `endpoint` must match host/port/path; TCP port must be reachable; for WSS check certificate SAN, chain and Upgrade proxying.
-- **Session connects but UDP test gets no replies:** both configs must have `business.enabled = true`; bind the test client's source socket to `<lease-ip>:51820` (current ACL requires both source and destination ports to be authorized); verify TUN address and `10.20.0.0/16` route with `ip`.
+- **Session connects but UDP test gets no replies:** both configs must have `business.enabled = true`; make sure the destination port is in `allowed-udp-ports` (random client source ports are allowed, and only replies to admitted request flows pass the reverse check); verify TUN address and `10.20.0.0/16` route with `ip`.
 - **Missing TUN or `ip` errors:** `sudo modprobe tun`, verify `/dev/net/tun`, and install `iproute2`.
 
 For multi-Edge and multi-Core layouts see the [Core topology guide](linux-core-mesh-topology.en.md). Engineering follow-ups for broader scenarios are tracked in the [engineering backlog](../engineering/dynamic-business-dataplane-backlog.md).

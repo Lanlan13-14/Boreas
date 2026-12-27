@@ -65,7 +65,7 @@ sudo boreas config provision-core /etc/boreas-lab --port 7443
 # 也可指向扁平放著 4 個 PEM 的目錄，或用 --root-keys-dir/--ia-keys-dir 分別指定。
 sudo boreas config issue-dynamic-edge /etc/boreas-lab/core.toml /etc/boreas-lab/edges \
   --signing-dir /etc/boreas-lab --device-id 17
-# 可選：--validity-hours 24 --lease-ttl-seconds 300 --udp-port 51820 --force
+# 可選：--validity-hours 24 --lease-ttl-seconds 300（僅限與 Core 相同；預設即繼承 Core TTL） --udp-port 51820 --force
 ```
 
 輸出為 `<out-dir>/edge-<device-id>.toml`（檔案 `0600`、目錄 `0700`；已存在時預設報錯，`--force` 才覆寫）。簽發時會校驗 signing 根公鑰 pin 與 Core `[trust].root-pin` 完全一致、4 個私鑰檔案均為 `0600` 且非 symlink，並在進程內對產生檔案跑真實 `load` + `Material::from_config` + `provision(now_us)` 驗簽，通過才寫盤。產生的 Edge 頂層無 `address`，`RouteGrant` 的 `subject_node_id` 等於 `--device-id`。
@@ -144,7 +144,7 @@ static = ["10.20.1.20/32=edge-a"]
 
 ### 2.3 啟用 `[business]` 轉發
 
-在 Core 與 Edge 設定檔末尾都加上以下區塊（依業務調整連接埠；注意 ACL 同時匹配來源與目的連接埠）：
+在 Core 與 Edge 設定檔末尾都加上以下區塊（依業務調整連接埠；ACL 按服務連接埠放行（允許客戶端隨機來源連接埠存取已授權服務埠，回程按已放行流的四元組精確匹配））：
 
 ```toml
 [business]
@@ -365,7 +365,7 @@ Core listener 設 `transport = "wss"`，`address` 為本機 TLS socket，`advert
 
 - **設定權限錯誤：** 目錄 `0700`、檔案 `0600`、屬主為執行使用者（通常 root）；Edge 使用單一檔案路徑。
 - **動態分配失敗：** 檢查 Core `dynamic = true` 且 `pool` 非空、雙端 21 鍵動態束完整且同屬一組 directory/fence/epoch、Edge 兩個 device 私鑰與 `device-identity` 相符、系統時鐘準確。
-- **隧道已連但業務無回包：** 兩端皆設 `business.enabled = true`；UDP 用戶端來源連接埠也綁 `51820`（目前 ACL 同時檢查 `sport` 與 `dport`）；以 `ip -4 addr` / `ip -4 route` 確認隧道位址與路由。
+- **隧道已連但業務無回包：** 兩端皆設 `business.enabled = true`；確認目的連接埠在 `allowed-udp-ports` 內（來源連接埠可用隨機埠，ACL 會自動放行對應回程）；以 `ip -4 addr` / `ip -4 route` 確認隧道位址與路由。
 - **找不到 TUN 或 `ip`：** `sudo modprobe tun` 並安裝 `iproute2`。
 
 多 Edge 與多 Core 拓撲見 [Core 拓撲教程](linux-core-mesh-topology.zh-TW.md)；更廣場景的工程待完善項見[工程待辦清單](../engineering/dynamic-business-dataplane-backlog.md)。
