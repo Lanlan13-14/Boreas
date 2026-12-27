@@ -7,3 +7,7 @@ pub mod revocation_hold;
 pub mod session_revoke_registry;
 #[cfg(all(test, feature = "openssl-inner-tls"))]
 mod integration_flow_tests;
+pub mod server_issuer;
+pub mod wire_codec;
+pub mod revoke_envelope;
+pub mod online_issuer_trust;
