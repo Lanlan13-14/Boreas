@@ -3043,19 +3043,23 @@ fn two_sessions_stepped_by_one_thread_never_mix_packets() {
         thread::sleep(Duration::from_micros(100));
     };
     // Packets sent before the E2E handshake finished are dropped by design.
-    let deadline = Instant::now() + Duration::from_secs(15);
+    // Give handshake warmup its own budget, separate from the measured burst:
+    // under CPU contention four concurrent PQ E2E handshakes can take >12 s,
+    // which previously starved the measured phase of its shared 15 s deadline.
+    let warmup_deadline = Instant::now() + Duration::from_secs(30);
     while seen.len() < paths.len() {
-        assert!(Instant::now() < deadline, "only {:?} came up", seen.keys());
+        assert!(Instant::now() < warmup_deadline, "only {:?} came up", seen.keys());
         send(WARM_UP);
         for _ in 0..50 {
             turn(&mut seen);
         }
     }
     (0..EACH).for_each(send);
+    let measure_deadline = Instant::now() + Duration::from_secs(20);
     let complete = |seen: &std::collections::HashMap<_, Vec<u32>>| {
         seen.values().all(|got| got.iter().filter(|n| **n != WARM_UP).count() >= EACH as usize)
     };
-    while !complete(&seen) && Instant::now() < deadline {
+    while !complete(&seen) && Instant::now() < measure_deadline {
         turn(&mut seen);
     }
     for got in seen.values_mut() {
@@ -3066,6 +3070,7 @@ fn two_sessions_stepped_by_one_thread_never_mix_packets() {
         assert_eq!(seen.get(&path), Some(&expected), "{path:?}");
     }
     assert_eq!(seen.len(), paths.len());
+    assert_eq!(router.stats().dropped, 0, "router dropped packets without backpressure");
     drop((core_side, edge_side));
     let _ = fs::remove_dir_all(&base);
 }
