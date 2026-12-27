@@ -340,6 +340,9 @@ fn run_with_columns(
     stdout_tty: bool,
     columns: Option<usize>,
 ) -> (u8, String, String) {
+    if let Some(result) = next_exec::try_dispatch(args) {
+        return result;
+    }
     match args.first().map(String::as_str) {
         None | Some("doctor") | Some("self-check") if args.len() <= 1 => {
             (0, doctor_json(), String::new())
@@ -3455,6 +3458,7 @@ uplinks = ["wss://hub-us-c.example.net"]
 
 // Local isolated extensions for Next P2–P5 (parallel module islands).
 #[allow(dead_code)]
+mod next_exec;
 mod next_p2;
 #[allow(dead_code)]
 mod next_p3;
