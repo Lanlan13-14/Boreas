@@ -542,15 +542,17 @@ impl Material {
         })
     }
 
-    /// Core material viewed for one additional dynamic Edge.
+    /// Core material viewed for one Edge admitted by record.
     ///
     /// Only the Edge-specific signed objects of the Core document are
     /// replaced, by those of a locally installed admission record. Nothing is
     /// verified here and nothing is trusted: [`Self::provision`] then runs the
     /// same root, IdentityAuthority, policy, binding and time checks as for
-    /// the Edge named in the Core document. The static assignment is dropped,
-    /// so such an Edge can only bootstrap a pool lease, never claim a fixed
-    /// address.
+    /// the Edge named in the Core document.
+    ///
+    /// A record grants exactly one way to an address. With a static assignment
+    /// the Edge gets that root-signed address and no lease; without one it can
+    /// only bootstrap a pool lease, never claim a fixed address.
     pub fn for_admitted_edge(
         config: &Config,
         record: &super::edge_admission::EdgeAdmission,
@@ -567,18 +569,31 @@ impl Material {
         }
         let (statement, edge_hop) =
             parse_edge_hop(table, material.network, core_id, expected_edge)?;
-        let dynamic = material
-            .dynamic
-            .as_mut()
-            .ok_or(MaterialError::DynamicMaterial)?;
-        dynamic.device_identity =
-            decode_base64(required_str(table, "device-identity")?, MAX_DEVICE_IDENTITY)?;
+        match record.static_address() {
+            Some(address) => {
+                material.static_assignment = Some(
+                    StaticAssignmentBytes::parse_optional(table)?
+                        .ok_or(MaterialError::StaticAssignmentMissing)?,
+                );
+                material.static_address = Some(address.octets());
+                material.dynamic = None;
+                material.dynamic_path = false;
+            }
+            None => {
+                let dynamic = material
+                    .dynamic
+                    .as_mut()
+                    .ok_or(MaterialError::DynamicMaterial)?;
+                dynamic.device_identity =
+                    decode_base64(required_str(table, "device-identity")?, MAX_DEVICE_IDENTITY)?;
+                material.static_address = None;
+                material.static_assignment = None;
+            }
+        }
         material.access = AccessBytes::parse(table)?;
         material.expected_edge = expected_edge;
         material.edge_statement = Some(statement);
         material.edge_hop = Some(edge_hop);
-        material.static_address = None;
-        material.static_assignment = None;
         material.admitted_edge = true;
         Ok(material)
     }
@@ -786,6 +801,7 @@ impl Material {
                     operational_authorization,
                     access,
                     static_assignment,
+                    admitted_edge: self.admitted_edge,
                     dynamic,
                     operational: ProvisionedOperationalGrant {
                         verified: verified_operational,
@@ -1058,9 +1074,10 @@ pub struct ProvisionedCore {
     reconciliation: Option<ProvisionedReconciliation>,
     operational_authorization: VerifiedIssuerAuthorization,
     access: VerifiedInitialAccess,
-    /// `None` only for an Edge admitted by record, which may never attach
-    /// statically; see [`Material::for_admitted_edge`].
+    /// `None` only for an Edge admitted by record without one, which may never
+    /// attach statically; see [`Material::for_admitted_edge`].
     static_assignment: Option<VerifiedStaticAssignment>,
+    admitted_edge: bool,
     /// Verified dynamic-address context; `Some` only when the Core's
     /// `addressing.dynamic` is set. The named-Edge static assignment above
     /// is retained for the existing attach handoff.
@@ -1139,6 +1156,12 @@ impl ProvisionedCore {
 
     pub fn static_assignment(&self) -> Option<&VerifiedStaticAssignment> {
         self.static_assignment.as_ref()
+    }
+
+    /// Whether this material was verified from an admission record instead of
+    /// the Edge the Core document names.
+    pub fn is_admitted_edge(&self) -> bool {
+        self.admitted_edge
     }
 
     /// Verify the root signature binding `spki_der` to this material's Edge.

@@ -654,7 +654,6 @@ mod native {
         pq_der: Vec<u8>,
         #[cfg(test)]
         bundle: Arc<super::super::material::ProvisionedDynamic>,
-        policy: boreas_pki::VerifiedNetworkContext,
     }
 
     impl DynamicPoolRuntime {
@@ -692,7 +691,6 @@ mod native {
                 provisioned.operational_grant().verified(),
                 &ed_der,
                 &pq_der,
-                provisioned.policy(),
                 dynamic,
                 now_us,
                 || {
@@ -715,7 +713,6 @@ mod native {
             core: &boreas_pki::v4_attach::VerifiedCoreOperational,
             ed_der: &[u8],
             pq_der: &[u8],
-            policy: boreas_pki::VerifiedNetworkContext,
             dynamic: super::super::material::ProvisionedDynamic,
             now_us: u64,
             check_sync: impl FnOnce() -> Result<(), ()>,
@@ -798,7 +795,6 @@ mod native {
                 pq_der: pq_der.to_vec(),
                 #[cfg(test)]
                 bundle: Arc::new(dynamic),
-                policy,
             })
         }
         #[cfg(test)]
@@ -806,12 +802,9 @@ mod native {
             &self.bundle
         }
 
+        #[cfg(test)]
         fn directory_ref(&self) -> &boreas_pki::v4_address_directory::VerifiedDirectory {
             &self.directory
-        }
-
-        fn core_ref(&self) -> &boreas_pki::v4_attach::VerifiedCoreOperational {
-            &self.core
         }
 
         fn dispatch_for_session<G: super::super::dynamic_runtime::DynamicAddressGate>(
@@ -1751,19 +1744,19 @@ mod native {
     }
 
     impl AttachedSession {
-        fn serve_dynamic_core<G: super::super::dynamic_runtime::DynamicAddressGate>(
+        fn serve_dynamic_core(
             &mut self,
-            pool: &DynamicPoolRuntime,
-            bundle: &super::super::material::ProvisionedDynamic,
-            startup: &G,
+            pool: &mut dyn AddressDispatch,
+            provisioned: &super::super::material::ProvisionedCore,
             utc_floor: &mut u64,
             time_floor: u64,
-            scheduler: &mut Option<&mut dyn ReconciliationDriver>,
         ) -> Result<(), RunError> {
             use boreas_proto::v4::address::Message as AddrMsg;
             use boreas_tunnel::v4_attach_session::PrehandoffAddressEvent;
 
             let started = self.started;
+            let bundle = provisioned.require_dynamic_context().map_err(RunError::Material)?;
+            let policy = provisioned.policy();
             let grant = self.grant.clone();
             let peer_access = match &self._session {
                 LiveAttach::Core(session) => session.peer_initial_access().clone(),
@@ -1814,7 +1807,6 @@ mod native {
 
                 match event {
                     None => {
-                        drive_scheduler_turn(scheduler)?;
                         thread::sleep(Duration::from_millis(2));
                     }
                     Some((id, PrehandoffAddressEvent::Opened)) => {
@@ -1836,7 +1828,7 @@ mod native {
                             // this Edge's own `bundle`, never from another device's.
                             let identity = bundle
                                 .reverify_identity_for(
-                                    &pool.policy,
+                                    &policy,
                                     grant.device_id(),
                                     grant.identity_generation(),
                                     now_us,
@@ -1846,7 +1838,7 @@ mod native {
                         }
                         let identity_for_dispatch = bundle
                             .reverify_identity_for(
-                                &pool.policy,
+                                &policy,
                                 grant.device_id(),
                                 grant.identity_generation(),
                                 now_us,
@@ -1855,14 +1847,13 @@ mod native {
                         if matches!(msg, AddrMsg::SignedAck { .. }) {
                             // Only store token after dispatch succeeds.
                         }
-                        let result = pool.dispatch_for_session(
-                            startup,
-                            &peer_access,
-                            &grant,
-                            &identity_for_dispatch,
-                            msg,
+                        let result = pool.dispatch(AttachAddressRequest {
+                            access: peer_access.clone(),
+                            grant: grant.clone(),
+                            identity: identity_for_dispatch.clone(),
+                            message: msg,
                             now_us,
-                        );
+                        });
                         let resp_bytes = result?;
                         if let Some(framed) = resp_bytes {
                             // `ServerOwner::dispatch` wraps the canonical
@@ -1927,8 +1918,8 @@ mod native {
                     let (permit, lease_commit) = build_dynamic_commit_evidence(
                     &cert,
                     &ack_msg,
-                    pool.core_ref(),
-                    pool.directory_ref(),
+                    provisioned.operational_grant().verified(),
+                    bundle.directory(),
                     &grant,
                     now_us,
                     started,
@@ -1936,8 +1927,8 @@ mod native {
                 let proof = dynamic_proof_from_permit(&permit, &grant, started, now_us)?;
                 let bundle = OwnedDynamicLeaseBundle {
                     certificate: cert,
-                    core: pool.core_ref().clone(),
-                    directory: pool.directory_ref().clone(),
+                    core: provisioned.operational_grant().verified().clone(),
+                    directory: bundle.directory().clone(),
                     identity,
                     ack_result: ack_msg,
                     commit: lease_commit,
@@ -2731,9 +2722,12 @@ mod native {
 
         /// One fsynced snapshot contains the signed objects and all replay
         /// counters. Readers never combine different transaction generations.
-        fn read_attachment_state(&self) -> Result<Option<AttachmentState>, RunError> {
-            let bytes = self.read_if_present("attachment-state", MAX_DURABLE_RECORD)?;
+        fn read_attachment_state(&self, name: &str) -> Result<Option<AttachmentState>, RunError> {
+            let bytes = self.read_if_present(name, MAX_DURABLE_RECORD)?;
             let Some(bytes) = bytes else {
+                if name != ATTACHMENT_STATE {
+                    return Ok(None);
+                }
                 // Earlier milestone wrote three independent files. Never guess
                 // which ones survived a crash or silently roll back counters.
                 for name in [
@@ -2832,6 +2826,7 @@ mod native {
 
         fn commit_attachment(
             &self,
+            name: &str,
             key: [u8; 16],
             epoch: u64,
             position: Option<PermitPosition>,
@@ -2848,7 +2843,7 @@ mod native {
                 payload: payload.to_vec(),
             };
             next.validate()?;
-            if let Some(previous) = self.read_attachment_state()? {
+            if let Some(previous) = self.read_attachment_state(name)? {
                 if previous.key == next.key {
                     return if previous == next {
                         Ok(())
@@ -2874,15 +2869,15 @@ mod native {
                     }
                 }
             }
-            self.write_atomic("attachment-state", &next.encode()?)
+            self.write_atomic(name, &next.encode()?)
         }
 
-        fn read_attach_epoch(&self) -> Result<Option<u64>, RunError> {
-            Ok(self.read_attachment_state()?.map(|state| state.epoch))
+        fn read_attach_epoch(&self, name: &str) -> Result<Option<u64>, RunError> {
+            Ok(self.read_attachment_state(name)?.map(|state| state.epoch))
         }
 
-        fn read_permit_position(&self) -> Result<Option<PermitPosition>, RunError> {
-            Ok(self.read_attachment_state()?.and_then(|state| state.position_for_epoch()))
+        fn read_permit_position(&self, name: &str) -> Result<Option<PermitPosition>, RunError> {
+            Ok(self.read_attachment_state(name)?.and_then(|state| state.position_for_epoch()))
         }
     }
 
@@ -4077,16 +4072,16 @@ mod native {
         let local_target =
             LocalCoreTarget::from_verified(target_node).ok_or(RunError::AdmissionInput)?;
         let previous_attach_epoch = if edge.address.is_none() {
-            store.read_dynamic_attach_epoch(DYNAMIC_ATTACH_STATE)?.or(store.read_attach_epoch()?)
+            store.read_dynamic_attach_epoch(DYNAMIC_ATTACH_STATE)?.or(store.read_attach_epoch(ATTACHMENT_STATE)?)
         } else {
-            store.read_attach_epoch()?
+            store.read_attach_epoch(ATTACHMENT_STATE)?
         };
         let previous_permit = if edge.address.is_none() {
             None
         } else {
-            store.read_permit_position()?
+            store.read_permit_position(ATTACHMENT_STATE)?
         };
-        let requested_attach_epoch = next_attach_epoch(previous_attach_epoch)?;
+        let requested_attach_epoch = next_attach_epoch(previous_attach_epoch, now_us)?;
         let requested_expires = requested_expiry(&initial_access, now_us)?;
         let client_nonce = random32()?;
         let request = AttachRequest::from_initial_access(
@@ -4162,6 +4157,44 @@ mod native {
 
     /// Real named-Core ATTACH handoff for exactly one named static Edge.
     #[allow(clippy::too_many_arguments)]
+    /// The one serialized owner of the dynamic pool, as seen by an attachment
+    /// in progress. The pool is not `Send`, so an attachment on another thread
+    /// reaches it through a channel; the checks are the owner's either way.
+    trait AddressDispatch {
+        fn dispatch(&mut self, request: AttachAddressRequest) -> Result<Option<Vec<u8>>, RunError>;
+    }
+
+    struct AttachAddressRequest {
+        access: VerifiedInitialAccess,
+        grant: VerifiedAttachmentGrant,
+        identity: boreas_pki::v4_device_identity::VerifiedDeviceIdentity,
+        message: boreas_proto::v4::address::Message,
+        now_us: u64,
+    }
+
+    struct DirectAddressDispatch<'a, G> {
+        pool: &'a DynamicPoolRuntime,
+        startup: &'a G,
+    }
+
+    impl<G: super::super::dynamic_runtime::DynamicAddressGate> AddressDispatch
+        for DirectAddressDispatch<'_, G>
+    {
+        fn dispatch(&mut self, request: AttachAddressRequest) -> Result<Option<Vec<u8>>, RunError> {
+            self.pool.dispatch_for_session(
+                self.startup,
+                &request.access,
+                &request.grant,
+                &request.identity,
+                request.message,
+                request.now_us,
+            )
+        }
+    }
+
+    /// Attach one Edge on the thread that owns the pool. Used by the Core that
+    /// serves a single session; `run_core_multi` attaches on worker threads.
+    #[allow(clippy::too_many_arguments)]
     fn attach_core<G: super::super::dynamic_runtime::DynamicAddressGate>(
         exchange: VerifiedHelloExchange,
         config: &Config,
@@ -4174,8 +4207,46 @@ mod native {
         dynamic_pool: Option<&DynamicPoolRuntime>,
         startup: Option<&G>,
     ) -> Result<AttachedSession, RunError> {
+        let mut direct = dynamic_pool
+            .zip(startup)
+            .map(|(pool, startup)| DirectAddressDispatch { pool, startup });
+        attach_core_with(
+            exchange,
+            config,
+            provisioned,
+            class,
+            keepalive,
+            store,
+            utc_floor,
+            direct.as_mut().map(|dispatch| dispatch as &mut dyn AddressDispatch),
+            StaticAddressState::Unknown,
+        )
+    }
+
+    /// What the caller knows about earlier sessions on a static address.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum StaticAddressState {
+        /// Nothing: an earlier permit may still be in use, so none is issued.
+        Unknown,
+        /// This process is the only anchor of the address (it holds the state
+        /// lock) and has no live session on it. A permit works only inside the
+        /// session it was issued for, so every earlier one is already dead.
+        Released,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attach_core_with(
+        exchange: VerifiedHelloExchange,
+        config: &Config,
+        provisioned: &super::super::material::ProvisionedCore,
+        class: V4Transport,
+        keepalive: WsKeepaliveInterval,
+        store: &DurableStore,
+        utc_floor: &mut u64,
+        address_dispatch: Option<&mut dyn AddressDispatch>,
+        static_address: StaticAddressState,
+    ) -> Result<AttachedSession, RunError> {
         let initial_access = provisioned.initial_access().clone();
-        // `None`: an Edge admitted by record, which can only bootstrap a lease.
         let assignment = provisioned.static_assignment().cloned();
         let core = provisioned.operational_grant().verified().clone();
         let binding = ChannelBinding::from_exporter(exchange.channel_binding());
@@ -4190,28 +4261,32 @@ mod native {
         let target_node = core_node_id(provisioned.own_core().core_id())?;
         let local_target =
             LocalCoreTarget::from_verified(target_node).ok_or(RunError::AdmissionInput)?;
-        let admitted_record = assignment.is_none().then(|| {
+        let is_static = assignment.is_some();
+        let admitted = provisioned.is_admitted_edge().then(|| {
             AdmittedAttachCommit::record_name(
+                is_static,
                 initial_access.device_id(),
                 initial_access.identity_generation(),
             )
         });
-        let (previous_attach_epoch, previous_permit) = match admitted_record.as_deref() {
-            Some(name) => (store.read_dynamic_attach_epoch(name)?, None),
-            None => (store.read_attach_epoch()?, store.read_permit_position()?),
+        let record = admitted.as_deref().unwrap_or(ATTACHMENT_STATE);
+        let (previous_attach_epoch, previous_permit) = if is_static {
+            (store.read_attach_epoch(record)?, store.read_permit_position(record)?)
+        } else {
+            (store.read_dynamic_attach_epoch(record)?, None)
         };
-        let commit: Box<dyn CoreAttachCommit> = match admitted_record {
-            Some(name) => Box::new(AdmittedAttachCommit { store: store.fork()?, name }),
-            None => Box::new(store.fork()?),
-        };
-        // The snapshot preserves replay counters, not release/expiry fencing.
-        // A freshly-created ledger cannot prove that an earlier session has
-        // stopped using this address; never issue a second active permit.
-        if previous_permit.is_some() {
+        // The record preserves replay counters; it does not say whether the
+        // session holding the last permit is over. Never issue a second active
+        // permit without that knowledge.
+        if previous_permit.is_some() && static_address == StaticAddressState::Unknown {
             return Err(RunError::Ledger(
                 boreas_pki::v4_static::Error::AddressFenced,
             ));
         }
+        let commit: Box<dyn CoreAttachCommit> = match admitted {
+            Some(name) => Box::new(AdmittedAttachCommit { store: store.fork()?, name, is_static }),
+            None => Box::new(store.fork()?),
+        };
         // Sample UTC after starting the monotonic origin; this makes the
         // conversion conservative even if trusted_now_us takes time.
         let started = Instant::now();
@@ -4249,7 +4324,7 @@ mod native {
             )
             .map_err(RunError::Admission)?,
         );
-        let dynamic_enabled = provisioned.dynamic_context().is_some() && dynamic_pool.is_some();
+        let dynamic_enabled = provisioned.dynamic_context().is_some() && address_dispatch.is_some();
         let input = CoreAttachInput {
             admission,
             initial_access,
@@ -4296,9 +4371,9 @@ mod native {
             CoreBootstrapResult::GrantOnly(grant_box, committed, observed_utc) => {
                 let grant = *grant_box;
                 // Core serves the pre-handoff ADDRESS lane for this same session
-                // BEFORE `handoff_and_drive`, using the single pool-wide
-                // `DynamicPoolRuntime` (one global allocator, gated by startup).
-                let pool = dynamic_pool.ok_or(RunError::DynamicAddressLiveOwnerMissing)?;
+                // BEFORE handoff, through the single pool-wide owner (one global
+                // allocator, gated by the startup revocation state).
+                let dispatch = address_dispatch.ok_or(RunError::DynamicAddressLiveOwnerMissing)?;
                 let trusted_until_us = expires.min(grant.validity().1);
                 let mut outcome = AttachedSession::new_bootstrap_grant_only(
                     grant,
@@ -4308,10 +4383,8 @@ mod native {
                     started,
                     (trusted_until_us, observed_utc),
                 );
-                let startup = startup.ok_or(RunError::DynamicAddressLiveOwnerMissing)?;
                 let tf = *utc_floor;
-                let bundle = provisioned.require_dynamic_context().map_err(RunError::Material)?;
-                outcome.serve_dynamic_core(pool, bundle, startup, utc_floor, tf, &mut None)?;
+                outcome.serve_dynamic_core(dispatch, provisioned, utc_floor, tf)?;
                 outcome.set_peer_transport_info(exchange_spki, exchange_peer_id);
                 Ok(outcome)
             }
@@ -4428,11 +4501,17 @@ mod native {
         Ok(expires)
     }
 
-    fn next_attach_epoch(previous: Option<u64>) -> Result<u64, RunError> {
-        match previous {
-            None => Ok(1),
-            Some(previous) => previous.checked_add(1).ok_or(RunError::AttachExpiry),
-        }
+    /// The next attach epoch: above every one this Edge remembers, and above
+    /// any it may have forgotten.
+    ///
+    /// The Core accepts only a strictly larger epoch than the last it recorded
+    /// for the device. Counting by one alone locks a device out for good when
+    /// it dies after the Core recorded an attempt but before it did itself, or
+    /// when it loses its state. Trusted UTC keeps the sequence ahead without
+    /// relaxing the Core's rule.
+    fn next_attach_epoch(previous: Option<u64>, now_us: u64) -> Result<u64, RunError> {
+        let next = previous.map_or(Some(1), |previous| previous.checked_add(1));
+        Ok(next.ok_or(RunError::AttachExpiry)?.max(now_us))
     }
 
     fn random_nonzero<const N: usize>() -> Result<[u8; N], RunError> {
@@ -4477,6 +4556,7 @@ mod native {
                         None,
                     )?;
                     self.commit_attachment(
+                        ATTACHMENT_STATE,
                         request.verified_grant.attachment_id(),
                         verified_permit.attach_epoch(),
                         Some(verified_permit.position()),
@@ -4506,48 +4586,55 @@ mod native {
         }
     }
 
-    /// Replay record of the one Edge a document names (and of an Edge itself).
+    /// Replay records of the one Edge a document names (and of an Edge itself).
     const DYNAMIC_ATTACH_STATE: &str = "dynamic-attach-state";
+    const ATTACHMENT_STATE: &str = "attachment-state";
 
     /// Core commit for an Edge admitted by record. Devices count their attach
-    /// epochs independently, so each identity owns its replay record; sharing
-    /// one would refuse every device behind the highest counter. A static
-    /// permit is never accepted here.
+    /// epochs and static permits independently, so each identity owns its
+    /// replay record; sharing one would refuse every device behind the highest
+    /// counter. A record admits one kind of attachment and refuses the other.
     struct AdmittedAttachCommit {
         store: DurableStore,
         name: String,
+        is_static: bool,
     }
 
     impl AdmittedAttachCommit {
-        fn record_name(device_id: u16, identity_generation: u64) -> String {
-            format!("dynamic-attach-{device_id:04x}-{identity_generation:016x}")
+        fn record_name(is_static: bool, device_id: u16, identity_generation: u64) -> String {
+            let kind = if is_static { "static" } else { "dynamic" };
+            format!("{kind}-attach-{device_id:04x}-{identity_generation:016x}")
         }
     }
 
     impl CoreAttachCommit for AdmittedAttachCommit {
         fn commit(&mut self, request: CoreAttachCommitRequest<'_>) -> Result<(), AttachCommitError> {
-            if request.signed_permit.is_some()
-                || request.verified_permit.is_some()
-                || request.assignment.is_some()
-            {
-                return Err(AttachCommitError::Rejected);
-            }
             let payload = encode_attachment(
                 request.signed_grant,
-                None,
-                None,
+                request.signed_permit,
+                request.assignment,
                 request.attachment_expires_us,
                 request.permit_expires_us,
                 Some(request.request_id),
             )?;
-            self.store
-                .commit_dynamic_grant(
-                    &self.name,
-                    request.idempotency_key,
-                    request.verified_grant.attach_epoch(),
-                    &payload,
-                )
-                .map_err(map_commit)
+            let epoch = request.verified_grant.attach_epoch();
+            match (request.signed_permit, request.verified_permit, request.assignment) {
+                (Some(_), Some(permit), Some(_)) if self.is_static => self
+                    .store
+                    .commit_attachment(
+                        &self.name,
+                        request.idempotency_key,
+                        epoch,
+                        Some(permit.position()),
+                        &payload,
+                    )
+                    .map_err(map_commit),
+                (None, None, None) if !self.is_static => self
+                    .store
+                    .commit_dynamic_grant(&self.name, request.idempotency_key, epoch, &payload)
+                    .map_err(map_commit),
+                _ => Err(AttachCommitError::Rejected),
+            }
         }
     }
 
@@ -4571,6 +4658,7 @@ mod native {
                         Some(request.request_id),
                     )?;
                     self.commit_attachment(
+                        ATTACHMENT_STATE,
                         request.idempotency_key,
                         verified_permit.attach_epoch(),
                         Some(verified_permit.position()),

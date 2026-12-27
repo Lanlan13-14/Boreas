@@ -11,7 +11,8 @@ use std::cell::RefCell;
 
 use std::net::Ipv4Addr;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::os::fd::AsRawFd as _;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -382,15 +383,154 @@ const ROUTER_HOST_BATCH: usize = 256;
 /// Packets moved out of one session's inbound queue per router turn.
 const ROUTER_SESSION_BATCH: usize = 256;
 
-/// Bounded queues of one Edge session inside the Core's shared router.
+/// Wakes one thread out of its readiness wait, at most one write per sleep.
+pub struct Wake {
+    pending: AtomicBool,
+    sleeping: AtomicBool,
+    tx: std::os::unix::net::UnixStream,
+}
+
+/// The waiting side of a [`Wake`]; owned by exactly one thread.
+pub struct WakeReceiver {
+    wake: Arc<Wake>,
+    rx: std::os::unix::net::UnixStream,
+}
+
+impl Wake {
+    pub fn pair() -> std::io::Result<(Arc<Self>, WakeReceiver)> {
+        let (tx, rx) = std::os::unix::net::UnixStream::pair()?;
+        tx.set_nonblocking(true)?;
+        rx.set_nonblocking(true)?;
+        let wake = Arc::new(Self { pending: AtomicBool::new(false), sleeping: AtomicBool::new(false), tx });
+        Ok((wake.clone(), WakeReceiver { wake, rx }))
+    }
+
+    /// Call after publishing work. Cheap while the owner is busy: only a
+    /// sleeping owner costs a system call.
+    pub fn notify(&self) {
+        self.pending.store(true, Ordering::SeqCst);
+        if self.sleeping.swap(false, Ordering::SeqCst) {
+            // A full pipe already holds an unread wake-up.
+            let _ = std::io::Write::write(&mut &self.tx, &[1]);
+        }
+    }
+}
+
+impl WakeReceiver {
+    pub fn fd(&self) -> i32 {
+        self.rx.as_raw_fd()
+    }
+
+    /// Announce a blocking wait. `false`: work arrived meanwhile, do not
+    /// block. Work published after this call always makes `fd` readable.
+    pub fn may_sleep(&self) -> bool {
+        self.wake.sleeping.store(true, Ordering::SeqCst);
+        if self.wake.pending.swap(false, Ordering::SeqCst) {
+            self.wake.sleeping.store(false, Ordering::SeqCst);
+            return false;
+        }
+        true
+    }
+
+    /// End a wait, before looking for work again.
+    pub fn awake(&self) {
+        self.wake.sleeping.store(false, Ordering::SeqCst);
+        self.wake.pending.store(false, Ordering::SeqCst);
+        let mut bytes = [0u8; 64];
+        while matches!(std::io::Read::read(&mut &self.rx, &mut bytes), Ok(n) if n > 0) {}
+    }
+}
+
+/// Packets waiting to be sealed for one Edge, filled by any router thread and
+/// drained by the one that owns the session.
+pub struct PeerQueue {
+    owner: Ipv4Addr,
+    packets: Mutex<VecDeque<Vec<u8>>>,
+    wake: Arc<Wake>,
+}
+
+/// Which live session owns which overlay address, shared by all routers.
 ///
-/// `to_peer` only ever receives packets the router has bound to this session's
+/// The table selects a queue and authorizes nothing: the session behind it
+/// re-verifies every packet. An address has at most one live owner.
+#[derive(Default)]
+pub struct RouteTable {
+    peers: RwLock<HashMap<Ipv4Addr, Arc<PeerQueue>>>,
+}
+
+impl RouteTable {
+    fn bind(&self, owner: Ipv4Addr, wake: Arc<Wake>) -> Option<Arc<PeerQueue>> {
+        let mut peers = self.peers.write().ok()?;
+        if peers.contains_key(&owner) {
+            return None;
+        }
+        let queue = Arc::new(PeerQueue { owner, packets: Mutex::new(VecDeque::new()), wake });
+        peers.insert(owner, queue.clone());
+        Some(queue)
+    }
+
+    fn unbind(&self, queue: &Arc<PeerQueue>) {
+        if let Ok(mut peers) = self.peers.write()
+            && peers.get(&queue.owner).is_some_and(|bound| Arc::ptr_eq(bound, queue))
+        {
+            peers.remove(&queue.owner);
+        }
+        if let Ok(mut packets) = queue.packets.lock() {
+            packets.clear();
+        }
+    }
+
+    /// Queue one packet for the exact owner of `destination`; `false` drops it.
+    fn send(&self, destination: Ipv4Addr, packet: Vec<u8>, sender: &Arc<Wake>) -> bool {
+        let Ok(peers) = self.peers.read() else {
+            return false;
+        };
+        let Some(queue) = peers.get(&destination) else {
+            return false;
+        };
+        {
+            let Ok(mut packets) = queue.packets.lock() else {
+                return false;
+            };
+            if packets.len() >= SESSION_QUEUE_CAP {
+                return false;
+            }
+            packets.push_back(packet);
+        }
+        if !Arc::ptr_eq(&queue.wake, sender) {
+            queue.wake.notify();
+        }
+        true
+    }
+}
+
+/// One Edge session's two directions inside the router of its own thread.
+///
+/// `peer` only ever receives packets the router has bound to this session's
 /// own address; `from_peer` only ever holds packets that this session's
 /// authority already verified as originating from that same address.
 pub struct SessionQueues {
-    owner: Ipv4Addr,
-    to_peer: RefCell<VecDeque<Vec<u8>>>,
+    peer: Arc<PeerQueue>,
+    /// Packets already taken from `peer`, so one lock moves a whole batch.
+    staged: RefCell<VecDeque<Vec<u8>>>,
     from_peer: RefCell<VecDeque<Vec<u8>>>,
+}
+
+impl SessionQueues {
+    fn next_for_peer(&self) -> Option<Vec<u8>> {
+        let mut staged = self.staged.borrow_mut();
+        if staged.is_empty()
+            && let Ok(mut packets) = self.peer.packets.lock()
+        {
+            std::mem::swap(&mut *staged, &mut *packets);
+        }
+        staged.pop_front()
+    }
+
+    fn has_packets_for_peer(&self) -> bool {
+        !self.staged.borrow().is_empty()
+            || self.peer.packets.lock().is_ok_and(|packets| !packets.is_empty())
+    }
 }
 
 /// The device side of one live BUSINESS runtime.
@@ -430,7 +570,7 @@ impl PacketIo for TunView {
     fn read_packet(&self) -> Result<Option<Vec<u8>>, TunError> {
         match self {
             Self::Direct { io, .. } => io.read_packet(),
-            Self::Routed(queues) => Ok(queues.to_peer.borrow_mut().pop_front()),
+            Self::Routed(queues) => Ok(queues.next_for_peer()),
         }
     }
 
@@ -466,7 +606,8 @@ pub struct RouterStats {
     pub dropped: u64,
 }
 
-/// The Core's single shared TUN and the per-destination session table.
+/// One data-plane thread's view of the Core's single shared TUN: its own queue
+/// of the device, its own sessions, and the route table all threads share.
 ///
 /// Routing selects a queue; it never authorizes. Each session's own
 /// [`LivePacketAuthority`] re-verifies every packet. The router adds the
@@ -481,16 +622,25 @@ pub struct RouterStats {
 pub struct CoreRouter {
     physical: Box<dyn PacketIo>,
     core_vip: Ipv4Addr,
+    table: Arc<RouteTable>,
+    wake: Arc<Wake>,
     sessions: HashMap<Ipv4Addr, Rc<SessionQueues>>,
     order: Vec<Ipv4Addr>,
     stats: RouterStats,
 }
 
 impl CoreRouter {
-    pub fn new<P: PacketIo + 'static>(physical: P, core_vip: Ipv4Addr) -> Self {
+    pub fn new<P: PacketIo + 'static>(
+        physical: P,
+        core_vip: Ipv4Addr,
+        table: Arc<RouteTable>,
+        wake: Arc<Wake>,
+    ) -> Self {
         Self {
             physical: Box::new(physical),
             core_vip,
+            table,
+            wake,
             sessions: HashMap::new(),
             order: Vec::new(),
             stats: RouterStats::default(),
@@ -500,12 +650,12 @@ impl CoreRouter {
     /// Bind one verified Edge address to a fresh queue pair. Refuses the Core
     /// VIP and an address that is already bound to a live session.
     pub fn attach(&mut self, edge_ip: Ipv4Addr) -> Option<TunView> {
-        if edge_ip == self.core_vip || self.sessions.contains_key(&edge_ip) {
+        if edge_ip == self.core_vip {
             return None;
         }
         let queues = Rc::new(SessionQueues {
-            owner: edge_ip,
-            to_peer: RefCell::new(VecDeque::new()),
+            peer: self.table.bind(edge_ip, self.wake.clone())?,
+            staged: RefCell::new(VecDeque::new()),
             from_peer: RefCell::new(VecDeque::new()),
         });
         self.sessions.insert(edge_ip, queues.clone());
@@ -516,7 +666,8 @@ impl CoreRouter {
     /// Unbind an address; queued packets for it are discarded.
     pub fn detach(&mut self, edge_ip: Ipv4Addr) {
         if let Some(queues) = self.sessions.remove(&edge_ip) {
-            queues.to_peer.borrow_mut().clear();
+            self.table.unbind(&queues.peer);
+            queues.staged.borrow_mut().clear();
             queues.from_peer.borrow_mut().clear();
         }
         self.order.retain(|ip| *ip != edge_ip);
@@ -536,19 +687,7 @@ impl CoreRouter {
     pub fn has_queued(&self, edge_ip: Ipv4Addr) -> bool {
         self.sessions
             .get(&edge_ip)
-            .is_some_and(|queues| !queues.to_peer.borrow().is_empty())
-    }
-
-    fn enqueue_for(&mut self, destination: Ipv4Addr, packet: Vec<u8>) -> bool {
-        let Some(target) = self.sessions.get(&destination) else {
-            return false;
-        };
-        let mut queue = target.to_peer.borrow_mut();
-        if queue.len() >= SESSION_QUEUE_CAP {
-            return false;
-        }
-        queue.push_back(packet);
-        true
+            .is_some_and(|queues| queues.has_packets_for_peer())
     }
 
     /// One bounded routing turn in both directions. A device error is fatal
@@ -562,7 +701,7 @@ impl CoreRouter {
             progressed = true;
             let routed = match packet_addresses(&packet) {
                 Some((src, dst)) if src == self.core_vip && dst != self.core_vip => {
-                    self.enqueue_for(dst, packet)
+                    self.table.send(dst, packet, &self.wake)
                 }
                 _ => false,
             };
@@ -586,7 +725,7 @@ impl CoreRouter {
                     self.stats.dropped += 1;
                     continue;
                 };
-                if src != queues.owner || dst == queues.owner {
+                if src != owner || dst == owner {
                     self.stats.dropped += 1;
                     continue;
                 }
@@ -599,7 +738,7 @@ impl CoreRouter {
                         }
                         Err(error) => return Err(error),
                     }
-                } else if self.enqueue_for(dst, packet) {
+                } else if self.table.send(dst, packet, &self.wake) {
                     self.stats.relayed += 1;
                 } else {
                     self.stats.dropped += 1;
@@ -802,12 +941,12 @@ pub fn read_address_message(live: &mut LiveSession, id: StreamId, now_us: u64) -
 /// renewal/release transaction on an established session. Every state change
 /// calls `persist_external` (the real `DurableStore` atomic write) BEFORE
 /// updating the local mirror, so a failed durable write never advances state.
-pub type PersistCallback = Box<dyn FnMut(&boreas_tunnel::v4_address_client::Durable) -> Result<(), String>>;
+pub type PersistCallback = Box<dyn FnMut(&boreas_tunnel::v4_address_client::Durable) -> Result<(), String> + Send>;
 
 pub struct RenewStore {
     pub mirror: Option<boreas_tunnel::v4_address_client::Durable>,
     pub persist_external: PersistCallback,
-    pub clear_external: Box<dyn FnMut() -> Result<(), String>>,
+    pub clear_external: Box<dyn FnMut() -> Result<(), String> + Send>,
 }
 
 impl super::address_owner::ClientStateStore for RenewStore {
@@ -1064,6 +1203,7 @@ pub type PoolSender = std::sync::mpsc::Sender<(PoolRequest, std::sync::mpsc::Sen
 /// ADDRESS messages are still handled strictly in order.
 pub struct PoolPort {
     tx: PoolSender,
+    owner: Arc<Wake>,
     pending: Option<PendingPool>,
 }
 
@@ -1075,8 +1215,8 @@ struct PendingPool {
 }
 
 impl PoolPort {
-    pub fn new(tx: PoolSender) -> Self {
-        Self { tx, pending: None }
+    pub fn new(tx: PoolSender, owner: Arc<Wake>) -> Self {
+        Self { tx, owner, pending: None }
     }
 }
 
@@ -1241,11 +1381,6 @@ impl<'a> SessionPump<'a> {
     /// The verified peer address this session forwards for.
     pub fn edge_ip(&self) -> Ipv4Addr {
         self.edge_lease_ip
-    }
-
-    /// Shared committed-expiry cell (the pool owner may only advance it).
-    pub fn expiry_cell(&self) -> Arc<AtomicU64> {
-        self.expires_cell.clone()
     }
 
     fn finish(&mut self, outcome: Result<String, String>) -> Step {
@@ -1470,6 +1605,7 @@ impl SessionPump<'_> {
             port.tx
                 .send((PoolRequest { grant: self.spec.grant.clone(), edge_ip: self.edge_lease_ip, msg }, reply_tx))
                 .map_err(|_| "address pool owner is gone".to_owned())?;
+            port.owner.notify();
             port.pending = Some(PendingPool { stream: id, release, rx: reply_rx, since: Instant::now() });
             break;
         }
@@ -1770,10 +1906,58 @@ mod router_tests {
     const A: Ipv4Addr = Ipv4Addr::new(10, 20, 50, 2);
     const B: Ipv4Addr = Ipv4Addr::new(10, 20, 50, 3);
 
+    fn router(physical: VirtualTun) -> CoreRouter {
+        CoreRouter::new(physical, VIP, Arc::default(), Wake::pair().unwrap().0)
+    }
+
+    #[test]
+    fn routers_on_two_threads_share_one_table_and_wake_only_the_owner() {
+        let table = Arc::new(RouteTable::default());
+        let ((wake_a, sleep_a), (wake_b, sleep_b)) = (Wake::pair().unwrap(), Wake::pair().unwrap());
+        let (tun_a, host) = VirtualTun::try_pair(64, 64, 1500).unwrap();
+        let (tun_b, _host_b) = VirtualTun::try_pair(64, 64, 1500).unwrap();
+        let mut first = CoreRouter::new(tun_a, VIP, table.clone(), wake_a);
+        let mut second = CoreRouter::new(tun_b, VIP, table, wake_b);
+        let view_a = first.attach(A).unwrap();
+        let TunView::Routed(qb) = second.attach(B).unwrap() else { panic!() };
+        assert!(second.attach(A).is_none(), "an address has one owner across threads");
+
+        let readable = |receiver: &WakeReceiver| {
+            let mut waiter = Waiter::default();
+            let slot = waiter.add(receiver.fd(), false);
+            waiter.wait(Duration::ZERO, true);
+            waiter.is_ready(slot)
+        };
+        assert!(sleep_a.may_sleep() && sleep_b.may_sleep());
+        // A -> B crosses threads: only B's owner is woken.
+        let a_to_b = udp([10, 20, 50, 2], [10, 20, 50, 3], 5, 6);
+        view_a.write_packet(&a_to_b).unwrap();
+        first.turn().unwrap();
+        assert!(readable(&sleep_b) && !readable(&sleep_a));
+        sleep_b.awake();
+        assert!(!readable(&sleep_b));
+        assert!(second.has_queued(B));
+        assert_eq!(qb.next_for_peer(), Some(a_to_b.clone()));
+        // The device may hand a packet for B to the other thread's queue.
+        host.write_packet(&udp([10, 20, 1, 1], [10, 20, 50, 3], 1, 2)).unwrap();
+        first.turn().unwrap();
+        assert!(qb.next_for_peer().is_some());
+        // Work published before a sleep is never slept through.
+        view_a.write_packet(&a_to_b).unwrap();
+        first.turn().unwrap();
+        assert!(!sleep_b.may_sleep());
+        // An owner leaving frees the address; a stale handle cannot unbind it.
+        let stale = qb.peer.clone();
+        second.detach(B);
+        assert!(first.attach(B).is_some());
+        first.table.unbind(&stale);
+        assert!(second.attach(B).is_none());
+    }
+
     #[test]
     fn router_binds_provenance_and_relays_only_to_exact_owner() {
         let (physical, host) = VirtualTun::try_pair(64, 64, 1500).unwrap();
-        let mut router = CoreRouter::new(physical, VIP);
+        let mut router = router(physical);
         let TunView::Routed(qa) = router.attach(A).unwrap() else { panic!() };
         let TunView::Routed(qb) = router.attach(B).unwrap() else { panic!() };
         assert!(router.attach(A).is_none(), "one live session per address");
@@ -1784,7 +1968,7 @@ mod router_tests {
         host.write_packet(&udp([10, 20, 1, 1], [10, 20, 50, 2], 1, 2)).unwrap();
         host.write_packet(&udp([10, 20, 50, 3], [10, 20, 50, 2], 1, 2)).unwrap();
         router.turn().unwrap();
-        assert_eq!(qa.to_peer.borrow().len(), 1);
+        assert!(qa.next_for_peer().is_some() && !qa.has_packets_for_peer());
         assert_eq!(router.stats().dropped, 1);
 
         // A -> B relays; A claiming B's source, or targeting itself, drops.
@@ -1798,8 +1982,8 @@ mod router_tests {
         let a_to_vip = udp([10, 20, 50, 2], [10, 20, 1, 1], 5, 6);
         TunView::Routed(qa.clone()).write_packet(&a_to_vip).unwrap();
         router.turn().unwrap();
-        assert_eq!(qb.to_peer.borrow_mut().pop_front(), Some(a_to_b));
-        assert!(qb.to_peer.borrow().is_empty());
+        assert_eq!(qb.next_for_peer(), Some(a_to_b));
+        assert_eq!(qb.next_for_peer(), None);
         assert_eq!(host.read_packet().unwrap(), Some(a_to_vip));
         assert_eq!(host.read_packet().unwrap(), None);
         assert_eq!(router.stats().relayed, 1);
@@ -1807,14 +1991,14 @@ mod router_tests {
 
         // Detach discards queued packets and frees the address.
         router.detach(A);
-        assert!(qa.to_peer.borrow().is_empty());
+        assert!(!qa.has_packets_for_peer());
         assert!(router.attach(A).is_some());
     }
 
     #[test]
     fn routed_queue_is_bounded() {
         let (physical, _host) = VirtualTun::try_pair(4, 4, 1500).unwrap();
-        let mut router = CoreRouter::new(physical, VIP);
+        let mut router = router(physical);
         let view = router.attach(A).unwrap();
         let packet = udp([10, 20, 50, 2], [10, 20, 1, 1], 1, 2);
         for _ in 0..SESSION_QUEUE_CAP {

@@ -5,16 +5,15 @@
 // Thread model:
 //
 // * main thread — the control plane. It owns everything that is `!Send` or
-//   must stay strictly serialized: the dynamic ADDRESS pool, the durable
-//   attachment store, ATTACH and pre-handoff ADDRESS on each new connection,
-//   the reconciliation scheduler and every pool request coming back from the
-//   data plane.
-// * handshake workers — one per accepted socket (bounded): outer TLS/WSS,
-//   named inner TLS and HELLO. A slow or hostile peer can only stall its own
-//   worker, never the live sessions or the accept loop.
-// * data-plane thread — the only owner of the shared Core TUN. It drives
-//   every sealed BUSINESS session with the batch pump and routes packets
-//   between the Core host stack and the sessions, including Edge <-> Edge.
+//   must stay strictly serialized: the dynamic ADDRESS pool, revocation state
+//   and the reconciliation scheduler. It never waits for one peer.
+// * connection workers — one per connection in progress (bounded). TLS/WSS and
+//   HELLO first, then, once the main thread has cleared the device, ATTACH,
+//   pre-handoff ADDRESS and handoff. Pool operations go back to the main
+//   thread. A slow or hostile peer stalls only its own worker.
+// * data-plane threads — each owns one queue of the single shared TUN and the
+//   sessions assigned to it, and routes packets between the Core host stack
+//   and the sessions, including Edge <-> Edge across threads.
 //
 // Nothing here relaxes an authorization rule: each session keeps its own
 // `LivePacketAuthority`, revocation halt flag, lease expiry and freshness
@@ -23,6 +22,20 @@
 /// Concurrent unauthenticated handshakes; further sockets wait in the kernel
 /// accept queue until a worker finishes.
 const MAX_PENDING_HANDSHAKES: usize = 16;
+/// Authenticated devices attaching at the same time, waiting ones included.
+const MAX_PENDING_ATTACHES: usize = 64;
+/// How long a device waits for its own previous session to be torn down.
+const SUPERSEDE_BUDGET: Duration = Duration::from_secs(5);
+/// How long an attachment waits for the pool owner's answer.
+const POOL_ANSWER_BUDGET: Duration = Duration::from_secs(15);
+/// Data-plane threads; more would only add wake-ups on common hosts.
+const MAX_DATA_PLANE_THREADS: usize = 8;
+/// Longest control-plane wait without an event, and with a Core-to-Core
+/// scheduler to drive.
+const CONTROL_IDLE: Duration = Duration::from_millis(100);
+const SCHEDULER_IDLE: Duration = Duration::from_millis(20);
+/// Repeated refusals of one kind are reported at most this often.
+const REFUSAL_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 /// Cadence of the pool owner's own look at each live lease. The data plane
 /// already stops at the committed expiry by itself, and releases and
 /// revocations arrive on their own paths; this is the independent backstop.
@@ -31,6 +44,55 @@ const POOL_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// Cadence of the control plane's per-session revocation/ownership check;
 /// well inside `SHARED_FRESHNESS_WINDOW_US`.
 const FRESHNESS_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Set by the first SIGTERM or SIGINT; see [`StopSignals`].
+static STOP_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Lets a Core finish the durable commit it is in before it stops.
+///
+/// State stores refuse a half-written commit on the next start, on purpose, so
+/// an ordinary service stop must never interrupt one. The handler only records
+/// the request; a second signal has its default effect and ends the process at
+/// once. Dropping this restores the previous handlers.
+struct StopSignals {
+    previous: [(libc::c_int, libc::sighandler_t); 2],
+}
+
+impl StopSignals {
+    fn install() -> Self {
+        extern "C" fn request(signal: libc::c_int) {
+            STOP_REQUESTED.store(true, Ordering::Release);
+            // SAFETY: `signal` is async-signal-safe and restores the default
+            // disposition of the signal being handled.
+            unsafe { libc::signal(signal, libc::SIG_DFL) };
+        }
+        STOP_REQUESTED.store(false, Ordering::Release);
+        let previous = [libc::SIGTERM, libc::SIGINT].map(|signal| {
+            // SAFETY: the handler is async-signal-safe (one atomic store and
+            // `signal`) and stays valid for the whole program.
+            (signal, unsafe { libc::signal(signal, request as *const () as libc::sighandler_t) })
+        });
+        Self { previous }
+    }
+
+    fn requested() -> bool {
+        STOP_REQUESTED.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for StopSignals {
+    fn drop(&mut self) {
+        for (signal, handler) in self.previous {
+            if handler != libc::SIG_ERR {
+                // SAFETY: reinstalls a disposition this process had before.
+                unsafe { libc::signal(signal, handler) };
+            }
+        }
+    }
+}
+
+/// Final summary of a Core that was asked to stop.
+const CORE_STOPPED: &str = "core-stopped";
 
 /// A session handed from the control plane to the data plane.
 struct CoreSessionStart {
@@ -47,8 +109,6 @@ enum DataPlaneCommand {
 }
 
 enum DataPlaneEvent {
-    /// The data plane bound the session; `expiry` is its live lease cell.
-    Started { session_id: [u8; 16], expiry: Arc<AtomicU64> },
     /// The session ended (peer close, lease end, revocation or error); only
     /// that session is retired.
     Ended { session_id: [u8; 16] },
@@ -57,14 +117,15 @@ enum DataPlaneEvent {
 
 /// Control-plane record of one live Edge session.
 struct CoreSessionRecord {
-    outcome: AttachedSession,
+    /// Index of the data-plane thread that owns the session.
+    thread: usize,
     edge_ip: std::net::Ipv4Addr,
     grant: VerifiedAttachmentGrant,
     dynamic: bool,
     stop: super::super::business_live::StopFlag,
     freshness: Arc<super::super::business_live::SharedFreshness>,
     /// This Edge's own evidence; see [`CoreHandshake::admitted`].
-    admitted: Option<Box<super::super::material::ProvisionedCore>>,
+    admitted: Option<Arc<super::super::material::ProvisionedCore>>,
 }
 
 /// The single-session runtime's owner probe, as one function: the trusted
@@ -182,63 +243,20 @@ fn core_session_principal(grant: &VerifiedAttachmentGrant) -> boreas_pki::v4_rev
     }
 }
 
-/// Scheduler wrapper used while the control plane is busy with one new
-/// connection's handoff: each idle turn also refreshes live sessions, so a
-/// slow handoff does not pause everyone else's forwarding.
-struct HousekeepingDriver<'r, 's, C, F>
-where
-    C: boreas_pki::v4_address_store::Checkpoint + Send + 'static,
-    F: FnMut(
-            &boreas_proto::v4_revocation::Statement,
-            &boreas_pki::v4_revoke_fence::Impact,
-            u64,
-        ) -> io::Result<boreas_pki::v4_revocation_log::FenceState>
-        + Send
-        + 'static,
-{
-    inner: &'r mut Option<&'s mut dyn ReconciliationDriver>,
-    startup: &'r super::super::revocation_runtime::CoreStartup<C, F>,
-    sessions: &'r std::collections::HashMap<[u8; 16], CoreSessionRecord>,
-    utc_floor: u64,
-}
-
-impl<C, F> ReconciliationDriver for HousekeepingDriver<'_, '_, C, F>
-where
-    C: boreas_pki::v4_address_store::Checkpoint + Send + 'static,
-    F: FnMut(
-            &boreas_proto::v4_revocation::Statement,
-            &boreas_pki::v4_revoke_fence::Impact,
-            u64,
-        ) -> io::Result<boreas_pki::v4_revocation_log::FenceState>
-        + Send
-        + 'static,
-{
-    fn drive_once(&mut self) -> Result<(), RunError> {
-        refresh_core_freshness(self.startup, self.sessions, &mut self.utc_floor)?;
-        drive_scheduler_turn(self.inner)
-    }
-
-    fn offer_peer_exchange(&mut self, exchange: VerifiedHelloExchange) -> Result<bool, RunError> {
-        match self.inner.as_mut() {
-            Some(inner) => inner.offer_peer_exchange(exchange),
-            None => Err(RunError::RevocationStartup(
-                super::super::revocation_runtime::StartupError::CorePeerMismatch,
-            )),
-        }
-    }
-}
-
 /// One peer that finished TLS and HELLO on a worker.
 struct CoreHandshake {
+    connection: ConnectionId,
     exchange: VerifiedHelloExchange,
     class: V4Transport,
     entrance: PeerEntrance,
     /// Material verified for this Edge when it was admitted by record; `None`
     /// for the Edge named in the Core document and for Core peers.
-    admitted: Option<Box<super::super::material::ProvisionedCore>>,
+    admitted: Option<Arc<super::super::material::ProvisionedCore>>,
 }
 
-type HandshakeResult = Result<CoreHandshake, RunError>;
+/// Names one accepted socket while a worker is still busy with it.
+type ConnectionId = u64;
+type HandshakeResult = (ConnectionId, Result<CoreHandshake, RunError>);
 
 /// Peer-caused handshake failures. They drop that socket only; every other
 /// failure is local and stops the Core, exactly like the single-session path.
@@ -251,20 +269,134 @@ fn handshake_failure_is_peer(error: &RunError) -> bool {
     }
 }
 
-/// Peer-caused ATTACH/handoff failures for one connection. The Core keeps
-/// serving everyone else; local state, ledger and time failures stay fatal.
-fn admission_failure_is_peer(error: &RunError) -> bool {
-    matches!(
-        error,
-        RunError::Attach(_)
-            | RunError::AttachProtocol
-            | RunError::AttachTimeout
-            | RunError::AttachExpiry
-            | RunError::Business(_)
-            | RunError::BusinessProtocol
-            | RunError::Admission(_)
-            | RunError::AdmissionInput
-    ) || handshake_failure_is_peer(error)
+/// Reports why connections are refused, without peer data and rate limited:
+/// an operator can tell a revoked or expired device from a network problem.
+#[derive(Default)]
+struct RefusalLog {
+    last: std::collections::HashMap<(&'static str, &'static str), Instant>,
+}
+
+impl RefusalLog {
+    fn report(&mut self, stage: &'static str, error: &RunError) {
+        let now = Instant::now();
+        let last = self.last.entry((stage, error.code())).or_insert(now);
+        if *last == now || now.duration_since(*last) >= REFUSAL_REPORT_INTERVAL {
+            *last = now;
+            eprintln!("boreas: connection refused at {stage}: {}", error.code());
+        }
+    }
+}
+
+/// Pool operations of one attachment, carried out by the main thread.
+type AttachPoolMessage = (AttachAddressRequest, mpsc::Sender<Result<Option<Vec<u8>>, RunError>>);
+
+struct RemoteAddressDispatch {
+    tx: mpsc::Sender<AttachPoolMessage>,
+    owner: Arc<super::super::business_live::Wake>,
+}
+
+impl AddressDispatch for RemoteAddressDispatch {
+    fn dispatch(&mut self, request: AttachAddressRequest) -> Result<Option<Vec<u8>>, RunError> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.tx
+            .send((request, reply_tx))
+            .map_err(|_| RunError::DynamicAddressLiveOwnerMissing)?;
+        self.owner.notify();
+        reply_rx
+            .recv_timeout(POOL_ANSWER_BUDGET)
+            .map_err(|_| RunError::DynamicAddressLiveOwnerMissing)?
+    }
+}
+
+/// Identity a device proved in TLS: `(device id, identity generation)`.
+type DeviceKey = (u16, u64);
+
+/// A device whose attachment is complete and sealed.
+struct ReadyEdge {
+    start: Box<CoreSessionStart>,
+    edge_ip: std::net::Ipv4Addr,
+    grant: VerifiedAttachmentGrant,
+    admitted: Option<Arc<super::super::material::ProvisionedCore>>,
+}
+
+/// Facts shared by every attachment of this Core.
+#[derive(Clone, Copy)]
+struct AttachScope<'a> {
+    config: &'a Config,
+    named: &'a super::super::material::ProvisionedCore,
+    store: &'a DurableStore,
+    core_vip: std::net::Ipv4Addr,
+    overlay: super::super::business_live::OverlayPrefix,
+}
+
+/// ATTACH, pre-handoff ADDRESS and handoff of one cleared device.
+fn core_attach_worker(
+    scope: AttachScope<'_>,
+    handshake: CoreHandshake,
+    keepalive: WsKeepaliveInterval,
+    mut dispatch: Option<RemoteAddressDispatch>,
+) -> Result<ReadyEdge, RunError> {
+    let CoreHandshake { exchange, class, admitted, .. } = handshake;
+    let material = admitted.as_deref().unwrap_or(scope.named);
+    let mut utc_floor = trusted_now_us()?;
+    let mut outcome = attach_core_with(
+        exchange,
+        scope.config,
+        material,
+        class,
+        keepalive,
+        scope.store,
+        &mut utc_floor,
+        dispatch.as_mut().map(|dispatch| dispatch as &mut dyn AddressDispatch),
+        StaticAddressState::Released,
+    )?;
+    if !outcome._session.is_present() {
+        return Err(RunError::Permit("session-not-present"));
+    }
+    let now_us = observe_at_least(&mut utc_floor, outcome.utc_floor)?;
+    time_before_expiry(now_us, outcome.trusted_until_us)?;
+    let _applied = apply_after_attach(&mut outcome, scope.config, now_us, scope.store)?;
+    let business = handoff_session(&mut outcome, &mut utc_floor, now_us, &mut None)?;
+    let (start, edge_ip) =
+        core_session_start(business, &outcome, scope.config, material, scope.core_vip, scope.overlay)?;
+    let grant = outcome.grant.clone();
+    outcome.retire()?;
+    Ok(ReadyEdge { start, edge_ip, grant, admitted })
+}
+
+/// What the main thread decided about one authenticated device.
+enum Clearance {
+    Attach,
+    /// Its own earlier attachment or session is still being torn down.
+    Wait,
+    Refuse,
+}
+
+/// Decide whether `device` may attach now. Two rules keep one address with one
+/// holder: a device attaches once at a time, and a static address whose
+/// previous session is still live is released first. Only the same device can
+/// supersede a session; an address held by another one is refused.
+fn clear_device(
+    device: DeviceKey,
+    static_address: Option<std::net::Ipv4Addr>,
+    attaching: &std::collections::HashSet<DeviceKey>,
+    sessions: &std::collections::HashMap<[u8; 16], CoreSessionRecord>,
+    wake: impl Fn(usize),
+) -> Clearance {
+    if attaching.contains(&device) {
+        return Clearance::Wait;
+    }
+    let holder = static_address
+        .and_then(|address| sessions.values().find(|record| record.edge_ip == address));
+    match holder {
+        None => Clearance::Attach,
+        Some(record) if (record.grant.device_id(), record.grant.identity_generation()) == device => {
+            record.stop.store(true, Ordering::Release);
+            wake(record.thread);
+            Clearance::Wait
+        }
+        Some(_) => Clearance::Refuse,
+    }
 }
 
 /// Outer transport, named inner TLS and HELLO for one accepted socket.
@@ -278,8 +410,9 @@ fn core_handshake_worker(
     provisioned: &super::super::material::ProvisionedCore,
     admissions: &Path,
     index: usize,
+    connection: ConnectionId,
     tcp: TcpStream,
-) -> HandshakeResult {
+) -> Result<CoreHandshake, RunError> {
     let deadline = Instant::now()
         .checked_add(DIAL_BUDGET)
         .ok_or(RunError::Deadline)?;
@@ -317,7 +450,7 @@ fn core_handshake_worker(
         let record = super::super::edge_admission::lookup(admissions, key)?;
         let material = record.provision(config, now_us).ok()?;
         let evidence = material.edge_hop_evidence().ok()?;
-        *admitted.borrow_mut() = Some(material);
+        *admitted.borrow_mut() = Some(Arc::from(material));
         Some(evidence)
     };
     let inner = acceptor
@@ -328,7 +461,7 @@ fn core_handshake_worker(
     drop(watch);
     let entrance = classify_peer_role(inner.peer().role());
     let exchange = core_hello(inner, config, core, provisioned, trusted_now_us()?, deadline)?;
-    Ok(CoreHandshake { exchange, class, entrance, admitted })
+    Ok(CoreHandshake { connection, exchange, class, entrance, admitted })
 }
 
 /// One Core process-wide TUN carrying the Core VIP and the overlay route, which
@@ -338,7 +471,8 @@ fn core_shared_network(
     provisioned: &super::super::material::ProvisionedCore,
     core_vip: std::net::Ipv4Addr,
 ) -> Result<LinuxNetGuard, RunError> {
-    let tun = LinuxTunSettings::create(None, MAX_LINUX_TUN_MTU);
+    let mut tun = LinuxTunSettings::create(None, MAX_LINUX_TUN_MTU);
+    tun.multi_queue = true;
     let net_id = config.trust.network.octets();
     let now_us = trusted_now_us()?;
     let (pin, policy) = root_pin_and_policy_at(config, net_id, now_us)?;
@@ -461,22 +595,34 @@ fn core_session_start(
     Ok((Box::new(start), edge_ip))
 }
 
-/// The data-plane thread: shared TUN router plus every live session pump.
-/// Owns nothing `!Send` from the control plane: freshness, pool requests and
-/// stop requests all cross through atomics and channels.
-fn core_data_plane(
+/// Everything one data-plane thread is started with.
+struct DataPlaneSetup {
     tun: boreas_tunnel::v4_business_tun::LinuxTun,
     core_vip: std::net::Ipv4Addr,
     commands: mpsc::Receiver<DataPlaneCommand>,
     events: mpsc::Sender<DataPlaneEvent>,
     pool: super::super::business_live::PoolSender,
-    waker: std::os::unix::net::UnixStream,
-) {
+    table: Arc<super::super::business_live::RouteTable>,
+    waker: super::super::business_live::WakeReceiver,
+    /// The sending side of `waker`, for other threads.
+    wake: Arc<super::super::business_live::Wake>,
+    control: Arc<super::super::business_live::Wake>,
+}
+
+/// One data-plane thread: its TUN queue, router and the sessions it owns.
+/// Owns nothing `!Send` from the control plane: freshness, pool requests and
+/// stop requests all cross through atomics and channels.
+fn core_data_plane(setup: DataPlaneSetup) {
+    let DataPlaneSetup { tun, core_vip, commands, events, pool, table, waker, wake, control } = setup;
     use super::super::business_live as bl;
     let tun_fd = tun.0.as_raw_fd();
-    let mut router = bl::CoreRouter::new(tun, core_vip);
+    let mut router = bl::CoreRouter::new(tun, core_vip, table, wake);
     let mut pumps: Vec<LivePump> = Vec::new();
     let mut waiter = bl::Waiter::default();
+    let report = |event| {
+        let _ = events.send(event);
+        control.notify();
+    };
     loop {
         loop {
             match commands.try_recv() {
@@ -486,7 +632,7 @@ fn core_data_plane(
                     let edge_ip = start.spec.remote_dst_ip;
                     let Some(view) = router.attach(edge_ip) else {
                         // Address already bound to a live session.
-                        let _ = events.send(DataPlaneEvent::Ended { session_id });
+                        report(DataPlaneEvent::Ended { session_id });
                         continue;
                     };
                     match bl::SessionPump::new(
@@ -498,15 +644,14 @@ fn core_data_plane(
                         bl::Freshness::Shared(start.freshness),
                         Some(start.authority),
                         Some(start.stop),
-                        Some(bl::PoolPort::new(pool.clone())),
+                        Some(bl::PoolPort::new(pool.clone(), control.clone())),
                     ) {
                         Ok(pump) => {
-                            let _ = events.send(DataPlaneEvent::Started { session_id, expiry: pump.expiry_cell() });
                             pumps.push(LivePump { session_id, pump, due: Instant::now(), slot: None });
                         }
                         Err(_) => {
                             router.detach(edge_ip);
-                            let _ = events.send(DataPlaneEvent::Ended { session_id });
+                            report(DataPlaneEvent::Ended { session_id });
                         }
                     }
                 }
@@ -517,7 +662,7 @@ fn core_data_plane(
         let mut progressed = match router.turn() {
             Ok(progressed) => progressed,
             Err(error) => {
-                let _ = events.send(DataPlaneEvent::Fatal(format!("shared TUN failed: {error:?}")));
+                report(DataPlaneEvent::Fatal(format!("shared TUN failed: {error:?}")));
                 return;
             }
         };
@@ -542,14 +687,14 @@ fn core_data_plane(
                     let live = pumps.swap_remove(index);
                     router.detach(live.pump.edge_ip());
                     progressed = true;
-                    let _ = events.send(DataPlaneEvent::Ended { session_id: live.session_id });
+                    report(DataPlaneEvent::Ended { session_id: live.session_id });
                 }
             }
         }
         match router.turn() {
             Ok(moved) => progressed |= moved,
             Err(error) => {
-                let _ = events.send(DataPlaneEvent::Fatal(format!("shared TUN failed: {error:?}")));
+                report(DataPlaneEvent::Fatal(format!("shared TUN failed: {error:?}")));
                 return;
             }
         }
@@ -559,7 +704,7 @@ fn core_data_plane(
         let mut limit = if progressed { Duration::ZERO } else { bl::IDLE_WAIT };
         waiter.clear();
         waiter.add(tun_fd, false);
-        waiter.add(waker.as_raw_fd(), false);
+        waiter.add(waker.fd(), false);
         for live in &mut pumps {
             let readiness = live.pump.readiness(now);
             let wait = bl::wait_limit(readiness, now, bl::IDLE_WAIT);
@@ -567,13 +712,27 @@ fn core_data_plane(
             limit = limit.min(live.due.saturating_duration_since(now));
             live.slot = readiness.fd.map(|fd| waiter.add(fd, readiness.write));
         }
+        // Another thread may have queued packets or a command for this one
+        // since the turn above; then the wait must not block.
+        let blocking = !limit.is_zero();
+        if blocking && !waker.may_sleep() {
+            limit = Duration::ZERO;
+        }
         waiter.wait(limit, progressed);
-        let mut drained = [0u8; 64];
-        while matches!((&waker).read(&mut drained), Ok(n) if n > 0) {}
+        if blocking {
+            waker.awake();
+        }
     }
 }
 
-/// One session on the data-plane thread.
+/// The control plane's handle on one data-plane thread.
+struct DataPlaneThread {
+    commands: mpsc::Sender<DataPlaneCommand>,
+    wake: Arc<super::super::business_live::Wake>,
+    sessions: usize,
+}
+
+/// One session on its data-plane thread.
 struct LivePump {
     session_id: [u8; 16],
     pump: super::super::business_live::SessionPump<'static>,
@@ -661,11 +820,14 @@ where
             .map_err(|_| RunError::Permit("unspecified"))?,
     );
     let mut network = core_shared_network(&config, &provisioned, core_vip)?;
-    let queue = network
-        .take_queue()
-        .ok_or(RunError::BusinessPrerequisite(BusinessPrerequisite::TunAndRoute))?;
-    let tun = bl::linux_tun_from_queue(queue)
-        .map_err(|_| RunError::BusinessPrerequisite(BusinessPrerequisite::TunAndRoute))?;
+    let threads = thread::available_parallelism().map_or(1, usize::from).min(MAX_DATA_PLANE_THREADS);
+    let prerequisite = |_| RunError::BusinessPrerequisite(BusinessPrerequisite::TunAndRoute);
+    let first = network.take_queue().ok_or(()).map_err(prerequisite)?;
+    let mut tuns = vec![bl::linux_tun_from_queue(first).map_err(|_| prerequisite(()))?];
+    while tuns.len() < threads {
+        let queue = network.device().attach_queue().map_err(|_| prerequisite(()))?;
+        tuns.push(bl::linux_tun_from_queue(queue).map_err(|_| prerequisite(()))?);
+    }
 
     let mut pool_handler = match (dynamic_pool, provisioned.dynamic_context()) {
         (Some(pool), Some(dynamic)) => Some(CoreBusinessPoolHandler {
@@ -678,53 +840,95 @@ where
         _ => None,
     };
 
-    let (command_tx, command_rx) = mpsc::channel::<DataPlaneCommand>();
     let (event_tx, event_rx) = mpsc::channel::<DataPlaneEvent>();
     let (pool_tx, pool_rx) = mpsc::channel::<(bl::PoolRequest, mpsc::Sender<bl::PoolReply>)>();
+    let (attach_pool_tx, attach_pool_rx) = mpsc::channel::<AttachPoolMessage>();
     let (handshake_tx, handshake_rx) = mpsc::channel::<HandshakeResult>();
-    // Wakes the data plane out of its readiness wait after a channel send. A
-    // full pipe already means a wake-up is pending, so errors are ignored.
-    let (wake_tx, wake_rx) = std::os::unix::net::UnixStream::pair().map_err(|_| RunError::StateIo)?;
-    for end in [&wake_tx, &wake_rx] {
-        end.set_nonblocking(true).map_err(|_| RunError::StateIo)?;
-    }
-    let wake = || _ = (&wake_tx).write(&[1]);
+    let (ready_tx, ready_rx) = mpsc::channel::<(ConnectionId, DeviceKey, Result<ReadyEdge, RunError>)>();
+    let (control, control_rx) = bl::Wake::pair().map_err(|_| RunError::StateIo)?;
+    let table = Arc::new(bl::RouteTable::default());
+    let attach_scope = AttachScope {
+        config: &config,
+        named: &provisioned,
+        store: &store,
+        core_vip,
+        overlay,
+    };
 
+    let _stop_signals = StopSignals::install();
     let result = thread::scope(|scope| -> Result<String, RunError> {
-        let data_plane = thread::Builder::new()
-            .name("boreas-core-dataplane".into())
-            .spawn_scoped(scope, move || core_data_plane(tun, core_vip, command_rx, event_tx, pool_tx, wake_rx))
-            .map_err(|_| RunError::BusinessText("cannot start data plane".into()))?;
+        // Sockets workers are busy with, so that stopping need not wait for
+        // their peers. An entry leaves when its worker is done: a duplicate
+        // descriptor would otherwise keep a finished connection open.
+        let mut connections: std::collections::HashMap<ConnectionId, TcpStream> = std::collections::HashMap::new();
+        let mut next_connection: ConnectionId = 0;
+        let mut data_plane: Vec<DataPlaneThread> = Vec::with_capacity(tuns.len());
+        for (index, tun) in tuns.into_iter().enumerate() {
+            let (commands, command_rx) = mpsc::channel::<DataPlaneCommand>();
+            let (wake, wake_rx) = bl::Wake::pair().map_err(|_| RunError::StateIo)?;
+            let setup = DataPlaneSetup {
+                tun,
+                core_vip,
+                commands: command_rx,
+                events: event_tx.clone(),
+                pool: pool_tx.clone(),
+                table: table.clone(),
+                waker: wake_rx,
+                wake: wake.clone(),
+                control: control.clone(),
+            };
+            thread::Builder::new()
+                .name(format!("boreas-core-data{index}"))
+                .spawn_scoped(scope, move || {
+                    core_data_plane(setup);
+                })
+                .map_err(|_| RunError::BusinessText("cannot start data plane".into()))?;
+            data_plane.push(DataPlaneThread { commands, wake, sessions: 0 });
+        }
 
         let mut sessions: std::collections::HashMap<[u8; 16], CoreSessionRecord> = std::collections::HashMap::new();
-        let mut expiries: std::collections::HashMap<[u8; 16], Arc<AtomicU64>> = std::collections::HashMap::new();
         let mut pending_handshakes = 0usize;
+        let mut attaching: std::collections::HashSet<DeviceKey> = std::collections::HashSet::new();
+        let mut waiting: Vec<(CoreHandshake, Instant)> = Vec::new();
+        let mut refusals = RefusalLog::default();
+        let mut waiter = bl::Waiter::default();
         let mut cursor = 0usize;
         let mut ever_served = false;
         let mut idle_since = Instant::now();
         let mut last_pool_tick = Instant::now();
         let mut last_freshness = Instant::now();
-        let mut last_control = Instant::now();
         let outcome = 'run_core: loop {
             let mut progressed = false;
+            if StopSignals::requested() {
+                break 'run_core Ok(CORE_STOPPED.to_owned());
+            }
 
             // 1. Accept: every socket goes to its own bounded worker.
             while pending_handshakes < MAX_PENDING_HANDSHAKES {
                 match accept_scan(listeners, cursor) {
                     Ok((index, tcp)) => {
                         cursor = index.saturating_add(1);
+                        let Ok(socket) = tcp.try_clone() else {
+                            continue;
+                        };
+                        let connection = next_connection;
+                        next_connection += 1;
+                        connections.insert(connection, socket);
                         pending_handshakes += 1;
                         progressed = true;
                         let sender = handshake_tx.clone();
                         let (config, core, provisioned) = (&config, core, &provisioned);
                         let admissions = admissions.as_path();
+                        let control = control.clone();
                         let spawned = thread::Builder::new()
                             .name("boreas-core-handshake".into())
                             .spawn_scoped(scope, move || {
-                                let result = core_handshake_worker(plan, acceptor, outer, config, core, provisioned, admissions, index, tcp);
-                                let _ = sender.send(result);
+                                let result = core_handshake_worker(plan, acceptor, outer, config, core, provisioned, admissions, index, connection, tcp);
+                                let _ = sender.send((connection, result));
+                                control.notify();
                             });
                         if spawned.is_err() {
+                            connections.remove(&connection);
                             pending_handshakes -= 1;
                         }
                     }
@@ -733,19 +937,25 @@ where
                 }
             }
 
-            // 2. Finished handshakes: ATTACH on this thread, then hand off.
-            while let Ok(result) = handshake_rx.try_recv() {
+            // 2. Finished handshakes: adopt Core peers, queue Edges.
+            while let Ok((connection, result)) = handshake_rx.try_recv() {
                 pending_handshakes = pending_handshakes.saturating_sub(1);
                 progressed = true;
-                let CoreHandshake { exchange, class, entrance, admitted } = match result {
+                if !matches!(&result, Ok(done) if done.entrance == PeerEntrance::Edge) {
+                    connections.remove(&connection);
+                }
+                let handshake = match result {
                     Ok(done) => done,
-                    Err(error) if handshake_failure_is_peer(&error) => continue,
+                    Err(error) if handshake_failure_is_peer(&error) => {
+                        refusals.report("handshake", &error);
+                        continue;
+                    }
                     Err(error) => break 'run_core Err(error),
                 };
-                match entrance {
+                match handshake.entrance {
                     PeerEntrance::Core => {
                         let adopted = match scheduler.as_mut() {
-                            Some(scheduler) => match scheduler.offer_peer_exchange(exchange) {
+                            Some(scheduler) => match scheduler.offer_peer_exchange(handshake.exchange) {
                                 Ok(adopted) => adopted,
                                 Err(error) => break 'run_core Err(error),
                             },
@@ -756,11 +966,36 @@ where
                                 super::super::revocation_runtime::StartupError::CorePeerMismatch,
                             ));
                         }
+                    }
+                    PeerEntrance::Unsupported => {}
+                    PeerEntrance::Edge if attaching.len() + waiting.len() < MAX_PENDING_ATTACHES => {
+                        waiting.push((handshake, Instant::now()));
+                    }
+                    PeerEntrance::Edge => _ = connections.remove(&connection),
+                }
+            }
+
+            // 3. Start every attachment whose device and address are free.
+            for (handshake, since) in std::mem::take(&mut waiting) {
+                let peer = handshake.exchange.peer().identity();
+                let device = (peer.node_id, peer.identity_generation);
+                let material = handshake.admitted.as_deref().unwrap_or(&provisioned);
+                let address = material
+                    .static_assignment()
+                    .map(|assignment| std::net::Ipv4Addr::from(assignment.address().octets()));
+                match clear_device(device, address, &attaching, &sessions, |thread| data_plane[thread].wake.notify()) {
+                    Clearance::Attach => {}
+                    Clearance::Wait if since.elapsed() < SUPERSEDE_BUDGET => {
+                        waiting.push((handshake, since));
                         continue;
                     }
-                    PeerEntrance::Unsupported => continue,
-                    PeerEntrance::Edge => {}
+                    Clearance::Wait | Clearance::Refuse => {
+                        connections.remove(&handshake.connection);
+                        refusals.report("attach", &RunError::Ledger(boreas_pki::v4_static::Error::AddressHeld));
+                        continue;
+                    }
                 }
+                progressed = true;
                 // Same startup gate as the single-session path, per Edge.
                 match provider.map(StartupProvider::check) {
                     Some(Ok(true)) => {}
@@ -780,72 +1015,83 @@ where
                         ));
                     }
                 }
-                let keepalive = match class {
+                let keepalive = match handshake.class {
                     V4Transport::Direct => plan.direct_ping_interval(),
                     V4Transport::Wss => plan.wss_ping_interval(),
                 };
-                let edge_material = admitted.as_deref().unwrap_or(&provisioned);
-                let attached = (|| -> Result<(AttachedSession, Box<CoreSessionStart>, std::net::Ipv4Addr), RunError> {
-                    let mut outcome = attach_core(
-                        exchange,
-                        &config,
-                        core,
-                        edge_material,
-                        class,
-                        keepalive,
-                        &store,
-                        utc_floor,
-                        dynamic_pool,
-                        Some(startup),
-                    )?;
-                    if !outcome._session.is_present() {
-                        return Err(RunError::Permit("session-not-present"));
-                    }
-                    let install_now_us = observe_at_least(utc_floor, outcome.utc_floor)?;
-                    time_before_expiry(install_now_us, outcome.trusted_until_us)?;
-                    let _applied = apply_after_attach(&mut outcome, &config, install_now_us, &store)?;
-                    let mut housekeeping = HousekeepingDriver {
-                        inner: &mut *scheduler,
-                        startup,
-                        sessions: &sessions,
-                        utc_floor: *utc_floor,
-                    };
-                    let mut housekeeping_slot: Option<&mut dyn ReconciliationDriver> = Some(&mut housekeeping);
-                    let business = handoff_session(&mut outcome, utc_floor, install_now_us, &mut housekeeping_slot)?;
-                    let (start, edge_ip) =
-                        core_session_start(business, &outcome, &config, edge_material, core_vip, overlay)?;
-                    Ok((outcome, start, edge_ip))
-                })();
-                match attached {
-                    Ok((outcome, start, edge_ip)) => {
-                        let session_id = start.session_id;
-                        let utc = match observe_time(utc_floor) {
-                            Ok(now) => now,
-                            Err(error) => break 'run_core Err(error),
-                        };
-                        start.freshness.publish(utc, core_session_current(startup, &outcome.grant, utc));
-                        let record = CoreSessionRecord {
-                            dynamic: start.spec.is_dynamic,
-                            grant: outcome.grant.clone(),
-                            stop: start.stop.clone(),
-                            freshness: start.freshness.clone(),
-                            outcome,
-                            edge_ip,
-                            admitted,
-                        };
-                        if command_tx.send(DataPlaneCommand::Add(start)).is_err() {
-                            break 'run_core Err(RunError::BusinessText("data plane stopped".into()));
-                        }
-                        wake();
-                        sessions.insert(session_id, record);
-                        ever_served = true;
-                    }
-                    Err(error) if admission_failure_is_peer(&error) => {}
-                    Err(error) => break 'run_core Err(error),
+                let dispatch = dynamic_pool.map(|_| RemoteAddressDispatch {
+                    tx: attach_pool_tx.clone(),
+                    owner: control.clone(),
+                });
+                let (sender, control) = (ready_tx.clone(), control.clone());
+                let connection = handshake.connection;
+                let spawned = thread::Builder::new()
+                    .name("boreas-core-attach".into())
+                    .spawn_scoped(scope, move || {
+                        let result = core_attach_worker(attach_scope, handshake, keepalive, dispatch);
+                        let _ = sender.send((connection, device, result));
+                        control.notify();
+                    });
+                if spawned.is_ok() {
+                    attaching.insert(device);
+                } else {
+                    connections.remove(&connection);
                 }
             }
 
-            // 3. Pool requests from live sessions (Renew / Release / ...).
+            // 4. Pool operations of attachments in progress.
+            while let Ok((request, reply)) = attach_pool_rx.try_recv() {
+                progressed = true;
+                let answer = match dynamic_pool {
+                    Some(pool) => DirectAddressDispatch { pool, startup }.dispatch(request),
+                    None => Err(RunError::DynamicAddressLiveOwnerMissing),
+                };
+                let _ = reply.send(answer);
+            }
+
+            // 5. Sealed attachments become live sessions. Whatever went wrong
+            // for one device ends that connection only: the Core's own health
+            // is checked by the steps below, never inferred from a peer.
+            while let Ok((connection, device, result)) = ready_rx.try_recv() {
+                progressed = true;
+                connections.remove(&connection);
+                attaching.remove(&device);
+                let ReadyEdge { start, edge_ip, grant, admitted } = match result {
+                    Ok(ready) => ready,
+                    Err(error) => {
+                        refusals.report("attach", &error);
+                        continue;
+                    }
+                };
+                let utc = match observe_time(utc_floor) {
+                    Ok(now) => now,
+                    Err(error) => break 'run_core Err(error),
+                };
+                start.freshness.publish(utc, core_session_current(startup, &grant, utc));
+                let thread = (0..data_plane.len())
+                    .min_by_key(|index| data_plane[*index].sessions)
+                    .unwrap_or(0);
+                let session_id = start.session_id;
+                let record = CoreSessionRecord {
+                    thread,
+                    dynamic: start.spec.is_dynamic,
+                    grant,
+                    stop: start.stop.clone(),
+                    freshness: start.freshness.clone(),
+                    edge_ip,
+                    admitted,
+                };
+                let target = &mut data_plane[thread];
+                if target.commands.send(DataPlaneCommand::Add(start)).is_err() {
+                    break 'run_core Err(RunError::BusinessText("data plane stopped".into()));
+                }
+                target.sessions += 1;
+                target.wake.notify();
+                sessions.insert(session_id, record);
+                ever_served = true;
+            }
+
+            // 6. Pool requests from live sessions (Renew / Release / ...).
             while let Ok((request, reply)) = pool_rx.try_recv() {
                 progressed = true;
                 let now_us = match observe_time(utc_floor) {
@@ -869,29 +1115,26 @@ where
                     None => bl::PoolReply { reply: Err("no dynamic ADDRESS owner for this session".into()), committed_expiry_us: None },
                 };
                 let _ = reply.send(answer);
-                wake();
+                if let Some(record) = sessions.get(&request.grant.session_id().as_bytes()) {
+                    data_plane[record.thread].wake.notify();
+                }
             }
 
-            // 4. Data-plane lifecycle events.
+            // 7. Data-plane lifecycle events.
             while let Ok(event) = event_rx.try_recv() {
                 progressed = true;
                 match event {
-                    DataPlaneEvent::Started { session_id, expiry } => {
-                        expiries.insert(session_id, expiry);
-                    }
                     DataPlaneEvent::Ended { session_id } => {
-                        expiries.remove(&session_id);
-                        if let Some(mut record) = sessions.remove(&session_id)
-                            && let Err(error) = record.outcome.retire()
-                        {
-                            break 'run_core Err(error);
+                        if let Some(record) = sessions.remove(&session_id) {
+                            let thread = &mut data_plane[record.thread];
+                            thread.sessions = thread.sessions.saturating_sub(1);
                         }
                     }
                     DataPlaneEvent::Fatal(reason) => break 'run_core Err(RunError::BusinessText(reason)),
                 }
             }
 
-            // 5. Revocation/ownership freshness for every live session.
+            // 8. Revocation/ownership freshness for every live session.
             if last_freshness.elapsed() >= FRESHNESS_INTERVAL {
                 last_freshness = Instant::now();
                 if let Err(error) = refresh_core_freshness(startup, &sessions, utc_floor) {
@@ -899,7 +1142,7 @@ where
                 }
             }
 
-            // 6. Pool owner lifecycle: a lease that stopped being routable
+            // 9. Pool owner lifecycle: a lease that stopped being routable
             // stops its session, fail closed.
             if last_pool_tick.elapsed() >= POOL_CHECK_INTERVAL {
                 last_pool_tick = Instant::now();
@@ -918,7 +1161,7 @@ where
                 }
             }
 
-            if ever_served || !sessions.is_empty() || pending_handshakes > 0 {
+            if ever_served || pending_handshakes + attaching.len() + waiting.len() > 0 {
                 idle_since = Instant::now();
             } else if idle_since.elapsed() >= ACCEPT_BUDGET {
                 // Same first-peer contract as the single-session listener.
@@ -926,23 +1169,41 @@ where
                 // sessions end, so Edges can leave and rejoin at any time.
                 break 'run_core Err(RunError::AcceptTimeout);
             }
-            if !progressed {
-                if let Err(error) = drive_scheduler_turn(scheduler) {
-                    break 'run_core Err(error);
-                }
-                // Control-plane idle only; the data plane never waits on it.
-                let quiet = pending_handshakes == 0 && last_control.elapsed() > Duration::from_secs(1);
-                std::thread::sleep(Duration::from_millis(if quiet { 20 } else { 2 }));
-            } else {
-                last_control = Instant::now();
+            if progressed {
+                continue;
             }
+            if let Err(error) = drive_scheduler_turn(scheduler) {
+                break 'run_core Err(error);
+            }
+            // Wait for a connection or for any worker's notification.
+            waiter.clear();
+            waiter.add(control_rx.fd(), false);
+            if pending_handshakes < MAX_PENDING_HANDSHAKES {
+                for listener in listeners {
+                    waiter.add(listener.as_raw_fd(), false);
+                }
+            }
+            let mut limit = if scheduler.is_some() { SCHEDULER_IDLE } else { CONTROL_IDLE };
+            if !sessions.is_empty() {
+                limit = limit.min(FRESHNESS_INTERVAL.saturating_sub(last_freshness.elapsed()));
+            }
+            if !control_rx.may_sleep() {
+                continue;
+            }
+            waiter.wait(limit, true);
+            control_rx.awake();
         };
-        drop(command_tx);
-        wake();
-        let _ = data_plane.join();
-        for (_, mut record) in sessions.drain() {
-            let _ = record.outcome.retire();
+        // Data-plane threads end with their command channel. Workers still busy
+        // with a peer lose its socket and the pool owner, so the scope below
+        // joins them promptly.
+        for socket in connections.values() {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
         }
+        for DataPlaneThread { commands, wake, .. } in data_plane {
+            drop(commands);
+            wake.notify();
+        }
+        drop(attach_pool_rx);
         outcome
     });
     use boreas_tunnel::v4_link_owner::static_recovery::GenerationResources;

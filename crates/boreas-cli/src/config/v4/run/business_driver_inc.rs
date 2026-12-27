@@ -61,6 +61,117 @@ fn business_test_max_duration() -> Option<Duration> {
         .map(Duration::from_secs)
 }
 
+/// What one attached Edge runs its BUSINESS session with, apart from its TUN.
+struct EdgeSessionStart {
+    spec: super::super::business_live::SessionLoopSpec,
+    renew: Option<super::super::business_live::EdgeRenewContext>,
+    store: Option<super::super::business_live::RenewStore>,
+}
+
+fn edge_session_start(
+    business: &BusinessSession,
+    outcome: &mut AttachedSession,
+    config: &Config,
+    provisioned: &super::super::material::ProvisionedEdge,
+) -> Result<EdgeSessionStart, RunError> {
+    use super::super::business_live as bl;
+
+    let policy = provisioned.policy();
+    let seal = business.attachment_evidence().ok_or(RunError::Permit("unspecified"))?;
+    let peer_identity = seal.peer().identity();
+    let peer_spki = outcome.peer_spki_der.clone().ok_or(RunError::Permit("unspecified"))?;
+    let business_address_ref = seal.address().address_ref.as_bytes();
+    let local_identity = boreas_tunnel::PeerIdentity::policy_bound(
+        outcome.grant.net_id(),
+        outcome.grant.device_id(),
+        outcome.grant.identity_generation(),
+        boreas_crypto::NodeRole::Edge,
+        policy,
+    )
+    .ok_or(RunError::Permit("unspecified"))?;
+    let lease = outcome.dynamic_use_permit().map(|permit| (permit.address(), permit.validity().1));
+    let (address, initial_expires_us) = match (lease, outcome.permit.as_ref()) {
+        (Some(lease), _) => lease,
+        (None, Some(permit)) => (permit.address(), permit.validity().1),
+        (None, None) => return Err(RunError::Permit("unspecified")),
+    };
+    let edge_ip = std::net::Ipv4Addr::from(address);
+    let core_vip = std::net::Ipv4Addr::from(
+        boreas_pki::expected_vip(outcome.grant.target_core_id(), 1, boreas_pki::NodeRole::Core)
+            .map_err(|_| RunError::Permit("unspecified"))?,
+    );
+    // An Edge reaches every overlay member through its Core; the Core binds
+    // each relayed packet to the sending member's own address.
+    let overlay = bl::overlay_from_policy(&policy).ok_or(RunError::Permit("overlay-prefix"))?;
+    let acl = bl::build_session_acl(
+        edge_ip,
+        core_vip,
+        &config.business.allowed_udp_ports,
+        &config.business.allowed_tcp_ports,
+        true,
+    )
+    .map_err(RunError::BusinessText)?;
+    let mut renew_ctx = None;
+    let mut renew_store = None;
+    if let Some(holder) = outcome.edge_renew_state.take()
+        && let Some(dyn_prov) = provisioned.dynamic_context()
+    {
+                let store_for_save = holder.client_store.fork()?;
+                let store_for_clear = holder.client_store.fork()?;
+                renew_store = Some(bl::RenewStore {
+                    mirror: Some(boreas_tunnel::v4_address_client::Durable {
+                        binding: holder.active_client.binding().ok_or(RunError::Permit("unspecified"))?,
+                        phase: boreas_tunnel::v4_address_client::Phase::Active,
+                    }),
+                    persist_external: Box::new(move |img| {
+                        let bytes = super::super::address_owner::encode_durable(img)
+                            .map_err(|_| "encode durable failed".to_owned())?;
+                        store_for_save
+                            .write_raw_atomic_public("address-client-image", &bytes)
+                            .map_err(|e| format!("persist: {e:?}"))
+                    }),
+                    clear_external: Box::new(move || {
+                        store_for_clear
+                            .remove_raw_public("address-client-image")
+                            .map_err(|e| format!("clear: {e:?}"))
+                    }),
+                });
+                renew_ctx = Some(bl::EdgeRenewContext {
+                    core: holder.core,
+                    directory: dyn_prov.directory().clone(),
+                    identity: dyn_prov.identity().clone(),
+                    device_ed_der: holder.device_ed_der,
+                    device_pq_der: holder.device_pq_der,
+                    renew_before_us: config.business.renew_before_seconds.saturating_mul(1_000_000),
+                    active_client: holder.active_client,
+                });
+    }
+
+    let spec = bl::SessionLoopSpec {
+        is_edge: true,
+        is_dynamic: lease.is_some(),
+        destination: core_vip,
+        local_src_ip: edge_ip,
+        remote_dst_ip: core_vip,
+        local_identity,
+        peer_identity,
+        peer_spki,
+        pq_pem: provisioned.local_private_key_pem().to_vec(),
+        acl,
+        grant: outcome.grant.clone(),
+        access: provisioned.initial_access().clone(),
+        trusted_until_us: outcome.trusted_until_us,
+        initial_expires_us,
+        max_duration: business_test_max_duration(),
+        business_address_ref,
+        epoch: outcome.started,
+        relay: Some(bl::RelayScope::EdgeMember { overlay }),
+        mtu: MAX_LINUX_TUN_MTU,
+    };
+    Ok(EdgeSessionStart { spec, renew: renew_ctx, store: renew_store })
+}
+
+/// Run one attached Edge's BUSINESS session on its own TUN until it ends.
 fn drive_business_live(
     business: BusinessSession,
     outcome: &mut AttachedSession,
@@ -69,148 +180,35 @@ fn drive_business_live(
     scheduler: &mut Option<&mut dyn ReconciliationDriver>,
 ) -> Result<String, RunError> {
     use super::super::business_live as bl;
-
-    let is_edge = outcome.core_hop.is_some();
-    let policy = match provisioned {
-        super::super::material::ProvisionedMaterial::Edge(e) => e.policy(),
-        super::super::material::ProvisionedMaterial::Core(c) => c.policy(),
-    };
-    let seal = business.attachment_evidence().ok_or(RunError::Permit("unspecified"))?;
-    let peer_identity = seal.peer().identity();
-    let peer_spki = outcome.peer_spki_der.clone().ok_or(RunError::Permit("unspecified"))?;
-    let business_address_ref = seal.address().address_ref.as_bytes();
-
-    if is_edge {
-        let pq_pem = match provisioned {
-            super::super::material::ProvisionedMaterial::Edge(e) => e.local_private_key_pem().to_vec(),
-            _ => return Err(RunError::RoleMismatch),
-        };
-        let local_identity = boreas_tunnel::PeerIdentity::policy_bound(
-            outcome.grant.net_id(),
-            outcome.grant.device_id(),
-            outcome.grant.identity_generation(),
-            boreas_crypto::NodeRole::Edge,
-            policy,
-        )
-        .ok_or(RunError::Permit("unspecified"))?;
-
-        let dyn_permit_info = outcome.dynamic_use_permit().map(|dp| (dp.address(), dp.validity().1));
-        let edge_ip = if let Some((addr, _)) = dyn_permit_info {
-            std::net::Ipv4Addr::from(addr)
-        } else {
-            std::net::Ipv4Addr::from(outcome.permit.as_ref().ok_or(RunError::Permit("unspecified"))?.address())
-        };
-        let core_id_u8 = outcome.grant.target_core_id();
-        let core_vip_octets = boreas_pki::expected_vip(core_id_u8, 1, boreas_pki::NodeRole::Core)
-            .map_err(|_| RunError::Permit("unspecified"))?;
-        let core_vip = std::net::Ipv4Addr::from(core_vip_octets);
-
-        let queue = outcome
-            ._network
-            .as_mut()
-            .and_then(LinuxNetGuard::take_queue)
-            .ok_or(RunError::BusinessPrerequisite(BusinessPrerequisite::TunAndRoute))?;
-        let tun = bl::linux_tun_from_queue(queue)
-            .map_err(|_| RunError::BusinessPrerequisite(BusinessPrerequisite::TunAndRoute))?;
-        let tun_view = bl::TunView::linux(tun);
-        // An Edge reaches every overlay member through its Core; the Core
-        // binds each relayed packet to the sending member's own address.
-        let overlay = bl::overlay_from_policy(&policy).ok_or(RunError::Permit("overlay-prefix"))?;
-        let acl = bl::build_session_acl(
-            edge_ip,
-            core_vip,
-            &config.business.allowed_udp_ports,
-            &config.business.allowed_tcp_ports,
-            true,
-        )
-        .map_err(RunError::BusinessText)?;
-
-        let access = match provisioned {
-            super::super::material::ProvisionedMaterial::Edge(e) => e.initial_access().clone(),
-            _ => return Err(RunError::RoleMismatch),
-        };
-        let initial_expires_us = dyn_permit_info.map_or_else(
-            || {
-                outcome
-                    .permit
-                    .as_ref()
-                    .map(|p| p.validity().1)
-                    .unwrap_or(outcome.trusted_until_us)
-            },
-            |(_, exp)| exp,
-        );
-
-        let mut renew_ctx = None;
-        let mut renew_store = None;
-        if let (Some(holder), super::super::material::ProvisionedMaterial::Edge(e)) =
-            (outcome.edge_renew_state.take(), provisioned)
-            && let Some(dyn_prov) = e.dynamic_context()
-        {
-                    let store_for_save = holder.client_store.fork()?;
-                    let store_for_clear = holder.client_store.fork()?;
-                    renew_store = Some(bl::RenewStore {
-                        mirror: Some(boreas_tunnel::v4_address_client::Durable {
-                            binding: holder.active_client.binding().ok_or(RunError::Permit("unspecified"))?,
-                            phase: boreas_tunnel::v4_address_client::Phase::Active,
-                        }),
-                        persist_external: Box::new(move |img| {
-                            let bytes = super::super::address_owner::encode_durable(img)
-                                .map_err(|_| "encode durable failed".to_owned())?;
-                            store_for_save
-                                .write_raw_atomic_public("address-client-image", &bytes)
-                                .map_err(|e| format!("persist: {e:?}"))
-                        }),
-                        clear_external: Box::new(move || {
-                            store_for_clear
-                                .remove_raw_public("address-client-image")
-                                .map_err(|e| format!("clear: {e:?}"))
-                        }),
-                    });
-                    renew_ctx = Some(bl::EdgeRenewContext {
-                        core: holder.core,
-                        directory: dyn_prov.directory().clone(),
-                        identity: dyn_prov.identity().clone(),
-                        device_ed_der: holder.device_ed_der,
-                        device_pq_der: holder.device_pq_der,
-                        renew_before_us: config.business.renew_before_seconds.saturating_mul(1_000_000),
-                        active_client: holder.active_client,
-                    });
-        }
-
-        let spec = bl::SessionLoopSpec {
-            is_edge: true,
-            is_dynamic: dyn_permit_info.is_some(),
-            destination: core_vip,
-            local_src_ip: edge_ip,
-            remote_dst_ip: core_vip,
-            local_identity,
-            peer_identity,
-            peer_spki,
-            pq_pem,
-            acl,
-            grant: outcome.grant.clone(),
-            access,
-            trusted_until_us: outcome.trusted_until_us,
-            initial_expires_us,
-            max_duration: business_test_max_duration(),
-            business_address_ref,
-            epoch: outcome.started,
-            relay: Some(bl::RelayScope::EdgeMember { overlay }),
-            mtu: MAX_LINUX_TUN_MTU,
-        };
-        let mut sched_fn = || -> Result<(), String> {
-            drive_scheduler_turn(scheduler).map_err(|e| format!("scheduler: {e:?}"))
-        };
-        return bl::run_session_loop(
-            business, tun_view, spec, renew_ctx, renew_store, None,
-            Some(&mut sched_fn), None, None,
-        )
-        .map_err(RunError::BusinessText);
-    }
-
     // A BUSINESS Core never drives a session here: `run_core_multi` owns every
     // Edge session together with the one shared TUN.
-    Err(RunError::RoleMismatch)
+    let super::super::material::ProvisionedMaterial::Edge(provisioned) = provisioned else {
+        return Err(RunError::RoleMismatch);
+    };
+    let queue = outcome
+        ._network
+        .as_mut()
+        .and_then(LinuxNetGuard::take_queue)
+        .ok_or(RunError::BusinessPrerequisite(BusinessPrerequisite::TunAndRoute))?;
+    let tun = bl::linux_tun_from_queue(queue)
+        .map_err(|_| RunError::BusinessPrerequisite(BusinessPrerequisite::TunAndRoute))?;
+    let EdgeSessionStart { spec, renew, store } =
+        edge_session_start(&business, outcome, config, provisioned)?;
+    let mut sched_fn = || -> Result<(), String> {
+        drive_scheduler_turn(scheduler).map_err(|e| format!("scheduler: {e:?}"))
+    };
+    bl::run_session_loop(
+        business,
+        bl::TunView::linux(tun),
+        spec,
+        renew,
+        store,
+        None,
+        Some(&mut sched_fn),
+        None,
+        None,
+    )
+    .map_err(RunError::BusinessText)
 }
 
 struct CoreBusinessPoolHandler<'a, C, F>

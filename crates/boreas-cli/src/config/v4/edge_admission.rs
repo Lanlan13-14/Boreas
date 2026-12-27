@@ -1,6 +1,8 @@
-//! Public admission records for additional dynamic Edges.
+//! Public admission records for additional Edges.
 //!
-//! A Core document names exactly one Edge. `issue-dynamic-edge` writes, next to
+//! A Core document names exactly one Edge. A record admits one more, either with
+//! a root-signed static address or with the right to a pool lease, never both.
+//! `issue-dynamic-edge` writes, next to
 //! each further Edge's private document, one *admission record*: the
 //! root/IdentityAuthority-signed public objects a Core needs to recognise that
 //! Edge, and no private key. The operator installs it with `admit-edge` under
@@ -13,6 +15,7 @@
 //! connections; revoking an Edge remains the job of a signed revocation.
 
 use std::{
+    net::Ipv4Addr,
     fs::{self, DirBuilder, File, OpenOptions},
     io::{Read as _, Write as _},
     os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _},
@@ -31,15 +34,23 @@ use super::{
 pub const DIRECTORY: &str = "admitted-edges";
 const KIND: &str = "boreas-edge-admission";
 const MAX_RECORD: u64 = 64 * 1024;
-const TEXT_KEYS: [&str; 8] = [
+const COMMON_KEYS: [&str; 7] = [
     "edge-hop",
     "edge-hop-ed25519",
     "edge-hop-mldsa65",
     "access",
     "access-ed25519",
     "access-mldsa65",
-    "device-identity",
     "edge-spki",
+];
+/// A pool lease needs the device's own signing identity.
+const DYNAMIC_KEYS: [&str; 1] = ["device-identity"];
+/// A fixed address needs the root's signature on it.
+const STATIC_KEYS: [&str; 4] = [
+    "static-address",
+    "static-assignment",
+    "static-assignment-ed25519",
+    "static-assignment-mldsa65",
 ];
 const INTEGER_KEYS: [&str; 2] = ["edge-device-id", "edge-identity-generation"];
 
@@ -50,16 +61,31 @@ pub struct EdgeAdmission {
 }
 
 impl EdgeAdmission {
+    fn address_keys(is_static: bool) -> &'static [&'static str] {
+        if is_static { &STATIC_KEYS } else { &DYNAMIC_KEYS }
+    }
+
     /// Project the public evidence out of an Edge `[hop]` table. Only the
     /// allow-listed signed objects are copied, never a credential.
-    pub fn from_edge_hop(hop: &Table, edge_spki_der: &[u8]) -> Option<Self> {
+    pub fn from_edge_hop(
+        hop: &Table,
+        edge_spki_der: &[u8],
+        static_address: Option<Ipv4Addr>,
+    ) -> Option<Self> {
         let mut evidence = Table::new();
-        for key in TEXT_KEYS.into_iter().chain(INTEGER_KEYS) {
-            if key != "edge-spki" {
-                evidence.insert(key.to_owned(), hop.get(key)?.clone());
+        evidence.insert("edge-spki".to_owned(), hex(edge_spki_der).into());
+        if let Some(address) = static_address {
+            evidence.insert("static-address".to_owned(), address.to_string().into());
+        }
+        let keys = COMMON_KEYS
+            .iter()
+            .chain(Self::address_keys(static_address.is_some()))
+            .chain(&INTEGER_KEYS);
+        for key in keys {
+            if !evidence.contains_key(*key) {
+                evidence.insert((*key).to_owned(), hop.get(*key)?.clone());
             }
         }
-        evidence.insert("edge-spki".to_owned(), hex(edge_spki_der).into());
         Some(Self { evidence })
     }
 
@@ -67,13 +93,31 @@ impl EdgeAdmission {
         let mut table: Table = text.parse().ok()?;
         if table.remove("version")?.as_integer() != Some(1)
             || table.remove("kind")?.as_str() != Some(KIND)
-            || table.len() != TEXT_KEYS.len() + INTEGER_KEYS.len()
-            || !TEXT_KEYS.iter().all(|key| table.get(*key).is_some_and(toml::Value::is_str))
+        {
+            return None;
+        }
+        let address = Self::address_keys(table.contains_key("static-address"));
+        let mut texts = COMMON_KEYS.iter().chain(address);
+        if table.len() != COMMON_KEYS.len() + address.len() + INTEGER_KEYS.len()
+            || !texts.all(|key| table.get(*key).is_some_and(toml::Value::is_str))
             || !INTEGER_KEYS.iter().all(|key| table.get(*key).is_some_and(toml::Value::is_integer))
         {
             return None;
         }
-        Some(Self { evidence: table })
+        let record = Self { evidence: table };
+        // A present but unreadable address must not silently mean "dynamic".
+        (!record.evidence.contains_key("static-address") || record.static_address().is_some())
+            .then_some(record)
+    }
+
+    /// The fixed address this record asks for; the signed assignment must name
+    /// the same one. `None` for a dynamic Edge.
+    pub fn static_address(&self) -> Option<Ipv4Addr> {
+        self.evidence.get("static-address")?.as_str()?.parse().ok()
+    }
+
+    fn device_id(&self) -> Option<i64> {
+        self.evidence.get("edge-device-id")?.as_integer()
     }
 
     pub fn encode(&self) -> String {
@@ -110,9 +154,73 @@ impl EdgeAdmission {
     /// Returns that key's SHA-256, the record's file name.
     pub fn verify(&self, config: &Config, now_us: u64) -> Result<[u8; 32], String> {
         let core = self.provision(config, now_us)?;
+        if let Some(address) = self.static_address() {
+            check_static_address(config, &core, address, now_us)?;
+        }
         let spki = self.edge_spki().ok_or("edge-spki")?;
         core.verify_edge_key(&spki, now_us).map_err(|e| format!("{e:?}"))
     }
+}
+
+/// A signed fixed address must also make sense on this Core: a usable overlay
+/// member that is neither the Core itself, nor handed out by the pool, nor the
+/// address of the Edge the Core document names.
+fn check_static_address(
+    config: &Config,
+    admitted: &ProvisionedCore,
+    address: Ipv4Addr,
+    now_us: u64,
+) -> Result<(), String> {
+    let policy = admitted.policy();
+    let prefix = boreas_pki::OverlayPrefix::PREFIX_LEN;
+    let mask = u32::MAX << (32 - u32::from(prefix));
+    let (raw, base) = (u32::from(address), u32::from(Ipv4Addr::from(policy.overlay_base())));
+    if raw & mask != base || raw == base || raw | mask == u32::MAX {
+        return Err("static address is not a member of the signed overlay".into());
+    }
+    let named = match Material::from_config(config).and_then(|m| m.provision(now_us)) {
+        Ok(ProvisionedMaterial::Core(core)) => core,
+        _ => return Err("Core document does not verify".into()),
+    };
+    let vip = boreas_pki::expected_vip(named.own_core().core_id(), 1, boreas_pki::NodeRole::Core)
+        .map_err(|_| "Core address")?;
+    if address == Ipv4Addr::from(vip) {
+        return Err("static address is the Core's own".into());
+    }
+    if named.static_assignment().is_some_and(|taken| taken.address().octets() == address.octets())
+        && named.initial_access().device_id() != admitted.initial_access().device_id()
+    {
+        return Err("static address belongs to the Edge the Core document names".into());
+    }
+    if named
+        .dynamic_context()
+        .is_some_and(|dynamic| dynamic.pool().addresses().iter().any(|leased| leased.address() == address))
+    {
+        return Err("static address is inside the dynamic pool".into());
+    }
+    Ok(())
+}
+
+/// Refuse a fixed address another installed device already holds.
+fn check_unclaimed(directory: &Path, record: &EdgeAdmission) -> Result<(), String> {
+    let Some(address) = record.static_address() else {
+        return Ok(());
+    };
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("E_ADMIT_DIRECTORY: {e}")),
+    };
+    for entry in entries {
+        let path = entry.map_err(|e| format!("E_ADMIT_DIRECTORY: {e}"))?.path();
+        let other = read_private(&path).and_then(|text| EdgeAdmission::parse(&text));
+        if other.is_some_and(|other| {
+            other.static_address() == Some(address) && other.device_id() != record.device_id()
+        }) {
+            return Err(format!("E_ADMIT_ADDRESS_TAKEN: {}", path.display()));
+        }
+    }
+    Ok(())
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -196,6 +304,7 @@ pub fn admit_edge(core_toml: &Path, record: &Path, now_us: u64) -> Result<PathBu
         .verify(&config, now_us)
         .map_err(|e| format!("E_ADMIT_VERIFY: {e}"))?;
     let directory = super::run::admitted_edges_directory(&config).ok_or("E_ADMIT_STATE_ROOT")?;
+    check_unclaimed(&directory, &record)?;
     install(&directory, key, &record)
 }
 

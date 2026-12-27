@@ -1514,7 +1514,7 @@ fn render_common_hop(pc: &ProvisionedCoreControl, slot: &EdgeBootstrapSlot) -> S
     )
 }
 
-fn render_static_assignment_hop(slot: &EdgeBootstrapSlot) -> String {
+pub(crate) fn render_static_assignment_hop(slot: &EdgeBootstrapSlot) -> String {
     format!(
         "static-assignment = \"{}\"\nstatic-assignment-ed25519 = \"{}\"\nstatic-assignment-mldsa65 = \"{}\"\n",
         b64(&slot.static_assignment_tbs),

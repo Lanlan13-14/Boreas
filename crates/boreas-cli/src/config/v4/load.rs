@@ -74,6 +74,14 @@ pub(super) fn load(path: &Path) -> Result<Loaded, LoadError> {
     })
 }
 
+/// The runtime configuration of one complete document that is not on disk yet.
+#[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
+pub(super) fn runtime_from_text(text: &str) -> Result<model::Config, LoadError> {
+    let parts = [merge::Part::new(0, "<single>", text)];
+    validate_expanded(source::Shape::SingleFile, &parts)
+        .map(|(config, runtime)| runtime.unwrap_or(config))
+}
+
 #[cfg(any(test, feature = "openssl-inner-tls"))]
 pub(super) fn validate(
     shape: source::Shape,
