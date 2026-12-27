@@ -159,6 +159,30 @@ fn offline_provisioned_dynamic_core_material_provisions_and_opens_core() {
     assert!(ok, "dynamic single-member Core must report synchronized=true");
     drop(startup);
 
+    // Restarting on the same state must work: the persisted status snapshot is
+    // then a duplicate, which used to leave the Core unable to start again.
+    let manifest_cp = LocalCheckpoint::open(
+        &spec.state_dir.join("manifest.checkpoint"),
+        unsafe { libc::geteuid() },
+    )
+    .expect("reopen manifest.checkpoint");
+    let restarted = revocation_runtime::open_core(
+        &core_cfg,
+        &spec.state_dir,
+        unsafe { libc::geteuid() },
+        manifest_cp,
+        move |_stmt, _impact, _ts| Ok(boreas_pki::v4_revocation_log::FenceState::Fenced),
+        now_us + 2_000_000,
+    )
+    .expect("open_core restart on existing state");
+    assert!(
+        restarted
+            .synchronized(now_us + 3_000_000, Instant::now())
+            .expect("synchronized call after restart"),
+        "a restarted Core must become synchronized again"
+    );
+    drop(restarted);
+
     // (c) Dynamic Edge material provisions with dynamic context and builds NamedEdgeClient.
     let edge_mat = material::Material::from_config(&edge_cfg)
         .expect("dynamic Edge Material::from_config")
