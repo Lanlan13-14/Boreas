@@ -1703,11 +1703,61 @@ pub fn ensure_0700_chain(path: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
+pub const LAB_NET_HEX: &str = "52525252525252525252525252525252";
+
+/// Production Core state root derived by `StateRoot::derive` for the lab
+/// network: `/var/lib/boreas/v4/<network-hex>/core/default`.
+pub fn default_core_state_dir() -> PathBuf {
+    PathBuf::from(format!("/var/lib/boreas/v4/{LAB_NET_HEX}/core/default"))
+}
+
+/// Persist one private-key PEM to `path` with mode `0600`, refusing symlinks
+/// and (unless `force`) overwriting. The parent directory must already exist.
+pub(crate) fn write_private_pem(path: &Path, pem: &str, force: bool) -> Result<(), String> {
+    use std::fs::OpenOptions;
+    use std::io::Write as _;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let linked = fs::symlink_metadata(path).is_ok_and(|md| md.file_type().is_symlink());
+    if linked {
+        return Err(format!("refusing symlink file: {}", path.display()));
+    }
+    let mut opts = OpenOptions::new();
+    opts.write(true).mode(0o600);
+    if force {
+        opts.create(true).truncate(true);
+    } else {
+        opts.create_new(true);
+    }
+    let mut f = opts
+        .open(path)
+        .map_err(|e| format!("create {}: {e}", path.display()))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("chmod {}: {e}", path.display()))?;
+    f.write_all(pem.as_bytes())
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
+    f.sync_all().map_err(|e| format!("sync {}: {e}", path.display()))?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn provision_to_dir(
     out_dir: &Path,
     state_dir: &Path,
     port: u16,
     lease_ttl_seconds: u64,
+) -> Result<(PathBuf, PathBuf), String> {
+    provision_to_dir_opts(out_dir, state_dir, port, lease_ttl_seconds, false)
+}
+
+/// [`provision_to_dir`] with an explicit overwrite policy for pre-existing
+/// `core.toml`/`edge.toml` and the persisted root/IA key files.
+#[allow(clippy::too_many_arguments)]
+pub fn provision_to_dir_opts(
+    out_dir: &Path,
+    state_dir: &Path,
+    port: u16,
+    lease_ttl_seconds: u64,
+    force: bool,
 ) -> Result<(PathBuf, PathBuf), String> {
     use std::fs::{self, OpenOptions};
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -1718,6 +1768,7 @@ pub fn provision_to_dir(
         .as_micros() as u64;
     fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
     fs::set_permissions(out_dir, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
+    ensure_0700_chain(state_dir)?;
 
     let root_ed = PKey::generate_ed25519().map_err(|e| e.to_string())?;
     let root_pq = gen_mldsa65();
@@ -1785,10 +1836,12 @@ pub fn provision_to_dir(
     let static_entry = format!("{}/32=edge1", ipv4(static_ip));
     let pool_cidr = dyn_bundle.pool_cidr();
     // Issue root-authorized RouteAuthority + signed RouteGrant covering 10.20.0.0/16 for the Edge.
+    // ATTACH session peer.node_id() == slot.device_id (see v4_attach_session),
+    // so the grant subject is the device id itself, not a derived node id.
     let (_route_root_auth, route_ra_raw, route_ra_ed, route_ra_pq, route_grant_env) =
         crate::config::v4::route_authority::issue_route_authority_and_grant(
             net_id,
-            boreas_pki::node_id(core_id, 7, boreas_pki::NodeRole::Edge).unwrap_or(7),
+            slot.device_id,
             std::net::Ipv4Addr::new(10, 20, 0, 0),
             16,
             now_us,
@@ -1842,18 +1895,82 @@ pub fn provision_to_dir(
     );
     edge_toml.push_str(&biz_block);
 
-    let core_path = out_dir.join("core.toml");
-    let edge_path = out_dir.join("edge.toml");
-    for (p, content) in [(&core_path, &core_toml), (&edge_path, &edge_toml)] {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
+    let write_toml = |p: &Path, content: &str| -> Result<(), String> {
+        let linked = fs::symlink_metadata(p).is_ok_and(|md| md.file_type().is_symlink());
+        if linked {
+            return Err(format!("refusing symlink file: {}", p.display()));
+        }
+        let mut opts = OpenOptions::new();
+        opts.write(true).mode(0o600);
+        if force {
+            opts.create(true).truncate(true);
+        } else {
+            opts.create_new(true);
+        }
+        let mut file = opts
             .open(p)
             .map_err(|e| format!("create {}: {e}", p.display()))?;
+        fs::set_permissions(p, fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("chmod {}: {e}", p.display()))?;
         use std::io::Write as _;
-        f.write_all(content.as_bytes()).map_err(|e| e.to_string())?;
-        f.sync_all().map_err(|e| e.to_string())?;
+        file.write_all(content.as_bytes())
+            .map_err(|e| format!("write {}: {e}", p.display()))?;
+        file.sync_all().map_err(|e| e.to_string())?;
+        Ok(())
+    };
+    let core_path = out_dir.join("core.toml");
+    let edge_path = out_dir.join("edge.toml");
+    write_toml(&core_path, &core_toml)?;
+    write_toml(&edge_path, &edge_toml)?;
+
+    // Persist the lab root + IdentityAuthority private keys so operators can
+    // issue further dynamic Edges against this same root (`issue-dynamic-edge`)
+    // without changing roots. These are offline signing keys: keep offline.
+    let root_ed_pem = String::from_utf8(
+        root_ed
+            .private_key_to_pem_pkcs8()
+            .map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    let root_pq_pem = String::from_utf8(
+        root_pq
+            .private_key_to_pem_pkcs8()
+            .map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    let key_groups: [(&str, [(&str, String); 2]); 2] = [
+        (
+            "root-keys",
+            [
+                ("network-root-ed25519.pem", root_ed_pem),
+                ("network-root-mldsa65.pem", root_pq_pem),
+            ],
+        ),
+        (
+            "ia-keys",
+            [
+                (
+                    "identity-authority-ed25519.pem",
+                    pc.ia_ed_private_key_pem().to_owned(),
+                ),
+                (
+                    "identity-authority-mldsa65.pem",
+                    pc.ia_pq_private_key_pem().to_owned(),
+                ),
+            ],
+        ),
+    ];
+    for (sub, files) in key_groups {
+        let dir = out_dir.join(sub);
+        if fs::symlink_metadata(&dir).is_ok_and(|md| md.file_type().is_symlink()) {
+            return Err(format!("refusing symlink directory: {}", dir.display()));
+        }
+        fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("chmod {}: {e}", dir.display()))?;
+        for (name, pem) in files {
+            write_private_pem(&dir.join(name), &pem, force)?;
+        }
     }
     Ok((core_path, edge_path))
 }
