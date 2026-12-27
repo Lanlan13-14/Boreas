@@ -276,15 +276,22 @@ where
                 core_id_u8, core_vip, instance_id, outcome.grant.access_epoch(), observe_time(&mut 0)?,
             ).map_err(RunError::BusinessText)?;
             super::super::linux_net::apply_core_overlay_network(
-                core_vip, &plan, net_id, instance_id, outcome.grant.session_id().as_bytes(),
-                pol.seq(), outcome.grant.access_epoch(),
+                core_vip,
+                &plan,
+                net_id,
+                instance_id,
+                outcome.grant.session_id().as_bytes(),
+                pol.seq(),
+                outcome.grant.access_epoch(),
                 LinuxTunSettings::create(None, MAX_LINUX_TUN_MTU),
-            ).map_err(|_| RunError::BusinessPrerequisite(BusinessPrerequisite::TunAndRoute))?
+            )
+            .map_err(RunError::LinuxNet)?
         } else {
             super::super::linux_net::install_overlay_vip_tun(
                 core_vip,
                 LinuxTunSettings::create(None, MAX_LINUX_TUN_MTU),
-            ).map_err(|_| RunError::BusinessPrerequisite(BusinessPrerequisite::TunAndRoute))?
+            )
+            .map_err(RunError::LinuxNet)?
         };
         outcome.install_network(guard);
     }
