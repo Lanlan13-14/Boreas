@@ -16,8 +16,9 @@
 //! This milestone admits at the structural gate:
 //!
 //! * a Linux build with `openssl-inner-tls`;
-//! * one named static Edge (`[edge].address` present), or a Core with one or
-//!   two listeners and enrollment disabled;
+//! * a named static Edge (`address` present) or a dynamic-address Edge
+//!   (no `address`, complete verified dynamic `[hop]` bundle), or a Core with
+//!   one or two listeners and enrollment disabled;
 //! * each listener is exactly one transport on its own socket (Direct or WSS).
 //!   Direct and WSS may both be open; they are never sniffed on one socket.
 //!   An Edge still dials exactly one endpoint.
@@ -27,10 +28,10 @@
 //!
 //! Group credentials, a third listener, or two listeners of the same transport
 //! are refused with static codes. They are not silently mapped onto anything.
-//! A dynamic-address Edge is likewise refused, but under its own owner-missing
-//! code: this startup has no production address allocator, live authority, or
-//! ADDRESS stream owner, so it cannot issue or install a real lease and must
-//! not misreport a config/shape refusal as an implemented feature.
+//! Dynamic-address Edges attach on the live `ADDRESS` lane to the Core's
+//! process-wide pool owner and receive a verified lease; with `[business]`
+//! enabled both roles install TUN/routes and drive the encrypted BUSINESS
+//! packet pump under freshness and ACL checks.
 //!
 //! # Ordering that is part of the authorization
 //!
@@ -1226,10 +1227,9 @@ mod native {
         matches!((&config.body, config.role), (Body::Edge(edge), Role::Edge) if edge.address.is_none())
     }
 
-    /// ATTACH's static bootstrap is already committed, but the production Core
-    /// ADDRESS allocator/CurrentState owner is not wired into the listener loop.
-    /// Stop before converting the session or installing a network; never
-    /// synthesize an ASSIGN, signed ACK, committed lease, or proof here.
+    /// Drive the pre-handoff ADDRESS lane on the attached session to allocate,
+    /// verify and commit a real dynamic lease from the Core's pool owner
+    /// (durable PendingNonce / client state and SignedAck included).
     const DYNAMIC_LANE_BUDGET: Duration = Duration::from_secs(20);
 
     #[allow(clippy::too_many_arguments)]
@@ -4710,11 +4710,6 @@ mod native {
         // RouteOwnership objects; the static assignment/permit does not carry
         // them. Refuse rather than silently installing only part of the intent.
         let has_route_grant = config.business.route_grant.is_some();
-        // `routing_from_plan` (defined in the included business driver) is no
-        // longer used here: apply now receives the real local intent. This
-        // reference keeps the retained helper visible to the compiler
-        // without an unused-function warning; it never runs.
-        let _ = routing_from_plan;
         if !has_route_grant
             && (!config.routing.accept.is_empty()
                 || !config.routing.advertise.is_empty()
