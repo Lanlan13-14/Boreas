@@ -1,0 +1,72 @@
+name: 'Perf and 1 GiB acceptance (manual)'
+
+on:
+  workflow_dispatch:
+    inputs:
+      skip_1gib:
+        description: 'Skip the 1 GiB integrity stream (report will not pass G-DATA)'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: perf-acceptance-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  perf-acceptance:
+    name: Real loopback performance and 1 GiB integrity
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    env:
+      OPENSSL_VERSION: 4.1.1
+      OPENSSL_VERSION_TRIPLE: 4.1.1
+      OPENSSL_PRERELEASE: ''
+      OPENSSL_SHA256: cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62
+      OPENSSL_PREFIX: ${{ github.workspace }}/.openssl
+      OPENSSL_CONF: ${{ github.workspace }}/.openssl/ssl/openssl.cnf
+      OPENSSL_NO_VENDOR: '1'
+      OPENSSL_DIR: ${{ github.workspace }}/.openssl
+      OPENSSL_STATIC: '1'
+      BOREAS_OPENSSL_BIN: ${{ github.workspace }}/.openssl/bin/openssl
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable snapshot
+      - name: Install prerequisites
+        run: sudo apt-get update && sudo apt-get install --no-install-recommends -y build-essential perl curl ca-certificates pkg-config binutils iproute2 iputils-ping util-linux brotli
+      - name: Build reviewed OpenSSL
+        run: |
+          set -euo pipefail
+          bash tools/dependencies/fetch-openssl.sh openssl-src
+          cd openssl-src
+          ./Configure linux-x86_64 no-quic no-cms no-siv no-shared no-tests --prefix="$OPENSSL_PREFIX" --openssldir="$OPENSSL_PREFIX/ssl"
+          make -j"$(nproc)"
+          make install_sw
+          mkdir -p "$OPENSSL_PREFIX/ssl"
+          printf '%s\n' 'openssl_conf = openssl_init' '' '[openssl_init]' 'providers = provider_sect' '' '[provider_sect]' 'default = default_sect' '' '[default_sect]' 'activate = 1' > "$OPENSSL_CONF"
+          cd "$GITHUB_WORKSPACE"
+          bash tools/dependencies/verify-openssl-build.sh openssl-src "$OPENSSL_PREFIX" openssl-runtime.txt openssl-build.txt
+      - name: Build OpenSSL release binary
+        run: |
+          cargo build --locked --release -p boreas-cli --features openssl-inner-tls
+      - name: Verify release binary exists
+        run: test -x target/release/boreas && target/release/boreas --help >/dev/null 2>&1 || test -x target/release/boreas
+      - name: Run perf and 1 GiB acceptance suite
+        run: |
+          set -euo pipefail
+          if [ "${{ inputs.skip_1gib }}" = "true" ]; then
+            python3 tools/perf/run_acceptance_suite.py --report-out perf-report.json --skip-1gib
+          else
+            python3 tools/perf/run_acceptance_suite.py --report-out perf-report.json
+          fi
+      - name: Upload perf report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: perf-report
+          path: perf-report.json
+          if-no-files-found: warn
+          retention-days: 30
