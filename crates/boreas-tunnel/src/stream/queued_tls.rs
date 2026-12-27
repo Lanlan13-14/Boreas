@@ -382,6 +382,9 @@ impl<S: Duplex> Write for QueuedTls<S> {
     }
 }
 impl<S: Duplex> Duplex for QueueIo<S> {
+    fn readiness_fd(&self) -> Option<i32> {
+        self.inner.readiness_fd()
+    }
     fn has_pending_output(&self) -> bool {
         self.output_pending() || self.inner.has_pending_output()
     }
@@ -407,6 +410,9 @@ impl<S: Duplex> Duplex for QueueIo<S> {
     }
 }
 impl<S: Duplex> Duplex for QueuedTls<S> {
+    fn readiness_fd(&self) -> Option<i32> {
+        self.ssl.get_ref().readiness_fd()
+    }
     fn send_close_notify(&mut self) -> io::Result<()> {
         // HTTP completes before authenticated progress queues are activated.
         // Refuse active streams rather than discarding queued ciphertext.

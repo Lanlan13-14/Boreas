@@ -15,8 +15,9 @@ use std::{
     time::Instant,
 };
 
-const CAP: usize = 32 * 1024;
-const QUANTUM: usize = 4096;
+const CAP: usize = 128 * 1024;
+/// One maximal STREAM_DATA payload per direction and turn.
+const QUANTUM: usize = 16 * 1024;
 
 struct State {
     to_owner: VecDeque<u8>,
@@ -54,6 +55,8 @@ impl SessionFence {
 pub struct BusinessPipeOwner {
     shared: Arc<Shared>,
     id: StreamId,
+    /// Reused copy buffer of `QUANTUM` ciphertext bytes.
+    scratch: Box<[u8]>,
 }
 
 impl BusinessPipeOwner {
@@ -86,6 +89,7 @@ impl BusinessPipeOwner {
             Self {
                 shared: shared.clone(),
                 id,
+                scratch: vec![0; QUANTUM].into_boxed_slice(),
             },
             BusinessPipe { shared },
         ))
@@ -117,11 +121,11 @@ impl BusinessPipeOwner {
             progressed = true;
         }
         if !state.to_owner.is_empty() {
-            // Copy the bounded window into the same stack quantum used by
+            // Copy the bounded window into the same reused quantum used by
             // `session.read` below instead of allocating a Vec per turn.
             // The bytes, the single `session.write` call and the exact drain
             // of the committed `n` are unchanged.
-            let mut bytes = [0u8; QUANTUM];
+            let bytes = &mut self.scratch;
             let len = state.to_owner.len().min(QUANTUM);
             let (front, back) = state.to_owner.as_slices();
             let first = front.len().min(len);
@@ -150,7 +154,7 @@ impl BusinessPipeOwner {
         }
         let room = CAP - state.to_worker.len();
         if room != 0 {
-            let mut bytes = [0u8; QUANTUM];
+            let bytes = &mut self.scratch;
             match session.read(self.id, &mut bytes[..room.min(QUANTUM)], now) {
                 Ok(0) => {
                     state.closed = true;
@@ -367,7 +371,7 @@ mod close_tests {
                 deadline: Instant::now() + std::time::Duration::from_secs(5) }),
             changed: Condvar::new(),
         });
-        let owner = BusinessPipeOwner { shared, id: StreamId::from_wire(1).unwrap() };
+        let owner = BusinessPipeOwner { shared, id: StreamId::from_wire(1).unwrap(), scratch: vec![0; QUANTUM].into_boxed_slice() };
         {
             let mut state = owner.shared.state.lock().unwrap();
             state.to_owner.extend([1, 2]);

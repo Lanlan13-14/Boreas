@@ -35,6 +35,11 @@ pub struct VerifiedBusinessCrypto {
     pub(crate) peer: PeerIdentity,
     pub(crate) extractor: Arc<dyn PeerIdentityExtractor>,
     pub(crate) local_spki: Vec<u8>,
+    /// SHA-256 of `local_spki` and of the stream's peer key. Both keys are
+    /// fixed once the handshake completed; whether they are still *trusted* is
+    /// asked of the live extractor on every check.
+    pub(crate) local_spki_hash: [u8; 32],
+    pub(crate) peer_spki_hash: [u8; 32],
 }
 impl VerifiedBusinessCrypto {
     pub fn local(&self) -> PeerIdentity {
@@ -48,14 +53,11 @@ impl VerifiedBusinessCrypto {
     }
 
     pub(crate) fn identities_current(&self) -> bool {
-        let peer_spki = self.stream.peer_spki();
         self.extractor
-            .resolve_spki_hash(&sha256(&self.local_spki))
-            .is_some_and(|(spki, identity)| spki == self.local_spki && identity == self.local)
+            .confirms_spki(&self.local_spki_hash, &self.local_spki, self.local)
             && self
                 .extractor
-                .resolve_spki_hash(&sha256(peer_spki))
-                .is_some_and(|(spki, identity)| spki == peer_spki && identity == self.peer)
+                .confirms_spki(&self.peer_spki_hash, self.stream.peer_spki(), self.peer)
     }
 }
 
@@ -131,8 +133,7 @@ impl BusinessCrypto {
     /// object was constructed during an earlier admission epoch.
     pub(crate) fn local_identity_current(&self) -> bool {
         self.extractor
-            .resolve_spki_hash(&self.local_spki_hash)
-            .is_some_and(|(spki, identity)| spki == self.local_spki && identity == self.local)
+            .confirms_spki(&self.local_spki_hash, &self.local_spki, self.local)
     }
 
     /// Re-resolve both E2E keys before every packet admission. This catches a
@@ -194,7 +195,10 @@ impl BusinessCrypto {
             .get_mut()
             .set_nonblocking()
             .map_err(|_| HandshakeError::Timeout)?;
+        let peer_spki_hash = sha256(stream.peer_spki());
         Ok(VerifiedBusinessCrypto {
+            local_spki_hash: self.local_spki_hash,
+            peer_spki_hash,
             stream,
             local: self.local,
             peer,

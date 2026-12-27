@@ -374,6 +374,9 @@ pub(crate) trait PlaintextIo {
     fn progress_io(&mut self) -> io::Result<ProgressIo>;
     fn flush_outer(&mut self) -> io::Result<()>;
     fn wait_progress(&self, timeout: Duration, write: bool) -> io::Result<()>;
+    fn readiness_fd(&self) -> Option<i32> {
+        None
+    }
     fn has_pending_output(&self) -> bool;
     fn has_buffered_input(&self) -> bool;
     fn heartbeat_wake(&self) -> Option<Instant>;
@@ -416,6 +419,10 @@ impl PlaintextIo for EstablishedStream<Box<dyn Duplex>> {
 
     fn wait_progress(&self, timeout: Duration, write: bool) -> io::Result<()> {
         self.get_ref().wait_progress(timeout, write)
+    }
+
+    fn readiness_fd(&self) -> Option<i32> {
+        self.get_ref().readiness_fd()
     }
 
     fn has_pending_output(&self) -> bool {
@@ -1124,6 +1131,11 @@ impl<T: PlaintextIo> InnerProgress<T> {
                 kind => Err(InnerProgressError::Transport(kind)),
             },
         }
+    }
+
+    /// See [`crate::stream::Duplex::readiness_fd`].
+    pub(crate) fn readiness_fd(&self) -> Option<i32> {
+        self.io.readiness_fd()
     }
 
     /// Earliest actionable heartbeat deadline, from the outer transport only.

@@ -2,6 +2,7 @@
 //! bytes are ciphertext, not a packet authorization. The lifecycle owner must
 //! install fresh attachment/address evidence and deliver revocations to guard().
 
+pub use crate::v4_session_io::Readiness;
 use crate::{
     v4_admission::{AdmissionGuard, MonoTime},
     v4_attach_session::AttachmentEvidenceSeal,
@@ -33,6 +34,8 @@ pub struct BusinessSession {
     reset_code: u16,
     failed: bool,
     mono_floor: MonoTime,
+    /// A worker pipe moved bytes since `take_progress`.
+    pumped: bool,
 }
 impl BusinessSession {
     /// Address transactions use this same serialized owner; this does not
@@ -60,6 +63,7 @@ impl BusinessSession {
             attachment: None,
             reset_code,
             failed: false,
+            pumped: false,
             mono_floor: MonoTime::from_millis(0),
         })
     }
@@ -88,6 +92,7 @@ impl BusinessSession {
                 attachment: Some(seal),
                 reset_code,
                 failed: false,
+                pumped: false,
                 mono_floor,
             }),
             Err((error, handoff)) => Err((error, handoff, seal)),
@@ -387,7 +392,7 @@ impl BusinessSession {
             }
             let owner = self.workers.get_mut(&id).ok_or(BridgeError::Closed)?;
             match owner.pump(&mut self.bridge, now) {
-                Ok(_) => (),
+                Ok(moved) => self.pumped |= moved,
                 Err(BridgeError::Closed) if owner.is_closed() => {
                     self.workers.remove(&id);
                     self.bridge.reset(id, self.reset_code)?;
@@ -435,6 +440,19 @@ impl BusinessSession {
     pub fn reap(&mut self, id: StreamId) -> bool {
         self.bridge.reap(id)
     }
+    /// Whether frames or worker bytes moved since the last call. An owner must
+    /// not idle-wait after a turn that made progress.
+    pub fn take_progress(&mut self) -> bool {
+        self.bridge.take_progress() | std::mem::take(&mut self.pumped)
+    }
+
+    /// What to poll for before another turn can do anything new.
+    pub fn readiness(&self, now: Instant) -> Readiness {
+        let mut readiness = self.bridge.readiness(now);
+        readiness.ready |= self.failed;
+        readiness
+    }
+
     pub fn wait(&mut self, duration: Duration) -> Result<(), SessionError> {
         if self.failed {
             return Err(BridgeError::Closed);
