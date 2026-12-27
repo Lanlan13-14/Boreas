@@ -1849,6 +1849,87 @@ pub(crate) struct AttachedOwners {
     dynamic: Option<OwnedDynamicLeaseBundle>,
 }
 
+/// A peer the Core holds no static assignment for may only bootstrap a dynamic
+/// lease. Its validly authorized *static* request must be refused before the
+/// Core signs or durably commits anything.
+#[test]
+fn static_request_without_a_core_assignment_is_refused_before_commit() {
+    let material = real_tls::material();
+    let (edge, core) = real_tls::pair(&material.edge_client(), &material.core_acceptor());
+    let (edge_exchange, core_exchange) =
+        hello_pair_for_classes(edge.unwrap(), core.unwrap(), &[Lane::Attach, Lane::Business]);
+    let binding = ChannelBinding::from_exporter(edge_exchange.channel_binding());
+    let now = MonoTime::from_millis(1);
+    let initial = material.verified_initial_access();
+    let operational = material.verified_core_operational();
+    let target = LocalCoreTarget::from_verified(LOCAL_TARGET).unwrap();
+    let keepalive = WsKeepaliveInterval::new(1).unwrap();
+    let request = AttachRequest::from_initial_access(
+        &initial,
+        LOCAL_TARGET,
+        1,
+        CLIENT_NONCE,
+        real_tls::NOW_US + 40_000,
+    )
+    .unwrap();
+    assert!(!request.is_dynamic_bootstrap());
+    let mut edge = attach_edge(
+        edge_exchange,
+        keepalive,
+        EdgeAttachInput {
+            initial_access: initial.clone(),
+            core: operational.clone(),
+            assignment: Some(material.verified_static_assignment()),
+            admission: core_guard(&core_exchange, &initial, &operational, real_tls::NOW_US, now),
+            local_target: target,
+            previous_attach_epoch: None,
+            previous_permit: None,
+        },
+        request,
+        REQUEST_ID,
+        REQUEST_KEY,
+        real_tls::NOW_US,
+        now,
+        Box::new(EdgeRecorder(Arc::new(Mutex::new(EdgeRecord::default())))),
+    )
+    .unwrap();
+    let record = Arc::new(Mutex::new(CoreRecord::default()));
+    let admission = core_guard(&core_exchange, &initial, &operational, real_tls::NOW_US, now);
+    let mut core = attach_core(
+        core_exchange,
+        keepalive,
+        CoreAttachInput {
+            admission,
+            initial_access: initial.clone(),
+            assignment: None,
+            core: operational,
+            attachment_signer: material.attachment_signer(binding),
+            permit_signer: material.static_permit_signer(),
+            dynamic_enabled: true,
+            ledger: StaticPermitLedger::new(initial.net_id()).unwrap(),
+            local_target: target,
+            previous_attach_epoch: None,
+            previous_permit: None,
+        },
+        Box::new(CoreRecorder(record.clone())),
+        real_tls::NOW_US,
+        now,
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let refusal = loop {
+        let _ = edge.poll(real_tls::NOW_US, now);
+        match core.poll(real_tls::NOW_US, now) {
+            Err(error) => break error,
+            Ok(CoreAttachEvent::Committed(_)) => panic!("static attach without an assignment"),
+            Ok(_) => assert!(Instant::now() < deadline, "no decision"),
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    assert_eq!(refusal, AttachError::AccessMismatch);
+    assert_eq!(record.lock().unwrap().calls, 0, "nothing was committed");
+}
+
 fn drive_attached_owners(use_wss: bool) -> AttachedOwners {
     let material = real_tls::material();
     let (edge, core) = if use_wss {
@@ -2147,7 +2228,7 @@ fn core_seal_with_address(
         VerifiedHopEvidence::Edge(edge_hop),
         &owners.attached.grant,
         &owners.attached.permit,
-        &owners.core.server.assignment,
+        owners.core.server.assignment.as_ref().expect("static assignment"),
         proof,
         owners.core.dispatch.policy().guard(),
         &owners.core.server.initial_access,

@@ -856,6 +856,18 @@ pub(crate) fn pair(
     Result<VerifiedNamedInner, NamedInnerError>,
     Result<VerifiedNamedInner, NamedInnerError>,
 ) {
+    pair_admitting(client, acceptor, &|_| None)
+}
+
+/// [`pair`] with a local admission lookup on the accepting side.
+pub(crate) fn pair_admitting(
+    client: &NamedEdgeClient,
+    acceptor: &NamedCoreAcceptor,
+    admitted: &(dyn Fn([u8; 32]) -> Option<(ExpectedNamedEdgeHop, EdgeHopEvidence)> + Sync),
+) -> (
+    Result<VerifiedNamedInner, NamedInnerError>,
+    Result<VerifiedNamedInner, NamedInnerError>,
+) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback listener");
     let address = listener.local_addr().expect("loopback address");
     let deadline = Instant::now() + HANDSHAKE_DEADLINE;
@@ -868,7 +880,9 @@ pub(crate) fn pair(
         .expect("Direct accept");
 
     std::thread::scope(|scope| {
-        let server = scope.spawn(|| acceptor.accept(server_transport, NOW_US));
+        let server = scope.spawn(|| {
+            acceptor.accept_with_admitted_edges(server_transport, NOW_US, &|key| admitted(key))
+        });
         let client_result = client.connect(client_transport, NOW_US);
         (
             client_result,
