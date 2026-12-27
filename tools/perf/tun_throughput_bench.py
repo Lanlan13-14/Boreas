@@ -253,10 +253,11 @@ def run_udp_bench(args):
         burst_cap = max(1, int(args.pps_rate * 0.01) + 1)  # ~10 ms chunk
         idle_slice = 0.002
     else:
-        # Unlimited mode: send in fixed windows of consecutive packets;
-        # replies are drained only when a send blocks (see main loop).
-        burst_cap = 256
-        idle_slice = 0.0005
+        # Unlimited mode: short bursts followed by non-blocking reply drain.
+        # Sending 256 packets blind overflowed both sides on echo benchmarks and
+        # collapsed rx throughput via kernel UDP queue drops.
+        burst_cap = 16
+        idle_slice = 0.0002
 
     poller = select.poll()
     poller.register(sock, select.POLLIN | select.POLLOUT)
@@ -353,8 +354,8 @@ def run_udp_bench(args):
                 # after the burst / at the deadline (they stay queued in the
                 # enlarged receive buffer in the meantime).
 
-            if args.pps_rate > 0:
-                drain_rx()
+            # Non-blocking drain after every burst in both modes (never blocks).
+            drain_rx(limit=1024)
 
             if to_send == 0:
                 # Nothing due yet: wait briefly for the next deadline or a
