@@ -1763,6 +1763,7 @@ impl Waiter {
             std::thread::sleep(Duration::from_micros(100 * u64::from(self.spurious.min(10))));
         }
         let limit = libc::timespec {
+            #[allow(deprecated)]
             tv_sec: timeout.as_secs() as libc::time_t,
             tv_nsec: timeout.subsec_nanos().into(),
         };
