@@ -66,7 +66,14 @@ sudo boreas config provision-core /etc/boreas-lab --port 7443
 sudo boreas config issue-dynamic-edge /etc/boreas-lab/core.toml /etc/boreas-lab/edges \
   --signing-dir /etc/boreas-lab --device-id 17
 # 可选：--validity-hours 24 --lease-ttl-seconds 300（仅当与 Core 一致时；默认即继承 Core 的 TTL，传不同值会报 E_ISSUE_TTL_MISMATCH） --udp-port 51820 --force
+
+# 在 Core 主机上登记这台 Edge（Core 可保持运行）：
+sudo boreas config admit-edge /etc/boreas-lab/core.toml /etc/boreas-lab/edges/edge-17.admission.toml
 ```
+
+**必须执行 `admit-edge`**：Core 文档只指名一台 Edge，其余 Edge 要先登记才能接入。`edge-<device-id>.admission.toml` 只含公开的已签名对象、不含私钥；`admit-edge` 会完整验签后写入 Core 状态目录，运行中的 Core 会在该 Edge 下次连接时读取，无需重启。删除登记文件只会阻止新连接；吊销仍须使用签名撤销。
+
+Edge 文件默认是**极简格式**：只有 `endpoint`、`[credential].private`、`[trust]`（静态地址另加一行 `address`），全部签名材料与设备私钥打包在 `bvc1:` 凭据里，因此整个文件都要按私钥保管。`--full-materials` 输出逐项展开的旧格式；已有的完整格式可用 `boreas config minimize-edge <edge.toml> <新文件>` 转换。不写 `--udp-port` 表示允许 overlay 成员间的全部 IPv4 流量。
 
 输出为 `<out-dir>/edge-<device-id>.toml`（文件 `0600`、目录 `0700`；已存在时默认报错，`--force` 才覆盖）。签发时会校验 signing 根公钥 pin 与 Core `[trust].root-pin` 完全一致、4 个私钥文件均为 `0600` 且非 symlink，并在进程内对生成文件跑真实 `load` + `Material::from_config` + `provision(now_us)` 验签，通过才写盘。生成的 Edge 顶层无 `address`，`RouteGrant` 的 `subject_node_id` 等于 `--device-id`。
 

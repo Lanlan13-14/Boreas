@@ -97,7 +97,7 @@ Core 至少配置一个 `[[listen]]`，最多两个且每种传输各一个。`t
 
 Core 设 `[addressing].dynamic = true` 并提供非空规范 `pool`（IPv4 CIDR，主机位为零、`8..=32`、至多 16 个且互不重叠）时启用动态地址池；Core 进程级地址池 owner 负责分配、ACK、续租、释放与隔离回收，静态预留地址不能落入动态池。静态模式使用 `dynamic = false` 和 `static = ["<ip>/32=<device>"]`，Edge 的 `address` 必须与预留和签名指派一致。
 
-`[business]` 在 Core 和 Edge 上启用 ATTACH 后的加密 IPv4 UDP/TCP 数据面，默认 `enabled = false`。`enabled = true` 时 `allowed-udp-ports` / `allowed-tcp-ports` 至少一个非空（每项 `1..=65535`，各至多 64 项）；ACL 允许非零源端口访问列出的服务端口 `P` 并只放行已放行请求的反向流（有界流表跟踪），未授权目的端口与伪造回程拒绝，未列出端口、协议和 IP 分片不转发。`renew-before-seconds` 默认 `20`（`1..=3600`），控制动态 Edge 提前续租窗口。
+`[business]` 在 Core 和 Edge 上启用 ATTACH 后的加密 IPv4 UDP/TCP 数据面，默认 `enabled = true`。`allowed-udp-ports` / `allowed-tcp-ports` 均为空（默认）时放行 overlay 成员之间的全部非分片 IPv4 流量，任一非空即为严格白名单（每项 `1..=65535`，各至多 64 项）；白名单 ACL 允许非零源端口访问列出的服务端口 `P` 并只放行已放行请求的反向流（有界流表跟踪），未授权目的端口与伪造回程拒绝，未列出端口、协议和 IP 分片不转发。`renew-before-seconds` 默认 `20`（`1..=3600`），控制动态 Edge 提前续租窗口。
 
 `route-grant`、`route-grant-authorization`、`route-grant-ed25519`、`route-grant-mldsa65` 是四键一组的可选签名路由授权（base64 envelope/根授权候选 + 小写 hex 根授权签名），由 RouteAuthority 签发并在运行时验签后生成路由计划。`[routing]` 的 `accept`/`advertise`（规范 IPv4 前缀 `8..=32`，各至多 64 条）和 `accept-overlay` 表达本地路由意图并配合已验证 `RouteGrant` 使用；`allow-default = true` 与 `0.0.0.0/0` 仍被拒绝。地址和路由由会话绑定的 Linux guard 负责安装、回滚与退出清理。
 

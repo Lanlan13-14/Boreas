@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased: Next P1
+
+**Upgrade Cores before Edges.** A new Edge advertises a larger window that older Cores refuse; older Edges keep working with a new Core.
+
+### Behavior changes
+
+* `[business]` is on by default. With no port lists, all non-fragmented IPv4 traffic between overlay members is allowed; list ports to restrict it, or set `enabled = false`.
+* Edges other than the one named in the Core document must be admitted with `boreas config admit-edge`. A running Core picks the record up without a restart.
+* `issue-dynamic-edge` writes a minimal document with a bundled `bvc1:` credential; `--full-materials` keeps the old form and `minimize-edge` converts existing files. Without `--udp-port` no port restriction is written.
+* Edges request 24 h attachments instead of 300 s, still capped by every signed window behind them. Revocation remains checked live by the Core.
+
+### Added
+
+* One Core serves many Edges at once over a single TUN, including Edge-to-Edge traffic, and keeps running when sessions end.
+* Edges re-authenticate automatically after expiry, connection loss or a Core restart. Refused attachments stay terminal.
+* Without a `RouteGrant`, the overlay route comes from the root-signed network policy; other prefixes still need a grant.
+
+### Fixed
+
+* A Core could not start a second time on its own state.
+* Every session ended after 300 seconds and the Edge process exited.
+* An Edge renewed its lease only once per session, and lease confirmation failed once an epoch reached 24.
+
+### Performance
+
+* TCP through one tunnel: 1.3 to about 1300 Mbit/s on a local link, 0.4 to about 129 Mbit/s at 50 ms RTT. See `docs/engineering/next-p1-status.zh-CN.md` for method and limits.
+
 ## v0.1.0-pre.16 (candidate; not released until merged)
 
 ### Optional CDN static fallback
