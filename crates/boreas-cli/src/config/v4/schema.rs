@@ -357,9 +357,9 @@ const CORE_SECTION_KEYS: &[&str] = &["control"];
 
 /// Top-level keys of `[core.control]`: exactly the evidence objects the
 /// revocation runtime consumes. Anything else is an unknown evidence field.
-pub(super) const CORE_CONTROL_PARENT: &str = "core.control";
+pub(crate) const CORE_CONTROL_PARENT: &str = "core.control";
 
-pub(super) const CORE_CONTROL_KEYS: &[&str] = &[
+pub(crate) const CORE_CONTROL_KEYS: &[&str] = &[
     "manifest",
     "manifest-ed25519",
     "manifest-mldsa65",
@@ -411,8 +411,8 @@ const LIMITS_KEYS: &[&str] = &["sessions", "streams-per-session", "buffer-bytes"
 // key space. Keep the structural allowlists here so static check/show/digest
 // reject include/path/override extensions before any runtime material decoder
 // is available. `material` shares these lists for its defensive recheck.
-pub(super) const BUSINESS_KEYS: &[&str] = &["enabled", "allowed-udp-ports", "allowed-tcp-ports", "renew-before-seconds", "route-grant", "route-grant-authorization", "route-grant-ed25519", "route-grant-mldsa65"];
-pub(super) const EDGE_HOP_KEYS: &[&str] = &[
+pub(crate) const BUSINESS_KEYS: &[&str] = &["enabled", "allowed-udp-ports", "allowed-tcp-ports", "renew-before-seconds", "route-grant", "route-grant-authorization", "route-grant-ed25519", "route-grant-mldsa65"];
+pub(crate) const EDGE_HOP_KEYS: &[&str] = &[
     "roots",
     "identity-ca",
     "policy-ed25519",
@@ -460,7 +460,7 @@ pub(super) const EDGE_HOP_KEYS: &[&str] = &[
     "fence-head-sequence",
     "fence-head-digest",
 ];
-pub(super) const CORE_HOP_KEYS: &[&str] = &[
+pub(crate) const CORE_HOP_KEYS: &[&str] = &[
     "roots",
     "identity-ca",
     "policy-ed25519",

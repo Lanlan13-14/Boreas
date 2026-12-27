@@ -6,7 +6,7 @@ use std::{fmt, path::Path};
 use super::{merge, model, schema, source};
 
 #[derive(Debug)]
-pub(super) enum LoadError {
+pub(crate) enum LoadError {
     Source(source::SourceError),
     Merge(merge::Error),
     Schema(schema::ConfigError),
@@ -30,17 +30,17 @@ impl fmt::Display for LoadError {
     }
 }
 
-pub(super) struct Loaded {
+pub(crate) struct Loaded {
     /// The document exactly as written: what `show` and `digest` describe.
-    pub(super) config: model::Config,
+    pub(crate) config: model::Config,
     #[cfg_attr(
         not(all(target_os = "linux", feature = "openssl-inner-tls")),
         allow(dead_code, reason = "only the Linux OpenSSL runtime consumes it")
     )]
-    pub(super) runtime: Option<model::Config>,
-    pub(super) shape: source::Shape,
-    pub(super) shards: usize,
-    pub(super) ignored_entries: usize,
+    pub(crate) runtime: Option<model::Config>,
+    pub(crate) shape: source::Shape,
+    pub(crate) shards: usize,
+    pub(crate) ignored_entries: usize,
 }
 
 impl Loaded {
@@ -49,12 +49,12 @@ impl Loaded {
         not(all(target_os = "linux", feature = "openssl-inner-tls")),
         allow(dead_code, reason = "only the Linux OpenSSL runtime consumes it")
     )]
-    pub(super) fn into_runtime(self) -> model::Config {
+    pub(crate) fn into_runtime(self) -> model::Config {
         self.runtime.unwrap_or(self.config)
     }
 }
 
-pub(super) fn load(path: &Path) -> Result<Loaded, LoadError> {
+pub(crate) fn load(path: &Path) -> Result<Loaded, LoadError> {
     let loaded = source::read(path).map_err(LoadError::Source)?;
     // `source` admits at most 32 members and exposes only validated labels.
     // Merge still checks its own allocation bounds before any TOML parsing.
@@ -76,14 +76,14 @@ pub(super) fn load(path: &Path) -> Result<Loaded, LoadError> {
 
 /// The runtime configuration of one complete document that is not on disk yet.
 #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
-pub(super) fn runtime_from_text(text: &str) -> Result<model::Config, LoadError> {
+pub(crate) fn runtime_from_text(text: &str) -> Result<model::Config, LoadError> {
     let parts = [merge::Part::new(0, "<single>", text)];
     validate_expanded(source::Shape::SingleFile, &parts)
         .map(|(config, runtime)| runtime.unwrap_or(config))
 }
 
 #[cfg(any(test, feature = "openssl-inner-tls"))]
-pub(super) fn validate(
+pub(crate) fn validate(
     shape: source::Shape,
     parts: &[merge::Part<'_>],
 ) -> Result<model::Config, LoadError> {

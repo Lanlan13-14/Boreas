@@ -19,6 +19,18 @@
 // `LivePacketAuthority`, revocation halt flag, lease expiry and freshness
 // probe exactly as in the single-session runtime.
 
+thread_local! {
+    static CORE_LOCAL_STATE_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+fn set_core_local_state_dir(p: &Path) {
+    CORE_LOCAL_STATE_DIR.with(|cell| *cell.borrow_mut() = Some(p.to_path_buf()));
+}
+
+fn core_local_state_dir() -> Option<PathBuf> {
+    CORE_LOCAL_STATE_DIR.with(|cell| cell.borrow().clone())
+}
+
 /// Concurrent unauthenticated handshakes; further sockets wait in the kernel
 /// accept queue until a worker finishes.
 const MAX_PENDING_HANDSHAKES: usize = 16;
@@ -189,10 +201,20 @@ where
         + Send
         + 'static,
 {
+    let utc = observe_time(utc_floor)?;
+    // Local operator revocation list: halt matching online sessions on each freshness tick.
+    if let Some(state_dir) = core_local_state_dir() {
+        for record in sessions.values() {
+            let device_id = record.grant.device_id() as u64;
+            let generation = record.grant.identity_generation();
+            if crate::next_p2::local_ban_list::is_banned(&state_dir, device_id, generation) {
+                record.freshness.publish(utc, false);
+            }
+        }
+    }
     if sessions.is_empty() {
         return Ok(());
     }
-    let utc = observe_time(utc_floor)?;
     if !startup.synchronized(utc, Instant::now()).unwrap_or(false) {
         for record in sessions.values() {
             record.freshness.publish(utc, false);
@@ -810,6 +832,7 @@ where
     }
     let root = StateRoot::derive(&config)?;
     root.ensure()?;
+    set_core_local_state_dir(&root.path);
     let admissions = root.admitted_edges();
     let store = DurableStore::open(&root)?;
 
@@ -920,9 +943,21 @@ where
                         let (config, core, provisioned) = (&config, core, &provisioned);
                         let admissions = admissions.as_path();
                         let control = control.clone();
+                        let invite_state = root.path.clone();
                         let spawned = thread::Builder::new()
                             .name("boreas-core-handshake".into())
                             .spawn_scoped(scope, move || {
+                                // Online invitation multiplexing on the SAME listener:
+                                // TLS ClientHello starts with 0x16, invitation PSK starts with 0x42.
+                                if plan.ingress().get(index).is_some_and(|i| matches!(i, CoreIngress::Direct { .. }))
+                                    && let Ok(first) = crate::next_p2::psk_transport::tcp_first_byte_peek(&tcp)
+                                    && first == crate::next_p2::psk_transport::PSK_MAGIC_BYTE
+                                {
+                                    let _ = crate::next_p2::online_invite_runtime::serve_invitation_socket(tcp, &invite_state);
+                                    let _ = sender.send((connection, Err(RunError::HttpComplete)));
+                                    control.notify();
+                                    return;
+                                }
                                 let result = core_handshake_worker(plan, acceptor, outer, config, core, provisioned, admissions, index, connection, tcp);
                                 let _ = sender.send((connection, result));
                                 control.notify();
@@ -983,6 +1018,10 @@ where
                 let address = material
                     .static_assignment()
                     .map(|assignment| std::net::Ipv4Addr::from(assignment.address().octets()));
+                if crate::next_p2::local_ban_list::is_banned(&root.path, device.0 as u64, peer.identity_generation) {
+                    let _ = connections.remove(&handshake.connection);
+                    continue;
+                }
                 match clear_device(device, address, &attaching, &sessions, |thread| data_plane[thread].wake.notify()) {
                     Clearance::Attach => {}
                     Clearance::Wait if since.elapsed() < SUPERSEDE_BUDGET => {

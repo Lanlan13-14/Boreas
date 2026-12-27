@@ -53,19 +53,19 @@ use std::fmt;
 use std::path::Path;
 
 /// Hard upper bound on a whole v4 document (contract §6.1, §7.1).
-pub(super) const MAX_DOCUMENT_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_DOCUMENT_BYTES: usize = 256 * 1024;
 
 /// Hard upper bound on one directory shard, counted as actually read bytes.
-pub(super) const MAX_MEMBER_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_MEMBER_BYTES: usize = 64 * 1024;
 
 /// Maximum number of shard documents in a directory view.
-pub(super) const MAX_MEMBERS: usize = 32;
+pub(crate) const MAX_MEMBERS: usize = 32;
 
 /// Maximum number of direct entries a directory view may scan at all,
 /// configuration or not. This bounds the work a hostile directory full of
 /// ignored names can impose; it is reported as `E_SHARD_COUNT` because it is
 /// the same "too much configuration directory" class.
-pub(super) const MAX_SCAN_ENTRIES: usize = 1024;
+pub(crate) const MAX_SCAN_ENTRIES: usize = 1024;
 
 /// Read one v4 configuration source.
 ///
@@ -77,12 +77,12 @@ pub(super) const MAX_SCAN_ENTRIES: usize = 1024;
 /// The returned text is validated UTF-8 without a BOM or NUL byte. Nothing is
 /// trimmed, re-terminated or re-encoded, so `Member::text()` is byte-identical
 /// to what a correct read produced.
-pub(super) fn read(path: &Path) -> Result<Source, SourceError> {
+pub(crate) fn read(path: &Path) -> Result<Source, SourceError> {
     read_platform(path)
 }
 
 /// Single text file only; refuse a directory before enumerating any members.
-pub(super) fn read_single(path: &Path) -> Result<Source, SourceError> {
+pub(crate) fn read_single(path: &Path) -> Result<Source, SourceError> {
     #[cfg(target_os = "linux")]
     {
         let absolute = linux::absolute_path(path)?;
@@ -97,7 +97,7 @@ pub(super) fn read_single(path: &Path) -> Result<Source, SourceError> {
 
 /// Bounded single binary file with the same descriptor/owner/ancestor policy.
 /// This never opens directories as document collections or decodes secret bytes.
-pub(super) fn read_binary(path: &Path, limit: usize) -> Result<Vec<u8>, SourceError> {
+pub(crate) fn read_binary(path: &Path, limit: usize) -> Result<Vec<u8>, SourceError> {
     #[cfg(target_os = "linux")]
     {
         let absolute = linux::absolute_path(path)?;
@@ -125,7 +125,7 @@ fn read_platform(_path: &Path) -> Result<Source, SourceError> {
 /// path predicate. A directory view is only legal on a Core; that role check
 /// belongs to the orchestration layer, not here.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Shape {
+pub(crate) enum Shape {
     /// One self-contained `version = 4` document.
     SingleFile,
     /// A directory of `*.toml` shards merged in ASCII byte order.
@@ -138,7 +138,7 @@ pub(super) enum Shape {
 /// an incidental way to leak configuration shape into debug output. Callers that
 /// need the trusted label ask for it explicitly with [`MemberName::label`].
 #[derive(Clone, Eq, PartialEq)]
-pub(super) enum MemberName {
+pub(crate) enum MemberName {
     /// The whole document came from one file. A fixed synthetic label: the
     /// input path and file name are never exposed by this module.
     Single,
@@ -148,7 +148,7 @@ pub(super) enum MemberName {
 
 impl MemberName {
     /// Trusted printable label: `"<single>"` or a lower-case ASCII shard name.
-    pub(super) fn label(&self) -> &str {
+    pub(crate) fn label(&self) -> &str {
         match self {
             Self::Single => "<single>",
             Self::Shard(name) => name.as_str(),
@@ -170,20 +170,20 @@ impl fmt::Debug for MemberName {
 /// `Debug` prints nothing about the label or the payload: both are
 /// secret-shaped. The payload is secret-bearing (`[credential].private`, inline
 /// keys) and must never reach a log line.
-pub(super) struct Member {
+pub(crate) struct Member {
     name: MemberName,
     text: String,
 }
 
 impl Member {
     /// Trusted member label. Never a path. Printable only on explicit request.
-    pub(super) fn name(&self) -> &MemberName {
+    pub(crate) fn name(&self) -> &MemberName {
         &self.name
     }
 
     /// The document body. Byte-identical to the validated read, including
     /// comment and whitespace bytes; UTF-8 without BOM or NUL.
-    pub(super) fn text(&self) -> &str {
+    pub(crate) fn text(&self) -> &str {
         &self.text
     }
 }
@@ -199,7 +199,7 @@ impl fmt::Debug for Member {
 /// `Debug` names neither members nor bytes; only the shape, the member count and
 /// the ignored-entry count are visible.
 #[derive(Debug)]
-pub(super) struct Source {
+pub(crate) struct Source {
     shape: Shape,
     members: Vec<Member>,
     ignored: usize,
@@ -207,13 +207,13 @@ pub(super) struct Source {
 
 impl Source {
     /// Representation decided by the opened handle.
-    pub(super) fn shape(&self) -> Shape {
+    pub(crate) fn shape(&self) -> Shape {
         self.shape
     }
 
     /// Members in ASCII byte order. A single-file source has exactly one member
     /// with the synthetic label `"<single>"`.
-    pub(super) fn members(&self) -> &[Member] {
+    pub(crate) fn members(&self) -> &[Member] {
         &self.members
     }
 
@@ -222,12 +222,12 @@ impl Source {
     /// names) and were therefore skipped. The count is exposed so `check` can
     /// report the skip instead of hiding it; the names themselves are not
     /// retained.
-    pub(super) fn ignored_entries(&self) -> usize {
+    pub(crate) fn ignored_entries(&self) -> usize {
         self.ignored
     }
 
     /// Sum of the accepted member bodies, as actually read.
-    pub(super) fn total_bytes(&self) -> usize {
+    pub(crate) fn total_bytes(&self) -> usize {
         self.members.iter().map(|member| member.text.len()).sum()
     }
 }
@@ -235,7 +235,7 @@ impl Source {
 /// Fail-closed source refusal. Carries no path, name, byte or OS error text, so
 /// it is safe to print; `code` is the stable identifier from contract §20.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum SourceError {
+pub(crate) enum SourceError {
     /// Path is empty, `.`/`/`, or contains a parent or otherwise non-normal
     /// component (contract §1.2, applied before any I/O).
     PathAmbiguous,
@@ -286,7 +286,7 @@ pub(super) enum SourceError {
 
 impl SourceError {
     /// Stable machine-readable identifier; wording never changes it.
-    pub(super) fn code(self) -> &'static str {
+    pub(crate) fn code(self) -> &'static str {
         match self {
             Self::PathAmbiguous => "E_ENTRY_PATH_AMBIGUOUS",
             Self::AncestorUnsafe => "E_ANCESTOR_UNSAFE",
@@ -360,7 +360,7 @@ mod linux {
 
     /// The final component, already opened with `O_PATH | O_NOFOLLOW` and
     /// fstat'ed. No path string is used again below this point.
-    pub(super) struct Target {
+    pub(crate) struct Target {
         fd: File,
         meta: Metadata,
     }
@@ -368,7 +368,7 @@ mod linux {
     /// Resolve a caller path to an absolute path made only of root plus normal
     /// components. This is the only place a relative path is anchored, and it
     /// runs before any I/O.
-    pub(super) fn absolute_path(path: &Path) -> Result<PathBuf, SourceError> {
+    pub(crate) fn absolute_path(path: &Path) -> Result<PathBuf, SourceError> {
         if path.as_os_str().is_empty() {
             return Err(SourceError::PathAmbiguous);
         }
@@ -417,11 +417,11 @@ mod linux {
 
     /// Open an absolute, pre-validated path and decide shape from the final
     /// handle. One open per run: the path string is not resolved a second time.
-    pub(super) fn read_absolute(absolute: &Path) -> Result<Source, SourceError> {
+    pub(crate) fn read_absolute(absolute: &Path) -> Result<Source, SourceError> {
         source_from_target(open_absolute(absolute)?)
     }
 
-    pub(super) fn read_single_absolute(absolute: &Path) -> Result<Source, SourceError> {
+    pub(crate) fn read_single_absolute(absolute: &Path) -> Result<Source, SourceError> {
         let target = open_absolute(absolute)?;
         if target.meta.file_type().is_symlink() {
             return Err(SourceError::Symlink);
@@ -435,7 +435,7 @@ mod linux {
         read_single_file(target)
     }
 
-    pub(super) fn read_binary_absolute(
+    pub(crate) fn read_binary_absolute(
         absolute: &Path,
         limit: usize,
     ) -> Result<Vec<u8>, SourceError> {
@@ -515,7 +515,7 @@ mod linux {
     /// Descend one ancestor level. `O_NOFOLLOW` plus `O_DIRECTORY` means a
     /// symlinked ancestor is refused by the kernel, closing the gap that a
     /// final-component-only `O_NOFOLLOW` leaves open.
-    pub(super) fn open_directory_at(directory: &File, name: &CStr) -> Result<File, SourceError> {
+    pub(crate) fn open_directory_at(directory: &File, name: &CStr) -> Result<File, SourceError> {
         // SAFETY: `directory` is a live directory descriptor and `name` is a
         // NUL-terminated string; `openat` has no variadic mode argument here.
         let raw = unsafe {
@@ -535,7 +535,7 @@ mod linux {
     /// Open the final component without following it and without opening a
     /// device for I/O. `O_PATH` cannot block on a FIFO, so a shard replaced by a
     /// FIFO cannot hang the caller.
-    pub(super) fn open_at(directory: &File, name: &CStr) -> Result<Target, SourceError> {
+    pub(crate) fn open_at(directory: &File, name: &CStr) -> Result<Target, SourceError> {
         // SAFETY: `directory` is a live directory descriptor and `name` is a
         // NUL-terminated string; `openat` has no variadic mode argument here.
         let raw = unsafe {
@@ -585,7 +585,7 @@ mod linux {
 
     /// Ancestor policy: directory, trusted owner, no group/world write. Group or
     /// world execute/read is fine; only write is refused.
-    pub(super) fn ancestor_metadata_ok(meta: &Metadata) -> bool {
+    pub(crate) fn ancestor_metadata_ok(meta: &Metadata) -> bool {
         meta.is_dir() && owner_is_trusted(meta.uid()) && meta.mode() & 0o022 == 0
     }
 
@@ -597,7 +597,7 @@ mod linux {
         }
     }
 
-    pub(super) fn owner_is_trusted(owner: u32) -> bool {
+    pub(crate) fn owner_is_trusted(owner: u32) -> bool {
         // SAFETY: `geteuid` is a pure getter with no arguments, no preconditions
         // and no side effects; it cannot fail.
         let effective_uid = unsafe { libc::geteuid() };
@@ -606,7 +606,7 @@ mod linux {
 
     /// Final-target policy, then shape dispatch. The handle is the only source
     /// of truth about the representation.
-    pub(super) fn source_from_target(target: Target) -> Result<Source, SourceError> {
+    pub(crate) fn source_from_target(target: Target) -> Result<Source, SourceError> {
         if target.meta.file_type().is_symlink() {
             return Err(SourceError::Symlink);
         }
@@ -808,7 +808,7 @@ mod linux {
 
     /// How one directory entry is treated by the configuration reader.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub(super) enum NameClass {
+    pub(crate) enum NameClass {
         /// A legal shard name; the file policy applies.
         Member,
         /// Not configuration: hidden, wrong extension (including upper-case), or
@@ -822,7 +822,7 @@ mod linux {
     /// A visible `*.toml` candidate that does not match the shard pattern is an
     /// error, not a skip: silently dropping a human configuration file would
     /// make a partially applied document look complete.
-    pub(super) fn classify_name(name: &[u8]) -> Result<NameClass, SourceError> {
+    pub(crate) fn classify_name(name: &[u8]) -> Result<NameClass, SourceError> {
         let Some(stem) = name.strip_suffix(b".toml") else {
             return Ok(NameClass::NotConfiguration);
         };
@@ -838,7 +838,7 @@ mod linux {
 
     /// Full shard-name pattern `^[a-z0-9][a-z0-9._-]*\.toml$`, decided byte by
     /// byte (no regex, no locale, no case folding).
-    pub(super) fn is_shard_name(name: &[u8]) -> bool {
+    pub(crate) fn is_shard_name(name: &[u8]) -> bool {
         let Some(stem) = name.strip_suffix(b".toml") else {
             return false;
         };
@@ -920,7 +920,7 @@ mod linux {
     /// statfs), so the magic number cannot be swapped between check and use.
     /// Only `openat` relative to this verified anchor is used afterwards, so a
     /// numeric descriptor name can never re-traverse a caller-controlled path.
-    pub(super) fn open_proc_fd_directory() -> Result<File, SourceError> {
+    pub(crate) fn open_proc_fd_directory() -> Result<File, SourceError> {
         // SAFETY: static NUL-terminated path; no variadic mode argument; the
         // final component `fd` is a directory, so `O_NOFOLLOW` is legal.
         let raw = unsafe {
@@ -1034,7 +1034,7 @@ mod linux {
     /// without changing the inode. `atime` is deliberately absent: reading the
     /// file is allowed to update it.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub(super) struct Identity {
+    pub(crate) struct Identity {
         dev: u64,
         ino: u64,
         mode: u32,
@@ -1048,7 +1048,7 @@ mod linux {
     }
 
     impl Identity {
-        pub(super) fn of(meta: &Metadata) -> Self {
+        pub(crate) fn of(meta: &Metadata) -> Self {
             Self {
                 dev: meta.dev(),
                 ino: meta.ino(),
