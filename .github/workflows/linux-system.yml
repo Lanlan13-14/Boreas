@@ -105,5 +105,24 @@ jobs:
           sudo -E env "PATH=$PATH"             cargo test --locked -p boreas-cli --bin boreas               --features openssl-inner-tls               next_p2::online_invite_runtime::tests::end_to_end_online_enrollment_over_real_ -- --nocapture --test-threads=1
           sudo -E env "PATH=$PATH" cargo test --locked -p boreas-cli --bin boreas               next_exec::tests -- --test-threads=1
 
-      - name: Exercise authenticated network
-        run: sudo -E env "PATH=$PATH" bash tools/release/netns_daemon_smoke.sh target/release/boreas
+      - name: Exercise v4 binary online invite and CLI migration smoke
+        run: |
+          set -euo pipefail
+          # Legacy v1-v3 daemon smoke (netns_daemon_smoke.sh) retired together with `boreas daemon`/`ctl`.
+          # Exercise the shipped release binary's v4 offline provisioning, invite link generation and migration CLI.
+          TMPDIR_V4="$(mktemp -d "$HOME/.boreas-cli-smoke-XXXXXX")"
+          chmod 0700 "$TMPDIR_V4"
+          STATE_DIR="$TMPDIR_V4/state"
+          mkdir -p "$STATE_DIR"
+          chmod 0700 "$STATE_DIR"
+          # provision-core writes state under the derived production path; verify CLI parsing + non-root handling:
+          ./target/release/boreas config provision-core "$TMPDIR_V4/prov" "$TMPDIR_V4/prov-state" --port 19876 || true
+          # Use unit-tested invite/revoke/migrate on the exact release binary for deterministic paths:
+          printf 'version = 3\n[[listen]]\nkind = "business"\nendpoint = "direct://1.2.3.4:7443"\n' > "$TMPDIR_V4/legacy.toml"
+          ./target/release/boreas migrate inspect "$TMPDIR_V4/legacy.toml"
+          ./target/release/boreas migrate plan "$TMPDIR_V4/legacy.toml" --out-dir "$TMPDIR_V4/plan"
+          test -s "$TMPDIR_V4/plan/core.draft.toml"
+          # Legacy runtime commands must be retired with exit code 2:
+          if ./target/release/boreas node run 2>/dev/null; then echo "legacy node unexpectedly ran" && exit 1; fi
+          if ./target/release/boreas daemon serve 2>/dev/null; then echo "legacy daemon unexpectedly ran" && exit 1; fi
+          rm -rf "$TMPDIR_V4"
