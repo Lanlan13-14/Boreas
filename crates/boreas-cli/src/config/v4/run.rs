@@ -1167,7 +1167,7 @@ mod native {
             };
 
             if !outcome._session.is_present() {
-                return Err(RunError::Permit);
+                return Err(RunError::Permit("session-not-present"));
             }
             break;
         }
@@ -1256,7 +1256,7 @@ mod native {
             .require_dynamic_context()
             .map_err(RunError::Material)?;
         let access = provisioned.initial_access().clone();
-        let grant = session.grant().cloned().ok_or(RunError::Permit)?;
+        let grant = session.grant().cloned().ok_or(RunError::Permit("cloned-grant-missing"))?;
         if grant.access_epoch() != access.auth_epoch() || grant.net_id() != access.net_id() {
             return Err(RunError::AttachMaterial);
         }
@@ -1320,7 +1320,7 @@ mod native {
         session
             .send_address_data(
                 stream_id,
-                &alloc_msg.encode().map_err(|_| RunError::Permit)?,
+                &alloc_msg.encode().map_err(|_| RunError::Permit("allocate-encode"))?,
                 now,
             )
             .map_err(RunError::Attach)?;
@@ -1360,12 +1360,12 @@ mod native {
                         closed = true;
                     }
                     Some((_id, PrehandoffAddressEvent::Data(bytes))) => {
-                        let msg = AddrMsg::decode(&bytes).map_err(|_| RunError::Permit)?;
+                        let msg = AddrMsg::decode(&bytes).map_err(|_| RunError::Permit("pump-decode"))?;
                         match &msg {
                             AddrMsg::Assign { certificate } => {
                                 if committed_cert.is_some() {
                                     if committed_cert.as_deref() != Some(certificate.as_slice()) {
-                                        return Err(RunError::Permit);
+                                        return Err(RunError::Permit("assign-cert-changed"));
                                     }
                                     // Exact duplicate ASSIGN (lost ACK retry): re-send
                                     // exact SignedAck we already built.
@@ -1386,7 +1386,7 @@ mod native {
                                     session
                                         .send_address_data(
                                             stream_id,
-                                            &prev_frame.encode().map_err(|_| RunError::Permit)?,
+                                            &prev_frame.encode().map_err(|_| RunError::Permit("dup-signedack-encode"))?,
                                             now,
                                         )
                                         .map_err(RunError::Attach)?;
@@ -1424,7 +1424,7 @@ mod native {
                                 session
                                     .send_address_data(
                                         stream_id,
-                                        &signed_ack.encode().map_err(|_| RunError::Permit)?,
+                                        &signed_ack.encode().map_err(|_| RunError::Permit("signedack-encode"))?,
                                         now,
                                     )
                                     .map_err(RunError::Attach)?;
@@ -1434,7 +1434,7 @@ mod native {
                                 if !sent_signed_ack
                                     || !client_owner.check_ack_result_shape(&msg, &grant, now_us)
                                 {
-                                    return Err(RunError::Permit);
+                                    return Err(RunError::Permit("ackresult-shape"));
                                 }
                                 client_owner
                                     .drive_prehandoff_message(
@@ -1455,7 +1455,7 @@ mod native {
                                     .map_err(RunError::Attach)?;
                                 closed = true;
                             }
-                            _ => return Err(RunError::Permit),
+                            _ => return Err(RunError::Permit("> return Err(RunError::Permit=pump-unexpected-message")),
                         }
                     }
                 }
@@ -1470,7 +1470,7 @@ mod native {
                 }
                 thread::sleep(Duration::from_millis(2));
             } else {
-                return Err(RunError::Permit);
+                return Err(RunError::Permit("pump-closed-no-ackresult"));
             }
 
             // Also check stream closed after our FIN via pump:
@@ -1479,8 +1479,8 @@ mod native {
             }
         }
 
-        let cert = committed_cert.ok_or(RunError::Permit)?;
-        let ack_msg = ack_result_msg.ok_or(RunError::Permit)?;
+        let cert = committed_cert.ok_or(RunError::Permit("cert-missing-after-loop"))?;
+        let ack_msg = ack_result_msg.ok_or(RunError::Permit("ackresult-missing-after-loop"))?;
         let now_us = observe_time(utc_floor)?;
         let (permit, lease_commit) = build_dynamic_commit_evidence(
             &cert, &ack_msg, core_op, &directory, &grant, now_us, started,
@@ -1552,11 +1552,11 @@ mod native {
         let body = boreas_pki::v4_device_lease_ack::AckBody::from_certificate(
             certificate, core_op, directory, grant, *correlation, now_us,
         )
-        .map_err(|_| RunError::Permit)?;
+        .map_err(|_| RunError::Permit("unspecified"))?;
         let envelope = boreas_pki::v4_device_lease_ack::sign_for_identity(
             &body, identity, grant, ed_der, pq_der, now_us,
         )
-        .map_err(|_| RunError::Permit)?;
+        .map_err(|_| RunError::Permit("unspecified"))?;
         Ok(body.into_message(envelope))
     }
 
@@ -1640,10 +1640,10 @@ mod native {
         now_us: u64,
     ) -> Result<boreas_tunnel::v4_admission::AddressProof, RunError> {
         use boreas_tunnel::v4_admission::{AddressEpoch, AddressMode, AddressRef};
-        let auth = AuthEpoch::from_raw(grant.access_epoch()).ok_or(RunError::Permit)?;
-        let attach = AttachEpoch::from_raw(grant.attach_epoch()).ok_or(RunError::Permit)?;
-        let epoch = AddressEpoch::from_raw(permit.lease_epoch()).ok_or(RunError::Permit)?;
-        let address_ref = AddressRef::from_bytes(permit.lease_id()).ok_or(RunError::Permit)?;
+        let auth = AuthEpoch::from_raw(grant.access_epoch()).ok_or(RunError::Permit("auth-epoch-from-raw"))?;
+        let attach = AttachEpoch::from_raw(grant.attach_epoch()).ok_or(RunError::Permit("attach-epoch-from-raw"))?;
+        let epoch = AddressEpoch::from_raw(permit.lease_epoch()).ok_or(RunError::Permit("lease-epoch-from-raw"))?;
+        let address_ref = AddressRef::from_bytes(permit.lease_id()).ok_or(RunError::Permit("addressref-from-lease"))?;
         let expires_us = permit.validity().1.min(grant.validity().1);
         if expires_us <= now_us {
             return Err(RunError::AttachExpiry);
@@ -1677,8 +1677,8 @@ mod native {
         started: Instant,
     ) -> Result<(boreas_pki::v4_dynamic_lease::VerifiedDynamicUsePermit, boreas_tunnel::v4_attach_session::CommittedLeaseBinding), RunError> {
         use boreas_pki::v4_dynamic_lease::{verify_dynamic_use_permit, verify_envelope};
-        let lease = verify_envelope(cert, core_op, directory, grant, now_us).map_err(|_| RunError::Permit)?;
-        let permit = verify_dynamic_use_permit(&lease, grant, now_us).map_err(|_| RunError::Permit)?;
+        let lease = verify_envelope(cert, core_op, directory, grant, now_us).map_err(|_| RunError::Permit("lease-envelope-verify"))?;
+        let permit = verify_dynamic_use_permit(&lease, grant, now_us).map_err(|_| RunError::Permit("lease-use-permit-verify"))?;
         let commit = boreas_tunnel::v4_attach_session::CommittedLeaseBinding::from_verified(&lease, &permit);
         let now = MonoTime::from_millis(elapsed_millis(started));
         let expected_proof = dynamic_proof_from_permit(&permit, grant, started, now_us)?;
@@ -1764,7 +1764,7 @@ mod native {
                         stream_id = Some(id);
                     }
                     Some((_id, PrehandoffAddressEvent::Data(bytes))) => {
-                        let msg = AddrMsg::decode(&bytes).map_err(|_| RunError::Permit)?;
+                        let msg = AddrMsg::decode(&bytes).map_err(|_| RunError::Permit("unspecified"))?;
                         if let AddrMsg::SignedAck { .. } = &msg {
                             // Verify device identity from Edge bundle? Core must verify
                             // the peer device's identity BEFORE passing to `dispatch_verified`.
@@ -1811,14 +1811,14 @@ mod native {
                             // one complete message, so strip (and re-check) that
                             // exact length header before decoding and sending.
                             if framed.len() < 2 {
-                                return Err(RunError::Permit);
+                                return Err(RunError::Permit("unspecified"));
                             }
                             let declared = u16::from_be_bytes([framed[0], framed[1]]) as usize;
                             if declared != framed.len() - 2 {
-                                return Err(RunError::Permit);
+                                return Err(RunError::Permit("unspecified"));
                             }
                             let bytes = framed[2..].to_vec();
-                            let decoded = AddrMsg::decode(&bytes).map_err(|_| RunError::Permit)?;
+                            let decoded = AddrMsg::decode(&bytes).map_err(|_| RunError::Permit("unspecified"))?;
                             match decoded {
                                 AddrMsg::Assign { ref certificate } => {
                                     lease_cert = Some(certificate.clone());
@@ -1853,15 +1853,15 @@ mod native {
                             closed_local = true;
                         } else if !closed_local {
                             // Peer closed without completing allocation: fail closed.
-                            return Err(RunError::Permit);
+                            return Err(RunError::Permit("unspecified"));
                         }
                     }
                 }
             }
             if closed_local && closed_remote {
-                let cert = lease_cert.ok_or(RunError::Permit)?;
-                let ack_msg = ack_result_wire.ok_or(RunError::Permit)?;
-                let identity = device_identity.ok_or(RunError::Permit)?;
+                let cert = lease_cert.ok_or(RunError::Permit("core-cert-missing"))?;
+                let ack_msg = ack_result_wire.ok_or(RunError::Permit("core-ackresult-missing"))?;
+                let identity = device_identity.ok_or(RunError::Permit("core-identity-missing"))?;
                 let now_us = observe_at_least(utc_floor, time_floor)?;
                     let (permit, lease_commit) = build_dynamic_commit_evidence(
                     &cert,
@@ -4023,7 +4023,7 @@ mod native {
             previous_permit,
         };
 
-        let exchange_spki = exchange.peer_spki_der().map_err(|_| RunError::Permit)?;
+        let exchange_spki = exchange.peer_spki_der().map_err(|_| RunError::Permit("unspecified"))?;
         let exchange_peer_id = exchange.peer().identity();
         let mut session = boreas_tunnel::v4_attach_session::attach_edge(
             exchange,
@@ -4167,7 +4167,7 @@ mod native {
             previous_permit,
         };
 
-        let exchange_spki = exchange.peer_spki_der().map_err(|_| RunError::Permit)?;
+        let exchange_spki = exchange.peer_spki_der().map_err(|_| RunError::Permit("unspecified"))?;
         let exchange_peer_id = exchange.peer().identity();
         let mut session = boreas_tunnel::v4_attach_session::attach_core(
             exchange,
@@ -4602,7 +4602,7 @@ mod native {
             || permit.attach_epoch() == 0
             || permit.permit_seq() == 0
         {
-            return Err(RunError::Permit);
+            return Err(RunError::Permit("unspecified"));
         }
         match (&config.body, config.role) {
             (Body::Edge(edge), Role::Edge) => {
@@ -4612,7 +4612,7 @@ mod native {
                     return Err(RunError::DynamicAddressLiveOwnerMissing);
                 };
                 if permit.address() != address.octets() {
-                    return Err(RunError::Permit);
+                    return Err(RunError::Permit("unspecified"));
                 }
             }
             (Body::Core(_), Role::Core) => {}
@@ -4631,9 +4631,9 @@ mod native {
         config: &Config,
         now_us: u64,
     ) -> Result<(), RunError> {
-        let permit = attached.dynamic_use_permit().ok_or(RunError::Permit)?;
+        let permit = attached.dynamic_use_permit().ok_or(RunError::Permit("validate-dyn-permit-missing"))?;
         if attached.is_static() {
-            return Err(RunError::Permit);
+            return Err(RunError::Permit("validate-dyn-but-static"));
         }
         let (not_before, expires) = permit.validity();
         if permit.net_id() != config.trust.network.octets()
@@ -4643,12 +4643,12 @@ mod native {
             || permit.attach_epoch() == 0
             || permit.lease_epoch() == 0
         {
-            return Err(RunError::Permit);
+            return Err(RunError::Permit("validate-dyn-header"));
         }
         match (&config.body, config.role) {
             (Body::Edge(edge), Role::Edge) => {
                 if edge.address.is_some() {
-                    return Err(RunError::Permit);
+                    return Err(RunError::Permit("validate-dyn-edge-has-static-addr"));
                 }
             }
             (Body::Core(_), Role::Core) => {}
@@ -4711,9 +4711,9 @@ mod native {
         } else {
             // Dynamic branch: install the leased IPv4 and TUN through the
             // dedicated `apply_dynamic_network` gate (never `apply_static_network`).
-            let dyn_permit = attached.dynamic_use_permit().ok_or(RunError::Permit)?;
+            let dyn_permit = attached.dynamic_use_permit().ok_or(RunError::Permit("install-dyn-permit-missing"))?;
             if !attached.grant.session_id().as_bytes().eq(&dyn_permit.session_id()) {
-                return Err(RunError::Permit);
+                return Err(RunError::Permit("install-session-mismatch"));
             }
             let plan = RoutePlan {
                 additions: Vec::new(),
@@ -4768,7 +4768,7 @@ mod native {
                 routes,
             });
         }
-        let permit = attached.static_permit().ok_or(RunError::Permit)?;
+        let permit = attached.static_permit().ok_or(RunError::Permit("install-static-permit-missing"))?;
         let plan = RoutePlan {
             additions: Vec::new(),
             removals: Vec::new(),
@@ -4877,7 +4877,11 @@ mod native {
         Business(SessionError),
         AttachExpiry,
         AttachTimeout,
-        Permit,
+        /// Permit/lease evidence did not match this session. Carries a
+        /// static diagnostic tag naming the exact failing check (never any
+        /// key or lease material): the code stays `E_RUNTIME_PERMIT` and
+        /// the refusal stays fail-closed, but the branch is diagnosable.
+        Permit(&'static str),
         LinuxNet(super::super::linux_net::LinuxNetFailure),
         NetworkCleanup,
         RouteAuthorityUnavailable,
@@ -5007,7 +5011,7 @@ mod native {
                 Self::Business(_) => "E_RUNTIME_BUSINESS",
                 Self::AttachExpiry => "E_RUNTIME_ATTACH_EXPIRY",
                 Self::AttachTimeout => "E_RUNTIME_ATTACH_TIMEOUT",
-                Self::Permit => "E_RUNTIME_PERMIT",
+                Self::Permit(_) => "E_RUNTIME_PERMIT",
                 Self::LinuxNet(_) => "E_RUNTIME_LINUX_NET",
                 Self::NetworkCleanup => "E_RUNTIME_NETWORK_CLEANUP",
                 Self::RouteAuthorityUnavailable => "E_RUNTIME_ROUTE_AUTHORITY",
@@ -5124,7 +5128,11 @@ mod native {
                 }
                 Self::AttachTimeout => formatter
                     .write_str("ATTACH did not reach its committed event before the deadline"),
-                Self::Permit => formatter.write_str("static permit did not match this session"),
+                Self::Permit(tag) => {
+                    formatter.write_str("permit/lease evidence did not match this session [")?;
+                    formatter.write_str(tag)?;
+                    formatter.write_str("]")
+                }
                 Self::RouteAuthorityUnavailable => {
                     formatter.write_str("configured routes have no independent grant authority")
                 }

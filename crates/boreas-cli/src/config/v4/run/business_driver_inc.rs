@@ -14,19 +14,19 @@ fn root_pin_and_policy_at(
     net_id: [u8; 16],
     now_us: u64,
 ) -> Result<(boreas_pki::NetworkRootPin, boreas_pki::VerifiedNetworkContext), RunError> {
-    let hop = config.hop.as_ref().ok_or(RunError::Permit)?;
-    let roots_b64 = hop.get("roots").and_then(|v| v.as_str()).ok_or(RunError::Permit)?;
-    let raw = base64_decode_std(roots_b64).ok_or(RunError::Permit)?;
-    let roots = boreas_pki::provisioning::RootsBundle::decode(&raw).map_err(|_| RunError::Permit)?;
-    let pin = roots.network_root_pin().map_err(|_| RunError::Permit)?;
-    let raw_policy = base64_decode_std(config.trust.policy.as_str()).ok_or(RunError::Permit)?;
-    let ed_hex = hop.get("policy-ed25519").and_then(|v| v.as_str()).ok_or(RunError::Permit)?;
-    let pq_hex = hop.get("policy-mldsa65").and_then(|v| v.as_str()).ok_or(RunError::Permit)?;
-    let ed_sig = hex_decode_lower(ed_hex).ok_or(RunError::Permit)?;
-    let pq_sig = hex_decode_lower(pq_hex).ok_or(RunError::Permit)?;
+    let hop = config.hop.as_ref().ok_or(RunError::Permit("unspecified"))?;
+    let roots_b64 = hop.get("roots").and_then(|v| v.as_str()).ok_or(RunError::Permit("unspecified"))?;
+    let raw = base64_decode_std(roots_b64).ok_or(RunError::Permit("unspecified"))?;
+    let roots = boreas_pki::provisioning::RootsBundle::decode(&raw).map_err(|_| RunError::Permit("unspecified"))?;
+    let pin = roots.network_root_pin().map_err(|_| RunError::Permit("unspecified"))?;
+    let raw_policy = base64_decode_std(config.trust.policy.as_str()).ok_or(RunError::Permit("unspecified"))?;
+    let ed_hex = hop.get("policy-ed25519").and_then(|v| v.as_str()).ok_or(RunError::Permit("unspecified"))?;
+    let pq_hex = hop.get("policy-mldsa65").and_then(|v| v.as_str()).ok_or(RunError::Permit("unspecified"))?;
+    let ed_sig = hex_decode_lower(ed_hex).ok_or(RunError::Permit("unspecified"))?;
+    let pq_sig = hex_decode_lower(pq_hex).ok_or(RunError::Permit("unspecified"))?;
     let policy = boreas_pki::verify_network_policy(&raw_policy, &ed_sig, &pq_sig, &pin, net_id, now_us)
         .and_then(|p| p.require_default_runtime())
-        .map_err(|_| RunError::Permit)?;
+        .map_err(|_| RunError::Permit("unspecified"))?;
     Ok((pin, policy))
 }
 
@@ -97,9 +97,9 @@ where
         super::super::material::ProvisionedMaterial::Edge(e) => e.policy(),
         super::super::material::ProvisionedMaterial::Core(c) => c.policy(),
     };
-    let seal = business.attachment_evidence().ok_or(RunError::Permit)?;
+    let seal = business.attachment_evidence().ok_or(RunError::Permit("unspecified"))?;
     let peer_identity = seal.peer().identity();
-    let peer_spki = outcome.peer_spki_der.clone().ok_or(RunError::Permit)?;
+    let peer_spki = outcome.peer_spki_der.clone().ok_or(RunError::Permit("unspecified"))?;
     let business_address_ref = seal.address().address_ref.as_bytes();
 
     if is_edge {
@@ -114,17 +114,17 @@ where
             boreas_crypto::NodeRole::Edge,
             policy,
         )
-        .ok_or(RunError::Permit)?;
+        .ok_or(RunError::Permit("unspecified"))?;
 
         let dyn_permit_info = outcome.dynamic_use_permit().map(|dp| (dp.address(), dp.validity().1));
         let edge_ip = if let Some((addr, _)) = dyn_permit_info {
             std::net::Ipv4Addr::from(addr)
         } else {
-            std::net::Ipv4Addr::from(outcome.permit.as_ref().ok_or(RunError::Permit)?.address())
+            std::net::Ipv4Addr::from(outcome.permit.as_ref().ok_or(RunError::Permit("unspecified"))?.address())
         };
         let core_id_u8 = outcome.grant.target_core_id();
         let core_vip_octets = boreas_pki::expected_vip(core_id_u8, 1, boreas_pki::NodeRole::Core)
-            .map_err(|_| RunError::Permit)?;
+            .map_err(|_| RunError::Permit("unspecified"))?;
         let core_vip = std::net::Ipv4Addr::from(core_vip_octets);
 
         let queue = outcome
@@ -169,7 +169,7 @@ where
                     let store_for_clear = holder.client_store.fork()?;
                     renew_store = Some(bl::RenewStore {
                         mirror: Some(boreas_tunnel::v4_address_client::Durable {
-                            binding: holder.active_client.binding().ok_or(RunError::Permit)?,
+                            binding: holder.active_client.binding().ok_or(RunError::Permit("unspecified"))?,
                             phase: boreas_tunnel::v4_address_client::Phase::Active,
                         }),
                         persist_external: Box::new(move |img| {
@@ -237,9 +237,9 @@ where
             let own = c.own_core();
             let core_id = own.core_id();
             let vip = boreas_pki::expected_vip(core_id, 1, boreas_pki::NodeRole::Core)
-                .map_err(|_| RunError::Permit)?;
+                .map_err(|_| RunError::Permit("unspecified"))?;
             let core_node_id = boreas_pki::node_id(core_id, 1, boreas_pki::NodeRole::Core)
-                .map_err(|_| RunError::Permit)?;
+                .map_err(|_| RunError::Permit("unspecified"))?;
             let local_id = boreas_tunnel::PeerIdentity::policy_bound(
                 c.operational_grant().verified().net_id(),
                 core_node_id,
@@ -247,7 +247,7 @@ where
                 boreas_crypto::NodeRole::Core,
                 policy,
             )
-            .ok_or(RunError::Permit)?;
+            .ok_or(RunError::Permit("unspecified"))?;
             (
                 c.local_private_key_pem().to_vec(),
                 vip,
@@ -263,7 +263,7 @@ where
         .dynamic_permit()
         .map(|dp| std::net::Ipv4Addr::from(dp.address()))
         .or_else(|| outcome.permit.as_ref().map(|p| std::net::Ipv4Addr::from(p.address())))
-        .ok_or(RunError::Permit)?;
+        .ok_or(RunError::Permit("unspecified"))?;
 
     if outcome._network.is_none() {
         let guard = if config.business.route_grant.is_some() {
