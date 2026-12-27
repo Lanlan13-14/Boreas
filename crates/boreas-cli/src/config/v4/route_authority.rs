@@ -131,7 +131,17 @@ pub fn issue_route_authority_and_grant(
 /// and `ownership_id` is derived from the grant's object id. Both sides
 /// therefore always agree; this is a representation of the current wire
 /// contract, not proof of a separately signed ownership record.
-#[allow(clippy::too_many_arguments)]
+///
+/// Unbound-input compatibility entry point: production planning goes through
+/// [`verify_route_grant_for_plan_bound`] (with the attached node's expected
+/// subject id) and [`build_verified_route_plan_checked`]; this wrapper keeps
+/// the original signature available for callers that already hold a verified
+/// subject binding elsewhere.
+#[allow(
+    clippy::too_many_arguments,
+    dead_code,
+    reason = "retained unbound compatibility API; bound variant is the production entry point"
+)]
 pub fn verify_route_grant_for_plan(
     root_auth: &VerifiedIssuerAuthorization,
     route_grant_envelope: &[u8],
@@ -458,4 +468,257 @@ pub fn build_verified_route_plan_checked(
         ));
     }
     Ok(plan)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use boreas_tun::v4_route_plan::ProtectedKind;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const SUBJECT: u16 = 7;
+    const CORE_ID: u8 = 1;
+
+    struct Fixture {
+        biz: super::super::model::BusinessConfig,
+        policy: boreas_pki::VerifiedNetworkContext,
+        pin: boreas_pki::NetworkRootPin,
+        net_id: [u8; 16],
+        now_us: u64,
+    }
+
+    fn now_us() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock after epoch")
+            .as_micros() as u64
+    }
+
+    fn cidr(octets: [u8; 4], prefix: u8) -> super::super::model::Cidr {
+        super::super::model::Cidr::from_canonical(Ipv4Addr::from(octets), prefix)
+    }
+
+    fn v4(octets: [u8; 4], prefix: u8) -> V4Prefix {
+        V4Prefix::new(Ipv4Addr::from(octets), prefix).expect("canonical test prefix")
+    }
+
+    /// Real signed material: ML-DSA-65 must exist in the sandbox OpenSSL;
+    /// fail loudly (never silently skip) when it does not.
+    fn fixture(grant_ip: [u8; 4], grant_len: u8) -> Fixture {
+        let now = now_us();
+        let root_ed = PKey::generate_ed25519().expect("ed25519 root keygen");
+        let root_pq = super::super::control_provision::gen_mldsa65();
+        assert!(
+            PKey::private_key_from_seed(None, openssl::pkey::KeyType::ML_DSA_65, None, &[3; 32])
+                .is_ok(),
+            "sandbox OpenSSL must support ML-DSA-65 for route authority tests"
+        );
+        let net_id = [0x52; 16];
+        let dir = std::env::temp_dir().join(format!(
+            "boreas-route-authority-{}-{now}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp state dir");
+        let spec = super::super::control_provision::SingleCoreSpec {
+            net_id,
+            overlay_base: [10, 20, 0, 0],
+            core_id: CORE_ID,
+            core_generation: 1,
+            listen_port: 19443,
+            state_dir: dir.join("core-state"),
+            now_us: now,
+            validity_us: 86_400 * 1_000_000,
+        };
+        let pc = super::super::control_provision::provision_single_member(
+            &spec,
+            root_ed.clone(),
+            root_pq.clone(),
+        )
+        .expect("provision single member for route authority tests");
+        let expires = now + 86_400 * 1_000_000;
+        let (_root_auth, ra_raw, ra_ed, ra_pq, env) = issue_route_authority_and_grant(
+            net_id,
+            SUBJECT,
+            Ipv4Addr::from(grant_ip),
+            grant_len,
+            now,
+            expires,
+            &root_ed,
+            &root_pq,
+            &pc.root_pin,
+        )
+        .expect("issue route authority and grant");
+        let biz = super::super::model::BusinessConfig {
+            enabled: true,
+            route_grant: Some(super::super::model::RouteGrantConfig {
+                envelope: env,
+                root_auth_raw: ra_raw,
+                root_auth_ed: ra_ed,
+                root_auth_pq: ra_pq,
+            }),
+            ..Default::default()
+        };
+        Fixture {
+            biz,
+            policy: pc.policy,
+            pin: pc.root_pin,
+            net_id,
+            now_us: now,
+        }
+    }
+
+    fn checked_context(subject: Option<u16>) -> RoutePlanContext {
+        RoutePlanContext {
+            expected_subject_node_id: subject,
+            session_valid: true,
+            access_valid: true,
+            address_valid: true,
+            existing_routes: Vec::new(),
+            protected_prefixes: Vec::new(),
+        }
+    }
+
+    fn additions(fx: &Fixture, routing: &super::super::model::Routing) -> Vec<V4Prefix> {
+        let plan = build_verified_route_plan(
+            &fx.biz,
+            routing,
+            &fx.policy,
+            &fx.pin,
+            fx.net_id,
+            CORE_ID,
+            Ipv4Addr::new(10, 20, 0, 5),
+            [0x44; 16],
+            1,
+            fx.now_us,
+        )
+        .expect("build verified route plan");
+        plan.additions.iter().map(|r| r.audit_key.prefix).collect()
+    }
+
+    #[test]
+    fn wide_grant_narrows_to_local_accept_prefix() {
+        let fx = fixture([10, 20, 0, 0], 16);
+        let routing = super::super::model::Routing {
+            accept_overlay: false,
+            accept: vec![cidr([10, 20, 1, 0], 24)],
+            advertise: Vec::new(),
+        };
+        assert_eq!(additions(&fx, &routing), vec![v4([10, 20, 1, 0], 24)]);
+    }
+
+    #[test]
+    fn wide_accept_narrows_to_grant_prefix() {
+        let fx = fixture([10, 20, 1, 0], 24);
+        let routing = super::super::model::Routing {
+            accept_overlay: false,
+            accept: vec![cidr([10, 20, 0, 0], 16)],
+            advertise: Vec::new(),
+        };
+        assert_eq!(additions(&fx, &routing), vec![v4([10, 20, 1, 0], 24)]);
+    }
+
+    #[test]
+    fn disjoint_accept_is_refused() {
+        let fx = fixture([10, 20, 0, 0], 16);
+        let routing = super::super::model::Routing {
+            accept_overlay: false,
+            accept: vec![cidr([10, 30, 0, 0], 16)],
+            advertise: Vec::new(),
+        };
+        let err = build_verified_route_plan(
+            &fx.biz,
+            &routing,
+            &fx.policy,
+            &fx.pin,
+            fx.net_id,
+            CORE_ID,
+            Ipv4Addr::new(10, 20, 0, 5),
+            [0x44; 16],
+            1,
+            fx.now_us,
+        )
+        .expect_err("disjoint accept must be refused");
+        assert!(err.contains("does not cover any local routing.accept"), "{err}");
+    }
+
+    #[test]
+    fn mismatched_subject_binding_is_refused() {
+        let fx = fixture([10, 20, 0, 0], 16);
+        let routing = super::super::model::Routing::default();
+        let wrong = SUBJECT + 1;
+        let context = checked_context(Some(wrong));
+        let err = build_verified_route_plan_checked(
+            &fx.biz,
+            &routing,
+            &fx.policy,
+            &fx.pin,
+            fx.net_id,
+            CORE_ID,
+            Ipv4Addr::new(10, 20, 0, 5),
+            [0x44; 16],
+            1,
+            fx.now_us,
+            &context,
+        )
+        .expect_err("grant bound to another node must be refused");
+        assert!(err.contains("not to the attached node"), "{err}");
+
+        let context = checked_context(Some(SUBJECT));
+        let plan = build_verified_route_plan_checked(
+            &fx.biz,
+            &routing,
+            &fx.policy,
+            &fx.pin,
+            fx.net_id,
+            CORE_ID,
+            Ipv4Addr::new(10, 20, 0, 5),
+            [0x44; 16],
+            1,
+            fx.now_us,
+            &context,
+        )
+        .expect("correct subject binding must verify");
+        assert!(plan
+            .additions
+            .iter()
+            .any(|r| r.audit_key.prefix == v4([10, 20, 0, 0], 16)));
+    }
+
+    #[test]
+    fn empty_routing_installs_grant_prefix() {
+        let fx = fixture([10, 20, 0, 0], 16);
+        let routing = super::super::model::Routing::default();
+        assert_eq!(additions(&fx, &routing), vec![v4([10, 20, 0, 0], 16)]);
+    }
+
+    #[test]
+    fn protected_prefix_blocks_installation() {
+        let fx = fixture([10, 20, 0, 0], 16);
+        let routing = super::super::model::Routing {
+            accept_overlay: false,
+            accept: vec![cidr([10, 20, 1, 0], 24)],
+            advertise: Vec::new(),
+        };
+        let mut context = checked_context(Some(SUBJECT));
+        context.protected_prefixes = vec![ProtectedPrefix {
+            prefix: v4([10, 20, 1, 0], 24),
+            kind: ProtectedKind::Lan,
+        }];
+        let err = build_verified_route_plan_checked(
+            &fx.biz,
+            &routing,
+            &fx.policy,
+            &fx.pin,
+            fx.net_id,
+            CORE_ID,
+            Ipv4Addr::new(10, 20, 0, 5),
+            [0x44; 16],
+            1,
+            fx.now_us,
+            &context,
+        )
+        .expect_err("protected prefix must never appear in plan.additions");
+        assert!(err.contains("rejected every authorized prefix"), "{err}");
+    }
 }

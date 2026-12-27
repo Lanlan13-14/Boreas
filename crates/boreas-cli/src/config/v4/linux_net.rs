@@ -1253,8 +1253,10 @@ fn cidr_prefix(cidr: &Cidr) -> Result<V4Prefix, LinuxNetError> {
 ///
 /// Each `(ip, prefix_len)` entry becomes a canonical
 /// `ProtectedKind::Lan` prefix (the physical management/LAN network the
-/// address belongs to); an entry that is not canonical or is `/0` is
-/// skipped rather than widened. Callers pass every non-overlay local
+/// address belongs to); the address is masked down to its network base
+/// (host bits are never an error here — this is `ip addr` output, not a
+/// configured CIDR), and a `/0` entry is skipped rather than widened.
+/// Callers pass every non-overlay local
 /// address (`ip addr` on physical interfaces, excluding the Boreas TUN);
 /// the overlay permit address must never be listed, because the planner
 /// refuses to install any route overlapping a protected prefix. Pure
@@ -1262,12 +1264,18 @@ fn cidr_prefix(cidr: &Cidr) -> Result<V4Prefix, LinuxNetError> {
 pub fn protected_prefixes_for_host(addresses: &[(Ipv4Addr, u8)]) -> Vec<ProtectedPrefix> {
     let mut out: Vec<ProtectedPrefix> = Vec::new();
     for &(ip, prefix_len) in addresses {
-        let Ok(prefix) = V4Prefix::new(ip, prefix_len) else {
-            continue;
-        };
-        if prefix.is_default() {
+        if prefix_len == 0 || prefix_len > 32 {
             continue;
         }
+        let network_mask: u32 = if prefix_len == 0 {
+            0
+        } else {
+            u32::MAX << (32 - prefix_len)
+        };
+        let network = Ipv4Addr::from(u32::from(ip) & network_mask);
+        let Ok(prefix) = V4Prefix::new(network, prefix_len) else {
+            continue;
+        };
         let entry = ProtectedPrefix {
             prefix,
             kind: ProtectedKind::Lan,
@@ -2223,7 +2231,7 @@ mod tests {
             Err(LinuxNetError::DefaultRouteRefused)
         );
 
-        let narrow = routing(
+        let narrow = super::tests::routing(
             false,
             &[Cidr::from_canonical(Ipv4Addr::new(10, 30, 0, 0), 16)],
             &[],
@@ -2253,6 +2261,10 @@ mod tests {
                 },
                 ProtectedPrefix {
                     prefix: prefix(10, 0, 0, 0, 8),
+                    kind: ProtectedKind::Lan,
+                },
+                ProtectedPrefix {
+                    prefix: prefix(192, 168, 9, 0, 24),
                     kind: ProtectedKind::Lan,
                 },
             ]

@@ -4714,6 +4714,11 @@ mod native {
         // RouteOwnership objects; the static assignment/permit does not carry
         // them. Refuse rather than silently installing only part of the intent.
         let has_route_grant = config.business.route_grant.is_some();
+        // `routing_from_plan` (defined in the included business driver) is no
+        // longer used here: apply now receives the real local intent. This
+        // reference keeps the retained helper visible to the compiler
+        // without an unused-function warning; it never runs.
+        let _ = routing_from_plan;
         if !has_route_grant
             && (!config.routing.accept.is_empty()
                 || !config.routing.advertise.is_empty()
