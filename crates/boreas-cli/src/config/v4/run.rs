@@ -132,7 +132,21 @@ pub(crate) fn path_argument(args: &[String]) -> Option<&str> {
 }
 
 #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
+pub(crate) fn core_state_root_for_config(config: &super::model::Config) -> Result<std::path::PathBuf, String> {
+    native::core_state_root_for_config(config)
+}
+
+#[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
 mod native {
+    pub(crate) fn core_state_root_for_config(config: &Config) -> Result<PathBuf, String> {
+        let base = std::env::var_os("BOREAS_TEST_STATE_BASE")
+            .filter(|v| Path::new(v).is_absolute())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(INSTALL_BASE));
+        StateRoot::derive_under(&base, config).map(|r| r.path).map_err(|e| format!("state root error: {e}"))
+    }
+
+
     use std::sync::Arc;
     use boreas_proto::v4::open::{StreamOpen, StreamOpenFields};
     use boreas_tunnel::v4_credit::Lane;
@@ -1130,7 +1144,7 @@ mod native {
                         let state_dir = root.path.join("edge-hold");
                         match crate::next_p2::revocation_hold::load_hold(&state_dir) {
                             Ok(Some(hold)) => {
-                                let ed_pub_hash = material_identity_pub_hash(&provisioned, &hold);
+                                let ed_pub_hash = material_identity_pub_hash(provisioned, &hold);
                                 let view = crate::next_p2::revocation_hold::LocalIdentityView {
                                     device_id: provisioned.initial_access().device_id(),
                                     identity_generation: provisioned.initial_access().identity_generation(),
@@ -2410,8 +2424,8 @@ mod native {
     /// `v4/<network-hex>/<core|edge>/<instance>`. `derive_under` exists for
     /// process-level tests that provision a root-owned temporary directory; it
     /// is not a production flag.
-    struct StateRoot {
-        path: PathBuf,
+    pub(crate) struct StateRoot {
+        pub(crate) path: PathBuf,
         base: PathBuf,
     }
 
@@ -2432,7 +2446,7 @@ mod native {
             self.path.join(super::super::edge_admission::DIRECTORY)
         }
 
-        fn derive_under(base: &Path, config: &Config) -> Result<Self, RunError> {
+        pub(crate) fn derive_under(base: &Path, config: &Config) -> Result<Self, RunError> {
             if !base.is_absolute() {
                 return Err(RunError::StateRoot);
             }
@@ -5373,7 +5387,7 @@ mod native {
     impl fmt::Display for RunError {
         fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
             match self {
-                Self::LocalRevocationHold(reason) => { return formatter.write_str(&format!("local revocation hold active: {reason}")); }
+                Self::LocalRevocationHold(reason) => { formatter.write_str(&format!("local revocation hold active: {reason}")) }
 
                 Self::BusinessText(text) => formatter.write_str(text),
                 Self::Load(error) => fmt::Display::fmt(error, formatter),

@@ -1,4 +1,5 @@
-#![allow(clippy::collapsible_if)]
+#![allow(dead_code, clippy::too_many_arguments, clippy::type_complexity, clippy::enum_variant_names, clippy::needless_return, clippy::manual_div_ceil, clippy::collapsible_if, clippy::useless_vec, clippy::redundant_clone, clippy::manual_clamp, clippy::unnecessary_map_or, clippy::manual_is_multiple_of, clippy::assertions_on_constants, clippy::needless_borrow, clippy::while_let_loop, clippy::bool_comparison, clippy::manual_ok_err, clippy::let_and_return, clippy::needless_lifetimes, clippy::comparison_chain, clippy::ptr_arg, clippy::string_slice, clippy::useless_conversion, clippy::vec_init_then_push, clippy::len_zero)]
+
 //! Edge 本地持久撤销封禁与重授权解锁规则（提案 §7A.2 / §7A.5）。
 //!
 //! 本模块只实现纯逻辑 + 纯 std 文件持久化，不依赖外部 crate：

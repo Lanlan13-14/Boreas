@@ -1,4 +1,5 @@
-#![allow(clippy::collapsible_if, clippy::while_let_loop, clippy::len_zero)]
+#![allow(dead_code, clippy::too_many_arguments, clippy::type_complexity, clippy::enum_variant_names, clippy::needless_return, clippy::manual_div_ceil, clippy::collapsible_if, clippy::useless_vec, clippy::redundant_clone, clippy::manual_clamp, clippy::unnecessary_map_or, clippy::manual_is_multiple_of, clippy::assertions_on_constants, clippy::needless_borrow, clippy::while_let_loop, clippy::bool_comparison, clippy::manual_ok_err, clippy::let_and_return, clippy::needless_lifetimes, clippy::comparison_chain, clippy::ptr_arg, clippy::string_slice, clippy::useless_conversion, clippy::vec_init_then_push, clippy::len_zero)]
+
 //! `migration_core` — v1–v3 旧配置只读迁移审核（Phase G，P4）。
 //!
 //! 只读解析旧版本配置和材料，列出可保留项、必须重签项、无法自动转换项；

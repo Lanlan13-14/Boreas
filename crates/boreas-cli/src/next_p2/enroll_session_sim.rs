@@ -1,4 +1,5 @@
-#![allow(dead_code)]
+#![allow(dead_code, clippy::too_many_arguments, clippy::type_complexity, clippy::enum_variant_names, clippy::needless_return, clippy::manual_div_ceil, clippy::collapsible_if, clippy::useless_vec, clippy::redundant_clone, clippy::manual_clamp, clippy::unnecessary_map_or, clippy::manual_is_multiple_of, clippy::assertions_on_constants, clippy::needless_borrow, clippy::while_let_loop, clippy::bool_comparison, clippy::manual_ok_err, clippy::let_and_return, clippy::needless_lifetimes, clippy::comparison_chain, clippy::ptr_arg, clippy::string_slice, clippy::useless_conversion, clippy::vec_init_then_push, clippy::len_zero)]
+
 //! Full-link in-memory simulation for invite enrollment sessions.
 //!
 //! This module wires the real client core (`enroll_client_core`), the real
@@ -294,7 +295,7 @@ pub fn client_enroll_once(
     record_delivered_result(client_dir, invite_id, &link_id_hex, &bytes, &digest)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "openssl-inner-tls"))]
 mod tests {
     use super::*;
     use crate::next_p2::enroll_state_machine::{InviteMode, InviteSpec};

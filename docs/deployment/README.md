@@ -398,3 +398,33 @@ Core listener 设 `transport = "wss"`，本机 `address` 绑定 TLS 端口，对
 - **找不到 TUN 或 `ip` 报错：** `sudo modprobe tun`，确认 `/dev/net/tun` 存在且可写，安装 `iproute2`。
 
 多 Edge 与多 Core 拓扑见 [Core 拓扑教程](linux-core-mesh-topology.md)，工程实现层面的待完善项集中记录在[工程待办清单](../engineering/dynamic-business-dataplane-backlog.md)供开发团队跟踪。
+
+---
+
+## 在线邀请入网与本地撤销（Next P2–P4）
+
+Boreas 支持“一个 TOML + `boreas <toml>` 启动”之外的**在线一次性邀请链接入网**与**管理员即时撤销**：
+
+1. **创建邀请链接**（在持有 `provision-core` 签发目录或离线 `root-keys`/`ia-keys` 的机器上）：
+   ```sh
+   sudo boreas invite create /etc/boreas/core.toml --max-uses 1 --ttl-hours 24
+   ```
+   命令输出一条 `boreas-enroll://v1?...#...` 链接。秘密只编码在 `#` fragment 中，不会进入 HTTP 请求路径或代理日志。
+
+2. **新 Edge 一键入网**：
+   ```sh
+   boreas enroll 'boreas-enroll://...' --output ./edge.toml
+   ```
+   客户端在本地生成 Ed25519 与 ML-DSA-65 密钥对并做 PoP 双签，通过加密邀请通道向 Core 提交；服务端原子核销次数（持久化写前日志，断电重启不会重复扣减次数；若首次响应丢失，客户端用同一 `transaction_id` 重试即可取回第一次的签发产物，绝不重签）。客户端收到 TOML 后**用本地私钥真实运行 `Material::provision` 验签**后才写出文件。加 `--start` 参数可在写出后直接启动。
+
+3. **邀请列表与撤销**：
+   - `boreas invite list <core.toml>` 查看本机邀请及核销/吊销状态；
+   - `boreas invite revoke <core.toml> --id <invite-id>` 吊销一条尚未用完的邀请；
+   - `boreas revoke <core.toml> --device-id <id> --kind <access|identity>` 持久封禁指定设备（Core 每 100ms 检查本地封禁表，立即终止其在线会话并拒绝后续自动重连）；
+   - `boreas revoke status --core <core.toml> --event-id <hex>` 查询本机当前生效的封禁列表。
+
+4. **旧配置迁移审核（只读，绝不修改原文件）**：
+   - `boreas migrate inspect <旧配置文件或目录>` 列出哪些项可保留、哪些必须离线重签（输出自动脱敏私钥）；
+   - `boreas migrate plan <源> --out-dir <目录>` 输出 `core.draft.toml`、`edge.draft.toml` 与 `MIGRATION-REVIEW.md`（带“草稿未激活”标记，绝不覆盖已有草稿）。
+
+> 邀请会话使用首字节 `0x42` 的 PSK 认证加密通道（AES-256-GCM + HKDF），与普通 TLS ClientHello（首字节 `0x16`）共享同一监听端口，**无需额外开放端口**。

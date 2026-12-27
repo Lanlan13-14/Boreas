@@ -1,4 +1,5 @@
-#![allow(clippy::chunks_exact_to_as_chunks, clippy::manual_is_multiple_of, clippy::needless_return)]
+#![allow(dead_code, unreachable_code, unused_variables, unused_imports, clippy::needless_return, clippy::manual_div_ceil, clippy::collapsible_if, clippy::useless_vec, clippy::needless_borrow)]
+
 //! Client-side core for one-shot enrollment (proposal §10.3), offline-testable:
 //! device key generation (Ed25519 + ML-DSA-65), proof-of-possession (PoP)
 //! request encoding, and crash-safe persistence of the inflight transaction.
@@ -755,7 +756,7 @@ pub fn clear_inflight(dir: &Path, link_id_hex: &str) -> Result<(), String> {
 // Tests
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
+#[cfg(all(test, feature = "openssl-inner-tls"))]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;

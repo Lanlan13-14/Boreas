@@ -23,12 +23,12 @@ pub(crate) mod edge_admission;
 pub mod enrollment;
 #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
 mod linux_net;
-mod load;
+pub(crate) mod load;
 #[cfg(feature = "openssl-inner-tls")]
-mod material;
-pub(super) mod merge;
+pub(crate) mod material;
+pub(crate) mod merge;
 mod migration;
-mod model;
+pub(crate) mod model;
 mod plan;
 #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
 pub(crate) mod provision_edge_cli;
@@ -41,8 +41,8 @@ pub mod revocation_runtime;
 pub(crate) mod run;
 #[cfg(feature = "openssl-inner-tls")]
 pub(crate) mod route_authority;
-mod schema;
-mod source;
+pub(crate) mod schema;
+pub(crate) mod source;
 
 pub(crate) use cli::run;
 
