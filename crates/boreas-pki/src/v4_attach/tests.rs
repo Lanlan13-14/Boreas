@@ -1446,12 +1446,12 @@ fn address_dispatch_real_signatures_fence_and_durable_replay() {
     std::fs::create_dir(&dir).unwrap();
     let owner = std::fs::metadata(&dir).unwrap().uid();
     let revlog = std::cell::RefCell::new(RevocationLog::create(&dir.join("revoke"), owner, NET, CORE, generation, b"test").unwrap());
-    let revocations = std::cell::RefCell::new(FenceIndex::new(NET).unwrap());
+    let _revocations = std::cell::RefCell::new(FenceIndex::new(NET).unwrap());
     let cp = LocalCheckpoint::create(&dir.join("checkpoint"), owner).unwrap();
     let path = dir.join("leases");
     let store = FileStore::create(&path, owner, cp, &Snapshot::initial(pool.clone(), LeaseTime::from_micros(NOW))).unwrap();
-    let gate = std::cell::RefCell::new(Gate { allowed: true });
-    let authority = AddressAuthority::new(&access, &attachment, &directory, &fence, &pool, &revlog, &revocations, &gate);
+    let gate = std::rc::Rc::new(std::cell::RefCell::new(Gate { allowed: true }));
+    let authority = AddressAuthority::new(&directory, &fence, &pool, std::rc::Rc::clone(&gate));
     let mut alloc = Allocator::recover(store, authority, pool.clone(), LeaseTime::from_micros(NOW)).unwrap();
     let request = Message::Allocate { nonce: [7; 16] };
     let first = dispatch(&mut alloc, &access, &attachment, &directory, &signer, request.clone(), span(20), LeaseTime::from_micros(NOW)).unwrap().unwrap();
@@ -1490,6 +1490,7 @@ fn address_dispatch_real_signatures_fence_and_durable_replay() {
     // Exact signed retransmission is idempotent and returns the same result.
     assert_eq!(active, dispatch_verified(&mut alloc, &access, &attachment, &directory,
         &signer, &device.identity, ack, span(20), LeaseTime::from_micros(NOW + 2)).unwrap());
+    alloc.authority_mut().bind_session(&access, &attachment);
     assert!(alloc.routable(&access, &attachment, crate::v4_lease::LeaseBinding::new(
         crate::v4_lease::LeaseId::from_bytes(lease), crate::v4_lease::SessionId::from_bytes(session),
         crate::v4_lease::LeaseAddress::new(std::net::Ipv4Addr::from(address)).unwrap(),
@@ -1535,14 +1536,39 @@ fn address_dispatch_real_signatures_fence_and_durable_replay() {
             identity_generation: attachment.identity_generation(), revoked_access_epoch: None,
             previous_authorization_hash: None, reason: 0, session_subject_hash: None }) };
     denied_index.apply([4; 32], &event).unwrap();
-    let denied_index = std::cell::RefCell::new(denied_index);
+    // A CurrentState adapter that consumes the replayed deny index (as the
+    // production adapter does inside RevocationOwner's gate) rejects the
+    // committed revocation even with a fresh valid lease request.
+    struct DenyIndexGate { index: std::cell::RefCell<FenceIndex> }
+    impl DenyIndexGate {
+        fn deny_check(&self, attachment: &VerifiedAttachmentGrant) -> Result<(), AuthorityRejected> {
+            let principal = crate::v4_revoke_fence::Principal::Device {
+                id: attachment.device_id(), generation: attachment.identity_generation(),
+            };
+            self.index.borrow().check(&principal, attachment.session_id().as_bytes(), attachment.access_epoch(), &[])
+                .map_err(|_| AuthorityRejected)
+        }
+    }
+    impl CurrentState for DenyIndexGate {
+        fn check_current(&mut self, _: &VerifiedInitialAccess, attachment: &VerifiedAttachmentGrant,
+            _: &Message, _: &VerifiedDirectory, _: &VerifiedFence, _: LeaseTime)
+            -> Result<(), AuthorityRejected> {
+            self.deny_check(attachment)
+        }
+        fn check_route(&mut self, _: &VerifiedInitialAccess, attachment: &VerifiedAttachmentGrant,
+            _: crate::v4_lease::LeaseBinding, _: &VerifiedDirectory, _: &VerifiedFence, _: LeaseTime)
+            -> Result<(), AuthorityRejected> {
+            self.deny_check(attachment)
+        }
+    }
+    let gate = std::rc::Rc::new(std::cell::RefCell::new(DenyIndexGate { index: std::cell::RefCell::new(denied_index) }));
     // Simulated replay of a committed revocation into the deny index; the log
     // itself must be verified/reconciled by the real current-state adapter.
     std::fs::remove_file(&lock).unwrap();
     std::fs::rename(dir.join("old-lock"), &lock).unwrap();
     let cp = LocalCheckpoint::open(&dir.join("checkpoint"), owner).unwrap();
     let store = FileStore::open(&path, owner, cp).unwrap();
-    let authority = AddressAuthority::new(&access, &attachment, &directory, &fence, &pool, &revlog, &denied_index, &gate);
+    let authority = AddressAuthority::new(&directory, &fence, &pool, std::rc::Rc::clone(&gate));
     let mut alloc = Allocator::recover(store, authority, pool.clone(), LeaseTime::from_micros(NOW + 6)).unwrap();
     assert!(dispatch(&mut alloc, &access, &attachment, &directory, &signer,
         Message::Allocate { nonce: [10; 16] }, span(20), LeaseTime::from_micros(NOW + 6)).is_err());
@@ -1704,8 +1730,8 @@ fn dispatch_renew_commits_one_snapshot_and_failure_writes_no_row() {
         )
         .unwrap(),
     );
-    let revocations = std::cell::RefCell::new(FenceIndex::new(NET).unwrap());
-    let gate = std::cell::RefCell::new(Gate);
+    let _revocations = std::cell::RefCell::new(FenceIndex::new(NET).unwrap());
+    let gate = std::rc::Rc::new(std::cell::RefCell::new(Gate));
     let cp = LocalCheckpoint::create(&dir.join("checkpoint"), owner).unwrap();
     let path = dir.join("leases");
     let store = FileStore::create(
@@ -1715,16 +1741,7 @@ fn dispatch_renew_commits_one_snapshot_and_failure_writes_no_row() {
         &Snapshot::initial(pool.clone(), LeaseTime::from_micros(NOW)),
     )
     .unwrap();
-    let authority = AddressAuthority::new(
-        &access,
-        &attachment,
-        &directory,
-        &fence,
-        &pool,
-        &revlog,
-        &revocations,
-        &gate,
-    );
+    let authority = AddressAuthority::new(&directory, &fence, &pool, std::rc::Rc::clone(&gate));
     let mut alloc =
         Allocator::recover(store, authority, pool.clone(), LeaseTime::from_micros(NOW)).unwrap();
     let assigned = dispatch(
@@ -2077,8 +2094,8 @@ fn dispatch_renew_lost_fence_writes_no_image_and_poisons_allocator() {
         )
         .unwrap(),
     );
-    let revocations = std::cell::RefCell::new(FenceIndex::new(NET).unwrap());
-    let gate = std::cell::RefCell::new(Gate);
+    let _revocations = std::cell::RefCell::new(FenceIndex::new(NET).unwrap());
+    let gate = std::rc::Rc::new(std::cell::RefCell::new(Gate));
     let cp = LocalCheckpoint::create(&dir.join("checkpoint"), owner).unwrap();
     let path = dir.join("leases");
     let store = FileStore::create(
@@ -2088,16 +2105,7 @@ fn dispatch_renew_lost_fence_writes_no_image_and_poisons_allocator() {
         &Snapshot::initial(pool.clone(), LeaseTime::from_micros(NOW)),
     )
     .unwrap();
-    let authority = AddressAuthority::new(
-        &access,
-        &attachment,
-        &directory,
-        &fence,
-        &pool,
-        &revlog,
-        &revocations,
-        &gate,
-    );
+    let authority = AddressAuthority::new(&directory, &fence, &pool, std::rc::Rc::clone(&gate));
     let mut alloc =
         Allocator::recover(store, authority, pool.clone(), LeaseTime::from_micros(NOW)).unwrap();
     let assigned = dispatch(
@@ -2256,7 +2264,7 @@ mod current_lease_regressions {
         }
     }
 
-    type TestAllocator<'a> = Allocator<FileStore<LocalCheckpoint>, AddressAuthority<'a, Gate>>;
+    type TestAllocator<'a> = Allocator<FileStore<LocalCheckpoint>, AddressAuthority<Gate>>;
 
     // Recovery is performed only on the initial empty image: recovery of a
     // live session intentionally quarantines it, rather than replaying a lease.
@@ -2308,19 +2316,18 @@ mod current_lease_regressions {
         let owner = std::fs::metadata(&dir).unwrap().uid();
         let revlog = RefCell::new(RevocationLog::create(&dir.join("revoke"), owner, NET, CORE,
             attachment.target_core_generation(), b"test").unwrap());
-        let revocations = RefCell::new(FenceIndex::new(NET).unwrap());
+        let _revocations = RefCell::new(FenceIndex::new(NET).unwrap());
         let cp_path = dir.join("checkpoint");
         let cp = LocalCheckpoint::create(&cp_path, owner).unwrap();
         let path = dir.join("leases");
         let store = FileStore::create(&path, owner, cp,
             &Snapshot::initial(pool.clone(), LeaseTime::from_micros(NOW))).unwrap();
-        let gate = RefCell::new(Gate { allowed: true, calls: 0 });
-        let authority = AddressAuthority::new(&access, &attachment, &directory, &fence,
-            &pool, &revlog, &revocations, &gate);
+        let gate = std::rc::Rc::new(std::cell::RefCell::new(Gate { allowed: true, calls: 0 }));
+        let authority = AddressAuthority::new(&directory, &fence, &pool, std::rc::Rc::clone(&gate));
         let mut allocator = Allocator::recover(store, authority, pool.clone(), LeaseTime::from_micros(NOW)).unwrap();
         // current_lease is a generic helper, not dispatch. It cannot bind an
         // authenticated request itself; bind one here to test the allowed path.
-        allocator.authority_mut().bind_request(Message::Allocate { nonce: [7; 16] });
+        allocator.authority_mut().bind_session(&access, &attachment); allocator.authority_mut().bind_request(Message::Allocate { nonce: [7; 16] });
         let (binding, _) = allocator.allocate(&access, &attachment,
             RequestNonce::from_bytes([7; 16]), LeaseId::from_bytes([8; 16]),
             LeaseTime::from_micros(NOW)).unwrap();
@@ -2330,7 +2337,7 @@ mod current_lease_regressions {
             // dispatch and does not bind a request itself.
             allocator.issue_certificate(&access, &attachment, &directory, &signer,
                 binding, LeaseTime::from_micros(NOW)).unwrap();
-            allocator.authority_mut().bind_request(Message::Allocate { nonce: [7; 16] });
+            allocator.authority_mut().bind_session(&access, &attachment); allocator.authority_mut().bind_request(Message::Allocate { nonce: [7; 16] });
         }
         test(&mut allocator, &access, &attachment, &directory, &signer, binding,
             &gate, &path, &cp_path, &f);
@@ -2391,7 +2398,7 @@ mod current_lease_regressions {
             activate(a, access, attachment, directory, signer, binding, f);
             // The confirmed row is no longer the ALLOCATE. Reading its
             // certificate requires the exact SignedAck that activated it.
-            a.authority_mut().bind_request(Message::SignedAck {
+            a.authority_mut().bind_session(access, attachment); a.authority_mut().bind_request(Message::SignedAck {
                 lease: *binding.lease_id().as_bytes(),
                 epoch: binding.lease_epoch().value(),
                 session: *binding.session_id().as_bytes(),
@@ -2407,11 +2414,11 @@ mod current_lease_regressions {
                 LeaseTime::from_micros(NOW + 99)).unwrap();
             assert!(a.routable(access, attachment, binding, LeaseTime::from_micros(NOW + 99)).unwrap());
             assert!(!a.routable(access, attachment, binding, LeaseTime::from_micros(NOW + 100)).unwrap());
-            a.authority_mut().bind_request(Message::Renew { lease: *binding.lease_id().as_bytes(),
+            a.authority_mut().bind_session(access, attachment); a.authority_mut().bind_request(Message::Renew { lease: *binding.lease_id().as_bytes(),
                 epoch: binding.lease_epoch().value(), session: *binding.session_id().as_bytes(),
                 address: binding.address().address().octets() });
             assert_eq!(a.renew(access, attachment, binding, LeaseTime::from_micros(NOW + 100)), Err(Error::InvalidRequest));
-            a.authority_mut().bind_request(Message::SignedAck {
+            a.authority_mut().bind_session(access, attachment); a.authority_mut().bind_request(Message::SignedAck {
                 lease: *binding.lease_id().as_bytes(),
                 epoch: binding.lease_epoch().value(),
                 session: *binding.session_id().as_bytes(),
@@ -2431,6 +2438,7 @@ mod current_lease_regressions {
         with_fixture(true, |a, access, attachment, directory, signer, binding, gate, _, _, f| {
             activate(a, access, attachment, directory, signer, binding, f);
             a.authority_mut().clear_request();
+            a.authority_mut().bind_session(access, attachment);
             assert!(a.routable(access, attachment, binding, LeaseTime::from_micros(NOW + 2)).unwrap());
             gate.borrow_mut().allowed = false;
             assert_eq!(a.routable(access, attachment, binding, LeaseTime::from_micros(NOW + 3)), Err(Error::Unauthorized));
@@ -2486,7 +2494,7 @@ mod current_lease_regressions {
             let before = std::fs::read(path).unwrap();
             // The row exists but has no certificate. Authorization still
             // requires the ALLOCATE that created it; NotFound comes after that.
-            a.authority_mut().bind_request(Message::Allocate { nonce: [7; 16] });
+            a.authority_mut().bind_session(access, attachment); a.authority_mut().bind_request(Message::Allocate { nonce: [7; 16] });
             assert_eq!(current_lease(a, access, attachment, directory, signer, binding,
                 LeaseTime::from_micros(NOW)).unwrap_err(), Error::NotFound);
             assert_eq!(std::fs::read(path).unwrap(), before);

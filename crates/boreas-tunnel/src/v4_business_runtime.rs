@@ -569,6 +569,16 @@ impl<P: PacketIo, A: PacketAuthority, F: TransportFence> BusinessRuntime<P, A, F
         }
     }
 
+    /// Borrow the underlying serialized `BusinessSession` for non-BUSINESS lanes
+    /// (e.g. `Lane::Address` lifecycle streams). Never use this to read/write the
+    /// BUSINESS stream owned by this runtime's `BusinessPackets`.
+    pub fn session_mut(&mut self) -> Result<&mut BusinessSession, RuntimeError> {
+        if self.failed {
+            return Err(RuntimeError::Protocol);
+        }
+        Ok(self.session.as_mut().expect("live session"))
+    }
+
     pub fn wait(&mut self, duration: Duration) -> Result<(), RuntimeError> {
         if self.failed || self.control_outstanding {
             return Err(RuntimeError::Protocol);

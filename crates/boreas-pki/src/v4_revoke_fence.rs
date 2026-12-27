@@ -52,6 +52,7 @@ struct PrincipalState {
     // revocations, not just the event with the highest epoch.
     access: BTreeMap<[u8; 32], u64>,
 }
+#[derive(Clone)]
 pub struct FenceIndex {
     net_id: [u8; 16],
     principals: BTreeMap<Principal, PrincipalState>,

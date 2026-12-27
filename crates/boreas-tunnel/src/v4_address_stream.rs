@@ -36,7 +36,10 @@
 //! a live ADDRESS listener. Constructing the adapter over a session without
 //! that real owner is a programming error, never a fallback mode.
 use crate::{
-    v4_admission::MonoTime, v4_credit::Lane, v4_session_bridge::BridgeError, v4_stream::StreamId,
+    v4_admission::MonoTime,
+    v4_credit::Lane,
+    v4_session_bridge::BridgeError,
+    v4_stream::StreamId,
 };
 use boreas_pki::v4_address_dispatch::{Framer, frame};
 use boreas_proto::v4::address::Message;
@@ -57,12 +60,50 @@ pub struct AddressStream {
     flushing: bool,
 }
 impl AddressStream {
-    /// Create the adapter for `id` on the caller's session.
+    /// Construct the bounded ADDRESS adapter while the attached session still
+    /// owns its pre-handoff transport. The attach owner validates that the
+    /// exact stream is live and belongs to the ADDRESS lane.
+    pub fn from_attach_edge(
+        session: &mut crate::v4_attach_session::EdgeAttachSession,
+        id: StreamId,
+        epoch: Instant,
+    ) -> Result<Self, BridgeError> {
+        let now = MonoTime::from_millis(
+            u64::try_from(epoch.elapsed().as_millis()).unwrap_or(u64::MAX),
+        );
+        session.validate_address_stream(id, now)?;
+        Ok(Self {
+            id,
+            epoch,
+            framer: Framer::default(),
+            output: None,
+            flushing: false,
+        })
+    }
+
+    /// Construct the bounded ADDRESS adapter on a Core attach owner.
+    pub fn from_attach_core(
+        session: &mut crate::v4_attach_session::CoreAttachSession,
+        id: StreamId,
+        epoch: Instant,
+    ) -> Result<Self, BridgeError> {
+        let now = MonoTime::from_millis(
+            u64::try_from(epoch.elapsed().as_millis()).unwrap_or(u64::MAX),
+        );
+        session.validate_address_stream(id, now)?;
+        Ok(Self {
+            id,
+            epoch,
+            framer: Framer::default(),
+            output: None,
+            flushing: false,
+        })
+    }
+
+    /// Create the adapter for `id` on the caller's sealed business session.
     ///
     /// `epoch` must be the same monotonic origin used for every `MonoTime`
-    /// supplied to this session. A later origin is rejected as time rollback.
-    /// Fails closed with [`BridgeError::Authorization`] unless `id` is a live
-    /// `Lane::Address` stream on this session.
+    /// supplied to this session. Fails closed unless `id` is a live Address lane.
     pub fn new(
         session: &mut crate::v4_business_session::BusinessSession,
         id: StreamId,
@@ -83,6 +124,16 @@ impl AddressStream {
             flushing: false,
         })
     }
+    /// Stream identifier of this ADDRESS stream.
+    pub const fn stream_id(&self) -> crate::v4_stream::StreamId {
+        self.id
+    }
+
+    /// Whether no outbound message is queued or flushing.
+    pub const fn is_idle(&self) -> bool {
+        self.output.is_none() && !self.flushing
+    }
+
     fn now(&self) -> MonoTime {
         MonoTime::from_millis(u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX))
     }
@@ -108,7 +159,15 @@ impl AddressStream {
             return Err(BridgeError::Protocol);
         }
         let mut bytes = [0u8; 1024];
-        let n = session.read(self.id, &mut bytes[..needed.min(1024)], now)?;
+        let n = match session.read(self.id, &mut bytes[..needed.min(1024)], now) {
+            Ok(n) => n,
+            // `SessionBridge::read` returns `Busy` when no complete inbound DATA
+            // chunk is buffered and the stream has not half-closed. That is
+            // an idle poll, not a transport failure: polling again after
+            // `session.poll_authorized` is how the owner receives later DATA.
+            Err(BridgeError::Busy) => return Ok(None),
+            Err(error) => return Err(error),
+        };
         if n == 0 {
             self.framer.finish().map_err(|_| BridgeError::Protocol)?;
             return Err(BridgeError::Closed);
@@ -160,15 +219,21 @@ impl AddressStream {
         let Some((bytes, offset)) = self.output.as_mut() else {
             return Ok(true);
         };
-        let n = session.write(self.id, &bytes[*offset..], now)?;
-        if n == 0 {
-            return Err(BridgeError::Busy);
-        }
+        let n = match session.write(self.id, &bytes[*offset..], now) {
+            Ok(n) => n,
+            // Backpressure while a previous DATA frame is still flushing:
+            // keep the remaining slice and retry after `session.poll`.
+            Err(BridgeError::Busy) => return Ok(false),
+            Err(error) => return Err(error),
+        };
         *offset += n;
         if *offset == bytes.len() {
             self.output = None;
             self.flushing = true;
         }
+        // The final bytes have entered `SessionBridge`'s queue, not yet the
+        // peer: fall through on the next call (`flushing` branch) to verify
+        // `pending_output` is empty after transport polling.
         Ok(false)
     }
 }

@@ -330,6 +330,7 @@ const EDGE_KEYS: &[&str] = &[
     "credential",
     "trust",
     "routing",
+    "business",
     "hop",
 ];
 const CORE_KEYS: &[&str] = &[
@@ -344,6 +345,7 @@ const CORE_KEYS: &[&str] = &[
     "routing",
     "enrollment",
     "limits",
+    "business",
     "hop",
     "core",
 ];
@@ -369,7 +371,12 @@ pub(super) const CORE_CONTROL_KEYS: &[&str] = &[
     "peers",
     "fence",
 ];
-const CREDENTIAL_KEYS: &[&str] = &["private", "certificate"];
+const CREDENTIAL_KEYS: &[&str] = &[
+    "private",
+    "certificate",
+    "device-ed25519-private",
+    "device-mldsa65-private",
+];
 const TRUST_KEYS: &[&str] = &["network", "root-pin", "policy"];
 const NODE_KEYS: &[&str] = &[
     "role",
@@ -404,6 +411,7 @@ const LIMITS_KEYS: &[&str] = &["sessions", "streams-per-session", "buffer-bytes"
 // key space. Keep the structural allowlists here so static check/show/digest
 // reject include/path/override extensions before any runtime material decoder
 // is available. `material` shares these lists for its defensive recheck.
+pub(super) const BUSINESS_KEYS: &[&str] = &["enabled", "allowed-udp-ports", "allowed-tcp-ports", "renew-before-seconds", "route-grant", "route-grant-authorization", "route-grant-ed25519", "route-grant-mldsa65"];
 pub(super) const EDGE_HOP_KEYS: &[&str] = &[
     "roots",
     "identity-ca",
@@ -428,6 +436,29 @@ pub(super) const EDGE_HOP_KEYS: &[&str] = &[
     "static-assignment",
     "static-assignment-ed25519",
     "static-assignment-mldsa65",
+    // Dynamic-address bundle. `material` verifies the set atomically and
+    // only on the dynamic path; this list only names the static key space.
+    "directory",
+    "directory-ed25519",
+    "directory-mldsa65",
+    "fence",
+    "fence-ed25519",
+    "fence-mldsa65",
+    "device-identity",
+    "issuer-authorization",
+    "issuer-ed25519",
+    "issuer-mldsa65",
+    "allocator-epoch",
+    "ack-timeout-seconds",
+    "lease-ttl-seconds",
+    "hold-floor-seconds",
+    "hold-ceiling-seconds",
+    "release-hold-seconds",
+    "issuer-epoch",
+    "directory-head-sequence",
+    "directory-head-hash",
+    "fence-head-sequence",
+    "fence-head-digest",
 ];
 pub(super) const CORE_HOP_KEYS: &[&str] = &[
     "roots",
@@ -459,6 +490,28 @@ pub(super) const CORE_HOP_KEYS: &[&str] = &[
     "static-assignment",
     "static-assignment-ed25519",
     "static-assignment-mldsa65",
+    // Dynamic-address bundle (see `EDGE_HOP_KEYS` above).
+    "directory",
+    "directory-ed25519",
+    "directory-mldsa65",
+    "fence",
+    "fence-ed25519",
+    "fence-mldsa65",
+    "device-identity",
+    "issuer-authorization",
+    "issuer-ed25519",
+    "issuer-mldsa65",
+    "allocator-epoch",
+    "ack-timeout-seconds",
+    "lease-ttl-seconds",
+    "hold-floor-seconds",
+    "hold-ceiling-seconds",
+    "release-hold-seconds",
+    "issuer-epoch",
+    "directory-head-sequence",
+    "directory-head-hash",
+    "fence-head-sequence",
+    "fence-head-digest",
 ];
 
 /// Parse one already-merged `version = 4` document.
@@ -571,10 +624,24 @@ fn parse_edge_document(table: &Table) -> Result<Config, ConfigError> {
         child("credential", "certificate"),
         TLS_CERTIFICATE_CHAIN_MAX,
     )?;
+    let device_ed25519_private = optional_secret_field(
+        credential,
+        "device-ed25519-private",
+        child("credential", "device-ed25519-private"),
+        PRIVATE_CREDENTIAL_MAX,
+    )?;
+    let device_mldsa65_private = optional_secret_field(
+        credential,
+        "device-mldsa65-private",
+        child("credential", "device-mldsa65-private"),
+        PRIVATE_CREDENTIAL_MAX,
+    )?;
     let trust = trust(table)?;
     let routing = routing(table)?;
 
+    let business = business_section(table)?;
     Ok(Config {
+        business,
         role: Role::Edge,
         instance,
         trust,
@@ -584,6 +651,8 @@ fn parse_edge_document(table: &Table) -> Result<Config, ConfigError> {
             address,
             credential: private,
             certificate,
+            device_ed25519_private,
+            device_mldsa65_private,
         }),
         wss_ping_interval,
         direct_ping_interval,
@@ -682,7 +751,9 @@ fn parse_core_document(table: &Table) -> Result<Config, ConfigError> {
         ));
     }
 
+    let business = business_section(table)?;
     Ok(Config {
+        business,
         role: Role::Core,
         instance,
         trust,
@@ -1739,3 +1810,96 @@ fn optional_integer(table: &Table, key: &str, path: FieldPath) -> Result<Option<
 
 #[cfg(test)]
 mod tests;
+
+
+fn business_section(table: &Table) -> Result<super::model::BusinessConfig, ConfigError> {
+    let mut out = super::model::BusinessConfig::default();
+    let Some(value) = table.get("business") else {
+        return Ok(out);
+    };
+    let bt = table_at(value, top("business"))?;
+    reject_unknown(bt, BUSINESS_KEYS, "business")?;
+    out.enabled = optional_bool(bt, "enabled", child("business", "enabled"))?;
+    for (key, target) in [
+        ("allowed-udp-ports", &mut out.allowed_udp_ports),
+        ("allowed-tcp-ports", &mut out.allowed_tcp_ports),
+    ] {
+        if let Some(arr) = bt.get(key) {
+            let arr = array_at(arr, child("business", key))?;
+            if arr.len() > 64 {
+                return Err(fail(ErrorCode::Range, child("business", key)));
+            }
+            for v in arr {
+                let n = v.as_integer().ok_or_else(|| fail(ErrorCode::Range, child("business", key)))?;
+                if !(1..=65535).contains(&n) {
+                    return Err(fail(ErrorCode::Range, child("business", key)));
+                }
+                let port = u16::try_from(n).map_err(|_| fail(ErrorCode::Range, child("business", key)))?;
+                if !target.contains(&port) {
+                    target.push(port);
+                }
+            }
+        }
+    }
+    if let Some(v) = bt.get("renew-before-seconds") {
+        let n = v.as_integer().ok_or_else(|| fail(ErrorCode::Range, child("business", "renew-before-seconds")))?;
+        if !(1..=3600).contains(&n) {
+            return Err(fail(ErrorCode::Range, child("business", "renew-before-seconds")));
+        }
+        out.renew_before_seconds = u64::try_from(n).map_err(|_| fail(ErrorCode::Range, child("business", "renew-before-seconds")))?;
+    }
+    if let Some(grant_val) = bt.get("route-grant") {
+        let raw_envelope = biz_b64(grant_val, child("business", "route-grant"))?;
+        let root_raw = bt.get("route-grant-authorization").map(|v| biz_b64(v, child("business", "route-grant-authorization"))).transpose()?
+            .ok_or_else(|| fail(ErrorCode::MissingField, child("business", "route-grant-authorization")))?;
+        let ed_hex = string_at(bt.get("route-grant-ed25519").ok_or_else(|| fail(ErrorCode::MissingField, child("business", "route-grant-ed25519")))?, child("business", "route-grant-ed25519"))?;
+        let pq_hex = string_at(bt.get("route-grant-mldsa65").ok_or_else(|| fail(ErrorCode::MissingField, child("business", "route-grant-mldsa65")))?, child("business", "route-grant-mldsa65"))?;
+        let ed_bytes = biz_hex(ed_hex).ok_or_else(|| fail(ErrorCode::CanonicalForm, child("business", "route-grant-ed25519")))?;
+        let pq_bytes = biz_hex(pq_hex).ok_or_else(|| fail(ErrorCode::CanonicalForm, child("business", "route-grant-mldsa65")))?;
+        out.route_grant = Some(super::model::RouteGrantConfig {
+            envelope: raw_envelope,
+            root_auth_raw: root_raw,
+            root_auth_ed: ed_bytes,
+            root_auth_pq: pq_bytes,
+        });
+    }
+    if out.enabled && out.allowed_udp_ports.is_empty() && out.allowed_tcp_ports.is_empty() {
+        return Err(fail(ErrorCode::MissingField, child("business", "allowed-udp-ports")));
+    }
+    Ok(out)
+}
+
+fn biz_b64(value: &toml::Value, path: FieldPath) -> Result<Vec<u8>, ConfigError> {
+    let s = string_at(value, path)?;
+    let mut out = Vec::new();
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    let alpha = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for b in s.bytes() {
+        if b == b'=' { break; }
+        let Some(idx) = alpha.iter().position(|&c| c == b) else {
+            return Err(fail(ErrorCode::CanonicalForm, path));
+        };
+        buf = (buf << 6) | idx as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+    if out.is_empty() { return Err(fail(ErrorCode::CanonicalForm, path)); }
+    Ok(out)
+}
+
+fn biz_hex(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) { return None; }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    let chars: Vec<char> = s.chars().collect();
+    for pair in chars.chunks(2) {
+        let hi = pair[0].to_digit(16)?;
+        let lo = pair[1].to_digit(16)?;
+        if pair[0].is_ascii_uppercase() || pair[1].is_ascii_uppercase() { return None; }
+        out.push((hi << 4 | lo) as u8);
+    }
+    Some(out)
+}

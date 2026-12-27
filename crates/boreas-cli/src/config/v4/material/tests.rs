@@ -198,6 +198,12 @@ fn edge_hop_table(roots: &RootsBundle) -> Table {
     insert_string(&mut hop, "edge-hop", &base64(&edge_hop));
     insert_string(&mut hop, "edge-hop-ed25519", &hex(&[0u8; 64]));
     insert_string(&mut hop, "edge-hop-mldsa65", &hex(&[0u8; 3309]));
+    let static_assignment = static_assignment_statement()
+        .encode_tbs()
+        .expect("static assignment TBS");
+    insert_string(&mut hop, "static-assignment", &base64(&static_assignment));
+    insert_string(&mut hop, "static-assignment-ed25519", &hex(&[0u8; 64]));
+    insert_string(&mut hop, "static-assignment-mldsa65", &hex(&[0u8; 3309]));
     hop
 }
 
@@ -221,6 +227,14 @@ fn core_hop_table(roots: &RootsBundle) -> Table {
 }
 
 fn edge_config_and_table() -> (Config, Table) {
+    edge_config_and_table_for(Some("10.20.1.8/32"))
+}
+
+fn edge_dynamic_config_and_table() -> (Config, Table) {
+    edge_config_and_table_for(None)
+}
+
+fn edge_config_and_table_for(address: Option<&str>) -> (Config, Table) {
     let roots = roots_bundle();
     let root_pin = hex(&roots
         .network_root_pin()
@@ -233,6 +247,7 @@ fn edge_config_and_table() -> (Config, Table) {
         r#"
 version = 4
 endpoint = "direct://203.0.113.10:7443"
+address = "10.20.1.8/32"
 
 [credential]
 private = """{private_key}"""
@@ -246,6 +261,9 @@ policy = "{policy}"
         policy = base64(&[0x80])
     );
     let mut table: Table = toml::from_str(&source).expect("edge TOML");
+    if address.is_none() {
+        table.remove("address");
+    }
     table.insert("hop".to_owned(), Value::Table(edge_hop_table(&roots)));
     let config = schema::parse_document(&table).expect("edge schema");
     (config, table)
@@ -442,10 +460,21 @@ fn accepted_hop_survives_canonical_redacted_and_digest() {
 }
 
 #[test]
-fn static_assignment_scope_and_presence_are_enforced() {
-    let (mut edge_config, edge_table) = edge_config_and_table();
-    if let Body::Edge(edge) = &mut edge_config.body {
-        edge.address = Some("10.20.1.8".parse().expect("address"));
+fn static_and_dynamic_assignment_presence_are_enforced() {
+    let (edge_config, mut edge_table) = edge_config_and_table();
+    let mut edge_config = edge_config;
+    let config_hop = edge_config.hop.as_mut().expect("config hop");
+    let table_hop = edge_table
+        .get_mut("hop")
+        .and_then(Value::as_table_mut)
+        .expect("table hop");
+    for key in [
+        "static-assignment",
+        "static-assignment-ed25519",
+        "static-assignment-mldsa65",
+    ] {
+        config_hop.remove(key);
+        table_hop.remove(key);
     }
     assert_eq!(
         Material::from_table(&edge_table, &edge_config).unwrap_err(),
@@ -458,6 +487,6 @@ fn static_assignment_scope_and_presence_are_enforced() {
     }
     assert_eq!(
         Material::from_table(&core_table, &core_config).unwrap_err(),
-        MaterialError::StaticAssignmentScope
+        MaterialError::DynamicMaterial
     );
 }

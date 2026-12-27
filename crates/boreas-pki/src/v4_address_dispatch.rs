@@ -28,7 +28,7 @@
 //! allocator, authority or store access; that stays `InvalidRequest`.
 //!
 //! What production wiring (`boreas-cli`, `run.rs`) still has to install:
-//! - one recovered `Allocator<FileStore<P>, AddressAuthority<'a, C>>` per
+//! - one recovered `Allocator<FileStore<P>, AddressAuthority<C>>` per
 //!   Core/stream, opened via `Allocator::recover` under the shared
 //!   serialization gate. The production `CurrentState` implementation must
 //!   check the authenticated channel, the durably ACKed attachment, peer
@@ -180,14 +180,14 @@ pub fn frame(message: &Message) -> Result<Vec<u8>, Error> {
 /// current authority/lease epoch and fences the old forwarding;
 /// `Renew`/`Release` callers must fence/drain old forwarding BEFORE the
 /// call. Error/partial write means close and recover the stream.
-pub struct AddressServer<'a, P: Checkpoint, C: CurrentState> {
-    allocator: Allocator<FileStore<P>, AddressAuthority<'a, C>>,
+pub struct AddressServer<P: Checkpoint, C: CurrentState> {
+    allocator: Allocator<FileStore<P>, AddressAuthority<C>>,
     signer: LeaseSigner,
     release_hold: LeaseDuration,
     stream: Framer,
 }
 
-impl<'a, P: Checkpoint, C: CurrentState> AddressServer<'a, P, C> {
+impl<P: Checkpoint, C: CurrentState> AddressServer<P, C> {
     /// Open an already-recovered allocator as a stream/owner pair.
     ///
     /// The caller passes its production `CurrentState`-backed
@@ -196,7 +196,7 @@ impl<'a, P: Checkpoint, C: CurrentState> AddressServer<'a, P, C> {
     /// to `handle_message`/`handle_bytes` on every call, and mismatch is
     /// `Unauthorized` with nothing written.
     pub fn open(
-        allocator: Allocator<FileStore<P>, AddressAuthority<'a, C>>,
+        allocator: Allocator<FileStore<P>, AddressAuthority<C>>,
         signer: LeaseSigner,
         release_hold: LeaseDuration,
     ) -> Self {
@@ -214,7 +214,7 @@ impl<'a, P: Checkpoint, C: CurrentState> AddressServer<'a, P, C> {
     /// of every recovered live row before returning.
     pub fn recover(
         store: FileStore<P>,
-        authority: AddressAuthority<'a, C>,
+        authority: AddressAuthority<C>,
         pool: Pool,
         signer: LeaseSigner,
         release_hold: LeaseDuration,
@@ -278,11 +278,45 @@ impl<'a, P: Checkpoint, C: CurrentState> AddressServer<'a, P, C> {
         }
     }
 
+    /// Mutable allocator access for the serialized lifecycle owner (`tick`,
+    /// `confirm_cleanup`, `state`, `routable`). Never shared across threads.
+    pub fn allocator_mut(&mut self) -> &mut Allocator<FileStore<P>, AddressAuthority<C>> {
+        &mut self.allocator
+    }
+
     /// Access the underlying allocator for the serialized runtime to drive
     /// trusted lifecycle operations (`fence`, `confirm_cleanup`, `tick`,
     /// `routable`) on the same owner. It must never be used to replace the
     /// live authority with a cached grant.
-    pub fn allocator(&mut self) -> &mut Allocator<FileStore<P>, AddressAuthority<'a, C>> {
+    /// Evaluate `routable` for one verified session after binding its exact
+    /// credentials into this pool authority for the duration of the call.
+    pub fn routable_address_for_session(
+        &mut self,
+        access: &crate::v4_access::VerifiedInitialAccess,
+        attachment: &crate::v4_attach::VerifiedAttachmentGrant,
+        address: crate::v4_lease::LeaseAddress,
+        now: crate::v4_lease::LeaseTime,
+    ) -> Result<bool, Error> {
+        self.allocator.authority_mut().bind_session(access, attachment);
+        let result = self.allocator.routable_address(access, attachment, address, now);
+        self.allocator.authority_mut().clear_request();
+        result
+    }
+
+    pub fn routable_for_session(
+        &mut self,
+        access: &VerifiedInitialAccess,
+        attachment: &VerifiedAttachmentGrant,
+        binding: LeaseBinding,
+        now: LeaseTime,
+    ) -> Result<bool, Error> {
+        self.allocator.authority_mut().bind_session(access, attachment);
+        let result = self.allocator.routable(access, attachment, binding, now);
+        self.allocator.authority_mut().clear_request();
+        result
+    }
+
+    pub fn allocator(&mut self) -> &mut Allocator<FileStore<P>, AddressAuthority<C>> {
         &mut self.allocator
     }
 }
@@ -294,7 +328,7 @@ impl<'a, P: Checkpoint, C: CurrentState> AddressServer<'a, P, C> {
 /// means close/reset the stream; don't invent success.
 #[allow(clippy::too_many_arguments)]
 pub fn dispatch<P: Checkpoint, C: CurrentState>(
-    allocator: &mut Allocator<FileStore<P>, AddressAuthority<'_, C>>,
+    allocator: &mut Allocator<FileStore<P>, AddressAuthority<C>>,
     access: &VerifiedInitialAccess, attachment: &VerifiedAttachmentGrant,
     directory: &VerifiedDirectory, signer: &LeaseSigner, message: Message,
     release_hold: LeaseDuration, now: LeaseTime,
@@ -308,7 +342,7 @@ pub fn dispatch<P: Checkpoint, C: CurrentState>(
 /// through verification, durable commit and publication of the result.
 #[allow(clippy::too_many_arguments)]
 pub fn dispatch_verified<P: Checkpoint, C: CurrentState>(
-    allocator: &mut Allocator<FileStore<P>, AddressAuthority<'_, C>>,
+    allocator: &mut Allocator<FileStore<P>, AddressAuthority<C>>,
     access: &VerifiedInitialAccess, attachment: &VerifiedAttachmentGrant,
     directory: &VerifiedDirectory, signer: &LeaseSigner,
     identity: &crate::v4_device_identity::VerifiedDeviceIdentity, message: Message,
@@ -320,7 +354,7 @@ pub fn dispatch_verified<P: Checkpoint, C: CurrentState>(
 
 #[allow(clippy::too_many_arguments)]
 fn dispatch_inner<P: Checkpoint, C: CurrentState>(
-    allocator: &mut Allocator<FileStore<P>, AddressAuthority<'_, C>>,
+    allocator: &mut Allocator<FileStore<P>, AddressAuthority<C>>,
     access: &VerifiedInitialAccess, attachment: &VerifiedAttachmentGrant,
     directory: &VerifiedDirectory, signer: &LeaseSigner,
     identity: Option<&crate::v4_device_identity::VerifiedDeviceIdentity>, message: Message,
@@ -337,23 +371,18 @@ fn dispatch_inner<P: Checkpoint, C: CurrentState>(
     }
     message.encode().map_err(|_| Error::InvalidRequest)?;
     {
-        let authority = allocator.authority_mut();
-        // Copy the `Copy` authority reference fields out of the `&mut`
-        // borrow so the allocator pool can be compared without cloning the
-        // entire `Pool` (two address vectors) on every dispatch. The pool
-        // condition keeps exact value equality; `ptr::eq` is only an
-        // identity shortcut for the same instance.
-        let (authority_access, authority_attachment, authority_directory, authority_pool) = (
-            authority.access, authority.attachment, authority.directory, authority.pool,
-        );
-        let pool_same = std::ptr::eq(authority_pool, allocator.pool())
-            || authority_pool == allocator.pool();
-        if authority_access != access || authority_attachment != attachment
-            || authority_directory.hash() != directory.hash()
-            || authority_directory.sequence() != directory.sequence()
-            || !pool_same {
+        let (authority_directory_hash, authority_directory_sequence, authority_pool) = {
+            let authority = allocator.authority_mut();
+            (authority.directory.hash(), authority.directory.sequence(), authority.pool.clone())
+        };
+        let pool_same = authority_pool == *allocator.pool();
+        if authority_directory_hash != directory.hash()
+            || authority_directory_sequence != directory.sequence()
+            || !pool_same
+        {
             return Err(Error::Unauthorized);
         }
+        allocator.authority_mut().bind_session(access, attachment);
     }
     /// Clears the request-bound authority slot when the dispatch block
     /// unwinds, even on panic. A stale bound request would otherwise be
@@ -361,10 +390,10 @@ fn dispatch_inner<P: Checkpoint, C: CurrentState>(
     /// The block below borrows the allocator through the guard's
     /// reborrowed mutable reference so the caller's `&mut` is restored
     /// untouched for clearing; the guard itself holds no state.
-    struct RequestGuard<'s, 'a, P: Checkpoint, C: CurrentState> {
-        allocator: &'s mut Allocator<FileStore<P>, AddressAuthority<'a, C>>,
+    struct RequestGuard<'s, P: Checkpoint, C: CurrentState> {
+        allocator: &'s mut Allocator<FileStore<P>, AddressAuthority<C>>,
     }
-    impl<'s, 'a, P: Checkpoint, C: CurrentState> Drop for RequestGuard<'s, 'a, P, C> {
+    impl<'s, P: Checkpoint, C: CurrentState> Drop for RequestGuard<'s, P, C> {
         fn drop(&mut self) {
             self.allocator.authority_mut().clear_request();
         }

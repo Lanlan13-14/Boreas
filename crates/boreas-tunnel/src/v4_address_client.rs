@@ -262,8 +262,10 @@ impl AddressClient {
         Ok(())
     }
 
-    /// Build a `Renew` for the current binding. This does not change the phase,
-    /// the epoch, or any stored field: the renewed successor is not client
+    /// Build a `Renew` for the current binding (read-only). For a stateful
+    /// renewal pump use [`Self::renew_begin`], which records the renewal nonce
+    /// so the successor `Assign` can be accepted via [`Self::assign`]:
+    /// `renew` itself does not mutate phase or stored fields: the renewed successor is not client
     /// state until a new signed certificate and its exact acknowledgement
     /// advance the binding. The caller must hold the serialization gate and
     /// fence old forwarding before sending.
@@ -287,6 +289,35 @@ impl AddressClient {
             session: b.session,
             address: b.address,
         })
+    }
+
+    /// Begin a durable renewal transaction on this client: records the in-flight
+    /// renewal correlation nonce in memory and transitions `phase` to
+    /// `Allocating` (while retaining the old `binding` untouched for read-only
+    /// `old_binding()` checks until the server-signed successor `Assign` arrives).
+    /// `durable()` on `Allocating` is refused — the caller must keep the prior
+    /// `Active` durable image until `assign` persists the successor binding.
+    pub fn renew_begin(
+        &mut self,
+        access: &VerifiedInitialAccess,
+        attachment: &VerifiedAttachmentGrant,
+        nonce: [u8; 16],
+        now: u64,
+    ) -> Result<Message, Error> {
+        if nonce == [0; 16] {
+            return Err(Error::InvalidTransition);
+        }
+        let msg = self.renew(access, attachment, now)?;
+        self.nonce = Some(nonce);
+        self.phase = Phase::Allocating;
+        Ok(msg)
+    }
+
+    /// The committed binding before a renewal completes (still valid to fence
+    /// routes for if the caller chooses, though allocator `renew_request` keeps
+    /// lease_id/address and advances epoch atomically).
+    pub fn old_binding(&self) -> Option<Binding> {
+        self.binding
     }
 
     /// Begin release only for a currently active, unexpired binding. It is not

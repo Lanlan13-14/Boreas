@@ -511,6 +511,11 @@ impl VerifiedHelloExchange {
         self.inner.peer()
     }
 
+    /// Exact DER SPKI of the authenticated peer's inner leaf certificate.
+    pub fn peer_spki_der(&self) -> Result<Vec<u8>, crate::v4_inner_named::NamedInnerError> {
+        self.inner.peer_spki_der()
+    }
+
     /// Root-verified Core hop proof, when the named peer is a Core.
     #[must_use]
     pub fn verified_core_hop(&self) -> Option<&boreas_pki::v4_core_trust::VerifiedCoreHopKey> {

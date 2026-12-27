@@ -1,11 +1,22 @@
-//! Strict static-address packet authorization components for Next BUSINESS.
+//! Packet authorization for Next BUSINESS over sealed ATTACH sessions.
 //!
-//! This is deliberately not an operational runtime. The repository has no signed
-//! packet ACL or complete BUSINESS lifecycle wiring. This adapter accepts only
-//! two Edge endpoints with exact verified static-use permits, exact active
-//! ownership in the static ledger, and an explicitly configured IPv4 TCP/UDP
-//! allowlist. Dynamic leases, exported prefixes, groups and Core endpoints fail
-//! closed. A route or an access capability alone never grants packet access.
+//! This is deliberately not an operational runtime. The repository has no
+//! production signed packet ACL or complete BUSINESS lifecycle wiring. This
+//! adapter accepts two Edge endpoints when either
+//!
+//! * both carry an exact verified static-use permit, exact active ownership
+//!   in the static ledger and a statically sealed local attachment, or
+//! * the local endpoint is a statically attached Edge whose *seal* is a
+//!   dynamic lease seal (the same ATTACH attachment, a Core-signed dynamic
+//!   lease instead of a static assignment) and the peer endpoint is the
+//!   existing exact static endpoint, with an explicitly configured IPv4
+//!   TCP/UDP allowlist.
+//!
+//! In the dynamic case the leased IPv4 — never the static permit's — is the
+//! expected packet source/destination, and the dynamic seal must name the
+//! same verified attachment grant as the owned static endpoint. Exported
+//! prefixes, groups and Core endpoints still fail closed. A route or an
+//! access capability alone never grants packet access.
 //!
 //! `LiveState` is a security-critical integration boundary, not a freshness
 //! implementation. Its owner must provide trustworthy time, reconciled revocation
@@ -61,6 +72,157 @@ pub struct StaticEndpoint<'a> {
     pub permit: &'a VerifiedStaticUsePermit,
 }
 
+/// The local endpoint's dynamic addressing evidence, derived only from a
+/// verified dynamic-use permit bound to a verified attachment grant.
+///
+/// This is a *view* of the two verified objects, never new evidence: `grant`
+/// and `permit` must be the exact values the ATTACH seal carries, and the
+/// packet authority checks them against the owned static endpoint of the
+/// same attachment. A raw IPv4 alone can never become this value.
+pub struct DynamicEndpoint<'a> {
+    pub access: &'a VerifiedInitialAccess,
+    pub attachment: &'a VerifiedAttachmentGrant,
+    pub permit: &'a boreas_pki::v4_dynamic_lease::VerifiedDynamicUsePermit,
+}
+
+impl DynamicEndpoint<'_> {
+    /// The leased IPv4 the data plane must use as packet source/destination.
+    pub fn address(&self) -> [u8; 4] {
+        self.permit.address()
+    }
+}
+
+/// Minimal dynamic business authorization. It exists for a sealed session
+/// whose local address is a Core-signed dynamic lease.
+///
+/// `dynamic` must be exactly the verified dynamic use permit the ATTACH
+/// seal carries, `grant` the grant of the same attachment, the ACL must
+/// contain the exact leased IPv4 pair, and `LiveState` must still supply the
+/// live static ledger/revocation owner. A sealed session without any of
+/// those remains fail-closed through [`missing_business_owner`].
+///
+/// This is deliberately *not* a `LiveState` implementation and not a
+/// packet authorizer by itself: production still needs `CurrentStateSource`,
+/// `PeerEndpoint`, `PacketAcl`, `E2eIdentity` and `Dispatcher`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DynamicOwnerUnavailable {
+    /// The synchronized `CurrentStateSource` was not supplied.
+    CurrentStateSource,
+    /// The peer `StaticEndpoint` triple was not supplied.
+    PeerEndpoint,
+    /// The exact operator ACL rules for the dynamic/peer pair were not
+    /// supplied.
+    PacketAcl,
+    /// The E2E identity pair was not supplied.
+    E2eIdentity,
+    /// The production dispatcher was not supplied.
+    Dispatcher,
+}
+
+/// Whether the owned static endpoint and the dynamic seal name the same
+/// verified attachment. The dynamic lease was issued for this attachment;
+/// all identity, epoch, session and target bindings must agree exactly.
+fn dynamic_endpoint_matches_grant(
+    local: &StaticEndpoint<'_>,
+    dynamic: &DynamicEndpoint<'_>,
+) -> bool {
+    local.attachment.session_id() == dynamic.attachment.session_id()
+        && local.attachment.attach_epoch() == dynamic.attachment.attach_epoch()
+        && local.attachment.access_epoch() == dynamic.attachment.access_epoch()
+        && local.attachment.device_id() == dynamic.attachment.device_id()
+        && local.attachment.identity_generation() == dynamic.attachment.identity_generation()
+        && local.attachment.subject_hash() == dynamic.attachment.subject_hash()
+        && local.attachment.net_id() == dynamic.attachment.net_id()
+        && local.attachment.target_core_id() == dynamic.attachment.target_core_id()
+        && local.attachment.target_core_generation() == dynamic.attachment.target_core_generation()
+        && dynamic.permit.session_id() == dynamic.attachment.session_id().as_bytes()
+        && dynamic.permit.net_id() == dynamic.attachment.net_id()
+        && dynamic.permit.subject_hash() == dynamic.attachment.subject_hash()
+        && dynamic.permit.identity_generation() == dynamic.attachment.identity_generation()
+        && dynamic.permit.access_epoch() == dynamic.attachment.access_epoch()
+        && dynamic.permit.attach_epoch() == dynamic.attachment.attach_epoch()
+        && dynamic.permit.target_core_id() == dynamic.attachment.target_core_id()
+        && dynamic.permit.target_core_generation() == dynamic.attachment.target_core_generation()
+}
+
+/// The dynamic seal's grant must be the same attachment the owned static
+/// endpoint carries, and the owned endpoint's static permit must still be
+/// the attachment's current permit. The packet source is the leased IPv4.
+fn dynamic_local_matches_seal(s: &CurrentState<'_>, dynamic: &DynamicEndpoint<'_>) -> bool {
+    let Some(seal) = s.attachment else {
+        return false;
+    };
+    if !seal.is_dynamic_address() {
+        return false;
+    }
+    let Some(sealed_permit) = seal.dynamic_permit() else {
+        return false;
+    };
+    let sealed_grant = seal.grant();
+    let local = &s.local;
+    dynamic.attachment.session_id() == sealed_grant.session_id()
+        && dynamic.attachment.attach_epoch() == sealed_grant.attach_epoch()
+        && dynamic.attachment.access_epoch() == sealed_grant.access_epoch()
+        && dynamic.attachment.device_id() == sealed_grant.device_id()
+        && dynamic.attachment.identity_generation() == sealed_grant.identity_generation()
+        && dynamic.attachment.subject_hash() == sealed_grant.subject_hash()
+        && dynamic.permit.lease_id() == sealed_permit.lease_id()
+        && dynamic.permit.session_id() == sealed_permit.session_id()
+        && dynamic.permit.address() == sealed_permit.address()
+        && dynamic.permit.lease_epoch() == sealed_permit.lease_epoch()
+        && dynamic.permit.allocator_epoch() == sealed_permit.allocator_epoch()
+        && seal.address().mode == AddressMode::Dynamic
+        && seal.address().address == sealed_permit.address()
+        && seal.address().address == dynamic.permit.address()
+        && dynamic_endpoint_matches_grant(local, dynamic)
+}
+
+/// Currentness of the *peer* and the *owned static* endpoint used by a
+/// dynamic local gate: the peer and the grant-carrier must each be exact
+/// static endpoints, and the grant must name the same attachment the dynamic
+/// lease was issued for. This is the static endpoint check with the dynamic
+/// local substituted by its verified grant carrier.
+fn dynamic_peer_and_grant_current(
+    s: &CurrentState<'_>,
+    local: PeerIdentity,
+    peer: PeerIdentity,
+    dynamic: &DynamicEndpoint<'_>,
+) -> bool {
+    if local == peer
+        || local.role != NodeRole::Edge
+        || peer.role != NodeRole::Edge
+        || local.net_id != peer.net_id
+        || s.ownership.net_id() != local.net_id
+        || s.revocation_log.local_gap_or_conflict()
+        || dynamic.address() == s.peer.permit.address()
+    {
+        return false;
+    }
+    let (Some(lp), Some(pp)) = (local.policy(), peer.policy()) else {
+        return false;
+    };
+    if lp != pp
+        || lp.net_id() != local.net_id
+        || s.now_us < lp.validity().0
+        || s.now_us >= lp.validity().1
+    {
+        return false;
+    }
+    endpoint_current(
+        &s.local,
+        local,
+        s,
+        lp.root_key_fingerprint(),
+        lp.policy_digest(),
+    ) && endpoint_current(
+        &s.peer,
+        peer,
+        s,
+        lp.root_key_fingerprint(),
+        lp.policy_digest(),
+    )
+}
+
 /// One allowlist entry, always directional and exact in all five dimensions.
 /// Reverse traffic requires a separate rule; there is no implicit connection
 /// tracking. Port zero is not accepted. No prefixes or wildcard rules exist.
@@ -101,7 +263,7 @@ impl PacketAcl {
         Some(Self { rules })
     }
 
-    pub(crate) fn allows(&self, packet: &[u8], source: Ipv4Addr, destination: Ipv4Addr) -> bool {
+    pub fn allows(&self, packet: &[u8], source: Ipv4Addr, destination: Ipv4Addr) -> bool {
         let Some(rule) = packet_rule(packet) else {
             return false;
         };
@@ -140,6 +302,17 @@ pub enum BusinessOwnerUnavailable {
     Dispatcher,
 }
 
+/// The sole production constructor refusal for the dynamic BUSINESS packet
+/// authority. This gate validates the *binding* only; `LiveState`, ACL, E2E
+/// identity and the dispatcher must be supplied by the production owner
+/// named here. Without them the answer is the first missing variant, never
+/// a permit. The static `missing_business_owner` for a static seal is
+/// unchanged.
+pub fn missing_dynamic_business_owner(seal: &AttachmentEvidenceSeal) -> DynamicOwnerUnavailable {
+    let _ = seal;
+    DynamicOwnerUnavailable::CurrentStateSource
+}
+
 /// The sole production constructor refusal for the BUSINESS packet authority.
 ///
 /// No caller can build a sealed-session packet authority today: this
@@ -158,9 +331,7 @@ pub enum BusinessOwnerUnavailable {
 /// keep refusing every BUSINESS frame until the production owners above
 /// exist. When an owner item lands, remove exactly that check and supply
 /// the real value; the remaining variants continue to refuse.
-pub fn missing_business_owner(
-    seal: &AttachmentEvidenceSeal,
-) -> BusinessOwnerUnavailable {
+pub fn missing_business_owner(seal: &AttachmentEvidenceSeal) -> BusinessOwnerUnavailable {
     let _ = seal;
     BusinessOwnerUnavailable::CurrentStateSource
 }
@@ -182,8 +353,9 @@ pub struct CurrentState<'a> {
     /// local endpoint must be exactly the sealed attachment and permit
     /// (session id, subject hash, device id, identity generation, attach and
     /// access epochs, assignment id and epoch, permit id and sequence, and
-    /// the permit IPv4) and the seal's address proof must be Static with that
-    /// same IPv4; see [`local_matches_seal`] and [`expected_addresses`].
+    /// the permit IPv4) on a static seal, or the same attachment with a
+    /// dynamic lease seal whose leased IPv4 is the expected packet address;
+    /// see [`local_matches_seal`] and [`expected_addresses`].
     /// `None` is only legitimate for a runtime that owns no sealed ATTACH
     /// session; a sealed runtime must not drop it to bypass the cross-check,
     /// and `None` never relaxes the source-address or ACL checks.
@@ -311,6 +483,161 @@ impl<S: LiveState> PacketAuthority for StaticPacketAuthority<S> {
             }
             let Some((src, dst)) = expected_addresses(s, direction) else {
                 return false;
+            };
+            if !s.acl.allows(packet, src, dst) {
+                return false;
+            }
+            let Some(run) = action.take() else {
+                return false;
+            };
+            result = Some(run());
+            true
+        });
+        if provider_ok && calls == 1 {
+            result
+        } else {
+            None
+        }
+    }
+}
+
+/// Whether the dynamic local endpoint may be used. The peer stays the exact
+/// static endpoint; the leased IPv4 is the packet source/destination.
+fn dynamic_check_state(s: &CurrentState<'_>, local: PeerIdentity, peer: PeerIdentity) -> bool {
+    let Some(seal) = s.attachment else {
+        return false;
+    };
+    if !seal.is_dynamic_address() {
+        return false;
+    }
+    let Some(permit) = seal.dynamic_permit() else {
+        return false;
+    };
+    let grant = seal.grant();
+    let dynamic = DynamicEndpoint {
+        access: s.local.access,
+        attachment: grant,
+        permit,
+    };
+    if !dynamic_peer_and_grant_current(s, local, peer, &dynamic) {
+        return false;
+    }
+    if s.local.attachment.subject_hash() != grant.subject_hash()
+        || s.local.attachment.session_id() != grant.session_id()
+    {
+        return false;
+    }
+    dynamic_local_matches_seal(s, &dynamic)
+}
+
+/// Concrete PacketAuthority for a dynamically leased local address.
+///
+/// This packet gate is the dynamic counterpart of
+/// [`StaticPacketAuthority`]: the peer is still the exact static endpoint,
+/// while the local packet source/destination is the sealed dynamic lease's
+/// IPv4 (never the static permit's). It accepts only a *dynamic* seal whose
+/// `dynamic_permit` and current dynamic proof name the same leased IPv4 at
+/// the same lease epoch; a static seal, an unsealed view, a wrong
+/// access/grant, a revoked lease, or a stale seal is refused before the ACL
+/// is consulted. `LiveState` remains the caller's production owner.
+pub struct DynamicPacketAuthority<S> {
+    state: S,
+}
+impl<S> DynamicPacketAuthority<S> {
+    pub fn new(state: S) -> Self {
+        Self { state }
+    }
+    pub fn state(&self) -> &S {
+        &self.state
+    }
+}
+
+impl<S: LiveState> DynamicPacketAuthority<S> {
+    fn evaluate(
+        &self,
+        local: PeerIdentity,
+        peer: PeerIdentity,
+        packet: Option<(Direction, &[u8])>,
+    ) -> bool {
+        let mut calls = 0usize;
+        let mut decision = false;
+        let provider_ok = self.state.with_current(&mut |s| {
+            calls = calls.saturating_add(1);
+            let Some(seal) = s.attachment else {
+                decision = false;
+                return false;
+            };
+            if !seal.is_dynamic_address() || !seal.poll_authorized(s.now_us) {
+                decision = false;
+                return false;
+            }
+            let Some(permit) = seal.dynamic_permit() else {
+                decision = false;
+                return false;
+            };
+            let peer_ip = Ipv4Addr::from(s.peer.permit.address());
+            let local_ip = Ipv4Addr::from(permit.address());
+            if local_ip == peer_ip {
+                decision = false;
+                return false;
+            }
+            let ok = dynamic_check_state(s, local, peer)
+                && match packet {
+                    None => true,
+                    Some((direction, bytes)) => {
+                        let (src, dst) = match direction {
+                            Direction::ToPeer => (local_ip, peer_ip),
+                            Direction::FromPeer => (peer_ip, local_ip),
+                        };
+                        s.acl.allows(bytes, src, dst)
+                    }
+                };
+            decision = ok;
+            ok
+        });
+        provider_ok && calls == 1 && decision
+    }
+}
+impl<S: LiveState> PacketAuthority for DynamicPacketAuthority<S> {
+    fn current(&self, local: PeerIdentity, peer: PeerIdentity) -> bool {
+        self.evaluate(local, peer, None)
+    }
+    fn authorize(
+        &self,
+        local: PeerIdentity,
+        peer: PeerIdentity,
+        direction: Direction,
+        packet: &[u8],
+    ) -> bool {
+        self.evaluate(local, peer, Some((direction, packet)))
+    }
+    fn with_authorized<R>(
+        &self,
+        local: PeerIdentity,
+        peer: PeerIdentity,
+        direction: Direction,
+        packet: &[u8],
+        action: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let mut action = Some(action);
+        let mut result = None;
+        let mut calls = 0usize;
+        let provider_ok = self.state.with_current(&mut |s| {
+            calls = calls.saturating_add(1);
+            if calls != 1 || !dynamic_check_state(s, local, peer) {
+                return false;
+            }
+            let Some(seal) = s.attachment else {
+                return false;
+            };
+            let Some(permit) = seal.dynamic_permit() else {
+                return false;
+            };
+            let local_ip = Ipv4Addr::from(permit.address());
+            let peer_ip = Ipv4Addr::from(s.peer.permit.address());
+            let (src, dst) = match direction {
+                Direction::ToPeer => (local_ip, peer_ip),
+                Direction::FromPeer => (peer_ip, local_ip),
             };
             if !s.acl.allows(packet, src, dst) {
                 return false;
@@ -550,7 +877,12 @@ fn packet_rule(packet: &[u8]) -> Option<AclRule> {
 mod tests {
     use super::*;
 
-    pub(super) fn ip_packet(protocol: u8, payload: &[u8], fragment: u16, options: &[u8]) -> Vec<u8> {
+    pub(super) fn ip_packet(
+        protocol: u8,
+        payload: &[u8],
+        fragment: u16,
+        options: &[u8],
+    ) -> Vec<u8> {
         assert!(options.len().is_multiple_of(4));
         let header = 20 + options.len();
         let mut p = vec![0u8; header + payload.len()];
@@ -717,16 +1049,10 @@ mod tests {
         let authority = StaticPacketAuthority::new(EmptyAclAuthority { acl });
         let mut invoked = false;
         assert_eq!(
-            authority.with_authorized(
-                l,
-                p,
-                Direction::ToPeer,
-                &packet,
-                || {
-                    invoked = true;
-                    1
-                }
-            ),
+            authority.with_authorized(l, p, Direction::ToPeer, &packet, || {
+                invoked = true;
+                1
+            }),
             None
         );
         assert!(!invoked);

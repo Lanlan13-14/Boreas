@@ -601,6 +601,12 @@ pub struct VerifiedNamedInner {
 }
 
 impl VerifiedNamedInner {
+    /// Exact DER SPKI of the authenticated peer's leaf certificate (its ML-DSA-65
+    /// node identity key), obtained from the completed inner TLS session.
+    pub fn peer_spki_der(&self) -> Result<Vec<u8>, NamedInnerError> {
+        verified_peer_spki(&self.established)
+    }
+
     #[allow(
         clippy::too_many_arguments,
         reason = "all verified channel facts must remain bound"

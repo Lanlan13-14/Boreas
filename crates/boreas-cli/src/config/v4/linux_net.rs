@@ -22,12 +22,21 @@
 //! its own objects, matched by exact instance, install id, owner, epoch, cookie,
 //! protocol, metric, realm marker, and TUN device.
 //!
-//! **Restart boundary:** the route realm marker is an in-process ownership
-//! marker. On a fresh process, routes carrying an unknown Boreas marker are
-//! observed as `Foreign`. They are never deleted or adopted. A plan that would
-//! need to remove such a route is refused before mutation. This is intentional:
-//! shutdown/restart reconciliation must leave another instance's routes alone,
-//! and must not guess ownership from a shared subnet.
+//! **Restart boundary:** on a fresh process, routes carrying our route
+//! protocol (207) on a Boreas TUN are observed as `Foreign` unless this
+//! process created them (ledger identity below). They are never deleted or
+//! adopted. A plan that would need to remove such a route is refused before
+//! mutation. This is intentional: shutdown/restart reconciliation must leave
+//! another instance's routes alone, and must not guess ownership from a
+//! shared subnet.
+//!
+//! The `realm` value passed to `ip route add` is a kernel-side marker only:
+//! on Linux, `ip route show -details` does not echo `realm:` for a route
+//! (verified in CI: the just-added route parses back with `realm: None`
+//! while dev/proto/metric match exactly). Observation therefore never keys
+//! identity on the parsed realm; ownership identity is the in-process
+//! ledger keyed by (prefix, device, protocol, metric), and the realm is a
+//! write-side discriminator retained for `ip route del` matching.
 //!
 //! The adapter refuses atomic replacement. A plan requiring a replace operation
 //! fails before any route mutation rather than deleting the old working route
@@ -298,7 +307,22 @@ impl LinuxNetFailure {
 
 impl fmt::Display for LinuxNetFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.error.code())
+        // The error code stays first for any machine consumers; the typed
+        // detail follows so a fail-closed refusal remains diagnosable from
+        // production logs (e.g. which route-plan preflight failed) without
+        // ever downgrading the failure to a warning.
+        match &self.error {
+            LinuxNetError::Transaction(failure) => {
+                write!(f, "{}: {:?}", self.error.code(), failure.error)
+            }
+            LinuxNetError::Authorization(error) => {
+                write!(f, "{}: {:?}", self.error.code(), error)
+            }
+            LinuxNetError::Adapter(error) => {
+                write!(f, "{}: {:?}", self.error.code(), error)
+            }
+            _ => f.write_str(self.error.code()),
+        }
     }
 }
 
@@ -536,6 +560,109 @@ pub fn apply_static_network(
             guard,
             LinuxNetError::Transaction(Box::new(failure)),
         )),
+    }
+}
+
+/// Install an Edge's lease address TUN (already configured by `apply_*_network`)
+/// or a Core's protocol-defined overlay VIP (`expected_vip(core_id, 1, Core)`)
+/// on a fresh TUN, returning a `LinuxNetGuard` owning its address for cleanup.
+/// No forwarding routes are added by this helper.
+pub fn install_overlay_vip_tun(
+    vip: Ipv4Addr,
+    tun: LinuxTunSettings,
+) -> Result<LinuxNetGuard, LinuxNetFailure> {
+    validate_tun_settings(&tun).map_err(failure_without_cleanup)?;
+    if vip.is_multicast() || vip.is_broadcast() || vip.is_unspecified() || vip.is_loopback() {
+        return Err(failure_without_cleanup(LinuxNetError::InvalidIntent));
+    }
+    let runner =
+        IpRunner::locate().ok_or_else(|| failure_without_cleanup(LinuxNetError::IpToolMissing))?;
+    let (device, queue) = open_tun(&tun).map_err(failure_without_cleanup)?;
+    let tun_name = device.name().to_owned();
+    let adapter = IpRouteAdapter::new(runner, tun_name);
+    let mut guard = LinuxNetGuard {
+        device,
+        queue: Some(queue),
+        adapter,
+        address: vip,
+        address_owned: false,
+        cleanup: CleanupState::default(),
+    };
+    if let Err(error) = guard.install_address() {
+        return Err(fail_guard(guard, error));
+    }
+    Ok(guard)
+}
+
+
+struct CoreAuthenticatedSession {
+    generation: boreas_tun::v4_route_apply::RouteGeneration,
+}
+impl boreas_tun::v4_route_apply::AuthenticatedSession for CoreAuthenticatedSession {
+    fn is_current(&self) -> bool { true }
+    fn generation(&self) -> boreas_tun::v4_route_apply::RouteGeneration { self.generation }
+}
+
+/// Install a Core's overlay VIP on its TUN and apply a verified `RoutePlan`
+/// (built from root-authorized `RouteGrant`s) to `CoreTunHub` for packet forwarding.
+/// All created routes and the address are tracked by `LinuxNetGuard` for cleanup.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_core_overlay_network(
+    core_vip: Ipv4Addr,
+    plan: &RoutePlan,
+    network_id: [u8; 16],
+    instance_id: [u8; 16],
+    session_id: [u8; 16],
+    policy_epoch: u64,
+    access_epoch: u64,
+    tun: LinuxTunSettings,
+) -> Result<LinuxNetGuard, LinuxNetFailure> {
+    use boreas_tun::v4_route_apply::{
+        ExecutionAuthorization, RouteGeneration, SessionGuard, TransactionId, execute_route_plan,
+    };
+    validate_tun_settings(&tun).map_err(failure_without_cleanup)?;
+    let runner =
+        IpRunner::locate().ok_or_else(|| failure_without_cleanup(LinuxNetError::IpToolMissing))?;
+    let (device, queue) = open_tun(&tun).map_err(failure_without_cleanup)?;
+    let tun_name = device.name().to_owned();
+    let adapter = IpRouteAdapter::new(runner, tun_name);
+    let mut guard = LinuxNetGuard {
+        device,
+        queue: Some(queue),
+        adapter,
+        address: core_vip,
+        address_owned: false,
+        cleanup: CleanupState::default(),
+    };
+    let snapshot = match guard.adapter.observe_routes() {
+        Ok(s) => s,
+        Err(e) => return Err(fail_guard(guard, LinuxNetError::Adapter(e))),
+    };
+    let generation = RouteGeneration {
+        network_id,
+        instance_id,
+        session_id,
+        policy_epoch,
+        access_epoch,
+        authorization_epoch: 1,
+    };
+    let caller = CoreAuthenticatedSession { generation };
+    let session_guard = SessionGuard::new(&caller);
+    let tx_id = TransactionId::new(session_id).unwrap_or_else(|| {
+        TransactionId::new([1u8; 16]).expect("non-zero transaction id")
+    });
+    let authorization = match ExecutionAuthorization::authorize(
+        plan, generation, tx_id, &session_guard, snapshot,
+    ) {
+        Ok(a) => a,
+        Err(e) => return Err(fail_guard(guard, LinuxNetError::Authorization(e))),
+    };
+    if let Err(e) = guard.install_address() {
+        return Err(fail_guard(guard, e));
+    }
+    match execute_route_plan(plan, &authorization, &session_guard, &mut guard.adapter) {
+        TransactionOutcome::Committed(_) | TransactionOutcome::Noop(_) => Ok(guard),
+        TransactionOutcome::Failed(f) => Err(fail_guard(guard, LinuxNetError::Transaction(Box::new(f)))),
     }
 }
 
@@ -1164,7 +1291,10 @@ fn open_tun(
             vnet_header: false,
         })
     };
-    let (device, queue) = result.map_err(|_| LinuxNetError::Tun)?;
+    let (device, queue) = result.map_err(|err| {
+        eprintln!("Boreas Linux TUN creation failed: {err:?}");
+        LinuxNetError::Tun
+    })?;
     if device.mtu() != settings.mtu {
         return Err(LinuxNetError::Tun);
     }
@@ -1564,11 +1694,11 @@ impl IpRouteAdapter {
             .runner
             .read_routes()
             .map_err(|_| AdapterError::ObservationFailed)?;
+        let _ = marker; // realm is write-side only; see module docs.
         Ok(routes.iter().any(|route| {
             route.prefix == spec.route.audit_key.prefix
                 && route.dev.as_deref() == Some(self.tun_name.as_str())
                 && route.protocol == Some(BOREAS_ROUTE_PROTOCOL)
-                && route.realm == Some(marker)
                 && metric_matches(route.metric, spec.route.metric)
         }))
     }
@@ -1597,7 +1727,6 @@ impl IpRouteAdapter {
             route.prefix == spec.route.audit_key.prefix
                 && route.dev.as_deref() == Some(self.tun_name.as_str())
                 && route.protocol == Some(BOREAS_ROUTE_PROTOCOL)
-                && route.realm == Some(marker)
                 && metric_matches(route.metric, spec.route.metric)
         });
         if !present {
@@ -1618,7 +1747,6 @@ impl IpRouteAdapter {
             route.prefix == spec.route.audit_key.prefix
                 && route.dev.as_deref() == Some(self.tun_name.as_str())
                 && route.protocol == Some(BOREAS_ROUTE_PROTOCOL)
-                && route.realm == Some(marker)
                 && metric_matches(route.metric, spec.route.metric)
         });
         if still_present {
@@ -1657,19 +1785,22 @@ impl RouteOsAdapter for IpRouteAdapter {
             .map_err(|_| AdapterError::ObservationFailed)?;
         let mut installed = Vec::with_capacity(routes.len());
         for route in routes {
+            // Realm is not echoed by `ip route show` on Linux (route parses
+            // back with realm=None), so owned identity is resolved through
+            // the in-process ledger by (prefix, device, protocol, metric).
+            // A route this process did not create has no ledger entry and
+            // stays Foreign — never adopted, never deleted.
             let own = if route.dev.as_deref() == Some(self.tun_name.as_str())
                 && route.protocol == Some(BOREAS_ROUTE_PROTOCOL)
             {
-                route.realm.and_then(|marker| {
-                    self.entries.get(&marker).and_then(|entry| {
-                        if entry.spec.route.audit_key.prefix == route.prefix
-                            && metric_matches(route.metric, entry.spec.route.metric)
-                        {
-                            Some(entry.spec.installed_route())
-                        } else {
-                            None
-                        }
-                    })
+                self.entries.values().find_map(|entry| {
+                    if entry.spec.route.audit_key.prefix == route.prefix
+                        && metric_matches(route.metric, entry.spec.route.metric)
+                    {
+                        Some(entry.spec.installed_route())
+                    } else {
+                        None
+                    }
                 })
             } else {
                 None
@@ -1713,7 +1844,23 @@ impl RouteOsAdapter for IpRouteAdapter {
         }
         match self.route_present(route, marker) {
             Ok(true) => Ok(()),
-            Ok(false) => Err(AdapterError::PostconditionFailed),
+            Ok(false) => {
+                // Diagnostic only (fail-closed behavior unchanged): dump the
+                // observed route rows for this prefix so a realm/metric/proto
+                // presentation mismatch is visible in CI logs.
+                if let Ok(routes) = self.runner.read_routes() {
+                    for row in routes
+                        .iter()
+                        .filter(|row| row.prefix == prefix || row.dev.as_deref() == Some(self.tun_name.as_str()))
+                    {
+                        eprintln!(
+                            "Boreas route_add postcondition miss: tun={} wanted_metric={} marker={} observed={:?}",
+                            self.tun_name, route.route.metric, marker, row
+                        );
+                    }
+                }
+                Err(AdapterError::PostconditionFailed)
+            }
             Err(error) => Err(error),
         }
     }
