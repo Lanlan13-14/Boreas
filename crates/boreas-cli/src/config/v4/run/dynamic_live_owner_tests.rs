@@ -2185,7 +2185,11 @@ fn two_netns_full_processes_forward_udp_over_kernel_tun() {
             if let Some(mut s) = core_child.stderr.take() { use std::io::Read; let _ = s.read_to_string(&mut core_err); }
             let mut core_out = String::new();
             if let Some(mut s) = core_child.stdout.take() { use std::io::Read; let _ = s.read_to_string(&mut core_out); }
-            panic!("Edge process exited before TUN route appeared ({st});\nEdge stdout:\n{so}\nEdge stderr:\n{se}\nCore status before diagnostic cleanup: {core_status:?}\nCore stdout:\n{core_out}\nCore stderr:\n{core_err}");
+            let edge_addrs = ns_exec_out(edge_pid, "ip -4 -o address show scope global");
+            let edge_routes = ns_exec_out(edge_pid, "ip -4 route show table all");
+            let core_addrs = ns_exec_out(core_pid, "ip -4 -o address show scope global");
+            let core_routes = ns_exec_out(core_pid, "ip -4 route show table all");
+            panic!("Edge process exited before TUN route appeared ({st});\nEdge stdout:\n{so}\nEdge stderr:\n{se}\nEdge addresses:\n{edge_addrs}\nEdge routes:\n{edge_routes}\nCore status before diagnostic cleanup: {core_status:?}\nCore stdout:\n{core_out}\nCore stderr:\n{core_err}\nCore addresses:\n{core_addrs}\nCore routes:\n{core_routes}");
         }
         thread::sleep(Duration::from_millis(200));
     }
