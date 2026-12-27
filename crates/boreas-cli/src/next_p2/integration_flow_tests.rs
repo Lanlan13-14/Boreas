@@ -277,3 +277,40 @@ mod base64_impl {
         Ok(out)
     }
 }
+
+#[test]
+fn revocation_hold_blocks_edge_startup_until_reauthorized() {
+    // Directly exercise the exact rule used by run_path startup gate.
+    let dir = temp_dir("runpath-hold");
+    let sdir = dir.join("edge-hold");
+    let hold = RevocationHold {
+        kind: HoldKind::RevokeAccess,
+        device_id: 42,
+        identity_generation: 1,
+        revoked_access_epoch: 3,
+        event_digest: [0x99; 32],
+        recorded_at_us: 1_000_000,
+        identity_public_key_hash: [0x88; 32],
+    };
+    super::revocation_hold::save_hold(&sdir, &hold).unwrap();
+
+    // Old credentials (access_epoch == 3, no revocation reference) must NOT clear hold.
+    let old_view = LocalIdentityView {
+        device_id: 42, identity_generation: 1, access_epoch: 3,
+        references_revocation_digest: None, identity_public_key_hash: [0x88; 32],
+    };
+    assert!(clear_hold_if_satisfied(&sdir, &old_view).is_err());
+    assert!(super::revocation_hold::load_hold(&sdir).unwrap().is_some());
+
+    // Credentials from before the revocation (access_epoch = 2) also must NOT clear it.
+    let pre_view = LocalIdentityView { access_epoch: 2, ..old_view };
+    assert!(clear_hold_if_satisfied(&sdir, &pre_view).is_err());
+
+    // Explicit re-authorization (higher epoch + revocation reference) unlocks.
+    let reauth_view = LocalIdentityView {
+        access_epoch: 4, references_revocation_digest: Some([0x99; 32]), ..old_view
+    };
+    assert!(clear_hold_if_satisfied(&sdir, &reauth_view).unwrap());
+    assert!(super::revocation_hold::load_hold(&sdir).unwrap().is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}

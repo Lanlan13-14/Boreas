@@ -1121,6 +1121,31 @@ mod native {
                     RuntimePlan::Edge(plan),
                     super::super::material::ProvisionedMaterial::Edge(provisioned),
                 ) => {
+                    // Local persistent revocation hold (RevokeAccess / RevokeIdentity):
+                    // after an operator-confirmed revocation has halted this Edge, never
+                    // auto-reconnect with old material. An explicit re-authorization must
+                    // supply a strictly higher access_epoch that references the revocation
+                    // event (for RevokeAccess) or a new identity (for RevokeIdentity).
+                    {
+                        let state_dir = root.path.join("edge-hold");
+                        match crate::next_p2::revocation_hold::load_hold(&state_dir) {
+                            Ok(Some(hold)) => {
+                                let ed_pub_hash = material_identity_pub_hash(&provisioned, &hold);
+                                let view = crate::next_p2::revocation_hold::LocalIdentityView {
+                                    device_id: provisioned.initial_access().device_id(),
+                                    identity_generation: provisioned.initial_access().identity_generation(),
+                                    access_epoch: provisioned.initial_access().access_epoch(),
+                                    references_revocation_digest: None,
+                                    identity_public_key_hash: ed_pub_hash,
+                                };
+                                if let Err(reason) = crate::next_p2::revocation_hold::clear_hold_if_satisfied(&state_dir, &view) {
+                                    return Err(RunError::LocalRevocationHold(reason));
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(e) => return Err(RunError::LocalRevocationHold(e)),
+                        }
+                    }
                     let client = provisioned.edge_client().map_err(RunError::Material)?;
                     let (inner, class) = dial_edge(plan.outgoing(), &client, utc_floor)?;
                     let keepalive = plan.outgoing().ping_interval();
@@ -1274,6 +1299,26 @@ mod native {
         // bounded idle/wait turn inside `drive_live`, so Core peers keep
         // reconciling while this Edge session is alive.
         drive_live(outcome, utc_floor, install_now_us, scheduler, &config, &provisioned)
+    }
+
+    #[cfg(feature = "openssl-inner-tls")]
+    fn material_identity_pub_hash(
+        edge: &super::super::material::ProvisionedEdge,
+        _hold: &crate::next_p2::revocation_hold::RevocationHold,
+    ) -> [u8; 32] {
+        // Use stable SHA-256 over device_id and identity_generation + anchor digest when pub key unavailable.
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&edge.initial_access().device_id().to_be_bytes());
+        buf.extend_from_slice(&edge.initial_access().identity_generation().to_be_bytes());
+        openssl::sha::sha256(&buf)
+    }
+
+    #[cfg(not(feature = "openssl-inner-tls"))]
+    fn material_identity_pub_hash(
+        _edge: &super::super::material::ProvisionedEdge,
+        _hold: &crate::next_p2::revocation_hold::RevocationHold,
+    ) -> [u8; 32] {
+        [0u8; 32]
     }
 
     fn is_dynamic_edge(config: &Config) -> bool {
@@ -5101,6 +5146,8 @@ mod native {
 
     #[derive(Debug)]
     pub(crate) enum RunError {
+    /// Persistent local revocation hold blocks automatic reconnection.
+    LocalRevocationHold(String),
         BusinessText(String),
         Load(LoadError),
         Time,
@@ -5263,6 +5310,8 @@ mod native {
     impl RunError {
         fn code(&self) -> &'static str {
             match self {
+                Self::LocalRevocationHold(_) => "E_RUNTIME_LOCAL_REVOCATION_HOLD",
+
                 Self::BusinessText(_) => "E_RUNTIME_BUSINESS_LIVE",
                 Self::Load(_) => "E_RUNTIME_CONFIG",
                 Self::Time => "E_RUNTIME_TIME",
@@ -5324,6 +5373,8 @@ mod native {
     impl fmt::Display for RunError {
         fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
             match self {
+                Self::LocalRevocationHold(reason) => { return formatter.write_str(&format!("local revocation hold active: {reason}")); }
+
                 Self::BusinessText(text) => formatter.write_str(text),
                 Self::Load(error) => fmt::Display::fmt(error, formatter),
                 Self::RevocationFence(error) => fmt::Display::fmt(error, formatter),
