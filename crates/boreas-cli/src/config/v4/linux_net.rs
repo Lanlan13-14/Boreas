@@ -298,7 +298,22 @@ impl LinuxNetFailure {
 
 impl fmt::Display for LinuxNetFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.error.code())
+        // The error code stays first for any machine consumers; the typed
+        // detail follows so a fail-closed refusal remains diagnosable from
+        // production logs (e.g. which route-plan preflight failed) without
+        // ever downgrading the failure to a warning.
+        match &self.error {
+            LinuxNetError::Transaction(failure) => {
+                write!(f, "{}: {:?}", self.error.code(), failure.error)
+            }
+            LinuxNetError::Authorization(error) => {
+                write!(f, "{}: {:?}", self.error.code(), error)
+            }
+            LinuxNetError::Adapter(error) => {
+                write!(f, "{}: {:?}", self.error.code(), error)
+            }
+            _ => f.write_str(self.error.code()),
+        }
     }
 }
 
