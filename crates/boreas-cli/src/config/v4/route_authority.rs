@@ -8,8 +8,12 @@ use std::net::Ipv4Addr;
 use boreas_pki::management::ManagementTrust;
 use boreas_pki::root_authorization::{Purpose, VerifiedIssuerAuthorization};
 use boreas_proto::messages::{SignedObject, SignerRole, SignerSignatures};
-use boreas_proto::objects::{MldsaParameterSet, ObjectBody, ObjectType, signature_input};
-use boreas_tun::v4_route_plan::{RouteDirection, RouteGrant, RouteOwnership, V4Prefix};
+use boreas_proto::objects::{
+    MldsaParameterSet, ObjectBody, ObjectType, SubjectIdentity, signature_input,
+};
+use boreas_tun::v4_route_plan::{
+    InstalledRoute, ProtectedPrefix, RouteDirection, RouteGrant, RouteOwnership, V4Prefix,
+};
 use openssl::pkey::{PKey, Private};
 
 use super::control_provision::{gen_mldsa65, root_authorize};
@@ -40,7 +44,7 @@ pub fn issue_route_authority_and_grant(
 ) -> Result<IssuedRouteGrant, String> {
     use boreas_pki::management::AllowedPrefix;
     use boreas_pki::root_authorization::{RootAuthorizationCandidate, Scope};
-    use boreas_proto::objects::{ManagementObject, SubjectIdentity};
+    use boreas_proto::objects::ManagementObject;
 
     let route_ed = PKey::generate_ed25519().map_err(|e| e.to_string())?;
     let route_pq = gen_mldsa65();
@@ -120,6 +124,13 @@ pub fn issue_route_authority_and_grant(
 
 /// Verify a signed `RouteGrant` envelope via `ManagementTrust` (root-authorized
 /// `RouteAuthority` issuer) and convert it into `plan_local_routes` inputs.
+///
+/// The wire contract carries no independent `RouteOwnership` object, so the
+/// planner's `(RouteGrant, RouteOwnership)` pair is a *self-mapping* of the one
+/// verified grant: `ownership_hash` is the SHA-256 of the exact grant envelope
+/// and `ownership_id` is derived from the grant's object id. Both sides
+/// therefore always agree; this is a representation of the current wire
+/// contract, not proof of a separately signed ownership record.
 #[allow(clippy::too_many_arguments)]
 pub fn verify_route_grant_for_plan(
     root_auth: &VerifiedIssuerAuthorization,
@@ -128,6 +139,35 @@ pub fn verify_route_grant_for_plan(
     owner_core: u8,
     now_us: u64,
 ) -> Result<(RouteGrant, RouteOwnership), String> {
+    verify_route_grant_for_plan_bound(
+        root_auth,
+        route_grant_envelope,
+        policy,
+        owner_core,
+        None,
+        now_us,
+    )
+}
+
+/// Same verification, plus an optional subject binding: when
+/// `expected_subject_node_id` is `Some`, the grant must be issued *to that
+/// node* (`RouteGrant.subject_node_id` and the object's `subject_identity`),
+/// so a grant signed for another Edge can never be replayed into this
+/// session.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_route_grant_for_plan_bound(
+    root_auth: &VerifiedIssuerAuthorization,
+    route_grant_envelope: &[u8],
+    policy: &boreas_pki::VerifiedNetworkContext,
+    owner_core: u8,
+    expected_subject_node_id: Option<u16>,
+    now_us: u64,
+) -> Result<(RouteGrant, RouteOwnership), String> {
+    if owner_core == 0 {
+        // A zero owner core is never a valid Core id (`1..=16`); silently
+        // promoting it to 1 would attribute the route to the wrong Core.
+        return Err("route grant owner core id must be non-zero".into());
+    }
     let mut trust = ManagementTrust::new(policy.net_id());
     trust
         .add_verified_issuer(root_auth)
@@ -138,9 +178,23 @@ pub fn verify_route_grant_for_plan(
     if verified.issuer_authority() != boreas_pki::Authority::RouteAuthority {
         return Err("route grant issuer is not RouteAuthority".into());
     }
-    let ObjectBody::RouteGrant(rg) = &verified.object().body else {
+    let object = verified.object();
+    let ObjectBody::RouteGrant(rg) = &object.body else {
         return Err("route grant body mismatch".into());
     };
+    let SubjectIdentity::Node(subject) = object.subject_identity else {
+        return Err("route grant subject identity is not a node".into());
+    };
+    if subject != rg.subject_node_id {
+        return Err("route grant subject_node_id does not match its subject identity".into());
+    }
+    if let Some(expected) = expected_subject_node_id
+        && subject != expected
+    {
+        return Err(format!(
+            "route grant is bound to node {subject}, not to the attached node {expected}"
+        ));
+    }
     if rg.prefix.len() != 4 {
         return Err("route grant prefix must be IPv4".into());
     }
@@ -149,7 +203,6 @@ pub fn verify_route_grant_for_plan(
         rg.prefix_len,
     )
     .map_err(|e| format!("prefix: {e:?}"))?;
-    let owner_core = owner_core.max(1);
     let ownership_hash = openssl::sha::sha256(route_grant_envelope);
     let object_id = verified.object_id();
     let grant_id: [u8; 16] = object_id[..16].try_into().map_err(|_| "id")?;
@@ -178,10 +231,58 @@ pub fn verify_route_grant_for_plan(
     ))
 }
 
+/// Caller-verified context for one planning pass. Nothing here is defaulted
+/// to "valid": the caller must state the real session/access/address state and
+/// the observed route table plus protected prefixes.
+#[derive(Clone, Debug)]
+pub struct RoutePlanContext {
+    /// Node id the grant must be issued to (the attached Edge's device id).
+    /// `None` skips the subject binding (Core-side planning of a grant that
+    /// was issued for a named Edge).
+    pub expected_subject_node_id: Option<u16>,
+    /// Whether the attachment session is still inside its validity window.
+    pub session_valid: bool,
+    /// Whether the address permit/lease is still inside its validity window.
+    pub access_valid: bool,
+    /// Whether the local source address permit is still valid.
+    pub address_valid: bool,
+    /// Route table observed before planning. May be empty: the apply layer
+    /// takes a second fresh snapshot and re-authorizes the exact plan.
+    pub existing_routes: Vec<InstalledRoute>,
+    /// Caller-proven protected prefixes (management/LAN/host/policy).
+    pub protected_prefixes: Vec<ProtectedPrefix>,
+}
+
+/// Sub-prefix intersection of local `accept` intent with one verified grant.
+///
+/// The planner never synthesizes prefixes, so the intersection is computed
+/// here: for every local intent `i`, the narrower of `i` and `grant` is kept
+/// when one contains the other; disjoint pairs contribute nothing.
+fn intersect_with_grant(intent: &[V4Prefix], grant: V4Prefix) -> Vec<V4Prefix> {
+    let mut out: Vec<V4Prefix> = Vec::new();
+    for candidate in intent {
+        if grant.contains(*candidate) {
+            out.push(*candidate);
+        } else if candidate.contains(grant) {
+            out.push(grant);
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// Build a verified `RoutePlan` from a root-authorized `RouteGrant` in
-/// `[business]` config: re-verifies the root authorization and signed grant via
-/// `ManagementTrust`, intersects with local `Routing` intent (`accept` or
-/// `accept_overlay`), and calls `plan_local_routes` — no unverified routes.
+/// `[business]` config: re-verifies the root authorization and the signed
+/// grant via `ManagementTrust`, intersects the grant with the local `Routing`
+/// intent, and calls `plan_route_changes` — no unverified routes.
+///
+/// `routing.accept` (when non-empty) is the local intent and is never widened:
+/// only prefixes inside `grant ∩ accept` are planned. When the configuration
+/// carries no `accept` list at all (the default), the verified grant prefix
+/// itself is the local intent — that keeps the existing "route-grant without
+/// `[routing]`" deployments (and the two-namespace CI test) working while
+/// still installing nothing that the signed grant does not authorize.
 #[allow(clippy::too_many_arguments)]
 pub fn build_verified_route_plan(
     biz: &super::model::BusinessConfig,
@@ -195,13 +296,64 @@ pub fn build_verified_route_plan(
     access_epoch: u64,
     now_us: u64,
 ) -> Result<boreas_tun::v4_route_plan::RoutePlan, String> {
-    use boreas_tun::v4_route_plan::{
-        AddressPermit, LocalIntent, RoutePolicy, SessionAccess, plan_route_changes, PlanInput,
+    // Compatibility entry point: the original signature (used by the Core-side
+    // business driver) delegates with no subject binding and with the session
+    // state the caller already verified before reaching this point.
+    let context = RoutePlanContext {
+        expected_subject_node_id: None,
+        session_valid: true,
+        access_valid: true,
+        address_valid: true,
+        existing_routes: Vec::new(),
+        protected_prefixes: Vec::new(),
     };
-    let rg_cfg = biz.route_grant.as_ref().ok_or("route_grant config missing")?;
+    build_verified_route_plan_checked(
+        biz,
+        routing,
+        policy,
+        pin,
+        net_id,
+        local_core_id,
+        local_ip,
+        instance_id,
+        access_epoch,
+        now_us,
+        &context,
+    )
+}
+
+/// Checked variant of [`build_verified_route_plan`] with the full caller
+/// context: subject binding, real session/access/address validity, the observed
+/// route table and the protected-prefix list.
+#[allow(clippy::too_many_arguments)]
+pub fn build_verified_route_plan_checked(
+    biz: &super::model::BusinessConfig,
+    routing: &super::model::Routing,
+    policy: &boreas_pki::VerifiedNetworkContext,
+    pin: &boreas_pki::NetworkRootPin,
+    net_id: [u8; 16],
+    local_core_id: u8,
+    local_ip: Ipv4Addr,
+    instance_id: [u8; 16],
+    access_epoch: u64,
+    now_us: u64,
+    context: &RoutePlanContext,
+) -> Result<boreas_tun::v4_route_plan::RoutePlan, String> {
+    use boreas_tun::v4_route_plan::{
+        AddressPermit, LocalIntent, PlanInput, RoutePolicy, SessionAccess, plan_route_changes,
+    };
+    if local_core_id == 0 {
+        return Err("route plan owner core id must be non-zero".into());
+    }
+    let rg_cfg = biz
+        .route_grant
+        .as_ref()
+        .ok_or("route_grant config missing")?;
     // Re-verify root authorization signature (never trust cached parse):
-    let cand = boreas_pki::root_authorization::RootAuthorizationCandidate::decode_candidate(&rg_cfg.root_auth_raw)
-        .map_err(|e| format!("decode root auth candidate: {e:?}"))?;
+    let cand = boreas_pki::root_authorization::RootAuthorizationCandidate::decode_candidate(
+        &rg_cfg.root_auth_raw,
+    )
+    .map_err(|e| format!("decode root auth candidate: {e:?}"))?;
     let root_auth = boreas_pki::root_authorization::verify(
         &cand,
         &rg_cfg.root_auth_raw,
@@ -213,62 +365,97 @@ pub fn build_verified_route_plan(
     )
     .map_err(|e| format!("verify root route authorization: {e:?}"))?;
 
-    let (grant, ownership) =
-        verify_route_grant_for_plan(&root_auth, &rg_cfg.envelope, policy, local_core_id, now_us)?;
+    let (grant, ownership) = verify_route_grant_for_plan_bound(
+        &root_auth,
+        &rg_cfg.envelope,
+        policy,
+        local_core_id,
+        context.expected_subject_node_id,
+        now_us,
+    )?;
+    let grant_prefix = grant.prefix;
+    if grant_prefix.is_default() {
+        return Err("refusing default route grant (/0) for local forwarding".into());
+    }
 
-    let intent_prefixes: Vec<V4Prefix> = if !routing.accept.is_empty() {
-        routing
-            .accept
-            .iter()
-            .map(|c| V4Prefix::new(c.base(), c.prefix()).map_err(|e| format!("{e:?}")))
-            .collect::<Result<Vec<_>, _>>()?
-    } else {
-        // Business overlay: target remote Core VIP is reached via the overlay /16 network
-        // (policy.overlay_base()/16 is protocol-defined overlay space `10.20.0.0/16`).
-        let p16 = V4Prefix::new(Ipv4Addr::new(10, 20, 0, 0), 16).map_err(|e| format!("{e:?}"))?;
-        vec![p16]
-    };
+    let accept_intent: Vec<V4Prefix> = routing
+        .accept
+        .iter()
+        .map(|c| V4Prefix::new(c.base(), c.prefix()).map_err(|e| format!("{e:?}")))
+        .collect::<Result<Vec<_>, _>>()?;
 
-    // RouteGrant must cover `intent_prefixes`; if `grant.prefix` is more specific than `intent_prefixes`
-    // (e.g. grant is Core VIP /32 or pool /26 and intent is 10.20/16), narrow intent prefixes to `grant.prefix`
-    // ONLY when `routing.accept_overlay` is set (the local intent's `accept_overlay` authorizes covering
-    // the lease overlay; `validate_intent` in `linux_net.rs` then verifies `plan` covers `permit_host`? No —
-    // `accept_overlay` requires plan to cover the LOCAL lease `permit_host`!).
-    // Therefore: if `grant.prefix` covers `local_ip` use `grant.prefix` directly as accepted route,
-    // and also include the Core VIP target prefix if covered by `grant.prefix`.
-    let plan_prefixes: Vec<V4Prefix> = {
-        let gp = grant.prefix;
-        if gp.is_default() {
-            return Err("refusing default route grant (/0) for local forwarding".into());
+    let plan_prefixes: Vec<V4Prefix> = if !accept_intent.is_empty() {
+        // Explicit local intent: never widen it, never install outside it.
+        let intersection = intersect_with_grant(&accept_intent, grant_prefix);
+        if intersection.is_empty() {
+            return Err(format!(
+                "route grant {}/{} does not cover any local routing.accept prefix",
+                grant_prefix.network(),
+                grant_prefix.prefix_len()
+            ));
         }
-        vec![gp]
+        intersection
+    } else if routing.accept_overlay || routing.advertise.is_empty() {
+        // No explicit `accept` list: the verified grant prefix itself is the
+        // local intent (default overlay deployments and the two-namespace CI
+        // test rely on this).
+        vec![grant_prefix]
+    } else {
+        // Advertise-only intent exports prefixes; it authorizes no local
+        // forwarding route at all.
+        Vec::new()
     };
-    let policy_allowed: Vec<V4Prefix> = vec![grant.prefix];
-    let _ = (local_ip, intent_prefixes);
+
+    if routing.accept_overlay {
+        let local_host =
+            V4Prefix::new(local_ip, 32).map_err(|e| format!("local address: {e:?}"))?;
+        if !plan_prefixes.iter().any(|p| p.contains(local_host)) {
+            return Err(format!(
+                "route grant {}/{} does not cover the local overlay address {local_ip}",
+                grant_prefix.network(),
+                grant_prefix.prefix_len()
+            ));
+        }
+    }
 
     let input = PlanInput {
         network_id: net_id,
         instance_id,
         intent: LocalIntent {
             accept: plan_prefixes.clone(),
+            // `advertise` is an export intent: the planner reports it as a
+            // rejected candidate and it must never become a local OS route,
+            // so it is not handed to the planner as installable intent.
             advertise: Vec::new(),
             allow_default: false,
         },
         policy: RoutePolicy {
             policy_epoch: policy.seq(),
-            allowed_prefixes: policy_allowed,
+            allowed_prefixes: vec![grant_prefix],
         },
         grants: vec![grant],
         ownerships: vec![ownership],
         session: SessionAccess {
-            session_valid: true,
-            access_valid: true,
+            session_valid: context.session_valid,
+            access_valid: context.access_valid,
             access_epoch,
-            allowed_prefixes: plan_prefixes,
+            allowed_prefixes: plan_prefixes.clone(),
         },
-        address: AddressPermit { valid: true },
-        existing_routes: Vec::new(),
-        protected_prefixes: Vec::new(),
+        address: AddressPermit {
+            valid: context.address_valid,
+        },
+        existing_routes: context.existing_routes.clone(),
+        protected_prefixes: context.protected_prefixes.clone(),
     };
-    plan_route_changes(&input).map_err(|e| format!("plan_route_changes: {e:?}"))
+    let plan = plan_route_changes(&input).map_err(|e| format!("plan_route_changes: {e:?}"))?;
+    if !plan_prefixes.is_empty() && plan.additions.is_empty() && plan.unchanged.is_empty() {
+        // Every authorized prefix was refused (protected prefix, foreign route,
+        // epoch regression, ...). Installing nothing would silently drop the
+        // local intent, so this is an error rather than an empty plan.
+        return Err(format!(
+            "route plan rejected every authorized prefix: {:?}",
+            plan.rejected
+        ));
+    }
+    Ok(plan)
 }

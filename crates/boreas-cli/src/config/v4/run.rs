@@ -4747,16 +4747,35 @@ mod native {
                 let net_id = config.trust.network.octets();
                 let (pin, policy) = root_pin_and_policy_at(config, net_id, now_us)?;
                 let local_core_id: u8 = attached.grant.target_core_id();
-                let plan = super::super::route_authority::build_verified_route_plan(
+                // Subject-bound checked plan: the RouteGrant must be issued
+                // to this attached node, and session/access/address validity
+                // is the real state of this attachment/lease at `now_us`.
+                // `existing_routes` stays empty here on purpose: the apply
+                // layer (`apply_dynamic_network`) takes a second fresh OS
+                // snapshot and re-authorizes the exact plan before mutating.
+                let (grant_nb, grant_exp) = attached.grant.validity();
+                let (permit_nb, permit_exp) = dyn_permit.validity();
+                let context = super::super::route_authority::RoutePlanContext {
+                    expected_subject_node_id: Some(attached.grant.device_id()),
+                    session_valid: grant_nb <= now_us && now_us < grant_exp,
+                    access_valid: permit_nb <= now_us && now_us < permit_exp,
+                    address_valid: permit_nb <= now_us && now_us < permit_exp,
+                    existing_routes: Vec::new(),
+                    protected_prefixes: Vec::new(),
+                };
+                let plan = super::super::route_authority::build_verified_route_plan_checked(
                     &config.business, &config.routing, &policy, &pin, net_id,
                     local_core_id, std::net::Ipv4Addr::from(dyn_permit.address()),
-                    instance_id, attached.grant.access_epoch(), now_us,
+                    instance_id, attached.grant.access_epoch(), now_us, &context,
                 )
                 .map_err(RunError::BusinessText)?;
-                let verified_routing = routing_from_plan(&plan);
+                // Pass the real local intent (`config.routing`), not a
+                // routing synthesized from the plan: `validate_intent` now
+                // authorizes by covers-semantics, so an explicit
+                // `routing.accept` actually takes effect at apply time.
                 let tun = LinuxTunSettings::create(None, MAX_LINUX_TUN_MTU);
                 let guard = super::super::linux_net::apply_dynamic_network(
-                    dyn_permit, &attached.grant, &verified_routing, &plan, instance_id, tun, now_us,
+                    dyn_permit, &attached.grant, &config.routing, &plan, instance_id, tun, now_us,
                 ).map_err(RunError::LinuxNet)?;
                 let routes = guard.installed_routes();
                 attached.install_network(guard);
@@ -4784,13 +4803,47 @@ mod native {
             });
         }
         let permit = attached.static_permit().ok_or(RunError::Permit("install-static-permit-missing"))?;
-        let plan = RoutePlan {
-            additions: Vec::new(),
-            removals: Vec::new(),
-            unchanged: Vec::new(),
-            rejected: Vec::new(),
-            rollback: Vec::new(),
-            boundaries: PlanBoundaries::after_plan(),
+        // With a configured RouteGrant, build the real subject-bound plan and
+        // apply it (never an empty plan that silently drops the intent);
+        // without one, the fail-closed check at function entry already
+        // refused any non-empty routing intent, so the empty plan below only
+        // ever installs the TUN + permit address.
+        let plan = if has_route_grant {
+            let net_id = config.trust.network.octets();
+            let (pin, policy) = root_pin_and_policy_at(config, net_id, now_us)?;
+            let (grant_nb, grant_exp) = attached.grant.validity();
+            let (static_nb, static_exp) = permit.validity();
+            let context = super::super::route_authority::RoutePlanContext {
+                expected_subject_node_id: Some(attached.grant.device_id()),
+                session_valid: grant_nb <= now_us && now_us < grant_exp,
+                access_valid: static_nb <= now_us && now_us < static_exp,
+                address_valid: static_nb <= now_us && now_us < static_exp,
+                existing_routes: Vec::new(),
+                protected_prefixes: Vec::new(),
+            };
+            super::super::route_authority::build_verified_route_plan_checked(
+                &config.business,
+                &config.routing,
+                &policy,
+                &pin,
+                net_id,
+                attached.grant.target_core_id(),
+                std::net::Ipv4Addr::from(permit.address()),
+                route_instance_id(config, attached),
+                attached.grant.access_epoch(),
+                now_us,
+                &context,
+            )
+            .map_err(RunError::BusinessText)?
+        } else {
+            RoutePlan {
+                additions: Vec::new(),
+                removals: Vec::new(),
+                unchanged: Vec::new(),
+                rejected: Vec::new(),
+                rollback: Vec::new(),
+                boundaries: PlanBoundaries::after_plan(),
+            }
         };
         let tun = LinuxTunSettings::create(None, MAX_LINUX_TUN_MTU);
         let guard =
