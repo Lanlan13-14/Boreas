@@ -13,7 +13,9 @@
 
 ### Added
 
-* One Core serves many Edges at once over a single TUN, including Edge-to-Edge traffic, and keeps running when sessions end.
+* One Core serves many Edges at once over a single TUN, including Edge-to-Edge traffic, and keeps running when sessions end. Its data plane uses several threads.
+* `issue-dynamic-edge --static-address` issues static Edges. Any number can be online next to dynamic ones, and each keeps its address across reconnects.
+* A Core stops cleanly on SIGTERM and SIGINT, and reports refused connections on stderr by error code.
 * Edges re-authenticate automatically after expiry, connection loss or a Core restart. Refused attachments stay terminal.
 * Without a `RouteGrant`, the overlay route comes from the root-signed network policy; other prefixes still need a grant.
 
@@ -22,10 +24,12 @@
 * A Core could not start a second time on its own state.
 * Every session ended after 300 seconds and the Edge process exited.
 * An Edge renewed its lease only once per session, and lease confirmation failed once an epoch reached 24.
+* A static Edge could connect only once.
+* A device that died while attaching, or lost its state, could be refused forever as a replay.
 
 ### Performance
 
-* TCP through one tunnel: 1.3 to about 1300 Mbit/s on a local link, 0.4 to about 129 Mbit/s at 50 ms RTT. See `docs/engineering/next-p1-status.zh-CN.md` for method and limits.
+* TCP through one tunnel: 1.3 to about 1300-1500 Mbit/s on a local link, 0.4 to about 129 Mbit/s at 50 ms RTT. See `docs/engineering/next-p1-status.zh-CN.md` for method and limits.
 
 ## v0.1.0-pre.16 (candidate; not released until merged)
 

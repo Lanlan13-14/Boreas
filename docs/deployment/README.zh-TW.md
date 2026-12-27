@@ -75,6 +75,8 @@ sudo boreas config admit-edge /etc/boreas-lab/core.toml /etc/boreas-lab/edges/ed
 
 Edge 檔案預設為**極簡格式**：只有 `endpoint`、`[credential].private`、`[trust]`（靜態位址另加一行 `address`），全部簽章材料與裝置私鑰打包在 `bvc1:` 憑據中，因此整個檔案都要按私鑰保管。`--full-materials` 輸出逐項展開的舊格式；既有完整格式可用 `boreas config minimize-edge <edge.toml> <新檔案>` 轉換。不寫 `--udp-port` 表示允許 overlay 成員間的全部 IPv4 流量。
 
+加 `--static-address 10.20.3.20` 可簽發**靜態位址** Edge：檔案只多一行 `address`，同樣需要 `admit-edge`。位址必須在 overlay 網段內，且不能與位址池、Core 或其他裝置衝突。同一裝置換網路後會立即接管自己的位址，其他裝置不能接管。
+
 輸出為 `<out-dir>/edge-<device-id>.toml`（檔案 `0600`、目錄 `0700`；已存在時預設報錯，`--force` 才覆寫）。簽發時會校驗 signing 根公鑰 pin 與 Core `[trust].root-pin` 完全一致、4 個私鑰檔案均為 `0600` 且非 symlink，並在進程內對產生檔案跑真實 `load` + `Material::from_config` + `provision(now_us)` 驗簽，通過才寫盤。產生的 Edge 頂層無 `address`，`RouteGrant` 的 `subject_node_id` 等於 `--device-id`。
 
 跨機使用實驗設定時，把改好的 `edge.toml` 安全複製到 Edge（內含該 Edge 私鑰）並設為 `0600`：
