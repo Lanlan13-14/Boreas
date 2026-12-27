@@ -20,7 +20,6 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use boreas_pki::v4_address_store::Head;
 use openssl::pkey::{PKey, Private};
 use openssl::x509::X509;
 
@@ -403,14 +402,8 @@ pub fn issue_dynamic_edge(args: &IssueEdgeArgs) -> Result<PathBuf, String> {
         now,
         lease_policy,
     )?;
-    if bundle.directory != {
-        // Compare against the verified directory raw statement. VerifiedDirectory
-        // does not expose raw bytes; compare heads instead (equality of the
-        // pinned heads proves the same statement was reproduced).
-        bundle.directory.clone()
-    } {
-        return Err("E_ISSUE_BUNDLE_MISMATCH".into());
-    }
+    // Heads equality below proves the reproduced directory/fence statements
+    // are byte-identical to the verified Core bundle.
     if bundle.directory_head_hash != dynamic.directory_head_hash()
         || bundle.directory_sequence != dynamic.directory_head_sequence()
         || bundle.fence_head_digest != dynamic.fence_head_digest()
@@ -419,10 +412,6 @@ pub fn issue_dynamic_edge(args: &IssueEdgeArgs) -> Result<PathBuf, String> {
     {
         return Err("E_ISSUE_BUNDLE_MISMATCH".into());
     }
-    let _ = Head {
-        sequence: bundle.directory_sequence,
-        digest: bundle.directory_head_hash,
-    };
 
     // 4. Fresh device identity for the new device (epoch taken from the
     //    Core bundle, not assumed).
@@ -666,8 +655,6 @@ pub fn issue_dynamic_edge(args: &IssueEdgeArgs) -> Result<PathBuf, String> {
     ));
     text.push_str(&biz);
 
-    let _ = device_label_unused(args);
-
     // 7. Self-verify before writing anything.
     let out_path = args
         .out_dir
@@ -679,7 +666,6 @@ pub fn issue_dynamic_edge(args: &IssueEdgeArgs) -> Result<PathBuf, String> {
     Ok(out_path)
 }
 
-fn device_label_unused(_args: &IssueEdgeArgs) {}
 
 fn ensure_private_out_dir(dir: &Path, _force: bool) -> Result<(), String> {
     if fs::symlink_metadata(dir).is_ok_and(|md| md.file_type().is_symlink()) {
@@ -734,29 +720,10 @@ fn verify_edge_text(text: &str, now: u64) -> Result<(), String> {
         .map_err(|e| format!("probe create: {e}"))?;
     f.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
     drop(f);
-    fn scan_bad_field(raw: &str) -> String {
-        for line in raw.lines() {
-            let Some((k, v)) = line.split_once('=') else { continue };
-            let k = k.trim();
-            let v = v.trim().trim_matches('"');
-            if k.is_empty() || v.is_empty() { continue; }
-            let is_hex_field = k.ends_with("ed25519") || k.ends_with("mldsa65") || k.ends_with("-hash") || k.ends_with("-digest");
-            let bad = if is_hex_field {
-                v.len() % 2 != 0 || !v.chars().all(|c| c.is_ascii_hexdigit())
-            } else if matches!(k, "directory" | "fence" | "device-identity" | "issuer-authorization" | "roots" | "core-hop" | "access" | "edge-hop" | "core-operational" | "policy") {
-                v.len() % 4 != 0 || !v.chars().all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '/' || c == '=')
-            } else { false };
-            if bad { return format!(" field={k} len={}", v.len()); }
-        }
-        String::new()
-    }
     let result = (|| -> Result<(), String> {
-        let loaded = load(&probe).map_err(|e| {
-            let hint = std::fs::read_to_string(&probe).map(|raw| scan_bad_field(&raw)).unwrap_or_default();
-                        format!("{e}{hint}")
-        })?;
+        let loaded = load(&probe).map_err(|e| e.to_string())?;
         let material =
-            Material::from_config(&loaded.config).map_err(|e| format!("from_config: {e:?}{}", std::fs::read_to_string(&probe).map(|raw| scan_bad_field(&raw)).unwrap_or_default()))?;
+            Material::from_config(&loaded.config).map_err(|e| format!("{e:?}"))?;
         let provisioned = material
             .provision(now)
             .map_err(|e| format!("E_ISSUE_SELF_VERIFY: {e:?}"))?;
