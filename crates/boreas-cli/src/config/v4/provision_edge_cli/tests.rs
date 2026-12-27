@@ -85,7 +85,7 @@ fn issue_args(core_toml: &Path, out_dir: &Path, signing_dir: &Path, device_id: u
         device_label: None,
         static_reserve_ip: None,
         validity_hours: 24,
-        lease_ttl_seconds: 300,
+        lease_ttl_seconds: None,
         udp_ports: vec![51820],
         force: false,
     }
@@ -93,9 +93,8 @@ fn issue_args(core_toml: &Path, out_dir: &Path, signing_dir: &Path, device_id: u
 
 #[test]
 fn provision_to_dir_outputs_verify_and_persist_keys() {
-    if PKey::private_key_from_seed(None, openssl::pkey::KeyType::ML_DSA_65, None, &[3; 32]).is_err() {
-        return;
-    }
+    PKey::private_key_from_seed(None, openssl::pkey::KeyType::ML_DSA_65, None, &[3; 32])
+        .expect("test backend must support ML-DSA-65 (do not silently skip)");
     let tmp = tmp_root("provision");
     let core_path = provision_core_and_edge(&tmp);
     let lab = tmp.join("lab");
@@ -124,9 +123,8 @@ fn provision_to_dir_outputs_verify_and_persist_keys() {
 
 #[test]
 fn issue_two_edges_same_root_both_verify() {
-    if PKey::private_key_from_seed(None, openssl::pkey::KeyType::ML_DSA_65, None, &[3; 32]).is_err() {
-        return;
-    }
+    PKey::private_key_from_seed(None, openssl::pkey::KeyType::ML_DSA_65, None, &[3; 32])
+        .expect("test backend must support ML-DSA-65 (do not silently skip)");
     let tmp = tmp_root("issue-two");
     let core_path = provision_core_and_edge(&tmp);
     let lab = tmp.join("lab");
@@ -165,9 +163,8 @@ fn issue_two_edges_same_root_both_verify() {
 
 #[test]
 fn issue_rejects_wrong_root_and_zero_device() {
-    if PKey::private_key_from_seed(None, openssl::pkey::KeyType::ML_DSA_65, None, &[3; 32]).is_err() {
-        return;
-    }
+    PKey::private_key_from_seed(None, openssl::pkey::KeyType::ML_DSA_65, None, &[3; 32])
+        .expect("test backend must support ML-DSA-65 (do not silently skip)");
     let tmp = tmp_root("issue-negative");
     let core_path = provision_core_and_edge(&tmp);
 
@@ -215,4 +212,29 @@ fn issue_rejects_wrong_root_and_zero_device() {
 
     let _ = fs::remove_dir_all(&tmp);
     let _ = fs::remove_dir_all(&other);
+}
+
+#[test]
+fn issue_preserves_core_ttl_and_rejects_mismatched_ttl() {
+    PKey::private_key_from_seed(None, openssl::pkey::KeyType::ML_DSA_65, None, &[3; 32])
+        .expect("test backend must support ML-DSA-65 (do not silently skip)");
+    let tmp = tmp_root("ttl-consistency");
+    let core_path = provision_core_and_edge(&tmp);
+    let lab = tmp.join("lab");
+    let out = tmp.join("issued-ttl");
+
+    let ok_path = issue_dynamic_edge(&issue_args(&core_path, &out, &lab, 0x0055))
+        .expect("default ttl inherits core ttl");
+    let loaded = load(&ok_path).expect("load issued edge");
+    assert_eq!(
+        loaded.config.hop.as_ref().unwrap().get("lease-ttl-seconds").and_then(|v| v.as_integer()),
+        Some(300)
+    );
+
+    let mut bad = issue_args(&core_path, &out, &lab, 0x0056);
+    bad.lease_ttl_seconds = Some(120);
+    let err = issue_dynamic_edge(&bad).expect_err("mismatched pool TTL must be refused");
+    assert!(err.contains("E_ISSUE_TTL_MISMATCH"), "unexpected error: {err}");
+    assert!(!out.join("edge-86.toml").exists());
+    let _ = fs::remove_dir_all(&tmp);
 }

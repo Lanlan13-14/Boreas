@@ -49,7 +49,7 @@ pub struct IssueEdgeArgs {
     pub device_label: Option<String>,
     pub static_reserve_ip: Option<Ipv4Addr>,
     pub validity_hours: u64,
-    pub lease_ttl_seconds: u64,
+    pub lease_ttl_seconds: Option<u64>,
     pub udp_ports: Vec<u16>,
     pub force: bool,
 }
@@ -66,7 +66,7 @@ impl IssueEdgeArgs {
         let mut device_label: Option<String> = None;
         let mut static_reserve_ip: Option<Ipv4Addr> = None;
         let mut validity_hours: u64 = 24;
-        let mut lease_ttl_seconds: u64 = 300;
+        let mut lease_ttl_seconds: Option<u64> = None;
         let mut udp_ports: Vec<u16> = vec![51820];
         let mut force = false;
         let mut i = 0usize;
@@ -112,9 +112,12 @@ impl IssueEdgeArgs {
                 }
                 "--lease-ttl-seconds" => {
                     let v = take(&mut i)?;
-                    lease_ttl_seconds = v
+                    let parsed = v
                         .parse::<u64>()
-                        .map_err(|_| "E_ISSUE_INVALID_LEASE_TTL".to_owned())?;
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .ok_or("E_ISSUE_INVALID_LEASE_TTL")?;
+                    lease_ttl_seconds = Some(parsed);
                 }
                 "--udp-port" => {
                     let v = take(&mut i)?;
@@ -163,7 +166,7 @@ impl IssueEdgeArgs {
         if signing_dir.is_none() && !(root_keys_dir.is_some() && ia_keys_dir.is_some()) {
             return Err("E_ISSUE_USAGE".into());
         }
-        if validity_hours == 0 || lease_ttl_seconds == 0 {
+        if validity_hours == 0 || lease_ttl_seconds == Some(0) {
             return Err("E_ISSUE_USAGE".into());
         }
         Ok(Self {
@@ -352,11 +355,19 @@ pub fn issue_dynamic_edge(args: &IssueEdgeArgs) -> Result<PathBuf, String> {
     let to_secs = |d: boreas_pki::v4_lease::LeaseDuration| d.micros() / 1_000_000;
     let lease_policy = DynamicLeasePolicy {
         ack_timeout_seconds: to_secs(lease.0).max(1),
-        lease_ttl_seconds: args.lease_ttl_seconds,
+        // Pool context (ack/ttl/hold windows) MUST equal Core's verified pool.
+        lease_ttl_seconds: args
+            .lease_ttl_seconds
+            .unwrap_or_else(|| to_secs(lease.1).max(1)),
         hold_floor_seconds: to_secs(lease.2).max(1),
         hold_ceiling_seconds: to_secs(lease.3).max(1),
         release_hold_seconds: to_secs(lease.4).max(1),
     };
+    if lease_policy.lease_ttl_seconds != to_secs(lease.1).max(1) {
+        // A dynamic pool has one allocator context on Core. Emitting a
+        // different TTL on a new Edge would desynchronize pool context checks.
+        return Err("E_ISSUE_TTL_MISMATCH".into());
+    }
     let addresses = dynamic.pool().addresses();
     if addresses.is_empty() {
         return Err("E_ISSUE_POOL_EMPTY".into());
@@ -640,7 +651,7 @@ pub fn issue_dynamic_edge(args: &IssueEdgeArgs) -> Result<PathBuf, String> {
     text.push_str(&format!("device-identity = \"{device_identity_b64}\"\n"));
     text.push_str(&format!("allocator-epoch = {}\n", get_u64("allocator-epoch")?));
     text.push_str(&format!("ack-timeout-seconds = {}\n", get_u64("ack-timeout-seconds")?));
-    text.push_str(&format!("lease-ttl-seconds = {}\n", args.lease_ttl_seconds));
+    text.push_str(&format!("lease-ttl-seconds = {}\n", lease_policy.lease_ttl_seconds));
     text.push_str(&format!("hold-floor-seconds = {}\n", get_u64("hold-floor-seconds")?));
     text.push_str(&format!("hold-ceiling-seconds = {}\n", get_u64("hold-ceiling-seconds")?));
     text.push_str(&format!("release-hold-seconds = {}\n", get_u64("release-hold-seconds")?));
