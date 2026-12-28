@@ -771,7 +771,10 @@ impl CoreRouter {
                 }
             }
             for (dst, pkts) in relay_groups {
-                self.stats.relayed += self.table.send_batch(dst, pkts, &self.wake) as u64;
+                let total = pkts.len() as u64;
+                let accepted = self.table.send_batch(dst, pkts, &self.wake) as u64;
+                self.stats.relayed += accepted;
+                self.stats.dropped += total - accepted;
             }
         }
         Ok(progressed)
