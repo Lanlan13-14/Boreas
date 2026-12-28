@@ -3277,7 +3277,8 @@ fn boreas_tunnel_real_perf_iperf3_and_1gib() {
     let gbps = 1.073741824 * 8.0 / elapsed;
     report.push_str(&format!("tunnel_1GiB_hash_match={hash_ok} bytes={recv_n} seconds={elapsed:.3} gbps={gbps:.3}\n"));
 
-    report.push_str(&format!("relay_vs_direct_pct={:.1}\n", mbps2 * 100.0 / mbps1));\n    report.push_str("=== BOREAS_TUNNEL_PERF_END ===");
+    report.push_str(&format!("relay_vs_direct_pct={:.1}\n", mbps2 * 100.0 / mbps1));
+    report.push_str("=== BOREAS_TUNNEL_PERF_END ===");
     eprintln!("{report}");
     fs::write("/tmp/boreas_tunnel_perf_summary.txt", &report).ok();
     assert!(hash_ok, "tunnel 1 GiB hash mismatch or byte count wrong: {recv_line} vs {send_hex}");
