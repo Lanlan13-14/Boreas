@@ -15,7 +15,7 @@ use std::{
     time::Instant,
 };
 
-const CAP: usize = 128 * 1024;
+const CAP: usize = 8 * 1024 * 1024;
 /// One maximal STREAM_DATA payload per direction and turn.
 const QUANTUM: usize = 16 * 1024;
 
@@ -120,11 +120,10 @@ impl BusinessPipeOwner {
             state.flushed = state.drained;
             progressed = true;
         }
-        if !state.to_owner.is_empty() {
-            // Copy the bounded window into the same reused quantum used by
-            // `session.read` below instead of allocating a Vec per turn.
-            // The bytes, the single `session.write` call and the exact drain
-            // of the committed `n` are unchanged.
+        // Batch turn: pump up to 8 frames (~128 KiB) toward the bridge per turn instead of
+        // a single 16 KiB quantum, keeping credit accounting and drain-exact writes intact.
+        for _ in 0..8 {
+            if state.to_owner.is_empty() { break; }
             let bytes = &mut self.scratch;
             let len = state.to_owner.len().min(QUANTUM);
             let (front, back) = state.to_owner.as_slices();
@@ -135,16 +134,12 @@ impl BusinessPipeOwner {
             }
             match session.write(self.id, &bytes[..len], now) {
                 Ok(n) => {
-                    // `n` is bounded by `bytes.len()` and the bridge validated
-                    // the exact-window window above; drain precisely it.
                     state.to_owner.drain(..n);
-                    state.drained = state
-                        .drained
-                        .checked_add(n as u64)
-                        .ok_or(BridgeError::Closed)?;
+                    state.drained = state.drained.checked_add(n as u64).ok_or(BridgeError::Closed)?;
                     progressed |= n != 0;
+                    if n < len { break; }
                 }
-                Err(BridgeError::Busy) => (),
+                Err(BridgeError::Busy) => break,
                 Err(e) => {
                     state.closed = true;
                     self.shared.changed.notify_all();
@@ -152,8 +147,9 @@ impl BusinessPipeOwner {
                 }
             }
         }
-        let room = CAP - state.to_worker.len();
-        if room != 0 {
+        for _ in 0..4 {
+            let room = CAP - state.to_worker.len();
+            if room == 0 { break; }
             let bytes = &mut self.scratch;
             match session.read(self.id, &mut bytes[..room.min(QUANTUM)], now) {
                 Ok(0) => {
@@ -164,8 +160,9 @@ impl BusinessPipeOwner {
                 Ok(n) => {
                     state.to_worker.extend(&bytes[..n]);
                     progressed = true;
+                    if n < bytes.len().min(QUANTUM) { break; }
                 }
-                Err(BridgeError::Busy) => (),
+                Err(BridgeError::Busy) => break,
                 Err(e) => {
                     state.closed = true;
                     self.shared.changed.notify_all();
