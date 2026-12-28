@@ -59,9 +59,9 @@ impl PacketIo for LinuxTun {
 const MAX_ROUTES: usize = 64;
 /// Bounded per-route queues in each direction. Saturation drops host packets
 /// (TCP above recovers) and keeps a peer packet inside its worker.
-const PER_ROUTE: usize = 256;
+const PER_ROUTE: usize = 1024;
 /// Host packets read from the device per turn, and frames moved per worker.
-const TURN_BATCH: usize = 64;
+const TURN_BATCH: usize = 256;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TunOwnerError {
     Configuration,

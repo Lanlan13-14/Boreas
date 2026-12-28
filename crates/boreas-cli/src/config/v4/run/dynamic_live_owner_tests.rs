@@ -3290,8 +3290,8 @@ fn parse_iperf_mbps(json_out: &str) -> f64 {
         if let Some(pos) = json_out.rfind(key) {
             let rest = json_out[pos + key.len()..].trim_start();
             let num: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
-            if let Ok(bps) = num.parse::<f64>() {
-                if bps > 0.0 { return bps / 1_000_000.0; }
+            if let Ok(bps) = num.parse::<f64>() && bps > 0.0 {
+                return bps / 1_000_000.0;
             }
         }
     }
