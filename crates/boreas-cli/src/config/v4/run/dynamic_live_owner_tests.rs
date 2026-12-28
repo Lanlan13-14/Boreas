@@ -3226,8 +3226,8 @@ fn boreas_tunnel_real_perf_iperf3_and_1gib() {
     drop(srv2);
 
     // 3. 50ms RTT (25ms each way on both underlay veth interfaces) TCP A -> Core
-    ns_ok(lab.core_ns, "tc qdisc replace dev c0 root netem delay 25ms 2ms distribution normal || tc qdisc replace dev c0 root netem delay 25ms");
-    ns_ok(lab.edges[0], "tc qdisc replace dev e0 root netem delay 25ms 2ms distribution normal || tc qdisc replace dev e0 root netem delay 25ms");
+    ns_ok(lab.core_ns, "tc qdisc replace dev c0 root netem delay 25ms");
+    ns_ok(lab.edges[0], "tc qdisc replace dev e0 root netem delay 25ms");
     let srv3 = std::process::Command::new("nsenter")
         .args(["--target", &lab.core_ns.to_string(), "--net", "--mount", "--", "iperf3", "-s", "-B", CORE_VIP, "-p", "5203", "--one-off"])
         .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
@@ -3236,7 +3236,18 @@ fn boreas_tunnel_real_perf_iperf3_and_1gib() {
         "iperf3 -c {CORE_VIP} -p 5203 -t 8 -J"
     ));
     let mbps3 = parse_iperf_mbps(&c3);
-    report.push_str(&format!("TCP_50ms_RTT_A_to_Core_mbps={mbps3}\n"));
+    report.push_str(&format!("TCP_50ms_pure_RTT_A_to_Core_single_stream_mbps={mbps3}\n"));
+    thread::sleep(Duration::from_millis(300));
+    let srv3b = std::process::Command::new("nsenter")
+        .args(["--target", &lab.core_ns.to_string(), "--net", "--mount", "--", "iperf3", "-s", "-B", CORE_VIP, "-p", "5204", "--one-off"])
+        .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+    thread::sleep(Duration::from_millis(400));
+    let c3b = ns_exec_out(lab.edges[0], &format!(
+        "iperf3 -c {CORE_VIP} -p 5204 -P 4 -t 8 -J"
+    ));
+    let mbps3b = parse_iperf_mbps(&c3b);
+    report.push_str(&format!("TCP_50ms_pure_RTT_A_to_Core_4streams_mbps={mbps3b}\n"));
+    drop(srv3b);
     drop(srv3);
     // Remove netem for subsequent local tests.
     ns_ok(lab.core_ns, "tc qdisc del dev c0 root || true");
@@ -3266,7 +3277,7 @@ fn boreas_tunnel_real_perf_iperf3_and_1gib() {
     let gbps = 1.073741824 * 8.0 / elapsed;
     report.push_str(&format!("tunnel_1GiB_hash_match={hash_ok} bytes={recv_n} seconds={elapsed:.3} gbps={gbps:.3}\n"));
 
-    report.push_str("=== BOREAS_TUNNEL_PERF_END ===");
+    report.push_str(&format!("relay_vs_direct_pct={:.1}\n", mbps2 * 100.0 / mbps1));\n    report.push_str("=== BOREAS_TUNNEL_PERF_END ===");
     eprintln!("{report}");
     fs::write("/tmp/boreas_tunnel_perf_summary.txt", &report).ok();
     assert!(hash_ok, "tunnel 1 GiB hash mismatch or byte count wrong: {recv_line} vs {send_hex}");
