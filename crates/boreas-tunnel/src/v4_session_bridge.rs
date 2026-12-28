@@ -30,16 +30,16 @@ use boreas_proto::v4::{
 
 /// Covers a full `MAX_DIRECTION_CREDIT` window of minimum-size E2E records, so
 /// a burst of tiny packets is bounded by credit and never closes the session.
-const MAX_INBOUND_FRAMES: usize = 32 * 1024;
+const MAX_INBOUND_FRAMES: usize = 256 * 1024;
 /// Accept ceiling for one direction's advertised credit, hence the bound on
 /// bytes one authenticated peer can make this session buffer.
-const MAX_DIRECTION_CREDIT: u64 = 1536 * 1024;
+const MAX_DIRECTION_CREDIT: u64 = 32 * 1024 * 1024;
 const MAX_STREAMS: usize = 64;
-const MAX_QUEUED_PER_STREAM: usize = 8;
-const LANE_QUEUE_FRAMES: u64 = 64;
+const MAX_QUEUED_PER_STREAM: usize = 512;
+const LANE_QUEUE_FRAMES: u64 = 1024;
 // Queue byte accounting includes a 16-byte header for every frame.
 // Eight maximal frames, the per-stream queue bound, may wait for the writer.
-const LANE_QUEUE_BYTES: u64 = 8 * 16 * 1024 + 16 * LANE_QUEUE_FRAMES;
+const LANE_QUEUE_BYTES: u64 = 16 * 1024 * 1024;
 const CONTROL_BYTES: u64 = 16 * 1024;
 const CONTROL_FRAMES: u64 = 128;
 
@@ -1726,7 +1726,7 @@ mod tests {
         assert_counters_match(&a);
         // Drain the rest; the wire side receiving does not change `a`.
         let mut guard = 0;
-        while !a.reservations.is_empty() && guard < 64 {
+        while !a.reservations.is_empty() && guard < MAX_QUEUED_PER_STREAM * 8 {
             a.poll(now).unwrap();
             b.poll(now).unwrap();
             guard += 1;
@@ -1803,7 +1803,7 @@ mod tests {
         // anywhere from one to the full bound across the drain loop; the
         // exact-invariant check is the per-stream count after the drain.
         let mut guard = 0;
-        while !a.reservations.is_empty() && guard < 64 {
+        while !a.reservations.is_empty() && guard < MAX_QUEUED_PER_STREAM * 8 {
             a.poll(now).unwrap();
             b.poll(now).unwrap();
             guard += 1;

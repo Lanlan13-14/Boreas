@@ -63,6 +63,15 @@ jobs:
           printf '%s\n' 'openssl_conf = openssl_init' '' '[openssl_init]' 'providers = provider_sect' '' '[provider_sect]' 'default = default_sect' '' '[default_sect]' 'activate = 1' > "$OPENSSL_CONF"
           cd "$GITHUB_WORKSPACE"
           bash tools/dependencies/verify-openssl-build.sh openssl-src "$OPENSSL_PREFIX" openssl-runtime.txt openssl-build.txt
+      - name: Run real Boreas tunnel performance measurement (release)
+        run: |
+          sudo apt-get update && sudo apt-get install --no-install-recommends -y iperf3
+          cargo build --locked --release -p boreas-cli --bin boreas --features openssl-inner-tls
+          sudo -E env "PATH=$PATH" BOREAS_FULL_NETNS_TEST=1 \
+            cargo test --locked --release -p boreas-cli --bin boreas --features openssl-inner-tls \
+              boreas_tunnel_real_perf_iperf3_and_1gib -- --nocapture --test-threads=1
+          cat /tmp/boreas_tunnel_perf_summary.txt
+
       - name: Lint and test OpenSSL feature set
         run: |
           cargo clippy --locked --workspace --all-targets --features boreas-cli/openssl-inner-tls,boreas-dns/secure-upstream -- -D warnings
