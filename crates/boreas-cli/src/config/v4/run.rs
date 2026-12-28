@@ -1393,14 +1393,18 @@ mod native {
                 ClientOwner::open_unbound(client_store.fork()?).map_err(RunError::DynamicAddress)?;
         }
         if client_owner.phase() != boreas_tunnel::v4_address_client::Phase::Idle {
-            // Recovered `Committed` state on THIS session (e.g. process crash
-            // mid-handoff cannot reach here, or in-process retry): do NOT resend
-            // a fresh Allocate. Refuse fail-closed unless already Idle.
-            return Err(RunError::DynamicAddress(
-                super::super::address_owner::AddressOwnerError::ClientState(
-                    boreas_tunnel::v4_address_client::Error::InvalidTransition,
-                ),
-            ));
+            // A fresh ATTACH session (new `grant.session_id()`) inherited local
+            // client state from an earlier process run that died mid-allocation
+            // (e.g. killed/frozen during ADDRESS before persisting a binding).
+            // That unfinished allocation belonged to the previous dead session
+            // and can never be resumed on this session; discard it and start a
+            // clean Idle allocation (server-side replay deduplication handles
+            // any already-received lease).
+            <DurableStore as ClientStateStore>::clear(&mut client_store, observe_time(utc_floor)?)
+                .map_err(|_| RunError::DurableIo)?;
+            client_store = store.fork()?;
+            client_owner =
+                ClientOwner::open_unbound(client_store.fork()?).map_err(RunError::DynamicAddress)?;
         }
 
         let correlation = random16()?;
