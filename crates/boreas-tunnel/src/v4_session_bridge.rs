@@ -1081,6 +1081,17 @@ impl SessionBridge {
 
     pub(crate) fn readiness(&self, now: std::time::Instant) -> crate::v4_session_io::Readiness {
         let mut readiness = self.io.readiness(now);
+        // If MuxQueue still holds frames to start, keep driving without sleeping:
+        // previously readiness only watched socket input when `output` was None,
+        // causing the loop to sleep a full IDLE_WAIT (50 ms) while data sat queued.
+        let mut queued_items = self.queue.class_len(crate::v4_mux_queue::Class::Transport);
+        for lane in Lane::ALL {
+            queued_items += self.queue.class_len(crate::v4_mux_queue::Class::Lane(lane));
+        }
+        if self.in_flight.is_none() && queued_items > 0 {
+            readiness.ready = true;
+            readiness.write = true;
+        }
         readiness.ready |= self.failed || self.pending_input.is_some();
         readiness
     }

@@ -1754,7 +1754,7 @@ impl SessionPump<'_> {
 /// Longest wait without any event. Packets, frames and control messages wake
 /// the owner through descriptors; this only bounds revocation, freshness and
 /// renewal checks, which are far slower.
-pub const IDLE_WAIT: Duration = Duration::from_millis(50);
+pub const IDLE_WAIT: Duration = Duration::from_millis(5);
 /// Wait for sources that have no descriptor (in-memory devices).
 const UNPOLLABLE_WAIT: Duration = Duration::from_millis(1);
 
