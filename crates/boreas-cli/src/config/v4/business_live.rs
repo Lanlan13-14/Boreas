@@ -377,11 +377,11 @@ impl TransportFence for LiveFence {
 }
 
 /// Bound on each direction of one routed session's queues.
-const SESSION_QUEUE_CAP: usize = 512;
+const SESSION_QUEUE_CAP: usize = 16_384;
 /// Packets moved from the physical device per router turn.
 const ROUTER_HOST_BATCH: usize = 256;
 /// Packets moved out of one session's inbound queue per router turn.
-const ROUTER_SESSION_BATCH: usize = 256;
+const ROUTER_SESSION_BATCH: usize = 1024;
 
 /// Wakes one thread out of its readiness wait, at most one write per sleep.
 pub struct Wake {
@@ -501,6 +501,29 @@ impl RouteTable {
             queue.wake.notify();
         }
         true
+    }
+}
+
+impl RouteTable {
+    /// Batch variant of `send`: locks queue once for the whole batch; returns how many were enqueued.
+    fn send_batch(&self, destination: Ipv4Addr, pkts: Vec<Vec<u8>>, sender: &Arc<Wake>) -> usize {
+        if pkts.is_empty() { return 0; }
+        let mut accepted = 0usize;
+        if let Ok(peers) = self.peers.read()
+            && let Some(queue) = peers.get(&destination)
+        {
+            if let Ok(mut packets) = queue.packets.lock() {
+                for p in pkts {
+                    if packets.len() >= SESSION_QUEUE_CAP { break; }
+                    packets.push_back(p);
+                    accepted += 1;
+                }
+            }
+            if accepted > 0 && !Arc::ptr_eq(&queue.wake, sender) {
+                queue.wake.notify();
+            }
+        }
+        accepted
     }
 }
 
@@ -716,11 +739,17 @@ impl CoreRouter {
             let Some(queues) = self.sessions.get(&owner).cloned() else {
                 continue;
             };
-            for _ in 0..ROUTER_SESSION_BATCH {
-                let Some(packet) = queues.from_peer.borrow_mut().pop_front() else {
-                    break;
-                };
+            // Drain up to ROUTER_SESSION_BATCH once (single RefCell borrow), then dispatch in one batch per destination.
+            let batch: Vec<Vec<u8>> = {
+                let mut from_peer = queues.from_peer.borrow_mut();
+                let n = from_peer.len().min(ROUTER_SESSION_BATCH);
+                from_peer.drain(..n).collect()
+            };
+            if !batch.is_empty() {
                 progressed = true;
+            }
+            let mut relay_groups: std::collections::HashMap<Ipv4Addr, Vec<Vec<u8>>> = std::collections::HashMap::new();
+            for packet in batch {
                 let Some((src, dst)) = packet_addresses(&packet) else {
                     self.stats.dropped += 1;
                     continue;
@@ -734,15 +763,18 @@ impl CoreRouter {
                         Ok(()) => self.stats.to_host += 1,
                         Err(TunError::QueueFull) => {
                             queues.from_peer.borrow_mut().push_front(packet);
-                            break;
                         }
                         Err(error) => return Err(error),
                     }
-                } else if self.table.send(dst, packet, &self.wake) {
-                    self.stats.relayed += 1;
                 } else {
-                    self.stats.dropped += 1;
+                    relay_groups.entry(dst).or_default().push(packet);
                 }
+            }
+            for (dst, pkts) in relay_groups {
+                let total = pkts.len() as u64;
+                let accepted = self.table.send_batch(dst, pkts, &self.wake) as u64;
+                self.stats.relayed += accepted;
+                self.stats.dropped += total - accepted;
             }
         }
         Ok(progressed)
@@ -1725,7 +1757,7 @@ impl SessionPump<'_> {
 /// Longest wait without any event. Packets, frames and control messages wake
 /// the owner through descriptors; this only bounds revocation, freshness and
 /// renewal checks, which are far slower.
-pub const IDLE_WAIT: Duration = Duration::from_millis(50);
+pub const IDLE_WAIT: Duration = Duration::from_millis(5);
 /// Wait for sources that have no descriptor (in-memory devices).
 const UNPOLLABLE_WAIT: Duration = Duration::from_millis(1);
 

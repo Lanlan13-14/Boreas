@@ -717,43 +717,55 @@ fn core_data_plane(setup: DataPlaneSetup) {
                 Err(mpsc::TryRecvError::Disconnected) => return,
             }
         }
-        let mut progressed = match router.turn() {
-            Ok(progressed) => progressed,
-            Err(error) => {
-                report(DataPlaneEvent::Fatal(format!("shared TUN failed: {error:?}")));
-                return;
+        // Busy-drain pipeline: run up to 8 router+session passes per poll wakeup so
+        // relayed traffic (session A -> router -> session B) completes inside one
+        // scheduling quantum without rebuilding the pollfd set on every 16 KiB chunk.
+        let mut progressed = false;
+        for _pass in 0..8 {
+            match router.turn() {
+                Ok(moved) => progressed |= moved,
+                Err(error) => {
+                    report(DataPlaneEvent::Fatal(format!("shared TUN failed: {error:?}")));
+                    return;
+                }
             }
-        };
-        // Step only sessions with something to do, so idle ones cost nothing
-        // while another is busy.
-        let now = Instant::now();
-        let mut index = 0;
-        while index < pumps.len() {
-            let live = &mut pumps[index];
-            let ready = live.slot.take().is_some_and(|slot| waiter.is_ready(slot));
-            if !ready && now < live.due && !router.has_queued(live.pump.edge_ip()) {
-                index += 1;
-                continue;
-            }
-            match live.pump.step(None) {
-                bl::Step::Alive(moved) => {
-                    progressed |= moved;
-                    live.due = if moved { now } else { now + bl::IDLE_WAIT };
+            let mut pass_moved = false;
+            let now = Instant::now();
+            let mut index = 0;
+            while index < pumps.len() {
+                let live = &mut pumps[index];
+                let ready = live.slot.take().is_some_and(|slot| waiter.is_ready(slot));
+                if _pass > 0 && !ready && !router.has_queued(live.pump.edge_ip()) {
                     index += 1;
+                    continue;
                 }
-                bl::Step::Finished(_) => {
-                    let live = pumps.swap_remove(index);
-                    router.detach(live.pump.edge_ip());
-                    progressed = true;
-                    report(DataPlaneEvent::Ended { session_id: live.session_id });
+                if _pass == 0 && !ready && now < live.due && !router.has_queued(live.pump.edge_ip()) {
+                    index += 1;
+                    continue;
+                }
+                match live.pump.step(None) {
+                    bl::Step::Alive(moved) => {
+                        pass_moved |= moved;
+                        live.due = if moved { Instant::now() } else { Instant::now() + bl::IDLE_WAIT };
+                        index += 1;
+                    }
+                    bl::Step::Finished(_) => {
+                        let live = pumps.swap_remove(index);
+                        router.detach(live.pump.edge_ip());
+                        pass_moved = true;
+                        report(DataPlaneEvent::Ended { session_id: live.session_id });
+                    }
                 }
             }
-        }
-        match router.turn() {
-            Ok(moved) => progressed |= moved,
-            Err(error) => {
-                report(DataPlaneEvent::Fatal(format!("shared TUN failed: {error:?}")));
-                return;
+            match router.turn() {
+                Ok(moved) => { pass_moved |= moved; progressed |= moved; }
+                Err(error) => {
+                    report(DataPlaneEvent::Fatal(format!("shared TUN failed: {error:?}")));
+                    return;
+                }
+            }
+            if !pass_moved {
+                break;
             }
         }
         // One readiness check over the device, every session socket and the

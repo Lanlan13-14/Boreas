@@ -256,7 +256,7 @@ mod native {
 
     /// Session-contract windows. Configuration deliberately does not own these.
     /// The whole connection; must cover every lane ceiling below.
-    const HELLO_CONN_WINDOW: u32 = HELLO_BUSINESS_CEILING + 65_536;
+    const HELLO_CONN_WINDOW: u32 = 32 * 1024 * 1024;
     const HELLO_STREAM_WINDOW: u32 = HELLO_BUSINESS_CEILING;
     const HELLO_MAX_FRAME: u32 = 16_384;
     const HELLO_LANE_CEILING: u32 = 4_096;
@@ -267,7 +267,7 @@ mod native {
     /// A peer refuses limits above its own, so an Edge built with this value
     /// needs a Core that has it too: upgrade Cores first. The Core answers
     /// older Edges with their own smaller limits (see `clip_limits`).
-    const HELLO_BUSINESS_CEILING: u32 = 1_048_576;
+    const HELLO_BUSINESS_CEILING: u32 = 16 * 1024 * 1024;
     /// Bound on any one durable attachment record.
     const MAX_DURABLE_RECORD: usize = 128 * 1024;
     /// Distinguishes concurrent temp files in this process.
@@ -1393,14 +1393,18 @@ mod native {
                 ClientOwner::open_unbound(client_store.fork()?).map_err(RunError::DynamicAddress)?;
         }
         if client_owner.phase() != boreas_tunnel::v4_address_client::Phase::Idle {
-            // Recovered `Committed` state on THIS session (e.g. process crash
-            // mid-handoff cannot reach here, or in-process retry): do NOT resend
-            // a fresh Allocate. Refuse fail-closed unless already Idle.
-            return Err(RunError::DynamicAddress(
-                super::super::address_owner::AddressOwnerError::ClientState(
-                    boreas_tunnel::v4_address_client::Error::InvalidTransition,
-                ),
-            ));
+            // A fresh ATTACH session (new `grant.session_id()`) inherited local
+            // client state from an earlier process run that died mid-allocation
+            // (e.g. killed/frozen during ADDRESS before persisting a binding).
+            // That unfinished allocation belonged to the previous dead session
+            // and can never be resumed on this session; discard it and start a
+            // clean Idle allocation (server-side replay deduplication handles
+            // any already-received lease).
+            <DurableStore as ClientStateStore>::clear(&mut client_store, observe_time(utc_floor)?)
+                .map_err(|_| RunError::DurableIo)?;
+            client_store = store.fork()?;
+            client_owner =
+                ClientOwner::open_unbound(client_store.fork()?).map_err(RunError::DynamicAddress)?;
         }
 
         let correlation = random16()?;

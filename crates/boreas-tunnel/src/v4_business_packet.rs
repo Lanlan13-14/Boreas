@@ -59,9 +59,9 @@ pub trait PacketAuthority {
 }
 
 /// Plaintext bytes aggregated into one E2E write: exactly one AEAD record.
-const AGGREGATE_LIMIT: usize = 16 * 1024;
+const AGGREGATE_LIMIT: usize = 256 * 1024;
 /// Upper bound of one decrypted read in the batch pump.
-const RX_CHUNK: usize = 64 * 1024;
+const RX_CHUNK: usize = 256 * 1024;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PacketError {
     Closed,
@@ -515,7 +515,7 @@ impl<A: PacketAuthority> BusinessPackets<A> {
                 self.batch_rx_pos = 0;
             }
             let start = self.batch_rx.len();
-            if start >= RX_CHUNK + self.mtu + 2 {
+            if start >= 4 * RX_CHUNK + self.mtu + 2 {
                 break;
             }
             self.batch_rx.resize(start + RX_CHUNK, 0);
