@@ -685,23 +685,12 @@ impl CoreRouter {
         }
     }
 
-    /// Install the cross-Core relay runtime (verified grants only are
-    /// accepted inside it). Without it every cross-Core packet drops,
-    /// exactly as baseline.
-    pub fn with_relay(&mut self, runtime: crate::config::v4::core_relay_runtime::CoreRelayRuntime) {
-        self.relay = Some(Arc::new(Mutex::new(runtime)));
-    }
-
     pub fn with_relay_arc(&mut self, runtime: Arc<Mutex<crate::config::v4::core_relay_runtime::CoreRelayRuntime>>) {
         self.relay = Some(runtime);
     }
 
     pub fn relay_peers(&self) -> Vec<u8> {
         self.relay_outbound.keys().copied().collect()
-    }
-
-    pub fn relay_runtime(&self) -> Option<Arc<Mutex<crate::config::v4::core_relay_runtime::CoreRelayRuntime>>> {
-        self.relay.clone()
     }
 
     /// Drain outbound relay frames queued for one peer (to its stream).
@@ -843,30 +832,26 @@ impl CoreRouter {
                 let accepted = self.table.send_batch(dst, pkts.clone(), &self.wake) as u64;
                 self.stats.relayed += accepted;
                 let mut dropped = total - accepted;
-                if dropped > 0 {
-                    if let Some(runtime) = self.relay.clone() {
-                        let now = relay_now_us().unwrap_or(0);
-                        let rt = runtime.lock().unwrap_or_else(|_| panic!("relay runtime mutex poisoned"));
-                        let peer_core = pkts
-                            .iter()
-                            .skip(accepted as usize)
-                            .next()
-                            .and_then(|p| packet_addresses(p))
-                            .and_then(|(src, d)| {
-                                rt.plan_outbound(src, d, now).ok().map(|plan| (plan.peer_core, src, d))
-                            })
-                            .map(|(peer, _, _)| peer);
-                        if let Some(peer) = peer_core {
-                            let q = self.relay_outbound.entry(peer).or_default();
-                            for p in pkts.into_iter().skip(accepted as usize) {
-                                if q.len() >= crate::config::v4::core_relay_runtime::RELAY_QUEUE_CAP {
-                                    break;
-                                }
-                                q.push_back(p);
-                                dropped -= 1;
+                if dropped > 0 && let Some(runtime) = self.relay.clone() {
+                    let now = relay_now_us().unwrap_or(0);
+                    let rt = runtime.lock().unwrap_or_else(|_| panic!("relay runtime mutex poisoned"));
+                    let peer_core = pkts
+                        .get(accepted as usize)
+                        .and_then(|p| packet_addresses(p))
+                        .and_then(|(src, d)| {
+                            rt.plan_outbound(src, d, now).ok().map(|plan| (plan.peer_core, src, d))
+                        })
+                        .map(|(peer, _, _)| peer);
+                    if let Some(peer) = peer_core {
+                        let q = self.relay_outbound.entry(peer).or_default();
+                        for p in pkts.into_iter().skip(accepted as usize) {
+                            if q.len() >= crate::config::v4::core_relay_runtime::RELAY_QUEUE_CAP {
+                                break;
                             }
-                            self.stats.relayed += 0; // counted on stream send
+                            q.push_back(p);
+                            dropped -= 1;
                         }
+                        self.stats.relayed += 0; // counted on stream send
                     }
                 }
                 self.stats.dropped += dropped;

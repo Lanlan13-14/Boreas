@@ -36,6 +36,7 @@ use boreas_pki::v4_core_relay::{RelayHeads, VerifiedCoreRelayGrant};
 /// slow peer cannot grow memory without bound.
 pub const RELAY_QUEUE_CAP: usize = 1024;
 /// Never queue a relay frame larger than the TUN MTU the sessions use.
+#[cfg(test)]
 pub const RELAY_MAX_PACKET: usize = 4096;
 /// Maximum distinct peer Cores one runtime may track (bounded allocation).
 pub const RELAY_MAX_PEERS: usize = 16;
@@ -47,9 +48,8 @@ pub enum RelayDrop {
     NoGrant,
     /// Grant outside its signed validity window at `now`.
     Expired,
-    /// Grant rolled back (sequence regression / equivocation).
-    Rollback,
     /// Grant no longer matches the current verified directory.
+    #[cfg(test)]
     DirectoryMismatch,
     /// Directory owner is not the grant's peer (non-neighbour multi-hop).
     UnsupportedMultiHop,
@@ -58,8 +58,10 @@ pub enum RelayDrop {
     /// Peer link is down; queued packets are discarded, new ones refused.
     DeadPeer,
     /// Bounded queue full.
+    #[cfg(test)]
     QueueFull,
     /// Malformed/oversized packet.
+    #[cfg(test)]
     BadPacket,
 }
 
@@ -248,10 +250,6 @@ impl CoreRelayRuntime {
         self.peers.contains_key(&peer_core)
     }
 
-    pub fn local_core_id(&self) -> u8 {
-        self.local_core
-    }
-
     /// Drop every grant whose signed validity does not contain `now`
     /// (called on the router cadence; expiry is also checked per packet).
     pub fn expire_grants(&mut self, now: u64) {
@@ -302,6 +300,7 @@ impl CoreRelayRuntime {
     /// Queue one outbound packet for the peer's relay stream (bounded).
     /// Addresses are parsed from the packet itself; a caller's claim can
     /// never widen the signed ranges.
+    #[cfg(test)]
     pub fn enqueue_outbound(&mut self, packet: Vec<u8>, now: u64) -> Result<(), RelayDrop> {
         if packet.is_empty() || packet.len() > RELAY_MAX_PACKET {
             self.stats.dropped_bad_packet += 1;
@@ -344,6 +343,7 @@ impl CoreRelayRuntime {
     /// delivery goes ONLY to the exact local Edge queue (see
     /// [`Self::poll_inbound_for`]), never to the host TUN. A second relay is
     /// never chained: inbound packets are never re-planned outbound.
+    #[cfg(test)]
     pub fn accept_inbound(
         &mut self,
         peer_core: u8,
@@ -393,6 +393,7 @@ impl CoreRelayRuntime {
     }
 
     /// Drain queued outbound packets for `peer_core` (to the relay stream).
+    #[cfg(test)]
     pub fn take_outbound(&mut self, peer_core: u8, max: usize) -> Vec<Vec<u8>> {
         match self.peers.get_mut(&peer_core) {
             Some(link) if link.alive => link.out.drain(..link.out.len().min(max)).collect(),
@@ -403,6 +404,7 @@ impl CoreRelayRuntime {
     /// Drain inbound packets whose destination is exactly `local_edge`.
     /// Packets for other destinations stay queued (the caller's Edge attach
     /// check decides); nothing here can reach the host TUN.
+    #[cfg(test)]
     pub fn poll_inbound_for(&mut self, peer_core: u8, local_edge: Ipv4Addr) -> Vec<Vec<u8>> {
         let Some(link) = self.peers.get_mut(&peer_core) else {
             return Vec::new();
@@ -419,13 +421,11 @@ impl CoreRelayRuntime {
         take
     }
 
+    #[cfg(test)]
     pub fn queued_outbound(&self, peer_core: u8) -> usize {
         self.peers.get(&peer_core).map_or(0, |l| l.out.len())
     }
 
-    pub fn stats(&self) -> RelayStats {
-        self.stats
-    }
 }
 
 fn packet_addresses(packet: &[u8]) -> Option<(Ipv4Addr, Ipv4Addr)> {
@@ -574,6 +574,7 @@ pub fn is_relay_classes(granted_classes: u16) -> bool {
 }
 
 /// Classify a completed exchange as the REVOKE session (unchanged path).
+#[cfg(test)]
 pub fn is_revoke_classes(granted_classes: u16) -> bool {
     granted_classes & REVOKE_HELLO_CLASSES != 0
 }

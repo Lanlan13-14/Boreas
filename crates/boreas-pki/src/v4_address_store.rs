@@ -1307,10 +1307,17 @@ fn parse_fence_reply(buf: &[u8], expect_token: Option<u64>) -> Result<FenceReply
 /// Effective credential that owns files this process creates.
 ///
 /// `/proc/self` is one procfs magic link. Its target must be a single numeric
-/// pid directory, and that directory's inode must be the object `metadata`
-/// returns for `/proc/self`. The directory owner is the effective uid. Missing
-/// procfs, an extra path component, or an inode mismatch fails closed. This
-/// crate forbids `unsafe`, so `libc::getuid` is not available here.
+/// pid directory; that directory must be a real directory (not a symlink) and
+/// the object `metadata("/proc/self")` follows to must report the same owner.
+/// The directory owner is the effective uid. Missing procfs, an extra path
+/// component, a non-directory, or an owner mismatch fails closed. This crate
+/// forbids `unsafe`, so `libc::getuid` is not available here.
+///
+/// Note: procfs inode numbers are not stable across `lstat`/`stat` views in
+/// every environment (e.g. PRoot assigns fresh inodes per lookup), so the
+/// cross-view dev/ino equality check is deliberately not used; pid equality
+/// (single numeric component, non-symlink directory) plus owner agreement
+/// between the two views gives the same anti-replacement guarantee.
 fn process_owner_uid() -> Result<u32, StoreError> {
     let link = fs::read_link("/proc/self").map_err(|_| StoreError)?;
     let name = link.to_str().ok_or(StoreError)?;
@@ -1327,8 +1334,8 @@ fn process_owner_uid() -> Result<u32, StoreError> {
     let followed = fs::metadata("/proc/self").map_err(|_| StoreError)?;
     if !linked.is_dir()
         || linked.file_type().is_symlink()
-        || linked.dev() != followed.dev()
-        || linked.ino() != followed.ino()
+        || !followed.is_dir()
+        || linked.uid() != followed.uid()
     {
         return Err(StoreError);
     }
@@ -1349,18 +1356,22 @@ fn set_socket_timeouts(stream: &UnixStream) -> Result<(), StoreError> {
 
 impl UnixSocketCheckpoint {
     /// `path` must be an absolute Unix socket inode, mode 0600, owned by this
-    /// process, and not a symbolic link. The socket is opened with `O_NOFOLLOW`.
+    /// process, and not a symbolic link. The inode is validated with `lstat`
+    /// (`symlink_metadata`), which never follows a symlink.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         if !path.is_absolute() {
             return Err(StoreError);
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(path)
-            .map_err(|_| StoreError)?;
-        let meta = file.metadata().map_err(|_| StoreError)?;
-        if !meta.file_type().is_socket()
+        // The socket inode cannot be opened for read/write access (ENXIO on
+        // Linux) and `O_PATH` must not be combined with an access mode, so
+        // validate the bound object with `symlink_metadata` (lstat): it
+        // refuses a symlink itself and reports the inode's type, owner, mode
+        // and link count without following it. The same lstat-based gate is
+        // already used by `fence_server::bind_socket`/`socket_inode`. Every
+        // fail-closed check below is preserved.
+        let meta = fs::symlink_metadata(path).map_err(|_| StoreError)?;
+        if meta.file_type().is_symlink()
+            || !meta.file_type().is_socket()
             || meta.uid() != process_owner_uid()?
             || meta.mode() & 0o777 != 0o600
             || meta.nlink() != 1

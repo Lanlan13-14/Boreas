@@ -127,6 +127,7 @@ fn udp_packet(src: Ipv4Addr, dst: Ipv4Addr, seq: u32) -> Vec<u8> {
     let mut b = vec![0u8; 32];
     b[0] = 0x45;
     b[2..4].copy_from_slice(&32u16.to_be_bytes());
+    b[8] = 64;
     b[9] = 17;
     b[12..16].copy_from_slice(&src.octets());
     b[16..20].copy_from_slice(&dst.octets());
@@ -134,6 +135,14 @@ fn udp_packet(src: Ipv4Addr, dst: Ipv4Addr, seq: u32) -> Vec<u8> {
     b[22..24].copy_from_slice(&51820u16.to_be_bytes());
     b[24..26].copy_from_slice(&12u16.to_be_bytes());
     b[28..32].copy_from_slice(&seq.to_be_bytes());
+    let mut sum = 0u32;
+    for word in b[..20].as_chunks::<2>().0 {
+        sum += u32::from(u16::from_be_bytes(*word));
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    b[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
     b
 }
 fn pair(f: &Fixture) -> (CoreRelayRuntime, CoreRelayRuntime) {
@@ -171,7 +180,7 @@ fn distinct_cores_relay_e1_to_e3_and_back_with_real_grants() {
     assert!(c1.accept_inbound(2, true, wire2[0].clone(), NOW).is_ok());
     let got = c1.poll_inbound_for(2, E1);
     assert_eq!(got.len(), 1);
-    assert_eq!(&got[0][24..28], &2u32.to_be_bytes());
+    assert_eq!(&got[0][28..32], &2u32.to_be_bytes());
     // stream-open gate: only the exact verified peer facts pass
     assert!(relay_open_permitted(&c1, 2, 4, [0x22; 32], NOW));
     assert!(!relay_open_permitted(&c1, 2, 4, [0x99; 32], NOW));
@@ -198,7 +207,8 @@ fn forged_source_wrong_dst_no_grant_expired_and_dead_peer_fail_closed() {
     assert_eq!(c1.enqueue_outbound(udp_packet(E1, E3, 3), 100), Err(RelayDrop::Expired));
     c1.expire_grants(100);
     assert!(!c1.has_grant(2));
-    assert_eq!(c1.enqueue_outbound(udp_packet(E1, E3, 3), NOW), Err(RelayDrop::NoGrant));
+    // Removed grants leave no authenticated peer for directory lookup.
+    assert_eq!(c1.enqueue_outbound(udp_packet(E1, E3, 3), NOW), Err(RelayDrop::UnsupportedMultiHop));
     // dead peer: queue discarded, new work refused
     let (mut c1, _) = pair(&f);
     assert!(c1.enqueue_outbound(udp_packet(E1, E3, 4), NOW).is_ok());

@@ -893,16 +893,26 @@ fn diagnose_dynamic_failure(
         let unhex = |s: &str| -> Vec<u8> {
             (0..s.len().saturating_sub(1)).step_by(2).filter_map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect()
         };
+        // Provisioning now renders ML-DSA-65 signatures as compact
+        // `base64:` text to stay inside the document budget.  The real
+        // material parser accepts both spellings; this diagnostic must do so
+        // too, otherwise every valid dynamic artifact is misreported as a
+        // directory failure before it reaches the intentional local-key
+        // binding failure (the issuer does not possess client private keys).
+        let signature = |s: &str| -> Vec<u8> {
+            s.strip_prefix("base64:")
+                .map_or_else(|| unhex(s), |payload| openssl::base64::decode_block(payload).unwrap_or_default())
+        };
         let directory = dec(&get("directory"));
         let directory_ed = unhex(&get("directory-ed25519"));
-        let directory_pq = unhex(&get("directory-mldsa65"));
+        let directory_pq = signature(&get("directory-mldsa65"));
         let fence = dec(&get("fence"));
         let fence_ed = unhex(&get("fence-ed25519"));
-        let fence_pq = unhex(&get("fence-mldsa65"));
+        let fence_pq = signature(&get("fence-mldsa65"));
         let identity_raw = dec(&get("device-identity"));
         let issuer_raw = dec(&get("issuer-authorization"));
         let issuer_ed = unhex(&get("issuer-ed25519"));
-        let issuer_pq = unhex(&get("issuer-mldsa65"));
+        let issuer_pq = signature(&get("issuer-mldsa65"));
         let dhh_v = unhex(&get("directory-head-hash"));
         let dhh32: [u8; 32] = dhh_v.as_slice().try_into().unwrap_or([0; 32]);
         let fhd_v = unhex(&get("fence-head-digest"));

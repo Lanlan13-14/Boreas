@@ -32,14 +32,14 @@ struct Queues {
 }
 
 /// Shared queue handle between CoreRouter and the relay pump thread.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct RelayLeg {
     queues: Arc<Mutex<Queues>>,
 }
 
 impl RelayLeg {
     pub fn new() -> Self {
-        Self { queues: Arc::new(Mutex::new(Queues::default())) }
+        Self::default()
     }
 
     /// Router -> leg: queue one plaintext packet to be sealed to the peer.

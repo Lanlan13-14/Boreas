@@ -364,7 +364,7 @@ fn core_attach_worker(
     let CoreHandshake { exchange, class, admitted, .. } = handshake;
     let material = admitted.as_deref().unwrap_or(scope.named);
     let mut utc_floor = trusted_now_us()?;
-    let mut outcome = match attach_core_with(
+    let mut outcome = attach_core_with(
         exchange,
         scope.config,
         material,
@@ -374,10 +374,7 @@ fn core_attach_worker(
         &mut utc_floor,
         dispatch.as_mut().map(|dispatch| dispatch as &mut dyn AddressDispatch),
         StaticAddressState::Released,
-    ) {
-        Ok(v) => v,
-        Err(e) => return Err(e),
-    };
+    )?;
     if !outcome._session.is_present() {
         return Err(RunError::Permit("session-not-present"));
     }
@@ -1084,9 +1081,8 @@ where
             .map_err(|_| RunError::Permit("core-vip-invalid"))?,
     );
     let mut network = core_shared_network(&config, provisioned_ref, core_vip)
-        .map_err(|error| {
+        .inspect_err(|error| {
             eprintln!("core shared network setup failed: {}", error.render());
-            error
         })?;
     let threads = thread::available_parallelism().map_or(1, usize::from).min(MAX_DATA_PLANE_THREADS);
     let prerequisite = |_| RunError::BusinessPrerequisite(BusinessPrerequisite::TunAndRoute);
@@ -1238,19 +1234,16 @@ where
                             while !stop.load(std::sync::atomic::Ordering::SeqCst) {
                                 let now_us = trusted_now_us().unwrap_or(0);
                                 let deadline = Instant::now() + Duration::from_secs(15);
-                                match super::super::revocation_runtime::dial_relay_core(
+                                if let Ok(exchange) = super::super::revocation_runtime::dial_relay_core(
                                     &local, &cfg, &target.endpoint, &target.evidence,
                                     target.expected, now_us, deadline,
                                 ) {
-                                    Ok(exchange) => {
-                                        let _ = tx.send(RelayDialOutcome::Connected {
-                                            peer_core: target.peer_core,
-                                            peer_generation: target.peer_generation,
-                                            exchange,
-                                        });
-                                        return;
-                                    }
-                                    Err(_) => {}
+                                    let _ = tx.send(RelayDialOutcome::Connected {
+                                        peer_core: target.peer_core,
+                                        peer_generation: target.peer_generation,
+                                        exchange,
+                                    });
+                                    return;
                                 }
                                 let slept = Instant::now();
                                 while slept.elapsed() < backoff {
@@ -1601,11 +1594,8 @@ where
                     let now_open = observe_time(utc_floor).unwrap_or(0);
                     let _synced_now =
                         startup.synchronized(now_open, Instant::now()).unwrap_or(false);
-                    match DynamicPoolRuntime::open(&root.path, startup, provisioned_ref, now_open) {
-                        Ok(opened) => {
-                            dynamic_pool_slot = Some(opened);
-                        }
-                        Err(_) => {}
+                    if let Ok(opened) = DynamicPoolRuntime::open(&root.path, startup, provisioned_ref, now_open) {
+                        dynamic_pool_slot = Some(opened);
                     }
                 }
                 // Clock-floor binding: the worker sampled `now_us` before

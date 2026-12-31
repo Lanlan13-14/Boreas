@@ -264,20 +264,12 @@ fn advance_clock(
     utc: u64,
     mono: Option<Instant>,
 ) -> io::Result<()> {
-    // Concurrent callers sample their own clocks before taking the
-    // owner lock, so a caller whose sample predates a peer's later
-    // sample must not fail (and poison the shared owner) for that
-    // ordering alone. Clamp both floors to their maxima: effective
-    // time never moves backward, and every authorization check that
-    // consumes these floors stays fail-closed.
-    if utc > *floor {
-        *floor = utc;
+    if utc < *floor || mono.is_some_and(|now| mono_floor.is_some_and(|previous| now < previous)) {
+        return Err(bad());
     }
+    *floor = utc;
     if let Some(now) = mono {
-        let stale = mono_floor.is_some_and(|previous| now < previous);
-        if !stale {
-            *mono_floor = Some(now);
-        }
+        *mono_floor = Some(now);
     }
     Ok(())
 }

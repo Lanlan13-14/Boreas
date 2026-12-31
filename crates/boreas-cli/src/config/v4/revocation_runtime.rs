@@ -517,7 +517,7 @@ impl<A> PreparedControl<A> {
                 Err(StartupError::Checkpoint)
             };
         };
-        let mut checkpoint = checkpoint.lock().map_err(|_| StartupError::Checkpoint)?;
+        let checkpoint = checkpoint.get_mut().map_err(|_| StartupError::Checkpoint)?;
         for grant in &self.relay_grants {
             checkpoint
                 .observe(grant)

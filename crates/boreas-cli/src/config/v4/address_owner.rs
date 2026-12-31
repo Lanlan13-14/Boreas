@@ -2337,6 +2337,42 @@ mod owner_production_glue_tests {
     }
 
     #[test]
+    fn persisted_pending_nonce_recovers_in_memory_two_phase() {
+        // Regression (flooding test): a process killed/frozen after
+        // durably persisting its PendingNonce but before sending Allocate
+        // restarts with `open_unbound`, whose address client is Idle with
+        // NO in-memory pending nonce. Recovery must re-enter the
+        // two-phase API with the exact persisted nonce so commit can
+        // transition Idle -> Allocating for that same transaction;
+        // committing without the in-memory begin is InvalidTransition
+        // and the Edge exits before ever obtaining an address.
+        let persisted = PendingNonce::new([0xCD; 16]).expect("non-zero nonce");
+        let decoded = PendingNonce::decode(&persisted.encode().expect("must encode"))
+            .expect("must decode after crash");
+        let mut owner = ClientOwner::open_unbound(MemoryStore::default()).expect("fresh owner");
+        assert_eq!(owner.phase(), Phase::Idle);
+        assert_eq!(owner.pending_allocation(), None);
+        let begun = owner
+            .begin_allocate_persisted(decoded.nonce())
+            .expect("recovery begin with persisted nonce");
+        assert_eq!(begun.nonce(), [0xCD; 16]);
+        assert_eq!(owner.pending_allocation(), Some([0xCD; 16]));
+        let frame = owner
+            .commit_allocate_persisted(decoded.nonce())
+            .expect("recovery commit with persisted nonce");
+        assert_eq!(frame, AddressMessage::Allocate { nonce: [0xCD; 16] });
+        assert_eq!(owner.phase(), Phase::Allocating);
+        assert_eq!(owner.pending_allocation(), None);
+        // A mismatched nonce still refuses (no transaction substitution).
+        let mut other = ClientOwner::open_unbound(MemoryStore::default()).expect("fresh owner");
+        other.begin_allocate_persisted([0xCD; 16]).expect("begin");
+        assert!(matches!(
+            other.commit_allocate_persisted([0xEF; 16]),
+            Err(AddressOwnerError::ClientState(ClientError::InvalidTransition))
+        ));
+    }
+
+    #[test]
     fn duplicate_nonce_is_refused_by_client_state_machine() {
         // ClientOwner::allocate_frame requires an AddressStream, which
         // cannot be built without a live BusinessSession (that needs a

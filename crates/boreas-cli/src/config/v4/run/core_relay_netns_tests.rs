@@ -156,11 +156,11 @@ fn write_core_shards(dir: &Path, core_text: &str) {
 fn rewrite(text: &str, listen_addr: &str, advertise: &str, endpoint: &str) -> String {
     let mut out = String::new();
     for line in text.lines() {
-        if line.starts_with("address = \"") && listen_addr != "" {
+        if line.starts_with("address = \"") && !listen_addr.is_empty() {
             out.push_str(&format!("address = \"{listen_addr}\""));
-        } else if line.starts_with("advertise = \"") && advertise != "" {
+        } else if line.starts_with("advertise = \"") && !advertise.is_empty() {
             out.push_str(&format!("advertise = \"{advertise}\""));
-        } else if line.starts_with("endpoint = ") && endpoint != "" {
+        } else if line.starts_with("endpoint = ") && !endpoint.is_empty() {
             out.push_str(&format!("endpoint = \"{endpoint}\""));
         } else {
             out.push_str(line);
@@ -187,7 +187,7 @@ fn collect_logs(lab_pids: &[u32]) -> String {
 #[test]
 fn three_core_business_relay_over_kernel_tun() {
     use crate::config::v4::control_provision::{
-        dynamic_edge_device_identity_for_core, provision_multi_core, render_core_toml,
+        provision_multi_core, render_core_toml,
         render_edge_toml, MultiCoreSpec,
     };
     use openssl::pkey::{KeyType, PKey};

@@ -261,8 +261,7 @@ fn real_core_to_core_relay_leg_carries_packets_both_ways_encrypted() {
     let crypto4 = Arc::new(BusinessCrypto::new(k4, core4_identity, core5_identity, keys).unwrap());
 
     let epoch = Instant::now();
-    let mut now_tick = || MonoTime::from_millis((epoch.elapsed().as_millis().max(10)) as u64);
-    let now = MonoTime::from_millis(10);
+    let now_tick = || MonoTime::from_millis((epoch.elapsed().as_millis().max(10)) as u64);
     let open = StreamOpen::new(StreamOpenFields {
         class: Lane::Business.code(),
         request_id: 1,
@@ -303,11 +302,11 @@ fn real_core_to_core_relay_leg_carries_packets_both_ways_encrypted() {
     while (verified5_opt.is_none() || verified4_opt.is_none()) && Instant::now() < deadline {
         a.poll(now_tick()).unwrap();
         b.poll(now_tick()).unwrap();
-        if verified5_opt.is_none() {
-            if let Ok(v) = rx.try_recv() { verified5_opt = Some(v.unwrap()); }
+        if verified5_opt.is_none() && let Ok(v) = rx.try_recv() {
+            verified5_opt = Some(v.unwrap());
         }
-        if verified4_opt.is_none() {
-            if let Ok(v) = srx.try_recv() { verified4_opt = Some(v.unwrap()); }
+        if verified4_opt.is_none() && let Ok(v) = srx.try_recv() {
+            verified4_opt = Some(v.unwrap());
         }
         std::thread::yield_now();
     }

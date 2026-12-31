@@ -282,9 +282,15 @@ fn load_joint_core_cfg(core_text: &str) -> Result<crate::config::v4::model::Conf
 fn three_core_joint_provision_prepares_all_cores_with_relay() {
     PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[3; 32]).expect("ML-DSA-65 keygen must work on this backend");
     let now_us = now_utc_us();
-    let tmp = std::env::temp_dir().join(format!("boreas-3core-joint-{}-{}", std::process::id(), now_us));
-    let _ = fs::remove_dir_all(&tmp);
-    fs::create_dir_all(&tmp).unwrap();
+    // Real source loading requires a trusted ancestor chain.
+    let tmp = std::path::PathBuf::from(std::env::var_os("HOME").expect("HOME for config source fixture"))
+        .join(format!(".boreas-3core-joint-{}-{}", std::process::id(), now_us));
+    fs::create_dir(&tmp).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let u32ip = |a: u8, b: u8, c: u8, d: u8| u32::from_be_bytes([a, b, c, d]);
     let root_ed = PKey::generate_ed25519().unwrap();
     let root_pq = gen_mldsa65();

@@ -139,7 +139,7 @@ pub(crate) fn core_state_root_for_config(config: &super::model::Config) -> Resul
 #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
 mod native {
     pub(crate) use super::super::core_relay_runtime::{
-        CoreRelayRuntime, is_relay_classes, is_revoke_classes, relay_open_permitted,
+        CoreRelayRuntime, is_relay_classes, relay_open_permitted,
     };
     pub(crate) fn core_state_root_for_config(config: &Config) -> Result<PathBuf, String> {
         let base = std::env::var_os("BOREAS_TEST_STATE_BASE")
@@ -368,7 +368,6 @@ mod native {
         // Build the single pool-wide dynamic ADDRESS owner for this Core (if
         // `addressing.dynamic` is configured) once per Core process, before
         // accepting any Edge. Static-only Cores pass `None` and are unchanged.
-        let core_dynamic = matches!(&loaded.config.body, Body::Core(c) if c.addressing.dynamic);
         // `DynamicPoolRuntime::open` ends with a synchronized() proof. For
         // a multi-member directory that proof is impossible before
         // `drive_core_reconciliation` below installs both directions, so
@@ -1494,7 +1493,32 @@ mod native {
         // Check persisted pending nonce before generating a new one (crash-safe
         // two-phase Allocate: persist nonce BEFORE sending Allocate).
         let pn = match client_store.read_pending_nonce()? {
-            Some(existing) => existing,
+            Some(_existing) => {
+                // Recovery path: a previous process run durably persisted
+                // this nonce and then died before (or without) completing
+                // its Allocate. That transaction was bound to the dead
+                // session (its lease, if the Core ever committed one,
+                // names the old session id — see the binding/phase
+                // discards above), so it can never be resumed on this
+                // fresh ATTACH session: replaying its nonce only earns a
+                // Duplicate/protocol refusal and the Edge exits before it
+                // has an address. Discard it durably and start a clean
+                // transaction instead; any lease the Core committed for
+                // the dead session expires through its own ACK window
+                // and quarantine, and Core-side replay deduplication
+                // still refuses a second live use of the old nonce.
+                <DurableStore as ClientStateStore>::clear(
+                    &mut client_store,
+                    observe_time(utc_floor)?,
+                )
+                .map_err(|_| RunError::DurableIo)?;
+                client_store = store.fork()?;
+                let p = client_owner
+                    .begin_allocate_persisted(random16()?)
+                    .map_err(RunError::DynamicAddress)?;
+                client_store.save_pending_nonce(&p)?;
+                p
+            }
             None => {
                 let p = client_owner
                     .begin_allocate_persisted(random16()?)
@@ -2000,10 +2024,7 @@ mod native {
                             message: msg,
                             now_us,
                         });
-                        let resp_bytes = match result {
-                            Ok(v) => v,
-                            Err(e) => return Err(e),
-                        };
+                        let resp_bytes = result?;
                         if let Some(framed) = resp_bytes {
                             // `ServerOwner::dispatch` wraps the canonical
                             // `AddressMessage` bytes with the 2-byte big-endian
@@ -3425,22 +3446,6 @@ mod native {
             boreas_crypto::NodeRole::Edge => PeerEntrance::Edge,
             boreas_crypto::NodeRole::Core => PeerEntrance::Core,
             _ => PeerEntrance::Unsupported,
-        }
-    }
-
-    /// Dispatch a completed Core exchange: relay ONLY when its granted
-    /// classes mark the relay session AND a verified grant currently
-    /// permits this exact peer; otherwise the untouched REVOKE path.
-    fn classify_core_exchange(
-        granted_classes: u16,
-        relay_permitted: bool,
-    ) -> PeerEntrance {
-        if is_relay_classes(granted_classes) && relay_permitted {
-            PeerEntrance::CoreRelay
-        } else if is_revoke_classes(granted_classes) {
-            PeerEntrance::Core
-        } else {
-            PeerEntrance::Unsupported
         }
     }
 

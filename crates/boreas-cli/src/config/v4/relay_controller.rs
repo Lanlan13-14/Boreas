@@ -16,12 +16,14 @@
 // (`RelayGate`), freshness. The REVOKE session path is untouched: relay
 // exchanges are classified by granted classes (BUSINESS granted, REVOKE
 // not) and admitted only with a verified grant.
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use boreas_tunnel::v4_admission::{AdmissionGuard, AuthEpoch, CapabilitySet, Class, MonoTime, RelayGrant, VerifiedChannel};
+use boreas_tunnel::v4_admission::{
+    AdmissionGuard, AuthEpoch, CapabilitySet, Class, MonoTime, RelayGrant, VerifiedChannel,
+};
 use boreas_tunnel::v4_business_crypto::BusinessCrypto;
 use boreas_tunnel::v4_business_runtime::BusinessRuntime;
 use boreas_tunnel::v4_business_session::BusinessSession;
@@ -29,7 +31,7 @@ use boreas_tunnel::v4_hello_exchange::VerifiedHelloExchange;
 use boreas_tunnel::v4_relay_leg::RelayLeg;
 use boreas_tunnel::v4_session_policy::LocalCoreTarget;
 use boreas_tunnel::ws::WsKeepaliveInterval;
-use std::num::{NonZeroU64, NonZeroU8};
+use std::num::{NonZeroU8, NonZeroU64};
 
 use super::business_live::{BusinessFreshnessGate, LiveFence, Wake};
 use super::core_relay_runtime::{CoreRelayRuntime, RelayPacketAuthority};
@@ -46,7 +48,9 @@ pub struct RelayGate {
 }
 impl RelayGate {
     pub fn new() -> Self {
-        Self { live: Arc::new(AtomicBool::new(false)) }
+        Self {
+            live: Arc::new(AtomicBool::new(false)),
+        }
     }
     pub fn revoke(&self) {
         self.live.store(false, Ordering::SeqCst);
@@ -77,7 +81,10 @@ pub fn relay_guard(
     }
     let until = MonoTime::from_millis(guard_valid_until_mono_ms.max(1));
     let channel = VerifiedChannel::from_verified_access(
-        Class::Core { core_id: peer_core, generation: NonZeroU64::new(peer_generation).unwrap() },
+        Class::Core {
+            core_id: peer_core,
+            generation: NonZeroU64::new(peer_generation).unwrap(),
+        },
         epoch,
         CapabilitySet::from_bits(CapabilitySet::RELAY.bits() | CapabilitySet::CONTROL.bits())
             .map_err(|_| "bad relay capabilities")?,
@@ -87,7 +94,11 @@ pub fn relay_guard(
     let mut guard = AdmissionGuard::new(channel);
     guard
         .install_relay(
-            RelayGrant { auth_epoch: epoch, policy_epoch, valid_until: until },
+            RelayGrant {
+                auth_epoch: epoch,
+                policy_epoch,
+                valid_until: until,
+            },
             MonoTime::from_millis(0),
         )
         .map_err(|_| "relay grant install refused")?;
@@ -96,11 +107,9 @@ pub fn relay_guard(
 
 /// Controller handle held by the control plane.
 pub struct RelayController {
-    pub peer_core: u8,
     out_tx: mpsc::SyncSender<Vec<u8>>,
     in_rx: mpsc::Receiver<Vec<u8>>,
     pub wake: Arc<Wake>,
-    pub gate: RelayGate,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -161,18 +170,36 @@ impl RelayController {
         let thread = std::thread::Builder::new()
             .name(format!("boreas-relay-{peer_core}"))
             .spawn(move || {
-                relay_pump(
-                    peer_core, session, crypto, runtime, gate_t, out_rx, in_tx, wake_t, stop_t, epoch,
+                RelayPump {
+                    peer_core,
+                    session,
+                    crypto,
+                    runtime,
+                    gate: gate_t,
+                    out_rx,
+                    in_tx,
+                    wake: wake_t,
+                    stop: stop_t,
+                    epoch,
                     initiator_open,
-                );
+                }
+                .run();
             })
             .map_err(|_| "spawn relay pump".to_owned())?;
-        Ok(Self { peer_core, out_tx, in_rx, wake, gate, stop, thread: Some(thread) })
+        Ok(Self {
+            out_tx,
+            in_rx,
+            wake,
+            stop,
+            thread: Some(thread),
+        })
     }
 
     /// Router side: queue one plaintext packet for this peer (bounded).
     pub fn send_to_peer(&self, packet: Vec<u8>) -> Result<(), String> {
-        self.out_tx.try_send(packet).map_err(|e| format!("relay queue: {e}"))?;
+        self.out_tx
+            .try_send(packet)
+            .map_err(|e| format!("relay queue: {e}"))?;
         self.wake.notify();
         Ok(())
     }
@@ -212,7 +239,7 @@ impl Drop for RelayController {
     }
 }
 
-fn relay_pump(
+struct RelayPump {
     peer_core: u8,
     session: BusinessSession,
     crypto: Arc<BusinessCrypto>,
@@ -224,38 +251,72 @@ fn relay_pump(
     stop: Arc<AtomicBool>,
     epoch: Instant,
     initiator_open: Option<boreas_proto::v4::open::StreamOpen>,
-) {
-    let leg = RelayLeg::new();
-    let destination = boreas_pki::expected_vip(peer_core, 1, boreas_pki::NodeRole::Core)
-        .map(std::net::Ipv4Addr::from)
-        .unwrap_or(std::net::Ipv4Addr::UNSPECIFIED);
-    let authority = RelayPacketAuthority::new(runtime.clone(), peer_core, gate.clone());
-    struct GateAdapter { live: Arc<AtomicBool> }
-    impl BusinessFreshnessGate for GateAdapter {
-        fn is_current(&self) -> bool { self.live.load(Ordering::SeqCst) }
-    }
-    let fence = LiveFence::new(Arc::new(GateAdapter { live: gate.live.clone() }));
-    // NOTE: the control-plane owner sets `peer_alive=true` and restores the
-    // gate BEFORE spawning this pump (it re-verified synchronized +
-    // directory + grant + fence), so `BusinessRuntime::new`'s synchronous
-    // authority check sees a live leg deterministically. A failure here is
-    // THIS peer's failure only: it must never revoke the shared gate and
-    // kill every other peer's pump.
-    let mut rt = match BusinessRuntime::new(session, leg.clone(), authority, fence, crypto, destination, RELAY_MTU) {
-        Ok(rt) => rt,
-        Err(_) => {
-            if let Ok(mut g) = runtime.lock() {
-                g.set_peer_alive(peer_core, false);
-            }
-            leg.close();
-            wake.notify();
-            return;
+}
+
+impl RelayPump {
+    fn run(self) {
+        let Self {
+            peer_core,
+            session,
+            crypto,
+            runtime,
+            gate,
+            out_rx,
+            in_tx,
+            wake,
+            stop,
+            epoch,
+            initiator_open,
+        } = self;
+        let leg = RelayLeg::new();
+        let destination = boreas_pki::expected_vip(peer_core, 1, boreas_pki::NodeRole::Core)
+            .map(std::net::Ipv4Addr::from)
+            .unwrap_or(std::net::Ipv4Addr::UNSPECIFIED);
+        let authority = RelayPacketAuthority::new(runtime.clone(), peer_core, gate.clone());
+        struct GateAdapter {
+            live: Arc<AtomicBool>,
         }
-    };
-    rt.route_all_destinations();
-    let mono = || MonoTime::from_millis(epoch.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
-    if let Some(open) = initiator_open {
-        if rt.initiate(open, mono(), Instant::now() + Duration::from_secs(15)).is_err() {
+        impl BusinessFreshnessGate for GateAdapter {
+            fn is_current(&self) -> bool {
+                self.live.load(Ordering::SeqCst)
+            }
+        }
+        let fence = LiveFence::new(Arc::new(GateAdapter {
+            live: gate.live.clone(),
+        }));
+        // NOTE: the control-plane owner sets `peer_alive=true` and restores the
+        // gate BEFORE spawning this pump (it re-verified synchronized +
+        // directory + grant + fence), so `BusinessRuntime::new`'s synchronous
+        // authority check sees a live leg deterministically. A failure here is
+        // THIS peer's failure only: it must never revoke the shared gate and
+        // kill every other peer's pump.
+        let mut rt = match BusinessRuntime::new(
+            session,
+            leg.clone(),
+            authority,
+            fence,
+            crypto,
+            destination,
+            RELAY_MTU,
+        ) {
+            Ok(rt) => rt,
+            Err(_) => {
+                if let Ok(mut g) = runtime.lock() {
+                    g.set_peer_alive(peer_core, false);
+                }
+                leg.close();
+                wake.notify();
+                return;
+            }
+        };
+        rt.route_all_destinations();
+        let mono =
+            || MonoTime::from_millis(epoch.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
+        if let Some(open) = initiator_open
+            && rt
+                .initiate(open, mono(), Instant::now() + Duration::from_secs(15))
+                .is_err()
+        {
             if let Ok(mut g) = runtime.lock() {
                 g.set_peer_alive(peer_core, false);
             }
@@ -264,36 +325,36 @@ fn relay_pump(
             wake.notify();
             return;
         }
-    }
-    let mut last_drain = Instant::now();
-    while !stop.load(Ordering::SeqCst) && gate.is_live() {
-        // Router -> leg.
-        while let Ok(pkt) = out_rx.try_recv() {
-            if leg.push_to_peer(pkt).is_err() {
-                break;
-            }
-        }
-        match rt.tick(mono(), Instant::now() + Duration::from_secs(15)) {
-            Ok(_) => {}
-            Err(_) => break,
-        }
-        // Leg -> router (throttle channel fills).
-        if last_drain.elapsed() >= Duration::from_millis(1) {
-            last_drain = Instant::now();
-            for pkt in leg.take_from_peer(RELAY_CHANNEL_CAP) {
-                if in_tx.try_send(pkt).is_ok() {
-                    wake.notify();
+        let mut last_drain = Instant::now();
+        while !stop.load(Ordering::SeqCst) && gate.is_live() {
+            // Router -> leg.
+            while let Ok(pkt) = out_rx.try_recv() {
+                if leg.push_to_peer(pkt).is_err() {
+                    break;
                 }
             }
+            match rt.tick(mono(), Instant::now() + Duration::from_secs(15)) {
+                Ok(_) => {}
+                Err(_) => break,
+            }
+            // Leg -> router (throttle channel fills).
+            if last_drain.elapsed() >= Duration::from_millis(1) {
+                last_drain = Instant::now();
+                for pkt in leg.take_from_peer(RELAY_CHANNEL_CAP) {
+                    if in_tx.try_send(pkt).is_ok() {
+                        wake.notify();
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_micros(200));
         }
-        std::thread::sleep(Duration::from_micros(200));
+        // This peer's leg is down. Mark ONLY this peer dead (never the shared
+        // gate), then wake the owner to reap and retry.
+        if let Ok(mut g) = runtime.lock() {
+            g.set_peer_alive(peer_core, false);
+        }
+        rt.shutdown();
+        leg.close();
+        wake.notify();
     }
-    // This peer's leg is down. Mark ONLY this peer dead (never the shared
-    // gate), then wake the owner to reap and retry.
-    if let Ok(mut g) = runtime.lock() {
-        g.set_peer_alive(peer_core, false);
-    }
-    rt.shutdown();
-    leg.close();
-    wake.notify();
 }
