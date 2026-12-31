@@ -27,6 +27,11 @@ mod dynamic_live {
     include!("dynamic_live_owner_tests.rs");
 }
 
+mod core_relay_netns {
+    use super::*;
+    include!("core_relay_netns_tests.rs");
+}
+
 fn load_error_is_bind(text: &str) -> bool {
     match load::validate(
         source::Shape::SingleFile,

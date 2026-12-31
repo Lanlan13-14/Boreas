@@ -3172,3 +3172,9 @@ fn flooding_or_frozen_edges_do_not_hold_up_others() {
     println!("frozen-device gap {gap_ms} ms, slowest attach under load {} ms", slowest.as_millis());
     assert!(bad.0.is_empty(), "control plane starved: {:?}", bad.0);
 }
+
+// Task D re-export seam: the three-Core cross-Core BUSINESS relay netns test
+// lives in `core_relay_netns_tests.rs` (module `super::core_relay_netns` in
+// tests.rs). Re-exported here so `netns_test_body` child roles and the
+// existing NetLab harness resolve it from this module too.
+pub(crate) use super::core_relay_netns::three_core_business_relay_over_kernel_tun;

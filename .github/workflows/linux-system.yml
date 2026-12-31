@@ -93,6 +93,12 @@ jobs:
             cargo test --locked -p boreas-cli --bin boreas \
               --features openssl-inner-tls \
               config::v4::run::native::tests::dynamic_live::static_edges_coexist_and_keep_their_address_across_reconnects -- --nocapture --test-threads=1
+      - name: Verify three-Core BUSINESS relay over kernel TUN (C1<->C3, C2 no grant)
+        run: |
+          sudo -E env "PATH=$PATH" BOREAS_FULL_NETNS_TEST=1 \
+            cargo test --locked -p boreas-cli --bin boreas \
+              --features openssl-inner-tls \
+              config::v4::run::native::tests::core_relay_netns::three_core_business_relay_over_kernel_tun -- --nocapture --test-threads=1
       - name: Verify flooding and frozen Edges do not hold up others
         run: |
           sudo -E env "PATH=$PATH" BOREAS_FULL_NETNS_TEST=1 \
