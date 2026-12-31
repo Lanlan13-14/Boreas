@@ -2271,7 +2271,7 @@ fn two_netns_full_processes_forward_udp_over_kernel_tun() {
     let _ = fs::remove_dir_all(&base);
 }
 
-fn ns_exec_out(pid: u32, cmd: &str) -> String {
+pub(super) fn ns_exec_out(pid: u32, cmd: &str) -> String {
     let out = std::process::Command::new("nsenter")
         .args(["--target", &pid.to_string(), "--net", "--mount", "--", "sh", "-c", cmd])
         .output()
@@ -2279,7 +2279,7 @@ fn ns_exec_out(pid: u32, cmd: &str) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-fn safe_test_base_dir(tag: &str) -> PathBuf {
+pub(super) fn safe_test_base_dir(tag: &str) -> PathBuf {
     let pid = std::process::id();
     for root in [PathBuf::from("/var/lib"), std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/root"))] {
         let cand = root.join(format!("boreas-test-{tag}-{pid}"));
@@ -2374,14 +2374,14 @@ fn admitted_edges_have_independent_attach_replay_counters() {
 
 /// Kills and reaps every registered child when dropped, including on panic,
 /// so a failed netns test never leaves Core/Edge processes behind.
-struct ChildGuard(std::sync::Mutex<Vec<std::process::Child>>);
+pub(super) struct ChildGuard(pub(super) std::sync::Mutex<Vec<std::process::Child>>);
 impl ChildGuard {
-    fn keep(&self, child: std::process::Child) -> u32 {
+    pub(super) fn keep(&self, child: std::process::Child) -> u32 {
         let pid = child.id();
         self.0.lock().unwrap().push(child);
         pid
     }
-    fn kill(&self, pid: u32) {
+    pub(super) fn kill(&self, pid: u32) {
         let mut children = self.0.lock().unwrap();
         if let Some(index) = children.iter().position(|c| c.id() == pid) {
             let mut child = children.swap_remove(index);
@@ -2389,7 +2389,7 @@ impl ChildGuard {
             let _ = child.wait();
         }
     }
-    fn exited(&self, pid: u32) -> Option<std::process::ExitStatus> {
+    pub(super) fn exited(&self, pid: u32) -> Option<std::process::ExitStatus> {
         let mut children = self.0.lock().unwrap();
         children.iter_mut().find(|c| c.id() == pid).and_then(|c| c.try_wait().unwrap())
     }
@@ -2406,7 +2406,7 @@ impl Drop for ChildGuard {
 
 /// Entry of every netns test: runs the child roles in their own processes and
 /// re-executes `test` inside an isolated outer namespace. `false`: skip.
-fn netns_test_body(test: &str) -> bool {
+pub(super) fn netns_test_body(test: &str) -> bool {
     if let Ok(path) = std::env::var("BOREAS_NN_CHILD_CORE") {
         let r = super::super::start(&path);
         assert!(r.0 == 0 && r.1 == CORE_STOPPED, "Core process exited unexpectedly: {r:?}");
@@ -2702,15 +2702,15 @@ fn ns_ok(pid: u32, cmd: &str) {
 
 /// Collects shortfalls so one run reports every broken path at once.
 #[derive(Default)]
-struct Shortfalls(Vec<String>);
+pub(super) struct Shortfalls(pub(super) Vec<String>);
 
 impl Shortfalls {
-    fn at_least(&mut self, what: &str, got: u32, want: u32) {
+    pub(super) fn at_least(&mut self, what: &str, got: u32, want: u32) {
         if got < want {
             self.0.push(format!("{what}: {got}, want {want}"));
         }
     }
-    fn check(&mut self, what: &str, ok: bool) {
+    pub(super) fn check(&mut self, what: &str, ok: bool) {
         if !ok {
             self.0.push(what.to_owned());
         }
@@ -3172,9 +3172,3 @@ fn flooding_or_frozen_edges_do_not_hold_up_others() {
     println!("frozen-device gap {gap_ms} ms, slowest attach under load {} ms", slowest.as_millis());
     assert!(bad.0.is_empty(), "control plane starved: {:?}", bad.0);
 }
-
-// Task D re-export seam: the three-Core cross-Core BUSINESS relay netns test
-// lives in `core_relay_netns_tests.rs` (module `super::core_relay_netns` in
-// tests.rs). Re-exported here so `netns_test_body` child roles and the
-// existing NetLab harness resolve it from this module too.
-pub(crate) use super::core_relay_netns::three_core_business_relay_over_kernel_tun;

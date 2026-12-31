@@ -1,46 +1,47 @@
-//! Three real Core processes in independent net+mount namespaces forwarding
-//! dynamic-lease Edge UDP over kernel TUNs through the production
-//! Core<->Core encrypted BUSINESS relay leg (`three_core_business_relay_over_kernel_tun`).
-//!
-//! Topology (every interface lives inside the outer test namespace; the host
-//! sees none of this and its default state is never touched):
-//!
-//! ```text
-//!   E1 ns --10.210.1.2/24-- 10.210.1.1-- C1 ns
-//!                                        \ 10.210.0.1
-//!   C2 ns ---------------- 10.210.0.2 -- br0 (single bridge, outer ns)
-//!                                        / 10.210.0.3
-//!   C3 ns --10.210.3.1/24-- 10.210.3.2/24-- E3 ns
-//! ```
-//!
-//! The Cores' signed `Endpoints` locators point at the bridge addresses via
-//! `MultiCoreSpec::core_hosts` (Task C signs them; peer dialing uses only
-//! those signed locators). One veth per Core on one bridge keeps ARP/route
-//! selection unambiguous.
-//!
-//! All three Cores are provisioned by ONE `control_provision::provision_multi_core`
-//! fixture (single root, shared policy/joint membership/joint directory); only
-//! C1<->C3 carry root-signed relay grants. C2 joins the control ring with real
-//! processes but holds no grant, so traffic for its range and traffic it might
-//! relay toward C3 must get no reply. Edges attach dynamically (real ATTACH,
-//! lease IP from their home Core's range) and UDP echo payloads are checked
-//! byte-exact in both directions. Killing C3 must stop E1->E3 replies.
-//!
-//! Gated by `BOREAS_FULL_NETNS_TEST=1` (shared `netns_test_body`): without it
-//! the test returns immediately and has NOT exercised anything. The harness
-//! re-executes this binary inside an outer unshare and runs Core/Edge roles
-//! in child processes via `nsenter` (same pattern as `NetLab` in
-//! `dynamic_live_owner_tests.rs`, whose helpers are reused through
-//! `super::dynamic_live`), under a 180 s test-side deadline, with
-//! `ChildGuard` cleanup of every namespace keeper and process on drop.
-//!
-//! Dependencies (merged by the integrator, see /var/minis/workspace/xcore-e2e-interface.md):
-//! Task A `boreas_pki::v4_core_relay`, Task C `provision_multi_core` fixture,
-//! Task B production Core<->Core relay wiring in the Core multiplexer.
+// Three real Core processes in independent net+mount namespaces forwarding
+// dynamic-lease Edge UDP over kernel TUNs through the production
+// Core<->Core encrypted BUSINESS relay leg (`three_core_business_relay_over_kernel_tun`).
+//
+// Topology (every interface lives inside the outer test namespace; the host
+// sees none of this and its default state is never touched):
+//
+// ```text
+//   E1 ns --10.210.1.2/24-- 10.210.1.1-- C1 ns
+//                                        \ 10.210.0.1
+//   C2 ns ---------------- 10.210.0.2 -- br0 (single bridge, outer ns)
+//                                        / 10.210.0.3
+//   C3 ns --10.210.3.1/24-- 10.210.3.2/24-- E3 ns
+// ```
+//
+// The Cores' signed `Endpoints` locators point at the bridge addresses via
+// `MultiCoreSpec::core_hosts` (Task C signs them; peer dialing uses only
+// those signed locators). One veth per Core on one bridge keeps ARP/route
+// selection unambiguous.
+//
+// All three Cores are provisioned by ONE `control_provision::provision_multi_core`
+// fixture (single root, shared policy/joint membership/joint directory); only
+// C1<->C3 carry root-signed relay grants. C2 joins the control ring with real
+// processes but holds no grant, so traffic for its range and traffic it might
+// relay toward C3 must get no reply. Edges attach dynamically (real ATTACH,
+// lease IP from their home Core's range) and UDP echo payloads are checked
+// byte-exact in both directions. Killing C3 must stop E1->E3 replies.
+//
+// Gated by `BOREAS_FULL_NETNS_TEST=1` (shared `netns_test_body`): without it
+// the test returns immediately and has NOT exercised anything. The harness
+// re-executes this binary inside an outer unshare and runs Core/Edge roles
+// in child processes via `nsenter` (same pattern as `NetLab` in
+// `dynamic_live_owner_tests.rs`, whose helpers are reused through
+// `super::dynamic_live`), under a 180 s test-side deadline, with
+// `ChildGuard` cleanup of every namespace keeper and process on drop.
+//
+// Dependencies (merged by the integrator, see /var/minis/workspace/xcore-e2e-interface.md):
+// Task A `boreas_pki::v4_core_relay`, Task C `provision_multi_core` fixture,
+// Task B production Core<->Core relay wiring in the Core multiplexer.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::fs::OpenOptions;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -71,42 +72,89 @@ fn free_port() -> u16 {
         .port()
 }
 
-/// Split a rendered joint Core document into directory shards at
-/// table-header boundaries (same scheme as Task C's `load_joint_core_cfg`):
-/// each shard stays a valid standalone TOML chunk <= 64 KiB, sections
-/// continuing across a size split re-open their header. The shards are
-/// written as `<dir>/shardNN.toml` and consumed through the REAL
-/// `load::load` directory entry (256 KiB total cap is NOT widened; the
-/// joint three-Core evidence simply does not fit one file).
+/// Redirect a child's stdout+stderr to a fresh private (0600) log file
+/// under `base/logs`, keeping the FULL output for debugging instead of
+/// discarding it via `Stdio::null()`. Returns the log path; the file
+/// lives inside the 0700 test base, so no config/PEM content is ever
+/// printed to the test log -- failures surface only the log PATH plus
+/// exit status / route diagnostics (see `collect_logs`).
+fn open_child_log(base: &Path, name: &str) -> PathBuf {
+    let dir = base.join("logs");
+    fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = dir.join(format!("{name}.log"));
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&path)
+        .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    path
+}
+
+fn child_log_stdio(base: &Path, name: &str) -> (Stdio, Stdio) {
+    let path = open_child_log(base, name);
+    let out = OpenOptions::new().write(true).open(&path).unwrap();
+    let err = OpenOptions::new().write(true).open(&path).unwrap();
+    (Stdio::from(out), Stdio::from(err))
+}
+
+/// Write a rendered joint Core document as directory shards under the REAL
+/// `source::load` directory budgets: each shard <= 64 KiB and the shards
+/// together <= 256 KiB in total. Splitting happens ONLY at a top-level
+/// table/array-table header boundary, and every top-level section
+/// (including its whole array-of-tables leaf, e.g. `[[listen]]` or
+/// `[[core.control.peers]]`) stays inside ONE shard: shards are merged
+/// as opaque array leaves, so the same array/table-array path must never
+/// be repeated across shards, and a plain-table section likewise is
+/// never continued under a re-opened header in a later shard (its scalar
+/// leaves would collide as duplicates). A single section larger than
+/// 64 KiB or a document larger than 256 KiB in total therefore FAILS
+/// HERE with the measured sizes instead of producing shards the real
+/// loader would reject; widening those production budgets is out of
+/// scope for this test. Shards are written as `<dir>/shardNN.toml`.
 fn write_core_shards(dir: &Path, core_text: &str) {
+    fn is_header(line: &str) -> bool {
+        line.starts_with("[[") || (line.starts_with('[') && line.ends_with(']'))
+    }
+    // Section = preamble (version/root keys) or one header + its body lines.
+    let mut sections: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for line in core_text.lines() {
+        if is_header(line) && !cur.trim().is_empty() {
+            sections.push(std::mem::take(&mut cur));
+        }
+        cur.push_str(line);
+        cur.push('\n');
+    }
+    if !cur.trim().is_empty() {
+        sections.push(cur);
+    }
+    for (index, section) in sections.iter().enumerate() {
+        let head = section.lines().next().unwrap_or("");
+        assert!(
+            section.len() <= 64 * 1024,
+            "core section {index} ({head}) is {} bytes > 64 KiB shard cap;              directory sharding cannot split an array/table-array leaf              without duplicating its path across shards",
+            section.len()
+        );
+    }
+    let total: usize = sections.iter().map(String::len).sum();
+    assert!(
+        total <= 256 * 1024,
+        "core document is {total} bytes > 256 KiB total cap          (MAX_TOTAL_BYTES); directory sharding does not raise the total"
+    );
     fs::create_dir_all(dir).unwrap();
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
     let mut chunks: Vec<String> = Vec::new();
     let mut cur = String::new();
-    let mut cur_header = String::new();
-    for line in core_text.lines() {
-        let is_header = line.starts_with("[[") || (line.starts_with('[') && line.ends_with(']'));
-        if is_header && cur.len() > 4096 {
+    for section in sections {
+        if !cur.is_empty() && cur.len() + section.len() > 64 * 1024 {
             chunks.push(std::mem::take(&mut cur));
-            cur_header = line.to_owned();
-            cur.push_str(line);
-            cur.push('\n');
-        } else {
-            if is_header {
-                cur_header = line.to_owned();
-            }
-            cur.push_str(line);
-            cur.push('\n');
         }
-        if cur.len() > 60 * 1024 {
-            chunks.push(std::mem::take(&mut cur));
-            if !cur_header.is_empty() {
-                cur.push_str(&cur_header);
-                cur.push('\n');
-            }
-        }
+        cur.push_str(&section);
     }
-    if !cur.trim().is_empty() {
+    if !cur.is_empty() {
         chunks.push(cur);
     }
     for (i, chunk) in chunks.iter().enumerate() {
@@ -136,7 +184,7 @@ fn rewrite(text: &str, listen_addr: &str, advertise: &str, endpoint: &str) -> St
 /// only. Config documents (private keys/secrets) are never dumped.
 fn collect_logs(lab_pids: &[u32]) -> String {
     let mut log = String::new();
-    for (name, pid) in lab_pids.iter().zip(["C1", "C2", "C3", "E1", "E3"].iter()) {
+    for (pid, name) in lab_pids.iter().zip(["C1", "C2", "C3", "E1", "E3"].iter()) {
         log.push_str(&format!(
             "\n--- {name} ns {pid} ---\n{}\n{}",
             ns_exec_out(*pid, "ip -4 -o address show scope global"),
@@ -165,9 +213,20 @@ fn three_core_business_relay_over_kernel_tun() {
         panic!("ML-DSA-65 unavailable; cannot run three-Core fixture");
     }
 
+    // Private test base (0700, removed on success at the end). Created
+    // before any spawn so every child can redirect stdout/stderr to a
+    // 0600 log file under `base/logs` instead of Stdio::null().
+    let base = super::dynamic_live::safe_test_base_dir("nn-xcore3");
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+
     // ---- namespace keepers: C1, C2, C3, E1, E3 (net+mount, own sysfs) ----
     let children = ChildGuard(std::sync::Mutex::new(Vec::new()));
-    let keeper = || {
+    let mut keeper_seq = 0u32;
+    let mut keeper = |children: &ChildGuard| {
+        keeper_seq += 1;
+        let (out, err) = child_log_stdio(&base, &format!("keeper{keeper_seq}"));
         children.keep(
             Command::new("unshare")
                 .args([
@@ -178,13 +237,17 @@ fn three_core_business_relay_over_kernel_tun() {
                     "-c",
                     "mount --make-rprivate / && mount -t sysfs sysfs /sys && exec sleep 300",
                 ])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stdout(out)
+                .stderr(err)
                 .spawn()
                 .unwrap(),
         )
     };
-    let (c1_ns, c2_ns, c3_ns, e1_ns, e3_ns) = (keeper(), keeper(), keeper(), keeper(), keeper());
+    let c1_ns = keeper(&children);
+    let c2_ns = keeper(&children);
+    let c3_ns = keeper(&children);
+    let e1_ns = keeper(&children);
+    let e3_ns = keeper(&children);
     let all_ns = [c1_ns, c2_ns, c3_ns, e1_ns, e3_ns];
     thread::sleep(Duration::from_millis(300));
 
@@ -247,10 +310,6 @@ fn three_core_business_relay_over_kernel_tun() {
     veth("c3e3", "e3c3", c3_ns, e3_ns, "10.210.3.1/24", "10.210.3.2/24"); // C3<->E3 edge leg
 
     // ---- ONE shared-root fixture for all three Cores ----
-    let base = super::dynamic_live::safe_test_base_dir("nn-xcore3");
-    let _ = fs::remove_dir_all(&base);
-    fs::create_dir_all(&base).unwrap();
-    fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
     let cfg_dir = private_dir(&base, "cfg");
 
     // State dirs MUST be exactly the paths the runtime derives from
@@ -273,7 +332,7 @@ fn three_core_business_relay_over_kernel_tun() {
     }
 
     let ports = [free_port(), free_port(), free_port()];
-    let now_us = crate::config::v4::revocation_runtime::trusted_now_us().unwrap_or_default();
+    let now_us = super::super::trusted_now_us().unwrap_or_default();
     let spec = MultiCoreSpec {
         net_id,
         overlay_base: [10, 20, 0, 0],
@@ -386,9 +445,10 @@ fn three_core_business_relay_over_kernel_tun() {
 
     // ---- process spawn helpers (ChildGuard keeps every child) ----
     let exe = std::env::current_exe().unwrap();
-    let spawn_role = |ns: u32, var: &str, cfg: &Path, state: &Path| -> u32 {
+    let spawn_role = |ns: u32, var: &str, cfg: &Path, state: &Path, log_name: &str| -> u32 {
         fs::create_dir_all(state).unwrap();
         fs::set_permissions(state, fs::Permissions::from_mode(0o700)).unwrap();
+        let (out, err) = child_log_stdio(&base, log_name);
         children.keep(
             Command::new("nsenter")
                 .args(["--target", &ns.to_string(), "--net", "--mount", "--", "env"])
@@ -397,8 +457,8 @@ fn three_core_business_relay_over_kernel_tun() {
                 .arg("BOREAS_BUSINESS_TEST_DURATION_SECS=150")
                 .arg(exe.to_str().unwrap())
                 .args(["--exact", TEST, "--nocapture"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stdout(out)
+                .stderr(err)
                 .spawn()
                 .unwrap(),
         )
@@ -408,21 +468,22 @@ fn three_core_business_relay_over_kernel_tun() {
     // Cores first (C2 included: real control participant, no relay grant).
     // BOREAS_TEST_STATE_BASE = run_bases[i], whose derived
     // v4/<net>/core/default == state_dirs[i] pre-created by the fixture.
-    let c1 = spawn_role(c1_ns, "BOREAS_NN_CHILD_CORE", &core_cfgs[0], &run_bases[0]);
-    let c2 = spawn_role(c2_ns, "BOREAS_NN_CHILD_CORE", &core_cfgs[1], &run_bases[1]);
-    let c3 = spawn_role(c3_ns, "BOREAS_NN_CHILD_CORE", &core_cfgs[2], &run_bases[2]);
+    let c1 = spawn_role(c1_ns, "BOREAS_NN_CHILD_CORE", &core_cfgs[0], &run_bases[0], "core1");
+    let c2 = spawn_role(c2_ns, "BOREAS_NN_CHILD_CORE", &core_cfgs[1], &run_bases[1], "core2");
+    let c3 = spawn_role(c3_ns, "BOREAS_NN_CHILD_CORE", &core_cfgs[2], &run_bases[2], "core3");
     thread::sleep(Duration::from_secs(2));
     if !(alive(c1) && alive(c2) && alive(c3)) {
         panic!(
-            "a Core process exited at startup (c1={} c2={} c3={})\n{}",
-            alive(c1),
-            alive(c2),
-            alive(c3),
+            "a Core process exited at startup (c1={:?} c2={:?} c3={:?}) logs={} route:\n{}",
+            children.exited(c1),
+            children.exited(c2),
+            children.exited(c3),
+            base.join("logs").display(),
             collect_logs(&all_ns)
         );
     }
-    let e1 = spawn_role(e1_ns, "BOREAS_NN_CHILD_EDGE", &e1_cfg, &base.join("run-e1"));
-    let e3 = spawn_role(e3_ns, "BOREAS_NN_CHILD_EDGE", &e3_cfg, &base.join("run-e3"));
+    let e1 = spawn_role(e1_ns, "BOREAS_NN_CHILD_EDGE", &e1_cfg, &base.join("run-e1"), "edge1");
+    let e3 = spawn_role(e3_ns, "BOREAS_NN_CHILD_EDGE", &e3_cfg, &base.join("run-e3"), "edge3");
 
     // Wait for dynamic leases: boreas%d TUN carrying the lease IP plus the
     // overlay route, inside each Edge namespace.
@@ -453,22 +514,23 @@ fn three_core_business_relay_over_kernel_tun() {
     bad.check("E3 lease in C3 range", e3_ip.starts_with("10.20.3."));
 
     // UDP echo servers bound to the lease IPs inside each Edge namespace.
-    let echo_in = |ns: u32, ip: &str| {
+    let echo_in = |ns: u32, ip: &str, log_name: &str| {
         let script = format!(
             "import socket\ns=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\ns.bind(('{ip}',{ECHO_PORT}))\ns.settimeout(120)\ntry:\n    while True:\n        d,a=s.recvfrom(4096)\n        s.sendto(b'ECHO:'+d,a)\nexcept Exception:\n    pass\n"
         );
+        let (out, err) = child_log_stdio(&base, log_name);
         children.keep(
             Command::new("nsenter")
                 .args(["--target", &ns.to_string(), "--net", "--mount", "--", "python3", "-c", &script])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stdout(out)
+                .stderr(err)
                 .spawn()
                 .unwrap(),
         );
         thread::sleep(Duration::from_millis(300));
     };
-    echo_in(e1_ns, &e1_ip);
-    echo_in(e3_ns, &e3_ip);
+    echo_in(e1_ns, &e1_ip, "echo-e1");
+    echo_in(e3_ns, &e3_ip, "echo-e3");
 
     // Exact-payload ping: returns the count of datagrams whose reply equals
     // the expected payload byte-for-byte.
@@ -522,8 +584,9 @@ fn three_core_business_relay_over_kernel_tun() {
 
     if !bad.0.is_empty() {
         panic!(
-            "three-Core relay E2E shortfalls: {:?}\n{}",
+            "three-Core relay E2E shortfalls: {:?} logs={} route:\n{}",
             bad.0,
+            base.join("logs").display(),
             collect_logs(&all_ns)
         );
     }

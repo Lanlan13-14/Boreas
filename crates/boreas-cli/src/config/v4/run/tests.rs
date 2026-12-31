@@ -28,7 +28,6 @@ mod dynamic_live {
 }
 
 mod core_relay_netns {
-    use super::*;
     include!("core_relay_netns_tests.rs");
 }
 
