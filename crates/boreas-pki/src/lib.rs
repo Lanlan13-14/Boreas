@@ -33,6 +33,11 @@ pub mod v4_address;
 /// NetworkRoot-signed, globally disjoint dynamic address directory.
 #[cfg(feature = "openssl-backend")]
 pub mod v4_address_directory;
+/// NetworkRoot dual-signed Core relay grant (explicit root authorization for
+/// a named Core pair; pair/SPKI/range binding, not role inference).
+/// In-memory `RelayHeads` is a volatile floor only — persistence is the integrator's duty.
+#[cfg(feature = "openssl-backend")]
+pub mod v4_core_relay;
 /// Root-signed allocator incarnation; not by itself a distributed lock.
 #[cfg(feature = "openssl-backend")]
 pub mod v4_address_fence;
