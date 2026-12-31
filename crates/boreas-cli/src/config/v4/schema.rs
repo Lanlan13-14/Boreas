@@ -22,6 +22,12 @@ use boreas_tunnel::v4_endpoint::{MAX_V4_ENDPOINT_BYTES, V4Endpoint, V4EndpointEr
 use boreas_tunnel::ws::WsKeepaliveInterval;
 use toml::{Table, Value};
 
+/// Text prefix selecting the compact Base64 spelling of a large signature.
+/// Must stay byte-identical to `material::SIG_BASE64_PREFIX` (asserted by a
+/// unit test): the schema layer cannot depend on `material`, which is gated
+/// behind `openssl-inner-tls`, so the constant is mirrored here.
+pub(crate) const SIGNATURE_BASE64_PREFIX: &str = "base64:";
+
 use super::model::{
     Addressing, BUFFER_BYTES_MAX, BUFFER_BYTES_MIN, BindAddr, Body, CORE_CONTROL_MAX, Cidr, Config,
     ControlEvidence, Core, DEFAULT_BUFFER_BYTES, DEFAULT_INSTANCE, DEFAULT_SESSIONS,
@@ -370,6 +376,10 @@ pub(crate) const CORE_CONTROL_KEYS: &[&str] = &[
     "peer-hops",
     "peers",
     "fence",
+    // Optional root-signed Core-to-Core relay authorizations (Task C).
+    // Absent means no relay (legacy single-Core/REVOKE unchanged); present
+    // entries are validated all-or-none by `material::control_evidence`.
+    "relay-grants",
 ];
 const CREDENTIAL_KEYS: &[&str] = &[
     "private",
@@ -1867,7 +1877,7 @@ fn business_section(table: &Table) -> Result<super::model::BusinessConfig, Confi
         let ed_hex = string_at(bt.get("route-grant-ed25519").ok_or_else(|| fail(ErrorCode::MissingField, child("business", "route-grant-ed25519")))?, child("business", "route-grant-ed25519"))?;
         let pq_hex = string_at(bt.get("route-grant-mldsa65").ok_or_else(|| fail(ErrorCode::MissingField, child("business", "route-grant-mldsa65")))?, child("business", "route-grant-mldsa65"))?;
         let ed_bytes = biz_hex(ed_hex).ok_or_else(|| fail(ErrorCode::CanonicalForm, child("business", "route-grant-ed25519")))?;
-        let pq_bytes = biz_hex(pq_hex).ok_or_else(|| fail(ErrorCode::CanonicalForm, child("business", "route-grant-mldsa65")))?;
+        let pq_bytes = biz_signature(pq_hex).ok_or_else(|| fail(ErrorCode::CanonicalForm, child("business", "route-grant-mldsa65")))?;
         out.route_grant = Some(super::model::RouteGrantConfig {
             envelope: raw_envelope,
             root_auth_raw: root_raw,
@@ -1898,6 +1908,56 @@ fn biz_b64(value: &toml::Value, path: FieldPath) -> Result<Vec<u8>, ConfigError>
     }
     if out.is_empty() { return Err(fail(ErrorCode::CanonicalForm, path)); }
     Ok(out)
+}
+
+/// Decode the `[business].route-grant-mldsa65` leaf: legacy lowercase hex,
+/// or the compact `base64:`-prefixed canonical Base64 spelling accepted by
+/// `material::decode_signature_box`. The prefix is shared via
+/// `material::SIG_BASE64_PREFIX` so the two layers can never drift; payload
+/// length must be the exact canonical length and pad bits must be zero
+/// (mirrors the material decoder; length is verified again there).
+fn biz_signature(s: &str) -> Option<Vec<u8>> {
+    if let Some(payload) = s.strip_prefix(SIGNATURE_BASE64_PREFIX) {
+        if payload.is_empty() || !payload.len().is_multiple_of(4) {
+            return None;
+        }
+        let alpha = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let val = |b: u8| alpha.iter().position(|&c| c == b);
+        let bytes = payload.as_bytes();
+        let chunks = bytes.len() / 4;
+        let mut out = Vec::with_capacity(chunks * 3);
+        for (index, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
+            let last = index + 1 == chunks;
+            let a = val(chunk[0])? as u32;
+            let b = val(chunk[1])? as u32;
+            let (c, d, pad) = if chunk[2] == b'=' {
+                if !last || chunk[3] != b'=' || (b & 0x0f) != 0 {
+                    return None;
+                }
+                (0, 0, 2)
+            } else if chunk[3] == b'=' {
+                if !last {
+                    return None;
+                }
+                let c = val(chunk[2])? as u32;
+                if (c & 0x03) != 0 {
+                    return None;
+                }
+                (c, 0, 1)
+            } else {
+                (val(chunk[2])? as u32, val(chunk[3])? as u32, 0)
+            };
+            out.push(((a << 2) | (b >> 4)) as u8);
+            if pad < 2 {
+                out.push(((b << 4) | (c >> 2)) as u8);
+            }
+            if pad < 1 {
+                out.push(((c << 6) | d) as u8);
+            }
+        }
+        return Some(out);
+    }
+    biz_hex(s)
 }
 
 fn biz_hex(s: &str) -> Option<Vec<u8>> {

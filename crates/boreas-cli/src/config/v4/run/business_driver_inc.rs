@@ -5,19 +5,27 @@ fn root_pin_and_policy_at(
     net_id: [u8; 16],
     now_us: u64,
 ) -> Result<(boreas_pki::NetworkRootPin, boreas_pki::VerifiedNetworkContext), RunError> {
-    let hop = config.hop.as_ref().ok_or(RunError::Permit("unspecified"))?;
-    let roots_b64 = hop.get("roots").and_then(|v| v.as_str()).ok_or(RunError::Permit("unspecified"))?;
-    let raw = base64_decode_std(roots_b64).ok_or(RunError::Permit("unspecified"))?;
-    let roots = boreas_pki::provisioning::RootsBundle::decode(&raw).map_err(|_| RunError::Permit("unspecified"))?;
-    let pin = roots.network_root_pin().map_err(|_| RunError::Permit("unspecified"))?;
-    let raw_policy = base64_decode_std(config.trust.policy.as_str()).ok_or(RunError::Permit("unspecified"))?;
-    let ed_hex = hop.get("policy-ed25519").and_then(|v| v.as_str()).ok_or(RunError::Permit("unspecified"))?;
-    let pq_hex = hop.get("policy-mldsa65").and_then(|v| v.as_str()).ok_or(RunError::Permit("unspecified"))?;
-    let ed_sig = hex_decode_lower(ed_hex).ok_or(RunError::Permit("unspecified"))?;
-    let pq_sig = hex_decode_lower(pq_hex).ok_or(RunError::Permit("unspecified"))?;
+    let hop = config.hop.as_ref().ok_or(RunError::Permit("rootpin-hop-missing"))?;
+    let roots_b64 = hop.get("roots").and_then(|v| v.as_str()).ok_or(RunError::Permit("rootpin-roots-missing"))?;
+    let raw = base64_decode_std(roots_b64).ok_or(RunError::Permit("rootpin-roots-b64"))?;
+    let roots = boreas_pki::provisioning::RootsBundle::decode(&raw).map_err(|_| RunError::Permit("rootpin-roots-decode"))?;
+    let pin = roots.network_root_pin().map_err(|_| RunError::Permit("rootpin-pin"))?;
+    let raw_policy = base64_decode_std(config.trust.policy.as_str()).ok_or(RunError::Permit("rootpin-policy-b64"))?;
+    let ed_hex = hop.get("policy-ed25519").and_then(|v| v.as_str()).ok_or(RunError::Permit("rootpin-policy-ed-missing"))?;
+    let pq_hex = hop.get("policy-mldsa65").and_then(|v| v.as_str()).ok_or(RunError::Permit("rootpin-policy-pq-missing"))?;
+    let ed_sig = hex_decode_lower(ed_hex).ok_or(RunError::Permit("rootpin-policy-ed-hex"))?;
+    // ML-DSA-65 policy signatures are rendered with the compact
+    // `base64:`-prefixed spelling (see `material::encode_signature_compact`);
+    // the hex-only path must not be the sole decoder here or every
+    // multi-Core document fails closed at startup. Accept exactly the
+    // two strict spellings `material::decode_signature_box` accepts
+    // (legacy exact-length lowercase hex, or canonical padded Base64 of
+    // exactly 3309 bytes) and nothing else — verification below is
+    // unchanged.
+    let pq_sig = decode_policy_pq_sig(pq_hex).ok_or(RunError::Permit("rootpin-policy-signature"))?;
     let policy = boreas_pki::verify_network_policy(&raw_policy, &ed_sig, &pq_sig, &pin, net_id, now_us)
         .and_then(|p| p.require_default_runtime())
-        .map_err(|_| RunError::Permit("unspecified"))?;
+        .map_err(|_| RunError::Permit("rootpin-policy-verify"))?;
     Ok((pin, policy))
 }
 
@@ -39,6 +47,69 @@ fn base64_decode_std(s: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+/// Strict ML-DSA-65 signature-box decode for the policy signature leaf:
+/// legacy exact-length (3309-byte) lowercase hex, or `base64:` + canonical
+/// standard padded Base64 of exactly 3309 bytes. Mirrors
+/// `material::decode_signature_box` (same lengths, same pad-bit rules) so
+/// this startup path and material provisioning decode identical bytes.
+fn decode_policy_pq_sig(s: &str) -> Option<Vec<u8>> {
+    const PQ_LEN: usize = 3309;
+    if let Some(payload) = s.strip_prefix(super::super::material::SIG_BASE64_PREFIX) {
+        if payload.len() != PQ_LEN.div_ceil(3) * 4 {
+            return None;
+        }
+        let bytes = payload.as_bytes();
+        let mut out = Vec::with_capacity(PQ_LEN);
+        let chunks = bytes.len() / 4;
+        if chunks == 0 || !bytes.len().is_multiple_of(4) {
+            return None;
+        }
+        let val = |b: u8| -> Option<u32> {
+            match b {
+                b'A'..=b'Z' => Some(u32::from(b - b'A')),
+                b'a'..=b'z' => Some(u32::from(b - b'a' + 26)),
+                b'0'..=b'9' => Some(u32::from(b - b'0' + 52)),
+                b'+' => Some(62),
+                b'/' => Some(63),
+                _ => None,
+            }
+        };
+        for (index, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
+            let last = index + 1 == chunks;
+            let a = val(chunk[0])?;
+            let b = val(chunk[1])?;
+            let (c, d, pad) = if chunk[2] == b'=' {
+                if !last || chunk[3] != b'=' || (b & 0x0f) != 0 {
+                    return None;
+                }
+                (0, 0, 2)
+            } else if chunk[3] == b'=' {
+                if !last {
+                    return None;
+                }
+                let c = val(chunk[2])?;
+                if (c & 0x03) != 0 {
+                    return None;
+                }
+                (c, 0, 1)
+            } else {
+                (val(chunk[2])?, val(chunk[3])?, 0)
+            };
+            out.push(((a << 2) | (b >> 4)) as u8);
+            if pad < 2 {
+                out.push(((b << 4) | (c >> 2)) as u8);
+            }
+            if pad < 1 {
+                out.push(((c << 6) | d) as u8);
+            }
+        }
+        (out.len() == PQ_LEN).then_some(out)
+    } else {
+        let decoded = hex_decode_lower(s)?;
+        (decoded.len() == PQ_LEN).then_some(decoded)
+    }
 }
 
 fn hex_decode_lower(s: &str) -> Option<Vec<u8>> {

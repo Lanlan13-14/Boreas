@@ -365,6 +365,12 @@ pub struct LiveFence {
     lock: Arc<Mutex<()>>,
 }
 
+impl LiveFence {
+    pub fn new(gate: Arc<dyn BusinessFreshnessGate>) -> Self {
+        Self { gate, lock: Arc::new(Mutex::new(())) }
+    }
+}
+
 impl TransportFence for LiveFence {
     fn with_live<R>(&self, action: impl FnOnce() -> R) -> Option<R> {
         let _guard = self.lock.lock().ok()?;
@@ -650,6 +656,13 @@ pub struct CoreRouter {
     sessions: HashMap<Ipv4Addr, Rc<SessionQueues>>,
     order: Vec<Ipv4Addr>,
     stats: RouterStats,
+    /// Cross-Core relay (Task B); empty = baseline local-only behaviour.
+    /// `Rc` because outbound candidates are collected before the mutable
+    /// borrow; tests and the data-plane thread are single-threaded here.
+    relay: Option<Arc<Mutex<crate::config::v4::core_relay_runtime::CoreRelayRuntime>>>,
+    /// Peer core -> queued frames waiting for that peer's relay stream.
+    /// Filled by `turn` on local miss; drained by the relay pump.
+    relay_outbound: HashMap<u8, VecDeque<Vec<u8>>>,
 }
 
 impl CoreRouter {
@@ -667,7 +680,57 @@ impl CoreRouter {
             sessions: HashMap::new(),
             order: Vec::new(),
             stats: RouterStats::default(),
+            relay: None,
+            relay_outbound: HashMap::new(),
         }
+    }
+
+    /// Install the cross-Core relay runtime (verified grants only are
+    /// accepted inside it). Without it every cross-Core packet drops,
+    /// exactly as baseline.
+    pub fn with_relay(&mut self, runtime: crate::config::v4::core_relay_runtime::CoreRelayRuntime) {
+        self.relay = Some(Arc::new(Mutex::new(runtime)));
+    }
+
+    pub fn with_relay_arc(&mut self, runtime: Arc<Mutex<crate::config::v4::core_relay_runtime::CoreRelayRuntime>>) {
+        self.relay = Some(runtime);
+    }
+
+    pub fn relay_peers(&self) -> Vec<u8> {
+        self.relay_outbound.keys().copied().collect()
+    }
+
+    pub fn relay_runtime(&self) -> Option<Arc<Mutex<crate::config::v4::core_relay_runtime::CoreRelayRuntime>>> {
+        self.relay.clone()
+    }
+
+    /// Drain outbound relay frames queued for one peer (to its stream).
+    pub fn take_relay_outbound(&mut self, peer_core: u8, max: usize) -> Vec<Vec<u8>> {
+        match self.relay_outbound.get_mut(&peer_core) {
+            Some(q) => q.drain(..q.len().min(max)).collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Inject inbound relay packets already accepted by the runtime into
+    /// the exact local Edge queues. Returns packets delivered. Never writes
+    /// the host TUN: a packet whose destination Edge is not attached here
+    /// is dropped by the table, not spilled.
+    pub fn deliver_relay_inbound(&mut self, packets: Vec<Vec<u8>>) -> usize {
+        let mut delivered = 0;
+        for packet in packets {
+            let Some((_, dst)) = packet_addresses(&packet) else {
+                self.stats.dropped += 1;
+                continue;
+            };
+            if self.table.send(dst, packet, &self.wake) {
+                delivered += 1;
+                self.stats.relayed += 1;
+            } else {
+                self.stats.dropped += 1;
+            }
+        }
+        delivered
     }
 
     /// Bind one verified Edge address to a fresh queue pair. Refuses the Core
@@ -772,13 +835,49 @@ impl CoreRouter {
             }
             for (dst, pkts) in relay_groups {
                 let total = pkts.len() as u64;
-                let accepted = self.table.send_batch(dst, pkts, &self.wake) as u64;
+                // Local Edge queue first (unchanged). Only packets it did
+                // NOT accept (no local session / full) may fall through to
+                // the cross-Core relay; accepted packets are never seen by
+                // the relay. send_batch returns the accepted COUNT from the
+                // front, so the remainder is the tail.
+                let accepted = self.table.send_batch(dst, pkts.clone(), &self.wake) as u64;
                 self.stats.relayed += accepted;
-                self.stats.dropped += total - accepted;
+                let mut dropped = total - accepted;
+                if dropped > 0 {
+                    if let Some(runtime) = self.relay.clone() {
+                        let now = relay_now_us().unwrap_or(0);
+                        let rt = runtime.lock().unwrap_or_else(|_| panic!("relay runtime mutex poisoned"));
+                        let peer_core = pkts
+                            .iter()
+                            .skip(accepted as usize)
+                            .next()
+                            .and_then(|p| packet_addresses(p))
+                            .and_then(|(src, d)| {
+                                rt.plan_outbound(src, d, now).ok().map(|plan| (plan.peer_core, src, d))
+                            })
+                            .map(|(peer, _, _)| peer);
+                        if let Some(peer) = peer_core {
+                            let q = self.relay_outbound.entry(peer).or_default();
+                            for p in pkts.into_iter().skip(accepted as usize) {
+                                if q.len() >= crate::config::v4::core_relay_runtime::RELAY_QUEUE_CAP {
+                                    break;
+                                }
+                                q.push_back(p);
+                                dropped -= 1;
+                            }
+                            self.stats.relayed += 0; // counted on stream send
+                        }
+                    }
+                }
+                self.stats.dropped += dropped;
             }
         }
         Ok(progressed)
     }
+}
+
+fn relay_now_us() -> Option<u64> {
+    super::core_relay_runtime::trusted_utc_us()
 }
 
 fn packet_addresses(packet: &[u8]) -> Option<(Ipv4Addr, Ipv4Addr)> {

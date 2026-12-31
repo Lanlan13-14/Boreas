@@ -859,6 +859,10 @@ impl ReconcileSession {
             self.ack.pending.is_some() || self.recovery_pending.is_some(),
         )
     }
+    /// Whether this session already failed (`failed` latched by `poll`).
+    pub(crate) fn failed(&self) -> bool {
+        self.failed
+    }
     pub(crate) fn expired(&self, mono: Instant) -> bool {
         mono >= self.deadline
             || self

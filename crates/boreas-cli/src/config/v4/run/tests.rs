@@ -22,13 +22,17 @@ use super::{
 };
 use boreas_tunnel::v4_endpoint::V4Transport;
 
+mod core_relay_netns {
+    include!("core_relay_netns_tests.rs");
+}
+
 mod dynamic_live {
     use super::*;
     include!("dynamic_live_owner_tests.rs");
 }
 
-mod core_relay_netns {
-    include!("core_relay_netns_tests.rs");
+mod core_relay {
+    include!("core_relay_tests.rs");
 }
 
 fn load_error_is_bind(text: &str) -> bool {

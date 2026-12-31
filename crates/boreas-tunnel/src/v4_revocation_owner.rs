@@ -264,12 +264,20 @@ fn advance_clock(
     utc: u64,
     mono: Option<Instant>,
 ) -> io::Result<()> {
-    if utc < *floor || mono.is_some_and(|now| mono_floor.is_some_and(|previous| now < previous)) {
-        return Err(bad());
+    // Concurrent callers sample their own clocks before taking the
+    // owner lock, so a caller whose sample predates a peer's later
+    // sample must not fail (and poison the shared owner) for that
+    // ordering alone. Clamp both floors to their maxima: effective
+    // time never moves backward, and every authorization check that
+    // consumes these floors stays fail-closed.
+    if utc > *floor {
+        *floor = utc;
     }
-    *floor = utc;
     if let Some(now) = mono {
-        *mono_floor = Some(now);
+        let stale = mono_floor.is_some_and(|previous| now < previous);
+        if !stale {
+            *mono_floor = Some(now);
+        }
     }
     Ok(())
 }
@@ -1215,7 +1223,53 @@ impl<C: Checkpoint, K: Cleanup> RevocationOwner<C, K> {
             &mut ack_gate,
         );
         let changed = session.import_count() != before;
-        if result.is_err() || s.advance_ledger_anchor().is_err() {
+        if result.is_err() {
+            // Peer-scoped transient (C3-kill survival): `poll` latches
+            // `failed` on ANY error, including ordinary bridge
+            // disconnect / transport EOF when the peer process dies.
+            // That is pair turnover, not ledger corruption: retire THIS
+            // peer's pair whole (both directions + runtime disconnect)
+            // and report it; the scheduler backs the slot off and
+            // rebuilds a fresh pair when the peer returns, while the
+            // global owner stays usable and unsynchronized until
+            // re-proven. This keeps one dead peer from poisoning the
+            // owner and exiting every surviving Core.
+            //
+            // Corruption that must STILL poison: anchor/ledger/storage
+            // failure. So before retiring, advance the ledger anchor:
+            // if the anchor cannot advance, durable state is
+            // untrustworthy and the owner poisons fail-closed exactly
+            // as before. A successful anchor advance proves the ledger
+            // is intact; the session error is then peer-scoped.
+            // `changed` (an import was committed in this poll before
+            // the error) means durable state moved — retire only, and
+            // report `imported=true` via `changed` semantics below by
+            // keeping the retired report; the scheduler restarts the
+            // pass and re-proves globally, never ready from this poll.
+            if s.advance_ledger_anchor().is_err() {
+                s.poisoned = true;
+                drop(session);
+                return Err(bad());
+            }
+            for direction in [false, true] {
+                s.sessions.remove(&(peer_id, direction));
+            }
+            drop(session);
+            if s.runtime
+                .lock()
+                .map(|mut rt| rt.disconnected(peer_id))
+                .is_err()
+            {
+                s.poisoned = true;
+                return Err(bad());
+            }
+            return Ok(PollOutcome {
+                progressed: false,
+                imported: changed,
+                retired_peers: vec![peer_id],
+            });
+        }
+        if s.advance_ledger_anchor().is_err() {
             s.poisoned = true;
             // Drop under the gate; it invalidates this peer's live round.
             drop(session);
@@ -1724,10 +1778,7 @@ impl<C: Checkpoint, K: Cleanup> RevocationOwner<C, K> {
         }
         // A revoked subject is a normal denial, not a reason to poison service
         // for other principals. No operation occurs after this check fails.
-        s.fence
-            .index
-            .check(principal, session, access_epoch, references)
-            .map_err(|_| bad())?;
+        s.fence.index.check(principal, session, access_epoch, references).map_err(|_| bad())?;
         // Retain both the owner gate and the exact runtime lock until the
         // irreversible operation returns; neither reference can escape safely.
         let result = {

@@ -39,6 +39,10 @@ pub mod revocation_provider;
 #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
 pub mod revocation_runtime;
 pub(crate) mod run;
+#[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
+pub(crate) mod core_relay_runtime;
+#[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
+pub(crate) mod relay_controller;
 #[cfg(feature = "openssl-inner-tls")]
 pub(crate) mod route_authority;
 pub(crate) mod schema;

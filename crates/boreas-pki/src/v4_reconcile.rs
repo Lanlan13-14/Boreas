@@ -851,7 +851,18 @@ impl Coordinator {
         // Summaries come from the authenticated signed response: peer
         // advertises namespace seqs <= entry.high. Bound the scan input
         // to the log's own limit to avoid unbounded allocations.
-        if response.entries.is_empty() || response.entries.len() > wire::MAX_NAMESPACES {
+        // An empty summary is a normal authenticated round (a peer with
+        // no namespaces to advertise, e.g. a fresh log): there is no
+        // ACK-recovery candidate to find, exactly like `missing`
+        // returning no cursors for it. It must not fail closed here —
+        // the stream polls this before DONE on every AwaitEvent round,
+        // so treating empty as an error poisons the owner on the first
+        // reconciliation with any fresh peer. Oversized summaries stay
+        // errors.
+        if response.entries.is_empty() {
+            return Ok(None);
+        }
+        if response.entries.len() > wire::MAX_NAMESPACES {
             return Err(bad());
         }
         let mut summaries = Vec::with_capacity(response.entries.len());

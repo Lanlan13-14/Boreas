@@ -138,6 +138,9 @@ pub(crate) fn core_state_root_for_config(config: &super::model::Config) -> Resul
 
 #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
 mod native {
+    pub(crate) use super::super::core_relay_runtime::{
+        CoreRelayRuntime, is_relay_classes, is_revoke_classes, relay_open_permitted,
+    };
     pub(crate) fn core_state_root_for_config(config: &Config) -> Result<PathBuf, String> {
         let base = std::env::var_os("BOREAS_TEST_STATE_BASE")
             .filter(|v| Path::new(v).is_absolute())
@@ -366,21 +369,50 @@ mod native {
         // `addressing.dynamic` is configured) once per Core process, before
         // accepting any Edge. Static-only Cores pass `None` and are unchanged.
         let core_dynamic = matches!(&loaded.config.body, Body::Core(c) if c.addressing.dynamic);
-        let dynamic_pool = if core_dynamic {
-            let provisioned_core = super::super::material::Material::from_config(&loaded.config)
+        // `DynamicPoolRuntime::open` ends with a synchronized() proof. For
+        // a multi-member directory that proof is impossible before
+        // `drive_core_reconciliation` below installs both directions, so
+        // pool construction is deferred until after the drive in that
+        // branch (the per-session gate still re-proves synchronization
+        // before any lease is issued). The single-member branch has no
+        // reconciliation rounds, so synchronized() is already decidable
+        // here and the pool opens immediately, unchanged.
+        fn open_dynamic_pool<F>(
+            loaded: &super::super::model::Config,
+            root_path: &Path,
+            startup: &super::super::revocation_runtime::CoreStartup<
+                boreas_pki::v4_address_store::LocalCheckpoint,
+                F,
+            >,
+            floor: &mut u64,
+        ) -> Result<Option<DynamicPoolRuntime>, RunError>
+        where
+            F: FnMut(
+                    &boreas_proto::v4_revocation::Statement,
+                    &boreas_pki::v4_revoke_fence::Impact,
+                    u64,
+                ) -> std::io::Result<boreas_pki::v4_revocation_log::FenceState>
+                + Send
+                + 'static,
+        {
+            let core_dynamic =
+                matches!(&loaded.body, Body::Core(c) if c.addressing.dynamic);
+            if !core_dynamic {
+                return Ok(None);
+            }
+            let provisioned_core = super::super::material::Material::from_config(loaded)
                 .map_err(RunError::Material)?
-                .provision(observe_time(&mut floor)?)
+                .provision(observe_time(floor)?)
                 .map_err(RunError::Material)?;
             let core_mat = match provisioned_core {
                 super::super::material::ProvisionedMaterial::Core(c) => c,
                 _ => return Err(RunError::RoleMismatch),
             };
-            Some(DynamicPoolRuntime::open(
-                &root.path,
-                &startup,
-                &core_mat,
-                observe_time(&mut floor)?,
-            )?)
+            DynamicPoolRuntime::open(root_path, startup, &core_mat, observe_time(floor)?)
+                .map(Some)
+        }
+        let dynamic_pool = if lifecycle.single_member() {
+            open_dynamic_pool(&loaded.config, &root.path, &startup, &mut floor)?
         } else {
             None
         };
@@ -432,7 +464,25 @@ mod native {
             let deadline = Instant::now()
                 .checked_add(ACCEPT_BUDGET)
                 .ok_or(RunError::Deadline)?;
-            drive_core_reconciliation(&mut scheduler, deadline)?;
+            // Bounded pre-drive only: the BUSINESS run loop below owns the
+            // shared listeners together with the Mixed handshake workers,
+            // so a not-yet-synchronized roster must enter the run loop
+            // (handoff-driven reconciliation) instead of hard-exiting here
+            // before any peer can be accepted. `all_ready` shortens this
+            // when the pre-drive succeeds immediately; the run loop's
+            // per-Edge gate still refuses service until synchronized.
+            let _ = drive_core_reconciliation(&mut scheduler, deadline);
+            // Pool opening ends with a synchronized() proof. When the
+            // bounded pre-drive already proved both directions, open now.
+            // Otherwise defer: enter the run loop unsynchronized (Edge
+            // service stays gated per-attach) and open the pool lazily
+            // only after the scheduler proves synchronized — never serve
+            // leases before that proof.
+            let dynamic_pool = if scheduler.all_ready() {
+                open_dynamic_pool(&loaded.config, &root.path, &startup, &mut floor)?
+            } else {
+                None
+            };
             let check = |utc, mono| {
                 // startup_gate calls synchronized and accepts only Ok(true).
                 // Every fence check rebuilds the local CorePeer.
@@ -538,6 +588,16 @@ mod native {
     trait ReconciliationDriver {
         fn drive_once(&mut self) -> Result<(), RunError>;
 
+        /// Whether any roster peer slot is currently proved ready. The run
+        /// loop counts this as activity so a Core hosting no local Edge
+        /// (e.g. a pure relay transit Core) does not idle-exit on the
+        /// first-peer accept budget while its Core peers are live.
+        /// Default `false`: drivers without ready-state never keep the
+        /// loop alive by assertion.
+        fn has_live_peer(&self) -> bool {
+            false
+        }
+
         /// Offer the run loop's already-verified Core entrance to the
         /// matching reconciliation slot as its responder leg, returning
         /// `true` only when the peer was adopted. Object-safe (by-value
@@ -559,6 +619,13 @@ mod native {
                 super::super::revocation_runtime::StartupError::Transport,
             ))
         }
+
+        /// Record whether the BUSINESS run loop owns the shared listeners.
+        /// Default no-op: drivers without their own accept path need no
+        /// ownership gate. The scheduler implementation writes its
+        /// `listener_owned_by_run_loop` flag; while owned it returns
+        /// pending instead of accepting, so Edge sockets are never stolen.
+        fn set_listener_owned_by_run_loop(&mut self, _owned: bool) {}
     }
 
     impl<C, F> ReconciliationDriver
@@ -582,6 +649,13 @@ mod native {
                 .map_err(RunError::RevocationStartup)
         }
 
+        fn has_live_peer(&self) -> bool {
+            // Cached slot-ready booleans only: `true` is written solely
+            // after a `synchronized(true)` proof with both directions
+            // installed, and every import clears them. Never a guess.
+            self.any_ready()
+        }
+
         fn offer_peer_exchange(
             &mut self,
             exchange: VerifiedHelloExchange,
@@ -598,6 +672,10 @@ mod native {
             self.offer_peer_exchange(exchange)
                 .map(|slot| slot.is_some())
                 .map_err(RunError::RevocationStartup)
+        }
+
+        fn set_listener_owned_by_run_loop(&mut self, owned: bool) {
+            self.set_listener_owned_by_run_loop(owned)
         }
     }
 
@@ -835,9 +913,10 @@ mod native {
             //    happen inside `ServerOwner`; for `Renew`/`Release`, fence old
             //    forwarding BEFORE `Renew`/`Release` per owner contract.
             // 2. Execute under `owner` mutex AND `RevocationOwner` owner gate.
-            let mut owner = self.owner
-                .lock()
-                .map_err(|_| RunError::DynamicAddressLiveOwnerMissing)?;
+            let mut owner = match self.owner.lock() {
+                Ok(g) => g,
+                Err(_) => return Err(RunError::DynamicAddressLiveOwnerMissing),
+            };
             let principal = boreas_pki::v4_revoke_fence::Principal::Device {
                 id: attachment.device_id(),
                 generation: attachment.identity_generation(),
@@ -848,13 +927,15 @@ mod native {
             // Use this pool's real `DynamicAddressCurrentState` bound to the
             // same `self.snapshot_slot` that `with_dynamic_address_transaction`
             // fills inside the owner gate.
-            let current_for_deps = super::super::dynamic_runtime::DynamicAddressCurrentState::new(
+            let current_for_deps = match super::super::dynamic_runtime::DynamicAddressCurrentState::new(
                 &self.pool,
                 self.snapshot_slot.clone(),
                 self.core.core_id(),
                 self.core.identity_generation(),
-            )
-            .map_err(|_| RunError::DynamicAddressLiveOwnerMissing)?;
+            ) {
+                Ok(v) => v,
+                Err(_) => return Err(RunError::DynamicAddressLiveOwnerMissing),
+            };
             let current_rc = std::rc::Rc::new(std::cell::RefCell::new(current_for_deps));
             let deps = super::super::address_owner::ServerDeps {
                 directory: &self.directory,
@@ -884,7 +965,7 @@ mod native {
             // (removing routability) and confirms `ReleaseResult` only after
             // durable commit, so route withdrawal follows on client side.
 
-            super::super::dynamic_runtime::with_dynamic_address_transaction(
+            match super::super::dynamic_runtime::with_dynamic_address_transaction(
                 startup,
                 &self.snapshot_slot,
                 &principal,
@@ -896,8 +977,10 @@ mod native {
                         .dispatch(&deps, session_creds, request, now_us)
                         .map_err(RunError::DynamicAddress)
                 },
-            )
-            .map_err(|_| RunError::DynamicAddressLiveOwnerMissing)?
+            ) {
+                Ok(v) => Ok(v),
+                Err(_) => Err(RunError::DynamicAddressLiveOwnerMissing)
+            }?
         }
     }
 
@@ -1917,7 +2000,10 @@ mod native {
                             message: msg,
                             now_us,
                         });
-                        let resp_bytes = result?;
+                        let resp_bytes = match result {
+                            Ok(v) => v,
+                            Err(e) => return Err(e),
+                        };
                         if let Some(framed) = resp_bytes {
                             // `ServerOwner::dispatch` wraps the canonical
                             // `AddressMessage` bytes with the 2-byte big-endian
@@ -3325,6 +3411,9 @@ mod native {
     enum PeerEntrance {
         Edge,
         Core,
+        /// Authenticated Core on its OWN relay session (BUSINESS granted,
+        /// REVOKE not granted). Never the REVOKE exchange, never an Edge.
+        CoreRelay,
         Unsupported,
     }
 
@@ -3336,6 +3425,22 @@ mod native {
             boreas_crypto::NodeRole::Edge => PeerEntrance::Edge,
             boreas_crypto::NodeRole::Core => PeerEntrance::Core,
             _ => PeerEntrance::Unsupported,
+        }
+    }
+
+    /// Dispatch a completed Core exchange: relay ONLY when its granted
+    /// classes mark the relay session AND a verified grant currently
+    /// permits this exact peer; otherwise the untouched REVOKE path.
+    fn classify_core_exchange(
+        granted_classes: u16,
+        relay_permitted: bool,
+    ) -> PeerEntrance {
+        if is_relay_classes(granted_classes) && relay_permitted {
+            PeerEntrance::CoreRelay
+        } else if is_revoke_classes(granted_classes) {
+            PeerEntrance::Core
+        } else {
+            PeerEntrance::Unsupported
         }
     }
 
@@ -3703,7 +3808,20 @@ mod native {
         let is_core_peer = inner.peer().role() == boreas_crypto::NodeRole::Core;
         if is_core_peer {
             VerifiedHelloExchange::core_accept_core(inner, policy, local, bounds, |hello, _peer| {
-                let granted = hello.classes() & CORE_CLASSES;
+                // Relay HELLO declares BUSINESS without REVOKE; REVOKE HELLO
+                // declares REVOKE. Grant exactly the declared subset of the
+                // requested kind so dispatch can tell them apart. A mix is
+                // refused: one session, one purpose.
+                let declared_business = hello.classes() & (1 << 5) != 0;
+                let declared_revoke = hello.classes() & (1 << 7) != 0;
+                if declared_business && declared_revoke {
+                    return Err(boreas_tunnel::v4_hello_exchange::HelloExchangeError::AckBuild);
+                }
+                let granted = if declared_business {
+                    hello.classes() & ((1 << 5) | (1 << 0) | (1 << 2) | (1 << 6))
+                } else {
+                    hello.classes() & CORE_CLASSES
+                };
                 if granted == 0 {
                     return Err(boreas_tunnel::v4_hello_exchange::HelloExchangeError::AckBuild);
                 }

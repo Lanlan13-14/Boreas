@@ -62,6 +62,14 @@ pub fn b64(bytes: &[u8]) -> String {
     b64_encode(bytes)
 }
 
+/// Compact text spelling of a large (ML-DSA-65) signature rendered into
+/// TOML: `base64:` + canonical padded Base64, decoded strictly by
+/// `material::decode_signature_box` (which also accepts the legacy
+/// lowercase-hex spelling, so old documents never break).
+pub fn sig_compact(bytes: &[u8]) -> String {
+    crate::config::v4::material::encode_signature_compact(bytes)
+}
+
 pub fn hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -182,6 +190,8 @@ pub struct ProvisionedCoreControl {
     pub revocation_grant_b64: String,
     pub manifest_b64: String,
     pub manifest_ed_hex: String,
+    /// ML-DSA-65 manifest signature in the compact `base64:` text form
+    /// (field name kept for API compatibility; see `sig_compact`).
     pub manifest_pq_hex: String,
     /// Ready-to-embed `[core.control]` TOML table source (all arrays of tables included).
     pub control_toml: String,
@@ -189,6 +199,7 @@ pub struct ProvisionedCoreControl {
     pub reconciliation_hop_toml: String,
     pub core_hop_tbs: Vec<u8>,
     pub core_hop_ed_hex: String,
+    /// ML-DSA-65 core-hop signature, compact `base64:` form (see `sig_compact`).
     pub core_hop_pq_hex: String,
     pub core_spki_der: Vec<u8>,
     pub core_cert_x509: X509,
@@ -207,15 +218,122 @@ pub struct ProvisionedCoreControl {
     pub ia_raw: Vec<u8>,
     pub issuer_authorization_b64: String,
     pub issuer_ed_hex: String,
+    /// ML-DSA-65 issuer signature, compact `base64:` form (see `sig_compact`).
     pub issuer_pq_hex: String,
     pub ia_root_sig_ed: Vec<u8>,
     pub ia_root_sig_pq: Vec<u8>,
+    /// Joint-rebuild evidence for `provision_multi_core` (all public signed
+    /// bytes; no private keys beyond the PEM fields above).
+    pub op_raw: Vec<u8>,
+    pub op_ed_sig: Vec<u8>,
+    pub op_pq_sig: Vec<u8>,
+    pub revoke_grant_tbs: Vec<u8>,
+    pub revoke_ed_sig: Vec<u8>,
+    pub revoke_pq_sig: Vec<u8>,
+    pub kb_raw: Vec<u8>,
+    pub kb_ed_sig: Vec<u8>,
+    pub kb_pq_sig: Vec<u8>,
+    pub rev_ed_spki: Vec<u8>,
+    pub rev_pq_spki: Vec<u8>,
+    pub identity_envelope_raw: Vec<u8>,
+    pub identity_hash: [u8; 32],
+    pub endpoints_raw: Vec<u8>,
+    pub grant_digest: [u8; 32],
+    pub revoker_digest: [u8; 32],
+    pub revoker_key_id: [u8; 16],
+    pub revoker_epoch: u64,
+    pub status_tbs: Vec<u8>,
+    pub status_ed_sig: Vec<u8>,
+    pub status_pq_sig: Vec<u8>,
+    pub manifest_raw: Vec<u8>,
+}
+
+/// Pre-generated IdentityAuthority for a JOINT multi-Core provision: ONE
+/// root-authorized IA signs every member's node identity (the production
+/// hierarchy has a single network-wide IA; per-Core IAs would make each
+/// peer's identity unverifiable under the local trust, which keys issuers
+/// by `issuer_key_id`).
+pub struct SharedIdentityAuthority {
+    pub ed: PKey<Private>,
+    pub pq: PKey<Private>,
+    pub cert_der: Vec<u8>,
+    pub cert_pem: String,
+    pub raw: Vec<u8>,
+    pub sig_ed: Vec<u8>,
+    pub sig_pq: Vec<u8>,
+    pub key_id: Vec<u8>,
+    pub generation: u64,
+}
+
+/// Generate the shared IA keys + root grant for `provision_multi_core`.
+/// The private keys never leave this module's stack frame except inside
+/// the returned struct, which is consumed by `provision_multi_core` and
+/// dropped there; they are never serialized into any Core document.
+pub fn generate_shared_identity_authority(
+    net_id: [u8; 16],
+    root_ed: &PKey<Private>,
+    root_pq: &PKey<Private>,
+    start: u64,
+    expires: u64,
+) -> Result<SharedIdentityAuthority, String> {
+    let ed = PKey::generate_ed25519().map_err(|e| e.to_string())?;
+    let mut seed = [0u8; 32];
+    openssl::rand::rand_bytes(&mut seed).map_err(|e| e.to_string())?;
+    let pq = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &seed)
+        .map_err(|e| e.to_string())?;
+    let cert_der = build_self_signed_ca(&pq, "Boreas Provisioned IdentityAuthority")?;
+    let cert_pem = String::from_utf8(
+        X509::from_der(&cert_der)
+            .map_err(|e| e.to_string())?
+            .to_pem()
+            .map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    let key_id = b"ia-control-1".to_vec();
+    let candidate = RootAuthorizationCandidate {
+        net_id,
+        issuer_key_id: key_id.clone(),
+        issuer_generation: 1,
+        purpose: Purpose::Identity,
+        ed25519_public_key_der: ed.public_key_to_der().map_err(|e| e.to_string())?,
+        mldsa_parameter_set: MldsaParameterSet::Mldsa65,
+        mldsa_public_key_der: pq.public_key_to_der().map_err(|e| e.to_string())?,
+        scope: Scope::Identity {
+            roles: vec![NodeRole::Edge, NodeRole::Core],
+            home_cores: (1..=16).collect(),
+        },
+        not_before: start,
+        expires,
+        chain_depth: MAX_CHAIN_DEPTH,
+        may_delegate: false,
+    };
+    let (raw, sig_ed, sig_pq) = root_authorize(root_ed, root_pq, &candidate);
+    Ok(SharedIdentityAuthority {
+        ed,
+        pq,
+        cert_der,
+        cert_pem,
+        raw,
+        sig_ed,
+        sig_pq,
+        key_id,
+        generation: candidate.issuer_generation,
+    })
 }
 
 pub fn provision_single_member(
     spec: &SingleCoreSpec,
     root_ed: PKey<Private>,
     root_pq: PKey<Private>,
+) -> Result<ProvisionedCoreControl, String> {
+    provision_single_member_with_ia(spec, root_ed, root_pq, None)
+}
+
+pub fn provision_single_member_with_ia(
+    spec: &SingleCoreSpec,
+    root_ed: PKey<Private>,
+    root_pq: PKey<Private>,
+    shared_ia: Option<&SharedIdentityAuthority>,
 ) -> Result<ProvisionedCoreControl, String> {
     let pin = NetworkRootPin::provisioned(
         spec.net_id,
@@ -246,42 +364,76 @@ pub fn provision_single_member(
     let policy_ed = sign1(&root_ed, &pol_msg);
     let policy_pq = sign1(&root_pq, &pol_msg);
 
-    // 2. IdentityAuthority key + root authorization grant (`Authority::IdentityAuthority`)
-    let ia_ed = PKey::generate_ed25519().map_err(|e| e.to_string())?;
-    let mut seed_ia = [0u8; 32];
-    openssl::rand::rand_bytes(&mut seed_ia).map_err(|e| e.to_string())?;
-    let ia_pq = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &seed_ia)
-        .map_err(|e| e.to_string())?;
-    // Build self-signed IA cert with ML-DSA-65 key so inner TLS anchor (`single_ml_dsa_spki`) passes:
-    let ia_cert_der = build_self_signed_ca(&ia_pq, "Boreas Provisioned IdentityAuthority")?;
-    let ia_cert_pem = String::from_utf8(
-        X509::from_der(&ia_cert_der)
-            .map_err(|e| e.to_string())?
-            .to_pem()
-            .map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
-    let ia_cert = X509::from_der(&ia_cert_der).map_err(|e| e.to_string())?;
-
-    let ia_key_id = b"ia-control-1".to_vec();
-    let ia_candidate = RootAuthorizationCandidate {
-        net_id: spec.net_id,
-        issuer_key_id: ia_key_id.clone(),
-        issuer_generation: 1,
-        purpose: Purpose::Identity,
-        ed25519_public_key_der: ia_ed.public_key_to_der().map_err(|e| e.to_string())?,
-        mldsa_parameter_set: MldsaParameterSet::Mldsa65,
-        mldsa_public_key_der: ia_pq.public_key_to_der().map_err(|e| e.to_string())?,
-        scope: Scope::Identity {
-            roles: vec![NodeRole::Edge, NodeRole::Core],
-            home_cores: (1..=16).collect(),
-        },
-        not_before: start,
-        expires,
-        chain_depth: MAX_CHAIN_DEPTH,
-        may_delegate: false,
-    };
-    let (ia_raw, ia_sig_ed, ia_sig_pq) = root_authorize(&root_ed, &root_pq, &ia_candidate);
+    // 2. IdentityAuthority key + root authorization grant (`Authority::IdentityAuthority`).
+    // Joint provisions pass the ONE shared network IA so every member's
+    // node identity is signed by the same root-authorized IA keys; the
+    // single-member path generates its own (legacy behaviour, unchanged).
+    let (ia_ed, ia_pq, ia_cert_der, ia_cert_pem, ia_cert, ia_key_id, ia_generation, ia_raw, ia_sig_ed, ia_sig_pq) =
+        match shared_ia {
+            Some(shared) => {
+                let cert = X509::from_der(&shared.cert_der).map_err(|e| e.to_string())?;
+                (
+                    shared.ed.clone(),
+                    shared.pq.clone(),
+                    shared.cert_der.clone(),
+                    shared.cert_pem.clone(),
+                    cert,
+                    shared.key_id.clone(),
+                    shared.generation,
+                    shared.raw.clone(),
+                    shared.sig_ed.clone(),
+                    shared.sig_pq.clone(),
+                )
+            }
+            None => {
+                let ia_ed = PKey::generate_ed25519().map_err(|e| e.to_string())?;
+                let mut seed_ia = [0u8; 32];
+                openssl::rand::rand_bytes(&mut seed_ia).map_err(|e| e.to_string())?;
+                let ia_pq = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &seed_ia)
+                    .map_err(|e| e.to_string())?;
+                // Build self-signed IA cert with ML-DSA-65 key so inner TLS anchor (`single_ml_dsa_spki`) passes:
+                let ia_cert_der = build_self_signed_ca(&ia_pq, "Boreas Provisioned IdentityAuthority")?;
+                let ia_cert_pem = String::from_utf8(
+                    X509::from_der(&ia_cert_der)
+                        .map_err(|e| e.to_string())?
+                        .to_pem()
+                        .map_err(|e| e.to_string())?,
+                )
+                .map_err(|e| e.to_string())?;
+                let ia_cert = X509::from_der(&ia_cert_der).map_err(|e| e.to_string())?;
+                let ia_key_id = b"ia-control-1".to_vec();
+                let ia_candidate = RootAuthorizationCandidate {
+                    net_id: spec.net_id,
+                    issuer_key_id: ia_key_id.clone(),
+                    issuer_generation: 1,
+                    purpose: Purpose::Identity,
+                    ed25519_public_key_der: ia_ed.public_key_to_der().map_err(|e| e.to_string())?,
+                    mldsa_parameter_set: MldsaParameterSet::Mldsa65,
+                    mldsa_public_key_der: ia_pq.public_key_to_der().map_err(|e| e.to_string())?,
+                    scope: Scope::Identity {
+                        roles: vec![NodeRole::Edge, NodeRole::Core],
+                        home_cores: (1..=16).collect(),
+                    },
+                    not_before: start,
+                    expires,
+                    chain_depth: MAX_CHAIN_DEPTH,
+                    may_delegate: false,
+                };
+                let (ia_raw, ia_sig_ed, ia_sig_pq) = root_authorize(&root_ed, &root_pq, &ia_candidate);
+                (
+                    ia_ed,
+                    ia_pq,
+                    ia_cert_der,
+                    ia_cert_pem,
+                    ia_cert,
+                    ia_key_id,
+                    ia_candidate.issuer_generation,
+                    ia_raw,
+                    ia_sig_ed,
+                    ia_sig_pq,
+                )
+            }
+        };
 
     // 3. StatusSigner key + root authorization grant (`Purpose::Status`/`Scope::Status`)
     let st_ed = PKey::generate_ed25519().map_err(|e| e.to_string())?;
@@ -518,7 +670,7 @@ pub fn provision_single_member(
         issued: start,
         expires,
         locators: vec![Locator {
-            service: Service::Attachment,
+            service: Service::Directory,
             url: format!("direct://127.0.0.1:{}", spec.listen_port),
             region: "local".to_owned(),
             weight: 100,
@@ -670,29 +822,29 @@ pub fn provision_single_member(
     control.push_str("[core.control]\n");
     control.push_str(&format!("manifest = \"{}\"\n", b64(&manifest_raw)));
     control.push_str(&format!("manifest-ed25519 = \"{}\"\n", hex(&manifest_ed)));
-    control.push_str(&format!("manifest-mldsa65 = \"{}\"\n", hex(&manifest_pq)));
+    control.push_str(&format!("manifest-mldsa65 = \"{}\"\n", sig_compact(&manifest_pq)));
 
     control.push_str("\n[[core.control.grants]]\n");
     control.push_str(&format!("grant = \"{}\"\n", b64(&op_raw)));
     control.push_str(&format!("ed25519 = \"{}\"\n", hex(&op_ed_sig)));
-    control.push_str(&format!("mldsa65 = \"{}\"\n", hex(&op_pq_sig)));
+    control.push_str(&format!("mldsa65 = \"{}\"\n", sig_compact(&op_pq_sig)));
 
     control.push_str("\n[[core.control.revokers]]\n");
     control.push_str(&format!("revocation-grant = \"{}\"\n", b64(&revoke_grant_tbs)));
     control.push_str(&format!("ed25519 = \"{}\"\n", hex(&revoke_ed_sig)));
-    control.push_str(&format!("mldsa65 = \"{}\"\n", hex(&revoke_pq_sig)));
+    control.push_str(&format!("mldsa65 = \"{}\"\n", sig_compact(&revoke_pq_sig)));
 
     control.push_str("\n[[core.control.key-bindings]]\n");
     control.push_str(&format!("binding = \"{}\"\n", b64(&kb_raw)));
     control.push_str(&format!("ed25519 = \"{}\"\n", hex(&kb_ed_sig)));
-    control.push_str(&format!("mldsa65 = \"{}\"\n", hex(&kb_pq_sig)));
+    control.push_str(&format!("mldsa65 = \"{}\"\n", sig_compact(&kb_pq_sig)));
     control.push_str(&format!("ed25519-spki = \"{}\"\n", b64(&rev_ed_spki)));
     control.push_str(&format!("mldsa65-spki = \"{}\"\n", b64(&rev_pq_spki)));
 
     control.push_str("\n[core.control.status]\n");
     control.push_str(&format!("snapshot = \"{}\"\n", b64(&st_tbs)));
     control.push_str(&format!("ed25519 = \"{}\"\n", hex(&st_ed_sig)));
-    control.push_str(&format!("mldsa65 = \"{}\"\n", hex(&st_pq_sig)));
+    control.push_str(&format!("mldsa65 = \"{}\"\n", sig_compact(&st_pq_sig)));
 
     control.push_str("\n[[core.control.peers]]\n");
     control.push_str(&format!("identity = \"{}\"\n", b64(&identity_envelope_raw)));
@@ -701,7 +853,7 @@ pub fn provision_single_member(
     control.push_str("\n[[core.control.peer-hops]]\n");
     control.push_str(&format!("statement = \"{}\"\n", b64(&core_hop_tbs)));
     control.push_str(&format!("ed25519 = \"{}\"\n", hex(&core_hop_ed)));
-    control.push_str(&format!("mldsa65 = \"{}\"\n", hex(&core_hop_pq)));
+    control.push_str(&format!("mldsa65 = \"{}\"\n", sig_compact(&core_hop_pq)));
 
     control.push_str("\n[core.control.fence]\nkind = \"remote\"\ntoken = 2\n");
 
@@ -711,7 +863,7 @@ pub fn provision_single_member(
         b64(&identity_envelope_raw),
         b64(&ia_raw),
         hex(&ia_sig_ed),
-        hex(&ia_sig_pq),
+        sig_compact(&ia_sig_pq),
     );
 
     let policy_verified = boreas_pki::verify_network_policy(&policy_tbs, &policy_ed, &policy_pq, &pin, spec.net_id, spec.now_us).map_err(|e| format!("verify policy: {e:?}"))?.require_default_runtime().map_err(|e| format!("require default: {e:?}"))?;
@@ -735,20 +887,20 @@ pub fn provision_single_member(
         revocation_grant_b64: b64(&revoke_grant_tbs),
         manifest_b64: b64(&manifest_raw),
         manifest_ed_hex: hex(&manifest_ed),
-        manifest_pq_hex: hex(&manifest_pq),
+        manifest_pq_hex: sig_compact(&manifest_pq),
         control_toml: control,
         reconciliation_hop_toml,
         core_hop_tbs,
         core_hop_ed_hex: hex(&core_hop_ed),
-        core_hop_pq_hex: hex(&core_hop_pq),
+        core_hop_pq_hex: sig_compact(&core_hop_pq),
         core_spki_der,
         core_cert_x509: tls_cert_x509,
         head,
         identity_tbs: node_tbs.clone(),
         op_ed_hex_cache: hex(&op_ed_sig),
-        op_pq_hex_cache: hex(&op_pq_sig),
+        op_pq_hex_cache: sig_compact(&op_pq_sig),
         revoke_ed_hex_cache: hex(&revoke_ed_sig),
-        revoke_pq_hex_cache: hex(&revoke_pq_sig),
+        revoke_pq_hex_cache: sig_compact(&revoke_pq_sig),
         net_id: spec.net_id,
         core_id: spec.core_id,
         core_generation: spec.core_generation,
@@ -759,13 +911,35 @@ pub fn provision_single_member(
         )
         .map_err(|e| e.to_string())?,
         ia_key_id,
-        ia_generation: ia_candidate.issuer_generation,
+        ia_generation,
         issuer_authorization_b64: b64(&ia_raw),
         issuer_ed_hex: hex(&ia_sig_ed),
-        issuer_pq_hex: hex(&ia_sig_pq),
+        issuer_pq_hex: sig_compact(&ia_sig_pq),
         ia_root_sig_ed: ia_sig_ed.clone(),
         ia_root_sig_pq: ia_sig_pq.clone(),
         ia_raw,
+        op_raw: op_raw.clone(),
+        op_ed_sig: op_ed_sig.clone(),
+        op_pq_sig: op_pq_sig.clone(),
+        revoke_grant_tbs: revoke_grant_tbs.clone(),
+        revoke_ed_sig: revoke_ed_sig.clone(),
+        revoke_pq_sig: revoke_pq_sig.clone(),
+        kb_raw: kb_raw.clone(),
+        kb_ed_sig: kb_ed_sig.clone(),
+        kb_pq_sig: kb_pq_sig.clone(),
+        rev_ed_spki: rev_ed_spki.clone(),
+        rev_pq_spki: rev_pq_spki.clone(),
+        identity_envelope_raw: identity_envelope_raw.clone(),
+        identity_hash,
+        endpoints_raw: endpoints_raw.clone(),
+        grant_digest: op_grant.0,
+        revoker_digest: revoker_authority_digest,
+        revoker_key_id: binding_key_id,
+        revoker_epoch: rev_epoch,
+        status_tbs: st_tbs.clone(),
+        status_ed_sig: st_ed_sig.clone(),
+        status_pq_sig: st_pq_sig.clone(),
+        manifest_raw: manifest_raw.clone(),
     })
 }
 
@@ -840,10 +1014,13 @@ fn build_self_signed_ca(key: &PKey<Private>, cn: &str) -> Result<Vec<u8>, String
 }
 
 fn ensure_private_dir(path: &Path) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::create_dir_all(path).map_err(|e| format!("mkdir {}: {e}", path.display()))?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-        .map_err(|e| format!("chmod {}: {e}", path.display()))
+    // The runtime's state-root verification requires every component
+    // inside the test/provision base to be exactly 0700, not just the
+    // leaf: `create_dir_all` leaves intermediate components at the umask
+    // (typically 0755), which the Core refuses at startup
+    // (`E_RUNTIME_STATE_MODE`). Create the chain with `ensure_0700_chain`
+    // semantics (system prefixes untouched, everything below 0700).
+    ensure_0700_chain(path)
 }
 
 fn side_lock(path: &Path) -> PathBuf {
@@ -851,18 +1028,22 @@ fn side_lock(path: &Path) -> PathBuf {
 }
 
 /// Static bootstrap slot for one named Edge bound to the Core (`[hop]` fields).
+#[derive(Clone)]
 pub struct EdgeBootstrapSlot {
     pub device_id: u16,
     pub identity_generation: u64,
     pub static_ipv4: [u8; 4],
     pub initial_access_tbs: Vec<u8>,
     pub initial_access_ed_hex: String,
+    /// ML-DSA-65 signature, compact `base64:` form (see `sig_compact`).
     pub initial_access_pq_hex: String,
     pub edge_hop_tbs: Vec<u8>,
     pub edge_hop_ed_hex: String,
+    /// ML-DSA-65 signature, compact `base64:` form (see `sig_compact`).
     pub edge_hop_pq_hex: String,
     pub static_assignment_tbs: Vec<u8>,
     pub static_assignment_ed_hex: String,
+    /// ML-DSA-65 signature, compact `base64:` form (see `sig_compact`).
     pub static_assignment_pq_hex: String,
     pub edge_tls_key_pem: String,
     pub edge_tls_cert_pem: String,
@@ -947,13 +1128,13 @@ pub fn issue_edge_bootstrap_slot(
         static_ipv4,
         initial_access_tbs: access_tbs,
         initial_access_ed_hex: hex(&access_ed),
-        initial_access_pq_hex: hex(&access_pq),
+        initial_access_pq_hex: sig_compact(&access_pq),
         edge_hop_tbs,
         edge_hop_ed_hex: hex(&edge_hop_ed),
-        edge_hop_pq_hex: hex(&edge_hop_pq),
+        edge_hop_pq_hex: sig_compact(&edge_hop_pq),
         static_assignment_tbs: sa_tbs,
         static_assignment_ed_hex: hex(&sa_ed),
-        static_assignment_pq_hex: hex(&sa_pq),
+        static_assignment_pq_hex: sig_compact(&sa_pq),
         edge_tls_key_pem: edge_key_pem,
         edge_tls_cert_pem: edge_cert_pem,
         device_identity: None,
@@ -968,12 +1149,641 @@ impl ProvisionedCoreControl {
     pub fn hop_op_pq_hex(&self) -> &str { &self.op_pq_hex_cache }
     pub fn revoke_ed_hex(&self) -> &str { &self.revoke_ed_hex_cache }
     pub fn revoke_pq_hex(&self) -> &str { &self.revoke_pq_hex_cache }
-    pub fn policy_pq_hex(&self) -> String { hex(&self.policy_pq) }
+    pub fn policy_pq_hex(&self) -> String { sig_compact(&self.policy_pq) }
 
     /// The IdentityAuthority Ed25519 private key PEM (for `DeviceIdentity` signing).
     pub fn ia_ed_private_key_pem(&self) -> &str { &self.ia_ed_key_pem }
     /// The IdentityAuthority ML-DSA-65 private key PEM (for `DeviceIdentity` signing).
     pub fn ia_pq_private_key_pem(&self) -> &str { &self.ia_pq_key_pem }
+}
+
+/// Sign one relay grant with the pinned NetworkRoot keys
+/// (`DOMAIN || raw`, dual signatures). Private keys are never returned
+/// or printed; only the raw grant and hex signatures leave this function.
+pub fn issue_relay_grant(
+    root_ed: &PKey<Private>,
+    root_pq: &PKey<Private>,
+    grant: &boreas_pki::v4_core_relay::CoreRelayGrant,
+) -> Result<(Vec<u8>, String, String), String> {
+    let raw = grant
+        .encode()
+        .map_err(|e| format!("relay grant encode: {e:?}"))?;
+    let (ed, pq) = sign_domain(
+        root_ed,
+        root_pq,
+        boreas_pki::v4_core_relay::DOMAIN,
+        &raw,
+    );
+    Ok((raw, hex(&ed), sig_compact(&pq)))
+}
+
+/// Render `[[core.control.relay-grants]]` TOML entries for already-signed
+/// `(raw, ed_hex, pq_hex)` triples in declared order.
+pub fn relay_grant_toml(entries: &[(Vec<u8>, String, String)]) -> String {
+    let mut out = String::new();
+    for (raw, ed_hex, pq_hex) in entries {
+        out.push_str("\n[[core.control.relay-grants]]\n");
+        out.push_str(&format!("grant = \"{}\"\n", b64(raw)));
+        out.push_str(&format!("ed25519 = \"{}\"\n", ed_hex));
+        out.push_str(&format!("mldsa65 = \"{}\"\n", pq_hex));
+    }
+    out
+}
+
+/// Shared-network multi-Core provisioning input: one root, one policy,
+/// N cores with independent identities/state dirs, one joint directory.
+pub struct MultiCoreSpec {
+    pub net_id: [u8; 16],
+    pub overlay_base: [u8; 4],
+    /// `(core_id, generation, listen_port)` per Core, in membership order.
+    pub cores: Vec<(u8, u64, u16)>,
+    pub now_us: u64,
+    pub validity_us: u64,
+    /// Joint directory ranges `(core_id, allocator_epoch, first, last)`.
+    pub ranges: Vec<(u8, u64, u32, u32)>,
+    /// Ordered relay pairs `(local_core, peer_core)` to authorize.
+    pub relay_pairs: Vec<(u8, u8)>,
+    /// Per-core state directory (checkpoint/log roots live here).
+    pub state_dirs: Vec<PathBuf>,
+    /// Optional caller-held NetworkRoot keys. When `Some`, Edge slots for
+    /// each Core are issued inside `provision_multi_core` (production path:
+    /// caller keeps root offline afterwards and never receives it back).
+    /// When `None`, an ephemeral root is created and Edge slots are NOT
+    /// issued (`slots` will be empty) — suitable only for control-plane
+    /// fixtures, not for runnable Core documents.
+    /// Advertised listen hosts, parallel to `cores`. Written into the
+    /// root/operational-signed `Endpoints` TBS locators
+    /// (`direct://<host>:<port>`), never taken from unsigned config text.
+    /// Empty means loopback `127.0.0.1` (legacy single-host behaviour).
+    /// D's netns passes e.g. `10.210.0.1/2/3` here.
+    pub core_hosts: Vec<std::net::Ipv4Addr>,
+    pub root_keys: Option<(PKey<Private>, PKey<Private>)>,
+    /// Named-Edge devices to issue per Core: `(host_octet 2..=251, generation, static_ip)`.
+    /// The full `device_id` is derived per Core as `((home_core-1)<<8)|host`,
+    /// matching the permanent slot mapping. Ignored when `root_keys` is `None`.
+    pub edge_slots: Vec<(u8, u64, [u8; 4])>,
+}
+
+/// One fully provisioned Core of a shared-root multi-Core network.
+pub struct ProvisionedMultiCore {
+    /// Named-Edge bootstrap slots issued for this Core (empty when the
+    /// caller supplied no root keys; see `MultiCoreSpec::root_keys`).
+    pub slots: Vec<EdgeBootstrapSlot>,
+    /// Joint signed membership envelope (identical for every Core).
+    pub joint_membership_raw: Vec<u8>,
+    /// Joint signed manifest raw (identical for every Core).
+    pub joint_manifest_raw: Vec<u8>,
+    pub control: ProvisionedCoreControl,
+    /// This Core's own dynamic bundle over its joint-directory range.
+    pub bundle: DynamicBundleSet,
+    /// Signed relay entries naming this Core as `local`, in pair order.
+    pub relay_entries: Vec<(Vec<u8>, String, String)>,
+    /// Directory range `[first, last]` for this Core.
+    pub range: (u32, u32),
+    pub allocator_epoch: u64,
+}
+
+/// Provision `spec.cores` under ONE NetworkRoot: shared policy, joint
+/// membership/manifest/directory, independent per-Core keys, state dirs
+/// and Edge slots. Each Core's `control_toml` gains its relay entries.
+/// Relay checkpoint files (`relay.anchor` + `relay.checkpoint`) are
+/// created in each authorized Core's state dir (empty heads); callers
+/// must keep them with the Core state (never re-provision over them).
+/// Root private keys stay inside this function and are never returned.
+/// Rebuild one member's `[core.control]` block against the JOINT
+/// membership/manifest: manifest/grants/revokers/key-bindings/status are
+/// shared-network sets (every member, in `controls` order), peers/peer-hops
+/// likewise. The status snapshot is this member's own (same issuer/seq).
+fn joint_control_toml(
+    controls: &[ProvisionedCoreControl],
+    joint_manifest_raw: &[u8],
+    joint_manifest_ed: &[u8],
+    joint_manifest_pq: &[u8],
+    self_index: usize,
+    relay_entries: &[(Vec<u8>, String, String)],
+) -> String {
+    let mut control = String::new();
+    control.push_str("[core.control]\n");
+    control.push_str(&format!("manifest = \"{}\"\n", b64(joint_manifest_raw)));
+    control.push_str(&format!("manifest-ed25519 = \"{}\"\n", hex(joint_manifest_ed)));
+    control.push_str(&format!("manifest-mldsa65 = \"{}\"\n", sig_compact(joint_manifest_pq)));
+    for c in controls {
+        control.push_str("\n[[core.control.grants]]\n");
+        control.push_str(&format!("grant = \"{}\"\n", b64(&c.op_raw)));
+        control.push_str(&format!("ed25519 = \"{}\"\n", hex(&c.op_ed_sig)));
+        control.push_str(&format!("mldsa65 = \"{}\"\n", sig_compact(&c.op_pq_sig)));
+        let _ = &c.root_grant_b64;
+    }
+    for c in controls {
+        control.push_str("\n[[core.control.revokers]]\n");
+        control.push_str(&format!("revocation-grant = \"{}\"\n", b64(&c.revoke_grant_tbs)));
+        control.push_str(&format!("ed25519 = \"{}\"\n", hex(&c.revoke_ed_sig)));
+        control.push_str(&format!("mldsa65 = \"{}\"\n", sig_compact(&c.revoke_pq_sig)));
+    }
+    for c in controls {
+        control.push_str("\n[[core.control.key-bindings]]\n");
+        control.push_str(&format!("binding = \"{}\"\n", b64(&c.kb_raw)));
+        control.push_str(&format!("ed25519 = \"{}\"\n", hex(&c.kb_ed_sig)));
+        control.push_str(&format!("mldsa65 = \"{}\"\n", sig_compact(&c.kb_pq_sig)));
+        control.push_str(&format!("ed25519-spki = \"{}\"\n", b64(&c.rev_ed_spki)));
+        control.push_str(&format!("mldsa65-spki = \"{}\"\n", b64(&c.rev_pq_spki)));
+    }
+    let me = &controls[self_index];
+    control.push_str("\n[core.control.status]\n");
+    control.push_str(&format!("snapshot = \"{}\"\n", b64(&me.status_tbs)));
+    control.push_str(&format!("ed25519 = \"{}\"\n", hex(&me.status_ed_sig)));
+    control.push_str(&format!("mldsa65 = \"{}\"\n", sig_compact(&me.status_pq_sig)));
+    for c in controls {
+        control.push_str("\n[[core.control.peers]]\n");
+        control.push_str(&format!("identity = \"{}\"\n", b64(&c.identity_envelope_raw)));
+        control.push_str(&format!("endpoints = \"{}\"\n", b64(&c.endpoints_raw)));
+    }
+    for c in controls {
+        control.push_str("\n[[core.control.peer-hops]]\n");
+        control.push_str(&format!("statement = \"{}\"\n", b64(&c.core_hop_tbs)));
+        control.push_str(&format!("ed25519 = \"{}\"\n", c.core_hop_ed_hex));
+        control.push_str(&format!("mldsa65 = \"{}\"\n", c.core_hop_pq_hex));
+    }
+    control.push_str("\n[core.control.fence]\nkind = \"remote\"\ntoken = 2\n");
+    if !relay_entries.is_empty() {
+        control.push_str(&relay_grant_toml(relay_entries));
+    }
+    control
+}
+
+pub fn provision_multi_core(
+    spec: &MultiCoreSpec,
+) -> Result<Vec<ProvisionedMultiCore>, String> {
+    if spec.cores.len() < 2 || spec.cores.len() > 16 {
+        return Err("multi-core requires 2..=16 cores".to_owned());
+    }
+    if spec.state_dirs.len() != spec.cores.len() {
+        return Err("state_dirs must match cores".to_owned());
+    }
+    // One root for the whole network (never per-core roots). Caller-supplied
+    // keys are used by reference-clone for signing only; never returned.
+    let (root_ed, root_pq) = match &spec.root_keys {
+        Some((ed, pq)) => (ed.clone(), pq.clone()),
+        None => (PKey::generate_ed25519().map_err(|e| e.to_string())?, gen_mldsa65()),
+    };
+    let start = spec.now_us.saturating_sub(120_000_000).max(1);
+    let expires = spec
+        .now_us
+        .checked_add(spec.validity_us)
+        .ok_or("validity overflow")?;
+
+    // Provision each member against the same root/policy skeleton. The
+    // single-member path writes per-core control/manifest/checkpoints;
+    // the joint membership/manifest rewrite below supersedes those
+    // single-entry values with the shared N-entry set (same root keys,
+    // same policy TBS, so pins/policy digest stay identical).
+    // Refuse pre-existing manifest checkpoints BEFORE anything is written:
+    // existence here means foreign/live state that must never be overwritten.
+    for dir in &spec.state_dirs {
+        let cp_path = dir.join("manifest.checkpoint");
+        if cp_path.exists() || side_lock(&cp_path).exists() {
+            return Err(format!("refusing to overwrite existing manifest.checkpoint in {}", dir.display()));
+        }
+    }
+    // ONE shared IdentityAuthority for the whole joint network: every
+    // member's node identity is signed by the same root-authorized IA
+    // keys (production hierarchy). Per-Core IAs sharing one
+    // `issuer_key_id` would make each peer identity unverifiable in the
+    // other Cores' trusts. Keys are dropped at the end of this function
+    // and never serialized into any Core document.
+    let shared_ia = generate_shared_identity_authority(
+        spec.net_id,
+        &root_ed,
+        &root_pq,
+        start,
+        expires,
+    )?;
+    let mut controls: Vec<ProvisionedCoreControl> = Vec::with_capacity(spec.cores.len());
+    for (index, (core_id, generation, _port)) in spec.cores.iter().enumerate() {
+        let member_spec = SingleCoreSpec {
+            net_id: spec.net_id,
+            overlay_base: spec.overlay_base,
+            core_id: *core_id,
+            core_generation: *generation,
+            listen_port: spec.cores[index].2,
+            state_dir: spec.state_dirs[index].clone(),
+            now_us: spec.now_us,
+            validity_us: spec.validity_us,
+        };
+        controls.push(provision_single_member_with_ia(
+            &member_spec,
+            root_ed.clone(),
+            root_pq.clone(),
+            Some(&shared_ia),
+        )?);
+    }
+    drop(shared_ia);
+    // Re-sign each Core's Endpoints with its real locator host when the
+    // caller supplied core_hosts. Signed by the Core's operational keys
+    // (Ed25519 op key + ML-DSA TLS key), exactly like the single-member
+    // issuance; unsigned `advertise` text is never trusted instead.
+    if !spec.core_hosts.is_empty() {
+        if spec.core_hosts.len() != spec.cores.len() {
+            return Err("core_hosts must parallel cores".to_owned());
+        }
+        for (index, control) in controls.iter_mut().enumerate() {
+            let host = spec.core_hosts[index];
+            let op_key = PKey::private_key_from_pem(control.op_ed_key_pem.as_bytes())
+                .map_err(|e| e.to_string())?;
+            let tls_key = PKey::private_key_from_pem(control.tls_key_pem.as_bytes())
+                .map_err(|e| e.to_string())?;
+            let issuer_key_id = format!("core-{}-operational", control.core_id).into_bytes();
+            let endpoints = Endpoints {
+                net: spec.net_id,
+                policy: control.policy.policy_digest(),
+                issuer: issuer_key_id,
+                issuer_generation: control.core_generation,
+                core: control.core_id,
+                identity_generation: control.core_generation,
+                identity_hash: control.identity_hash,
+                seq: 1,
+                issued: spec.now_us.saturating_sub(120_000_000).max(1),
+                expires: spec.now_us + spec.validity_us,
+                locators: vec![Locator {
+                    service: Service::Directory,
+                    url: format!("direct://{}:{}", host, spec.cores[index].2),
+                    region: "local".to_owned(),
+                    weight: 100,
+                    capacity: 1024,
+                }],
+            };
+            let endpoints_tbs = endpoints.encode().map_err(|e| format!("endpoints encode: {e:?}"))?;
+            let ep_msg = dir_sign_input(ENDPOINT_TYPE, &endpoints_tbs)?;
+            control.endpoints_raw = DirEnvelope {
+                kind: ENDPOINT_TYPE,
+                tbs: endpoints_tbs,
+                ed: sign1(&op_key, &ep_msg),
+                pq: sign1(&tls_key, &ep_msg),
+            }
+            .encode()
+            .map_err(|e| format!("endpoints envelope: {e:?}"))?;
+        }
+    }
+
+    // --- Joint membership + manifest (ONE shared set for every Core) ---
+    // Same root keys + same policy TBS as the single-member provisions, so
+    // pin/policy/digest are identical; only membership/manifest/control
+    // blocks and the manifest checkpoint pins change to the N-entry set.
+    let policy_ref = controls[0].policy;
+    let pin_ref = controls[0].root_pin.clone();
+    let root_fp = pin_ref.fingerprint().map_err(|e| format!("fp: {e:?}"))?;
+    let joint_membership = Membership {
+        net: spec.net_id,
+        root: root_fp,
+        policy: policy_ref.policy_digest(),
+        seq: 1,
+        issued: start,
+        expires,
+        members: controls
+            .iter()
+            .map(|c| Member {
+                core: c.core_id,
+                identity_generation: c.core_generation,
+                identity_hash: c.identity_hash,
+            })
+            .collect(),
+    };
+    let joint_membership_tbs = joint_membership
+        .encode()
+        .map_err(|e| format!("joint membership: {e:?}"))?;
+    let joint_membership_raw = sign_dir_envelope(
+        &root_ed,
+        &root_pq,
+        MEMBERSHIP_TYPE,
+        &joint_membership_tbs,
+    )?;
+    // Self-verify membership under the pinned root before distributing.
+    boreas_pki::node_directory::verify_membership(
+        &joint_membership_raw,
+        &pin_ref,
+        &policy_ref,
+        spec.now_us,
+    )
+    .map_err(|e| format!("verify joint membership: {e:?}"))?;
+    let joint_manifest = Manifest {
+        net: spec.net_id,
+        root: root_fp,
+        policy: policy_ref.policy_digest(),
+        sequence: 1,
+        not_before: start,
+        expires,
+        entries: controls
+            .iter()
+            .map(|c| ManifestEntry {
+                core: c.core_id,
+                grant_digest: c.grant_digest,
+                revoker: Namespace {
+                    net: spec.net_id,
+                    core: c.core_id,
+                    key: c.revoker_key_id,
+                    generation: c.core_generation,
+                    epoch: c.revoker_epoch,
+                },
+                revoker_digest: c.revoker_digest,
+            })
+            .collect(),
+    };
+    let joint_manifest_raw = joint_manifest
+        .encode()
+        .map_err(|e| format!("joint manifest: {e:?}"))?;
+    let (joint_manifest_ed, joint_manifest_pq) = sign_domain(
+        &root_ed,
+        &root_pq,
+        MANIFEST_DOMAIN,
+        &joint_manifest_raw,
+    );
+    // Self-verify manifest (dual root sigs, net/policy/time) before pinning.
+    boreas_pki::v4_current_authority::verify_manifest(
+        &joint_manifest_raw,
+        &joint_manifest_ed,
+        &joint_manifest_pq,
+        &pin_ref,
+        &policy_ref,
+        spec.now_us,
+    )
+    .map_err(|e| format!("verify joint manifest: {e:?}"))?;
+    let joint_head = Head {
+        sequence: joint_manifest.sequence,
+        digest: openssl::sha::sha256(&joint_manifest_raw),
+    };
+    // Re-pin each Core's manifest.checkpoint to the JOINT head. The single-
+    // member provision pinned its own 1-entry head at sequence 1; a joint
+    // head at the same sequence with a different digest cannot CAS over it.
+    // SAFETY: never delete/overwrite an existing checkpoint — a pre-existing
+    // pin means this state dir may hold live runtime state. Refuse instead
+    // (caller must provision into fresh state dirs). The only removal here
+    // is of pins THIS call just created moments ago in the loop above,
+    // tracked by `fresh_pins` (never pre-existing files).
+    let owner_uid_joint = unsafe { libc::geteuid() };
+    // (Pre-existing-pin refusal happens at function entry, before any
+    // single-member provision writes its own fresh pin.)
+    for (index, _) in spec.cores.iter().enumerate() {
+        let cp_path = spec.state_dirs[index].join("manifest.checkpoint");
+        let _ = fs::remove_file(&cp_path);
+        let _ = fs::remove_file(side_lock(&cp_path));
+        let _ = fs::remove_file(side(&cp_path, ".staging"));
+        let mut cp = LocalCheckpoint::create(&cp_path, owner_uid_joint)
+            .map_err(|e| format!("create joint manifest.checkpoint: {e:?}"))?;
+        cp.compare_advance(None, joint_head)
+            .map_err(|e| format!("pin joint manifest.checkpoint: {e:?}"))?;
+        controls[index].head = joint_head;
+        controls[index].manifest_b64 = b64(&joint_manifest_raw);
+        controls[index].manifest_ed_hex = hex(&joint_manifest_ed);
+        controls[index].manifest_pq_hex = sig_compact(&joint_manifest_pq);
+        controls[index].manifest_raw = joint_manifest_raw.clone();
+    }
+    fn side(path: &Path, suffix: &str) -> PathBuf { PathBuf::from(format!("{}{}", path.display(), suffix)) }
+
+    // Joint directory (root-signed, all ranges, one sequence).
+    let policy = controls[0].policy;
+    let pin = controls[0].root_pin.clone();
+    let joint = Directory {
+        net: spec.net_id,
+        policy_digest: policy.policy_digest(),
+        sequence: 1,
+        not_before: start,
+        expires,
+        ranges: spec
+            .ranges
+            .iter()
+            .map(|(core, epoch, first, last)| Range {
+                core: *core,
+                allocator_epoch: *epoch,
+                first: *first,
+                last: *last,
+            })
+            .collect(),
+        static_reservations: Vec::new(),
+    };
+    let joint_raw = joint.encode().map_err(|e| format!("joint directory: {e:?}"))?;
+    let (joint_ed, joint_pq) = sign_domain(
+        &root_ed,
+        &root_pq,
+        boreas_pki::v4_address_directory::DOMAIN,
+        &joint_raw,
+    );
+    let joint_hash = openssl::sha::sha256(&joint_raw);
+    let verified_joint = boreas_pki::v4_address_directory::verify(
+        &joint_raw,
+        &joint_ed,
+        &joint_pq,
+        &pin,
+        &policy,
+        1,
+        joint_hash,
+        spec.now_us,
+    )
+    .map_err(|e| format!("verify joint directory: {e:?}"))?;
+
+    // Relay entries per local core, signed by the same root.
+    let auth_epoch = 1u64;
+    let policy_epoch = policy.seq();
+    let mut by_core: Vec<Vec<(Vec<u8>, String, String)>> =
+        vec![Vec::new(); spec.cores.len()];
+    let spki_of = |core_id: u8| -> Result<[u8; 32], String> {
+        controls
+            .iter()
+            .find(|c| c.core_id == core_id)
+            .map(|c| openssl::sha::sha256(&c.core_spki_der))
+            .ok_or_else(|| format!("unknown core {core_id}"))
+    };
+    let range_of = |core_id: u8| -> Result<(u64, u32, u32), String> {
+        spec.ranges
+            .iter()
+            .find(|(core, _, _, _)| *core == core_id)
+            .map(|(_, epoch, first, last)| (*epoch, *first, *last))
+            .ok_or_else(|| format!("no directory range for core {core_id}"))
+    };
+    let gen_of = |core_id: u8| -> Result<u64, String> {
+        spec.cores
+            .iter()
+            .find(|(core, _, _)| *core == core_id)
+            .map(|(_, generation, _)| *generation)
+            .ok_or_else(|| format!("unknown core {core_id}"))
+    };
+    for (local, peer) in &spec.relay_pairs {
+        let (local_epoch, local_first, local_last) = range_of(*local)?;
+        let (peer_epoch, peer_first, peer_last) = range_of(*peer)?;
+        let grant = boreas_pki::v4_core_relay::CoreRelayGrant {
+            net: spec.net_id,
+            policy_digest: policy.policy_digest(),
+            local_core: *local,
+            peer_core: *peer,
+            local_generation: gen_of(*local)?,
+            peer_generation: gen_of(*peer)?,
+            local_spki: spki_of(*local)?,
+            peer_spki: spki_of(*peer)?,
+            auth_epoch,
+            policy_epoch,
+            local_allocator_epoch: local_epoch,
+            peer_allocator_epoch: peer_epoch,
+            local_first,
+            local_last,
+            peer_first,
+            peer_last,
+            sequence: 1,
+            not_before: start,
+            expires,
+        };
+        let entry = issue_relay_grant(&root_ed, &root_pq, &grant)?;
+        // Self-verify before handing out (must verify under pinned root).
+        boreas_pki::v4_core_relay::verify(
+            &entry.0,
+            &hex::decode_bytes(&entry.1)?,
+            &hex::decode_signature_text(&entry.2)?,
+            &pin,
+            &policy,
+            spec.now_us,
+        )
+        .map_err(|e| format!("relay self-verify: {e:?}"))?;
+        let index = spec
+            .cores
+            .iter()
+            .position(|(core, _, _)| core == local)
+            .ok_or("relay local not in cores")?;
+        by_core[index].push(entry);
+    }
+
+    // Rewrite every Core's control block + reconciliation membership to
+    // the joint sets (control_toml is what render_core_toml embeds).
+    for index in 0..controls.len() {
+        let entries = by_core[index].clone();
+        controls[index].control_toml = joint_control_toml(
+            &controls,
+            &joint_manifest_raw,
+            &joint_manifest_ed,
+            &joint_manifest_pq,
+            index,
+            &entries,
+        );
+        controls[index].reconciliation_hop_toml = format!(
+            "membership = \"{}\"\nlocal-identity = \"{}\"\nidentity-authority = \"{}\"\nidentity-authority-ed25519 = \"{}\"\nidentity-authority-mldsa65 = \"{}\"\n",
+            b64(&joint_membership_raw),
+            b64(&controls[index].identity_envelope_raw),
+            b64(&controls[index].ia_raw),
+            hex(&controls[index].ia_root_sig_ed),
+            sig_compact(&controls[index].ia_root_sig_pq),
+        );
+    }
+
+    // Per-core bundles over the joint directory + relay checkpoint files.
+    let mut out = Vec::with_capacity(controls.len());
+    for (index, control) in controls.into_iter().enumerate() {
+        let (core_id, generation, _) = spec.cores[index];
+        let (epoch, first, last) = range_of(core_id)?;
+        let bundle = DynamicBundleSet::generate_with_ranges(
+            &root_ed,
+            &root_pq,
+            &pin,
+            &policy,
+            core_id,
+            generation,
+            &spec.ranges,
+            start,
+            expires,
+            spec.now_us,
+            DynamicLeasePolicy::default(),
+        )?;
+        // generate() builds a single-range directory; the joint verified
+        // directory is what relay verification checks against. Keep both:
+        // bundle carries per-core hop material, joint ranges in `ranges`.
+        let _ = &verified_joint;
+        let entries = by_core[index].clone();
+        if !entries.is_empty() {
+            ensure_private_dir(&spec.state_dirs[index])?;
+            let owner_uid = unsafe { libc::geteuid() };
+            let anchor_path = spec.state_dirs[index].join("relay.anchor");
+            if !anchor_path.exists() {
+                let checkpoint_path = spec.state_dirs[index].join("relay.checkpoint");
+                let anchor = LocalCheckpoint::create(&anchor_path, owner_uid)
+                    .map_err(|e| format!("create relay.anchor: {e:?}"))?;
+                let _checkpoint = crate::config::v4::material::relay_checkpoint::RelayCheckpoint::create(
+                    &checkpoint_path,
+                    owner_uid,
+                    &policy,
+                    anchor,
+                )
+                .map_err(|e| format!("create relay.checkpoint: {e}"))?;
+            }
+        }
+        // Issue named-Edge slots for this Core when caller root keys exist.
+        // `control` was moved into the struct below via field init order:
+        // build slots from `control` fields before constructing the struct.
+        let slots: Vec<EdgeBootstrapSlot> = if spec.root_keys.is_some() {
+            let ia_pq_key = PKey::private_key_from_pem(control.ia_pq_key_pem.as_bytes())
+                .map_err(|e| e.to_string())?;
+            let ia_cert_x509 = X509::from_der(&control.ia_cert_der)
+                .map_err(|e| e.to_string())?;
+            spec.edge_slots
+                .iter()
+                .map(|(host_octet, identity_generation, static_ipv4)| {
+                    let device_id = (u16::from(core_id - 1) << 8) | u16::from(*host_octet);
+                    issue_edge_bootstrap_slot(
+                        &root_ed,
+                        &root_pq,
+                        &ia_pq_key,
+                        &ia_cert_x509,
+                        &pin,
+                        &policy,
+                        spec.net_id,
+                        core_id,
+                        generation,
+                        &control.core_spki_der,
+                        device_id,
+                        *identity_generation,
+                        *static_ipv4,
+                        start,
+                        expires,
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        out.push(ProvisionedMultiCore {
+            slots,
+            joint_membership_raw: joint_membership_raw.clone(),
+            joint_manifest_raw: joint_manifest_raw.clone(),
+            control,
+            bundle,
+            relay_entries: entries,
+            range: (first, last),
+            allocator_epoch: epoch,
+        });
+    }
+    Ok(out)
+}
+
+mod hex {
+    /// Decode a signature text produced by this module: compact
+    /// `base64:`-prefixed form or legacy lowercase hex. Used only for the
+    /// in-process relay self-verify; document decoding lives in `material`.
+    pub fn decode_signature_text(s: &str) -> Result<Vec<u8>, String> {
+        if let Some(payload) = s.strip_prefix("base64:") {
+            openssl::base64::decode_block(payload).map_err(|e| e.to_string())
+        } else {
+            decode_bytes(s)
+        }
+    }
+
+    pub fn decode_bytes(s: &str) -> Result<Vec<u8>, String> {
+        if !s.len().is_multiple_of(2) {
+            return Err("odd hex".to_owned());
+        }
+        let mut out = Vec::with_capacity(s.len() / 2);
+        let bytes = s.as_bytes();
+        for i in (0..bytes.len()).step_by(2) {
+            let hi = (bytes[i] as char).to_digit(16).ok_or("bad hex")?;
+            let lo = (bytes[i + 1] as char).to_digit(16).ok_or("bad hex")?;
+            out.push(((hi << 4) | lo) as u8);
+        }
+        Ok(out)
+    }
 }
 
 pub fn gen_mldsa65() -> PKey<Private> {
@@ -1209,6 +2019,141 @@ impl DynamicBundleSet {
     }
 
     /// Canonical IPv4 CIDR enclosing the directory's `[first, last]` range.
+    /// Generate bundle over a *joint* directory carrying `ranges`
+    /// (all cores), deriving this Core's pool from its own range.
+    /// `allocator_epoch` etc. describe this Core's range entry.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_with_ranges(
+        root_ed: &PKey<Private>,
+        root_pq: &PKey<Private>,
+        pin: &NetworkRootPin,
+        policy: &boreas_pki::VerifiedNetworkContext,
+        core_id: u8,
+        core_generation: u64,
+        ranges: &[(u8, u64, u32, u32)],
+        start: u64,
+        expires: u64,
+        now_us: u64,
+        lease_policy: DynamicLeasePolicy,
+    ) -> Result<Self, String> {
+        let (epoch, first, last) = ranges
+            .iter()
+            .find(|(core, _, _, _)| *core == core_id)
+            .map(|(_, epoch, first, last)| (*epoch, *first, *last))
+            .ok_or("no range for core")?;
+        let allocator_epoch = epoch;
+        let directory_sequence = 1u64;
+        let fence_sequence = 1u64;
+        let directory = Directory {
+            net: pin.net_id(),
+            policy_digest: policy.policy_digest(),
+            sequence: directory_sequence,
+            not_before: start,
+            expires,
+            ranges: ranges
+                .iter()
+                .map(|(core, ep, f, l)| Range {
+                    core: *core,
+                    allocator_epoch: *ep,
+                    first: *f,
+                    last: *l,
+                })
+                .collect(),
+            static_reservations: Vec::new(),
+        };
+        let directory_raw = directory.encode().map_err(|e| format!("directory encode: {e:?}"))?;
+        let (directory_ed, directory_pq) =
+            sign_domain(root_ed, root_pq, boreas_pki::v4_address_directory::DOMAIN, &directory_raw);
+        let directory_head_hash = openssl::sha::sha256(&directory_raw);
+        let verified_directory = boreas_pki::v4_address_directory::verify(
+            &directory_raw,
+            &directory_ed,
+            &directory_pq,
+            pin,
+            policy,
+            directory_sequence,
+            directory_head_hash,
+            now_us,
+        )
+        .map_err(|e| format!("verify directory: {e:?}"))?;
+        let span = |secs: u64| -> Result<LeaseDuration, String> {
+            let micros = secs.checked_mul(1_000_000).ok_or("lease duration overflow")?;
+            LeaseDuration::from_micros(micros).ok_or_else(|| "zero lease duration".to_owned())
+        };
+        let core_lease_id = CoreId::new(core_id).ok_or("invalid core id")?;
+        let pool = verified_directory
+            .pool(
+                core_lease_id,
+                span(lease_policy.ack_timeout_seconds)?,
+                span(lease_policy.lease_ttl_seconds)?,
+                span(lease_policy.hold_floor_seconds)?,
+                span(lease_policy.hold_ceiling_seconds)?,
+            )
+            .map_err(|e| format!("directory pool: {e:?}"))?;
+        let core_spki_der: Vec<u8> = Vec::new();
+        let _ = &core_spki_der;
+        // Fence binds this core's range within the joint directory.
+        let mut seed = Vec::with_capacity(64);
+        seed.extend_from_slice(&pin.net_id());
+        seed.extend_from_slice(&first.to_be_bytes());
+        seed.extend_from_slice(&last.to_be_bytes());
+        seed.extend_from_slice(&core_generation.to_be_bytes());
+        seed.extend_from_slice(&start.to_be_bytes());
+        let seed_hash = openssl::sha::sha256(&seed);
+        let mut incarnation = [0u8; 16];
+        incarnation.copy_from_slice(&seed_hash[..16]);
+        if incarnation == [0; 16] {
+            incarnation[0] = 1;
+        }
+        let fence_stmt = FenceStatement {
+            net: pin.net_id(),
+            directory_hash: verified_directory.hash(),
+            directory_sequence,
+            core: core_id,
+            core_generation,
+            allocator_epoch,
+            incarnation,
+            sequence: fence_sequence,
+            not_before: start,
+            expires,
+        };
+        let fence_raw = fence_stmt.encode().map_err(|e| format!("fence encode: {e:?}"))?;
+        let (fence_ed, fence_pq) =
+            sign_domain(root_ed, root_pq, boreas_pki::v4_address_fence::DOMAIN, &fence_raw);
+        let fence_head_digest = openssl::sha::sha256(&fence_raw);
+        boreas_pki::v4_address_fence::verify(
+            &fence_raw,
+            &fence_ed,
+            &fence_pq,
+            pin,
+            &verified_directory,
+            &pool,
+            fence_sequence,
+            fence_head_digest,
+            core_generation,
+            now_us,
+        )
+        .map_err(|e| format!("verify fence: {e:?}"))?;
+        Ok(Self {
+            directory: directory_raw,
+            directory_ed,
+            directory_pq,
+            fence: fence_raw,
+            fence_ed,
+            fence_pq,
+            verified_directory,
+            pool,
+            allocator_epoch,
+            directory_sequence,
+            directory_head_hash,
+            fence_sequence,
+            fence_head_digest,
+            lease_policy,
+            first_octets: first.to_be_bytes(),
+            last_octets: last.to_be_bytes(),
+        })
+    }
+
     pub fn pool_cidr(&self) -> String {
         cidr_for_range(u32::from_be_bytes(self.first_octets), u32::from_be_bytes(self.last_octets))
     }
@@ -1416,6 +2361,17 @@ pub fn render_core_toml(
 /// For a static Edge (`dynamic = false`), top-level
 /// `address = "<static_ip>/32"` and `static-assignment` hop keys are emitted and
 /// all dynamic bundle keys are omitted.
+/// Append `entries` (in declared order) to a rendered Core document.
+/// `control_toml` ends with the fence block; relay entries must follow
+/// it so the TOML stays inside `[core.control]` (`[[core.control.relay-grants]]`).
+pub fn with_relay_grants(mut core_toml: String, entries: &[(Vec<u8>, String, String)]) -> String {
+    if !entries.is_empty() {
+        core_toml.push_str(&relay_grant_toml(entries));
+        core_toml.push('\n');
+    }
+    core_toml
+}
+
 pub fn render_edge_toml(
     pc: &ProvisionedCoreControl,
     slot: &EdgeBootstrapSlot,
@@ -1542,10 +2498,10 @@ fn render_dynamic_hop(
          issuer-epoch = {}\ndirectory-head-sequence = {}\ndirectory-head-hash = \"{}\"\nfence-head-sequence = {}\nfence-head-digest = \"{}\"\n",
         b64(&bundle.directory),
         hex(&bundle.directory_ed),
-        hex(&bundle.directory_pq),
+        sig_compact(&bundle.directory_pq),
         b64(&bundle.fence),
         hex(&bundle.fence_ed),
-        hex(&bundle.fence_pq),
+        sig_compact(&bundle.fence_pq),
         b64(device_identity_env),
         pc.issuer_authorization_b64,
         pc.issuer_ed_hex,
@@ -1870,7 +2826,7 @@ pub fn provision_to_dir_opts(
         b64_std(&route_grant_env),
         b64_std(&route_ra_raw),
         hex_lo(&route_ra_ed),
-        hex_lo(&route_ra_pq),
+        sig_compact(&route_ra_pq),
     );
     let _ = b64_std;
     let _ = hex_lo;

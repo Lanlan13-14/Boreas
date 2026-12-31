@@ -108,6 +108,11 @@ pub mod v4_business_tun;
 #[cfg(feature = "openssl-inner-tls")]
 pub mod v4_business_runtime;
 #[cfg(feature = "openssl-inner-tls")]
+pub mod v4_relay_leg;
+#[cfg(test)]
+#[path = "v4_relay_leg_tests.rs"]
+mod v4_relay_leg_tests;
+#[cfg(feature = "openssl-inner-tls")]
 pub mod v4_authority_gate;
 #[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
 pub mod v4_address_stream;

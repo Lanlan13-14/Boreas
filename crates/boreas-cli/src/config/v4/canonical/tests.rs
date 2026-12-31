@@ -653,6 +653,7 @@ fn control_source(manifest: &str, reverse: bool) -> String {
         "peer-hops = [\n  { statement = \"hop-one-canary\", ed25519 = \"hop-ed-one-canary\", mldsa65 = \"hop-pq-one-canary\" },\n  { statement = \"hop-two-canary\", ed25519 = \"hop-ed-two-canary\", mldsa65 = \"hop-pq-two-canary\" },\n]".to_string(),
         "peers = [{ identity = \"peer-canary\", endpoints = \"endpoints-canary\" }, { identity = \"peer-two-canary\", endpoints = \"endpoints-two-canary\" }]".to_string(),
         "fence = { kind = \"remote\", token = 7, sequence = 3, digest = \"digest-canary\" }".to_string(),
+        "relay-grants = [\n  { grant = \"relay-grant-canary\", ed25519 = \"relay-ed-canary\", mldsa65 = \"relay-pq-canary\" },\n]".to_string(),
     ];
     if reverse {
         entries.reverse();
@@ -701,13 +702,38 @@ fn control_key_reorder_renders_identically_and_keeps_exact_strings() {
     assert!(
         order("[core.control.status]\n") < order("[[core.control.peer-hops]]\n")
             && order("[[core.control.peer-hops]]\n") < order("[[core.control.peers]]\n")
-            && order("[[core.control.peers]]\n") < order("[core.control.fence]\n"),
-        "peer-hops must be emitted between status and peers"
+            && order("[[core.control.peers]]\n") < order("[core.control.fence]\n")
+            && order("[core.control.fence]\n") < order("[[core.control.relay-grants]]\n"),
+        "peer-hops between status and peers; relay-grants after fence"
+    );
+    assert_eq!(canonical.matches("[[core.control.relay-grants]]\n").count(), 1);
+}
+
+#[test]
+fn control_compact_signature_spelling_is_preserved_verbatim_and_redacted() {
+    // The compact `base64:` spelling is opaque protected text at this
+    // layer: canonical/digest sinks keep it byte-exact (never normalized
+    // to hex or vice versa), and the redacted sink empties it. Strict
+    // spelling validation (prefix, canonical length, pad bits) is owned
+    // by `material::decode_signature_box`, not here.
+    let compact = "base64:AP8QAQ==";
+    let config = parse(&control_source("sig-one", false).replace(
+        "mldsa65 = \"mldsa-canary\"",
+        &format!("mldsa65 = \"{compact}\""),
+    ));
+    let canonical = canonical_toml_for_test(&config);
+    assert!(
+        canonical.contains(&format!("mldsa65 = \"{compact}\"\n")),
+        "compact spelling must survive canonical rendering verbatim"
+    );
+    assert!(
+        !redacted_toml(&config).contains(compact),
+        "compact spelling must never appear in redacted output"
     );
 }
 
 #[test]
-fn control_key_set_is_exactly_ten_schema_keys() {
+fn control_key_set_is_exactly_eleven_schema_keys() {
     let canonical = canonical_toml_for_test(&parse(&control_source("sig-one", false)));
     let table: Table = toml::from_str(&canonical).expect("canonical output parses");
     let control = table
@@ -728,11 +754,12 @@ fn control_key_set_is_exactly_ten_schema_keys() {
             "manifest-mldsa65",
             "peer-hops",
             "peers",
+            "relay-grants",
             "revokers",
             "status",
         ]
     );
-    assert_eq!(keys.len(), 10);
+    assert_eq!(keys.len(), 11);
 }
 
 #[test]
@@ -800,6 +827,9 @@ fn control_canaries_never_appear_in_redacted_output() {
         "endpoints-canary",
         "endpoints-two-canary",
         "digest-canary",
+        "relay-grant-canary",
+        "relay-ed-canary",
+        "relay-pq-canary",
     ] {
         assert!(
             !document.contains(canary),

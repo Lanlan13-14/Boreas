@@ -1245,9 +1245,25 @@ fn edge_statement_signed_in_the_core_domain_is_rejected() {
 const PEER_CORE_ID: u8 = 5;
 const PEER_CORE_GENERATION: u64 = 9;
 
-struct MixedMaterial {
+pub(crate) struct MixedMaterial {
     base: Material,
     peer_core: LeafMaterial,
+}
+
+pub(crate) fn mixed_material() -> MixedMaterial {
+    MixedMaterial::new()
+}
+
+impl MixedMaterial {
+    /// Core4 (base.core) and Core5 (peer_core) PQ private PEMs + SPKIs.
+    pub(crate) fn core_e2e_keys(&self) -> (&[u8], &[u8], &[u8], &[u8]) {
+        (
+            &self.base.core.private_key_pem,
+            &self.peer_core.private_key_pem,
+            &self.base.core.spki_der,
+            &self.peer_core.spki_der,
+        )
+    }
 }
 
 impl MixedMaterial {
@@ -1296,7 +1312,7 @@ impl MixedMaterial {
 
     /// Edge-built acceptor for the local Core (CoreID 4), upgraded in place
     /// into the shared entrance that also admits the provisioned Core peer.
-    fn mixed_acceptor(&self) -> NamedCoreAcceptor {
+    pub(crate) fn mixed_acceptor(&self) -> NamedCoreAcceptor {
         let expected_peer =
             ExpectedCoreHop::new(PEER_CORE_ID, PEER_CORE_GENERATION).expect("expected peer Core");
         self.base
@@ -1322,7 +1338,7 @@ impl MixedMaterial {
     /// target evidence for the local Core. `VerifiedNamedInner::local_role`
     /// is `NodeRole::Core` only via `new_core`; a plain `new` client would
     /// present as an Edge and would not be a real Core peer.
-    fn core_peer_client(&self) -> NamedEdgeClient {
+    pub(crate) fn core_peer_client(&self) -> NamedEdgeClient {
         NamedEdgeClient::new_core(
             &self.peer_core.certificate_pem,
             &self.peer_core.private_key_pem,

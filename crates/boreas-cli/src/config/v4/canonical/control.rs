@@ -19,6 +19,8 @@ const CONTROL_KEY_ORDER: &[&str] = &[
     "peer-hops",
     "peers",
     "fence",
+    // Relay grants render last, after `fence`, as `[[core.control.relay-grants]]`.
+    "relay-grants",
 ];
 
 /// Emit the public `[core.control]` evidence block of a Core document.

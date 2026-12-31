@@ -578,15 +578,22 @@ impl<C: Checkpoint> AuthorityView<C> {
             return Err(bad());
         }
         let current = s.checkpoint.current();
-        if now < s.clock
-            || now < s.manifest.not_before
+        if now < s.manifest.not_before
             || now >= s.manifest.expires
             || !matches!(current, Ok(Some(head)) if head == s.head)
         {
             s.poisoned = true;
             return Err(bad());
         }
-        s.clock = now;
+        // Concurrent callers sample their own UTC before taking this
+        // view's lock: a caller whose sample predates a peer's later
+        // sample would otherwise see `now < s.clock` and poison the
+        // shared view for every later caller. Clamp instead: the
+        // effective instant never moves backward, and every other
+        // check above (window, checkpoint head) stays fail-closed.
+        if now > s.clock {
+            s.clock = now;
+        }
         Ok(())
     }
     /// Atomically install a newer complete root-signed view while caller keeps

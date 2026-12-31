@@ -28,7 +28,11 @@
 //!
 //! * Base64 is standard padded alphabet only, with canonical zero pad bits and
 //!   no whitespace.
-//! * Signatures and the root pin are exact-length lowercase hex.
+//! * The root pin and Ed25519 signatures are exact-length lowercase hex.
+//!   ML-DSA-65 signatures additionally accept the compact `base64:`-prefixed
+//!   canonical Base64 spelling (see `decode_signature_box`); provisioning
+//!   renders only the compact form, which keeps multi-Core evidence inside
+//!   the 256 KiB document budget without changing any signed bytes.
 //! * PEM is exactly one bounded `CERTIFICATE` or `PRIVATE KEY` block; private
 //!   key bytes are never rendered by `Debug`.
 //!
@@ -43,7 +47,8 @@
 //! `identity-authority-mldsa65`. The first three are canonical padded standard
 //! base64 of the signed membership envelope, signed NodeIdentity envelope, and
 //! root IdentityAuthority authorization candidate respectively. The remaining
-//! two are lowercase hexadecimal root signatures over the candidate. Leaving
+//! two are root signatures over the candidate (Ed25519 lowercase hex;
+//! ML-DSA-65 in either legacy lowercase hex or the compact `base64:` form). Leaving
 //! all five absent preserves existing configurations, but cannot make the
 //! revocation gate ready. Any partial or invalid set is rejected.
 //! Verification here is not durable anti-rollback, revocation status, or peer
@@ -203,7 +208,7 @@ impl fmt::Display for MaterialError {
                 formatter.write_str("material is not canonical padded standard base64")
             }
             Self::InvalidHex => {
-                formatter.write_str("signature or root pin is not canonical lowercase hex")
+                formatter.write_str("signature or root pin is not in a canonical text form")
             }
             Self::InvalidPem => {
                 formatter.write_str("credential material is not one bounded PEM block")
@@ -402,7 +407,7 @@ impl Material {
         let policy_ed25519 =
             decode_hex_array::<ED25519_SIGNATURE_LEN>(required_str(hop, "policy-ed25519")?)?;
         let policy_mldsa65 =
-            decode_hex_box::<MLDSA65_SIGNATURE_LEN>(required_str(hop, "policy-mldsa65")?)?;
+            decode_signature_box::<MLDSA65_SIGNATURE_LEN>(required_str(hop, "policy-mldsa65")?)?;
 
         let core_id = required_u8(hop, "core-id")?;
         if !(1..=MAX_HOME_CORE_ID).contains(&core_id) {
@@ -1473,7 +1478,7 @@ impl ReconciliationBytes {
                 hop,
                 "identity-authority-ed25519",
             )?)?,
-            identity_authority_mldsa65: decode_hex_box(required_str(
+            identity_authority_mldsa65: decode_signature_box(required_str(
                 hop,
                 "identity-authority-mldsa65",
             )?)?,
@@ -1577,8 +1582,8 @@ impl ReconciliationBytes {
 ///   `boreas_pki::v4_address_directory::Directory` TBS, checked with
 ///   `Directory::decode` here and root-verified with `verify_directory`
 ///   against the provisioned policy. Never the config `addressing.pool`.
-/// * `directory-ed25519` / `directory-mldsa65` — lowercase hex dual root
-///   signatures over `BOREAS-V4-ADDRESS-DIRECTORY\0 || TBS` (64 / 3309 bytes).
+/// * `directory-ed25519` / `directory-mldsa65` — dual root signatures
+///   over `BOREAS-V4-ADDRESS-DIRECTORY\0 || TBS` (64 / 3309 bytes).
 /// * `fence` — base64 of the exact 121-byte `v4_address_fence::Statement`
 ///   (`FENCE_LEN`), plus `fence-ed25519` / `fence-mldsa65` over
 ///   `BOREAS-V4-ALLOCATOR-FENCE\0 || statement`.
@@ -1586,7 +1591,7 @@ impl ReconciliationBytes {
 ///   `boreas_proto::v4_device_identity::Envelope` (TBS + dual issuer
 ///   signatures), verified by `verify_device_identity`.
 /// * `issuer-authorization` + `issuer-ed25519` / `issuer-mldsa65` — base64
-///   root authorization candidate plus hex root signatures, verified by
+///   root authorization candidate plus root signatures (hex or compact), verified by
 ///   `verify_root_authorization`; it must be the IdentityAuthority scope.
 /// * `allocator-epoch` — nonzero integer, the fence binding.
 /// * `ack-timeout-seconds`, `lease-ttl-seconds`, `hold-floor-seconds`,
@@ -1708,14 +1713,14 @@ impl DynamicMaterialBytes {
         Ok(Some(Self {
             directory,
             directory_ed25519: decode_hex_array(required_str(hop, "directory-ed25519")?)?,
-            directory_mldsa65: decode_hex_box(required_str(hop, "directory-mldsa65")?)?,
+            directory_mldsa65: decode_signature_box(required_str(hop, "directory-mldsa65")?)?,
             fence: decode_base64_exact(required_str(hop, "fence")?, FENCE_LEN)?,
             fence_ed25519: decode_hex_array(required_str(hop, "fence-ed25519")?)?,
-            fence_mldsa65: decode_hex_box(required_str(hop, "fence-mldsa65")?)?,
+            fence_mldsa65: decode_signature_box(required_str(hop, "fence-mldsa65")?)?,
             device_identity,
             issuer_authorization,
             issuer_ed25519: decode_hex_array(required_str(hop, "issuer-ed25519")?)?,
-            issuer_mldsa65: decode_hex_box(required_str(hop, "issuer-mldsa65")?)?,
+            issuer_mldsa65: decode_signature_box(required_str(hop, "issuer-mldsa65")?)?,
             allocator_epoch: required_u64_nonzero(hop, "allocator-epoch")?,
             ack: duration_seconds(hop, "ack-timeout-seconds")?,
             ttl: duration_seconds(hop, "lease-ttl-seconds")?,
@@ -2195,7 +2200,7 @@ impl CoreHopBytes {
         Ok(Self {
             statement: decode_base64_exact(required_str(hop, "core-hop")?, CORE_HOP_TBS_LEN)?,
             ed25519: decode_hex_array(required_str(hop, "core-hop-ed25519")?)?,
-            mldsa65: decode_hex_box(required_str(hop, "core-hop-mldsa65")?)?,
+            mldsa65: decode_signature_box(required_str(hop, "core-hop-mldsa65")?)?,
         })
     }
 }
@@ -2218,7 +2223,7 @@ impl AccessBytes {
         Ok(Self {
             statement: decode_base64_exact(required_str(hop, "access")?, INITIAL_ACCESS_TBS_LEN)?,
             ed25519: decode_hex_array(required_str(hop, "access-ed25519")?)?,
-            mldsa65: decode_hex_box(required_str(hop, "access-mldsa65")?)?,
+            mldsa65: decode_signature_box(required_str(hop, "access-mldsa65")?)?,
         })
     }
 }
@@ -2242,7 +2247,7 @@ impl CoreOperationalBytes {
         Ok(Self {
             raw,
             ed25519: decode_hex_array(required_str(hop, "operational-ed25519")?)?,
-            mldsa65: decode_hex_box(required_str(hop, "operational-mldsa65")?)?,
+            mldsa65: decode_signature_box(required_str(hop, "operational-mldsa65")?)?,
         })
     }
 }
@@ -2273,7 +2278,7 @@ impl StaticAssignmentBytes {
                 STATIC_ASSIGNMENT_TBS_LEN,
             )?,
             ed25519: decode_hex_array(required_str(hop, "static-assignment-ed25519")?)?,
-            mldsa65: decode_hex_box(required_str(hop, "static-assignment-mldsa65")?)?,
+            mldsa65: decode_signature_box(required_str(hop, "static-assignment-mldsa65")?)?,
         }))
     }
 }
@@ -2292,7 +2297,7 @@ impl OperationalGrantBytes {
         Ok(Self {
             raw: decode_base64(core.root_grant.expose(), MAX_OPERATIONAL_GRANT)?,
             ed25519: decode_hex_array(required_str(hop, "operational-ed25519")?)?,
-            mldsa65: decode_hex_box(required_str(hop, "operational-mldsa65")?)?,
+            mldsa65: decode_signature_box(required_str(hop, "operational-mldsa65")?)?,
         })
     }
 }
@@ -2313,7 +2318,7 @@ impl RevocationGrantBytes {
         Ok(Self {
             raw,
             ed25519: decode_hex_array(required_str(hop, "revocation-ed25519")?)?,
-            mldsa65: decode_hex_box(required_str(hop, "revocation-mldsa65")?)?,
+            mldsa65: decode_signature_box(required_str(hop, "revocation-mldsa65")?)?,
         })
     }
 }
@@ -2388,7 +2393,7 @@ fn parse_edge_hop(
     let edge_hop = EdgeHopBytes {
         statement: decode_base64_exact(required_str(hop, "edge-hop")?, NAMED_EDGE_HOP_TBS_LEN)?,
         ed25519: decode_hex_array(required_str(hop, "edge-hop-ed25519")?)?,
-        mldsa65: decode_hex_box(required_str(hop, "edge-hop-mldsa65")?)?,
+        mldsa65: decode_signature_box(required_str(hop, "edge-hop-mldsa65")?)?,
     };
     let statement = NamedEdgeHopStatement::decode_tbs(&edge_hop.statement)
         .map_err(|_| MaterialError::EdgeEvidence)?;
@@ -2696,6 +2701,83 @@ fn decode_hex_box<const N: usize>(value: &str) -> Result<Box<[u8; N]>, MaterialE
     Ok(Box::new(decode_hex_array(value)?))
 }
 
+/// Text prefix selecting the compact Base64 spelling of a large signature.
+pub(crate) const SIG_BASE64_PREFIX: &str = "base64:";
+
+/// Canonical padded Base64 length of `n` bytes: `ceil(n/3)*4`.
+const fn base64_canonical_len(n: usize) -> usize {
+    n.div_ceil(3) * 4
+}
+
+/// Encode a signature for provisioning output: compact `base64:`-prefixed
+/// standard padded Base64 (the provisioning-side twin of
+/// [`decode_signature_box`]). This helper lives in `material` because the
+/// decoder's strictness contract is defined here; `control_provision`
+/// rendering calls it so the two sides can never drift apart.
+pub(crate) fn encode_signature_compact(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(SIG_BASE64_PREFIX.len() + base64_canonical_len(bytes.len()));
+    out.push_str(SIG_BASE64_PREFIX);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(ALPHABET[(triple >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(triple >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(triple >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[triple as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Decode one ML-DSA-65 signature leaf into its exact raw bytes.
+///
+/// Two spellings, never mixed, never ambiguous:
+///
+/// * legacy: exact-length lowercase hex (`2*N` chars) — unchanged, so every
+///   pre-existing document keeps decoding to the identical bytes;
+/// * compact: `base64:` + canonical standard padded Base64 of exactly `N`
+///   bytes. The payload length must equal the canonical length for `N`
+///   (so padding, when `N % 3 != 0`, is mandatory and exact), the strict
+///   decoder rejects whitespace, non-alphabet bytes and non-zero pad bits,
+///   and the decoded length must be exactly `N`.
+///
+/// `base64:` can never be a hex spelling (':' is not a hex digit and the
+/// legacy length is fixed), so the branch is selected by exactly one
+/// unambiguous prefix test; anything else falls through the legacy path
+/// and fails there. Both spellings decode to the same raw bytes, so the
+/// signed payload and every verification input are unchanged — only the
+/// text representation differs, which is exactly what the canonical
+/// digest/redaction layers already treat as opaque protected text.
+fn decode_signature_box<const N: usize>(
+    value: &str,
+) -> Result<Box<[u8; N]>, MaterialError> {
+    if let Some(payload) = value.strip_prefix(SIG_BASE64_PREFIX) {
+        if payload.len() != base64_canonical_len(N) {
+            return Err(MaterialError::InvalidBase64);
+        }
+        let decoded = decode_base64(payload, N)?;
+        if decoded.len() != N {
+            return Err(MaterialError::InvalidBase64);
+        }
+        return decoded
+            .try_into()
+            .map(Box::new)
+            .map_err(|_| MaterialError::InvalidBase64);
+    }
+    decode_hex_box(value)
+}
+
 fn hex_value(byte: u8) -> Result<u8, MaterialError> {
     match byte {
         b'0'..=b'9' => Ok(byte - b'0'),
@@ -2716,3 +2798,7 @@ mod tests;
 #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
 #[path = "material/control_evidence.rs"]
 pub(in crate::config::v4) mod control_evidence;
+
+#[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
+#[path = "material/relay_checkpoint.rs"]
+pub(in crate::config::v4) mod relay_checkpoint;

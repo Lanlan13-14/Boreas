@@ -118,6 +118,8 @@ struct CoreSessionStart {
 
 enum DataPlaneCommand {
     Add(Box<CoreSessionStart>),
+    /// Cross-core relay runtime shared with every data-plane thread.
+    Relay(Arc<std::sync::Mutex<CoreRelayRuntime>>),
 }
 
 enum DataPlaneEvent {
@@ -309,6 +311,7 @@ impl RefusalLog {
     }
 }
 
+
 /// Pool operations of one attachment, carried out by the main thread.
 type AttachPoolMessage = (AttachAddressRequest, mpsc::Sender<Result<Option<Vec<u8>>, RunError>>);
 
@@ -361,7 +364,7 @@ fn core_attach_worker(
     let CoreHandshake { exchange, class, admitted, .. } = handshake;
     let material = admitted.as_deref().unwrap_or(scope.named);
     let mut utc_floor = trusted_now_us()?;
-    let mut outcome = attach_core_with(
+    let mut outcome = match attach_core_with(
         exchange,
         scope.config,
         material,
@@ -371,7 +374,10 @@ fn core_attach_worker(
         &mut utc_floor,
         dispatch.as_mut().map(|dispatch| dispatch as &mut dyn AddressDispatch),
         StaticAddressState::Released,
-    )?;
+    ) {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
     if !outcome._session.is_present() {
         return Err(RunError::Permit("session-not-present"));
     }
@@ -517,8 +523,9 @@ fn core_handshake_worker(
     let admitted = admitted.into_inner();
     // HELLO has its own absolute budget; detach the socket watchdog first.
     drop(watch);
-    let entrance = classify_peer_role(inner.peer().role());
+    let role_entrance = classify_peer_role(inner.peer().role());
     let exchange = core_hello(inner, config, core, provisioned, trusted_now_us()?, deadline)?;
+    let entrance = if role_entrance == PeerEntrance::Core && is_relay_classes(exchange.ack().granted_classes()) { PeerEntrance::CoreRelay } else { role_entrance };
     Ok(CoreHandshake { connection, exchange, class, entrance, admitted })
 }
 
@@ -566,6 +573,142 @@ fn core_shared_network(
         tun,
     )
     .map_err(RunError::LinuxNet)
+}
+
+
+
+/// One verified dial endpoint for a relay peer, resolved once from the
+/// signed membership/hop evidence. Held by the dial thread; never derived
+/// from the wire.
+struct RelayDialTarget {
+    peer_core: u8,
+    peer_generation: u64,
+    endpoint: boreas_tunnel::v4_endpoint::V4Endpoint,
+    evidence: boreas_tunnel::v4_inner_named::CoreHopEvidence,
+    expected: boreas_pki::v4_core_trust::ExpectedCoreHop,
+}
+
+/// Resolve the dial target for `peer_core` from prepared membership evidence.
+/// Missing/invalid evidence yields `None` (peer never dialed, never fatal).
+fn relay_dial_target<C, F>(
+    startup: &super::super::revocation_runtime::CoreStartup<C, F>,
+    peer_core: u8,
+) -> Option<RelayDialTarget>
+where
+    C: boreas_pki::v4_address_store::Checkpoint + Send + 'static,
+    F: FnMut(&boreas_proto::v4_revocation::Statement, &boreas_pki::v4_revoke_fence::Impact, u64) -> io::Result<boreas_pki::v4_revocation_log::FenceState> + Send + 'static,
+{
+    let prepared = startup.prepared();
+    for idx in 0..prepared.remote_peer_count() {
+        let Some(hop) = prepared.remote_signed_hop(idx) else { continue };
+        if hop.core_id() != peer_core {
+            continue;
+        }
+        let endpoints = prepared.remote_endpoints(idx)?;
+        let endpoint = super::super::revocation_runtime::directory_locator(endpoints)?;
+        let ev = prepared.remote_hop_evidence(idx)?;
+        let evidence =
+            boreas_tunnel::v4_inner_named::CoreHopEvidence::new(&ev.statement, &ev.ed25519, &ev.mldsa65[..]).ok()?;
+        let expected = boreas_pki::v4_core_trust::ExpectedCoreHop::new(peer_core, hop.identity_generation()).ok()?;
+        return Some(RelayDialTarget {
+            peer_core,
+            peer_generation: hop.identity_generation(),
+            endpoint,
+            evidence,
+            expected,
+        });
+    }
+    None
+}
+
+/// Result of one completed relay dial, handed to the control plane over a
+/// channel. The exchange is adopted there (never in the dial thread) so all
+/// controller ownership stays on the router thread.
+enum RelayDialOutcome {
+    Connected {
+        peer_core: u8,
+        peer_generation: u64,
+        exchange: VerifiedHelloExchange,
+    },
+}
+
+/// Deterministic dial ownership: only the LOWER CoreID of a pair actively
+/// dials; the higher CoreID only accepts. This prevents both sides from
+/// covering each other with competing controllers whose `Drop` would kill
+/// the survivor (`set_peer_alive(false)` on the losing side).
+fn relay_is_dialer(local_core: u8, peer_core: u8) -> bool {
+    local_core < peer_core
+}
+
+/// Adopt a verified relay exchange into its pump controller.
+#[allow(clippy::too_many_arguments)]
+fn adopt_relay_controller_open(
+    provisioned: &super::super::material::ProvisionedCore,
+    exchange: VerifiedHelloExchange,
+    peer_core: u8,
+    peer_generation: u64,
+    runtime: Arc<std::sync::Mutex<CoreRelayRuntime>>,
+    gate: super::super::relay_controller::RelayGate,
+    wake: Arc<super::super::business_live::Wake>,
+    initiator_open: Option<boreas_proto::v4::open::StreamOpen>,
+) -> Result<super::super::relay_controller::RelayController, RunError> {
+    use super::super::business_live as bl;
+    let own = provisioned.own_core();
+    let policy = provisioned.policy();
+    let local_node = boreas_pki::node_id(own.core_id(), 1, boreas_pki::NodeRole::Core)
+        .map_err(|_| RunError::Permit("relay-local-node"))?;
+    let _peer_node = boreas_pki::node_id(peer_core, 1, boreas_pki::NodeRole::Core)
+        .map_err(|_| RunError::Permit("relay-peer-node"))?;
+    let local_identity = boreas_tunnel::PeerIdentity::policy_bound(
+        provisioned.operational_grant().verified().net_id(),
+        local_node,
+        own.identity_generation(),
+        boreas_crypto::NodeRole::Core,
+        policy,
+    )
+    .ok_or(RunError::Permit("relay-local-identity"))?;
+    let peer_identity = exchange.peer().identity();
+    let peer_spki = exchange.peer_spki_der().map_err(|_| RunError::Permit("relay-peer-spki"))?;
+    let crypto = bl::make_business_crypto(provisioned.local_private_key_pem(), local_identity, peer_identity, peer_spki)
+        .map_err(RunError::BusinessText)?;
+    let grant = runtime
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peers_grant(peer_core)
+        .ok_or(RunError::Permit("relay-no-grant"))?;
+    let target_node = exchange.target_core().core_id();
+    let target_node_id = boreas_pki::node_id(target_node, 1, boreas_pki::NodeRole::Core)
+        .map_err(|_| RunError::Permit("relay-target-node"))?;
+    super::super::relay_controller::RelayController::adopt_exchange(
+        peer_core,
+        peer_generation,
+        exchange,
+        crypto,
+        runtime,
+        gate,
+        wake,
+        &grant,
+        // Mono guard horizon: min(grant, directory, policy expiry) - now, ms.
+        {
+            let now_us = trusted_now_us().unwrap_or(0);
+            let dir_exp = provisioned
+                .dynamic_context()
+                .map(|d| d.directory().validity().1)
+                .unwrap_or(0);
+            let pol_exp = provisioned.policy().validity().1;
+            let horizon_us = grant
+                .body()
+                .expires
+                .min(dir_exp)
+                .min(pol_exp)
+                .saturating_sub(now_us);
+            (horizon_us / 1000).max(1)
+        },
+        Instant::now(),
+        initiator_open,
+        target_node_id,
+    )
+    .map_err(RunError::BusinessText)
 }
 
 /// Build the data-plane start record for one attached Edge.
@@ -665,13 +808,17 @@ struct DataPlaneSetup {
     /// The sending side of `waker`, for other threads.
     wake: Arc<super::super::business_live::Wake>,
     control: Arc<super::super::business_live::Wake>,
+    /// Cross-core relay controllers by peer core (shared, lock-held briefly
+    /// per pass only to clone the sender side is NOT done: send happens
+    /// under the lock with bounded try_send only).
+    relay_controllers: Arc<std::sync::Mutex<std::collections::HashMap<u8, super::super::relay_controller::RelayController>>>,
 }
 
 /// One data-plane thread: its TUN queue, router and the sessions it owns.
 /// Owns nothing `!Send` from the control plane: freshness, pool requests and
 /// stop requests all cross through atomics and channels.
 fn core_data_plane(setup: DataPlaneSetup) {
-    let DataPlaneSetup { tun, core_vip, commands, events, pool, table, waker, wake, control } = setup;
+    let DataPlaneSetup { tun, core_vip, commands, events, pool, table, waker, wake, control, relay_controllers } = setup;
     use super::super::business_live as bl;
     let tun_fd = tun.0.as_raw_fd();
     let mut router = bl::CoreRouter::new(tun, core_vip, table, wake);
@@ -684,6 +831,9 @@ fn core_data_plane(setup: DataPlaneSetup) {
     loop {
         loop {
             match commands.try_recv() {
+                Ok(DataPlaneCommand::Relay(runtime)) => {
+                    router.with_relay_arc(runtime);
+                }
                 Ok(DataPlaneCommand::Add(start)) => {
                     let start = *start;
                     let session_id = start.session_id;
@@ -764,6 +914,36 @@ fn core_data_plane(setup: DataPlaneSetup) {
                     return;
                 }
             }
+            // Cross-core relay bridge: router local-miss queue -> controllers,
+            // controller decrypted plaintext -> exact local Edge queues.
+            for peer in router.relay_peers() {
+                let frames = router.take_relay_outbound(peer, 256);
+                if frames.is_empty() {
+                    continue;
+                }
+                pass_moved = true;
+                // Send under the map lock only for the bounded try_send; the
+                // pump never needs the map lock, so this cannot deadlock.
+                // (Kept minimal: no runtime lock is taken here.)
+                let ctrls = relay_controllers.lock().unwrap_or_else(|_| panic!("relay runtime mutex poisoned"));
+                if let Some(ctrl) = ctrls.get(&peer) {
+                    for f in frames {
+                        let _ = ctrl.send_to_peer(f);
+                    }
+                }
+            }
+            {
+                // Collect under the map lock, RELEASE it, then deliver (the
+                // router may touch the runtime lock; never nest the two).
+                let batches: Vec<Vec<Vec<u8>>> = {
+                    let ctrls = relay_controllers.lock().unwrap_or_else(|_| panic!("relay runtime mutex poisoned"));
+                    ctrls.values().map(|c| c.take_from_peer()).filter(|v| !v.is_empty()).collect()
+                };
+                for pkts in batches {
+                    pass_moved = true;
+                    router.deliver_relay_inbound(pkts);
+                }
+            }
             if !pass_moved {
                 break;
             }
@@ -839,13 +1019,23 @@ where
     use super::super::business_live as bl;
     let config = load::load(path).map_err(RunError::Load)?.into_runtime();
     gate(&config)?;
-    // Same fail-closed startup gate as `run_path`, before any socket work.
+    // No hard startup gate here: a multi-member Core whose bounded
+    // pre-drive did not reach `all_ready` must still enter this loop so
+    // the Mixed workers can accept Core peers and hand them to the
+    // scheduler. Service stays fail-closed below — every Edge attach
+    // re-proves `synchronized` via the provider gate before it starts,
+    // and Core relay adoption re-proves it too. Only a missing provider
+    // or a provider error is terminal at entry.
     match provider.map(StartupProvider::check) {
-        Some(Ok(true)) => {}
-        Some(Ok(false)) => {
-            return Err(RunError::RevocationFence(
-                super::super::revocation_fence::FenceError::Unsynchronized,
-            ));
+        // `startup_gate` surfaces not-yet-synchronized as io::Error(Unsynchronized
+        // text); treat that exact pending verdict as Ok(false) here — the
+        // loop must run to become synchronized. All other provider errors
+        // stay terminal.
+        Some(Ok(true)) | Some(Ok(false)) => {}
+        Some(Err(error))
+            if error.to_string()
+                == super::super::revocation_runtime::StartupError::Unsynchronized.text() =>
+        {
         }
         Some(Err(error)) => {
             return Err(RunError::RevocationFence(
@@ -864,9 +1054,12 @@ where
     if provisioned.role() != config.role {
         return Err(RunError::RoleMismatch);
     }
-    let super::super::material::ProvisionedMaterial::Core(provisioned) = provisioned else {
+    let super::super::material::ProvisionedMaterial::Core(provisioned_box) = provisioned else {
         return Err(RunError::RoleMismatch);
     };
+    // Shared with relay dial threads (they only read verified material).
+    let provisioned: Arc<super::super::material::ProvisionedCore> = Arc::from(provisioned_box);
+    let provisioned_ref = &*provisioned;
     let Body::Core(core) = &config.body else {
         return Err(RunError::RoleMismatch);
     };
@@ -888,9 +1081,13 @@ where
     let overlay = bl::overlay_from_policy(&policy).ok_or(RunError::Permit("overlay-prefix"))?;
     let core_vip = std::net::Ipv4Addr::from(
         boreas_pki::expected_vip(provisioned.own_core().core_id(), 1, boreas_pki::NodeRole::Core)
-            .map_err(|_| RunError::Permit("unspecified"))?,
+            .map_err(|_| RunError::Permit("core-vip-invalid"))?,
     );
-    let mut network = core_shared_network(&config, &provisioned, core_vip)?;
+    let mut network = core_shared_network(&config, provisioned_ref, core_vip)
+        .map_err(|error| {
+            eprintln!("core shared network setup failed: {}", error.render());
+            error
+        })?;
     let threads = thread::available_parallelism().map_or(1, usize::from).min(MAX_DATA_PLANE_THREADS);
     let prerequisite = |_| RunError::BusinessPrerequisite(BusinessPrerequisite::TunAndRoute);
     let first = network.take_queue().ok_or(()).map_err(prerequisite)?;
@@ -900,6 +1097,17 @@ where
         tuns.push(bl::linux_tun_from_queue(queue).map_err(|_| prerequisite(()))?);
     }
 
+    // The pool owner is not `Send` (`ServerOwner` holds an `Rc`), so it can
+    // only be opened and owned on this control thread. When the caller could
+    // not open it before the loop (multi-member roster not yet proven
+    // synchronized by the bounded pre-drive), open it lazily here: the slot
+    // below is tried once per control pass, `DynamicPoolRuntime::open` ends
+    // with its own `synchronized()` proof, and until that proof succeeds
+    // every pool dispatch keeps failing closed with
+    // `DynamicAddressLiveOwnerMissing` — never a lease without the proof.
+    // The slot lives in this frame for the whole loop, so its lifetime
+    // covers every borrow the handler and the dispatch below take on it.
+    let mut dynamic_pool_slot: Option<DynamicPoolRuntime> = None;
     let mut pool_handler = match (dynamic_pool, provisioned.dynamic_context()) {
         (Some(pool), Some(dynamic)) => Some(CoreBusinessPoolHandler {
             pool,
@@ -918,15 +1126,26 @@ where
     let (ready_tx, ready_rx) = mpsc::channel::<(ConnectionId, DeviceKey, Result<ReadyEdge, RunError>)>();
     let (control, control_rx) = bl::Wake::pair().map_err(|_| RunError::StateIo)?;
     let table = Arc::new(bl::RouteTable::default());
+    let core_relay_controllers: Arc<std::sync::Mutex<std::collections::HashMap<u8, super::super::relay_controller::RelayController>>> =
+        Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let attach_scope = AttachScope {
         config: &config,
-        named: &provisioned,
+        named: provisioned_ref,
         store: &store,
         core_vip,
         overlay,
     };
 
     let _stop_signals = StopSignals::install();
+    // The moment this BUSINESS run loop owns the shared listeners, the
+    // scheduler must stop accepting on them (its single-Core-peer
+    // acceptor would steal Edge sockets from the Mixed workers below).
+    // Ownership is set before the loop and restored to `false` right
+    // after it on every exit path — the loop only `break`s with a value,
+    // errors inside are values, so no `?`/return can skip the restore.
+    if let Some(driver) = scheduler.as_deref_mut() {
+        driver.set_listener_owned_by_run_loop(true);
+    }
     let result = thread::scope(|scope| -> Result<String, RunError> {
         // Sockets workers are busy with, so that stopping need not wait for
         // their peers. An entry leaves when its worker is done: a duplicate
@@ -947,6 +1166,7 @@ where
                 waker: wake_rx,
                 wake: wake.clone(),
                 control: control.clone(),
+                relay_controllers: Arc::clone(&core_relay_controllers),
             };
             thread::Builder::new()
                 .name(format!("boreas-core-data{index}"))
@@ -961,6 +1181,94 @@ where
         let mut pending_handshakes = 0usize;
         let mut attaching: std::collections::HashSet<DeviceKey> = std::collections::HashSet::new();
         let mut waiting: Vec<(CoreHandshake, Instant)> = Vec::new();
+        // Cross-core relay (Task B): verified grants are installed by the
+        // integrator (Task C evidence). Empty until then = no relay links.
+        let local_spki = provisioned.core_hop().hop_spki_sha256();
+        let mut core_relay_runtime = CoreRelayRuntime::new(
+            provisioned.own_core().core_id(),
+            provisioned.own_core().identity_generation(),
+            local_spki,
+        );
+        {
+            // Verified grants + current directory from prepared control when
+            // present (Task C). Absent/empty = no relay (baseline). Presence
+            // here is re-validated inside CoreRelayRuntime (pair/heads/dir).
+            if let Some(dynamic) = provisioned.dynamic_context() {
+                core_relay_runtime.apply_directory(dynamic.directory().clone());
+            }
+            let grants: Vec<boreas_pki::v4_core_relay::VerifiedCoreRelayGrant> = startup
+                .prepared()
+                .relay_grants()
+                .to_vec();
+            if !grants.is_empty() {
+                core_relay_runtime.install_grants(grants);
+            }
+        }
+        let core_relay_runtime = Arc::new(std::sync::Mutex::new(core_relay_runtime));
+
+        let core_relay_gate = super::super::relay_controller::RelayGate::new();
+        // Relay dial threads: deterministic single-direction (only the lower
+        // CoreID dials), bounded retry inside each thread, outcomes reported
+        // over a channel — the control loop never blocks on a dial.
+        let (relay_dial_tx, relay_dial_rx) = mpsc::channel::<RelayDialOutcome>();
+        let relay_dial_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut relay_dial_threads: Vec<std::thread::JoinHandle<()>> = Vec::new();
+        {
+            let local_core_id = provisioned.own_core().core_id();
+            let peers: Vec<u8> = {
+                let rt = core_relay_runtime.lock().unwrap_or_else(|_| panic!("relay runtime mutex poisoned"));
+                (1..=16u8).filter(|p| rt.has_grant(*p) && relay_is_dialer(local_core_id, *p)).collect()
+            };
+            for peer_core in peers {
+                // `startup.prepared()` is `&`-shared; the dial target is
+                // resolved once here from signed evidence and moved into
+                // the thread. Missing evidence: peer simply never dials.
+                if let Some(target) = relay_dial_target(startup, peer_core) {
+                    let local = Arc::clone(&provisioned);
+                    let cfg = Arc::new(config.clone());
+                    let stop = Arc::clone(&relay_dial_stop);
+                    let tx = relay_dial_tx.clone();
+                    if let Ok(h) = std::thread::Builder::new()
+                        .name(format!("boreas-relay-dial-{peer_core}"))
+                        .spawn(move || {
+                            // Delegate to the shared bounded-retry worker by
+                            // re-entering through a one-shot wrapper: spawn
+                            // inline here to keep JoinHandle ownership local.
+                            let mut backoff = Duration::from_millis(100);
+                            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                                let now_us = trusted_now_us().unwrap_or(0);
+                                let deadline = Instant::now() + Duration::from_secs(15);
+                                match super::super::revocation_runtime::dial_relay_core(
+                                    &local, &cfg, &target.endpoint, &target.evidence,
+                                    target.expected, now_us, deadline,
+                                ) {
+                                    Ok(exchange) => {
+                                        let _ = tx.send(RelayDialOutcome::Connected {
+                                            peer_core: target.peer_core,
+                                            peer_generation: target.peer_generation,
+                                            exchange,
+                                        });
+                                        return;
+                                    }
+                                    Err(_) => {}
+                                }
+                                let slept = Instant::now();
+                                while slept.elapsed() < backoff {
+                                    if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                                        return;
+                                    }
+                                    std::thread::sleep(Duration::from_millis(10));
+                                }
+                                backoff = (backoff * 2).min(Duration::from_secs(1));
+                            }
+                        })
+                    {
+                        relay_dial_threads.push(h);
+                    }
+                }
+            }
+        }
+        drop(relay_dial_tx);
         let mut refusals = RefusalLog::default();
         let mut waiter = bl::Waiter::default();
         let mut cursor = 0usize;
@@ -968,7 +1276,66 @@ where
         let mut idle_since = Instant::now();
         let mut last_pool_tick = Instant::now();
         let mut last_freshness = Instant::now();
+        let mut relay_broadcast_done = false;
         let outcome = 'run_core: loop {
+            // Adopt completed relay dials (non-blocking). Owner contract:
+            // re-verify synchronized+directory+grant for THIS peer, set
+            // alive + restore gate BEFORE adopt (pump's synchronous
+            // authority check needs both), roll back on failure.
+            while let Ok(outcome_dial) = relay_dial_rx.try_recv() {
+                let RelayDialOutcome::Connected { peer_core, peer_generation, exchange } = outcome_dial;
+                let utc_now = trusted_now_us().unwrap_or(0);
+                let synced = startup.synchronized(utc_now, Instant::now()).unwrap_or(false);
+                let permitted = {
+                    let rt = core_relay_runtime.lock().unwrap_or_else(|_| panic!("relay runtime mutex poisoned"));
+                    let peer_spki = exchange.peer_spki_der().map(|d| openssl::sha::sha256(&d)).unwrap_or([0; 32]);
+                    synced
+                        && relay_open_permitted(&rt, peer_core, peer_generation, peer_spki, utc_now)
+                        && rt.directory_live_now()
+                        && startup.prepared().relay_checkpoint_live(utc_now).unwrap_or(false)
+                };
+                if !permitted {
+                    refusals.report("relay-dial", &RunError::Permit("relay-dial-not-authorized"));
+                    continue;
+                }
+                core_relay_runtime.lock().unwrap_or_else(|_| panic!("relay runtime mutex poisoned")).set_peer_alive(peer_core, true);
+                core_relay_gate.restore();
+                let grant = {
+                    let rt1 = core_relay_runtime.lock().unwrap_or_else(|_| panic!("relay runtime mutex poisoned"));
+                    rt1.peers_grant(peer_core)
+                };
+                let adopted = grant.and_then(|g| {
+                    let open = boreas_proto::v4::open::StreamOpen::new(boreas_proto::v4::open::StreamOpenFields {
+                        class: boreas_tunnel::v4_credit::Lane::Business.code(),
+                        request_id: 1,
+                        auth_epoch: g.body().auth_epoch,
+                        target_core: boreas_pki::node_id(peer_core, 1, boreas_pki::NodeRole::Core).unwrap_or(0),
+                        capability: boreas_tunnel::v4_admission::CapabilitySet::RELAY.bits(),
+                        address_ref: [0; 16],
+                        idempotency_key: [7; 16],
+                    });
+                    adopt_relay_controller_open(
+                        provisioned_ref, exchange, peer_core, peer_generation,
+                        Arc::clone(&core_relay_runtime), core_relay_gate.clone(), control.clone(), Some(open),
+                    ).ok()
+                });
+                match adopted {
+                    Some(ctrl) => {
+                        let mut ctrls = core_relay_controllers.lock().unwrap_or_else(|_| panic!("relay runtime mutex poisoned"));
+                        ctrls.insert(peer_core, ctrl);
+                    }
+                    None => {
+                        core_relay_runtime.lock().unwrap_or_else(|_| panic!("relay runtime mutex poisoned")).set_peer_alive(peer_core, false);
+                        refusals.report("relay-dial", &RunError::Permit("relay-adopt-failed"));
+                    }
+                }
+            }
+            if !relay_broadcast_done {
+                relay_broadcast_done = true;
+                for dp in &data_plane {
+                    let _ = dp.commands.send(DataPlaneCommand::Relay(Arc::clone(&core_relay_runtime)));
+                }
+            }
             let mut progressed = false;
             if StopSignals::requested() {
                 break 'run_core Ok(CORE_STOPPED.to_owned());
@@ -988,7 +1355,7 @@ where
                         pending_handshakes += 1;
                         progressed = true;
                         let sender = handshake_tx.clone();
-                        let (config, core, provisioned) = (&config, core, &provisioned);
+                        let (config, core, provisioned) = (&config, core, provisioned_ref);
                         let admissions = admissions.as_path();
                         let control = control.clone();
                         let invite_state = root.path.clone();
@@ -1036,6 +1403,56 @@ where
                     Err(error) => break 'run_core Err(error),
                 };
                 match handshake.entrance {
+                    // The relay entrance is consumed by the relay
+                    // controller above; never offer it as a REVOKE
+                    // responder handoff.
+                    PeerEntrance::CoreRelay => {
+                        // Verified grant is the ONLY relay authorization:
+                        // peer identity (core/gen/SPKI from the exchange)
+                        // must match a grant that permits right now.
+                        let peer = handshake.exchange.peer();
+                        let peer_core = peer.core_id().unwrap_or(0);
+                        let peer_gen = peer.identity_generation();
+                        let peer_spki = peer.hop_spki_sha256();
+                        let now_s = trusted_now_us().unwrap_or(0); // UTC us
+                        let synced = startup.synchronized(now_s, Instant::now()).unwrap_or(false);
+                        let permitted = {
+                            let rt = core_relay_runtime.lock().unwrap_or_else(|_| panic!("relay runtime mutex poisoned"));
+                            relay_open_permitted(&rt, peer_core, peer_gen, peer_spki, now_s)
+                                && synced
+                                && rt.directory_live_now()
+                                && startup.prepared().relay_checkpoint_live(now_s).unwrap_or(false)
+                        };
+                        if !permitted || peer_core == 0 {
+                            refusals.report("relay", &RunError::Permit("relay-not-authorized"));
+                            continue;
+                        }
+                        // Owner-first initialization (no startup race): this
+                        // Core re-verified synchronized + directory + grant
+                        // + durable checkpoint above, so set alive + restore
+                        // the gate BEFORE adopt — the pump's synchronous
+                        // authority check requires both. Roll back on failure.
+                        core_relay_runtime.lock().unwrap_or_else(|_| panic!("relay runtime mutex poisoned")).set_peer_alive(peer_core, true);
+                        core_relay_gate.restore();
+                        match adopt_relay_controller_open(
+                            provisioned_ref,
+                            handshake.exchange,
+                            peer_core,
+                            peer_gen,
+                            Arc::clone(&core_relay_runtime),
+                            core_relay_gate.clone(),
+                            control.clone(),
+                            None,
+                        ) {
+                            Ok(ctrl) => {
+                                core_relay_controllers.lock().unwrap_or_else(|_| panic!("relay runtime mutex poisoned")).insert(peer_core, ctrl);
+                            }
+                            Err(e) => {
+                                core_relay_runtime.lock().unwrap_or_else(|_| panic!("relay runtime mutex poisoned")).set_peer_alive(peer_core, false);
+                                refusals.report("relay", &e);
+                            }
+                        }
+                    }
                     PeerEntrance::Core => {
                         let adopted = match scheduler.as_mut() {
                             Some(scheduler) => match scheduler.offer_peer_exchange(handshake.exchange) {
@@ -1062,7 +1479,7 @@ where
             for (handshake, since) in std::mem::take(&mut waiting) {
                 let peer = handshake.exchange.peer().identity();
                 let device = (peer.node_id, peer.identity_generation);
-                let material = handshake.admitted.as_deref().unwrap_or(&provisioned);
+                let material = handshake.admitted.as_deref().unwrap_or(provisioned_ref);
                 let address = material
                     .static_assignment()
                     .map(|assignment| std::net::Ipv4Addr::from(assignment.address().octets()));
@@ -1082,14 +1499,45 @@ where
                         continue;
                     }
                 }
-                progressed = true;
                 // Same startup gate as the single-session path, per Edge.
+                // Not-yet-synchronized is pending, not fatal: keep the
+                // verified handshake waiting (bounded by SUPERSEDE_BUDGET
+                // via `since`) until the scheduler proves synchronized,
+                // then attach without re-handshaking. Provider errors stay
+                // terminal; no Edge is served before Ok(true).
                 match provider.map(StartupProvider::check) {
                     Some(Ok(true)) => {}
                     Some(Ok(false)) => {
-                        break 'run_core Err(RunError::RevocationFence(
-                            super::super::revocation_fence::FenceError::Unsynchronized,
-                        ));
+                        if since.elapsed() < SUPERSEDE_BUDGET {
+                            waiting.push((handshake, since));
+                            continue;
+                        }
+                        connections.remove(&handshake.connection);
+                        refusals.report(
+                            "attach",
+                            &RunError::RevocationFence(
+                                super::super::revocation_fence::FenceError::Unsynchronized,
+                            ),
+                        );
+                        continue;
+                    }
+                    Some(Err(ref e))
+                        if e.to_string()
+                            == super::super::revocation_runtime::StartupError::Unsynchronized
+                                .text() =>
+                    {
+                        if since.elapsed() < SUPERSEDE_BUDGET {
+                            waiting.push((handshake, since));
+                            continue;
+                        }
+                        connections.remove(&handshake.connection);
+                        refusals.report(
+                            "attach",
+                            &RunError::RevocationFence(
+                                super::super::revocation_fence::FenceError::Unsynchronized,
+                            ),
+                        );
+                        continue;
                     }
                     Some(Err(error)) => {
                         break 'run_core Err(RunError::RevocationFence(
@@ -1106,10 +1554,24 @@ where
                     V4Transport::Direct => plan.direct_ping_interval(),
                     V4Transport::Wss => plan.wss_ping_interval(),
                 };
-                let dispatch = dynamic_pool.map(|_| RemoteAddressDispatch {
-                    tx: attach_pool_tx.clone(),
-                    owner: control.clone(),
-                });
+                let dispatch = if dynamic_pool.is_some() || dynamic_pool_slot.is_some() {
+                    Some(RemoteAddressDispatch {
+                        tx: attach_pool_tx.clone(),
+                        owner: control.clone(),
+                    })
+                } else if provisioned_ref.dynamic_context().is_some() {
+                    // Pool not open yet (lazy-open path): still hand this
+                    // attachment a dispatch so its ADDRESS request reaches
+                    // step 4, which retries the synchronized-gated open and
+                    // otherwise fails closed. Omitting the dispatch here
+                    // would fail the attach before the open is ever tried.
+                    Some(RemoteAddressDispatch {
+                        tx: attach_pool_tx.clone(),
+                        owner: control.clone(),
+                    })
+                } else {
+                    None
+                };
                 let (sender, control) = (ready_tx.clone(), control.clone());
                 let connection = handshake.connection;
                 let spawned = thread::Builder::new()
@@ -1127,9 +1589,45 @@ where
             }
 
             // 4. Pool operations of attachments in progress.
-            while let Ok((request, reply)) = attach_pool_rx.try_recv() {
+            while let Ok((mut request, reply)) = attach_pool_rx.try_recv() {
                 progressed = true;
-                let answer = match dynamic_pool {
+                // Lazy pool open, synchronized-gated: retried until
+                // `DynamicPoolRuntime::open`'s own synchronized() proof
+                // passes. Until then this dispatch fails closed with
+                // DynamicAddressLiveOwnerMissing (no lease is ever issued
+                // without the proof). Opening runs on this control thread
+                // because ServerOwner is not Send.
+                if dynamic_pool.is_none() && dynamic_pool_slot.is_none() {
+                    let now_open = observe_time(utc_floor).unwrap_or(0);
+                    let _synced_now =
+                        startup.synchronized(now_open, Instant::now()).unwrap_or(false);
+                    match DynamicPoolRuntime::open(&root.path, startup, provisioned_ref, now_open) {
+                        Ok(opened) => {
+                            dynamic_pool_slot = Some(opened);
+                        }
+                        Err(_) => {}
+                    }
+                }
+                // Clock-floor binding: the worker sampled `now_us` before
+                // enqueueing, but this control thread (lazy open above,
+                // scheduler turns, other pool ops) may already have
+                // advanced the shared revocation owner's UTC floor past
+                // that sample. Dispatching the stale sample would make
+                // `checkpoint.observe` reject it as a rollback and poison
+                // the owner. Re-sample on THIS thread, after any lazy
+                // open, and bind owner authorization + the pool operation
+                // to the single fresh sample. Never max/clamp the stale
+                // sample (that would invent a time the owner never
+                // observed) and never relax anti-rollback.
+                let fresh_now = match observe_time(utc_floor) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
+                        continue;
+                    }
+                };
+                request.now_us = fresh_now;
+                let answer = match dynamic_pool.or(dynamic_pool_slot.as_ref()) {
                     Some(pool) => DirectAddressDispatch { pool, startup }.dispatch(request),
                     None => Err(RunError::DynamicAddressLiveOwnerMissing),
                 };
@@ -1188,7 +1686,7 @@ where
                 // Each device signs its lease messages with its own identity, so
                 // the pool must check them against that session's evidence.
                 let evidence = sessions.get(&request.grant.session_id().as_bytes()).and_then(|record| {
-                    let material = record.admitted.as_deref().unwrap_or(&provisioned);
+                    let material = record.admitted.as_deref().unwrap_or(provisioned_ref);
                     Some((material.initial_access(), material.dynamic_context()?.identity()))
                 });
                 let answer = match pool_handler.as_mut().zip(evidence) {
@@ -1227,6 +1725,60 @@ where
                 if let Err(error) = refresh_core_freshness(startup, &sessions, utc_floor) {
                     break 'run_core Err(error);
                 }
+                // Relay gate (100ms): owner synchronized + directory/grant
+                // expiry + durable relay watermark. Recomputed from real
+                // evidence every pass (never a cached restore): any failure
+                // denies and unbinds controllers. Reap finished pumps so a
+                // dead peer's dialer can be retried by a fresh thread.
+                {
+                    let utc = observe_time(utc_floor).unwrap_or(0);
+                    let synced = startup.synchronized(utc, Instant::now()).unwrap_or(false);
+                    let checkpoint_live =
+                        startup.prepared().relay_checkpoint_live(utc).unwrap_or(false);
+                    // Lock discipline (deadlock-free): compute `live` and
+                    // expire under the RUNTIME lock, then DROP it before any
+                    // controllers-map lock or join. A pump thread may need
+                    // the runtime lock to exit, so no path may hold the map
+                    // lock (or the runtime lock) while joining a pump.
+                    let live = {
+                        let mut rt = core_relay_runtime.lock().unwrap_or_else(|_| panic!("relay runtime mutex poisoned"));
+                        rt.expire_grants(utc);
+                        synced && checkpoint_live && rt.directory_live_now()
+                    };
+                    if live {
+                        core_relay_gate.restore();
+                    } else {
+                        core_relay_gate.revoke();
+                        // Take every controller OUT of the map first, drop
+                        // the map lock, THEN shut them down (join).
+                        let drained: Vec<super::super::relay_controller::RelayController> = {
+                            let mut ctrls = core_relay_controllers.lock().unwrap_or_else(|_| panic!("relay runtime mutex poisoned"));
+                            ctrls.drain().map(|(_, c)| c).collect()
+                        };
+                        for mut c in drained {
+                            c.shutdown();
+                        }
+                    }
+                    // Reap pumps that exited on their own (transport/auth
+                    // failure): mark only that peer dead and let the dial
+                    // retry path re-establish it. Same discipline: collect
+                    // finished peers, remove+release lock, then shutdown.
+                    let finished: Vec<u8> = {
+                        let ctrls = core_relay_controllers.lock().unwrap_or_else(|_| panic!("relay runtime mutex poisoned"));
+                        ctrls.iter().filter(|(_, c)| c.pump_finished()).map(|(p, _)| *p).collect()
+                    };
+                    for peer in finished {
+                        let removed = {
+                            let mut ctrls = core_relay_controllers.lock().unwrap_or_else(|_| panic!("relay runtime mutex poisoned"));
+                            ctrls.remove(&peer)
+                        };
+                        if let Some(mut c) = removed {
+                            c.shutdown();
+                        }
+                        let mut rt2 = core_relay_runtime.lock().unwrap_or_else(|_| panic!("relay runtime mutex poisoned"));
+                        rt2.set_peer_alive(peer, false);
+                    }
+                }
             }
 
             // 9. Pool owner lifecycle: a lease that stopped being routable
@@ -1248,7 +1800,13 @@ where
                 }
             }
 
-            if ever_served || pending_handshakes + attaching.len() + waiting.len() > 0 {
+            let scheduler_live = scheduler
+                .as_ref()
+                .is_some_and(|s| s.has_live_peer());
+            if ever_served
+                || scheduler_live
+                || pending_handshakes + attaching.len() + waiting.len() > 0
+            {
                 idle_since = Instant::now();
             } else if idle_since.elapsed() >= ACCEPT_BUDGET {
                 // Same first-peer contract as the single-session listener.
@@ -1280,6 +1838,23 @@ where
             waiter.wait(limit, true);
             control_rx.awake();
         };
+        // Relay dial threads + pumps end with the control loop: stop them
+        // and join so no thread outlives the Core process state.
+        relay_dial_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        control.notify();
+        for h in relay_dial_threads {
+            let _ = h.join();
+        }
+        {
+            // Drain under the lock, RELEASE it, then join each pump.
+            let drained: Vec<super::super::relay_controller::RelayController> = {
+                let mut ctrls = core_relay_controllers.lock().unwrap_or_else(|_| panic!("relay runtime mutex poisoned"));
+                ctrls.drain().map(|(_, c)| c).collect()
+            };
+            for mut c in drained {
+                c.shutdown();
+            }
+        }
         // Data-plane threads end with their command channel. Workers still busy
         // with a peer lose its socket and the pool owner, so the scope below
         // joins them promptly.
@@ -1293,6 +1868,11 @@ where
         drop(attach_pool_rx);
         outcome
     });
+    // Restore scheduler listener ownership on every exit path above
+    // (all are loop `break`s / value errors, never early `?` returns).
+    if let Some(driver) = scheduler.as_deref_mut() {
+        driver.set_listener_owned_by_run_loop(false);
+    }
     use boreas_tunnel::v4_link_owner::static_recovery::GenerationResources;
     let cleanup = network.shutdown_verified().map_err(|_| RunError::NetworkCleanup);
     let summary = result?;

@@ -338,6 +338,79 @@ fn hex_is_exact_lowercase_only() {
 }
 
 #[test]
+fn signature_box_accepts_compact_and_legacy_spellings_identically() {
+    // Legacy lowercase hex: unchanged behaviour.
+    assert_eq!(
+        decode_signature_box::<4>("00ff1001").unwrap().as_ref(),
+        &[0, 255, 16, 1]
+    );
+    // Compact: `base64:` + canonical padded Base64 of the same bytes.
+    let compact = encode_signature_compact(&[0, 255, 16, 1]);
+    assert!(compact.starts_with("base64:"));
+    assert_eq!(
+        decode_signature_box::<4>(&compact).unwrap().as_ref(),
+        &[0, 255, 16, 1]
+    );
+    // Round-trip at the real ML-DSA-65 size, with non-trivial bytes in
+    // every position (pad-bit checks included): 3309 bytes encode to
+    // 4412 payload chars (no padding: 3309 = 3*1103).
+    let sig: Vec<u8> = (0..MLDSA65_SIGNATURE_LEN).map(|i| (i % 251) as u8).collect();
+    let text = encode_signature_compact(&sig);
+    assert_eq!(text.len(), "base64:".len() + 4412);
+    assert_eq!(
+        decode_signature_box::<MLDSA65_SIGNATURE_LEN>(&text)
+            .unwrap()
+            .as_ref(),
+        sig.as_slice()
+    );
+    // The legacy hex spelling of the same bytes decodes identically.
+    let legacy: String = sig.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(
+        decode_signature_box::<MLDSA65_SIGNATURE_LEN>(&legacy)
+            .unwrap()
+            .as_ref(),
+        sig.as_slice()
+    );
+}
+
+#[test]
+fn signature_box_rejects_noncanonical_and_mixed_spellings() {
+    for invalid in [
+        // Compact payload of the wrong length (too short / too long).
+        "base64:AAAA",
+        "base64:AAAAAAAA",
+        // Missing mandatory padding for a 4-byte payload (canonical = 8 chars).
+        "base64:AP8QAQ",
+        // Non-zero pad bit in a 1-byte-payload spelling.
+        "base64:AB==",
+        // Non-canonical: whitespace, URL alphabet, stray prefix casing.
+        "base64:AP8Q AQ==",
+        "base64:AP8Q-AQ==",
+        "Base64:AAFFAQ==",
+        "BASE64:AAFFAQ==",
+        // Mixed/ambiguous: hex after prefix, prefix after hex, double prefix.
+        "base64:00ff1001",
+        "00ff1001base64:AP8QAQ==",
+        "base64:base64:AP8QAQ==",
+        // Uppercase hex stays rejected on the legacy path.
+        "00FF1001",
+        // Empty payload.
+        "base64:",
+        "",
+    ] {
+        assert!(
+            decode_signature_box::<4>(invalid).is_err(),
+            "accepted {invalid:?}"
+        );
+    }
+    // Canonical-length payload whose pad bits are zero decodes (sanity).
+    assert_eq!(
+        decode_signature_box::<4>("base64:AP8QAQ==").unwrap().as_ref(),
+        &[0, 255, 16, 1]
+    );
+}
+
+#[test]
 fn pem_is_exactly_one_bounded_block() {
     let certificate = pem("CERTIFICATE", &[0x30, 0x00]);
     assert_eq!(

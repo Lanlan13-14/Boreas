@@ -21,6 +21,7 @@ use std::{
 
 use boreas_pki::{
     Authority, VerifiedNetworkContext,
+    v4_core_relay::{self as core_relay, VerifiedCoreRelayGrant},
     authority_revocation::AuthorityRevocationTrust,
     management::ManagementTrust,
     node_directory::{
@@ -72,6 +73,7 @@ use boreas_tunnel::{
     ws::WsKeepaliveInterval,
 };
 
+use super::material::relay_checkpoint::RelayCheckpoint;
 use super::material::{self, Material, MaterialError, ProvisionedCore, ProvisionedMaterial};
 use super::model::{Config, Transport};
 use super::plan::CorePlan;
@@ -87,6 +89,15 @@ const CORE_CLASSES: u16 = 0x00E5;
 const HELLO_WINDOW: u32 = 65_536;
 const HELLO_FRAME: u32 = 16_384;
 const HELLO_LANE: u32 = 4_096;
+/// Relay session limits mirror the Edge-path BUSINESS contract in `run.rs`:
+/// the Core<->Core BUSINESS lane carries the same full-size packets the
+/// Edge sessions carry, so its ceiling is the 16 MiB BUSINESS ceiling and
+/// the whole-connection window 32 MiB. The REVOKE baseline (`core_limits`)
+/// is unchanged. A peer that advertises less clips our ACK via
+/// `clip_limits` on the accept side; we never exceed what we declare here.
+const RELAY_HELLO_CLASSES: u16 = (1 << 0) | (1 << 2) | (1 << 5) | (1 << 6);
+const RELAY_BUSINESS_CEILING: u32 = 16 * 1024 * 1024;
+const RELAY_CONN_WINDOW: u32 = 32 * 1024 * 1024;
 /// Single absolute budget for both handshake legs of one pair attempt. Both
 /// legs share the one deadline computed in `obtain_pair`; the responder leg
 /// never gets a fresh 15 s window of its own.
@@ -95,6 +106,13 @@ const PAIR_LEG_BUDGET: Duration = Duration::from_secs(15);
 /// handoff older than this is dropped at `drive_slot` before any dial, so an
 /// already-dead peer connection can never install a stale responder leg.
 const HANDOFF_MAX_AGE: Duration = Duration::from_secs(15);
+/// Cold-pair wake dial budget used only while the run loop owns the
+/// listeners and a slot has neither an installed pair nor a fresh handoff:
+/// the lower-CoreID side attempts ONE bounded dial so the peer's Mixed
+/// worker can accept it and offer the responder handoff back. Bounded by
+/// the smaller of this budget and the pair budget; strict TLS/HELLO
+/// deadlines inside `dial_core` are unchanged.
+const COLD_WAKE_BUDGET: Duration = Duration::from_secs(3);
 
 /// Startup refusal. Text is static and contains no key or path bytes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -120,6 +138,13 @@ pub enum StartupError {
     GrantMissing,
     /// The session rebind did not prove the exact manifest tuple.
     BindMissing,
+    /// Internal sentinel: the BUSINESS run loop owns the shared listeners
+    /// and no verified handoff exists for this slot yet, so the scheduler
+    /// must wait for the run-loop Mixed acceptor instead of accepting
+    /// itself. `drive_slot` turns this into `DriveOutcome::Pending`
+    /// (no disconnect, no backoff); it is never surfaced to callers and
+    /// never counted as a pair failure or a success.
+    ResponderPending,
 }
 
 impl StartupError {
@@ -144,6 +169,7 @@ impl StartupError {
             Self::CorePeerMismatch => "local core identity does not match membership and endpoints",
             Self::GrantMissing => "current operational grant is missing for a directory member",
             Self::BindMissing => "session revoker binding is absent or mismatched",
+            Self::ResponderPending => "core reconciliation responder leg is pending the run loop",
         }
     }
 }
@@ -245,6 +271,14 @@ pub struct PreparedControl<A = ()> {
     /// `AuthorityView::open`, cannot become `VerifiedRevokerKeys` or a
     /// `Namespace`, and cannot authorize a session, event or ACK.
     offline_revokers: Vec<OfflineRevokerMetadata>,
+    /// Verified Core relay grants for this Core (empty = no relay; legacy
+    /// single-Core/REVOKE behaviour). Populated by `prepare_material` only
+    /// after every check in `validate_relay_grants` passes (all-or-none).
+    relay_grants: Vec<VerifiedCoreRelayGrant>,
+    /// Durable relay-head watermark, opened by `bootstrap` only when
+    /// `relay_grants` is non-empty. `None` until then and forever when
+    /// there are no grants (no relay files are touched).
+    relay_checkpoint: Option<std::sync::Mutex<RelayCheckpoint<LocalCheckpoint>>>,
 }
 
 /// One member's offline revoker metadata. `grant_digest` is the manifest
@@ -399,6 +433,101 @@ impl<A> PreparedControl<A> {
     }
     /// Offline revoker metadata for every manifest entry, by CoreID.
     /// Metadata only: no session, peer or admission decision may use this.
+    #[allow(
+        dead_code,
+        reason = "read-only helper/API of the production PreparedControl; no current production caller, kept for future wiring and tests"
+    )]
+    /// Verified relay grants naming this Core as `local` (exact pair/SPKI/
+    /// directory/epoch binding already checked in `prepare_material`).
+    /// Empty means no relay is authorized; callers must fail closed for
+    /// every cross-Core packet. Never derived from CoreOperational grants.
+    pub fn relay_grants(&self) -> &[VerifiedCoreRelayGrant] {
+        &self.relay_grants
+    }
+
+    /// Relay grants still valid against a *later* directory at `now_us`:
+    /// re-checks time validity and directory containment; returns only the
+    /// grants that pass both. Membership/SPKI/epoch binding was fixed at
+    /// prepare time and is not re-derived here. For Task B's runtime:
+    /// feed the result into the relay planner; absent grants = no relay.
+    #[allow(
+        dead_code,
+        reason = "Task B runtime helper (prepare/startup hook); consumed when relay runtime lands"
+    )]
+    pub fn validated_grants_for_current_directory(
+        &self,
+        directory: &boreas_pki::v4_address_directory::VerifiedDirectory,
+        now_us: u64,
+    ) -> Vec<VerifiedCoreRelayGrant> {
+        self.relay_grants
+            .iter()
+            .filter(|grant| {
+                let (not_before, expires) = grant.validity();
+                now_us >= not_before
+                    && now_us < expires
+                    && grant.verify_directory(directory).is_ok()
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Durable relay-head checkpoint, present only after `bootstrap`
+    /// opened it (grants were configured). B/startup must call
+    /// `observe_relay_grants` before trusting the volatile heads.
+    #[allow(
+        dead_code,
+        reason = "Task B runtime helper (durable relay heads); consumed when relay runtime lands"
+    )]
+    pub fn relay_checkpoint(&self) -> Option<&std::sync::Mutex<RelayCheckpoint<LocalCheckpoint>>> {
+        self.relay_checkpoint.as_ref()
+    }
+
+    /// Revalidate the durable relay image/anchor and every installed head.
+    /// Poisoned locks, storage replacement, rollback and expiry all deny.
+    /// Call before publishing a live relay gate; the lock is never held
+    /// while taking the revocation owner or router lock.
+    pub fn relay_checkpoint_live(&self, now_us: u64) -> Result<bool, StartupError> {
+        if self.relay_grants.is_empty() {
+            return Ok(true);
+        }
+        let checkpoint = self.relay_checkpoint.as_ref().ok_or(StartupError::Checkpoint)?;
+        let mut checkpoint = checkpoint.lock().map_err(|_| StartupError::Checkpoint)?;
+        checkpoint.verify_fence().map_err(|_| StartupError::Checkpoint)?;
+        for grant in &self.relay_grants {
+            let body = grant.body();
+            let (not_before, expires) = grant.validity();
+            if now_us < not_before || now_us >= expires
+                || checkpoint.head(body.local_core, body.peer_core)
+                    != Some((body.sequence, grant.hash()))
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Durably observe every verified relay grant (sequence/hash heads).
+    /// Rollback or equivocation is an error and leaves the store fenced;
+    /// callers must then refuse relay traffic. No-op when no grants.
+    pub fn observe_relay_grants(&mut self) -> Result<(), StartupError> {
+        let Some(checkpoint) = self.relay_checkpoint.as_mut() else {
+            return if self.relay_grants.is_empty() {
+                Ok(())
+            } else {
+                Err(StartupError::Checkpoint)
+            };
+        };
+        let mut checkpoint = checkpoint.lock().map_err(|_| StartupError::Checkpoint)?;
+        for grant in &self.relay_grants {
+            checkpoint
+                .observe(grant)
+                .map_err(|_| StartupError::Checkpoint)?;
+        }
+        checkpoint
+            .verify_fence()
+            .map_err(|_| StartupError::Checkpoint)
+    }
+
     #[allow(
         dead_code,
         reason = "read-only helper/API of the production PreparedControl; no current production caller, kept for future wiring and tests"
@@ -563,6 +692,106 @@ fn verify_offline_entry(
         revoker_digest: manifest_entry.revoker_digest,
         binding,
     })
+}
+
+/// Verify every configured relay grant against the pinned root, verified
+/// policy/membership/manifest and this Core's dynamic directory.
+/// All-or-none: the first failure refuses the whole set (`Authority`).
+/// An empty evidence list yields an empty vec (no relay, legacy path);
+/// present grants additionally require a dynamic directory context.
+fn validate_relay_grants(
+    core: &ProvisionedCore,
+    evidence: &material::control_evidence::ControlEvidence,
+    membership: &VerifiedMembership,
+    manifest: &boreas_pki::v4_current_authority::Manifest,
+    peer_hop_spki: &std::collections::HashMap<u8, [u8; 32]>,
+    now_us: u64,
+) -> Result<Vec<VerifiedCoreRelayGrant>, StartupError> {
+    if evidence.relay_grants.is_empty() {
+        return Ok(Vec::new());
+    }
+    let root = core.network_root_pin();
+    let policy = core.policy();
+    let dynamic = core
+        .dynamic_context()
+        .ok_or(StartupError::Authority)?;
+    let directory = dynamic.directory();
+    let local_core = core.own_core().core_id();
+    let local_generation = core.own_core().identity_generation();
+    let local_spki = core.core_hop().hop_spki_sha256();
+    let mut verified = Vec::with_capacity(evidence.relay_grants.len());
+    let mut seen_peers: Vec<u8> = Vec::with_capacity(evidence.relay_grants.len());
+    for entry in &evidence.relay_grants {
+        let grant = core_relay::verify(
+            &entry.grant,
+            &entry.ed25519,
+            &entry.mldsa65[..],
+            root,
+            &policy,
+            now_us,
+        )
+        .map_err(|_| StartupError::Authority)?;
+        let body = grant.body();
+        // Exact local identity + SPKI (never inferred from any grant role).
+        if body.local_core != local_core
+            || body.local_generation != local_generation
+            || body.local_spki != local_spki
+        {
+            return Err(StartupError::Authority);
+        }
+        // Peer membership + generation + root-signed hop SPKI.
+        let peer_member = membership
+            .body()
+            .members
+            .iter()
+            .find(|member| member.core == body.peer_core)
+            .ok_or(StartupError::Authority)?;
+        if peer_member.identity_generation != body.peer_generation {
+            return Err(StartupError::Authority);
+        }
+        match peer_hop_spki.get(&body.peer_core) {
+            Some(spki) if *spki == body.peer_spki => {}
+            _ => return Err(StartupError::Authority),
+        }
+        if !grant.matches_pair(
+            local_core,
+            local_generation,
+            local_spki,
+            body.peer_core,
+            body.peer_generation,
+            body.peer_spki,
+        ) {
+            return Err(StartupError::Authority);
+        }
+        // Epochs: policy epoch is the verified policy sequence; auth epoch
+        // is the manifest revoker epoch for both named cores.
+        if body.policy_epoch != policy.seq() {
+            return Err(StartupError::Authority);
+        }
+        for named in [body.local_core, body.peer_core] {
+            let manifest_entry = manifest
+                .entries
+                .iter()
+                .find(|entry| entry.core == named)
+                .ok_or(StartupError::Authority)?;
+            if manifest_entry.revoker.epoch != body.auth_epoch || body.auth_epoch == 0 {
+                return Err(StartupError::Authority);
+            }
+        }
+        // Signed directory ranges + allocator epochs (local epoch must also
+        // equal this Core's live dynamic allocator epoch).
+        if body.local_allocator_epoch != dynamic.allocator_epoch() {
+            return Err(StartupError::Authority);
+        }
+        grant.verify_directory(directory)
+            .map_err(|_| StartupError::Authority)?;
+        if seen_peers.contains(&body.peer_core) {
+            return Err(StartupError::Authority);
+        }
+        seen_peers.push(body.peer_core);
+        verified.push(grant);
+    }
+    Ok(verified)
 }
 
 /// Load and cryptographically check the control evidence carried by `config`
@@ -865,6 +1094,26 @@ fn prepare_material(config: &Config, now_us: u64) -> Result<PreparedControl<()>,
             return Err(StartupError::Authority);
         }
     }
+    // Relay grants last: every other authority (membership, hops, manifest,
+    // offline revokers) is already verified above. All-or-none: any relay
+    // failure refuses the whole prepare, never a partial grant set.
+    let peer_hop_by_core: std::collections::HashMap<u8, [u8; 32]> = {
+        let mut map = std::collections::HashMap::new();
+        let local_spki = core.core_hop().hop_spki_sha256();
+        map.insert(local_core, local_spki);
+        for peer in &remote_peers {
+            map.insert(peer.signed_hop.core_id(), peer.signed_hop.hop_spki_sha256());
+        }
+        map
+    };
+    let relay_grants = validate_relay_grants(
+        &core,
+        &evidence,
+        &membership,
+        &manifest,
+        &peer_hop_by_core,
+        now_us,
+    )?;
     Ok(PreparedControl {
         core: *core,
         config: config.clone(),
@@ -878,6 +1127,8 @@ fn prepare_material(config: &Config, now_us: u64) -> Result<PreparedControl<()>,
         remote_peers,
         admission: None,
         authority: None,
+        relay_grants,
+        relay_checkpoint: None,
     })
 }
 
@@ -1212,6 +1463,26 @@ where
         ),
     )
     .map_err(|_| StartupError::Ledger)?;
+    // Relay durability: only when grants are configured. Missing anchor or
+    // checkpoint is fail-closed (Checkpoint), never a silent fresh start.
+    // Provisioning (`relay_anchor`/`relay.checkpoint` create) happens in
+    // control_provision at issuance time, mirroring reconcile/ledger files.
+    let mut prepared = prepared;
+    if !prepared.relay_grants.is_empty() {
+        let anchor = LocalCheckpoint::open(&state_dir.join("relay.anchor"), owner_uid)
+            .map_err(|_| StartupError::Checkpoint)?;
+        let checkpoint = RelayCheckpoint::open(
+            &state_dir.join("relay.checkpoint"),
+            owner_uid,
+            &prepared.core.policy(),
+            anchor,
+        )
+        .map_err(|_| StartupError::Checkpoint)?;
+        prepared.relay_checkpoint = Some(std::sync::Mutex::new(checkpoint));
+        prepared
+            .observe_relay_grants()
+            .map_err(|_| StartupError::Checkpoint)?;
+    }
     let prepared = PreparedControl {
         core: prepared.core,
         config: prepared.config,
@@ -1225,6 +1496,8 @@ where
         admission: prepared.admission,
         authority: Some(authority),
         offline_revokers: prepared.offline_revokers,
+        relay_grants: prepared.relay_grants,
+        relay_checkpoint: prepared.relay_checkpoint,
     };
     Ok((owner, prepared))
 }
@@ -1349,6 +1622,18 @@ pub fn arm_local_status<A>(
     peer_trust
         .verify_and_authorize(reconciliation.identity().raw_signed_object(), utc)
         .map_err(|_| StartupError::CorePeerMismatch)?;
+    // `verify_core_peer` revalidates every retained peer identity against
+    // this trust and refuses one that is not the trust's current identity
+    // for its node (`StaleNodeIdentity`). The retained remote identities
+    // were already bound to the joint membership and their signed
+    // endpoints in `prepare_material` (SHA-256 of the exact TBS equals the
+    // membership `identity_hash`); authorize each of them here so the
+    // revalidation can prove the same object. Any failure refuses startup.
+    for peer in &prepared.remote_peers {
+        peer_trust
+            .verify_and_authorize(&peer.identity, utc)
+            .map_err(|_| StartupError::CorePeerMismatch)?;
+    }
     prepared.admission = Some(LocalAdmission {
         status,
         trust: peer_trust,
@@ -1563,7 +1848,7 @@ where
         let ready = self
             .owner
             .reconciliation_ready(utc, mono)
-            .map_err(|_| StartupError::Unsynchronized)?;
+.map_err(|_| StartupError::Unsynchronized)?;
         if !ready {
             return Err(StartupError::Unsynchronized);
         }
@@ -2606,6 +2891,11 @@ enum LegOrder {
 enum DriveOutcome {
     /// Slot driven (or skipped in backoff); the pass may continue.
     Driven,
+    /// The run loop owns the shared listeners and no verified handoff is
+    /// available for this slot yet: the responder leg is pending the
+    /// run-loop Mixed acceptor. No disconnect, no backoff, no failure —
+    /// the slot is simply re-driven on a later turn.
+    Pending,
     /// An import or expiry retired these peers (ascending); the pass ends
     /// here and the next turn re-drives only these peers' slots.
     Restart(Vec<u8>),
@@ -2644,17 +2934,19 @@ fn leg_order_for(local_core: u8, peer_core: u8) -> Result<LegOrder, StartupError
 /// * Only the first offer per slot is kept; a second offer for an occupied slot
 ///   is refused and the earlier adoption is never displaced.
 /// * Leg-order complementarity: a run entrance is always the *responder*
-///   leg of the peer's pair. Only a `ResponderFirst` slot — this Core has
-///   the higher CoreID, so this side accepts first — may consume it. On an
-///   `InitiatorFirst` slot (low CoreID, dials first) the peer is in its
-///   responder phase, so the entrance we accepted is the complement of the
-///   dial we are about to make, not the leg we owe: consuming it here
-///   would double-accept and strand the peer's responder accept. A run
-///   entrance offered to such a slot is therefore refused and dropped by
-///   the caller, never stored; this side's own `accept_responder` stays
-///   the single responder leg of the pair, and the peer's dial — already
-///   what produced the entrance when the peer went first — or its next
-///   scheduled dial, completes the pair.
+///   leg of the peer's pair (`is_initiator() == false` on this side, since
+///   the peer dialed us). Both leg orders may therefore consume a verified
+///   run-loop handoff as their responder leg: `ResponderFirst` consumes it
+///   before dialing, `InitiatorFirst` dials first and then consumes it —
+///   `obtain_pair` orders the two legs, it does not change which exchange
+///   is the responder. Refusing the handoff on an `InitiatorFirst` slot
+///   (the old behaviour) is only sound while the scheduler may accept the
+///   responder itself; once the run loop owns the shared listeners the
+///   scheduler must never accept, so the verified handoff is the only
+///   responder leg that can exist and must be adoptable on either order.
+///   Direction safety is unchanged: an initiator exchange is refused
+///   above, and `check_exchange_pair` still requires exactly one
+///   initiator and one responder per assembled pair.
 pub struct PeerHandoff {
     exchange: VerifiedHelloExchange,
     accepted_at: Instant,
@@ -2775,6 +3067,13 @@ pub struct ReconciliationScheduler<
     /// Round counter, incremented on every `StreamOpen` build. Guarantees
     /// `request_id`/`idempotency_key` are non-zero and change per round.
     rounds: u64,
+    /// Whether the BUSINESS run loop currently owns the shared listeners.
+    /// While owned, the scheduler must never accept on them directly: its
+    /// single-Core-peer acceptor would steal Edge (and misclassify) sockets
+    /// the run loop's Mixed worker is responsible for. Responder legs then
+    /// arrive exclusively as verified handoffs. `false` only during the
+    /// pre-run-loop startup drive, where no run-loop worker exists yet.
+    listener_owned_by_run_loop: bool,
 }
 
 impl<'a, C, F> ReconciliationScheduler<'a, C, F>
@@ -2871,6 +3170,7 @@ where
             pq_der,
             entropy,
             rounds: 0,
+            listener_owned_by_run_loop: false,
         })
     }
 
@@ -2907,14 +3207,15 @@ where
     ///   refused: its reconnect timer keeps expiring unchanged; the offered
     ///   exchange is not queued behind a future retry and is dropped, never
     ///   stored past its freshness window.
-    /// * A slot whose stable leg order is `InitiatorFirst` is refused: a
-    ///   run entrance is the peer's dial, which is the complement of the
-    ///   responder this side owes — consuming it here would double-accept
-    ///   and break the low-CoreID dials-first order. This side's own
-    ///   `accept_responder` remains the only responder leg. Only a
-    ///   `ResponderFirst` slot (this Core is higher and accepts first)
-    ///   adopts a run entrance. The offered exchange is dropped, never
-    ///   stored.
+    /// * Either stable leg order may adopt: a run entrance is this side's
+    ///   responder leg (`is_initiator() == false`), and `obtain_pair`
+    ///   already sequences dial/responder per `LegOrder` around whichever
+    ///   responder exchange `responder_leg` returns. `InitiatorFirst`
+    ///   dials first, then consumes the handoff; `ResponderFirst`
+    ///   consumes it, then dials. Both keep exactly one responder.
+    ///   (The previous `InitiatorFirst` refusal is removed: it assumed the
+    ///   scheduler could still `accept_responder` itself, which is false
+    ///   once the run loop owns the listeners.)
     /// * An occupied slot is refused: the first adoption wins and is never
     ///   displaced. The peer is matched exactly (`core_id`, node id,
     ///   generation) and the exchange must carry that slot's transport class.
@@ -2927,10 +3228,23 @@ where
     /// Returns the slot index adopted, or `None` when no slot matched.
     /// Rejected returns `Err(Transport)`, matching the run-side contract that
     /// a non-adoption is terminal, never a silent retry loop.
+    /// Record whether the BUSINESS run loop currently owns the shared
+    /// listeners. While owned, `responder_leg` returns
+    /// [`StartupError::ResponderPending`] instead of accepting, so Edge
+    /// sockets reach the run loop's Mixed acceptor untouched.
+    pub fn set_listener_owned_by_run_loop(&mut self, owned: bool) {
+        self.listener_owned_by_run_loop = owned;
+    }
+
     pub fn offer_peer_exchange(
         &mut self,
         exchange: VerifiedHelloExchange,
     ) -> Result<Option<usize>, StartupError> {
+        // A run-loop entrance is accepted by the Mixed worker, so on this
+        // side it is always the responder direction. An initiator exchange
+        // here would mean the peer's responder role was handed to us as
+        // if it were our responder leg — a direction error, refused.
+        // `check_exchange_pair` re-enforces one-initiator/one-responder.
         if exchange.is_initiator() {
             return Err(StartupError::Transport);
         }
@@ -2973,15 +3287,11 @@ where
                 {
                     return Err(StartupError::Transport);
                 }
-                // Leg-order complementarity: a run entrance is the responder
-                // leg, consumable only by a `ResponderFirst` slot. Refused
-                // before any storage on an `InitiatorFirst` slot, whose own
-                // `accept_responder` is the pair's single responder leg.
-                let prepared = self.startup.prepared();
-                let local_core = prepared.core.own_core().core_id();
-                if leg_order_for(local_core, hop.core_id())? != LegOrder::ResponderFirst {
-                    return Err(StartupError::Transport);
-                }
+                // Either leg order may adopt this verified responder
+                // handoff (see the `PeerHandoff` contract): `obtain_pair`
+                // sequences the dial around it. The exact peer tuple,
+                // transport class, installed/backoff/duplicate checks above
+                // remain fail-closed for both orders.
                 let entry = self
                     .handoffs
                     .get_mut(slot)
@@ -3233,6 +3543,12 @@ where
             };
             let pair = match self.obtain_pair(slot, locator, utc, mono) {
                 Ok(pair) => pair,
+                Err(StartupError::ResponderPending) => {
+                    // Run loop owns the listeners; wait for its verified
+                    // handoff. Not a failure: no disconnect, no `fail`,
+                    // no backoff — the slot stays due for the next turn.
+                    return DriveOutcome::Pending;
+                }
                 Err(error) => {
                     self.fail(slot, mono, error);
                     return DriveOutcome::Driven;
@@ -3494,6 +3810,34 @@ where
         // borrow of `self` crosses the mutable responder call.
         match order {
             LegOrder::InitiatorFirst => {
+                // Run-loop-owned listeners: without a handoff the responder
+                // leg cannot be obtained by this thread without blocking.
+                // Cold-pair wake: when BOTH runtime Cores have neither an
+                // installed pair nor a handoff, pure pending deadlocks (no
+                // dial is ever produced). The lower-CoreID side therefore
+                // makes ONE bounded wake dial (COLD_WAKE_BUDGET) so the
+                // peer's Mixed worker accepts it and offers the responder
+                // handoff; this side then consumes that handoff in a later
+                // turn without holding this thread past the wake budget.
+                // The wake exchange itself is dropped (it was the peer's
+                // responder leg, adopted there); a failed wake is
+                // ResponderPending (no backoff), never a pair failure.
+                if self.listener_owned_by_run_loop && !self.has_fresh_handoff(slot, mono) {
+                    let wake_deadline = mono
+                        .checked_add(COLD_WAKE_BUDGET.min(PAIR_LEG_BUDGET))
+                        .ok_or(StartupError::Transport)?;
+                    let prepared = self.startup.prepared();
+                    let _ = dial_core(
+                        prepared.core(),
+                        prepared.config(),
+                        &endpoint,
+                        &peer_evidence,
+                        expected,
+                        utc,
+                        wake_deadline,
+                    );
+                    return Err(StartupError::ResponderPending);
+                }
                 let initiator = {
                     let prepared = self.startup.prepared();
                     dial_core(
@@ -3533,18 +3877,24 @@ where
     /// Responder leg of one pair attempt on the shared deadline.
     ///
     /// Handoff priority: if a verified handoff exists for this slot, it is
-    /// consumed here. Only a `ResponderFirst` slot can hold one —
-    /// [`Self::offer_peer_exchange`] refuses a run entrance on an
-    /// `InitiatorFirst` slot — so the `InitiatorFirst` arm that also calls
-    /// this always finds no handoff and proceeds to its own
-    /// `accept_responder`, keeping the stable complementary order (low
-    /// CoreID dials first, high CoreID accepts first) intact. A stale
+    /// consumed here, on either leg order — `obtain_pair` sequences the
+    /// dial leg around it (`InitiatorFirst` dials, then consumes;
+    /// `ResponderFirst` consumes, then dials), and `check_exchange_pair`
+    /// still enforces exactly one initiator and one responder. A stale
     /// handoff (older than [`HANDOFF_MAX_AGE`]) is dropped at `drive_slot`
     /// before dialing, so it never reaches this far; a fresh handoff is
     /// returned as the responder leg after transport-class recheck,
-    /// skipping a second `accept`. Otherwise the responder is accepted on
-    /// the already-bound listener, exactly as before. Either way the same
-    /// `deadline` bounds the leg.
+    /// skipping a second `accept`.
+    ///
+    /// Listener ownership: while the BUSINESS run loop owns the shared
+    /// listeners, this scheduler must never accept on them — its
+    /// single-Core-peer acceptor would steal Edge sockets the run loop's
+    /// Mixed worker must classify. With no handoff available the leg
+    /// therefore returns [`StartupError::ResponderPending`] (the caller
+    /// maps it to `DriveOutcome::Pending`, no backoff) instead of calling
+    /// `accept_responder`. Only during the pre-run-loop startup drive
+    /// (`listener_owned_by_run_loop == false`) may the scheduler accept
+    /// the responder itself, exactly as before.
     fn responder_leg(
         &mut self,
         slot: usize,
@@ -3564,6 +3914,13 @@ where
                 return Err(StartupError::Transport);
             }
             return Ok(exchange);
+        }
+        if self.listener_owned_by_run_loop {
+            // The run loop's Mixed acceptor owns these listeners. Accepting
+            // here with a single-Core-peer acceptor would steal Edge
+            // sockets and close them as wrong-peer. Wait for the verified
+            // handoff instead; `drive_slot` maps this to Pending.
+            return Err(StartupError::ResponderPending);
         }
         self.accept_responder(slot, locator, peer_evidence, expected, utc, deadline)
     }
@@ -3695,21 +4052,48 @@ where
         )
         .ok_or(StartupError::CorePeerMismatch)?;
         let guard = guard_for_exchange(self.startup.prepared(), &exchange, &hop)?;
-        // `exchange.target_core()` is the *expected* hop this channel was
-        // opened against. Both its fields must equal the membership-derived
-        // expectation exactly before the expected local target may be used:
-        // a peer name alone, a zero value or a re-derived node id can never
-        // substitute for the verified hop.
+        // `exchange.target_core()` is direction-sensitive by construction
+        // (tunnel `VerifiedNamedInner`): the initiator leg is opened
+        // against the *peer* hop, the responder leg is accepted with the
+        // *local* Core as its target. Both fields must equal the exact
+        // membership-derived expectation for this leg's direction before
+        // the expected local target may be used; the peer tuple itself was
+        // already proven above by `guard_for_exchange` and again by
+        // `check_exchange_pair`. Comparing a responder exchange against
+        // the peer expectation (the previous code) rejects every valid
+        // responder leg.
         let expected = hop.expected_core_hop()?;
         let verified_target = exchange.target_core();
-        if verified_target.core_id() != expected.core_id()
-            || verified_target.identity_generation() != expected.identity_generation()
+        let (want_core, want_generation) = if initiator {
+            (expected.core_id(), expected.identity_generation())
+        } else {
+            let own = self.startup.prepared().core.own_core();
+            (own.core_id(), own.identity_generation())
+        };
+        if verified_target.core_id() != want_core
+            || verified_target.identity_generation() != want_generation
+            || exchange.is_initiator() != initiator
         {
             return Err(StartupError::CorePeerMismatch);
         }
-        let target = hop
-            .local_core_target()
-            .ok_or(StartupError::CorePeerMismatch)?;
+        // Bridge target must equal `exchange.target_core()`'s node (the
+        // bridge recomputes it from the exchange and rejects any other):
+        // initiator -> peer node (membership hop), responder -> local
+        // node (own Core). `hop.local_core_target()` is the *peer* hop's
+        // node, correct only for the initiator leg.
+        let target = if initiator {
+            hop.local_core_target()
+                .ok_or(StartupError::CorePeerMismatch)?
+        } else {
+            let own_node = boreas_pki::node_id(
+                want_core,
+                1,
+                boreas_pki::NodeRole::Core,
+            )
+            .map_err(|_| StartupError::CorePeerMismatch)?;
+            LocalCoreTarget::from_verified(own_node)
+                .ok_or(StartupError::CorePeerMismatch)?
+        };
         Ok(LiveChannel {
             exchange,
             guard,
@@ -4395,11 +4779,48 @@ fn core_limits() -> io::Result<Limits> {
     .map_err(|_| io::Error::other("authenticated core reconciliation transport failed"))
 }
 
-fn core_hello(config: &Config, core: &ProvisionedCore) -> io::Result<(Hello, HelloPolicy, Limits)> {
+/// Relay-session limits: identical shape to the Edge-path contract
+/// (`run.rs::limits_for`): every declared lane except BUSINESS gets the
+/// reviewed 4 KiB ceiling; BUSINESS gets the 16 MiB ceiling; connection
+/// window 32 MiB, stream window = BUSINESS ceiling. This is deliberately
+/// NOT `core_limits` (all lanes 4 KiB, window 64 KiB), which would starve
+/// cross-Core BUSINESS to one tiny window per round trip.
+fn relay_limits() -> io::Result<Limits> {
+    let lanes = std::array::from_fn(|index| {
+        if RELAY_HELLO_CLASSES & (1u16 << index) == 0 {
+            0
+        } else if index == 5 {
+            RELAY_BUSINESS_CEILING
+        } else {
+            HELLO_LANE
+        }
+    });
+    Limits::new(
+        RELAY_CONN_WINDOW,
+        RELAY_BUSINESS_CEILING,
+        32,
+        HELLO_FRAME,
+        LaneCeilings::from_array(lanes),
+    )
+    .map_err(|_| io::Error::other("relay transport limits"))
+}
+
+/// Build the reconciliation HELLO + policy for one Core-to-Core leg.
+/// `target` is the Core the HELLO addresses: the PEER for the initiator
+/// leg (`dial_core`), the LOCAL Core for the acceptor leg (`accept_core`,
+/// whose policy must name the target the peer's HELLO declares). Both
+/// the HELLO target and the policy `CoreTarget` must name this same
+/// expected target; filling them with the local identity on the
+/// initiator leg makes every multi-member exchange fail its
+/// `LocalHello` check (single-member tests could not see it).
+fn core_hello(
+    config: &Config,
+    target: ExpectedCoreHop,
+) -> io::Result<(Hello, HelloPolicy, Limits)> {
     let limits = core_limits()?;
-    let node = boreas_pki::node_id(core.own_core().core_id(), 1, boreas_pki::NodeRole::Core)
+    let node = boreas_pki::node_id(target.core_id(), 1, boreas_pki::NodeRole::Core)
         .map_err(|_| io::Error::other("current core authority is not established"))?;
-    let generation = core.own_core().identity_generation();
+    let generation = target.identity_generation();
     let hello = Hello::new(HelloFields {
         version_min: HELLO_VERSION,
         version_max: HELLO_VERSION,
@@ -4488,7 +4909,8 @@ pub fn dial_core(
     let inner = client
         .connect(transport, now_us)
         .map_err(|_| StartupError::Transport)?;
-    let (hello, policy, limits) = core_hello(config, local).map_err(|_| StartupError::Transport)?;
+    let (hello, policy, limits) =
+        core_hello(config, expected).map_err(|_| StartupError::Transport)?;
     let bounds = HelloExchangeBounds::from_budget(
         HELLO_BUDGET.min(deadline.saturating_duration_since(Instant::now())),
         PER_OPERATION,
@@ -4496,6 +4918,100 @@ pub fn dial_core(
     .map_err(|_| StartupError::Transport)?;
     VerifiedHelloExchange::core_initiate(inner, hello, policy, limits, bounds)
         .map_err(|_| StartupError::Transport)
+}
+
+/// Dial a peer Core for the RELAY session only: strict Core identity
+/// (expected hop: core/gen/SPKI from membership+grant), HELLO declares
+/// BUSINESS without REVOKE (CoreRelay discriminator), ACK must grant
+/// BUSINESS and never REVOKE.
+#[allow(clippy::too_many_arguments)]
+pub fn dial_relay_core(
+    local: &ProvisionedCore,
+    config: &Config,
+    endpoint: &V4Endpoint,
+    peer: &CoreHopEvidence,
+    expected: boreas_pki::v4_core_trust::ExpectedCoreHop,
+    now_us: u64,
+    deadline: Instant,
+) -> Result<VerifiedHelloExchange, StartupError> {
+    if Instant::now() >= deadline {
+        return Err(StartupError::Transport);
+    }
+    let evidence = local.core_hop_evidence().map_err(|_| StartupError::Authority)?;
+    let client = NamedEdgeClient::new_core(
+        local.local_certificate_pem(),
+        local.local_private_key_pem(),
+        local.trust_anchor().clone(),
+        local.policy(),
+        local.own_core(),
+        evidence,
+        expected,
+        peer.clone(),
+    )
+    .map_err(|_| StartupError::Authority)?;
+    let transport = match endpoint.transport() {
+        V4Transport::Direct => v4_transport::dial_direct(
+            &SystemDialer,
+            endpoint.direct_address().ok_or(StartupError::Transport)?,
+            deadline,
+        )
+        .map_err(|_| StartupError::Transport)?,
+        V4Transport::Wss => {
+            let url = endpoint.wss_url().ok_or(StartupError::Transport)?;
+            let ws = boreas_tunnel::ws_endpoint::WsEndpoint::parse(&url.to_string())
+                .map_err(|_| StartupError::Transport)?;
+            let connector =
+                OpenSslOuterTlsConnector::web_pki().map_err(|_| StartupError::Transport)?;
+            v4_transport::dial_wss(
+                &SystemDialer,
+                &SystemWsEndpointResolver,
+                &ws,
+                &connector,
+                WsKeepaliveInterval::new(30).map_err(|_| StartupError::Transport)?,
+                deadline,
+            )
+            .map_err(|_| StartupError::Transport)?
+        }
+    };
+    let inner = client.connect(transport, now_us).map_err(|_| StartupError::Transport)?;
+    // Relay HELLO: BUSINESS (+PUBLIC/CONTROL/EVENT subset), never REVOKE.
+    // Limits are the dedicated relay contract (16 MiB BUSINESS ceiling,
+    // 32 MiB connection window), NOT the REVOKE `core_limits` baseline.
+    let limits = relay_limits().map_err(|_| StartupError::Transport)?;
+    let node = boreas_pki::node_id(expected.core_id(), 1, boreas_pki::NodeRole::Core)
+        .map_err(|_| StartupError::Authority)?;
+    let hello = Hello::new(HelloFields {
+        version_min: HELLO_VERSION,
+        version_max: HELLO_VERSION,
+        net_id: config.trust.network.octets(),
+        target_core: TargetCore::new(node, expected.identity_generation())
+            .map_err(|_| StartupError::Authority)?,
+        mode: Mode::Core,
+        capabilities: 0,
+        limits,
+        classes: RELAY_HELLO_CLASSES,
+        conn_epoch: 1,
+    })
+    .map_err(|_| StartupError::Transport)?;
+    let policy = HelloPolicy::new(
+        EndpointRole::Core,
+        NetworkId::from_local(config.trust.network.octets()).ok_or(StartupError::Authority)?,
+        CoreTarget::from_local(node, expected.identity_generation()).ok_or(StartupError::Authority)?,
+        0,
+        limits,
+    );
+    let bounds = HelloExchangeBounds::from_budget(
+        HELLO_BUDGET.min(deadline.saturating_duration_since(Instant::now())),
+        PER_OPERATION,
+    )
+    .map_err(|_| StartupError::Transport)?;
+    let exchange = VerifiedHelloExchange::core_initiate(inner, hello, policy, limits, bounds)
+        .map_err(|_| StartupError::Transport)?;
+    let granted = exchange.ack().granted_classes();
+    if granted & (1 << 5) == 0 || granted & (1 << 7) != 0 {
+        return Err(StartupError::Transport);
+    }
+    Ok(exchange)
 }
 
 #[allow(dead_code)]
@@ -4526,6 +5042,12 @@ pub fn accept_core(
             Err(_) => return Err(StartupError::Transport),
         }
     };
+    // The listener is nonblocking (polled above); an accepted stream
+    // inherits O_NONBLOCK on Linux, but the strict inner handshake below
+    // performs blocking reads/writes under `DeadlineIo` socket timeouts.
+    // Restore blocking mode, exactly as the run-loop accept scan does.
+    tcp.set_nonblocking(false)
+        .map_err(|_| StartupError::Transport)?;
     let evidence = local
         .core_hop_evidence()
         .map_err(|_| StartupError::Authority)?;
@@ -4551,7 +5073,8 @@ pub fn accept_core(
     let inner = acceptor
         .accept(transport, now_us)
         .map_err(|_| StartupError::Transport)?;
-    let (_, policy, limits) = core_hello(config, local).map_err(|_| StartupError::Transport)?;
+    let (_, policy, limits) =
+        core_hello(config, local.own_core()).map_err(|_| StartupError::Transport)?;
     let bounds =
         HelloExchangeBounds::new(deadline, PER_OPERATION).map_err(|_| StartupError::Transport)?;
     VerifiedHelloExchange::core_accept_core(inner, policy, limits, bounds, |hello, _| {

@@ -96,70 +96,60 @@ fn open_child_log(base: &Path, name: &str) -> PathBuf {
 fn child_log_stdio(base: &Path, name: &str) -> (Stdio, Stdio) {
     let path = open_child_log(base, name);
     let out = OpenOptions::new().write(true).open(&path).unwrap();
-    let err = OpenOptions::new().write(true).open(&path).unwrap();
+    let err = out.try_clone().unwrap();
     (Stdio::from(out), Stdio::from(err))
 }
 
-/// Write a rendered joint Core document as directory shards under the REAL
-/// `source::load` directory budgets: each shard <= 64 KiB and the shards
-/// together <= 256 KiB in total. Splitting happens ONLY at a top-level
-/// table/array-table header boundary, and every top-level section
-/// (including its whole array-of-tables leaf, e.g. `[[listen]]` or
-/// `[[core.control.peers]]`) stays inside ONE shard: shards are merged
-/// as opaque array leaves, so the same array/table-array path must never
-/// be repeated across shards, and a plain-table section likewise is
-/// never continued under a re-opened header in a later shard (its scalar
-/// leaves would collide as duplicates). A single section larger than
-/// 64 KiB or a document larger than 256 KiB in total therefore FAILS
-/// HERE with the measured sizes instead of producing shards the real
-/// loader would reject; widening those production budgets is out of
-/// scope for this test. Shards are written as `<dir>/shardNN.toml`.
+/// Split at scalar/opaque-array leaf boundaries, exactly matching merge.rs.
+/// Tables may recur across shards, but a leaf is emitted exactly once.
+/// Production source/merge budgets and credential verification are unchanged.
 fn write_core_shards(dir: &Path, core_text: &str) {
-    fn is_header(line: &str) -> bool {
-        line.starts_with("[[") || (line.starts_with('[') && line.ends_with(']'))
-    }
-    // Section = preamble (version/root keys) or one header + its body lines.
-    let mut sections: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    for line in core_text.lines() {
-        if is_header(line) && !cur.trim().is_empty() {
-            sections.push(std::mem::take(&mut cur));
+    fn leaves(table: toml::Table, prefix: Vec<String>, out: &mut Vec<(Vec<String>, toml::Value)>) {
+        for (key, value) in table {
+            let mut path = prefix.clone();
+            path.push(key);
+            match value {
+                toml::Value::Table(t) if !t.is_empty() => leaves(t, path, out),
+                leaf => out.push((path, leaf)),
+            }
         }
-        cur.push_str(line);
-        cur.push('\n');
     }
-    if !cur.trim().is_empty() {
-        sections.push(cur);
+    fn insert(table: &mut toml::Table, path: &[String], value: toml::Value) {
+        if path.len() == 1 {
+            assert!(table.insert(path[0].clone(), value).is_none());
+        } else {
+            let child = table.entry(path[0].clone())
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+            insert(child.as_table_mut().expect("table path"), &path[1..], value);
+        }
     }
-    for (index, section) in sections.iter().enumerate() {
-        let head = section.lines().next().unwrap_or("");
-        assert!(
-            section.len() <= 64 * 1024,
-            "core section {index} ({head}) is {} bytes > 64 KiB shard cap;              directory sharding cannot split an array/table-array leaf              without duplicating its path across shards",
-            section.len()
-        );
+    let mut entries = Vec::new();
+    leaves(core_text.parse::<toml::Table>().unwrap(), Vec::new(), &mut entries);
+    let mut chunks = Vec::new();
+    let mut current = toml::Table::new();
+    for (path, value) in entries {
+        let mut next = current.clone();
+        insert(&mut next, &path, value.clone());
+        if toml::to_string(&next).unwrap().len() > 64 * 1024 && !current.is_empty() {
+            chunks.push(toml::to_string(&current).unwrap());
+            current = toml::Table::new();
+            insert(&mut current, &path, value);
+        } else {
+            current = next;
+        }
+        assert!(toml::to_string(&current).unwrap().len() <= 64 * 1024,
+            "one opaque configuration leaf exceeds source member budget");
     }
-    let total: usize = sections.iter().map(String::len).sum();
-    assert!(
-        total <= 256 * 1024,
-        "core document is {total} bytes > 256 KiB total cap          (MAX_TOTAL_BYTES); directory sharding does not raise the total"
-    );
+    if !current.is_empty() { chunks.push(toml::to_string(&current).unwrap()); }
+    assert!(chunks.len() <= 32);
+    assert!(chunks.iter().map(String::len).sum::<usize>() <= 256 * 1024,
+        "rendered directory exceeds production total byte budget");
     fs::create_dir_all(dir).unwrap();
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
-    let mut chunks: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    for section in sections {
-        if !cur.is_empty() && cur.len() + section.len() > 64 * 1024 {
-            chunks.push(std::mem::take(&mut cur));
-        }
-        cur.push_str(&section);
-    }
-    if !cur.is_empty() {
-        chunks.push(cur);
-    }
     for (i, chunk) in chunks.iter().enumerate() {
-        assert!(chunk.len() <= 64 * 1024, "core shard too large");
-        fs::write(dir.join(format!("shard{i:02}.toml")), chunk).unwrap();
+        let path = dir.join(format!("shard{i:02}.toml"));
+        fs::write(&path, chunk).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
     }
 }
 
@@ -309,6 +299,9 @@ fn three_core_business_relay_over_kernel_tun() {
     veth("c1e1", "e1c1", c1_ns, e1_ns, "10.210.1.1/24", "10.210.1.2/24"); // C1<->E1 edge leg
     veth("c3e3", "e3c3", c3_ns, e3_ns, "10.210.3.1/24", "10.210.3.2/24"); // C3<->E3 edge leg
 
+    ns_ok(e1_ns, "ip route add 10.210.0.0/24 via 10.210.1.1");
+    ns_ok(e3_ns, "ip route add 10.210.0.0/24 via 10.210.3.1");
+
     // ---- ONE shared-root fixture for all three Cores ----
     let cfg_dir = private_dir(&base, "cfg");
 
@@ -340,9 +333,9 @@ fn three_core_business_relay_over_kernel_tun() {
         now_us,
         validity_us: 3600 * 1_000_000,
         ranges: vec![
-            (1u8, 1u64, u32ip(10, 20, 1, 1), u32ip(10, 20, 1, 254)),
-            (2u8, 1u64, u32ip(10, 20, 2, 1), u32ip(10, 20, 2, 254)),
-            (3u8, 1u64, u32ip(10, 20, 3, 1), u32ip(10, 20, 3, 254)),
+            (1u8, 1u64, u32ip(10, 20, 1, 128), u32ip(10, 20, 1, 254)),
+            (2u8, 1u64, u32ip(10, 20, 2, 128), u32ip(10, 20, 2, 254)),
+            (3u8, 1u64, u32ip(10, 20, 3, 128), u32ip(10, 20, 3, 254)),
         ],
         relay_pairs: vec![(1, 3), (3, 1)],
         state_dirs: state_dirs.clone(),
@@ -364,6 +357,26 @@ fn three_core_business_relay_over_kernel_tun() {
     };
     let provisioned = provision_multi_core(&spec).expect("provision_multi_core (Task C fixture)");
 
+    // Per-slot dynamic Edge identity: generated EXACTLY ONCE per slot and
+    // shared by that slot's home Core config and Edge config. Generating
+    // separately for Core and Edge (the old fixture bug) produced two
+    // different keypairs for the same device_id+generation, so the Core
+    // verified the SignedAck against the first public key while the Edge
+    // signed with the second. The tuple is (envelope, ed_pem, pq_pem).
+    let mut slot_identities: Vec<(Vec<u8>, String, String)> = Vec::new();
+    for member in provisioned.iter() {
+        let pc = &member.control;
+        let slot = &member.slots[0];
+        slot_identities.push(
+            crate::config::v4::control_provision::dynamic_edge_device_identity(
+                pc,
+                slot,
+                now_us.saturating_sub(60_000_000),
+                now_us + 3600 * 1_000_000,
+            ),
+        );
+    }
+
     // Per-Core documents: joint_control_toml already embeds this Core's
     // relay entries (C1/C3 yes, C2 none) — do NOT append them again.
     let listen = ["10.210.0.1", "10.210.0.2", "10.210.0.3"];
@@ -371,12 +384,7 @@ fn three_core_business_relay_over_kernel_tun() {
     for (index, member) in provisioned.iter().enumerate() {
         let pc = &member.control;
         let mut slot = member.slots[0].clone();
-        let dev = crate::config::v4::control_provision::dynamic_edge_device_identity(
-            pc,
-            &slot,
-            now_us.saturating_sub(60_000_000),
-            now_us + 3600 * 1_000_000,
-        );
+        let dev = slot_identities[index].clone();
         slot.device_identity = Some(dev.clone());
         let static_entry = format!("{}/32=edge1", {
             let ip = member.slots[0].static_ipv4;
@@ -414,30 +422,28 @@ fn three_core_business_relay_over_kernel_tun() {
         "C2 must hold no relay grant in this fixture"
     );
 
-    // Edge documents on C1 (E1) and C3 (E3): dynamic identity issued by the
-    // home Core's IA (explicit-coordinates C API).
+    // Edge documents on C1 (E1) and C3 (E3): reuse the per-slot identity
+    // generated once above (same envelope + same private keys the home
+    // Core verifies against). Never regenerate per config.
     let edge_for = |core_index: usize, ns_ip: &str, name: &str| -> PathBuf {
         let member = &provisioned[core_index];
         let pc = &member.control;
         let mut slot = member.slots[0].clone();
-        let dev = dynamic_edge_device_identity_for_core(
-            pc.net_id,
-            pc.core_id,
-            &pc.ia_key_id,
-            pc.ia_generation,
-            &pc.ia_ed_key_pem,
-            &pc.ia_pq_key_pem,
-            pc.policy.seq(),
-            slot.device_id,
-            slot.identity_generation,
-            now_us.saturating_sub(60_000_000),
-            now_us + 3600 * 1_000_000,
-        );
+        let dev = slot_identities[core_index].clone();
         slot.device_identity = Some(dev.clone());
+        // Fixture invariant: the Edge bundle identity envelope must be
+        // byte-identical to the one rendered into the home Core config.
+        assert_eq!(
+            slot.device_identity.as_ref().map(|d| &d.0),
+            Some(&slot_identities[core_index].0),
+            "Edge/Core DeviceIdentity envelope mismatch for slot {core_index}"
+        );
         let text = render_edge_toml(pc, &slot, Some(dev), Some(&member.bundle), true, ports[core_index]);
-        let text = rewrite(&text, "", "", &format!("direct://{ns_ip}:{}", ports[core_index]));
+        let text = rewrite(&text, "", "", &format!("direct://{}:{}", listen[core_index], ports[core_index]));
+        let _ = ns_ip;
         let path = cfg_dir.join(name);
         fs::write(&path, text).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         path
     };
     let e1_cfg = edge_for(0, "10.210.1.1", "edge1.toml");

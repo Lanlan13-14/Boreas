@@ -17,7 +17,7 @@ use toml::{Table, Value};
 
 use super::{
     ED25519_SIGNATURE_LEN, MLDSA65_SIGNATURE_LEN, MaterialError, decode_base64, decode_hex_array,
-    decode_hex_box,
+    decode_signature_box,
 };
 use crate::config::v4::model::{CORE_CONTROL_MAX, Config};
 use crate::config::v4::schema::CORE_CONTROL_KEYS;
@@ -38,6 +38,10 @@ const MAX_LOCATORS: usize = 8;
 const MAX_FENCE: usize = 4096;
 const MAX_URL: usize = 1024;
 const MAX_REGION: usize = 32;
+/// Hard cap on `relay-grants` entries per Core document. A single Core can
+/// name at most 15 peers (cores 1..=16); 16 leaves one spare slot while
+/// keeping the encoded `[core.control]` block inside `CORE_CONTROL_MAX`.
+pub(crate) const MAX_RELAY_GRANTS: usize = 16;
 
 /// One complete, structurally decoded control set. Signature and freshness
 /// checks are intentionally not performed by this parser.
@@ -81,11 +85,30 @@ pub(crate) struct ControlEvidence {
     /// rejects the whole evidence set.
     pub peer_hops: Vec<CoreHopEvidence>,
     pub fence: FenceEvidence,
+    /// Optional root-signed Core-to-Core relay grants (`relay-grants`).
+    /// Absent key yields an empty vec (no relay; legacy behaviour). Present
+    /// but malformed/duplicate entries reject the whole set — see `decode`.
+    /// Structurally decoded only: root signatures, pair/SPKI/directory and
+    /// epoch checks happen in `revocation_runtime::validate_relay_grants`.
+    pub relay_grants: Vec<CoreRelayEvidence>,
 }
 
 pub(crate) struct PeerEvidence {
     pub identity: Vec<u8>,
     pub endpoints: Vec<u8>,
+}
+
+/// One structurally decoded `[[core.control.relay-grants]]` entry.
+/// `grant` is the exact 210-byte canonical `CoreRelayGrant` encoding;
+/// signature bytes are fixed-shape and kept untrusted here.
+pub(crate) struct CoreRelayEvidence {
+    pub grant: Vec<u8>,
+    pub ed25519: [u8; ED25519_SIGNATURE_LEN],
+    #[allow(
+        clippy::large_enum_variant,
+        reason = "boxed ML-DSA-65 signature keeps the evidence struct off the stack"
+    )]
+    pub mldsa65: Box<[u8; MLDSA65_SIGNATURE_LEN]>,
 }
 
 pub(crate) struct CoreHopEvidence {
@@ -214,7 +237,7 @@ fn decode(table: &Table) -> Result<ControlEvidence, MaterialError> {
             .map_err(|_| MaterialError::ControlEvidenceInvalid)?;
         binding_raw.push(raw);
         binding_ed.push(decode_hex_array(required_str(binding, "ed25519")?)?);
-        binding_pq.push(decode_hex_box::<MLDSA65_SIGNATURE_LEN>(required_str(
+        binding_pq.push(decode_signature_box::<MLDSA65_SIGNATURE_LEN>(required_str(
             binding, "mldsa65",
         )?)?);
         ed_spki.push(decode_base64(
@@ -287,10 +310,15 @@ fn decode(table: &Table) -> Result<ControlEvidence, MaterialError> {
         }
         hop_core_ids.push(decoded.core_id);
     }
+    // Optional `relay-grants`: absent = no relay (empty vec, legacy path).
+    // Present must be a non-empty array of at most MAX_RELAY_GRANTS tables,
+    // each strictly {grant,ed25519,mldsa65} with a canonical 210-byte grant.
+    // Duplicate ordered (local_core,peer_core) pairs reject the whole set.
+    let relay_grants = parse_relay_grants(table)?;
     Ok(ControlEvidence {
         manifest,
         manifest_ed25519: decode_hex_array(required_str(table, "manifest-ed25519")?)?,
-        manifest_mldsa65: decode_hex_box(required_str(table, "manifest-mldsa65")?)?,
+        manifest_mldsa65: decode_signature_box(required_str(table, "manifest-mldsa65")?)?,
         grants: grant_raw,
         grant_ed25519: grant_ed,
         grant_mldsa65: grant_pq,
@@ -312,7 +340,44 @@ fn decode(table: &Table) -> Result<ControlEvidence, MaterialError> {
                 .get("fence")
                 .ok_or(MaterialError::ControlEvidenceInvalid)?,
         )?,
+        relay_grants,
     })
+}
+
+fn parse_relay_grants(table: &Table) -> Result<Vec<CoreRelayEvidence>, MaterialError> {
+    let Some(value) = table.get("relay-grants") else {
+        return Ok(Vec::new());
+    };
+    let values = value
+        .as_array()
+        .ok_or(MaterialError::ControlEvidenceInvalid)?;
+    if values.is_empty() || values.len() > MAX_RELAY_GRANTS {
+        return Err(MaterialError::ControlEvidenceInvalid);
+    }
+    let mut out = Vec::with_capacity(values.len());
+    let mut pairs: Vec<(u8, u8)> = Vec::with_capacity(values.len());
+    for entry in values {
+        let entry_table = entry
+            .as_table()
+            .ok_or(MaterialError::ControlEvidenceInvalid)?;
+        let (grant, ed25519, mldsa65) =
+            signed_object(entry_table, &["grant", "ed25519", "mldsa65"], 1024)?;
+        // Canonical fixed-length form only; decode also re-encodes and
+        // compares byte-for-byte, so non-canonical spellings never pass.
+        let decoded = boreas_pki::v4_core_relay::CoreRelayGrant::decode(&grant)
+            .map_err(|_| MaterialError::ControlEvidenceInvalid)?;
+        let pair = (decoded.local_core, decoded.peer_core);
+        if pairs.contains(&pair) {
+            return Err(MaterialError::ControlEvidenceInvalid);
+        }
+        pairs.push(pair);
+        out.push(CoreRelayEvidence {
+            grant,
+            ed25519,
+            mldsa65,
+        });
+    }
+    Ok(out)
 }
 
 fn parse_fence(value: &Value) -> Result<FenceEvidence, MaterialError> {
@@ -474,7 +539,7 @@ fn signed_object(
             .map_err(|_| MaterialError::ControlEvidenceInvalid)?,
         decode_hex_array(required_str(table, keys[1])?)
             .map_err(|_| MaterialError::ControlEvidenceInvalid)?,
-        decode_hex_box(required_str(table, keys[2])?)
+        decode_signature_box(required_str(table, keys[2])?)
             .map_err(|_| MaterialError::ControlEvidenceInvalid)?,
     ))
 }
@@ -924,6 +989,110 @@ mod tests {
             Value::Array(vec![Value::String("canary".to_owned())]),
         );
         decode_err(&scalar);
+    }
+
+    fn relay_grant_bytes(local: u8, peer: u8) -> Vec<u8> {
+        boreas_pki::v4_core_relay::CoreRelayGrant {
+            net: NET,
+            policy_digest: POLICY_DIGEST,
+            local_core: local,
+            peer_core: peer,
+            local_generation: 1,
+            peer_generation: 1,
+            local_spki: [0xA1; 32],
+            peer_spki: [0xB2; 32],
+            auth_epoch: 1,
+            policy_epoch: 1,
+            local_allocator_epoch: 1,
+            peer_allocator_epoch: 1,
+            local_first: 0x0A14_0101,
+            local_last: 0x0A14_0104,
+            peer_first: 0x0A14_0201,
+            peer_last: 0x0A14_0204,
+            sequence: 1,
+            not_before: 1,
+            expires: 100,
+        }
+        .encode()
+        .expect("relay grant encodes")
+    }
+
+    fn relay_entry(local: u8, peer: u8) -> Value {
+        Value::Table(signed(&relay_grant_bytes(local, peer), "grant"))
+    }
+
+    #[test]
+    fn relay_grants_absent_is_empty_and_present_decodes() {
+        let evidence = decode_ok(&ONE);
+        assert!(evidence.relay_grants.is_empty());
+        let mut table = control_table(&ONE);
+        table.insert(
+            "relay-grants".to_owned(),
+            Value::Array(vec![relay_entry(1, 2), relay_entry(1, 3)]),
+        );
+        let evidence = decode(&table).expect("relay grants decode");
+        assert_eq!(evidence.relay_grants.len(), 2);
+        assert_eq!(evidence.relay_grants[0].grant, relay_grant_bytes(1, 2));
+        assert_eq!(evidence.relay_grants[0].ed25519, [0u8; 64]);
+        assert_eq!(evidence.relay_grants[1].mldsa65.as_ref(), &[0u8; 3309]);
+    }
+
+    #[test]
+    fn relay_grants_malformed_duplicate_and_over_cap_refused() {
+        // Empty present array.
+        let mut table = control_table(&ONE);
+        table.insert("relay-grants".to_owned(), Value::Array(Vec::new()));
+        decode_err(&table);
+        // Not an array.
+        let mut table = control_table(&ONE);
+        table.insert("relay-grants".to_owned(), Value::String("canary".to_owned()));
+        decode_err(&table);
+        // Duplicate ordered pair (1,2) twice, even with different signature shapes.
+        let mut table = control_table(&ONE);
+        table.insert(
+            "relay-grants".to_owned(),
+            Value::Array(vec![relay_entry(1, 2), relay_entry(1, 2)]),
+        );
+        decode_err(&table);
+        // Reverse orientation is a distinct pair: accepted.
+        let mut table = control_table(&ONE);
+        table.insert(
+            "relay-grants".to_owned(),
+            Value::Array(vec![relay_entry(1, 2), relay_entry(2, 1)]),
+        );
+        assert_eq!(decode(&table).expect("reverse pair").relay_grants.len(), 2);
+        // Over cap: 17 distinct pairs (local 1..3 x peer) trimmed to unique pairs.
+        let mut many = Vec::new();
+        for local in 1..=3u8 {
+            for peer in 1..=16u8 {
+                if peer != local {
+                    many.push(relay_entry(local, peer));
+                }
+            }
+        }
+        many.truncate(17);
+        assert_eq!(many.len(), 17);
+        let mut table = control_table(&ONE);
+        table.insert("relay-grants".to_owned(), Value::Array(many));
+        decode_err(&table);
+        // Unknown key inside an entry; truncated grant; wrong sig lengths.
+        for mutate in [
+            |e: &mut Table| { e.insert("spki".to_owned(), Value::String("canary".to_owned())); },
+            |e: &mut Table| { e.insert("grant".to_owned(), Value::String(b64(&relay_grant_bytes(1, 2)[..209]))); },
+            |e: &mut Table| { e.insert("ed25519".to_owned(), Value::String(hex(&[0u8; 63]))); },
+            |e: &mut Table| { e.insert("mldsa65".to_owned(), Value::String(hex(&[0u8; 3310]))); },
+            |e: &mut Table| { e.remove("mldsa65"); },
+        ] {
+            let mut table = control_table(&ONE);
+            let Value::Table(mut entry) = relay_entry(1, 2) else { panic!("table") };
+            mutate(&mut entry);
+            table.insert("relay-grants".to_owned(), Value::Array(vec![Value::Table(entry)]));
+            decode_err(&table);
+        }
+        // Unknown top-level key still refused (closed key space incl. new key).
+        let mut table = control_table(&ONE);
+        table.insert("relay-grant".to_owned(), Value::Array(vec![relay_entry(1, 2)]));
+        decode_err(&table);
     }
 
     #[test]

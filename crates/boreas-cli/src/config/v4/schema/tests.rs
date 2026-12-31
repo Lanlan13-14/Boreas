@@ -1132,9 +1132,9 @@ fn core_control_is_structural_only_and_stored_verbatim() {
 
 #[test]
 fn core_control_accepts_every_listed_key_and_no_private_material() {
-    // The contract is exactly ten top-level keys in schema order; `peer-hops`
-    // sits between `status` and `peers` and is a first-class member of the
-    // closed set, not a nested detail of `peers`.
+    // The contract is exactly eleven top-level keys in schema order;
+    // `peer-hops` sits between `status` and `peers`, and `relay-grants`
+    // (optional, Task C) closes the set after `fence`.
     assert_eq!(
         super::CORE_CONTROL_KEYS,
         &[
@@ -1148,6 +1148,7 @@ fn core_control_accepts_every_listed_key_and_no_private_material() {
             "peer-hops",
             "peers",
             "fence",
+            "relay-grants",
         ]
     );
     // Every key of the closed set is accepted at the schema phase...
@@ -1246,6 +1247,63 @@ fn core_control_peer_hops_is_a_closed_parallel_array_at_schema_level() {
             &format!("[core.control]\nmanifest = \"x\"\n{key} = \"CANARY-DO-NOT-ECHO\"\n[trust]"),
         );
         let error = rejected(&source);
+        assert_eq!(error.code, ErrorCode::UnknownField, "key {key}");
+        assert_eq!(error.path.to_string(), "core.control.*");
+        assert!(!error.to_string().contains("CANARY"));
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
+#[test]
+fn signature_prefix_mirrors_material_decoder_prefix() {
+    assert_eq!(
+        super::SIGNATURE_BASE64_PREFIX,
+        crate::config::v4::material::SIG_BASE64_PREFIX
+    );
+}
+
+#[test]
+fn biz_signature_accepts_compact_and_legacy_rejects_mixed() {
+    // Legacy lowercase hex spelling (unchanged).
+    assert_eq!(super::biz_signature("00ff").unwrap(), vec![0u8, 255]);
+    // Compact spelling of the same bytes.
+    assert_eq!(super::biz_signature("base64:AP8=").unwrap(), vec![0u8, 255]);
+    assert_eq!(super::biz_signature("base64:AAAA").unwrap(), vec![0u8, 0, 0]);
+    for invalid in [
+        "base64:AP8",      // length not a multiple of four
+        "base64:AP9=",     // non-zero pad bit ('9' = 61, low 2 bits set)
+        "base64:AP8=\n",  // whitespace
+        "base64:00f",      // payload length not a multiple of four
+        "Base64:AP8=",     // prefix is case-sensitive
+        "00FF",            // legacy path stays lowercase-only
+        "base64:",         // empty payload
+    ] {
+        assert!(super::biz_signature(invalid).is_none(), "accepted {invalid:?}");
+    }
+}
+
+#[test]
+fn core_control_relay_grants_is_optional_structural_array() {
+    // Absent key: stored document unchanged (legacy path).
+    assert!(accepted(CORE_DIRECT).control.is_none());
+    let entry = "{ grant = \"fixture-grant\", ed25519 = \"fixture-ed\", mldsa65 = \"fixture-pq\" }";
+    let source = CORE_DIRECT.replace(
+        "[trust]",
+        &format!("[core.control]\nmanifest = \"x\"\nrelay-grants = [{entry}]\n[trust]"),
+    );
+    let config = accepted(&source);
+    let control = config.control.as_ref().expect("stored");
+    assert_eq!(
+        control.table().get("relay-grants").and_then(toml::Value::as_array).map(|v| v.len()),
+        Some(1)
+    );
+    // Misspellings are unknown fields at the exact path, never echoed.
+    for key in ["relay-grant", "relay_grants", "relays"] {
+        let bad = CORE_DIRECT.replace(
+            "[trust]",
+            &format!("[core.control]\nmanifest = \"x\"\n{key} = \"CANARY\"\n[trust]"),
+        );
+        let error = rejected(&bad);
         assert_eq!(error.code, ErrorCode::UnknownField, "key {key}");
         assert_eq!(error.path.to_string(), "core.control.*");
         assert!(!error.to_string().contains("CANARY"));
