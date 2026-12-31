@@ -82,9 +82,12 @@ pub struct BusinessPackets<A> {
     /// Batch mode: length-prefixed frames awaiting one aggregated E2E write.
     batch_tx: Vec<u8>,
     batch_tx_off: usize,
-    /// Batch mode: decrypted, not yet parsed frame bytes.
+    /// Batch mode: decrypted, not yet parsed frame bytes are
+    /// `batch_rx[batch_rx_pos..batch_rx_end]`. The rest of the vector is
+    /// initialized spare room for the next read and is never parsed.
     batch_rx: Vec<u8>,
     batch_rx_pos: usize,
+    batch_rx_end: usize,
 }
 impl<A: PacketAuthority> BusinessPackets<A> {
     pub fn new(
@@ -110,6 +113,7 @@ impl<A: PacketAuthority> BusinessPackets<A> {
             batch_tx_off: 0,
             batch_rx: Vec::new(),
             batch_rx_pos: 0,
+            batch_rx_end: 0,
         })
     }
     pub fn is_open(&self) -> bool {
@@ -130,9 +134,10 @@ impl<A: PacketAuthority> BusinessPackets<A> {
         self.batch_tx_off = 0;
         self.batch_rx = Vec::new();
         self.batch_rx_pos = 0;
+        self.batch_rx_end = 0;
     }
     fn batch_state_empty(&self) -> bool {
-        self.batch_tx.is_empty() && self.batch_rx_pos >= self.batch_rx.len()
+        self.batch_tx.is_empty() && self.batch_rx_pos >= self.batch_rx_end
     }
     fn single_state_empty(&self) -> bool {
         self.tx.is_none() && self.rx.is_empty() && self.rx_len.is_none()
@@ -477,7 +482,7 @@ impl<A: PacketAuthority> BusinessPackets<A> {
         }
         let mut drained_transport = false;
         while delivered < max_rx {
-            let available = self.batch_rx.len() - self.batch_rx_pos;
+            let available = self.batch_rx_end - self.batch_rx_pos;
             if available >= 2 {
                 let at = self.batch_rx_pos;
                 let n = usize::from(u16::from_be_bytes([self.batch_rx[at], self.batch_rx[at + 1]]));
@@ -510,37 +515,40 @@ impl<A: PacketAuthority> BusinessPackets<A> {
             if drained_transport {
                 break;
             }
+            // Move the partial frame to the front. The spare room behind it is
+            // already initialized, so it is not zeroed again for every record.
             if self.batch_rx_pos > 0 {
-                self.batch_rx.drain(..self.batch_rx_pos);
+                self.batch_rx
+                    .copy_within(self.batch_rx_pos..self.batch_rx_end, 0);
+                self.batch_rx_end -= self.batch_rx_pos;
                 self.batch_rx_pos = 0;
             }
-            let start = self.batch_rx.len();
+            let start = self.batch_rx_end;
             if start >= 4 * RX_CHUNK + self.mtu + 2 {
                 break;
             }
-            self.batch_rx.resize(start + RX_CHUNK, 0);
+            if self.batch_rx.len() < start + RX_CHUNK {
+                self.batch_rx.resize(start + RX_CHUNK, 0);
+            }
             let read = self
                 .crypto
                 .as_mut()
                 .expect("live")
                 .stream
-                .read_with_authenticated_eof(&mut self.batch_rx[start..]);
+                .read_with_authenticated_eof(&mut self.batch_rx[start..start + RX_CHUNK]);
             match read {
                 Ok(0) => return self.fail(PacketError::Closed),
                 Ok(n) => {
-                    self.batch_rx.truncate(start + n);
+                    self.batch_rx_end = start + n;
                     progressed = true;
                 }
-                Err(e) if transient(&e) => {
-                    self.batch_rx.truncate(start);
-                    drained_transport = true;
-                }
+                Err(e) if transient(&e) => drained_transport = true,
                 Err(_) => return self.fail(PacketError::Transport),
             }
         }
-        if self.batch_rx_pos > 0 && self.batch_rx_pos == self.batch_rx.len() {
-            self.batch_rx.clear();
+        if self.batch_rx_pos == self.batch_rx_end {
             self.batch_rx_pos = 0;
+            self.batch_rx_end = 0;
         }
         Ok(progressed)
     }
