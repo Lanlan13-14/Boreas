@@ -1,5 +1,5 @@
 use super::*;
-use crate::config::v4::control_provision::{ProvisionOptions, ensure_0700_chain, provision_to_dir_opts};
+use crate::config::v4::control_provision::{Entrance, ProvisionOptions, ensure_0700_chain, provision_to_dir_opts};
 use crate::config::v4::material::ProvisionedMaterial;
 use std::os::unix::fs::PermissionsExt;
 
@@ -56,7 +56,7 @@ fn provision_core_and_edge(tmp: &Path) -> PathBuf {
     let state_dir = tmp.join("core-state");
     ensure_0700_chain(&state_dir).expect("ensure state chain");
     let (core_path, _edge_path) =
-        provision_to_dir_opts(&out_dir, &state_dir, &ProvisionOptions { port: 19443, force: true, ..Default::default() })
+        provision_to_dir_opts(&out_dir, &state_dir, &ProvisionOptions { entrance: Entrance::loopback(19443), force: true, ..Default::default() })
             .expect("provision_to_dir_opts");
     core_path
 }

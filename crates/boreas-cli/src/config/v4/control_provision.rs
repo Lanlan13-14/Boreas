@@ -49,7 +49,8 @@ use boreas_proto::v4_device_identity::{
 };
 use boreas_proto::v4_reconcile::Namespace;
 use openssl::base64::encode_block as b64_encode;
-use std::net::Ipv4Addr;
+use boreas_tunnel::v4_endpoint::{V4Endpoint, V4Transport};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use openssl::hash::MessageDigest;
 use openssl::pkey::{KeyType, PKey, Private};
 use openssl::sign::Signer;
@@ -202,13 +203,87 @@ pub fn sign_status_snapshot(
     Ok((tbs, signature))
 }
 
+/// Where a provisioned Core listens and the address it gives to Edges.
+#[derive(Clone)]
+pub struct Entrance {
+    advertise: String,
+    bind: SocketAddr,
+    /// Certificate chain and private key (PEM) of a WSS listener.
+    tls: Option<(String, String)>,
+}
+
+impl Entrance {
+    /// Reachable on this host only.
+    pub fn loopback(port: u16) -> Self {
+        let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        Self { advertise: format!("direct://{bind}"), bind, tls: None }
+    }
+
+    /// Listen on every address and advertise `endpoint`. `port` is the port
+    /// the Core itself listens on if that differs from the advertised one, as
+    /// it does behind a CDN or a port forward.
+    pub fn public(
+        endpoint: &V4Endpoint,
+        port: Option<u16>,
+        tls: Option<(String, String)>,
+    ) -> Result<Self, String> {
+        let (any, advertised) = match (endpoint.direct_address(), endpoint.wss_url()) {
+            (Some(address), _) if address.is_ipv6() => {
+                (IpAddr::from(Ipv6Addr::UNSPECIFIED), address.port())
+            }
+            (Some(address), _) => (Ipv4Addr::UNSPECIFIED.into(), address.port()),
+            (None, Some(url)) => (Ipv4Addr::UNSPECIFIED.into(), url.port()),
+            (None, None) => return Err("unsupported endpoint".into()),
+        };
+        match (endpoint.transport(), &tls) {
+            (V4Transport::Direct, None) => {}
+            (V4Transport::Direct, Some(_)) => {
+                return Err("a direct:// Core has no TLS certificate of its own".into());
+            }
+            (V4Transport::Wss, None) => {
+                return Err("a wss:// Core needs --certificate-chain and --private-key".into());
+            }
+            (V4Transport::Wss, Some((chain, key))) => {
+                let chain = X509::stack_from_pem(chain.as_bytes()).unwrap_or_default();
+                let key = PKey::private_key_from_pem(key.as_bytes());
+                let public = chain.first().and_then(|leaf| leaf.public_key().ok());
+                if !matches!((public, key), (Some(public), Ok(key)) if key.public_eq(&public)) {
+                    return Err("the WSS certificate chain and private key do not match".into());
+                }
+            }
+        }
+        let bind = SocketAddr::new(any, port.unwrap_or(advertised));
+        Ok(Self { advertise: endpoint.to_string(), bind, tls })
+    }
+
+    fn listener_toml(&self) -> String {
+        let (transport, tls) = match &self.tls {
+            None => ("direct", String::new()),
+            Some((chain, key)) => (
+                "wss",
+                format!(
+                    "certificate-chain = {}\nprivate-key = {}\n",
+                    toml_quote(chain),
+                    toml_quote(key)
+                ),
+            ),
+        };
+        format!(
+            "[[listen]]\ntransport = \"{transport}\"\naddress = \"{}\"\nadvertise = {}\n{tls}",
+            self.bind,
+            toml_quote(&self.advertise),
+        )
+    }
+}
+
 /// Parameters for offline single-member Core provisioning.
 pub struct SingleCoreSpec {
     pub net_id: [u8; 16],
     pub overlay_base: [u8; 4],
     pub core_id: u8,
     pub core_generation: u64,
-    pub listen_port: u16,
+    /// Signed locator under which Edges and peers reach the Core.
+    pub advertise: String,
     /// Directory on disk where `manifest.checkpoint` (and its `.lock`) will be pre-pinned.
     pub state_dir: PathBuf,
     /// Trusted UTC instant at provisioning.
@@ -673,7 +748,7 @@ pub fn provision_single_member_with_ia(
         expires,
         locators: vec![Locator {
             service: Service::Directory,
-            url: format!("direct://127.0.0.1:{}", spec.listen_port),
+            url: spec.advertise.clone(),
             region: "local".to_owned(),
             weight: 100,
             capacity: 1024,
@@ -1289,7 +1364,7 @@ pub fn provision_multi_core(
             overlay_base: spec.overlay_base,
             core_id: *core_id,
             core_generation: *generation,
-            listen_port: spec.cores[index].2,
+            advertise: Entrance::loopback(spec.cores[index].2).advertise,
             state_dir: spec.state_dirs[index].clone(),
             now_us: spec.now_us,
             validity_us: spec.validity_us,
@@ -2158,7 +2233,7 @@ pub fn render_core_toml(
     slot: &EdgeBootstrapSlot,
     dynamic: Option<(&DynamicBundleSet, DynamicLeasePolicy, &[u8])>,
     address_static_entry: &str,
-    port: u16,
+    entrance: &Entrance,
     dynamic_pool_cidr: &str,
 ) -> String {
     let addressing = match dynamic {
@@ -2196,6 +2271,7 @@ pub fn render_core_toml(
         hop.push_str(&render_dynamic_hop(pc, bundle, lease_policy, env_bytes));
     }
 
+    let listener = entrance.listener_toml();
     format!(
         "version = 4\n\
          [node]\n\
@@ -2208,10 +2284,7 @@ pub fn render_core_toml(
          network = \"{}\"\n\
          root-pin = \"{}\"\n\
          policy = \"{}\"\n\
-         [[listen]]\n\
-         transport = \"direct\"\n\
-         address = \"127.0.0.1:{port}\"\n\
-         advertise = \"direct://127.0.0.1:{port}\"\n\
+         {listener}\
          {addressing}\
          [hop]\n\
          {hop}{control}\n",
@@ -2254,7 +2327,7 @@ pub fn render_edge_toml(
     dev_keys: Option<(Vec<u8>, String)>,
     dyn_bundle: Option<&DynamicBundleSet>,
     dynamic: bool,
-    port: u16,
+    entrance: &Entrance,
 ) -> String {
     let address_line = if dynamic {
         String::new()
@@ -2297,9 +2370,10 @@ pub fn render_edge_toml(
         hop.push_str(&render_static_assignment_hop(slot));
     }
 
+    let endpoint = &entrance.advertise;
     format!(
         "version = 4\n\
-         endpoint = \"direct://127.0.0.1:{port}\"\n\
+         endpoint = \"{endpoint}\"\n\
          {address_line}\
          {credential}\
          [trust]\n\
@@ -2415,7 +2489,7 @@ mod tests {
             overlay_base: [10, 20, 0, 0],
             core_id: 4,
             core_generation: 3,
-            listen_port: 19443,
+            advertise: Entrance::loopback(19443).advertise,
             state_dir: tmp.join("core-state"),
             now_us,
             validity_us: 3600 * 1_000_000,
@@ -2562,7 +2636,7 @@ pub(crate) fn write_private_pem(path: &Path, pem: &str, force: bool) -> Result<(
 
 /// Choices of `provision-core`.
 pub struct ProvisionOptions {
-    pub port: u16,
+    pub entrance: Entrance,
     pub lease_ttl_seconds: u64,
     /// Lifetime of everything provisioned except the status snapshot.
     pub validity_hours: u64,
@@ -2575,7 +2649,7 @@ pub const MAX_VALIDITY_HOURS: u64 = 24 * 366;
 
 impl Default for ProvisionOptions {
     fn default() -> Self {
-        Self { port: 19443, lease_ttl_seconds: 300, validity_hours: 24, force: false }
+        Self { entrance: Entrance::loopback(19443), lease_ttl_seconds: 300, validity_hours: 24, force: false }
     }
 }
 
@@ -2586,7 +2660,8 @@ pub fn provision_to_dir(
     port: u16,
     lease_ttl_seconds: u64,
 ) -> Result<(PathBuf, PathBuf), String> {
-    let options = ProvisionOptions { port, lease_ttl_seconds, ..Default::default() };
+    let options =
+        ProvisionOptions { entrance: Entrance::loopback(port), lease_ttl_seconds, ..Default::default() };
     provision_to_dir_opts(out_dir, state_dir, &options)
 }
 
@@ -2597,7 +2672,7 @@ pub fn provision_to_dir_opts(
     state_dir: &Path,
     options: &ProvisionOptions,
 ) -> Result<(PathBuf, PathBuf), String> {
-    let &ProvisionOptions { port, lease_ttl_seconds, validity_hours, force } = options;
+    let &ProvisionOptions { ref entrance, lease_ttl_seconds, validity_hours, force } = options;
     if validity_hours == 0 || validity_hours > MAX_VALIDITY_HOURS {
         return Err(format!("validity must be 1..={MAX_VALIDITY_HOURS} hours"));
     }
@@ -2624,7 +2699,7 @@ pub fn provision_to_dir_opts(
         overlay_base: [10, 20, 0, 0],
         core_id,
         core_generation: core_gen,
-        listen_port: port,
+        advertise: entrance.advertise.clone(),
         state_dir: state_dir.to_path_buf(),
         now_us,
         validity_us,
@@ -2718,7 +2793,7 @@ pub fn provision_to_dir_opts(
         &slot,
         Some((&dyn_bundle, lease_policy, &dev_keys.0)),
         &static_entry,
-        port,
+        entrance,
         &pool_cidr,
     );
     core_toml.push_str(&biz_block);
@@ -2729,7 +2804,7 @@ pub fn provision_to_dir_opts(
         Some(dev_keys),
         Some(&dyn_bundle),
         true,
-        port,
+        entrance,
     );
     edge_toml.push_str(&biz_block);
 
