@@ -1268,8 +1268,6 @@ where
         let mut refusals = RefusalLog::default();
         let mut waiter = bl::Waiter::default();
         let mut cursor = 0usize;
-        let mut ever_served = false;
-        let mut idle_since = Instant::now();
         let mut last_pool_tick = Instant::now();
         let mut last_freshness = Instant::now();
         let mut relay_broadcast_done = false;
@@ -1666,7 +1664,6 @@ where
                 target.sessions += 1;
                 target.wake.notify();
                 sessions.insert(session_id, record);
-                ever_served = true;
             }
 
             // 6. Pool requests from live sessions (Renew / Release / ...).
@@ -1793,20 +1790,8 @@ where
                 }
             }
 
-            let scheduler_live = scheduler
-                .as_ref()
-                .is_some_and(|s| s.has_live_peer());
-            if ever_served
-                || scheduler_live
-                || pending_handshakes + attaching.len() + waiting.len() > 0
-            {
-                idle_since = Instant::now();
-            } else if idle_since.elapsed() >= ACCEPT_BUDGET {
-                // Same first-peer contract as the single-session listener.
-                // Once it has served an Edge the Core keeps listening when
-                // sessions end, so Edges can leave and rejoin at any time.
-                break 'run_core Err(RunError::AcceptTimeout);
-            }
+            // A Core without any Edge keeps listening: Edges arrive, leave and
+            // rejoin at any time, also long after the Core started.
             if progressed {
                 continue;
             }
