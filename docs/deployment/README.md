@@ -387,7 +387,7 @@ Core listener 设 `transport = "wss"`，本机 `address` 绑定 TLS 端口，对
 - **隧道已建立但业务测试无回包：** 确认两端 `business.enabled = true`；确认目标端口在 `allowed-udp-ports` 列表内（源端口可为随机端口，ACL 会自动放行对应回程四元组；端口 0 与未授权目的端口会被拒绝）；`ip -4 addr` 与 `ip -4 route` 确认隧道接口有对应地址和 `10.20.0.0/16` 路由。
 - **找不到 TUN 或 `ip` 报错：** `sudo modprobe tun`，确认 `/dev/net/tun` 存在且可写，安装 `iproute2`。
 
-多 Edge 与多 Core 拓扑见 [Core 拓扑教程](linux-core-mesh-topology.md)，工程实现层面的待完善项集中记录在[工程待办清单](../engineering/dynamic-business-dataplane-backlog.md)供开发团队跟踪。
+多 Edge 与多 Core 拓扑见 [Core 拓扑教程](linux-core-mesh-topology.md)。
 
 ---
 

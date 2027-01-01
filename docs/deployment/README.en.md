@@ -387,4 +387,4 @@ See the [WSS deployment guide](wss.en.md) for DNS, certificates and full verific
 - **Session connects but UDP test gets no replies:** both configs must have `business.enabled = true`; make sure the destination port is in `allowed-udp-ports` (random client source ports are allowed, and only replies to admitted request flows pass the reverse check); verify TUN address and `10.20.0.0/16` route with `ip`.
 - **Missing TUN or `ip` errors:** `sudo modprobe tun`, verify `/dev/net/tun`, and install `iproute2`.
 
-For multi-Edge and multi-Core layouts see the [Core topology guide](linux-core-mesh-topology.en.md). Engineering follow-ups for broader scenarios are tracked in the [engineering backlog](../engineering/dynamic-business-dataplane-backlog.md).
+For multi-Edge and multi-Core layouts see the [Core topology guide](linux-core-mesh-topology.en.md).

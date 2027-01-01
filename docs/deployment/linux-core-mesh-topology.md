@@ -154,7 +154,7 @@ boreas pki core-sign-lsa /secure/core-b-private /etc/boreas/roots.pem /out/core-
 
 - Core 进程在启动时会绑定一次 listener，多成员目录下先驱动 `ReconciliationScheduler` 推进对账并确认 `synchronized` 后才开放业务接入；单成员目录直接通过对称启动门后服务 Edge。
 - 同一份 Edge 配置一次选择一个 Core `endpoint`；`endpoint` 字段本身不表示自动 failover。若要多入口备份，可在运维层配置多个 Edge 实例或按运维策略切换配置并重启。
-- 跨 Core 的业务路由分发、多 Core 共享动态池一致性以及多 Edge 并发长期数据泵的进一步工程闭环项，集中列在[工程待办清单](../engineering/dynamic-business-dataplane-backlog.md)，请勿把多 Core 控制面对账状态直接等同于跨 Core LAN 转发验收。
+- 跨 Core 的业务路由分发、多 Core 共享动态池一致性以及多 Edge 并发长期数据泵的进一步工程闭环项。请勿把多 Core 控制面对账状态直接等同于跨 Core LAN 转发验收。
 
 ## 逐台部署与验收步骤
 

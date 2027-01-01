@@ -39,5 +39,4 @@ Boreas v4 uses versioned TOML configuration for Core and Edge nodes. A Core defi
 - [Upgrade](docs/upgrade/README.en.md)
 - [Releases](docs/releases/README.en.md)
 - [Protocol documents](docs/protocol/)
-- [Engineering implementation backlog (for developers)](docs/engineering/dynamic-business-dataplane-backlog.md)
 - [License](LICENSE)

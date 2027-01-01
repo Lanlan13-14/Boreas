@@ -367,4 +367,4 @@ Core listener 設 `transport = "wss"`，`address` 為本機 TLS socket，`advert
 - **隧道已連但業務無回包：** 兩端皆設 `business.enabled = true`；確認目的連接埠在 `allowed-udp-ports` 內（來源連接埠可用隨機埠，ACL 會自動放行對應回程）；以 `ip -4 addr` / `ip -4 route` 確認隧道位址與路由。
 - **找不到 TUN 或 `ip`：** `sudo modprobe tun` 並安裝 `iproute2`。
 
-多 Edge 與多 Core 拓撲見 [Core 拓撲教程](linux-core-mesh-topology.zh-TW.md)；更廣場景的工程待完善項見[工程待辦清單](../engineering/dynamic-business-dataplane-backlog.md)。
+多 Edge 與多 Core 拓撲見 [Core 拓撲教程](linux-core-mesh-topology.zh-TW.md)。

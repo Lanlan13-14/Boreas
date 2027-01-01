@@ -39,5 +39,4 @@ Boreas v4 使用版本化 TOML 設定描述 Core 和 Edge。Core 設定監聽器
 - [升級](docs/upgrade/README.zh-TW.md)
 - [發行版本](docs/releases/README.zh-TW.md)
 - [協議文件](docs/protocol/)
-- [工程實作待辦清單（開發團隊）](docs/engineering/dynamic-business-dataplane-backlog.md)
 - [授權](LICENSE)

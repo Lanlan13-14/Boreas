@@ -30,7 +30,6 @@ Edge 主机 ───────── 加密隧道 ─────────
 - [升级](upgrade/README.md)
 - [发布版本](releases/README.md)
 - [协议文档](protocol/)
-- [工程师待办：动态地址 / BUSINESS 广义部署闭环](engineering/dynamic-business-dataplane-backlog.md)
 - [许可证](../LICENSE)
 
 ---

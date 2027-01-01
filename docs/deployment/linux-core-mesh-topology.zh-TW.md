@@ -100,7 +100,7 @@ boreas pki core-sign-lsa /secure/core-b-private /etc/boreas/roots.pem /out/core-
 
 私鑰留在各自 Core，只分發簽過名的公開 grant/LSA 與 `[core.control]` 證據（參數見 `boreas pki --help` 與[身分材料教程](../enrollment/README.zh-TW.md)）。
 
-多成員 Core 啟動時會驅動 `ReconciliationScheduler` 並在 `synchronized` 門檻通過後服務接入。單份 Edge 設定一次選擇一個 Core `endpoint`，不代表自動 failover。跨 Core 業務路由分發、跨 Core 共享動態池與多會話並發 BUSINESS 泵等進一步工程項目集中列在[工程待辦清單](../engineering/dynamic-business-dataplane-backlog.md)。
+多成員 Core 啟動時會驅動 `ReconciliationScheduler` 並在 `synchronized` 門檻通過後服務接入。單份 Edge 設定一次選擇一個 Core `endpoint`，不代表自動 failover。跨 Core 業務路由分發、跨 Core 共享動態池與多會話並發 BUSINESS 泵等進一步工程項目尚未閉環。
 
 ## 分節點部署與驗收
 

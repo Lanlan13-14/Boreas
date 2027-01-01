@@ -116,4 +116,4 @@ boreas pki verify-bundle --material-dir /out/edge-a --roots /out/roots.pem
 
 靜態 Edge 的位址授權是簽章 `static-assignment`（`[hop].static-assignment*`）。動態租約使用另一組離線簽發物件：`AddressDirectory`（池 CIDR 與 allocator epoch）、121 位元組 allocator `Fence` statement、Edge 的 `DeviceIdentity` envelope、ML-DSA-65 簽章的 IdentityAuthority `issuer-authorization`、租約時長參數、epoch 與獨立 pin 的 directory/fence head —— 對應動態 `[hop]` 的 21 個鍵（見[設定參考](../config/README.zh-TW.md)）。動態 Edge 另持有與 `device-identity` 公鑰相符的兩把裝置簽章私鑰（`device-mldsa65-private`）用於 ACK 持有證明。
 
-安裝 overlay 路由需要 RouteAuthority 簽發的 `RouteGrant` 與根授權（`[business].route-grant` 四鍵組）。根私鑰留在離線環境；`boreas config provision-core` 可產生自洽的實驗根與範例材料，正式批次簽發 CLI 項目見[工程待辦清單](../engineering/dynamic-business-dataplane-backlog.md)。
+安裝 overlay 路由需要 RouteAuthority 簽發的 `RouteGrant` 與根授權（`[business].route-grant` 四鍵組）。根私鑰留在離線環境；`boreas config provision-core` 可產生自洽的實驗根與範例材料。

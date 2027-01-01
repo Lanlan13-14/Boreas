@@ -32,7 +32,6 @@ Edge host ───────── encrypted tunnel ────────�
 - [Upgrade](upgrade/README.en.md)
 - [Releases](releases/README.en.md)
 - [Protocol documents](protocol/)
-- [Engineering backlog: broader ADDRESS/BUSINESS closure](engineering/dynamic-business-dataplane-backlog.md)
 - [License](../LICENSE)
 
 ---

@@ -4,7 +4,7 @@
 > 范围：仅**非真机**（代码级接线 + 单元/集成测试 + CI 验收）。真机/真网/真设备验收另列、不得用本清单冒充。
 > 状态图例：`[已实现组件]` = 库/模块存在且有单测，但不等于生产可用；`[未接生产]` = 生产入口未调用/未装配；`[待CI]` = 需 Actions 实跑验证；`[真机]` = 需真机/真实网络，本轮不做。
 >
-> **时效更新（2026-12-27，PR #11 合入 `7a9b7ea`）：** 本表基线为 2026-12-14，下列旧条目中 C（BUSINESS 数据面未装配/TUN 端点被占用）、D1（`dynamic_address_owner()` 恒返回 `DynamicAddressOwnerMissing`、动态 Edge 必拒）、E（RouteGrant 未进入生产）中描述“恒拒/零实例化/空 plan 走不通”的部分已被 PR #11 取代：进程级 `DynamicPoolRuntime` 与 `CurrentState`、Edge ADDRESS 分配与 ACK、TUN 队列移交 `CoreTunHub`、PQ E2E BUSINESS 转发与 UDP 已在 [Linux CI 52048704059](https://github.com/Lanlan13-14/Boreas/actions/runs/52048704059) 的双 netns 全进程测试通过。**仍未闭环或新发现的精确缺口**（如 `AlwaysLiveGate` 常真、RouteGrant 意图交集与 ownership 真实性、静态 Edge 空 plan、Core 多 Edge 并发、ACL 源端口语义、在线 enrollment 等）已全部重新核实并整理到 [dynamic-business-dataplane-backlog.md](dynamic-business-dataplane-backlog.md)，请以该清单为最新工程待办依据；本表 A/B/F/G 中未被取代的历史条目与生产门 `gates.json` 结论仍保留备查。
+> **时效更新（2026-12-27，PR #11 合入 `7a9b7ea`）：** 本表基线为 2026-12-14，下列旧条目中 C（BUSINESS 数据面未装配/TUN 端点被占用）、D1（`dynamic_address_owner()` 恒返回 `DynamicAddressOwnerMissing`、动态 Edge 必拒）、E（RouteGrant 未进入生产）中描述“恒拒/零实例化/空 plan 走不通”的部分已被 PR #11 取代：进程级 `DynamicPoolRuntime` 与 `CurrentState`、Edge ADDRESS 分配与 ACK、TUN 队列移交 `CoreTunHub`、PQ E2E BUSINESS 转发与 UDP 已在 [Linux CI 52048704059](https://github.com/Lanlan13-14/Boreas/actions/runs/52048704059) 的双 netns 全进程测试通过。**仍未闭环或新发现的精确缺口**（如 `AlwaysLiveGate` 常真、RouteGrant 意图交集与 ownership 真实性、静态 Edge 空 plan、Core 多 Edge 并发、ACL 源端口语义、在线 enrollment 等）已全部重新核实（该待办清单已于 2027-01-01 移除，相关结论以本文与代码为准）；本表 A/B/F/G 中未被取代的历史条目与生产门 `gates.json` 结论仍保留备查。
 > 铁律：**存在 API ≠ 闭环**。每项成功条件都写可核实命令/测试类别，未满足前一律视为未闭环。
 
 ---

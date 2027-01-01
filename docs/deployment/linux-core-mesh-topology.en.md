@@ -141,7 +141,7 @@ Check exact syntax with `boreas pki --help` and the [identity-material guide](..
 
 - At startup Core binds its listener(s) once and, for multi-member directories, drives the reconciliation scheduler until the startup gate proves `synchronized` before serving peers; single-member directories pass the single-member gate directly.
 - An Edge config selects one Core `endpoint`; it does not imply automatic failover from a list of addresses. Use explicit instance/operational failover procedures where required.
-- Cross-Core business route distribution, shared dynamic-pool consensus across Cores, and concurrent multi-session BUSINESS pumps are tracked as engineering items in the [engineering backlog](../engineering/dynamic-business-dataplane-backlog.md) — do not equate control-plane reconciliation with cross-Core LAN forwarding acceptance.
+- Cross-Core business route distribution, shared dynamic-pool consensus across Cores, and concurrent multi-session BUSINESS pumps are not yet closed — do not equate control-plane reconciliation with cross-Core LAN forwarding acceptance.
 
 ## Per-node rollout and verification
 

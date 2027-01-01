@@ -31,7 +31,6 @@ Edge 主機 ───────── 加密隧道 ─────────
 - [升級](upgrade/README.zh-TW.md)
 - [發行版本](releases/README.zh-TW.md)
 - [協議文件](protocol/)
-- [工程師待辦：動態地址／BUSINESS 廣義部署閉環](engineering/dynamic-business-dataplane-backlog.md)
 - [授權](../LICENSE)
 
 ---

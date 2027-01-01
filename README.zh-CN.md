@@ -39,5 +39,4 @@ Boreas v4 使用版本化 TOML 配置描述 Core 和 Edge。Core 配置监听器
 - [升级](docs/upgrade/README.md)
 - [发布版本](docs/releases/README.md)
 - [协议文档](docs/protocol/)
-- [工程实现待办清单（开发团队）](docs/engineering/dynamic-business-dataplane-backlog.md)
 - [许可证](LICENSE)
