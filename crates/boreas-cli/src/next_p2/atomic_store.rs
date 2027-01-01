@@ -683,10 +683,8 @@ mod tests {
     impl Drop for Fixture {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.root);
-            // 若 fixture base 已空，尽力清理（忽略错误）。
-            if let Some(parent) = self.root.parent() {
-                let _ = std::fs::remove_dir(parent);
-            }
+            // Do not remove the process-shared base: parallel tests may still
+            // be creating their private child directories under it.
         }
     }
 
