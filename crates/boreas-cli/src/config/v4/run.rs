@@ -111,6 +111,12 @@ pub(crate) fn start_with_provider(
 /// shapes are an absolute path, anything containing a separator (including
 /// `./`), or a lower-case `.toml` file name. The guarded source layer still
 /// rejects parent components, the bare root and an empty path.
+/// The verified private state directory of the Core `config` describes.
+#[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
+pub(crate) fn core_state_root(config: &super::model::Config) -> Result<std::path::PathBuf, String> {
+    native::core_state_root(config).map_err(|error| error.to_string())
+}
+
 /// Private directory holding the admission records of the Core `config` names.
 #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
 pub(crate) fn admitted_edges_directory(
@@ -2524,14 +2530,19 @@ mod native {
         Ok(now)
     }
 
-    /// Verified admission directory of the Core `config` describes.
-    pub(crate) fn admitted_edges_directory(config: &Config) -> Result<PathBuf, RunError> {
+    /// State directory of the Core `config` describes, created or verified.
+    pub(crate) fn core_state_root(config: &Config) -> Result<PathBuf, RunError> {
         if config.role != Role::Core {
             return Err(RunError::RoleMismatch);
         }
         let root = StateRoot::derive(config)?;
         root.ensure()?;
-        Ok(root.admitted_edges())
+        Ok(root.path)
+    }
+
+    /// Verified admission directory of the Core `config` describes.
+    pub(crate) fn admitted_edges_directory(config: &Config) -> Result<PathBuf, RunError> {
+        Ok(core_state_root(config)?.join(super::super::edge_admission::DIRECTORY))
     }
 
     /// Fixed, derived, owner-bound state root.

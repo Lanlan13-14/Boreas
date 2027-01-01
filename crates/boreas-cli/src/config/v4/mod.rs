@@ -47,6 +47,8 @@ pub(crate) mod relay_controller;
 pub(crate) mod route_authority;
 pub(crate) mod schema;
 pub(crate) mod source;
+#[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
+pub(crate) mod status_renewal;
 
 pub(crate) use cli::run;
 

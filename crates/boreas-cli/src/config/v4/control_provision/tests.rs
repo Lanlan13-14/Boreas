@@ -394,11 +394,12 @@ fn three_core_joint_provision_prepares_all_cores_with_relay() {
             Instant::now(),
         )
         .unwrap_or_else(|e| panic!("core {core_id} arm_local_status: {e:?}"));
+        let status = armed.status().unwrap();
         for probe in [now_us, now_us + 3_000_000] {
-            let remotes = revocation_runtime::remote_core_peers(&armed, probe, Instant::now())
+            let remotes = revocation_runtime::remote_core_peers(&armed, &status, probe, Instant::now())
                 .unwrap_or_else(|e| panic!("core {core_id} remote_core_peers@{probe}: {e:?}"));
             assert_eq!(remotes.len(), 2, "core {core_id} remote peers@{probe}");
-            let local = revocation_runtime::local_core_peer(&armed, probe, Instant::now())
+            let local = revocation_runtime::local_core_peer(&armed, &status, probe, Instant::now())
                 .unwrap_or_else(|e| panic!("core {core_id} local_core_peer@{probe}: {e:?}"));
             assert_eq!(local.core_id(), core_id, "core {core_id} local id@{probe}");
         }

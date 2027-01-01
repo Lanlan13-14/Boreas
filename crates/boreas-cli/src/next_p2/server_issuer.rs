@@ -629,7 +629,7 @@ impl OfflineAuthorityMaterial {
             .public_key_to_der()
             .map_err(|e| e.to_string())?;
         let cn = format!("edge-{}.boreas.internal", assigned_device_id);
-        let leaf_der = issue_leaf_cert_with_ca(&hop_key, &self.ia_cert, &ia_pq, &cn);
+        let leaf_der = issue_leaf_cert_with_ca(&hop_key, &self.ia_cert, &ia_pq, &cn, expires);
         let leaf_cert_pem = String::from_utf8(
             X509::from_der(&leaf_der)
                 .map_err(|e| e.to_string())?

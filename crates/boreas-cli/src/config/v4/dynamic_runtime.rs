@@ -351,8 +351,9 @@ where
         let prepared = self.prepared();
         let authority = prepared.authority().ok_or_else(bad_io)?;
         let _ = authority.pinned_head(utc).map_err(|_| bad_io())?;
-        let local = local_core_peer(prepared, utc, mono).map_err(|_| bad_io())?;
-        let remote = remote_core_peers(prepared, utc, mono).map_err(|_| bad_io())?;
+        let status = prepared.status().map_err(|_| bad_io())?;
+        let local = local_core_peer(prepared, &status, utc, mono).map_err(|_| bad_io())?;
+        let remote = remote_core_peers(prepared, &status, utc, mono).map_err(|_| bad_io())?;
         let grants = GrantSet::from_prepared(prepared);
         self.owner()
             .with_authorized_view(
@@ -613,11 +614,14 @@ impl<
         let utc = self.trusted_now_us;
         let mono = Instant::now();
         let prepared = self.startup.prepared();
-        let local_peer = match local_core_peer(prepared, utc, mono) {
+        let Ok(status) = prepared.status() else {
+            return false;
+        };
+        let local_peer = match local_core_peer(prepared, &status, utc, mono) {
             Ok(value) => value,
             Err(_) => return false,
         };
-        let remote_peers = match remote_core_peers(prepared, utc, mono) {
+        let remote_peers = match remote_core_peers(prepared, &status, utc, mono) {
             Ok(value) => value,
             Err(_) => return false,
         };

@@ -104,11 +104,19 @@ pub fn root_authorize(
     (raw, pq)
 }
 
+/// A certificate lasts as long as the signed objects issued with it, rounded
+/// up to the whole seconds X.509 can express.
+fn certificate_end(expires_us: u64) -> Result<openssl::asn1::Asn1Time, String> {
+    let seconds = i64::try_from(expires_us.div_ceil(1_000_000)).map_err(|e| e.to_string())?;
+    openssl::asn1::Asn1Time::from_unix(seconds).map_err(|e| e.to_string())
+}
+
 pub fn issue_leaf_cert_with_ca(
     leaf_key: &PKey<Private>,
     ca_cert: &X509,
     ca_key: &PKey<Private>,
     cn: &str,
+    expires_us: u64,
 ) -> Vec<u8> {
     let mut nb = openssl::x509::X509NameBuilder::new().unwrap();
     nb.append_entry_by_text("CN", cn).unwrap();
@@ -128,7 +136,7 @@ pub fn issue_leaf_cert_with_ca(
         .set_not_before(&openssl::asn1::Asn1Time::days_from_now(0).unwrap())
         .unwrap();
     builder
-        .set_not_after(&openssl::asn1::Asn1Time::days_from_now(2).unwrap())
+        .set_not_after(&certificate_end(expires_us).unwrap())
         .unwrap();
     builder
         .append_extension(BasicConstraints::new().critical().build().unwrap())
@@ -154,6 +162,46 @@ pub fn issue_leaf_cert_with_ca(
 }
 
 
+/// Sign a status snapshot without revocations, valid from `issued` for as long
+/// as the protocol allows but not past `authorized_until`. Returns the exact
+/// signed bytes and the signature.
+pub fn sign_status_snapshot(
+    key: &PKey<Private>,
+    net_id: [u8; 16],
+    issuer_key_id: Vec<u8>,
+    issuer_generation: u64,
+    sequence: u64,
+    issued: u64,
+    authorized_until: u64,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let next_update = issued
+        .saturating_add(boreas_pki::STATUS_MAX_AGE_US)
+        .min(authorized_until);
+    let object = ManagementObject {
+        net_id,
+        issuer_key_id,
+        issuer_generation,
+        subject_identity: SubjectIdentity::Network,
+        seq: sequence,
+        issued_at: issued,
+        expires: next_update,
+        extensions: Vec::new(),
+        body: ObjectBody::StatusSnapshot(StatusSnapshot {
+            issued_at: issued,
+            next_update,
+            sequence,
+            revocations: RevocationPayload::empty()
+                .encode()
+                .map_err(|e| format!("rev payload: {e:?}"))?,
+        }),
+    };
+    let tbs = encode_tbs(&object).map_err(|e| format!("st tbs: {e:?}"))?;
+    let message = signature_input(&tbs, ObjectType::StatusSnapshot, MANAGEMENT_SCHEMA_VERSION)
+        .map_err(|e| format!("st sig input: {e:?}"))?;
+    let signature = sign1(key, &message);
+    Ok((tbs, signature))
+}
+
 /// Parameters for offline single-member Core provisioning.
 pub struct SingleCoreSpec {
     pub net_id: [u8; 16],
@@ -178,6 +226,9 @@ pub struct ProvisionedCoreControl {
     pub policy_b64: String,
     pub ia_cert_pem: String,
     pub ia_pq_key_pem: String,
+    /// Key of the root-authorized `StatusSigner`. It signs nothing but the
+    /// Core's status snapshot, which has to be renewed at least daily.
+    pub status_pq_key_pem: String,
     pub policy: boreas_pki::VerifiedNetworkContext,
     pub ia_cert_der: Vec<u8>,
     pub tls_key_pem: String,
@@ -261,7 +312,7 @@ pub fn generate_shared_identity_authority(
     openssl::rand::rand_bytes(&mut seed).map_err(|e| e.to_string())?;
     let pq = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &seed)
         .map_err(|e| e.to_string())?;
-    let cert_der = build_self_signed_ca(&pq, "Boreas Provisioned IdentityAuthority")?;
+    let cert_der = build_self_signed_ca(&pq, "Boreas Provisioned IdentityAuthority", expires)?;
     let cert_pem = String::from_utf8(
         X509::from_der(&cert_der)
             .map_err(|e| e.to_string())?
@@ -362,7 +413,7 @@ pub fn provision_single_member_with_ia(
                 let ia_pq = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &seed_ia)
                     .map_err(|e| e.to_string())?;
                 // Build self-signed IA cert with ML-DSA-65 key so inner TLS anchor (`single_ml_dsa_spki`) passes:
-                let ia_cert_der = build_self_signed_ca(&ia_pq, "Boreas Provisioned IdentityAuthority")?;
+                let ia_cert_der = build_self_signed_ca(&ia_pq, "Boreas Provisioned IdentityAuthority", expires)?;
                 let ia_cert_pem = String::from_utf8(
                     X509::from_der(&ia_cert_der)
                         .map_err(|e| e.to_string())?
@@ -446,7 +497,7 @@ pub fn provision_single_member_with_ia(
     let tls_pq_key = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &seed_tls)
         .map_err(|e| e.to_string())?;
     let tls_cn = format!("core-{}.boreas.internal", spec.core_id);
-    let tls_cert_der = issue_leaf_cert_with_ca(&tls_pq_key, &ia_cert, &ia_pq, &tls_cn);
+    let tls_cert_der = issue_leaf_cert_with_ca(&tls_pq_key, &ia_cert, &ia_pq, &tls_cn, expires);
     let tls_cert_x509 = X509::from_der(&tls_cert_der).map_err(|e| e.to_string())?;
     let tls_cert_pem = String::from_utf8(tls_cert_x509.to_pem().map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
@@ -665,30 +716,15 @@ pub fn provision_single_member_with_ia(
     // 12. StatusSnapshot (`signed_object` fields in `[core.control.status]` are `snapshot` (raw_tbs!), `ed25519`, `mldsa65`)
     // `signed_status` wraps `evidence.status` as `SignedObject { raw_tbs: evidence.status, ... }`!
     // So `evidence.status` must be the StatusSnapshot **ManagementObject TBS bytes** (`raw_tbs`), NOT the envelope!
-    let st_now = spec.now_us;
-    let st_next = st_now + 30 * 60 * 1_000_000; // 30 min (< STATUS_MAX_AGE_US, check below)
-    let st_obj = ManagementObject {
-        net_id: spec.net_id,
-        issuer_key_id: st_key_id,
-        issuer_generation: 1,
-        subject_identity: SubjectIdentity::Network,
-        seq: 1,
-        issued_at: st_now,
-        expires: st_next,
-        extensions: Vec::new(),
-        body: ObjectBody::StatusSnapshot(StatusSnapshot {
-            issued_at: st_now,
-            next_update: st_next,
-            sequence: 1,
-            revocations: RevocationPayload::empty()
-                .encode()
-                .map_err(|e| format!("rev payload: {e:?}"))?,
-        }),
-    };
-    let st_tbs = encode_tbs(&st_obj).map_err(|e| format!("st tbs: {e:?}"))?;
-    let st_msg = signature_input(&st_tbs, ObjectType::StatusSnapshot, MANAGEMENT_SCHEMA_VERSION)
-        .map_err(|e| format!("st sig input: {e:?}"))?;
-    let st_pq_sig = sign1(&st_pq, &st_msg);
+    let (st_tbs, st_pq_sig) = sign_status_snapshot(
+        &st_pq,
+        spec.net_id,
+        st_key_id,
+        1,
+        1,
+        spec.now_us,
+        expires,
+    )?;
 
     // 13. Pre-pin `manifest.checkpoint` via official LocalCheckpoint create + compare_advance:
     ensure_private_dir(&spec.state_dir)?;
@@ -816,6 +852,7 @@ pub fn provision_single_member_with_ia(
         root_pin_hex: hex(&root_fp),
         policy_b64: b64(&policy_tbs),
         ia_cert_pem,
+        status_pq_key_pem: String::from_utf8(st_pq.private_key_to_pem_pkcs8().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?,
         ia_pq_key_pem: String::from_utf8(ia_pq.private_key_to_pem_pkcs8().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?,
         policy: policy_verified,
         ia_cert_der,
@@ -902,7 +939,7 @@ fn dir_sign_input(kind: u8, tbs: &[u8]) -> Result<Vec<u8>, String> {
     boreas_proto::node_directory::signature_input(kind, tbs).map_err(|e| format!("{e:?}"))
 }
 
-fn build_self_signed_ca(key: &PKey<Private>, cn: &str) -> Result<Vec<u8>, String> {
+fn build_self_signed_ca(key: &PKey<Private>, cn: &str, expires_us: u64) -> Result<Vec<u8>, String> {
     let mut nb = openssl::x509::X509NameBuilder::new().map_err(|e| e.to_string())?;
     nb.append_entry_by_text("CN", cn).map_err(|e| e.to_string())?;
     let name = nb.build();
@@ -918,8 +955,8 @@ fn build_self_signed_ca(key: &PKey<Private>, cn: &str) -> Result<Vec<u8>, String
     b.set_pubkey(key).map_err(|e| e.to_string())?;
     let nb0 = openssl::asn1::Asn1Time::days_from_now(0).map_err(|e| e.to_string())?;
     b.set_not_before(&nb0).map_err(|e| e.to_string())?;
-    let nb2 = openssl::asn1::Asn1Time::days_from_now(2).map_err(|e| e.to_string())?;
-    b.set_not_after(&nb2).map_err(|e| e.to_string())?;
+    let end = certificate_end(expires_us)?;
+    b.set_not_after(&end).map_err(|e| e.to_string())?;
     b.append_extension(BasicConstraints::new().critical().ca().pathlen(1).build().map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
     b.append_extension(KeyUsage::new().critical().key_cert_sign().crl_sign().build().map_err(|e| e.to_string())?)
@@ -981,7 +1018,7 @@ pub fn issue_edge_bootstrap_slot(
     expires: u64,
 ) -> EdgeBootstrapSlot {
     let edge_key = gen_mldsa65();
-    let edge_cert_der = issue_leaf_cert_with_ca(&edge_key, ia_cert, ia_key, &format!("edge-{}.boreas.internal", device_id));
+    let edge_cert_der = issue_leaf_cert_with_ca(&edge_key, ia_cert, ia_key, &format!("edge-{}.boreas.internal", device_id), expires);
     let edge_cert_pem = String::from_utf8(X509::from_der(&edge_cert_der).unwrap().to_pem().unwrap()).unwrap();
     let edge_key_pem = String::from_utf8(edge_key.private_key_to_pem_pkcs8().unwrap()).unwrap();
     let edge_spki = edge_key.public_key_to_der().unwrap();
@@ -2523,26 +2560,48 @@ pub(crate) fn write_private_pem(path: &Path, pem: &str, force: bool) -> Result<(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Choices of `provision-core`.
+pub struct ProvisionOptions {
+    pub port: u16,
+    pub lease_ttl_seconds: u64,
+    /// Lifetime of everything provisioned except the status snapshot.
+    pub validity_hours: u64,
+    /// Replace existing files in the output directory.
+    pub force: bool,
+}
+
+/// Longest `validity_hours`, the same as for an online issuer.
+pub const MAX_VALIDITY_HOURS: u64 = 24 * 366;
+
+impl Default for ProvisionOptions {
+    fn default() -> Self {
+        Self { port: 19443, lease_ttl_seconds: 300, validity_hours: 24, force: false }
+    }
+}
+
+#[cfg(test)]
 pub fn provision_to_dir(
     out_dir: &Path,
     state_dir: &Path,
     port: u16,
     lease_ttl_seconds: u64,
 ) -> Result<(PathBuf, PathBuf), String> {
-    provision_to_dir_opts(out_dir, state_dir, port, lease_ttl_seconds, false)
+    let options = ProvisionOptions { port, lease_ttl_seconds, ..Default::default() };
+    provision_to_dir_opts(out_dir, state_dir, &options)
 }
 
-/// [`provision_to_dir`] with an explicit overwrite policy for pre-existing
-/// `core.toml`/`edge.toml` and the persisted root/IA key files.
-#[allow(clippy::too_many_arguments)]
+/// Provision one Core with one Edge: `core.toml`, `edge.toml` and the signing
+/// keys in `out_dir`, the pinned checkpoints in `state_dir`.
 pub fn provision_to_dir_opts(
     out_dir: &Path,
     state_dir: &Path,
-    port: u16,
-    lease_ttl_seconds: u64,
-    force: bool,
+    options: &ProvisionOptions,
 ) -> Result<(PathBuf, PathBuf), String> {
+    let &ProvisionOptions { port, lease_ttl_seconds, validity_hours, force } = options;
+    if validity_hours == 0 || validity_hours > MAX_VALIDITY_HOURS {
+        return Err(format!("validity must be 1..={MAX_VALIDITY_HOURS} hours"));
+    }
+    let validity_us = validity_hours * 3600 * 1_000_000;
     use std::fs::{self, OpenOptions};
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -2568,7 +2627,7 @@ pub fn provision_to_dir_opts(
         listen_port: port,
         state_dir: state_dir.to_path_buf(),
         now_us,
-        validity_us: 86400 * 1_000_000,
+        validity_us,
     };
     let pc = provision_single_member(&spec, root_pq.clone())?;
     let ia_pq = PKey::private_key_from_pem(pc.ia_pq_key_pem.as_bytes()).map_err(|e| e.to_string())?;
@@ -2588,7 +2647,7 @@ pub fn provision_to_dir_opts(
         1,
         static_ip,
         now_us - 120_000_000,
-        now_us + 86400 * 1_000_000,
+        now_us + validity_us,
     );
 
     let lease_policy = DynamicLeasePolicy {
@@ -2607,11 +2666,11 @@ pub fn provision_to_dir_opts(
         [10, 20, 50, 10],
         [10, 20, 50, 40],
         now_us - 120_000_000,
-        now_us + 86400 * 1_000_000,
+        now_us + validity_us,
         now_us,
         lease_policy,
     )?;
-    let dev_keys = dynamic_edge_device_identity(&pc, &slot, now_us - 60_000_000, now_us + 86400 * 1_000_000);
+    let dev_keys = dynamic_edge_device_identity(&pc, &slot, now_us - 60_000_000, now_us + validity_us);
     slot.device_identity = Some(dev_keys.clone());
 
     let static_entry = format!("{}/32=edge1", ipv4(static_ip));
@@ -2626,7 +2685,7 @@ pub fn provision_to_dir_opts(
             std::net::Ipv4Addr::new(10, 20, 0, 0),
             16,
             now_us,
-            now_us + 86400 * 1_000_000,
+            now_us + validity_us,
             &root_pq,
             &pc.root_pin,
         )?;
@@ -2711,7 +2770,8 @@ pub fn provision_to_dir_opts(
             .map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
-    let key_groups: [(&str, [(&str, String); 1]); 2] = [
+    // The status signer is the one key a running network needs regularly.
+    let key_groups: [(&str, [(&str, String); 1]); 3] = [
         (
             "root-keys",
             [("network-root-mldsa65.pem", root_pq_pem)],
@@ -2719,6 +2779,10 @@ pub fn provision_to_dir_opts(
         (
             "ia-keys",
             [("identity-authority-mldsa65.pem", pc.ia_pq_private_key_pem().to_owned())],
+        ),
+        (
+            super::status_renewal::KEY_DIRECTORY,
+            [(super::status_renewal::KEY_FILE, pc.status_pq_key_pem.clone())],
         ),
     ];
     for (sub, files) in key_groups {
