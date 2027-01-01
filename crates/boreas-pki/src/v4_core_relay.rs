@@ -18,7 +18,7 @@ use crate::{
     network_policy::VerifiedNetworkContext,
     root_authorization::NetworkRootPin,
     v4_address_directory::VerifiedDirectory,
-    v4_core_trust::verify_root_signatures,
+    v4_core_trust::verify_root_signature,
     v4_lease::LeaseAddress,
 };
 use std::collections::BTreeMap;
@@ -26,8 +26,8 @@ use std::fmt;
 use std::net::Ipv4Addr;
 
 /// Dedicated signing domain; never shared with any other v4 object.
-pub const DOMAIN: &[u8] = b"BOREAS-V4-CORE-RELAY-GRANT\0";
-const MAGIC: &[u8; 8] = b"BREL\0\0\0\x01";
+pub const DOMAIN: &[u8] = b"BOREAS-V4-CORE-RELAY-GRANT-V2\0";
+const MAGIC: &[u8; 8] = b"BREL\0\0\0\x02";
 /// Fixed canonical encoded length: magic(8) net(16) policy_digest(32)
 /// cores(2) generations(16) spkis(64) epochs(32) ranges(16) seq/time(24).
 pub const ENCODED_LEN: usize = 210;
@@ -298,13 +298,12 @@ impl VerifiedCoreRelayGrant {
     }
 }
 
-/// Verify the exact raw grant bytes against both pinned NetworkRoot
-/// signatures (`DOMAIN || raw`), the pinned root identity, the verified
+/// Verify the exact raw grant bytes against the pinned NetworkRoot
+/// ML-DSA-65 signature (`DOMAIN || raw`), the pinned root identity, the verified
 /// network policy (net, policy digest, root fingerprint, policy validity
 /// containment), and the half-open signed validity interval at `now`.
 pub fn verify(
     raw: &[u8],
-    ed_sig: &[u8],
     pq_sig: &[u8],
     root: &NetworkRootPin,
     policy: &VerifiedNetworkContext,
@@ -341,7 +340,7 @@ pub fn verify(
     if now >= body.expires {
         return Err(Error::Expired);
     }
-    verify_root_signatures(root, DOMAIN, raw, ed_sig, pq_sig)
+    verify_root_signature(root, DOMAIN, raw, pq_sig)
         .map_err(|_| Error::InvalidSignature)?;
     let hash = openssl::sha::sha256(raw);
     Ok(VerifiedCoreRelayGrant {
@@ -423,7 +422,6 @@ mod tests {
     }
 
     struct Fixture {
-        ed: PKey<Private>,
         pq: PKey<Private>,
         pin: NetworkRootPin,
         policy: VerifiedNetworkContext,
@@ -433,12 +431,10 @@ mod tests {
     const NOW: u64 = 50;
 
     fn fixture() -> Fixture {
-        let ed = PKey::generate_ed25519().unwrap();
         let pq = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[7; 32]).unwrap();
         let net = [3; 16];
         let pin = NetworkRootPin::provisioned(
             net,
-            ed.public_key_to_der().unwrap(),
             MldsaParameterSet::Mldsa65,
             pq.public_key_to_der().unwrap(),
         )
@@ -447,18 +443,18 @@ mod tests {
             net_id: net,
             root_key_fingerprint: pin.fingerprint().unwrap(),
             overlay_base: [10, 20, 0, 0],
-            version: 1,
+            version: boreas_proto::network_policy::SCHEMA_VERSION,
             seq: 1,
             issued_at: 10,
             expires: 1000,
         };
         let policy_raw = candidate.encode_tbs().unwrap();
         let m = NetworkPolicyCandidate::signature_input(&policy_raw).unwrap();
-        let policy = verify_network_policy(&policy_raw, &sign(&ed, &m), &sign(&pq, &m), &pin, net, 15)
+        let policy = verify_network_policy(&policy_raw, &sign(&pq, &m), &pin, net, 15)
             .unwrap()
             .require_default_runtime()
             .unwrap();
-        Fixture { ed, pq, pin, policy, net }
+        Fixture { pq, pin, policy, net }
     }
 
     fn grant(policy_digest: [u8; 32]) -> CoreRelayGrant {
@@ -485,11 +481,11 @@ mod tests {
         }
     }
 
-    fn signed(f: &Fixture, g: &CoreRelayGrant) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    fn signed(f: &Fixture, g: &CoreRelayGrant) -> (Vec<u8>, Vec<u8>) {
         let raw = g.encode().unwrap();
         let mut msg = DOMAIN.to_vec();
         msg.extend_from_slice(&raw);
-        (raw, sign(&f.ed, &msg), sign(&f.pq, &msg))
+        (raw, sign(&f.pq, &msg))
     }
 
     fn ip(v: u32) -> Ipv4Addr {
@@ -497,12 +493,12 @@ mod tests {
     }
 
     #[test]
-    fn valid_dual_signature_and_permits() {
+    fn valid_mldsa_signature_and_permits() {
         let f = fixture();
         let g = grant(f.policy.policy_digest());
-        let (raw, es, ps) = signed(&f, &g);
+        let (raw, ps) = signed(&f, &g);
         assert_eq!(raw.len(), ENCODED_LEN);
-        let v = verify(&raw, &es, &ps, &f.pin, &f.policy, NOW).unwrap();
+        let v = verify(&raw, &ps, &f.pin, &f.policy, NOW).unwrap();
         assert_eq!(v.body(), &g);
         assert_eq!(v.hash(), openssl::sha::sha256(&raw));
         assert_eq!(v.validity(), (10, 100));
@@ -521,78 +517,91 @@ mod tests {
     }
 
     #[test]
+    fn v1_magic_is_rejected_even_when_resigned_under_v2_domain() {
+        let f = fixture();
+        let g = grant(f.policy.policy_digest());
+        let (raw, _ps) = signed(&f, &g);
+        let mut v1 = raw.clone();
+        v1[7] = 1; // retired v1 MAGIC version byte
+        assert!(CoreRelayGrant::decode(&v1).is_err());
+        let mut msg = DOMAIN.to_vec();
+        msg.extend_from_slice(&v1);
+        let ps1 = sign(&f.pq, &msg);
+        assert!(verify(&v1, &ps1, &f.pin, &f.policy, NOW).is_err());
+        // v2 original still verifies (positive control)
+        assert!(verify(&raw, &signed(&f, &g).1, &f.pin, &f.policy, NOW).is_ok());
+    }
+
+    #[test]
     fn tamper_and_wrong_signatures_rejected() {
         let f = fixture();
         let g = grant(f.policy.policy_digest());
-        let (raw, es, ps) = signed(&f, &g);
+        let (raw, ps) = signed(&f, &g);
         let mut bad_raw = raw.clone();
         bad_raw[60] ^= 1;
         assert!(matches!(
-            verify(&bad_raw, &es, &ps, &f.pin, &f.policy, NOW),
+            verify(&bad_raw, &ps, &f.pin, &f.policy, NOW),
             Err(Error::InvalidSignature)
         ));
-        let mut bad_es = es.clone();
-        bad_es[0] ^= 1;
-        assert!(verify(&raw, &bad_es, &ps, &f.pin, &f.policy, NOW).is_err());
+        let mut bad_ps0 = ps.clone();
+        bad_ps0[0] ^= 1;
+        assert!(verify(&raw, &bad_ps0, &f.pin, &f.policy, NOW).is_err());
         let mut bad_ps = ps.clone();
         bad_ps[0] ^= 1;
-        assert!(verify(&raw, &es, &bad_ps, &f.pin, &f.policy, NOW).is_err());
-        // swapped signatures
-        assert!(verify(&raw, &ps, &es, &f.pin, &f.policy, NOW).is_err());
+        assert!(verify(&raw, &bad_ps, &f.pin, &f.policy, NOW).is_err());
+        // wrong-length signature where ML-DSA-65 (3309 bytes) is required
+        assert!(verify(&raw, &[0u8; 64], &f.pin, &f.policy, NOW).is_err());
         // truncated / extended signatures (strict lengths)
-        assert!(verify(&raw, &es[..63], &ps, &f.pin, &f.policy, NOW).is_err());
-        assert!(verify(&raw, &es, &ps[..ps.len() - 1], &f.pin, &f.policy, NOW).is_err());
-        let mut long_es = es.clone();
-        long_es.push(0);
-        assert!(verify(&raw, &long_es, &ps, &f.pin, &f.policy, NOW).is_err());
-        assert!(verify(&raw, &[], &ps, &f.pin, &f.policy, NOW).is_err());
-        assert!(verify(&raw, &es, &[], &f.pin, &f.policy, NOW).is_err());
+        assert!(verify(&raw, &[0u8; 63], &f.pin, &f.policy, NOW).is_err());
+        assert!(verify(&raw, &ps[..ps.len() - 1], &f.pin, &f.policy, NOW).is_err());
+        let mut long_ps = ps.clone();
+        long_ps.push(0);
+        assert!(verify(&raw, &long_ps, &f.pin, &f.policy, NOW).is_err());
+        assert!(verify(&raw, &ps[..63], &f.pin, &f.policy, NOW).is_err());
+        assert!(verify(&raw, &[], &f.pin, &f.policy, NOW).is_err());
         // truncated / extended raw
-        assert!(verify(&raw[..raw.len() - 1], &es, &ps, &f.pin, &f.policy, NOW).is_err());
+        assert!(verify(&raw[..raw.len() - 1], &ps, &f.pin, &f.policy, NOW).is_err());
         let mut long_raw = raw.clone();
         long_raw.push(0);
-        assert!(verify(&long_raw, &es, &ps, &f.pin, &f.policy, NOW).is_err());
+        assert!(verify(&long_raw, &ps, &f.pin, &f.policy, NOW).is_err());
     }
 
     #[test]
     fn wrong_root_network_and_policy_rejected() {
         let f = fixture();
         let g = grant(f.policy.policy_digest());
-        let (raw, es, ps) = signed(&f, &g);
+        let (raw, ps) = signed(&f, &g);
         // wrong root pin: same net, different keys -> fingerprint mismatch
-        let ed2 = PKey::generate_ed25519().unwrap();
         let pq2 = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[9; 32]).unwrap();
         let pin2 = NetworkRootPin::provisioned(
             f.net,
-            ed2.public_key_to_der().unwrap(),
             MldsaParameterSet::Mldsa65,
             pq2.public_key_to_der().unwrap(),
         )
         .unwrap();
-        assert_eq!(verify(&raw, &es, &ps, &pin2, &f.policy, NOW), Err(Error::WrongRoot));
+        assert_eq!(verify(&raw, &ps, &pin2, &f.policy, NOW), Err(Error::WrongRoot));
         // wrong net in pin (fingerprint also differs; either error is a rejection)
         let pin3 = NetworkRootPin::provisioned(
             [4; 16],
-            f.ed.public_key_to_der().unwrap(),
             MldsaParameterSet::Mldsa65,
             f.pq.public_key_to_der().unwrap(),
         )
         .unwrap();
-        assert!(verify(&raw, &es, &ps, &pin3, &f.policy, NOW).is_err());
+        assert!(verify(&raw, &ps, &pin3, &f.policy, NOW).is_err());
         // grant bound to a different policy digest, really re-signed
         let mut g2 = g.clone();
         g2.policy_digest = [8; 32];
-        let (raw2, es2, ps2) = signed(&f, &g2);
+        let (raw2, ps2) = signed(&f, &g2);
         assert_eq!(
-            verify(&raw2, &es2, &ps2, &f.pin, &f.policy, NOW),
+            verify(&raw2, &ps2, &f.pin, &f.policy, NOW),
             Err(Error::WrongPolicy)
         );
         // grant bound to a different net, really re-signed
         let mut g3 = g.clone();
         g3.net = [4; 16];
-        let (raw3, es3, ps3) = signed(&f, &g3);
+        let (raw3, ps3) = signed(&f, &g3);
         assert_eq!(
-            verify(&raw3, &es3, &ps3, &f.pin, &f.policy, NOW),
+            verify(&raw3, &ps3, &f.pin, &f.policy, NOW),
             Err(Error::WrongNetwork)
         );
     }
@@ -601,8 +610,8 @@ mod tests {
     fn wrong_spki_pair_rejected_by_matches_pair() {
         let f = fixture();
         let g = grant(f.policy.policy_digest());
-        let (raw, es, ps) = signed(&f, &g);
-        let v = verify(&raw, &es, &ps, &f.pin, &f.policy, NOW).unwrap();
+        let (raw, ps) = signed(&f, &g);
+        let v = verify(&raw, &ps, &f.pin, &f.policy, NOW).unwrap();
         assert!(!v.matches_pair(1, 3, [0x99; 32], 2, 4, [0x22; 32]));
         assert!(!v.matches_pair(1, 3, [0x11; 32], 2, 4, [0x99; 32]));
         assert!(!v.matches_pair(2, 4, [0x22; 32], 1, 3, [0x11; 32])); // swapped orientation
@@ -668,8 +677,8 @@ mod tests {
         let mut c = base.clone();
         c.local_first = 0xac10_0101;
         c.local_last = 0xac10_0104;
-        let (raw, es, ps) = signed(&f, &c);
-        assert!(verify(&raw, &es, &ps, &f.pin, &f.policy, NOW).is_err());
+        let (raw, ps) = signed(&f, &c);
+        assert!(verify(&raw, &ps, &f.pin, &f.policy, NOW).is_err());
         // canonical round-trip
         let raw = base.encode().unwrap();
         assert_eq!(CoreRelayGrant::decode(&raw).unwrap(), base);
@@ -679,24 +688,24 @@ mod tests {
     fn time_window_enforced() {
         let f = fixture();
         let g = grant(f.policy.policy_digest());
-        let (raw, es, ps) = signed(&f, &g);
-        assert_eq!(verify(&raw, &es, &ps, &f.pin, &f.policy, 9), Err(Error::NotYetValid));
-        assert!(verify(&raw, &es, &ps, &f.pin, &f.policy, 10).is_ok());
-        assert!(verify(&raw, &es, &ps, &f.pin, &f.policy, 99).is_ok());
-        assert_eq!(verify(&raw, &es, &ps, &f.pin, &f.policy, 100), Err(Error::Expired));
+        let (raw, ps) = signed(&f, &g);
+        assert_eq!(verify(&raw, &ps, &f.pin, &f.policy, 9), Err(Error::NotYetValid));
+        assert!(verify(&raw, &ps, &f.pin, &f.policy, 10).is_ok());
+        assert!(verify(&raw, &ps, &f.pin, &f.policy, 99).is_ok());
+        assert_eq!(verify(&raw, &ps, &f.pin, &f.policy, 100), Err(Error::Expired));
         // grant window escaping the policy window, really re-signed
         let mut g2 = g.clone();
         g2.expires = 1001;
-        let (raw2, es2, ps2) = signed(&f, &g2);
+        let (raw2, ps2) = signed(&f, &g2);
         assert_eq!(
-            verify(&raw2, &es2, &ps2, &f.pin, &f.policy, NOW),
+            verify(&raw2, &ps2, &f.pin, &f.policy, NOW),
             Err(Error::OutsidePolicyValidity)
         );
         let mut g3 = g.clone();
         g3.not_before = 9;
-        let (raw3, es3, ps3) = signed(&f, &g3);
+        let (raw3, ps3) = signed(&f, &g3);
         assert_eq!(
-            verify(&raw3, &es3, &ps3, &f.pin, &f.policy, NOW),
+            verify(&raw3, &ps3, &f.pin, &f.policy, NOW),
             Err(Error::OutsidePolicyValidity)
         );
     }
@@ -705,8 +714,8 @@ mod tests {
     fn relay_heads_rollback_and_conflict() {
         let f = fixture();
         let g = grant(f.policy.policy_digest());
-        let (raw, es, ps) = signed(&f, &g);
-        let v = verify(&raw, &es, &ps, &f.pin, &f.policy, NOW).unwrap();
+        let (raw, ps) = signed(&f, &g);
+        let v = verify(&raw, &ps, &f.pin, &f.policy, NOW).unwrap();
         let mut heads = RelayHeads::new();
         assert!(heads.is_empty());
         heads.observe(&v).unwrap();
@@ -716,22 +725,22 @@ mod tests {
         // lower sequence: rollback, rejected even though validly signed
         let mut g_old = g.clone();
         g_old.sequence = 6;
-        let (r, e, p) = signed(&f, &g_old);
-        let v_old = verify(&r, &e, &p, &f.pin, &f.policy, NOW).unwrap();
+        let (r, p) = signed(&f, &g_old);
+        let v_old = verify(&r, &p, &f.pin, &f.policy, NOW).unwrap();
         assert_eq!(heads.check(&v_old), Err(Error::Rollback));
         assert_eq!(heads.observe(&v_old), Err(Error::Rollback));
         // same sequence, different body/hash: equivocation conflict
         let mut g_conf = g.clone();
         g_conf.local_last = 0x0a14_0103;
-        let (r, e, p) = signed(&f, &g_conf);
-        let v_conf = verify(&r, &e, &p, &f.pin, &f.policy, NOW).unwrap();
+        let (r, p) = signed(&f, &g_conf);
+        let v_conf = verify(&r, &p, &f.pin, &f.policy, NOW).unwrap();
         assert_eq!(heads.check(&v_conf), Err(Error::SequenceConflict));
         assert_eq!(heads.observe(&v_conf), Err(Error::SequenceConflict));
         // higher sequence advances the head; the old one is then a rollback
         let mut g_new = g.clone();
         g_new.sequence = 8;
-        let (r, e, p) = signed(&f, &g_new);
-        let v_new = verify(&r, &e, &p, &f.pin, &f.policy, NOW).unwrap();
+        let (r, p) = signed(&f, &g_new);
+        let v_new = verify(&r, &p, &f.pin, &f.policy, NOW).unwrap();
         heads.observe(&v_new).unwrap();
         assert_eq!(heads.head(1, 2), Some((8, v_new.hash())));
         assert_eq!(heads.observe(&v), Err(Error::Rollback));
@@ -744,8 +753,8 @@ mod tests {
         std::mem::swap(&mut g_rev.local_allocator_epoch, &mut g_rev.peer_allocator_epoch);
         std::mem::swap(&mut g_rev.local_first, &mut g_rev.peer_first);
         std::mem::swap(&mut g_rev.local_last, &mut g_rev.peer_last);
-        let (r, e, p) = signed(&f, &g_rev);
-        let v_rev = verify(&r, &e, &p, &f.pin, &f.policy, NOW).unwrap();
+        let (r, p) = signed(&f, &g_rev);
+        let v_rev = verify(&r, &p, &f.pin, &f.policy, NOW).unwrap();
         heads.observe(&v_rev).unwrap();
         assert_eq!(heads.len(), 2);
     }
@@ -754,8 +763,8 @@ mod tests {
     fn directory_containment_and_allocator_owner_checks() {
         let f = fixture();
         let g = grant(f.policy.policy_digest());
-        let (raw, es, ps) = signed(&f, &g);
-        let v = verify(&raw, &es, &ps, &f.pin, &f.policy, NOW).unwrap();
+        let (raw, ps) = signed(&f, &g);
+        let v = verify(&raw, &ps, &f.pin, &f.policy, NOW).unwrap();
         let make_dir = |ranges: Vec<DirRange>| {
             let d = Directory {
                 net: f.net,
@@ -769,10 +778,9 @@ mod tests {
             let draw = d.encode().unwrap();
             let mut msg = crate::v4_address_directory::DOMAIN.to_vec();
             msg.extend_from_slice(&draw);
-            let des = sign(&f.ed, &msg);
             let dps = sign(&f.pq, &msg);
             let hash = openssl::sha::sha256(&draw);
-            verify_dir(&draw, &des, &dps, &f.pin, &f.policy, 4, hash, NOW).unwrap()
+            verify_dir(&draw, &dps, &f.pin, &f.policy, 4, hash, NOW).unwrap()
         };
         // exact directory pools contain the grant ranges
         let dir = make_dir(vec![
@@ -810,10 +818,10 @@ mod tests {
         // digest and confirm the directory check follows the signed digest.
         let mut g2 = g.clone();
         g2.policy_digest = [8; 32];
-        let (r2, e2, p2) = signed(&f, &g2);
+        let (r2, p2) = signed(&f, &g2);
         // cannot verify under f.policy; directory check is tested via the
         // verified grant above. Wrong-net directory rejection is covered by
         // net equality in verify_directory (dir.net != grant.net).
-        assert!(verify(&r2, &e2, &p2, &f.pin, &f.policy, NOW).is_err());
+        assert!(verify(&r2, &p2, &f.pin, &f.policy, NOW).is_err());
     }
 }

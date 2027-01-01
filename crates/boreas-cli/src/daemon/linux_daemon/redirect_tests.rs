@@ -63,7 +63,6 @@ fn fixture() -> (Temp, StandbyConfig, LinkServer) {
     let roots = RootsBundle::decode(&fs::read(edge.join("roots.cbor")).unwrap()).unwrap();
     let pin = NetworkRootPin::provisioned(
         NET,
-        roots.root_ed25519_pub_der.clone(),
         MldsaParameterSet::Mldsa65,
         roots.root_mldsa65_pub_der.clone(),
     )
@@ -72,7 +71,6 @@ fn fixture() -> (Temp, StandbyConfig, LinkServer) {
     sign_network_policy_dir(&ca, &policy_dir, 1, now, 600).unwrap();
     let context = verify_network_policy(
         &fs::read(policy_dir.join("tbs.cbor")).unwrap(),
-        &fs::read(policy_dir.join("ed25519.sig")).unwrap(),
         &fs::read(policy_dir.join("mldsa65.sig")).unwrap(),
         &pin,
         NET,

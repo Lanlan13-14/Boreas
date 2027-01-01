@@ -74,7 +74,7 @@ This is a proposal only. It would require:
 - `boreas-proto::messages::CircuitOpen` encode/decode/validate and
   `CIRCUIT_OPEN_BODY_LEN` update;
 - `docs/protocol/control-messages-v1.md` field table and registry text;
-- fixed vectors in `docs/protocol/vectors/control-messages-candidate-v1.json`
+- fixed vectors in `docs/protocol/vectors/control-messages-candidate-v2.json`
   and every Rust/Python checker that consumes them;
 - negative vectors for old 28-byte form, truncation, trailing bytes, zero
   generation, invalid opener NodeID, opener equal to destination, and bad

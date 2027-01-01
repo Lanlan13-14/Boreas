@@ -41,9 +41,7 @@ impl std::error::Error for PolicyRuntimeError {}
 #[cfg(feature = "openssl-inner-tls")]
 pub struct PolicyInputPaths<'a> {
     pub tbs: &'a Path,
-    pub ed25519_signature: &'a Path,
     pub mldsa65_signature: &'a Path,
-    pub root_ed25519_der: &'a Path,
     pub root_mldsa65_der: &'a Path,
 }
 
@@ -199,9 +197,7 @@ pub(crate) fn verify_policy_material(
 
     let PolicyInputPaths {
         tbs: tbs_path,
-        ed25519_signature: ed25519_signature_path,
         mldsa65_signature: mldsa65_signature_path,
-        root_ed25519_der: root_ed25519_der_path,
         root_mldsa65_der: root_mldsa65_der_path,
     } = inputs;
 
@@ -230,13 +226,7 @@ pub(crate) fn verify_policy_material(
         .file_name()
         .ok_or(PolicyRuntimeError::Input("state path has no filename"))?;
     let canonical_state_path = canonical_state_dir.join(state_name);
-    let input_paths = [
-        tbs_path,
-        ed25519_signature_path,
-        mldsa65_signature_path,
-        root_ed25519_der_path,
-        root_mldsa65_der_path,
-    ];
+    let input_paths = [tbs_path, mldsa65_signature_path, root_mldsa65_der_path];
     for path in input_paths {
         let parent = path
             .parent()
@@ -268,25 +258,21 @@ pub(crate) fn verify_policy_material(
     }
 
     let tbs = read_bounded_regular(tbs_path, 16 * 1024, "invalid TBS file")?;
-    let ed_sig =
-        read_bounded_regular(ed25519_signature_path, 64, "invalid Ed25519 signature file")?;
     let pq_sig = read_bounded_regular(
         mldsa65_signature_path,
         3309,
         "invalid ML-DSA-65 signature file",
     )?;
-    if ed_sig.len() != 64 || pq_sig.len() != 3309 {
+    if pq_sig.len() != 3309 {
         return Err(PolicyRuntimeError::Input("invalid signature length"));
     }
-    let ed_der =
-        read_bounded_regular(root_ed25519_der_path, 4096, "invalid Ed25519 root key file")?;
     let pq_der = read_bounded_regular(
         root_mldsa65_der_path,
         4096,
         "invalid ML-DSA-65 root key file",
     )?;
     let pin =
-        NetworkRootPin::provisioned(expected_net_id, ed_der, MldsaParameterSet::Mldsa65, pq_der)
+        NetworkRootPin::provisioned(expected_net_id, MldsaParameterSet::Mldsa65, pq_der)
             .map_err(|e| PolicyRuntimeError::Pin(e.to_string()))?;
     let fingerprint = pin
         .fingerprint()
@@ -301,7 +287,7 @@ pub(crate) fn verify_policy_material(
         .map_err(|_| PolicyRuntimeError::Clock)?
         .as_micros();
     let now = u64::try_from(now).map_err(|_| PolicyRuntimeError::Clock)?;
-    let token = verify_network_policy(&tbs, &ed_sig, &pq_sig, &pin, expected_net_id, now)
+    let token = verify_network_policy(&tbs, &pq_sig, &pin, expected_net_id, now)
         .map_err(|e| PolicyRuntimeError::Verify(e.to_string()))?;
     Ok((token, pin, tbs))
 }
@@ -336,9 +322,13 @@ mod tests {
         };
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         fn keys() -> (PKey<Private>, PKey<Private>) {
+            // Fresh ML-DSA-65 key each call: the wrong-pin negative case relies
+            // on keys() returning a *different* root than the fixture root.
+            let mut seed = [0u8; 32];
+            openssl::rand::rand_bytes(&mut seed).unwrap();
             (
                 PKey::generate_ed25519().unwrap(),
-                PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[43; 32]).unwrap(),
+                PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &seed).unwrap(),
             )
         }
         fn setup(
@@ -351,9 +341,9 @@ mod tests {
             window: (u64, u64),
         ) -> Vec<PathBuf> {
             let (issued, expires) = window;
+            let _ = ed;
             let pin = NetworkRootPin::provisioned(
                 net,
-                ed.public_key_to_der().unwrap(),
                 MldsaParameterSet::Mldsa65,
                 pq.public_key_to_der().unwrap(),
             )
@@ -362,21 +352,21 @@ mod tests {
                 net_id: net,
                 root_key_fingerprint: pin.fingerprint().unwrap(),
                 overlay_base: prefix,
-                version: 1,
+                version: boreas_proto::network_policy::SCHEMA_VERSION,
                 seq,
                 issued_at: issued,
                 expires,
             };
             let raw = c.encode_tbs().unwrap();
             let msg = NetworkPolicyCandidate::signature_input(&raw).unwrap();
-            let mut signer = Signer::new_without_digest(ed).unwrap();
-            let es = signer.sign_oneshot_to_vec(&msg).unwrap();
             let mut signer = Signer::new_without_digest(pq).unwrap();
             let ps = signer.sign_oneshot_to_vec(&msg).unwrap();
+            // ML-DSA-only: paths[1] (legacy ed.sig slot) is unused by invoke();
+            // paths[3] (ed.der) remains the wrong-pin negative fixture slot.
             let paths = ["tbs", "ed.sig", "pq.sig", "ed.der", "pq.der"].map(|s| root.join(s));
             for (path, bytes) in paths.iter().zip([
                 raw,
-                es,
+                Vec::new(),
                 ps,
                 ed.public_key_to_der().unwrap(),
                 pq.public_key_to_der().unwrap(),
@@ -395,10 +385,8 @@ mod tests {
         ) -> Result<boreas_pki::VerifiedNetworkContext, PolicyRuntimeError> {
             let inputs = PolicyInputPaths {
                 tbs: paths[0].as_path(),
-                ed25519_signature: paths[1].as_path(),
-                mldsa65_signature: paths[2].as_path(),
-                root_ed25519_der: paths[3].as_path(),
-                root_mldsa65_der: paths[4].as_path(),
+                    mldsa65_signature: paths[2].as_path(),
+                    root_mldsa65_der: paths[4].as_path(),
             };
             verify_and_record_default_policy(inputs, state, state_dir, net, fingerprint, uid)
         }
@@ -412,7 +400,6 @@ mod tests {
         let uid = fs::metadata(&state_dir).unwrap().uid();
         let fingerprint = NetworkRootPin::provisioned(
             net,
-            ed.public_key_to_der().unwrap(),
             MldsaParameterSet::Mldsa65,
             pq.public_key_to_der().unwrap(),
         )
@@ -508,8 +495,8 @@ mod tests {
             ),
             Err(boreas_pki::network_policy_store::Error::Corrupt)
         ));
-        let (wrong_ed, _) = keys();
-        fs::write(&paths[3], wrong_ed.public_key_to_der().unwrap()).unwrap();
+        let (_, wrong_pq) = keys();
+        fs::write(&paths[4], wrong_pq.public_key_to_der().unwrap()).unwrap();
         assert!(
             invoke(
                 &paths,
@@ -521,7 +508,7 @@ mod tests {
             )
             .is_err()
         );
-        fs::write(&paths[3], ed.public_key_to_der().unwrap()).unwrap();
+        fs::write(&paths[4], pq.public_key_to_der().unwrap()).unwrap();
         let private = setup(
             &state_dir,
             &ed,

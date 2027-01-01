@@ -12,8 +12,8 @@ use super::{
     Authority, File, KeyType, MANAGEMENT_SCHEMA_VERSION, MAX_CHAIN_DEPTH, ManagementObject,
     ManagementTrust, MldsaParameterSet, ObjectBody, ObjectType, OpenOptions, PKey, Path, Private,
     ProvisionError, Purpose, Read, RootAuthorizationCandidate, RootsBundle, Scope, SignedObject,
-    SignerRole, SignerSignatures, SubjectIdentity, Write, dual_sign, fs, generate_ed25519,
-    generate_mldsa65, objects, sign_root_auth, write_secret_new,
+    SignerRole, SignerSignatures, SubjectIdentity, Write, fs,
+    generate_mldsa65, objects, sign_mldsa65, sign_root_auth, write_secret_new,
 };
 
 const MAX_INPUT: usize = 128 * 1024;
@@ -94,16 +94,12 @@ pub fn init_core_request(
     let expires = now
         .checked_add(u64::from(ttl) * 86_400_000_000)
         .ok_or_else(|| invalid("Core grant time overflow"))?;
-    let ed = generate_ed25519()?;
     let pq = generate_mldsa65()?;
     let request = RootAuthorizationCandidate {
         net_id: net,
         issuer_key_id: format!("mesh-core-{core}-g{issuer_generation}").into_bytes(),
         issuer_generation,
         purpose: Purpose::CoreOperational,
-        ed25519_public_key_der: ed
-            .public_key_to_der()
-            .map_err(|_| ProvisionError::OpenSsl("Core Ed25519 public key"))?,
         mldsa_parameter_set: MldsaParameterSet::Mldsa65,
         mldsa_public_key_der: pq
             .public_key_to_der()
@@ -118,11 +114,6 @@ pub fn init_core_request(
     use std::os::unix::fs::DirBuilderExt;
     fs::DirBuilder::new().mode(0o700).create(out)?;
     fs::set_permissions(out, fs::Permissions::from_mode(0o700))?;
-    write_secret_new(
-        &out.join("core.ed25519.key"),
-        &ed.private_key_to_pkcs8()
-            .map_err(|_| ProvisionError::OpenSsl("Core Ed25519 private key"))?,
-    )?;
     write_secret_new(
         &out.join("core.mldsa65.key"),
         &pq.private_key_to_pkcs8()
@@ -164,11 +155,10 @@ pub fn authorize_core(
     }) {
         return Err(invalid("Core slot or issuer already authorized"));
     }
-    let ed = key(&ca.join("root.ed25519.key"), KeyType::ED25519)?;
     let pq = key(&ca.join("root.mldsa65.key"), KeyType::ML_DSA_65)?;
     bundle
         .authorizations
-        .push(sign_root_auth(&candidate, &ed, &pq)?);
+        .push(sign_root_auth(&candidate, &pq)?);
     // With a wrong offline root or an unusable request the new bundle cannot verify.
     let (_, grants) = bundle.verify_all(bundle.net_id, now)?;
     let mut trust = ManagementTrust::new(bundle.net_id);
@@ -240,15 +230,13 @@ pub fn sign_lsa(keys: &Path, roots: &Path, out: &Path, p: &LsaParams<'_>) -> Res
     let raw_tbs = objects::encode_tbs(&obj).map_err(|_| invalid("invalid CoreLsa fields"))?;
     let msg = objects::signature_input(&raw_tbs, ObjectType::CoreLsa, MANAGEMENT_SCHEMA_VERSION)
         .map_err(|_| invalid("invalid CoreLsa TBS"))?;
-    let ed = key(&keys.join("core.ed25519.key"), KeyType::ED25519)?;
     let pq = key(&keys.join("core.mldsa65.key"), KeyType::ML_DSA_65)?;
-    let (ed25519, mldsa) = dual_sign(&msg, &ed, &pq)?;
+    let mldsa = sign_mldsa65(&msg, &pq)?;
     let bytes = SignedObject {
         object_type: ObjectType::CoreLsa,
         raw_tbs,
         signers: vec![SignerSignatures {
             role: SignerRole::Primary,
-            ed25519,
             mldsa_parameter_set: MldsaParameterSet::Mldsa65,
             mldsa,
         }],

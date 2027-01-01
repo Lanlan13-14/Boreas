@@ -1,0 +1,97 @@
+{
+  "status": "independent structural vectors; root key bytes are synthetic placeholders, not DER and not cryptographic evidence. RootAuthorization is candidate v2 ML-DSA-65 only (13 keys 0..12, param=1 at key 5, DER at key 6, scope at key 7, times at 8/9, depth at 10, delegation at 11, extensions at 12; domain BOREAS-ROOT-AUTHORIZATION-CANDIDATE-V2\\0). v1 (14 keys, Ed25519 DER at key 5, version 1) is rejected, never reinterpreted.",
+  "e2e": [
+    {
+      "name": "offer-valid",
+      "expected": "accept",
+      "message_type": 1,
+      "raw_hex": "0049 424532450101 11111111111111111111111111111111 0101 0000000000000004 01 0201 0000000000000009 02 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a 01 01 0101 03 0000000000000000"
+    },
+    {
+      "name": "ack-valid",
+      "expected": "accept",
+      "message_type": 2,
+      "raw_hex": "0049 424532450102 11111111111111111111111111111111 0101 0000000000000004 01 0201 0000000000000009 02 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a 01 01 0201 03 0000000000000000"
+    },
+    {
+      "name": "wrong-length",
+      "expected": "reject",
+      "failure": "e2e_bad_length",
+      "raw_hex": "0048 424532450101 11111111111111111111111111111111 0101 0000000000000004 01 0201 0000000000000009 02 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a 01 01 0101 03 0000000000000000"
+    },
+    {
+      "name": "nonzero-capabilities",
+      "expected": "reject",
+      "failure": "e2e_capabilities",
+      "raw_hex": "0049 424532450101 11111111111111111111111111111111 0101 0000000000000004 01 0201 0000000000000009 02 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a 01 01 0101 03 0000000000000001"
+    },
+    {
+      "name": "unsupported-suite",
+      "expected": "reject",
+      "failure": "e2e_suite",
+      "raw_hex": "0049 424532450101 11111111111111111111111111111111 0101 0000000000000004 01 0201 0000000000000009 02 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a 01 02 0101 03 0000000000000000"
+    },
+    {
+      "name": "zero-circuit",
+      "expected": "reject",
+      "failure": "e2e_zero_circuit",
+      "raw_hex": "0049 424532450101 11111111111111111111111111111111 0101 0000000000000004 01 0201 0000000000000009 02 00000000000000000000000000000000 01 01 0101 03 0000000000000000"
+    }
+  ],
+  "root_authorization": [
+    {
+      "name": "identity-direct-positive-synthetic-key-bytes-not-der",
+      "expected": "accept",
+      "purpose": 1,
+      "raw_hex": "ad 0002 015003030303030303030303030303030303 024101 0304 0401 0501 064102 0747 a2008101018102 080a 0914 0a01 0bf4 0c80"
+    },
+    {
+      "name": "depth-two-delegation-chain",
+      "expected": "reject",
+      "failure": "root_chain_depth",
+      "raw_hex": "ad 0002 015003030303030303030303030303030303 024101 0304 0401 0501 064102 0747 a2008101018102 080a 0914 0a02 0bf4 0c80"
+    },
+    {
+      "name": "may-delegate-true",
+      "expected": "reject",
+      "failure": "root_delegation",
+      "raw_hex": "ad 0002 015003030303030303030303030303030303 024101 0304 0401 0501 064102 0747 a2008101018102 080a 0914 0a01 0bf5 0c80"
+    },
+    {
+      "name": "expired-window-order",
+      "expected": "reject",
+      "failure": "root_time_order",
+      "raw_hex": "ad 0002 015003030303030303030303030303030303 024101 0304 0401 0501 064102 0747 a2008101018102 0814 090a 0a01 0bf4 0c80"
+    },
+    {
+      "name": "unsupported-purpose",
+      "expected": "reject",
+      "failure": "root_purpose",
+      "raw_hex": "ad 0002 015003030303030303030303030303030303 024101 0304 0405 0501 064102 0747 a2008101018102 080a 0914 0a01 0bf4 0c80"
+    },
+    {
+      "name": "may-delegate-uint-zero-not-bool",
+      "expected": "reject",
+      "failure": "root_delegation",
+      "raw_hex": "ad 0002 015003030303030303030303030303030303 024101 0304 0401 0501 064102 0747 a2008101018102 080a 0914 0a01 0b00 0c80"
+    },
+    {
+      "name": "mldsa87-parameter-set-rejected",
+      "expected": "reject",
+      "failure": "root_field_bounds",
+      "raw_hex": "ad 0002 015003030303030303030303030303030303 024101 0304 0401 0502 064102 0747 a2008101018102 080a 0914 0a01 0bf4 0c80"
+    },
+    {
+      "name": "v2-layout-but-version-1-rejected",
+      "expected": "reject",
+      "failure": "root_version",
+      "raw_hex": "ad 0001 015003030303030303030303030303030303 024101 0304 0401 0501 064102 0747 a2008101018102 080a 0914 0a01 0bf4 0c80"
+    },
+    {
+      "name": "v1-14-key-dual-layout-rejected",
+      "expected": "reject",
+      "failure": "root_fields",
+      "raw_hex": "ae 0001 0150 03030303030303030303030303030303 024101 0304 0401 054101 0601 074102 0847 a2008101018102 090a 0a14 0b01 0cf4 0d80"
+    }
+  ]
+}

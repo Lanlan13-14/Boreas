@@ -38,8 +38,8 @@
 //! [`DnsUdpRuntime::try_new`] accepts only:
 //!
 //! * a [`VerifiedDnsAuthority`] — private fields, produced by
-//!   `boreas-pki` only after a NetworkRoot-authorized DNS signer's Ed25519 **and**
-//!   ML-DSA-65 signatures verified over the exact zone/VIP/record TBS, bound to
+//!   `boreas-pki` only after a NetworkRoot-authorized DNS signer's ML-DSA-65
+//!   signature (v2 profile) verified over the exact zone/VIP/record TBS, bound to
 //!   one exact `NetworkPolicy` digest;
 //! * the authenticated local [`PeerIdentity`] of the hop session — its policy
 //!   context must carry the same digest; its permanent VIP is re-derived with the
@@ -698,22 +698,15 @@ pub(crate) mod tests {
     const NET: [u8; 16] = [7; 16];
     const LOCAL: [u8; 4] = [10, 20, 1, 1];
 
-    pub(crate) fn sign(
-        ed: &PKey<Private>,
-        pq: &PKey<Private>,
-        message: &[u8],
-    ) -> (Vec<u8>, Vec<u8>) {
-        let mut signer = Signer::new_without_digest(ed).unwrap();
-        let ed_signature = signer.sign_oneshot_to_vec(message).unwrap();
-        let mut signer = Signer::new_without_digest(pq).unwrap();
-        (ed_signature, signer.sign_oneshot_to_vec(message).unwrap())
+    pub(crate) fn sign(pq: &PKey<Private>, message: &[u8]) -> Vec<u8> {
+        Signer::new_without_digest(pq)
+            .unwrap()
+            .sign_oneshot_to_vec(message)
+            .unwrap()
     }
 
-    fn keys(seed: u8) -> (PKey<Private>, PKey<Private>) {
-        (
-            PKey::generate_ed25519().unwrap(),
-            PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[seed; 32]).unwrap(),
-        )
+    fn pq_key(seed: u8) -> PKey<Private> {
+        PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[seed; 32]).unwrap()
     }
 
     pub(crate) struct Fixture {
@@ -721,7 +714,6 @@ pub(crate) mod tests {
         pub(crate) local: PeerIdentity,
         pub(crate) network: boreas_pki::VerifiedNetworkPolicy,
         pub(crate) root: NetworkRootPin,
-        pub(crate) root_ed: PKey<Private>,
         pub(crate) root_pq: PKey<Private>,
     }
 
@@ -733,10 +725,9 @@ pub(crate) mod tests {
     /// A complete real trust chain: root pin -> signed policy -> root-signed DNS
     /// signer grant -> signer-signed zone authority -> policy-bound local identity.
     pub(crate) fn fixture_at(unit: u64) -> Fixture {
-        let (root_ed, root_pq) = keys(41);
+        let root_pq = pq_key(41);
         let root = NetworkRootPin::provisioned(
             NET,
-            root_ed.public_key_to_der().unwrap(),
             MldsaParameterSet::Mldsa65,
             root_pq.public_key_to_der().unwrap(),
         )
@@ -745,18 +736,18 @@ pub(crate) mod tests {
             net_id: NET,
             root_key_fingerprint: root.fingerprint().unwrap(),
             overlay_base: [10, 20, 0, 0],
-            version: 1,
+            version: boreas_proto::network_policy::SCHEMA_VERSION,
             seq: 1,
             issued_at: 1_000 * unit,
             expires: 2_000 * unit,
         };
         let raw = candidate.encode_tbs().unwrap();
         let message = NetworkPolicyCandidate::signature_input(&raw).unwrap();
-        let (ed, pq) = sign(&root_ed, &root_pq, &message);
-        let network = verify_network_policy(&raw, &ed, &pq, &root, NET, 1_500 * unit).unwrap();
+        let pq = sign(&root_pq, &message);
+        let network = verify_network_policy(&raw, &pq, &root, NET, 1_500 * unit).unwrap();
         let policy = network.require_default_runtime().unwrap();
 
-        let (signer_ed, signer_pq) = keys(42);
+        let signer_pq = pq_key(42);
         let grant = DnsSignerGrant {
             net_id: NET,
             policy_digest: policy.policy_digest(),
@@ -764,22 +755,15 @@ pub(crate) mod tests {
             sequence: 1,
             not_before: 1_000 * unit,
             expires: 2_000 * unit,
-            ed25519_public_key_der: signer_ed.public_key_to_der().unwrap(),
             mldsa_parameter_set: MLDSA_PARAMETER_SET_65,
             mldsa_public_key_der: signer_pq.public_key_to_der().unwrap(),
         };
         let grant_raw = grant.encode_tbs().unwrap();
         let message = DnsSignerGrant::signature_input(&grant_raw).unwrap();
-        let (grant_ed, grant_pq) = sign(&root_ed, &root_pq, &message);
-        let signer = DnsSignerPin::verify_grant(
-            &grant_raw,
-            &grant_ed,
-            &grant_pq,
-            &root,
-            &policy,
-            1_500 * unit,
-        )
-        .unwrap();
+        let grant_pq = sign(&root_pq, &message);
+        let signer =
+            DnsSignerPin::verify_grant(&grant_raw, &grant_pq, &root, &policy, 1_500 * unit)
+                .unwrap();
 
         let authority = DnsAuthority {
             net_id: NET,
@@ -801,16 +785,15 @@ pub(crate) mod tests {
         };
         let raw = authority.encode_tbs().unwrap();
         let message = DnsAuthority::signature_input(&raw).unwrap();
-        let (ed, pq) = sign(&signer_ed, &signer_pq, &message);
+        let pq = sign(&signer_pq, &message);
         let authority =
-            VerifiedDnsAuthority::verify(&raw, &ed, &pq, &signer, &policy, 1_500 * unit).unwrap();
+            VerifiedDnsAuthority::verify(&raw, &pq, &signer, &policy, 1_500 * unit).unwrap();
         let local = PeerIdentity::policy_bound(NET, 0x0001, 1, NodeRole::Core, policy).unwrap();
         Fixture {
             authority,
             local,
             network,
             root,
-            root_ed,
             root_pq,
         }
     }

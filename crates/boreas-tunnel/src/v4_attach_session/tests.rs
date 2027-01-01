@@ -62,12 +62,10 @@ fn request() -> AttachRequest {
 fn dummy_response() -> AttachResponse {
     let grant = SignedAttachmentGrant::from_parts(
         vec![0x11; ATTACHMENT_TBS_LEN],
-        vec![0x12; ED25519_SIGNATURE_LEN],
         vec![0x13; MLDSA65_SIGNATURE_LEN],
     );
     let permit = SignedStaticUsePermit::from_parts(
         vec![0x21; PERMIT_TBS_LEN],
-        vec![0x22; ED25519_SIGNATURE_LEN],
         vec![0x23; MLDSA65_SIGNATURE_LEN],
     );
     AttachResponse::new([0x31; 32], grant, Some(permit))
@@ -133,7 +131,7 @@ fn request_rejects_shape_and_version_tampering() {
     );
 
     let mut encoded = request().encode();
-    encoded[0] = 2;
+    encoded[0] = ATTACH_WIRE_VERSION ^ 0xff;
     assert_eq!(
         AttachRequest::parse(&encoded),
         Err(AttachError::InvalidRequest)
@@ -243,18 +241,18 @@ fn response_rejects_tampering_and_short_or_long_bodies() {
     );
 
     let mut wrong_version = encoded.clone();
-    wrong_version[0] = 2;
+    wrong_version[0] = ATTACH_WIRE_VERSION ^ 0xff;
     assert_eq!(
         AttachResponse::parse(&wrong_version),
         Err(AttachError::InvalidResponse)
     );
     let mut wrong_flags = encoded.clone();
-    wrong_flags[1] = 1;
+    wrong_flags[1] = REQUEST_FLAGS_KNOWN ^ 0xff;
     assert_eq!(
         AttachResponse::parse(&wrong_flags),
         Err(AttachError::InvalidResponse)
     );
-    let mut zero_nonce = encoded;
+    let mut zero_nonce = encoded.clone();
     zero_nonce[2..34].fill(0);
     assert_eq!(
         AttachResponse::parse(&zero_nonce),
@@ -515,7 +513,7 @@ fn hello_pair_for_classes(
 #[test]
 fn attach_authority_is_bound_to_the_verified_exchange_and_guard() {
     let material = real_tls::material();
-    let foreign_material = real_tls::material();
+    let foreign_material = real_tls::material_with_root_seed(19);
     let (edge, core) = real_tls::pair(&material.edge_client(), &material.core_acceptor());
     let (edge, core) = hello_pair(edge.unwrap(), core.unwrap());
     let initial = material.verified_initial_access();
@@ -1102,7 +1100,6 @@ fn drive_attach(use_wss: bool, rollback: bool) {
         .expect("idempotent core commit");
     let conflicting_grant = SignedAttachmentGrant::from_parts(
         vec![0xAA; ATTACHMENT_TBS_LEN],
-        vec![0xBB; ED25519_SIGNATURE_LEN],
         vec![0xCC; MLDSA65_SIGNATURE_LEN],
     );
     assert_eq!(
@@ -2953,11 +2950,9 @@ fn test_identity_authority(
 ) -> (
     boreas_pki::root_authorization::VerifiedIssuerAuthorization,
     openssl::pkey::PKey<openssl::pkey::Private>,
-    openssl::pkey::PKey<openssl::pkey::Private>,
 ) {
     use openssl::pkey::{KeyType, PKey};
     let (_, _, policy) = owners.material.e2e_keys();
-    let ia_ed = PKey::generate_ed25519().expect("test IA Ed25519 key");
     let ia_pq = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[0x52; 32])
         .expect("test IA ML-DSA-65 key");
     let candidate = boreas_pki::root_authorization::RootAuthorizationCandidate {
@@ -2965,7 +2960,6 @@ fn test_identity_authority(
         issuer_key_id: vec![3],
         issuer_generation: 7,
         purpose: boreas_pki::root_authorization::Purpose::Identity,
-        ed25519_public_key_der: ia_ed.public_key_to_der().expect("IA Ed SPKI"),
         mldsa_parameter_set: boreas_proto::objects::MldsaParameterSet::Mldsa65,
         mldsa_public_key_der: ia_pq.public_key_to_der().expect("IA PQ SPKI"),
         scope: boreas_pki::root_authorization::Scope::Identity {
@@ -2978,18 +2972,17 @@ fn test_identity_authority(
         may_delegate: false,
     };
     let issuer = owners.material.issue_test_identity_authority(&candidate);
-    (issuer, ia_ed, ia_pq)
+    (issuer, ia_pq)
 }
 
 fn device_identity_for(owners: &AttachedOwners) -> VerifiedDeviceIdentity {
     use openssl::pkey::{KeyType, PKey};
-    let (issuer, ia_ed, ia_pq) = test_identity_authority(owners);
+    let (issuer, ia_pq) = test_identity_authority(owners);
     let (_, _, policy) = owners.material.e2e_keys();
     let grant = &owners.attached.grant;
     // Fresh device keys whose *public* halves the identity binds. The
     // verified token attests the signed key binding, not possession; the
     // private halves are dropped here, as at any offline-issuance site.
-    let device_ed = PKey::generate_ed25519().expect("device Ed25519 key");
     let device_pq = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[0x39; 32])
         .expect("device ML-DSA-65 key");
     let record = issuer.issuer_record();
@@ -3019,11 +3012,6 @@ fn device_identity_for(owners: &AttachedOwners) -> VerifiedDeviceIdentity {
         expires,
         previous_object_hash: None,
         home_core_id: grant.target_core_id(),
-        ed25519_pub: device_ed
-            .raw_public_key()
-            .expect("device Ed pub")
-            .try_into()
-            .expect("device Ed pub length"),
         mldsa_pub: device_pq.raw_public_key().expect("device PQ pub"),
         policy_epoch: policy.seq(),
         scope: vec![1],
@@ -3043,7 +3031,6 @@ fn device_identity_for(owners: &AttachedOwners) -> VerifiedDeviceIdentity {
         &policy,
         expected,
         real_tls::NOW_US,
-        &ia_ed.private_key_to_der().expect("IA Ed DER"),
         &ia_pq.private_key_to_der().expect("IA PQ DER"),
     )
     .expect("IA-issued device identity");
@@ -3057,7 +3044,7 @@ fn dynamic_bundle_for(owners: &AttachedOwners) -> OwnedDynamicLeaseBundle {
     // Directory in the overlay pool: real_tls overlay is [10,20,0,0]
     let lease_address = [10u8, 20, 1, 1];
     let directory = {
-        let (_, policy0, _, _, _, _) = owners.material.address_test_evidence(&[]);
+        let (_, policy0, _, _) = owners.material.address_test_evidence(&[]);
         let d = TestDirectory {
             net: grant.net_id(),
             policy_digest: policy0.policy_digest(),
@@ -3073,11 +3060,10 @@ fn dynamic_bundle_for(owners: &AttachedOwners) -> OwnedDynamicLeaseBundle {
             static_reservations: vec![],
         };
         let raw = d.encode().unwrap();
-        let (pin, policy, ed, pq, _, _) = owners.material.address_test_evidence(&raw);
+        let (pin, policy, pq, _) = owners.material.address_test_evidence(&raw);
         let hash = openssl::sha::sha256(&raw);
         boreas_pki::v4_address_directory::verify(
             &raw,
-            &ed,
             &pq,
             &pin,
             &policy,
@@ -3097,9 +3083,8 @@ fn dynamic_bundle_for(owners: &AttachedOwners) -> OwnedDynamicLeaseBundle {
         TestLeaseEpoch::new(lease_epoch).unwrap(),
     );
     let core = owners.material.verified_core_operational();
-    let (_, _, _, _, ed_der, pq_der) = owners.material.address_test_evidence(&[]);
-    let (ed_der, pq_der) = (ed_der, pq_der);
-    let signer = TestLeaseSigner::new(core.clone(), &ed_der, &pq_der).unwrap();
+    let (_, _, _, pq_der) = owners.material.address_test_evidence(&[]);
+    let signer = TestLeaseSigner::new(core.clone(), &pq_der).unwrap();
     let lease_expires = grant.validity().1.min(directory.validity().1);
     let certificate = signer
         .sign(
@@ -3468,18 +3453,15 @@ impl EdgeAttachIngest for GrantOnlyEdgeIngest {
 fn test_identity_authority_for(m: &real_tls_tests::Material, core_id: u8) -> (
     boreas_pki::root_authorization::VerifiedIssuerAuthorization,
     PKey<Private>,
-    PKey<Private>,
 ) {
     use openssl::pkey::{KeyType, PKey};
     let (_, _, policy) = m.e2e_keys();
-    let ia_ed = PKey::generate_ed25519().unwrap();
     let ia_pq = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[0x63; 32]).unwrap();
     let candidate = boreas_pki::root_authorization::RootAuthorizationCandidate {
         net_id: policy.net_id(),
         issuer_key_id: vec![9],
         issuer_generation: 1,
         purpose: boreas_pki::root_authorization::Purpose::Identity,
-        ed25519_public_key_der: ia_ed.public_key_to_der().unwrap(),
         mldsa_parameter_set: boreas_proto::objects::MldsaParameterSet::Mldsa65,
         mldsa_public_key_der: ia_pq.public_key_to_der().unwrap(),
         scope: boreas_pki::root_authorization::Scope::Identity {
@@ -3492,16 +3474,14 @@ fn test_identity_authority_for(m: &real_tls_tests::Material, core_id: u8) -> (
         may_delegate: false,
     };
     let issuer = m.issue_test_identity_authority(&candidate);
-    (issuer, ia_ed, ia_pq)
+    (issuer, ia_pq)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn issue_device_identity_for(
     m: &real_tls_tests::Material,
     issuer: &boreas_pki::root_authorization::VerifiedIssuerAuthorization,
-    ia_ed: &PKey<Private>,
     ia_pq: &PKey<Private>,
-    device_ed: &PKey<Private>,
     device_pq: &PKey<Private>,
     device_id: u16,
     identity_generation: u64,
@@ -3522,7 +3502,6 @@ fn issue_device_identity_for(
         expires,
         previous_object_hash: None,
         home_core_id,
-        ed25519_pub: device_ed.raw_public_key().unwrap().try_into().unwrap(),
         mldsa_pub: device_pq.raw_public_key().unwrap(),
         policy_epoch: policy.seq(),
         scope: vec![1],
@@ -3540,7 +3519,6 @@ fn issue_device_identity_for(
         &policy,
         expected,
         real_tls::NOW_US,
-        &ia_ed.private_key_to_der().unwrap(),
         &ia_pq.private_key_to_der().unwrap(),
     )
     .unwrap();
@@ -3704,14 +3682,14 @@ fn grant_only_dynamic_bootstrap_over_real_tls_allocates_signs_ack_and_seals_dyna
             static_reservations: vec![],
         };
         let raw = d.encode().unwrap();
-        let (pin, policy, ed, pq, _, _) = material.address_test_evidence(&raw);
-        let verified = boreas_pki::v4_address_directory::verify(&raw, &ed, &pq, &pin, &policy, 1, openssl::sha::sha256(&raw), real_tls::NOW_US).unwrap();
-        (verified, ed, pq)
+        let (pin, policy, pq, _) = material.address_test_evidence(&raw);
+        let verified = boreas_pki::v4_address_directory::verify(&raw, &pq, &pin, &policy, 1, openssl::sha::sha256(&raw), real_tls::NOW_US).unwrap();
+        (verified, pq)
     };
-    let (directory, _dir_ed, _dir_pq) = pool_range;
-    let (_, _, _, _, core_op_ed_der, core_op_pq_der) = material.address_test_evidence(&[]);
+    let (directory, _dir_pq) = pool_range;
+    let (_, _, _, core_op_pq_der) = material.address_test_evidence(&[]);
     // Core lease signer requires core operational private key; `address_test_evidence` returns core operational key DERs from real_tls_tests.
-    let lease_signer = TestLeaseSigner::new(core_op.clone(), &core_op_ed_der, &core_op_pq_der).expect("LeaseSigner binds core operational");
+    let lease_signer = TestLeaseSigner::new(core_op.clone(), &core_op_pq_der).expect("LeaseSigner binds core operational");
 
     // Use production `Allocator` + `FileStore` + `LocalCheckpoint` + `AddressAuthority` with a real CurrentState for session check.
     struct TestLiveState;
@@ -3739,11 +3717,10 @@ fn grant_only_dynamic_bootstrap_over_real_tls_allocates_signs_ack_and_seals_dyna
         expires: 1_100_000,
     };
     let fence_raw = fence_stmt.encode().unwrap();
-    let (f_ed, f_pq) = material.sign_test_domain(boreas_pki::v4_address_fence::DOMAIN, &fence_raw);
-    let (pin, _policy, _, _, _, _) = material.address_test_evidence(&[]);
+    let f_pq = material.sign_test_domain(boreas_pki::v4_address_fence::DOMAIN, &fence_raw);
+    let (pin, _policy, _, _) = material.address_test_evidence(&[]);
     let fence = boreas_pki::v4_address_fence::verify(
         &fence_raw,
-        &f_ed,
         &f_pq,
         &pin,
         &directory,
@@ -3794,11 +3771,10 @@ fn grant_only_dynamic_bootstrap_over_real_tls_allocates_signs_ack_and_seals_dyna
                 let signed_ack = client_owner.assign(&certificate, corr, &core_op, &directory, edge_access, edge_att, real_tls::NOW_US).unwrap();
                 // Build real device identity & device dual-signed ACK (production SignedAck verification in dispatch_verified).
                 got_assign = true;
-                let (issuer, ia_ed, ia_pq) = test_identity_authority_for(&material, core_op.core_id());
-                let device_ed = PKey::generate_ed25519().unwrap();
+                let (issuer, ia_pq) = test_identity_authority_for(&material, core_op.core_id());
                 let device_pq = PKey::private_key_from_seed(None, openssl::pkey::KeyType::ML_DSA_65, None, &[0x39; 32]).unwrap();
                 let (device_raw, device_verified) = issue_device_identity_for(
-                    &material, &issuer, &ia_ed, &ia_pq, &device_ed, &device_pq,
+                    &material, &issuer, &ia_pq, &device_pq,
                     edge_att.device_id(), edge_att.identity_generation(), core_op.core_id(),
                 );
                 let _ = device_raw;
@@ -3807,7 +3783,6 @@ fn grant_only_dynamic_bootstrap_over_real_tls_allocates_signs_ack_and_seals_dyna
                 ).unwrap();
                 let envelope = boreas_pki::v4_device_lease_ack::sign_for_identity(
                     &body, &device_verified, edge_att,
-                    &device_ed.private_key_to_der().unwrap(),
                     &device_pq.private_key_to_der().unwrap(),
                     real_tls::NOW_US + 1,
                 ).unwrap();

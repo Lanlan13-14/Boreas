@@ -127,11 +127,8 @@ fn provision_to_dir_outputs_verify_and_persist_keys() {
     let edge = verify_toml(&lab.join("edge.toml"), now);
     assert!(matches!(edge, ProvisionedMaterial::Edge(_)));
     for (sub, names) in [
-        ("root-keys", ["network-root-ed25519.pem", "network-root-mldsa65.pem"]),
-        (
-            "ia-keys",
-            ["identity-authority-ed25519.pem", "identity-authority-mldsa65.pem"],
-        ),
+        ("root-keys", ["network-root-mldsa65.pem"]),
+        ("ia-keys", ["identity-authority-mldsa65.pem"]),
     ] {
         let dir = lab.join(sub);
         assert_eq!(mode_of(&dir), 0o700, "{sub} mode");
@@ -217,15 +214,13 @@ fn issue_rejects_wrong_root_and_zero_device() {
     set_mode(&loose.join("root-keys"), 0o700);
     set_mode(&loose.join("ia-keys"), 0o700);
     for (src, dst) in [
-        (tmp.join("lab/root-keys/network-root-ed25519.pem"), loose.join("root-keys/network-root-ed25519.pem")),
         (tmp.join("lab/root-keys/network-root-mldsa65.pem"), loose.join("root-keys/network-root-mldsa65.pem")),
-        (tmp.join("lab/ia-keys/identity-authority-ed25519.pem"), loose.join("ia-keys/identity-authority-ed25519.pem")),
         (tmp.join("lab/ia-keys/identity-authority-mldsa65.pem"), loose.join("ia-keys/identity-authority-mldsa65.pem")),
     ] {
         fs::copy(&src, &dst).expect("copy key");
         set_mode(&dst, 0o600);
     }
-    set_mode(&loose.join("root-keys/network-root-ed25519.pem"), 0o644);
+    set_mode(&loose.join("root-keys/network-root-mldsa65.pem"), 0o644);
     let err = issue_dynamic_edge(&issue_args(&core_path, &out, &loose, 0x0044))
         .expect_err("permissive key must be rejected");
     assert!(

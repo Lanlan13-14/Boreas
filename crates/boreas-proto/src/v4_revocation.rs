@@ -15,12 +15,13 @@
 //! 8 not_before, 9 expires, 10 previous object hash (optional), 11 body,
 //! 12 extensions, 13 issuer core. Subjects and body use ascending integer keys
 //! documented in `Subject::encode`, `EventBody::encode`, and `AckBody::encode`.
-//! Wire envelope: {0: bstr(TBS), 1: bstr(Ed25519), 2: bstr(ML-DSA-65)}.
+//! Wire envelope (v2, ML-DSA-65 only): {0: bstr(TBS), 1: bstr(ML-DSA-65)}.
+//! The v1 three-entry envelope with an Ed25519 segment is rejected.
 
 use crate::validate_deterministic_cbor;
 
-pub const DOMAIN: &[u8] = b"BOREAS-NEXT-REVOKE\0";
-pub const PROFILE_VERSION: u64 = 1;
+pub const DOMAIN: &[u8] = b"BOREAS-NEXT-REVOKE-V2\0";
+pub const PROFILE_VERSION: u64 = 2;
 pub const EVENT_TYPE: u8 = 11;
 pub const ACK_TYPE: u8 = 12;
 pub const ED_SIGNATURE_LEN: usize = 64;
@@ -553,20 +554,18 @@ pub fn signature_input(tbs: &[u8]) -> Result<Vec<u8>, Error> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Envelope {
     pub tbs: Vec<u8>,
-    pub ed25519: Vec<u8>,
     pub mldsa65: Vec<u8>,
 }
 impl Envelope {
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
         Statement::decode(&self.tbs)?;
-        if self.ed25519.len() != ED_SIGNATURE_LEN || self.mldsa65.len() != PQ_SIGNATURE_LEN {
+        if self.mldsa65.len() != PQ_SIGNATURE_LEN {
             return Err(Error::Invalid);
         }
         let mut out = Vec::new();
-        map(&mut out, 3);
+        map(&mut out, 2);
         pair_b(&mut out, 0, &self.tbs);
-        pair_b(&mut out, 1, &self.ed25519);
-        pair_b(&mut out, 2, &self.mldsa65);
+        pair_b(&mut out, 1, &self.mldsa65);
         if out.len() > MAX_ENVELOPE {
             return Err(Error::TooLarge);
         }
@@ -578,20 +577,14 @@ impl Envelope {
         }
         validate_deterministic_cbor(raw, 8, MAX_ENVELOPE).map_err(|_| Error::NonCanonical)?;
         let mut r = Reader(raw);
-        if r.map()? != 3 {
+        if r.map()? != 2 {
             return Err(Error::Invalid);
         }
         r.key(0)?;
         let tbs = r.bytes(MAX_TBS)?.to_vec();
         r.key(1)?;
-        let ed25519 = r.bytes(ED_SIGNATURE_LEN)?.to_vec();
-        r.key(2)?;
         let mldsa65 = r.bytes(PQ_SIGNATURE_LEN)?.to_vec();
-        let e = Self {
-            tbs,
-            ed25519,
-            mldsa65,
-        };
+        let e = Self { tbs, mldsa65 };
         if !r.0.is_empty() || e.encode()?.as_slice() != raw {
             return Err(Error::NonCanonical);
         }

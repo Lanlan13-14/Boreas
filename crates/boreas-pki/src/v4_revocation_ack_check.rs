@@ -107,17 +107,15 @@ pub fn check_ack_signatures(
         return Err(Error::Time);
     }
     let message = wire::signature_input(&e.tbs).map_err(|_| Error::Encoding)?;
-    let ed =
-        PKey::public_key_from_der(&issuer.ed25519_public_key_der).map_err(|_| Error::Signature)?;
     let pq =
         PKey::public_key_from_der(&issuer.mldsa_public_key_der).map_err(|_| Error::Signature)?;
-    if !ed.is_a(KeyType::ED25519) || !pq.is_a(KeyType::ML_DSA_65) {
+    if !pq.is_a(KeyType::ML_DSA_65) {
         return Err(Error::Signature);
     }
-    for (key, sig) in [(&ed, e.ed25519.as_slice()), (&pq, e.mldsa65.as_slice())] {
-        let mut v = Verifier::new_without_digest(key).map_err(|_| Error::Backend)?;
+    {
+        let mut v = Verifier::new_without_digest(&pq).map_err(|_| Error::Backend)?;
         if !v
-            .verify_oneshot(sig, &message)
+            .verify_oneshot(e.mldsa65.as_slice(), &message)
             .map_err(|_| Error::Backend)?
         {
             return Err(Error::Signature);

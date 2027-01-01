@@ -2,7 +2,7 @@
 
 use super::{Error, Reader, StatusStore, put_u32_blob};
 use crate::authority_revocation::{
-    AuthorityRevocationTrust, ED25519_SIGNATURE_LEN, MLDSA65_SIGNATURE_LEN,
+    AuthorityRevocationTrust, MLDSA65_SIGNATURE_LEN,
     VerifiedAuthorityRevocation,
 };
 use boreas_proto::{
@@ -37,7 +37,7 @@ struct Evidence {
 
 impl Evidence {
     fn new(raw: Vec<u8>, accepted_at: u64, identity: bool) -> Result<Self, Error> {
-        let (tbs, _, _) = split(&raw, magic(identity))?;
+        let (tbs, _) = split(&raw, magic(identity))?;
         let object = AuthorityRevocation::decode_tbs(tbs).map_err(|_| Error::Corrupt)?;
         if (object.class == RevocationClass::Identity) != identity {
             return Err(Error::RevocationPermission);
@@ -116,18 +116,17 @@ impl Decisions {
     }
 }
 
-type SignedParts<'a> = (&'a [u8], &'a [u8], &'a [u8]);
+type SignedParts<'a> = (&'a [u8], &'a [u8]);
 
 fn split<'a>(raw: &'a [u8], header: &[u8; 8]) -> Result<SignedParts<'a>, Error> {
-    let ed_end = header.len() + ED25519_SIGNATURE_LEN;
-    let pq_end = ed_end + MLDSA65_SIGNATURE_LEN;
+    let pq_end = header.len() + MLDSA65_SIGNATURE_LEN;
     if raw.len() <= pq_end
         || raw.len() > MAX_IDENTITY_REVOCATION_BYTES
         || !raw.starts_with(header)
     {
         return Err(Error::RevocationPermission);
     }
-    Ok((&raw[pq_end..], &raw[header.len()..ed_end], &raw[ed_end..pq_end]))
+    Ok((&raw[pq_end..], &raw[header.len()..pq_end]))
 }
 
 fn verify(
@@ -136,8 +135,8 @@ fn verify(
     now: u64,
     identity: bool,
 ) -> Result<VerifiedAuthorityRevocation, Error> {
-    let (tbs, ed, pq) = split(raw, magic(identity))?;
-    let verified = trust.verify(tbs, ed, pq, now).map_err(Error::AuthorityRevocation)?;
+    let (tbs, pq) = split(raw, magic(identity))?;
+    let verified = trust.verify(tbs, pq, now).map_err(Error::AuthorityRevocation)?;
     if (verified.class() == RevocationClass::Identity) != identity {
         return Err(Error::RevocationPermission);
     }
@@ -471,7 +470,6 @@ mod tests {
         let path = dir.join("status.state");
         let net = [2; 16];
         let root = [1; 32];
-        let ed = PKey::generate_ed25519().unwrap();
         let pq = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[9; 32]).unwrap();
         let build_trust = || {
             let mut trust = AuthorityRevocationTrust::new(net);
@@ -479,7 +477,6 @@ mod tests {
                 issuer_key_id: b"ia".to_vec(),
                 issuer_generation: 3,
                 authority: Authority::IdentityAuthority,
-                ed25519_public_key_der: ed.public_key_to_der().unwrap(),
                 mldsa_parameter_set: MldsaParameterSet::Mldsa65,
                 mldsa_public_key_der: pq.public_key_to_der().unwrap(),
                 scope: IssuerScope::for_identity(vec![NodeRole::Edge], vec![1]).unwrap(),
@@ -504,8 +501,8 @@ mod tests {
             }.encode_tbs().unwrap();
             let input = AuthorityRevocation::signature_input(&tbs).unwrap();
             let mut raw = IDENTITY_REVOCATION_MAGIC.to_vec();
-            for key in [&ed, &pq] {
-                let sig = Signer::new_without_digest(key).unwrap().sign_oneshot_to_vec(&input).unwrap();
+            {
+                let sig = Signer::new_without_digest(&pq).unwrap().sign_oneshot_to_vec(&input).unwrap();
                 raw.extend_from_slice(&sig);
             }
             raw.extend_from_slice(&tbs);
@@ -524,7 +521,7 @@ mod tests {
             Err(Error::AuthorityRevocation(crate::authority_revocation::Error::OutOfScope))
         ));
         let mut corrupt = raw.clone();
-        corrupt[IDENTITY_REVOCATION_MAGIC.len() + ED25519_SIGNATURE_LEN] ^= 1;
+        corrupt[IDENTITY_REVOCATION_MAGIC.len()] ^= 1;
         assert!(matches!(store.accept_identity_revocation(&corrupt, 200), Err(Error::AuthorityRevocation(_))));
         assert!(!store.identity_revoked(&peer).unwrap());
         store.accept_identity_revocation(&raw, 200).unwrap();

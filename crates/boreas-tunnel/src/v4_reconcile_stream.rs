@@ -267,7 +267,6 @@ impl<C: boreas_pki::v4_address_store::Checkpoint> CurrentRevoker
 /// Local operational signing keys; public keys are checked against the current
 /// root-authorized grant by `Runtime::signed_response_for` on every summary.
 pub struct SigningKeys<'a> {
-    pub ed_der: &'a [u8],
     pub pq_der: &'a [u8],
 }
 
@@ -1464,7 +1463,7 @@ impl ReconcileSession {
                     self.runtime
                         .lock()
                         .map_err(|_| bad())?
-                        .signed_response_for(&body, utc, &grant, keys.ed_der, keys.pq_der)?
+                        .signed_response_for(&body, utc, &grant, keys.pq_der)?
                 };
                 let signed = wire::SignedResponse::decode(&raw).map_err(|_| bad())?;
                 let summary = wire::Response::decode(&signed.tbs).map_err(|_| bad())?;

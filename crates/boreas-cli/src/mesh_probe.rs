@@ -169,10 +169,8 @@ pub(super) mod linux {
         let policy = verify_and_record_default_policy(
             PolicyInputPaths {
                 tbs: &state.join("network-policy.tbs"),
-                ed25519_signature: &state.join("network-policy.ed25519.sig"),
-                mldsa65_signature: &state.join("network-policy.mldsa65.sig"),
-                root_ed25519_der: &state.join("network-root.ed25519.der"),
-                root_mldsa65_der: &state.join("network-root.mldsa65.der"),
+                    mldsa65_signature: &state.join("network-policy.mldsa65.sig"),
+                    root_mldsa65_der: &state.join("network-root.mldsa65.der"),
             },
             &state.join("network-policy.state"),
             state,

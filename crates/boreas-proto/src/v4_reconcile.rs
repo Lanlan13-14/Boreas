@@ -1,8 +1,9 @@
 //! Proposed bounded reconciliation profile, not a negotiated protocol number.
-//! Parsing does not authenticate the sender. Both signatures cover DOMAIN || TBS.
-use crate::v4_revocation::{ED_SIGNATURE_LEN, PQ_SIGNATURE_LEN};
+//! Parsing does not authenticate the sender. The ML-DSA-65 signature covers
+//! DOMAIN || TBS. (v2: ML-DSA-65 only; the v1 Ed25519 segment is rejected.)
+use crate::v4_revocation::PQ_SIGNATURE_LEN;
 
-pub const DOMAIN: &[u8] = b"BOREAS-NEXT-RECONCILE-RESPONSE\0";
+pub const DOMAIN: &[u8] = b"BOREAS-NEXT-RECONCILE-RESPONSE-V2\0";
 pub const MAX_NAMESPACES: usize = 1024;
 pub const MAX_BYTES: usize = 160_000;
 
@@ -75,7 +76,6 @@ pub struct Response {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SignedResponse {
     pub tbs: Vec<u8>,
-    pub ed: Vec<u8>,
     pub pq: Vec<u8>,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -234,18 +234,17 @@ impl Response {
 impl SignedResponse {
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
         Response::decode(&self.tbs)?;
-        if self.ed.len() != ED_SIGNATURE_LEN || self.pq.len() != PQ_SIGNATURE_LEN {
+        if self.pq.len() != PQ_SIGNATURE_LEN {
             return Err(Error);
         }
-        let mut b = Vec::with_capacity(4 + self.tbs.len() + self.ed.len() + self.pq.len());
+        let mut b = Vec::with_capacity(4 + self.tbs.len() + self.pq.len());
         b.extend_from_slice(&(self.tbs.len() as u32).to_be_bytes());
         b.extend_from_slice(&self.tbs);
-        b.extend_from_slice(&self.ed);
         b.extend_from_slice(&self.pq);
         Ok(b)
     }
     pub fn decode(b: &[u8]) -> Result<Self, Error> {
-        if b.len() > MAX_BYTES + 4 + ED_SIGNATURE_LEN + PQ_SIGNATURE_LEN {
+        if b.len() > MAX_BYTES + 4 + PQ_SIGNATURE_LEN {
             return Err(Error);
         }
         let mut r = Reader::new(b)?;
@@ -254,10 +253,9 @@ impl SignedResponse {
             return Err(Error);
         }
         let tbs = r.take(n)?.to_vec();
-        let ed = r.take(ED_SIGNATURE_LEN)?.to_vec();
         let pq = r.take(PQ_SIGNATURE_LEN)?.to_vec();
         r.done()?;
-        let v = Self { tbs, ed, pq };
+        let v = Self { tbs, pq };
         if v.encode()?.as_slice() != b {
             return Err(Error);
         }
@@ -270,7 +268,7 @@ struct Reader<'a> {
 }
 impl<'a> Reader<'a> {
     fn new(b: &'a [u8]) -> Result<Self, Error> {
-        if b.len() > MAX_BYTES + 4 + ED_SIGNATURE_LEN + PQ_SIGNATURE_LEN {
+        if b.len() > MAX_BYTES + 4 + PQ_SIGNATURE_LEN {
             return Err(Error);
         }
         Ok(Self { b, p: 0 })

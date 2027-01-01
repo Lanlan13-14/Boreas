@@ -23,7 +23,8 @@ use std::{
 };
 
 #[cfg(target_os = "linux")]
-const MAGIC: &[u8; 8] = b"BRTS\0\0\0\x01";
+/// v2 store: entries hold only raw candidate + ML-DSA-65 signature.
+const MAGIC: &[u8; 8] = b"BRTS\0\0\0\x02";
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 const LINUX_O_NOFOLLOW: i32 = 0o100_000;
 #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
@@ -81,7 +82,6 @@ pub enum ImportResult {
 #[derive(Clone)]
 struct Entry {
     raw: Vec<u8>,
-    ed: Vec<u8>,
     pq: Vec<u8>,
 }
 #[cfg(target_os = "linux")]
@@ -215,7 +215,6 @@ impl DurableTrustStore {
     pub fn import(
         &mut self,
         raw: &[u8],
-        ed: &[u8],
         pq: &[u8],
         pin: &NetworkRootPin,
         trusted_now_us: u64,
@@ -227,7 +226,7 @@ impl DurableTrustStore {
             return Err(Error::WrongNetwork);
         }
         let verified =
-            root_authorization::verify_raw(raw, ed, pq, pin, self.net_id, trusted_now_us)
+            root_authorization::verify_raw(raw, pq, pin, self.net_id, trusted_now_us)
                 .map_err(|_| Error::BadAuthorization)?;
         let (key, generation) = identity(&verified)?;
         if self.conflicts.contains_key(&key) {
@@ -250,7 +249,6 @@ impl DurableTrustStore {
                         first: old.clone(),
                         second: Entry {
                             raw: raw.to_vec(),
-                            ed: ed.to_vec(),
                             pq: pq.to_vec(),
                         },
                     },
@@ -269,7 +267,6 @@ impl DurableTrustStore {
             key,
             Entry {
                 raw: raw.to_vec(),
-                ed: ed.to_vec(),
                 pq: pq.to_vec(),
             },
         );
@@ -284,12 +281,11 @@ impl DurableTrustStore {
     pub fn import(
         &mut self,
         raw: &[u8],
-        ed: &[u8],
         pq: &[u8],
         pin: &NetworkRootPin,
         trusted_now_us: u64,
     ) -> Result<ImportResult, Error> {
-        let _ = (self, raw, ed, pq, pin, trusted_now_us);
+        let _ = (self, raw, pq, pin, trusted_now_us);
         Err(Error::Unsupported)
     }
 
@@ -428,7 +424,7 @@ fn verify_entry(
     n: [u8; 16],
     now: u64,
 ) -> Result<VerifiedIssuerAuthorization, Error> {
-    root_authorization::verify_raw(&e.raw, &e.ed, &e.pq, p, n, now)
+    root_authorization::verify_raw(&e.raw, &e.pq, p, n, now)
         .map_err(|_| Error::BadAuthorization)
 }
 #[cfg(target_os = "linux")]
@@ -439,7 +435,7 @@ fn verify_persisted(
 ) -> Result<VerifiedIssuerAuthorization, Error> {
     let c = root_authorization::RootAuthorizationCandidate::decode_candidate(&e.raw)
         .map_err(|_| Error::BadAuthorization)?;
-    root_authorization::verify_raw(&e.raw, &e.ed, &e.pq, p, n, c.not_before)
+    root_authorization::verify_raw(&e.raw, &e.pq, p, n, c.not_before)
         .map_err(|_| Error::BadAuthorization)
 }
 #[cfg(target_os = "linux")]
@@ -653,11 +649,10 @@ fn putblob(b: &mut Vec<u8>, x: &[u8]) -> Result<(), Error> {
 }
 #[cfg(target_os = "linux")]
 fn putentry(b: &mut Vec<u8>, e: &Entry) -> Result<(), Error> {
-    if e.raw.len() > MAX_CANDIDATE_BYTES || e.ed.len() > 64 || e.pq.len() > 4627 {
+    if e.raw.len() > MAX_CANDIDATE_BYTES || e.pq.len() > 4627 {
         return Err(Error::TooLarge);
     }
     putblob(b, &e.raw)?;
-    putblob(b, &e.ed)?;
     putblob(b, &e.pq)
 }
 #[cfg(target_os = "linux")]
@@ -696,7 +691,6 @@ impl<'a> Reader<'a> {
     fn entry(&mut self) -> Result<Entry, Error> {
         Ok(Entry {
             raw: self.blob(MAX_CANDIDATE_BYTES)?.to_vec(),
-            ed: self.blob(64)?.to_vec(),
             pq: self.blob(4627)?.to_vec(),
         })
     }
@@ -716,11 +710,8 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     static ID: AtomicU64 = AtomicU64::new(1);
     const NET: [u8; 16] = [7; 16];
-    fn keypair(seed: u8) -> (PKey<Private>, PKey<Private>) {
-        (
-            PKey::generate_ed25519().unwrap(),
-            PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[seed; 32]).unwrap(),
-        )
+    fn keypair(seed: u8) -> PKey<Private> {
+        PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[seed; 32]).unwrap()
     }
     fn signature(k: &PKey<Private>, m: &[u8]) -> Vec<u8> {
         let mut s = Signer::new_without_digest(k).unwrap();
@@ -729,17 +720,16 @@ mod tests {
     fn signed(
         generation: u64,
         issuer: u8,
-        issuer_keys: &(PKey<Private>, PKey<Private>),
-        roots: &(PKey<Private>, PKey<Private>),
-    ) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        issuer_key: &PKey<Private>,
+        root: &PKey<Private>,
+    ) -> (Vec<u8>, Vec<u8>) {
         let c = RootAuthorizationCandidate {
             net_id: NET,
             issuer_key_id: vec![issuer],
             issuer_generation: generation,
             purpose: Purpose::Identity,
-            ed25519_public_key_der: issuer_keys.0.public_key_to_der().unwrap(),
             mldsa_parameter_set: boreas_proto::objects::MldsaParameterSet::Mldsa65,
-            mldsa_public_key_der: issuer_keys.1.public_key_to_der().unwrap(),
+            mldsa_public_key_der: issuer_key.public_key_to_der().unwrap(),
             scope: Scope::Identity {
                 roles: vec![NodeRole::Edge],
                 home_cores: vec![1],
@@ -750,16 +740,15 @@ mod tests {
             may_delegate: false,
         };
         let raw = c.encode_candidate().unwrap();
-        let mut msg = b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE\0".to_vec();
+        let mut msg = b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE-V2\0".to_vec();
         msg.extend_from_slice(&raw);
-        (raw, signature(&roots.0, &msg), signature(&roots.1, &msg))
+        (raw, signature(root, &msg))
     }
-    fn pin(r: &(PKey<Private>, PKey<Private>)) -> NetworkRootPin {
+    fn pin(r: &PKey<Private>) -> NetworkRootPin {
         NetworkRootPin::provisioned(
             NET,
-            r.0.public_key_to_der().unwrap(),
             boreas_proto::objects::MldsaParameterSet::Mldsa65,
-            r.1.public_key_to_der().unwrap(),
+            r.public_key_to_der().unwrap(),
         )
         .unwrap()
     }
@@ -777,12 +766,12 @@ mod tests {
         let roots = keypair(1);
         let issuer = keypair(2);
         let p = pin(&roots);
-        let (raw, ed, pq) = signed(1, 3, &issuer, &roots);
+        let (raw, pq) = signed(1, 3, &issuer, &roots);
         let (d, path) = dir();
         let uid = fs::metadata(&d).unwrap().uid();
         let mut s = DurableTrustStore::open(&path, NET, &p, uid).unwrap();
         assert_eq!(
-            s.import(&raw, &ed, &pq, &p, 10).unwrap(),
+            s.import(&raw, &pq, &p, 10).unwrap(),
             ImportResult::Added
         );
         assert!(s.issuer(&[3], &p, 99).unwrap().is_some());
@@ -791,7 +780,7 @@ mod tests {
             Err(Error::BadAuthorization)
         ));
         assert_eq!(
-            s.import(&raw, &ed, &pq, &p, 11).unwrap(),
+            s.import(&raw, &pq, &p, 11).unwrap(),
             ImportResult::DuplicateNotRenewed
         );
         drop(s);
@@ -806,11 +795,11 @@ mod tests {
             Err(Error::WrongNetwork)
         ));
         drop(s);
-        let mut bad = ed.clone();
+        let mut bad = pq.clone();
         bad[0] ^= 1;
         let mut s = DurableTrustStore::open(&path, NET, &p, uid).unwrap();
         assert!(matches!(
-            s.import(&raw, &bad, &pq, &p, 11),
+            s.import(&raw, &bad, &p, 11),
             Err(Error::BadAuthorization)
         ));
         drop(s);
@@ -823,13 +812,13 @@ mod tests {
         let p = pin(&roots);
         let (d, path) = dir();
         let uid = fs::metadata(&d).unwrap().uid();
-        let (raw, ed, pq) = signed(1, 4, &issuer, &roots);
+        let (raw, pq) = signed(1, 4, &issuer, &roots);
         let mut s = DurableTrustStore::open(&path, NET, &p, uid).unwrap();
-        s.import(&raw, &ed, &pq, &p, 10).unwrap();
+        s.import(&raw, &pq, &p, 10).unwrap();
         drop(s);
         let bytes = fs::read(&path).unwrap();
         let (net, root, mut entries, conflicts) = decode(&bytes).unwrap();
-        entries.get_mut(&[4][..]).unwrap().ed[0] ^= 1;
+        entries.get_mut(&[4][..]).unwrap().pq[0] ^= 1;
         let bytes = encode(net, root, &entries, &conflicts).unwrap();
         fs::write(&path, &bytes).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
@@ -847,16 +836,16 @@ mod tests {
         let (d, path) = dir();
         let uid = fs::metadata(&d).unwrap().uid();
         let mut s = DurableTrustStore::open(&path, NET, &p, uid).unwrap();
-        let (a, ae, ap) = signed(2, 9, &issuer, &roots);
-        let (b, be, bp) = signed(1, 9, &issuer, &roots);
-        s.import(&a, &ae, &ap, &p, 10).unwrap();
+        let (a, ap) = signed(2, 9, &issuer, &roots);
+        let (b, bp) = signed(1, 9, &issuer, &roots);
+        s.import(&a, &ap, &p, 10).unwrap();
         assert!(matches!(
-            s.import(&b, &be, &bp, &p, 10),
+            s.import(&b, &bp, &p, 10),
             Err(Error::StaleGeneration)
         ));
-        let (c, ce, cp) = signed(2, 9, &keypair(6), &roots);
+        let (c, cp) = signed(2, 9, &keypair(6), &roots);
         assert!(matches!(
-            s.import(&c, &ce, &cp, &p, 10),
+            s.import(&c, &cp, &p, 10),
             Err(Error::Equivocation)
         ));
         assert_eq!(
@@ -887,9 +876,9 @@ mod tests {
             Err(Error::Busy)
         ));
         s.fail_next_commit = true;
-        let (raw, ed, pq) = signed(1, 1, &issuer, &roots);
+        let (raw, pq) = signed(1, 1, &issuer, &roots);
         assert!(matches!(
-            s.import(&raw, &ed, &pq, &p, 10),
+            s.import(&raw, &pq, &p, 10),
             Err(Error::Io(_))
         ));
         assert!(matches!(s.issuer(&[1], &p, 10), Err(Error::Poisoned)));
@@ -936,7 +925,6 @@ mod tests {
         let mut c = BTreeMap::new();
         let x = Entry {
             raw: vec![1],
-            ed: vec![2],
             pq: vec![3],
         };
         e.insert(vec![4], x.clone());
@@ -967,11 +955,9 @@ mod unsupported_tests {
 
     #[test]
     fn open_returns_unsupported_without_backend_state() {
-        let ed = PKey::generate_ed25519().unwrap();
         let pq = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[1; 32]).unwrap();
         let pin = NetworkRootPin::provisioned(
             [7; 16],
-            ed.public_key_to_der().unwrap(),
             boreas_proto::objects::MldsaParameterSet::Mldsa65,
             pq.public_key_to_der().unwrap(),
         )

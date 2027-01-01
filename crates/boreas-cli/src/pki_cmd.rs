@@ -7,7 +7,7 @@
 //! - `boreas pki sign-status --ca-dir <DIR> --out <FILE> --sequence <N> [--ttl-seconds <1..86400>]`
 //! - `boreas pki sign-policy --ca-dir <DIR> --out-dir <DIR> --sequence <N> [--ttl-seconds <1..315360000>] [--overlay-prefix <RFC1918-/16>]`
 //! - `boreas pki verify-bundle --material-dir <DIR> [--roots <FILE>] [--require-peer]`
-//! - `boreas pki verify-policy --tbs-file <FILE> --ed25519-signature-file <FILE> --mldsa65-signature-file <FILE> --net-id <32HEX> --root-ed25519-der <FILE> --root-mldsa65-der <FILE>`
+//! - `boreas pki verify-policy --tbs-file <FILE> --mldsa65-signature-file <FILE> --net-id <32HEX> --root-mldsa65-der <FILE>`
 
 #[cfg(feature = "openssl-inner-tls")]
 mod pool_migration;
@@ -31,12 +31,12 @@ pub fn pki_usage() -> &'static str {
   boreas pki stage-pool-migration --ca-dir <DIR> --out <NEW-FILE> <migration inputs>
   boreas pki verify-pool-migration --staged-identity <FILE> <migration inputs>
     migration inputs: --legacy-identity <FILE> --roots <FILE> --expected-root-fingerprint <64HEX>
-                      --tbs-file <FILE> --ed25519-signature-file <FILE> --mldsa65-signature-file <FILE>
+                      --tbs-file <FILE> --mldsa65-signature-file <FILE>
   boreas pki core-request <new-private-dir> <net-id> <core> <issuer-generation> <validity-days>
   boreas pki core-authorize <offline-ca-dir> <previous-roots> <core.request> <new-roots> <expected-core>
   boreas pki core-sign-lsa <private-dir> <roots> <new-lsa> <core-generation> <seq> <ttl-seconds> [<peer:rtt-ms:loss-ppm>...]
   boreas pki verify-bundle --material-dir <DIR> [--roots <FILE>] [--require-peer]
-  boreas pki verify-policy --tbs-file <FILE> --ed25519-signature-file <FILE> --mldsa65-signature-file <FILE> --net-id <32HEX> --root-ed25519-der <FILE> --root-mldsa65-der <FILE> [--record-state --state-file <ABSOLUTE> (--expect-first-use | --expect-seq <N> --expect-hash <64HEX>)]"
+  boreas pki verify-policy --tbs-file <FILE> --mldsa65-signature-file <FILE> --net-id <32HEX> --root-mldsa65-der <FILE> [--record-state --state-file <ABSOLUTE> (--expect-first-use | --expect-seq <N> --expect-hash <64HEX>)]"
 }
 
 #[cfg(feature = "openssl-inner-tls")]
@@ -495,10 +495,8 @@ fn cmd_verify_policy(args: &[String]) -> Result<(), String> {
 
     let required = [
         "--tbs-file",
-        "--ed25519-signature-file",
         "--mldsa65-signature-file",
         "--net-id",
-        "--root-ed25519-der",
         "--root-mldsa65-der",
     ];
     let record_flags = [
@@ -595,33 +593,23 @@ fn cmd_verify_policy(args: &[String]) -> Result<(), String> {
     let net_id = parse_net_id_hex(values["--net-id"])
         .map_err(|e| format!("pki verify-policy: invalid --net-id: {e}"))?;
     let tbs = read_input(Path::new(values["--tbs-file"]), 16 * 1024, "TBS")?;
-    let ed_sig = read_input(
-        Path::new(values["--ed25519-signature-file"]),
-        64,
-        "Ed25519 signature",
-    )?;
     let pq_sig = read_input(
         Path::new(values["--mldsa65-signature-file"]),
         3309,
         "ML-DSA-65 signature",
     )?;
-    if ed_sig.len() != 64 || pq_sig.len() != 3309 {
+    if pq_sig.len() != 3309 {
         return Err("pki verify-policy: signature has invalid length".to_string());
     }
-    let ed_der = read_input(
-        Path::new(values["--root-ed25519-der"]),
-        4096,
-        "Ed25519 root key",
-    )?;
     let pq_der = read_input(
         Path::new(values["--root-mldsa65-der"]),
         4096,
         "ML-DSA-65 root key",
     )?;
-    let pin = NetworkRootPin::provisioned(net_id, ed_der, MldsaParameterSet::Mldsa65, pq_der)
+    let pin = NetworkRootPin::provisioned(net_id, MldsaParameterSet::Mldsa65, pq_der)
         .map_err(|e| format!("pki verify-policy: invalid root pin: {e}"))?;
     let now = now_utc_us()?;
-    let verified = verify_network_policy(&tbs, &ed_sig, &pq_sig, &pin, net_id, now)
+    let verified = verify_network_policy(&tbs, &pq_sig, &pin, net_id, now)
         .map_err(|e| format!("pki verify-policy failed: {e}"))?;
     let overlay = verified.overlay_base();
     let (issued, expires) = verified.validity();
@@ -715,9 +703,7 @@ mod verify_policy_cli_tests {
         let mut args = Vec::new();
         for (flag, file, bytes) in [
             ("--tbs-file", "tbs", vec![1]),
-            ("--ed25519-signature-file", "ed", vec![0; 64]),
             ("--mldsa65-signature-file", "pq", vec![0; 3309]),
-            ("--root-ed25519-der", "ed.der", vec![1]),
             ("--root-mldsa65-der", "pq.der", vec![1]),
         ] {
             fs::write(dir.join(file), bytes).unwrap();
@@ -752,21 +738,9 @@ mod verify_policy_cli_tests {
         );
     }
 
-    fn keys(dir: &Path, suffix: &str) -> (PathBuf, PathBuf, Vec<u8>, Vec<u8>) {
-        let ed_key = dir.join(format!("{suffix}.ed.key"));
+    fn keys(dir: &Path, suffix: &str) -> (PathBuf, Vec<u8>) {
         let pq_key = dir.join(format!("{suffix}.pq.key"));
-        let ed_pub = dir.join(format!("{suffix}.ed.der"));
         let pq_pub = dir.join(format!("{suffix}.pq.der"));
-        openssl(
-            dir,
-            &[
-                "genpkey",
-                "-algorithm",
-                "ED25519",
-                "-out",
-                ed_key.to_str().unwrap(),
-            ],
-        );
         openssl(
             dir,
             &[
@@ -782,19 +756,6 @@ mod verify_policy_cli_tests {
             &[
                 "pkey",
                 "-in",
-                ed_key.to_str().unwrap(),
-                "-pubout",
-                "-outform",
-                "DER",
-                "-out",
-                ed_pub.to_str().unwrap(),
-            ],
-        );
-        openssl(
-            dir,
-            &[
-                "pkey",
-                "-in",
                 pq_key.to_str().unwrap(),
                 "-pubout",
                 "-outform",
@@ -803,45 +764,34 @@ mod verify_policy_cli_tests {
                 pq_pub.to_str().unwrap(),
             ],
         );
-        (
-            ed_key,
-            pq_key,
-            fs::read(ed_pub).unwrap(),
-            fs::read(pq_pub).unwrap(),
-        )
+        (pq_key, fs::read(pq_pub).unwrap())
     }
 
     fn sign(
         dir: &Path,
-        keys: &(PathBuf, PathBuf, Vec<u8>, Vec<u8>),
+        keys: &(PathBuf, Vec<u8>),
         tbs: &[u8],
         suffix: &str,
-    ) -> (Vec<u8>, Vec<u8>) {
+    ) -> Vec<u8> {
         let input = NetworkPolicyCandidate::signature_input(tbs).unwrap();
         let input_path = dir.join(format!("{suffix}.input"));
-        let ed_sig_path = dir.join(format!("{suffix}.ed.sig"));
         let pq_sig_path = dir.join(format!("{suffix}.pq.sig"));
         fs::write(&input_path, input).unwrap();
-        for (key, sig) in [(&keys.0, &ed_sig_path), (&keys.1, &pq_sig_path)] {
-            openssl(
-                dir,
-                &[
-                    "pkeyutl",
-                    "-sign",
-                    "-rawin",
-                    "-inkey",
-                    key.to_str().unwrap(),
-                    "-in",
-                    input_path.to_str().unwrap(),
-                    "-out",
-                    sig.to_str().unwrap(),
-                ],
-            );
-        }
-        (
-            fs::read(ed_sig_path).unwrap(),
-            fs::read(pq_sig_path).unwrap(),
-        )
+        openssl(
+            dir,
+            &[
+                "pkeyutl",
+                "-sign",
+                "-rawin",
+                "-inkey",
+                keys.0.to_str().unwrap(),
+                "-in",
+                input_path.to_str().unwrap(),
+                "-out",
+                pq_sig_path.to_str().unwrap(),
+            ],
+        );
+        fs::read(pq_sig_path).unwrap()
     }
 
     fn policy(now: u64, fingerprint: [u8; 32]) -> Vec<u8> {
@@ -849,7 +799,7 @@ mod verify_policy_cli_tests {
             net_id: [3; 16],
             root_key_fingerprint: fingerprint,
             overlay_base: [10, 20, 0, 0],
-            version: 1,
+            version: boreas_proto::network_policy::SCHEMA_VERSION,
             seq: 4,
             issued_at: now.saturating_sub(60_000_000),
             expires: now.saturating_add(60_000_000),
@@ -861,17 +811,13 @@ mod verify_policy_cli_tests {
     fn write_material(
         dir: &Path,
         tbs: &[u8],
-        ed_sig: &[u8],
         pq_sig: &[u8],
-        ed_der: &[u8],
         pq_der: &[u8],
     ) -> Vec<String> {
         let mut args = Vec::new();
         for (flag, name, bytes) in [
             ("--tbs-file", "tbs", tbs),
-            ("--ed25519-signature-file", "ed.sig", ed_sig),
             ("--mldsa65-signature-file", "pq.sig", pq_sig),
-            ("--root-ed25519-der", "ed.der", ed_der),
             ("--root-mldsa65-der", "pq.der", pq_der),
         ] {
             fs::write(dir.join(name), bytes).unwrap();
@@ -900,21 +846,20 @@ mod verify_policy_cli_tests {
         let root = keys(&dir, "root");
         let pin = boreas_pki::root_authorization::NetworkRootPin::provisioned(
             [3; 16],
-            root.2.clone(),
             boreas_proto::objects::MldsaParameterSet::Mldsa65,
-            root.3.clone(),
+            root.1.clone(),
         )
         .unwrap();
         let tbs = policy(now_utc_us().unwrap(), pin.fingerprint().unwrap());
-        let (ed_sig, pq_sig) = sign(&dir, &root, &tbs, "valid");
-        let mut args = write_material(&dir, &tbs, &ed_sig, &pq_sig, &root.2, &root.3);
-        let original = ["tbs", "ed.sig", "pq.sig", "ed.der", "pq.der"]
+        let pq_sig = sign(&dir, &root, &tbs, "valid");
+        let mut args = write_material(&dir, &tbs, &pq_sig, &root.1);
+        let original = ["tbs", "pq.sig", "pq.der"]
             .map(|name| fs::read(dir.join(name)).unwrap());
         assert!(
             invoke(&args).is_ok(),
             "valid signatures and current local time window should pass"
         );
-        for (name, expected) in ["tbs", "ed.sig", "pq.sig", "ed.der", "pq.der"]
+        for (name, expected) in ["tbs", "pq.sig", "pq.der"]
             .into_iter()
             .zip(&original)
         {
@@ -925,11 +870,15 @@ mod verify_policy_cli_tests {
             );
         }
 
-        let mut bad_ed = ed_sig.clone();
-        bad_ed[0] ^= 1;
-        fs::write(dir.join("ed.sig"), &bad_ed).unwrap();
-        assert!(invoke(&args).is_err());
-        fs::write(dir.join("ed.sig"), &ed_sig).unwrap();
+        // Legacy Ed25519 flags are unknown arguments now: must Err, never silently accepted.
+        {
+            let mut legacy_args = args.clone();
+            legacy_args.extend([
+                "--ed25519-signature-file".to_string(),
+                dir.join("pq.sig").to_string_lossy().into_owned(),
+            ]);
+            assert!(invoke(&legacy_args).is_err());
+        }
         let mut bad_pq = pq_sig.clone();
         bad_pq[0] ^= 1;
         fs::write(dir.join("pq.sig"), &bad_pq).unwrap();
@@ -937,33 +886,31 @@ mod verify_policy_cli_tests {
         fs::write(dir.join("pq.sig"), &pq_sig).unwrap();
 
         let wrong_root = keys(&dir, "wrong");
-        fs::write(dir.join("ed.der"), &wrong_root.2).unwrap();
-        fs::write(dir.join("pq.der"), &wrong_root.3).unwrap();
+        fs::write(dir.join("pq.der"), &wrong_root.1).unwrap();
         assert!(invoke(&args).is_err(), "a pin for the wrong root must fail");
-        fs::write(dir.join("ed.der"), &root.2).unwrap();
-        fs::write(dir.join("pq.der"), &root.3).unwrap();
+        fs::write(dir.join("pq.der"), &root.1).unwrap();
 
         let expired = NetworkPolicyCandidate {
             net_id: [3; 16],
             root_key_fingerprint: pin.fingerprint().unwrap(),
             overlay_base: [10, 20, 0, 0],
-            version: 1,
+            version: boreas_proto::network_policy::SCHEMA_VERSION,
             seq: 5,
             issued_at: 1,
             expires: 2,
         }
         .encode_tbs()
         .unwrap();
-        let (expired_ed, expired_pq) = sign(&dir, &root, &expired, "expired");
-        args = write_material(&dir, &expired, &expired_ed, &expired_pq, &root.2, &root.3);
+        let expired_pq = sign(&dir, &root, &expired, "expired");
+        args = write_material(&dir, &expired, &expired_pq, &root.1);
 
-        let expired_snapshot = ["tbs", "ed.sig", "pq.sig", "ed.der", "pq.der"]
+        let expired_snapshot = ["tbs", "pq.sig", "pq.der"]
             .map(|name| fs::read(dir.join(name)).unwrap());
         assert!(
             invoke(&args).is_err(),
             "a correctly signed expired candidate must fail"
         );
-        for (name, expected) in ["tbs", "ed.sig", "pq.sig", "ed.der", "pq.der"]
+        for (name, expected) in ["tbs", "pq.sig", "pq.der"]
             .into_iter()
             .zip(expired_snapshot)
         {
@@ -986,9 +933,8 @@ mod verify_policy_cli_tests {
         let root = keys(&dir, "equiv-root");
         let pin = boreas_pki::root_authorization::NetworkRootPin::provisioned(
             [3; 16],
-            root.2.clone(),
             boreas_proto::objects::MldsaParameterSet::Mldsa65,
-            root.3.clone(),
+            root.1.clone(),
         )
         .unwrap();
         let fingerprint = pin.fingerprint().unwrap();
@@ -998,7 +944,7 @@ mod verify_policy_cli_tests {
                 net_id: [3; 16],
                 root_key_fingerprint: fingerprint,
                 overlay_base: [10, 20, 0, 0],
-                version: 1,
+                version: boreas_proto::network_policy::SCHEMA_VERSION,
                 seq,
                 issued_at: now.saturating_sub(60_000_000),
                 expires,
@@ -1007,8 +953,8 @@ mod verify_policy_cli_tests {
             .unwrap()
         };
         let run_candidate = |raw: &[u8], suffix: &str, extra: &[&str]| -> Result<(), String> {
-            let (ed, pq) = sign(&dir, &root, raw, suffix);
-            let mut args = write_material(&dir, raw, &ed, &pq, &root.2, &root.3);
+            let pq = sign(&dir, &root, raw, suffix);
+            let mut args = write_material(&dir, raw, &pq, &root.1);
             args.extend([
                 "--record-state".into(),
                 "--state-file".into(),
@@ -1019,8 +965,8 @@ mod verify_policy_cli_tests {
         };
 
         let first = candidate(7, now.saturating_add(60_000_000));
-        let (first_ed, first_pq) = sign(&dir, &root, &first, "equiv-first-readonly");
-        let readonly_args = write_material(&dir, &first, &first_ed, &first_pq, &root.2, &root.3);
+        let first_pq = sign(&dir, &root, &first, "equiv-first-readonly");
+        let readonly_args = write_material(&dir, &first, &first_pq, &root.1);
         assert!(
             invoke(&readonly_args).is_ok(),
             "default verification remains read-only"
@@ -1100,9 +1046,8 @@ mod verify_policy_cli_tests {
         let root = keys(&dir, "record-root");
         let pin = boreas_pki::root_authorization::NetworkRootPin::provisioned(
             [3; 16],
-            root.2.clone(),
             boreas_proto::objects::MldsaParameterSet::Mldsa65,
-            root.3.clone(),
+            root.1.clone(),
         )
         .unwrap();
         let now = now_utc_us().unwrap();
@@ -1120,8 +1065,8 @@ mod verify_policy_cli_tests {
             .unwrap()
         };
         let run_candidate = |raw: &[u8], suffix: &str, expected: &[&str]| -> Result<(), String> {
-            let (ed, pq) = sign(&dir, &root, raw, suffix);
-            let mut args = write_material(&dir, raw, &ed, &pq, &root.2, &root.3);
+            let pq = sign(&dir, &root, raw, suffix);
+            let mut args = write_material(&dir, raw, &pq, &root.1);
             args.extend([
                 "--record-state".into(),
                 "--state-file".into(),
@@ -1130,7 +1075,7 @@ mod verify_policy_cli_tests {
             args.extend(expected.iter().map(|x| (*x).to_string()));
             invoke(&args)
         };
-        let first = candidate(4, now.saturating_sub(60_000_000), [10, 20, 0, 0], 1);
+        let first = candidate(4, now.saturating_sub(60_000_000), [10, 20, 0, 0], boreas_proto::network_policy::SCHEMA_VERSION);
         assert!(run_candidate(&first, "record-first", &["--expect-first-use"]).is_ok());
         let fingerprint = pin.fingerprint().unwrap();
         let store =
@@ -1152,7 +1097,7 @@ mod verify_policy_cli_tests {
             )
             .is_ok()
         );
-        let higher = candidate(5, now.saturating_sub(30_000_000), [10, 20, 0, 0], 1);
+        let higher = candidate(5, now.saturating_sub(30_000_000), [10, 20, 0, 0], boreas_proto::network_policy::SCHEMA_VERSION);
         assert!(
             run_candidate(
                 &higher,
@@ -1167,7 +1112,7 @@ mod verify_policy_cli_tests {
                 .current_object_hash()
                 .unwrap(),
         );
-        let lower = candidate(3, now.saturating_sub(20_000_000), [10, 20, 0, 0], 1);
+        let lower = candidate(3, now.saturating_sub(20_000_000), [10, 20, 0, 0], boreas_proto::network_policy::SCHEMA_VERSION);
         assert!(
             run_candidate(
                 &lower,
@@ -1176,7 +1121,7 @@ mod verify_policy_cli_tests {
             )
             .is_err()
         );
-        let conflict = candidate(6, now.saturating_sub(10_000_000), [10, 21, 0, 0], 1);
+        let conflict = candidate(6, now.saturating_sub(10_000_000), [10, 21, 0, 0], boreas_proto::network_policy::SCHEMA_VERSION);
         assert!(
             run_candidate(
                 &conflict,
@@ -1241,7 +1186,7 @@ mod verify_policy_cli_tests {
         {
             use std::os::unix::fs::symlink;
             let link = dir.join("tbs-link");
-            symlink(dir.join("ed"), &link).unwrap();
+            symlink(dir.join("pq"), &link).unwrap();
             let mut linked = args;
             let index = linked.iter().position(|s| s == "--tbs-file").unwrap() + 1;
             linked[index] = link.to_string_lossy().into_owned();
@@ -1287,12 +1232,7 @@ mod verify_policy_cli_tests {
         ])
         .expect("sign-policy");
         let tbs = out_dir.join("tbs.cbor").to_string_lossy().into_owned();
-        let ed_sig = out_dir.join("ed25519.sig").to_string_lossy().into_owned();
         let pq_sig = out_dir.join("mldsa65.sig").to_string_lossy().into_owned();
-        let ed_der = out_dir
-            .join("root-ed25519.der")
-            .to_string_lossy()
-            .into_owned();
         let pq_der = out_dir
             .join("root-mldsa65.der")
             .to_string_lossy()
@@ -1301,14 +1241,10 @@ mod verify_policy_cli_tests {
             "verify-policy",
             "--tbs-file",
             &tbs,
-            "--ed25519-signature-file",
-            &ed_sig,
             "--mldsa65-signature-file",
             &pq_sig,
             "--net-id",
             net_hex,
-            "--root-ed25519-der",
-            &ed_der,
             "--root-mldsa65-der",
             &pq_der,
         ])

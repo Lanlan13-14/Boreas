@@ -53,6 +53,12 @@ impl VerifiedNetworkPolicy {
     /// Convert verified policy to the currently supported runtime context.
     /// A valid signature on a non-default prefix is not runtime permission.
     pub fn require_default_runtime(&self) -> Result<VerifiedNetworkContext, NetworkPolicyError> {
+        // Explicit version gate (defense in depth): only v2 verified
+        // policies become runtime contexts. decode_tbs + verify already
+        // enforce this; keep the gate here so a widened decode cannot leak.
+        if self.version != boreas_proto::network_policy::SCHEMA_VERSION {
+            return Err(NetworkPolicyError::UnsupportedSchemaVersion);
+        }
         if self.overlay_base != crate::OverlayPrefix::DEFAULT.base() {
             return Err(NetworkPolicyError::UnsupportedRuntimePrefix);
         }
@@ -122,6 +128,11 @@ impl VerifiedNetworkContext {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NetworkPolicyError {
     InvalidCandidate,
+    /// TBS schema/issuer/signature-domain version is not the current v2.
+    /// v1 (schema 1, `network-root-v1`, domain version 1) lands here —
+    /// an explicit rejection, distinct from generic malformed input, with
+    /// no fallback.
+    UnsupportedSchemaVersion,
     WrongNetwork,
     WrongRootFingerprint,
     InvalidTime,
@@ -135,11 +146,10 @@ impl fmt::Display for NetworkPolicyError {
 }
 impl std::error::Error for NetworkPolicyError {}
 
-/// Verify the exact raw TBS candidate and both root signatures against an independent pin.
+/// Verify the exact raw TBS candidate and the ML-DSA-65 root signature against an independent pin.
 /// Validity is the half-open interval [issued_at, expires); callers supply their trusted now.
 pub fn verify_network_policy(
     raw_tbs: &[u8],
-    ed25519_signature: &[u8],
     mldsa65_signature: &[u8],
     pin: &NetworkRootPin,
     expected_net_id: [u8; 16],
@@ -147,13 +157,22 @@ pub fn verify_network_policy(
 ) -> Result<VerifiedNetworkPolicy, NetworkPolicyError> {
     if raw_tbs.is_empty()
         || raw_tbs.len() > boreas_proto::network_policy::MAX_TBS_LEN
-        || ed25519_signature.len() != 64
         || mldsa65_signature.len() != 3309
     {
         return Err(NetworkPolicyError::InvalidCandidate);
     }
-    let candidate = NetworkPolicyCandidate::decode_tbs(raw_tbs)
-        .map_err(|_| NetworkPolicyError::InvalidCandidate)?;
+    let candidate = NetworkPolicyCandidate::decode_tbs(raw_tbs).map_err(|e| match e {
+        boreas_proto::network_policy::Error::Invalid(
+            "schema version" | "issuer" | "issuer generation",
+        ) => NetworkPolicyError::UnsupportedSchemaVersion,
+        boreas_proto::network_policy::Error::TooLarge => NetworkPolicyError::InvalidCandidate,
+        boreas_proto::network_policy::Error::Invalid(_) => NetworkPolicyError::InvalidCandidate,
+    })?;
+    // Defense in depth: decode_tbs already gates on SCHEMA_VERSION, but a
+    // future widening of decode must never widen what this verifier accepts.
+    if candidate.version != boreas_proto::network_policy::SCHEMA_VERSION {
+        return Err(NetworkPolicyError::UnsupportedSchemaVersion);
+    }
     if candidate.net_id != expected_net_id || pin.net_id() != expected_net_id {
         return Err(NetworkPolicyError::WrongNetwork);
     }
@@ -168,7 +187,6 @@ pub fn verify_network_policy(
     }
     root_authorization::verify_network_policy_message(
         raw_tbs,
-        ed25519_signature,
         mldsa65_signature,
         pin,
         expected_net_id,
@@ -210,77 +228,129 @@ mod tests {
         sign::Signer,
     };
 
-    fn keys(seed: u8) -> (PKey<Private>, PKey<Private>) {
-        (
-            PKey::generate_ed25519().unwrap(),
-            PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[seed; 32]).unwrap(),
-        )
+    fn keys(seed: u8) -> PKey<Private> {
+        PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[seed; 32]).unwrap()
     }
-    fn make_pin(ed: &PKey<Private>, pq: &PKey<Private>) -> NetworkRootPin {
+    fn make_pin(pq: &PKey<Private>) -> NetworkRootPin {
         NetworkRootPin::provisioned(
             [3; 16],
-            ed.public_key_to_der().unwrap(),
             MldsaParameterSet::Mldsa65,
             pq.public_key_to_der().unwrap(),
         )
         .unwrap()
     }
-    fn sign(ed: &PKey<Private>, pq: &PKey<Private>, raw: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    fn sign(pq: &PKey<Private>, raw: &[u8]) -> Vec<u8> {
         let msg = NetworkPolicyCandidate::signature_input(raw).unwrap();
-        let mut signer = Signer::new_without_digest(ed).unwrap();
-        let es = signer.sign_oneshot_to_vec(&msg).unwrap();
         let mut signer = Signer::new_without_digest(pq).unwrap();
-        (es, signer.sign_oneshot_to_vec(&msg).unwrap())
+        signer.sign_oneshot_to_vec(&msg).unwrap()
     }
-    fn fixture() -> (NetworkRootPin, Vec<u8>, Vec<u8>, Vec<u8>) {
-        let (ed, pq) = keys(7);
-        let pin = make_pin(&ed, &pq);
+    fn fixture() -> (NetworkRootPin, Vec<u8>, Vec<u8>) {
+        let pq = keys(7);
+        let pin = make_pin(&pq);
         let candidate = NetworkPolicyCandidate {
             net_id: [3; 16],
             root_key_fingerprint: pin.fingerprint().unwrap(),
             overlay_base: [10, 20, 0, 0],
-            version: 1,
+            version: boreas_proto::network_policy::SCHEMA_VERSION,
             seq: 4,
             issued_at: 10,
             expires: 20,
         };
         let raw = candidate.encode_tbs().unwrap();
-        let (es, ps) = sign(&ed, &pq, &raw);
-        (pin, raw, es, ps)
+        let ps = sign(&pq, &raw);
+        (pin, raw, ps)
     }
     #[test]
     fn rejects_mldsa87_pin_even_with_valid_mldsa87_signature() {
-        let ed = PKey::generate_ed25519().unwrap();
         let pq87 = PKey::private_key_from_seed(None, KeyType::ML_DSA_87, None, &[9; 32]).unwrap();
-        let pin = NetworkRootPin::provisioned(
+        let pin_result = NetworkRootPin::provisioned(
             [3; 16],
-            ed.public_key_to_der().unwrap(),
             MldsaParameterSet::Mldsa87,
             pq87.public_key_to_der().unwrap(),
-        )
-        .unwrap();
-        let candidate = NetworkPolicyCandidate {
+        );
+        assert!(matches!(pin_result, Err(crate::root_authorization::Error::InvalidRootKey)));
+        let pin = NetworkRootPin::provisioned(
+            [3; 16],
+            MldsaParameterSet::Mldsa65,
+            pq87.public_key_to_der().unwrap(),
+        );
+        assert!(pin.is_err());
+    }
+
+    /// Build a legacy v1 TBS by hand (schema 1, network-root-v1) and sign it
+    /// under the v1 signature domain (u16be 1). Only used to prove explicit
+    /// rejection — production code never constructs v1.
+    fn v1_fixture() -> (NetworkRootPin, Vec<u8>, Vec<u8>) {
+        let pq = keys(17);
+        let pin = make_pin(&pq);
+        let fp = pin.fingerprint().unwrap();
+        // Take the v2 encoding and downgrade the two version-bearing bytes:
+        // envelope key 0 value 2 -> 1, issuer last byte '2' -> '1'.
+        let v2 = NetworkPolicyCandidate {
             net_id: [3; 16],
-            root_key_fingerprint: pin.fingerprint().unwrap(),
+            root_key_fingerprint: fp,
             overlay_base: [10, 20, 0, 0],
-            version: 1,
-            seq: 1,
+            version: boreas_proto::network_policy::SCHEMA_VERSION,
+            seq: 4,
             issued_at: 10,
             expires: 20,
-        };
-        let raw = candidate.encode_tbs().unwrap();
-        let msg = NetworkPolicyCandidate::signature_input(&raw).unwrap();
-        let mut signer = Signer::new_without_digest(&ed).unwrap();
-        let es = signer.sign_oneshot_to_vec(&msg).unwrap();
-        let mut signer = Signer::new_without_digest(&pq87).unwrap();
+        }
+        .encode_tbs()
+        .unwrap();
+        let mut v1 = v2.clone();
+        assert_eq!(v1[2], 2); // schema version byte
+        v1[2] = 1;
+        let pos = v1.windows(15).position(|w| w == b"network-root-v2").unwrap();
+        v1[pos + 14] = b'1';
+        // Sign the v1 TBS under the v1 domain so rejection cannot be
+        // attributed to a merely bad signature.
+        let mut msg = b"BOREAS-MGMT-OBJECT\0".to_vec();
+        msg.extend_from_slice(&1u16.to_be_bytes());
+        msg.push(boreas_proto::network_policy::CANDIDATE_OBJECT_TYPE);
+        msg.extend_from_slice(&(v1.len() as u64).to_be_bytes());
+        msg.extend_from_slice(&v1);
+        let mut signer = Signer::new_without_digest(&pq).unwrap();
         let ps = signer.sign_oneshot_to_vec(&msg).unwrap();
-        assert!(verify_network_policy(&raw, &es, &ps, &pin, [3; 16], 10).is_err());
+        (pin, v1, ps)
     }
 
     #[test]
-    fn verifies_real_dual_signatures_and_fails_closed() {
-        let (pin, raw, es, ps) = fixture();
-        let ok = verify_network_policy(&raw, &es, &ps, &pin, [3; 16], 10).unwrap();
+    fn rejects_explicit_v1_even_with_valid_v1_signature_and_independent_pin() {
+        let (pin, v1, ps) = v1_fixture();
+        // Independent pin check is preserved: right pin, right net, in-window,
+        // valid v1 ML-DSA signature — still an explicit version rejection.
+        assert!(matches!(
+            verify_network_policy(&v1, &ps, &pin, [3; 16], 10),
+            Err(NetworkPolicyError::UnsupportedSchemaVersion)
+        ));
+        // And a v2 signature over the v1 TBS does not help either.
+        let mut msg2 = b"BOREAS-MGMT-OBJECT\0".to_vec();
+        msg2.extend_from_slice(&2u16.to_be_bytes());
+        msg2.push(boreas_proto::network_policy::CANDIDATE_OBJECT_TYPE);
+        msg2.extend_from_slice(&(v1.len() as u64).to_be_bytes());
+        msg2.extend_from_slice(&v1);
+        assert!(NetworkPolicyCandidate::decode_tbs(&v1).is_err());
+        assert_eq!(msg2[19..21], [0, 2]);
+    }
+
+    #[test]
+    fn verifies_v2_valid_signature_and_version_through_runtime() {
+        let (pin, raw, ps) = fixture();
+        let msg = NetworkPolicyCandidate::signature_input(&raw).unwrap();
+        assert_eq!(msg[19..21], [0, 2], "v2 signature domain version");
+        let ok = verify_network_policy(&raw, &ps, &pin, [3; 16], 10).unwrap();
+        assert_eq!(ok.version(), boreas_proto::network_policy::SCHEMA_VERSION);
+        let context = ok.require_default_runtime().unwrap();
+        assert_eq!(
+            context.version(),
+            boreas_proto::network_policy::SCHEMA_VERSION
+        );
+    }
+
+    #[test]
+    fn verifies_real_mldsa_signature_and_fails_closed() {
+        let (pin, raw, ps) = fixture();
+        let ok = verify_network_policy(&raw, &ps, &pin, [3; 16], 10).unwrap();
         assert_eq!(ok.seq(), 4);
         assert_eq!(ok.validity(), (10, 20));
         assert_eq!(ok.policy_digest(), openssl::sha::sha256(&raw));
@@ -289,41 +359,38 @@ mod tests {
         assert_eq!(context.overlay_base(), [10, 20, 0, 0]);
         assert_eq!(context.policy_digest(), ok.policy_digest());
         assert_eq!(context.validity(), ok.validity());
-        let mut bad = es.clone();
-        bad[0] ^= 1;
-        assert!(verify_network_policy(&raw, &bad, &ps, &pin, [3; 16], 10).is_err());
         let mut bad = ps.clone();
         bad[0] ^= 1;
-        assert!(verify_network_policy(&raw, &es, &bad, &pin, [3; 16], 10).is_err());
-        let (wrong_ed, wrong_pq) = keys(8);
-        let wrong = make_pin(&wrong_ed, &wrong_pq);
-        assert!(verify_network_policy(&raw, &es, &ps, &wrong, [3; 16], 10).is_err());
-        assert!(verify_network_policy(&raw, &es, &ps, &pin, [4; 16], 10).is_err());
-        assert!(verify_network_policy(&raw, &es, &ps, &pin, [3; 16], 9).is_err());
-        assert!(verify_network_policy(&raw, &es, &ps, &pin, [3; 16], 20).is_err());
+        assert!(verify_network_policy(&raw, &bad, &pin, [3; 16], 10).is_err());
+        let wrong_pq = keys(8);
+        let wrong = make_pin(&wrong_pq);
+        assert!(verify_network_policy(&raw, &ps, &wrong, [3; 16], 10).is_err());
+        assert!(verify_network_policy(&raw, &ps, &pin, [4; 16], 10).is_err());
+        assert!(verify_network_policy(&raw, &ps, &pin, [3; 16], 9).is_err());
+        assert!(verify_network_policy(&raw, &ps, &pin, [3; 16], 20).is_err());
         let mut parsed = NetworkPolicyCandidate::decode_tbs(&raw).unwrap();
         parsed.seq = 5;
         let changed = parsed.encode_tbs().unwrap();
         assert_ne!(changed, raw);
-        assert!(verify_network_policy(&changed, &es, &ps, &pin, [3; 16], 10).is_err());
+        assert!(verify_network_policy(&changed, &ps, &pin, [3; 16], 10).is_err());
     }
 
     #[test]
     fn signed_private_prefix_is_verifiable_but_not_runtime_bindable() {
-        let (ed, pq) = keys(11);
-        let pin = make_pin(&ed, &pq);
+        let pq = keys(11);
+        let pin = make_pin(&pq);
         let candidate = NetworkPolicyCandidate {
             net_id: [3; 16],
             root_key_fingerprint: pin.fingerprint().unwrap(),
             overlay_base: [10, 21, 0, 0],
-            version: 1,
+            version: boreas_proto::network_policy::SCHEMA_VERSION,
             seq: 1,
             issued_at: 10,
             expires: 20,
         };
         let raw = candidate.encode_tbs().unwrap();
-        let (es, ps) = sign(&ed, &pq, &raw);
-        let verified = verify_network_policy(&raw, &es, &ps, &pin, [3; 16], 10).unwrap();
+        let ps = sign(&pq, &raw);
+        let verified = verify_network_policy(&raw, &ps, &pin, [3; 16], 10).unwrap();
         assert_eq!(verified.overlay_base(), [10, 21, 0, 0]);
         assert_eq!(
             verified.require_default_runtime(),

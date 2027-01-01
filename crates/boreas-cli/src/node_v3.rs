@@ -132,22 +132,19 @@ fn policy(
     owner: u32,
     now: u64,
 ) -> Result<VerifiedNetworkContext, String> {
-    let root_ed = read(&config.materials, "root-ed25519.der", 4096)?;
     let root_pq = read(&config.materials, "root-mldsa65.der", 4096)?;
-    if roots.root_ed25519_pub_der != root_ed || roots.root_mldsa65_pub_der != root_pq {
+    if roots.root_mldsa65_pub_der != root_pq {
         return Err("roots.cbor differs from independently installed root pin".into());
     }
     let pin = boreas_pki::NetworkRootPin::provisioned(
         net,
-        root_ed,
         boreas_proto::objects::MldsaParameterSet::Mldsa65,
         root_pq,
     )
     .map_err(fail)?;
     let raw = read(&config.materials, "network-policy.tbs", 16384)?;
-    let ed = read(&config.materials, "network-policy.ed25519.sig", 128)?;
     let pq = read(&config.materials, "network-policy.mldsa65.sig", 8192)?;
-    let token = verify_network_policy(&raw, &ed, &pq, &pin, net, now).map_err(fail)?;
+    let token = verify_network_policy(&raw, &pq, &pin, net, now).map_err(fail)?;
     let mut store = NetworkPolicyStore::open(
         config.state_dir.join("policy.state"),
         net,
@@ -230,7 +227,6 @@ fn start(config: NodeConfig) -> Result<(), String> {
     .map_err(fail)?;
     let pin = boreas_pki::NetworkRootPin::provisioned(
         context.net_id(),
-        roots.root_ed25519_pub_der.clone(),
         boreas_proto::objects::MldsaParameterSet::Mldsa65,
         roots.root_mldsa65_pub_der.clone(),
     )
@@ -379,14 +375,8 @@ fn start(config: NodeConfig) -> Result<(), String> {
     .map_err(fail)?;
     let (_, grants) = roots.verify_all(context.net_id(), now).map_err(fail)?;
     let attachment_signer = if local.role() == boreas_crypto::NodeRole::Core {
-        let ed_name = "core.ed25519.key";
         let pq_name = "core.mldsa65.key";
-        if super::material_present(&config.materials.join(ed_name))?
-            && super::material_present(&config.materials.join(pq_name))?
-        {
-            let ed =
-                openssl::pkey::PKey::private_key_from_der(&read(&config.materials, ed_name, 8192)?)
-                    .map_err(fail)?;
+        if super::material_present(&config.materials.join(pq_name))? {
             let pq = openssl::pkey::PKey::private_key_from_der(&read(
                 &config.materials,
                 pq_name,
@@ -400,9 +390,6 @@ fn start(config: NodeConfig) -> Result<(), String> {
                         == (boreas_pki::Authority::CoreOperationalKey {
                             core_id: ((local.node_id() >> 8) + 1) as u8,
                         })
-                        && ed
-                            .public_key_to_der()
-                            .is_ok_and(|k| k == g.issuer_record().ed25519_public_key_der)
                         && pq
                             .public_key_to_der()
                             .is_ok_and(|k| k == g.issuer_record().mldsa_public_key_der)
@@ -412,7 +399,6 @@ fn start(config: NodeConfig) -> Result<(), String> {
             Some(Arc::new(Mutex::new(
                 boreas_pki::attachment_signer::CoreAttachmentSigner::open(
                     grant,
-                    ed,
                     pq,
                     &config.state_dir,
                     owner,
@@ -439,16 +425,9 @@ fn start(config: NodeConfig) -> Result<(), String> {
                 now,
             )
             .map_err(fail)?;
-        let ed = openssl::pkey::PKey::private_key_from_pem(&read(
-            &config.materials,
-            "identity.ed25519.key",
-            8192,
-        )?)
-        .map_err(fail)?;
         let pq = openssl::pkey::PKey::private_key_from_pem(&key).map_err(fail)?;
         let signer = boreas_pki::attachment_signer::EdgeAttachmentSigner::open(
             &original,
-            ed,
             pq,
             &config.state_dir.join("edge-attachment"),
             owner,
@@ -791,10 +770,7 @@ fn start(config: NodeConfig) -> Result<(), String> {
     state_stop
 }
 
-type SigningKeyPair = (
-    openssl::pkey::PKey<openssl::pkey::Private>,
-    openssl::pkey::PKey<openssl::pkey::Private>,
-);
+type SigningKeyPair = openssl::pkey::PKey<openssl::pkey::Private>;
 fn publication(
     config: &NodeConfig,
     roots: &RootsBundle,
@@ -811,22 +787,14 @@ fn publication(
     let (_, grants) = roots.verify_all(policy.net_id(), now).map_err(fail)?;
     let mut output = boreas_tunnel::node_runtime::publication::PublicationOwner::new(authority);
     let pair = |prefix: &str| -> Result<Option<SigningKeyPair>, String> {
-        let ed = format!("{prefix}.ed25519.key");
         let pq = format!("{prefix}.mldsa65.key");
-        let a = super::material_present(&config.materials.join(&ed))?;
-        let b = super::material_present(&config.materials.join(&pq))?;
-        if !a && !b {
+        if !super::material_present(&config.materials.join(&pq))? {
             return Ok(None);
         }
-        if a != b {
-            return Err("incomplete restricted online signing pair".into());
-        }
-        Ok(Some((
-            openssl::pkey::PKey::private_key_from_der(&read(&config.materials, &ed, 8192)?)
-                .map_err(fail)?,
+        Ok(Some(
             openssl::pkey::PKey::private_key_from_der(&read(&config.materials, &pq, 32768)?)
                 .map_err(fail)?,
-        )))
+        ))
     };
     for name in [
         "root.ed25519.key",
@@ -838,7 +806,7 @@ fn publication(
             return Err("offline root/IA key must not be installed in node materials".into());
         }
     }
-    if let Some((ed, pq)) = pair("core")? {
+    if let Some(pq) = pair("core")? {
         if local.role() != boreas_crypto::NodeRole::Core {
             return Err("Edge cannot hold CoreOperational keys".into());
         }
@@ -847,9 +815,6 @@ fn publication(
             .iter()
             .find(|a| {
                 a.issuer_record().authority == (Authority::CoreOperationalKey { core_id: core })
-                    && ed
-                        .public_key_to_der()
-                        .is_ok_and(|k| k == a.issuer_record().ed25519_public_key_der)
                     && pq
                         .public_key_to_der()
                         .is_ok_and(|k| k == a.issuer_record().mldsa_public_key_der)
@@ -858,7 +823,6 @@ fn publication(
             .clone();
         let mut signer = OnlineCore::open(
             grant,
-            ed,
             pq,
             &config.state_dir.join("core-publisher.state"),
             owner,
@@ -902,7 +866,7 @@ fn publication(
         locators.dedup_by(|a, b| a.service == b.service && a.url == b.url);
         output = output.with_core(signer, locators).map_err(fail)?;
     }
-    if let Some((ed, pq)) = pair("status")? {
+    if let Some(pq) = pair("status")? {
         if local.role() != boreas_crypto::NodeRole::Core {
             return Err("Edge cannot own the network StatusSigner".into());
         }
@@ -910,9 +874,6 @@ fn publication(
             .iter()
             .find(|a| {
                 a.issuer_record().authority == Authority::StatusSigner
-                    && ed
-                        .public_key_to_der()
-                        .is_ok_and(|k| k == a.issuer_record().ed25519_public_key_der)
                     && pq
                         .public_key_to_der()
                         .is_ok_and(|k| k == a.issuer_record().mldsa_public_key_der)
@@ -921,7 +882,6 @@ fn publication(
             .clone();
         let mut signer = OnlineStatus::open(
             grant,
-            ed,
             pq,
             &config.state_dir.join("status-publisher.state"),
             owner,

@@ -28,27 +28,21 @@ const ROOT_NOT_BEFORE: u64 = 1_000;
 const ROOT_EXPIRES: u64 = 20_000;
 
 struct RootKeys {
-    ed: PKey<Private>,
     pq: PKey<Private>,
 }
 
-fn pair(seed: u8) -> (PKey<Private>, PKey<Private>) {
-    (
-        PKey::generate_ed25519().expect("Ed25519 key"),
-        PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[seed; 32])
-            .expect("ML-DSA-65 key"),
-    )
+fn pq_key(seed: u8) -> PKey<Private> {
+    PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[seed; 32])
+        .expect("ML-DSA-65 key")
 }
 
 fn root_keys() -> RootKeys {
-    let (ed, pq) = pair(3);
-    RootKeys { ed, pq }
+    RootKeys { pq: pq_key(3) }
 }
 
 fn pin(root: &RootKeys) -> NetworkRootPin {
     NetworkRootPin::provisioned(
         NET,
-        root.ed.public_key_to_der().expect("root Ed SPKI"),
         MldsaParameterSet::Mldsa65,
         root.pq.public_key_to_der().expect("root PQ SPKI"),
     )
@@ -65,16 +59,15 @@ fn policy(root: &RootKeys, pin: &NetworkRootPin) -> VerifiedNetworkContext {
         net_id: NET,
         root_key_fingerprint: pin.fingerprint().expect("fingerprint"),
         overlay_base: [10, 20, 0, 0],
-        version: 1,
+        version: boreas_proto::network_policy::SCHEMA_VERSION,
         seq: 1,
         issued_at: ROOT_NOT_BEFORE,
         expires: ROOT_EXPIRES,
     };
     let raw = candidate.encode_tbs().expect("policy TBS");
     let message = NetworkPolicyCandidate::signature_input(&raw).expect("policy signing input");
-    let ed = sign(&root.ed, &message);
     let pq = sign(&root.pq, &message);
-    verify_network_policy(&raw, &ed, &pq, pin, NET, NOW)
+    verify_network_policy(&raw, &pq, pin, NET, NOW)
         .expect("verify policy")
         .require_default_runtime()
         .expect("default policy")
@@ -84,15 +77,13 @@ fn policy(root: &RootKeys, pin: &NetworkRootPin) -> VerifiedNetworkContext {
 fn authorization(
     root: &RootKeys,
     core_id: u8,
-    core_ed: &PKey<Private>,
     core_pq: &PKey<Private>,
-) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+) -> (Vec<u8>, Vec<u8>) {
     let candidate = RootAuthorizationCandidate {
         net_id: NET,
         issuer_key_id: b"core-operational".to_vec(),
         issuer_generation: 1,
         purpose: Purpose::CoreOperational,
-        ed25519_public_key_der: core_ed.public_key_to_der().expect("core Ed SPKI"),
         mldsa_parameter_set: MldsaParameterSet::Mldsa65,
         mldsa_public_key_der: core_pq.public_key_to_der().expect("core PQ SPKI"),
         scope: Scope::CoreOperational { core_id },
@@ -102,9 +93,9 @@ fn authorization(
         may_delegate: false,
     };
     let raw = candidate.encode_candidate().expect("authorization TBS");
-    let mut message = b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE\0".to_vec();
+    let mut message = b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE-V2\0".to_vec();
     message.extend_from_slice(&raw);
-    (raw, sign(&root.ed, &message), sign(&root.pq, &message))
+    (raw, sign(&root.pq, &message))
 }
 
 fn hop(
@@ -128,11 +119,9 @@ fn hop(
     let raw = statement.encode_tbs().expect("hop TBS");
     let mut message = CORE_HOP_DOMAIN.to_vec();
     message.extend_from_slice(&raw);
-    let ed = sign(&root.ed, &message);
     let pq = sign(&root.pq, &message);
     verify_core_hop_key_binding(&CoreHopVerification {
         statement: &raw,
-        ed25519_signature: &ed,
         mldsa65_signature: &pq,
         root: pin,
         expected_core: ExpectedCoreHop::new(CORE, CORE_GEN).expect("expected core"),
@@ -147,7 +136,6 @@ struct Fixture {
     root: RootKeys,
     pin: NetworkRootPin,
     policy: VerifiedNetworkContext,
-    core_ed: PKey<Private>,
     core_pq: PKey<Private>,
     core: VerifiedCoreOperational,
     binding: ChannelBinding,
@@ -157,15 +145,14 @@ fn fixture() -> Fixture {
     let root = root_keys();
     let pin = pin(&root);
     let policy = policy(&root, &pin);
-    let (core_ed, core_pq) = pair(21);
+    let core_pq = pq_key(21);
     let hop = hop(&root, &pin, &policy, &core_pq);
-    let (raw, ed, pq) = authorization(&root, CORE, &core_ed, &core_pq);
-    let core = verify_core_operational(&raw, &ed, &pq, &pin, &hop, NOW).expect("core auth");
+    let (raw, pq) = authorization(&root, CORE, &core_pq);
+    let core = verify_core_operational(&raw, &pq, &pin, &hop, NOW).expect("core auth");
     Fixture {
         root,
         pin,
         policy,
-        core_ed,
         core_pq,
         core,
         binding: ChannelBinding::for_test([0x5a; 32]),
@@ -174,19 +161,17 @@ fn fixture() -> Fixture {
 
 pub(crate) struct DeviceFixture {
     pub(crate) identity: crate::v4_device_identity::VerifiedDeviceIdentity,
-    pub(crate) ed: PKey<Private>,
     pub(crate) pq: PKey<Private>,
     pub(crate) other: crate::v4_device_identity::VerifiedDeviceIdentity,
 }
 
 /// Test-only real root -> IdentityAuthority -> DeviceIdentity chain.
 fn device_identity(f: &Fixture) -> DeviceFixture {
-    let (ia_ed, ia_pq) = pair(50);
-    let (dev_ed, dev_pq) = pair(51);
+    let ia_pq = pq_key(50);
+    let dev_pq = pq_key(51);
     let ia = RootAuthorizationCandidate {
         net_id: NET, issuer_key_id: vec![50], issuer_generation: 1,
         purpose: Purpose::Identity,
-        ed25519_public_key_der: ia_ed.public_key_to_der().unwrap(),
         mldsa_parameter_set: MldsaParameterSet::Mldsa65,
         mldsa_public_key_der: ia_pq.public_key_to_der().unwrap(),
         scope: Scope::Identity { roles: vec![crate::NodeRole::Edge], home_cores: vec![CORE] },
@@ -194,16 +179,15 @@ fn device_identity(f: &Fixture) -> DeviceFixture {
         may_delegate: false,
     };
     let raw = ia.encode_candidate().unwrap();
-    let mut input = b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE\0".to_vec();
+    let mut input = b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE-V2\0".to_vec();
     input.extend_from_slice(&raw);
-    let grant = crate::root_authorization::verify_raw(&raw, &sign(&f.root.ed, &input),
+    let grant = crate::root_authorization::verify_raw(&raw,
         &sign(&f.root.pq, &input), &f.pin, NET, NOW).unwrap();
     let statement = boreas_proto::v4_device_identity::DeviceIdentity {
         net_id: NET, issuer_key_id: vec![50], issuer_generation: 1,
         issuer_authorization_epoch: 1, device_id: DEVICE,
         identity_generation: DEVICE_GEN, seq: 1, not_before: ROOT_NOT_BEFORE,
         expires: ROOT_EXPIRES, previous_object_hash: None, home_core_id: CORE,
-        ed25519_pub: dev_ed.raw_public_key().unwrap().try_into().unwrap(),
         mldsa_pub: dev_pq.raw_public_key().unwrap(), policy_epoch: 1, scope: vec![],
     };
     let expected = crate::v4_device_identity::ExpectedDevice {
@@ -211,29 +195,27 @@ fn device_identity(f: &Fixture) -> DeviceFixture {
         policy_epoch: 1, issuer_epoch: 1,
     };
     let identity_raw = crate::v4_device_identity::issue(&statement, &grant, &f.policy,
-        expected, NOW, &ia_ed.private_key_to_der().unwrap(),
+        expected, NOW,
         &ia_pq.private_key_to_der().unwrap()).unwrap();
     let identity = crate::v4_device_identity::verify(&identity_raw, &grant, &f.policy,
         expected, NOW).unwrap();
     // A second valid root/IA-signed identity demonstrates that signature
     // validity alone does not authorize the expected attachment's keys.
-    let (other_ed, other_pq) = pair(52);
+    let other_pq = pq_key(52);
     let mut statement = statement;
     statement.seq = 2;
-    statement.ed25519_pub = other_ed.raw_public_key().unwrap().try_into().unwrap();
     statement.mldsa_pub = other_pq.raw_public_key().unwrap();
     let other_raw = crate::v4_device_identity::issue(&statement, &grant, &f.policy,
-        expected, NOW, &ia_ed.private_key_to_der().unwrap(),
+        expected, NOW,
         &ia_pq.private_key_to_der().unwrap()).unwrap();
     let other = crate::v4_device_identity::verify(&other_raw, &grant, &f.policy,
         expected, NOW).unwrap();
-    DeviceFixture { identity, ed: dev_ed, pq: dev_pq, other }
+    DeviceFixture { identity, pq: dev_pq, other }
 }
 
 pub(crate) struct AckFixture {
     pub(crate) identity: crate::v4_device_identity::VerifiedDeviceIdentity,
     pub(crate) other: crate::v4_device_identity::VerifiedDeviceIdentity,
-    pub(crate) device_ed: PKey<Private>,
     pub(crate) device_pq: PKey<Private>,
     pub(crate) core: VerifiedCoreOperational,
     pub(crate) directory: crate::v4_address_directory::VerifiedDirectory,
@@ -256,7 +238,7 @@ pub(crate) fn ack_fixture() -> AckFixture {
     let raw = d.encode().unwrap();
     let mut input = crate::v4_address_directory::DOMAIN.to_vec();
     input.extend_from_slice(&raw);
-    let directory = crate::v4_address_directory::verify(&raw, &sign(&f.root.ed, &input),
+    let directory = crate::v4_address_directory::verify(&raw,
         &sign(&f.root.pq, &input), &f.pin, &f.policy, 1, openssl_sha256(&raw), NOW).unwrap();
     let address = crate::v4_lease::LeaseAddress::new(std::net::Ipv4Addr::new(10, 20, 1, 1)).unwrap();
     let binding = crate::v4_lease::LeaseBinding::new(
@@ -266,12 +248,11 @@ pub(crate) fn ack_fixture() -> AckFixture {
         crate::v4_lease::AllocatorEpoch::new(1).unwrap(),
         crate::v4_lease::LeaseEpoch::new(1).unwrap(),
     );
-    let signer = crate::v4_dynamic_lease::LeaseSigner::new(f.core.clone(),
-        &f.core_ed.private_key_to_der().unwrap(), &f.core_pq.private_key_to_der().unwrap()).unwrap();
+    let signer = crate::v4_dynamic_lease::LeaseSigner::new(f.core.clone(), &f.core_pq.private_key_to_der().unwrap()).unwrap();
     let certificate = signer.sign(&directory, &attachment, binding, NOW, NOW + 100, NOW)
         .unwrap().encode().unwrap();
     AckFixture { identity: device.identity, other: device.other,
-        device_ed: device.ed, device_pq: device.pq, core: f.core, directory,
+        device_pq: device.pq, core: f.core, directory,
         attachment, binding, certificate }
 }
 
@@ -279,10 +260,6 @@ fn signer(fixture: &Fixture) -> CoreAttachmentSigner {
     CoreAttachmentSigner::new(
         fixture.core.clone(),
         fixture.binding,
-        &fixture
-            .core_ed
-            .private_key_to_der()
-            .expect("core Ed private DER"),
         &fixture
             .core_pq
             .private_key_to_der()
@@ -339,6 +316,18 @@ fn verify(
         previous_attach_epoch: previous,
         now_us,
     })
+}
+
+#[test]
+fn v1_schema_byte_is_rejected_at_decode_v2_is_accepted() {
+    let fixture = fixture();
+    let grant = grant(fixture.binding, ATTACH_EPOCH, 10_000);
+    let raw = grant.encode_tbs().expect("encode");
+    assert_eq!(raw[0], 2);
+    assert!(AttachmentGrant::decode_tbs(&raw).is_ok()); // v2 positive control
+    let mut v1 = raw.clone();
+    v1[0] = 1; // retired v1 schema version
+    assert_eq!(AttachmentGrant::decode_tbs(&v1), Err(Error::InvalidGrant));
 }
 
 #[test]
@@ -521,7 +510,6 @@ fn session_binding_device_access_target_and_nonce_mismatches_fail() {
     let other_signer = CoreAttachmentSigner::new(
         fixture.core.clone(),
         other_binding,
-        &fixture.core_ed.private_key_to_der().unwrap(),
         &fixture.core_pq.private_key_to_der().unwrap(),
     )
     .unwrap();
@@ -589,12 +577,11 @@ fn wrong_signature_and_wrong_runtime_key_fail() {
         .sign(&grant(fixture.binding, ATTACH_EPOCH, 10_000), NOW)
         .unwrap();
 
-    let mut bad_ed = signed.ed25519_signature().to_vec();
+    let mut bad_ed = signed.mldsa65_signature().to_vec();
     bad_ed[0] ^= 1;
     let tampered = SignedAttachmentGrant::from_parts(
         signed.tbs().to_vec(),
         bad_ed,
-        signed.mldsa65_signature().to_vec(),
     );
     assert_eq!(
         verify(
@@ -605,14 +592,13 @@ fn wrong_signature_and_wrong_runtime_key_fail() {
             None,
             NOW
         ),
-        Err(Error::InvalidEdSignature)
+        Err(Error::InvalidMlDsaSignature)
     );
 
     let mut bad_pq = signed.mldsa65_signature().to_vec();
     bad_pq[0] ^= 1;
     let tampered = SignedAttachmentGrant::from_parts(
         signed.tbs().to_vec(),
-        signed.ed25519_signature().to_vec(),
         bad_pq,
     );
     assert_eq!(
@@ -632,7 +618,6 @@ fn wrong_signature_and_wrong_runtime_key_fail() {
         CoreAttachmentSigner::new(
             fixture.core.clone(),
             fixture.binding,
-            &fixture.root.ed.private_key_to_der().unwrap(),
             &fixture.root.pq.private_key_to_der().unwrap(),
         )
         .err(),
@@ -646,16 +631,16 @@ fn root_authorization_scope_and_hop_key_binding_are_enforced() {
     let policy = policy(&fixture.root, &fixture.pin);
     let hop = hop(&fixture.root, &fixture.pin, &policy, &fixture.core_pq);
 
-    let (raw, ed, pq) = authorization(&fixture.root, CORE + 1, &fixture.core_ed, &fixture.core_pq);
+    let (raw, pq) = authorization(&fixture.root, CORE + 1, &fixture.core_pq);
     assert_eq!(
-        verify_core_operational(&raw, &ed, &pq, &fixture.pin, &hop, NOW).err(),
+        verify_core_operational(&raw, &pq, &fixture.pin, &hop, NOW).err(),
         Some(Error::WrongScope)
     );
 
-    let (other_ed, other_pq) = pair(31);
-    let (raw, ed, pq) = authorization(&fixture.root, CORE, &other_ed, &other_pq);
+    let other_pq = pq_key(31);
+    let (raw, pq) = authorization(&fixture.root, CORE, &other_pq);
     assert_eq!(
-        verify_core_operational(&raw, &ed, &pq, &fixture.pin, &hop, NOW).err(),
+        verify_core_operational(&raw, &pq, &fixture.pin, &hop, NOW).err(),
         Some(Error::WrongHopKey)
     );
 }
@@ -733,7 +718,6 @@ fn address_tokens_from(
     let raw = statement.encode_tbs().unwrap();
     let mut message = ACCESS_DOMAIN.to_vec();
     message.extend_from_slice(&raw);
-    let ed = sign(&f.root.ed, &message);
     let pq = sign(&f.root.pq, &message);
     let expected = ExpectedInitialAccess {
         net_id: NET,
@@ -745,7 +729,6 @@ fn address_tokens_from(
     };
     let access = verify_initial_access(&InitialAccessVerification {
         statement: &raw,
-        ed25519_signature: &ed,
         mldsa65_signature: &pq,
         root: &f.pin,
         policy: &f.policy,
@@ -777,7 +760,7 @@ fn address_tokens_from(
 }
 
 #[test]
-fn dynamic_lease_dual_signatures_bind_session_directory_and_expiry() {
+fn dynamic_lease_mldsa_signature_binds_session_directory_and_expiry() {
     use crate::v4_address_directory::{Directory, Range};
     use crate::v4_dynamic_lease::{LeaseSigner, SignedLease};
     use crate::v4_lease::{
@@ -807,7 +790,6 @@ fn dynamic_lease_dual_signatures_bind_session_directory_and_expiry() {
     message.extend_from_slice(&raw);
     let directory = crate::v4_address_directory::verify(
         &raw,
-        &sign(&f.root.ed, &message),
         &sign(&f.root.pq, &message),
         &f.pin,
         &f.policy,
@@ -818,7 +800,6 @@ fn dynamic_lease_dual_signatures_bind_session_directory_and_expiry() {
     .unwrap();
     let lease_signer = LeaseSigner::new(
         f.core.clone(),
-        &f.core_ed.private_key_to_der().unwrap(),
         &f.core_pq.private_key_to_der().unwrap(),
     )
     .unwrap();
@@ -907,7 +888,7 @@ fn dynamic_lease_dual_signatures_bind_session_directory_and_expiry() {
         .is_err()
     );
     let mut bad = decoded.clone();
-    bad.ed25519[0] ^= 1;
+    bad.mldsa65[0] ^= 1;
     assert!(
         crate::v4_dynamic_lease::verify(
             &bad,
@@ -1034,7 +1015,6 @@ fn dynamic_certificate_is_persisted_before_publication_and_replayed_exactly() {
     msg.extend_from_slice(&raw);
     let directory = crate::v4_address_directory::verify(
         &raw,
-        &sign(&f.root.ed, &msg),
         &sign(&f.root.pq, &msg),
         &f.pin,
         &f.policy,
@@ -1045,7 +1025,6 @@ fn dynamic_certificate_is_persisted_before_publication_and_replayed_exactly() {
     .unwrap();
     let signer = LeaseSigner::new(
         f.core.clone(),
-        &f.core_ed.private_key_to_der().unwrap(),
         &f.core_pq.private_key_to_der().unwrap(),
     )
     .unwrap();
@@ -1219,13 +1198,9 @@ fn dynamic_certificate_is_persisted_before_publication_and_replayed_exactly() {
         )
         .is_err()
     );
-    for ed in [true, false] {
+    for _ed in [true, false] {
         let mut invalid = envelope.clone();
-        if ed {
-            invalid.ed25519[0] ^= 1;
-        } else {
-            invalid.mldsa65[0] ^= 1;
-        }
+        invalid.mldsa65[0] ^= 1;
         assert!(
             crate::v4_dynamic_lease::verify(
                 &invalid,
@@ -1418,7 +1393,7 @@ fn address_dispatch_real_signatures_fence_and_durable_replay() {
         static_reservations: vec![] };
     let raw = d.encode().unwrap();
     let mut msg = crate::v4_address_directory::DOMAIN.to_vec(); msg.extend_from_slice(&raw);
-    let directory = crate::v4_address_directory::verify(&raw, &sign(&f.root.ed, &msg),
+    let directory = crate::v4_address_directory::verify(&raw,
         &sign(&f.root.pq, &msg), &f.pin, &f.policy, 1, openssl_sha256(&raw), NOW).unwrap();
     let span = |n| LeaseDuration::from_micros(n).unwrap();
     let pool = directory.pool(CoreId::new(CORE).unwrap(), span(10), span(100), span(20), span(40)).unwrap();
@@ -1428,18 +1403,18 @@ fn address_dispatch_real_signatures_fence_and_durable_replay() {
     let raw = statement.encode().unwrap();
     assert_eq!(Statement::decode(&raw).unwrap(), statement);
     let mut input = v4_address_fence::DOMAIN.to_vec(); input.extend_from_slice(&raw);
-    let ed = sign(&f.root.ed, &input); let pq = sign(&f.root.pq, &input);
+    let pq = sign(&f.root.pq, &input);
     let digest = openssl_sha256(&raw);
     let generation = attachment.target_core_generation();
-    let fence = v4_address_fence::verify(&raw, &ed, &pq, &f.pin, &directory, &pool, 3, digest, generation, NOW).unwrap();
-    assert!(v4_address_fence::verify(&raw, &ed, &pq, &f.pin, &directory, &pool, 4, digest, generation, NOW).is_err());
-    assert!(v4_address_fence::verify(&raw, &ed, &pq, &f.pin, &directory, &pool, 3, [0; 32], generation, NOW).is_err());
-    assert!(v4_address_fence::verify(&raw, &ed, &pq, &f.pin, &directory, &pool, 3, digest, generation, 10000).is_err());
+    let fence = v4_address_fence::verify(&raw, &pq, &f.pin, &directory, &pool, 3, digest, generation, NOW).unwrap();
+    assert!(v4_address_fence::verify(&raw, &pq, &f.pin, &directory, &pool, 4, digest, generation, NOW).is_err());
+    assert!(v4_address_fence::verify(&raw, &pq, &f.pin, &directory, &pool, 3, [0; 32], generation, NOW).is_err());
+    assert!(v4_address_fence::verify(&raw, &pq, &f.pin, &directory, &pool, 3, digest, generation, 10000).is_err());
     let mut bad = pq.clone(); bad[0] ^= 1;
-    assert!(v4_address_fence::verify(&raw, &ed, &bad, &f.pin, &directory, &pool, 3, digest, generation, NOW).is_err());
-    let mut bad = ed.clone(); bad[0] ^= 1;
-    assert!(v4_address_fence::verify(&raw, &bad, &pq, &f.pin, &directory, &pool, 3, digest, generation, NOW).is_err());
-    let signer = LeaseSigner::new(f.core.clone(), &f.core_ed.private_key_to_der().unwrap(),
+    assert!(v4_address_fence::verify(&raw, &bad, &f.pin, &directory, &pool, 3, digest, generation, NOW).is_err());
+    let mut bad = pq.clone(); bad[0] ^= 1;
+    assert!(v4_address_fence::verify(&raw, &bad, &f.pin, &directory, &pool, 3, digest, generation, NOW).is_err());
+    let signer = LeaseSigner::new(f.core.clone(),
         &f.core_pq.private_key_to_der().unwrap()).unwrap();
     let dir = std::env::temp_dir().join(format!("boreas-address-dispatch-{}-{}", std::process::id(),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
@@ -1470,7 +1445,7 @@ fn address_dispatch_real_signatures_fence_and_durable_replay() {
     let body = crate::v4_device_lease_ack::AckBody::from_certificate(&certificate,
         &f.core, &directory, &attachment, [9; 16], NOW + 2).unwrap();
     let envelope = crate::v4_device_lease_ack::sign_for_identity(&body, &device.identity,
-        &attachment, &device.ed.private_key_to_der().unwrap(),
+        &attachment,
         &device.pq.private_key_to_der().unwrap(), NOW + 2).unwrap();
     let ack = body.into_message(envelope.clone());
     let mut corrupted = ack.clone();
@@ -1506,7 +1481,7 @@ fn address_dispatch_real_signatures_fence_and_durable_replay() {
         &f.core, &directory, &attachment, [19; 16], NOW + 4).unwrap();
     assert_eq!(renewed_body.wire().lease_epoch, epoch + 1);
     let renewed_envelope = crate::v4_device_lease_ack::sign_for_identity(&renewed_body,
-        &device.identity, &attachment, &device.ed.private_key_to_der().unwrap(),
+        &device.identity, &attachment,
         &device.pq.private_key_to_der().unwrap(), NOW + 4).unwrap();
     let renewed_ack = renewed_body.into_message(renewed_envelope);
     let renewed_active = dispatch_verified(&mut alloc, &access, &attachment, &directory,
@@ -1656,7 +1631,6 @@ fn dispatch_renew_commits_one_snapshot_and_failure_writes_no_row() {
     msg.extend_from_slice(&raw);
     let directory = crate::v4_address_directory::verify(
         &raw,
-        &sign(&f.root.ed, &msg),
         &sign(&f.root.pq, &msg),
         &f.pin,
         &f.policy,
@@ -1692,7 +1666,6 @@ fn dispatch_renew_commits_one_snapshot_and_failure_writes_no_row() {
     input.extend_from_slice(&fence_raw);
     let fence = v4_address_fence::verify(
         &fence_raw,
-        &sign(&f.root.ed, &input),
         &sign(&f.root.pq, &input),
         &f.pin,
         &directory,
@@ -1705,7 +1678,6 @@ fn dispatch_renew_commits_one_snapshot_and_failure_writes_no_row() {
     .unwrap();
     let signer = LeaseSigner::new(
         f.core.clone(),
-        &f.core_ed.private_key_to_der().unwrap(),
         &f.core_pq.private_key_to_der().unwrap(),
     )
     .unwrap();
@@ -1779,7 +1751,6 @@ fn dispatch_renew_commits_one_snapshot_and_failure_writes_no_row() {
         &body,
         &device.identity,
         &attachment,
-        &device.ed.private_key_to_der().unwrap(),
         &device.pq.private_key_to_der().unwrap(),
         NOW,
     )
@@ -2020,7 +1991,6 @@ fn dispatch_renew_lost_fence_writes_no_image_and_poisons_allocator() {
     msg.extend_from_slice(&raw);
     let directory = crate::v4_address_directory::verify(
         &raw,
-        &sign(&f.root.ed, &msg),
         &sign(&f.root.pq, &msg),
         &f.pin,
         &f.policy,
@@ -2056,7 +2026,6 @@ fn dispatch_renew_lost_fence_writes_no_image_and_poisons_allocator() {
     input.extend_from_slice(&fence_raw);
     let fence = v4_address_fence::verify(
         &fence_raw,
-        &sign(&f.root.ed, &input),
         &sign(&f.root.pq, &input),
         &f.pin,
         &directory,
@@ -2069,7 +2038,6 @@ fn dispatch_renew_lost_fence_writes_no_image_and_poisons_allocator() {
     .unwrap();
     let signer = LeaseSigner::new(
         f.core.clone(),
-        &f.core_ed.private_key_to_der().unwrap(),
         &f.core_pq.private_key_to_der().unwrap(),
     )
     .unwrap();
@@ -2145,7 +2113,6 @@ fn dispatch_renew_lost_fence_writes_no_image_and_poisons_allocator() {
         &body,
         &device.identity,
         &attachment,
-        &device.ed.private_key_to_der().unwrap(),
         &device.pq.private_key_to_der().unwrap(),
         NOW,
     )
@@ -2289,7 +2256,7 @@ mod current_lease_regressions {
         let mut input = crate::v4_address_directory::DOMAIN.to_vec();
         input.extend_from_slice(&raw);
         let directory = crate::v4_address_directory::verify(
-            &raw, &sign(&f.root.ed, &input), &sign(&f.root.pq, &input),
+            &raw, &sign(&f.root.pq, &input),
             &f.pin, &f.policy, 1, openssl_sha256(&raw), NOW,
         ).unwrap();
         let span = |n| LeaseDuration::from_micros(n).unwrap();
@@ -2303,11 +2270,11 @@ mod current_lease_regressions {
         let mut input = v4_address_fence::DOMAIN.to_vec();
         input.extend_from_slice(&raw);
         let fence = v4_address_fence::verify(
-            &raw, &sign(&f.root.ed, &input), &sign(&f.root.pq, &input),
+            &raw, &sign(&f.root.pq, &input),
             &f.pin, &directory, &pool, 3, openssl_sha256(&raw),
             attachment.target_core_generation(), NOW,
         ).unwrap();
-        let signer = LeaseSigner::new(f.core.clone(), &f.core_ed.private_key_to_der().unwrap(),
+        let signer = LeaseSigner::new(f.core.clone(),
             &f.core_pq.private_key_to_der().unwrap()).unwrap();
         let dir = std::env::temp_dir().join(format!("boreas-current-lease-{}-{}",
             std::process::id(), std::time::SystemTime::now()
@@ -2356,7 +2323,7 @@ mod current_lease_regressions {
         let body = crate::v4_device_lease_ack::AckBody::from_certificate(
             &current.certificate.encode().unwrap(), &f.core, directory, attachment, [9; 16], now).unwrap();
         let envelope = crate::v4_device_lease_ack::sign_for_identity(&body, &device.identity,
-            attachment, &device.ed.private_key_to_der().unwrap(),
+            attachment,
             &device.pq.private_key_to_der().unwrap(), now).unwrap();
         crate::v4_address_dispatch::dispatch_verified(a, access, attachment, directory,
             signer, &device.identity, body.into_message(envelope),
@@ -2405,7 +2372,6 @@ mod current_lease_regressions {
                 address: binding.address().address().octets(),
                 correlation: [9; 16],
                 tbs: Vec::new(),
-                ed25519: Vec::new(),
                 mldsa65: Vec::new(),
             });
             // The ACK makes the row active beyond the original signed window;
@@ -2425,7 +2391,6 @@ mod current_lease_regressions {
                 address: binding.address().address().octets(),
                 correlation: [9; 16],
                 tbs: Vec::new(),
-                ed25519: Vec::new(),
                 mldsa65: Vec::new(),
             });
             assert!(current_lease(a, access, attachment, directory, signer, binding,

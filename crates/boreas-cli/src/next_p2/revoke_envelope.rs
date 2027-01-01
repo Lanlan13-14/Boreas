@@ -17,7 +17,7 @@
 //!   `subject` 为 `Subject::{Device, Group, GroupSession, Session, Core}`；
 //!   `operation` 为 `Operation::{RevokeAccess, RevokeIdentity, RevokeSession}`；
 //!   编码方法为 `Statement::encode` / `Statement::decode`，线格式信封为
-//!   `Envelope { tbs, ed25519, mldsa65 }` 的 `encode` / `decode`。
+//!   `Envelope { tbs, mldsa65 }` 的 `encode` / `decode`。
 //! - 撤销权限没有 `Authority::EdgeAccessRevoker` / `Purpose::Revocation` 枚举：
 //!   `boreas-pki` 的真实授权链是根直签（`GrantAuthority::NetworkRoot`）的
 //!   `RevokeGrantStatement`（含 `RevokeScope::AllEdges` 与能力位
@@ -186,8 +186,8 @@ use openssl::{
 };
 
 /// 签发方材料束：已验证的 revoker 密钥绑定（`VerifiedRevokerKeys`，它内部已核对根直签
-/// grant 的能力位/epoch/窗口与根直签 KeyBinding 的双签名，scope 检查真实生效）+
-/// 对应的两把私钥 DER（`sign_current` 会核对私钥公钥与绑定 SPKI 完全一致）。
+/// grant 能力位、epoch、有效期、根签名与 scope 已验证。绑定的 ML-DSA-65
+/// 私钥由 `sign_current` 校验其公钥与授权 SPKI 一致。
 ///
 /// Edge 侧验签只需要同一把 `VerifiedRevokerKeys`（公钥材料从绑定 SPKI 取），
 /// 因此同一结构体两边通用；它不持有 `NetworkRootPin`——pin 的独立性由调用方
@@ -196,40 +196,26 @@ use openssl::{
 pub struct RevokerKeyBundle {
     /// 已验证绑定（内含 grant scope 能力位与 KeyBinding）。
     pub verified_keys: VerifiedRevokerKeys,
-    /// EdgeAccessRevoker 的 Ed25519 私钥。
-    pub ed_private: PKey<Private>,
     /// EdgeAccessRevoker 的 ML-DSA-65 私钥。
     pub pq_private: PKey<Private>,
 }
 
 #[cfg(feature = "openssl-inner-tls")]
 impl RevokerKeyBundle {
-    /// 用已验证绑定与两把私钥构造。私钥必须与绑定内 SPKI 匹配（类型 Ed25519 /
-    /// ML-DSA-65），否则返回 Err——这是签发前的本地一致性检查，最终仍由
-    /// `sign_current` 回归验签兜底。
+    /// 仅接受 ML-DSA-65 私钥；签发时还须核对已验证的 SPKI 绑定。
     pub fn new(
         verified_keys: VerifiedRevokerKeys,
-        ed_private: PKey<Private>,
         pq_private: PKey<Private>,
     ) -> Result<Self, String> {
-        if !ed_private.is_a(KeyType::ED25519) {
-            return Err("revoker Ed25519 private key has wrong type".to_string());
-        }
         if !pq_private.is_a(KeyType::ML_DSA_65) {
             return Err("revoker ML-DSA-65 private key has wrong type".to_string());
         }
         Ok(Self {
             verified_keys,
-            ed_private,
             pq_private,
         })
     }
 
-    fn ed_private_der(&self) -> Result<Vec<u8>, String> {
-        self.ed_private
-            .private_key_to_der()
-            .map_err(|e| format!("revoker Ed25519 private key encode failed: {e}"))
-    }
     fn pq_private_der(&self) -> Result<Vec<u8>, String> {
         self.pq_private
             .private_key_to_der()
@@ -300,12 +286,10 @@ pub fn issue_revoke_statement(
     now_us: u64,
 ) -> Result<Vec<u8>, String> {
     let statement = statement_from_params(params)?;
-    let ed_der = keys.ed_private_der()?;
     let pq_der = keys.pq_private_der()?;
     let event = sign_current(
         &statement,
         &keys.verified_keys,
-        &ed_der,
         &pq_der,
         now_us,
         params.issuer_generation,
@@ -459,7 +443,6 @@ mod tests {
     const DEV_GEN: u64 = 2;
 
     struct RootKeys {
-        ed: PKey<Private>,
         pq: PKey<Private>,
     }
 
@@ -484,7 +467,6 @@ mod tests {
 
     fn root_keys(seed: u8) -> RootKeys {
         RootKeys {
-            ed: PKey::generate_ed25519().expect("root Ed25519"),
             pq: PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[seed; 32])
                 .expect("root ML-DSA-65"),
         }
@@ -493,7 +475,6 @@ mod tests {
     fn root_pin(keys: &RootKeys) -> NetworkRootPin {
         NetworkRootPin::provisioned(
             NET_ID,
-            keys.ed.public_key_to_der().expect("ed spki"),
             MldsaParameterSet::Mldsa65,
             keys.pq.public_key_to_der().expect("pq spki"),
         )
@@ -505,10 +486,10 @@ mod tests {
         s.sign_oneshot_to_vec(msg).expect("sign")
     }
 
-    fn sign_domain(keys: &RootKeys, domain: &[u8], raw: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    fn sign_domain(keys: &RootKeys, domain: &[u8], raw: &[u8]) -> Vec<u8> {
         let mut m = domain.to_vec();
         m.extend_from_slice(raw);
-        (sign_with(&keys.ed, &m), sign_with(&keys.pq, &m))
+        sign_with(&keys.pq, &m)
     }
 
     struct Fixture {
@@ -518,7 +499,6 @@ mod tests {
         hop_spki: Vec<u8>,
         hop: boreas_pki::v4_core_trust::VerifiedCoreHopKey,
         grant_raw: Vec<u8>,
-        grant_ed_sig: Vec<u8>,
         grant_pq_sig: Vec<u8>,
         scope: VerifiedEdgeAccessRevokeScope,
     }
@@ -531,7 +511,7 @@ mod tests {
             net_id: NET_ID,
             root_key_fingerprint: pin.fingerprint().expect("fp"),
             overlay_base: [10, 20, 0, 0],
-            version: 1,
+            version: boreas_proto::network_policy::SCHEMA_VERSION,
             seq: 1,
             issued_at: NOW,
             expires: WIN_END,
@@ -540,7 +520,6 @@ mod tests {
         let pmsg = NetworkPolicyCandidate::signature_input(&praw).expect("policy input");
         let policy = verify_network_policy(
             &praw,
-            &sign_with(&root.ed, &pmsg),
             &sign_with(&root.pq, &pmsg),
             &pin,
             NET_ID,
@@ -565,10 +544,9 @@ mod tests {
             expires: WIN_END,
         };
         let hop_raw = hop_statement.encode_tbs().expect("hop tbs");
-        let (hed, hpq) = sign_domain(&root, CORE_HOP_SIGNING_DOMAIN, &hop_raw);
+        let hpq = sign_domain(&root, CORE_HOP_SIGNING_DOMAIN, &hop_raw);
         let hop = verify_core_hop_key_binding(&CoreHopVerification {
             statement: &hop_raw,
-            ed25519_signature: &hed,
             mldsa65_signature: &hpq,
             root: &pin,
             expected_core: ExpectedCoreHop::new(CORE_ID, GENERATION).expect("expected hop"),
@@ -593,10 +571,9 @@ mod tests {
             expires: WIN_END,
         };
         let grant_raw = grant_statement.encode_tbs().expect("grant tbs");
-        let (ged, gpq) = sign_domain(&root, GRANT_SIGNING_DOMAIN, &grant_raw);
+        let gpq = sign_domain(&root, GRANT_SIGNING_DOMAIN, &grant_raw);
         let scope = verify_edge_access_revoker_grant(&RevokeGrantVerification {
             grant: &grant_raw,
-            ed25519_signature: &ged,
             mldsa65_signature: &gpq,
             root: &pin,
             policy: &policy,
@@ -612,7 +589,6 @@ mod tests {
             hop_spki,
             hop,
             grant_raw,
-            grant_ed_sig: ged,
             grant_pq_sig: gpq,
             scope,
         }
@@ -621,25 +597,21 @@ mod tests {
     fn revoker_keys(
         fixture: &Fixture,
         seed: u8,
-    ) -> (VerifiedRevokerKeys, PKey<Private>, PKey<Private>) {
-        let ed = PKey::generate_ed25519().expect("revoker ed");
+    ) -> (VerifiedRevokerKeys, PKey<Private>) {
         let pq = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[seed; 32])
             .expect("revoker pq");
         let binding = KeyBinding {
             grant_digest: fixture.scope.grant_digest(),
             key_id: KEY_ID,
-            ed_spki_hash: sha256(&ed.public_key_to_der().expect("ed spki")),
             pq_spki_hash: sha256(&pq.public_key_to_der().expect("pq spki")),
             not_before: NOW,
             expires: WIN_END,
         };
         let raw = binding.encode().expect("binding encode");
-        let (a, b) = sign_domain(&fixture.root, KEY_BINDING_DOMAIN, &raw);
+        let sig = sign_domain(&fixture.root, KEY_BINDING_DOMAIN, &raw);
         let keys = verify_key_binding(
             &raw,
-            &a,
-            &b,
-            &ed.public_key_to_der().expect("ed spki"),
+            &sig,
             &pq.public_key_to_der().expect("pq spki"),
             &fixture.scope,
             &fixture.pin,
@@ -647,13 +619,13 @@ mod tests {
             NOW,
         )
         .expect("verify key binding");
-        (keys, ed, pq)
+        (keys, pq)
     }
 
     fn full_bundle(capabilities: RevokeCapabilities) -> (Fixture, RevokerKeyBundle) {
         let fixture = build_fixture(capabilities);
-        let (keys, ed, pq) = revoker_keys(&fixture, 19);
-        let bundle = RevokerKeyBundle::new(keys, ed, pq).expect("bundle");
+        let (keys, pq) = revoker_keys(&fixture, 19);
+        let bundle = RevokerKeyBundle::new(keys, pq).expect("bundle");
         (fixture, bundle)
     }
 
@@ -707,12 +679,7 @@ mod tests {
     fn tampered_signature_and_tbs_rejected() {
         let (fixture, bundle) = full_bundle(RevokeCapabilities::ALL);
         let bytes = issue_revoke_statement(&access_params(), &bundle, NOW).expect("issue");
-        // 改 1 字节 Ed 签名
-        let mut env = WireEnvelope::decode(&bytes).expect("decode");
-        env.ed25519[0] ^= 1;
-        let bad = env.encode().expect("re-encode");
-        assert!(verify_revoke_envelope(&bad, &bundle, NET_ID, &fixture.pin, NOW).is_err());
-        // 改 1 字节 PQ 签名
+        // 改 1 字节 ML-DSA 签名
         let mut env = WireEnvelope::decode(&bytes).expect("decode");
         env.mldsa65[0] ^= 1;
         let bad = env.encode().expect("re-encode");
@@ -745,7 +712,6 @@ mod tests {
         // expected_net_id 不匹配（pin 与声明都不同网）
         let wrong_pin = NetworkRootPin::provisioned(
             [6; 16],
-            other_root.ed.public_key_to_der().unwrap(),
             MldsaParameterSet::Mldsa65,
             other_root.pq.public_key_to_der().unwrap(),
         )
@@ -792,10 +758,9 @@ mod tests {
         // narrow_bundle 的 verified_keys 来自另一 fixture（不同 policy/grant digest），
         // 直接验签应 Err（绑定不符）；再同 fixture 内收窄能力重验构成更精确的证明：
         let narrow_scope_fixture = build_fixture(RevokeCapabilities::REVOKE_SESSION);
-        let (nkeys, _ed, _pq) = revoker_keys(&narrow_scope_fixture, 19);
+        let (nkeys, _pq) = revoker_keys(&narrow_scope_fixture, 19);
         let narrow_verifier = RevokerKeyBundle::new(
             nkeys,
-            PKey::generate_ed25519().expect("ed"),
             PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[23; 32]).expect("pq"),
         )
         .expect("narrow verifier bundle");
@@ -803,7 +768,6 @@ mod tests {
         assert!(verify_revoke_envelope(&bytes, &narrow_verifier, NET_ID, &narrow_scope_fixture.pin, NOW).is_err());
         // IdentityAuthority 冒充同理：没有 EdgeAccessRevoker grant 的绑定根本建不出来；
         // 用普通签发密钥冒签后在正确 bundle 下验签亦须 Err（签名对不上绑定 SPKI）。
-        let impostor_ed = PKey::generate_ed25519().expect("impostor ed");
         let impostor_pq =
             PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[31; 32]).expect("impostor pq");
         let stmt = statement_from_params(&p).expect("stmt");
@@ -811,7 +775,6 @@ mod tests {
         let msg = boreas_proto::v4_revocation::signature_input(&tbs).expect("sig input");
         let forged = WireEnvelope {
             tbs,
-            ed25519: sign_with(&impostor_ed, &msg),
             mldsa65: sign_with(&impostor_pq, &msg),
         }
         .encode()

@@ -11,23 +11,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use boreas_pki::NodeRole as PolicyRole;
 use boreas_pki::enrollment::{
-    CsrPolicy, EXPERIMENTAL_ED25519_CSR_POP_OID, EnrollmentError, EnrollmentPhase, EnrollmentStore,
-    InviteSpec, NodeRole, Slot, WriterFence,
+    CsrPolicy, EnrollmentError, EnrollmentPhase, EnrollmentStore, InviteSpec, NodeRole, Slot,
+    WriterFence,
 };
 use boreas_pki::management::{
     IdentityAuthority, IssuerScope, ManagementTrust, verify_signed_identity,
 };
 use boreas_proto::messages::{ENROLLMENT_VERSION, Enrollment, EnrollmentRequest};
 use boreas_proto::objects::ObjectBody;
-use openssl::asn1::{Asn1Object, Asn1OctetString};
 use openssl::hash::{MessageDigest, hash};
 use openssl::pkey::{KeyType, PKey, Private};
-use openssl::sign::Signer;
-use openssl::stack::Stack;
-use openssl::x509::{X509Extension, X509NameBuilder, X509ReqBuilder};
+use openssl::x509::{X509NameBuilder, X509ReqBuilder};
 
 const NET: [u8; 16] = [0x42; 16];
-const POP_DOMAIN: &[u8] = b"BOREAS-NODE-ED25519-POP-v1\0";
 const NOW_US: u64 = 1_000_000;
 
 fn private_dir(label: &str) -> PathBuf {
@@ -50,26 +46,9 @@ fn ml_dsa(seed: u8) -> PKey<Private> {
     PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[seed; 32]).unwrap()
 }
 
-fn csr_with_pop(ml_key: &PKey<Private>, ed_key: &PKey<Private>, oid: &str) -> Vec<u8> {
-    let ml_public = ml_key.raw_public_key().unwrap();
-    let ed_public = ed_key.raw_public_key().unwrap();
-    let mut message = Vec::new();
-    message.extend_from_slice(POP_DOMAIN);
-    message.extend_from_slice(&ed_public);
-    message.extend_from_slice(&ml_public);
-    let mut signer = Signer::new_without_digest(ed_key).unwrap();
-    let signature = signer.sign_oneshot_to_vec(&message).unwrap();
-    let mut payload = vec![1u8];
-    payload.extend_from_slice(&ed_public);
-    payload.extend_from_slice(&signature);
-    let extension = X509Extension::new_from_der(
-        Asn1Object::from_str(oid).unwrap().as_ref(),
-        true,
-        Asn1OctetString::new_from_bytes(&payload).unwrap().as_ref(),
-    )
-    .unwrap();
-    let mut extensions = Stack::new().unwrap();
-    extensions.push(extension).unwrap();
+fn csr(ml_key: &PKey<Private>) -> Vec<u8> {
+    // Plain PKCS#10: the ML-DSA-65 self-signature is the proof of possession.
+    // There is no Ed25519 extension in this flow any more.
     let mut name = X509NameBuilder::new().unwrap();
     name.append_entry_by_text("CN", "boreas-online-enrollment")
         .unwrap();
@@ -78,8 +57,20 @@ fn csr_with_pop(ml_key: &PKey<Private>, ed_key: &PKey<Private>, oid: &str) -> Ve
     builder.set_version(0).unwrap();
     builder.set_subject_name(&name).unwrap();
     builder.set_pubkey(ml_key).unwrap();
-    builder.add_extensions(&extensions).unwrap();
     builder.sign(ml_key, MessageDigest::null()).unwrap();
+    builder.build().to_der().unwrap()
+}
+
+fn csr_signed_by_other_key(carried_key: &PKey<Private>, signing_key: &PKey<Private>) -> Vec<u8> {
+    let mut name = X509NameBuilder::new().unwrap();
+    name.append_entry_by_text("CN", "boreas-online-enrollment")
+        .unwrap();
+    let name = name.build();
+    let mut builder = X509ReqBuilder::new().unwrap();
+    builder.set_version(0).unwrap();
+    builder.set_subject_name(&name).unwrap();
+    builder.set_pubkey(carried_key).unwrap();
+    builder.sign(signing_key, MessageDigest::null()).unwrap();
     builder.build().to_der().unwrap()
 }
 
@@ -125,7 +116,10 @@ fn edge_slot() -> Slot {
 }
 
 fn open_store(path: &Path, secret: [u8; 32]) -> EnrollmentStore {
-    let policy = CsrPolicy::with_ed25519_pop_oid(EXPERIMENTAL_ED25519_CSR_POP_OID).unwrap();
+    open_store_with_policy(path, secret, CsrPolicy::ml_dsa65_pkcs10())
+}
+
+fn open_store_with_policy(path: &Path, secret: [u8; 32], policy: CsrPolicy) -> EnrollmentStore {
     EnrollmentStore::open_with_csr_policy(
         path.join("journal"),
         WriterFence::from_external_authority(1),
@@ -137,15 +131,8 @@ fn open_store(path: &Path, secret: [u8; 32]) -> EnrollmentStore {
 }
 
 fn authority() -> IdentityAuthority {
-    let ed = PKey::generate_ed25519().unwrap();
-    IdentityAuthority::from_pkcs8_der(
-        NET,
-        vec![9],
-        1,
-        &ed.private_key_to_pkcs8().unwrap(),
-        &ml_dsa(12).private_key_to_pkcs8().unwrap(),
-    )
-    .unwrap()
+    IdentityAuthority::from_pkcs8_der(NET, vec![9], 1, &ml_dsa(12).private_key_to_pkcs8().unwrap())
+        .unwrap()
 }
 
 fn validity() -> boreas_pki::enrollment::IdentityValidity {
@@ -162,10 +149,8 @@ fn online_request_is_verified_and_issued_from_network_bytes() {
     let secret = [7u8; 32];
     let enrollment_id = [9u8; 16];
     let ml_key = ml_dsa(11);
-    let ed_key = PKey::generate_ed25519().unwrap();
-    let ed_public: [u8; 32] = ed_key.raw_public_key().unwrap().try_into().unwrap();
-    let csr = csr_with_pop(&ml_key, &ed_key, EXPERIMENTAL_ED25519_CSR_POP_OID);
-    let raw = request_bytes(enrollment_id, [1u8; 16], secret, &csr);
+    let csr_der = csr(&ml_key);
+    let raw = request_bytes(enrollment_id, [1u8; 16], secret, &csr_der);
     let signer = authority();
     let signed = {
         let mut store = open_store(&dir, secret);
@@ -190,7 +175,6 @@ fn online_request_is_verified_and_issued_from_network_bytes() {
         ObjectBody::NodeIdentity(body) => {
             assert_eq!(body.node_id, 2);
             assert_eq!(body.identity_generation, 1);
-            assert_eq!(body.identity_pub_ed25519, ed_public);
             assert_eq!(body.identity_pub_mldsa, ml_key.raw_public_key().unwrap());
         }
         other => panic!("expected NodeIdentity, got {other:?}"),
@@ -203,16 +187,11 @@ fn second_claim_of_the_same_invite_allocates_nothing() {
     let dir = private_dir("rebind");
     let secret = [7u8; 32];
     let ml_key = ml_dsa(11);
-    let ed_key = PKey::generate_ed25519().unwrap();
-    let first_csr = csr_with_pop(&ml_key, &ed_key, EXPERIMENTAL_ED25519_CSR_POP_OID);
+    let first_csr = csr(&ml_key);
     let mut store = open_store(&dir, secret);
     let first = request_bytes([9u8; 16], [1u8; 16], secret, &first_csr);
     assert_eq!(store.claim_from_request(&first, NOW_US).unwrap().node_id, 2);
-    let other_csr = csr_with_pop(
-        &ml_dsa(21),
-        &PKey::generate_ed25519().unwrap(),
-        EXPERIMENTAL_ED25519_CSR_POP_OID,
-    );
+    let other_csr = csr(&ml_dsa(21));
     let second = request_bytes([8u8; 16], [1u8; 16], secret, &other_csr);
     assert!(matches!(
         store.claim_from_request(&second, NOW_US),
@@ -226,16 +205,15 @@ fn second_claim_of_the_same_invite_allocates_nothing() {
 fn wrong_bearer_is_rejected_without_a_slot() {
     let dir = private_dir("bearer");
     let ml_key = ml_dsa(11);
-    let ed_key = PKey::generate_ed25519().unwrap();
-    let csr = csr_with_pop(&ml_key, &ed_key, EXPERIMENTAL_ED25519_CSR_POP_OID);
+    let csr_der = csr(&ml_key);
     let mut store = open_store(&dir, [7u8; 32]);
-    let raw = request_bytes([9u8; 16], [1u8; 16], [8u8; 32], &csr);
+    let raw = request_bytes([9u8; 16], [1u8; 16], [8u8; 32], &csr_der);
     assert!(matches!(
         store.claim_from_request(&raw, NOW_US),
         Err(EnrollmentError::InvalidBearerSecret)
     ));
     assert_eq!(store.allocation_watermark(1).unwrap(), 0);
-    let honest = request_bytes([9u8; 16], [1u8; 16], [7u8; 32], &csr);
+    let honest = request_bytes([9u8; 16], [1u8; 16], [7u8; 32], &csr_der);
     assert_eq!(
         store.claim_from_request(&honest, NOW_US).unwrap().node_id,
         2
@@ -249,12 +227,8 @@ fn issued_node_id_survives_journal_recovery() {
     let dir = private_dir("recover");
     let secret = [7u8; 32];
     let enrollment_id = [9u8; 16];
-    let csr = csr_with_pop(
-        &ml_dsa(11),
-        &PKey::generate_ed25519().unwrap(),
-        EXPERIMENTAL_ED25519_CSR_POP_OID,
-    );
-    let raw = request_bytes(enrollment_id, [1u8; 16], secret, &csr);
+    let csr_der = csr(&ml_dsa(11));
+    let raw = request_bytes(enrollment_id, [1u8; 16], secret, &csr_der);
     let signer = authority();
     let (node_id, signed) = {
         let mut store = open_store(&dir, secret);
@@ -274,5 +248,94 @@ fn issued_node_id_survives_journal_recovery() {
         .unwrap();
     assert_eq!(repeated, signed);
     assert_eq!(recovered.allocation_watermark(1).unwrap(), 1);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn forged_and_tampered_csr_signatures_are_rejected_without_a_slot() {
+    let dir = private_dir("forged");
+    let secret = [7u8; 32];
+    let carried = ml_dsa(11);
+    let mut store = open_store(&dir, secret);
+
+    // Well-formed ML-DSA-65 CSR, but the PKCS#10 signature was made by a
+    // different key than the carried public key: genuine PoP failure.
+    let forged = csr_signed_by_other_key(&carried, &ml_dsa(21));
+    let raw = request_bytes([9u8; 16], [1u8; 16], secret, &forged);
+    assert!(matches!(
+        store.claim_from_request(&raw, NOW_US),
+        Err(EnrollmentError::CsrProofOfPossession)
+    ));
+    assert_eq!(store.allocation_watermark(1).unwrap(), 0);
+
+    // Bit-flipped signature bytes on the honest CSR are likewise refused.
+    let mut tampered = csr(&carried);
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0x01;
+    let raw = request_bytes([9u8; 16], [1u8; 16], secret, &tampered);
+    assert!(store.claim_from_request(&raw, NOW_US).is_err());
+    assert_eq!(store.allocation_watermark(1).unwrap(), 0);
+
+    // Trailing bytes after an otherwise valid CSR are refused.
+    let mut trailing = csr(&carried);
+    trailing.push(0x00);
+    let raw = request_bytes([9u8; 16], [1u8; 16], secret, &trailing);
+    assert!(matches!(
+        store.claim_from_request(&raw, NOW_US),
+        Err(EnrollmentError::InvalidCsr)
+    ));
+    assert_eq!(store.allocation_watermark(1).unwrap(), 0);
+
+    // Tampered DER under the honest CSR hash is refused before claiming.
+    let honest = csr(&carried);
+    let mut tampered2 = honest.clone();
+    let mid = tampered2.len() / 2;
+    tampered2[mid] ^= 0x01;
+    let wrong = request_bytes([9u8; 16], [1u8; 16], secret, &tampered2);
+    assert!(store.claim_from_request(&wrong, NOW_US).is_err());
+    assert_eq!(store.allocation_watermark(1).unwrap(), 0);
+
+    // The honest CSR still admits exactly one slot afterwards: none of the
+    // negatives above burned the invite.
+    let honest_raw = request_bytes([9u8; 16], [1u8; 16], secret, &honest);
+    assert_eq!(
+        store
+            .claim_from_request(&honest_raw, NOW_US)
+            .unwrap()
+            .node_id,
+        2
+    );
+    assert_eq!(store.allocation_watermark(1).unwrap(), 1);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn non_ml_dsa_csr_key_is_rejected() {
+    let dir = private_dir("wrongkey");
+    let secret = [7u8; 32];
+    let mut store = open_store(&dir, secret);
+    let ed_key = PKey::generate_ed25519().unwrap();
+    let ed_csr = csr(&ed_key);
+    let raw = request_bytes([9u8; 16], [1u8; 16], secret, &ed_csr);
+    assert!(matches!(
+        store.claim_from_request(&raw, NOW_US),
+        Err(EnrollmentError::UnsupportedCsrKey)
+    ));
+    assert_eq!(store.allocation_watermark(1).unwrap(), 0);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn disabled_csr_policy_rejects_even_a_valid_ml_dsa_csr() {
+    let dir = private_dir("disabled");
+    let secret = [7u8; 32];
+    // Default fail-closed: no explicit opt-in, no admission.
+    let mut store = open_store_with_policy(&dir, secret, CsrPolicy::disabled());
+    let raw = request_bytes([9u8; 16], [1u8; 16], secret, &csr(&ml_dsa(11)));
+    assert!(matches!(
+        store.claim_from_request(&raw, NOW_US),
+        Err(EnrollmentError::CsrPolicyMissing)
+    ));
+    assert_eq!(store.allocation_watermark(1).unwrap(), 0);
     let _ = fs::remove_dir_all(&dir);
 }

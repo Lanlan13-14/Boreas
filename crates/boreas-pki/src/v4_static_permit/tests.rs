@@ -45,27 +45,21 @@ const PERMIT_SEQ: u64 = 1;
 const ADDRESS: [u8; 4] = [10, 20, 0, 7];
 
 struct RootKeys {
-    ed: PKey<Private>,
     pq: PKey<Private>,
 }
 
-fn pair(seed: u8) -> (PKey<Private>, PKey<Private>) {
-    (
-        PKey::generate_ed25519().expect("Ed25519 key"),
-        PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[seed; 32])
-            .expect("ML-DSA-65 key"),
-    )
+fn pq_key(seed: u8) -> PKey<Private> {
+    PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[seed; 32])
+        .expect("ML-DSA-65 key")
 }
 
 fn root_keys() -> RootKeys {
-    let (ed, pq) = pair(3);
-    RootKeys { ed, pq }
+    RootKeys { pq: pq_key(3) }
 }
 
 fn pin(root: &RootKeys) -> NetworkRootPin {
     NetworkRootPin::provisioned(
         NET,
-        root.ed.public_key_to_der().expect("root Ed SPKI"),
         MldsaParameterSet::Mldsa65,
         root.pq.public_key_to_der().expect("root PQ SPKI"),
     )
@@ -82,16 +76,15 @@ fn policy(root: &RootKeys, pin: &NetworkRootPin) -> VerifiedNetworkContext {
         net_id: NET,
         root_key_fingerprint: pin.fingerprint().expect("fingerprint"),
         overlay_base: [10, 20, 0, 0],
-        version: 1,
+        version: boreas_proto::network_policy::SCHEMA_VERSION,
         seq: 1,
         issued_at: ROOT_NOT_BEFORE,
         expires: ROOT_EXPIRES,
     };
     let raw = candidate.encode_tbs().expect("policy TBS");
     let message = NetworkPolicyCandidate::signature_input(&raw).expect("policy signing input");
-    let ed = sign(&root.ed, &message);
     let pq = sign(&root.pq, &message);
-    verify_network_policy(&raw, &ed, &pq, pin, NET, NOW)
+    verify_network_policy(&raw, &pq, pin, NET, NOW)
         .expect("verify policy")
         .require_default_runtime()
         .expect("default policy")
@@ -100,15 +93,13 @@ fn policy(root: &RootKeys, pin: &NetworkRootPin) -> VerifiedNetworkContext {
 fn authorization(
     root: &RootKeys,
     core_id: u8,
-    core_ed: &PKey<Private>,
     core_pq: &PKey<Private>,
-) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+) -> (Vec<u8>, Vec<u8>) {
     let candidate = RootAuthorizationCandidate {
         net_id: NET,
         issuer_key_id: b"core-operational".to_vec(),
         issuer_generation: 1,
         purpose: Purpose::CoreOperational,
-        ed25519_public_key_der: core_ed.public_key_to_der().expect("core Ed SPKI"),
         mldsa_parameter_set: MldsaParameterSet::Mldsa65,
         mldsa_public_key_der: core_pq.public_key_to_der().expect("core PQ SPKI"),
         scope: Scope::CoreOperational { core_id },
@@ -118,9 +109,9 @@ fn authorization(
         may_delegate: false,
     };
     let raw = candidate.encode_candidate().expect("authorization TBS");
-    let mut message = b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE\0".to_vec();
+    let mut message = b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE-V2\0".to_vec();
     message.extend_from_slice(&raw);
-    (raw, sign(&root.ed, &message), sign(&root.pq, &message))
+    (raw, sign(&root.pq, &message))
 }
 
 fn hop(
@@ -144,11 +135,9 @@ fn hop(
     let raw = statement.encode_tbs().expect("hop TBS");
     let mut message = CORE_HOP_DOMAIN.to_vec();
     message.extend_from_slice(&raw);
-    let ed = sign(&root.ed, &message);
     let pq = sign(&root.pq, &message);
     verify_core_hop_key_binding(&CoreHopVerification {
         statement: &raw,
-        ed25519_signature: &ed,
         mldsa65_signature: &pq,
         root: pin,
         expected_core: ExpectedCoreHop::new(CORE, CORE_GEN).expect("expected core"),
@@ -161,7 +150,6 @@ fn hop(
 
 struct Fixture {
     root: RootKeys,
-    core_ed: PKey<Private>,
     core_pq: PKey<Private>,
     core: VerifiedCoreOperational,
     attachment: VerifiedAttachmentGrant,
@@ -171,7 +159,6 @@ struct Fixture {
 
 fn attachment(
     fixture: &(VerifiedCoreOperational, ChannelBinding),
-    core_ed: &PKey<Private>,
     core_pq: &PKey<Private>,
 ) -> VerifiedAttachmentGrant {
     let (core, binding) = fixture;
@@ -194,7 +181,6 @@ fn attachment(
     let signer = CoreAttachmentSigner::new(
         core.clone(),
         *binding,
-        &core_ed.private_key_to_der().expect("core Ed private DER"),
         &core_pq.private_key_to_der().expect("core PQ private DER"),
     )
     .expect("attachment signer");
@@ -250,11 +236,9 @@ fn assignment(
     let raw = statement.encode_tbs().expect("assignment TBS");
     let mut message = STATIC_ASSIGNMENT_DOMAIN.to_vec();
     message.extend_from_slice(&raw);
-    let ed = sign(&root.ed, &message);
     let pq = sign(&root.pq, &message);
     verify_static_assignment(&StaticAssignmentVerification {
         statement: &raw,
-        ed25519_signature: &ed,
         mldsa65_signature: &pq,
         root: pin,
         policy,
@@ -271,12 +255,12 @@ fn fixture() -> Fixture {
     let root = root_keys();
     let pin = pin(&root);
     let policy = policy(&root, &pin);
-    let (core_ed, core_pq) = pair(21);
+    let core_pq = pq_key(21);
     let hop = hop(&root, &pin, &policy, &core_pq);
-    let (raw, ed, pq) = authorization(&root, CORE, &core_ed, &core_pq);
-    let core = verify_core_operational(&raw, &ed, &pq, &pin, &hop, NOW).expect("core auth");
+    let (raw, pq) = authorization(&root, CORE, &core_pq);
+    let core = verify_core_operational(&raw, &pq, &pin, &hop, NOW).expect("core auth");
     let binding = ChannelBinding::for_test([0x5a; 32]);
-    let attachment = attachment(&(core.clone(), binding), &core_ed, &core_pq);
+    let attachment = attachment(&(core.clone(), binding), &core_pq);
     let assignment = assignment(&root, &pin, &policy);
 
     let mut ledger = StaticPermitLedger::new(NET).expect("ledger");
@@ -304,7 +288,6 @@ fn fixture() -> Fixture {
 
     Fixture {
         root,
-        core_ed,
         core_pq,
         core,
         attachment,
@@ -316,10 +299,6 @@ fn fixture() -> Fixture {
 fn signer(fixture: &Fixture) -> CoreStaticPermitSigner {
     CoreStaticPermitSigner::new(
         fixture.core.clone(),
-        &fixture
-            .core_ed
-            .private_key_to_der()
-            .expect("core Ed private DER"),
         &fixture
             .core_pq
             .private_key_to_der()
@@ -369,7 +348,6 @@ fn sign_raw(fixture: &Fixture, raw: &[u8]) -> SignedStaticUsePermit {
     message.extend_from_slice(raw);
     SignedStaticUsePermit::from_parts(
         raw.to_vec(),
-        sign(&fixture.core_ed, &message),
         sign(&fixture.core_pq, &message),
     )
 }
@@ -563,23 +541,21 @@ fn wrong_signature_and_root_runtime_key_fail() {
     let fixture = fixture();
     let signed = issue(&fixture, 1_500, 9_000, None, NOW);
 
-    let mut bad_ed = signed.ed25519_signature().to_vec();
+    let mut bad_ed = signed.mldsa65_signature().to_vec();
     bad_ed[0] ^= 1;
     let tampered = SignedStaticUsePermit::from_parts(
         signed.tbs().to_vec(),
         bad_ed,
-        signed.mldsa65_signature().to_vec(),
     );
     assert_eq!(
         verify(&fixture, &tampered, None, NOW).err(),
-        Some(Error::InvalidEdSignature)
+        Some(Error::InvalidMlDsaSignature)
     );
 
     let mut bad_pq = signed.mldsa65_signature().to_vec();
     bad_pq[0] ^= 1;
     let tampered = SignedStaticUsePermit::from_parts(
         signed.tbs().to_vec(),
-        signed.ed25519_signature().to_vec(),
         bad_pq,
     );
     assert_eq!(
@@ -590,7 +566,6 @@ fn wrong_signature_and_root_runtime_key_fail() {
     assert_eq!(
         CoreStaticPermitSigner::new(
             fixture.core.clone(),
-            &fixture.root.ed.private_key_to_der().unwrap(),
             &fixture.root.pq.private_key_to_der().unwrap(),
         )
         .err(),
@@ -601,12 +576,11 @@ fn wrong_signature_and_root_runtime_key_fail() {
     message.extend_from_slice(signed.tbs());
     let root_signed = SignedStaticUsePermit::from_parts(
         signed.tbs().to_vec(),
-        sign(&fixture.root.ed, &message),
         sign(&fixture.root.pq, &message),
     );
     assert_eq!(
         verify(&fixture, &root_signed, None, NOW).err(),
-        Some(Error::InvalidEdSignature)
+        Some(Error::InvalidMlDsaSignature)
     );
 }
 

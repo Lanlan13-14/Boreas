@@ -69,11 +69,12 @@ fn pem(label: &str, der: &[u8]) -> String {
 }
 
 fn pair(seed: u8) -> (PKey<Private>, PKey<Private>) {
-    (
-        PKey::generate_ed25519().expect("ed25519 key"),
-        PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[seed; 32])
-            .expect("mldsa65 key"),
-    )
+    // ML-DSA-only migration: both slots carry the same ML-DSA-65 key.
+    // Slot `.0` was the legacy Ed25519 key; production now reads only
+    // the ML-DSA-65 slot (`.1` for issuers, or the key itself).
+    let pq = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[seed; 32])
+        .expect("mldsa65 key");
+    (pq.clone(), pq)
 }
 
 fn sign(key: &PKey<Private>, message: &[u8]) -> Vec<u8> {
@@ -109,28 +110,22 @@ fn certificate_pem(key: &PKey<Private>) -> Vec<u8> {
     builder
         .set_not_after(&Asn1Time::days_from_now(1).expect("not after"))
         .expect("not after");
-    let signer = PKey::generate_ed25519().expect("cert signer");
-    builder
-        .sign(&signer, MessageDigest::null())
-        .expect("sign cert");
+    builder.sign(key, MessageDigest::null()).expect("sign cert");
     builder.build().to_pem().expect("cert pem")
 }
 
 struct Root {
-    ed: PKey<Private>,
     pq: PKey<Private>,
     pin: NetworkRootPin,
     policy_raw: Vec<u8>,
-    policy_ed: Vec<u8>,
     policy_pq: Vec<u8>,
     policy_digest: [u8; 32],
 }
 
 fn root() -> Root {
-    let (ed, pq) = pair(1);
+    let pq = pair(1).1;
     let pin = NetworkRootPin::provisioned(
         NET,
-        ed.public_key_to_der().expect("root ed spki"),
         MldsaParameterSet::Mldsa65,
         pq.public_key_to_der().expect("root pq spki"),
     )
@@ -139,22 +134,19 @@ fn root() -> Root {
         net_id: NET,
         root_key_fingerprint: pin.fingerprint().expect("fingerprint"),
         overlay_base: [10, 20, 0, 0],
-        version: 1,
+        version: boreas_proto::network_policy::SCHEMA_VERSION,
         seq: POLICY_SEQ,
         issued_at: 100,
         expires: 1_200_000,
     };
     let raw = candidate.encode_tbs().expect("policy tbs");
     let input = NetworkPolicyCandidate::signature_input(&raw).expect("policy input");
-    let policy_ed = sign(&ed, &input);
     let policy_pq = sign(&pq, &input);
     let policy_digest = openssl::sha::sha256(&raw);
     Root {
-        ed,
         pq,
         pin,
         policy_raw: raw,
-        policy_ed,
         policy_pq,
         policy_digest,
     }
@@ -163,13 +155,12 @@ fn root() -> Root {
 fn issuer_authorization(
     root: &Root,
     identity_key: &(PKey<Private>, PKey<Private>),
-) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+) -> (Vec<u8>, Vec<u8>) {
     let candidate = RootAuthorizationCandidate {
         net_id: NET,
         issuer_key_id: vec![5],
         issuer_generation: 2,
         purpose: Purpose::Identity,
-        ed25519_public_key_der: identity_key.0.public_key_to_der().expect("issuer ed spki"),
         mldsa_parameter_set: MldsaParameterSet::Mldsa65,
         mldsa_public_key_der: identity_key.1.public_key_to_der().expect("issuer pq spki"),
         scope: Scope::Identity {
@@ -182,8 +173,8 @@ fn issuer_authorization(
         may_delegate: false,
     };
     let raw = candidate.encode_candidate().expect("issuer candidate");
-    let input = domain_message(b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE\0", &raw);
-    (raw, sign(&root.ed, &input), sign(&root.pq, &input))
+    let input = domain_message(b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE-V2\0", &raw);
+    (raw, sign(&root.pq, &input))
 }
 
 struct Fixture {
@@ -195,7 +186,6 @@ struct Fixture {
     device_key: (PKey<Private>, PKey<Private>),
     issuer_key: (PKey<Private>, PKey<Private>),
     issuer_raw: Vec<u8>,
-    issuer_ed: Vec<u8>,
     issuer_pq: Vec<u8>,
     root_pin: String,
 }
@@ -211,7 +201,6 @@ fn fixture() -> Fixture {
         issuer_key_id: vec![5],
         issuer_generation: 2,
         purpose: Purpose::Identity,
-        ed25519_public_key_der: identity_key.0.public_key_to_der().expect("anchor ed spki"),
         mldsa_parameter_set: MldsaParameterSet::Mldsa65,
         mldsa_public_key_der: identity_key.1.public_key_to_der().expect("anchor pq spki"),
         scope: Scope::Identity {
@@ -224,18 +213,16 @@ fn fixture() -> Fixture {
         may_delegate: false,
     };
     let anchor_raw = anchor.encode_candidate().expect("anchor candidate");
-    let anchor_input = domain_message(b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE\0", &anchor_raw);
+    let anchor_input = domain_message(b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE-V2\0", &anchor_raw);
     let roots = RootsBundle {
         net_id: NET,
-        root_ed25519_pub_der: root.ed.public_key_to_der().expect("root ed spki"),
         root_mldsa65_pub_der: root.pq.public_key_to_der().expect("root pq spki"),
         authorizations: vec![SignedRootAuthorization {
             raw_candidate: anchor_raw,
-            ed25519_signature: sign(&root.ed, &anchor_input),
             mldsa_signature: sign(&root.pq, &anchor_input),
         }],
     };
-    let (issuer_raw, issuer_ed, issuer_pq) = issuer_authorization(&root, &identity_key);
+    let (issuer_raw, issuer_pq) = issuer_authorization(&root, &identity_key);
     let root_pin = hex(&roots
         .network_root_pin()
         .expect("root pin")
@@ -250,8 +237,7 @@ fn fixture() -> Fixture {
         device_key: pair(6),
         issuer_key: identity_key,
         issuer_raw,
-        issuer_ed,
-        issuer_pq,
+            issuer_pq,
         root_pin,
     }
 }
@@ -291,7 +277,6 @@ fn dynamic_hop(f: &Fixture, mutate: impl FnOnce(&mut Table)) -> Table {
     };
     let directory_raw = directory.encode().expect("directory tbs");
     let directory_input = domain_message(boreas_pki::v4_address_directory::DOMAIN, &directory_raw);
-    let directory_ed = sign(&f.root.ed, &directory_input);
     let directory_pq = sign(&f.root.pq, &directory_input);
     let directory_hash = openssl::sha::sha256(&directory_raw);
 
@@ -309,7 +294,6 @@ fn dynamic_hop(f: &Fixture, mutate: impl FnOnce(&mut Table)) -> Table {
     };
     let fence_raw = fence.encode().expect("fence tbs");
     let fence_input = domain_message(FENCE_DOMAIN, &fence_raw);
-    let fence_ed = sign(&f.root.ed, &fence_input);
     let fence_pq = sign(&f.root.pq, &fence_input);
 
     let statement = WireDeviceIdentity {
@@ -324,13 +308,6 @@ fn dynamic_hop(f: &Fixture, mutate: impl FnOnce(&mut Table)) -> Table {
         expires: 900_000,
         previous_object_hash: None,
         home_core_id: CORE_ID,
-        ed25519_pub: f
-            .device_key
-            .0
-            .raw_public_key()
-            .expect("device ed")
-            .try_into()
-            .expect("ed pub"),
         mldsa_pub: f.device_key.1.raw_public_key().expect("device pq"),
         policy_epoch: POLICY_SEQ,
         scope: vec![1],
@@ -339,7 +316,6 @@ fn dynamic_hop(f: &Fixture, mutate: impl FnOnce(&mut Table)) -> Table {
     let input = boreas_proto::v4_device_identity::signature_input(&tbs).expect("device input");
     let device_envelope = WireEnvelope {
         tbs,
-        ed25519: sign(&f.issuer_key.0, &input),
         mldsa65: sign(&f.issuer_key.1, &input),
     }
     .encode()
@@ -357,8 +333,7 @@ fn dynamic_hop(f: &Fixture, mutate: impl FnOnce(&mut Table)) -> Table {
         expires: 900_000,
     };
     let core_hop = core_hop_statement.encode_tbs().expect("core hop tbs");
-    let core_hop_input = domain_message(b"BOREAS-V4-CORE-HOP-KEY-BINDING\0", &core_hop);
-    let core_hop_ed = sign(&f.root.ed, &core_hop_input);
+    let core_hop_input = domain_message(b"BOREAS-V4-CORE-HOP-KEY-BINDING-V2\0", &core_hop);
     let core_hop_pq = sign(&f.root.pq, &core_hop_input);
 
     let access_statement = InitialAccessStatement {
@@ -376,8 +351,7 @@ fn dynamic_hop(f: &Fixture, mutate: impl FnOnce(&mut Table)) -> Table {
         expires: 900_000,
     };
     let access = access_statement.encode_tbs().expect("access tbs");
-    let access_input = domain_message(b"BOREAS-V4-INITIAL-ACCESS\0", &access);
-    let access_ed = sign(&f.root.ed, &access_input);
+    let access_input = domain_message(b"BOREAS-V4-INITIAL-ACCESS-V2\0", &access);
     let access_pq = sign(&f.root.pq, &access_input);
 
     let edge_hop_statement = NamedEdgeHopStatement {
@@ -393,8 +367,7 @@ fn dynamic_hop(f: &Fixture, mutate: impl FnOnce(&mut Table)) -> Table {
         expires: 900_000,
     };
     let edge_hop = edge_hop_statement.encode_tbs().expect("edge hop tbs");
-    let edge_hop_input = domain_message(b"BOREAS-V4-NAMED-EDGE-HOP-KEY-BINDING\0", &edge_hop);
-    let edge_hop_ed = sign(&f.root.ed, &edge_hop_input);
+    let edge_hop_input = domain_message(b"BOREAS-V4-NAMED-EDGE-HOP-KEY-BINDING-V2\0", &edge_hop);
     let edge_hop_pq = sign(&f.root.pq, &edge_hop_input);
 
     let operational = RootAuthorizationCandidate {
@@ -402,7 +375,6 @@ fn dynamic_hop(f: &Fixture, mutate: impl FnOnce(&mut Table)) -> Table {
         issuer_key_id: vec![4],
         issuer_generation: 1,
         purpose: Purpose::CoreOperational,
-        ed25519_public_key_der: vec![0; 44],
         mldsa_parameter_set: MldsaParameterSet::Mldsa65,
         mldsa_public_key_der: core_spki.clone(),
         scope: Scope::CoreOperational { core_id: CORE_ID },
@@ -411,16 +383,12 @@ fn dynamic_hop(f: &Fixture, mutate: impl FnOnce(&mut Table)) -> Table {
         chain_depth: 1,
         may_delegate: false,
     };
-    // The operational grant is only verified via its ML-DSA SPKI binding
-    // against the core hop, so an empty Ed25519 SPKI is never consulted
-    // for a CoreOperational authorization... replace it with the real
-    // Ed25519 operational key below.
+    // ML-DSA-only: the operational grant carries only the ML-DSA-65 SPKI.
     let operational_raw = operational
         .encode_candidate()
         .expect("operational candidate");
     let operational_input =
-        domain_message(b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE\0", &operational_raw);
-    let operational_ed = sign(&f.root.ed, &operational_input);
+        domain_message(b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE-V2\0", &operational_raw);
     let operational_pq = sign(&f.root.pq, &operational_input);
 
     let mut hop = Table::new();
@@ -437,7 +405,6 @@ fn dynamic_hop(f: &Fixture, mutate: impl FnOnce(&mut Table)) -> Table {
         "identity-ca",
         &String::from_utf8(f.identity_ca_pem.clone()).expect("pem"),
     );
-    insert(&mut hop, "policy-ed25519", &hex(&f.root.policy_ed));
     insert(&mut hop, "policy-mldsa65", &hex(&f.root.policy_pq));
     hop.insert("core-id".to_owned(), Value::Integer(i64::from(CORE_ID)));
     hop.insert(
@@ -445,10 +412,8 @@ fn dynamic_hop(f: &Fixture, mutate: impl FnOnce(&mut Table)) -> Table {
         Value::Integer(CORE_GENERATION as i64),
     );
     insert(&mut hop, "core-hop", &base64(&core_hop));
-    insert(&mut hop, "core-hop-ed25519", &hex(&core_hop_ed));
     insert(&mut hop, "core-hop-mldsa65", &hex(&core_hop_pq));
     insert(&mut hop, "access", &base64(&access));
-    insert(&mut hop, "access-ed25519", &hex(&access_ed));
     insert(&mut hop, "access-mldsa65", &hex(&access_pq));
     hop.insert(
         "edge-device-id".to_owned(),
@@ -459,23 +424,18 @@ fn dynamic_hop(f: &Fixture, mutate: impl FnOnce(&mut Table)) -> Table {
         Value::Integer(EDGE_GENERATION as i64),
     );
     insert(&mut hop, "edge-hop", &base64(&edge_hop));
-    insert(&mut hop, "edge-hop-ed25519", &hex(&edge_hop_ed));
     insert(&mut hop, "edge-hop-mldsa65", &hex(&edge_hop_pq));
     insert(&mut hop, "core-operational", &base64(&operational_raw));
-    insert(&mut hop, "operational-ed25519", &hex(&operational_ed));
     insert(&mut hop, "operational-mldsa65", &hex(&operational_pq));
     // A dynamic Edge has no static assignment; it obtains a signed lease
     // after ATTACH over the authenticated ADDRESS lane.
 
     insert(&mut hop, "directory", &base64(&directory_raw));
-    insert(&mut hop, "directory-ed25519", &hex(&directory_ed));
     insert(&mut hop, "directory-mldsa65", &hex(&directory_pq));
     insert(&mut hop, "fence", &base64(&fence_raw));
-    insert(&mut hop, "fence-ed25519", &hex(&fence_ed));
     insert(&mut hop, "fence-mldsa65", &hex(&fence_pq));
     insert(&mut hop, "device-identity", &base64(&device_envelope));
     insert(&mut hop, "issuer-authorization", &base64(&f.issuer_raw));
-    insert(&mut hop, "issuer-ed25519", &hex(&f.issuer_ed));
     insert(&mut hop, "issuer-mldsa65", &hex(&f.issuer_pq));
     hop.insert(
         "allocator-epoch".to_owned(),
@@ -524,13 +484,6 @@ fn edge_config(f: &Fixture, hop: Table, address: Option<&str>) -> (Config, Table
             .expect("edge PKCS8 PEM"),
     )
     .expect("private key PEM UTF-8");
-    let device_ed25519_private = String::from_utf8(
-        f.device_key
-            .0
-            .private_key_to_pem_pkcs8()
-            .expect("device Ed25519 PKCS8 PEM"),
-    )
-    .expect("device Ed25519 PEM UTF-8");
     let device_mldsa65_private = String::from_utf8(
         f.device_key
             .1
@@ -550,7 +503,6 @@ endpoint = "direct://203.0.113.10:7443"
 [credential]
 private = """{private_key}"""
 certificate = """{certificate}"""
-device-ed25519-private = """{device_ed25519_private}"""
 device-mldsa65-private = """{device_mldsa65_private}"""
 
 [trust]
@@ -714,9 +666,13 @@ fn independent_head_hash_mismatch_fails_closed() {
 fn flipped_directory_signature_fails_closed() {
     let f = fixture();
     let (config, table) = dynamic_edge(&f, |hop| {
-        let mut signature = hex(&[0u8; 64]);
+        let mut signature: String = hop
+            .get("directory-mldsa65")
+            .and_then(Value::as_str)
+            .expect("directory sig")
+            .to_owned();
         signature.replace_range(..2, "ff");
-        hop.insert("directory-ed25519".to_owned(), Value::String(signature));
+        hop.insert("directory-mldsa65".to_owned(), Value::String(signature));
     });
     let material = Material::from_table(&table, &config).expect("parses");
     assert_eq!(
@@ -807,10 +763,6 @@ fn unsigned_pool_value_cannot_authorize_an_address() {
     // verification, never fall back to any configured pool.
     let (config, table) = dynamic_edge(&f, |hop| {
         hop.insert(
-            "directory-ed25519".to_owned(),
-            Value::String(hex(&[0u8; 64])),
-        );
-        hop.insert(
             "directory-mldsa65".to_owned(),
             Value::String(hex(&[0u8; 3309])),
         );
@@ -852,14 +804,10 @@ fn static_edge_is_unchanged_by_dynamic_slice() {
         expires: 900_000,
     };
     let raw = static_statement.encode_tbs().expect("static assignment");
-    let mut signature_input = b"BOREAS-V4-STATIC-ASSIGNMENT\0".to_vec();
+    let mut signature_input = b"BOREAS-V4-STATIC-ASSIGNMENT-V2\0".to_vec();
     signature_input.extend_from_slice(&raw);
     let input = signature_input;
     hop.insert("static-assignment".to_owned(), Value::String(base64(&raw)));
-    hop.insert(
-        "static-assignment-ed25519".to_owned(),
-        Value::String(hex(&sign(&f.root.ed, &input))),
-    );
     hop.insert(
         "static-assignment-mldsa65".to_owned(),
         Value::String(hex(&sign(&f.root.pq, &input))),

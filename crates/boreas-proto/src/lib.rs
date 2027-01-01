@@ -2144,7 +2144,7 @@ mod tests {
             (ControlType::Revoke, 16384),
             (ControlType::Probe, 256),
             (ControlType::Drain, 256),
-            (ControlType::IdentityRevocation, 19767),
+            (ControlType::IdentityRevocation, 19703),
             (ControlType::MeshPath, 6),
             (ControlType::NodeControl, 16384),
             (ControlType::CircuitOpen, 4096),
@@ -2297,7 +2297,7 @@ mod tests {
             (17, 4096),
             (18, 256),
             (19, 256),
-            (20, 19767),
+            (20, 19703),
             (21, 6),
             (22, 16384),
         ];

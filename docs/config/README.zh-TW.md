@@ -283,9 +283,9 @@ route-grant-mldsa65 = "<lowercase hex signature>"
 
 - 需要 `enabled = true` **且** `mode = "online"` **且**存在 `[node].enrollment-grant`。
 - `state`（單一相對 journal 檔名，≤64 位元組，無分隔符/上層目錄/隱藏名）、
-  `csr-pop-oid`（數字點分 OID，≤128 位元組，無首/尾/連續點；僅驗形狀，不驗註冊）、
+  `csr-pop`（閉集選項，唯一接受 `"mldsa65-pkcs10"`；舊鍵 `csr-pop-oid` 為未知欄位且無別名）、
   `identity-ttl-seconds`（60..=86400）在 `enabled = true ∧ mode = "online"` 時皆必填。
-- `enabled = false` 卻設 `state`/`csr-pop-oid`/`identity-ttl-seconds` → `E_UNUSED_SECRET`；
+- `enabled = false` 卻設 `state`/`csr-pop`/`identity-ttl-seconds` → `E_UNUSED_SECRET`；
   `enabled = false` 卻有 `[node].enrollment-grant` → `E_UNUSED_SECRET`；
   `enabled = true` 但無 `mode = "online"`（含省略 `mode`）→ `E_ENUM`；
   `enabled = true ∧ mode = "online"` 卻無 `[node].enrollment-grant` → `E_MISSING_FIELD`。

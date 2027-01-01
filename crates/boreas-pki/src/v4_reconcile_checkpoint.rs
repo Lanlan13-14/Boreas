@@ -341,13 +341,13 @@ impl<C: Checkpoint> Checkpoint for ReconcileCheckpoint<C> {
 // root-verification token. Length prefixes prevent ambiguous concatenation.
 pub(crate) fn grant_digest(g: &VerifiedIssuerAuthorization) -> [u8; 32] {
     let r = g.issuer_record();
-    let mut b = b"BOREAS-RECONCILE-CHECKPOINT-CORE-GRANT\0\x01".to_vec();
+    let mut b = b"BOREAS-RECONCILE-CHECKPOINT-CORE-GRANT\0\x02".to_vec();
     b.extend_from_slice(&g.net_id()); b.extend_from_slice(&g.root_fingerprint());
     let core = match r.authority { Authority::CoreOperationalKey { core_id } => core_id, _ => 0 };
     b.push(core); b.extend_from_slice(&r.issuer_generation.to_be_bytes());
     b.push(match r.mldsa_parameter_set { MldsaParameterSet::Mldsa65 => 65, MldsaParameterSet::Mldsa87 => 87 });
     b.extend_from_slice(&g.validity().0.to_be_bytes()); b.extend_from_slice(&g.validity().1.to_be_bytes());
-    for field in [&r.issuer_key_id, &r.ed25519_public_key_der, &r.mldsa_public_key_der] {
+    for field in [&r.issuer_key_id, &r.mldsa_public_key_der] {
         b.extend_from_slice(&(field.len() as u64).to_be_bytes()); b.extend_from_slice(field);
     }
     sha256(&b)

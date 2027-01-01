@@ -1,6 +1,6 @@
 //! Unit tests for the v4 signed `StaticAssignment` verifier.
 //!
-//! These tests generate ephemeral Ed25519 and ML-DSA-65 keys in-process. They run
+//! These tests generate ephemeral ML-DSA-65 keys in-process. They run
 //! only where `boreas-pki` is built with `openssl-backend` and the OpenSSL
 //! provider supports ML-DSA-65 (the CI `rust-tls` job). They perform no I/O,
 //! start no listener, and use no CLI.
@@ -29,14 +29,14 @@ const GENERATION: u64 = 3;
 const ANCHOR_CORE: u8 = 2;
 const ANCHOR_GENERATION: u64 = 7;
 const NOW: u64 = 15;
-const EXPECTED_DOMAIN: &[u8] = b"BOREAS-V4-STATIC-ASSIGNMENT\0";
-const CORE_DOMAIN: &[u8] = b"BOREAS-V4-CORE-HOP-KEY-BINDING\0";
-const EDGE_DOMAIN: &[u8] = b"BOREAS-V4-NAMED-EDGE-HOP-KEY-BINDING\0";
+const EXPECTED_DOMAIN: &[u8] = b"BOREAS-V4-STATIC-ASSIGNMENT-V2\0";
+const CORE_DOMAIN: &[u8] = b"BOREAS-V4-CORE-HOP-KEY-BINDING-V2\0";
+const EDGE_DOMAIN: &[u8] = b"BOREAS-V4-NAMED-EDGE-HOP-KEY-BINDING-V2\0";
 
 /// Independent fixed vector for the 117-byte TBS layout. It is not produced by
 /// [`StaticAssignmentStatement::encode_tbs`].
 const FIXED_TBS_HEX: &str = "
-    01 06 01 11 11 11 11 11 11 11 11 11 11 11 11 11
+    02 06 01 11 11 11 11 11 11 11 11 11 11 11 11 11
     11 11 11 a1 a1 a1 a1 a1 a1 a1 a1 a1 a1 a1 a1 a1
     a1 a1 a1 0a 14 02 05 20 01 05 00 00 00 00 00 00
     00 03 00 00 00 00 00 00 00 01 02 00 00 00 00 00
@@ -47,13 +47,11 @@ const FIXED_TBS_HEX: &str = "
 ";
 
 struct RootKeys {
-    ed: PKey<Private>,
     pq: PKey<Private>,
 }
 
 fn root_keys(seed: u8) -> RootKeys {
     RootKeys {
-        ed: PKey::generate_ed25519().expect("generate Ed25519 root key"),
         pq: PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[seed; 32])
             .expect("generate ML-DSA-65 root key"),
     }
@@ -62,7 +60,6 @@ fn root_keys(seed: u8) -> RootKeys {
 fn root_pin(keys: &RootKeys, net_id: [u8; 16]) -> NetworkRootPin {
     NetworkRootPin::provisioned(
         net_id,
-        keys.ed.public_key_to_der().expect("Ed25519 root SPKI"),
         boreas_proto::objects::MldsaParameterSet::Mldsa65,
         keys.pq.public_key_to_der().expect("ML-DSA-65 root SPKI"),
     )
@@ -74,15 +71,15 @@ fn sign(key: &PKey<Private>, message: &[u8]) -> Vec<u8> {
     signer.sign_oneshot_to_vec(message).expect("sign")
 }
 
-fn sign_statement(keys: &RootKeys, raw: &[u8]) -> (Vec<u8>, Vec<u8>) {
+fn sign_statement(keys: &RootKeys, raw: &[u8]) -> Vec<u8> {
     let mut message = SIGNING_DOMAIN.to_vec();
     message.extend_from_slice(raw);
-    (sign(&keys.ed, &message), sign(&keys.pq, &message))
+    sign(&keys.pq, &message)
 }
 
-fn sign_policy(keys: &RootKeys, raw: &[u8]) -> (Vec<u8>, Vec<u8>) {
+fn sign_policy(keys: &RootKeys, raw: &[u8]) -> Vec<u8> {
     let message = NetworkPolicyCandidate::signature_input(raw).expect("policy signing input");
-    (sign(&keys.ed, &message), sign(&keys.pq, &message))
+    sign(&keys.pq, &message)
 }
 
 fn verified_policy(
@@ -95,14 +92,14 @@ fn verified_policy(
         net_id,
         root_key_fingerprint: pin.fingerprint().expect("pin fingerprint"),
         overlay_base: [10, 20, 0, 0],
-        version: 1,
+        version: boreas_proto::network_policy::SCHEMA_VERSION,
         seq: 1,
         issued_at: window.0,
         expires: window.1,
     };
     let raw = candidate.encode_tbs().expect("policy TBS");
-    let (policy_ed, policy_pq) = sign_policy(keys, &raw);
-    verify_network_policy(&raw, &policy_ed, &policy_pq, pin, net_id, window.0)
+    let policy_pq = sign_policy(keys, &raw);
+    verify_network_policy(&raw, &policy_pq, pin, net_id, window.0)
         .expect("verify policy")
         .require_default_runtime()
         .expect("default runtime policy")
@@ -114,7 +111,6 @@ struct Fixture {
     policy: VerifiedNetworkContext,
     statement: StaticAssignmentStatement,
     raw: Vec<u8>,
-    ed_sig: Vec<u8>,
     pq_sig: Vec<u8>,
 }
 
@@ -147,14 +143,13 @@ fn fixture_with_windows(policy_window: (u64, u64), statement_window: (u64, u64))
         expires: statement_window.1,
     };
     let raw = statement.encode_tbs().expect("statement TBS");
-    let (ed_sig, pq_sig) = sign_statement(&keys, &raw);
+    let pq_sig = sign_statement(&keys, &raw);
     Fixture {
         keys,
         pin,
         policy,
         statement,
         raw,
-        ed_sig,
         pq_sig,
     }
 }
@@ -163,7 +158,6 @@ impl Fixture {
     fn check(&self) -> Check {
         Check {
             raw: self.raw.clone(),
-            ed_sig: self.ed_sig.clone(),
             pq_sig: self.pq_sig.clone(),
             pin: self.pin.clone(),
             policy: self.policy,
@@ -172,15 +166,14 @@ impl Fixture {
         }
     }
 
-    fn resigned(&self, raw: Vec<u8>) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
-        let (ed_sig, pq_sig) = sign_statement(&self.keys, &raw);
-        (raw, ed_sig, pq_sig)
+    fn resigned(&self, raw: Vec<u8>) -> (Vec<u8>, Vec<u8>) {
+        let pq_sig = sign_statement(&self.keys, &raw);
+        (raw, pq_sig)
     }
 }
 
 struct Check {
     raw: Vec<u8>,
-    ed_sig: Vec<u8>,
     pq_sig: Vec<u8>,
     pin: NetworkRootPin,
     policy: VerifiedNetworkContext,
@@ -192,7 +185,6 @@ impl Check {
     fn run(&self) -> Result<VerifiedStaticAssignment, StaticTrustError> {
         verify_static_assignment(&StaticAssignmentVerification {
             statement: self.raw.as_slice(),
-            ed25519_signature: self.ed_sig.as_slice(),
             mldsa65_signature: self.pq_sig.as_slice(),
             root: &self.pin,
             policy: &self.policy,
@@ -205,7 +197,6 @@ impl Check {
 fn run_raw(fixture: &Fixture, raw: &[u8]) -> Result<VerifiedStaticAssignment, StaticTrustError> {
     verify_static_assignment(&StaticAssignmentVerification {
         statement: raw,
-        ed25519_signature: &[],
         mldsa65_signature: &[],
         root: &fixture.pin,
         policy: &fixture.policy,
@@ -401,10 +392,9 @@ fn rejects_wrong_network_policy_root_and_overlay() {
     let fixture = fixture();
 
     let raw = with_slice(fixture.raw.clone(), 3..19, &[4u8; 16]);
-    let (raw, ed_sig, pq_sig) = fixture.resigned(raw);
+    let (raw, pq_sig) = fixture.resigned(raw);
     let mut check = fixture.check();
     check.raw = raw;
-    check.ed_sig = ed_sig;
     check.pq_sig = pq_sig;
     assert_eq!(check.run(), Err(StaticTrustError::WrongNetwork));
 
@@ -417,18 +407,16 @@ fn rejects_wrong_network_policy_root_and_overlay() {
     assert_eq!(check.run(), Err(StaticTrustError::WrongNetwork));
 
     let raw = with_slice(fixture.raw.clone(), 69..101, &[0x33u8; 32]);
-    let (raw, ed_sig, pq_sig) = fixture.resigned(raw);
+    let (raw, pq_sig) = fixture.resigned(raw);
     let mut check = fixture.check();
     check.raw = raw;
-    check.ed_sig = ed_sig;
     check.pq_sig = pq_sig;
     assert_eq!(check.run(), Err(StaticTrustError::WrongPolicyDigest));
 
     let raw = with_slice(fixture.raw.clone(), 35..39, &[10, 99, 2, 5]);
-    let (raw, ed_sig, pq_sig) = fixture.resigned(raw);
+    let (raw, pq_sig) = fixture.resigned(raw);
     let mut check = fixture.check();
     check.raw = raw;
-    check.ed_sig = ed_sig;
     check.pq_sig = pq_sig;
     assert_eq!(check.run(), Err(StaticTrustError::AddressOutsideOverlay));
 }
@@ -556,7 +544,7 @@ fn rejects_unsupported_version_type_authority_and_length() {
     let fixture = fixture();
 
     let mut check = fixture.check();
-    check.raw = with_byte(fixture.raw.clone(), 0, 2);
+    check.raw = with_byte(fixture.raw.clone(), 0, 1);
     assert_eq!(check.run(), Err(StaticTrustError::UnsupportedVersion));
 
     let mut check = fixture.check();
@@ -641,29 +629,18 @@ fn rejects_wrong_expected_subject_and_anchor() {
 fn rejects_tampered_truncated_and_wrong_domain_signatures() {
     let fixture = fixture();
 
-    let mut check = fixture.check();
-    check.ed_sig[0] ^= 1;
-    assert_eq!(check.run(), Err(StaticTrustError::InvalidEdSignature));
 
     let mut check = fixture.check();
     check.pq_sig[0] ^= 1;
     assert_eq!(check.run(), Err(StaticTrustError::InvalidMlDsaSignature));
 
     let mut check = fixture.check();
-    check.ed_sig.clear();
     check.pq_sig.clear();
     assert_eq!(check.run(), Err(StaticTrustError::MissingSignature));
 
-    let mut check = fixture.check();
-    check.ed_sig.truncate(63);
-    assert_eq!(check.run(), Err(StaticTrustError::InvalidSignatureLength));
 
     let mut check = fixture.check();
     check.pq_sig.truncate(3_308);
-    assert_eq!(check.run(), Err(StaticTrustError::InvalidSignatureLength));
-
-    let mut check = fixture.check();
-    check.ed_sig = fixture.pq_sig.clone();
     assert_eq!(check.run(), Err(StaticTrustError::InvalidSignatureLength));
 
     let pq87 = PKey::private_key_from_seed(None, KeyType::ML_DSA_87, None, &[12; 32])
@@ -674,11 +651,10 @@ fn rejects_tampered_truncated_and_wrong_domain_signatures() {
     check.pq_sig = sign(&pq87, &message);
     assert_eq!(check.run(), Err(StaticTrustError::InvalidSignatureLength));
 
-    // Undomained bytes are not accepted.
+    // Undomained bytes are not accepted (ML-DSA signature over the raw TBS).
     let mut check = fixture.check();
-    check.ed_sig = sign(&fixture.keys.ed, &fixture.raw);
     check.pq_sig = sign(&fixture.keys.pq, &fixture.raw);
-    assert_eq!(check.run(), Err(StaticTrustError::InvalidEdSignature));
+    assert_eq!(check.run(), Err(StaticTrustError::InvalidMlDsaSignature));
 
     for domain in [
         CORE_DOMAIN,
@@ -688,11 +664,10 @@ fn rejects_tampered_truncated_and_wrong_domain_signatures() {
         let mut message = domain.to_vec();
         message.extend_from_slice(&fixture.raw);
         let mut check = fixture.check();
-        check.ed_sig = sign(&fixture.keys.ed, &message);
         check.pq_sig = sign(&fixture.keys.pq, &message);
         assert_eq!(
             check.run(),
-            Err(StaticTrustError::InvalidEdSignature),
+            Err(StaticTrustError::InvalidMlDsaSignature),
             "domain {domain:?}"
         );
     }

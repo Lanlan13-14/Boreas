@@ -100,9 +100,7 @@ fn handle_psk_conversation<S: std::io::Read + std::io::Write>(
         invite_id: msg_invite,
         transaction_id,
         request_digest,
-        ed_pub_der,
         mldsa_pub_der,
-        pop_ed,
         pop_mldsa,
         secret_proof,
     } = req
@@ -127,11 +125,11 @@ fn handle_psk_conversation<S: std::io::Read + std::io::Write>(
         let mut c = coord.lock().map_err(|_| "coordinator lock poisoned".to_owned())?;
         c.handle_enroll_request(
             now, invite_id, transaction_id, request_digest,
-            ed_pub_der.clone(), mldsa_pub_der.clone(),
-            pop_ed, pop_mldsa, secret_proof,
+            mldsa_pub_der.clone(),
+            pop_mldsa, secret_proof,
             &move |ordinal: u64| -> Result<Vec<u8>, String> {
                 let host = 2u16 + ((ordinal.wrapping_sub(1) * 7) % 240) as u16;
-                let b = issuer.issue_for_client_keys(&ed_pub_der, &mldsa_pub_der, host, 1, None, now)?;
+                let b = issuer.issue_for_client_keys(&mldsa_pub_der, host, 1, None, now)?;
                 Ok(b.artifact_bytes)
             },
         )
@@ -155,29 +153,26 @@ pub fn client_enroll_online(
     let invite_id = hex_decode_16(&params.invite_id_hex)?;
     let link_id_hex = params.invite_id_hex.clone();
 
-    let io = connect_transport_endpoint(&params.endpoint)?;
-    let mut stream = super::psk_transport::PskStream::connect_client(io, invite_id, &secret32)?;
-
     let inflight = super::enroll_client_core::load_or_create_inflight(
         state_dir, invite_id, &link_id_hex, &secret32, now_us()?,
     )?;
     // If client already recorded delivery from an earlier attempt, reuse it directly.
     if let Some(ref b64) = inflight.delivered_result_b64 {
-        let decoded = b64_decode(b64)?;
-        if sha256_check(&decoded) {
-            write_output_toml(output, &decoded, force)?;
-            super::enroll_client_core::clear_inflight(state_dir, &link_id_hex)?;
-            return Ok(());
-        }
+        let decoded = super::enroll_client_core::b64_decode(b64)?;
+        let text = std::str::from_utf8(&decoded).map_err(|_| "saved artifact is not valid UTF-8")?;
+        let ready = prepare_artifact_with_client_key(text, &inflight)?;
+        write_output_toml(output, ready.as_bytes(), force)?;
+        super::enroll_client_core::clear_inflight(state_dir, &link_id_hex)?;
+        return Ok(());
     }
+    let io = connect_transport_endpoint(&params.endpoint)?;
+    let mut stream = super::psk_transport::PskStream::connect_client(io, invite_id, &secret32)?;
     let wire = inflight.build_request(Some(&secret32))?;
     let frame = WireMessage::EnrollRequest {
         invite_id,
         transaction_id: inflight.transaction_id,
         request_digest: wire.request_digest,
-        ed_pub_der: wire.ed_pub_der.clone(),
         mldsa_pub_der: wire.mldsa_pub_der.clone(),
-        pop_ed: wire.pop_ed.clone(),
         pop_mldsa: wire.pop_mldsa.clone(),
         secret_proof: wire.secret_proof,
     }.to_frame()?;
@@ -191,14 +186,13 @@ pub fn client_enroll_online(
             if artifact_bytes.is_empty() || openssl::sha::sha256(&artifact_bytes)[..] != result_digest[..] {
                 return Err("enroll server returned inconsistent result digest".into());
             }
-            let saved = super::enroll_client_core::record_delivered_result(
+            let text = std::str::from_utf8(&artifact_bytes)
+                .map_err(|_| "server artifact is not valid UTF-8")?;
+            let ready = prepare_artifact_with_client_key(text, &inflight)?;
+            super::enroll_client_core::record_delivered_result(
                 state_dir, invite_id, &link_id_hex, &artifact_bytes, &result_digest,
             )?;
-            // Verify the artifact genuinely loads and provisions with OUR private keys before writing target.
-            let artifact_text = String::from_utf8(saved.clone())
-                .map_err(|_| "server artifact is not valid UTF-8".to_owned())?;
-            verify_artifact_with_client_keys(&artifact_text, &inflight, state_dir, force)?;
-            write_output_toml(output, &artifact_text.as_bytes(), force)?;
+            write_output_toml(output, ready.as_bytes(), force)?;
             super::enroll_client_core::clear_inflight(state_dir, &link_id_hex)?;
             Ok(())
         }
@@ -206,40 +200,30 @@ pub fn client_enroll_online(
     }
 }
 
-fn verify_artifact_with_client_keys(
+fn prepare_artifact_with_client_key(
     artifact_text: &str,
     inflight: &super::enroll_client_core::InflightEnrollment,
-    scratch_root: &Path,
-    _force: bool,
-) -> Result<(), String> {
+) -> Result<String, String> {
     use crate::config::v4::{credential_bundle, load, material};
-    use std::os::unix::fs::PermissionsExt;
     let table: toml::Table = toml::from_str(artifact_text).map_err(|e| e.to_string())?;
-    let full_doc = if let Some(mut expanded) = credential_bundle::expand(&table).map_err(|e| format!("{e:?}"))? {
-        let ed_pk = openssl::pkey::PKey::private_key_from_raw_bytes(&inflight.ed_seed, openssl::pkey::Id::ED25519).map_err(|e| e.to_string())?;
-        let pq_pk = openssl::pkey::PKey::private_key_from_seed(None, openssl::pkey::KeyType::ML_DSA_65, None, &inflight.mldsa_seed).map_err(|e| e.to_string())?;
-        let ed_pem = String::from_utf8(ed_pk.private_key_to_pem_pkcs8().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-        let pq_pem = String::from_utf8(pq_pk.private_key_to_pem_pkcs8().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-        if let Some(cred) = expanded.get_mut("credential").and_then(|v| v.as_table_mut()) {
-            cred.insert("device-ed25519-private".into(), toml::Value::String(ed_pem));
-            cred.insert("device-mldsa65-private".into(), toml::Value::String(pq_pem));
-        }
-        toml::to_string(&toml::Value::Table(expanded)).map_err(|e| e.to_string())?
-    } else {
-        artifact_text.to_owned()
-    };
-    let verify_dir = scratch_root.join("self-verify");
-    std::fs::create_dir_all(&verify_dir).map_err(|e| e.to_string())?;
-    std::fs::set_permissions(&verify_dir, std::fs::Permissions::from_mode(0o700)).ok();
-    let p = verify_dir.join("candidate.toml");
-    std::fs::write(&p, full_doc.as_bytes()).map_err(|e| e.to_string())?;
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).ok();
-    let loaded = load::load(&p).map_err(|e| format!("artifact load failed: {e}"))?;
-    let cfg = loaded.into_runtime();
+    let mut full = credential_bundle::expand(&table).map_err(|e| format!("{e:?}"))?
+        .unwrap_or(table);
+    let credential = full.get_mut("credential").and_then(toml::Value::as_table_mut)
+        .ok_or("server artifact missing credential table")?;
+    if credential.contains_key("device-mldsa65-private") {
+        return Err("server artifact includes a device private key".into());
+    }
+    let key = openssl::pkey::PKey::private_key_from_seed(
+        None, openssl::pkey::KeyType::ML_DSA_65, None, &inflight.mldsa_seed,
+    ).map_err(|e| e.to_string())?;
+    let pem = String::from_utf8(key.private_key_to_pem_pkcs8().map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    credential.insert("device-mldsa65-private".into(), toml::Value::String(pem));
+    let ready = credential_bundle::minimize(&full).map_err(|e| e.to_string())?;
+    let cfg = load::runtime_from_text(&ready).map_err(|e| format!("artifact load failed: {e}"))?;
     let m = material::Material::from_config(&cfg).map_err(|e| format!("artifact material invalid: {e:?}"))?;
     let _ = m.provision(now_us()?).map_err(|e| format!("artifact provision failed: {e:?}"))?;
-    std::fs::remove_file(&p).ok();
-    Ok(())
+    Ok(ready)
 }
 
 fn write_output_toml(output: &Path, bytes: &[u8], force: bool) -> Result<(), String> {
@@ -400,11 +384,6 @@ fn hex_decode_16(s: &str) -> Result<[u8; 16], String> {
     }
     Ok(out)
 }
-fn sha256_check(b: &[u8]) -> bool { !b.is_empty() }
-fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
-    openssl::base64::decode_block(s).map_err(|_| "bad base64".to_owned())
-}
-
 #[cfg(all(test, feature = "openssl-inner-tls"))]
 mod tests {
     #[allow(unused_imports)]

@@ -14,7 +14,7 @@ const USAGE: &str = "boreas config provision-core <out-dir> [<core-state-dir>] [
                      boreas config issue-dynamic-edge <existing-core-toml> <out-dir> --signing-dir <dir> --device-id <u16> [--device-label <label>] [--static-address <ipv4>] [--static-reserve-ip <ipv4>] [--validity-hours <N>] [--lease-ttl-seconds <S>] [--udp-port <port>] [--root-keys-dir <dir>] [--ia-keys-dir <dir>] [--full-materials] [--force]
                      boreas config minimize-edge <edge-toml> <out-toml>
                      boreas config admit-edge <core-toml> <edge-N.admission.toml>
-                     boreas config sign-revocation <core-config> <event.tbs> <binding> <root-ed.sig> <root-pq.sig> <ed.der> <pq.der> (openssl-inner-tls; hex envelope)\n\
+                     boreas config sign-revocation <core-config> <event.tbs> <binding> <root-mldsa65.sig> <mldsa65.der> (openssl-inner-tls; hex envelope)\n\
                      boreas config check <path>\n\
                      boreas config show <path> --redacted\n\
                      boreas config digest <path>\n\
@@ -24,7 +24,7 @@ const USAGE: &str = "boreas config provision-core <out-dir> [<core-state-dir>] [
                      independently reviewed v4 candidate and does not parse legacy sources.\n\
                      Offline tools; check/show/digest do not verify signatures or start a node.\n\
                      Check and digest can include a local-sensitive fingerprint: do not publish it.
-                     provision-core lab-only: without <core-state-dir> the Core checkpoint is written to the production state root /var/lib/boreas/v4/52525252525252525252525252525252/core/default (0700 chain). Every run generates a fresh random lab root + IdentityAuthority and persists their private keys under <out-dir>/root-keys/ and <out-dir>/ia-keys/ (0600) for later issue-dynamic-edge calls. An explicit <core-state-dir> must equal that production path or the command fails with E_PROVISION_STATE_PATH_MISMATCH. issue-dynamic-edge reuses the existing Core root/IA keys (--signing-dir may be the provision-core <out-dir>, a flat dir with the four PEMs, or --root-keys-dir/--ia-keys-dir); it never rotates the root and self-verifies the new Edge before writing (0600). It also writes edge-<id>.admission.toml, a public record without private keys: install it on the Core host with admit-edge, which a running Core picks up without a restart.";
+                     provision-core lab-only: without <core-state-dir> the Core checkpoint is written to the production state root /var/lib/boreas/v4/52525252525252525252525252525252/core/default (0700 chain). Every run generates a fresh random lab root + IdentityAuthority and persists their private keys under <out-dir>/root-keys/ and <out-dir>/ia-keys/ (0600) for later issue-dynamic-edge calls. An explicit <core-state-dir> must equal that production path or the command fails with E_PROVISION_STATE_PATH_MISMATCH. issue-dynamic-edge reuses the existing Core root/IA keys (--signing-dir may be the provision-core <out-dir>, a flat dir with both ML-DSA-65 PEMs, or --root-keys-dir/--ia-keys-dir); it never rotates the root and self-verifies the new Edge before writing (0600). It also writes edge-<id>.admission.toml, a public record without private keys: install it on the Core host with admit-edge, which a running Core picks up without a restart.";
 
 #[derive(Clone, Copy)]
 enum Command {

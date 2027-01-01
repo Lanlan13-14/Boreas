@@ -14,7 +14,8 @@ impl std::error::Error for Error {}
 type Result<T> = std::result::Result<T,Error>;
 const MAX_TTL:u64=60_000_000;
 const MAX_PROPOSAL:usize=12*1024;
-const PROPOSAL_MAGIC:&[u8;8]=b"BRATT\0\0\x01";
+/// v2 proposal envelope: ML-DSA-65 signature only (no 64-byte Ed25519 segment).
+const PROPOSAL_MAGIC:&[u8;8]=b"BRATT\0\0\x02";
 
 /// Borrowed current authority; no remote-provided booleans can mint this view.
 /// Caller keeps the authority-owner lock while constructing and consuming it.
@@ -56,13 +57,12 @@ impl<'a> AttachmentAuthorization<'a>{
  pub fn edge_node_id(&self)->u16{self.nodes().map(|(e,_)|e.node_id).unwrap_or(0)}
  pub fn target_core_id(&self)->u8{self.nodes().map(|(_,c)|c.home_core_id).unwrap_or(0)}
 }
-fn sign(ed:&PKey<Private>,pq:&PKey<Private>,msg:&[u8],role:SignerRole)->Result<SignerSignatures>{
- let ed25519=Signer::new_without_digest(ed).map_err(|_|Error::Signature)?.sign_oneshot_to_vec(msg).map_err(|_|Error::Signature)?.try_into().map_err(|_|Error::Signature)?;
+fn sign(pq:&PKey<Private>,msg:&[u8],role:SignerRole)->Result<SignerSignatures>{
  let mldsa=Signer::new_without_digest(pq).map_err(|_|Error::Signature)?.sign_oneshot_to_vec(msg).map_err(|_|Error::Signature)?;
- Ok(SignerSignatures{role,ed25519,mldsa_parameter_set:MldsaParameterSet::Mldsa65,mldsa})
+ Ok(SignerSignatures{role,mldsa_parameter_set:MldsaParameterSet::Mldsa65,mldsa})
 }
 fn message(tbs:&[u8])->Result<Vec<u8>>{objects::signature_input(tbs,ObjectType::AttachmentLease,MANAGEMENT_SCHEMA_VERSION).map_err(|_|Error::Encoding)}
-fn key_types(ed:&PKey<Private>,pq:&PKey<Private>)->Result<()>{if !ed.is_a(KeyType::ED25519)||!pq.is_a(KeyType::ML_DSA_65){return Err(Error::Signature);}Ok(())}
+fn key_types(pq:&PKey<Private>)->Result<()>{if !pq.is_a(KeyType::ML_DSA_65){return Err(Error::Signature);}Ok(())}
 /// Not a management envelope: it deliberately lacks Core permission until
 /// countersigned. Exact raw TBS is retained; the Core never reconstructs it.
 #[derive(Clone,Debug)]
@@ -71,14 +71,14 @@ impl AttachmentProposal{
  pub fn raw_tbs(&self)->&[u8]{&self.raw_tbs}
  pub fn object(&self)->Result<ManagementObject>{objects::decode_tbs(&self.raw_tbs).map_err(|_|Error::Encoding)}
  pub fn encode(&self)->Result<Vec<u8>>{
-  if self.raw_tbs.len()>MAX_PROPOSAL-3400||self.primary.mldsa.len()!=3309||self.primary.role!=SignerRole::Primary||self.primary.mldsa_parameter_set!=MldsaParameterSet::Mldsa65{return Err(Error::Encoding);}
-  let mut out=PROPOSAL_MAGIC.to_vec();out.extend_from_slice(&(self.raw_tbs.len() as u32).to_be_bytes());out.extend_from_slice(&self.raw_tbs);out.extend_from_slice(&self.primary.ed25519);out.extend_from_slice(&self.primary.mldsa);Ok(out)
+  if self.raw_tbs.len()>MAX_PROPOSAL-3400||self.primary.mldsa.len()!=3309{return Err(Error::Encoding);}
+  let mut out=PROPOSAL_MAGIC.to_vec();out.extend_from_slice(&(self.raw_tbs.len() as u32).to_be_bytes());out.extend_from_slice(&self.raw_tbs);out.extend_from_slice(&self.primary.mldsa);Ok(out)
  }
  pub fn decode(raw:&[u8])->Result<Self>{
-  if raw.len()<12+64+3309||raw.len()>MAX_PROPOSAL||!raw.starts_with(PROPOSAL_MAGIC){return Err(Error::Encoding);}
+  if raw.len()<12+3309||raw.len()>MAX_PROPOSAL||!raw.starts_with(PROPOSAL_MAGIC){return Err(Error::Encoding);}
   let n=u32::from_be_bytes(raw[8..12].try_into().map_err(|_|Error::Encoding)?) as usize;
-  if n==0||raw.len()!=12+n+64+3309{return Err(Error::Encoding);}
-  let value=Self{raw_tbs:raw[12..12+n].to_vec(),primary:SignerSignatures{role:SignerRole::Primary,ed25519:raw[12+n..12+n+64].try_into().map_err(|_|Error::Encoding)?,mldsa_parameter_set:MldsaParameterSet::Mldsa65,mldsa:raw[12+n+64..].to_vec()}};
+  if n==0||raw.len()!=12+n+3309{return Err(Error::Encoding);}
+  let value=Self{raw_tbs:raw[12..12+n].to_vec(),primary:SignerSignatures{role:SignerRole::Primary,mldsa_parameter_set:MldsaParameterSet::Mldsa65,mldsa:raw[12+n..].to_vec()}};
   let object=value.object()?;if !matches!(object.body,ObjectBody::AttachmentLease(_))||objects::encode_tbs(&object).map_err(|_|Error::Encoding)?!=value.raw_tbs{return Err(Error::Encoding);}Ok(value)
  }
  fn validate(&self,auth:&AttachmentAuthorization<'_>,utc:u64,mono:Instant)->Result<ManagementObject>{
@@ -87,21 +87,21 @@ impl AttachmentProposal{
   let supported_extensions=object.extensions.is_empty()||matches!(object.extensions.as_slice(),[e] if e.id==objects::ATTACHMENT_CIRCUIT_EPOCH_EXTENSION&&e.critical&&e.value.len()==16);
   objects::attachment_circuit_epoch(&object).map_err(|_|Error::Authorization)?;
   if object.net_id!=auth.policy.net_id()||object.issuer_key_id!=record.issuer_key_id||object.issuer_generation!=record.issuer_generation||object.subject_identity!=SubjectIdentity::Node(edge.node_id)||lease.node_id!=edge.node_id||lease.identity_generation!=edge.identity_generation||lease.target_core_id!=core.home_core_id||object.seq!=lease.attach_generation||object.seq==0||object.issued_at!=lease.not_before||object.expires!=lease.expires||utc<object.issued_at||utc>=object.expires||object.expires>until||object.expires.saturating_sub(object.issued_at)>MAX_TTL||!supported_extensions{return Err(Error::Authorization);}
-  let ed=PKey::public_key_from_raw_bytes(&edge.identity_pub_ed25519,openssl::pkey::Id::ED25519).map_err(|_|Error::Signature)?;
+  if edge.mldsa_parameter_set!=MldsaParameterSet::Mldsa65||self.primary.role!=SignerRole::Primary||self.primary.mldsa_parameter_set!=MldsaParameterSet::Mldsa65{return Err(Error::Signature);}
   let pq=PKey::public_key_from_raw_bytes_ex(None,KeyType::ML_DSA_65,None,&edge.identity_pub_mldsa).map_err(|_|Error::Signature)?;let msg=message(&self.raw_tbs)?;
-  if !Verifier::new_without_digest(&ed).map_err(|_|Error::Signature)?.verify_oneshot(&self.primary.ed25519,&msg).map_err(|_|Error::Signature)?||!Verifier::new_without_digest(&pq).map_err(|_|Error::Signature)?.verify_oneshot(&self.primary.mldsa,&msg).map_err(|_|Error::Signature)?{return Err(Error::Signature);}Ok(object)
+  if !Verifier::new_without_digest(&pq).map_err(|_|Error::Signature)?.verify_oneshot(&self.primary.mldsa,&msg).map_err(|_|Error::Signature)?{return Err(Error::Signature);}Ok(object)
  }
 }
 
 /// One lifetime sequence domain per Edge node, not per target or generation.
 /// Keep the same protected journal across identity/policy/key rotations.
-pub struct EdgeAttachmentSigner{ed:PKey<Private>,pq:PKey<Private>,node:u16,policy:VerifiedNetworkContext,journal:Journal}
+pub struct EdgeAttachmentSigner{pq:PKey<Private>,node:u16,policy:VerifiedNetworkContext,journal:Journal}
 impl EdgeAttachmentSigner{
- pub fn open(identity:&VerifiedObject,ed:PKey<Private>,pq:PKey<Private>,path:&Path,owner:u32,policy:VerifiedNetworkContext)->Result<Self>{
-  key_types(&ed,&pq)?;let ObjectBody::NodeIdentity(node)=&identity.object().body else{return Err(Error::Authorization);};
-  if identity.issuer_authority()!=Authority::IdentityAuthority||node.role!=boreas_proto::objects::NodeRole::Edge||node.net_id!=policy.net_id()||ed.raw_public_key().map_err(|_|Error::Signature)?.as_slice()!=node.identity_pub_ed25519||pq.raw_public_key().map_err(|_|Error::Signature)?!=node.identity_pub_mldsa{return Err(Error::Authorization);}
+ pub fn open(identity:&VerifiedObject,pq:PKey<Private>,path:&Path,owner:u32,policy:VerifiedNetworkContext)->Result<Self>{
+  key_types(&pq)?;let ObjectBody::NodeIdentity(node)=&identity.object().body else{return Err(Error::Authorization);};
+  if identity.issuer_authority()!=Authority::IdentityAuthority||node.role!=boreas_proto::objects::NodeRole::Edge||node.net_id!=policy.net_id()||node.mldsa_parameter_set!=MldsaParameterSet::Mldsa65||pq.raw_public_key().map_err(|_|Error::Signature)?!=node.identity_pub_mldsa{return Err(Error::Authorization);}
   let mut binding=b"BOREAS-ATTACHMENT-NODE-EPOCH\0".to_vec();binding.extend_from_slice(&policy.net_id());binding.extend_from_slice(&policy.root_key_fingerprint());binding.extend_from_slice(&node.node_id.to_be_bytes());
-  let journal=Journal::open(path,owner,&binding)?;Ok(Self{ed,pq,node:node.node_id,policy,journal})
+  let journal=Journal::open(path,owner,&binding)?;Ok(Self{pq,node:node.node_id,policy,journal})
  }
  pub fn last_epoch(&self)->u64{self.journal.seq}
  pub fn last_proposal(&self)->Result<Option<AttachmentProposal>>{self.journal.last.as_deref().map(AttachmentProposal::decode).transpose()}
@@ -109,7 +109,7 @@ impl EdgeAttachmentSigner{
  pub fn propose_renewing(&mut self,auth:&AttachmentAuthorization<'_>,utc:u64,ttl_us:u64,renewing:bool)->Result<AttachmentProposal>{
   if utc<self.journal.utc{self.journal.block()?;return Err(Error::Expired);}
   let until=auth.check(utc,Instant::now())?;let(edge,core)=auth.nodes()?;
-  if edge.node_id!=self.node||auth.policy!=self.policy||self.ed.raw_public_key().map_err(|_|Error::Signature)?.as_slice()!=edge.identity_pub_ed25519||self.pq.raw_public_key().map_err(|_|Error::Signature)?!=edge.identity_pub_mldsa{return Err(Error::Authorization);}
+  if edge.node_id!=self.node||auth.policy!=self.policy||self.pq.raw_public_key().map_err(|_|Error::Signature)?!=edge.identity_pub_mldsa{return Err(Error::Authorization);}
   if ttl_us==0||ttl_us>MAX_TTL{return Err(Error::Expired);}
   let expires=utc.checked_add(ttl_us).ok_or(Error::Expired)?.min(until);if expires<=utc{return Err(Error::Expired);}
   let previous=self.last_proposal()?.and_then(|p|p.object().ok()).filter(|old|renewing&&old.expires>utc&&matches!(&old.body,ObjectBody::AttachmentLease(l) if l.identity_generation==edge.identity_generation&&l.target_core_id==core.home_core_id)&&old.issuer_key_id==auth.grant.issuer_record().issuer_key_id&&old.issuer_generation==auth.grant.issuer_record().issuer_generation);
@@ -119,7 +119,7 @@ impl EdgeAttachmentSigner{
   let extensions=vec![objects::Extension{id:objects::ATTACHMENT_CIRCUIT_EPOCH_EXTENSION,critical:true,value}];
   let issuer=auth.grant.issuer_record();
   let object=ManagementObject{net_id:self.policy.net_id(),issuer_key_id:issuer.issuer_key_id,issuer_generation:issuer.issuer_generation,subject_identity:SubjectIdentity::Node(self.node),seq,issued_at:utc,expires,extensions,body:ObjectBody::AttachmentLease(AttachmentLease{node_id:self.node,identity_generation:edge.identity_generation,attach_generation:seq,target_core_id:core.home_core_id,not_before:utc,expires})};
-  let raw_tbs=objects::encode_tbs(&object).map_err(|_|Error::Encoding)?;let primary=sign(&self.ed,&self.pq,&message(&raw_tbs)?,SignerRole::Primary)?;
+  let raw_tbs=objects::encode_tbs(&object).map_err(|_|Error::Encoding)?;let primary=sign(&self.pq,&message(&raw_tbs)?,SignerRole::Primary)?;
   let proposal=AttachmentProposal{raw_tbs,primary};self.journal.publish(&proposal.encode()?)?;Ok(proposal)
  }
  /// Validate the exact returned two-party envelope before durable authority
@@ -133,16 +133,16 @@ impl EdgeAttachmentSigner{
 /// Scoped single target Core signer with a durable per-Edge anti-fork ledger.
 /// Files are bounded and opened only for legal permanent Edge slots. Admission
 /// must bound concurrent authenticated requests before calling this helper.
-pub struct CoreAttachmentSigner{grant:VerifiedIssuerAuthorization,ed:PKey<Private>,pq:PKey<Private>,state:std::path::PathBuf,owner:u32,policy:VerifiedNetworkContext,_writer:Journal}
+pub struct CoreAttachmentSigner{grant:VerifiedIssuerAuthorization,pq:PKey<Private>,state:std::path::PathBuf,owner:u32,policy:VerifiedNetworkContext,_writer:Journal}
 impl CoreAttachmentSigner{
- pub fn open(grant:VerifiedIssuerAuthorization,ed:PKey<Private>,pq:PKey<Private>,state:&Path,owner:u32,policy:VerifiedNetworkContext)->Result<Self>{
-  key_types(&ed,&pq)?;let record=grant.issuer_record();
-  if !matches!(grant.authority(),Authority::CoreOperationalKey{..})||grant.net_id()!=policy.net_id()||grant.root_fingerprint()!=policy.root_key_fingerprint()||ed.public_key_to_der().map_err(|_|Error::Signature)?!=record.ed25519_public_key_der||pq.public_key_to_der().map_err(|_|Error::Signature)?!=record.mldsa_public_key_der{return Err(Error::Authorization);}
+ pub fn open(grant:VerifiedIssuerAuthorization,pq:PKey<Private>,state:&Path,owner:u32,policy:VerifiedNetworkContext)->Result<Self>{
+  key_types(&pq)?;let record=grant.issuer_record();
+  if !matches!(grant.authority(),Authority::CoreOperationalKey{..})||grant.net_id()!=policy.net_id()||grant.root_fingerprint()!=policy.root_key_fingerprint()||record.mldsa_parameter_set!=MldsaParameterSet::Mldsa65||pq.public_key_to_der().map_err(|_|Error::Signature)?!=record.mldsa_public_key_der{return Err(Error::Authorization);}
   // Open a role-bound owner journal to exclude another live countersigner.
   // The handle is retained for the complete signer lifetime.
   let mut binding=b"BOREAS-ATTACHMENT-CORE-OWNER\0".to_vec();binding.extend_from_slice(&policy.net_id());binding.extend_from_slice(&policy.root_key_fingerprint());binding.extend_from_slice(&record.issuer_key_id);binding.extend_from_slice(&record.issuer_generation.to_be_bytes());
   let writer=Journal::open(&state.join("attachment-owner"),owner,&binding)?;
-  Ok(Self{grant,ed,pq,state:state.to_path_buf(),owner,policy,_writer:writer})
+  Ok(Self{grant,pq,state:state.to_path_buf(),owner,policy,_writer:writer})
  }
  pub fn grant(&self)->&VerifiedIssuerAuthorization{&self.grant}
  pub fn cosign(&mut self,proposal:&AttachmentProposal,auth:&AttachmentAuthorization<'_>,utc:u64)->Result<Vec<u8>>{
@@ -166,7 +166,7 @@ impl CoreAttachmentSigner{
   // journal records an empty reservation, then exact signed output. If a crash
   // interrupts signing, that epoch is never signed again with different TBS.
   journal.reserve_exact(object.seq,utc)?;
-  let co=sign(&self.ed,&self.pq,&message(&proposal.raw_tbs)?,SignerRole::CoSign)?;
+  let co=sign(&self.pq,&message(&proposal.raw_tbs)?,SignerRole::CoSign)?;
   let raw=SignedObject{object_type:ObjectType::AttachmentLease,raw_tbs:proposal.raw_tbs.clone(),signers:vec![proposal.primary.clone(),co]}.encode().map_err(|_|Error::Encoding)?;
   auth.trust.authenticate_at(&raw,utc,utc,None).map_err(|_|Error::Authorization)?;
   journal.publish(&raw)?;Ok(raw)

@@ -19,11 +19,10 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-const MAGIC: &[u8; 8] = b"BRAB\0\0\0\x01";
-const ED_LEN: usize = 64;
+const MAGIC: &[u8; 8] = b"BRAB\0\0\0\x02";
 const PQ_LEN: usize = 3309;
 const MAX_MANIFEST: usize = 4096;
-const MAX_BUNDLE: u64 = (8 + 4 + MAX_MANIFEST + ED_LEN + PQ_LEN) as u64;
+const MAX_BUNDLE: u64 = (8 + 4 + MAX_MANIFEST + PQ_LEN) as u64;
 fn bad() -> io::Error {
     io::Error::other("authority bundle unavailable or ambiguous")
 }
@@ -131,7 +130,6 @@ fn maybe_read(p: &Path, owner: u32) -> io::Result<Option<Vec<u8>>> {
 #[derive(Clone)]
 pub(crate) struct Bundle {
     pub manifest: Vec<u8>,
-    pub ed: Vec<u8>,
     pub pq: Vec<u8>,
 }
 impl Bundle {
@@ -146,7 +144,6 @@ impl Bundle {
     ) -> io::Result<()> {
         boreas_pki::v4_current_authority::verify_manifest(
             &self.manifest,
-            &self.ed,
             &self.pq,
             root,
             policy,
@@ -155,16 +152,15 @@ impl Bundle {
         .map(|_| ())
     }
     fn encode(&self) -> io::Result<Vec<u8>> {
-        if self.manifest.len() > MAX_MANIFEST || self.ed.len() != ED_LEN || self.pq.len() != PQ_LEN
+        if self.manifest.len() > MAX_MANIFEST || self.pq.len() != PQ_LEN
         {
             return Err(bad());
         }
         Manifest::decode(&self.manifest)?;
-        let mut out = Vec::with_capacity(12 + self.manifest.len() + ED_LEN + PQ_LEN);
+        let mut out = Vec::with_capacity(12 + self.manifest.len() + PQ_LEN);
         out.extend_from_slice(MAGIC);
         out.extend_from_slice(&(self.manifest.len() as u32).to_be_bytes());
         out.extend_from_slice(&self.manifest);
-        out.extend_from_slice(&self.ed);
         out.extend_from_slice(&self.pq);
         Ok(out)
     }
@@ -173,13 +169,12 @@ impl Bundle {
             return Err(bad());
         }
         let n = u32::from_be_bytes(b[8..12].try_into().map_err(|_| bad())?) as usize;
-        if n > MAX_MANIFEST || b.len() != 12 + n + ED_LEN + PQ_LEN {
+        if n > MAX_MANIFEST || b.len() != 12 + n + PQ_LEN {
             return Err(bad());
         }
         let out = Self {
             manifest: b[12..12 + n].to_vec(),
-            ed: b[12 + n..12 + n + ED_LEN].to_vec(),
-            pq: b[12 + n + ED_LEN..].to_vec(),
+            pq: b[12 + n..].to_vec(),
         };
         Manifest::decode(&out.manifest)?;
         Ok(out)

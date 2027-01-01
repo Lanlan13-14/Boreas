@@ -22,7 +22,6 @@ pub(super) fn run(command: &str, args: &[String]) -> Result<(), String> {
         "--roots",
         "--expected-root-fingerprint",
         "--tbs-file",
-        "--ed25519-signature-file",
         "--mldsa65-signature-file",
     ];
     let specific: &[&str] = if stage {
@@ -76,12 +75,6 @@ fn run_with_inputs(stage: bool, options: &HashMap<&str, &str>) -> Result<(), Str
     let staged = if stage {
         let ca = Path::new(options["--ca-dir"]);
         let record = issuer.issuer_record();
-        let ed = read_bounded_regular(
-            &ca.join("ia.ed25519.key"),
-            16 * 1024,
-            "invalid IdentityAuthority Ed25519 key file",
-        )
-        .map_err(|e| e.to_string())?;
         let pq = read_bounded_regular(
             &ca.join("ia.mldsa65.key"),
             16 * 1024,
@@ -92,7 +85,6 @@ fn run_with_inputs(stage: bool, options: &HashMap<&str, &str>) -> Result<(), Str
             policy.net_id(),
             record.issuer_key_id,
             record.issuer_generation,
-            &ed,
             &pq,
         )
         .map_err(|e| e.to_string())?;
@@ -144,7 +136,6 @@ fn trust_inputs(
     let roots = RootsBundle::decode(&roots).map_err(|e| e.to_string())?;
     let pin = NetworkRootPin::provisioned(
         roots.net_id,
-        roots.root_ed25519_pub_der.clone(),
         MldsaParameterSet::Mldsa65,
         roots.root_mldsa65_pub_der.clone(),
     )
@@ -157,17 +148,12 @@ fn trust_inputs(
         MAX_TBS_LEN,
         "invalid policy TBS file",
     )?;
-    let ed = read(
-        options["--ed25519-signature-file"],
-        64,
-        "invalid Ed25519 signature file",
-    )?;
     let pq = read(
         options["--mldsa65-signature-file"],
         3309,
         "invalid ML-DSA-65 signature file",
     )?;
-    let policy = verify_network_policy(&tbs, &ed, &pq, &pin, roots.net_id, now)
+    let policy = verify_network_policy(&tbs, &pq, &pin, roots.net_id, now)
         .map_err(|e| e.to_string())?;
     let envelope = SignedObject::decode(legacy).map_err(|_| "invalid legacy identity envelope")?;
     let source =
@@ -252,7 +238,6 @@ mod tests {
         let legacy = path(&source, "local.signed");
         let roots = path(&ca, "roots.cbor");
         let tbs = path(&policy, "tbs.cbor");
-        let ed = path(&policy, "ed25519.sig");
         let pq = path(&policy, "mldsa65.sig");
         let common = [
             "--legacy-identity",
@@ -261,8 +246,6 @@ mod tests {
             &roots,
             "--tbs-file",
             &tbs,
-            "--ed25519-signature-file",
-            &ed,
             "--mldsa65-signature-file",
             &pq,
             "--expected-root-fingerprint",
@@ -293,7 +276,6 @@ mod tests {
         ];
         verify.extend(common);
         verify.push(&ca_summary.root_fingerprint_hex);
-        fs::remove_file(ca.join("ia.ed25519.key")).unwrap();
         fs::remove_file(ca.join("ia.mldsa65.key")).unwrap();
         invoke(&verify).unwrap();
     }

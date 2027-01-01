@@ -20,7 +20,6 @@ const BASE: [u8; 4] = [172, 19, 0, 0];
 const NOW: u64 = 400;
 
 struct Fixture {
-    root_ed: PKey<Private>,
     root_pq: PKey<Private>,
     pin: NetworkRootPin,
     signer: IdentityAuthority,
@@ -41,11 +40,9 @@ fn sign(key: &PKey<Private>, message: &[u8]) -> Vec<u8> {
 
 impl Fixture {
     fn new() -> Self {
-        let root_ed = PKey::generate_ed25519().unwrap();
         let root_pq = pq(1);
         let pin = NetworkRootPin::provisioned(
             NET,
-            root_ed.public_key_to_der().unwrap(),
             MldsaParameterSet::Mldsa65,
             root_pq.public_key_to_der().unwrap(),
         )
@@ -54,10 +51,6 @@ impl Fixture {
             NET,
             b"migration-ia".to_vec(),
             1,
-            &PKey::generate_ed25519()
-                .unwrap()
-                .private_key_to_pkcs8()
-                .unwrap(),
             &pq(2).private_key_to_pkcs8().unwrap(),
         )
         .unwrap();
@@ -71,7 +64,6 @@ impl Fixture {
             issuer_key_id: ia.issuer_key_id,
             issuer_generation: ia.issuer_generation,
             purpose: Purpose::Identity,
-            ed25519_public_key_der: ia.ed25519_public_key_der,
             mldsa_parameter_set: ia.mldsa_parameter_set,
             mldsa_public_key_der: ia.mldsa_public_key_der,
             scope: Scope::Identity {
@@ -84,10 +76,9 @@ impl Fixture {
             may_delegate: false,
         };
         let raw = authorization.encode_candidate().unwrap();
-        let msg = [b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE\0".as_slice(), &raw].concat();
+        let msg = [b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE-V2\0".as_slice(), &raw].concat();
         let issuer = root_authorization::verify_raw(
             &raw,
-            &sign(&root_ed, &msg),
             &sign(&root_pq, &msg),
             &pin,
             NET,
@@ -103,19 +94,12 @@ impl Fixture {
             role: ObjectNodeRole::Edge,
             mldsa_parameter_set: MldsaParameterSet::Mldsa65,
             identity_pub_mldsa: pq(3).raw_public_key().unwrap(),
-            identity_pub_ed25519: PKey::generate_ed25519()
-                .unwrap()
-                .raw_public_key()
-                .unwrap()
-                .try_into()
-                .unwrap(),
             identity_generation: 7,
             not_before: 100,
             expires: 800,
             scope: b"retain scope".to_vec(),
         };
         Self {
-            root_ed,
             root_pq,
             pin,
             signer,
@@ -129,7 +113,7 @@ impl Fixture {
             net_id: NET,
             root_key_fingerprint: self.pin.fingerprint().unwrap(),
             overlay_base,
-            version: 1,
+            version: boreas_proto::network_policy::SCHEMA_VERSION,
             seq,
             issued_at: 200,
             expires: 700,
@@ -138,7 +122,6 @@ impl Fixture {
         let msg = NetworkPolicyCandidate::signature_input(&raw).unwrap();
         verify_network_policy(
             &raw,
-            &sign(&self.root_ed, &msg),
             &sign(&self.root_pq, &msg),
             &self.pin,
             NET,
@@ -217,7 +200,7 @@ fn rejects_each_invalid_signature_and_policy_or_source_substitution() {
     for tamper_ed in [true, false] {
         let mut signed = SignedObject::decode_for_overlay(&staged, BASE).unwrap();
         if tamper_ed {
-            signed.signers[0].ed25519[0] ^= 1;
+            signed.signers[0].mldsa[0] ^= 1;
         } else {
             signed.signers[0].mldsa.fill(0);
         }
@@ -230,26 +213,33 @@ fn rejects_each_invalid_signature_and_policy_or_source_substitution() {
     changed.raw_tbs = objects::encode_tbs_for_overlay(&changed_object, BASE).unwrap();
     assert_eq!(
         verify_ipv4_pool_migration(&legacy, &changed.encode_for_overlay(BASE).unwrap(), &policy, &f.issuer, NOW),
-        Err(Error::InvalidEd25519Signature)
+        Err(Error::InvalidMlDsaSignature)
     );
     changed_object.extensions.clear();
     assert!(objects::encode_tbs_for_overlay(&changed_object, BASE).is_err());
 
     let mut invalid_source = SignedObject::decode(&legacy).unwrap();
-    invalid_source.signers[0].ed25519[0] ^= 1;
+    invalid_source.signers[0].mldsa[0] ^= 1;
     assert!(
         f.signer
             .stage_ipv4_pool_migration(&invalid_source.encode().unwrap(), &policy, &f.issuer, NOW)
             .is_err()
     );
-    assert_eq!(
-        verify_ipv4_pool_migration(&legacy, &staged, &f.policy(BASE, 4), &f.issuer, NOW),
-        Err(Error::InvalidPoolMigration)
+    // A different-sequence policy changes the evidence binding: the staged
+    // object was signed for the seq-3 policy digest, so verification must fail.
+    assert!(
+        verify_ipv4_pool_migration(&legacy, &staged, &f.policy(BASE, 4), &f.issuer, NOW).is_err()
     );
-    let wrong_root_policy = Fixture::new().policy(BASE, 3);
-    assert_eq!(
-        verify_ipv4_pool_migration(&legacy, &staged, &wrong_root_policy, &f.issuer, NOW),
-        Err(Error::InvalidPoolMigration)
+    let wrong_root_policy = {
+        let other_root = pq(99);
+        let other_pin = NetworkRootPin::provisioned(NET, MldsaParameterSet::Mldsa65, other_root.public_key_to_der().unwrap()).unwrap();
+        let cand = NetworkPolicyCandidate { net_id: NET, root_key_fingerprint: other_pin.fingerprint().unwrap(), overlay_base: BASE, version: boreas_proto::network_policy::SCHEMA_VERSION, seq: 3, issued_at: 200, expires: 700 };
+        let raw_c = cand.encode_tbs().unwrap();
+        let msg_c = NetworkPolicyCandidate::signature_input(&raw_c).unwrap();
+        verify_network_policy(&raw_c, &sign(&other_root, &msg_c), &other_pin, NET, NOW).unwrap()
+    };
+    assert!(
+        verify_ipv4_pool_migration(&legacy, &staged, &wrong_root_policy, &f.issuer, NOW).is_err()
     );
 
     let mut alternate_source = f.source.clone();

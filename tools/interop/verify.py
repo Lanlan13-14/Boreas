@@ -42,9 +42,16 @@ CIRCUIT_ID_LEN = 17
 MAX_ENROLLMENT_DER = 8192
 MAX_DIRECTORY_OBJECTS = 16
 MAX_SIGNED_OBJECT_LEN = 16384
-ED25519_LEN = 64
-MLDSA_LEN = {1: 3309, 2: 4627}
-MLDSA_NAMES = {1: "mldsa65", 2: "mldsa87"}
+# SignedObject v2 (ML-DSA-only): wire version 2, schema version 2, and no
+# Ed25519 signature slot. v1 dual-signature envelopes are rejected at the
+# version gate, matching the Rust decoder's bad_signed_object_version /
+# bad_signed_object_schema_version categories.
+SIGNED_OBJECT_VERSION = 2
+SIGNED_OBJECT_SCHEMA_VERSION = 2
+# v2 management allowlist: ML-DSA-65 (1) only; ML-DSA-87 (2) signers are
+# rejected (bad_signature_algorithm), matching the Rust decoder.
+MLDSA_LEN = {1: 3309}
+MLDSA_NAMES = {1: "mldsa65"}
 MAX_CIRCUIT_HOPS = 8
 # Relay payload cap: one AppHeader body (65536) minus the 30-byte fragment prefix.
 MAX_RELAY_PAYLOAD = MAX_BODY_LEN - (16 + 1 + 8 + 4 + 1)
@@ -61,7 +68,7 @@ SUBTYPE_NAMES = {
 }
 SUBTYPE_CAPS = {
     1: 4096, 2: 4096, 16: 4096, 17: 4096, 3: 16384, 4: 16384, 5: 16384,
-    8: 16384, 6: 8192, 7: 8192, 9: 256, 10: 256, 18: 256, 19: 256, 20: 19767,
+    8: 16384, 6: 8192, 7: 8192, 9: 256, 10: 256, 18: 256, 19: 256, 20: 19703,
     21: 6,
 }
 OBJECT_TYPE_NAMES = {
@@ -336,17 +343,17 @@ def parse_signed_object(data: bytes) -> dict:
     if len(data) > MAX_SIGNED_OBJECT_LEN:
         raise Reject("signed_object_too_large")
     reader = Reader(data)
-    version = reader.u8("bad_signed_object")
-    if version != 1:
-        raise Reject("bad_signed_object")
+    version = reader.u8("bad_signed_object_version")
+    if version != SIGNED_OBJECT_VERSION:
+        raise Reject("bad_signed_object_version")
     object_type = reader.u8("bad_signed_object")
     if object_type not in OBJECT_TYPE_NAMES:
         raise Reject("bad_object_type")
-    schema_version = reader.u16("bad_signed_object")
-    # The envelope pins the management schema it was signed under. A non-zero
-    # but unregistered schema version is a different document, not a valid one.
-    if schema_version != 1:
-        raise Reject("bad_signed_object")
+    schema_version = reader.u16("bad_signed_object_schema_version")
+    # The envelope pins the management schema it was signed under (v2). A
+    # v1 schema version is a different document and rejects at the gate.
+    if schema_version != SIGNED_OBJECT_SCHEMA_VERSION:
+        raise Reject("bad_signed_object_schema_version")
     signer_count = reader.u8("bad_signed_object")
     if signer_count not in (1, 2):
         raise Reject("bad_signed_object")
@@ -355,7 +362,6 @@ def parse_signed_object(data: bytes) -> dict:
         role = reader.u8("bad_signed_object")
         if role not in (1, 2):
             raise Reject("invalid_field")
-        ed25519 = reader.take(ED25519_LEN, "wrong_signature_length")
         parameter_set = reader.u8("bad_signature_algorithm")
         if parameter_set not in MLDSA_LEN:
             raise Reject("bad_signature_algorithm")
@@ -365,8 +371,6 @@ def parse_signed_object(data: bytes) -> dict:
         signature = reader.take(declared, "wrong_signature_length")
         signers.append({
             "role": "primary" if role == 1 else "cosign",
-            "ed25519_present": True,
-            "ed25519_len": len(ed25519),
             "mldsa": MLDSA_NAMES[parameter_set],
             "mldsa_len": len(signature),
         })
@@ -551,7 +555,7 @@ def parse_control(data: bytes) -> dict:
     if subtype == 20:
         if data == b"\x14\x00":
             return {"message": "IdentityRevocation", "evidence_hex": None}
-        if len(data) > 3383 and data.startswith(b"\x14\x01BRIR\x00\x00\x00\x01"):
+        if len(data) > 3317 and data.startswith(b"\x14\x01BRIR\x00\x00\x00\x02"):
             return {"message": "IdentityRevocation", "evidence_hex": data[2:].hex()}
         raise Reject("wrong_length")
     parsed = parse_signed_object(data[1:])
@@ -729,9 +733,9 @@ def _dispatch(message: str, raw: bytes):
 
 
 def check_control_vectors() -> list[str]:
-    document = _load("control-messages-candidate-v1.json")
+    document = _load("control-messages-candidate-v2.json")
     problems = []
-    if document.get("format") != "boreas-control-messages-v1":
+    if document.get("format") != "boreas-control-messages-v2":
         problems.append("control: unexpected format marker")
     for vector in document["vectors"]:
         raw = bytes.fromhex(vector.get("expected_hex") or vector.get("input_hex") or "")
@@ -787,7 +791,11 @@ def check_app_header_vectors() -> list[str]:
 
 
 def check_security_bindings() -> list[str]:
-    document = _load("security-bindings-candidate-v1.json")
+    # E2E records are unchanged (byte-exact); root authorization is v2
+    # ML-DSA-65 only (13 keys, param=1 at key 5, no Ed25519 field). The v1
+    # 14-key dual layout rejects at root_fields/root_version inside
+    # candidate_bindings, never reinterpreted as v2.
+    document = _load("security-bindings-candidate-v2.json")
     problems = []
     for vector in document.get("e2e", []):
         raw = bytes.fromhex(vector["raw_hex"])
@@ -838,7 +846,7 @@ def _mutations(seed: bytes):
 
 
 def check_mutations() -> list[str]:
-    document = _load("control-messages-candidate-v1.json")
+    document = _load("control-messages-candidate-v2.json")
     problems = []
     accepted_seeds = [
         bytes.fromhex(vector["expected_hex"])

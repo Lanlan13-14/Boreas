@@ -26,13 +26,13 @@ pub const MAX_PAYLOAD_BYTES: usize = MAX_FRAME_BYTES - 6;
 pub const HEADER_BYTES: usize = 6;
 
 pub const MAX_DER_BYTES: usize = 8 * 1024;
-pub const MAX_POP_ED_BYTES: usize = 128;
-pub const MAX_POP_MLDSA_BYTES: usize = 8 * 1024;
+const MLDSA_POP_BYTES: usize = boreas_proto::messages::ML_DSA_65_SIGNATURE_LEN;
 pub const MAX_ARTIFACT_BYTES: usize = 256 * 1024;
 pub const MAX_ENVELOPE_BYTES: usize = 128 * 1024;
 pub const MAX_ERROR_CODE_BYTES: usize = 64;
 
-const MSG_ENROLL_REQUEST: u16 = 1;
+// Type 1 was the v1 dual-signature request and must not decode.
+const MSG_ENROLL_REQUEST: u16 = 4;
 const MSG_ENROLL_REPLY: u16 = 2;
 const MSG_REVOKE_NOTICE: u16 = 3;
 
@@ -46,9 +46,7 @@ pub enum WireMessage {
         invite_id: [u8; 16],
         transaction_id: [u8; 16],
         request_digest: [u8; 32],
-        ed_pub_der: Vec<u8>,
         mldsa_pub_der: Vec<u8>,
-        pop_ed: Vec<u8>,
         pop_mldsa: Vec<u8>,
         secret_proof: [u8; 32],
     },
@@ -124,23 +122,19 @@ impl WireMessage {
                 invite_id,
                 transaction_id,
                 request_digest,
-                ed_pub_der,
                 mldsa_pub_der,
-                pop_ed,
                 pop_mldsa,
                 secret_proof,
             } => {
-                validate_len_prefixed("ed_pub_der", ed_pub_der, MAX_DER_BYTES, true)?;
                 validate_len_prefixed("mldsa_pub_der", mldsa_pub_der, MAX_DER_BYTES, true)?;
-                validate_len_prefixed("pop_ed", pop_ed, MAX_POP_ED_BYTES, false)?;
-                validate_len_prefixed("pop_mldsa", pop_mldsa, MAX_POP_MLDSA_BYTES, false)?;
+                if pop_mldsa.len() != MLDSA_POP_BYTES {
+                    return Err(err("invalid ML-DSA-65 PoP length"));
+                }
                 let mut p = Vec::new();
                 p.extend_from_slice(invite_id);
                 p.extend_from_slice(transaction_id);
                 p.extend_from_slice(request_digest);
-                push_len_prefixed(&mut p, ed_pub_der);
                 push_len_prefixed(&mut p, mldsa_pub_der);
-                push_len_prefixed(&mut p, pop_ed);
                 push_len_prefixed(&mut p, pop_mldsa);
                 p.extend_from_slice(secret_proof);
                 (MSG_ENROLL_REQUEST, p)
@@ -234,18 +228,17 @@ impl WireMessage {
                 let invite_id = r.read_array::<16>()?;
                 let transaction_id = r.read_array::<16>()?;
                 let request_digest = r.read_array::<32>()?;
-                let ed_pub_der = r.read_len_prefixed("ed_pub_der", MAX_DER_BYTES, true)?;
                 let mldsa_pub_der = r.read_len_prefixed("mldsa_pub_der", MAX_DER_BYTES, true)?;
-                let pop_ed = r.read_len_prefixed("pop_ed", MAX_POP_ED_BYTES, false)?;
-                let pop_mldsa = r.read_len_prefixed("pop_mldsa", MAX_POP_MLDSA_BYTES, false)?;
+                let pop_mldsa = r.read_len_prefixed("pop_mldsa", MLDSA_POP_BYTES, true)?;
+                if pop_mldsa.len() != MLDSA_POP_BYTES {
+                    return Err(err("invalid ML-DSA-65 PoP length"));
+                }
                 let secret_proof = r.read_array::<32>()?;
                 WireMessage::EnrollRequest {
                     invite_id,
                     transaction_id,
                     request_digest,
-                    ed_pub_der,
                     mldsa_pub_der,
-                    pop_ed,
                     pop_mldsa,
                     secret_proof,
                 }
@@ -477,9 +470,7 @@ mod tests {
             invite_id: [0x11; 16],
             transaction_id: [0x22; 16],
             request_digest: [0x33; 32],
-            ed_pub_der: vec![0xA0; 44],
             mldsa_pub_der: vec![0xB0; 1952],
-            pop_ed: vec![0xC0; 64],
             pop_mldsa: vec![0xD0; 3309],
             secret_proof: [0x44; 32],
         }
@@ -704,6 +695,23 @@ mod tests {
     }
 
     #[test]
+    fn v1_dual_signature_request_is_rejected() {
+        let mut payload = vec![0; 16 + 16 + 32];
+        push_len_prefixed(&mut payload, &[1; 44]);
+        push_len_prefixed(&mut payload, &[2; 1952]);
+        push_len_prefixed(&mut payload, &[3; 64]);
+        push_len_prefixed(&mut payload, &[4; MLDSA_POP_BYTES]);
+        payload.extend_from_slice(&[0; 32]);
+        let mut frame = 1u16.to_be_bytes().to_vec();
+        frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&payload);
+        assert_eq!(WireMessage::from_frame(&frame).unwrap_err(), "unknown msg_type");
+        assert!(FrameDecoder::new().push_bytes(&frame).is_err());
+        frame[..2].copy_from_slice(&MSG_ENROLL_REQUEST.to_be_bytes());
+        assert!(WireMessage::from_frame(&frame).is_err());
+    }
+
+    #[test]
     fn unknown_msg_type_rejected_encode_and_stream() {
         let mut frame = enroll_request().to_frame().unwrap();
         frame[0..2].copy_from_slice(&0xFFFFu16.to_be_bytes());
@@ -737,8 +745,8 @@ mod tests {
     fn encode_side_field_limits_and_required_non_empty() {
         // Empty DER rejected; oversized DER rejected.
         let mut m = enroll_request();
-        if let WireMessage::EnrollRequest { ed_pub_der, .. } = &mut m {
-            ed_pub_der.clear();
+        if let WireMessage::EnrollRequest { mldsa_pub_der, .. } = &mut m {
+            mldsa_pub_der.clear();
         }
         assert!(m.to_frame().is_err());
         let mut m = enroll_request();
@@ -746,12 +754,13 @@ mod tests {
             *mldsa_pub_der = vec![0u8; MAX_DER_BYTES + 1];
         }
         assert!(m.to_frame().is_err());
-        // pop_ed one byte over the 128-byte cap.
+        // Reject both truncated and oversized ML-DSA-65 signatures.
         let mut m = enroll_request();
-        if let WireMessage::EnrollRequest { pop_ed, .. } = &mut m {
-            *pop_ed = vec![0u8; MAX_POP_ED_BYTES + 1];
+        for len in [MLDSA_POP_BYTES - 1, MLDSA_POP_BYTES + 1] {
+            let WireMessage::EnrollRequest { pop_mldsa, .. } = &mut m else { unreachable!() };
+            *pop_mldsa = vec![0; len];
+            assert!(m.to_frame().is_err());
         }
-        assert!(m.to_frame().is_err());
         // Artifact over its cap, envelope over its cap.
         let big = reply_with(0, vec![0u8; MAX_ARTIFACT_BYTES + 1], "");
         assert!(big.to_frame().is_err());

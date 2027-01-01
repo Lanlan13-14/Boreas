@@ -68,7 +68,6 @@ struct Node {
     pem: PemIdentity,
     identity: Vec<u8>,
     lsa: Vec<u8>,
-    lsa_ed: PKey<Private>,
     lsa_ml: PKey<Private>,
 }
 
@@ -121,14 +120,12 @@ impl Fixture {
         let mut roots = RootsBundle::decode(&read(&ca, "roots.cbor")).unwrap();
         let pin = NetworkRootPin::provisioned(
             NET,
-            roots.root_ed25519_pub_der.clone(),
             MldsaParameterSet::Mldsa65,
             roots.root_mldsa65_pub_der.clone(),
         )
         .unwrap();
         let policy = verify_network_policy(
             &read(&policy_dir, "tbs.cbor"),
-            &read(&policy_dir, "ed25519.sig"),
             &read(&policy_dir, "mldsa65.sig"),
             &pin,
             NET,
@@ -139,7 +136,6 @@ impl Fixture {
         .unwrap();
         let snapshot_path = temp.0.join("status.signed");
         sign_status_file(&ca, &snapshot_path, 1, now, 120).unwrap();
-        let root_ed = PKey::private_key_from_der(&read(&ca, "root.ed25519.key")).unwrap();
         let root_ml = PKey::private_key_from_der(&read(&ca, "root.mldsa65.key")).unwrap();
         let mut nodes = Vec::new();
         for id in 1u8..=4 {
@@ -156,7 +152,6 @@ impl Fixture {
             })
             .unwrap();
             let issuer = format!("test-core-{id}").into_bytes();
-            let ed = PKey::generate_ed25519().unwrap();
             let ml = PKey::private_key_from_seed(
                 None,
                 openssl::pkey::KeyType::ML_DSA_65,
@@ -169,7 +164,6 @@ impl Fixture {
                 issuer_key_id: issuer.clone(),
                 issuer_generation: 1,
                 purpose: Purpose::CoreOperational,
-                ed25519_public_key_der: ed.public_key_to_der().unwrap(),
                 mldsa_parameter_set: MldsaParameterSet::Mldsa65,
                 mldsa_public_key_der: ml.public_key_to_der().unwrap(),
                 scope: Scope::CoreOperational { core_id: id },
@@ -179,11 +173,10 @@ impl Fixture {
                 may_delegate: false,
             };
             let raw_candidate = authorization.encode_candidate().unwrap();
-            let mut msg = b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE\0".to_vec();
+            let mut msg = boreas_pki::root_authorization::SIGNING_DOMAIN.to_vec();
             msg.extend_from_slice(&raw_candidate);
             roots.authorizations.push(SignedRootAuthorization {
                 raw_candidate,
-                ed25519_signature: sign(&root_ed, &msg),
                 mldsa_signature: sign(&root_ml, &msg),
             });
             let lsa = ManagementObject {
@@ -223,7 +216,6 @@ impl Fixture {
                 raw_tbs,
                 signers: vec![SignerSignatures {
                     role: SignerRole::Primary,
-                    ed25519: sign(&ed, &message).try_into().unwrap(),
                     mldsa_parameter_set: MldsaParameterSet::Mldsa65,
                     mldsa: sign(&ml, &message),
                 }],
@@ -242,7 +234,6 @@ impl Fixture {
                 pem,
                 identity,
                 lsa,
-                lsa_ed: ed,
                 lsa_ml: ml,
             });
         }
@@ -766,7 +757,6 @@ fn change_lsa(node: &Node, edit: impl FnOnce(&mut ManagementObject)) -> Vec<u8> 
         MANAGEMENT_SCHEMA_VERSION,
     )
     .unwrap();
-    envelope.signers[0].ed25519 = sign(&node.lsa_ed, &msg).try_into().unwrap();
     envelope.signers[0].mldsa = sign(&node.lsa_ml, &msg);
     envelope.encode().unwrap()
 }
@@ -782,7 +772,7 @@ fn graph_rejects_forgery_and_does_not_use_withdrawn_or_superseded_edges() {
     initial.authorize_path(&mut probe, &[1, 2, 4]).unwrap();
     let mut inputs = graph_inputs(&f, 1);
     let mut forged = SignedObject::decode(&f.node(2).lsa).unwrap();
-    forged.signers[0].ed25519[0] ^= 1;
+    forged.signers[0].mldsa[0] ^= 1;
     let forged = forged.encode().unwrap();
     inputs[0].lsa = &forged;
     assert!(matches!(
@@ -990,11 +980,8 @@ fn identity_evidence(f: &Fixture, subject: AuthenticatedPeer, authority: bool) -
     .unwrap();
     let input = AuthorityRevocation::signature_input(&tbs).unwrap();
     let mut evidence = IDENTITY_REVOCATION_MAGIC.to_vec();
-    for algorithm in ["ed25519", "mldsa65"] {
-        let key =
-            PKey::private_key_from_der(&read(&ca, &format!("{name}.{algorithm}.key"))).unwrap();
-        evidence.extend_from_slice(&sign(&key, &input));
-    }
+    let key = PKey::private_key_from_der(&read(&ca, &format!("{name}.mldsa65.key"))).unwrap();
+    evidence.extend_from_slice(&sign(&key, &input));
     evidence.extend_from_slice(&tbs);
     evidence
 }
@@ -1790,7 +1777,7 @@ fn authenticated_forwarded_core_lsa_fork_preserves_both_envelopes_and_blocks_res
             if signature {
                 corrupt.signers[0].mldsa[0] ^= 1;
             } else {
-                corrupt.signers[0].ed25519[0] ^= 1;
+                corrupt.signers[0].mldsa[1] ^= 1;
             }
             let corrupt = corrupt.encode().unwrap();
             assert!(matches!(
@@ -1873,7 +1860,7 @@ fn authenticated_forwarded_core_lsa_fork_preserves_both_envelopes_and_blocks_res
             .position(|raw| raw == side.as_slice())
             .unwrap();
         let mut altered = image.clone();
-        altered[at + 6] ^= 1; // first Ed25519 signature byte, after envelope + primary role
+        altered[at + 6] ^= 1; // first ML-DSA signature byte, after envelope + primary role
         let digest_at = altered.len() - 32;
         let digest = openssl::sha::sha256(&altered[..digest_at]);
         altered[digest_at..].copy_from_slice(&digest);

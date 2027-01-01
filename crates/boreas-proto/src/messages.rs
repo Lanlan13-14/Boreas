@@ -9,9 +9,11 @@
 //!
 //! Every registered control subtype has a typed schema. Management-object
 //! payloads carry a [`SignedObject`] envelope with the exact raw TBS bytes,
-//! explicit Ed25519/ML-DSA parameter sets and both signatures (plus the
+//! an explicit ML-DSA parameter set and the ML-DSA signature (plus the
 //! AttachmentLease Core co-signature), so an Edge can verify the signed bytes
 //! independently. The envelope parser never re-encodes or repairs TBS bytes.
+//! Signed-object format is v2 (ML-DSA-only); the v1 dual Ed25519+ML-DSA
+//! envelope is rejected at the version gate and never falls back to v1.
 
 use std::fmt;
 
@@ -47,15 +49,17 @@ pub const MAX_ENROLLMENT_DER: usize = 8 * 1024;
 pub const MAX_DIRECTORY_OBJECTS: usize = 16;
 /// Candidate maximum size of one signed-object envelope.
 pub const MAX_SIGNED_OBJECT_LEN: usize = 16 * 1024;
-/// Candidate signed-object envelope version.
-pub const SIGNED_OBJECT_VERSION: u8 = 1;
-/// Candidate management-object schema version carried in the envelope.
-pub const SIGNED_OBJECT_SCHEMA_VERSION: u16 = 1;
-/// Ed25519 signature length.
-pub const ED25519_SIGNATURE_LEN: usize = 64;
+/// Signed-object envelope wire version. v2 is ML-DSA-only; v1 envelopes
+/// (dual Ed25519+ML-DSA) are rejected, never parsed as v2.
+pub const SIGNED_OBJECT_VERSION: u8 = 2;
+/// Management-object schema version carried in the envelope; mirrors
+/// `objects::SCHEMA_VERSION`.
+pub const SIGNED_OBJECT_SCHEMA_VERSION: u16 = 2;
 /// FIPS 204 ML-DSA-65 signature length.
 pub const ML_DSA_65_SIGNATURE_LEN: usize = 3309;
-/// FIPS 204 ML-DSA-87 signature length.
+/// FIPS 204 ML-DSA-87 signature length. Retained for the shared
+/// `MldsaParameterSet` enum / non-management domains only; active v2
+/// management `SignedObject` envelopes reject ML-DSA-87 signers.
 pub const ML_DSA_87_SIGNATURE_LEN: usize = 4627;
 /// Candidate Enrollment request version.
 pub const ENROLLMENT_VERSION: u16 = 1;
@@ -189,6 +193,12 @@ pub enum MessageError {
     BadManagementObject,
     /// The signed-object envelope header or signer list was malformed.
     BadSignedObject,
+    /// The envelope wire version was not `SIGNED_OBJECT_VERSION` (v1
+    /// dual Ed25519+ML-DSA envelopes land here; no fallback).
+    BadSignedObjectVersion(u8),
+    /// The carried management-object schema version was not
+    /// `SIGNED_OBJECT_SCHEMA_VERSION`.
+    BadSignedObjectSchemaVersion(u16),
     /// The ML-DSA parameter set was not registered.
     BadSignatureAlgorithm,
     /// A signature length did not match its explicit algorithm.
@@ -232,6 +242,8 @@ impl MessageError {
             Self::BadObjectType => "bad_object_type",
             Self::BadManagementObject => "bad_management_object",
             Self::BadSignedObject => "bad_signed_object",
+            Self::BadSignedObjectVersion(_) => "bad_signed_object_version",
+            Self::BadSignedObjectSchemaVersion(_) => "bad_signed_object_schema_version",
             Self::BadSignatureAlgorithm => "bad_signature_algorithm",
             Self::WrongSignatureLength => "wrong_signature_length",
             Self::MissingCoSignature => "missing_cosignature",
@@ -911,12 +923,10 @@ impl EnrollmentResponse {
     }
 }
 
-/// One signer's Ed25519 + ML-DSA signature pair over the same raw TBS bytes.
-/// Both signatures are mandatory; the envelope never silently drops Ed25519.
+/// One signer's ML-DSA signature over the raw TBS bytes (v2, ML-DSA-only).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SignerSignatures {
     pub role: SignerRole,
-    pub ed25519: [u8; ED25519_SIGNATURE_LEN],
     pub mldsa_parameter_set: MldsaParameterSet,
     pub mldsa: Vec<u8>,
 }
@@ -980,7 +990,6 @@ impl SignedObject {
         writer.byte(u8::try_from(self.signers.len()).map_err(|_| MessageError::BadSignedObject)?);
         for signer in &self.signers {
             writer.byte(signer.role as u8);
-            writer.put(&signer.ed25519);
             writer.byte(signer.mldsa_parameter_set as u8);
             writer.be_u16(
                 u16::try_from(signer.mldsa.len())
@@ -1009,13 +1018,18 @@ impl SignedObject {
             return Err(MessageError::SignedObjectTooLarge(data.len()));
         }
         let mut reader = Reader::new(data);
-        if reader.byte()? != SIGNED_OBJECT_VERSION {
-            return Err(MessageError::BadSignedObject);
+        // Version gates run before any signer parsing: a v1 dual
+        // Ed25519+ML-DSA envelope fails here and is never reinterpreted
+        // as v2 (there is no fallback path in this parser).
+        let wire_version = reader.byte()?;
+        if wire_version != SIGNED_OBJECT_VERSION {
+            return Err(MessageError::BadSignedObjectVersion(wire_version));
         }
         let object_type = ObjectType::try_from(u64::from(reader.byte()?))
             .map_err(|_| MessageError::BadObjectType)?;
-        if reader.be_u16()? != SIGNED_OBJECT_SCHEMA_VERSION {
-            return Err(MessageError::BadSignedObject);
+        let schema_version = reader.be_u16()?;
+        if schema_version != SIGNED_OBJECT_SCHEMA_VERSION {
+            return Err(MessageError::BadSignedObjectSchemaVersion(schema_version));
         }
         let signer_count = reader.byte()?;
         if !(1..=2).contains(&signer_count) {
@@ -1024,7 +1038,6 @@ impl SignedObject {
         let mut signers = Vec::new();
         for _ in 0..signer_count {
             let role = SignerRole::try_from(reader.byte()?)?;
-            let ed25519 = reader.array64()?;
             let mldsa_parameter_set = MldsaParameterSet::try_from(u64::from(reader.byte()?))
                 .map_err(|_| MessageError::BadSignatureAlgorithm)?;
             let signature_len = usize::from(reader.be_u16()?);
@@ -1034,7 +1047,6 @@ impl SignedObject {
             let mldsa = reader.take(signature_len)?.to_vec();
             signers.push(SignerSignatures {
                 role,
-                ed25519,
                 mldsa_parameter_set,
                 mldsa,
             });
@@ -1859,6 +1871,15 @@ fn expected_signer_count(object_type: ObjectType) -> usize {
 }
 
 fn validate_signer(signer: &SignerSignatures) -> Result<(), MessageError> {
+    // v2 management allowlist: every `SignedObject` signer (Primary and
+    // CoSign alike) must be ML-DSA-65. The shared `MldsaParameterSet`
+    // enum stays for other domains, but ML-DSA-87 is not admitted on
+    // active v2 management envelopes. Checked before the length so a
+    // well-formed 87 signer rejects as an algorithm error, not a length
+    // error, and is never reinterpreted as 65.
+    if signer.mldsa_parameter_set != MldsaParameterSet::Mldsa65 {
+        return Err(MessageError::BadSignatureAlgorithm);
+    }
     if signer.mldsa.len() != mldsa_signature_len(signer.mldsa_parameter_set) {
         return Err(MessageError::WrongSignatureLength);
     }
@@ -1866,6 +1887,9 @@ fn validate_signer(signer: &SignerSignatures) -> Result<(), MessageError> {
 }
 
 fn mldsa_signature_len(parameter_set: MldsaParameterSet) -> usize {
+    // v2 management envelopes admit ML-DSA-65 only (`validate_signer`
+    // rejects 87 first); the 87 arm exists solely so the shared enum
+    // stays exhaustive for other domains.
     match parameter_set {
         MldsaParameterSet::Mldsa65 => ML_DSA_65_SIGNATURE_LEN,
         MldsaParameterSet::Mldsa87 => ML_DSA_87_SIGNATURE_LEN,
@@ -2001,12 +2025,6 @@ impl<'a> Reader<'a> {
 
     fn array32(&mut self) -> Result<[u8; 32], MessageError> {
         self.take(32)?
-            .try_into()
-            .map_err(|_| MessageError::WrongLength)
-    }
-
-    fn array64(&mut self) -> Result<[u8; 64], MessageError> {
-        self.take(64)?
             .try_into()
             .map_err(|_| MessageError::WrongLength)
     }
@@ -2172,7 +2190,6 @@ mod tests {
                 role: NodeRole::Core,
                 mldsa_parameter_set: MldsaParameterSet::Mldsa65,
                 identity_pub_mldsa: vec![1; 32],
-                identity_pub_ed25519: [0x55; 32],
                 identity_generation: 1,
                 not_before: 10,
                 expires: 20,
@@ -2292,7 +2309,6 @@ mod tests {
     fn signer(role: SignerRole, parameter_set: MldsaParameterSet) -> SignerSignatures {
         SignerSignatures {
             role,
-            ed25519: [0x11; ED25519_SIGNATURE_LEN],
             mldsa_parameter_set: parameter_set,
             mldsa: vec![0x22; mldsa_len(parameter_set)],
         }
@@ -2315,8 +2331,8 @@ mod tests {
 
     fn lease_signed(object: &ManagementObject) -> SignedObject {
         signed(object, vec![
-            signer(SignerRole::Primary, MldsaParameterSet::Mldsa87),
-            signer(SignerRole::CoSign, MldsaParameterSet::Mldsa87),
+            signer(SignerRole::Primary, MldsaParameterSet::Mldsa65),
+            signer(SignerRole::CoSign, MldsaParameterSet::Mldsa65),
         ])
     }
 
@@ -2511,7 +2527,7 @@ mod tests {
             (ControlType::Revoke, 16384),
             (ControlType::Probe, 256),
             (ControlType::Drain, 256),
-            (ControlType::IdentityRevocation, 19767),
+            (ControlType::IdentityRevocation, 19703),
             (ControlType::CircuitOpen, 4096),
             (ControlType::CircuitAccept, 4096),
             (ControlType::CircuitReset, 256),
@@ -2578,8 +2594,8 @@ mod tests {
         assert_eq!(SignedObject::decode(&bytes).unwrap(), signed_object);
         assert_eq!(signed_object.raw_tbs, objects::encode_tbs(&object).unwrap());
         assert_eq!(
-            signed_object.signers[0].ed25519.len(),
-            ED25519_SIGNATURE_LEN
+            signed_object.signers[0].mldsa.len(),
+            ML_DSA_65_SIGNATURE_LEN
         );
 
         let lease = lease_signed(&attachment_lease_object());
@@ -2610,6 +2626,103 @@ mod tests {
         let mut wrong_type = single_signed(&object);
         wrong_type.object_type = ObjectType::CoreLsa;
         assert_eq!(wrong_type.validate(), Err(MessageError::BadObjectType));
+    }
+
+    #[test]
+    fn v2_signed_object_rejects_mldsa87_signers() {
+        // v2 management allowlist: an ML-DSA-87 signer (well-formed length
+        // for 87) is rejected as a bad algorithm on both the single-signer
+        // and the Lease two-party paths, in-memory and on the wire.
+        let object = node_identity_object();
+        let mut mldsa87 = signed(
+            &object,
+            vec![signer(SignerRole::Primary, MldsaParameterSet::Mldsa87)],
+        );
+        assert_eq!(
+            mldsa87.validate(),
+            Err(MessageError::BadSignatureAlgorithm)
+        );
+        assert!(mldsa87.encode().is_err());
+        mldsa87.signers[0].mldsa_parameter_set = MldsaParameterSet::Mldsa65;
+        mldsa87.signers[0].mldsa = vec![0x22; ML_DSA_65_SIGNATURE_LEN];
+        assert!(mldsa87.validate().is_ok());
+
+        let lease_mldsa87 = signed(
+            &attachment_lease_object(),
+            vec![
+                signer(SignerRole::Primary, MldsaParameterSet::Mldsa87),
+                signer(SignerRole::CoSign, MldsaParameterSet::Mldsa87),
+            ],
+        );
+        assert_eq!(
+            lease_mldsa87.validate(),
+            Err(MessageError::BadSignatureAlgorithm)
+        );
+
+        // Wire form: hand-build a v2 envelope whose sole signer declares
+        // ML-DSA-87 with the matching 87 signature length. Decoding must
+        // refuse it as a bad algorithm, not reinterpret the bytes as
+        // ML-DSA-65 (a patched 65 envelope cannot simply be relabelled,
+        // because the reader would then mis-frame the trailing TBS).
+        let tbs = objects::encode_tbs(&object).unwrap();
+        let mut wire = Vec::new();
+        wire.push(SIGNED_OBJECT_VERSION);
+        wire.push(object.body.object_type() as u8);
+        wire.extend_from_slice(&SIGNED_OBJECT_SCHEMA_VERSION.to_be_bytes());
+        wire.push(1u8); // signer count
+        wire.push(SignerRole::Primary as u8);
+        wire.push(MldsaParameterSet::Mldsa87 as u8);
+        wire.extend_from_slice(&(ML_DSA_87_SIGNATURE_LEN as u16).to_be_bytes());
+        wire.extend_from_slice(&vec![0x22u8; ML_DSA_87_SIGNATURE_LEN]);
+        wire.extend_from_slice(&(tbs.len() as u32).to_be_bytes());
+        wire.extend_from_slice(&tbs);
+        assert_eq!(
+            SignedObject::decode(&wire),
+            Err(MessageError::BadSignatureAlgorithm)
+        );
+    }
+
+    #[test]
+    fn v1_signed_object_rejects_at_version_gate_without_fallback() {
+        assert_eq!(SIGNED_OBJECT_VERSION, 2);
+        assert_eq!(SIGNED_OBJECT_SCHEMA_VERSION, 2);
+        let valid = single_signed(&node_identity_object()).encode().unwrap();
+        // v1 wire version byte: rejected as a version error, never parsed.
+        let mut v1 = valid.clone();
+        v1[0] = 1;
+        assert_eq!(
+            SignedObject::decode(&v1),
+            Err(MessageError::BadSignedObjectVersion(1))
+        );
+        // v2 wire header carrying the v1 schema version: also a version
+        // error, before any signer/TBS interpretation.
+        let mut v1_schema = valid.clone();
+        v1_schema[2] = 0;
+        v1_schema[3] = 1;
+        assert_eq!(
+            SignedObject::decode(&v1_schema),
+            Err(MessageError::BadSignedObjectSchemaVersion(1))
+        );
+        // A hand-built v1 dual-signature envelope (64-byte Ed25519 slot
+        // between role and ML-DSA parameter set) must not be rescued by
+        // reinterpreting those bytes as v2 fields.
+        let mut legacy = Vec::new();
+        legacy.push(1u8); // v1 wire version
+        legacy.push(ObjectType::NodeIdentity as u8);
+        legacy.extend_from_slice(&1u16.to_be_bytes()); // v1 schema version
+        legacy.push(1u8); // signer count
+        legacy.push(SignerRole::Primary as u8);
+        legacy.extend_from_slice(&[0x11u8; 64]); // v1 Ed25519 signature
+        legacy.push(MldsaParameterSet::Mldsa65 as u8);
+        legacy.extend_from_slice(&(ML_DSA_65_SIGNATURE_LEN as u16).to_be_bytes());
+        legacy.extend_from_slice(&vec![0x22u8; ML_DSA_65_SIGNATURE_LEN]);
+        let tbs = objects::encode_tbs(&node_identity_object()).unwrap();
+        legacy.extend_from_slice(&(tbs.len() as u32).to_be_bytes());
+        legacy.extend_from_slice(&tbs);
+        assert_eq!(
+            SignedObject::decode(&legacy),
+            Err(MessageError::BadSignedObjectVersion(1))
+        );
     }
 
     #[test]
@@ -2861,7 +2974,7 @@ mod tests {
     }
 
     const VECTORS: &str =
-        include_str!("../../../docs/protocol/vectors/control-messages-candidate-v1.json");
+        include_str!("../../../docs/protocol/vectors/control-messages-candidate-v2.json");
 
     fn vector_document() -> serde_json::Value {
         serde_json::from_str(VECTORS).expect("control vector JSON")
@@ -3267,6 +3380,16 @@ mod tests {
             match (python == "accept", rust) {
                 (true, None) => agree_accept += 1,
                 (false, Some(_)) => agree_reject += 1,
+                // v2 slice: the corpus still embeds v1 SignedObject bytes
+                // (generated from the v1 vectors, out of scope here), so
+                // the one DirectoryPage mutation the v1 Python decoder
+                // accepted now rejects at the v2 version gate. Recorded
+                // explicitly instead of silently tolerated.
+                (true, Some("bad_signed_object_version"))
+                    if id == "directory-page-minimal::swap_len_bytes" =>
+                {
+                    agree_reject += 1
+                }
                 (true, Some(category)) => {
                     panic!("{id}: Python accepted but Rust rejected as {category}")
                 }

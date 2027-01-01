@@ -2,8 +2,18 @@
 use crate::objects::SIGNATURE_DOMAIN;
 
 pub const MAX_TBS_LEN: usize = 16 * 1024;
+/// Explicit v2 schema for NetworkPolicy TBS. v1 bytes (schema 1,
+/// `network-root-v1`, signature-domain version 1) are rejected on decode;
+/// there is no v1 fallback.
+pub const SCHEMA_VERSION: u64 = 2;
+/// Version byte in the domain-separated signature input. Mirrors
+/// [`SCHEMA_VERSION`]; v1 used `1` and is never constructed here.
+pub const SIGNATURE_DOMAIN_VERSION: u16 = 2;
 pub const CANDIDATE_OBJECT_TYPE: u8 = 7;
-pub const ISSUER_KEY_ID: &[u8] = b"network-root-v1";
+pub const ISSUER_KEY_ID: &[u8] = b"network-root-v2";
+/// Issuer generation is unchanged by the v2 trust migration: the bump is in
+/// schema, issuer id and signature-domain version only.
+pub const ISSUER_GENERATION: u64 = 1;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NetworkPolicyCandidate {
@@ -37,7 +47,7 @@ impl NetworkPolicyCandidate {
         if !is_private_overlay_base(self.overlay_base) {
             return Err(Error::Invalid("RFC1918 canonical /16"));
         }
-        if self.version != 1 {
+        if self.version != SCHEMA_VERSION {
             return Err(Error::Invalid("schema version"));
         }
         if self.seq == 0 {
@@ -55,15 +65,15 @@ impl NetworkPolicyCandidate {
         let mut out = Vec::new();
         map(&mut out, 11);
         uint(&mut out, 0);
+        uint(&mut out, SCHEMA_VERSION);
         uint(&mut out, 1);
-        uint(&mut out, 1);
-        uint(&mut out, 7);
+        uint(&mut out, CANDIDATE_OBJECT_TYPE as u64);
         uint(&mut out, 2);
         bytes(&mut out, &self.net_id);
         uint(&mut out, 3);
         bytes(&mut out, ISSUER_KEY_ID);
         uint(&mut out, 4);
-        uint(&mut out, 1);
+        uint(&mut out, ISSUER_GENERATION);
         uint(&mut out, 5);
         array(&mut out, 1);
         uint(&mut out, 3);
@@ -101,11 +111,11 @@ impl NetworkPolicyCandidate {
         let mut r = Reader { b: raw, i: 0 };
         r.container(5, 11)?;
         r.key(0)?;
-        if r.uint()? != 1 {
+        if r.uint()? != SCHEMA_VERSION {
             return Err(Error::Invalid("schema version"));
         }
         r.key(1)?;
-        if r.uint()? != 7 {
+        if r.uint()? != CANDIDATE_OBJECT_TYPE as u64 {
             return Err(Error::Invalid("candidate type"));
         }
         r.key(2)?;
@@ -115,7 +125,7 @@ impl NetworkPolicyCandidate {
             return Err(Error::Invalid("issuer"));
         }
         r.key(4)?;
-        if r.uint()? != 1 {
+        if r.uint()? != ISSUER_GENERATION {
             return Err(Error::Invalid("issuer generation"));
         }
         r.key(5)?;
@@ -156,7 +166,7 @@ impl NetworkPolicyCandidate {
             net_id,
             root_key_fingerprint,
             overlay_base,
-            version: 1,
+            version: SCHEMA_VERSION,
             seq,
             issued_at,
             expires,
@@ -172,7 +182,7 @@ impl NetworkPolicyCandidate {
         }
         let mut out = Vec::with_capacity(SIGNATURE_DOMAIN.len() + 11 + raw_tbs.len());
         out.extend_from_slice(SIGNATURE_DOMAIN);
-        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&SIGNATURE_DOMAIN_VERSION.to_be_bytes());
         out.push(CANDIDATE_OBJECT_TYPE);
         out.extend_from_slice(&(raw_tbs.len() as u64).to_be_bytes());
         out.extend_from_slice(raw_tbs);
@@ -313,17 +323,17 @@ mod tests {
             net_id: [1; 16],
             root_key_fingerprint: [2; 32],
             overlay_base: [10, 20, 0, 0],
-            version: 1,
+            version: SCHEMA_VERSION,
             seq: 1,
             issued_at: 10,
             expires: 20,
         }
     }
     const POSITIVE_TBS: &str = concat!(
-        "ab 00 01 01 07 02 50 ",
+        "ab 00 02 01 07 02 50 ",
         "01 01 01 01 01 01 01 01 ",
         "01 01 01 01 01 01 01 01 ",
-        "03 4f 6e 65 74 77 6f 72 6b 2d 72 6f 6f 74 2d 76 31 ",
+        "03 4f 6e 65 74 77 6f 72 6b 2d 72 6f 6f 74 2d 76 32 ",
         "04 01 05 81 03 06 01 07 0a 08 14 09 a5 00 50 ",
         "01 01 01 01 01 01 01 01 ",
         "01 01 01 01 01 01 01 01 ",
@@ -341,12 +351,57 @@ mod tests {
         assert_eq!(raw.len(), 118);
         assert_eq!(NetworkPolicyCandidate::decode_tbs(&raw).unwrap(), sample());
         assert_eq!(sample().encode_tbs().unwrap(), raw);
-        let mut expected = b"BOREAS-MGMT-OBJECT\0\x00\x01\x07\0\0\0\0\0\0\0\x76".to_vec();
+        let mut expected = b"BOREAS-MGMT-OBJECT\0\x00\x02\x07\0\0\0\0\0\0\0\x76".to_vec();
         expected.extend_from_slice(&raw);
         assert_eq!(
             NetworkPolicyCandidate::signature_input(&raw).unwrap(),
             expected
         );
+    }
+
+    /// Full v1 TBS (schema 1, `network-root-v1`, generation 1) must be
+    /// rejected explicitly — no fallback. Same body as POSITIVE_TBS.
+    const V1_TBS: &str = concat!(
+        "ab 00 01 01 07 02 50 ",
+        "01 01 01 01 01 01 01 01 ",
+        "01 01 01 01 01 01 01 01 ",
+        "03 4f 6e 65 74 77 6f 72 6b 2d 72 6f 6f 74 2d 76 31 ",
+        "04 01 05 81 03 06 01 07 0a 08 14 09 a5 00 50 ",
+        "01 01 01 01 01 01 01 01 ",
+        "01 01 01 01 01 01 01 01 ",
+        "01 44 0a 14 00 00 02 10 03 58 20 ",
+        "02 02 02 02 02 02 02 02 ",
+        "02 02 02 02 02 02 02 02 ",
+        "02 02 02 02 02 02 02 02 ",
+        "02 02 02 02 02 02 02 02 ",
+        "04 00 0a 80",
+    );
+
+    #[test]
+    fn rejects_explicit_v1_tbs_and_v1_version_value() {
+        let v1 = hex(V1_TBS);
+        assert_eq!(v1.len(), 118);
+        assert_eq!(
+            NetworkPolicyCandidate::decode_tbs(&v1),
+            Err(Error::Invalid("schema version"))
+        );
+        // v1 issuer id alone (schema already 2) must also reject.
+        let mut v1_issuer = hex(POSITIVE_TBS);
+        // issuer blob is 0x4f + "network-root-v2"; flip last byte to '1'.
+        let pos = v1_issuer
+            .windows(15)
+            .position(|w| w == b"network-root-v2")
+            .unwrap();
+        v1_issuer[pos + 14] = b'1';
+        assert_eq!(
+            NetworkPolicyCandidate::decode_tbs(&v1_issuer),
+            Err(Error::Invalid("issuer"))
+        );
+        // A v1-version struct value must not encode.
+        let mut old = sample();
+        old.version = 1;
+        assert_eq!(old.encode_tbs(), Err(Error::Invalid("schema version")));
+        assert!(old.validate().is_err());
     }
 
     #[test]
@@ -410,7 +465,12 @@ mod tests {
             }),
             ("schema", {
                 let mut x = sample();
-                x.version = 2;
+                x.version = 1;
+                x
+            }),
+            ("schema future", {
+                let mut x = sample();
+                x.version = 3;
                 x
             }),
             ("sequence", {

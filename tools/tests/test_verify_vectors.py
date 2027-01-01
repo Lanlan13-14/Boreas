@@ -95,7 +95,7 @@ class StrictCBORTests(unittest.TestCase):
 
 class ManagementObjectTests(unittest.TestCase):
     def test_candidate_management_fixture_matches_typed_decoder(self):
-        fixture_path = Path(__file__).resolve().parents[2] / "docs/protocol/vectors/management-objects-candidate-v1.json"
+        fixture_path = Path(__file__).resolve().parents[2] / "docs/protocol/vectors/management-objects-candidate-v2.json"
         import json
         document = json.loads(fixture_path.read_text(encoding="utf-8"))
         self.assertEqual(verify_vectors.verify_management_document(document), [])
@@ -118,7 +118,7 @@ class ManagementObjectTests(unittest.TestCase):
         self.assertIn("signature input", verify_vectors._management_vector(vector, 0))
 
     def test_rejects_cross_type_and_unknown_critical_extension(self):
-        fixture_path = Path(__file__).resolve().parents[2] / "docs/protocol/vectors/management-objects-candidate-v1.json"
+        fixture_path = Path(__file__).resolve().parents[2] / "docs/protocol/vectors/management-objects-candidate-v2.json"
         import json
         document = json.loads(fixture_path.read_text(encoding="utf-8"))
         node_fixture = next(
@@ -128,7 +128,7 @@ class ManagementObjectTests(unittest.TestCase):
         # Start from a generator-produced, canonical NodeIdentity TBS and alter
         # only the encoded envelope object_type (key 1), retaining its body.
         cross_type = bytearray.fromhex(node_fixture["raw_tbs_hex"])
-        self.assertEqual(cross_type[:5], bytes.fromhex("ab00010101"))
+        self.assertEqual(cross_type[:5], bytes.fromhex("ab00020101"))
         cross_type[4] = 2  # AttachmentLease type with a NodeIdentity body.
         with self.assertRaises(verify_vectors.Reject) as caught:
             verify_vectors.parse_management_tbs(bytes(cross_type))
@@ -143,12 +143,12 @@ class ManagementObjectTests(unittest.TestCase):
         self.assertEqual(caught.exception.category, critical_fixture["expected_error"])
 
 
-class NodeIdentityEd25519Tests(unittest.TestCase):
-    """Candidate revision 2: NodeIdentity body key 11 Ed25519[32], key 12 scope."""
+class NodeIdentityV2Tests(unittest.TestCase):
+    """v2 ML-DSA-only: NodeIdentity body keys 0..11, key 11 is scope; no Ed25519 key."""
 
     def fixture(self):
         import json
-        fixture_path = Path(__file__).resolve().parents[2] / "docs/protocol/vectors/management-objects-candidate-v1.json"
+        fixture_path = Path(__file__).resolve().parents[2] / "docs/protocol/vectors/management-objects-candidate-v2.json"
         return json.loads(fixture_path.read_text(encoding="utf-8"))
 
     def tbs_hex(self):
@@ -158,46 +158,42 @@ class NodeIdentityEd25519Tests(unittest.TestCase):
             if vector.get("id") == "node-identity-minimal-valid"
         )["raw_tbs_hex"]
 
-    def test_body_key_11_is_validated_and_exposed(self):
+    def test_v2_body_has_no_ed25519_key_and_scope_at_key_11(self):
         tbs = bytes.fromhex(self.tbs_hex())
-        self.assertEqual(len(tbs), 138)
+        self.assertEqual(len(tbs), 103)
         decoded = verify_vectors.parse_management_tbs(tbs)
-        self.assertEqual(decoded["identity_pub_ed25519_hex"], "55" * 32)
+        self.assertNotIn("identity_pub_ed25519_hex", decoded)
         self.assertEqual(decoded["subject"], ["Node", 2])
         self.assertEqual(decoded["seq"], 1)
 
-    def test_all_zero_ed25519_key_is_rejected(self):
-        tbs = bytes.fromhex(self.tbs_hex()).replace(
-            bytes.fromhex("0b5820") + bytes([0x55]) * 32,
-            bytes.fromhex("0b5820") + bytes(32),
-            1,
-        )
-        with self.assertRaises(verify_vectors.Reject) as caught:
-            verify_vectors.parse_management_tbs(tbs)
-        self.assertEqual(caught.exception.category, "invalid_field")
-
-    def test_short_ed25519_key_is_rejected(self):
-        tbs = bytes.fromhex(self.tbs_hex()).replace(
-            bytes.fromhex("0b5820") + bytes([0x55]) * 32,
-            bytes.fromhex("0b581f") + bytes([0x55]) * 31,
-            1,
-        )
-        with self.assertRaises(verify_vectors.Reject) as caught:
-            verify_vectors.parse_management_tbs(tbs)
-        self.assertEqual(caught.exception.category, "invalid_field")
-
-    def test_stale_key_12_scope_layout_is_rejected(self):
-        # A TBS with only body keys 0..11 (the superseded schema, where key 11 was
-        # scope) must not decode: key 12 is now required. Re-encode the body map
-        # as 12 pairs and drop key 12 while keeping the rest canonical.
+    def test_v1_schema_version_is_rejected_with_version_error(self):
+        # v1 envelope: schema_version byte 2 -> 1 (canonical CBOR 00 02 -> 00 01).
         tbs = bytes.fromhex(self.tbs_hex())
-        self.assertIn(bytes.fromhex("09ad"), tbs)
-        self.assertIn(bytes.fromhex("0c400a80"), tbs)
-        stale = tbs.replace(bytes.fromhex("09ad"), bytes.fromhex("09ac"), 1)
-        stale = stale.replace(bytes.fromhex("0c400a80"), bytes.fromhex("0a80"), 1)
+        v1 = tbs.replace(bytes.fromhex("ab0002"), bytes.fromhex("ab0001"), 1)
+        self.assertNotEqual(v1, tbs)
+        with self.assertRaises(verify_vectors.Reject) as caught:
+            verify_vectors.parse_management_tbs(v1)
+        self.assertEqual(caught.exception.category, "unsupported_schema_version")
+
+    def test_v1_shaped_13_field_body_is_rejected(self):
+        # v2-stamped body with the v1 13-field shape (Ed25519 key at 11,
+        # scope at 12) must not be rescued: re-encode body as 13 pairs.
+        # Minimal byte surgery on the canonical fixture: body map header
+        # 09ac (key 9, map(12)) -> 09ad (map(13)) and insert key 12 empty
+        # bytes (0c40) before the extensions key 0a80. Order stays canonical.
+        tbs = bytes.fromhex(self.tbs_hex())
+        self.assertIn(bytes.fromhex("09ac"), tbs)
+        self.assertIn(bytes.fromhex("0b400a80"), tbs)
+        stale = tbs.replace(bytes.fromhex("09ac"), bytes.fromhex("09ad"), 1)
+        stale = stale.replace(bytes.fromhex("0b400a80"), bytes.fromhex("0b40" + "0c40" + "0a80"), 1)
         with self.assertRaises(verify_vectors.Reject) as caught:
             verify_vectors.parse_management_tbs(stale)
         self.assertEqual(caught.exception.category, "invalid_field")
+
+    def test_v1_format_document_is_rejected(self):
+        document = self.fixture()
+        errors = verify_vectors.verify_management_document(dict(document, format="boreas-management-object-tbs-v1"))
+        self.assertTrue(any("boreas-management-object-tbs-v2" in e and "v1" in e for e in errors), errors)
 
 
 class FixtureValidationTests(unittest.TestCase):

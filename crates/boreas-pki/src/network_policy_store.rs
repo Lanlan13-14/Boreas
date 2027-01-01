@@ -748,25 +748,18 @@ mod tests {
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
         (dir.clone(), dir.join("state"))
     }
-    fn keys() -> (
-        NetworkRootPin,
-        PKey<openssl::pkey::Private>,
-        PKey<openssl::pkey::Private>,
-    ) {
-        let ed = PKey::generate_ed25519().unwrap();
+    fn keys() -> (NetworkRootPin, PKey<openssl::pkey::Private>) {
         let pq = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[19; 32]).unwrap();
         let pin = NetworkRootPin::provisioned(
             [7; 16],
-            ed.public_key_to_der().unwrap(),
             MldsaParameterSet::Mldsa65,
             pq.public_key_to_der().unwrap(),
         )
         .unwrap();
-        (pin, ed, pq)
+        (pin, pq)
     }
     fn signed(
         pin: &NetworkRootPin,
-        ed: &PKey<openssl::pkey::Private>,
         pq: &PKey<openssl::pkey::Private>,
         seq: u64,
         issued: u64,
@@ -777,18 +770,16 @@ mod tests {
             net_id: [7; 16],
             root_key_fingerprint: pin.fingerprint().unwrap(),
             overlay_base: prefix,
-            version: 1,
+            version: boreas_proto::network_policy::SCHEMA_VERSION,
             seq,
             issued_at: issued,
             expires: issued + lifetime,
         };
         let raw = candidate.encode_tbs().unwrap();
         let message = NetworkPolicyCandidate::signature_input(&raw).unwrap();
-        let mut signer = Signer::new_without_digest(ed).unwrap();
-        let ed_sig = signer.sign_oneshot_to_vec(&message).unwrap();
         let mut signer = Signer::new_without_digest(pq).unwrap();
         let pq_sig = signer.sign_oneshot_to_vec(&message).unwrap();
-        let token = verify_network_policy(&raw, &ed_sig, &pq_sig, pin, [7; 16], issued).unwrap();
+        let token = verify_network_policy(&raw, &pq_sig, pin, [7; 16], issued).unwrap();
         (raw, token)
     }
     fn open(path: &Path, dir: &Path, pin: &NetworkRootPin) -> NetworkPolicyStore {
@@ -817,10 +808,10 @@ mod tests {
     fn restart_rollback_equivocation_freeze_and_expected_watermark() {
         let (dir, path) = temp();
         let uid = fs::metadata(&dir).unwrap().uid();
-        let (pin, ed, pq) = keys();
-        let (first, token) = signed(&pin, &ed, &pq, 4, 10, [10, 20, 0, 0], 1);
-        let (lower, lower_token) = signed(&pin, &ed, &pq, 3, 11, [10, 20, 0, 0], 1);
-        let (conflict, conflict_token) = signed(&pin, &ed, &pq, 4, 10, [10, 20, 0, 0], 2);
+        let (pin, pq) = keys();
+        let (first, token) = signed(&pin, &pq, 4, 10, [10, 20, 0, 0], 1);
+        let (lower, lower_token) = signed(&pin, &pq, 3, 11, [10, 20, 0, 0], 1);
+        let (conflict, conflict_token) = signed(&pin, &pq, 4, 10, [10, 20, 0, 0], 2);
         let mut store = NetworkPolicyStore::open_with_expected(
             &path,
             [7; 16],
@@ -869,15 +860,15 @@ mod tests {
     #[test]
     fn lock_reopen_busy_prefix_conflict_and_raw_binding() {
         let (dir, path) = temp();
-        let (pin, ed, pq) = keys();
-        let (raw, token) = signed(&pin, &ed, &pq, 1, 10, [10, 20, 0, 0], 1);
+        let (pin, pq) = keys();
+        let (raw, token) = signed(&pin, &pq, 1, 10, [10, 20, 0, 0], 1);
         let store = open(&path, &dir, &pin);
         assert!(matches!(try_open(&path, &dir, &pin), Err(Error::Busy)));
         drop(store);
         let mut store = open(&path, &dir, &pin);
         store.commit(&token, &raw).unwrap();
-        let (changed_prefix, changed_token) = signed(&pin, &ed, &pq, 2, 11, [172, 19, 0, 0], 1);
-        let (other_raw, _) = signed(&pin, &ed, &pq, 2, 11, [10, 20, 0, 0], 1);
+        let (changed_prefix, changed_token) = signed(&pin, &pq, 2, 11, [172, 19, 0, 0], 1);
+        let (other_raw, _) = signed(&pin, &pq, 2, 11, [10, 20, 0, 0], 1);
         assert!(matches!(
             store.commit(&changed_token, &changed_prefix),
             Err(Error::PrefixConflict)
@@ -896,8 +887,8 @@ mod tests {
     fn expected_prior_and_every_truncation_fail_closed() {
         let (dir, path) = temp();
         let uid = fs::metadata(&dir).unwrap().uid();
-        let (pin, ed, pq) = keys();
-        let (raw, token) = signed(&pin, &ed, &pq, 1, 10, [10, 20, 0, 0], 1);
+        let (pin, pq) = keys();
+        let (raw, token) = signed(&pin, &pq, 1, 10, [10, 20, 0, 0], 1);
         assert!(matches!(
             NetworkPolicyStore::open_with_expected(
                 &path,
@@ -934,7 +925,7 @@ mod tests {
     fn disk_link_permission_and_staging_paths_are_rejected() {
         use std::os::unix::fs::symlink;
 
-        let (pin, ed, pq) = keys();
+        let (pin, pq) = keys();
 
         let (dir, path) = temp();
         fs::write(dir.join("target"), b"not a state").unwrap();
@@ -955,7 +946,7 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
 
         let (dir, path) = temp();
-        let (raw, token) = signed(&pin, &ed, &pq, 1, 10, [10, 20, 0, 0], 1);
+        let (raw, token) = signed(&pin, &pq, 1, 10, [10, 20, 0, 0], 1);
         let state_bytes = encode(&State {
             record: Some(Record {
                 net: [7; 16],
@@ -993,10 +984,10 @@ mod tests {
     #[test]
     fn persistence_failure_poisons_and_restart_freeze_rejects_higher_sequence() {
         let (dir, path) = temp();
-        let (pin, ed, pq) = keys();
-        let (first, first_token) = signed(&pin, &ed, &pq, 4, 10, [10, 20, 0, 0], 1);
-        let (conflict, conflict_token) = signed(&pin, &ed, &pq, 4, 10, [10, 20, 0, 0], 2);
-        let (higher, higher_token) = signed(&pin, &ed, &pq, 5, 11, [10, 20, 0, 0], 1);
+        let (pin, pq) = keys();
+        let (first, first_token) = signed(&pin, &pq, 4, 10, [10, 20, 0, 0], 1);
+        let (conflict, conflict_token) = signed(&pin, &pq, 4, 10, [10, 20, 0, 0], 2);
+        let (higher, higher_token) = signed(&pin, &pq, 5, 11, [10, 20, 0, 0], 1);
         let mut store = open(&path, &dir, &pin);
         store.commit(&first_token, &first).unwrap();
         let durable_before_duplicate = fs::read(&path).unwrap();

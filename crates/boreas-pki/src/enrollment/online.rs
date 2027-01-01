@@ -53,12 +53,9 @@ impl<'a> VerifiedOnlineEnrollmentIssuer<'a> {
     ) -> Result<Self, EnrollmentError> {
         let (not_before, expires) = authorization.validity();
         let granted = authorization.issuer_record();
-        if !csr_policy.permits_online_issuance()
-            || super::ONLINE_CSR_POP_OID.is_none()
-            || csr_policy.ed25519_pop_oid() != super::ONLINE_CSR_POP_OID
-        {
-            // Only the existing experimental OID configured by ONLINE_CSR_POP_OID
-            // is accepted. A disabled policy or any other OID stays fail-closed.
+        if !csr_policy.permits_online_issuance() {
+            // Only the explicit ML-DSA-65 PKCS#10 opt-in is accepted. A disabled
+            // policy stays fail-closed.
             return Err(EnrollmentError::CsrPolicyMissing);
         }
         if now_us < not_before
@@ -141,10 +138,7 @@ impl EnrollmentStore {
         now_us: u64,
         identity_expires_us: u64,
     ) -> Result<EnrollmentResult, EnrollmentError> {
-        if !issuer.csr_policy.permits_online_issuance()
-            || super::ONLINE_CSR_POP_OID.is_none()
-            || issuer.csr_policy.ed25519_pop_oid() != super::ONLINE_CSR_POP_OID
-        {
+        if !issuer.csr_policy.permits_online_issuance() {
             return Err(EnrollmentError::CsrPolicyMissing);
         }
         let request = decode_enrollment_request(raw_request)?;

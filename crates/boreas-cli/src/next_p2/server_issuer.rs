@@ -8,7 +8,7 @@
 //! supplies its Ed25519 + ML-DSA-65 public keys (DER SPKI), and this module
 //! signs a `DeviceIdentity` binding exactly those keys, an `InitialAccess`
 //! grant, and (for static mode) a root-signed static assignment, then renders
-//! a minimal `bvc1:` Edge document that passes the real
+//! a minimal `bvc2:` Edge document that passes the real
 //! `load` + `Material::from_config` + `provision(now_us)` verification.
 //!
 //! Determinism (crash-recovery idempotency): every random input of the
@@ -42,9 +42,7 @@ use crate::config::v4::load::{load, runtime_from_text};
 use crate::config::v4::material::Material;
 use crate::config::v4::model::{Body, Role};
 
-const ROOT_ED_FILE: &str = "network-root-ed25519.pem";
 const ROOT_PQ_FILE: &str = "network-root-mldsa65.pem";
-const IA_ED_FILE: &str = "identity-authority-ed25519.pem";
 const IA_PQ_FILE: &str = "identity-authority-mldsa65.pem";
 
 /// First device id handed out by the advisory allocator.
@@ -76,10 +74,8 @@ const RESERVED_STATIC_IP: Ipv4Addr = Ipv4Addr::new(10, 20, 3, 7);
 /// public parameter needed to render a self-contained Edge document without
 /// re-reading the Core file on each issuance.
 pub struct OfflineAuthorityMaterial {
-    root_ed: PKey<Private>,
-    root_pq: PKey<Private>,
-    ia_ed_pem: String,
-    ia_pq_pem: String,
+      root_pq: PKey<Private>,
+      ia_pq_pem: String,
     ia_cert_pem: String,
     /// IA certificate pubkey SPKI (ML-DSA-65), for the leaf issuer binding.
     ia_cert: X509,
@@ -118,13 +114,10 @@ struct DynamicParams {
     lease_policy: DynamicLeasePolicy,
     // Verbatim [hop] dynamic lines copied into every dynamic Edge document.
     directory: String,
-    directory_ed: String,
     directory_pq: String,
     fence: String,
-    fence_ed: String,
     fence_pq: String,
     issuer_authorization: String,
-    issuer_ed: String,
     issuer_pq: String,
     directory_head_hash: String,
     fence_head_digest: String,
@@ -153,22 +146,19 @@ struct DynamicParams {
 /// what the durable server ledger replays.
 struct RouteTemplate {
     authorization_b64: String,
-    ed_hex: String,
     pq_hex: String,
     prefix_ip: Ipv4Addr,
     prefix_len: u8,
     /// Deterministic ML-DSA-65 authority private key seed (SHA-256 of the
     /// root PQ public DER + domain tag). Expanded per issuance.
     pq_seed: [u8; 32],
-    /// Ed25519 authority key generated at template recovery, reused as-is.
-    deterministic_ed_key: PKey<Private>,
 }
 
 /// A completed enrollment: everything the client needs, plus the exact
 /// artifact bytes for durable/idempotent server-side delivery.
 #[derive(Clone, Debug)]
 pub struct IssuedEnrollmentBundle {
-    /// Minimal `bvc1:` credential string, ready to paste into a minimal
+    /// Minimal `bvc2:` credential string, ready to paste into a minimal
     /// Edge document's `[credential].private`.
     pub credential_private: String,
     /// Static mode: the assigned address (without `/32`). Dynamic: `None`.
@@ -212,7 +202,7 @@ fn check_dir(path: &Path) -> Result<(), String> {
 /// `provision-core` output dir (holding `root-keys/` + `ia-keys/`), a flat
 /// directory with the four PEMs, or `root-keys`/`ia-keys` themselves when
 /// the sibling layout is used.
-fn resolve_key_paths(signing_keys_dir: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+fn resolve_key_paths(signing_keys_dir: &Path) -> (PathBuf, PathBuf) {
     let pick = |sub: &str, file: &str| -> PathBuf {
         let nested = signing_keys_dir.join(sub).join(file);
         if nested.exists() {
@@ -227,9 +217,7 @@ fn resolve_key_paths(signing_keys_dir: &Path) -> (PathBuf, PathBuf, PathBuf, Pat
         }
     };
     (
-        pick("root-keys", ROOT_ED_FILE),
         pick("root-keys", ROOT_PQ_FILE),
-        pick("ia-keys", IA_ED_FILE),
         pick("ia-keys", IA_PQ_FILE),
     )
 }
@@ -267,13 +255,13 @@ fn deterministic_edge_hop_key(seed_material: &[u8]) -> PKey<Private> {
 
 /// Validate a client-supplied SPKI DER public key: must parse and be of the
 /// exact expected type. Returns the raw public key bytes.
-fn client_raw_pub(der: &[u8], ed25519: bool) -> Result<Vec<u8>, String> {
+fn client_raw_pub(der: &[u8]) -> Result<Vec<u8>, String> {
     if der.is_empty() {
         return Err("E_SERVER_ISSUER_CLIENT_KEY: empty public key".into());
     }
     let key = PKey::public_key_from_der(der)
         .map_err(|_| "E_SERVER_ISSUER_CLIENT_KEY: unparseable public key DER".to_owned())?;
-    let want = if ed25519 { KeyType::ED25519 } else { KeyType::ML_DSA_65 };
+    let want = KeyType::ML_DSA_65;
     if !key.is_a(want) {
         return Err(format!(
             "E_SERVER_ISSUER_CLIENT_KEY: wrong key type, want {want:?}"
@@ -296,25 +284,19 @@ impl OfflineAuthorityMaterial {
         now_us: u64,
     ) -> Result<Self, String> {
         check_dir(signing_keys_dir)?;
-        let (root_ed_path, root_pq_path, ia_ed_path, ia_pq_path) =
+        let (root_pq_path, ia_pq_path) =
             resolve_key_paths(signing_keys_dir);
-        let root_ed_pem = read_signing_key(&root_ed_path)?;
         let root_pq_pem = read_signing_key(&root_pq_path)?;
-        let ia_ed_pem = read_signing_key(&ia_ed_path)?;
         let ia_pq_pem = read_signing_key(&ia_pq_path)?;
 
-        let root_ed = PKey::private_key_from_pem(root_ed_pem.as_bytes())
-            .map_err(|e| format!("E_SERVER_ISSUER_KEY_PARSE: {e}"))?;
         let root_pq = PKey::private_key_from_pem(root_pq_pem.as_bytes())
             .map_err(|e| format!("E_SERVER_ISSUER_KEY_PARSE: {e}"))?;
-        if !root_ed.is_a(KeyType::ED25519) || !root_pq.is_a(KeyType::ML_DSA_65) {
+        if !root_pq.is_a(KeyType::ML_DSA_65) {
             return Err("E_SERVER_ISSUER_KEY_PARSE: root key types".into());
         }
-        let ia_ed = PKey::private_key_from_pem(ia_ed_pem.as_bytes())
-            .map_err(|e| format!("E_SERVER_ISSUER_KEY_PARSE: {e}"))?;
         let ia_pq = PKey::private_key_from_pem(ia_pq_pem.as_bytes())
             .map_err(|e| format!("E_SERVER_ISSUER_KEY_PARSE: {e}"))?;
-        if !ia_ed.is_a(KeyType::ED25519) || !ia_pq.is_a(KeyType::ML_DSA_65) {
+        if !ia_pq.is_a(KeyType::ML_DSA_65) {
             return Err("E_SERVER_ISSUER_KEY_PARSE: IA key types".into());
         }
 
@@ -338,7 +320,6 @@ impl OfflineAuthorityMaterial {
         // The signing root on disk must be the Core's root, exactly.
         let signing_pin = boreas_pki::root_authorization::NetworkRootPin::provisioned(
             net_id,
-            root_ed.public_key_to_der().map_err(|e| e.to_string())?,
             boreas_proto::objects::MldsaParameterSet::Mldsa65,
             root_pq.public_key_to_der().map_err(|e| e.to_string())?,
         )
@@ -394,13 +375,10 @@ impl OfflineAuthorityMaterial {
                         release_hold_seconds: to_secs(lease.4),
                     },
                     directory: hop_str(&hop, "directory")?.to_owned(),
-                    directory_ed: hop_str(&hop, "directory-ed25519")?.to_owned(),
                     directory_pq: hop_str(&hop, "directory-mldsa65")?.to_owned(),
                     fence: hop_str(&hop, "fence")?.to_owned(),
-                    fence_ed: hop_str(&hop, "fence-ed25519")?.to_owned(),
                     fence_pq: hop_str(&hop, "fence-mldsa65")?.to_owned(),
                     issuer_authorization: hop_str(&hop, "issuer-authorization")?.to_owned(),
-                    issuer_ed: hop_str(&hop, "issuer-ed25519")?.to_owned(),
                     issuer_pq: hop_str(&hop, "issuer-mldsa65")?.to_owned(),
                     directory_head_hash: hop_str(&hop, "directory-head-hash")?.to_owned(),
                     fence_head_digest: hop_str(&hop, "fence-head-digest")?.to_owned(),
@@ -443,10 +421,8 @@ impl OfflineAuthorityMaterial {
         }
 
         Ok(Self {
-            root_ed,
-            root_pq,
-            ia_ed_pem,
-            ia_pq_pem,
+                root_pq,
+                ia_pq_pem,
             ia_cert_pem,
             ia_cert,
             policy,
@@ -487,12 +463,9 @@ impl OfflineAuthorityMaterial {
         }
     }
 
-    fn ia_private_keys(&self) -> Result<(PKey<Private>, PKey<Private>), String> {
-        let ed = PKey::private_key_from_pem(self.ia_ed_pem.as_bytes())
-            .map_err(|e| format!("E_SERVER_ISSUER_KEY_PARSE: {e}"))?;
-        let pq = PKey::private_key_from_pem(self.ia_pq_pem.as_bytes())
-            .map_err(|e| format!("E_SERVER_ISSUER_KEY_PARSE: {e}"))?;
-        Ok((ed, pq))
+    fn ia_pq_private_key(&self) -> Result<PKey<Private>, String> {
+        PKey::private_key_from_pem(self.ia_pq_pem.as_bytes())
+            .map_err(|e| format!("E_SERVER_ISSUER_KEY_PARSE: {e}"))
     }
 
     /// Issue a complete Edge enrollment for client-supplied device keys.
@@ -516,7 +489,6 @@ impl OfflineAuthorityMaterial {
     /// any failure is an `Err` and nothing is delivered.
     pub fn issue_for_client_keys(
         &self,
-        device_ed_pub_der: &[u8],
         device_mldsa_pub_der: &[u8],
         assigned_device_id: u16,
         identity_generation: u64,
@@ -547,13 +519,8 @@ impl OfflineAuthorityMaterial {
         if now_us == 0 {
             return Err("E_SERVER_ISSUER_INVALID_TIME".into());
         }
-        let ed_raw = client_raw_pub(device_ed_pub_der, true)?;
-        let pq_raw = client_raw_pub(device_mldsa_pub_der, false)?;
-        let ed_pub32: [u8; 32] = ed_raw
-            .as_slice()
-            .try_into()
-            .map_err(|_| "E_SERVER_ISSUER_CLIENT_KEY: ed25519 raw length".to_owned())?;
-        if ed_pub32 == [0; 32] || pq_raw.iter().all(|&b| b == 0) {
+        let pq_raw = client_raw_pub(device_mldsa_pub_der)?;
+        if pq_raw.iter().all(|&b| b == 0) {
             return Err("E_SERVER_ISSUER_CLIENT_KEY: null public key".into());
         }
         if static_address == Some(RESERVED_STATIC_IP) {
@@ -590,7 +557,7 @@ impl OfflineAuthorityMaterial {
         // --- DeviceIdentity (dynamic only): IA signs the client keys. ---
         let device_identity_env: Option<Vec<u8>> = if static_address.is_none() {
             let d = dynamic_params.expect("dynamic checked above");
-            let (ia_ed, ia_pq) = self.ia_private_keys()?;
+            let ia_pq = self.ia_pq_private_key()?;
             let stmt = boreas_proto::v4_device_identity::DeviceIdentity {
                 net_id: self.net_id,
                 issuer_key_id: d.issuer_key_id.clone(),
@@ -603,7 +570,6 @@ impl OfflineAuthorityMaterial {
                 expires,
                 previous_object_hash: None,
                 home_core_id: self.home_core_id,
-                ed25519_pub: ed_pub32,
                 mldsa_pub: pq_raw.clone(),
                 policy_epoch: self.policy.seq(),
                 scope: vec![1],
@@ -615,7 +581,6 @@ impl OfflineAuthorityMaterial {
                 .map_err(|e| format!("E_SERVER_ISSUER_IDENTITY: {e:?}"))?;
             let envelope = boreas_proto::v4_device_identity::Envelope {
                 tbs,
-                ed25519: sign1(&ia_ed, &input),
                 mldsa65: sign1(&ia_pq, &input),
             }
             .encode()
@@ -635,7 +600,6 @@ impl OfflineAuthorityMaterial {
         let slot_static_ip = static_address
             .map_or_else(|| dynamic_params.expect("dynamic").pool_first, |ip| ip.octets());
         let slot = issue_edge_bootstrap_slot(
-            &self.root_ed,
             &self.root_pq,
             &ia_pq,
             &self.ia_cert,
@@ -657,7 +621,6 @@ impl OfflineAuthorityMaterial {
         seed_material.extend_from_slice(&self.net_id);
         seed_material.extend_from_slice(&assigned_device_id.to_be_bytes());
         seed_material.extend_from_slice(&identity_generation.to_be_bytes());
-        seed_material.extend_from_slice(&ed_raw);
         seed_material.extend_from_slice(&pq_raw);
         seed_material.extend_from_slice(&start.to_be_bytes());
         seed_material.extend_from_slice(&expires.to_be_bytes());
@@ -701,8 +664,7 @@ impl OfflineAuthorityMaterial {
             stmt.encode_tbs()
                 .map_err(|e| format!("E_SERVER_ISSUER_EDGE_HOP: {e:?}"))?
         };
-        let (edge_hop_ed, edge_hop_pq) = crate::config::v4::control_provision::sign_domain(
-            &self.root_ed,
+        let edge_hop_pq = crate::config::v4::control_provision::sign_domain(
             &self.root_pq,
             boreas_pki::v4_edge_trust::SIGNING_DOMAIN,
             &edge_hop_tbs,
@@ -713,7 +675,6 @@ impl OfflineAuthorityMaterial {
             Some(t) => {
                 let (grant_env, _) = issue_route_grant_deterministic(
                     t,
-                    &self.root_ed,
                     &self.root_pq,
                     &self.pin,
                     self.net_id,
@@ -722,10 +683,9 @@ impl OfflineAuthorityMaterial {
                     expires,
                 )?;
                 format!(
-                    "\n[business]\nenabled = true\nroute-grant = \"{}\"\nroute-grant-authorization = \"{}\"\nroute-grant-ed25519 = \"{}\"\nroute-grant-mldsa65 = \"{}\"\n",
+                    "\n[business]\nenabled = true\nroute-grant = \"{}\"\nroute-grant-authorization = \"{}\"\nroute-grant-mldsa65 = \"{}\"\n",
                     b64(&grant_env),
                     t.authorization_b64,
-                    t.ed_hex,
                     t.pq_hex,
                 )
             }
@@ -756,12 +716,9 @@ impl OfflineAuthorityMaterial {
         text.push_str("[hop]\n");
         for key in [
             "roots",
-            "policy-ed25519",
             "policy-mldsa65",
             "core-hop",
-            "core-hop-ed25519",
             "core-hop-mldsa65",
-            "operational-ed25519",
             "operational-mldsa65",
         ] {
             text.push_str(&format!("{key} = \"{}\"\n", hop_str(hop, key)?));
@@ -774,31 +731,25 @@ impl OfflineAuthorityMaterial {
         text.push_str(&format!("identity-ca = {}\n", toml_q(&self.ia_cert_pem)));
         text.push_str(&format!("core-operational = \"{}\"\n", self.core_operational_b64));
         text.push_str(&format!("access = \"{}\"\n", b64(&slot.initial_access_tbs)));
-        text.push_str(&format!("access-ed25519 = \"{}\"\n", slot.initial_access_ed_hex));
         text.push_str(&format!("access-mldsa65 = \"{}\"\n", slot.initial_access_pq_hex));
         text.push_str(&format!("edge-device-id = {assigned_device_id}\n"));
         text.push_str(&format!("edge-identity-generation = {identity_generation}\n"));
         text.push_str(&format!("edge-hop = \"{}\"\n", b64(&edge_hop_tbs)));
-        text.push_str(&format!("edge-hop-ed25519 = \"{}\"\n", hex(&edge_hop_ed)));
         text.push_str(&format!("edge-hop-mldsa65 = \"{}\"\n", hex(&edge_hop_pq)));
         match (static_address, &dynamic_params, &device_identity_env) {
             (Some(_), _, _) => {
                 text.push_str(&format!(
-                    "static-assignment = \"{}\"\nstatic-assignment-ed25519 = \"{}\"\nstatic-assignment-mldsa65 = \"{}\"\n",
+                    "static-assignment = \"{}\"\nstatic-assignment-mldsa65 = \"{}\"\n",
                     b64(&slot.static_assignment_tbs),
-                    slot.static_assignment_ed_hex,
                     slot.static_assignment_pq_hex,
                 ));
             }
             (None, Some(d), Some(env)) => {
                 text.push_str(&format!("directory = \"{}\"\n", d.directory));
-                text.push_str(&format!("directory-ed25519 = \"{}\"\n", d.directory_ed));
                 text.push_str(&format!("directory-mldsa65 = \"{}\"\n", d.directory_pq));
                 text.push_str(&format!("fence = \"{}\"\n", d.fence));
-                text.push_str(&format!("fence-ed25519 = \"{}\"\n", d.fence_ed));
                 text.push_str(&format!("fence-mldsa65 = \"{}\"\n", d.fence_pq));
                 text.push_str(&format!("issuer-authorization = \"{}\"\n", d.issuer_authorization));
-                text.push_str(&format!("issuer-ed25519 = \"{}\"\n", d.issuer_ed));
                 text.push_str(&format!("issuer-mldsa65 = \"{}\"\n", d.issuer_pq));
                 text.push_str(&format!("directory-head-hash = \"{}\"\n", d.directory_head_hash));
                 text.push_str(&format!("fence-head-digest = \"{}\"\n", d.fence_head_digest));
@@ -817,7 +768,7 @@ impl OfflineAuthorityMaterial {
         }
         text.push_str(&business_block);
 
-        // --- Minimize to the bvc1: form (P1 credential bundle). ---
+        // --- Minimize to the bvc2: form (P1 credential bundle). ---
         let full: toml::Table = text
             .parse()
             .map_err(|_| "E_SERVER_ISSUER_RENDER".to_owned())?;
@@ -904,14 +855,11 @@ fn diagnose_dynamic_failure(
                 .map_or_else(|| unhex(s), |payload| openssl::base64::decode_block(payload).unwrap_or_default())
         };
         let directory = dec(&get("directory"));
-        let directory_ed = unhex(&get("directory-ed25519"));
         let directory_pq = signature(&get("directory-mldsa65"));
         let fence = dec(&get("fence"));
-        let fence_ed = unhex(&get("fence-ed25519"));
         let fence_pq = signature(&get("fence-mldsa65"));
         let identity_raw = dec(&get("device-identity"));
         let issuer_raw = dec(&get("issuer-authorization"));
-        let issuer_ed = unhex(&get("issuer-ed25519"));
         let issuer_pq = signature(&get("issuer-mldsa65"));
         let dhh_v = unhex(&get("directory-head-hash"));
         let dhh32: [u8; 32] = dhh_v.as_slice().try_into().unwrap_or([0; 32]);
@@ -919,7 +867,7 @@ fn diagnose_dynamic_failure(
         let fhd32: [u8; 32] = fhd_v.as_slice().try_into().unwrap_or([0; 32]);
 
         let dir_res = boreas_pki::v4_address_directory::verify(
-            &directory, &directory_ed, &directory_pq, &this.pin, &this.policy,
+            &directory, &directory_pq, &this.pin, &this.policy,
             geti("directory-head-sequence"), dhh32, now_us,
         );
         let verified_dir = match dir_res {
@@ -940,14 +888,14 @@ fn diagnose_dynamic_failure(
             Err(e) => return format!("E_SERVER_ISSUER_SELF_VERIFY: {original:?} stage=pool {e:?}"),
         };
         let fence_res = boreas_pki::v4_address_fence::verify(
-            &fence, &fence_ed, &fence_pq, &this.pin, &verified_dir, &pool,
+            &fence, &fence_pq, &this.pin, &verified_dir, &pool,
             geti("fence-head-sequence"), fhd32, this.core_generation, now_us,
         );
         if let Err(e) = fence_res {
             return format!("E_SERVER_ISSUER_SELF_VERIFY: {original:?} stage=fence {e:?}");
         }
         let issuer_res = boreas_pki::root_authorization::verify_raw(
-            &issuer_raw, &issuer_ed, &issuer_pq, &this.pin, this.net_id, now_us,
+            &issuer_raw, &issuer_pq, &this.pin, this.net_id, now_us,
         );
         let issuer_auth = match issuer_res {
             Ok(v) => v,
@@ -985,7 +933,8 @@ fn policy_tbs_bytes(policy: &boreas_pki::VerifiedNetworkContext) -> Result<Vec<u
         net_id: policy.net_id(),
         root_key_fingerprint: policy.root_key_fingerprint(),
         overlay_base: policy.overlay_base(),
-        version: policy.version(),
+        // Verified context originates only from a v2 decode (see verify_network_policy).
+        version: boreas_proto::network_policy::SCHEMA_VERSION,
         seq: policy.seq(),
         issued_at,
         expires,
@@ -1018,14 +967,12 @@ fn recover_route_template(
     }
     Some(RouteTemplate {
         authorization_b64: b64(&grant.root_auth_raw),
-        ed_hex: hex(&grant.root_auth_ed),
         pq_hex: hex(&grant.root_auth_pq),
         prefix_ip: Ipv4Addr::new(rg.prefix[0], rg.prefix[1], rg.prefix[2], rg.prefix[3]),
         prefix_len: rg.prefix_len,
         // PQ seed is finalized by the loader (it owns the root keys); this
-        // placeholder is replaced there. Ed key likewise generated there.
+        // placeholder is replaced there.
         pq_seed: [0; 32],
-        deterministic_ed_key: PKey::generate_ed25519().ok()?,
     })
 }
 
@@ -1047,7 +994,6 @@ fn recover_route_template(
 /// authority objects are the deterministic re-issuance.
 fn issue_route_grant_deterministic(
     template: &RouteTemplate,
-    root_ed: &PKey<Private>,
     root_pq: &PKey<Private>,
     pin: &boreas_pki::NetworkRootPin,
     net_id: [u8; 16],
@@ -1059,24 +1005,14 @@ fn issue_route_grant_deterministic(
     use boreas_pki::root_authorization::{Purpose, RootAuthorizationCandidate, Scope};
     use boreas_proto::objects::MldsaParameterSet;
 
-    // Deterministic authority keys (seeded from root public keys + prefix).
-    // NOTE: Ed25519 seed-expansion (`private_key_from_seed`) is unavailable
-    // in this OpenSSL build (empty error stack, same failure the test seeds
-    // hit), so the Ed25519 authority key is generated once per loader
-    // instance in `RouteTemplate` recovery and reused here via the closure
-    // below. See `issue_route_grant_deterministic_with_keys`.
-    let _ = &template.ed_hex;
-    let route_ed = template.deterministic_ed_key.clone();
-    let _ = root_pq;
     let route_pq = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &template.pq_seed)
         .map_err(|e| format!("E_SERVER_ISSUER_ROUTE_KEY: {e}"))?;
 
     let cand = RootAuthorizationCandidate {
         net_id,
-        issuer_key_id: sha256(&route_ed.public_key_to_der().map_err(|e| e.to_string())?).to_vec(),
+        issuer_key_id: sha256(&route_pq.public_key_to_der().map_err(|e| e.to_string())?).to_vec(),
         issuer_generation: 1,
         purpose: Purpose::Route,
-        ed25519_public_key_der: route_ed.public_key_to_der().map_err(|e| e.to_string())?,
         mldsa_parameter_set: MldsaParameterSet::Mldsa65,
         mldsa_public_key_der: route_pq.public_key_to_der().map_err(|e| e.to_string())?,
         scope: Scope::Route {
@@ -1090,11 +1026,11 @@ fn issue_route_grant_deterministic(
         chain_depth: 1,
         may_delegate: false,
     };
-    let (raw_ra, _ra_ed, _ra_pq) =
-        crate::config::v4::control_provision::root_authorize(root_ed, root_pq, &cand);
+    let (raw_ra, _ra_pq) =
+        crate::config::v4::control_provision::root_authorize(root_pq, &cand);
     let now_probe = start;
     let root_auth = boreas_pki::root_authorization::verify(
-        &cand, &raw_ra, &_ra_ed, &_ra_pq, pin, net_id, now_probe,
+        &cand, &raw_ra, &_ra_pq, pin, net_id, now_probe,
     )
     .map_err(|e| format!("E_SERVER_ISSUER_ROUTE_AUTH: {e:?}"))?;
     let _ = template.authorization_b64.len(); // template retained for prefix provenance
@@ -1125,21 +1061,15 @@ fn issue_route_grant_deterministic(
     let msg = boreas_proto::objects::signature_input(
         &raw_tbs,
         boreas_proto::objects::ObjectType::RouteGrant,
-        1,
+        boreas_pki::management::MANAGEMENT_SCHEMA_VERSION,
     )
     .map_err(|e| format!("E_SERVER_ISSUER_ROUTE_GRANT: {e:?}"))?;
-    let ed_sig = sign1(&route_ed, &msg);
     let pq_sig = sign1(&route_pq, &msg);
-    let ed25519: [u8; 64] = ed_sig
-        .as_slice()
-        .try_into()
-        .map_err(|_| "E_SERVER_ISSUER_ROUTE_GRANT: ed sig len".to_owned())?;
     let signed_obj = boreas_proto::messages::SignedObject {
         object_type: boreas_proto::objects::ObjectType::RouteGrant,
         raw_tbs,
         signers: vec![boreas_proto::messages::SignerSignatures {
             role: boreas_proto::messages::SignerRole::Primary,
-            ed25519,
             mldsa_parameter_set: MldsaParameterSet::Mldsa65,
             mldsa: pq_sig,
         }],

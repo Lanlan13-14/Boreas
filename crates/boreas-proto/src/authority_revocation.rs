@@ -46,15 +46,15 @@
 /// Hard cap applied before parsing any object.
 pub const MAX_TBS_LEN: usize = 16 * 1024;
 /// Exact signed carrier shared by local publication and Core–Core delivery.
-pub const IDENTITY_REVOCATION_MAGIC: &[u8; 8] = b"BRIR\0\0\0\x01";
+pub const IDENTITY_REVOCATION_MAGIC: &[u8; 8] = b"BRIR\0\0\0\x02";
 pub const ED25519_SIGNATURE_LEN: usize = 64;
 pub const MLDSA65_SIGNATURE_LEN: usize = 3309;
 pub const SIGNED_CARRIER_HEADER_LEN: usize =
-    IDENTITY_REVOCATION_MAGIC.len() + ED25519_SIGNATURE_LEN + MLDSA65_SIGNATURE_LEN;
+    IDENTITY_REVOCATION_MAGIC.len() + MLDSA65_SIGNATURE_LEN;
 pub const MAX_IDENTITY_REVOCATION_BYTES: usize = SIGNED_CARRIER_HEADER_LEN + MAX_TBS_LEN;
 pub const MAX_IDENTITY_REVOCATIONS: usize = 16;
 /// Local publication carrier for Core, Route and Direct (never Identity).
-pub const SCOPED_REVOCATION_MAGIC: &[u8; 8] = b"BRSR\0\0\0\x01";
+pub const SCOPED_REVOCATION_MAGIC: &[u8; 8] = b"BRSR\0\0\0\x02";
 pub const MAX_SCOPED_REVOCATION_BYTES: usize = MAX_IDENTITY_REVOCATION_BYTES;
 pub const MAX_SCOPED_REVOCATIONS: usize = 64;
 
@@ -65,12 +65,12 @@ pub const SCOPED_REVOCATION_MAILBOXES: [(RevocationClass, &str); 3] = [
     (RevocationClass::Direct, "direct-revocation.signed"),
 ];
 /// Schema version carried in field 0.
-pub const SCHEMA_VERSION: u64 = 1;
+pub const SCHEMA_VERSION: u64 = 2;
 /// Object type inside the independent signature domain. This is deliberately not
 /// an `objects::ObjectType` discriminant.
 pub const AUTHORITY_REVOCATION_OBJECT_TYPE: u8 = 1;
 /// Domain separator for both Ed25519 and ML-DSA signatures.
-pub const SIGNATURE_DOMAIN: &[u8] = b"BOREAS-AUTHORITY-REVOCATION\0";
+pub const SIGNATURE_DOMAIN: &[u8] = b"BOREAS-AUTHORITY-REVOCATION-V2\0";
 /// Maximum issuer key id length, matching the management profile.
 pub const MAX_ISSUER_ID_LEN: usize = 64;
 /// Maximum prefix byte length accepted in a `Route` scope.

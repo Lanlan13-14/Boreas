@@ -428,10 +428,10 @@ route-grant-mldsa65 = "<lowercase hex signature>"
 
 相对 journal 文件名（≤64 字节，无分隔符/上层目录/隐藏名）。
 
-### `[enrollment].csr-pop-oid` — 字符串 / online 必填 / 无默认
+### `[enrollment].csr-pop` — 字符串 / online 必填 / 无默认
 
-数字点分 OID（≤128 字节，无首尾/连续点），只验形状。当前接受的实验 OID 为
-`1.3.6.1.4.1.55555.1.1`（见 enrollment 实现）。
+闭集选项，目前唯一接受值 `"mldsa65-pkcs10"`：以 ML-DSA-65 PKCS#10 自签名
+作为 CSR 持有证明。旧键 `csr-pop-oid` 已删除且无别名，出现即按未知字段拒绝；任何其他值都拒绝，不做重写。
 
 ### `[enrollment].identity-ttl-seconds` — 整数 / online 必填 / 无默认
 
@@ -445,11 +445,11 @@ enrollment-grant = "<管理员签发的 enrollment 授权>"
 enabled = true
 mode = "online"
 state = "enrollment.journal"
-csr-pop-oid = "1.3.6.1.4.1.55555.1.1"
+csr-pop = "mldsa65-pkcs10"
 identity-ttl-seconds = 3600
 ```
 
-关闭时须清除尾巴：`enabled = false` 却留 `state`/`csr-pop-oid`/
+关闭时须清除尾巴：`enabled = false` 却留 `state`/`csr-pop`/旧 `csr-pop-oid`（未知字段）/
 `identity-ttl-seconds` 或 `enrollment-grant` 都会被拒。
 
 ## `[limits]`（Core 可选）

@@ -8,14 +8,14 @@
 use crate::{
     network_policy::VerifiedNetworkContext,
     v4_address::{MAX_POOL_ADDRESSES, Pool},
-    v4_core_trust::verify_root_signatures,
+    v4_core_trust::verify_root_signature,
     v4_lease::{AllocatorContext, AllocatorEpoch, CoreId, LeaseAddress, LeaseDuration, NetId},
     root_authorization::NetworkRootPin,
 };
 use std::net::Ipv4Addr;
 
-pub const DOMAIN: &[u8] = b"BOREAS-V4-ADDRESS-DIRECTORY\0";
-const MAGIC: &[u8; 8] = b"BADIR\0\0\x01";
+pub const DOMAIN: &[u8] = b"BOREAS-V4-ADDRESS-DIRECTORY-V2\0";
+const MAGIC: &[u8; 8] = b"BADIR\0\0\x02";
 const MAX_RANGES: usize = 16;
 const MAX_TBS: usize = 64 * 1024;
 
@@ -221,7 +221,6 @@ impl VerifiedDirectory {
 #[allow(clippy::too_many_arguments, reason = "independent root, policy, signatures and watermarks are required")]
 pub fn verify(
     raw: &[u8],
-    ed: &[u8],
     pq: &[u8],
     root: &NetworkRootPin,
     policy: &VerifiedNetworkContext,
@@ -260,7 +259,7 @@ pub fn verify(
             return Err(Error);
         }
     }
-    verify_root_signatures(root, DOMAIN, raw, ed, pq).map_err(|_| Error)?;
+    verify_root_signature(root, DOMAIN, raw, pq).map_err(|_| Error)?;
     Ok(VerifiedDirectory {
         directory: d,
         hash,
@@ -284,13 +283,28 @@ mod tests {
             .unwrap()
     }
     #[test]
-    fn real_root_dual_signature_disjoint_pools_replay_and_tamper() {
-        let ed = PKey::generate_ed25519().unwrap();
+    fn v1_magic_is_rejected_at_decode() {
+        let d = Directory {
+            net: [3; 16],
+            policy_digest: [9; 32],
+            sequence: 1,
+            not_before: 10,
+            expires: 100,
+            ranges: vec![Range { core: 1, allocator_epoch: 1, first: 0x0a140101, last: 0x0a140102 }],
+            static_reservations: vec![],
+        };
+        let raw = d.encode().unwrap();
+        assert!(Directory::decode(&raw).is_ok()); // v2 positive control
+        let mut v1 = raw.clone();
+        v1[7] = 1; // retired v1 MAGIC version byte (BADIR\0\0\x01)
+        assert!(Directory::decode(&v1).is_err());
+    }
+    #[test]
+    fn real_root_mldsa_signature_disjoint_pools_replay_and_tamper() {
         let pq = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[7; 32]).unwrap();
         let net = [3; 16];
         let pin = NetworkRootPin::provisioned(
             net,
-            ed.public_key_to_der().unwrap(),
             MldsaParameterSet::Mldsa65,
             pq.public_key_to_der().unwrap(),
         )
@@ -299,7 +313,7 @@ mod tests {
             net_id: net,
             root_key_fingerprint: pin.fingerprint().unwrap(),
             overlay_base: [10, 20, 0, 0],
-            version: 1,
+            version: boreas_proto::network_policy::SCHEMA_VERSION,
             seq: 1,
             issued_at: 10,
             expires: 1000,
@@ -307,7 +321,7 @@ mod tests {
         let policy_raw = candidate.encode_tbs().unwrap();
         let m = NetworkPolicyCandidate::signature_input(&policy_raw).unwrap();
         let policy =
-            verify_network_policy(&policy_raw, &sign(&ed, &m), &sign(&pq, &m), &pin, net, 15)
+            verify_network_policy(&policy_raw, &sign(&pq, &m), &pin, net, 15)
                 .unwrap()
                 .require_default_runtime()
                 .unwrap();
@@ -336,10 +350,9 @@ mod tests {
         let raw = d.encode().unwrap();
         let mut msg = DOMAIN.to_vec();
         msg.extend_from_slice(&raw);
-        let es = sign(&ed, &msg);
         let ps = sign(&pq, &msg);
         let hash = openssl::sha::sha256(&raw);
-        let verified = verify(&raw, &es, &ps, &pin, &policy, 4, hash, 15).unwrap();
+        let verified = verify(&raw, &ps, &pin, &policy, 4, hash, 15).unwrap();
         let span = |v| LeaseDuration::from_micros(v).unwrap();
         let a = verified
             .pool(
@@ -360,15 +373,12 @@ mod tests {
             )
             .unwrap();
         assert!(a.addresses().iter().all(|x| !b.addresses().contains(x)));
-        assert!(verify(&raw, &es, &ps, &pin, &policy, 5, hash, 15).is_err());
-        assert!(verify(&raw, &es, &ps, &pin, &policy, 4, [0; 32], 15).is_err());
-        let mut bad = es.clone();
-        bad[0] ^= 1;
-        assert!(verify(&raw, &bad, &ps, &pin, &policy, 4, hash, 15).is_err());
+        assert!(verify(&raw, &ps, &pin, &policy, 5, hash, 15).is_err());
+        assert!(verify(&raw, &ps, &pin, &policy, 4, [0; 32], 15).is_err());
         let mut bad = ps.clone();
         bad[0] ^= 1;
-        assert!(verify(&raw, &es, &bad, &pin, &policy, 4, hash, 15).is_err());
-        assert!(verify(&raw, &es, &ps, &pin, &policy, 4, hash, 100).is_err());
+        assert!(verify(&raw, &bad, &pin, &policy, 4, hash, 15).is_err());
+        assert!(verify(&raw, &ps, &pin, &policy, 4, hash, 100).is_err());
         d.ranges[1].first = d.ranges[0].last;
         assert!(d.encode().is_err());
         d.ranges[1].first += 1;

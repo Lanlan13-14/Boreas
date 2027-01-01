@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regenerate candidate management-object raw CBOR fixtures from explicit typed maps.
+"""Regenerate candidate v2 management-object raw CBOR fixtures from explicit typed maps.
 
 This is a fixture generator, not the independent protocol validator. Do not import it from
 or share its encoder with the verifier. It intentionally uses Python's standard library only.
@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-FIXTURE = ROOT / "docs/protocol/vectors/management-objects-candidate-v1.json"
+FIXTURE = ROOT / "docs/protocol/vectors/management-objects-candidate-v2.json"
 
 
 def head(major: int, n: int) -> bytes:
@@ -48,20 +48,21 @@ def cbor(value: object) -> bytes:
 ZERO16 = bytes(16)
 ZERO4 = bytes(4)
 ZERO_V6 = bytes(16)
-# Candidate NodeIdentity body key 11: node Ed25519 management-signing public key.
-ED25519_PUB = bytes([0x55]) * 32
 
 
 def envelope(kind: int, subject: list[int], body: dict[int, object], *,
              net: bytes = ZERO16, issuer: bytes = b"\x01", seq: int = 1,
              issued: int = 1, expires: int = 2, extensions: list[object] | None = None) -> dict[int, object]:
-    return {0: 1, 1: kind, 2: net, 3: issuer, 4: 1, 5: subject, 6: seq,
+    # Key 0 is schema_version 2 (ML-DSA-only); v1 (=1) is rejected by verifiers.
+    return {0: 2, 1: kind, 2: net, 3: issuer, 4: 1, 5: subject, 6: seq,
             7: issued, 8: expires, 9: body, 10: [] if extensions is None else extensions}
 
 
+# v2 NodeIdentity body: keys 0..11, key 11 is scope. No Ed25519 key
+# (v1 had the Ed25519 key at 11 and scope at 12).
 node_body = {0: ZERO16, 1: 2, 2: 1, 3: bytes([10, 20, 1, 2]), 4: ZERO_V6,
              5: 1, 6: 1, 7: b"\xaa", 8: 1, 9: 1, 10: 2,
-             11: ED25519_PUB, 12: b""}
+             11: b""}
 objects = {
     "node-identity-minimal-valid": envelope(1, [1, 2], node_body),
     "attachment-lease-minimal-valid": envelope(2, [1, 2],

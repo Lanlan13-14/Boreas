@@ -9,8 +9,8 @@ fn self_bundle(f:&Fixture,url:&str)->(BootstrapBundle,DirectoryTrust){
  let grant=grants.iter().find(|g|g.issuer_record().issuer_key_id==b"test-core-1").unwrap().clone();
  let mut trust=mesh_trust(&f.roots,&f.policy,now).unwrap().0;let id=trust.verify_and_authorize(&f.node(1).identity,now).unwrap();
  let membership=Membership{net:NET,root:f.policy.root_key_fingerprint(),policy:f.policy.policy_digest(),seq:1,issued:now,expires:now+60_000_000,members:vec![Member{core:1,identity_generation:1,identity_hash:id.object_id()}]};
- let ca=f._temp.0.join("ca");let raw=sign_membership_offline(&membership,&pin,&f.policy,&read(&ca,"root.ed25519.key"),&read(&ca,"root.mldsa65.key"),now).unwrap();let membership=verify_membership(&raw,&pin,&f.policy,now).unwrap();
- let core=f.node(1);let signer=EndpointSigner::new(grant,&core.lsa_ed.private_key_to_der().unwrap(),&core.lsa_ml.private_key_to_der().unwrap()).unwrap();
+ let ca=f._temp.0.join("ca");let raw=sign_membership_offline(&membership,&pin,&f.policy,&read(&ca,"root.mldsa65.key"),now).unwrap();let membership=verify_membership(&raw,&pin,&f.policy,now).unwrap();
+ let core=f.node(1);let signer=EndpointSigner::new(grant,&core.lsa_ml.private_key_to_der().unwrap()).unwrap();
  let endpoint=signer.issue(&Endpoints{net:NET,policy:f.policy.policy_digest(),issuer:b"test-core-1".to_vec(),issuer_generation:1,core:1,identity_generation:1,identity_hash:id.object_id(),seq:1,issued:now,expires:now+30_000_000,locators:vec![Locator{service:Service::Directory,url:url.into(),region:"ap".into(),weight:1,capacity:1000}]},&membership,&f.policy,now).unwrap();
  let bundle=BootstrapBundle::new(vec![RawObject{kind:ObjectKind::Identity,bytes:f.node(1).identity.clone()},RawObject{kind:ObjectKind::Membership,bytes:raw},RawObject{kind:ObjectKind::Endpoint,bytes:endpoint},RawObject{kind:ObjectKind::Status,bytes:f.status.clone()}]).unwrap();
  (bundle,DirectoryTrust{pin,grants})

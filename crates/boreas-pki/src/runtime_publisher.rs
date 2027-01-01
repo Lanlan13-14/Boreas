@@ -9,12 +9,12 @@ pub(crate) mod journal;
 use journal::Journal;
 fn err()->Error{Error::Scope}
 fn io(_:std::io::Error)->Error{Error::Time}
-struct SigningKey{grant:VerifiedIssuerAuthorization,ed:PKey<Private>,pq:PKey<Private>,journal:Journal}
+struct SigningKey{grant:VerifiedIssuerAuthorization,pq:PKey<Private>,journal:Journal}
 impl SigningKey{
- fn open(grant:VerifiedIssuerAuthorization,ed:PKey<Private>,pq:PKey<Private>,path:&Path,owner:u32,policy:&VerifiedNetworkContext)->Result<Self,Error>{
-  let record=grant.issuer_record();if grant.net_id()!=policy.net_id()||grant.root_fingerprint()!=policy.root_key_fingerprint()||!ed.is_a(KeyType::ED25519)||!pq.is_a(KeyType::ML_DSA_65)||ed.public_key_to_der().map_err(|_|err())?!=record.ed25519_public_key_der||pq.public_key_to_der().map_err(|_|err())?!=record.mldsa_public_key_der{return Err(err());}
-  let mut binding=policy.net_id().to_vec();binding.extend_from_slice(&policy.root_key_fingerprint());binding.extend_from_slice(&policy.policy_digest());binding.extend_from_slice(&record.issuer_generation.to_be_bytes());binding.extend_from_slice(&record.issuer_key_id);binding.extend_from_slice(&record.ed25519_public_key_der);binding.extend_from_slice(&record.mldsa_public_key_der);
-  let journal=Journal::open(path,owner,&binding).map_err(io)?;Ok(Self{grant,ed,pq,journal})
+ fn open(grant:VerifiedIssuerAuthorization,pq:PKey<Private>,path:&Path,owner:u32,policy:&VerifiedNetworkContext)->Result<Self,Error>{
+  let record=grant.issuer_record();if grant.net_id()!=policy.net_id()||grant.root_fingerprint()!=policy.root_key_fingerprint()||!pq.is_a(KeyType::ML_DSA_65)||record.mldsa_parameter_set!=MldsaParameterSet::Mldsa65||pq.public_key_to_der().map_err(|_|err())?!=record.mldsa_public_key_der{return Err(err());}
+  let mut binding=policy.net_id().to_vec();binding.extend_from_slice(&policy.root_key_fingerprint());binding.extend_from_slice(&policy.policy_digest());binding.extend_from_slice(&record.issuer_generation.to_be_bytes());binding.extend_from_slice(&record.issuer_key_id);binding.extend_from_slice(&record.mldsa_public_key_der);
+  let journal=Journal::open(path,owner,&binding).map_err(io)?;Ok(Self{grant,pq,journal})
  }
  fn verified_seed(&self,raw:&[u8],policy:&VerifiedNetworkContext,now:u64)->Result<crate::management::VerifiedObject,Error>{
   let signed=SignedObject::decode(raw).map_err(|_|err())?;let object=objects::decode_tbs(&signed.raw_tbs).map_err(|_|err())?;
@@ -30,16 +30,16 @@ impl SigningKey{
  }
  fn management(&mut self,object:ManagementObject)->Result<Vec<u8>,Error>{
   let raw=objects::encode_tbs(&object).map_err(|_|err())?;let msg=objects::signature_input(&raw,object.body.object_type(),MANAGEMENT_SCHEMA_VERSION).map_err(|_|err())?;
-  let mut ed=Signer::new_without_digest(&self.ed).map_err(|_|Error::Signature)?;let mut pq=Signer::new_without_digest(&self.pq).map_err(|_|Error::Signature)?;
-  let raw=SignedObject{object_type:object.body.object_type(),raw_tbs:raw,signers:vec![SignerSignatures{role:SignerRole::Primary,ed25519:ed.sign_oneshot_to_vec(&msg).map_err(|_|Error::Signature)?.try_into().map_err(|_|Error::Signature)?,mldsa_parameter_set:MldsaParameterSet::Mldsa65,mldsa:pq.sign_oneshot_to_vec(&msg).map_err(|_|Error::Signature)?}]}.encode().map_err(|_|err())?;
+  let mut pq=Signer::new_without_digest(&self.pq).map_err(|_|Error::Signature)?;
+  let raw=SignedObject{object_type:object.body.object_type(),raw_tbs:raw,signers:vec![SignerSignatures{role:SignerRole::Primary,mldsa_parameter_set:MldsaParameterSet::Mldsa65,mldsa:pq.sign_oneshot_to_vec(&msg).map_err(|_|Error::Signature)?}]}.encode().map_err(|_|err())?;
   self.journal.publish(&raw).map_err(io)?;Ok(raw)
  }
 }
 pub struct OnlineCore{key:SigningKey,core:u8,generation:u64,policy:VerifiedNetworkContext}
 impl OnlineCore{
- pub fn open(grant:VerifiedIssuerAuthorization,ed:PKey<Private>,pq:PKey<Private>,path:&Path,owner:u32,policy:VerifiedNetworkContext,generation:u64)->Result<Self,Error>{
+ pub fn open(grant:VerifiedIssuerAuthorization,pq:PKey<Private>,path:&Path,owner:u32,policy:VerifiedNetworkContext,generation:u64)->Result<Self,Error>{
   let Authority::CoreOperationalKey{core_id:core}=grant.authority()else{return Err(err());};if generation==0{return Err(err());}
-  Ok(Self{key:SigningKey::open(grant,ed,pq,path,owner,&policy)?,core,generation,policy})
+  Ok(Self{key:SigningKey::open(grant,pq,path,owner,&policy)?,core,generation,policy})
  }
  pub fn import_lsa(&mut self,raw:&[u8],now:u64)->Result<(),Error>{
   let verified=self.key.verified_seed(raw,&self.policy,now)?;let object=verified.object();
@@ -65,14 +65,14 @@ impl OnlineCore{
   let member=membership.body().members.iter().find(|m|m.core==self.core&&m.identity_generation==self.generation).ok_or(Error::Identity)?;
   let(seq,expires)=self.key.window(utc,ttl,300_000_000)?;let issuer=self.key.grant.issuer_record();
   let body=Endpoints{net:self.policy.net_id(),policy:self.policy.policy_digest(),issuer:issuer.issuer_key_id,core:self.core,identity_generation:member.identity_generation,identity_hash:member.identity_hash,issuer_generation:issuer.issuer_generation,seq,issued:utc,expires,locators};
-  let ed=self.key.ed.private_key_to_pkcs8().map_err(|_|Error::Signature)?;let pq=self.key.pq.private_key_to_pkcs8().map_err(|_|Error::Signature)?;
-  let signer=EndpointSigner::new(self.key.grant.clone(),&ed,&pq)?;let raw=signer.issue(&body,membership,&self.policy,utc)?;self.key.journal.publish(&raw).map_err(io)?;Ok(raw)
+  let pq=self.key.pq.private_key_to_pkcs8().map_err(|_|Error::Signature)?;
+  let signer=EndpointSigner::new(self.key.grant.clone(),&pq)?;let raw=signer.issue(&body,membership,&self.policy,utc)?;self.key.journal.publish(&raw).map_err(io)?;Ok(raw)
  }
 }
 pub struct OnlineStatus{key:SigningKey,policy:VerifiedNetworkContext,revocations:Vec<RevocationEntry>}
 impl OnlineStatus{
- pub fn open(grant:VerifiedIssuerAuthorization,ed:PKey<Private>,pq:PKey<Private>,path:&Path,owner:u32,policy:VerifiedNetworkContext)->Result<Self,Error>{
-  if grant.authority()!=Authority::StatusSigner{return Err(err());}let key=SigningKey::open(grant,ed,pq,path,owner,&policy)?;
+ pub fn open(grant:VerifiedIssuerAuthorization,pq:PKey<Private>,path:&Path,owner:u32,policy:VerifiedNetworkContext)->Result<Self,Error>{
+  if grant.authority()!=Authority::StatusSigner{return Err(err());}let key=SigningKey::open(grant,pq,path,owner,&policy)?;
   let revocations=if let Some(raw)=&key.journal.last{
    let signed=SignedObject::decode(raw).map_err(|_|err())?;if signed.object_type!=ObjectType::StatusSnapshot{return Err(err());}
    let object=objects::decode_tbs(&signed.raw_tbs).map_err(|_|err())?;

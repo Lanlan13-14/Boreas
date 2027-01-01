@@ -119,22 +119,21 @@ fn hex_lower(bytes: &[u8]) -> String {
 }
 
 /// Build the server-side request data from a verified client wire request.
-/// The public-key binding is `sha256(ed_pub_der)` — the same convention the
+/// The public-key binding is `sha256(mldsa_pub_der)` — the same convention the
 /// integration tests use — so the ledger binds the transaction to the exact
-/// Ed25519 public key that produced the PoP.
+/// ML-DSA-65 public key that produced the PoP.
 pub fn request_data_from_wire(wire: &EnrollRequestWire) -> EnrollRequestData {
     EnrollRequestData {
         invite_id: wire.invite_id,
         transaction_id: wire.transaction_id,
         request_digest: wire.request_digest,
-        public_key_binding: sha256(&wire.ed_pub_der),
+        public_key_binding: sha256(&wire.mldsa_pub_der),
     }
 }
 
 /// Server side of one enrollment, over the real persistent service:
 ///
-/// 1. `InflightEnrollment::verify_request` — the PoP signatures (Ed25519 +
-///    ML-DSA-65) and the request digest are verified against the wire keys
+/// 1. `InflightEnrollment::verify_request` — the ML-DSA-65 PoP and request digest are verified against the wire key
 ///    *before* the invite ledger is touched. The `public_key_binding` and
 ///    the ids/digest in `req` must also match the wire exactly; a forged
 ///    binding is rejected here with zero ledger consumption.
@@ -159,7 +158,7 @@ pub fn server_handle_enroll(
     {
         return Err("request data does not match PoP wire request".to_string());
     }
-    if req.public_key_binding != sha256(&wire.ed_pub_der) {
+    if req.public_key_binding != sha256(&wire.mldsa_pub_der) {
         return Err(
             "public_key_binding mismatch: forged binding rejected before ledger".to_string(),
         );
@@ -685,7 +684,7 @@ mod tests {
         // (a) Public-key binding swapped for an attacker's value while the
         // genuine PoP wire is replayed: rejected, ledger untouched.
         let forged_binding = EnrollRequestData {
-            public_key_binding: sha256(b"attacker-controlled-ed25519-key"),
+            public_key_binding: sha256(b"attacker-controlled-ml-dsa-key"),
             ..valid_req
         };
         let err = channel
@@ -697,7 +696,7 @@ mod tests {
 
         // (b) Tampered PoP signature: verify_request rejects before the ledger.
         let mut tampered_wire = wire.clone();
-        tampered_wire.pop_ed[0] ^= 0xFF;
+        tampered_wire.pop_mldsa[0] ^= 0xFF;
         let err = channel
             .deliver(&valid_req, &tampered_wire, NOW_US)
             .expect_err("tampered PoP must be rejected");
@@ -708,7 +707,7 @@ mod tests {
         // (c) Tampered wire public key with the original signatures: the
         // request digest no longer binds the keys.
         let mut tampered_key_wire = wire.clone();
-        tampered_key_wire.ed_pub_der[10] ^= 0x01;
+        tampered_key_wire.mldsa_pub_der[10] ^= 0x01;
         assert!(channel
             .deliver(&valid_req, &tampered_key_wire, NOW_US)
             .is_err());

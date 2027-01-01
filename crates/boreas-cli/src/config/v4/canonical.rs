@@ -232,9 +232,6 @@ fn emit_edge(config: &Config, edge: &Edge, sink: &mut impl Sink) {
     if let Some(certificate) = &edge.certificate {
         write_string(sink, "certificate", certificate.as_str());
     }
-    if let Some(private) = &edge.device_ed25519_private {
-        write_protected(sink, "device-ed25519-private", private.expose());
-    }
     if let Some(private) = &edge.device_mldsa65_private {
         write_protected(sink, "device-mldsa65-private", private.expose());
     }
@@ -258,9 +255,6 @@ fn emit_core(config: &Config, core: &Core, sink: &mut impl Sink) {
     section(sink, "[node]");
     write_string(sink, "role", "core");
     write_protected(sink, "private", core.private.expose());
-    if let Some(private) = &core.operational_ed25519_private {
-        write_protected(sink, "operational-ed25519-private", private.expose());
-    }
     if let Some(certificate) = &core.certificate {
         write_string(sink, "certificate", certificate.as_str());
     }
@@ -306,8 +300,8 @@ fn emit_core(config: &Config, core: &Core, sink: &mut impl Sink) {
         );
         write_scalar(
             sink,
-            "csr-pop-oid",
-            core.enrollment.csr_pop_oid.as_deref().unwrap_or_default(),
+            "csr-pop",
+            core.enrollment.csr_pop.as_deref().unwrap_or_default(),
         );
         write_scalar(
             sink,
@@ -345,33 +339,25 @@ fn emit_trust(trust: &Trust, sink: &mut impl Sink) {
 const HOP_KEY_ORDER: &[&str] = &[
     "roots",
     "identity-ca",
-    "policy-ed25519",
     "policy-mldsa65",
     "core-id",
     "core-generation",
     "core-hop",
-    "core-hop-ed25519",
     "core-hop-mldsa65",
     "access",
-    "access-ed25519",
     "access-mldsa65",
     "core-operational",
-    "operational-ed25519",
     "operational-mldsa65",
-    "revocation-ed25519",
     "revocation-mldsa65",
     "membership",
     "local-identity",
     "identity-authority",
-    "identity-authority-ed25519",
     "identity-authority-mldsa65",
     "edge-device-id",
     "edge-identity-generation",
     "edge-hop",
-    "edge-hop-ed25519",
     "edge-hop-mldsa65",
     "static-assignment",
-    "static-assignment-ed25519",
     "static-assignment-mldsa65",
 ];
 

@@ -17,7 +17,6 @@ fn offline_provisioned_dynamic_core_material_provisions_and_opens_core() {
         return;
     }
     let now_us = now_utc_us();
-    let root_ed = PKey::generate_ed25519().unwrap();
     let root_pq = gen_mldsa65();
 
     let tmp = std::env::temp_dir().join(format!(
@@ -42,12 +41,11 @@ fn offline_provisioned_dynamic_core_material_provisions_and_opens_core() {
         now_us,
         validity_us: 3600 * 1_000_000,
     };
-    let pc = provision_single_member(&spec, root_ed.clone(), root_pq.clone()).expect("provision core");
+    let pc = provision_single_member(&spec, root_pq.clone()).expect("provision core");
     let ia_pq = PKey::private_key_from_pem(pc.ia_pq_key_pem.as_bytes()).unwrap();
     let ia_x509 = X509::from_der(&pc.ia_cert_der).unwrap();
 
     let mut slot = issue_edge_bootstrap_slot(
-        &root_ed,
         &root_pq,
         &ia_pq,
         &ia_x509,
@@ -72,7 +70,6 @@ fn offline_provisioned_dynamic_core_material_provisions_and_opens_core() {
         release_hold_seconds: 10,
     };
     let dyn_bundle = DynamicBundleSet::generate_with_lease_policy(
-        &root_ed,
         &root_pq,
         &pc.root_pin,
         &pc.policy,
@@ -292,7 +289,6 @@ fn three_core_joint_provision_prepares_all_cores_with_relay() {
         fs::set_permissions(&tmp, fs::Permissions::from_mode(0o700)).unwrap();
     }
     let u32ip = |a: u8, b: u8, c: u8, d: u8| u32::from_be_bytes([a, b, c, d]);
-    let root_ed = PKey::generate_ed25519().unwrap();
     let root_pq = gen_mldsa65();
     let spec = MultiCoreSpec {
         net_id: [0x33; 16],
@@ -308,7 +304,7 @@ fn three_core_joint_provision_prepares_all_cores_with_relay() {
         relay_pairs: vec![(1, 3), (3, 1)],
         state_dirs: vec![tmp.join("s1"), tmp.join("s2"), tmp.join("s3")],
         core_hosts: vec![std::net::Ipv4Addr::new(10, 210, 0, 1), std::net::Ipv4Addr::new(10, 210, 0, 2), std::net::Ipv4Addr::new(10, 210, 0, 3)],
-        root_keys: Some((root_ed.clone(), root_pq.clone())),
+        root_keys: Some(root_pq.clone()),
         // Host octet; full device_id derived per home core.
         edge_slots: vec![(7u8, 1, [10, 20, 1, 7])],
     };

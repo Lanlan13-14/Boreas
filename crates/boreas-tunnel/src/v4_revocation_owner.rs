@@ -1986,7 +1986,6 @@ mod tests {
         let old = pair(43);
         let pin = NetworkRootPin::provisioned(
             net,
-            root.0.public_key_to_der().unwrap(),
             MldsaParameterSet::Mldsa65,
             root.1.public_key_to_der().unwrap(),
         )
@@ -1995,7 +1994,7 @@ mod tests {
             net_id: net,
             root_key_fingerprint: pin.fingerprint().unwrap(),
             overlay_base: [10, 20, 0, 0],
-            version: 1,
+            version: boreas_proto::network_policy::SCHEMA_VERSION,
             seq: 1,
             issued_at: 1,
             expires: 100,
@@ -2004,7 +2003,6 @@ mod tests {
         let input = NetworkPolicyCandidate::signature_input(&tbs).unwrap();
         let policy = verify_network_policy(
             &tbs,
-            &sign(&root.0, &input),
             &sign(&root.1, &input),
             &pin,
             net,
@@ -2019,7 +2017,6 @@ mod tests {
                 issuer_key_id: vec![2; 16],
                 issuer_generation: 1,
                 purpose: Purpose::CoreOperational,
-                ed25519_public_key_der: keys.0.public_key_to_der().unwrap(),
                 mldsa_parameter_set: MldsaParameterSet::Mldsa65,
                 mldsa_public_key_der: keys.1.public_key_to_der().unwrap(),
                 scope: Scope::CoreOperational { core_id: 1 },
@@ -2029,11 +2026,10 @@ mod tests {
                 may_delegate: false,
             };
             let raw = candidate.encode_candidate().unwrap();
-            let mut input = b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE\0".to_vec();
+            let mut input = boreas_pki::root_authorization::SIGNING_DOMAIN.to_vec();
             input.extend_from_slice(&raw);
             root_authorization::verify_raw(
                 &raw,
-                &sign(&root.0, &input),
                 &sign(&root.1, &input),
                 &pin,
                 net,
@@ -2062,7 +2058,6 @@ mod tests {
             &DirectoryEnvelope {
                 kind: MEMBERSHIP_TYPE,
                 tbs,
-                ed: sign(&root.0, &input),
                 pq: sign(&root.1, &input),
             }
             .encode()
@@ -2101,7 +2096,6 @@ mod tests {
         let input = boreas_proto::v4_revocation::signature_input(&tbs).unwrap();
         let raw = Envelope {
             tbs,
-            ed25519: sign(&old.0, &input),
             mldsa65: sign(&old.1, &input),
         }
         .encode()
@@ -2142,7 +2136,6 @@ mod tests {
         );
         let signed_current = Envelope {
             tbs: statement.encode().unwrap(),
-            ed25519: sign(&current.0, &input),
             mldsa65: sign(&current.1, &input),
         }
         .encode()

@@ -2537,12 +2537,12 @@ mod tests {
             pkey::{KeyType, PKey},
             sign::Signer,
         };
-        let ed = PKey::generate_ed25519().expect("Ed25519 test root");
-        let pq = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[0x65; 32])
+        let mut seed = [0u8; 32];
+        openssl::rand::rand_bytes(&mut seed).expect("test root seed");
+        let pq = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &seed)
             .expect("ML-DSA test root");
         let pin = boreas_pki::root_authorization::NetworkRootPin::provisioned(
             net_id,
-            ed.public_key_to_der().unwrap(),
             MldsaParameterSet::Mldsa65,
             pq.public_key_to_der().unwrap(),
         )
@@ -2551,18 +2551,16 @@ mod tests {
             net_id,
             root_key_fingerprint: pin.fingerprint().unwrap(),
             overlay_base: [10, 20, 0, 0],
-            version: 1,
+            version: boreas_proto::network_policy::SCHEMA_VERSION,
             seq: 1,
             issued_at: 1,
             expires: u64::MAX,
         };
         let raw = candidate.encode_tbs().unwrap();
         let message = NetworkPolicyCandidate::signature_input(&raw).unwrap();
-        let mut signer = Signer::new_without_digest(&ed).unwrap();
-        let ed_sig = signer.sign_oneshot_to_vec(&message).unwrap();
         let mut signer = Signer::new_without_digest(&pq).unwrap();
         let pq_sig = signer.sign_oneshot_to_vec(&message).unwrap();
-        boreas_pki::verify_network_policy(&raw, &ed_sig, &pq_sig, &pin, net_id, 2)
+        boreas_pki::verify_network_policy(&raw, &pq_sig, &pin, net_id, 2)
             .unwrap()
             .require_default_runtime()
             .unwrap()

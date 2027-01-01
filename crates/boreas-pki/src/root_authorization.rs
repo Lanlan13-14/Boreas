@@ -22,10 +22,12 @@ pub const MAX_ISSUER_ID: usize = 64;
 pub const MAX_KEY_DER: usize = 4096;
 pub const MAX_PREFIXES: usize = 256;
 pub const MAX_CHAIN_DEPTH: u8 = 1;
-const DOMAIN: &[u8] = b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE\0";
-const ED_SIG_LEN: usize = 64;
+/// v2 candidate format: ML-DSA-65-only signatures, no Ed25519 key/signature.
+/// v1 candidates (dual-signed, with an Ed25519 key field) are rejected.
+pub const CANDIDATE_VERSION: u64 = 2;
+/// Domain for all version-2 root authorization signatures.
+pub const SIGNING_DOMAIN: &[u8] = b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE-V2\0";
 const MLDSA65_SIG_LEN: usize = 3309;
-const MLDSA87_SIG_LEN: usize = 4627;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
@@ -58,7 +60,6 @@ pub struct RootAuthorizationCandidate {
     pub issuer_key_id: Vec<u8>,
     pub issuer_generation: u64,
     pub purpose: Purpose,
-    pub ed25519_public_key_der: Vec<u8>,
     pub mldsa_parameter_set: boreas_proto::objects::MldsaParameterSet,
     pub mldsa_public_key_der: Vec<u8>,
     pub scope: Scope,
@@ -93,7 +94,6 @@ impl std::error::Error for Error {}
 #[derive(Clone, Debug)]
 pub struct NetworkRootPin {
     net_id: [u8; 16],
-    ed25519_public_key_der: Vec<u8>,
     mldsa_parameter_set: boreas_proto::objects::MldsaParameterSet,
     mldsa_public_key_der: Vec<u8>,
 }
@@ -101,12 +101,11 @@ impl NetworkRootPin {
     /// SHA-256 identifier for correlating the externally provisioned pin. This fingerprints
     /// public configuration only; it does not establish the pin's provenance or trustworthiness.
     pub fn fingerprint(&self) -> Result<[u8; 32], Error> {
-        let mut input = b"BOREAS-NETWORK-ROOT-PIN-FINGERPRINT\0".to_vec();
+        // v2 fingerprint: ML-DSA-only pin. The v1 domain (with an Ed25519
+        // segment) is never computed, so v1 pins cannot match.
+        let mut input = b"BOREAS-NETWORK-ROOT-PIN-FINGERPRINT-V2\0".to_vec();
         input.extend_from_slice(&(self.net_id.len() as u32).to_be_bytes());
         input.extend_from_slice(&self.net_id);
-        input.push(1); // Ed25519 SPKI DER
-        input.extend_from_slice(&(self.ed25519_public_key_der.len() as u32).to_be_bytes());
-        input.extend_from_slice(&self.ed25519_public_key_der);
         input.push(match self.mldsa_parameter_set {
             boreas_proto::objects::MldsaParameterSet::Mldsa65 => 65,
             boreas_proto::objects::MldsaParameterSet::Mldsa87 => 87,
@@ -119,13 +118,6 @@ impl NetworkRootPin {
 
     pub fn net_id(&self) -> [u8; 16] {
         self.net_id
-    }
-
-    /// The pinned Ed25519 SubjectPublicKeyInfo DER, for in-crate verifiers that
-    /// must build an OpenSSL key. This is not a trust decision on its own: the
-    /// caller still verifies against this pin's fingerprint.
-    pub(crate) fn ed25519_public_key_der(&self) -> &[u8] {
-        &self.ed25519_public_key_der
     }
 
     /// The pinned ML-DSA SubjectPublicKeyInfo DER.
@@ -144,32 +136,22 @@ impl NetworkRootPin {
     /// copied ReleaseRoot DER; independent provenance is required.
     pub fn provisioned(
         net_id: [u8; 16],
-        ed25519_public_key_der: Vec<u8>,
         mldsa_parameter_set: boreas_proto::objects::MldsaParameterSet,
         mldsa_public_key_der: Vec<u8>,
     ) -> Result<Self, Error> {
-        if ed25519_public_key_der.is_empty()
-            || ed25519_public_key_der.len() > MAX_KEY_DER
+        if mldsa_parameter_set != boreas_proto::objects::MldsaParameterSet::Mldsa65
             || mldsa_public_key_der.is_empty()
             || mldsa_public_key_der.len() > MAX_KEY_DER
         {
             return Err(Error::InvalidRootKey);
         }
-        let ed = PKey::public_key_from_der(&ed25519_public_key_der)
-            .map_err(|_| Error::InvalidRootKey)?;
         let pq =
             PKey::public_key_from_der(&mldsa_public_key_der).map_err(|_| Error::InvalidRootKey)?;
-        if !ed.is_a(KeyType::ED25519)
-            || !pq.is_a(match mldsa_parameter_set {
-                boreas_proto::objects::MldsaParameterSet::Mldsa65 => KeyType::ML_DSA_65,
-                boreas_proto::objects::MldsaParameterSet::Mldsa87 => KeyType::ML_DSA_87,
-            })
-        {
+        if !pq.is_a(KeyType::ML_DSA_65) {
             return Err(Error::InvalidRootKey);
         }
         Ok(Self {
             net_id,
-            ed25519_public_key_der,
             mldsa_parameter_set,
             mldsa_public_key_der,
         })
@@ -180,7 +162,6 @@ impl NetworkRootPin {
 /// This is crate-private and deliberately cannot authorize any root-authorization purpose.
 pub(crate) fn verify_network_policy_message(
     raw_tbs: &[u8],
-    ed25519_signature: &[u8],
     mldsa_signature: &[u8],
     root: &NetworkRootPin,
     expected_net_id: [u8; 16],
@@ -202,25 +183,16 @@ pub(crate) fn verify_network_policy_message(
     if root.mldsa_parameter_set != boreas_proto::objects::MldsaParameterSet::Mldsa65 {
         return Err(Error::InvalidRootKey);
     }
-    if ed25519_signature.len() != ED_SIG_LEN || mldsa_signature.len() != MLDSA65_SIG_LEN {
+    if mldsa_signature.len() != MLDSA65_SIG_LEN {
         return Err(Error::InvalidSignatureLength);
     }
-    let ed_root = PKey::public_key_from_der(&root.ed25519_public_key_der)
-        .map_err(|_| Error::InvalidRootKey)?;
     let pq_root =
         PKey::public_key_from_der(&root.mldsa_public_key_der).map_err(|_| Error::InvalidRootKey)?;
-    if !ed_root.is_a(KeyType::ED25519) || !pq_root.is_a(KeyType::ML_DSA_65) {
+    if !pq_root.is_a(KeyType::ML_DSA_65) {
         return Err(Error::InvalidRootKey);
     }
     let msg = boreas_proto::network_policy::NetworkPolicyCandidate::signature_input(raw_tbs)
         .map_err(|_| Error::InvalidCandidate)?;
-    let mut ev = Verifier::new_without_digest(&ed_root).map_err(|_| Error::Backend)?;
-    if !ev
-        .verify_oneshot(ed25519_signature, &msg)
-        .map_err(|_| Error::Backend)?
-    {
-        return Err(Error::InvalidEdSignature);
-    }
     let mut pv = Verifier::new_without_digest(&pq_root).map_err(|_| Error::Backend)?;
     if !pv
         .verify_oneshot(mldsa_signature, &msg)
@@ -279,7 +251,7 @@ impl RootAuthorizationCandidate {
         let Value::Map(fields) = v else {
             return Err(Error::InvalidCandidate);
         };
-        if fields.len() != 14 || fields.iter().enumerate().any(|(i, (k, _))| *k != i as u64) {
+        if fields.len() != 13 || fields.iter().enumerate().any(|(i, (k, _))| *k != i as u64) {
             return Err(Error::InvalidCandidate);
         }
         let get = |key: u64| {
@@ -290,7 +262,7 @@ impl RootAuthorizationCandidate {
                 .ok_or(Error::InvalidCandidate)
         };
         let version = value_uint(get(0)?)?;
-        if version != 1 {
+        if version != CANDIDATE_VERSION {
             return Err(Error::InvalidCandidate);
         }
         let net_id = value_bytes(get(1)?)?
@@ -305,24 +277,22 @@ impl RootAuthorizationCandidate {
             4 => Purpose::CoreOperational,
             _ => return Err(Error::InvalidCandidate),
         };
-        let ed25519_public_key_der = value_bytes(get(5)?)?.to_vec();
-        let mldsa_parameter_set = match value_uint(get(6)?)? {
+        let mldsa_parameter_set = match value_uint(get(5)?)? {
             1 => boreas_proto::objects::MldsaParameterSet::Mldsa65,
-            2 => boreas_proto::objects::MldsaParameterSet::Mldsa87,
             _ => return Err(Error::InvalidCandidate),
         };
-        let mldsa_public_key_der = value_bytes(get(7)?)?.to_vec();
-        let scope_raw = value_bytes(get(8)?)?;
+        let mldsa_public_key_der = value_bytes(get(6)?)?.to_vec();
+        let scope_raw = value_bytes(get(7)?)?;
         let scope = decode_scope(purpose, scope_raw)?;
-        let not_before = value_uint(get(9)?)?;
-        let expires = value_uint(get(10)?)?;
+        let not_before = value_uint(get(8)?)?;
+        let expires = value_uint(get(9)?)?;
         let chain_depth =
-            u8::try_from(value_uint(get(11)?)?).map_err(|_| Error::InvalidCandidate)?;
-        let may_delegate = match get(12)? {
+            u8::try_from(value_uint(get(10)?)?).map_err(|_| Error::InvalidCandidate)?;
+        let may_delegate = match get(11)? {
             Value::Bool(value) => *value,
             _ => return Err(Error::InvalidCandidate),
         };
-        if !matches!(get(13)?, Value::Array(xs) if xs.is_empty()) {
+        if !matches!(get(12)?, Value::Array(xs) if xs.is_empty()) {
             return Err(Error::InvalidCandidate);
         }
         let candidate = Self {
@@ -330,7 +300,6 @@ impl RootAuthorizationCandidate {
             issuer_key_id,
             issuer_generation,
             purpose,
-            ed25519_public_key_der,
             mldsa_parameter_set,
             mldsa_public_key_der,
             scope,
@@ -350,9 +319,9 @@ impl RootAuthorizationCandidate {
         self.validate()?;
         let (purpose, scope_bytes) = encode_scope(&self.scope)?;
         let mut o = Vec::new();
-        map(14, &mut o);
+        map(13, &mut o);
         uint(0, &mut o);
-        uint(1, &mut o); // schema version
+        uint(CANDIDATE_VERSION, &mut o); // schema version
         uint(1, &mut o);
         bytes(&self.net_id, &mut o);
         uint(2, &mut o);
@@ -362,23 +331,21 @@ impl RootAuthorizationCandidate {
         uint(4, &mut o);
         uint(purpose as u64, &mut o);
         uint(5, &mut o);
-        bytes(&self.ed25519_public_key_der, &mut o);
-        uint(6, &mut o);
         uint(self.mldsa_parameter_set as u64, &mut o);
-        uint(7, &mut o);
+        uint(6, &mut o);
         bytes(&self.mldsa_public_key_der, &mut o);
-        uint(8, &mut o);
+        uint(7, &mut o);
         bytes(&scope_bytes, &mut o);
-        uint(9, &mut o);
+        uint(8, &mut o);
         uint(self.not_before, &mut o);
-        uint(10, &mut o);
+        uint(9, &mut o);
         uint(self.expires, &mut o);
-        uint(11, &mut o);
+        uint(10, &mut o);
         uint(self.chain_depth as u64, &mut o);
-        uint(12, &mut o);
+        uint(11, &mut o);
         cbor_bool(self.may_delegate, &mut o);
-        // Key 13 is reserved for candidate extensions and is currently an empty array.
-        uint(13, &mut o);
+        // Key 12 is reserved for candidate extensions and is currently an empty array.
+        uint(12, &mut o);
         array(0, &mut o);
         if o.len() > MAX_CANDIDATE_BYTES {
             return Err(Error::TooLarge);
@@ -389,8 +356,7 @@ impl RootAuthorizationCandidate {
         if self.issuer_key_id.is_empty()
             || self.issuer_key_id.len() > MAX_ISSUER_ID
             || self.issuer_generation == 0
-            || self.ed25519_public_key_der.is_empty()
-            || self.ed25519_public_key_der.len() > MAX_KEY_DER
+            || self.mldsa_parameter_set != boreas_proto::objects::MldsaParameterSet::Mldsa65
             || self.mldsa_public_key_der.is_empty()
             || self.mldsa_public_key_der.len() > MAX_KEY_DER
             || self.not_before >= self.expires
@@ -441,7 +407,6 @@ impl RootAuthorizationCandidate {
 /// Parse and verify the exact raw candidate bytes; prefer this entry point for untrusted input.
 pub fn verify_raw(
     raw_candidate: &[u8],
-    ed25519_signature: &[u8],
     mldsa_signature: &[u8],
     root: &NetworkRootPin,
     expected_net_id: [u8; 16],
@@ -451,7 +416,6 @@ pub fn verify_raw(
     verify(
         &candidate,
         raw_candidate,
-        ed25519_signature,
         mldsa_signature,
         root,
         expected_net_id,
@@ -459,11 +423,10 @@ pub fn verify_raw(
     )
 }
 
-/// Verify pin network, policy bindings, then both signatures over exact raw candidate bytes.
+/// Verify pin network, policy bindings, then the ML-DSA-65 signature over exact raw candidate bytes.
 pub fn verify(
     candidate: &RootAuthorizationCandidate,
     raw_candidate: &[u8],
-    ed25519_signature: &[u8],
     mldsa_signature: &[u8],
     root: &NetworkRootPin,
     expected_net_id: [u8; 16],
@@ -482,47 +445,24 @@ pub fn verify(
     if candidate.encode_candidate()?.as_slice() != raw_candidate {
         return Err(Error::InvalidCandidate);
     }
-    let expected_mldsa_sig_len = match root.mldsa_parameter_set {
-        boreas_proto::objects::MldsaParameterSet::Mldsa65 => MLDSA65_SIG_LEN,
-        boreas_proto::objects::MldsaParameterSet::Mldsa87 => MLDSA87_SIG_LEN,
-    };
-    if ed25519_signature.len() != ED_SIG_LEN || mldsa_signature.len() != expected_mldsa_sig_len {
+    if root.mldsa_parameter_set != boreas_proto::objects::MldsaParameterSet::Mldsa65
+        || mldsa_signature.len() != MLDSA65_SIG_LEN
+    {
         return Err(Error::InvalidSignatureLength);
     }
-    let ed_issuer = PKey::public_key_from_der(&candidate.ed25519_public_key_der)
-        .map_err(|_| Error::InvalidCandidate)?;
     let pq_issuer = PKey::public_key_from_der(&candidate.mldsa_public_key_der)
         .map_err(|_| Error::InvalidCandidate)?;
-    if !ed_issuer.is_a(KeyType::ED25519)
-        || !pq_issuer.is_a(match candidate.mldsa_parameter_set {
-            boreas_proto::objects::MldsaParameterSet::Mldsa65 => KeyType::ML_DSA_65,
-            boreas_proto::objects::MldsaParameterSet::Mldsa87 => KeyType::ML_DSA_87,
-        })
-    {
+    if !pq_issuer.is_a(KeyType::ML_DSA_65) {
         return Err(Error::InvalidCandidate);
     }
-    let ed_root = PKey::public_key_from_der(&root.ed25519_public_key_der)
-        .map_err(|_| Error::InvalidRootKey)?;
     let pq_root =
         PKey::public_key_from_der(&root.mldsa_public_key_der).map_err(|_| Error::InvalidRootKey)?;
-    if !ed_root.is_a(KeyType::ED25519)
-        || !pq_root.is_a(match root.mldsa_parameter_set {
-            boreas_proto::objects::MldsaParameterSet::Mldsa65 => KeyType::ML_DSA_65,
-            boreas_proto::objects::MldsaParameterSet::Mldsa87 => KeyType::ML_DSA_87,
-        })
-    {
+    if !pq_root.is_a(KeyType::ML_DSA_65) {
         return Err(Error::InvalidRootKey);
     }
-    let mut msg = Vec::with_capacity(DOMAIN.len() + raw_candidate.len());
-    msg.extend_from_slice(DOMAIN);
+    let mut msg = Vec::with_capacity(SIGNING_DOMAIN.len() + raw_candidate.len());
+    msg.extend_from_slice(SIGNING_DOMAIN);
     msg.extend_from_slice(raw_candidate);
-    let mut ev = Verifier::new_without_digest(&ed_root).map_err(|_| Error::Backend)?;
-    if !ev
-        .verify_oneshot(ed25519_signature, &msg)
-        .map_err(|_| Error::Backend)?
-    {
-        return Err(Error::InvalidEdSignature);
-    }
     let mut pv = Verifier::new_without_digest(&pq_root).map_err(|_| Error::Backend)?;
     if !pv
         .verify_oneshot(mldsa_signature, &msg)
@@ -551,7 +491,6 @@ pub fn verify(
             issuer_key_id: candidate.issuer_key_id.clone(),
             issuer_generation: candidate.issuer_generation,
             authority,
-            ed25519_public_key_der: candidate.ed25519_public_key_der.clone(),
             mldsa_parameter_set: candidate.mldsa_parameter_set,
             mldsa_public_key_der: candidate.mldsa_public_key_der.clone(),
             scope,
@@ -830,27 +769,21 @@ mod tests {
         sign::Signer,
     };
 
-    fn pair(seed: u8) -> (PKey<Private>, PKey<Private>) {
-        (
-            PKey::generate_ed25519().unwrap(),
-            PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[seed; 32]).unwrap(),
-        )
+    fn pair(seed: u8) -> PKey<Private> {
+        PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[seed; 32]).unwrap()
     }
-    fn signed(key_ed: &PKey<Private>, key_pq: &PKey<Private>, raw: &[u8]) -> (Vec<u8>, Vec<u8>) {
-        let mut msg = DOMAIN.to_vec();
+    fn signed(key_pq: &PKey<Private>, raw: &[u8]) -> Vec<u8> {
+        let mut msg = SIGNING_DOMAIN.to_vec();
         msg.extend_from_slice(raw);
-        let mut s = Signer::new_without_digest(key_ed).unwrap();
-        let ed = s.sign_oneshot_to_vec(&msg).unwrap();
         let mut s = Signer::new_without_digest(key_pq).unwrap();
-        (ed, s.sign_oneshot_to_vec(&msg).unwrap())
+        s.sign_oneshot_to_vec(&msg).unwrap()
     }
-    fn candidate(ed: &PKey<Private>, pq: &PKey<Private>) -> RootAuthorizationCandidate {
+    fn candidate(pq: &PKey<Private>) -> RootAuthorizationCandidate {
         RootAuthorizationCandidate {
             net_id: [3; 16],
             issuer_key_id: vec![1],
             issuer_generation: 4,
             purpose: Purpose::Identity,
-            ed25519_public_key_der: ed.public_key_to_der().unwrap(),
             mldsa_parameter_set: boreas_proto::objects::MldsaParameterSet::Mldsa65,
             mldsa_public_key_der: pq.public_key_to_der().unwrap(),
             scope: Scope::Identity {
@@ -878,35 +811,34 @@ mod tests {
 
     #[test]
     fn independent_python_root_structure_vector_and_bool_encoding() {
-        // tools/candidate_bindings.py / security-bindings-candidate-v1.json uses synthetic
+        // tools/candidate_bindings.py / security-bindings-candidate-v2.json uses synthetic
         // non-DER keys: structural decoding only, deliberately no signature verification.
         let valid = hex(
-            "ae 0001 0150 03030303030303030303030303030303 024101 0304 0401 054101 0601 074102 0847 a2008101018102 090a 0a14 0b01 0cf4 0d80",
+            "ad 0002 0150 03030303030303030303030303030303 024101 0304 0401 0501 064102 0747a2008101018102 080a 0914 0a01 0bf4 0c80",
         );
         let parsed = RootAuthorizationCandidate::decode_candidate(&valid).unwrap();
         assert_eq!(parsed.purpose, Purpose::Identity);
         assert!(!parsed.may_delegate);
         assert_eq!(parsed.encode_candidate().unwrap(), valid);
         let uint_false = hex(
-            "ae 0001 0150 03030303030303030303030303030303 024101 0304 0401 054101 0601 074102 0847 a2008101018102 090a 0a14 0b01 0c00 0d80",
+            "ad 0002 0150 03030303030303030303030303030303 024101 0304 0401 0501 064102 0747a2008101018102 080a 0914 0a01 0b00 0c80",
         );
         assert!(RootAuthorizationCandidate::decode_candidate(&uint_false).is_err());
         let true_delegate = hex(
-            "ae 0001 0150 03030303030303030303030303030303 024101 0304 0401 054101 0601 074102 0847 a2008101018102 090a 0a14 0b01 0cf5 0d80",
+            "ad 0002 0150 03030303030303030303030303030303 024101 0304 0401 0501 064102 0747a2008101018102 080a 0914 0a01 0bf5 0c80",
         );
         assert!(RootAuthorizationCandidate::decode_candidate(&true_delegate).is_err());
     }
 
     #[test]
-    fn verified_token_requires_pinned_root_and_both_signatures() {
-        let (root_ed, root_pq) = pair(9);
-        let (issuer_ed, issuer_pq) = pair(10);
-        let c = candidate(&issuer_ed, &issuer_pq);
+    fn verified_token_requires_pinned_root_and_mldsa_signature() {
+        let root_pq = pair(9);
+        let issuer_pq = pair(10);
+        let c = candidate(&issuer_pq);
         let raw = c.encode_candidate().unwrap();
-        let (sig_ed, sig_pq) = signed(&root_ed, &root_pq, &raw);
+        let sig_pq = signed(&root_pq, &raw);
         let pin = NetworkRootPin::provisioned(
             [3; 16],
-            root_ed.public_key_to_der().unwrap(),
             boreas_proto::objects::MldsaParameterSet::Mldsa65,
             root_pq.public_key_to_der().unwrap(),
         )
@@ -914,7 +846,6 @@ mod tests {
         assert_eq!(pin.fingerprint().unwrap(), pin.fingerprint().unwrap());
         let other_network = NetworkRootPin::provisioned(
             [4; 16],
-            root_ed.public_key_to_der().unwrap(),
             boreas_proto::objects::MldsaParameterSet::Mldsa65,
             root_pq.public_key_to_der().unwrap(),
         )
@@ -923,10 +854,9 @@ mod tests {
             pin.fingerprint().unwrap(),
             other_network.fingerprint().unwrap()
         );
-        let (other_root_ed, other_root_pq) = pair(12);
+        let other_root_pq = pair(12);
         let other_keys = NetworkRootPin::provisioned(
             [3; 16],
-            other_root_ed.public_key_to_der().unwrap(),
             boreas_proto::objects::MldsaParameterSet::Mldsa65,
             other_root_pq.public_key_to_der().unwrap(),
         )
@@ -939,12 +869,11 @@ mod tests {
             RootAuthorizationCandidate::decode_candidate(&raw).unwrap(),
             c
         );
-        assert!(verify(&c, &raw, &sig_ed, &sig_pq, &pin, [3; 16], 10).is_ok());
+        assert!(verify(&c, &raw, &sig_pq, &pin, [3; 16], 10).is_ok());
         assert!(matches!(
             verify(
                 &c,
                 &raw,
-                &sig_ed,
                 &sig_pq[..sig_pq.len() - 1],
                 &pin,
                 [3; 16],
@@ -952,47 +881,46 @@ mod tests {
             ),
             Err(Error::InvalidSignatureLength)
         ));
-        let mut bad_ed = sig_ed.clone();
-        bad_ed[0] ^= 1;
+        let mut bad_sig = sig_pq.clone();
+        bad_sig[0] ^= 1;
         assert!(matches!(
-            verify(&c, &raw, &bad_ed, &sig_pq, &pin, [3; 16], 10),
-            Err(Error::InvalidEdSignature)
+            verify(&c, &raw, &bad_sig, &pin, [3; 16], 10),
+            Err(Error::InvalidMlDsaSignature)
         ));
         let mut bad_pq = sig_pq.clone();
         bad_pq[0] ^= 1;
         assert!(matches!(
-            verify(&c, &raw, &sig_ed, &bad_pq, &pin, [3; 16], 10),
+            verify(&c, &raw, &bad_pq, &pin, [3; 16], 10),
             Err(Error::InvalidMlDsaSignature)
         ));
         assert!(matches!(
-            verify(&c, &raw, &sig_ed, &sig_pq, &pin, [4; 16], 10),
+            verify(&c, &raw, &sig_pq, &pin, [4; 16], 10),
             Err(Error::WrongNetwork)
         ));
         assert!(matches!(
-            verify(&c, &raw, &sig_ed, &sig_pq, &pin, [3; 16], 9),
+            verify(&c, &raw, &sig_pq, &pin, [3; 16], 9),
             Err(Error::InvalidTime)
         ));
         assert!(matches!(
-            verify(&c, &raw, &sig_ed, &sig_pq, &pin, [3; 16], 20),
+            verify(&c, &raw, &sig_pq, &pin, [3; 16], 20),
             Err(Error::InvalidTime)
         ));
         let mut changed = raw.clone();
         *changed.last_mut().unwrap() ^= 1;
         assert!(matches!(
-            verify(&c, &changed, &sig_ed, &sig_pq, &pin, [3; 16], 10),
+            verify(&c, &changed, &sig_pq, &pin, [3; 16], 10),
             Err(Error::InvalidCandidate)
         ));
-        let (other_ed, other_pq) = pair(11);
+        let other_pq = pair(11);
         let wrong = NetworkRootPin::provisioned(
             [3; 16],
-            other_ed.public_key_to_der().unwrap(),
             boreas_proto::objects::MldsaParameterSet::Mldsa65,
             other_pq.public_key_to_der().unwrap(),
         )
         .unwrap();
         assert!(matches!(
-            verify(&c, &raw, &sig_ed, &sig_pq, &wrong, [3; 16], 10),
-            Err(Error::InvalidEdSignature) | Err(Error::InvalidMlDsaSignature)
+            verify(&c, &raw, &sig_pq, &wrong, [3; 16], 10),
+            Err(Error::InvalidMlDsaSignature)
         ));
         // Canonical decoder rejects a re-encoded alternate/non-shortest candidate and oversize input.
         let mut noncanonical = raw.clone();
@@ -1036,7 +964,7 @@ mod tests {
             bad_id.encode_candidate(),
             Err(Error::InvalidCandidate)
         ));
-        let rec = verify_raw(&raw, &sig_ed, &sig_pq, &pin, [3; 16], 10)
+        let rec = verify_raw(&raw, &sig_pq, &pin, [3; 16], 10)
             .unwrap()
             .issuer_record();
         assert_eq!(rec.authority, Authority::IdentityAuthority);

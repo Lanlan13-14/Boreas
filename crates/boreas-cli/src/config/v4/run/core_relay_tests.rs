@@ -33,7 +33,6 @@ fn sign(k: &PKey<Private>, msg: &[u8]) -> Vec<u8> {
 }
 
 struct Fixture {
-    ed: PKey<Private>,
     pq: PKey<Private>,
     pin: NetworkRootPin,
     policy: boreas_pki::VerifiedNetworkContext,
@@ -41,12 +40,10 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
-    let ed = PKey::generate_ed25519().unwrap();
     let pq = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[7; 32]).unwrap();
     let net = [3; 16];
     let pin = NetworkRootPin::provisioned(
         net,
-        ed.public_key_to_der().unwrap(),
         MldsaParameterSet::Mldsa65,
         pq.public_key_to_der().unwrap(),
     )
@@ -55,18 +52,18 @@ fn fixture() -> Fixture {
         net_id: net,
         root_key_fingerprint: pin.fingerprint().unwrap(),
         overlay_base: [10, 20, 0, 0],
-        version: 1,
+        version: boreas_proto::network_policy::SCHEMA_VERSION,
         seq: 1,
         issued_at: 10,
         expires: 1000,
     };
     let policy_raw = candidate.encode_tbs().unwrap();
     let m = NetworkPolicyCandidate::signature_input(&policy_raw).unwrap();
-    let policy = verify_network_policy(&policy_raw, &sign(&ed, &m), &sign(&pq, &m), &pin, net, 15)
+    let policy = verify_network_policy(&policy_raw, &sign(&pq, &m), &pin, net, 15)
         .unwrap()
         .require_default_runtime()
         .unwrap();
-    Fixture { ed, pq, pin, policy, net }
+    Fixture { pq, pin, policy, net }
 }
 
 fn grant_body(policy_digest: [u8; 32], local: u8, peer: u8, lgen: u64, pgen: u64, lspki: u8, pspki: u8) -> CoreRelayGrant {
@@ -99,7 +96,7 @@ fn signed_grant(f: &Fixture, g: &CoreRelayGrant) -> boreas_pki::v4_core_relay::V
     let raw = g.encode().unwrap();
     let mut msg = DOMAIN.to_vec();
     msg.extend_from_slice(&raw);
-    verify_grant(&raw, &sign(&f.ed, &msg), &sign(&f.pq, &msg), &f.pin, &f.policy, NOW).unwrap()
+    verify_grant(&raw, &sign(&f.pq, &msg), &f.pin, &f.policy, NOW).unwrap()
 }
 
 fn directory(f: &Fixture) -> boreas_pki::v4_address_directory::VerifiedDirectory {
@@ -119,7 +116,7 @@ fn directory(f: &Fixture) -> boreas_pki::v4_address_directory::VerifiedDirectory
     let hash = openssl::sha::sha256(&raw);
     let mut msg = boreas_pki::v4_address_directory::DOMAIN.to_vec();
     msg.extend_from_slice(&raw);
-    verify_dir(&raw, &sign(&f.ed, &msg), &sign(&f.pq, &msg), &f.pin, &f.policy, 1, hash, NOW).unwrap()
+    verify_dir(&raw, &sign(&f.pq, &msg), &f.pin, &f.policy, 1, hash, NOW).unwrap()
 }
 
 fn udp_packet(src: Ipv4Addr, dst: Ipv4Addr, seq: u32) -> Vec<u8> {

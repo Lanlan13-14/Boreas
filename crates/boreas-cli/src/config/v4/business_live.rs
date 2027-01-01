@@ -1100,7 +1100,6 @@ pub struct EdgeRenewContext {
     pub core: boreas_pki::v4_attach::VerifiedCoreOperational,
     pub directory: VerifiedDirectory,
     pub identity: boreas_pki::v4_device_identity::VerifiedDeviceIdentity,
-    pub device_ed_der: Vec<u8>,
     pub device_pq_der: Vec<u8>,
     pub renew_before_us: u64,
     pub active_client: boreas_tunnel::v4_address_client::AddressClient,
@@ -1742,7 +1741,6 @@ impl SessionPump<'_> {
                     rctx.active_client.clone(),
                     rstore,
                     rctx.identity.clone(),
-                    rctx.device_ed_der.clone(),
                     rctx.device_pq_der.clone(),
                 )
                 .map_err(|e| format!("for_active_lease: {e:?}"))?;

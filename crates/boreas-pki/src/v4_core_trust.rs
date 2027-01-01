@@ -105,7 +105,7 @@
 //!
 //! ```text
 //! offset  len  field
-//! 0       1    schema version = 1
+//! 0       1    schema version = 2
 //! 1       1    statement type = 1 (CoreHopKeyBinding)
 //! 2       1    usage = 1 (CoreHop)
 //! 3       1    authority = 1 (NetworkRoot)
@@ -120,7 +120,7 @@
 //! ```
 //!
 //! Signatures cover `SIGNING_DOMAIN || raw_tbs`, where [`SIGNING_DOMAIN`] is
-//! `b"BOREAS-V4-CORE-HOP-KEY-BINDING\0"`. The domain is distinct from the
+//! `b"BOREAS-V4-CORE-HOP-KEY-BINDING-V2\0"`. The domain is distinct from the
 //! management-object and root-authorization domains. A future statement version
 //! must use a new domain, not reuse this one.
 //!
@@ -174,9 +174,9 @@ pub const CORE_HOP_TBS_LEN: usize = 125;
 
 /// Domain separator for both root signatures.
 ///
-/// The bytes are `b"BOREAS-V4-CORE-HOP-KEY-BINDING\0"`. A future version must
+/// The bytes are `b"BOREAS-V4-CORE-HOP-KEY-BINDING-V2\0"`. A future version must
 /// use a new domain.
-pub const SIGNING_DOMAIN: &[u8] = b"BOREAS-V4-CORE-HOP-KEY-BINDING\0";
+pub const SIGNING_DOMAIN: &[u8] = b"BOREAS-V4-CORE-HOP-KEY-BINDING-V2\0";
 
 /// Largest trusted timestamp this verifier accepts for a statement or policy.
 ///
@@ -184,14 +184,13 @@ pub const SIGNING_DOMAIN: &[u8] = b"BOREAS-V4-CORE-HOP-KEY-BINDING\0";
 /// exact and rejects absurd signed times instead of silently accepting them.
 pub const MAX_TRUSTED_TIME_US: u64 = u64::MAX / 4;
 
-const SCHEMA_VERSION: u8 = 1;
+const SCHEMA_VERSION: u8 = 2;
 const STATEMENT_TYPE_CORE_HOP: u8 = 1;
 const USAGE_CORE_HOP: u8 = 1;
-const ED25519_SIGNATURE_LEN: usize = 64;
 const MLDSA65_SIGNATURE_LEN: usize = 3309;
 const MAX_PEER_SPKI_DER: usize = 4096;
 
-/// The signer authority accepted by schema version 1.
+/// The signer authority accepted by schema version 2.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum CoreHopAuthority {
@@ -520,8 +519,6 @@ impl RootSignedCoreHop {
 pub struct CoreHopStatementVerification<'a> {
     /// Exact canonical 125-byte statement TBS, as received.
     pub statement: &'a [u8],
-    /// Ed25519 signature over `SIGNING_DOMAIN || statement`.
-    pub ed25519_signature: &'a [u8],
     /// ML-DSA-65 signature over `SIGNING_DOMAIN || statement`.
     pub mldsa65_signature: &'a [u8],
     /// Independently provisioned NetworkRoot public-key pin.
@@ -577,11 +574,10 @@ pub fn verify_core_hop_statement(
         return Err(CoreHopTrustError::StalePolicy);
     }
 
-    verify_root_signatures(
+    verify_root_signature(
         input.root,
         SIGNING_DOMAIN,
         input.statement,
-        input.ed25519_signature,
         input.mldsa65_signature,
     )?;
 
@@ -601,8 +597,6 @@ pub fn verify_core_hop_statement(
 pub struct CoreHopVerification<'a> {
     /// Exact canonical 125-byte statement TBS, as received.
     pub statement: &'a [u8],
-    /// Ed25519 signature over `SIGNING_DOMAIN || statement`.
-    pub ed25519_signature: &'a [u8],
     /// ML-DSA-65 signature over `SIGNING_DOMAIN || statement`.
     pub mldsa65_signature: &'a [u8],
     /// Independently provisioned NetworkRoot public-key pin.
@@ -638,7 +632,6 @@ pub fn verify_core_hop_key_binding(
 ) -> Result<VerifiedCoreHopKey, CoreHopTrustError> {
     let root_signed = verify_core_hop_statement(&CoreHopStatementVerification {
         statement: input.statement,
-        ed25519_signature: input.ed25519_signature,
         mldsa65_signature: input.mldsa65_signature,
         root: input.root,
         expected_core: input.expected_core,
@@ -679,8 +672,6 @@ pub(crate) enum RootSignatureError {
     MissingSignature,
     /// A signature is present but has the wrong length.
     InvalidSignatureLength,
-    /// The Ed25519 signature does not verify.
-    InvalidEdSignature,
     /// The ML-DSA-65 signature does not verify.
     InvalidMlDsaSignature,
     /// The OpenSSL backend failed.
@@ -693,41 +684,32 @@ impl From<RootSignatureError> for CoreHopTrustError {
             RootSignatureError::InvalidRootKey => Self::InvalidRootKey,
             RootSignatureError::MissingSignature => Self::MissingSignature,
             RootSignatureError::InvalidSignatureLength => Self::InvalidSignatureLength,
-            RootSignatureError::InvalidEdSignature => Self::InvalidEdSignature,
             RootSignatureError::InvalidMlDsaSignature => Self::InvalidMlDsaSignature,
             RootSignatureError::Backend => Self::Backend,
         }
     }
 }
 
-/// Verify both pinned NetworkRoot signatures over `domain || raw_statement`.
+/// Verify the pinned NetworkRoot ML-DSA-65 signature over `domain || raw_statement`.
 ///
 /// The caller supplies the domain explicitly; this function never selects one.
-pub(crate) fn verify_root_signatures(
+pub(crate) fn verify_root_signature(
     root: &NetworkRootPin,
     domain: &[u8],
     raw_statement: &[u8],
-    ed25519_signature: &[u8],
     mldsa65_signature: &[u8],
 ) -> Result<(), RootSignatureError> {
     debug_assert!(!domain.is_empty(), "signature domain must be explicit");
     if root.mldsa_parameter_set() != MldsaParameterSet::Mldsa65 {
         return Err(RootSignatureError::InvalidRootKey);
     }
-    if ed25519_signature.is_empty() || mldsa65_signature.is_empty() {
+    if mldsa65_signature.is_empty() {
         return Err(RootSignatureError::MissingSignature);
     }
-    if ed25519_signature.len() != ED25519_SIGNATURE_LEN
-        || mldsa65_signature.len() != MLDSA65_SIGNATURE_LEN
-    {
+    if mldsa65_signature.len() != MLDSA65_SIGNATURE_LEN {
         return Err(RootSignatureError::InvalidSignatureLength);
     }
 
-    let ed_key = PKey::public_key_from_der(root.ed25519_public_key_der())
-        .map_err(|_| RootSignatureError::InvalidRootKey)?;
-    if !ed_key.is_a(KeyType::ED25519) {
-        return Err(RootSignatureError::InvalidRootKey);
-    }
     let pq_key = PKey::public_key_from_der(root.mldsa_public_key_der())
         .map_err(|_| RootSignatureError::InvalidRootKey)?;
     if !pq_key.is_a(KeyType::ML_DSA_65) {
@@ -738,14 +720,6 @@ pub(crate) fn verify_root_signatures(
     message.extend_from_slice(domain);
     message.extend_from_slice(raw_statement);
 
-    let mut ed_verifier =
-        Verifier::new_without_digest(&ed_key).map_err(|_| RootSignatureError::Backend)?;
-    if !ed_verifier
-        .verify_oneshot(ed25519_signature, &message)
-        .map_err(|_| RootSignatureError::Backend)?
-    {
-        return Err(RootSignatureError::InvalidEdSignature);
-    }
     let mut pq_verifier =
         Verifier::new_without_digest(&pq_key).map_err(|_| RootSignatureError::Backend)?;
     if !pq_verifier
@@ -784,7 +758,7 @@ pub enum CoreHopTrustError {
     InvalidLength,
     /// A fixed-layout field is zero or otherwise malformed.
     InvalidStatement,
-    /// The schema version is not 1.
+    /// The schema version is not 2.
     UnsupportedVersion,
     /// The statement type is not CoreHopKeyBinding.
     WrongStatementType,
@@ -826,8 +800,6 @@ pub enum CoreHopTrustError {
     MissingSignature,
     /// A signature is present but has the wrong length.
     InvalidSignatureLength,
-    /// The Ed25519 signature does not verify.
-    InvalidEdSignature,
     /// The ML-DSA-65 signature does not verify.
     InvalidMlDsaSignature,
     /// The OpenSSL backend failed.

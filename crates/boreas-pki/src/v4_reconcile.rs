@@ -82,8 +82,6 @@ fn grant_hash(grant: &VerifiedIssuerAuthorization) -> [u8; 32] {
     b.extend_from_slice(&(r.issuer_key_id.len() as u32).to_be_bytes());
     b.extend_from_slice(&r.issuer_key_id);
     b.extend_from_slice(&r.issuer_generation.to_be_bytes());
-    b.extend_from_slice(&(r.ed25519_public_key_der.len() as u32).to_be_bytes());
-    b.extend_from_slice(&r.ed25519_public_key_der);
     b.extend_from_slice(&(r.mldsa_public_key_der.len() as u32).to_be_bytes());
     b.extend_from_slice(&r.mldsa_public_key_der);
     sha256(&b)
@@ -302,14 +300,13 @@ impl Coordinator {
             return Err(bad());
         }
         let msg = response.signing_input().map_err(|_| bad())?;
-        let ed = PKey::public_key_from_der(&issuer.ed25519_public_key_der).map_err(|_| bad())?;
         let pq = PKey::public_key_from_der(&issuer.mldsa_public_key_der).map_err(|_| bad())?;
-        if !ed.is_a(KeyType::ED25519) || !pq.is_a(KeyType::ML_DSA_65) {
+        if !pq.is_a(KeyType::ML_DSA_65) {
             return Err(bad());
         }
-        for (k, sig) in [(&ed, envelope.ed.as_slice()), (&pq, envelope.pq.as_slice())] {
-            let mut v = Verifier::new_without_digest(k).map_err(|_| bad())?;
-            if !v.verify_oneshot(sig, &msg).map_err(|_| bad())? {
+        {
+            let mut v = Verifier::new_without_digest(&pq).map_err(|_| bad())?;
+            if !v.verify_oneshot(envelope.pq.as_slice(), &msg).map_err(|_| bad())? {
                 return Err(bad());
             }
         }
@@ -421,7 +418,6 @@ impl Coordinator {
         request: &[u8],
         now: u64,
         grant: &VerifiedIssuerAuthorization,
-        ed_der: &[u8],
         pq_der: &[u8],
     ) -> io::Result<Vec<u8>> {
         self.live(now)?;
@@ -439,26 +435,19 @@ impl Coordinator {
         {
             return Err(bad());
         }
-        let ed = PKey::private_key_from_der(ed_der).map_err(|_| bad())?;
         let pq = PKey::private_key_from_der(pq_der).map_err(|_| bad())?;
-        if !ed.is_a(KeyType::ED25519)
-            || !pq.is_a(KeyType::ML_DSA_65)
-            || ed.public_key_to_der().map_err(|_| bad())? != record.ed25519_public_key_der
+        if !pq.is_a(KeyType::ML_DSA_65)
             || pq.public_key_to_der().map_err(|_| bad())? != record.mldsa_public_key_der
         {
             return Err(bad());
         }
         let response = self.response_for(request, now)?;
         let input = response.signing_input().map_err(|_| bad())?;
-        let ed_sig = Signer::new_without_digest(&ed)
-            .and_then(|mut s| s.sign_oneshot_to_vec(&input))
-            .map_err(|_| bad())?;
         let pq_sig = Signer::new_without_digest(&pq)
             .and_then(|mut s| s.sign_oneshot_to_vec(&input))
             .map_err(|_| bad())?;
         wire::SignedResponse {
             tbs: response.encode().map_err(|_| bad())?,
-            ed: ed_sig,
             pq: pq_sig,
         }
         .encode()

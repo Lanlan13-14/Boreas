@@ -190,18 +190,14 @@ fn check_parallel_lengths(lengths: &[usize]) -> Result<(), StartupError> {
     Ok(())
 }
 
-const fn parallel_lengths(evidence: &material::control_evidence::ControlEvidence) -> [usize; 11] {
+const fn parallel_lengths(evidence: &material::control_evidence::ControlEvidence) -> [usize; 7] {
     [
         evidence.grants.len(),
-        evidence.grant_ed25519.len(),
         evidence.grant_mldsa65.len(),
         evidence.revokers.len(),
-        evidence.revoker_ed25519.len(),
         evidence.revoker_mldsa65.len(),
         evidence.key_bindings.len(),
-        evidence.key_binding_ed25519.len(),
         evidence.key_binding_mldsa65.len(),
-        evidence.ed25519_spki.len(),
         evidence.mldsa65_spki.len(),
     ]
 }
@@ -573,11 +569,8 @@ fn verify_offline_entry(
 ) -> Result<OfflineRevokerMetadata, StartupError> {
     if evidence.revokers.len() != grants.len()
         || evidence.key_bindings.len() != grants.len()
-        || evidence.ed25519_spki.len() != grants.len()
         || evidence.mldsa65_spki.len() != grants.len()
-        || evidence.revoker_ed25519.len() != grants.len()
         || evidence.revoker_mldsa65.len() != grants.len()
-        || evidence.key_binding_ed25519.len() != grants.len()
         || evidence.key_binding_mldsa65.len() != grants.len()
     {
         return Err(StartupError::EvidenceInvalid);
@@ -623,10 +616,6 @@ fn verify_offline_entry(
             .revokers
             .get(grant_index)
             .ok_or(StartupError::EvidenceInvalid)?,
-        ed25519_signature: evidence
-            .revoker_ed25519
-            .get(grant_index)
-            .ok_or(StartupError::EvidenceInvalid)?,
         mldsa65_signature: &evidence.revoker_mldsa65[grant_index][..],
         root,
         policy,
@@ -652,15 +641,7 @@ fn verify_offline_entry(
             .key_bindings
             .get(grant_index)
             .ok_or(StartupError::EvidenceInvalid)?,
-        evidence
-            .key_binding_ed25519
-            .get(grant_index)
-            .ok_or(StartupError::EvidenceInvalid)?,
         &evidence.key_binding_mldsa65[grant_index][..],
-        evidence
-            .ed25519_spki
-            .get(grant_index)
-            .ok_or(StartupError::EvidenceInvalid)?,
         evidence
             .mldsa65_spki
             .get(grant_index)
@@ -724,7 +705,6 @@ fn validate_relay_grants(
     for entry in &evidence.relay_grants {
         let grant = core_relay::verify(
             &entry.grant,
-            &entry.ed25519,
             &entry.mldsa65[..],
             root,
             &policy,
@@ -819,7 +799,6 @@ fn prepare_material(config: &Config, now_us: u64) -> Result<PreparedControl<()>,
     let policy = core.policy();
     let manifest = boreas_pki::v4_current_authority::verify_manifest(
         &evidence.manifest,
-        &evidence.manifest_ed25519,
         &evidence.manifest_mldsa65[..],
         root,
         &policy,
@@ -852,13 +831,8 @@ fn prepare_material(config: &Config, now_us: u64) -> Result<PreparedControl<()>,
     // vector would otherwise silently truncate the zip below.
     check_parallel_lengths(&parallel_lengths(&evidence))?;
     let mut grants = Vec::with_capacity(evidence.grants.len());
-    for ((raw, ed), pq) in evidence
-        .grants
-        .iter()
-        .zip(&evidence.grant_ed25519)
-        .zip(&evidence.grant_mldsa65)
-    {
-        let grant = verify_root_authorization(raw, ed, &pq[..], root, policy.net_id(), now_us)
+    for (raw, pq) in evidence.grants.iter().zip(&evidence.grant_mldsa65) {
+        let grant = verify_root_authorization(raw, &pq[..], root, policy.net_id(), now_us)
             .map_err(|_| StartupError::Authority)?;
         if !matches!(
             grant.issuer_record().authority,
@@ -888,10 +862,6 @@ fn prepare_material(config: &Config, now_us: u64) -> Result<PreparedControl<()>,
                 .revokers
                 .get(index)
                 .ok_or(StartupError::EvidenceInvalid)?,
-            ed25519_signature: evidence
-                .revoker_ed25519
-                .get(index)
-                .ok_or(StartupError::EvidenceInvalid)?,
             mldsa65_signature: &evidence.revoker_mldsa65[index][..],
             root,
             policy: &policy,
@@ -910,15 +880,7 @@ fn prepare_material(config: &Config, now_us: u64) -> Result<PreparedControl<()>,
                     .key_bindings
                     .get(index)
                     .ok_or(StartupError::EvidenceInvalid)?,
-                evidence
-                    .key_binding_ed25519
-                    .get(index)
-                    .ok_or(StartupError::EvidenceInvalid)?,
                 &evidence.key_binding_mldsa65[index][..],
-                evidence
-                    .ed25519_spki
-                    .get(index)
-                    .ok_or(StartupError::EvidenceInvalid)?,
                 evidence
                     .mldsa65_spki
                     .get(index)
@@ -999,7 +961,6 @@ fn prepare_material(config: &Config, now_us: u64) -> Result<PreparedControl<()>,
             .map_err(|_| StartupError::CorePeerMismatch)?;
         let signed_hop = verify_core_hop_statement(&CoreHopStatementVerification {
             statement: &hop_evidence.statement,
-            ed25519_signature: &hop_evidence.ed25519,
             mldsa65_signature: &hop_evidence.mldsa65[..],
             root,
             expected_core: expected_hop,
@@ -1273,11 +1234,6 @@ where
                 .revokers
                 .get(index)
                 .ok_or(StartupError::EvidenceInvalid)?;
-            let ed = prepared
-                .evidence
-                .revoker_ed25519
-                .get(index)
-                .ok_or(StartupError::EvidenceInvalid)?;
             let pq = prepared
                 .evidence
                 .revoker_mldsa65
@@ -1294,7 +1250,6 @@ where
                 .map_err(|_| StartupError::Authority)?;
             let manifest = boreas_pki::v4_current_authority::verify_manifest(
                 &prepared.evidence.manifest,
-                &prepared.evidence.manifest_ed25519,
                 &prepared.evidence.manifest_mldsa65[..],
                 prepared.core.network_root_pin(),
                 &policy,
@@ -1346,7 +1301,6 @@ where
                         .map_err(|_| StartupError::Authority)?;
                     let signed = verify_core_hop_statement(&CoreHopStatementVerification {
                         statement: evidence.statement(),
-                        ed25519_signature: evidence.ed25519_signature(),
                         mldsa65_signature: evidence.mldsa65_signature(),
                         root: prepared.core.network_root_pin(),
                         expected_core: expected_hop,
@@ -1376,7 +1330,6 @@ where
             };
             let grant = verify_offline_current_revoker_grant(&OfflineRevokerGrantVerification {
                 grant: online,
-                ed25519_signature: ed,
                 mldsa65_signature: &pq[..],
                 root: prepared.core.network_root_pin(),
                 policy: &policy,
@@ -1407,7 +1360,6 @@ where
     }
     let authority = AuthorityView::open_pending(
         &prepared.evidence.manifest,
-        &prepared.evidence.manifest_ed25519,
         &prepared.evidence.manifest_mldsa65[..],
         prepared.core.network_root_pin(),
         &policy,
@@ -1743,7 +1695,6 @@ fn signed_status(evidence: &material::control_evidence::ControlEvidence) -> io::
         raw_tbs: evidence.status.clone(),
         signers: vec![SignerSignatures {
             role: SignerRole::Primary,
-            ed25519: evidence.status_ed25519,
             mldsa_parameter_set: MldsaParameterSet::Mldsa65,
             mldsa: evidence.status_mldsa65.to_vec(),
         }],
@@ -1896,7 +1847,6 @@ fn bind_session_revoker_from_exchange(
     }
     let manifest = boreas_pki::v4_current_authority::verify_manifest(
         &prepared.evidence.manifest,
-        &prepared.evidence.manifest_ed25519,
         &prepared.evidence.manifest_mldsa65[..],
         root,
         &policy,
@@ -1957,11 +1907,6 @@ fn bind_session_revoker_from_exchange(
         ExpectedRevokerCore::new(core_id, generation).map_err(|_| StartupError::Authority)?;
     let scope = verify_edge_access_revoker_grant(&RevokeGrantVerification {
         grant: grant_raw,
-        ed25519_signature: prepared
-            .evidence
-            .revoker_ed25519
-            .get(index)
-            .ok_or(StartupError::EvidenceInvalid)?,
         mldsa65_signature: &prepared.evidence.revoker_mldsa65[index][..],
         root,
         policy: &policy,
@@ -1987,17 +1932,7 @@ fn bind_session_revoker_from_exchange(
             .key_bindings
             .get(index)
             .ok_or(StartupError::EvidenceInvalid)?,
-        prepared
-            .evidence
-            .key_binding_ed25519
-            .get(index)
-            .ok_or(StartupError::EvidenceInvalid)?,
         &prepared.evidence.key_binding_mldsa65[index][..],
-        prepared
-            .evidence
-            .ed25519_spki
-            .get(index)
-            .ok_or(StartupError::EvidenceInvalid)?,
         prepared
             .evidence
             .mldsa65_spki
@@ -3057,8 +2992,7 @@ pub struct ReconciliationScheduler<
     /// until a `VerifiedHelloExchange` for that slot has been offered, and is
     /// taken (never reused) by the next pair attempt of that slot.
     handoffs: Vec<Option<PeerHandoff>>,
-    /// Durable DER private keys, parsed once from the provisioned identity.
-    ed_der: Vec<u8>,
+    /// Durable DER private key, parsed once from the provisioned identity.
     pq_der: Vec<u8>,
     /// CSPRNG seed sampled once per scheduler lifetime. Every round mixes
     /// it with the round counter, so no two rounds of a slot ever share a
@@ -3140,14 +3074,6 @@ where
                 handoffs.push(None);
             }
         }
-        let ed_pem = prepared
-            .core
-            .operational_ed25519_private_pem()
-            .ok_or(StartupError::EvidenceMissing)?;
-        let ed_der = openssl::pkey::PKey::private_key_from_pem(ed_pem)
-            .ok()
-            .and_then(|key| key.private_key_to_der().ok())
-            .ok_or(StartupError::EvidenceMissing)?;
         let pq_der =
             openssl::pkey::PKey::private_key_from_pem(prepared.core.local_private_key_pem())
                 .ok()
@@ -3166,7 +3092,6 @@ where
             slots,
             attempts,
             handoffs,
-            ed_der,
             pq_der,
             entropy,
             rounds: 0,
@@ -3793,7 +3718,6 @@ where
                 .ok_or(StartupError::PeerHopMissing)?;
             CoreHopEvidence::new(
                 &evidence.statement,
-                &evidence.ed25519,
                 &evidence.mldsa65[..],
             )
             .map_err(|_| StartupError::PeerHopMissing)?
@@ -4247,7 +4171,6 @@ where
             .as_ref()
             .ok_or(StartupError::Checkpoint)?;
         let keys = SigningKeys {
-            ed_der: &self.ed_der,
             pq_der: &self.pq_der,
         };
         let owner = self.startup.owner();
@@ -5316,14 +5239,13 @@ pub fn issue_local_endpoints(
     core: &ProvisionedCore,
     membership: &VerifiedMembership,
     locators: Vec<Locator>,
-    ed_der: &[u8],
     pq_der: &[u8],
     now: u64,
     expires: u64,
 ) -> Result<Vec<u8>, StartupError> {
     let grant = core.operational_authorization();
     let signer =
-        boreas_pki::node_directory::signing::EndpointSigner::new(grant.clone(), ed_der, pq_der)
+        boreas_pki::node_directory::signing::EndpointSigner::new(grant.clone(), pq_der)
             .map_err(|_| StartupError::Authority)?;
     let record = grant.issuer_record();
     let identity = core
@@ -5480,7 +5402,6 @@ mod startup_gate_tests {
                 .unwrap_or_else(|error| panic!("statement encodes in test: {error:?}"));
             boreas_proto::v4_revocation::Envelope {
                 tbs,
-                ed25519: vec![0u8; 64],
                 mldsa65: vec![0u8; 3_309],
             }
             .encode()

@@ -14,8 +14,8 @@
 //! its own already-authenticated ENROLL stream.
 //!
 //! `enabled = false` stays the production attach path. `mode = "online"`
-//! only means the document named a journal, the existing experimental CSR
-//! PoP OID and a one-shot lifetime.
+//! only means the document named a journal, the closed-set CSR PoP opt-in
+//! (`csr-pop = "mldsa65-pkcs10"`) and a one-shot lifetime.
 //!
 //! # Concurrency model (no fake close-race promises)
 //!
@@ -55,9 +55,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use boreas_pki::enrollment::online::VerifiedOnlineEnrollmentIssuer;
 use boreas_pki::enrollment::{
-    CsrPolicy, EnrollmentError, EnrollmentResult, EnrollmentStore, InviteSpec, ONLINE_CSR_POP_OID,
-    Slot, WriterFence,
+    CsrPolicy, EnrollmentError, EnrollmentResult, EnrollmentStore, InviteSpec, Slot, WriterFence,
 };
+
+use super::schema::ENROLLMENT_CSR_POP_MLDSA65_PKCS10;
 use boreas_pki::management::IdentityAuthority;
 use boreas_pki::root_authorization::VerifiedIssuerAuthorization;
 
@@ -88,7 +89,7 @@ pub const ENROLLMENT_TTL_MAX_SECONDS: u64 = 86_400;
 pub enum EnrollmentAdmitError {
     /// The document is not an online Core enrollment policy.
     NotOnline,
-    /// `csr-pop-oid` is not the existing experimental OID.
+    /// `csr-pop` is not the closed-set ML-DSA-65 PKCS#10 opt-in.
     CsrPolicyRejected,
     /// Journal name, lifetime, or request bytes failed validation.
     InvalidInput,
@@ -136,17 +137,18 @@ impl EnrollmentAdmitError {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OnlineEnrollmentPolicy {
     journal_name: String,
-    csr_pop_oid: String,
+    csr_pop: String,
     identity_ttl_us: u64,
 }
 
 impl OnlineEnrollmentPolicy {
-    /// Accept only a Core whose enrollment mode, grant switch and OID agree.
+    /// Accept only a Core whose enrollment mode, grant switch and CSR PoP
+    /// opt-in agree.
     ///
     /// Disabled enrollment returns [`EnrollmentAdmitError::NotOnline`] so the
-    /// existing attach path is unchanged. Any other OID returns
+    /// existing attach path is unchanged. Any other `csr-pop` value returns
     /// [`EnrollmentAdmitError::CsrPolicyRejected`] instead of being rewritten
-    /// to the experimental constant.
+    /// to the ML-DSA-65 PKCS#10 opt-in.
     pub fn from_config(config: &Config) -> Result<Self, EnrollmentAdmitError> {
         let Body::Core(core) = &config.body else {
             return Err(EnrollmentAdmitError::NotOnline);
@@ -162,13 +164,13 @@ impl OnlineEnrollmentPolicy {
         }
         let mode = core.enrollment.mode;
         let raw_journal_name = core.enrollment.state.as_deref();
-        let raw_oid = core.enrollment.csr_pop_oid.as_deref();
+        let raw_csr_pop = core.enrollment.csr_pop.as_deref();
         let raw_ttl = core.enrollment.identity_ttl_seconds;
         // A hand-built `Config` can carry inconsistent online fields even
         // though the schema cannot. Re-check every online field here so this
-        // boundary never derives a journal name, OID, or lifetime from a
-        // document whose online section is half-present.
-        if raw_journal_name.is_none() || raw_oid.is_none() || raw_ttl.is_none() {
+        // boundary never derives a journal name, CSR PoP opt-in, or lifetime
+        // from a document whose online section is half-present.
+        if raw_journal_name.is_none() || raw_csr_pop.is_none() || raw_ttl.is_none() {
             return Err(EnrollmentAdmitError::InvalidInput);
         }
         debug_assert_eq!(mode, EnrollmentMode::Online);
@@ -178,12 +180,12 @@ impl OnlineEnrollmentPolicy {
             .as_deref()
             .filter(|name| journal_name_valid(name))
             .ok_or(EnrollmentAdmitError::InvalidInput)?;
-        let csr_pop_oid = core
+        let csr_pop = core
             .enrollment
-            .csr_pop_oid
+            .csr_pop
             .as_deref()
             .ok_or(EnrollmentAdmitError::CsrPolicyRejected)?;
-        if Some(csr_pop_oid) != ONLINE_CSR_POP_OID {
+        if csr_pop != ENROLLMENT_CSR_POP_MLDSA65_PKCS10 {
             return Err(EnrollmentAdmitError::CsrPolicyRejected);
         }
         // `checked_mul` runs before the range check so an out-of-range TTL
@@ -202,13 +204,13 @@ impl OnlineEnrollmentPolicy {
             .ok_or(EnrollmentAdmitError::InvalidInput)?;
         Ok(Self {
             journal_name: journal_name.to_owned(),
-            csr_pop_oid: csr_pop_oid.to_owned(),
+            csr_pop: csr_pop.to_owned(),
             identity_ttl_us,
         })
     }
 
-    pub fn csr_pop_oid(&self) -> &str {
-        &self.csr_pop_oid
+    pub fn csr_pop(&self) -> &str {
+        &self.csr_pop
     }
 
     pub fn identity_ttl_us(&self) -> u64 {
@@ -245,8 +247,11 @@ impl OnlineEnrollmentPolicy {
     }
 
     pub fn csr_policy(&self) -> Result<CsrPolicy, EnrollmentAdmitError> {
-        CsrPolicy::with_ed25519_pop_oid(&self.csr_pop_oid)
-            .map_err(|_| EnrollmentAdmitError::CsrPolicyRejected)
+        if self.csr_pop == ENROLLMENT_CSR_POP_MLDSA65_PKCS10 {
+            Ok(CsrPolicy::ml_dsa65_pkcs10())
+        } else {
+            Err(EnrollmentAdmitError::CsrPolicyRejected)
+        }
     }
 }
 
@@ -315,7 +320,7 @@ impl OnlineEnrollmentHandle {
     /// `now_us` must be the trusted UTC clock. `store` must already be open at
     /// `policy.journal_path` with the same CSR policy. `authority` and
     /// `authorization` must already be the live, current, unrevoked issuer;
-    /// this function only binds them under the configured OID via
+    /// this function only binds them under the configured CSR PoP opt-in via
     /// [`VerifiedOnlineEnrollmentIssuer::bind`] and forwards to
     /// `claim_and_issue_online`. Nothing here listens, and a successful
     /// result is not marked delivered (call [`Self::mark_delivered`] after a
@@ -531,7 +536,7 @@ impl BoundOnlineEnrollment {
     /// `authority` and `authorization` must be the **live, current,
     /// unrevoked** issuer, freshly re-verified by the caller through the
     /// revocation/current-authority owner — this method only binds them
-    /// under the configured OID (rejecting any per-request mismatch) and
+    /// under the configured CSR PoP opt-in (rejecting any per-request mismatch) and
     /// forwards to `claim_and_issue_online`. `now_us` is the trusted UTC
     /// clock; the identity expiry is `now_us + policy.identity_ttl_us()`
     /// (checked, and bounded by the grant validity inside the issuer).
@@ -601,9 +606,7 @@ fn map_store_error(error: EnrollmentError) -> EnrollmentAdmitError {
         EnrollmentError::InvalidOnlineInput | EnrollmentError::InvalidCsr => {
             EnrollmentAdmitError::InvalidInput
         }
-        EnrollmentError::CsrPolicyMissing | EnrollmentError::InvalidCsrPolicy => {
-            EnrollmentAdmitError::CsrPolicyRejected
-        }
+        EnrollmentError::CsrPolicyMissing => EnrollmentAdmitError::CsrPolicyRejected,
         other => EnrollmentAdmitError::Store(other),
     }
 }

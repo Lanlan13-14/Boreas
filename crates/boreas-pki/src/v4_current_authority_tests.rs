@@ -65,7 +65,7 @@ fn manifest_rejects_invalid_versions_and_times() {
     m.entries[0].grant_digest = [0; 32];
     assert!(m.encode().is_err());
     let mut raw = sample().encode().unwrap();
-    raw[7] = 2;
+    raw[7] = 1;
     assert!(Manifest::decode(&raw).is_err());
 }
 
@@ -194,15 +194,15 @@ fn advance_rejects_identity_mismatch() {
 // ---------------------------------------------------------------------------
 // Offline revoker metadata tier, mapped to *real* dual-signed evidence.
 //
-// This section builds, in-process and with real NetworkRoot Ed25519 +
+// This section builds, in-process and with real NetworkRoot
 // ML-DSA-65 signatures (no zero or placeholder signatures anywhere):
 //   * a root-signed NetworkPolicy, a root-signed CoreHopStatement and a
 //     CoreOperational RootAuthorization (the `VerifiedIssuerAuthorization`
 //     whose `grant_digest` becomes the manifest entry's `grant_digest`),
-//   * a root-dual-signed offline revoker grant (`VerifiedOfflineRevokerGrant`),
-//   * a root-dual-signed KeyBinding over that grant and a real event-signer
+//   * a root-ML-DSA-signed offline revoker grant (`VerifiedOfflineRevokerGrant`),
+//   * a root-ML-DSA-signed KeyBinding over that grant and a real event-signer
 //     SPKI pair, verified by `verify_offline_key_binding`, and
-//   * a root-dual-signed Manifest whose single entry reproduces the exact
+//   * a root-ML-DSA-signed Manifest whose single entry reproduces the exact
 //     tuple (Namespace incl. key id, `grant_digest`, `revoker_digest`)
 //     derived from those operands.
 // `OfflineGrantIndex::bind` must then accept only that exact correspondence
@@ -241,17 +241,14 @@ const OFF_GENERATION: u64 = 9;
 const OFF_EPOCH: u64 = 7;
 const OFF_NOW: u64 = 1_000;
 const OFF_KEY_ID: [u8; 16] = [21; 16];
-const OFF_OP_DOMAIN: &[u8] = b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE\0";
+const OFF_OP_DOMAIN: &[u8] = b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE-V2\0";
 
 struct RootKeys {
-    ed: PKey<Private>,
     pq: PKey<Private>,
 }
 
 fn root_keys(seed: u8) -> RootKeys {
     RootKeys {
-        ed: PKey::private_key_from_raw_bytes(&[seed; 32], openssl::pkey::Id::ED25519)
-            .expect("generate Ed25519 key"),
         pq: PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[seed; 32])
             .expect("generate ML-DSA-65 key"),
     }
@@ -260,7 +257,6 @@ fn root_keys(seed: u8) -> RootKeys {
 fn root_pin(keys: &RootKeys) -> NetworkRootPin {
     NetworkRootPin::provisioned(
         OFF_NET,
-        keys.ed.public_key_to_der().expect("Ed25519 SPKI"),
         boreas_proto::objects::MldsaParameterSet::Mldsa65,
         keys.pq.public_key_to_der().expect("ML-DSA-65 SPKI"),
     )
@@ -274,14 +270,14 @@ fn sign(key: &PKey<Private>, message: &[u8]) -> Vec<u8> {
         .expect("sign")
 }
 
-fn sign_domain(keys: &RootKeys, domain: &[u8], raw: &[u8]) -> (Vec<u8>, Vec<u8>) {
+fn sign_domain(keys: &RootKeys, domain: &[u8], raw: &[u8]) -> Vec<u8> {
     let mut message = Vec::with_capacity(domain.len() + raw.len());
     message.extend_from_slice(domain);
     message.extend_from_slice(raw);
-    (sign(&keys.ed, &message), sign(&keys.pq, &message))
+    sign(&keys.pq, &message)
 }
 
-/// A real root-dual-signed CoreOperational authorization for `core` at
+/// A real root ML-DSA-signed CoreOperational authorization for `core` at
 /// `generation`; its `grant_digest` is what the manifest entry must carry.
 fn build_operational(
     pin: &NetworkRootPin,
@@ -289,8 +285,6 @@ fn build_operational(
     core: u8,
     generation: u64,
 ) -> VerifiedIssuerAuthorization {
-    let core_ed = PKey::private_key_from_raw_bytes(&[31; 32], openssl::pkey::Id::ED25519)
-        .expect("core Ed25519 key");
     let core_pq = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[32; 32])
         .expect("core ML-DSA-65 key");
     let candidate = RootAuthorizationCandidate {
@@ -298,7 +292,6 @@ fn build_operational(
         issuer_key_id: vec![core],
         issuer_generation: generation,
         purpose: Purpose::CoreOperational,
-        ed25519_public_key_der: core_ed.public_key_to_der().expect("core Ed25519 SPKI"),
         mldsa_parameter_set: boreas_proto::objects::MldsaParameterSet::Mldsa65,
         mldsa_public_key_der: core_pq.public_key_to_der().expect("core ML-DSA-65 SPKI"),
         scope: Scope::CoreOperational { core_id: core },
@@ -310,12 +303,12 @@ fn build_operational(
     let raw = candidate
         .encode_candidate()
         .expect("operational grant encodes");
-    let (ed, pq) = sign_domain(keys, OFF_OP_DOMAIN, &raw);
-    crate::root_authorization::verify_raw(&raw, &ed, &pq, pin, OFF_NET, OFF_NOW)
+    let pq = sign_domain(keys, OFF_OP_DOMAIN, &raw);
+    crate::root_authorization::verify_raw(&raw, &pq, pin, OFF_NET, OFF_NOW)
         .expect("verify operational grant")
 }
 
-/// A real root-dual-signed offline revoker grant, verified against the
+/// A real root ML-DSA-signed offline revoker grant, verified against the
 /// root-signed hop claim `signed_hop` at `OFF_NOW`.
 fn build_offline_grant(
     pin: &NetworkRootPin,
@@ -341,10 +334,9 @@ fn build_offline_grant(
         expires,
     };
     let raw = statement.encode_tbs().expect("grant TBS");
-    let (ed, pq) = sign_domain(&keys, GRANT_SIGNING_DOMAIN, &raw);
+    let pq = sign_domain(&keys, GRANT_SIGNING_DOMAIN, &raw);
     verify_offline_current_revoker_grant(&OfflineRevokerGrantVerification {
         grant: &raw,
-        ed25519_signature: &ed,
         mldsa65_signature: &pq,
         root: pin,
         policy,
@@ -355,7 +347,7 @@ fn build_offline_grant(
     .expect("offline grant")
 }
 
-/// A real root-dual-signed KeyBinding naming `key_id` over `grant`, verified
+/// A real root ML-DSA-signed KeyBinding naming `key_id` over `grant`, verified
 /// against the fresh event-signer SPKI pair the binding hashes. The returned
 /// SPKIs are the exact bytes the binding was verified against.
 fn build_binding(
@@ -365,30 +357,25 @@ fn build_binding(
     grant: &VerifiedOfflineRevokerGrant,
     key_id: [u8; 16],
     expires: u64,
-) -> (VerifiedOfflineRevokerBinding, Vec<u8>, Vec<u8>, Vec<u8>) {
+) -> (VerifiedOfflineRevokerBinding, Vec<u8>, Vec<u8>) {
     let keys = root_keys(7);
-    let signer_ed = PKey::generate_ed25519().expect("signer Ed25519 key");
     let signer_pq = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[11; 32])
         .expect("signer ML-DSA-65 key");
-    let signer_ed_spki = signer_ed.public_key_to_der().expect("signer Ed25519 SPKI");
     let signer_pq_spki = signer_pq
         .public_key_to_der()
         .expect("signer ML-DSA-65 SPKI");
     let binding = KeyBinding {
         grant_digest: grant.grant_digest(),
         key_id,
-        ed_spki_hash: sha256(&signer_ed_spki),
         pq_spki_hash: sha256(&signer_pq_spki),
         not_before: OFF_NOW,
         expires,
     };
     let raw = binding.encode().expect("binding encodes");
-    let (ed, pq) = sign_domain(&keys, KEY_BINDING_DOMAIN, &raw);
+    let pq = sign_domain(&keys, KEY_BINDING_DOMAIN, &raw);
     let verified = verify_offline_key_binding(
         &raw,
-        &ed,
         &pq,
-        &signer_ed_spki,
         &signer_pq_spki,
         grant,
         signed_hop,
@@ -397,7 +384,7 @@ fn build_binding(
         OFF_NOW,
     )
     .expect("offline key binding");
-    (verified, raw, signer_ed_spki, signer_pq_spki)
+    (verified, raw, signer_pq_spki)
 }
 
 struct OfflineFixture {
@@ -405,17 +392,14 @@ struct OfflineFixture {
     policy: crate::network_policy::VerifiedNetworkContext,
     manifest: Manifest,
     raw: Vec<u8>,
-    ed: Vec<u8>,
     pq: Vec<u8>,
     signed_hop: crate::v4_core_trust::RootSignedCoreHop,
     hop_raw: Vec<u8>,
-    hop_ed: Vec<u8>,
     hop_pq: Vec<u8>,
     operational: VerifiedIssuerAuthorization,
     grant: VerifiedOfflineRevokerGrant,
     binding: VerifiedOfflineRevokerBinding,
     binding_raw: Vec<u8>,
-    signer_ed_spki: Vec<u8>,
     signer_pq_spki: Vec<u8>,
 }
 
@@ -425,7 +409,6 @@ struct OfflineFixture {
 struct SignedManifest {
     manifest: Manifest,
     raw: Vec<u8>,
-    ed: Vec<u8>,
     pq: Vec<u8>,
 }
 
@@ -460,17 +443,12 @@ fn sign_manifest(
         }],
     };
     let raw = manifest.encode().expect("manifest encodes");
-    let (ed, pq) = sign_domain(&keys, DOMAIN, &raw);
-    verify_manifest(&raw, &ed, &pq, pin, policy, OFF_NOW).expect("signed manifest");
-    SignedManifest {
-        manifest,
-        raw,
-        ed,
-        pq,
-    }
+    let pq = sign_domain(&keys, DOMAIN, &raw);
+    verify_manifest(&raw, &pq, pin, policy, OFF_NOW).expect("signed manifest");
+    SignedManifest { manifest, raw, pq }
 }
 
-/// One real dual-signed chain: policy, hop, operational grant, offline grant,
+/// One real ML-DSA-signed chain: policy, hop, operational grant, offline grant,
 /// offline key binding, and a manifest reproducing the exact result.
 fn offline_fixture(sequence: u64, epoch: u64) -> OfflineFixture {
     let keys = root_keys(7);
@@ -479,18 +457,18 @@ fn offline_fixture(sequence: u64, epoch: u64) -> OfflineFixture {
         net_id: OFF_NET,
         root_key_fingerprint: pin.fingerprint().expect("pin fingerprint"),
         overlay_base: [10, 20, 0, 0],
-        version: 1,
+        version: boreas_proto::network_policy::SCHEMA_VERSION,
         seq: 1,
         issued_at: OFF_NOW,
         expires: OFF_NOW + 100,
     };
     let raw = candidate.encode_tbs().expect("policy TBS");
-    let (ed, pq) = {
+    let pq = {
         let message = NetworkPolicyCandidate::signature_input(&raw).expect("policy signing input");
-        (sign(&keys.ed, &message), sign(&keys.pq, &message))
+        sign(&keys.pq, &message)
     };
     let policy =
-        crate::network_policy::verify_network_policy(&raw, &ed, &pq, &pin, OFF_NET, OFF_NOW)
+        crate::network_policy::verify_network_policy(&raw, &pq, &pin, OFF_NET, OFF_NOW)
             .expect("verify policy")
             .require_default_runtime()
             .expect("default runtime policy");
@@ -510,11 +488,10 @@ fn offline_fixture(sequence: u64, epoch: u64) -> OfflineFixture {
         expires: OFF_NOW + 100,
     };
     let hop_raw = hop.encode_tbs().expect("hop TBS");
-    let (hop_ed, hop_pq) = sign_domain(&keys, crate::v4_core_trust::SIGNING_DOMAIN, &hop_raw);
+    let hop_pq = sign_domain(&keys, crate::v4_core_trust::SIGNING_DOMAIN, &hop_raw);
     let signed_hop = crate::v4_core_trust::verify_core_hop_statement(
         &crate::v4_core_trust::CoreHopStatementVerification {
             statement: &hop_raw,
-            ed25519_signature: &hop_ed,
             mldsa65_signature: &hop_pq,
             root: &pin,
             expected_core: crate::v4_core_trust::ExpectedCoreHop::new(OFF_CORE, OFF_GENERATION)
@@ -533,7 +510,7 @@ fn offline_fixture(sequence: u64, epoch: u64) -> OfflineFixture {
         epoch,
         OFF_NOW + 100,
     );
-    let (binding, binding_raw, signer_ed_spki, signer_pq_spki) = build_binding(
+    let (binding, binding_raw, signer_pq_spki) = build_binding(
         &pin,
         &policy,
         &signed_hop,
@@ -555,17 +532,14 @@ fn offline_fixture(sequence: u64, epoch: u64) -> OfflineFixture {
         policy,
         manifest: signed.manifest,
         raw: signed.raw,
-        ed: signed.ed,
         pq: signed.pq,
         signed_hop,
         hop_raw,
-        hop_ed,
         hop_pq,
         operational,
         grant,
         binding,
         binding_raw,
-        signer_ed_spki,
         signer_pq_spki,
     }
 }
@@ -579,7 +553,6 @@ fn bind_offline(
 ) -> io::Result<OfflineGrantIndex> {
     OfflineGrantIndex::bind(
         &fixture.raw,
-        &fixture.ed,
         &fixture.pq,
         &fixture.pin,
         &fixture.policy,
@@ -600,7 +573,6 @@ fn bind_offline_signed(
 ) -> io::Result<OfflineGrantIndex> {
     OfflineGrantIndex::bind(
         &signed.raw,
-        &signed.ed,
         &signed.pq,
         &fixture.pin,
         &fixture.policy,
@@ -619,12 +591,12 @@ fn ok_entry(fixture: &OfflineFixture) -> OfflineManifestEntry {
 }
 
 /// Real `verify_offline_key_binding` evidence: the binding the fixture built
-/// is root-dual-signed, names the grant digest and event-signer SPKI hashes,
+/// is root-ML-DSA-signed, names the grant digest and event-signer SPKI hash,
 /// and its `authority_digest` is exactly what the manifest entry carries.
 /// Wrong signer SPKIs, a foreign grant digest and a wrong root signature
 /// must all fail -- a zero or placeholder signature would never pass.
 #[test]
-fn offline_key_binding_is_real_dual_signed_evidence() {
+fn offline_key_binding_is_real_mldsa_signed_evidence() {
     let f = offline_fixture(1, OFF_EPOCH);
     let binding = &f.binding;
     assert_eq!(binding.core_id(), OFF_CORE);
@@ -645,14 +617,12 @@ fn offline_key_binding_is_real_dual_signed_evidence() {
         crate::v4_reconcile_checkpoint::grant_digest(&f.operational),
         "manifest grant_digest must be the operational grant digest"
     );
-    // The binding was verified against the SPKI pair it hashes; presenting
-    // a different SPKI must fail the verifier outright.
+    // The binding was verified against the SPKI it hashes; presenting
+    // a different signature must fail the verifier outright.
     assert!(
         verify_offline_key_binding(
             &f.binding_raw,
             &[0u8; 64],
-            &[0u8; 3309],
-            &f.signer_ed_spki,
             &f.signer_pq_spki,
             &f.grant,
             &f.signed_hop,
@@ -663,15 +633,13 @@ fn offline_key_binding_is_real_dual_signed_evidence() {
         .is_err(),
         "zero signatures are never a success case"
     );
-    let other_spki = PKey::generate_ed25519()
-        .expect("other Ed25519 key")
+    let other_spki = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[77; 32])
+        .expect("other ML-DSA-65 key")
         .public_key_to_der()
         .expect("other SPKI");
     assert!(
         verify_offline_key_binding(
             &f.binding_raw,
-            &f.ed,
-            &f.pq,
             &other_spki,
             &f.signer_pq_spki,
             &f.grant,
@@ -720,8 +688,8 @@ fn offline_index_binds_only_the_exact_manifest_tuple() {
 fn offline_index_rejects_wrong_key_digest_core_and_duplicate() {
     let f = offline_fixture(1, OFF_EPOCH);
     let keys = root_keys(7);
-    // Wrong key id: real dual-signed binding for another key id, same grant.
-    let (wrong_key_binding, _, _, _) = build_binding(
+    // Wrong key id: real ML-DSA-signed binding for another key id, same grant.
+    let (wrong_key_binding, _, _) = build_binding(
         &f.pin,
         &f.policy,
         &f.signed_hop,
@@ -792,7 +760,6 @@ fn offline_index_rejects_wrong_key_digest_core_and_duplicate() {
     // Duplicate: two identical bindings for one Core refuse the whole bind.
     let duplicate = OfflineGrantIndex::bind(
         &f.raw,
-        &f.ed,
         &f.pq,
         &f.pin,
         &f.policy,
@@ -860,7 +827,7 @@ fn offline_index_carries_epoch_floor_across_binds() {
         f2.grant.grant_digest(),
         "expires must vary the grant digest"
     );
-    let (other_binding, _, _, _) = build_binding(
+    let (other_binding, _, _) = build_binding(
         &f3base.pin,
         &f3base.policy,
         &f3base.signed_hop,
@@ -933,7 +900,6 @@ fn offline_metadata_cannot_complete_authority_view_session() {
     assert!(
         AuthorityView::open(
             &f.raw,
-            &f.ed,
             &f.pq,
             &f.pin,
             &f.policy,
@@ -949,7 +915,6 @@ fn offline_metadata_cannot_complete_authority_view_session() {
     // both fail, so the offline index never substitutes for either side.
     let empty = AuthorityView::open(
         &f.raw,
-        &f.ed,
         &f.pq,
         &f.pin,
         &f.policy,
@@ -990,13 +955,12 @@ fn build_session_keys(
     VerifiedEdgeAccessRevokeScope,
     Vec<u8>,
 ) {
-    // The event-signer SPKI pair is the fixture's own: its Ed25519 half was
-    // generated by the fixture, its ML-DSA-65 half uses the fixture's fixed
-    // seed, so the pair is byte-for-byte the one the offline binding hashes.
-    // Reusing it (rather than generating a fresh pair per call) is what makes
-    // the exact-tuple case produce binding bytes identical to the offline
-    // binding's, hence the manifest's authority digest.
-    let signer_ed_spki = f.signer_ed_spki.clone();
+    // The event-signer SPKI is the fixture's own: its ML-DSA-65 key uses the
+    // fixture's fixed seed, so it is byte-for-byte the one the offline
+    // binding hashes. Reusing it (rather than generating a fresh key per
+    // call) is what makes the exact-tuple case produce binding bytes
+    // identical to the offline binding's, hence the manifest's authority
+    // digest.
     let signer_pq_spki = f.signer_pq_spki.clone();
     // The TLS peer SPKI the root says this Core hops with: the very SPKI the
     // fixture's root-signed hop statement hashes (the seed the fixture used),
@@ -1010,7 +974,6 @@ fn build_session_keys(
     let hop_key = crate::v4_core_trust::verify_core_hop_key_binding(
         &crate::v4_core_trust::CoreHopVerification {
             statement: &f.hop_raw,
-            ed25519_signature: &f.hop_ed,
             mldsa65_signature: &f.hop_pq,
             root: &f.pin,
             expected_core: crate::v4_core_trust::ExpectedCoreHop::new(OFF_CORE, OFF_GENERATION)
@@ -1040,10 +1003,9 @@ fn build_session_keys(
         expires,
     };
     let raw = statement.encode_tbs().expect("session grant TBS");
-    let (ed, pq) = sign_domain(&root_keys(7), GRANT_SIGNING_DOMAIN, &raw);
+    let pq = sign_domain(&root_keys(7), GRANT_SIGNING_DOMAIN, &raw);
     let scope = verify_edge_access_revoker_grant(&RevokeGrantVerification {
         grant: &raw,
-        ed25519_signature: &ed,
         mldsa65_signature: &pq,
         root: &f.pin,
         policy: &f.policy,
@@ -1052,7 +1014,7 @@ fn build_session_keys(
         now_us: OFF_NOW,
     })
     .expect("session revoker grant");
-    // Session KeyBinding: a fresh dual-signed binding over the *session*
+    // Session KeyBinding: a fresh ML-DSA-signed binding over the *session*
     // grant digest and `key_id`, verified the session way against the real
     // signer SPKIs. When `expires` equals the offline grant's window and
     // `key_id` equals `OFF_KEY_ID`, this binding's bytes are identical to the
@@ -1062,18 +1024,15 @@ fn build_session_keys(
     let binding = KeyBinding {
         grant_digest: scope.grant_digest(),
         key_id,
-        ed_spki_hash: sha256(&signer_ed_spki),
         pq_spki_hash: sha256(&signer_pq_spki),
         not_before: OFF_NOW,
         expires,
     };
     let binding_raw = binding.encode().expect("session binding encodes");
-    let (b_ed, b_pq) = sign_domain(&root_keys(7), KEY_BINDING_DOMAIN, &binding_raw);
+    let b_pq = sign_domain(&root_keys(7), KEY_BINDING_DOMAIN, &binding_raw);
     let keys = verify_key_binding(
         &binding_raw,
-        &b_ed,
         &b_pq,
-        &signer_ed_spki,
         &signer_pq_spki,
         &scope,
         &f.pin,
@@ -1094,7 +1053,6 @@ fn pending_view_opens_without_session_keys_and_binds_exact_tuple() {
     let f = offline_fixture(1, OFF_EPOCH);
     let pending = AuthorityView::open_pending(
         &f.raw,
-        &f.ed,
         &f.pq,
         &f.pin,
         &f.policy,
@@ -1109,7 +1067,6 @@ fn pending_view_opens_without_session_keys_and_binds_exact_tuple() {
     assert!(pending.pinned_head(OFF_NOW).is_ok());
     let stale = AuthorityView::open_pending(
         &f.raw,
-        &f.ed,
         &f.pq,
         &f.pin,
         &f.policy,
@@ -1245,7 +1202,6 @@ fn pending_view_rejects_incomplete_and_wrong_tuple_inputs() {
     assert!(
         AuthorityView::open_pending(
             &f.raw,
-            &f.ed,
             &f.pq,
             &f.pin,
             &f.policy,
@@ -1262,7 +1218,6 @@ fn pending_view_rejects_incomplete_and_wrong_tuple_inputs() {
     assert!(
         AuthorityView::open_pending(
             &f.raw,
-            &f.ed,
             &f.pq,
             &f.pin,
             &f.policy,
@@ -1281,7 +1236,6 @@ fn pending_view_rejects_incomplete_and_wrong_tuple_inputs() {
     assert!(
         AuthorityView::open_pending(
             &f.raw,
-            &f.ed,
             &f.pq,
             &f.pin,
             &f.policy,
@@ -1300,7 +1254,6 @@ fn pending_view_rejects_incomplete_and_wrong_tuple_inputs() {
     // exactly like the `advance` path.
     let _pending = AuthorityView::open_pending(
         &f.raw,
-        &f.ed,
         &f.pq,
         &f.pin,
         &f.policy,
@@ -1323,7 +1276,6 @@ fn authority_view_pinned_head_is_exact_and_live() {
     let fixture = offline_fixture(1, OFF_EPOCH);
     let view = AuthorityView::open_pending(
         &fixture.raw,
-        &fixture.ed,
         &fixture.pq,
         &fixture.pin,
         &fixture.policy,

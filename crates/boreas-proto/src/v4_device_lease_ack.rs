@@ -1,13 +1,20 @@
 //! Candidate deterministic device lease-ACK schema (not a frozen wire registry).
 //!
+//! v2 (ML-DSA-65-only): `VERSION` is 2, the signature domain is
+//! `BOREAS-V4-DEVICE-LEASE-ACK-V2\0`, and the envelope is a 2-entry map
+//! `{0: tbs, 1: mldsa65}` with no Ed25519 signature segment. The TBS body
+//! fields are unchanged; the version bump is carried by the signature
+//! domain, so a v1 signature can never verify under v2. Any v1 envelope
+//! (3-entry map) is rejected.
+//!
 //! The signed body is self-describing so a receiver can compare it byte-for-byte
 //! with a body reconstructed from an independently verified signed lease. A
 //! well-formed body or valid signature is not current access authorization.
 
 use crate::validate_deterministic_cbor;
 
-pub const DOMAIN: &[u8] = b"BOREAS-V4-DEVICE-LEASE-ACK\0";
-pub const VERSION: u16 = 1;
+pub const DOMAIN: &[u8] = b"BOREAS-V4-DEVICE-LEASE-ACK-V2\0";
+pub const VERSION: u16 = 2;
 pub const OBJECT_TYPE: u8 = 1;
 /// Encoded body length when every integer field is below 24 (one CBOR byte).
 pub const TBS_LEN: usize = 210;
@@ -17,7 +24,6 @@ pub const TBS_MIN_LEN: usize = TBS_LEN;
 /// (`core` is bounded to 1..=16 and always one byte).
 pub const TBS_MAX_LEN: usize = TBS_LEN + 3 * 8;
 pub const MAX_ENVELOPE: usize = 4096;
-pub const ED_SIGNATURE_LEN: usize = 64;
 pub const PQ_SIGNATURE_LEN: usize = 3309;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -109,19 +115,17 @@ impl AckBody {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Envelope {
     pub tbs: Vec<u8>,
-    pub ed25519: Vec<u8>,
     pub mldsa65: Vec<u8>,
 }
 impl Envelope {
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
         AckBody::decode(&self.tbs)?;
-        if self.ed25519.len() != ED_SIGNATURE_LEN || self.mldsa65.len() != PQ_SIGNATURE_LEN {
+        if self.mldsa65.len() != PQ_SIGNATURE_LEN {
             return Err(Error::Invalid);
         }
-        let mut out = vec![0xa3];
+        let mut out = vec![0xa2];
         pair_bytes(&mut out, 0, &self.tbs);
-        pair_bytes(&mut out, 1, &self.ed25519);
-        pair_bytes(&mut out, 2, &self.mldsa65);
+        pair_bytes(&mut out, 1, &self.mldsa65);
         if out.len() > MAX_ENVELOPE { return Err(Error::TooLarge); }
         Ok(out)
     }
@@ -129,11 +133,10 @@ impl Envelope {
         if raw.len() > MAX_ENVELOPE { return Err(Error::TooLarge); }
         validate_deterministic_cbor(raw, 2, MAX_ENVELOPE).map_err(|_| Error::NonCanonical)?;
         let mut r = Reader(raw);
-        if r.map()? != 3 { return Err(Error::Invalid); }
+        if r.map()? != 2 { return Err(Error::Invalid); }
         r.key(0)?; let tbs = r.bytes(TBS_MAX_LEN)?.to_vec();
-        r.key(1)?; let ed25519 = r.bytes(ED_SIGNATURE_LEN)?.to_vec();
-        r.key(2)?; let mldsa65 = r.bytes(PQ_SIGNATURE_LEN)?.to_vec();
-        let envelope = Self { tbs, ed25519, mldsa65 };
+        r.key(1)?; let mldsa65 = r.bytes(PQ_SIGNATURE_LEN)?.to_vec();
+        let envelope = Self { tbs, mldsa65 };
         if !r.0.is_empty() || envelope.encode()?.as_slice() != raw {
             return Err(Error::NonCanonical);
         }
@@ -217,7 +220,7 @@ mod tests {
         assert_eq!(&raw[208..], &[8; 2]);
         assert_eq!(raw.len(), 210);
         let input = body.signature_input().unwrap();
-        assert!(input.starts_with(b"BOREAS-V4-DEVICE-LEASE-ACK\0\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\xd2"));
+        assert!(input.starts_with(b"BOREAS-V4-DEVICE-LEASE-ACK-V2\0\x00\x02\x01\x00\x00\x00\x00\x00\x00\x00\xd2"));
         assert!(input.ends_with(&raw));
     }
     #[test]
@@ -228,7 +231,7 @@ mod tests {
         let raw = wide.encode().unwrap();
         assert_eq!(raw.len(), TBS_LEN + 1 + 8);
         assert_eq!(AckBody::decode(&raw).unwrap(), wide);
-        let envelope = Envelope { tbs: raw, ed25519: vec![9; 64], mldsa65: vec![10; 3309] };
+        let envelope = Envelope { tbs: raw, mldsa65: vec![10; 3309] };
         assert_eq!(Envelope::decode(&envelope.encode().unwrap()).unwrap(), envelope);
         // A small value in a wider-than-needed head is never canonical.
         let mut padded = body().encode().unwrap();
@@ -240,17 +243,22 @@ mod tests {
     #[test]
     fn exact_envelope_rejects_alternate_and_truncated_forms() {
         let envelope = Envelope { tbs: body().encode().unwrap(),
-            ed25519: vec![9; 64], mldsa65: vec![10; 3309] };
+            mldsa65: vec![10; 3309] };
         let raw = envelope.encode().unwrap();
         assert_eq!(Envelope::decode(&raw).unwrap(), envelope);
         for n in 0..raw.len() { assert!(Envelope::decode(&raw[..n]).is_err()); }
         let mut trailing = raw.clone(); trailing.push(0);
         assert!(Envelope::decode(&trailing).is_err());
-        let mut wrong_order = vec![0xa3];
-        pair_bytes(&mut wrong_order, 1, &[9; 64]);
+        let mut wrong_order = vec![0xa2];
+        pair_bytes(&mut wrong_order, 1, &[10; 3309]);
         pair_bytes(&mut wrong_order, 0, &body().encode().unwrap());
-        pair_bytes(&mut wrong_order, 2, &[10; 3309]);
         assert!(Envelope::decode(&wrong_order).is_err());
+        // v1 envelope (3-entry map with an Ed25519 segment at key 1) is rejected.
+        let mut v1 = vec![0xa3];
+        pair_bytes(&mut v1, 0, &body().encode().unwrap());
+        pair_bytes(&mut v1, 1, &[9; 64]);
+        pair_bytes(&mut v1, 2, &[10; 3309]);
+        assert!(Envelope::decode(&v1).is_err());
         let mut indefinite = body().encode().unwrap(); indefinite[0] = 0xbf;
         assert!(AckBody::decode(&indefinite).is_err());
         let mut nonminimal = body().encode().unwrap();

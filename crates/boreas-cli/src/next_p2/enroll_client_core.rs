@@ -1,7 +1,7 @@
 #![allow(dead_code, unreachable_code, unused_variables, unused_imports, clippy::needless_return, clippy::manual_div_ceil, clippy::collapsible_if, clippy::useless_vec, clippy::needless_borrow)]
 
 //! Client-side core for one-shot enrollment (proposal §10.3), offline-testable:
-//! device key generation (Ed25519 + ML-DSA-65), proof-of-possession (PoP)
+//! device key generation (ML-DSA-65), proof-of-possession (PoP)
 //! request encoding, and crash-safe persistence of the inflight transaction.
 //!
 //! Invariants:
@@ -19,13 +19,13 @@
 
 use std::path::{Path, PathBuf};
 
-const POP_DOMAIN: &[u8] = b"boreas-enroll-pop-v1";
-const REQUEST_DIGEST_DOMAIN: &[u8] = b"boreas-enroll-request-digest-v1";
-const SECRET_PROOF_DOMAIN: &[u8] = b"boreas-enroll-secret-proof-v1";
-const STATE_MAGIC: &[u8; 8] = b"BORENC01";
+const POP_DOMAIN: &[u8] = b"boreas-enroll-pop-v2";
+const REQUEST_DIGEST_DOMAIN: &[u8] = b"boreas-enroll-request-digest-v2";
+const SECRET_PROOF_DOMAIN: &[u8] = b"boreas-enroll-secret-proof-v2";
+const STATE_MAGIC: &[u8; 8] = b"BORENC02";
 /// Fixed part: magic(8) invite(16) tx(16) digest(32) secret_hash(32)
-/// ed_seed(32) mldsa_seed(32) started_at_us(8) delivered_flag(1) = 177.
-const STATE_FIXED_LEN: usize = 8 + 16 + 16 + 32 + 32 + 32 + 32 + 8 + 1;
+/// mldsa_seed(32) started_at_us(8) delivered_flag(1) = 145.
+const STATE_FIXED_LEN: usize = 8 + 16 + 16 + 32 + 32 + 32 + 8 + 1;
 const CHECKSUM_LEN: usize = 32;
 
 // ---------------------------------------------------------------------------
@@ -161,7 +161,7 @@ fn b64_encode(data: &[u8]) -> String {
     out
 }
 
-fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
+pub(super) fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
     let bytes = s.as_bytes();
     if bytes.is_empty() {
         return Ok(Vec::new());
@@ -207,31 +207,22 @@ fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
 
 #[derive(Clone)]
 pub struct ClientDeviceKeys {
-    pub ed_seed: [u8; 32],
     pub ml_dsa_seed: [u8; 32],
-    pub ed_pub_der: Vec<u8>,
     pub mldsa_pub_der: Vec<u8>,
 }
 
 #[cfg(feature = "openssl-inner-tls")]
-fn keys_from_seeds(
-    ed_seed: &[u8; 32],
+fn keys_from_seed(
     ml_dsa_seed: &[u8; 32],
 ) -> Result<ClientDeviceKeys, String> {
-    use openssl::pkey::{Id, KeyType, PKey};
-    let ed = PKey::private_key_from_raw_bytes(ed_seed, Id::ED25519)
-        .map_err(|e| format!("Ed25519 key construction failed: {e}"))?;
+    use openssl::pkey::{KeyType, PKey};
     let mldsa = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, ml_dsa_seed)
         .map_err(|e| format!("ML-DSA-65 key construction failed: {e}"))?;
-    if !ed.is_a(KeyType::ED25519) || !mldsa.is_a(KeyType::ML_DSA_65) {
+    if !mldsa.is_a(KeyType::ML_DSA_65) {
         return Err("constructed key has unexpected algorithm".to_string());
     }
     Ok(ClientDeviceKeys {
-        ed_seed: *ed_seed,
         ml_dsa_seed: *ml_dsa_seed,
-        ed_pub_der: ed
-            .public_key_to_der()
-            .map_err(|e| format!("Ed25519 public export failed: {e}"))?,
         mldsa_pub_der: mldsa
             .public_key_to_der()
             .map_err(|e| format!("ML-DSA-65 public export failed: {e}"))?,
@@ -239,26 +230,21 @@ fn keys_from_seeds(
 }
 
 #[cfg(not(feature = "openssl-inner-tls"))]
-fn keys_from_seeds(
-    _ed_seed: &[u8; 32],
+fn keys_from_seed(
     _ml_dsa_seed: &[u8; 32],
 ) -> Result<ClientDeviceKeys, String> {
-    Err("openssl-inner-tls feature required for Ed25519/ML-DSA-65 keys".to_string())
+    Err("openssl-inner-tls feature required for ML-DSA-65 keys".to_string())
 }
 
 impl ClientDeviceKeys {
-    /// Generate fresh random device keys: 32-byte seeds from the OS RNG via
-    /// OpenSSL, expanded into an Ed25519 key and an ML-DSA-65 key.
+    /// Generate an ML-DSA-65 device key from 32 bytes of OS randomness.
     pub fn generate() -> Result<Self, String> {
         #[cfg(feature = "openssl-inner-tls")]
         {
-            let mut ed_seed = [0u8; 32];
             let mut ml_dsa_seed = [0u8; 32];
-            openssl::rand::rand_bytes(&mut ed_seed)
-                .map_err(|e| format!("OS RNG failed (Ed25519 seed): {e}"))?;
             openssl::rand::rand_bytes(&mut ml_dsa_seed)
                 .map_err(|e| format!("OS RNG failed (ML-DSA seed): {e}"))?;
-            keys_from_seeds(&ed_seed, &ml_dsa_seed)
+            keys_from_seed(&ml_dsa_seed)
         }
         #[cfg(not(feature = "openssl-inner-tls"))]
         {
@@ -277,7 +263,6 @@ pub struct InflightEnrollment {
     pub transaction_id: [u8; 16],
     pub request_digest: [u8; 32],
     pub secret_hash: [u8; 32],
-    pub ed_seed: [u8; 32],
     pub mldsa_seed: [u8; 32],
     pub started_at_us: u64,
     pub delivered_result_b64: Option<String>,
@@ -288,30 +273,39 @@ pub struct EnrollRequestWire {
     pub invite_id: [u8; 16],
     pub transaction_id: [u8; 16],
     pub request_digest: [u8; 32],
-    pub ed_pub_der: Vec<u8>,
     pub mldsa_pub_der: Vec<u8>,
-    pub pop_ed: Vec<u8>,
     pub pop_mldsa: Vec<u8>,
     pub secret_proof: [u8; 32],
 }
 
-/// `SHA-256(domain || invite_id || len(ed)||ed || len(ml)||ml)` with
+/// `SHA-256(domain || invite_id || len(ml)||ml)` with
 /// domain separation and length prefixes so keys cannot be spliced.
 pub fn compute_request_digest(
     invite_id: &[u8; 16],
-    ed_pub_der: &[u8],
     mldsa_pub_der: &[u8],
 ) -> [u8; 32] {
     let mut buf = Vec::with_capacity(
-        REQUEST_DIGEST_DOMAIN.len() + 16 + 8 + ed_pub_der.len() + 8 + mldsa_pub_der.len(),
+        REQUEST_DIGEST_DOMAIN.len() + 16 + 8 + mldsa_pub_der.len(),
     );
     buf.extend_from_slice(REQUEST_DIGEST_DOMAIN);
     buf.extend_from_slice(invite_id);
-    buf.extend_from_slice(&(ed_pub_der.len() as u64).to_le_bytes());
-    buf.extend_from_slice(ed_pub_der);
     buf.extend_from_slice(&(mldsa_pub_der.len() as u64).to_le_bytes());
     buf.extend_from_slice(mldsa_pub_der);
     sha256(&buf)
+}
+
+pub(super) fn enrollment_secret_proof(
+    secret: &[u8; 32],
+    transaction_id: &[u8; 16],
+    invite_id: &[u8; 16],
+    request_digest: &[u8; 32],
+) -> [u8; 32] {
+    let mut msg = Vec::with_capacity(SECRET_PROOF_DOMAIN.len() + 16 + 16 + 32);
+    msg.extend_from_slice(SECRET_PROOF_DOMAIN);
+    msg.extend_from_slice(transaction_id);
+    msg.extend_from_slice(invite_id);
+    msg.extend_from_slice(request_digest);
+    hmac_sha256(secret, &msg)
 }
 
 fn pop_message(
@@ -367,7 +361,6 @@ impl InflightEnrollment {
         buf.extend_from_slice(&self.transaction_id);
         buf.extend_from_slice(&self.request_digest);
         buf.extend_from_slice(&self.secret_hash);
-        buf.extend_from_slice(&self.ed_seed);
         buf.extend_from_slice(&self.mldsa_seed);
         buf.extend_from_slice(&self.started_at_us.to_le_bytes());
         match &self.delivered_result_b64 {
@@ -411,7 +404,6 @@ impl InflightEnrollment {
         let transaction_id = take16(body, &mut off);
         let request_digest = take32(body, &mut off);
         let secret_hash = take32(body, &mut off);
-        let ed_seed = take32(body, &mut off);
         let mldsa_seed = take32(body, &mut off);
         let started_at_us = u64::from_le_bytes(body[off..off + 8].try_into().unwrap());
         off += 8;
@@ -447,7 +439,6 @@ impl InflightEnrollment {
             transaction_id,
             request_digest,
             secret_hash,
-            ed_seed,
             mldsa_seed,
             started_at_us,
             delivered_result_b64,
@@ -455,12 +446,11 @@ impl InflightEnrollment {
     }
 
     pub fn device_keys(&self) -> Result<ClientDeviceKeys, String> {
-        keys_from_seeds(&self.ed_seed, &self.mldsa_seed)
+        keys_from_seed(&self.mldsa_seed)
     }
 
-    /// Build the wire request and dual-sign the PoP message
-    /// `b"boreas-enroll-pop-v1" || request_digest || transaction_id || invite_id`:
-    /// Ed25519 proves the classical key, ML-DSA-65 the post-quantum key.
+    /// Build the wire request and sign the PoP message with ML-DSA-65
+    /// `b"boreas-enroll-pop-v2" || request_digest || transaction_id || invite_id`:
     /// With `secret32`, `secret_proof` is its HMAC over a domain-separated
     /// binding of (transaction, invite, request digest); otherwise zero.
     pub fn build_request(
@@ -468,66 +458,52 @@ impl InflightEnrollment {
         secret32: Option<&[u8; 32]>,
     ) -> Result<EnrollRequestWire, String> {
         let keys = self.device_keys()?;
-        let digest = compute_request_digest(&self.invite_id, &keys.ed_pub_der, &keys.mldsa_pub_der);
+        let digest = compute_request_digest(&self.invite_id, &keys.mldsa_pub_der);
         if digest != self.request_digest {
             return Err("stored request_digest does not match stored device keys".to_string());
         }
         #[cfg(feature = "openssl-inner-tls")]
-        let (pop_ed, pop_mldsa) = {
-            use openssl::pkey::{Id, KeyType, PKey};
+        let pop_mldsa = {
+            use openssl::pkey::{KeyType, PKey};
             let message = pop_message(&self.request_digest, &self.transaction_id, &self.invite_id);
-            let ed = PKey::private_key_from_raw_bytes(&self.ed_seed, Id::ED25519)
-                .map_err(|e| format!("Ed25519 key reconstruction failed: {e}"))?;
             let mldsa = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &self.mldsa_seed)
                 .map_err(|e| format!("ML-DSA-65 key reconstruction failed: {e}"))?;
-            (sign_with(&ed, &message)?, sign_with(&mldsa, &message)?)
+            sign_with(&mldsa, &message)?
         };
         #[cfg(not(feature = "openssl-inner-tls"))]
-        let (pop_ed, pop_mldsa): (Vec<u8>, Vec<u8>) = {
+        let pop_mldsa: Vec<u8> = {
             let _ = &keys;
             return Err("openssl-inner-tls feature required for PoP signing".to_string());
         };
-        let secret_proof = match secret32 {
-            Some(secret) => {
-                let mut msg = Vec::with_capacity(SECRET_PROOF_DOMAIN.len() + 16 + 16 + 32);
-                msg.extend_from_slice(SECRET_PROOF_DOMAIN);
-                msg.extend_from_slice(&self.transaction_id);
-                msg.extend_from_slice(&self.invite_id);
-                msg.extend_from_slice(&self.request_digest);
-                hmac_sha256(secret, &msg)
-            }
-            None => [0u8; 32],
-        };
+        let secret_proof = secret32.map_or([0; 32], |secret| {
+            enrollment_secret_proof(secret, &self.transaction_id, &self.invite_id, &self.request_digest)
+        });
         Ok(EnrollRequestWire {
             invite_id: self.invite_id,
             transaction_id: self.transaction_id,
             request_digest: self.request_digest,
-            ed_pub_der: keys.ed_pub_der,
             mldsa_pub_der: keys.mldsa_pub_der,
-            pop_ed,
             pop_mldsa,
             secret_proof,
         })
     }
 
     /// Server-side (and test) verification of a wire request: digest binds
-    /// both public keys to the invite, and both PoP signatures must verify
-    /// over the canonical PoP message under those very keys.
+    /// the ML-DSA-65 public key to the invite; the PoP must verify
+    /// over the canonical message under that key.
     pub fn verify_request(req: &EnrollRequestWire) -> Result<(), String> {
         #[cfg(feature = "openssl-inner-tls")]
         {
             use openssl::pkey::KeyType;
-            if req.pop_ed.is_empty() || req.pop_mldsa.is_empty() {
-                return Err("empty PoP signature".to_string());
+            if req.pop_mldsa.len() != boreas_proto::messages::ML_DSA_65_SIGNATURE_LEN {
+                return Err("invalid ML-DSA-65 PoP signature length".to_string());
             }
             let digest =
-                compute_request_digest(&req.invite_id, &req.ed_pub_der, &req.mldsa_pub_der);
+                compute_request_digest(&req.invite_id, &req.mldsa_pub_der);
             if digest != req.request_digest {
-                return Err("request_digest does not match public keys".to_string());
+                return Err("request_digest does not match public key".to_string());
             }
             let message = pop_message(&req.request_digest, &req.transaction_id, &req.invite_id);
-            verify_with(&req.ed_pub_der, KeyType::ED25519, &req.pop_ed, &message)
-                .map_err(|e| format!("Ed25519 PoP: {e}"))?;
             verify_with(&req.mldsa_pub_der, KeyType::ML_DSA_65, &req.pop_mldsa, &message)
                 .map_err(|e| format!("ML-DSA-65 PoP: {e}"))?;
             Ok(())
@@ -681,7 +657,7 @@ pub fn load_or_create_inflight(
         }
         // The stored keys must still derive the stored request digest.
         let keys = existing.device_keys()?;
-        if compute_request_digest(&invite_id, &keys.ed_pub_der, &keys.mldsa_pub_der)
+        if compute_request_digest(&invite_id, &keys.mldsa_pub_der)
             != existing.request_digest
         {
             return Err("persisted inflight state keys/digest inconsistent".to_string());
@@ -694,9 +670,8 @@ pub fn load_or_create_inflight(
     let state = InflightEnrollment {
         invite_id,
         transaction_id,
-        request_digest: compute_request_digest(&invite_id, &keys.ed_pub_der, &keys.mldsa_pub_der),
+        request_digest: compute_request_digest(&invite_id, &keys.mldsa_pub_der),
         secret_hash: sha256(secret32),
-        ed_seed: keys.ed_seed,
         mldsa_seed: keys.ml_dsa_seed,
         started_at_us: now_us,
         delivered_result_b64: None,
@@ -776,9 +751,8 @@ mod tests {
         InflightEnrollment {
             invite_id: INVITE,
             transaction_id: tx,
-            request_digest: compute_request_digest(&INVITE, &keys.ed_pub_der, &keys.mldsa_pub_der),
+            request_digest: compute_request_digest(&INVITE, &keys.mldsa_pub_der),
             secret_hash: sha256(&SECRET),
-            ed_seed: keys.ed_seed,
             mldsa_seed: keys.ml_dsa_seed,
             started_at_us: 1_700_000_000_000_000,
             delivered_result_b64: None,
@@ -852,16 +826,13 @@ mod tests {
     fn generate_build_verify_roundtrip() {
         let state = fresh_state();
         let keys = state.device_keys().unwrap();
-        assert_eq!(keys.ed_pub_der.len(), 44, "Ed25519 SPKI DER is 44 bytes");
         assert!(keys.mldsa_pub_der.len() > 1952, "ML-DSA-65 SPKI DER length");
         let req = state.build_request(Some(&SECRET)).unwrap();
-        assert_eq!(req.pop_ed.len(), 64, "Ed25519 signature length");
         assert_eq!(req.pop_mldsa.len(), 3309, "ML-DSA-65 signature length");
         assert_ne!(req.secret_proof, [0u8; 32]);
-        // Ed25519 is deterministic; ML-DSA-65 signatures are randomized, so
-        // only the Ed25519 PoP (and the HMAC proof) must repeat exactly.
+        // ML-DSA-65 signatures are randomized; both verify, and the HMAC repeats.
         let req2 = state.build_request(Some(&SECRET)).unwrap();
-        assert_eq!(req.pop_ed, req2.pop_ed);
+        InflightEnrollment::verify_request(&req2).unwrap();
         assert_eq!(req.secret_proof, req2.secret_proof);
         assert_eq!(req.request_digest, req2.request_digest);
         InflightEnrollment::verify_request(&req).expect("valid request must verify");
@@ -879,14 +850,6 @@ mod tests {
     }
 
     #[test]
-    fn tampered_pop_ed_rejected() {
-        let state = fresh_state();
-        let mut req = state.build_request(Some(&SECRET)).unwrap();
-        req.pop_ed[0] ^= 0x01;
-        assert!(InflightEnrollment::verify_request(&req).is_err());
-    }
-
-    #[test]
     fn tampered_pop_mldsa_rejected() {
         let state = fresh_state();
         let mut req = state.build_request(Some(&SECRET)).unwrap();
@@ -896,11 +859,11 @@ mod tests {
     }
 
     #[test]
-    fn replaced_ed_pubkey_rejected() {
+    fn replaced_mldsa_pubkey_rejected() {
         let state = fresh_state();
         let mut req = state.build_request(Some(&SECRET)).unwrap();
         let other = ClientDeviceKeys::generate().unwrap();
-        req.ed_pub_der = other.ed_pub_der;
+        req.mldsa_pub_der = other.mldsa_pub_der;
         assert!(InflightEnrollment::verify_request(&req).is_err());
     }
 
@@ -922,7 +885,7 @@ mod tests {
         req2.invite_id[0] ^= 0x01;
         assert!(InflightEnrollment::verify_request(&req2).is_err());
         let mut req3 = state.build_request(Some(&SECRET)).unwrap();
-        req3.pop_ed.clear();
+        req3.pop_mldsa.clear();
         assert!(InflightEnrollment::verify_request(&req3).is_err());
     }
 
@@ -941,6 +904,17 @@ mod tests {
     }
 
     #[test]
+    fn legacy_dual_key_state_is_rejected() {
+        let bytes = fresh_state().to_bytes();
+        let mut legacy = b"BORENC01".to_vec();
+        legacy.extend_from_slice(&bytes[8..104]);
+        legacy.extend_from_slice(&[0xA5; 32]);
+        legacy.extend_from_slice(&bytes[104..bytes.len() - CHECKSUM_LEN]);
+        legacy.extend_from_slice(&sha256(&legacy));
+        assert_eq!(InflightEnrollment::from_bytes(&legacy).unwrap_err(), "inflight state has bad magic");
+    }
+
+    #[test]
     fn load_or_create_is_stable_across_restarts() {
         let tmp = TempDir::new("stable");
         let dir = tmp.path().join("state");
@@ -948,7 +922,6 @@ mod tests {
         // Second "boot" with a later clock must NOT rotate anything.
         let second = load_or_create_inflight(&dir, INVITE, LINK_ID, &SECRET, 999_999).unwrap();
         assert_eq!(first.transaction_id, second.transaction_id);
-        assert_eq!(first.ed_seed, second.ed_seed);
         assert_eq!(first.mldsa_seed, second.mldsa_seed);
         assert_eq!(first.started_at_us, 111);
 
@@ -1068,6 +1041,6 @@ mod tests {
         // A new load must mint a brand-new transaction (and keys).
         let second = load_or_create_inflight(dir, INVITE, LINK_ID, &SECRET, 2).unwrap();
         assert_ne!(first.transaction_id, second.transaction_id);
-        assert_ne!(first.ed_seed, second.ed_seed);
+        assert_ne!(first.mldsa_seed, second.mldsa_seed);
     }
 }

@@ -7,7 +7,6 @@ fn signed_event(statement: &wire::Statement, keys: &RootKeys) -> Vec<u8> {
     let m = wire::signature_input(&tbs).unwrap();
     wire::Envelope {
         tbs,
-        ed25519: sign(&keys.ed, &m),
         mldsa65: sign(&keys.pq, &m),
     }
     .encode()
@@ -44,19 +43,17 @@ fn key_binding(
     scope: &VerifiedEdgeAccessRevokeScope,
     keys: &RootKeys,
 ) -> ev::VerifiedRevokerKeys {
-    let ed = keys.ed.public_key_to_der().unwrap();
     let pq = keys.pq.public_key_to_der().unwrap();
     let binding = ev::KeyBinding {
         grant_digest: scope.grant_digest(),
         key_id: [21; 16],
-        ed_spki_hash: sha256(&ed),
         pq_spki_hash: sha256(&pq),
         not_before: NOW,
         expires: NOW + 100,
     };
     let raw = binding.encode().unwrap();
-    let (a, b) = sign_domain(&f.keys, ev::KEY_BINDING_DOMAIN, &raw);
-    ev::verify_key_binding(&raw, &a, &b, &ed, &pq, scope, &f.pin, &f.policy, NOW).unwrap()
+    let b = sign_domain(&f.keys, ev::KEY_BINDING_DOMAIN, &raw);
+    ev::verify_key_binding(&raw, &b, &pq, scope, &f.pin, &f.policy, NOW).unwrap()
 }
 #[test]
 fn operational_revocation_signing_requires_exact_bound_private_keys() {
@@ -64,17 +61,16 @@ fn operational_revocation_signing_requires_exact_bound_private_keys() {
     let scope = verify_fixture(&f, NOW).unwrap();
     let keys = root_keys(19);
     let trusted = key_binding(&f, &scope, &keys);
-    let ed = keys.ed.private_key_to_der().unwrap();
     let pq = keys.pq.private_key_to_der().unwrap();
-    let event = ev::sign_current(&statement(), &trusted, &ed, &pq, NOW, GENERATION, EPOCH).unwrap();
+    let event = ev::sign_current(&statement(), &trusted, &pq, NOW, GENERATION, EPOCH).unwrap();
     assert_eq!(event.statement(), &statement());
     assert!(ev::verify_current(event.raw(), &trusted, NOW, GENERATION, EPOCH).is_ok());
-    let wrong = root_keys(20).ed.private_key_to_der().unwrap();
-    assert!(ev::sign_current(&statement(), &trusted, &wrong, &pq, NOW, GENERATION, EPOCH).is_err());
-    assert!(ev::sign_current(&statement(), &trusted, &ed, &pq, NOW, GENERATION, EPOCH + 1).is_err());
+    let wrong = root_keys(20).pq.private_key_to_der().unwrap();
+    assert!(ev::sign_current(&statement(), &trusted, &wrong, NOW, GENERATION, EPOCH).is_err());
+    assert!(ev::sign_current(&statement(), &trusted, &pq, NOW, GENERATION, EPOCH + 1).is_err());
 }
 #[test]
-fn lifecycle_event_requires_root_bound_independent_dual_signatures_and_scope() {
+fn lifecycle_event_requires_root_bound_independent_mldsa_signatures_and_scope() {
     let f = fixture();
     let scope = verify_fixture(&f, NOW).unwrap();
     let keys = root_keys(19);
@@ -82,13 +78,9 @@ fn lifecycle_event_requires_root_bound_independent_dual_signatures_and_scope() {
     let s = statement();
     let raw = signed_event(&s, &keys);
     assert!(ev::verify_current(&raw, &trusted, NOW, GENERATION, EPOCH).is_ok());
-    for field in 0..2 {
+    for _field in 0..2 {
         let mut e = wire::Envelope::decode(&raw).unwrap();
-        if field == 0 {
-            e.ed25519[0] ^= 1;
-        } else {
-            e.mldsa65[0] ^= 1;
-        }
+        e.mldsa65[0] ^= 1;
         assert!(
             ev::verify_current(&e.encode().unwrap(), &trusted, NOW, GENERATION, EPOCH).is_err()
         );
@@ -115,30 +107,33 @@ fn lifecycle_event_requires_root_bound_independent_dual_signatures_and_scope() {
     let narrow = verify_statement(&f, &restricted, expected(), NOW).unwrap();
     let narrow_keys = key_binding(&f, &narrow, &keys);
     assert!(ev::verify_current(&raw, &narrow_keys, NOW, GENERATION, EPOCH).is_err());
-    let ed = keys.ed.public_key_to_der().unwrap();
+    // Wrong-algorithm (Ed25519) SPKI deliberately presented where an
+    // ML-DSA-65 SPKI is required: must be refused.
+    let wrong_alg_spki = openssl::pkey::PKey::generate_ed25519()
+        .unwrap()
+        .public_key_to_der()
+        .unwrap();
     let pq = keys.pq.public_key_to_der().unwrap();
     let b = ev::KeyBinding {
         grant_digest: scope.grant_digest(),
         key_id: [21; 16],
-        ed_spki_hash: sha256(&ed),
         pq_spki_hash: sha256(&pq),
         not_before: NOW,
         expires: NOW + 100,
     };
     let br = b.encode().unwrap();
-    let (a, mut z) = sign_domain(&f.keys, ev::KEY_BINDING_DOMAIN, &br);
+    let mut z = sign_domain(&f.keys, ev::KEY_BINDING_DOMAIN, &br);
     z[0] ^= 1;
-    assert!(ev::verify_key_binding(&br, &a, &z, &ed, &pq, &scope, &f.pin, &f.policy, NOW).is_err());
-    let (a, z) = sign_domain(&f.keys, ev::KEY_BINDING_DOMAIN, &br);
-    assert!(ev::verify_key_binding(&br, &a, &z, &ed, &ed, &scope, &f.pin, &f.policy, NOW).is_err());
+    assert!(ev::verify_key_binding(&br, &wrong_alg_spki, &pq, &scope, &f.pin, &f.policy, NOW).is_err());
+    assert!(ev::verify_key_binding(&br, &wrong_alg_spki, &wrong_alg_spki, &scope, &f.pin, &f.policy, NOW).is_err());
     assert!(
-        ev::verify_key_binding(&br, &a, &z, &ed, &pq, &narrow, &f.pin, &f.policy, NOW).is_err()
+        ev::verify_key_binding(&br, &wrong_alg_spki, &pq, &narrow, &f.pin, &f.policy, NOW).is_err()
     );
     assert!(ev::KeyBinding::decode(&br[..br.len() - 1]).is_err());
     let mut altered = br.clone();
     altered[33] ^= 1;
     assert!(
-        ev::verify_key_binding(&altered, &a, &z, &ed, &pq, &scope, &f.pin, &f.policy, NOW).is_err()
+        ev::verify_key_binding(&altered, &wrong_alg_spki, &pq, &scope, &f.pin, &f.policy, NOW).is_err()
     );
     let mut trailing = raw.clone();
     trailing.push(0);
@@ -241,7 +236,6 @@ mod durable {
             issuer_key_id: vec![31; 16],
             issuer_generation: GENERATION,
             purpose: ra::Purpose::CoreOperational,
-            ed25519_public_key_der: keys.ed.public_key_to_der().unwrap(),
             mldsa_parameter_set: boreas_proto::objects::MldsaParameterSet::Mldsa65,
             mldsa_public_key_der: keys.pq.public_key_to_der().unwrap(),
             scope: ra::Scope::CoreOperational { core_id: CORE_ID },
@@ -251,8 +245,8 @@ mod durable {
             may_delegate: false,
         };
         let raw = candidate.encode_candidate().unwrap();
-        let (a, b) = sign_domain(&f.keys, b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE\0", &raw);
-        let grant = ra::verify_raw(&raw, &a, &b, &f.pin, NET_ID, NOW).unwrap();
+        let b = sign_domain(&f.keys, b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE-V2\0", &raw);
+        let grant = ra::verify_raw(&raw, &b, &f.pin, NET_ID, NOW).unwrap();
         let membership = nd::Membership {
             net: NET_ID,
             root: f.pin.fingerprint().unwrap(),
@@ -271,7 +265,6 @@ mod durable {
         let raw = nd::Envelope {
             kind: nd::MEMBERSHIP_TYPE,
             tbs,
-            ed: sign(&f.keys.ed, &msg),
             pq: sign(&f.keys.pq, &msg),
         }
         .encode()
@@ -281,7 +274,7 @@ mod durable {
         (grant, membership)
     }
     #[test]
-    fn operational_ack_signer_enforces_member_keys_and_emits_verifiable_dual_signature() {
+    fn operational_ack_signer_enforces_member_keys_and_emits_verifiable_mldsa_signature() {
         use crate::v4_revocation_ack_signer::OperationalAckSigner;
         use crate::v4_revocation_log::AckSigner;
         let f = fixture();
@@ -291,15 +284,15 @@ mod durable {
         let event = ev::verify_current(&signed_event(&statement(), &keys), &trusted, NOW, GENERATION, EPOCH).unwrap();
         let ack_keys = root_keys(23);
         let (grant, membership) = ack_trust(&f, &ack_keys);
-        let ed = ack_keys.ed.private_key_to_der().unwrap();
         let pq = ack_keys.pq.private_key_to_der().unwrap();
+        let wrong_pq = ack_keys.pq.private_key_to_der().unwrap();
         assert!(OperationalAckSigner::new(grant.clone(), membership.clone(), f.policy, CORE_ID, GENERATION,
-            [8; 32], 1, NOW, NOW + 90, [0; 32], &ed, &pq).is_err());
+            [8; 32], 1, NOW, NOW + 90, [0; 32], &wrong_pq).is_err());
         let wrong = root_keys(24);
         assert!(OperationalAckSigner::new(grant.clone(), membership.clone(), f.policy, CORE_ID, GENERATION,
-            [9; 32], 1, NOW, NOW + 90, [0; 32], &wrong.ed.private_key_to_der().unwrap(), &pq).is_err());
+            [9; 32], 1, NOW, NOW + 90, [0; 32], &wrong.pq.private_key_to_der().unwrap()).is_err());
         let mut signer = OperationalAckSigner::new(grant.clone(), membership.clone(), f.policy, CORE_ID, GENERATION,
-            [9; 32], 1, NOW, NOW + 90, [0; 32], &ed, &pq).unwrap();
+            [9; 32], 1, NOW, NOW + 90, [0; 32], &pq).unwrap();
         let raw = signer.sign(&event, 1, log::FenceState::Fenced).unwrap();
         let checked = ack::check_ack_signatures(&raw, *event.candidate().digest.as_bytes(), CORE_ID, NOW,
             &grant, &membership, &f.policy).unwrap();
@@ -460,20 +453,20 @@ mod durable {
             policy: f.policy.policy_digest(), sequence: 1, not_before: NOW, expires: NOW + 100,
             entries: vec![Entry { core: CORE_ID, grant_digest: grant.authority_digest(),
                 revoker: keys.namespace(), revoker_digest: keys.authority_digest() }] };
-        let raw = manifest.encode().unwrap(); let (a, b) = sign_domain(&f.keys, DOMAIN, &raw);
-        assert!(crate::v4_current_authority::verify_manifest(&raw, &a, &b, &f.pin, &f.policy, NOW).is_ok());
-        assert!(crate::v4_current_authority::verify_manifest(&raw, &a, &b, &f.pin, &f.policy, NOW + 100).is_err());
-        let view = AuthorityView::open(&raw, &a, &b, &f.pin, &f.policy, vec![grant.clone()],
+        let raw = manifest.encode().unwrap(); let b = sign_domain(&f.keys, DOMAIN, &raw);
+        assert!(crate::v4_current_authority::verify_manifest(&raw, &b, &f.pin, &f.policy, NOW).is_ok());
+        assert!(crate::v4_current_authority::verify_manifest(&raw, &b, &f.pin, &f.policy, NOW + 100).is_err());
+        let view = AuthorityView::open(&raw, &b, &f.pin, &f.policy, vec![grant.clone()],
             vec![keys.clone()], Check::default(), NOW, true).unwrap();
         assert!(view.current(CORE_ID, NOW).is_ok());
         assert!(view.revoker(keys.namespace(), NOW).is_ok());
         let mut wrong = keys.namespace(); wrong.epoch += 1;
         assert!(view.revoker(wrong, NOW).is_err());
-        assert!(AuthorityView::open(&raw, &a, &b, &f.pin, &f.policy, vec![grant.clone()],
+        assert!(AuthorityView::open(&raw, &b, &f.pin, &f.policy, vec![grant.clone()],
             vec![], Check::default(), NOW, true).is_err());
         let mut bad_sig = b.clone(); bad_sig[0] ^= 1;
-        assert!(crate::v4_current_authority::verify_manifest(&raw, &a, &bad_sig, &f.pin, &f.policy, NOW).is_err());
-        assert!(AuthorityView::open(&raw, &a, &bad_sig, &f.pin, &f.policy, vec![grant],
+        assert!(crate::v4_current_authority::verify_manifest(&raw, &bad_sig, &f.pin, &f.policy, NOW).is_err());
+        assert!(AuthorityView::open(&raw, &bad_sig, &f.pin, &f.policy, vec![grant],
             vec![keys], Check::default(), NOW, true).is_err());
         assert!(view.current(CORE_ID, NOW + 100).is_err());
         assert!(view.current(CORE_ID, NOW).is_err());
@@ -527,7 +520,7 @@ mod durable {
         let response=crate::v4_reconcile::response_for(&journal,&request,&membership,&f.policy,CORE_ID,NOW).unwrap();
         assert_eq!(response.entries.len(),1);assert_eq!(response.entries[0].checkpoint,c);
         assert_eq!(response.entries[0].overlap_checkpoint,journal.reconciliation_checkpoint(ns,0).unwrap());
-        let signed=rw::SignedResponse{tbs:response.encode().unwrap(),ed:sign(&ack_keys.ed,&response.signing_input().unwrap()),pq:sign(&ack_keys.pq,&response.signing_input().unwrap())};
+        let signed=rw::SignedResponse{tbs:response.encode().unwrap(),pq:sign(&ack_keys.pq,&response.signing_input().unwrap())};
         assert_eq!(rw::SignedResponse::decode(&signed.encode().unwrap()).unwrap(),signed);
         let mut malformed=request.clone();malformed.push(0);assert!(crate::v4_reconcile::response_for(&journal,&malformed,&membership,&f.policy,CORE_ID,NOW).is_err());
         drop(journal);
@@ -575,20 +568,18 @@ mod durable {
             membership.clone(), f.policy, NOW, &mut fence, |_: &[u8], _: u64| Err(bad()), |_: &[u8], _: [u8;32]| Err(bad())).unwrap();
         let request = rw::Request { net: NET_ID, membership: membership.hash(), peer: CORE_ID,
             generation: GENERATION, nonce: [42;32], entries: vec![] }.encode().unwrap();
-        let ed = keys.ed.private_key_to_der().unwrap();
         let pq = keys.pq.private_key_to_der().unwrap();
-        let response = rw::SignedResponse::decode(&owner.signed_response_for(&request, NOW, &grant, &ed, &pq).unwrap()).unwrap();
+        let response = rw::SignedResponse::decode(&owner.signed_response_for(&request, NOW, &grant, &pq).unwrap()).unwrap();
         let body = rw::Response::decode(&response.tbs).unwrap();
         assert_eq!(body.request_hash, sha256(&request));
         assert_eq!(body.peer, CORE_ID);
         let input = body.signing_input().unwrap();
-        assert!(Verifier::new_without_digest(&keys.ed).unwrap().verify_oneshot(&response.ed, &input).unwrap());
         assert!(Verifier::new_without_digest(&keys.pq).unwrap().verify_oneshot(&response.pq, &input).unwrap());
-        let wrong = root_keys(24).ed.private_key_to_der().unwrap();
-        assert!(owner.signed_response_for(&request, NOW, &grant, &wrong, &pq).is_err());
+        let wrong = root_keys(24).pq.private_key_to_der().unwrap();
+        assert!(owner.signed_response_for(&request, NOW, &grant, &wrong).is_err());
         let mut trailing = request.clone(); trailing.push(0);
-        assert!(owner.signed_response_for(&trailing, NOW, &grant, &ed, &pq).is_err());
-        assert!(owner.signed_response_for(&request, NOW + 100, &grant, &ed, &pq).is_err());
+        assert!(owner.signed_response_for(&trailing, NOW, &grant, &pq).is_err());
+        assert!(owner.signed_response_for(&request, NOW + 100, &grant, &pq).is_err());
         drop(owner);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -602,9 +593,9 @@ mod durable {
         members.sort_by_key(|m|m.core);let other=members.iter().find(|m|m.core!=CORE_ID).unwrap().core;
         let body=nd::Membership{net:NET_ID,root:f.pin.fingerprint().unwrap(),policy:f.policy.policy_digest(),seq:1,issued:NOW,expires:NOW+100,members};
         let tbs=body.encode().unwrap();let msg=nd::signature_input(nd::MEMBERSHIP_TYPE,&tbs).unwrap();
-        let mut envelope=nd::Envelope{kind:nd::MEMBERSHIP_TYPE,tbs,ed:sign(&f.keys.ed,&msg),pq:sign(&f.keys.pq,&msg)};
+        let mut envelope=nd::Envelope{kind:nd::MEMBERSHIP_TYPE,tbs,pq:sign(&f.keys.pq,&msg)};
         let membership=crate::node_directory::verify_membership(&envelope.encode().unwrap(),&f.pin,&f.policy,NOW).unwrap();
-        envelope.ed[0]^=1;assert!(crate::node_directory::verify_membership(&envelope.encode().unwrap(),&f.pin,&f.policy,NOW).is_err());
+        envelope.pq[0]^=1;assert!(crate::node_directory::verify_membership(&envelope.encode().unwrap(),&f.pin,&f.policy,NOW).is_err());
         let (dir,uid)=setup();let path=dir.join("log");drop(log::RevocationLog::create(&path,uid,NET_ID,CORE_ID,GENERATION,b"local-core").unwrap());
         let mut fence=Fence(crate::v4_revoke_fence::FenceIndex::new(NET_ID).unwrap());
         let check=|r:&[u8],d| ack::check_ack_signatures(r,d,CORE_ID,NOW,&grant,&membership,&f.policy).map_err(|_|bad());

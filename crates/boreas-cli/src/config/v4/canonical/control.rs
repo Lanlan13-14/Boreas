@@ -10,7 +10,6 @@ use crate::config::v4::model::Config;
 /// reach the digest or the redacted document.
 const CONTROL_KEY_ORDER: &[&str] = &[
     "manifest",
-    "manifest-ed25519",
     "manifest-mldsa65",
     "grants",
     "revokers",

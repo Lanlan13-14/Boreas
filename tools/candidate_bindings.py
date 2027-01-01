@@ -9,6 +9,19 @@ class BindingError(ValueError):
         super().__init__(category)
 
 
+# RootAuthorization candidate v2 (ML-DSA-65 only), mirroring
+# crates/boreas-pki/src/root_authorization.rs: 13 canonical CBOR keys 0..12,
+# key 5 mldsa_parameter_set must be 1 (ML-DSA-65; ML-DSA-87=2 is rejected),
+# key 6 ML-DSA SPKI DER, key 7 scope, keys 8/9 not_before/expires, key 10
+# chain depth, key 11 may_delegate, key 12 empty extensions. There is no
+# Ed25519 key or signature field; v1 dual-signed candidates (14 keys, an
+# Ed25519 DER field at key 5, schema version 1) are rejected, never
+# reinterpreted. Signed domain (Rust): b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE-V2\0" || raw_candidate
+ROOT_AUTHORIZATION_CANDIDATE_VERSION = 2
+ROOT_AUTHORIZATION_DOMAIN = b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE-V2\0"
+ROOT_AUTHORIZATION_MLDSA_PARAMETER_SET = 1  # ML-DSA-65 only
+
+
 def parse_e2e_record(raw):
     if len(raw) < 2:
         raise BindingError("e2e_truncated_length")
@@ -108,18 +121,23 @@ def _scope(purpose, raw):
 
 
 def parse_root_authorization(raw):
+    # v2 ML-DSA-65-only layout (keys 0..12). The version gate runs as soon
+    # as key 0 is in hand we check root_version only after the 13-field
+    # shape holds, matching Rust decode_candidate; a v1 14-key candidate
+    # rejects at root_fields and a 13-key candidate stamped version 1
+    # rejects at root_version. Neither is reinterpreted as v2.
     if len(raw)>16384: raise BindingError("root_too_large")
     value,end=_CBOR(raw).value()
     if end!=len(raw): raise BindingError("root_trailing")
-    if not isinstance(value,dict) or list(value)!=list(range(14)): raise BindingError("root_fields")
-    if _uint(value[0])!=1: raise BindingError("root_version")
+    if not isinstance(value,dict) or list(value)!=list(range(13)): raise BindingError("root_fields")
+    if _uint(value[0])!=ROOT_AUTHORIZATION_CANDIDATE_VERSION: raise BindingError("root_version")
     net=_bytes(value[1]); keyid=_bytes(value[2]); gen=_uint(value[3]); purpose=_uint(value[4])
     if purpose not in (1,2,3,4): raise BindingError("root_purpose")
-    ed=_bytes(value[5]); param=_uint(value[6]); pq=_bytes(value[7]); scope_raw=_bytes(value[8]); before=_uint(value[9]); expiry=_uint(value[10]); depth=_uint(value[11]); delegate=value[12]
-    if not isinstance(value[13],list) or value[13]: raise BindingError("root_extensions")
-    if len(net)!=16 or not keyid or len(keyid)>64 or gen==0 or param not in (1,2) or not ed or len(ed)>4096 or not pq or len(pq)>4096: raise BindingError("root_field_bounds")
+    param=_uint(value[5]); pq=_bytes(value[6]); scope_raw=_bytes(value[7]); before=_uint(value[8]); expiry=_uint(value[9]); depth=_uint(value[10]); delegate=value[11]
+    if not isinstance(value[12],list) or value[12]: raise BindingError("root_extensions")
+    if len(net)!=16 or not keyid or len(keyid)>64 or gen==0 or param!=ROOT_AUTHORIZATION_MLDSA_PARAMETER_SET or not pq or len(pq)>4096: raise BindingError("root_field_bounds")
     if before>=expiry: raise BindingError("root_time_order")
     if depth!=1: raise BindingError("root_chain_depth")
     if delegate is not False: raise BindingError("root_delegation")
     scope=_scope(purpose,scope_raw)
-    return {"net_id":net.hex(),"issuer_key_id":keyid.hex(),"issuer_generation":gen,"purpose":purpose,"ed25519_der_hex":ed.hex(),"mldsa_parameter_set":param,"mldsa_der_hex":pq.hex(),"scope":scope,"not_before_us":before,"expires_us":expiry,"chain_depth":depth,"may_delegate":False}
+    return {"version":ROOT_AUTHORIZATION_CANDIDATE_VERSION,"net_id":net.hex(),"issuer_key_id":keyid.hex(),"issuer_generation":gen,"purpose":purpose,"mldsa_parameter_set":param,"mldsa_der_hex":pq.hex(),"scope":scope,"not_before_us":before,"expires_us":expiry,"chain_depth":depth,"may_delegate":False}

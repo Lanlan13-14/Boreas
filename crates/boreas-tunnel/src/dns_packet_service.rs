@@ -437,12 +437,11 @@ pub(crate) mod tests {
         }
         .encode_tbs()
         .unwrap();
-        let (ed, pq) = sign(
-            &f.root_ed,
+        let pq = sign(
             &f.root_pq,
             &DnsServicePolicy::signature_input(&raw).unwrap(),
         );
-        VerifiedDnsServicePolicy::verify(&raw, &ed, &pq, &f.root, &f.network, NOW).unwrap()
+        VerifiedDnsServicePolicy::verify(&raw, &pq, &f.root, &f.network, NOW).unwrap()
     }
 
     fn binding<'a>(f: &'a Fixture, service: &'a VerifiedDnsServicePolicy) -> Binding<'a> {

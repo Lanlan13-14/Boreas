@@ -515,12 +515,12 @@ mod tests {
         // `verify` re-frames with DOMAIN internally, so the signing input
         // must be `raw` alone — prepending DOMAIN here would double-frame
         // the signature and make `verify` return `Err`.
-        let (pin, policy, ed, pq, core_ed, core_pq) = m.address_test_evidence(&raw);
+        let (pin, policy, pq, core_pq) = m.address_test_evidence(&raw);
         let directory =
-            v4_address_directory::verify(&raw, &ed, &pq, &pin, &policy, 1, sha256(&raw), NOW_US)
+            v4_address_directory::verify(&raw, &pq, &pin, &policy, 1, sha256(&raw), NOW_US)
                 .unwrap();
         // sign stays pub(crate). Unsigned bytes must not become a lease.
-        let _operational_keys = (core_ed, core_pq);
+        let _operational_keys = core_pq;
         let certificate = vec![0u8; 32];
         Fixture {
             core,

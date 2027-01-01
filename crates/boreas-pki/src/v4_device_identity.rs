@@ -1,6 +1,11 @@
 //! Root-delegated DeviceIdentity verification and offline issuance.
 //!
-//! The verified token establishes the signed binding of BOTH device public keys,
+//! v2 is ML-DSA-65-only: the statement binds only the device ML-DSA-65 public
+//! key and the envelope carries only the issuer ML-DSA-65 signature. v1
+//! dual-key/dual-signature statements and envelopes are rejected by the wire
+//! layer (schema version 2, 7-entry subject map, 2-entry envelope map).
+//!
+//! The verified token establishes the signed binding of the device ML-DSA-65 public key,
 //! not possession, access, status, freshness, admission or business permission.
 //! The caller must obtain current generation, policy epoch and issuer epoch from
 //! authenticated rollback-resistant state, check revocation and gate check/use.
@@ -13,7 +18,7 @@ use crate::{
 };
 use boreas_proto::{v4_device_identity as wire, objects::MldsaParameterSet};
 use openssl::{
-    pkey::{Id, KeyType, PKey},
+    pkey::{KeyType, PKey},
     sign::{Signer, Verifier},
 };
 
@@ -84,13 +89,13 @@ impl VerifiedDeviceIdentity {
         .map_err(|_| Error::Backend)?;
         key.public_key_to_der().map_err(|_| Error::Backend)
     }
-    /// Verify a caller-specified, independently protocol-defined signature input.
-    /// No ACK domain is invented here; both signatures must cover identical bytes.
+    /// Verify a caller-specified, independently protocol-defined signature input
+    /// with the device ML-DSA-65 key bound by this identity.
+    /// No ACK domain is invented here; the signature must cover identical bytes.
     /// This alone is not freshness, event binding, or authorization.
-    pub fn verify_dual_signature(
+    pub fn verify_mldsa_signature(
         &self,
         input: &[u8],
-        ed_sig: &[u8],
         pq_sig: &[u8],
         now: u64,
     ) -> Result<(), Error> {
@@ -98,11 +103,9 @@ impl VerifiedDeviceIdentity {
         if now < start || now >= end {
             return Err(Error::Time);
         }
-        if input.len() > 65536 || ed_sig.len() != 64 || pq_sig.len() != 3309 {
+        if input.len() > 65536 || pq_sig.len() != 3309 {
             return Err(Error::Encoding);
         }
-        let ed = PKey::public_key_from_raw_bytes(&self.statement.ed25519_pub, Id::ED25519)
-            .map_err(|_| Error::Signature)?;
         let pq = PKey::public_key_from_raw_bytes_ex(
             None,
             KeyType::ML_DSA_65,
@@ -110,13 +113,11 @@ impl VerifiedDeviceIdentity {
             &self.statement.mldsa_pub,
         )
         .map_err(|_| Error::Signature)?;
-        for (key, sig) in [(&ed, ed_sig), (&pq, pq_sig)] {
-            let valid = Verifier::new_without_digest(key)
-                .and_then(|mut v| v.verify_oneshot(sig, input))
-                .map_err(|_| Error::Signature)?;
-            if !valid {
-                return Err(Error::Signature);
-            }
+        let valid = Verifier::new_without_digest(&pq)
+            .and_then(|mut v| v.verify_oneshot(pq_sig, input))
+            .map_err(|_| Error::Signature)?;
+        if !valid {
+            return Err(Error::Signature);
         }
         Ok(())
     }
@@ -169,21 +170,18 @@ pub fn verify(
     {
         return Err(Error::Time);
     }
-    // Validate both device key encodings independently before exposing them.
-    PKey::public_key_from_raw_bytes(&s.ed25519_pub, Id::ED25519).map_err(|_| Error::Encoding)?;
+    // Validate the device ML-DSA-65 key encoding independently before exposing it.
     PKey::public_key_from_raw_bytes_ex(None, KeyType::ML_DSA_65, None, &s.mldsa_pub)
         .map_err(|_| Error::Encoding)?;
-    let ed = PKey::public_key_from_der(&issuer.ed25519_public_key_der)
-        .map_err(|_| Error::Unauthorized)?;
     let pq =
         PKey::public_key_from_der(&issuer.mldsa_public_key_der).map_err(|_| Error::Unauthorized)?;
-    if !ed.is_a(KeyType::ED25519) || !pq.is_a(KeyType::ML_DSA_65) {
+    if !pq.is_a(KeyType::ML_DSA_65) {
         return Err(Error::Unauthorized);
     }
     let input = wire::signature_input(&env.tbs).map_err(|_| Error::Encoding)?;
-    for (key, sig) in [(&ed, env.ed25519.as_slice()), (&pq, env.mldsa65.as_slice())] {
-        let valid = Verifier::new_without_digest(key)
-            .and_then(|mut v| v.verify_oneshot(sig, &input))
+    {
+        let valid = Verifier::new_without_digest(&pq)
+            .and_then(|mut v| v.verify_oneshot(env.mldsa65.as_slice(), &input))
             .map_err(|_| Error::Signature)?;
         if !valid {
             return Err(Error::Signature);
@@ -202,7 +200,7 @@ pub fn verify(
 /// Offline/restricted IdentityAuthority issuance. Device keys in the statement
 /// are public only and MUST have been generated on the device; this API does not
 /// create or deliver device private keys. A caller must authenticate enrollment,
-/// establish PoP of both keys, authorize scope and durably reserve generation/seq
+/// establish PoP of the ML-DSA-65 key, authorize scope and durably reserve generation/seq
 /// before calling. It must separately enforce current issuer/identity status.
 /// The exact result is reverified before release. The function does not persist.
 pub fn issue(
@@ -211,67 +209,43 @@ pub fn issue(
     policy: &VerifiedNetworkContext,
     expected: ExpectedDevice,
     now: u64,
-    issuer_ed_private_der: &[u8],
     issuer_pq_private_der: &[u8],
 ) -> Result<Vec<u8>, Error> {
-    if issuer_ed_private_der.is_empty()
-        || issuer_ed_private_der.len() > 8192
-        || issuer_pq_private_der.is_empty()
-        || issuer_pq_private_der.len() > 8192
-    {
+    if issuer_pq_private_der.is_empty() || issuer_pq_private_der.len() > 8192 {
         return Err(Error::Encoding);
     }
-    let ed = PKey::private_key_from_der(issuer_ed_private_der).map_err(|_| Error::Unauthorized)?;
     let pq = PKey::private_key_from_der(issuer_pq_private_der).map_err(|_| Error::Unauthorized)?;
     let rec = grant.issuer_record();
-    if !ed.is_a(KeyType::ED25519)
-        || !pq.is_a(KeyType::ML_DSA_65)
-        || ed.public_key_to_der().map_err(|_| Error::Backend)? != rec.ed25519_public_key_der
+    if !pq.is_a(KeyType::ML_DSA_65)
         || pq.public_key_to_der().map_err(|_| Error::Backend)? != rec.mldsa_public_key_der
     {
         return Err(Error::Unauthorized);
     }
     let tbs = statement.encode().map_err(|_| Error::Encoding)?;
     let input = wire::signature_input(&tbs).map_err(|_| Error::Encoding)?;
-    let ed25519 = Signer::new_without_digest(&ed)
-        .and_then(|mut v| v.sign_oneshot_to_vec(&input))
-        .map_err(|_| Error::Backend)?;
     let mldsa65 = Signer::new_without_digest(&pq)
         .and_then(|mut v| v.sign_oneshot_to_vec(&input))
         .map_err(|_| Error::Backend)?;
-    let raw = wire::Envelope {
-        tbs,
-        ed25519,
-        mldsa65,
-    }
+    let raw = wire::Envelope { tbs, mldsa65 }
     .encode()
     .map_err(|_| Error::Encoding)?;
     verify(&raw, grant, policy, expected, now)?;
     Ok(raw)
 }
 
-/// Before local provisioning, compare BOTH locally generated private keys with the
-/// already verified signed identity. No persistence is performed: an atomic,
+/// Before local provisioning, compare the locally generated ML-DSA-65 private
+/// key with the already verified signed identity. No persistence is performed: an atomic,
 /// rollback-resistant store with restrictive permissions remains the caller's duty.
 /// Never pass a hop key merely because it authenticates a transport.
 pub fn verify_local_key_binding(
     identity: &VerifiedDeviceIdentity,
-    ed_private_der: &[u8],
     pq_private_der: &[u8],
 ) -> Result<(), Error> {
-    if ed_private_der.is_empty()
-        || ed_private_der.len() > 8192
-        || pq_private_der.is_empty()
-        || pq_private_der.len() > 8192
-    {
+    if pq_private_der.is_empty() || pq_private_der.len() > 8192 {
         return Err(Error::Encoding);
     }
-    let ed = PKey::private_key_from_der(ed_private_der).map_err(|_| Error::Unauthorized)?;
     let pq = PKey::private_key_from_der(pq_private_der).map_err(|_| Error::Unauthorized)?;
-    if !ed.is_a(KeyType::ED25519)
-        || !pq.is_a(KeyType::ML_DSA_65)
-        || ed.raw_public_key().map_err(|_| Error::Backend)?.as_slice()
-            != identity.statement.ed25519_pub.as_slice()
+    if !pq.is_a(KeyType::ML_DSA_65)
         || pq.raw_public_key().map_err(|_| Error::Backend)?.as_slice()
             != identity.statement.mldsa_pub.as_slice()
     {
@@ -280,7 +254,7 @@ pub fn verify_local_key_binding(
     Ok(())
 }
 
-/// Verify a delivered identity and bind it to both local private keys before it
+/// Verify a delivered identity and bind it to the local ML-DSA-65 private key before it
 /// is eligible for storage or use. This performs no filesystem I/O; callers
 /// must atomically persist the exact envelope and locally generated secrets.
 #[allow(clippy::too_many_arguments)]
@@ -290,11 +264,10 @@ pub fn provision_local(
     policy: &VerifiedNetworkContext,
     expected: ExpectedDevice,
     now: u64,
-    ed_private_der: &[u8],
     pq_private_der: &[u8],
 ) -> Result<VerifiedDeviceIdentity, Error> {
     let identity = verify(raw, grant, policy, expected, now)?;
-    verify_local_key_binding(&identity, ed_private_der, pq_private_der)?;
+    verify_local_key_binding(&identity, pq_private_der)?;
     Ok(identity)
 }
 

@@ -605,7 +605,7 @@ where
         let endpoint = super::super::revocation_runtime::directory_locator(endpoints)?;
         let ev = prepared.remote_hop_evidence(idx)?;
         let evidence =
-            boreas_tunnel::v4_inner_named::CoreHopEvidence::new(&ev.statement, &ev.ed25519, &ev.mldsa65[..]).ok()?;
+            boreas_tunnel::v4_inner_named::CoreHopEvidence::new(&ev.statement, &ev.mldsa65[..]).ok()?;
         let expected = boreas_pki::v4_core_trust::ExpectedCoreHop::new(peer_core, hop.identity_generation()).ok()?;
         return Some(RelayDialTarget {
             peer_core,

@@ -60,13 +60,12 @@ fn bundle(seq: u64) -> Bundle {
     };
     Bundle {
         manifest: m.encode().unwrap(),
-        ed: vec![7; ED_LEN],
         pq: vec![8; PQ_LEN],
     }
 }
 // Storage-only tests: verifier simulates a trusted verifier, not production trust.
 fn verify(b: &Bundle) -> io::Result<()> {
-    if b.ed[0] == 7 { Ok(()) } else { Err(bad()) }
+    if b.pq[0] == 8 { Ok(()) } else { Err(bad()) }
 }
 #[test]
 fn provision_open_update_and_rollback_fail_closed() {

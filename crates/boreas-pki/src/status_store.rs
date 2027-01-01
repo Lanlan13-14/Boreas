@@ -2223,7 +2223,6 @@ mod tests {
         key_id: Vec<u8>,
         generation: u64,
         authority: Authority,
-        ed25519: PKey<Private>,
         mldsa: PKey<Private>,
     }
     impl TestSigner {
@@ -2233,7 +2232,6 @@ mod tests {
                 key_id: vec![key_id],
                 generation: 1,
                 authority,
-                ed25519: PKey::generate_ed25519().unwrap(),
                 mldsa: PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[key_id; 32])
                     .unwrap(),
             }
@@ -2249,7 +2247,6 @@ mod tests {
                 issuer_key_id: self.key_id.clone(),
                 issuer_generation: self.generation,
                 authority: self.authority,
-                ed25519_public_key_der: self.ed25519.public_key_to_der().unwrap(),
                 mldsa_parameter_set: MldsaParameterSet::Mldsa65,
                 mldsa_public_key_der: self.mldsa.public_key_to_der().unwrap(),
                 scope: IssuerScope::default(),
@@ -2265,7 +2262,7 @@ mod tests {
         }
 
         /// Sign a snapshot whose `revocations` byte string is exactly `revocations`.
-        /// Both real signatures cover the TBS that contains those bytes.
+        /// The real ML-DSA signature covers the TBS that contains those bytes.
         fn sign_snapshot_with_revocations(
             &self,
             issued: u64,
@@ -2296,12 +2293,6 @@ mod tests {
                 MANAGEMENT_SCHEMA_VERSION,
             )
             .unwrap();
-            let mut ed_signer = Signer::new_without_digest(&self.ed25519).unwrap();
-            let ed25519: [u8; 64] = ed_signer
-                .sign_oneshot_to_vec(&message)
-                .unwrap()
-                .try_into()
-                .unwrap();
             let mut mldsa_signer = Signer::new_without_digest(&self.mldsa).unwrap();
             let mldsa = mldsa_signer.sign_oneshot_to_vec(&message).unwrap();
             SignedObject {
@@ -2309,7 +2300,6 @@ mod tests {
                 raw_tbs,
                 signers: vec![SignerSignatures {
                     role: SignerRole::Primary,
-                    ed25519,
                     mldsa_parameter_set: MldsaParameterSet::Mldsa65,
                     mldsa,
                 }],
@@ -3019,7 +3009,7 @@ mod tests {
         }
 
         let mut signed = SignedObject::decode(&raw).unwrap();
-        signed.signers[0].ed25519[0] ^= 1;
+        signed.signers[0].mldsa[0] ^= 1;
         let bad_ed25519 = signed.encode().unwrap();
         {
             let mut store = open_store(&path, uid, &signer);
@@ -3163,7 +3153,7 @@ mod tests {
         let result = store.accept_signed_snapshot(&bad_mldsa, 1_500_000, Instant::now());
         assert!(matches!(result, Err(Error::BadStatus)));
         let mut signed = SignedObject::decode(&raw).unwrap();
-        signed.signers[0].ed25519[0] ^= 1;
+        signed.signers[0].mldsa[0] ^= 1;
         let bad_ed25519 = signed.encode().unwrap();
         let result = store.accept_signed_snapshot(&bad_ed25519, 1_500_000, Instant::now());
         assert!(matches!(result, Err(Error::BadStatus)));

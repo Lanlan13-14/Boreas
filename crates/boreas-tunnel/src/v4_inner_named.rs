@@ -275,7 +275,6 @@ impl std::error::Error for NamedInnerError {}
 #[derive(Clone)]
 pub struct CoreHopEvidence {
     statement: Vec<u8>,
-    ed25519_signature: Vec<u8>,
     mldsa65_signature: Vec<u8>,
 }
 
@@ -286,13 +285,9 @@ impl CoreHopEvidence {
     /// both signature lengths are still enforced by the sibling verifier.
     pub fn new(
         statement: &[u8],
-        ed25519_signature: &[u8],
         mldsa65_signature: &[u8],
     ) -> Result<Self, NamedInnerError> {
         if statement.len() != CORE_HOP_TBS_LEN {
-            return Err(NamedInnerError::CoreBinding);
-        }
-        if ed25519_signature.is_empty() || ed25519_signature.len() > MAX_SIGNATURE_BYTES {
             return Err(NamedInnerError::CoreBinding);
         }
         if mldsa65_signature.is_empty() || mldsa65_signature.len() > MAX_SIGNATURE_BYTES {
@@ -300,17 +295,12 @@ impl CoreHopEvidence {
         }
         Ok(Self {
             statement: statement.to_vec(),
-            ed25519_signature: ed25519_signature.to_vec(),
             mldsa65_signature: mldsa65_signature.to_vec(),
         })
     }
 
     pub fn statement(&self) -> &[u8] {
         &self.statement
-    }
-
-    pub fn ed25519_signature(&self) -> &[u8] {
-        &self.ed25519_signature
     }
 
     pub fn mldsa65_signature(&self) -> &[u8] {
@@ -323,7 +313,6 @@ impl fmt::Debug for CoreHopEvidence {
         formatter
             .debug_struct("CoreHopEvidence")
             .field("statement_len", &self.statement.len())
-            .field("ed25519_signature_len", &self.ed25519_signature.len())
             .field("mldsa65_signature_len", &self.mldsa65_signature.len())
             .finish()
     }
@@ -484,21 +473,16 @@ impl fmt::Debug for AuthorizedTrustAnchor {
 #[derive(Clone)]
 pub struct EdgeHopEvidence {
     statement: [u8; NAMED_EDGE_HOP_TBS_LEN],
-    ed25519_signature: [u8; 64],
     mldsa65_signature: Box<[u8; 3309]>,
 }
 
 impl EdgeHopEvidence {
     pub fn new(
         statement: &[u8],
-        ed25519_signature: &[u8],
         mldsa65_signature: &[u8],
     ) -> Result<Self, NamedInnerError> {
         Ok(Self {
             statement: statement
-                .try_into()
-                .map_err(|_| NamedInnerError::EdgeBinding)?,
-            ed25519_signature: ed25519_signature
                 .try_into()
                 .map_err(|_| NamedInnerError::EdgeBinding)?,
             mldsa65_signature: Box::new(
@@ -895,7 +879,6 @@ impl NamedEdgeClient {
         let peer_spki = verified_peer_spki(&established)?;
         let verified = verify_core_hop_key_binding(&CoreHopVerification {
             statement: self.evidence.statement(),
-            ed25519_signature: self.evidence.ed25519_signature(),
             mldsa65_signature: self.evidence.mldsa65_signature(),
             root: &self.anchor.root,
             expected_core: self.expected_core,
@@ -1457,7 +1440,6 @@ fn authorize_edge_peer(
 ) -> Result<(VerifiedNamedPeer, VerifiedNamedEdgeHop), NamedInnerError> {
     let verified = verify_named_edge_hop_binding(&NamedEdgeHopVerification {
         statement: &evidence.statement,
-        ed25519_signature: &evidence.ed25519_signature,
         mldsa65_signature: evidence.mldsa65_signature.as_slice(),
         root: &anchor.root,
         expected_edge,
@@ -1521,7 +1503,6 @@ fn verify_core_evidence(
 ) -> Result<VerifiedCoreHopKey, NamedInnerError> {
     let verified = verify_core_hop_key_binding(&CoreHopVerification {
         statement: evidence.statement(),
-        ed25519_signature: evidence.ed25519_signature(),
         mldsa65_signature: evidence.mldsa65_signature(),
         root: &anchor.root,
         expected_core: expected,
@@ -1725,37 +1706,33 @@ mod core_core_tests {
     const CORE2_ID: u8 = 5;
     const GEN1: u64 = 3;
     const GEN2: u64 = 9;
-    const ROOT_AUTHORIZATION_DOMAIN: &[u8] = b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE\0";
+    const ROOT_AUTHORIZATION_DOMAIN: &[u8] = boreas_pki::root_authorization::SIGNING_DOMAIN;
     struct RootKeys {
-        ed: PKey<Private>,
         pq: PKey<Private>,
     }
 
     impl RootKeys {
         fn generate(seed: u8) -> Self {
             Self {
-                ed: PKey::generate_ed25519().expect("in-process Ed25519 root key"),
-                pq: mldsa_key(seed),
+                    pq: mldsa_key(seed),
             }
         }
 
         fn pin(&self) -> NetworkRootPin {
             NetworkRootPin::provisioned(
                 NET_ID,
-                self.ed.public_key_to_der().expect("root Ed25519 SPKI"),
                 MldsaParameterSet::Mldsa65,
                 self.pq.public_key_to_der().expect("root ML-DSA-65 SPKI"),
             )
             .expect("NetworkRoot pin")
         }
 
-        fn bundle(&self, ia_certificate: &X509, ia_ed: &PKey<Private>) -> RootsBundle {
+        fn bundle(&self, ia_certificate: &X509) -> RootsBundle {
             let candidate = RootAuthorizationCandidate {
                 net_id: NET_ID,
                 issuer_key_id: b"boreas-test-ia".to_vec(),
                 issuer_generation: 1,
                 purpose: Purpose::Identity,
-                ed25519_public_key_der: ia_ed.public_key_to_der().expect("IA Ed25519 SPKI"),
                 mldsa_parameter_set: MldsaParameterSet::Mldsa65,
                 mldsa_public_key_der: ia_certificate
                     .public_key()
@@ -1772,30 +1749,28 @@ mod core_core_tests {
                 may_delegate: false,
             };
             let raw = candidate.encode_candidate().expect("root authorization");
-            let (ed_sig, pq_sig) = self.sign_domain(ROOT_AUTHORIZATION_DOMAIN, &raw);
+            let pq_sig = self.sign_domain(ROOT_AUTHORIZATION_DOMAIN, &raw);
             RootsBundle {
                 net_id: NET_ID,
-                root_ed25519_pub_der: self.ed.public_key_to_der().expect("root Ed25519 SPKI"),
                 root_mldsa65_pub_der: self.pq.public_key_to_der().expect("root ML-DSA-65 SPKI"),
                 authorizations: vec![SignedRootAuthorization {
                     raw_candidate: raw,
-                    ed25519_signature: ed_sig,
                     mldsa_signature: pq_sig,
                 }],
             }
         }
 
-        /// Both mandatory root signatures over `domain || message`.
-        fn sign_domain(&self, domain: &[u8], message: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        /// The mandatory root ML-DSA-65 signature over `domain || message`.
+        fn sign_domain(&self, domain: &[u8], message: &[u8]) -> Vec<u8> {
             let mut signed = Vec::with_capacity(domain.len() + message.len());
             signed.extend_from_slice(domain);
             signed.extend_from_slice(message);
-            (sign(&self.ed, &signed), sign(&self.pq, &signed))
+            sign(&self.pq, &signed)
         }
     }
 
     fn sign(key: &PKey<Private>, message: &[u8]) -> Vec<u8> {
-        let mut signer = Signer::new_without_digest(key).expect("ML-DSA/Ed25519 signer");
+        let mut signer = Signer::new_without_digest(key).expect("ML-DSA signer");
         signer
             .sign_oneshot_to_vec(message)
             .expect("in-process signature")
@@ -1814,15 +1789,15 @@ mod core_core_tests {
             net_id: NET_ID,
             root_key_fingerprint: pin.fingerprint().expect("root pin fingerprint"),
             overlay_base: [10, 20, 0, 0],
-            version: 1,
+            version: boreas_proto::network_policy::SCHEMA_VERSION,
             seq: 1,
             issued_at: WINDOW_START_US,
             expires: WINDOW_END_US,
         };
         let raw = candidate.encode_tbs().expect("network policy TBS");
         let message = NetworkPolicyCandidate::signature_input(&raw).expect("policy signing input");
-        let (ed_sig, pq_sig) = (sign(&keys.ed, &message), sign(&keys.pq, &message));
-        verify_network_policy(&raw, &ed_sig, &pq_sig, pin, NET_ID, NOW_US)
+        let pq_sig = sign(&keys.pq, &message);
+        verify_network_policy(&raw, &pq_sig, pin, NET_ID, NOW_US)
             .expect("root-signed policy")
             .require_default_runtime()
             .expect("default v4 runtime policy")
@@ -1977,9 +1952,8 @@ mod core_core_tests {
             let keys = RootKeys::generate(7);
             let policy = verified_policy(&keys, &keys.pin());
             let ia = mldsa_key(0x51);
-            let ia_ed = PKey::generate_ed25519().unwrap();
             let ca = ca_certificate(&ia, "test IA", MessageDigest::null());
-            let roots = keys.bundle(&ca, &ia_ed);
+            let roots = keys.bundle(&ca);
             let anchor =
                 AuthorizedTrustAnchor::provision(&roots, policy, &ca.to_pem().unwrap(), NOW_US)
                     .unwrap();
@@ -2018,8 +1992,8 @@ mod core_core_tests {
             }
             .encode_tbs()
             .unwrap();
-            let (ed, pq) = self.keys.sign_domain(SIGNING_DOMAIN, &raw);
-            CoreHopEvidence::new(&raw, &ed, &pq).unwrap()
+            let pq = self.keys.sign_domain(SIGNING_DOMAIN, &raw);
+            CoreHopEvidence::new(&raw, &pq).unwrap()
         }
         fn ev1(&self) -> CoreHopEvidence {
             self.evidence(CORE_ID, GEN1, &self.client, self.policy.policy_digest())
@@ -2268,9 +2242,9 @@ mod core_core_tests {
         }
         .encode_tbs()
         .unwrap();
-        let (mut ed, pq) = f.keys.sign_domain(SIGNING_DOMAIN, &statement);
-        ed[0] ^= 1;
-        let invalid = CoreHopEvidence::new(&statement, &ed, &pq).unwrap();
+        let mut pq = f.keys.sign_domain(SIGNING_DOMAIN, &statement);
+        pq[0] ^= 1;
+        let invalid = CoreHopEvidence::new(&statement, &pq).unwrap();
         let (_, server) = real_tls_tests::pair(
             &f.client(),
             &f.server_with(Fixture::expected(CORE_ID, GEN1), invalid),
@@ -2345,7 +2319,7 @@ mod core_core_tests {
 
     const EDGE2_DEVICE_ID: u16 = 0x0302;
     const EDGE2_GENERATION: u64 = 7;
-    const EDGE_SIGNING_DOMAIN: &[u8] = b"BOREAS-V4-NAMED-EDGE-HOP-KEY-BINDING\0";
+    const EDGE_SIGNING_DOMAIN: &[u8] = boreas_pki::v4_edge_trust::SIGNING_DOMAIN;
 
     /// Core 5 (`server` leaf) is the shared entrance: Core 4 (`client` leaf)
     /// and one named Edge (`edge` leaf, home Core 4) dial it.
@@ -2417,8 +2391,8 @@ mod core_core_tests {
                 expires: WINDOW_END_US,
             };
             let raw = statement.encode_tbs().expect("named Edge TBS");
-            let (ed, pq) = self.base.keys.sign_domain(domain, &raw);
-            EdgeHopEvidence::new(&raw, &ed, &pq).expect("named Edge evidence")
+            let pq = self.base.keys.sign_domain(domain, &raw);
+            EdgeHopEvidence::new(&raw, &pq).expect("named Edge evidence")
         }
 
         /// Edge-built acceptor for Core 5, then upgraded in place.
@@ -2514,7 +2488,7 @@ mod core_core_tests {
             Some(NamedInnerError::CoreBinding)
         );
         // Evidence statement does not decode to a Core hop shape.
-        let garbage = CoreHopEvidence::new(&[0xff; CORE_HOP_TBS_LEN], &[1; 64], &[2; 3309])
+        let garbage = CoreHopEvidence::new(&[0xff; CORE_HOP_TBS_LEN], &[2; 3309])
             .expect("bounded evidence");
         assert_eq!(
             f.mixed_acceptor(vec![(expected, garbage)]).err(),
@@ -2547,8 +2521,8 @@ mod core_core_tests {
         }
         .encode_tbs()
         .unwrap();
-        let (ed, pq) = f.base.keys.sign_domain(SIGNING_DOMAIN, &raw);
-        let other_net = CoreHopEvidence::new(&raw, &ed, &pq).unwrap();
+        let pq = f.base.keys.sign_domain(SIGNING_DOMAIN, &raw);
+        let other_net = CoreHopEvidence::new(&raw, &pq).unwrap();
         assert_eq!(
             f.mixed_acceptor(vec![(expected2, other_net)]).err(),
             Some(NamedInnerError::Policy)
@@ -2560,11 +2534,7 @@ mod core_core_tests {
         inverted[93..101].copy_from_slice(&WINDOW_END_US.to_be_bytes());
         inverted[101..109].copy_from_slice(&WINDOW_START_US.to_be_bytes());
         let valid = f.base.ev1();
-        let inverted = CoreHopEvidence::new(
-            &inverted,
-            valid.ed25519_signature(),
-            valid.mldsa65_signature(),
-        )
+        let inverted = CoreHopEvidence::new(&inverted, valid.mldsa65_signature())
         .unwrap();
         assert_eq!(
             f.mixed_acceptor(vec![(expected2, inverted)]).err(),
@@ -2792,15 +2762,13 @@ mod core_core_tests {
     #[test]
     fn mixed_acceptor_rejects_a_tampered_core_signature() {
         let f = MixedFixture::new();
-        // Same statement bytes, one flipped Ed25519 signature byte: the
+        // Same statement bytes, one flipped ML-DSA signature byte: the
         // candidate is selected by its true SPKI hash and then refused by the
         // full root-signature verification.
         let (expected, evidence) = f.peer_core();
-        let mut ed = evidence.ed25519_signature().to_vec();
-        ed[0] ^= 1;
-        let tampered =
-            CoreHopEvidence::new(evidence.statement(), &ed, evidence.mldsa65_signature())
-                .expect("bounded evidence");
+        let mut pq = evidence.mldsa65_signature().to_vec();
+        pq[0] ^= 1;
+        let tampered = CoreHopEvidence::new(evidence.statement(), &pq).expect("bounded evidence");
         let acceptor = f
             .mixed_acceptor(vec![(expected, tampered)])
             .expect("shared entrance");
@@ -2818,14 +2786,9 @@ mod core_core_tests {
         let edge_expected =
             ExpectedNamedEdgeHop::new(EDGE2_DEVICE_ID, EDGE2_GENERATION).expect("Edge slot");
         let evidence = f.edge_evidence(&f.edge.spki_der, EDGE_SIGNING_DOMAIN);
-        let mut ed = evidence.ed25519_signature;
-        ed[0] ^= 1;
-        let tampered = EdgeHopEvidence::new(
-            &evidence.statement,
-            &ed,
-            evidence.mldsa65_signature.as_slice(),
-        )
-        .expect("bounded evidence");
+        let mut pq = *evidence.mldsa65_signature;
+        pq[0] ^= 1;
+        let tampered = EdgeHopEvidence::new(&evidence.statement, &pq).expect("bounded evidence");
         let acceptor = NamedCoreAcceptor::new(
             &f.base.server.certificate_pem,
             &f.base.server.private_key_pem,

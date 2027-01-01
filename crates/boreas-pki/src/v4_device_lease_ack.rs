@@ -56,7 +56,7 @@ impl AckBody {
         boreas_proto::v4::address::Message::SignedAck {
             lease: self.0.lease, epoch: self.0.lease_epoch, session: self.0.session,
             address: self.0.address, correlation: self.0.nonce,
-            tbs: envelope.tbs, ed25519: envelope.ed25519, mldsa65: envelope.mldsa65,
+            tbs: envelope.tbs, mldsa65: envelope.mldsa65,
         }
     }
 }
@@ -70,7 +70,7 @@ pub(crate) struct VerifiedDeviceAck {
     pub(crate) ack: crate::v4_lease::LeaseAck,
 }
 /// Compare the exact TBS with the persisted certificate's expected body, then
-/// authenticate both device signatures. No authorization result is cached.
+/// authenticate the device ML-DSA-65 signature. No authorization result is cached.
 pub(crate) fn verify_identity(
     envelope: &wire::Envelope, expected: &AckBody,
     identity: &crate::v4_device_identity::VerifiedDeviceIdentity,
@@ -89,7 +89,7 @@ pub(crate) fn verify_identity(
         || attachment.session_id().as_bytes() != expected.session
     { return Err(Error); }
     let input = expected.signature_input().map_err(|_| Error)?;
-    identity.verify_dual_signature(&input, &envelope.ed25519, &envelope.mldsa65, now)
+    identity.verify_mldsa_signature(&input, &envelope.mldsa65, now)
         .map_err(|_| Error)?;
     Ok(VerifiedDeviceAck { ack: crate::v4_lease::LeaseAck::new(
         crate::v4_lease::LeaseId::from_bytes(expected.lease),
@@ -100,24 +100,21 @@ pub(crate) fn verify_identity(
     ) })
 }
 
-/// Sign only an exact verified lease with both locally bound device keys.
+/// Sign only an exact verified lease with the locally bound device ML-DSA-65 key.
 /// This does not persist the ACK; callers must durably retain it before sending.
 pub fn sign_for_identity(
     body: &AckBody, identity: &crate::v4_device_identity::VerifiedDeviceIdentity,
-    attachment: &VerifiedAttachmentGrant, ed_der: &[u8], pq_der: &[u8], now: u64,
+    attachment: &VerifiedAttachmentGrant, pq_der: &[u8], now: u64,
 ) -> Result<wire::Envelope, Error> {
-    crate::v4_device_identity::verify_local_key_binding(identity, ed_der, pq_der)
+    crate::v4_device_identity::verify_local_key_binding(identity, pq_der)
         .map_err(|_| Error)?;
-    let ed = PKey::private_key_from_der(ed_der).map_err(|_| Error)?;
     let pq = PKey::private_key_from_der(pq_der).map_err(|_| Error)?;
-    if !ed.is_a(KeyType::ED25519) || !pq.is_a(KeyType::ML_DSA_65) { return Err(Error); }
+    if !pq.is_a(KeyType::ML_DSA_65) { return Err(Error); }
     let tbs = body.0.encode().map_err(|_| Error)?;
     let input = body.signature_input()?;
-    let ed25519 = Signer::new_without_digest(&ed)
-        .and_then(|mut signer| signer.sign_oneshot_to_vec(&input)).map_err(|_| Error)?;
     let mldsa65 = Signer::new_without_digest(&pq)
         .and_then(|mut signer| signer.sign_oneshot_to_vec(&input)).map_err(|_| Error)?;
-    let envelope = wire::Envelope { tbs, ed25519, mldsa65 };
+    let envelope = wire::Envelope { tbs, mldsa65 };
     envelope.encode().map_err(|_| Error)?;
     verify_identity(&envelope, body, identity, attachment, now)?;
     Ok(envelope)

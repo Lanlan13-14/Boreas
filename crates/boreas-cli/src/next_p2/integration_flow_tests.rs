@@ -106,7 +106,7 @@ fn end_to_end_invite_crash_recovery_client_server_artifacts_roundtrip() {
         invite_id,
         transaction_id: inflight.transaction_id,
         request_digest: wire.request_digest,
-        public_key_binding: sha256_of(&wire.ed_pub_der),
+        public_key_binding: sha256_of(&wire.mldsa_pub_der),
     };
     let reply1 = svc.submit_request(req1, now_us, issue1).expect("first issuance");
     let (ordinal1, bytes1, digest1) = match reply1 {
@@ -119,14 +119,14 @@ fn end_to_end_invite_crash_recovery_client_server_artifacts_roundtrip() {
 
     // 4. Simulate crash of server AND client BEFORE server marks delivered.
     let orig_tx = inflight.transaction_id;
-    let orig_seed = inflight.ed_seed;
+    let orig_seed = inflight.mldsa_seed;
     drop(svc);
     drop(inflight);
 
     // Client restarts: must get SAME transaction_id and same key seeds!
     let reopened_client = load_or_create_inflight(&client_state_dir, invite_id, &id_hex, &secret32, now_us + 10_000_000).unwrap();
     assert_eq!(reopened_client.transaction_id, orig_tx);
-    assert_eq!(reopened_client.ed_seed, orig_seed);
+    assert_eq!(reopened_client.mldsa_seed, orig_seed);
 
     // Server restarts from WAL: counter and recover binding preserved!
     let mut reopened_svc = PersistentInviteService::open(&server_dir, now_us + 10_000_000).unwrap();

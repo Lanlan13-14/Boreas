@@ -22,7 +22,7 @@ use crate::{
     management::IssuerScope,
     root_authorization::{NetworkRootPin, VerifiedIssuerAuthorization},
     v4_address_store::{Checkpoint, Head},
-    v4_core_trust::verify_root_signatures,
+    v4_core_trust::verify_root_signature,
     v4_reconcile::CurrentPeerGrant,
     v4_reconcile_checkpoint::grant_digest,
     v4_revocation_event::{VerifiedOfflineRevokerBinding, VerifiedRevokerKeys},
@@ -32,8 +32,8 @@ use boreas_proto::v4_reconcile::Namespace;
 use openssl::sha::sha256;
 use std::{collections::BTreeMap, io, sync::Mutex};
 
-pub const DOMAIN: &[u8] = b"BOREAS-NEXT-CURRENT-AUTHORITY-MANIFEST\0\x01";
-const MAGIC: &[u8; 8] = b"BRAM\0\0\0\x01";
+pub const DOMAIN: &[u8] = b"BOREAS-NEXT-CURRENT-AUTHORITY-MANIFEST-V2\0\x02";
+const MAGIC: &[u8; 8] = b"BRAM\0\0\0\x02";
 const ENTRY: usize = 1 + 32 + 49 + 32;
 const HEADER: usize = 8 + 16 + 32 + 32 + 8 + 8 + 8 + 1;
 fn bad() -> io::Error {
@@ -231,7 +231,6 @@ impl Manifest {
 /// anti-rollback, active grants or revocation status.
 pub fn verify_manifest(
     raw: &[u8],
-    ed: &[u8],
     pq: &[u8],
     root: &NetworkRootPin,
     policy: &VerifiedNetworkContext,
@@ -252,7 +251,7 @@ pub fn verify_manifest(
     {
         return Err(bad());
     }
-    verify_root_signatures(root, DOMAIN, raw, ed, pq).map_err(|_| bad())?;
+    verify_root_signature(root, DOMAIN, raw, pq).map_err(|_| bad())?;
     Ok(m)
 }
 
@@ -297,7 +296,6 @@ impl<C: Checkpoint> AuthorityView<C> {
     #[allow(clippy::too_many_arguments)]
     pub fn open(
         raw: &[u8],
-        ed: &[u8],
         pq: &[u8],
         root: &NetworkRootPin,
         policy: &VerifiedNetworkContext,
@@ -307,7 +305,7 @@ impl<C: Checkpoint> AuthorityView<C> {
         now: u64,
         provision: bool,
     ) -> io::Result<Self> {
-        let m = verify_manifest(raw, ed, pq, root, policy, now)?;
+        let m = verify_manifest(raw, pq, root, policy, now)?;
         let mut gs = BTreeMap::new();
         for grant in grants {
             let record = grant.issuer_record();
@@ -421,7 +419,6 @@ impl<C: Checkpoint> AuthorityView<C> {
     #[allow(clippy::too_many_arguments)]
     pub fn open_pending(
         raw: &[u8],
-        ed: &[u8],
         pq: &[u8],
         root: &NetworkRootPin,
         policy: &VerifiedNetworkContext,
@@ -438,7 +435,6 @@ impl<C: Checkpoint> AuthorityView<C> {
         // entries it validated, never a bridge from offline to session keys.
         let _proof = OfflineGrantIndex::bind(
             raw,
-            ed,
             pq,
             root,
             policy,
@@ -447,7 +443,7 @@ impl<C: Checkpoint> AuthorityView<C> {
             None,
             now,
         )?;
-        let m = verify_manifest(raw, ed, pq, root, policy, now)?;
+        let m = verify_manifest(raw, pq, root, policy, now)?;
         // The same operational-grant checks as `open`.
         let mut gs = BTreeMap::new();
         for grant in grants {
@@ -607,7 +603,6 @@ impl<C: Checkpoint> AuthorityView<C> {
     pub fn advance(
         &self,
         raw: &[u8],
-        ed: &[u8],
         pq: &[u8],
         root: &NetworkRootPin,
         policy: &VerifiedNetworkContext,
@@ -617,7 +612,7 @@ impl<C: Checkpoint> AuthorityView<C> {
     ) -> io::Result<()> {
         let mut s = self.state.lock().map_err(|_| bad())?;
         Self::check_state(&mut s, now)?;
-        let next = verify_manifest(raw, ed, pq, root, policy, now)?;
+        let next = verify_manifest(raw, pq, root, policy, now)?;
         if next.net != s.manifest.net
             || next.root != s.manifest.root
             || next.policy != s.manifest.policy
@@ -836,7 +831,6 @@ impl OfflineGrantIndex {
     #[allow(clippy::too_many_arguments)]
     pub fn bind(
         raw: &[u8],
-        manifest_ed25519: &[u8],
         manifest_mldsa65: &[u8],
         root: &NetworkRootPin,
         policy: &VerifiedNetworkContext,
@@ -845,7 +839,7 @@ impl OfflineGrantIndex {
         previous: Option<&Self>,
         now: u64,
     ) -> io::Result<Self> {
-        let manifest = verify_manifest(raw, manifest_ed25519, manifest_mldsa65, root, policy, now)
+        let manifest = verify_manifest(raw, manifest_mldsa65, root, policy, now)
             .map_err(|_| bad())?;
         if Manifest::decode(raw)? != manifest
             || now < manifest.not_before

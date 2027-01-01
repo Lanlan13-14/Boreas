@@ -11,14 +11,14 @@ struct Fixture{root:(PKey<Private>,PKey<Private>),ia:(PKey<Private>,PKey<Private
 impl Fixture{
  fn new()->Self{
   let root=pair(1);let ia=pair(2);let core=pair(3);let status=pair(4);let node=pair(5);
-  let pin=NetworkRootPin::provisioned(NET,root.0.public_key_to_der().unwrap(),MldsaParameterSet::Mldsa65,root.1.public_key_to_der().unwrap()).unwrap();
-  let policy=NetworkPolicyCandidate{net_id:NET,root_key_fingerprint:pin.fingerprint().unwrap(),overlay_base:[10,20,0,0],version:1,seq:1,issued_at:100,expires:10_000};
+  let pin=NetworkRootPin::provisioned(NET,MldsaParameterSet::Mldsa65,root.1.public_key_to_der().unwrap()).unwrap();
+  let policy=NetworkPolicyCandidate{net_id:NET,root_key_fingerprint:pin.fingerprint().unwrap(),overlay_base:[10,20,0,0],version: boreas_proto::network_policy::SCHEMA_VERSION,seq:1,issued_at:100,expires:10_000};
   let raw=policy.encode_tbs().unwrap();let msg=NetworkPolicyCandidate::signature_input(&raw).unwrap();
-  let policy=crate::verify_network_policy(&raw,&sign(&root.0,&msg),&sign(&root.1,&msg),&pin,NET,100).unwrap().require_default_runtime().unwrap();
+  let policy=crate::verify_network_policy(&raw,&sign(&root.1,&msg),&pin,NET,100).unwrap().require_default_runtime().unwrap();
   let grant=|keys:&(PKey<Private>,PKey<Private>),id:u8,purpose,scope,expires|{
-   let c=RootAuthorizationCandidate{net_id:NET,issuer_key_id:vec![id],issuer_generation:1,purpose,ed25519_public_key_der:keys.0.public_key_to_der().unwrap(),mldsa_parameter_set:MldsaParameterSet::Mldsa65,mldsa_public_key_der:keys.1.public_key_to_der().unwrap(),scope,not_before:100,expires,chain_depth:1,may_delegate:false};
-   let raw=c.encode_candidate().unwrap();let mut msg=b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE\0".to_vec();msg.extend_from_slice(&raw);
-   root_authorization::verify_raw(&raw,&sign(&root.0,&msg),&sign(&root.1,&msg),&pin,NET,100).unwrap()
+   let c=RootAuthorizationCandidate{net_id:NET,issuer_key_id:vec![id],issuer_generation:1,purpose,mldsa_parameter_set:MldsaParameterSet::Mldsa65,mldsa_public_key_der:keys.1.public_key_to_der().unwrap(),scope,not_before:100,expires,chain_depth:1,may_delegate:false};
+   let raw=c.encode_candidate().unwrap();let mut msg=b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE-V2\0".to_vec();msg.extend_from_slice(&raw);
+   root_authorization::verify_raw(&raw,&sign(&root.1,&msg),&pin,NET,100).unwrap()
   };
   let ia_grant=grant(&ia,2,Purpose::Identity,Scope::Identity{roles:vec![crate::NodeRole::Edge,crate::NodeRole::Core],home_cores:vec![1]},500);
   let core_grant=grant(&core,3,Purpose::CoreOperational,Scope::CoreOperational{core_id:1},900);
@@ -30,14 +30,14 @@ impl Fixture{
   let subject=match &body{ObjectBody::NodeIdentity(n)=>SubjectIdentity::Node(n.node_id),ObjectBody::StatusSnapshot(_)=>SubjectIdentity::Network,_=>panic!("fixture")};
   let object=ManagementObject{net_id:NET,issuer_key_id:vec![issuer],issuer_generation:1,subject_identity:subject,seq:generation,issued_at:issued,expires,extensions:Vec::new(),body};
   let raw=objects::encode_tbs(&object).unwrap();let msg=objects::signature_input(&raw,object.body.object_type(),MANAGEMENT_SCHEMA_VERSION).unwrap();
-  SignedObject{object_type:object.body.object_type(),raw_tbs:raw,signers:vec![SignerSignatures{role:SignerRole::Primary,ed25519:sign(&keys.0,&msg).try_into().unwrap(),mldsa_parameter_set:MldsaParameterSet::Mldsa65,mldsa:sign(&keys.1,&msg)}]}.encode().unwrap()
+  SignedObject{object_type:object.body.object_type(),raw_tbs:raw,signers:vec![SignerSignatures{role:SignerRole::Primary,mldsa_parameter_set:MldsaParameterSet::Mldsa65,mldsa:sign(&keys.1,&msg)}]}.encode().unwrap()
  }
- fn identity(&self,generation:u64,expires:u64,role:NodeRole)->Vec<u8>{let octet=if role==NodeRole::Core{1}else{2};self.management(ObjectBody::NodeIdentity(NodeIdentity{net_id:NET,node_id:octet as u16,home_core_id:1,vip:[10,20,1,octet],vip6:[0;16],role,mldsa_parameter_set:MldsaParameterSet::Mldsa65,identity_pub_mldsa:self.node.1.raw_public_key().unwrap(),identity_pub_ed25519:self.node.0.raw_public_key().unwrap().try_into().unwrap(),identity_generation:generation,not_before:100,expires,scope:Vec::new()}),2,&self.ia,generation,100,expires)}
+ fn identity(&self,generation:u64,expires:u64,role:NodeRole)->Vec<u8>{let octet=if role==NodeRole::Core{1}else{2};self.management(ObjectBody::NodeIdentity(NodeIdentity{net_id:NET,node_id:octet as u16,home_core_id:1,vip:[10,20,1,octet],vip6:[0;16],role,mldsa_parameter_set:MldsaParameterSet::Mldsa65,identity_pub_mldsa:self.node.1.raw_public_key().unwrap(),identity_generation:generation,not_before:100,expires,scope:Vec::new()}),2,&self.ia,generation,100,expires)}
  fn directory(&self,raw_identity:&[u8])->(VerifiedMembership,VerifiedEndpoints){let signed=SignedObject::decode(raw_identity).unwrap();let body=objects::decode_tbs(&signed.raw_tbs).unwrap();let ObjectBody::NodeIdentity(node)=body.body else{panic!()};
   let membership=Membership{net:NET,root:self.policy.root_key_fingerprint(),policy:self.policy.policy_digest(),seq:1,issued:100,expires:800,members:vec![Member{core:1,identity_generation:node.identity_generation,identity_hash:openssl::sha::sha256(&signed.raw_tbs)}]};
-  let raw=signing::sign_membership_offline(&membership,&self.pin,&self.policy,&self.root.0.private_key_to_der().unwrap(),&self.root.1.private_key_to_der().unwrap(),100).unwrap();let membership=verify_membership(&raw,&self.pin,&self.policy,100).unwrap();
+  let raw=signing::sign_membership_offline(&membership,&self.pin,&self.policy,&self.root.1.private_key_to_der().unwrap(),100).unwrap();let membership=verify_membership(&raw,&self.pin,&self.policy,100).unwrap();
   let body=Endpoints{net:NET,policy:self.policy.policy_digest(),issuer:vec![3],issuer_generation:1,core:1,identity_generation:node.identity_generation,identity_hash:membership.body.members[0].identity_hash,seq:1,issued:100,expires:700,locators:vec![wire::Locator{service:wire::Service::Directory,url:"direct://127.0.0.1:7".into(),region:"ap".into(),weight:1,capacity:1}]};
-  let signer=signing::EndpointSigner::new(self.core_grant.clone(),&self.core.0.private_key_to_der().unwrap(),&self.core.1.private_key_to_der().unwrap()).unwrap();
+  let signer=signing::EndpointSigner::new(self.core_grant.clone(),&self.core.1.private_key_to_der().unwrap()).unwrap();
   let raw=signer.issue(&body,&membership,&self.policy,100).unwrap();let endpoint=verify_endpoints(&raw,&self.core_grant,&membership,&self.policy,100).unwrap();(membership,endpoint)
  }
 }
@@ -50,11 +50,11 @@ fn identity_revalidation_retains_root_window_and_rejects_oob_and_backdating(){
  let changed=f.identity(2,1000,NodeRole::Core);trust.verify_and_authorize(&changed,100).unwrap();assert!(trust.revalidate_node_identity(&raw,&f.policy,100).is_err());
 }
 #[test]
-fn endpoint_chain_checks_complete_tuple_time_and_both_signatures(){
+fn endpoint_chain_checks_complete_tuple_time_and_mldsa_signature(){
  let f=Fixture::new();let raw=f.identity(1,1000,NodeRole::Core);let(membership,endpoint)=f.directory(&raw);
  assert_eq!(endpoint.valid_until(&membership,&f.policy),700);assert!(endpoint.check_current(&membership,&f.policy,99).is_err());assert!(endpoint.check_current(&membership,&f.policy,700).is_err());
- for pq in [false,true]{let mut envelope=Envelope::decode(endpoint.raw()).unwrap();if pq{envelope.pq[0]^=1;}else{envelope.ed[0]^=1;}assert!(verify_endpoints(&envelope.encode().unwrap(),&f.core_grant,&membership,&f.policy,100).is_err());}
- let mut body=endpoint.body.clone();body.core=2;let signer=signing::EndpointSigner::new(f.core_grant.clone(),&f.core.0.private_key_to_der().unwrap(),&f.core.1.private_key_to_der().unwrap()).unwrap();assert!(signer.issue(&body,&membership,&f.policy,100).is_err());
+ {let mut envelope=Envelope::decode(endpoint.raw()).unwrap();envelope.pq[0]^=1;assert!(verify_endpoints(&envelope.encode().unwrap(),&f.core_grant,&membership,&f.policy,100).is_err());}
+ let mut body=endpoint.body.clone();body.core=2;let signer=signing::EndpointSigner::new(f.core_grant.clone(),&f.core.1.private_key_to_der().unwrap()).unwrap();assert!(signer.issue(&body,&membership,&f.policy,100).is_err());
 }
 
 #[cfg(target_os="linux")]
@@ -86,7 +86,7 @@ fn attachment_cached_cutoff_includes_subject_identity_and_its_root_delegation(){
   let raw=f.identity(1,identity_expiry,NodeRole::Edge);let mut trust=f.trust();trust.verify_and_authorize(&raw,100).unwrap();
   let object=ManagementObject{net_id:NET,issuer_key_id:vec![3],issuer_generation:1,subject_identity:SubjectIdentity::Node(2),seq:1,issued_at:100,expires:800,extensions:Vec::new(),body:ObjectBody::AttachmentLease(AttachmentLease{node_id:2,identity_generation:1,attach_generation:1,target_core_id:1,not_before:100,expires:800})};
   let tbs=objects::encode_tbs(&object).unwrap();let msg=objects::signature_input(&tbs,object.body.object_type(),MANAGEMENT_SCHEMA_VERSION).unwrap();
-  let raw=SignedObject{object_type:object.body.object_type(),raw_tbs:tbs,signers:vec![SignerSignatures{role:SignerRole::Primary,ed25519:sign(&f.node.0,&msg).try_into().unwrap(),mldsa_parameter_set:MldsaParameterSet::Mldsa65,mldsa:sign(&f.node.1,&msg)},SignerSignatures{role:SignerRole::CoSign,ed25519:sign(&f.core.0,&msg).try_into().unwrap(),mldsa_parameter_set:MldsaParameterSet::Mldsa65,mldsa:sign(&f.core.1,&msg)}]}.encode().unwrap();
+  let raw=SignedObject{object_type:object.body.object_type(),raw_tbs:tbs,signers:vec![SignerSignatures{role:SignerRole::Primary,mldsa_parameter_set:MldsaParameterSet::Mldsa65,mldsa:sign(&f.node.1,&msg)},SignerSignatures{role:SignerRole::CoSign,mldsa_parameter_set:MldsaParameterSet::Mldsa65,mldsa:sign(&f.core.1,&msg)}]}.encode().unwrap();
   let lease=trust.verify_and_authorize(&raw,100).unwrap();assert_eq!(lease.valid_until(),cutoff);assert!(trust.verify_and_authorize(&raw,cutoff).is_err());
  }
 }

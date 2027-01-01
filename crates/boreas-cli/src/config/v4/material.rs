@@ -28,7 +28,7 @@
 //!
 //! * Base64 is standard padded alphabet only, with canonical zero pad bits and
 //!   no whitespace.
-//! * The root pin and Ed25519 signatures are exact-length lowercase hex.
+//! * The root pin is exact-length lowercase hex.
 //!   ML-DSA-65 signatures additionally accept the compact `base64:`-prefixed
 //!   canonical Base64 spelling (see `decode_signature_box`); provisioning
 //!   renders only the compact form, which keeps multi-Core evidence inside
@@ -36,20 +36,18 @@
 //! * PEM is exactly one bounded `CERTIFICATE` or `PRIVATE KEY` block; private
 //!   key bytes are never rendered by `Debug`.
 //!
-//! The Edge `[hop]` contains `edge-hop`, `edge-hop-ed25519` and
+//! The Edge `[hop]` contains `edge-hop` and
 //! `edge-hop-mldsa65`: the root-signed local identity proof is checked against
 //! the actual configured certificate SPKI before constructing the client. Its
 //! validity bounds the runtime, but it is not a revocation-status proof.
 //!
 //! No old key names, aliases, migration or fallback parser exists. A Core may
-//! additionally supply all five `[hop]` fields `membership`, `local-identity`,
-//! `identity-authority`, `identity-authority-ed25519`, and
-//! `identity-authority-mldsa65`. The first three are canonical padded standard
-//! base64 of the signed membership envelope, signed NodeIdentity envelope, and
-//! root IdentityAuthority authorization candidate respectively. The remaining
-//! two are root signatures over the candidate (Ed25519 lowercase hex;
-//! ML-DSA-65 in either legacy lowercase hex or the compact `base64:` form). Leaving
-//! all five absent preserves existing configurations, but cannot make the
+//! additionally supply all four `[hop]` fields `membership`, `local-identity`,
+//! `identity-authority`, and `identity-authority-mldsa65`. The first three are
+//! canonical padded standard Base64 of the signed membership, signed NodeIdentity
+//! and root IdentityAuthority authorization candidate. The last is its root
+//! ML-DSA-65 signature (lowercase hex or the compact `base64:` form). Leaving
+//! all four absent preserves existing configurations, but cannot make the
 //! revocation gate ready. Any partial or invalid set is rejected.
 //! Verification here is not durable anti-rollback, revocation status, or peer
 //! reconciliation; consumers must independently enforce all three.
@@ -134,7 +132,6 @@ const MAX_OPERATIONAL_GRANT_BASE64: usize = 16 * 1024;
 const MAX_CERTIFICATE_PEM: usize = 64 * 1024;
 const MAX_PRIVATE_KEY_PEM: usize = 16 * 1024;
 const MAX_PEM_LINE: usize = 64;
-const ED25519_SIGNATURE_LEN: usize = 64;
 const MLDSA65_SIGNATURE_LEN: usize = 3309;
 /// Largest encoded signed address directory accepted. `boreas_pki` owns the
 /// real TBS bound (64 KiB); this keeps one `[hop]` document inside the member
@@ -308,7 +305,6 @@ pub struct Material {
     root_fingerprint: [u8; 32],
     identity_ca_pem: Vec<u8>,
     policy_tbs: Vec<u8>,
-    policy_ed25519: [u8; ED25519_SIGNATURE_LEN],
     policy_mldsa65: Box<[u8; MLDSA65_SIGNATURE_LEN]>,
     expected_core: ExpectedCoreHop,
     core_statement: CoreHopStatement,
@@ -404,8 +400,6 @@ impl Material {
             return Err(MaterialError::InvalidBase64);
         }
         let policy_tbs = decode_base64(config.trust.policy.as_str(), MAX_POLICY_TBS)?;
-        let policy_ed25519 =
-            decode_hex_array::<ED25519_SIGNATURE_LEN>(required_str(hop, "policy-ed25519")?)?;
         let policy_mldsa65 =
             decode_signature_box::<MLDSA65_SIGNATURE_LEN>(required_str(hop, "policy-mldsa65")?)?;
 
@@ -525,7 +519,6 @@ impl Material {
             root_fingerprint,
             identity_ca_pem,
             policy_tbs,
-            policy_ed25519,
             policy_mldsa65,
             expected_core,
             core_statement,
@@ -608,7 +601,6 @@ impl Material {
     pub fn provision(&self, now_us: u64) -> Result<ProvisionedMaterial, MaterialError> {
         let policy = verify_network_policy(
             &self.policy_tbs,
-            &self.policy_ed25519,
             &self.policy_mldsa65[..],
             &self.root_pin,
             self.network,
@@ -629,7 +621,6 @@ impl Material {
                 .map_err(MaterialError::TrustAnchor)?;
         let access = verify_initial_access(&InitialAccessVerification {
             statement: &self.access.statement,
-            ed25519_signature: &self.access.ed25519,
             mldsa65_signature: &self.access.mldsa65[..],
             root: &self.root_pin,
             policy: &policy,
@@ -674,21 +665,14 @@ impl Material {
                     now_us,
                 )?;
                 if let Some(dynamic_context) = dynamic.as_ref() {
-                    let ed_pem = self
-                        .local
-                        .device_ed25519_private_pem
-                        .as_ref()
-                        .ok_or(MaterialError::DynamicMaterial)?;
                     let pq_pem = self
                         .local
                         .device_mldsa65_private_pem
                         .as_ref()
                         .ok_or(MaterialError::DynamicMaterial)?;
-                    let ed_der = private_key_der(ed_pem)
-                        .map_err(|_| MaterialError::DynamicMaterial)?;
                     let pq_der = private_key_der(pq_pem)
                         .map_err(|_| MaterialError::DynamicMaterial)?;
-                    verify_local_key_binding(dynamic_context.identity(), &ed_der, &pq_der)
+                    verify_local_key_binding(dynamic_context.identity(), &pq_der)
                         .map_err(|_| MaterialError::DynamicMaterial)?;
                 }
                 Ok(ProvisionedMaterial::Edge(Box::new(ProvisionedEdge {
@@ -712,7 +696,6 @@ impl Material {
                 let core_spki = core_leaf_spki(&self.local.certificate_pem)?;
                 let core_hop = verify_core_hop_key_binding(&CoreHopVerification {
                     statement: &self.core_hop.statement,
-                    ed25519_signature: &self.core_hop.ed25519,
                     mldsa65_signature: &self.core_hop.mldsa65[..],
                     root: &self.root_pin,
                     expected_core: self.expected_core,
@@ -728,7 +711,6 @@ impl Material {
                     .ok_or(MaterialError::OperationalGrant)?;
                 let verified_operational = verify_core_operational_grant(
                     &operational.raw,
-                    &operational.ed25519,
                     &operational.mldsa65[..],
                     &self.root_pin,
                     &core_hop,
@@ -738,7 +720,6 @@ impl Material {
 
                 let operational_authorization = verify_root_authorization(
                     &operational.raw,
-                    &operational.ed25519,
                     &operational.mldsa65[..],
                     &self.root_pin,
                     self.network,
@@ -766,7 +747,6 @@ impl Material {
                 let verified_revocation =
                     verify_edge_access_revoker_grant(&RevokeGrantVerification {
                         grant: &revocation.raw,
-                        ed25519_signature: &revocation.ed25519,
                         mldsa65_signature: &revocation.mldsa65[..],
                         root: &self.root_pin,
                         policy: &policy,
@@ -850,7 +830,6 @@ impl Material {
         };
         let verified = verify_static_assignment(&StaticAssignmentVerification {
             statement: &raw.statement,
-            ed25519_signature: &raw.ed25519,
             mldsa65_signature: &raw.mldsa65[..],
             root: &self.root_pin,
             policy,
@@ -938,7 +917,6 @@ impl ProvisionedEdge {
     pub fn edge_client(&self) -> Result<NamedEdgeClient, MaterialError> {
         let evidence = CoreHopEvidence::new(
             &self.core_hop.statement,
-            &self.core_hop.ed25519,
             &self.core_hop.mldsa65[..],
         )
         .map_err(MaterialError::NamedHop)?;
@@ -963,34 +941,22 @@ impl ProvisionedEdge {
         &self.local.private_key_pem
     }
 
-    /// Device Ed25519 private key PEM, when configured. Dynamic Edges that
-    /// reach provisioning have this key bound to the verified device identity.
-    /// Callers must not log or persist it.
-    pub fn device_ed25519_private_pem(&self) -> Option<&[u8]> {
-        self.local.device_ed25519_private_pem.as_deref()
-    }
-
     /// Device ML-DSA-65 private key PEM, when configured. Callers must not
     /// log or persist it.
     pub fn device_mldsa65_private_pem(&self) -> Option<&[u8]> {
         self.local.device_mldsa65_private_pem.as_deref()
     }
 
-    /// Return the device signing keys as PKCS#8 DER for SignedAck. The
-    /// dynamic provisioning path already verified their binding to the
+    /// Return the device ML-DSA-65 signing key as PKCS#8 DER for SignedAck. The
+    /// dynamic provisioning path already verified its binding to the
     /// provisioned device identity; static Edges fail closed here.
-    pub fn device_private_keys_der(&self) -> Result<(Vec<u8>, Vec<u8>), MaterialError> {
-        let ed_pem = self
-            .local
-            .device_ed25519_private_pem
-            .as_ref()
-            .ok_or(MaterialError::DynamicMaterial)?;
+    pub fn device_private_key_der(&self) -> Result<Vec<u8>, MaterialError> {
         let pq_pem = self
             .local
             .device_mldsa65_private_pem
             .as_ref()
             .ok_or(MaterialError::DynamicMaterial)?;
-        Ok((private_key_der(ed_pem)?, private_key_der(pq_pem)?))
+        private_key_der(pq_pem)
     }
 
     pub fn expected_core(&self) -> ExpectedCoreHop {
@@ -1016,13 +982,10 @@ impl ProvisionedEdge {
         self.dynamic.as_ref()
     }
 
-    /// Ed25519 and ML-DSA65 device private-key PEMs (present only when the
-    /// dynamic device-key bundle was configured and key-bound at provision).
-    pub fn device_private_key_pems(&self) -> Option<(&[u8], &[u8])> {
-        Some((
-            self.local.device_ed25519_private_pem.as_deref()?,
-            self.local.device_mldsa65_private_pem.as_deref()?,
-        ))
+    /// ML-DSA65 device private-key PEM (present only when the dynamic
+    /// device-key bundle was configured and key-bound at provision).
+    pub fn device_private_key_pem(&self) -> Option<&[u8]> {
+        self.local.device_mldsa65_private_pem.as_deref()
     }
 
     /// Fail-closed dynamic context for an Edge that must hold an address.
@@ -1040,7 +1003,6 @@ impl ProvisionedEdge {
     ) -> Result<VerifiedCoreOperational, MaterialError> {
         verify_core_operational_grant(
             &self.core_operational.raw,
-            &self.core_operational.ed25519,
             &self.core_operational.mldsa65[..],
             &self.root_pin,
             core_hop,
@@ -1096,7 +1058,6 @@ impl ProvisionedCore {
     pub fn core_acceptor(&self) -> Result<NamedCoreAcceptor, MaterialError> {
         let evidence = EdgeHopEvidence::new(
             &self.edge_hop.statement,
-            &self.edge_hop.ed25519,
             &self.edge_hop.mldsa65[..],
         )
         .map_err(MaterialError::NamedHop)?;
@@ -1174,7 +1135,6 @@ impl ProvisionedCore {
     pub fn verify_edge_key(&self, spki_der: &[u8], now_us: u64) -> Result<[u8; 32], MaterialError> {
         let proof = verify_named_edge_hop_binding(&NamedEdgeHopVerification {
             statement: &self.edge_hop.statement,
-            ed25519_signature: &self.edge_hop.ed25519,
             mldsa65_signature: &self.edge_hop.mldsa65[..],
             root: &self.root_pin,
             expected_edge: self.expected_edge,
@@ -1196,7 +1156,6 @@ impl ProvisionedCore {
     ) -> Result<(ExpectedNamedEdgeHop, EdgeHopEvidence), MaterialError> {
         let evidence = EdgeHopEvidence::new(
             &self.edge_hop.statement,
-            &self.edge_hop.ed25519,
             &self.edge_hop.mldsa65[..],
         )
         .map_err(MaterialError::NamedHop)?;
@@ -1237,10 +1196,6 @@ impl ProvisionedCore {
         &self.local.private_key_pem
     }
 
-    /// Ed25519 operational private key PEM, when the config supplied one.
-    pub fn operational_ed25519_private_pem(&self) -> Option<&[u8]> {
-        self.local.operational_ed25519_private_pem.as_deref()
-    }
 
     /// Trust anchor already checked against the configured root pin.
     pub fn trust_anchor(&self) -> &AuthorizedTrustAnchor {
@@ -1251,7 +1206,6 @@ impl ProvisionedCore {
     pub fn core_hop_evidence(&self) -> Result<CoreHopEvidence, MaterialError> {
         CoreHopEvidence::new(
             &self.core_hop_bytes.statement,
-            &self.core_hop_bytes.ed25519,
             &self.core_hop_bytes.mldsa65[..],
         )
         .map_err(MaterialError::NamedHop)
@@ -1292,12 +1246,6 @@ impl ProvisionedCore {
         {
             return Err(MaterialError::ReconciliationMaterial);
         }
-        let ed_pem = self
-            .local
-            .operational_ed25519_private_pem
-            .as_ref()
-            .ok_or(MaterialError::LocalIdentity)?;
-        let ed_der = private_key_der(ed_pem)?;
         let pq_der = private_key_der(&self.local.private_key_pem)?;
         boreas_pki::v4_revocation_ack_signer::OperationalAckSigner::new(
             self.operational_authorization.clone(),
@@ -1310,13 +1258,12 @@ impl ProvisionedCore {
             now_us,
             expires,
             residual_digest,
-            &ed_der,
             &pq_der,
         )
         .map_err(|_| MaterialError::RevocationAuthority)
     }
 
-    /// Bind both provisioned Core private keys to the verified operational grant.
+    /// Bind the provisioned Core ML-DSA-65 private key to the verified operational grant.
     ///
     /// `binding` must come from the same live named connection. This uses no
     /// root key; the operational grant is already verified in [`Self`].
@@ -1324,17 +1271,10 @@ impl ProvisionedCore {
         &self,
         binding: ChannelBinding,
     ) -> Result<CoreAttachmentSigner, MaterialError> {
-        let ed25519_pem = self
-            .local
-            .operational_ed25519_private_pem
-            .as_ref()
-            .ok_or(MaterialError::LocalIdentity)?;
-        let ed25519_der = private_key_der(ed25519_pem)?;
         let mldsa65_der = private_key_der(&self.local.private_key_pem)?;
         CoreAttachmentSigner::new(
             self.operational.verified().clone(),
             binding,
-            &ed25519_der,
             &mldsa65_der,
         )
         .map_err(|_| MaterialError::AttachmentSigner)
@@ -1343,31 +1283,16 @@ impl ProvisionedCore {
     /// Bind the same restricted Core key to static-permit issuance. No channel
     /// binding is needed: a permit is bound to the attachment, not to the
     /// exporter directly.
-    /// Exact operational Ed25519/ML-DSA65 private-key DER bytes, checked
-    /// against the verified operational grant by `LeaseSigner` on use.
-    pub fn operational_private_keys_der(&self) -> Result<(Vec<u8>, Vec<u8>), MaterialError> {
-        let ed_pem = self
-            .local
-            .operational_ed25519_private_pem
-            .as_ref()
-            .ok_or(MaterialError::LocalIdentity)?;
-        Ok((
-            private_key_der(ed_pem)?,
-            private_key_der(&self.local.private_key_pem)?,
-        ))
+    /// Exact operational ML-DSA-65 private-key DER bytes, checked against
+    /// the verified operational grant by `LeaseSigner` on use.
+    pub fn operational_private_key_der(&self) -> Result<Vec<u8>, MaterialError> {
+        private_key_der(&self.local.private_key_pem)
     }
 
     pub fn static_permit_signer(&self) -> Result<CoreStaticPermitSigner, MaterialError> {
-        let ed25519_pem = self
-            .local
-            .operational_ed25519_private_pem
-            .as_ref()
-            .ok_or(MaterialError::LocalIdentity)?;
-        let ed25519_der = private_key_der(ed25519_pem)?;
         let mldsa65_der = private_key_der(&self.local.private_key_pem)?;
         CoreStaticPermitSigner::new(
             self.operational.verified().clone(),
-            &ed25519_der,
             &mldsa65_der,
         )
         .map_err(|_| MaterialError::AttachmentSigner)
@@ -1450,7 +1375,6 @@ struct ReconciliationBytes {
     membership: Vec<u8>,
     identity: Vec<u8>,
     identity_authority: Vec<u8>,
-    identity_authority_ed25519: [u8; ED25519_SIGNATURE_LEN],
     identity_authority_mldsa65: Box<[u8; MLDSA65_SIGNATURE_LEN]>,
 }
 
@@ -1460,7 +1384,6 @@ impl ReconciliationBytes {
             "membership",
             "local-identity",
             "identity-authority",
-            "identity-authority-ed25519",
             "identity-authority-mldsa65",
         ];
         let present = KEYS.iter().filter(|key| hop.contains_key(**key)).count();
@@ -1474,10 +1397,6 @@ impl ReconciliationBytes {
             membership: decode_base64(required_str(hop, "membership")?, 12 * 1024)?,
             identity: decode_base64(required_str(hop, "local-identity")?, 16 * 1024)?,
             identity_authority: decode_base64(required_str(hop, "identity-authority")?, 16 * 1024)?,
-            identity_authority_ed25519: decode_hex_array(required_str(
-                hop,
-                "identity-authority-ed25519",
-            )?)?,
             identity_authority_mldsa65: decode_signature_box(required_str(
                 hop,
                 "identity-authority-mldsa65",
@@ -1497,7 +1416,6 @@ impl ReconciliationBytes {
             .map_err(|_| MaterialError::ReconciliationMaterial)?;
         let identity_authorization = verify_root_authorization(
             &self.identity_authority,
-            &self.identity_authority_ed25519,
             &self.identity_authority_mldsa65[..],
             root,
             policy.net_id(),
@@ -1583,10 +1501,10 @@ impl ReconciliationBytes {
 ///   `Directory::decode` here and root-verified with `verify_directory`
 ///   against the provisioned policy. Never the config `addressing.pool`.
 /// * `directory-ed25519` / `directory-mldsa65` — dual root signatures
-///   over `BOREAS-V4-ADDRESS-DIRECTORY\0 || TBS` (64 / 3309 bytes).
+///   over `BOREAS-V4-ADDRESS-DIRECTORY-V2\0 || TBS` (64 / 3309 bytes).
 /// * `fence` — base64 of the exact 121-byte `v4_address_fence::Statement`
 ///   (`FENCE_LEN`), plus `fence-ed25519` / `fence-mldsa65` over
-///   `BOREAS-V4-ALLOCATOR-FENCE\0 || statement`.
+///   `BOREAS-V4-ALLOCATOR-FENCE-V2\0 || statement`.
 /// * `device-identity` — base64 of the signed
 ///   `boreas_proto::v4_device_identity::Envelope` (TBS + dual issuer
 ///   signatures), verified by `verify_device_identity`.
@@ -1620,14 +1538,11 @@ impl ReconciliationBytes {
 /// `fence_route()` exists for that.
 struct DynamicMaterialBytes {
     directory: Vec<u8>,
-    directory_ed25519: [u8; ED25519_SIGNATURE_LEN],
     directory_mldsa65: Box<[u8; MLDSA65_SIGNATURE_LEN]>,
     fence: [u8; FENCE_LEN],
-    fence_ed25519: [u8; ED25519_SIGNATURE_LEN],
     fence_mldsa65: Box<[u8; MLDSA65_SIGNATURE_LEN]>,
     device_identity: Vec<u8>,
     issuer_authorization: Vec<u8>,
-    issuer_ed25519: [u8; ED25519_SIGNATURE_LEN],
     issuer_mldsa65: Box<[u8; MLDSA65_SIGNATURE_LEN]>,
     allocator_epoch: u64,
     ack: LeaseDuration,
@@ -1648,14 +1563,11 @@ struct DynamicMaterialBytes {
 impl DynamicMaterialBytes {
     const KEYS: &[&str] = &[
         "directory",
-        "directory-ed25519",
         "directory-mldsa65",
         "fence",
-        "fence-ed25519",
         "fence-mldsa65",
         "device-identity",
         "issuer-authorization",
-        "issuer-ed25519",
         "issuer-mldsa65",
         "allocator-epoch",
         "ack-timeout-seconds",
@@ -1712,14 +1624,11 @@ impl DynamicMaterialBytes {
         }
         Ok(Some(Self {
             directory,
-            directory_ed25519: decode_hex_array(required_str(hop, "directory-ed25519")?)?,
             directory_mldsa65: decode_signature_box(required_str(hop, "directory-mldsa65")?)?,
             fence: decode_base64_exact(required_str(hop, "fence")?, FENCE_LEN)?,
-            fence_ed25519: decode_hex_array(required_str(hop, "fence-ed25519")?)?,
             fence_mldsa65: decode_signature_box(required_str(hop, "fence-mldsa65")?)?,
             device_identity,
             issuer_authorization,
-            issuer_ed25519: decode_hex_array(required_str(hop, "issuer-ed25519")?)?,
             issuer_mldsa65: decode_signature_box(required_str(hop, "issuer-mldsa65")?)?,
             allocator_epoch: required_u64_nonzero(hop, "allocator-epoch")?,
             ack: duration_seconds(hop, "ack-timeout-seconds")?,
@@ -1749,7 +1658,6 @@ impl DynamicMaterialBytes {
     ) -> Result<ProvisionedDynamic, MaterialError> {
         let directory = verify_directory(
             &self.directory,
-            &self.directory_ed25519,
             &self.directory_mldsa65[..],
             root,
             policy,
@@ -1778,7 +1686,6 @@ impl DynamicMaterialBytes {
         }
         let fence = verify_fence(
             &self.fence,
-            &self.fence_ed25519,
             &self.fence_mldsa65[..],
             root,
             &directory,
@@ -1791,7 +1698,6 @@ impl DynamicMaterialBytes {
         .map_err(|_| MaterialError::DynamicMaterial)?;
         let issuer_authorization = verify_root_authorization(
             &self.issuer_authorization,
-            &self.issuer_ed25519,
             &self.issuer_mldsa65[..],
             root,
             policy.net_id(),
@@ -2026,7 +1932,6 @@ impl ProvisionedDynamic {
         root: &NetworkRootPin,
         directory: &VerifiedDirectory,
         pool: &Pool,
-        ed25519: &[u8],
         mldsa65: &[u8],
         expected_sequence: u64,
         expected_digest: [u8; 32],
@@ -2039,7 +1944,6 @@ impl ProvisionedDynamic {
                 .statement()
                 .encode()
                 .map_err(|_| MaterialError::DynamicMaterial)?,
-            ed25519,
             mldsa65,
             root,
             directory,
@@ -2120,7 +2024,6 @@ pub struct DynamicTransactionMaterial {
     pub pool: Pool,
     pub identity: VerifiedDeviceIdentity,
     pub core: VerifiedCoreOperational,
-    pub ed_der: Vec<u8>,
     pub pq_der: Vec<u8>,
 }
 
@@ -2139,7 +2042,6 @@ impl DynamicTransactionMaterial {
             fence: &self.fence,
             pool: &self.pool,
             core: &self.core,
-            ed_der: &self.ed_der,
             pq_der: &self.pq_der,
             current,
         }
@@ -2171,8 +2073,6 @@ impl ProvisionedDynamic {
 struct LocalIdentity {
     certificate_pem: Vec<u8>,
     private_key_pem: Vec<u8>,
-    operational_ed25519_private_pem: Option<Vec<u8>>,
-    device_ed25519_private_pem: Option<Vec<u8>>,
     device_mldsa65_private_pem: Option<Vec<u8>>,
 }
 
@@ -2181,8 +2081,6 @@ impl Clone for LocalIdentity {
         Self {
             certificate_pem: self.certificate_pem.clone(),
             private_key_pem: self.private_key_pem.clone(),
-            operational_ed25519_private_pem: self.operational_ed25519_private_pem.clone(),
-            device_ed25519_private_pem: self.device_ed25519_private_pem.clone(),
             device_mldsa65_private_pem: self.device_mldsa65_private_pem.clone(),
         }
     }
@@ -2191,7 +2089,6 @@ impl Clone for LocalIdentity {
 #[derive(Clone)]
 struct CoreHopBytes {
     statement: [u8; CORE_HOP_TBS_LEN],
-    ed25519: [u8; ED25519_SIGNATURE_LEN],
     mldsa65: Box<[u8; MLDSA65_SIGNATURE_LEN]>,
 }
 
@@ -2199,7 +2096,6 @@ impl CoreHopBytes {
     fn parse(hop: &Table) -> Result<Self, MaterialError> {
         Ok(Self {
             statement: decode_base64_exact(required_str(hop, "core-hop")?, CORE_HOP_TBS_LEN)?,
-            ed25519: decode_hex_array(required_str(hop, "core-hop-ed25519")?)?,
             mldsa65: decode_signature_box(required_str(hop, "core-hop-mldsa65")?)?,
         })
     }
@@ -2208,13 +2104,11 @@ impl CoreHopBytes {
 #[derive(Clone)]
 struct EdgeHopBytes {
     statement: [u8; NAMED_EDGE_HOP_TBS_LEN],
-    ed25519: [u8; ED25519_SIGNATURE_LEN],
     mldsa65: Box<[u8; MLDSA65_SIGNATURE_LEN]>,
 }
 
 struct AccessBytes {
     statement: [u8; INITIAL_ACCESS_TBS_LEN],
-    ed25519: [u8; ED25519_SIGNATURE_LEN],
     mldsa65: Box<[u8; MLDSA65_SIGNATURE_LEN]>,
 }
 
@@ -2222,7 +2116,6 @@ impl AccessBytes {
     fn parse(hop: &Table) -> Result<Self, MaterialError> {
         Ok(Self {
             statement: decode_base64_exact(required_str(hop, "access")?, INITIAL_ACCESS_TBS_LEN)?,
-            ed25519: decode_hex_array(required_str(hop, "access-ed25519")?)?,
             mldsa65: decode_signature_box(required_str(hop, "access-mldsa65")?)?,
         })
     }
@@ -2231,7 +2124,6 @@ impl AccessBytes {
 #[derive(Clone)]
 struct CoreOperationalBytes {
     raw: Vec<u8>,
-    ed25519: [u8; ED25519_SIGNATURE_LEN],
     mldsa65: Box<[u8; MLDSA65_SIGNATURE_LEN]>,
 }
 
@@ -2246,7 +2138,6 @@ impl CoreOperationalBytes {
         }
         Ok(Self {
             raw,
-            ed25519: decode_hex_array(required_str(hop, "operational-ed25519")?)?,
             mldsa65: decode_signature_box(required_str(hop, "operational-mldsa65")?)?,
         })
     }
@@ -2254,17 +2145,12 @@ impl CoreOperationalBytes {
 
 struct StaticAssignmentBytes {
     statement: [u8; STATIC_ASSIGNMENT_TBS_LEN],
-    ed25519: [u8; ED25519_SIGNATURE_LEN],
     mldsa65: Box<[u8; MLDSA65_SIGNATURE_LEN]>,
 }
 
 impl StaticAssignmentBytes {
     fn parse_optional(hop: &Table) -> Result<Option<Self>, MaterialError> {
-        let keys = [
-            "static-assignment",
-            "static-assignment-ed25519",
-            "static-assignment-mldsa65",
-        ];
+        let keys = ["static-assignment", "static-assignment-mldsa65"];
         let present = keys.iter().filter(|key| hop.get(**key).is_some()).count();
         if present == 0 {
             return Ok(None);
@@ -2277,7 +2163,6 @@ impl StaticAssignmentBytes {
                 required_str(hop, "static-assignment")?,
                 STATIC_ASSIGNMENT_TBS_LEN,
             )?,
-            ed25519: decode_hex_array(required_str(hop, "static-assignment-ed25519")?)?,
             mldsa65: decode_signature_box(required_str(hop, "static-assignment-mldsa65")?)?,
         }))
     }
@@ -2285,7 +2170,6 @@ impl StaticAssignmentBytes {
 
 struct OperationalGrantBytes {
     raw: Vec<u8>,
-    ed25519: [u8; ED25519_SIGNATURE_LEN],
     mldsa65: Box<[u8; MLDSA65_SIGNATURE_LEN]>,
 }
 
@@ -2296,7 +2180,6 @@ impl OperationalGrantBytes {
         }
         Ok(Self {
             raw: decode_base64(core.root_grant.expose(), MAX_OPERATIONAL_GRANT)?,
-            ed25519: decode_hex_array(required_str(hop, "operational-ed25519")?)?,
             mldsa65: decode_signature_box(required_str(hop, "operational-mldsa65")?)?,
         })
     }
@@ -2304,7 +2187,6 @@ impl OperationalGrantBytes {
 
 struct RevocationGrantBytes {
     raw: [u8; EDGE_ACCESS_REVOKER_GRANT_TBS_LEN],
-    ed25519: [u8; ED25519_SIGNATURE_LEN],
     mldsa65: Box<[u8; MLDSA65_SIGNATURE_LEN]>,
 }
 
@@ -2317,7 +2199,6 @@ impl RevocationGrantBytes {
         RevokeGrantStatement::decode_tbs(&raw).map_err(|_| MaterialError::RevocationAuthority)?;
         Ok(Self {
             raw,
-            ed25519: decode_hex_array(required_str(hop, "revocation-ed25519")?)?,
             mldsa65: decode_signature_box(required_str(hop, "revocation-mldsa65")?)?,
         })
     }
@@ -2359,7 +2240,6 @@ fn verify_local_edge_hop(
     let spki = core_leaf_spki(&local.certificate_pem)?;
     let proof = verify_named_edge_hop_binding(&NamedEdgeHopVerification {
         statement: &edge.statement,
-        ed25519_signature: &edge.ed25519,
         mldsa65_signature: &edge.mldsa65[..],
         root,
         expected_edge: expected,
@@ -2392,7 +2272,6 @@ fn parse_edge_hop(
 ) -> Result<(NamedEdgeHopStatement, EdgeHopBytes), MaterialError> {
     let edge_hop = EdgeHopBytes {
         statement: decode_base64_exact(required_str(hop, "edge-hop")?, NAMED_EDGE_HOP_TBS_LEN)?,
-        ed25519: decode_hex_array(required_str(hop, "edge-hop-ed25519")?)?,
         mldsa65: decode_signature_box(required_str(hop, "edge-hop-mldsa65")?)?,
     };
     let statement = NamedEdgeHopStatement::decode_tbs(&edge_hop.statement)
@@ -2441,33 +2320,17 @@ fn local_identity(edge: &Edge) -> Result<LocalIdentity, MaterialError> {
         .certificate
         .as_ref()
         .ok_or(MaterialError::LocalCertificateMissing)?;
-    let device_ed25519_private_pem = edge
-        .device_ed25519_private
-        .as_ref()
-        .map(|secret| parse_pem(secret.expose(), MAX_PRIVATE_KEY_PEM, PemKind::PrivateKey))
-        .transpose()?;
     let device_mldsa65_private_pem = edge
         .device_mldsa65_private
         .as_ref()
         .map(|secret| parse_pem(secret.expose(), MAX_PRIVATE_KEY_PEM, PemKind::PrivateKey))
         .transpose()?;
-    match (
-        device_ed25519_private_pem.as_ref(),
-        device_mldsa65_private_pem.as_ref(),
-    ) {
-        (Some(ed_pem), Some(pq_pem)) => {
-            let ed_key = PKey::private_key_from_pem(ed_pem)
-                .map_err(|_| MaterialError::LocalIdentity)?;
-            let pq_key = PKey::private_key_from_pem(pq_pem)
-                .map_err(|_| MaterialError::LocalIdentity)?;
-            if !ed_key.is_a(openssl::pkey::KeyType::ED25519)
-                || !pq_key.is_a(openssl::pkey::KeyType::ML_DSA_65)
-            {
-                return Err(MaterialError::LocalIdentity);
-            }
+    if let Some(pq_pem) = device_mldsa65_private_pem.as_ref() {
+        let pq_key = PKey::private_key_from_pem(pq_pem)
+            .map_err(|_| MaterialError::LocalIdentity)?;
+        if !pq_key.is_a(openssl::pkey::KeyType::ML_DSA_65) {
+            return Err(MaterialError::LocalIdentity);
         }
-        (Some(_), None) | (None, Some(_)) => return Err(MaterialError::LocalIdentity),
-        (None, None) => {}
     }
     Ok(LocalIdentity {
         certificate_pem: parse_pem(
@@ -2480,8 +2343,6 @@ fn local_identity(edge: &Edge) -> Result<LocalIdentity, MaterialError> {
             MAX_PRIVATE_KEY_PEM,
             PemKind::PrivateKey,
         )?,
-        operational_ed25519_private_pem: None,
-        device_ed25519_private_pem,
         device_mldsa65_private_pem,
     })
 }
@@ -2502,15 +2363,6 @@ fn local_identity_core(core: &Core) -> Result<LocalIdentity, MaterialError> {
             MAX_PRIVATE_KEY_PEM,
             PemKind::PrivateKey,
         )?,
-        operational_ed25519_private_pem: Some(parse_pem(
-            core.operational_ed25519_private
-                .as_ref()
-                .ok_or(MaterialError::LocalIdentity)?
-                .expose(),
-            MAX_PRIVATE_KEY_PEM,
-            PemKind::PrivateKey,
-        )?),
-        device_ed25519_private_pem: None,
         device_mldsa65_private_pem: None,
     })
 }

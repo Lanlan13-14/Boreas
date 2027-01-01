@@ -3175,7 +3175,6 @@ mod ingest_tests {
             role: boreas_proto::objects::NodeRole::Core,
             mldsa_parameter_set: boreas_proto::objects::MldsaParameterSet::Mldsa65,
             identity_pub_mldsa: vec![0x11; 32],
-            identity_pub_ed25519: [0x22; 32],
             identity_generation: 1,
             not_before: 1_000_000,
             expires: 9_000_000_000_000_000,
@@ -3198,7 +3197,6 @@ mod ingest_tests {
             raw_tbs,
             signers: vec![boreas_proto::messages::SignerSignatures {
                 role: boreas_proto::messages::SignerRole::Primary,
-                ed25519: [0u8; 64],
                 mldsa_parameter_set: boreas_proto::objects::MldsaParameterSet::Mldsa65,
                 mldsa: vec![0u8; 3309],
             }],

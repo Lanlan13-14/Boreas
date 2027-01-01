@@ -1,36 +1,28 @@
-//! Real dual-signature management-object verification and issuer authorization.
+//! ML-DSA-65-only management-object verification and issuer authorization.
 //!
 //! This module is compiled only with the `openssl-backend` feature because it performs
-//! actual Ed25519 and ML-DSA signature verification through OpenSSL 3.5+. Verification
-//! and authorization are deliberately separate: a cryptographically valid signature is
+//! actual ML-DSA-65 signature verification through OpenSSL 3.5+. Verification and
+//! authorization are deliberately separate: a cryptographically valid signature is
 //! never sufficient unless the issuer, generation, object type, target core, scope,
 //! network and freshness checks also pass.
 //!
 //! The envelope is `boreas_proto::messages::SignedObject`, whose total cap is 16 KiB.
-//! Both Ed25519 and ML-DSA signatures are mandatory for every signer; there is no
-//! ML-DSA-only acceptance path. Signatures cover the exact original TBS bytes via
-//! [`boreas_proto::objects::signature_input`]. The parser re-encodes the decoded TBS and
-//! requires byte-for-byte equality, so it never verifies a re-encoded substitute.
+//! Every signer carries exactly one mandatory ML-DSA signature; v1 dual-signed
+//! envelopes are rejected by the version gate in the proto decoder. Signatures cover
+//! the exact original TBS bytes; decode requires canonical byte-for-byte re-encoding.
 //!
-//! Trust boundary: [`IssuerRecord`] values are out-of-band provisioned trust anchors. This
-//! module checks object authority, scope and signature possession; it does **not** parse or
-//! validate an X.509 certificate chain, and it does not replace the NetworkRoot/
-//! RootAuthorization PKI. A caller that treats arbitrary issuer records as a chain has
-//! widened the trust boundary incorrectly.
+//! Trust boundary: [`IssuerRecord`] values are provisioned trust anchors. This module
+//! checks object authority, scope and signature possession; it does not parse or validate
+//! X.509 chains and does not replace NetworkRoot/RootAuthorization. A caller that treats
+//! arbitrary issuer records as a chain widens the trust boundary incorrectly.
 //!
-//! Durability boundary: generic replay is process-local. The dedicated Linux Core
-//! mesh enables a bounded ledger for CoreLSAs only, committing each head or pair
-//! of conflicting envelopes before exposing the result.
+//! Durability boundary: generic replay is process-local. The dedicated Linux Core mesh
+//! enables a bounded ledger for CoreLSAs only, committing each head or conflict pair
+//! before exposing the result.
 //!
-//! `AttachmentLease` uses two mandatory signers: the Primary signature must verify with
-//! the node Ed25519 + ML-DSA public keys in an already verified `NodeIdentity`, and the
-//! CoSign signature must verify with the target Core's `CoreOperationalKey`. The two
-//! signatures cover the same exact TBS. A node Ed25519 key is accepted only through the
-//! IdentityAuthority-bound NodeIdentity object; a forwarding Core cannot add it.
-//!
-//! The NodeIdentity schema revision is still a candidate. Online enrollment Ed binding
-//! remains gated on a controlled CSR proof-of-possession design and a formally assigned
-//! extension OID; offline/controlled provisioning is the only claimed path until then.
+//! `AttachmentLease` uses two ML-DSA signers: the Primary is checked against the
+//! IdentityAuthority-bound NodeIdentity key and the CoSign against the target Core's
+//! `CoreOperationalKey`. A forwarding Core cannot add a signer.
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
@@ -42,7 +34,7 @@ use boreas_proto::objects::{
     ObjectBody, ObjectType, SubjectIdentity,
 };
 use openssl::hash::{MessageDigest, hash};
-use openssl::pkey::{Id, KeyType, PKey, Private};
+use openssl::pkey::{KeyType, PKey, Private};
 use openssl::sign::{Signer, Verifier};
 
 use crate::{Authority, NodeRole, root_authorization::VerifiedIssuerAuthorization};
@@ -52,7 +44,9 @@ pub use pool_migration::verify_ipv4_pool_migration;
 pub(crate) use pool_migration::verify_migration_objects;
 
 /// Candidate management-object schema version used by `boreas-proto`.
-pub const MANAGEMENT_SCHEMA_VERSION: u16 = 1;
+/// v2 is ML-DSA-65-only: v1 dual-signed (Ed25519 + ML-DSA) envelopes are
+/// rejected, never fallen back to.
+pub const MANAGEMENT_SCHEMA_VERSION: u16 = 2;
 /// Total signed-object container cap from the master plan and the 16 KiB
 /// `DirectoryPage` single-object cap. The TBS budget is this total minus the
 /// actual signature envelope and container headers; layers must not each add 16 KiB.
@@ -69,7 +63,6 @@ const MAX_SCOPE_ROLES: usize = 3;
 const MAX_SCOPE_CORES: usize = 16;
 const MAX_SCOPE_PREFIXES: usize = 256;
 
-const ED25519_SIGNATURE_LEN: usize = 64;
 const MLDSA65_SIGNATURE_LEN: usize = 3309;
 const MLDSA87_SIGNATURE_LEN: usize = 4627;
 const MLDSA65_PUBLIC_KEY_LEN: usize = 1952;
@@ -198,7 +191,6 @@ pub struct IssuerRecord {
     pub issuer_key_id: Vec<u8>,
     pub issuer_generation: u64,
     pub authority: Authority,
-    pub ed25519_public_key_der: Vec<u8>,
     pub mldsa_parameter_set: MldsaParameterSet,
     pub mldsa_public_key_der: Vec<u8>,
     pub scope: IssuerScope,
@@ -399,8 +391,7 @@ impl ManagementTrust {
         if issuer.issuer_key_id.is_empty()
             || issuer.issuer_key_id.len() > MAX_ISSUER_KEY_ID_LEN
             || issuer.issuer_generation == 0
-            || issuer.ed25519_public_key_der.is_empty()
-            || issuer.ed25519_public_key_der.len() > MAX_PUBLIC_KEY_DER_LEN
+            || issuer.mldsa_parameter_set != MldsaParameterSet::Mldsa65
             || issuer.mldsa_public_key_der.is_empty()
             || issuer.mldsa_public_key_der.len() > MAX_PUBLIC_KEY_DER_LEN
         {
@@ -427,9 +418,6 @@ impl ManagementTrust {
             && !(1..=16).contains(&core_id)
         {
             return Err(Error::InvalidIssuerRecord);
-        }
-        if !key_matches(&issuer.ed25519_public_key_der, KeyType::ED25519) {
-            return Err(Error::InvalidIssuerKey);
         }
         if !key_matches(
             &issuer.mldsa_public_key_der,
@@ -946,9 +934,6 @@ pub struct IdentityTemplate {
     pub vip_octet: u8,
     pub role: NodeRole,
     pub identity_generation: u64,
-    /// Node management-signing Ed25519 public key, bound by the IdentityAuthority.
-    /// It is distinct from the ML-DSA TLS identity key and must be supplied by the node.
-    pub identity_pub_ed25519: [u8; 32],
     pub not_before_us: u64,
     pub expires_us: u64,
     pub scope: Vec<u8>,
@@ -958,13 +943,12 @@ pub struct IdentityTemplate {
 ///
 /// Private keys are loaded from PKCS#8 DER and type-checked. There is no public constructor
 /// that accepts a caller-supplied "already signed" blob, and no unchecked test bypass in
-/// non-test builds. Signing produces a dual-signed NodeIdentity object; it does not issue a
+/// non-test builds. Signing produces an ML-DSA-65-signed NodeIdentity object; it does not issue a
 /// TLS certificate, which remains a separate certificate-profile integration step.
 pub struct IdentityAuthority {
     net_id: [u8; 16],
     issuer_key_id: Vec<u8>,
     issuer_generation: u64,
-    ed25519: PKey<Private>,
     mldsa: PKey<Private>,
 }
 impl IdentityAuthority {
@@ -972,7 +956,6 @@ impl IdentityAuthority {
         net_id: [u8; 16],
         issuer_key_id: Vec<u8>,
         issuer_generation: u64,
-        ed25519_pkcs8_der: &[u8],
         mldsa_pkcs8_der: &[u8],
     ) -> Result<Self, Error> {
         if issuer_key_id.is_empty()
@@ -980,11 +963,6 @@ impl IdentityAuthority {
             || issuer_generation == 0
         {
             return Err(Error::InvalidIssuerRecord);
-        }
-        let ed25519 =
-            PKey::private_key_from_der(ed25519_pkcs8_der).map_err(|_| Error::InvalidIssuerKey)?;
-        if !ed25519.is_a(KeyType::ED25519) {
-            return Err(Error::InvalidIssuerKey);
         }
         let mldsa =
             PKey::private_key_from_der(mldsa_pkcs8_der).map_err(|_| Error::InvalidIssuerKey)?;
@@ -995,7 +973,6 @@ impl IdentityAuthority {
             net_id,
             issuer_key_id,
             issuer_generation,
-            ed25519,
             mldsa,
         })
     }
@@ -1015,10 +992,6 @@ impl IdentityAuthority {
             issuer_key_id: self.issuer_key_id.clone(),
             issuer_generation: self.issuer_generation,
             authority: Authority::IdentityAuthority,
-            ed25519_public_key_der: self
-                .ed25519
-                .public_key_to_der()
-                .map_err(|_| Error::SignatureBackend)?,
             mldsa_parameter_set: MldsaParameterSet::Mldsa65,
             mldsa_public_key_der: self
                 .mldsa
@@ -1038,13 +1011,7 @@ impl IdentityAuthority {
         if template.scope.len() > MAX_SCOPE_LEN
             || template.identity_generation == 0
             || template.not_before_us >= template.expires_us
-            || template.identity_pub_ed25519 == [0; 32]
         {
-            return Err(Error::InvalidTemplate);
-        }
-        let ed_key = PKey::public_key_from_raw_bytes(&template.identity_pub_ed25519, Id::ED25519)
-            .map_err(|_| Error::InvalidTemplate)?;
-        if !ed_key.is_a(KeyType::ED25519) {
             return Err(Error::InvalidTemplate);
         }
         let expected_node_id =
@@ -1089,7 +1056,6 @@ impl IdentityAuthority {
             role,
             mldsa_parameter_set: MldsaParameterSet::Mldsa65,
             identity_pub_mldsa: raw_public_key,
-            identity_pub_ed25519: template.identity_pub_ed25519,
             identity_generation: template.identity_generation,
             not_before: template.not_before_us,
             expires: template.expires_us,
@@ -1133,13 +1099,12 @@ impl IdentityAuthority {
             MANAGEMENT_SCHEMA_VERSION,
         )
         .map_err(|_| Error::MalformedObject)?;
-        let (ed25519, mldsa) = self.sign_message(&message)?;
+        let mldsa = self.sign_message(&message)?;
         let signed = SignedObject {
             object_type: ObjectType::NodeIdentity,
             raw_tbs,
             signers: vec![SignerSignatures {
                 role: SignerRole::Primary,
-                ed25519,
                 mldsa_parameter_set: MldsaParameterSet::Mldsa65,
                 mldsa,
             }],
@@ -1150,18 +1115,7 @@ impl IdentityAuthority {
         Ok(signed)
     }
 
-    fn sign_message(
-        &self,
-        message: &[u8],
-    ) -> Result<([u8; ED25519_SIGNATURE_LEN], Vec<u8>), Error> {
-        let mut ed_signer =
-            Signer::new_without_digest(&self.ed25519).map_err(|_| Error::SignatureBackend)?;
-        let ed_signature = ed_signer
-            .sign_oneshot_to_vec(message)
-            .map_err(|_| Error::SignatureBackend)?;
-        let ed25519: [u8; ED25519_SIGNATURE_LEN] = ed_signature
-            .try_into()
-            .map_err(|_| Error::SignatureBackend)?;
+    fn sign_message(&self, message: &[u8]) -> Result<Vec<u8>, Error> {
         let mut mldsa_signer =
             Signer::new_without_digest(&self.mldsa).map_err(|_| Error::SignatureBackend)?;
         let mldsa = mldsa_signer
@@ -1170,7 +1124,7 @@ impl IdentityAuthority {
         if mldsa.len() != MLDSA65_SIGNATURE_LEN {
             return Err(Error::SignatureBackend);
         }
-        Ok((ed25519, mldsa))
+        Ok(mldsa)
     }
 }
 
@@ -1231,12 +1185,10 @@ fn authorize_scope(issuer: &IssuerRecord, object: &ManagementObject) -> Result<(
 }
 
 fn validate_identity_public_key(body: &NodeIdentity) -> Result<(), Error> {
-    if body.identity_pub_ed25519 == [0; 32] {
-        return Err(Error::InvalidIdentityKey);
-    }
-    let ed_key = PKey::public_key_from_raw_bytes(&body.identity_pub_ed25519, Id::ED25519)
-        .map_err(|_| Error::InvalidIdentityKey)?;
-    if !ed_key.is_a(KeyType::ED25519) {
+    // v2 management allowlist (defense in depth behind the proto gate):
+    // a NodeIdentity identity key outside ML-DSA-65 is refused before any
+    // key import, regardless of what the envelope declares.
+    if body.mldsa_parameter_set != MldsaParameterSet::Mldsa65 {
         return Err(Error::InvalidIdentityKey);
     }
     let expected_length = match body.mldsa_parameter_set {
@@ -1266,25 +1218,18 @@ fn verify_node_signatures(
     if signer.mldsa_parameter_set != node.mldsa_parameter_set {
         return Err(Error::MlDsaParameterMismatch);
     }
+    // v2 allowlist: even a self-consistent non-65 pair (identity key and
+    // signer both declaring ML-DSA-87) is refused on the Lease Primary
+    // path; only ML-DSA-65 node signatures are admitted.
+    if node.mldsa_parameter_set != MldsaParameterSet::Mldsa65 {
+        return Err(Error::MlDsaParameterMismatch);
+    }
     let expected_mldsa_len = match node.mldsa_parameter_set {
         MldsaParameterSet::Mldsa65 => MLDSA65_SIGNATURE_LEN,
         MldsaParameterSet::Mldsa87 => MLDSA87_SIGNATURE_LEN,
     };
-    if signer.mldsa.len() != expected_mldsa_len || node.identity_pub_ed25519 == [0; 32] {
+    if signer.mldsa.len() != expected_mldsa_len {
         return Err(Error::InvalidMlDsaSignature);
-    }
-    let ed_key = PKey::public_key_from_raw_bytes(&node.identity_pub_ed25519, Id::ED25519)
-        .map_err(|_| Error::InvalidIdentityKey)?;
-    if !ed_key.is_a(KeyType::ED25519) {
-        return Err(Error::InvalidIdentityKey);
-    }
-    let mut ed_verifier =
-        Verifier::new_without_digest(&ed_key).map_err(|_| Error::SignatureBackend)?;
-    if !ed_verifier
-        .verify_oneshot(&signer.ed25519, message)
-        .map_err(|_| Error::SignatureBackend)?
-    {
-        return Err(Error::InvalidEd25519Signature);
     }
     let key_type = mldsa_key_type(node.mldsa_parameter_set);
     let mldsa_key =
@@ -1316,26 +1261,18 @@ fn verify_signer_signatures(
     if signer.mldsa_parameter_set != issuer.mldsa_parameter_set {
         return Err(Error::MlDsaParameterMismatch);
     }
-    let ed25519 = &signer.ed25519;
+    // v2 allowlist: `insert_issuer` already refuses non-65 issuer records;
+    // refuse again here so no verification path can admit an ML-DSA-87
+    // issuer/node signer through a differently-constructed record.
+    if issuer.mldsa_parameter_set != MldsaParameterSet::Mldsa65 {
+        return Err(Error::MlDsaParameterMismatch);
+    }
     let expected_mldsa_len = match issuer.mldsa_parameter_set {
         MldsaParameterSet::Mldsa65 => MLDSA65_SIGNATURE_LEN,
         MldsaParameterSet::Mldsa87 => MLDSA87_SIGNATURE_LEN,
     };
     if signer.mldsa.len() != expected_mldsa_len {
         return Err(Error::InvalidMlDsaSignature);
-    }
-    let ed_key = PKey::public_key_from_der(&issuer.ed25519_public_key_der)
-        .map_err(|_| Error::InvalidIssuerKey)?;
-    if !ed_key.is_a(KeyType::ED25519) {
-        return Err(Error::InvalidIssuerKey);
-    }
-    let mut ed_verifier =
-        Verifier::new_without_digest(&ed_key).map_err(|_| Error::SignatureBackend)?;
-    if !ed_verifier
-        .verify_oneshot(ed25519, message)
-        .map_err(|_| Error::SignatureBackend)?
-    {
-        return Err(Error::InvalidEd25519Signature);
     }
     let key_type = mldsa_key_type(issuer.mldsa_parameter_set);
     let mldsa_key = PKey::public_key_from_der(&issuer.mldsa_public_key_der)
@@ -1436,26 +1373,23 @@ mod tests {
         AttachmentLease, CoreLsa, DirectGrant, Endpoint, NodeIdentity, NodeRole as ObjectNodeRole,
         ObjectType, RouteGrant, StatusSnapshot,
     };
-    use openssl::pkey::{Id, KeyType, PKey, Private};
+    use openssl::pkey::{KeyType, PKey, Private};
     use openssl::sign::Signer;
 
     const NET: [u8; 16] = [0x42; 16];
 
     struct TestSigner {
         key_id: Vec<u8>,
-        ed25519: PKey<Private>,
         mldsa: PKey<Private>,
         authority: Authority,
         scope: IssuerScope,
     }
     impl TestSigner {
         fn new(key_id: u8, authority: Authority, scope: IssuerScope) -> Self {
-            let ed25519 = PKey::generate_ed25519().unwrap();
             let mldsa =
                 PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[key_id; 32]).unwrap();
             Self {
                 key_id: vec![key_id],
-                ed25519,
                 mldsa,
                 authority,
                 scope,
@@ -1466,7 +1400,6 @@ mod tests {
                 issuer_key_id: self.key_id.clone(),
                 issuer_generation: 1,
                 authority: self.authority,
-                ed25519_public_key_der: self.ed25519.public_key_to_der().unwrap(),
                 mldsa_parameter_set: MldsaParameterSet::Mldsa65,
                 mldsa_public_key_der: self.mldsa.public_key_to_der().unwrap(),
                 scope: self.scope.clone(),
@@ -1480,17 +1413,10 @@ mod tests {
                 MANAGEMENT_SCHEMA_VERSION,
             )
             .unwrap();
-            let mut ed_signer = Signer::new_without_digest(&self.ed25519).unwrap();
-            let ed25519: [u8; ED25519_SIGNATURE_LEN] = ed_signer
-                .sign_oneshot_to_vec(&message)
-                .unwrap()
-                .try_into()
-                .unwrap();
             let mut mldsa_signer = Signer::new_without_digest(&self.mldsa).unwrap();
             let mldsa = mldsa_signer.sign_oneshot_to_vec(&message).unwrap();
             let primary = SignerSignatures {
                 role: SignerRole::Primary,
-                ed25519,
                 mldsa_parameter_set: MldsaParameterSet::Mldsa65,
                 mldsa,
             };
@@ -1520,7 +1446,6 @@ mod tests {
     }
     fn sign_lease(
         object: &ManagementObject,
-        node_ed25519: &PKey<Private>,
         node_mldsa: &PKey<Private>,
         core: &TestSigner,
     ) -> Vec<u8> {
@@ -1531,11 +1456,7 @@ mod tests {
             MANAGEMENT_SCHEMA_VERSION,
         )
         .unwrap();
-        let node_ed: [u8; ED25519_SIGNATURE_LEN] =
-            sign_bytes(node_ed25519, &message).try_into().unwrap();
         let node_ml = sign_bytes(node_mldsa, &message);
-        let core_ed: [u8; ED25519_SIGNATURE_LEN] =
-            sign_bytes(&core.ed25519, &message).try_into().unwrap();
         let core_ml = sign_bytes(&core.mldsa, &message);
         SignedObject {
             object_type: object.body.object_type(),
@@ -1543,13 +1464,11 @@ mod tests {
             signers: vec![
                 SignerSignatures {
                     role: SignerRole::Primary,
-                    ed25519: node_ed,
                     mldsa_parameter_set: MldsaParameterSet::Mldsa65,
                     mldsa: node_ml,
                 },
                 SignerSignatures {
                     role: SignerRole::CoSign,
-                    ed25519: core_ed,
                     mldsa_parameter_set: MldsaParameterSet::Mldsa65,
                     mldsa: core_ml,
                 },
@@ -1567,12 +1486,6 @@ mod tests {
     }
     fn ml_identity_key(seed: u8) -> PKey<Private> {
         PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[seed; 32]).unwrap()
-    }
-    fn node_ed_key() -> PKey<Private> {
-        PKey::private_key_from_raw_bytes(&[0x77; 32], Id::ED25519).unwrap()
-    }
-    fn node_ed_public() -> [u8; 32] {
-        node_ed_key().raw_public_key().unwrap().try_into().unwrap()
     }
     fn node_identity_object(
         signer: &TestSigner,
@@ -1601,7 +1514,6 @@ mod tests {
                 role,
                 mldsa_parameter_set: MldsaParameterSet::Mldsa65,
                 identity_pub_mldsa: identity_public_key.to_vec(),
-                identity_pub_ed25519: node_ed_public(),
                 identity_generation: generation,
                 not_before: 100,
                 expires: 1_000,
@@ -1718,10 +1630,10 @@ mod tests {
         );
 
         let mut bad_ed = SignedObject::decode(&signatures).unwrap();
-        bad_ed.signers[0].ed25519[0] ^= 1;
+        bad_ed.signers[0].mldsa[0] ^= 1;
         assert_eq!(
             trust.verify_test(&raw_tbs, &bad_ed.encode().unwrap(), 200),
-            Err(Error::InvalidEd25519Signature)
+            Err(Error::InvalidMlDsaSignature)
         );
         let mut bad_mldsa = SignedObject::decode(&signatures).unwrap();
         bad_mldsa.signers[0].mldsa[0] ^= 1;
@@ -1945,7 +1857,7 @@ mod tests {
         let signatures = attacker.sign(&forged);
         assert_eq!(
             trust.verify_test(&raw, &signatures, 200),
-            Err(Error::InvalidEd25519Signature)
+            Err(Error::InvalidMlDsaSignature)
         );
     }
 
@@ -2012,16 +1924,15 @@ mod tests {
             }),
         };
         let raw = objects::encode_tbs(&lease).unwrap();
-        let node_ed = node_ed_key();
-        let lease_signatures = sign_lease(&lease, &node_ed, &node_ml, &core);
+        let lease_signatures = sign_lease(&lease, &node_ml, &core);
         assert!(trust.verify_test(&raw, &lease_signatures, 200).is_ok());
 
-        // A different Ed25519 key cannot take the Primary slot for the verified node.
-        let attacker_ed = PKey::generate_ed25519().unwrap();
-        let signatures = sign_lease(&lease, &attacker_ed, &node_ml, &core);
+        // A different ML-DSA key cannot take the Primary slot for the verified node.
+        let attacker_pq = PKey::private_key_from_seed(None, openssl::pkey::KeyType::ML_DSA_65, None, &[231; 32]).unwrap();
+        let signatures = sign_lease(&lease, &attacker_pq, &core);
         assert_eq!(
             trust.verify_test(&raw, &signatures, 200),
-            Err(Error::InvalidEd25519Signature)
+            Err(Error::InvalidMlDsaSignature)
         );
         // A stale node generation is not accepted even with a valid counter-signature.
         let mut stale = lease.clone();
@@ -2029,7 +1940,7 @@ mod tests {
             body.identity_generation = 2;
         }
         let raw_stale = objects::encode_tbs(&stale).unwrap();
-        let signatures = sign_lease(&stale, &node_ed, &node_ml, &core);
+        let signatures = sign_lease(&stale, &node_ml, &core);
         assert_eq!(
             trust.verify_test(&raw_stale, &signatures, 200),
             Err(Error::StaleNodeIdentity)
@@ -2052,7 +1963,7 @@ mod tests {
         use std::{fs, os::unix::fs::{DirBuilderExt, MetadataExt}};
 
         let root = TestSigner::new(40, Authority::NetworkRoot, IssuerScope::default());
-        let pin = NetworkRootPin::provisioned(NET, root.ed25519.public_key_to_der().unwrap(),
+        let pin = NetworkRootPin::provisioned(NET,
             MldsaParameterSet::Mldsa65, root.mldsa.public_key_to_der().unwrap()).unwrap();
         let fingerprint = pin.fingerprint().unwrap();
         let route_scope = IssuerScope::for_route(vec![AllowedPrefix::new(vec![192, 168, 0, 0], 16).unwrap()]).unwrap();
@@ -2090,7 +2001,6 @@ mod tests {
         next_direct.issuer_generation = 2;
         let next_direct_grant = next_management.verify_and_authorize(&roaming.sign(&next_direct), 200).unwrap();
 
-        let node_ed = node_ed_key();
         let node_ml = ml_identity_key(46);
         let identity_object = node_identity_object(&identity, ObjectNodeRole::Edge, 1, 2, 9,
             &node_ml.raw_public_key().unwrap());
@@ -2105,7 +2015,7 @@ mod tests {
             }),
             ..original_route.clone()
         };
-        let signed_roaming_lease = sign_lease(&lease(&roaming, 2), &node_ed, &node_ml, &roaming);
+        let signed_roaming_lease = sign_lease(&lease(&roaming, 2), &node_ml, &roaming);
         let roaming_lease = management.verify_and_authorize(&signed_roaming_lease, 200).unwrap();
         assert_eq!(management.revalidate_attachment_lease(&signed_roaming_lease, &signed_identity, 200).unwrap().object_id(), roaming_lease.object_id());
         let mut unaccepted_identity = identity_object.clone();
@@ -2114,7 +2024,7 @@ mod tests {
             node.not_before = unaccepted_identity.issued_at;
         }
         assert_eq!(management.revalidate_attachment_lease(&signed_roaming_lease, &identity.sign(&unaccepted_identity), 200), Err(Error::StaleNodeIdentity));
-        let other_lease = sign_lease(&lease(&home, 1), &node_ed, &node_ml, &home);
+        let other_lease = sign_lease(&lease(&home, 1), &node_ml, &home);
         let other_lease = management.verify_and_authorize(&other_lease, 200).unwrap();
 
         let path = std::env::temp_dir().join(format!("boreas-scoped-status-{}", std::process::id()));
@@ -2139,7 +2049,6 @@ mod tests {
             let input = AuthorityRevocation::signature_input(&tbs).unwrap();
             let mut raw = if object.class == RevocationClass::Identity { IDENTITY_REVOCATION_MAGIC }
                 else { SCOPED_REVOCATION_MAGIC }.to_vec();
-            raw.extend(sign_bytes(&signer.ed25519, &input));
             raw.extend(sign_bytes(&signer.mldsa, &input));
             raw.extend(tbs);
             raw
@@ -2180,7 +2089,7 @@ mod tests {
         assert!(status.accept_identity_revocation(&route_bytes, 200).is_err());
         assert!(status.accept_scoped_revocation(RevocationClass::Direct, &route_bytes, 200).is_err());
         let mut forged = route_bytes.clone();
-        forged[SCOPED_REVOCATION_MAGIC.len() + ED25519_SIGNATURE_LEN] ^= 1;
+        forged[SCOPED_REVOCATION_MAGIC.len()] ^= 1;
         assert!(status.accept_scoped_revocation(RevocationClass::Route, &forged, 200).is_err());
         let mut outside = route_denial.clone();
         outside.scope.prefix = vec![172, 16, 0, 0];
@@ -2251,18 +2160,97 @@ mod tests {
         assert!(SignedObject::decode(&too_large).is_err());
     }
 
+    #[test]
+    fn v2_allowlist_rejects_mldsa87_identity_even_when_validly_signed() {
+        // Defense in depth: build a genuine ML-DSA-87 identity key and a
+        // NodeIdentity declaring ML-DSA-87, signed by a real ML-DSA-65
+        // IdentityAuthority. The envelope is cryptographically valid yet
+        // must be refused by the v2 allowlist before key import/trust.
+        let signer = TestSigner::new(
+            91,
+            Authority::IdentityAuthority,
+            IssuerScope::for_identity(vec![NodeRole::Edge], vec![1]).unwrap(),
+        );
+        let mldsa87_key =
+            PKey::private_key_from_seed(None, KeyType::ML_DSA_87, None, &[87; 32]).unwrap();
+        let mldsa87_public = mldsa87_key.raw_public_key().unwrap();
+        assert_eq!(mldsa87_public.len(), MLDSA87_PUBLIC_KEY_LEN);
+        // Encode with a genuine ML-DSA-65 node key first (the typed
+        // encoder refuses an ML-DSA-87-declaring body), then splice in
+        // the real ML-DSA-87 public key blob and flip only the body
+        // field-6 value byte 1 -> 2. The marker is the body tail
+        // `(key5=5)(role=1 Edge)(key6=6)(value=1)(key7=7)(bstr16 header
+        // 0x59 0x0790 = 1936 for ML-DSA-65 / 0x59 0x0a20 = 2592 for 87)`.
+        // The patched TBS stays canonical CBOR; sign it for real with
+        // the ML-DSA-65 authority key so the wire envelope is
+        // cryptographically valid yet outside the allowlist.
+        let object = node_identity_object(
+            &signer,
+            ObjectNodeRole::Edge,
+            1,
+            2,
+            1,
+            &ml_identity_key(92).raw_public_key().unwrap(),
+        );
+        let mut raw_tbs = objects::encode_tbs(&object).unwrap();
+        // Locate the field-6 value by its long surrounding context:
+        // (key6=6)(value=1)(key7=7)(bstr16 0x59 0x07a0 = 1952). CBOR map
+        // keys here are bare uints, so the value byte sits at at+1.
+        let marker65 = [0x06u8, 0x01, 0x07, 0x59, 0x07, 0xa0];
+        let at = raw_tbs
+            .windows(marker65.len())
+            .position(|w| w == marker65)
+            .expect("body field-6 marker present");
+        let key_start = at + marker65.len();
+        // Replace the 1952-byte ML-DSA-65 key blob with the 2592-byte
+        // ML-DSA-87 blob and re-frame its bstr16 length header.
+        raw_tbs.splice(
+            key_start..key_start + MLDSA65_PUBLIC_KEY_LEN,
+            mldsa87_public.iter().copied(),
+        );
+        raw_tbs[at + 4] = 0x0a;
+        raw_tbs[at + 5] = 0x20;
+        raw_tbs[at + 1] = 2;
+        let message = objects::signature_input(&raw_tbs, ObjectType::NodeIdentity, MANAGEMENT_SCHEMA_VERSION).unwrap();
+        let mut mldsa_signer = Signer::new_without_digest(&signer.mldsa).unwrap();
+        let signature = mldsa_signer.sign_oneshot_to_vec(&message).unwrap();
+        // Build the wire envelope by hand (SignedObject::encode would
+        // refuse the 87 body): v2 header + one ML-DSA-65 Primary signer.
+        let mut wire = Vec::new();
+        wire.push(2u8); // SIGNED_OBJECT_VERSION
+        wire.push(ObjectType::NodeIdentity as u8);
+        wire.extend_from_slice(&MANAGEMENT_SCHEMA_VERSION.to_be_bytes());
+        wire.push(1u8);
+        wire.push(SignerRole::Primary as u8);
+        wire.push(MldsaParameterSet::Mldsa65 as u8);
+        wire.extend_from_slice(&(signature.len() as u16).to_be_bytes());
+        wire.extend_from_slice(&signature);
+        wire.extend_from_slice(&(raw_tbs.len() as u32).to_be_bytes());
+        wire.extend_from_slice(&raw_tbs);
+        // The proto gate refuses the envelope at decode; the verifier
+        // must surface that (never downgrade to ML-DSA-65 acceptance).
+        assert!(SignedObject::decode(&wire).is_err());
+        let mut trust = trust_with(&[&signer]);
+        assert_eq!(
+            trust.verify_and_authorize(&wire, 200),
+            Err(Error::MalformedSignedObject)
+        );
+        // home_core_id 1 / vip octet 2 -> node_id 2; nothing was admitted.
+        assert!(trust.node_identity(2).is_none());
+    }
+
     mod attachment_epoch_tests {
     use super::*;
     #[test]
     fn node_level_attachment_epoch_conflicts_across_target_cores_and_does_not_revive(){
         let ia=TestSigner::new(81,Authority::IdentityAuthority,IssuerScope::for_identity(vec![NodeRole::Edge],vec![1]).unwrap());
         let c1=TestSigner::new(82,Authority::CoreOperationalKey{core_id:1},IssuerScope::default());let c2=TestSigner::new(83,Authority::CoreOperationalKey{core_id:2},IssuerScope::default());
-        let ed=node_ed_key();let ml=ml_identity_key(84);let identity=node_identity_object(&ia,ObjectNodeRole::Edge,1,2,1,&ml.raw_public_key().unwrap());
+        let ml=ml_identity_key(84);let identity=node_identity_object(&ia,ObjectNodeRole::Edge,1,2,1,&ml.raw_public_key().unwrap());
         let make=|core:&TestSigner,target,epoch|ManagementObject{net_id:NET,issuer_key_id:core.key_id.clone(),issuer_generation:1,subject_identity:SubjectIdentity::Node(2),seq:epoch,issued_at:100,expires:900,extensions:Vec::new(),body:ObjectBody::AttachmentLease(AttachmentLease{node_id:2,identity_generation:1,attach_generation:epoch,target_core_id:target,not_before:100,expires:900})};
         let open=||{let mut trust=trust_with(&[&ia,&c1,&c2]);trust.verify_and_authorize(&ia.sign(&identity),200).unwrap();trust};
-        let a=sign_lease(&make(&c1,1,1),&ed,&ml,&c1);let b=sign_lease(&make(&c2,2,1),&ed,&ml,&c2);
+        let a=sign_lease(&make(&c1,1,1),&ml,&c1);let b=sign_lease(&make(&c2,2,1),&ml,&c2);
         let mut trust=open();trust.verify_and_authorize(&a,200).unwrap();assert_eq!(trust.verify_and_authorize(&b,200),Err(Error::Equivocation));assert_eq!(trust.verify_and_authorize(&a,200),Err(Error::Equivocation));
-        let mut trust=open();trust.verify_and_authorize(&a,200).unwrap();trust.verify_and_authorize(&sign_lease(&make(&c2,2,2),&ed,&ml,&c2),200).unwrap();assert_eq!(trust.verify_and_authorize(&a,200),Err(Error::StaleSequence));
+        let mut trust=open();trust.verify_and_authorize(&a,200).unwrap();trust.verify_and_authorize(&sign_lease(&make(&c2,2,2),&ml,&c2),200).unwrap();assert_eq!(trust.verify_and_authorize(&a,200),Err(Error::StaleSequence));
         let mut expired=identity.clone();expired.expires=300;if let ObjectBody::NodeIdentity(body)=&mut expired.body{body.expires=300;}
         let mut trust=trust_with(&[&ia,&c1]);trust.verify_and_authorize(&ia.sign(&expired),200).unwrap();assert_eq!(trust.verify_and_authorize(&a,400),Err(Error::Expired));
     }

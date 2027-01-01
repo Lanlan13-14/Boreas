@@ -30,9 +30,7 @@ use super::load::load;
 use super::material::{Material, ProvisionedMaterial};
 use super::model::{Body, Role};
 
-const ROOT_ED_FILE: &str = "network-root-ed25519.pem";
 const ROOT_PQ_FILE: &str = "network-root-mldsa65.pem";
-const IA_ED_FILE: &str = "identity-authority-ed25519.pem";
 const IA_PQ_FILE: &str = "identity-authority-mldsa65.pem";
 
 /// Parsed `issue-dynamic-edge` invocation.
@@ -234,7 +232,7 @@ fn check_dir_not_symlink(path: &Path) -> Result<(), String> {
 /// `--root-keys-dir`/`--ia-keys-dir`, then `<signing-dir>/root-keys` +
 /// `<signing-dir>/ia-keys` subdirectories, then flat files directly under
 /// `--signing-dir`.
-fn resolve_key_paths(args: &IssueEdgeArgs) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+fn resolve_key_paths(args: &IssueEdgeArgs) -> (PathBuf, PathBuf) {
     let root_dir = args.root_keys_dir.clone().unwrap_or_else(|| {
         let nested = args.signing_dir.join("root-keys");
         if nested.is_dir() { nested } else { args.signing_dir.clone() }
@@ -244,17 +242,13 @@ fn resolve_key_paths(args: &IssueEdgeArgs) -> (PathBuf, PathBuf, PathBuf, PathBu
         if nested.is_dir() { nested } else { args.signing_dir.clone() }
     });
     (
-        root_dir.join(ROOT_ED_FILE),
         root_dir.join(ROOT_PQ_FILE),
-        ia_dir.join(IA_ED_FILE),
         ia_dir.join(IA_PQ_FILE),
     )
 }
 
 struct SigningKeys {
-    root_ed: PKey<Private>,
     root_pq: PKey<Private>,
-    ia_ed_pem: String,
     ia_pq_pem: String,
 }
 
@@ -266,21 +260,15 @@ fn load_signing_keys(args: &IssueEdgeArgs) -> Result<SigningKeys, String> {
     if let Some(d) = &args.ia_keys_dir {
         check_dir_not_symlink(d)?;
     }
-    let (root_ed_path, root_pq_path, ia_ed_path, ia_pq_path) = resolve_key_paths(args);
-    let root_ed_pem = read_signing_key(&root_ed_path)?;
+    let (root_pq_path, ia_pq_path) = resolve_key_paths(args);
     let root_pq_pem = read_signing_key(&root_pq_path)?;
-    let ia_ed_pem = read_signing_key(&ia_ed_path)?;
     let ia_pq_pem = read_signing_key(&ia_pq_path)?;
-    let root_ed = PKey::private_key_from_pem(root_ed_pem.as_bytes())
-        .map_err(|e| format!("E_ISSUE_KEY_PARSE: {e}"))?;
     let root_pq = PKey::private_key_from_pem(root_pq_pem.as_bytes())
         .map_err(|e| format!("E_ISSUE_KEY_PARSE: {e}"))?;
-    // Validate IA PEMs parse before any signing happens.
-    PKey::private_key_from_pem(ia_ed_pem.as_bytes())
-        .map_err(|e| format!("E_ISSUE_KEY_PARSE: {e}"))?;
+    // Validate IA PEM parses before any signing happens.
     PKey::private_key_from_pem(ia_pq_pem.as_bytes())
         .map_err(|e| format!("E_ISSUE_KEY_PARSE: {e}"))?;
-    Ok(SigningKeys { root_ed, root_pq, ia_ed_pem, ia_pq_pem })
+    Ok(SigningKeys { root_pq, ia_pq_pem })
 }
 
 fn route_prefix_from_core(config: &super::model::Config) -> (Ipv4Addr, u8) {
@@ -335,9 +323,6 @@ pub fn issue_dynamic_edge(args: &IssueEdgeArgs) -> Result<PathBuf, String> {
     // 2. Root pin equality: signing root must be the Core's root.
     let signing_pin = boreas_pki::root_authorization::NetworkRootPin::provisioned(
         net_id,
-        keys.root_ed
-            .public_key_to_der()
-            .map_err(|e| e.to_string())?,
         boreas_proto::objects::MldsaParameterSet::Mldsa65,
         keys.root_pq
             .public_key_to_der()
@@ -408,7 +393,6 @@ pub fn issue_dynamic_edge(args: &IssueEdgeArgs) -> Result<PathBuf, String> {
     // range/epochs/heads because the statement bytes are deterministic in
     // those inputs and the root is pin-equal).
     let bundle = DynamicBundleSet::generate_with_lease_policy(
-        &keys.root_ed,
         &keys.root_pq,
         &signing_pin,
         &policy,
@@ -434,13 +418,10 @@ pub fn issue_dynamic_edge(args: &IssueEdgeArgs) -> Result<PathBuf, String> {
 
     // 4. Fresh device identity for the new device (epoch taken from the
     //    Core bundle, not assumed).
-    let dev_keys: (Vec<u8>, String, String) = {
+    let dev_keys: (Vec<u8>, String) = {
         // Manual issuance so issuer_authorization_epoch = Core bundle epoch.
-        let ia_ed = PKey::private_key_from_pem(keys.ia_ed_pem.as_bytes())
-            .map_err(|e| format!("E_ISSUE_KEY_PARSE: {e}"))?;
         let ia_pq = PKey::private_key_from_pem(keys.ia_pq_pem.as_bytes())
             .map_err(|e| format!("E_ISSUE_KEY_PARSE: {e}"))?;
-        let dev_ed = PKey::generate_ed25519().map_err(|e| e.to_string())?;
         let dev_pq = super::control_provision::gen_mldsa65();
         let stmt = boreas_proto::v4_device_identity::DeviceIdentity {
             net_id,
@@ -454,11 +435,6 @@ pub fn issue_dynamic_edge(args: &IssueEdgeArgs) -> Result<PathBuf, String> {
             expires,
             previous_object_hash: None,
             home_core_id,
-            ed25519_pub: dev_ed
-                .raw_public_key()
-                .map_err(|e| e.to_string())?
-                .try_into()
-                .map_err(|_| "E_ISSUE_DEVICE_KEY")?,
             mldsa_pub: dev_pq.raw_public_key().map_err(|e| e.to_string())?,
             policy_epoch: policy.seq(),
             scope: vec![1],
@@ -468,24 +444,17 @@ pub fn issue_dynamic_edge(args: &IssueEdgeArgs) -> Result<PathBuf, String> {
             .map_err(|e| format!("E_ISSUE_IDENTITY: {e:?}"))?;
         let envelope = boreas_proto::v4_device_identity::Envelope {
             tbs,
-            ed25519: super::control_provision::sign1(&ia_ed, &input),
             mldsa65: super::control_provision::sign1(&ia_pq, &input),
         }
         .encode()
         .map_err(|e| format!("E_ISSUE_IDENTITY: {e:?}"))?;
-        let ed_pem = String::from_utf8(
-            dev_ed
-                .private_key_to_pem_pkcs8()
-                .map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| e.to_string())?;
         let pq_pem = String::from_utf8(
             dev_pq
                 .private_key_to_pem_pkcs8()
                 .map_err(|e| e.to_string())?,
         )
         .map_err(|e| e.to_string())?;
-        (envelope, ed_pem, pq_pem)
+        (envelope, pq_pem)
     };
 
     // 5. Bootstrap slot + RouteGrant for the new device.
@@ -508,7 +477,6 @@ pub fn issue_dynamic_edge(args: &IssueEdgeArgs) -> Result<PathBuf, String> {
         .or(args.static_reserve_ip)
         .map_or(first_oct, |ip| ip.octets());
     let slot = issue_edge_bootstrap_slot(
-        &keys.root_ed,
         &keys.root_pq,
         &ia_pq_key,
         &ia_cert,
@@ -526,7 +494,7 @@ pub fn issue_dynamic_edge(args: &IssueEdgeArgs) -> Result<PathBuf, String> {
     );
 
     let (prefix_ip, prefix_len) = route_prefix_from_core(config);
-    let (_route_auth, ra_raw, ra_ed, ra_pq, grant_env) =
+    let (_route_auth, ra_raw, ra_pq, grant_env) =
         super::route_authority::issue_route_authority_and_grant(
             net_id,
             args.device_id,
@@ -534,7 +502,6 @@ pub fn issue_dynamic_edge(args: &IssueEdgeArgs) -> Result<PathBuf, String> {
             prefix_len,
             now,
             expires,
-            &keys.root_ed,
             &keys.root_pq,
             &pin,
         )?;
@@ -560,10 +527,9 @@ pub fn issue_dynamic_edge(args: &IssueEdgeArgs) -> Result<PathBuf, String> {
         format!("allowed-udp-ports = [{port_list}]\n")
     };
     let biz = format!(
-        "\n[business]\nenabled = true\n{ports}route-grant = \"{}\"\nroute-grant-authorization = \"{}\"\nroute-grant-ed25519 = \"{}\"\nroute-grant-mldsa65 = \"{}\"\n",
+        "\n[business]\nenabled = true\n{ports}route-grant = \"{}\"\nroute-grant-authorization = \"{}\"\nroute-grant-mldsa65 = \"{}\"\n",
         b64_std(&grant_env),
         b64_std(&ra_raw),
-        hex_lo(&ra_ed),
         hex_lo(&ra_pq),
     );
 
@@ -601,12 +567,8 @@ pub fn issue_dynamic_edge(args: &IssueEdgeArgs) -> Result<PathBuf, String> {
     text.push_str(&format!("certificate = {}\n", toml_q(&slot.edge_tls_cert_pem)));
     if args.static_address.is_none() {
         text.push_str(&format!(
-            "device-ed25519-private = {}\n",
-            toml_q(&dev_keys.1)
-        ));
-        text.push_str(&format!(
             "device-mldsa65-private = {}\n",
-            toml_q(&dev_keys.2)
+            toml_q(&dev_keys.1)
         ));
     }
     text.push_str("[trust]\n");
@@ -622,12 +584,9 @@ pub fn issue_dynamic_edge(args: &IssueEdgeArgs) -> Result<PathBuf, String> {
     text.push_str("[hop]\n");
     for key in [
         "roots",
-        "policy-ed25519",
         "policy-mldsa65",
         "core-hop",
-        "core-hop-ed25519",
         "core-hop-mldsa65",
-        "operational-ed25519",
         "operational-mldsa65",
     ] {
         text.push_str(&format!("{key} = \"{}\"\n", get_str(key)?));
@@ -647,12 +606,10 @@ pub fn issue_dynamic_edge(args: &IssueEdgeArgs) -> Result<PathBuf, String> {
     text.push_str(&format!("core-operational = \"{core_operational_b64}\"\n"));
     // access + edge-hop from the fresh slot
     text.push_str(&format!("access = \"{}\"\n", b64_std(&slot.initial_access_tbs)));
-    text.push_str(&format!("access-ed25519 = \"{}\"\n", slot.initial_access_ed_hex));
     text.push_str(&format!("access-mldsa65 = \"{}\"\n", slot.initial_access_pq_hex));
     text.push_str(&format!("edge-device-id = {}\n", args.device_id));
     text.push_str("edge-identity-generation = 1\n");
     text.push_str(&format!("edge-hop = \"{}\"\n", b64_std(&slot.edge_hop_tbs)));
-    text.push_str(&format!("edge-hop-ed25519 = \"{}\"\n", slot.edge_hop_ed_hex));
     text.push_str(&format!("edge-hop-mldsa65 = \"{}\"\n", slot.edge_hop_pq_hex));
     if args.static_address.is_some() {
         text.push_str(&super::control_provision::render_static_assignment_hop(&slot));
@@ -660,13 +617,10 @@ pub fn issue_dynamic_edge(args: &IssueEdgeArgs) -> Result<PathBuf, String> {
         // dynamic bundle: copied verbatim except device-identity
         for key in [
             "directory",
-            "directory-ed25519",
             "directory-mldsa65",
             "fence",
-            "fence-ed25519",
             "fence-mldsa65",
             "issuer-authorization",
-            "issuer-ed25519",
             "issuer-mldsa65",
             "directory-head-hash",
             "fence-head-digest",

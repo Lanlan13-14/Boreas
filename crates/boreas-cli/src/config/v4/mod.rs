@@ -81,13 +81,10 @@ advertise = "direct://192.0.2.7:7443"
     let hop = r#"
 [hop]
 identity-authority = "authority-candidate"
-identity-authority-ed25519 = "signature-ed"
 identity-authority-mldsa65 = "signature-pq"
 local-identity = "signed-identity"
 membership = "signed-membership"
-operational-ed25519 = "operational-signature"
 operational-mldsa65 = "operational-pq-signature"
-revocation-ed25519 = "revocation-signature"
 revocation-mldsa65 = "revocation-pq-signature"
 "#;
     let single = [node, trust, listener, hop].concat();

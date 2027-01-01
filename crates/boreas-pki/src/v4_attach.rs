@@ -9,7 +9,7 @@
 //! A successful [`verify_attachment_grant`] proves, for the exact bytes supplied:
 //!
 //! 1. the grant is the canonical 165-byte v4 `AttachmentGrant`;
-//! 2. the core signature is made by the Ed25519 + ML-DSA-65 key pair that a
+//! 2. the core signature is made by the ML-DSA-65 key that a
 //!    NetworkRoot-signed `CoreOperational` authorization delegates to the exact
 //!    target Core;
 //! 3. that authorized ML-DSA-65 key is the same SPKI as the Core hop leaf whose
@@ -48,7 +48,7 @@
 //!
 //! ```text
 //! offset  len  field
-//! 0       1    schema version = 1
+//! 0       1    schema version = 2
 //! 1       1    object type = 4 (AttachmentGrant)
 //! 2       16   network id
 //! 18      16   attachment id, non-zero
@@ -66,7 +66,7 @@
 //! ```
 //!
 //! Both signatures cover `SIGNING_DOMAIN || raw_tbs`. The domain is
-//! `b"BOREAS-V4-ATTACHMENT-GRANT\0"` and is distinct from the root-authorization,
+//! `b"BOREAS-V4-ATTACHMENT-GRANT-V2\0"` and is distinct from the root-authorization,
 //! Core hop and Edge hop domains.
 
 #![cfg(feature = "openssl-backend")]
@@ -92,14 +92,13 @@ use crate::{
 pub const ATTACHMENT_TBS_LEN: usize = 165;
 
 /// Domain separator for both Core signatures.
-pub const SIGNING_DOMAIN: &[u8] = b"BOREAS-V4-ATTACHMENT-GRANT\0";
+pub const SIGNING_DOMAIN: &[u8] = b"BOREAS-V4-ATTACHMENT-GRANT-V2\0";
 
-const SCHEMA_VERSION: u8 = 1;
+const SCHEMA_VERSION: u8 = 2;
 /// Lifecycle §3.3 object type for the native v4 AttachmentGrant.
 pub const OBJECT_TYPE_ATTACHMENT_GRANT: u8 = 4;
 const PROFILE_VERSION: u16 = 1;
 const SESSION_DOMAIN: &[u8] = b"BOREAS-NEXT-SESSION\0";
-const ED25519_SIGNATURE_LEN: usize = 64;
 const MLDSA65_SIGNATURE_LEN: usize = 3309;
 
 /// Failure classes. Variants are fieldless and never echo key material.
@@ -135,8 +134,6 @@ pub enum Error {
     KeyMismatch,
     /// A mandatory signature is absent or has the wrong length.
     InvalidSignatureLength,
-    /// The Ed25519 signature does not verify.
-    InvalidEdSignature,
     /// The ML-DSA-65 signature does not verify.
     InvalidMlDsaSignature,
     /// The derived export session id does not match the grant.
@@ -458,14 +455,13 @@ fn fixed<const N: usize>(raw: &[u8], offset: usize) -> Result<[u8; N], Error> {
         .map_err(|_| Error::InvalidGrant)
 }
 
-/// A raw grant TBS plus both Core signatures, exactly as received.
+/// A raw grant TBS plus the Core ML-DSA-65 signature, exactly as received.
 ///
 /// This container does not verify anything. It is a transport shape; only
 /// [`verify_attachment_grant`] returns a trusted token.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SignedAttachmentGrant {
     tbs: Vec<u8>,
-    ed25519_signature: Vec<u8>,
     mldsa65_signature: Vec<u8>,
 }
 
@@ -473,14 +469,9 @@ impl SignedAttachmentGrant {
     /// Wrap the exact TBS and signature bytes. Length and trust checks are
     /// deliberately left to verification.
     #[must_use]
-    pub fn from_parts(
-        tbs: Vec<u8>,
-        ed25519_signature: Vec<u8>,
-        mldsa65_signature: Vec<u8>,
-    ) -> Self {
+    pub fn from_parts(tbs: Vec<u8>, mldsa65_signature: Vec<u8>) -> Self {
         Self {
             tbs,
-            ed25519_signature,
             mldsa65_signature,
         }
     }
@@ -489,12 +480,6 @@ impl SignedAttachmentGrant {
     #[must_use]
     pub fn tbs(&self) -> &[u8] {
         &self.tbs
-    }
-
-    /// Ed25519 signature bytes.
-    #[must_use]
-    pub fn ed25519_signature(&self) -> &[u8] {
-        &self.ed25519_signature
     }
 
     /// ML-DSA-65 signature bytes.
@@ -591,11 +576,8 @@ impl VerifiedCoreOperational {
 
     /// Authorized public keys for another proof family issued by this same
     /// restricted Core key; no issuer record or private material is exposed.
-    pub fn core_public_keys(&self) -> (&[u8], &[u8]) {
-        (
-            &self.record.ed25519_public_key_der,
-            &self.record.mldsa_public_key_der,
-        )
+    pub fn core_public_key(&self) -> &[u8] {
+        &self.record.mldsa_public_key_der
     }
 }
 
@@ -613,7 +595,6 @@ fn within((not_before, expires): (u64, u64), now_us: u64) -> bool {
 /// same network, target Core, generation and policy.
 pub fn verify_core_operational(
     raw_candidate: &[u8],
-    ed25519_signature: &[u8],
     mldsa65_signature: &[u8],
     root: &NetworkRootPin,
     hop: &VerifiedCoreHopKey,
@@ -621,7 +602,6 @@ pub fn verify_core_operational(
 ) -> Result<VerifiedCoreOperational, Error> {
     let auth = root_authorization::verify_raw(
         raw_candidate,
-        ed25519_signature,
         mldsa65_signature,
         root,
         hop.net_id(),
@@ -645,11 +625,9 @@ pub fn verify_core_operational(
     if record.mldsa_parameter_set != MldsaParameterSet::Mldsa65 {
         return Err(Error::KeyMismatch);
     }
-    let ed_key = PKey::public_key_from_der(&record.ed25519_public_key_der)
-        .map_err(|_| Error::KeyMismatch)?;
     let pq_key =
         PKey::public_key_from_der(&record.mldsa_public_key_der).map_err(|_| Error::KeyMismatch)?;
-    if !ed_key.is_a(KeyType::ED25519) || !pq_key.is_a(KeyType::ML_DSA_65) {
+    if !pq_key.is_a(KeyType::ML_DSA_65) {
         return Err(Error::KeyMismatch);
     }
     if sha256(&record.mldsa_public_key_der)? != hop.hop_spki_sha256() {
@@ -682,7 +660,6 @@ pub fn verify_core_operational(
 pub struct CoreAttachmentSigner {
     authorization: VerifiedCoreOperational,
     binding: ChannelBinding,
-    ed25519: PKey<Private>,
     mldsa65: PKey<Private>,
 }
 
@@ -691,31 +668,22 @@ impl CoreAttachmentSigner {
     pub fn new(
         authorization: VerifiedCoreOperational,
         binding: ChannelBinding,
-        ed25519_private_key_der: &[u8],
         mldsa65_private_key_der: &[u8],
     ) -> Result<Self, Error> {
-        let ed25519 =
-            PKey::private_key_from_der(ed25519_private_key_der).map_err(|_| Error::KeyMismatch)?;
         let mldsa65 =
             PKey::private_key_from_der(mldsa65_private_key_der).map_err(|_| Error::KeyMismatch)?;
-        let ed_der = ed25519
-            .public_key_to_der()
-            .map_err(|_| Error::KeyMismatch)?;
         let pq_der = mldsa65
             .public_key_to_der()
             .map_err(|_| Error::KeyMismatch)?;
-        if !ed25519.is_a(KeyType::ED25519) || !mldsa65.is_a(KeyType::ML_DSA_65) {
+        if !mldsa65.is_a(KeyType::ML_DSA_65) {
             return Err(Error::KeyMismatch);
         }
-        if ed_der != authorization.record.ed25519_public_key_der
-            || pq_der != authorization.record.mldsa_public_key_der
-        {
+        if pq_der != authorization.record.mldsa_public_key_der {
             return Err(Error::KeyMismatch);
         }
         Ok(Self {
             authorization,
             binding,
-            ed25519,
             mldsa65,
         })
     }
@@ -768,15 +736,11 @@ impl CoreAttachmentSigner {
         let mut message = Vec::with_capacity(SIGNING_DOMAIN.len() + raw.len());
         message.extend_from_slice(SIGNING_DOMAIN);
         message.extend_from_slice(&raw);
-        let mut ed = Signer::new_without_digest(&self.ed25519).map_err(|_| Error::Backend)?;
-        let ed_sig = ed
-            .sign_oneshot_to_vec(&message)
-            .map_err(|_| Error::Backend)?;
         let mut pq = Signer::new_without_digest(&self.mldsa65).map_err(|_| Error::Backend)?;
         let pq_sig = pq
             .sign_oneshot_to_vec(&message)
             .map_err(|_| Error::Backend)?;
-        Ok(SignedAttachmentGrant::from_parts(raw, ed_sig, pq_sig))
+        Ok(SignedAttachmentGrant::from_parts(raw, pq_sig))
     }
 }
 
@@ -953,11 +917,10 @@ pub fn verify_attachment_grant(
     {
         return Err(Error::StaleAttachEpoch);
     }
-    verify_dual(
+    verify_mldsa(
         &input.core.record,
         SIGNING_DOMAIN,
         input.signed.tbs(),
-        input.signed.ed25519_signature(),
         input.signed.mldsa65_signature(),
     )?;
     Ok(VerifiedAttachmentGrant {
@@ -979,41 +942,29 @@ pub fn verify_attachment_grant(
     })
 }
 
-fn verify_dual(
+fn verify_mldsa(
     record: &IssuerRecord,
     domain: &[u8],
     raw_statement: &[u8],
-    ed25519_signature: &[u8],
     mldsa65_signature: &[u8],
 ) -> Result<(), Error> {
     if raw_statement.len() != ATTACHMENT_TBS_LEN {
         return Err(Error::InvalidGrant);
     }
-    if ed25519_signature.is_empty() || mldsa65_signature.is_empty() {
+    if mldsa65_signature.is_empty() {
         return Err(Error::InvalidSignatureLength);
     }
-    if ed25519_signature.len() != ED25519_SIGNATURE_LEN
-        || mldsa65_signature.len() != MLDSA65_SIGNATURE_LEN
-    {
+    if mldsa65_signature.len() != MLDSA65_SIGNATURE_LEN {
         return Err(Error::InvalidSignatureLength);
     }
-    let ed_key = PKey::public_key_from_der(&record.ed25519_public_key_der)
-        .map_err(|_| Error::KeyMismatch)?;
     let pq_key =
         PKey::public_key_from_der(&record.mldsa_public_key_der).map_err(|_| Error::KeyMismatch)?;
-    if !ed_key.is_a(KeyType::ED25519) || !pq_key.is_a(KeyType::ML_DSA_65) {
+    if !pq_key.is_a(KeyType::ML_DSA_65) {
         return Err(Error::KeyMismatch);
     }
     let mut message = Vec::with_capacity(domain.len() + raw_statement.len());
     message.extend_from_slice(domain);
     message.extend_from_slice(raw_statement);
-    let mut ed = Verifier::new_without_digest(&ed_key).map_err(|_| Error::Backend)?;
-    if !ed
-        .verify_oneshot(ed25519_signature, &message)
-        .map_err(|_| Error::Backend)?
-    {
-        return Err(Error::InvalidEdSignature);
-    }
     let mut pq = Verifier::new_without_digest(&pq_key).map_err(|_| Error::Backend)?;
     if !pq
         .verify_oneshot(mldsa65_signature, &message)

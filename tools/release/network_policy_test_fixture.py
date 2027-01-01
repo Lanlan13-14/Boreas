@@ -71,8 +71,8 @@ def encode_tbs(net_id: bytes, root_fp: bytes, sequence: int, issued: int, expire
         raise ValueError("invalid sequence or validity window")
     # Canonical NetworkPolicyCandidate, fixed default overlay 10.20.0.0/16.
     out = bytearray(_head(5, 11))
-    for key, value in ((0, _uint(1)), (1, _uint(7)), (2, _bytes(net_id)),
-                       (3, _bytes(b"network-root-v1")), (4, _uint(1)),
+    for key, value in ((0, _uint(2)), (1, _uint(7)), (2, _bytes(net_id)),
+                       (3, _bytes(b"network-root-v2")), (4, _uint(1)),
                        (5, _head(4, 1) + _uint(3)), (6, _uint(sequence)),
                        (7, _uint(issued)), (8, _uint(expires))):
         out += _uint(key) + value
@@ -89,7 +89,7 @@ def encode_tbs(net_id: bytes, root_fp: bytes, sequence: int, issued: int, expire
 def signature_input(tbs: bytes) -> bytes:
     if len(tbs) > 16 * 1024:
         raise ValueError("candidate is too large")
-    return b"BOREAS-MGMT-OBJECT\0" + (1).to_bytes(2, "big") + b"\x07" + len(tbs).to_bytes(8, "big") + tbs
+    return b"BOREAS-MGMT-OBJECT\0" + (2).to_bytes(2, "big") + b"\x07" + len(tbs).to_bytes(8, "big") + tbs
 
 
 def _run(openssl: str, *args: str, pass_fds: tuple[int, ...] = ()) -> bytes:

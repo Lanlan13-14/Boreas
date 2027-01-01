@@ -15,9 +15,10 @@ use openssl::{
     sign::{Signer, Verifier},
 };
 
-pub const DOMAIN: &[u8] = b"BOREAS-V4-DYNAMIC-LEASE\0";
+pub const DOMAIN: &[u8] = b"BOREAS-V4-DYNAMIC-LEASE-V2\0";
 pub const TBS_LEN: usize = 214;
-pub const ENVELOPE_LEN: usize = TBS_LEN + 64 + 3309;
+/// v2 envelope: TBS + ML-DSA-65 only (the v1 64-byte Ed25519 segment is rejected).
+pub const ENVELOPE_LEN: usize = TBS_LEN + 3309;
 pub const ISSUED_OFFSET: usize = 198;
 pub const EXPIRES_OFFSET: usize = 206;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,17 +26,15 @@ pub struct Error;
 #[derive(Clone, Debug)]
 pub struct SignedLease {
     pub tbs: Vec<u8>,
-    pub ed25519: Vec<u8>,
     pub mldsa65: Vec<u8>,
 }
 impl SignedLease {
     /// Canonical bounded envelope, without implying authenticity.
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
-        if self.tbs.len() != TBS_LEN || self.ed25519.len() != 64 || self.mldsa65.len() != 3309 {
+        if self.tbs.len() != TBS_LEN || self.mldsa65.len() != 3309 {
             return Err(Error);
         }
         let mut b = self.tbs.clone();
-        b.extend_from_slice(&self.ed25519);
         b.extend_from_slice(&self.mldsa65);
         Ok(b)
     }
@@ -45,8 +44,7 @@ impl SignedLease {
         }
         Ok(Self {
             tbs: raw[..TBS_LEN].to_vec(),
-            ed25519: raw[TBS_LEN..TBS_LEN + 64].to_vec(),
-            mldsa65: raw[TBS_LEN + 64..].to_vec(),
+            mldsa65: raw[TBS_LEN..].to_vec(),
         })
     }
 }
@@ -135,7 +133,6 @@ fn private_key(key: &OperationalKey) -> Result<&PKey<Private>, Error> {
 /// the allocator transaction. Never expose to untrusted peers as a raw signing oracle.
 pub struct LeaseSigner {
     core: VerifiedCoreOperational,
-    ed: OperationalKey,
     pq: OperationalKey,
 }
 #[cfg(test)]
@@ -143,34 +140,27 @@ impl LeaseSigner {
     /// Not a signing key. Tests use it only to reach a refusal that returns
     /// before `sign`; production construction stays on `LeaseSigner::new`.
     pub(crate) fn unbound_for_test(core: VerifiedCoreOperational) -> Result<Self, Error> {
-        let (ed, pq) = core.core_public_keys();
-        let ed = PKey::public_key_from_der(ed).map_err(|_| Error)?;
-        let pq = PKey::public_key_from_der(pq).map_err(|_| Error)?;
-        if !ed.is_a(KeyType::ED25519) || !pq.is_a(KeyType::ML_DSA_65) {
+        let pq = PKey::public_key_from_der(core.core_public_key()).map_err(|_| Error)?;
+        if !pq.is_a(KeyType::ML_DSA_65) {
             return Err(Error);
         }
         Ok(Self {
             core,
-            ed: OperationalKey::Refused,
             pq: OperationalKey::Refused,
         })
     }
 }
 impl LeaseSigner {
-    pub fn new(core: VerifiedCoreOperational, ed_der: &[u8], pq_der: &[u8]) -> Result<Self, Error> {
-        let ed = PKey::private_key_from_der(ed_der).map_err(|_| Error)?;
+    pub fn new(core: VerifiedCoreOperational, pq_der: &[u8]) -> Result<Self, Error> {
         let pq = PKey::private_key_from_der(pq_der).map_err(|_| Error)?;
-        let (expected_ed, expected_pq) = core.core_public_keys();
-        if !ed.is_a(KeyType::ED25519)
-            || !pq.is_a(KeyType::ML_DSA_65)
-            || ed.public_key_to_der().map_err(|_| Error)? != expected_ed
+        let expected_pq = core.core_public_key();
+        if !pq.is_a(KeyType::ML_DSA_65)
             || pq.public_key_to_der().map_err(|_| Error)? != expected_pq
         {
             return Err(Error);
         }
         Ok(Self {
             core,
-            ed: OperationalKey::Private(ed),
             pq: OperationalKey::Private(pq),
         })
     }
@@ -260,17 +250,10 @@ impl LeaseSigner {
         )?;
         let mut msg = DOMAIN.to_vec();
         msg.extend_from_slice(&tbs);
-        let ed25519 = Signer::new_without_digest(private_key(&self.ed)?)
-            .and_then(|mut s| s.sign_oneshot_to_vec(&msg))
-            .map_err(|_| Error)?;
         let mldsa65 = Signer::new_without_digest(private_key(&self.pq)?)
             .and_then(|mut s| s.sign_oneshot_to_vec(&msg))
             .map_err(|_| Error)?;
-        Ok(SignedLease {
-            tbs,
-            ed25519,
-            mldsa65,
-        })
+        Ok(SignedLease { tbs, mldsa65 })
     }
 }
 /// Exact certificate validation against independently verified live inputs. The
@@ -291,23 +274,18 @@ pub fn verify(
     now: u64,
 ) -> Result<(), Error> {
     let expected = body(core, directory, attachment, binding, issued, expires, now)?;
-    if signed.tbs != expected || signed.ed25519.len() != 64 || signed.mldsa65.len() != 3309 {
+    if signed.tbs != expected || signed.mldsa65.len() != 3309 {
         return Err(Error);
     }
-    let (ed, pq) = core.core_public_keys();
-    let ed = PKey::public_key_from_der(ed).map_err(|_| Error)?;
-    let pq = PKey::public_key_from_der(pq).map_err(|_| Error)?;
-    if !ed.is_a(KeyType::ED25519) || !pq.is_a(KeyType::ML_DSA_65) {
+    let pq = PKey::public_key_from_der(core.core_public_key()).map_err(|_| Error)?;
+    if !pq.is_a(KeyType::ML_DSA_65) {
         return Err(Error);
     }
     let mut msg = DOMAIN.to_vec();
     msg.extend_from_slice(&expected);
-    if !Verifier::new_without_digest(&ed)
-        .and_then(|mut v| v.verify_oneshot(&signed.ed25519, &msg))
+    if !Verifier::new_without_digest(&pq)
+        .and_then(|mut v| v.verify_oneshot(&signed.mldsa65, &msg))
         .map_err(|_| Error)?
-        || !Verifier::new_without_digest(&pq)
-            .and_then(|mut v| v.verify_oneshot(&signed.mldsa65, &msg))
-            .map_err(|_| Error)?
     {
         return Err(Error);
     }

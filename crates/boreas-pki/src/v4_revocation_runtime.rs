@@ -187,11 +187,10 @@ impl Runtime {
         request: &[u8],
         now: u64,
         grant: &crate::root_authorization::VerifiedIssuerAuthorization,
-        ed_der: &[u8],
         pq_der: &[u8],
     ) -> io::Result<Vec<u8>> {
         self.coordinator
-            .signed_response_for(request, now, grant, ed_der, pq_der)
+            .signed_response_for(request, now, grant, pq_der)
     }
 
     /// Local missing ranges in one previously observed namespace, for the

@@ -53,8 +53,8 @@ pub fn daemon_usage() -> &'static str {
     "Usage (deprecated legacy entry — target entry is `boreas <config>`; v4-only incomplete):
   Outer transport: --transport <direct|cdn-wss> (default: direct; cdn-wss explicitly provisions CDN ingress/origin). CDN WSS uses OpenSSL default roots plus optional outer-ca.pem; direct has no outer TLS/WebSocket. No automatic downgrade.
   Core CDN-only optional static page: --wss-fallback (compiled-in immutable HTML; no files, backend, or HTTP proxy; normal Boreas upgrades remain authenticated).
-  boreas daemon serve --config <FILE> --material-dir <DIR> --listen <IP:PORT> --status-state-file <ABS> --status-state-owner-uid <UID> --network-policy-tbs <FILE> --network-policy-ed25519-signature <FILE> --network-policy-mldsa65-signature <FILE> --network-root-ed25519-der <FILE> --network-root-mldsa65-der <FILE> --network-policy-state-file <ABS> --network-policy-state-owner-uid <UID> [--ws-path </tunnel>] [--tun-name <NAME>] [--mtu <1280..1400>] [--max-packets <N>] [--max-seconds <N>] [--tun-tcpv4-gso | --virtual-tun]
-  boreas daemon connect --config <FILE> --material-dir <DIR> --status-state-file <ABS> --status-state-owner-uid <UID> --network-policy-tbs <FILE> --network-policy-ed25519-signature <FILE> --network-policy-mldsa65-signature <FILE> --network-root-ed25519-der <FILE> --network-root-mldsa65-der <FILE> --network-policy-state-file <ABS> --network-policy-state-owner-uid <UID> [--connect <IP:PORT>] [--tls-name <DNS>] [--ws-host <HOST:PORT>] [--ws-path </tunnel>] [--tun-name <NAME>] [--mtu <1280..1400>] [--max-packets <N>] [--max-seconds <N>] [--tun-tcpv4-gso | --virtual-tun]
+  boreas daemon serve --config <FILE> --material-dir <DIR> --listen <IP:PORT> --status-state-file <ABS> --status-state-owner-uid <UID> --network-policy-tbs <FILE> --network-policy-mldsa65-signature <FILE> --network-root-mldsa65-der <FILE> --network-policy-state-file <ABS> --network-policy-state-owner-uid <UID> [--ws-path </tunnel>] [--tun-name <NAME>] [--mtu <1280..1400>] [--max-packets <N>] [--max-seconds <N>] [--tun-tcpv4-gso | --virtual-tun]
+  boreas daemon connect --config <FILE> --material-dir <DIR> --status-state-file <ABS> --status-state-owner-uid <UID> --network-policy-tbs <FILE> --network-policy-mldsa65-signature <FILE> --network-root-mldsa65-der <FILE> --network-policy-state-file <ABS> --network-policy-state-owner-uid <UID> [--connect <IP:PORT>] [--tls-name <DNS>] [--ws-host <HOST:PORT>] [--ws-path </tunnel>] [--tun-name <NAME>] [--mtu <1280..1400>] [--max-packets <N>] [--max-seconds <N>] [--tun-tcpv4-gso | --virtual-tun]
   Direct IPv4 pool cutover (both roles): --pool-cutover <APPROVAL> --pool-cutover-action <check|commit|resume>.
   See docs/engineering/signed-ipv4-pool-staging.md; check and commit are offline.
   Direct multi-active IPv4/TCP (either role, real TUN only): add --e2e-active-lanes <2|3|4>
@@ -2209,9 +2209,7 @@ mod linux_daemon {
         let mut status_state_file: Option<PathBuf> = None;
         let mut status_state_owner_uid: Option<u32> = None;
         let mut policy_tbs: Option<PathBuf> = None;
-        let mut policy_ed_sig: Option<PathBuf> = None;
         let mut policy_pq_sig: Option<PathBuf> = None;
-        let mut policy_root_ed: Option<PathBuf> = None;
         let mut policy_root_pq: Option<PathBuf> = None;
         let mut policy_state_file: Option<PathBuf> = None;
         let mut policy_state_owner_uid: Option<u32> = None;
@@ -2285,14 +2283,8 @@ mod linux_daemon {
                             })?);
                         }
                         "--network-policy-tbs" => policy_tbs = Some(PathBuf::from(val)),
-                        "--network-policy-ed25519-signature" => {
-                            policy_ed_sig = Some(PathBuf::from(val));
-                        }
                         "--network-policy-mldsa65-signature" => {
                             policy_pq_sig = Some(PathBuf::from(val));
-                        }
-                        "--network-root-ed25519-der" => {
-                            policy_root_ed = Some(PathBuf::from(val));
                         }
                         "--network-root-mldsa65-der" => {
                             policy_root_pq = Some(PathBuf::from(val));
@@ -2552,21 +2544,15 @@ mod linux_daemon {
             value.ok_or_else(|| format!("daemon: `{flag}` is required for policy-bound runtime"))
         }
         let policy_tbs_path = required_policy_input(policy_tbs, "--network-policy-tbs")?;
-        let policy_ed_sig_path =
-            required_policy_input(policy_ed_sig, "--network-policy-ed25519-signature")?;
         let policy_pq_sig_path =
             required_policy_input(policy_pq_sig, "--network-policy-mldsa65-signature")?;
-        let policy_root_ed_path =
-            required_policy_input(policy_root_ed, "--network-root-ed25519-der")?;
         let policy_root_pq_path =
             required_policy_input(policy_root_pq, "--network-root-mldsa65-der")?;
         let policy_state_path =
             required_policy_input(policy_state_file, "--network-policy-state-file")?;
         let policy_inputs = crate::network_policy_runtime::PolicyInputPaths {
             tbs: &policy_tbs_path,
-            ed25519_signature: &policy_ed_sig_path,
             mldsa65_signature: &policy_pq_sig_path,
-            root_ed25519_der: &policy_root_ed_path,
             root_mldsa65_der: &policy_root_pq_path,
         };
         let policy_owner = policy_state_owner_uid
@@ -2830,7 +2816,7 @@ mod linux_daemon {
         // 24h snapshot before it expires. The protocol cap stays 24h; this only
         // removes the manual daily resign. Keys stay in the CA directory.
         let ca = config.paths.state_dir.join("status-ca");
-        if ca.join("status.ed25519.key").is_file()
+        if ca.join("status.mldsa65.key").is_file()
             && let Err(error) = renew_status_if_due(&ca, &status_path)
         {
             return Err(format!("daemon: status auto-renew failed: {error}"));

@@ -11,9 +11,7 @@ fn root_pin_and_policy_at(
     let roots = boreas_pki::provisioning::RootsBundle::decode(&raw).map_err(|_| RunError::Permit("rootpin-roots-decode"))?;
     let pin = roots.network_root_pin().map_err(|_| RunError::Permit("rootpin-pin"))?;
     let raw_policy = base64_decode_std(config.trust.policy.as_str()).ok_or(RunError::Permit("rootpin-policy-b64"))?;
-    let ed_hex = hop.get("policy-ed25519").and_then(|v| v.as_str()).ok_or(RunError::Permit("rootpin-policy-ed-missing"))?;
     let pq_hex = hop.get("policy-mldsa65").and_then(|v| v.as_str()).ok_or(RunError::Permit("rootpin-policy-pq-missing"))?;
-    let ed_sig = hex_decode_lower(ed_hex).ok_or(RunError::Permit("rootpin-policy-ed-hex"))?;
     // ML-DSA-65 policy signatures are rendered with the compact
     // `base64:`-prefixed spelling (see `material::encode_signature_compact`);
     // the hex-only path must not be the sole decoder here or every
@@ -23,7 +21,7 @@ fn root_pin_and_policy_at(
     // exactly 3309 bytes) and nothing else — verification below is
     // unchanged.
     let pq_sig = decode_policy_pq_sig(pq_hex).ok_or(RunError::Permit("rootpin-policy-signature"))?;
-    let policy = boreas_pki::verify_network_policy(&raw_policy, &ed_sig, &pq_sig, &pin, net_id, now_us)
+    let policy = boreas_pki::verify_network_policy(&raw_policy, &pq_sig, &pin, net_id, now_us)
         .and_then(|p| p.require_default_runtime())
         .map_err(|_| RunError::Permit("rootpin-policy-verify"))?;
     Ok((pin, policy))
@@ -211,7 +209,6 @@ fn edge_session_start(
                     core: holder.core,
                     directory: dyn_prov.directory().clone(),
                     identity: dyn_prov.identity().clone(),
-                    device_ed_der: holder.device_ed_der,
                     device_pq_der: holder.device_pq_der,
                     renew_before_us: config.business.renew_before_seconds.saturating_mul(1_000_000),
                     active_client: holder.active_client,
@@ -342,7 +339,6 @@ where
         let pool_ref = &self.pool.pool;
         let pool_fence = &self.pool.fence;
         let pool_core = &self.pool.core;
-        let ed_ref = self.pool.ed_der.as_slice();
         let pq_ref = self.pool.pq_der.as_slice();
         let request = msg.clone();
         let res = with_dynamic_address_transaction(
@@ -358,7 +354,6 @@ where
                     fence: pool_fence,
                     pool: pool_ref,
                     core: pool_core,
-                    ed_der: ed_ref,
                     pq_der: pq_ref,
                     current: &current_rc,
                 };

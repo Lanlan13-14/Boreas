@@ -1,6 +1,6 @@
 # Management objects v1 — candidate typed schema
 
-**Status: candidate; not frozen.** This is a byte-level proposal for the six object bodies in master plan §5.4. It is an implementation/test baseline, not a signature implementation, certificate policy, authorization engine, or security review. Fixed vectors under `vectors/management-objects-candidate-v1.json` are candidate and require independent Python/Rust cross-check before any freeze claim. Candidate revision 2 (2026-11-15) adds `NodeIdentity.identity_pub_ed25519[32]` at body key 11 and moves `scope` to key 12; this is an explicit candidate schema change, not a silent frozen-schema edit.
+**Status: candidate; not frozen.** This is a byte-level proposal for the six object bodies in master plan §5.4. It is an implementation/test baseline, not a signature implementation, certificate policy, authorization engine, or security review. Fixed vectors under `vectors/management-objects-candidate-v2.json` are candidate and require independent Python/Rust cross-check before any freeze claim. Protocol v2 (ML-DSA-only) removes the Ed25519 key: NodeIdentity body keys are 0..11 with `scope` at key 11, envelope schema_version is 2, format is `boreas-management-object-tbs-v2`, and v1 encodings are rejected with an explicit version error, never reinterpreted.
 
 ## Encoding and raw-byte rule
 

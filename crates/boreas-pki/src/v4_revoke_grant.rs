@@ -95,7 +95,7 @@
 //!
 //! ```text
 //! offset  len  field
-//! 0       1    schema version = 1
+//! 0       1    schema version = 2
 //! 1       1    statement type = 3 (EdgeAccessRevokerGrant)
 //! 2       1    usage = 3 (RevocationAuthority)
 //! 3       1    authority = 1 (NetworkRoot); 2 reserved (runtime root), rejected
@@ -113,7 +113,7 @@
 //! ```
 //!
 //! Signatures cover `SIGNING_DOMAIN || raw_tbs`, where [`SIGNING_DOMAIN`] is
-//! `b"BOREAS-V4-EDGE-ACCESS-REVOKER-GRANT\0"`. The domain is distinct from the
+//! `b"BOREAS-V4-EDGE-ACCESS-REVOKER-GRANT-V2\0"`. The domain is distinct from the
 //! Core hop, Named Edge hop, management-object, root-authorization and network
 //! policy domains, so a signature valid for any of those cannot be replayed
 //! here. A future grant version must use a new domain, not reuse this one.
@@ -185,7 +185,7 @@ use crate::{
     network_policy::VerifiedNetworkContext,
     root_authorization::NetworkRootPin,
     v4_core_trust::{
-        RootSignatureError, RootSignedCoreHop, VerifiedCoreHopKey, verify_root_signatures,
+        RootSignatureError, RootSignedCoreHop, VerifiedCoreHopKey, verify_root_signature,
     },
 };
 
@@ -202,15 +202,15 @@ pub const MLDSA65_SIGNATURE_LEN: usize = 3309;
 
 /// Domain separator for both NetworkRoot signatures.
 ///
-/// The bytes are `b"BOREAS-V4-EDGE-ACCESS-REVOKER-GRANT\0"`. A future version
+/// The bytes are `b"BOREAS-V4-EDGE-ACCESS-REVOKER-GRANT-V2\0"`. A future version
 /// must use a new domain.
-pub const SIGNING_DOMAIN: &[u8] = b"BOREAS-V4-EDGE-ACCESS-REVOKER-GRANT\0";
+pub const SIGNING_DOMAIN: &[u8] = b"BOREAS-V4-EDGE-ACCESS-REVOKER-GRANT-V2\0";
 
-const SCHEMA_VERSION: u8 = 1;
+const SCHEMA_VERSION: u8 = 2;
 const STATEMENT_TYPE_EDGE_ACCESS_REVOKER_GRANT: u8 = 3;
 const USAGE_REVOCATION_AUTHORITY: u8 = 3;
 
-/// The only signer authority accepted by schema version 1.
+/// The only signer authority accepted by schema version 2.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum GrantAuthority {
@@ -594,8 +594,6 @@ impl VerifiedEdgeAccessRevokeScope {
 pub struct RevokeGrantVerification<'a> {
     /// Exact canonical 135-byte grant TBS, as received.
     pub grant: &'a [u8],
-    /// Ed25519 signature over `SIGNING_DOMAIN || grant`.
-    pub ed25519_signature: &'a [u8],
     /// ML-DSA-65 signature over `SIGNING_DOMAIN || grant`.
     pub mldsa65_signature: &'a [u8],
     /// Independently provisioned NetworkRoot public-key pin.
@@ -679,7 +677,6 @@ struct VerifiedGrantFields {
 #[allow(clippy::too_many_arguments)]
 fn verify_grant_against_hop(
     raw_grant: &[u8],
-    ed25519_signature: &[u8],
     mldsa65_signature: &[u8],
     root: &NetworkRootPin,
     policy: &VerifiedNetworkContext,
@@ -740,13 +737,7 @@ fn verify_grant_against_hop(
         return Err(RevokeGrantError::StaleCoreHopStatement);
     }
 
-    verify_root_signatures(
-        root,
-        SIGNING_DOMAIN,
-        raw_grant,
-        ed25519_signature,
-        mldsa65_signature,
-    )?;
+    verify_root_signature(root, SIGNING_DOMAIN, raw_grant, mldsa65_signature)?;
 
     Ok(VerifiedGrantFields {
         net_id: grant.net_id,
@@ -776,7 +767,6 @@ pub fn verify_edge_access_revoker_grant(
 ) -> Result<VerifiedEdgeAccessRevokeScope, RevokeGrantError> {
     let fields = verify_grant_against_hop(
         input.grant,
-        input.ed25519_signature,
         input.mldsa65_signature,
         input.root,
         input.policy,
@@ -939,8 +929,6 @@ impl VerifiedOfflineRevokerGrant {
 pub struct OfflineRevokerGrantVerification<'a> {
     /// Exact canonical 135-byte grant TBS, as received.
     pub grant: &'a [u8],
-    /// Ed25519 signature over `SIGNING_DOMAIN || grant`.
-    pub ed25519_signature: &'a [u8],
     /// ML-DSA-65 signature over `SIGNING_DOMAIN || grant`.
     pub mldsa65_signature: &'a [u8],
     /// Independently provisioned NetworkRoot public-key pin.
@@ -994,7 +982,6 @@ pub fn verify_offline_current_revoker_grant(
     // verified the hop against a different policy or pin.
     let fields = verify_grant_against_hop(
         input.grant,
-        input.ed25519_signature,
         input.mldsa65_signature,
         input.root,
         input.policy,
@@ -1019,7 +1006,6 @@ impl From<RootSignatureError> for RevokeGrantError {
             RootSignatureError::InvalidRootKey => Self::InvalidRootKey,
             RootSignatureError::MissingSignature => Self::MissingSignature,
             RootSignatureError::InvalidSignatureLength => Self::InvalidSignatureLength,
-            RootSignatureError::InvalidEdSignature => Self::InvalidEdSignature,
             RootSignatureError::InvalidMlDsaSignature => Self::InvalidMlDsaSignature,
             RootSignatureError::Backend => Self::Backend,
         }
@@ -1035,7 +1021,7 @@ pub enum RevokeGrantError {
     InvalidLength,
     /// A fixed-layout field is zero or otherwise malformed.
     InvalidGrant,
-    /// The schema version is not 1.
+    /// The schema version is not 2.
     UnsupportedVersion,
     /// The statement type is not `EdgeAccessRevokerGrant`.
     WrongStatementType,
@@ -1086,8 +1072,6 @@ pub enum RevokeGrantError {
     MissingSignature,
     /// A signature is present but has the wrong length.
     InvalidSignatureLength,
-    /// The Ed25519 signature does not verify.
-    InvalidEdSignature,
     /// The ML-DSA-65 signature does not verify.
     InvalidMlDsaSignature,
     /// The OpenSSL backend failed.

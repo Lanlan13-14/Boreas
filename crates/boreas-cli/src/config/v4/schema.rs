@@ -367,7 +367,6 @@ pub(crate) const CORE_CONTROL_PARENT: &str = "core.control";
 
 pub(crate) const CORE_CONTROL_KEYS: &[&str] = &[
     "manifest",
-    "manifest-ed25519",
     "manifest-mldsa65",
     "grants",
     "revokers",
@@ -381,17 +380,11 @@ pub(crate) const CORE_CONTROL_KEYS: &[&str] = &[
     // entries are validated all-or-none by `material::control_evidence`.
     "relay-grants",
 ];
-const CREDENTIAL_KEYS: &[&str] = &[
-    "private",
-    "certificate",
-    "device-ed25519-private",
-    "device-mldsa65-private",
-];
+const CREDENTIAL_KEYS: &[&str] = &["private", "certificate", "device-mldsa65-private"];
 const TRUST_KEYS: &[&str] = &["network", "root-pin", "policy"];
 const NODE_KEYS: &[&str] = &[
     "role",
     "private",
-    "operational-ed25519-private",
     "certificate",
     "root-grant",
     "revocation-grant",
@@ -412,51 +405,55 @@ const ENROLLMENT_KEYS: &[&str] = &[
     "enabled",
     "mode",
     "state",
-    "csr-pop-oid",
+    "csr-pop",
     "identity-ttl-seconds",
 ];
+
+/// The only accepted `[enrollment].csr-pop` value: ML-DSA-65 PKCS#10
+/// self-signature proof of possession. Closed set — there is no alias and the
+/// retired `csr-pop-oid` key is rejected as an unknown field.
+pub(crate) const ENROLLMENT_CSR_POP_MLDSA65_PKCS10: &str = "mldsa65-pkcs10";
 const LIMITS_KEYS: &[&str] = &["sessions", "streams-per-session", "buffer-bytes"];
 
 // `[hop]` is an opaque-to-schema payload only in value encoding, not in its
 // key space. Keep the structural allowlists here so static check/show/digest
 // reject include/path/override extensions before any runtime material decoder
 // is available. `material` shares these lists for its defensive recheck.
-pub(crate) const BUSINESS_KEYS: &[&str] = &["enabled", "allowed-udp-ports", "allowed-tcp-ports", "renew-before-seconds", "route-grant", "route-grant-authorization", "route-grant-ed25519", "route-grant-mldsa65"];
+pub(crate) const BUSINESS_KEYS: &[&str] = &[
+    "enabled",
+    "allowed-udp-ports",
+    "allowed-tcp-ports",
+    "renew-before-seconds",
+    "route-grant",
+    "route-grant-authorization",
+    "route-grant-mldsa65",
+];
 pub(crate) const EDGE_HOP_KEYS: &[&str] = &[
     "roots",
     "identity-ca",
-    "policy-ed25519",
     "policy-mldsa65",
     "core-id",
     "core-generation",
     "core-hop",
-    "core-hop-ed25519",
     "core-hop-mldsa65",
     "access",
-    "access-ed25519",
     "access-mldsa65",
     "edge-device-id",
     "edge-identity-generation",
     "edge-hop",
-    "edge-hop-ed25519",
     "edge-hop-mldsa65",
     "core-operational",
-    "operational-ed25519",
     "operational-mldsa65",
     "static-assignment",
-    "static-assignment-ed25519",
     "static-assignment-mldsa65",
     // Dynamic-address bundle. `material` verifies the set atomically and
     // only on the dynamic path; this list only names the static key space.
     "directory",
-    "directory-ed25519",
     "directory-mldsa65",
     "fence",
-    "fence-ed25519",
     "fence-mldsa65",
     "device-identity",
     "issuer-authorization",
-    "issuer-ed25519",
     "issuer-mldsa65",
     "allocator-epoch",
     "ack-timeout-seconds",
@@ -473,43 +470,32 @@ pub(crate) const EDGE_HOP_KEYS: &[&str] = &[
 pub(crate) const CORE_HOP_KEYS: &[&str] = &[
     "roots",
     "identity-ca",
-    "policy-ed25519",
     "policy-mldsa65",
     "core-id",
     "core-generation",
     "core-hop",
-    "core-hop-ed25519",
     "core-hop-mldsa65",
     "access",
-    "access-ed25519",
     "access-mldsa65",
-    "operational-ed25519",
     "operational-mldsa65",
-    "revocation-ed25519",
     "revocation-mldsa65",
     "membership",
     "local-identity",
     "identity-authority",
-    "identity-authority-ed25519",
     "identity-authority-mldsa65",
     "edge-device-id",
     "edge-identity-generation",
     "edge-hop",
-    "edge-hop-ed25519",
     "edge-hop-mldsa65",
     "static-assignment",
-    "static-assignment-ed25519",
     "static-assignment-mldsa65",
     // Dynamic-address bundle (see `EDGE_HOP_KEYS` above).
     "directory",
-    "directory-ed25519",
     "directory-mldsa65",
     "fence",
-    "fence-ed25519",
     "fence-mldsa65",
     "device-identity",
     "issuer-authorization",
-    "issuer-ed25519",
     "issuer-mldsa65",
     "allocator-epoch",
     "ack-timeout-seconds",
@@ -565,7 +551,7 @@ fn shape(table: &Table) -> Result<Role, ConfigError> {
 /// A self-contained Edge credential (see `credential_bundle`), which holds the
 /// signed material a full document spells out and is therefore much larger
 /// than a single private key.
-const CREDENTIAL_BUNDLE_PREFIX: &str = "bvc1:";
+const CREDENTIAL_BUNDLE_PREFIX: &str = "bvc2:";
 const CREDENTIAL_BUNDLE_MAX: usize = 131_072 + CREDENTIAL_BUNDLE_PREFIX.len();
 
 fn parse_edge_document(table: &Table) -> Result<Config, ConfigError> {
@@ -628,27 +614,29 @@ fn parse_edge_document(table: &Table) -> Result<Config, ConfigError> {
     };
     let credential = required_table(table, "credential", top("credential"))?;
     reject_unknown(credential, CREDENTIAL_KEYS, "credential")?;
-    let bundled = credential
-        .get("private")
-        .and_then(Value::as_str)
-        .is_some_and(|text| text.starts_with(CREDENTIAL_BUNDLE_PREFIX));
+    let private_text = credential.get("private").and_then(Value::as_str);
+    if private_text.is_some_and(|text| text.starts_with("bvc1:")) {
+        return Err(fail(
+            ErrorCode::VersionUnsupported,
+            child("credential", "private"),
+        ));
+    }
+    let bundled = private_text.is_some_and(|text| text.starts_with(CREDENTIAL_BUNDLE_PREFIX));
     let private = secret_field(
         credential,
         "private",
         child("credential", "private"),
-        if bundled { CREDENTIAL_BUNDLE_MAX } else { PRIVATE_CREDENTIAL_MAX },
+        if bundled {
+            CREDENTIAL_BUNDLE_MAX
+        } else {
+            PRIVATE_CREDENTIAL_MAX
+        },
     )?;
     let certificate = optional_public_blob(
         credential,
         "certificate",
         child("credential", "certificate"),
         TLS_CERTIFICATE_CHAIN_MAX,
-    )?;
-    let device_ed25519_private = optional_secret_field(
-        credential,
-        "device-ed25519-private",
-        child("credential", "device-ed25519-private"),
-        PRIVATE_CREDENTIAL_MAX,
     )?;
     let device_mldsa65_private = optional_secret_field(
         credential,
@@ -671,7 +659,6 @@ fn parse_edge_document(table: &Table) -> Result<Config, ConfigError> {
             address,
             credential: private,
             certificate,
-            device_ed25519_private,
             device_mldsa65_private,
         }),
         wss_ping_interval,
@@ -726,12 +713,6 @@ fn parse_core_document(table: &Table) -> Result<Config, ConfigError> {
         child("node", "private"),
         PRIVATE_CREDENTIAL_MAX,
     )?;
-    let operational_ed25519_private = optional_secret_field(
-        node,
-        "operational-ed25519-private",
-        child("node", "operational-ed25519-private"),
-        TLS_PRIVATE_KEY_MAX,
-    )?;
     let certificate = optional_public_blob(
         node,
         "certificate",
@@ -780,7 +761,6 @@ fn parse_core_document(table: &Table) -> Result<Config, ConfigError> {
         routing,
         body: Body::Core(Core {
             private,
-            operational_ed25519_private,
             certificate,
             root_grant,
             revocation_grant,
@@ -997,7 +977,7 @@ fn enrollment(table: &Table) -> Result<Enrollment, ConfigError> {
     let enabled = optional_bool(table, "enabled", child("enrollment", "enabled"))?;
     let mode = enrollment_mode(table)?;
     let state = optional_string(table, "state", child("enrollment", "state"))?;
-    let csr_pop_oid = optional_string(table, "csr-pop-oid", child("enrollment", "csr-pop-oid"))?;
+    let csr_pop = optional_string(table, "csr-pop", child("enrollment", "csr-pop"))?;
     let identity_ttl_seconds = optional_integer(
         table,
         "identity-ttl-seconds",
@@ -1005,7 +985,7 @@ fn enrollment(table: &Table) -> Result<Enrollment, ConfigError> {
     )?;
     match (enabled, mode) {
         (false, EnrollmentMode::Disabled) => {
-            if state.is_some() || csr_pop_oid.is_some() || identity_ttl_seconds.is_some() {
+            if state.is_some() || csr_pop.is_some() || identity_ttl_seconds.is_some() {
                 return Err(fail(ErrorCode::UnusedSecret, top("enrollment")));
             }
             Ok(Enrollment::default())
@@ -1015,13 +995,12 @@ fn enrollment(table: &Table) -> Result<Enrollment, ConfigError> {
                 Some(value) if enrollment_state_name_valid(value) => value.to_owned(),
                 _ => return Err(fail(ErrorCode::CanonicalForm, child("enrollment", "state"))),
             };
-            let csr_pop_oid = match csr_pop_oid {
-                Some(value) if enrollment_oid_valid(value) => value.to_owned(),
+            let csr_pop = match csr_pop {
+                Some(ENROLLMENT_CSR_POP_MLDSA65_PKCS10) => {
+                    ENROLLMENT_CSR_POP_MLDSA65_PKCS10.to_owned()
+                }
                 _ => {
-                    return Err(fail(
-                        ErrorCode::CanonicalForm,
-                        child("enrollment", "csr-pop-oid"),
-                    ));
+                    return Err(fail(ErrorCode::EnumValue, child("enrollment", "csr-pop")));
                 }
             };
             let identity_ttl_seconds = match identity_ttl_seconds {
@@ -1037,7 +1016,7 @@ fn enrollment(table: &Table) -> Result<Enrollment, ConfigError> {
                 enabled: true,
                 mode: EnrollmentMode::Online,
                 state: Some(state),
-                csr_pop_oid: Some(csr_pop_oid),
+                csr_pop: Some(csr_pop),
                 identity_ttl_seconds: Some(identity_ttl_seconds),
             })
         }
@@ -1048,14 +1027,14 @@ fn enrollment(table: &Table) -> Result<Enrollment, ConfigError> {
             // `mode` was omitted. Keep the document parseable so startup can
             // refuse it as enrollment that has no online policy. Online fields
             // without `mode = "online"` are still rejected.
-            if state.is_some() || csr_pop_oid.is_some() || identity_ttl_seconds.is_some() {
+            if state.is_some() || csr_pop.is_some() || identity_ttl_seconds.is_some() {
                 return Err(fail(ErrorCode::EnumValue, child("enrollment", "mode")));
             }
             Ok(Enrollment {
                 enabled: true,
                 mode: EnrollmentMode::Disabled,
                 state: None,
-                csr_pop_oid: None,
+                csr_pop: None,
                 identity_ttl_seconds: None,
             })
         }
@@ -1081,18 +1060,6 @@ fn enrollment_state_name_valid(raw: &str) -> bool {
             .iter()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'_' | b'.'))
         && !raw.contains("..")
-}
-
-/// Dotted numeric OID text. Registration is not checked here.
-fn enrollment_oid_valid(raw: &str) -> bool {
-    !raw.is_empty()
-        && raw.len() <= 128
-        && !raw.starts_with('.')
-        && !raw.ends_with('.')
-        && !raw.contains("..")
-        && raw
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || byte == b'.')
 }
 
 fn limits(table: &Table) -> Result<Limits, ConfigError> {
@@ -1831,7 +1798,6 @@ fn optional_integer(table: &Table, key: &str, path: FieldPath) -> Result<Option<
 #[cfg(test)]
 mod tests;
 
-
 fn business_section(table: &Table) -> Result<super::model::BusinessConfig, ConfigError> {
     let mut out = super::model::BusinessConfig::default();
     let Some(value) = table.get("business") else {
@@ -1852,11 +1818,14 @@ fn business_section(table: &Table) -> Result<super::model::BusinessConfig, Confi
                 return Err(fail(ErrorCode::Range, child("business", key)));
             }
             for v in arr {
-                let n = v.as_integer().ok_or_else(|| fail(ErrorCode::Range, child("business", key)))?;
+                let n = v
+                    .as_integer()
+                    .ok_or_else(|| fail(ErrorCode::Range, child("business", key)))?;
                 if !(1..=65535).contains(&n) {
                     return Err(fail(ErrorCode::Range, child("business", key)));
                 }
-                let port = u16::try_from(n).map_err(|_| fail(ErrorCode::Range, child("business", key)))?;
+                let port =
+                    u16::try_from(n).map_err(|_| fail(ErrorCode::Range, child("business", key)))?;
                 if !target.contains(&port) {
                     target.push(port);
                 }
@@ -1864,24 +1833,48 @@ fn business_section(table: &Table) -> Result<super::model::BusinessConfig, Confi
         }
     }
     if let Some(v) = bt.get("renew-before-seconds") {
-        let n = v.as_integer().ok_or_else(|| fail(ErrorCode::Range, child("business", "renew-before-seconds")))?;
+        let n = v
+            .as_integer()
+            .ok_or_else(|| fail(ErrorCode::Range, child("business", "renew-before-seconds")))?;
         if !(1..=3600).contains(&n) {
-            return Err(fail(ErrorCode::Range, child("business", "renew-before-seconds")));
+            return Err(fail(
+                ErrorCode::Range,
+                child("business", "renew-before-seconds"),
+            ));
         }
-        out.renew_before_seconds = u64::try_from(n).map_err(|_| fail(ErrorCode::Range, child("business", "renew-before-seconds")))?;
+        out.renew_before_seconds = u64::try_from(n)
+            .map_err(|_| fail(ErrorCode::Range, child("business", "renew-before-seconds")))?;
     }
     if let Some(grant_val) = bt.get("route-grant") {
         let raw_envelope = biz_b64(grant_val, child("business", "route-grant"))?;
-        let root_raw = bt.get("route-grant-authorization").map(|v| biz_b64(v, child("business", "route-grant-authorization"))).transpose()?
-            .ok_or_else(|| fail(ErrorCode::MissingField, child("business", "route-grant-authorization")))?;
-        let ed_hex = string_at(bt.get("route-grant-ed25519").ok_or_else(|| fail(ErrorCode::MissingField, child("business", "route-grant-ed25519")))?, child("business", "route-grant-ed25519"))?;
-        let pq_hex = string_at(bt.get("route-grant-mldsa65").ok_or_else(|| fail(ErrorCode::MissingField, child("business", "route-grant-mldsa65")))?, child("business", "route-grant-mldsa65"))?;
-        let ed_bytes = biz_hex(ed_hex).ok_or_else(|| fail(ErrorCode::CanonicalForm, child("business", "route-grant-ed25519")))?;
-        let pq_bytes = biz_signature(pq_hex).ok_or_else(|| fail(ErrorCode::CanonicalForm, child("business", "route-grant-mldsa65")))?;
+        let root_raw = bt
+            .get("route-grant-authorization")
+            .map(|v| biz_b64(v, child("business", "route-grant-authorization")))
+            .transpose()?
+            .ok_or_else(|| {
+                fail(
+                    ErrorCode::MissingField,
+                    child("business", "route-grant-authorization"),
+                )
+            })?;
+        let pq_hex = string_at(
+            bt.get("route-grant-mldsa65").ok_or_else(|| {
+                fail(
+                    ErrorCode::MissingField,
+                    child("business", "route-grant-mldsa65"),
+                )
+            })?,
+            child("business", "route-grant-mldsa65"),
+        )?;
+        let pq_bytes = biz_signature(pq_hex).ok_or_else(|| {
+            fail(
+                ErrorCode::CanonicalForm,
+                child("business", "route-grant-mldsa65"),
+            )
+        })?;
         out.route_grant = Some(super::model::RouteGrantConfig {
             envelope: raw_envelope,
             root_auth_raw: root_raw,
-            root_auth_ed: ed_bytes,
             root_auth_pq: pq_bytes,
         });
     }
@@ -1895,7 +1888,9 @@ fn biz_b64(value: &toml::Value, path: FieldPath) -> Result<Vec<u8>, ConfigError>
     let mut bits = 0u32;
     let alpha = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     for b in s.bytes() {
-        if b == b'=' { break; }
+        if b == b'=' {
+            break;
+        }
         let Some(idx) = alpha.iter().position(|&c| c == b) else {
             return Err(fail(ErrorCode::CanonicalForm, path));
         };
@@ -1906,7 +1901,9 @@ fn biz_b64(value: &toml::Value, path: FieldPath) -> Result<Vec<u8>, ConfigError>
             out.push((buf >> bits) as u8);
         }
     }
-    if out.is_empty() { return Err(fail(ErrorCode::CanonicalForm, path)); }
+    if out.is_empty() {
+        return Err(fail(ErrorCode::CanonicalForm, path));
+    }
     Ok(out)
 }
 
@@ -1961,13 +1958,17 @@ fn biz_signature(s: &str) -> Option<Vec<u8>> {
 }
 
 fn biz_hex(s: &str) -> Option<Vec<u8>> {
-    if !s.len().is_multiple_of(2) { return None; }
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
     let mut out = Vec::with_capacity(s.len() / 2);
     let chars: Vec<char> = s.chars().collect();
     for pair in chars.chunks(2) {
         let hi = pair[0].to_digit(16)?;
         let lo = pair[1].to_digit(16)?;
-        if pair[0].is_ascii_uppercase() || pair[1].is_ascii_uppercase() { return None; }
+        if pair[0].is_ascii_uppercase() || pair[1].is_ascii_uppercase() {
+            return None;
+        }
         out.push((hi << 4 | lo) as u8);
     }
     Some(out)

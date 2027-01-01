@@ -92,21 +92,18 @@ fn expected_targets_reject_zero_and_out_of_range_values() {
 #[test]
 fn named_edge_evidence_has_exact_lengths_but_is_not_a_verified_token() {
     let raw = [0; NAMED_EDGE_HOP_TBS_LEN];
-    let ed = [1; 64];
     let pq = [2; 3309];
-    for (statement, ed, pq) in [
-        (&raw[..raw.len() - 1], ed.as_slice(), pq.as_slice()),
-        (raw.as_slice(), &ed[..ed.len() - 1], pq.as_slice()),
-        (raw.as_slice(), ed.as_slice(), &pq[..pq.len() - 1]),
+    for (statement, pq) in [
+        (&raw[..raw.len() - 1], pq.as_slice()),
+        (raw.as_slice(), &pq[..pq.len() - 1]),
     ] {
         assert_eq!(
-            EdgeHopEvidence::new(statement, ed, pq).err(),
+            EdgeHopEvidence::new(statement, pq).err(),
             Some(NamedInnerError::EdgeBinding)
         );
     }
-    let evidence = EdgeHopEvidence::new(&raw, &ed, &pq).expect("bounded evidence");
+    let evidence = EdgeHopEvidence::new(&raw, &pq).expect("bounded evidence");
     assert_eq!(evidence.statement, raw);
-    assert_eq!(evidence.ed25519_signature, ed);
     assert_eq!(*evidence.mldsa65_signature, pq);
 }
 
@@ -125,29 +122,24 @@ fn home_core_mapping_is_bounded_and_edge_slots_only() {
 
 #[test]
 fn core_hop_evidence_requires_the_exact_statement_length() {
-    let signature = [0x11; 64];
+    let signature = [0x11; 3309];
     assert_eq!(
-        CoreHopEvidence::new(&[0; CORE_HOP_TBS_LEN - 1], &signature, &signature).err(),
+        CoreHopEvidence::new(&[0; CORE_HOP_TBS_LEN - 1], &signature).err(),
         Some(NamedInnerError::CoreBinding)
     );
     assert_eq!(
-        CoreHopEvidence::new(&[0; CORE_HOP_TBS_LEN + 1], &signature, &signature).err(),
+        CoreHopEvidence::new(&[0; CORE_HOP_TBS_LEN + 1], &signature).err(),
         Some(NamedInnerError::CoreBinding)
     );
     assert_eq!(
-        CoreHopEvidence::new(&[0; CORE_HOP_TBS_LEN], &[], &signature).err(),
-        Some(NamedInnerError::CoreBinding)
-    );
-    assert_eq!(
-        CoreHopEvidence::new(&[0; CORE_HOP_TBS_LEN], &signature, &[]).err(),
+        CoreHopEvidence::new(&[0; CORE_HOP_TBS_LEN], &[]).err(),
         Some(NamedInnerError::CoreBinding)
     );
 
-    let evidence = CoreHopEvidence::new(&[0; CORE_HOP_TBS_LEN], &signature, &signature)
-        .expect("bounded statement shape");
+    let evidence =
+        CoreHopEvidence::new(&[0; CORE_HOP_TBS_LEN], &signature).expect("bounded statement shape");
     assert_eq!(evidence.statement().len(), CORE_HOP_TBS_LEN);
-    assert_eq!(evidence.ed25519_signature().len(), 64);
-    assert_eq!(evidence.mldsa65_signature().len(), 64);
+    assert_eq!(evidence.mldsa65_signature().len(), 3309);
 }
 
 fn issuer(role: PkiNodeRole, home_core: u8) -> IssuerRecord {
@@ -155,7 +147,6 @@ fn issuer(role: PkiNodeRole, home_core: u8) -> IssuerRecord {
         issuer_key_id: vec![0x21; 4],
         issuer_generation: 3,
         authority: Authority::IdentityAuthority,
-        ed25519_public_key_der: vec![0x31; 44],
         mldsa_parameter_set: MldsaParameterSet::Mldsa65,
         mldsa_public_key_der: vec![0x41; 32],
         scope: IssuerScope {

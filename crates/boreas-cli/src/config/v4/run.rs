@@ -741,7 +741,6 @@ mod native {
         fence: boreas_pki::v4_address_fence::VerifiedFence,
         pool: boreas_pki::v4_address::Pool,
         core: boreas_pki::v4_attach::VerifiedCoreOperational,
-        ed_der: Vec<u8>,
         pq_der: Vec<u8>,
         #[cfg(test)]
         bundle: Arc<super::super::material::ProvisionedDynamic>,
@@ -768,8 +767,8 @@ mod native {
                 .dynamic_context()
                 .cloned()
                 .ok_or(RunError::DynamicAddressLiveOwnerMissing)?;
-            let (ed_der, pq_der) = provisioned
-                .operational_private_keys_der()
+            let pq_der = provisioned
+                .operational_private_key_der()
                 .map_err(RunError::Material)?;
             let dir_c = dynamic.directory().clone();
             let fence_c = dynamic.fence().clone();
@@ -780,7 +779,6 @@ mod native {
                 &fence_c,
                 &pool_c,
                 provisioned.operational_grant().verified(),
-                &ed_der,
                 &pq_der,
                 dynamic,
                 now_us,
@@ -802,7 +800,6 @@ mod native {
             fence: &boreas_pki::v4_address_fence::VerifiedFence,
             pool: &boreas_pki::v4_address::Pool,
             core: &boreas_pki::v4_attach::VerifiedCoreOperational,
-            ed_der: &[u8],
             pq_der: &[u8],
             dynamic: super::super::material::ProvisionedDynamic,
             now_us: u64,
@@ -855,7 +852,6 @@ mod native {
                 fence,
                 pool,
                 core,
-                ed_der,
                 pq_der,
                 current: &current_rc,
             };
@@ -882,7 +878,6 @@ mod native {
                 fence: fence.clone(),
                 pool: pool.clone(),
                 core: core.clone(),
-                ed_der: ed_der.to_vec(),
                 pq_der: pq_der.to_vec(),
                 #[cfg(test)]
                 bundle: Arc::new(dynamic),
@@ -941,7 +936,6 @@ mod native {
                 fence: &self.fence,
                 pool: &self.pool,
                 core: &self.core,
-                ed_der: &[],
                 pq_der: &[],
                 current: &current_rc,
             };
@@ -1561,7 +1555,7 @@ mod native {
         // Device keys for signing `SignedAck`: provisioned local device keys,
         // verified to match the verified DeviceIdentity in `dynamic` by
         // `local_device_private_keys_der`.
-        let (dev_ed_der, dev_pq_der) = local_device_private_keys_der(provisioned, dynamic)?;
+        let dev_pq_der = local_device_private_key_der(provisioned, dynamic)?;
 
         loop {
             let now_us = observe_time(utc_floor)?;
@@ -1604,7 +1598,6 @@ mod native {
                                         &identity,
                                         core_op,
                                         &directory,
-                                        &dev_ed_der,
                                         &dev_pq_der,
                                         now_us,
                                     )?;
@@ -1642,7 +1635,6 @@ mod native {
                                     &identity,
                                     core_op,
                                     &directory,
-                                    &dev_ed_der,
                                     &dev_pq_der,
                                     now_us,
                                 )?;
@@ -1736,24 +1728,22 @@ mod native {
         Ok((permit, bundle, now_us, client_owner.client_snapshot()))
     }
 
-    fn local_device_private_keys_der(
+    fn local_device_private_key_der(
         provisioned: &super::super::material::ProvisionedEdge,
         dynamic: &super::super::material::ProvisionedDynamic,
-    ) -> Result<(Vec<u8>, Vec<u8>), RunError> {
-        let (ed_pem, pq_pem) = provisioned
-            .device_private_key_pems()
+    ) -> Result<Vec<u8>, RunError> {
+        let pq_pem = provisioned
+            .device_private_key_pem()
             .ok_or(RunError::Material(super::super::material::MaterialError::LocalIdentity))?;
-        let ed_der = pkey_der_from_pem(ed_pem).map_err(RunError::Material)?;
         let pq_der = pkey_der_from_pem(pq_pem).map_err(RunError::Material)?;
         // Verify private-key-to-public-key binding against the verified
         // DeviceIdentity statement before signing anything.
         boreas_pki::v4_device_identity::verify_local_key_binding(
             dynamic.identity(),
-            &ed_der,
             &pq_der,
         )
         .map_err(|_| RunError::Material(super::super::material::MaterialError::LocalIdentity))?;
-        Ok((ed_der, pq_der))
+        Ok(pq_der)
     }
 
     fn pkey_der_from_pem(pem: &[u8]) -> Result<Vec<u8>, super::super::material::MaterialError> {
@@ -1770,7 +1760,6 @@ mod native {
         identity: &boreas_pki::v4_device_identity::VerifiedDeviceIdentity,
         core_op: &boreas_pki::v4_attach::VerifiedCoreOperational,
         directory: &boreas_pki::v4_address_directory::VerifiedDirectory,
-        ed_der: &[u8],
         pq_der: &[u8],
         now_us: u64,
     ) -> Result<boreas_proto::v4::address::Message, RunError> {
@@ -1779,7 +1768,7 @@ mod native {
         )
         .map_err(|_| RunError::Permit("unspecified"))?;
         let envelope = boreas_pki::v4_device_lease_ack::sign_for_identity(
-            &body, identity, grant, ed_der, pq_der, now_us,
+            &body, identity, grant, pq_der, now_us,
         )
         .map_err(|_| RunError::Permit("unspecified"))?;
         Ok(body.into_message(envelope))
@@ -1816,13 +1805,12 @@ mod native {
             .trusted_until_us
             .min(grant.validity().1)
             .min(permit.validity().1);
-        let (ed_der, pq_der) = local_device_private_keys_der(
+        let pq_der = local_device_private_key_der(
             provisioned,
             provisioned.require_dynamic_context().map_err(RunError::Material)?,
         )?;
         outcome.edge_renew_state = Some(EdgeRenewHolder {
             core: core_op.clone(),
-            device_ed_der: ed_der,
             device_pq_der: pq_der,
             active_client,
             client_store: store.fork()?,
@@ -3952,7 +3940,6 @@ mod native {
     /// routing without a real, durably committed attachment.
     struct EdgeRenewHolder {
         core: boreas_pki::v4_attach::VerifiedCoreOperational,
-        device_ed_der: Vec<u8>,
         device_pq_der: Vec<u8>,
         active_client: boreas_tunnel::v4_address_client::AddressClient,
         client_store: DurableStore,
@@ -4938,15 +4925,13 @@ mod native {
     ) -> Result<Vec<u8>, AttachCommitError> {
         let mut out = Vec::with_capacity(16 * 1024);
         if let (Some(permit), Some(assignment)) = (permit, assignment) {
-            out.extend_from_slice(b"BOREAS-V4-DURABLE-ATTACH\0");
+            out.extend_from_slice(b"BOREAS-V4-DURABLE-ATTACH-V2\0");
             if let Some(request_id) = request_id {
                 out.extend_from_slice(&request_id.to_be_bytes());
             }
             push_blob(&mut out, grant.tbs())?;
-            push_blob(&mut out, grant.ed25519_signature())?;
             push_blob(&mut out, grant.mldsa65_signature())?;
             push_blob(&mut out, permit.tbs())?;
-            push_blob(&mut out, permit.ed25519_signature())?;
             push_blob(&mut out, permit.mldsa65_signature())?;
             out.extend_from_slice(&assignment.net_id());
             out.extend_from_slice(&assignment.assignment_id());
@@ -4957,7 +4942,7 @@ mod native {
             out.extend_from_slice(&not_before.to_be_bytes());
             out.extend_from_slice(&expires.to_be_bytes());
         } else if permit.is_none() && assignment.is_none() {
-            out.extend_from_slice(b"BOREAS-V4-DYN-ATTACH\0");
+            out.extend_from_slice(b"BOREAS-V4-DYN-ATTACH-V2\0");
             out.push(1);
             if let Some(request_id) = request_id {
                 out.extend_from_slice(&request_id.to_be_bytes());
@@ -4965,7 +4950,6 @@ mod native {
                 out.extend_from_slice(&0u64.to_be_bytes());
             }
             push_blob(&mut out, grant.tbs())?;
-            push_blob(&mut out, grant.ed25519_signature())?;
             push_blob(&mut out, grant.mldsa65_signature())?;
         } else {
             return Err(AttachCommitError::Rejected);
@@ -5414,7 +5398,7 @@ mod native {
                 let raw = prepared
                     .remote_hop_evidence(index)
                     .ok_or(MaterialError::ControlEvidenceMissing)?;
-                CoreHopEvidence::new(&raw.statement, &raw.ed25519, &raw.mldsa65[..])
+                CoreHopEvidence::new(&raw.statement, &raw.mldsa65[..])
                     .map_err(|_| MaterialError::ControlEvidenceInvalid)?
             };
             let signed = prepared

@@ -366,7 +366,7 @@ impl fmt::Display for BindAddr {
 pub const CORE_CONTROL_MAX: usize = 1024 * 1024;
 
 /// One parsed `version = 4` document.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Config {
     pub role: Role,
     pub business: BusinessConfig,
@@ -408,6 +408,25 @@ pub struct Config {
     pub control: Option<ControlEvidence>,
     pub routing: Routing,
     pub body: Body,
+}
+
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("role", &self.role)
+            .field("instance", &self.instance)
+            .field("wss_ping_interval", &self.wss_ping_interval)
+            .field("direct_ping_interval", &self.direct_ping_interval)
+            .field("trust", &self.trust)
+            // Public SPKIs can share bytes with private-key encodings. Never
+            // dump entire opaque evidence blobs in a configuration debug view.
+            .field("has_hop_evidence", &self.hop.is_some())
+            .field("control", &self.control)
+            .field("business_enabled", &self.business.enabled)
+            .field("routing", &self.routing)
+            .field("body", &self.body)
+            .finish()
+    }
 }
 
 /// Public control evidence block of a Core document.
@@ -476,9 +495,6 @@ pub struct Edge {
     ///
     /// The named-hop assembly requires it; the structural schema only bounds it.
     pub certificate: Option<PublicBlob>,
-    /// Device Ed25519 private key used only for dynamic lease SignedAck PoP.
-    /// This is distinct from the hop credential and is required on dynamic Edges.
-    pub device_ed25519_private: Option<Secret>,
     /// Device ML-DSA-65 private key used only for dynamic lease SignedAck PoP.
     /// This is distinct from the hop credential and is required on dynamic Edges.
     pub device_mldsa65_private: Option<Secret>,
@@ -496,11 +512,6 @@ pub struct Trust {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Core {
     pub private: Secret,
-    /// Optional Ed25519 operational private key PEM for AttachmentGrant signing.
-    ///
-    /// Required by named Core material; `private` remains the ML-DSA TLS/operational
-    /// key and both must match the same CoreOperational authorization.
-    pub operational_ed25519_private: Option<Secret>,
     /// Optional peer-role leaf certificate PEM, bounded like other certificates.
     ///
     /// The named-hop assembly requires it; the structural schema only bounds it.
@@ -574,19 +585,20 @@ pub enum EnrollmentMode {
 /// Enrollment policy carried by a Core document.
 ///
 /// `enabled` stays the schema switch that must match `node.enrollment-grant`.
-/// Online mode adds the journal path, the existing experimental CSR PoP OID,
-/// and the one-shot identity lifetime. None of those fields open a socket or
-/// sign an identity; [`crate::config::v4::enrollment`] admits requests only
-/// when a caller supplies a live store and a verified issuer.
+/// Online mode adds the journal path, the closed-set CSR proof-of-possession
+/// opt-in (`csr-pop = "mldsa65-pkcs10"`), and the one-shot identity lifetime.
+/// None of those fields open a socket or sign an identity;
+/// [`crate::config::v4::enrollment`] admits requests only when a caller
+/// supplies a live store and a verified issuer.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Enrollment {
     pub enabled: bool,
     pub mode: EnrollmentMode,
     /// Relative journal file name. Present only for [`EnrollmentMode::Online`].
     pub state: Option<String>,
-    /// Dotted CSR PoP OID. Present only for online mode, and only the existing
-    /// experimental OID is later accepted by the service.
-    pub csr_pop_oid: Option<String>,
+    /// Closed-set CSR proof-of-possession opt-in. Present only for online
+    /// mode, and only `"mldsa65-pkcs10"` is later accepted by the service.
+    pub csr_pop: Option<String>,
     /// One-shot signed-identity lifetime in seconds. Present only for online mode.
     pub identity_ttl_seconds: Option<u64>,
 }
@@ -597,7 +609,7 @@ impl Default for Enrollment {
             enabled: false,
             mode: EnrollmentMode::Disabled,
             state: None,
-            csr_pop_oid: None,
+            csr_pop: None,
             identity_ttl_seconds: None,
         }
     }
@@ -610,7 +622,7 @@ impl Enrollment {
         self.enabled
             && self.mode == EnrollmentMode::Online
             && self.state.is_some()
-            && self.csr_pop_oid.is_some()
+            && self.csr_pop.is_some()
             && self.identity_ttl_seconds.is_some()
     }
 }
@@ -634,7 +646,6 @@ impl Default for Limits {
     }
 }
 
-
 /// Explicitly configured post-handoff BUSINESS data-plane policy.
 /// `enabled` defaults to `true`: joining the network is what an Edge or Core
 /// is for, and `enabled = false` opts out. Without port lists every
@@ -656,7 +667,6 @@ pub struct BusinessConfig {
 pub struct RouteGrantConfig {
     pub envelope: Vec<u8>,
     pub root_auth_raw: Vec<u8>,
-    pub root_auth_ed: Vec<u8>,
     pub root_auth_pq: Vec<u8>,
 }
 

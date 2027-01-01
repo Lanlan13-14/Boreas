@@ -8,7 +8,7 @@
 //!
 //! What the fixture proves:
 //!
-//! * an ephemeral NetworkRoot (Ed25519 + ML-DSA-65) signs a real
+//! * an ephemeral NetworkRoot (ML-DSA-65) signs a real
 //!   `RootAuthorizationCandidate` for a self-signed ML-DSA-65 IdentityAuthority
 //!   CA, so [`AuthorizedTrustAnchor::provision`] accepts the anchor only after
 //!   `RootsBundle::verify_all` matches the anchor SPKI to the root grant;
@@ -141,7 +141,7 @@ const EDGE_GENERATION: u64 = 7;
 /// The reviewed root-authorization signing domain. It is `pub(crate)`-only in
 /// `boreas-pki`, so the offline-issuance side is mirrored here byte-for-byte,
 /// exactly as the statement-domain fixtures in `boreas-pki` do.
-const ROOT_AUTHORIZATION_DOMAIN: &[u8] = b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE\0";
+const ROOT_AUTHORIZATION_DOMAIN: &[u8] = boreas_pki::root_authorization::SIGNING_DOMAIN;
 
 const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(20);
 
@@ -150,14 +150,12 @@ const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(20);
 // ---------------------------------------------------------------------------
 
 struct RootKeys {
-    ed: PKey<Private>,
     pq: PKey<Private>,
 }
 
 impl RootKeys {
     fn generate(seed: u8) -> Self {
         Self {
-            ed: PKey::generate_ed25519().expect("in-process Ed25519 root key"),
             pq: mldsa_key(seed),
         }
     }
@@ -165,20 +163,18 @@ impl RootKeys {
     fn pin(&self) -> NetworkRootPin {
         NetworkRootPin::provisioned(
             NET_ID,
-            self.ed.public_key_to_der().expect("root Ed25519 SPKI"),
             MldsaParameterSet::Mldsa65,
             self.pq.public_key_to_der().expect("root ML-DSA-65 SPKI"),
         )
         .expect("NetworkRoot pin")
     }
 
-    fn bundle(&self, ia_certificate: &X509, ia_ed: &PKey<Private>) -> RootsBundle {
+    fn bundle(&self, ia_certificate: &X509) -> RootsBundle {
         let candidate = RootAuthorizationCandidate {
             net_id: NET_ID,
             issuer_key_id: b"boreas-test-ia".to_vec(),
             issuer_generation: 1,
             purpose: Purpose::Identity,
-            ed25519_public_key_der: ia_ed.public_key_to_der().expect("IA Ed25519 SPKI"),
             mldsa_parameter_set: MldsaParameterSet::Mldsa65,
             mldsa_public_key_der: ia_certificate
                 .public_key()
@@ -198,30 +194,28 @@ impl RootKeys {
             may_delegate: false,
         };
         let raw = candidate.encode_candidate().expect("root authorization");
-        let (ed_sig, pq_sig) = self.sign_domain(ROOT_AUTHORIZATION_DOMAIN, &raw);
+        let pq_sig = self.sign_domain(ROOT_AUTHORIZATION_DOMAIN, &raw);
         RootsBundle {
             net_id: NET_ID,
-            root_ed25519_pub_der: self.ed.public_key_to_der().expect("root Ed25519 SPKI"),
             root_mldsa65_pub_der: self.pq.public_key_to_der().expect("root ML-DSA-65 SPKI"),
             authorizations: vec![SignedRootAuthorization {
                 raw_candidate: raw,
-                ed25519_signature: ed_sig,
                 mldsa_signature: pq_sig,
             }],
         }
     }
 
-    /// Both mandatory root signatures over `domain || message`.
-    fn sign_domain(&self, domain: &[u8], message: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    /// The mandatory root ML-DSA-65 signature over `domain || message`.
+    fn sign_domain(&self, domain: &[u8], message: &[u8]) -> Vec<u8> {
         let mut signed = Vec::with_capacity(domain.len() + message.len());
         signed.extend_from_slice(domain);
         signed.extend_from_slice(message);
-        (sign(&self.ed, &signed), sign(&self.pq, &signed))
+        sign(&self.pq, &signed)
     }
 }
 
 fn sign(key: &PKey<Private>, message: &[u8]) -> Vec<u8> {
-    let mut signer = Signer::new_without_digest(key).expect("ML-DSA/Ed25519 signer");
+    let mut signer = Signer::new_without_digest(key).expect("ML-DSA signer");
     signer
         .sign_oneshot_to_vec(message)
         .expect("in-process signature")
@@ -237,15 +231,15 @@ fn verified_policy(keys: &RootKeys, pin: &NetworkRootPin) -> boreas_pki::Verifie
         net_id: NET_ID,
         root_key_fingerprint: pin.fingerprint().expect("root pin fingerprint"),
         overlay_base: [10, 20, 0, 0],
-        version: 1,
+        version: boreas_proto::network_policy::SCHEMA_VERSION,
         seq: 1,
         issued_at: WINDOW_START_US,
         expires: WINDOW_END_US,
     };
     let raw = candidate.encode_tbs().expect("network policy TBS");
     let message = NetworkPolicyCandidate::signature_input(&raw).expect("policy signing input");
-    let (ed_sig, pq_sig) = (sign(&keys.ed, &message), sign(&keys.pq, &message));
-    verify_network_policy(&raw, &ed_sig, &pq_sig, pin, NET_ID, NOW_US)
+    let pq_sig = sign(&keys.pq, &message);
+    verify_network_policy(&raw, &pq_sig, pin, NET_ID, NOW_US)
         .expect("root-signed policy")
         .require_default_runtime()
         .expect("default v4 runtime policy")
@@ -273,10 +267,9 @@ fn core_hop_token(
         expires: WINDOW_END_US,
     };
     let raw = statement.encode_tbs().expect("Core hop TBS");
-    let (ed, pq) = keys.sign_domain(CORE_SIGNING_DOMAIN, &raw);
+    let pq = keys.sign_domain(CORE_SIGNING_DOMAIN, &raw);
     verify_core_hop_key_binding(&CoreHopVerification {
         statement: &raw,
-        ed25519_signature: &ed,
         mldsa65_signature: &pq,
         root: pin,
         expected_core: ExpectedCoreHop::new(CORE_ID, CORE_GENERATION).expect("expected Core"),
@@ -291,7 +284,6 @@ fn core_operational_token(
     keys: &RootKeys,
     pin: &NetworkRootPin,
     core_hop: &VerifiedCoreHopKey,
-    core_ed: &PKey<Private>,
     core_pq: &PKey<Private>,
 ) -> VerifiedCoreOperational {
     let candidate = RootAuthorizationCandidate {
@@ -299,7 +291,6 @@ fn core_operational_token(
         issuer_key_id: b"core-operational".to_vec(),
         issuer_generation: 1,
         purpose: Purpose::CoreOperational,
-        ed25519_public_key_der: core_ed.public_key_to_der().expect("operational Ed SPKI"),
         mldsa_parameter_set: MldsaParameterSet::Mldsa65,
         mldsa_public_key_der: core_pq.public_key_to_der().expect("operational PQ SPKI"),
         scope: Scope::CoreOperational { core_id: CORE_ID },
@@ -311,8 +302,8 @@ fn core_operational_token(
     let raw = candidate
         .encode_candidate()
         .expect("Core operational authorization");
-    let (ed, pq) = keys.sign_domain(ROOT_AUTHORIZATION_DOMAIN, &raw);
-    verify_core_operational(&raw, &ed, &pq, pin, core_hop, NOW_US)
+    let pq = keys.sign_domain(ROOT_AUTHORIZATION_DOMAIN, &raw);
+    verify_core_operational(&raw, &pq, pin, core_hop, NOW_US)
         .expect("verified Core operational")
 }
 
@@ -338,10 +329,9 @@ fn initial_access_token_for(
         expires: WINDOW_END_US,
     };
     let raw = statement.encode_tbs().expect("InitialAccess TBS");
-    let (ed, pq) = keys.sign_domain(ACCESS_SIGNING_DOMAIN, &raw);
+    let pq = keys.sign_domain(ACCESS_SIGNING_DOMAIN, &raw);
     verify_initial_access(&InitialAccessVerification {
         statement: &raw,
-        ed25519_signature: &ed,
         mldsa65_signature: &pq,
         root: pin,
         policy,
@@ -390,10 +380,9 @@ fn static_assignment_token_for(
         expires: WINDOW_END_US,
     };
     let raw = statement.encode_tbs().expect("StaticAssignment TBS");
-    let (ed, pq) = keys.sign_domain(STATIC_SIGNING_DOMAIN, &raw);
+    let pq = keys.sign_domain(STATIC_SIGNING_DOMAIN, &raw);
     verify_static_assignment(&StaticAssignmentVerification {
         statement: &raw,
-        ed25519_signature: &ed,
         mldsa65_signature: &pq,
         root: pin,
         policy,
@@ -560,7 +549,6 @@ pub(crate) struct Material {
     /// Core hop leaf keys. The reviewed contract in `v4_attach` requires the
     /// `CoreOperational` ML-DSA key to *be* the hop leaf SPKI, so the same
     /// leaf signs grants; there is no separate operational key pair.
-    core_operational_ed: PKey<Private>,
     core_operational_pq: PKey<Private>,
     core_operational: VerifiedCoreOperational,
     initial_access: VerifiedInitialAccess,
@@ -568,23 +556,29 @@ pub(crate) struct Material {
 }
 
 pub(crate) fn material() -> Material {
-    let keys = RootKeys::generate(7);
+    material_with_root_seed(0)
+}
+
+/// Same fixture shape under a different root seed: a genuinely distinct
+/// network (different root fingerprint / policy digest), used by negative
+/// cross-material authority tests.
+pub(crate) fn material_with_root_seed(seed: u8) -> Material {
+    let keys = RootKeys::generate(seed);
     let pin = keys.pin();
     let policy = verified_policy(&keys, &pin);
 
-    let ia_key = mldsa_key(0x51);
-    let ia_ed = PKey::generate_ed25519().expect("IA Ed25519 key");
+    let ia_key = mldsa_key(0x51 ^ seed);
     let ia_certificate = ca_certificate(
         &ia_key,
         "Boreas Test Identity Authority",
         MessageDigest::null(),
     );
     let ia_pem = ia_certificate.to_pem().expect("IA certificate PEM");
-    let roots = keys.bundle(&ia_certificate, &ia_ed);
+    let roots = keys.bundle(&ia_certificate);
     let anchor = AuthorizedTrustAnchor::provision(&roots, policy, &ia_pem, NOW_US)
         .expect("root-authorized IA anchor");
 
-    let core_key = mldsa_key(0x61);
+    let core_key = mldsa_key(0x61 ^ seed);
     let core_certificate = leaf_certificate(
         &core_key,
         &ia_certificate,
@@ -593,7 +587,7 @@ pub(crate) fn material() -> Material {
         0x2004,
         MessageDigest::null(),
     );
-    let edge_key = mldsa_key(0x71);
+    let edge_key = mldsa_key(0x71 ^ seed);
     let edge_certificate = leaf_certificate(
         &edge_key,
         &ia_certificate,
@@ -605,13 +599,11 @@ pub(crate) fn material() -> Material {
 
     let core_leaf = LeafMaterial::new(&core_key, &core_certificate);
     let core_hop = core_hop_token(&keys, &pin, &policy, &core_leaf.spki_der);
-    let core_operational_ed = PKey::generate_ed25519().expect("operational Ed25519 key");
     let core_operational_pq = core_key.clone();
     let core_operational = core_operational_token(
         &keys,
         &pin,
         &core_hop,
-        &core_operational_ed,
         &core_operational_pq,
     );
     let initial_access =
@@ -632,7 +624,6 @@ pub(crate) fn material() -> Material {
         policy,
         core: core_leaf,
         edge: LeafMaterial::new(&edge_key, &edge_certificate),
-        core_operational_ed,
         core_operational_pq,
         core_operational,
         initial_access,
@@ -684,25 +675,14 @@ impl Material {
     pub(crate) fn address_test_evidence(
         &self,
         message: &[u8],
-    ) -> (
-        NetworkRootPin,
-        VerifiedNetworkContext,
-        Vec<u8>,
-        Vec<u8>,
-        Vec<u8>,
-        Vec<u8>,
-    ) {
-        let (ed, pq) = self
+    ) -> (NetworkRootPin, VerifiedNetworkContext, Vec<u8>, Vec<u8>) {
+        let pq = self
             .keys
             .sign_domain(boreas_pki::v4_address_directory::DOMAIN, message);
         (
             self.keys.pin(),
             self.policy,
-            ed,
             pq,
-            self.core_operational_ed
-                .private_key_to_der()
-                .expect("Core Ed private DER"),
             self.core_operational_pq
                 .private_key_to_der()
                 .expect("Core PQ private DER"),
@@ -714,12 +694,11 @@ impl Material {
         candidate: &boreas_pki::root_authorization::RootAuthorizationCandidate,
     ) -> boreas_pki::root_authorization::VerifiedIssuerAuthorization {
         let raw = candidate.encode_candidate().expect("test IA authorization");
-        let (ed_signature, mldsa_signature) = self
+        let mldsa_signature = self
             .keys
-            .sign_domain(b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE\0", &raw);
+            .sign_domain(boreas_pki::root_authorization::SIGNING_DOMAIN, &raw);
         boreas_pki::root_authorization::verify_raw(
             &raw,
-            &ed_signature,
             &mldsa_signature,
             &self.keys.pin(),
             self.policy.net_id(),
@@ -728,7 +707,7 @@ impl Material {
         .expect("fixture-root-authorized test IA")
     }
 
-    pub(crate) fn sign_test_domain(&self, domain: &[u8], message: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    pub(crate) fn sign_test_domain(&self, domain: &[u8], message: &[u8]) -> Vec<u8> {
         self.keys.sign_domain(domain, message)
     }
 
@@ -741,10 +720,6 @@ impl Material {
             self.core_operational.clone(),
             binding,
             &self
-                .core_operational_ed
-                .private_key_to_der()
-                .expect("operational Ed private DER"),
-            &self
                 .core_operational_pq
                 .private_key_to_der()
                 .expect("operational PQ private DER"),
@@ -755,10 +730,6 @@ impl Material {
     pub(crate) fn static_permit_signer(&self) -> CoreStaticPermitSigner {
         CoreStaticPermitSigner::new(
             self.core_operational.clone(),
-            &self
-                .core_operational_ed
-                .private_key_to_der()
-                .expect("operational Ed private DER"),
             &self
                 .core_operational_pq
                 .private_key_to_der()
@@ -781,8 +752,8 @@ impl Material {
             expires: WINDOW_END_US,
         };
         let raw = statement.encode_tbs().expect("Core hop TBS");
-        let (ed_sig, pq_sig) = self.keys.sign_domain(CORE_SIGNING_DOMAIN, &raw);
-        CoreHopEvidence::new(&raw, &ed_sig, &pq_sig).expect("Core hop evidence")
+        let pq_sig = self.keys.sign_domain(CORE_SIGNING_DOMAIN, &raw);
+        CoreHopEvidence::new(&raw, &pq_sig).expect("Core hop evidence")
     }
 
     /// Root-signed named Edge evidence binding `hop_spki` at `device_id`.
@@ -801,8 +772,8 @@ impl Material {
             expires: WINDOW_END_US,
         };
         let raw = statement.encode_tbs().expect("named Edge TBS");
-        let (ed_sig, pq_sig) = self.keys.sign_domain(domain, &raw);
-        EdgeHopEvidence::new(&raw, &ed_sig, &pq_sig).expect("named Edge evidence")
+        let pq_sig = self.keys.sign_domain(domain, &raw);
+        EdgeHopEvidence::new(&raw, &pq_sig).expect("named Edge evidence")
     }
 
     pub(crate) fn edge_client(&self) -> NamedEdgeClient {
@@ -1306,8 +1277,8 @@ impl MixedMaterial {
             expires: WINDOW_END_US,
         };
         let raw = statement.encode_tbs().expect("Core hop TBS");
-        let (ed_sig, pq_sig) = self.base.keys.sign_domain(CORE_SIGNING_DOMAIN, &raw);
-        CoreHopEvidence::new(&raw, &ed_sig, &pq_sig).expect("Core hop evidence")
+        let pq_sig = self.base.keys.sign_domain(CORE_SIGNING_DOMAIN, &raw);
+        CoreHopEvidence::new(&raw, &pq_sig).expect("Core hop evidence")
     }
 
     /// Edge-built acceptor for the local Core (CoreID 4), upgraded in place
@@ -1460,9 +1431,8 @@ fn mixed_entrance_refuses_a_core_candidate_signed_in_the_edge_domain() {
         expires: WINDOW_END_US,
     };
     let raw = statement.encode_tbs().expect("Core hop TBS");
-    let (ed_sig, pq_sig) = m.base.keys.sign_domain(EDGE_SIGNING_DOMAIN, &raw);
-    let wrong_domain =
-        CoreHopEvidence::new(&raw, &ed_sig, &pq_sig).expect("bounded Core-shaped evidence");
+    let pq_sig = m.base.keys.sign_domain(EDGE_SIGNING_DOMAIN, &raw);
+    let wrong_domain = CoreHopEvidence::new(&raw, &pq_sig).expect("bounded Core-shaped evidence");
     let acceptor = m
         .base
         .core_acceptor()

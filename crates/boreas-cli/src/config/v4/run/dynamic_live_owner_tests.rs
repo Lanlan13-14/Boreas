@@ -63,10 +63,10 @@ fn pem_private(key: &PKey<Private>) -> String {
 fn sign1(k: &PKey<Private>, m: &[u8]) -> Vec<u8> {
     Signer::new_without_digest(k).unwrap().sign_oneshot_to_vec(m).unwrap()
 }
-fn sign_dom(ked: &PKey<Private>, kpq: &PKey<Private>, dom: &[u8], raw: &[u8]) -> (Vec<u8>, Vec<u8>) {
+fn sign_dom(kpq: &PKey<Private>, dom: &[u8], raw: &[u8]) -> Vec<u8> {
     let mut m = dom.to_vec();
     m.extend_from_slice(raw);
-    (sign1(ked, &m), sign1(kpq, &m))
+    sign1(kpq, &m)
 }
 fn xname(cn: &str) -> X509Name {
     let mut b = X509NameBuilder::new().unwrap();
@@ -108,7 +108,6 @@ fn leaf_x509(key: &PKey<Private>, ca: &X509, ca_key: &PKey<Private>, cn: &str, s
 }
 
 struct LKeys {
-    root_ed: PKey<Private>,
     root_pq: PKey<Private>,
     pin: NetworkRootPin,
     pin_hex: String,
@@ -118,7 +117,6 @@ struct LKeys {
     roots_b64: String,
     ia_cert_pem: String,
     issuer_raw: Vec<u8>,
-    issuer_ed: Vec<u8>,
     issuer_pq: Vec<u8>,
 }
 
@@ -129,37 +127,27 @@ struct LBundle {
     core_priv_pem: String,
     core_spki: Vec<u8>,
     core_hop: Vec<u8>,
-    core_hop_ed: Vec<u8>,
     core_hop_pq: Vec<u8>,
-    core_op_ed: PKey<Private>,
     core_op_tbs: Vec<u8>,
-    core_op_ed_sig: Vec<u8>,
     core_op_pq_sig: Vec<u8>,
     core_revoke: Vec<u8>,
-    core_revoke_ed: Vec<u8>,
     core_revoke_pq: Vec<u8>,
     access: Vec<u8>,
-    access_ed: Vec<u8>,
     access_pq: Vec<u8>,
     static_assignment: Vec<u8>,
-    static_assignment_ed: Vec<u8>,
     static_assignment_pq: Vec<u8>,
     directory: VerifiedDirectory,
     directory_raw: Vec<u8>,
-    directory_ed: Vec<u8>,
     directory_pq: Vec<u8>,
     fence: VerifiedFence,
     fence_raw: Vec<u8>,
-    fence_ed: Vec<u8>,
     fence_pq: Vec<u8>,
     pool: Pool,
-    dev_ed: PKey<Private>,
     dev_pq: PKey<Private>,
     device_identity_env: Vec<u8>,
     edge_key: PKey<Private>,
     edge_cert_pem: String,
     edge_hop: Vec<u8>,
-    edge_hop_ed: Vec<u8>,
     edge_hop_pq: Vec<u8>,
 }
 
@@ -167,11 +155,9 @@ fn build_bundle() -> LBundle {
     let now_us = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_micros() as u64;
     let start = now_us.saturating_sub(60_000_000);
     let expires = now_us + 3_600_000_000;
-    let root_ed = PKey::generate_ed25519().unwrap();
     let root_pq = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[0x91; 32]).unwrap();
     let pin = NetworkRootPin::provisioned(
         L_NET,
-        root_ed.public_key_to_der().unwrap(),
         MldsaParameterSet::Mldsa65,
         root_pq.public_key_to_der().unwrap(),
     )
@@ -181,7 +167,7 @@ fn build_bundle() -> LBundle {
         net_id: L_NET,
         root_key_fingerprint: pin.fingerprint().unwrap(),
         overlay_base: [10, 20, 0, 0],
-        version: 1,
+        version: boreas_proto::network_policy::SCHEMA_VERSION,
         seq: L_POLICY_SEQ,
         issued_at: start,
         expires,
@@ -190,7 +176,6 @@ fn build_bundle() -> LBundle {
     let pin_input = NetworkPolicyCandidate::signature_input(&policy_raw).unwrap();
     let policy = verify_network_policy(
         &policy_raw,
-        &sign1(&root_ed, &pin_input),
         &sign1(&root_pq, &pin_input),
         &pin,
         L_NET,
@@ -201,7 +186,6 @@ fn build_bundle() -> LBundle {
     .unwrap();
 
     let ia_key = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[0x92; 32]).unwrap();
-    let ia_ed = PKey::generate_ed25519().unwrap();
     let ia_cert = ca_x509(&ia_key);
     let ia_cert_pem = String::from_utf8(ia_cert.to_pem().unwrap()).unwrap();
 
@@ -210,7 +194,6 @@ fn build_bundle() -> LBundle {
         issuer_key_id: vec![0x42, 0x01],
         issuer_generation: 2,
         purpose: Purpose::Identity,
-        ed25519_public_key_der: ia_ed.public_key_to_der().unwrap(),
         mldsa_parameter_set: MldsaParameterSet::Mldsa65,
         mldsa_public_key_der: ia_key.public_key_to_der().unwrap(),
         scope: Scope::Identity {
@@ -223,15 +206,13 @@ fn build_bundle() -> LBundle {
         may_delegate: false,
     };
     let issuer_raw = cand.encode_candidate().unwrap();
-    let (issuer_ed, issuer_pq) =
-        sign_dom(&root_ed, &root_pq, b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE\0", &issuer_raw);
+    let issuer_pq =
+        sign_dom(&root_pq, b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE-V2\0", &issuer_raw);
     let roots = RootsBundle {
         net_id: L_NET,
-        root_ed25519_pub_der: root_ed.public_key_to_der().unwrap(),
         root_mldsa65_pub_der: root_pq.public_key_to_der().unwrap(),
         authorizations: vec![SignedRootAuthorization {
             raw_candidate: issuer_raw.clone(),
-            ed25519_signature: issuer_ed.clone(),
             mldsa_signature: issuer_pq.clone(),
         }],
     };
@@ -255,11 +236,10 @@ fn build_bundle() -> LBundle {
         expires,
     };
     let core_hop = ch.encode_tbs().unwrap();
-    let (core_hop_ed, core_hop_pq) = sign_dom(&root_ed, &root_pq, CORE_HOP_DOMAIN, &core_hop);
+    let core_hop_pq = sign_dom(&root_pq, CORE_HOP_DOMAIN, &core_hop);
     let core_hop_token = boreas_pki::v4_core_trust::verify_core_hop_key_binding(
         &boreas_pki::v4_core_trust::CoreHopVerification {
             statement: &core_hop,
-            ed25519_signature: &core_hop_ed,
             mldsa65_signature: &core_hop_pq,
             root: &pin,
             expected_core: ExpectedCoreHop::new(L_CORE_ID, L_CORE_GEN).unwrap(),
@@ -270,13 +250,11 @@ fn build_bundle() -> LBundle {
     )
     .unwrap();
 
-    let core_op_ed = PKey::generate_ed25519().unwrap();
     let op_cand = RootAuthorizationCandidate {
         net_id: L_NET,
         issuer_key_id: b"core-op".to_vec(),
         issuer_generation: 1,
         purpose: Purpose::CoreOperational,
-        ed25519_public_key_der: core_op_ed.public_key_to_der().unwrap(),
         mldsa_parameter_set: MldsaParameterSet::Mldsa65,
         mldsa_public_key_der: core_spki.clone(),
         scope: Scope::CoreOperational { core_id: L_CORE_ID },
@@ -286,9 +264,9 @@ fn build_bundle() -> LBundle {
         may_delegate: false,
     };
     let core_op_tbs = op_cand.encode_candidate().unwrap();
-    let (core_op_ed_sig, core_op_pq_sig) =
-        sign_dom(&root_ed, &root_pq, b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE\0", &core_op_tbs);
-    verify_core_operational(&core_op_tbs, &core_op_ed_sig, &core_op_pq_sig, &pin, &core_hop_token, now_us).unwrap();
+    let core_op_pq_sig =
+        sign_dom(&root_pq, b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE-V2\0", &core_op_tbs);
+    verify_core_operational(&core_op_tbs, &core_op_pq_sig, &pin, &core_hop_token, now_us).unwrap();
 
     let rev_stmt = RevokeGrantStatement {
         net_id: L_NET,
@@ -305,7 +283,7 @@ fn build_bundle() -> LBundle {
         expires,
     };
     let core_revoke = rev_stmt.encode_tbs().unwrap();
-    let (core_revoke_ed, core_revoke_pq) = sign_dom(&root_ed, &root_pq, REVOKE_GRANT_DOMAIN, &core_revoke);
+    let core_revoke_pq = sign_dom(&root_pq, REVOKE_GRANT_DOMAIN, &core_revoke);
 
     let access_stmt = InitialAccessStatement {
         net_id: L_NET,
@@ -319,7 +297,7 @@ fn build_bundle() -> LBundle {
         expires,
     };
     let access = access_stmt.encode_tbs().unwrap();
-    let (access_ed, access_pq) = sign_dom(&root_ed, &root_pq, ACCESS_DOMAIN, &access);
+    let access_pq = sign_dom(&root_pq, ACCESS_DOMAIN, &access);
 
     let static_stmt = StaticAssignmentStatement {
         net_id: L_NET,
@@ -336,11 +314,10 @@ fn build_bundle() -> LBundle {
         expires,
     };
     let static_assignment = static_stmt.encode_tbs().unwrap();
-    let (static_assignment_ed, static_assignment_pq) = sign_dom(&root_ed, &root_pq, STATIC_DOMAIN, &static_assignment);
+    let static_assignment_pq = sign_dom(&root_pq, STATIC_DOMAIN, &static_assignment);
     // Sanity-check verifier:
     let _ = verify_static_assignment(&boreas_pki::v4_static_trust::StaticAssignmentVerification {
         statement: &static_assignment,
-        ed25519_signature: &static_assignment_ed,
         mldsa65_signature: &static_assignment_pq[..],
         root: &pin,
         policy: &policy,
@@ -353,7 +330,6 @@ fn build_bundle() -> LBundle {
     .unwrap();
     verify_initial_access(&boreas_pki::v4_access::InitialAccessVerification {
         statement: &access,
-        ed25519_signature: &access_ed,
         mldsa65_signature: &access_pq[..],
         root: &pin,
         policy: &policy,
@@ -384,9 +360,9 @@ fn build_bundle() -> LBundle {
         static_reservations: vec![],
     };
     let directory_raw = dir.encode().unwrap();
-    let (directory_ed, directory_pq) = sign_dom(&root_ed, &root_pq, DIR_DOMAIN, &directory_raw);
+    let directory_pq = sign_dom(&root_pq, DIR_DOMAIN, &directory_raw);
     let directory = verify_directory(
-        &directory_raw, &directory_ed, &directory_pq, &pin, &policy, L_DIR_SEQ,
+        &directory_raw, &directory_pq, &pin, &policy, L_DIR_SEQ,
         openssl::sha::sha256(&directory_raw), now_us,
     )
     .unwrap();
@@ -412,9 +388,9 @@ fn build_bundle() -> LBundle {
         expires,
     };
     let fence_raw = fence_stmt.encode().unwrap();
-    let (fence_ed, fence_pq) = sign_dom(&root_ed, &root_pq, FENCE_DOMAIN, &fence_raw);
+    let fence_pq = sign_dom(&root_pq, FENCE_DOMAIN, &fence_raw);
     let fence = verify_fence(
-        &fence_raw, &fence_ed, &fence_pq, &pin, &directory, &pool,
+        &fence_raw, &fence_pq, &pin, &directory, &pool,
         L_FENCE_SEQ, openssl::sha::sha256(&fence_raw), L_CORE_GEN, now_us,
     )
     .unwrap();
@@ -437,10 +413,9 @@ fn build_bundle() -> LBundle {
         expires,
     };
     let edge_hop = eh.encode_tbs().unwrap();
-    let (edge_hop_ed, edge_hop_pq) = sign_dom(&root_ed, &root_pq, EDGE_HOP_DOMAIN, &edge_hop);
+    let edge_hop_pq = sign_dom(&root_pq, EDGE_HOP_DOMAIN, &edge_hop);
 
-    // Device dual keys (Ed25519 + ML-DSA65) bound in `DeviceIdentity`
-    let dev_ed = PKey::generate_ed25519().unwrap();
+    // Device ML-DSA-65 key bound in `DeviceIdentity`
     let dev_pq = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[0x94; 32]).unwrap();
     let dev_stmt = WireDeviceIdentity {
         net_id: L_NET,
@@ -454,7 +429,6 @@ fn build_bundle() -> LBundle {
         expires,
         previous_object_hash: None,
         home_core_id: L_CORE_ID,
-        ed25519_pub: dev_ed.raw_public_key().unwrap().try_into().unwrap(),
         mldsa_pub: dev_pq.raw_public_key().unwrap(),
         policy_epoch: L_POLICY_SEQ,
         scope: vec![1],
@@ -463,7 +437,6 @@ fn build_bundle() -> LBundle {
     let input = boreas_proto::v4_device_identity::signature_input(&tbs).unwrap();
     let env = WireEnvelope {
         tbs,
-        ed25519: sign1(&ia_ed, &input),
         mldsa65: sign1(&ia_key, &input),
     };
     let device_identity_env = env.encode().unwrap();
@@ -472,21 +445,21 @@ fn build_bundle() -> LBundle {
         l: LKeys {
             pin_hex: hx(&pin.fingerprint().unwrap()),
             policy_b64: b64(&policy_raw),
-            root_ed, root_pq, pin,
+            root_pq, pin,
             policy_raw, policy,
             roots_b64, ia_cert_pem,
-            issuer_raw, issuer_ed, issuer_pq,
+            issuer_raw, issuer_pq,
         },
         core_key, core_cert_pem, core_priv_pem, core_spki,
-        core_hop, core_hop_ed, core_hop_pq,
-        core_op_ed, core_op_tbs, core_op_ed_sig, core_op_pq_sig,
-        core_revoke, core_revoke_ed, core_revoke_pq,
-        access, access_ed, access_pq,
-        static_assignment, static_assignment_ed, static_assignment_pq,
-        directory, directory_raw, directory_ed, directory_pq,
-        fence, fence_raw, fence_ed, fence_pq, pool,
-        dev_ed, dev_pq, device_identity_env,
-        edge_key, edge_cert_pem, edge_hop, edge_hop_ed, edge_hop_pq,
+        core_hop, core_hop_pq,
+        core_op_tbs, core_op_pq_sig,
+        core_revoke, core_revoke_pq,
+        access, access_pq,
+        static_assignment, static_assignment_pq,
+        directory, directory_raw, directory_pq,
+        fence, fence_raw, fence_pq, pool,
+        dev_pq, device_identity_env,
+        edge_key, edge_cert_pem, edge_hop, edge_hop_pq,
     }
 }
 
@@ -500,20 +473,20 @@ fn edge_toml(b: &LBundle, port: u16, dynamic: bool) -> String {
         String::new()
     } else {
         format!(
-            "static-assignment = \"{}\"\nstatic-assignment-ed25519 = \"{}\"\nstatic-assignment-mldsa65 = \"{}\"\n",
-            b64(&b.static_assignment), hx(&b.static_assignment_ed), hx(&b.static_assignment_pq),
+            "static-assignment = \"{}\"\nstatic-assignment-mldsa65 = \"{}\"\n",
+            b64(&b.static_assignment), hx(&b.static_assignment_pq),
         )
     };
     let dynamic_hop = if dynamic {
         format!(
-            "directory = \"{}\"\ndirectory-ed25519 = \"{}\"\ndirectory-mldsa65 = \"{}\"\n\
-             fence = \"{}\"\nfence-ed25519 = \"{}\"\nfence-mldsa65 = \"{}\"\n\
-             device-identity = \"{}\"\nissuer-authorization = \"{}\"\nissuer-ed25519 = \"{}\"\nissuer-mldsa65 = \"{}\"\n\
+            "directory = \"{}\"\ndirectory-mldsa65 = \"{}\"\n\
+             fence = \"{}\"\nfence-mldsa65 = \"{}\"\n\
+             device-identity = \"{}\"\nissuer-authorization = \"{}\"\nissuer-mldsa65 = \"{}\"\n\
              allocator-epoch = {}\nack-timeout-seconds = 5\nlease-ttl-seconds = 300\nhold-floor-seconds = 10\nhold-ceiling-seconds = 30\nrelease-hold-seconds = 10\n\
              issuer-epoch = {}\ndirectory-head-sequence = {}\ndirectory-head-hash = \"{}\"\nfence-head-sequence = {}\nfence-head-digest = \"{}\"\n",
-            b64(&b.directory_raw), hx(&b.directory_ed), hx(&b.directory_pq),
-            b64(&b.fence_raw), hx(&b.fence_ed), hx(&b.fence_pq),
-            b64(&b.device_identity_env), b64(&b.l.issuer_raw), hx(&b.l.issuer_ed), hx(&b.l.issuer_pq),
+            b64(&b.directory_raw), hx(&b.directory_pq),
+            b64(&b.fence_raw), hx(&b.fence_pq),
+            b64(&b.device_identity_env), b64(&b.l.issuer_raw), hx(&b.l.issuer_pq),
             L_ALLOC_EPOCH, L_ISSUER_EPOCH,
             L_DIR_SEQ, hx(&b.directory.hash()),
             L_FENCE_SEQ, hx(&b.fence.digest()),
@@ -523,8 +496,8 @@ fn edge_toml(b: &LBundle, port: u16, dynamic: bool) -> String {
     };
     let cred_extra = if dynamic {
         format!(
-            "device-ed25519-private = {}\ndevice-mldsa65-private = {}\n",
-            t_str(&pem_private(&b.dev_ed)), t_str(&pem_private(&b.dev_pq)),
+            "device-mldsa65-private = {}\n",
+            t_str(&pem_private(&b.dev_pq)),
         )
     } else {
         String::new()
@@ -544,28 +517,28 @@ fn edge_toml(b: &LBundle, port: u16, dynamic: bool) -> String {
          [hop]\n\
          roots = \"{}\"\n\
          identity-ca = {}\n\
-         policy-ed25519 = \"{}\"\npolicy-mldsa65 = \"{}\"\n\
+         policy-mldsa65 = \"{}\"\n\
          core-id = {}\ncore-generation = {}\n\
-         core-hop = \"{}\"\ncore-hop-ed25519 = \"{}\"\ncore-hop-mldsa65 = \"{}\"\n\
-         access = \"{}\"\naccess-ed25519 = \"{}\"\naccess-mldsa65 = \"{}\"\n\
+         core-hop = \"{}\"\ncore-hop-mldsa65 = \"{}\"\n\
+         access = \"{}\"\naccess-mldsa65 = \"{}\"\n\
          edge-device-id = {}\nedge-identity-generation = {}\n\
-         edge-hop = \"{}\"\nedge-hop-ed25519 = \"{}\"\nedge-hop-mldsa65 = \"{}\"\n\
+         edge-hop = \"{}\"\nedge-hop-mldsa65 = \"{}\"\n\
          core-operational = \"{}\"\n\
-         operational-ed25519 = \"{}\"\noperational-mldsa65 = \"{}\"\n\
+         operational-mldsa65 = \"{}\"\n\
          {static_hop}{dynamic_hop}",
         t_str(&pem_private(&b.edge_key)),
         t_str(&b.edge_cert_pem),
         hx(&L_NET), b.l.pin_hex, b.l.policy_b64,
         b.l.roots_b64,
         t_str(&b.l.ia_cert_pem),
-        hx(&b.l.policy_ed()), hx(&b.l.policy_pq()),
+        hx(&b.l.policy_pq()),
         L_CORE_ID, L_CORE_GEN,
-        b64(&b.core_hop), hx(&b.core_hop_ed), hx(&b.core_hop_pq),
-        b64(&b.access), hx(&b.access_ed), hx(&b.access_pq),
+        b64(&b.core_hop), hx(&b.core_hop_pq),
+        b64(&b.access), hx(&b.access_pq),
         L_DEVICE_ID, L_DEVICE_GEN,
-        b64(&b.edge_hop), hx(&b.edge_hop_ed), hx(&b.edge_hop_pq),
+        b64(&b.edge_hop), hx(&b.edge_hop_pq),
         b64(&b.core_op_tbs),
-        hx(&b.core_op_ed_sig), hx(&b.core_op_pq_sig),
+        hx(&b.core_op_pq_sig),
     )
 }
 
@@ -577,19 +550,19 @@ fn core_toml(b: &LBundle, port: u16, dynamic: bool) -> String {
         format!("[addressing]\ndynamic = false\nstatic = [\"{static_entry}\"]\n")
     };
     let static_hop = format!(
-        "static-assignment = \"{}\"\nstatic-assignment-ed25519 = \"{}\"\nstatic-assignment-mldsa65 = \"{}\"\n",
-        b64(&b.static_assignment), hx(&b.static_assignment_ed), hx(&b.static_assignment_pq),
+        "static-assignment = \"{}\"\nstatic-assignment-mldsa65 = \"{}\"\n",
+        b64(&b.static_assignment), hx(&b.static_assignment_pq),
     );
     let dynamic_hop = if dynamic {
         format!(
-            "directory = \"{}\"\ndirectory-ed25519 = \"{}\"\ndirectory-mldsa65 = \"{}\"\n\
-             fence = \"{}\"\nfence-ed25519 = \"{}\"\nfence-mldsa65 = \"{}\"\n\
-             device-identity = \"{}\"\nissuer-authorization = \"{}\"\nissuer-ed25519 = \"{}\"\nissuer-mldsa65 = \"{}\"\n\
+            "directory = \"{}\"\ndirectory-mldsa65 = \"{}\"\n\
+             fence = \"{}\"\nfence-mldsa65 = \"{}\"\n\
+             device-identity = \"{}\"\nissuer-authorization = \"{}\"\nissuer-mldsa65 = \"{}\"\n\
              allocator-epoch = {}\nack-timeout-seconds = 5\nlease-ttl-seconds = 300\nhold-floor-seconds = 10\nhold-ceiling-seconds = 30\nrelease-hold-seconds = 10\n\
              issuer-epoch = {}\ndirectory-head-sequence = {}\ndirectory-head-hash = \"{}\"\nfence-head-sequence = {}\nfence-head-digest = \"{}\"\n",
-            b64(&b.directory_raw), hx(&b.directory_ed), hx(&b.directory_pq),
-            b64(&b.fence_raw), hx(&b.fence_ed), hx(&b.fence_pq),
-            b64(&b.device_identity_env), b64(&b.l.issuer_raw), hx(&b.l.issuer_ed), hx(&b.l.issuer_pq),
+            b64(&b.directory_raw), hx(&b.directory_pq),
+            b64(&b.fence_raw), hx(&b.fence_pq),
+            b64(&b.device_identity_env), b64(&b.l.issuer_raw), hx(&b.l.issuer_pq),
             L_ALLOC_EPOCH, L_ISSUER_EPOCH,
             L_DIR_SEQ, hx(&b.directory.hash()),
             L_FENCE_SEQ, hx(&b.fence.digest()),
@@ -602,7 +575,6 @@ fn core_toml(b: &LBundle, port: u16, dynamic: bool) -> String {
          [node]\n\
          role = \"core\"\n\
          private = {}\n\
-         operational-ed25519-private = {}\n\
          certificate = {}\n\
          root-grant = \"{}\"\n\
          revocation-grant = \"{}\"\n\
@@ -618,27 +590,27 @@ fn core_toml(b: &LBundle, port: u16, dynamic: bool) -> String {
          [hop]\n\
          roots = \"{}\"\n\
          identity-ca = {}\n\
-         policy-ed25519 = \"{}\"\npolicy-mldsa65 = \"{}\"\n\
+         policy-mldsa65 = \"{}\"\n\
          core-id = {}\ncore-generation = {}\n\
-         core-hop = \"{}\"\ncore-hop-ed25519 = \"{}\"\ncore-hop-mldsa65 = \"{}\"\n\
-         access = \"{}\"\naccess-ed25519 = \"{}\"\naccess-mldsa65 = \"{}\"\n\
-         operational-ed25519 = \"{}\"\noperational-mldsa65 = \"{}\"\n\
-         revocation-ed25519 = \"{}\"\nrevocation-mldsa65 = \"{}\"\n\
+         core-hop = \"{}\"\ncore-hop-mldsa65 = \"{}\"\n\
+         access = \"{}\"\naccess-mldsa65 = \"{}\"\n\
+         operational-mldsa65 = \"{}\"\n\
+         revocation-mldsa65 = \"{}\"\n\
          edge-device-id = {}\nedge-identity-generation = {}\n\
-         edge-hop = \"{}\"\nedge-hop-ed25519 = \"{}\"\nedge-hop-mldsa65 = \"{}\"\n\
+         edge-hop = \"{}\"\nedge-hop-mldsa65 = \"{}\"\n\
          {static_hop}{dynamic_hop}",
-        t_str(&b.core_priv_pem), t_str(&pem_private(&b.core_op_ed)), t_str(&b.core_cert_pem),
+        t_str(&b.core_priv_pem), t_str(&b.core_cert_pem),
         b64(&b.core_op_tbs), b64(&b.core_revoke),
         hx(&L_NET), b.l.pin_hex, b.l.policy_b64,
         b.l.roots_b64, t_str(&b.l.ia_cert_pem),
-        hx(&b.l.policy_ed()), hx(&b.l.policy_pq()),
+        hx(&b.l.policy_pq()),
         L_CORE_ID, L_CORE_GEN,
-        b64(&b.core_hop), hx(&b.core_hop_ed), hx(&b.core_hop_pq),
-        b64(&b.access), hx(&b.access_ed), hx(&b.access_pq),
-        hx(&b.core_op_ed_sig), hx(&b.core_op_pq_sig),
-        hx(&b.core_revoke_ed), hx(&b.core_revoke_pq),
+        b64(&b.core_hop), hx(&b.core_hop_pq),
+        b64(&b.access), hx(&b.access_pq),
+        hx(&b.core_op_pq_sig),
+        hx(&b.core_revoke_pq),
         L_DEVICE_ID, L_DEVICE_GEN,
-        b64(&b.edge_hop), hx(&b.edge_hop_ed), hx(&b.edge_hop_pq),
+        b64(&b.edge_hop), hx(&b.edge_hop_pq),
     )
 }
 
@@ -691,8 +663,7 @@ fn open_pool_runtime(
     let directory = b.directory.clone();
     let fence = b.fence.clone();
     let pool = b.pool.clone();
-    let core_op_ed_der = b.core_op_ed.private_key_to_der().unwrap();
-    let core_op_pq_der = b.core_key.private_key_to_der().unwrap();
+        let core_op_pq_der = b.core_key.private_key_to_der().unwrap();
 
     // Build real `ProvisionedCore` via `Material::from_config(&core_config_dyn)`:
     let core_cfg = config_from_multi(&core_toml(b, 9000, true));
@@ -704,8 +675,7 @@ fn open_pool_runtime(
         crate::config::v4::material::ProvisionedMaterial::Core(c) => c,
         _ => panic!("expected Core provisioned"),
     };
-    let (ed_der, pq_der) = core_mat.operational_private_keys_der().unwrap();
-    assert_eq!(ed_der, core_op_ed_der);
+    let pq_der = core_mat.operational_private_key_der().unwrap();
     assert_eq!(pq_der, core_op_pq_der);
     let bundle = core_mat.dynamic_context().unwrap().clone();
     DynamicPoolRuntime::open_from_parts(
@@ -714,7 +684,6 @@ fn open_pool_runtime(
         &fence,
         &pool,
         &b.verified_core_op(now_us),
-        &ed_der,
         &pq_der,
         bundle,
         now_us,
@@ -728,7 +697,6 @@ impl LBundle {
         let core_hop_token = boreas_pki::v4_core_trust::verify_core_hop_key_binding(
             &boreas_pki::v4_core_trust::CoreHopVerification {
                 statement: &self.core_hop,
-                ed25519_signature: &self.core_hop_ed,
                 mldsa65_signature: &self.core_hop_pq,
                 root: &self.l.pin,
                 expected_core: ExpectedCoreHop::new(L_CORE_ID, L_CORE_GEN).unwrap(),
@@ -738,7 +706,7 @@ impl LBundle {
             },
         )
         .unwrap();
-        verify_core_operational(&self.core_op_tbs, &self.core_op_ed_sig, &self.core_op_pq_sig, &self.l.pin, &core_hop_token, now_us).unwrap()
+        verify_core_operational(&self.core_op_tbs, &self.core_op_pq_sig, &self.l.pin, &core_hop_token, now_us).unwrap()
     }
 
 }
@@ -986,10 +954,6 @@ fn config_from_multi(text: &str) -> Config {
 }
 
 impl LKeys {
-    fn policy_ed(&self) -> Vec<u8> {
-        let msg = NetworkPolicyCandidate::signature_input(&self.policy_raw).unwrap();
-        sign1(&self.root_ed, &msg)
-    }
     fn policy_pq(&self) -> Vec<u8> {
         let msg = NetworkPolicyCandidate::signature_input(&self.policy_raw).unwrap();
         sign1(&self.root_pq, &msg)
@@ -1350,7 +1314,6 @@ impl<G: crate::config::v4::dynamic_runtime::DynamicAddressGate> crate::config::v
                     fence,
                     pool: pool_ref,
                     core: core_ref,
-                    ed_der: self.pool.ed_der.as_slice(),
                     pq_der: self.pool.pq_der.as_slice(),
                     current: &deps_current,
                 };
@@ -1547,7 +1510,6 @@ fn post_handoff_business_forwards_e2e_packets_enforces_acl_and_renews_lease() {
                 core: holder.core,
                 directory: edge_prov.dynamic_context().unwrap().directory().clone(),
                 identity: edge_prov.dynamic_context().unwrap().identity().clone(),
-                device_ed_der: holder.device_ed_der,
                 device_pq_der: holder.device_pq_der,
                 renew_before_us: 5_000_000,
                 active_client: holder.active_client,
@@ -1910,8 +1872,8 @@ fn address_lease_release_quarantines_server_row_and_clears_client_active() {
             let access = edge_prov.initial_access().clone();
             let grant = outcome.grant.clone();
             let identity = edge_prov.dynamic_context().unwrap().identity().clone();
-            let (ed_der, pq_der) = (holder.device_ed_der.clone(), holder.device_pq_der.clone());
-            (edge_ip_of(binding.address), active_client, access, grant, identity, core_op, ed_der, pq_der, binding)
+            let pq_der = holder.device_pq_der.clone();
+            (edge_ip_of(binding.address), active_client, access, grant, identity, core_op, pq_der, binding)
         });
 
         let (tcp, _) = listener.accept().unwrap();
@@ -1935,7 +1897,7 @@ fn address_lease_release_quarantines_server_row_and_clears_client_active() {
         let core_biz = handoff_session(&mut core_outcome, &mut uf, now_us, &mut None).expect("core handoff for release test");
         drop(core_biz);
 
-        let (edge_ip, mut client, access, grant, identity, _core_op, _ed, _pq, binding) = eh.join().unwrap();
+        let (edge_ip, mut client, access, grant, identity, _core_op, _pq, binding) = eh.join().unwrap();
         assert_eq!(client.phase(), boreas_tunnel::v4_address_client::Phase::Active);
 
         // Issue Release on the real active client state machine:
@@ -1955,12 +1917,11 @@ fn address_lease_release_quarantines_server_row_and_clears_client_active() {
         let pool_fence = &pool_rt.fence;
         let pool_ref = &pool_rt.pool;
         let pool_core = &pool_rt.core;
-        let ed_ref = pool_rt.ed_der.as_slice();
         let pq_ref = pool_rt.pq_der.as_slice();
         let reply_opt = with_dynamic_address_transaction(&gate, &slot, &principal, grant.session_id().as_bytes(), grant.access_epoch(), trusted_now_us().unwrap(), || {
             let deps = crate::config::v4::address_owner::ServerDeps {
                 directory: pool_dir, fence: pool_fence, pool: pool_ref, core: pool_core,
-                ed_der: ed_ref, pq_der: pq_ref, current: &current_rc,
+                pq_der: pq_ref, current: &current_rc,
             };
             pool_rt.owner.lock().unwrap().drive_wire_message(
                 &deps,
@@ -2548,7 +2509,7 @@ impl NetLab {
         .expect("issue edge");
         self.adapt(&path, false);
         let text = fs::read_to_string(&path).unwrap();
-        for section in ["[hop]", "[business]", "route-grant", "device-ed25519-private"] {
+        for section in ["[hop]", "[business]", "route-grant", "device-mldsa65-private"] {
             assert!(!text.contains(section), "minimal Edge document shows {section}");
         }
         path

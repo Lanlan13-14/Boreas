@@ -25,7 +25,6 @@ fn envelope(role: SignedRole) -> Vec<u8> {
         role,
         mldsa_parameter_set: MldsaParameterSet::Mldsa65,
         identity_pub_mldsa: vec![7; 1952],
-        identity_pub_ed25519: [8; 32],
         identity_generation: 2,
         not_before: 100,
         expires: 200,
@@ -47,7 +46,6 @@ fn envelope(role: SignedRole) -> Vec<u8> {
         raw_tbs: objects::encode_tbs(&object).unwrap(),
         signers: vec![SignerSignatures {
             role: SignerRole::Primary,
-            ed25519: [0; 64],
             mldsa_parameter_set: MldsaParameterSet::Mldsa65,
             mldsa: vec![0; ML_DSA_65_SIGNATURE_LEN],
         }],

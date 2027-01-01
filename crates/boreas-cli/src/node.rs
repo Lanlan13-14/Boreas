@@ -643,8 +643,6 @@ fn load_verified_identities(
     if issuer_generation == 0 {
         return Err("error: issuer.generation must be non-zero".into());
     }
-    let ed25519_public_key_der =
-        read_bounded(material_dir, "issuer.ed25519.der", MAX_PUBLIC_KEY_DER)?;
     let mldsa_public_key_der = read_bounded(material_dir, "issuer.mldsa.der", MAX_PUBLIC_KEY_DER)?;
     let scope = IssuerScope::for_identity(vec![PkiRole::Edge, PkiRole::Core], (1u8..=16).collect())
         .map_err(|error| format!("error: issuer scope rejected: {error}"))?;
@@ -654,7 +652,6 @@ fn load_verified_identities(
             issuer_key_id,
             issuer_generation,
             authority: Authority::IdentityAuthority,
-            ed25519_public_key_der,
             mldsa_parameter_set: MldsaParameterSet::Mldsa65,
             mldsa_public_key_der,
             scope,

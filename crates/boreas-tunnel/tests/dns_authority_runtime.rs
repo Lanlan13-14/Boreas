@@ -8,8 +8,8 @@
 //!
 //! What *is* public, once `openssl-inner-tls` links `boreas-pki`:
 //!
-//! * [`boreas_pki::dns_authority::VerifiedDnsAuthority::verify`] accepts a
-//!   dual-signed authority and rejects one whose `now` is outside the window;
+//! * [`boreas_pki::dns_authority::VerifiedDnsAuthority::verify`] accepts an
+//!   ML-DSA-65-only (v2) authority and rejects one whose `now` is outside the window;
 //! * the verified token exposes the zone, VIP, and A record;
 //! * [`boreas_dns::AuthoritativeDns`] answers an in-zone A query with that
 //!   address and refuses a name outside the zone (it does not recurse).
@@ -40,32 +40,26 @@ const NOW: u64 = 1_500;
 
 struct Material {
     raw_tbs: Vec<u8>,
-    ed25519: Vec<u8>,
     mldsa: Vec<u8>,
     signer: DnsSignerPin,
     policy: boreas_pki::VerifiedNetworkContext,
 }
 
-fn sign(ed: &PKey<Private>, pq: &PKey<Private>, message: &[u8]) -> (Vec<u8>, Vec<u8>) {
-    let mut ed_signer = Signer::new_without_digest(ed).unwrap();
-    let ed_signature = ed_signer.sign_oneshot_to_vec(message).unwrap();
-    let mut pq_signer = Signer::new_without_digest(pq).unwrap();
-    let pq_signature = pq_signer.sign_oneshot_to_vec(message).unwrap();
-    (ed_signature, pq_signature)
+fn sign(pq: &PKey<Private>, message: &[u8]) -> Vec<u8> {
+    Signer::new_without_digest(pq)
+        .unwrap()
+        .sign_oneshot_to_vec(message)
+        .unwrap()
 }
 
-fn keys(seed: u8) -> (PKey<Private>, PKey<Private>) {
-    (
-        PKey::generate_ed25519().unwrap(),
-        PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[seed; 32]).unwrap(),
-    )
+fn pq_key(seed: u8) -> PKey<Private> {
+    PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[seed; 32]).unwrap()
 }
 
 fn material() -> Material {
-    let (root_ed, root_pq) = keys(41);
+    let root_pq = pq_key(41);
     let root = NetworkRootPin::provisioned(
         NET,
-        root_ed.public_key_to_der().unwrap(),
         MldsaParameterSet::Mldsa65,
         root_pq.public_key_to_der().unwrap(),
     )
@@ -74,20 +68,20 @@ fn material() -> Material {
         net_id: NET,
         root_key_fingerprint: root.fingerprint().unwrap(),
         overlay_base: [10, 20, 0, 0],
-        version: 1,
+        version: boreas_proto::network_policy::SCHEMA_VERSION,
         seq: 1,
         issued_at: 1_000,
         expires: 2_000,
     };
     let policy_raw = candidate.encode_tbs().unwrap();
     let policy_message = NetworkPolicyCandidate::signature_input(&policy_raw).unwrap();
-    let (policy_ed, policy_pq) = sign(&root_ed, &root_pq, &policy_message);
-    let policy = verify_network_policy(&policy_raw, &policy_ed, &policy_pq, &root, NET, NOW)
+    let policy_pq = sign(&root_pq, &policy_message);
+    let policy = verify_network_policy(&policy_raw, &policy_pq, &root, NET, NOW)
         .unwrap()
         .require_default_runtime()
         .unwrap();
 
-    let (signer_ed, signer_pq) = keys(42);
+    let signer_pq = pq_key(42);
     let grant = DnsSignerGrant {
         net_id: NET,
         policy_digest: policy.policy_digest(),
@@ -95,15 +89,13 @@ fn material() -> Material {
         sequence: 1,
         not_before: 1_000,
         expires: 2_000,
-        ed25519_public_key_der: signer_ed.public_key_to_der().unwrap(),
         mldsa_parameter_set: MLDSA_PARAMETER_SET_65,
         mldsa_public_key_der: signer_pq.public_key_to_der().unwrap(),
     };
     let grant_raw = grant.encode_tbs().unwrap();
     let grant_message = DnsSignerGrant::signature_input(&grant_raw).unwrap();
-    let (grant_ed, grant_pq) = sign(&root_ed, &root_pq, &grant_message);
-    let signer =
-        DnsSignerPin::verify_grant(&grant_raw, &grant_ed, &grant_pq, &root, &policy, NOW).unwrap();
+    let grant_pq = sign(&root_pq, &grant_message);
+    let signer = DnsSignerPin::verify_grant(&grant_raw, &grant_pq, &root, &policy, NOW).unwrap();
 
     let authority = DnsAuthority {
         net_id: NET,
@@ -125,10 +117,9 @@ fn material() -> Material {
     };
     let raw_tbs = authority.encode_tbs().unwrap();
     let message = DnsAuthority::signature_input(&raw_tbs).unwrap();
-    let (ed25519, mldsa) = sign(&signer_ed, &signer_pq, &message);
+    let mldsa = sign(&signer_pq, &message);
     Material {
         raw_tbs,
-        ed25519,
         mldsa,
         signer,
         policy,
@@ -141,7 +132,6 @@ fn verify_at(
 ) -> Result<VerifiedDnsAuthority, boreas_pki::dns_authority::Error> {
     VerifiedDnsAuthority::verify(
         &material.raw_tbs,
-        &material.ed25519,
         &material.mldsa,
         &material.signer,
         &material.policy,

@@ -324,15 +324,10 @@ fn install(f: &Fixture, routed: bool) -> [PathBuf; 4] {
         fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
         for (source, destination) in [
             ("tbs.cbor", "network-policy.tbs"),
-            ("ed25519.sig", "network-policy.ed25519.sig"),
             ("mldsa65.sig", "network-policy.mldsa65.sig"),
         ] {
             private(&state.join(destination), read(&base.join("policy"), source));
         }
-        private(
-            &state.join("network-root.ed25519.der"),
-            &f.roots.root_ed25519_pub_der,
-        );
         private(
             &state.join("network-root.mldsa65.der"),
             &f.roots.root_mldsa65_pub_der,

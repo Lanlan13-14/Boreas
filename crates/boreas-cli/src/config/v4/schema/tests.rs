@@ -410,24 +410,16 @@ fn credential_certificate_is_optional_and_bounded() {
 }
 
 #[test]
-fn operational_ed25519_private_is_optional_and_bounded() {
-    let source = CORE_DIRECT.replace(
-        "private = \"fixture-node-private\"",
-        "private = \"fixture-node-private\"\noperational-ed25519-private = \"fixture-op-ed25519\"",
-    );
-    let config = accepted(&source);
-    assert!(core(&config).operational_ed25519_private.is_some());
-
-    let oversized = "x".repeat(model::TLS_PRIVATE_KEY_MAX + 1);
-    let invalid = CORE_DIRECT.replace(
-        "private = \"fixture-node-private\"",
-        &format!(
-            "private = \"fixture-node-private\"\noperational-ed25519-private = \"{oversized}\""
-        ),
-    );
-    let error = rejected(&invalid);
-    assert_eq!(error.code, ErrorCode::SecretTooLong);
-    assert_eq!(error.path.to_string(), "node.operational-ed25519-private");
+fn legacy_ed25519_private_fields_are_rejected() {
+    for (config, section, field) in [
+        (CORE_DIRECT, "node", "operational-ed25519-private"),
+        (EDGE, "credential", "device-ed25519-private"),
+    ] {
+        let header = format!("[{section}]\n");
+        let source = config.replacen(&header, &format!("{header}{field} = \"obsolete\"\n"), 1);
+        assert_ne!(source, config);
+        assert_eq!(rejected(&source).code, ErrorCode::UnknownField);
+    }
 }
 
 #[test]
@@ -505,6 +497,80 @@ fn enrollment_grant_must_match_the_switch() {
     let core_config = accepted(&enabled_with_grant);
     assert!(core(&core_config).enrollment.enabled);
     assert!(core(&core_config).enrollment_grant.is_some());
+}
+
+const ONLINE_ENROLLMENT: &str = "\n[enrollment]\nenabled = true\nmode = \"online\"\nstate = \"enrollment.journal\"\nidentity-ttl-seconds = 3600\n";
+
+#[test]
+fn online_enrollment_requires_the_closed_set_csr_pop_opt_in() {
+    // Missing csr-pop is refused at the csr-pop field.
+    let missing = format!("{CORE_DIRECT}{ONLINE_ENROLLMENT}");
+    let error = rejected(&missing);
+    assert_eq!(error.code, ErrorCode::EnumValue);
+    assert_eq!(error.path.to_string(), "enrollment.csr-pop");
+
+    // Any value outside the closed set is refused, including the retired OID value.
+    for value in [
+        "1.3.6.1.4.1.55555.1.1",
+        "ed25519",
+        "mldsa65",
+        "MLDSA65-PKCS10",
+        "",
+    ] {
+        let source = format!("{CORE_DIRECT}{ONLINE_ENROLLMENT}csr-pop = \"{value}\"\n");
+        let error = rejected(&source);
+        assert_eq!(error.code, ErrorCode::EnumValue, "csr-pop {value:?}");
+        assert_eq!(error.path.to_string(), "enrollment.csr-pop");
+    }
+
+    // The single closed-set value is accepted and carried into the model.
+    // Online mode also requires the enrollment grant to be present.
+    let granted = CORE_DIRECT.replace(
+        "revocation-grant = \"fixture-revocation-grant\"",
+        "revocation-grant = \"fixture-revocation-grant\"\nenrollment-grant = \"fixture-enrollment-grant\"",
+    );
+    let source = format!("{granted}{ONLINE_ENROLLMENT}csr-pop = \"mldsa65-pkcs10\"\n");
+    let config = accepted(&source);
+    let enrollment = &core(&config).enrollment;
+    assert!(enrollment.enabled);
+    assert_eq!(enrollment.mode, model::EnrollmentMode::Online);
+    assert_eq!(enrollment.csr_pop.as_deref(), Some("mldsa65-pkcs10"));
+    assert!(enrollment.is_online());
+}
+
+#[test]
+fn retired_csr_pop_oid_key_is_rejected_without_alias() {
+    // Offline/disabled shape: the old key is an unknown field, not an alias.
+    let disabled_old = format!(
+        "{CORE_DIRECT}\n[enrollment]\nenabled = false\ncsr-pop-oid = \"1.3.6.1.4.1.55555.1.1\"\n"
+    );
+    assert_eq!(rejected(&disabled_old).code, ErrorCode::UnknownField);
+
+    // Online shape with the old key instead of csr-pop is likewise refused.
+    let online_old =
+        format!("{CORE_DIRECT}{ONLINE_ENROLLMENT}csr-pop-oid = \"1.3.6.1.4.1.55555.1.1\"\n");
+    assert_eq!(rejected(&online_old).code, ErrorCode::UnknownField);
+
+    // Even alongside the new key, the old key does not become an alias.
+    let both = format!(
+        "{CORE_DIRECT}{ONLINE_ENROLLMENT}csr-pop = \"mldsa65-pkcs10\"\ncsr-pop-oid = \"1.3.6.1.4.1.55555.1.1\"\n"
+    );
+    assert_eq!(rejected(&both).code, ErrorCode::UnknownField);
+}
+
+#[test]
+fn csr_pop_without_online_mode_is_refused() {
+    // enabled = false with csr-pop set is an unused-secret tail.
+    let disabled =
+        format!("{CORE_DIRECT}\n[enrollment]\nenabled = false\ncsr-pop = \"mldsa65-pkcs10\"\n");
+    assert_eq!(rejected(&disabled).code, ErrorCode::UnusedSecret);
+
+    // enabled = true without mode = "online" with csr-pop set is refused at mode.
+    let no_mode =
+        format!("{CORE_DIRECT}\n[enrollment]\nenabled = true\ncsr-pop = \"mldsa65-pkcs10\"\n");
+    let error = rejected(&no_mode);
+    assert_eq!(error.code, ErrorCode::EnumValue);
+    assert_eq!(error.path.to_string(), "enrollment.mode");
 }
 
 #[test]
@@ -1099,7 +1165,7 @@ fn core_control_is_structural_only_and_stored_verbatim() {
     // The schema does not look into an evidence object, so a leaf that only
     // passes the structural shape is accepted and stored as written.
     let source = format!(
-        "{CORE_DIRECT}\n[core.control]\nmanifest = \"x\"\nmanifest-ed25519 = \"fixture-not-a-signature\"\n"
+        "{CORE_DIRECT}\n[core.control]\nmanifest = \"x\"\nmanifest-mldsa65 = \"fixture-not-a-signature\"\n"
     );
     let config = accepted(&source);
     let control = config
@@ -1132,14 +1198,13 @@ fn core_control_is_structural_only_and_stored_verbatim() {
 
 #[test]
 fn core_control_accepts_every_listed_key_and_no_private_material() {
-    // The contract is exactly eleven top-level keys in schema order;
+    // The contract is exactly ten top-level keys in schema order;
     // `peer-hops` sits between `status` and `peers`, and `relay-grants`
     // (optional, Task C) closes the set after `fence`.
     assert_eq!(
         super::CORE_CONTROL_KEYS,
         &[
             "manifest",
-            "manifest-ed25519",
             "manifest-mldsa65",
             "grants",
             "revokers",
@@ -1268,17 +1333,23 @@ fn biz_signature_accepts_compact_and_legacy_rejects_mixed() {
     assert_eq!(super::biz_signature("00ff").unwrap(), vec![0u8, 255]);
     // Compact spelling of the same bytes.
     assert_eq!(super::biz_signature("base64:AP8=").unwrap(), vec![0u8, 255]);
-    assert_eq!(super::biz_signature("base64:AAAA").unwrap(), vec![0u8, 0, 0]);
+    assert_eq!(
+        super::biz_signature("base64:AAAA").unwrap(),
+        vec![0u8, 0, 0]
+    );
     for invalid in [
-        "base64:AP8",      // length not a multiple of four
-        "base64:AP9=",     // non-zero pad bit ('9' = 61, low 2 bits set)
-        "base64:AP8=\n",  // whitespace
-        "base64:00f",      // payload length not a multiple of four
-        "Base64:AP8=",     // prefix is case-sensitive
-        "00FF",            // legacy path stays lowercase-only
-        "base64:",         // empty payload
+        "base64:AP8",    // length not a multiple of four
+        "base64:AP9=",   // non-zero pad bit ('9' = 61, low 2 bits set)
+        "base64:AP8=\n", // whitespace
+        "base64:00f",    // payload length not a multiple of four
+        "Base64:AP8=",   // prefix is case-sensitive
+        "00FF",          // legacy path stays lowercase-only
+        "base64:",       // empty payload
     ] {
-        assert!(super::biz_signature(invalid).is_none(), "accepted {invalid:?}");
+        assert!(
+            super::biz_signature(invalid).is_none(),
+            "accepted {invalid:?}"
+        );
     }
 }
 
@@ -1294,7 +1365,11 @@ fn core_control_relay_grants_is_optional_structural_array() {
     let config = accepted(&source);
     let control = config.control.as_ref().expect("stored");
     assert_eq!(
-        control.table().get("relay-grants").and_then(toml::Value::as_array).map(|v| v.len()),
+        control
+            .table()
+            .get("relay-grants")
+            .and_then(toml::Value::as_array)
+            .map(|v| v.len()),
         Some(1)
     );
     // Misspellings are unknown fields at the exact path, never echoed.

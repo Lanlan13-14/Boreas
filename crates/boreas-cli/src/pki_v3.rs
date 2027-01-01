@@ -64,15 +64,13 @@ pub fn prepare(args: &[String]) -> Result<(), String> {
         .map_err(|_| "pki v3: roots expired or invalid")?;
     let pin = NetworkRootPin::provisioned(
         net,
-        roots.root_ed25519_pub_der.clone(),
         MldsaParameterSet::Mldsa65,
         roots.root_mldsa65_pub_der.clone(),
     )
     .map_err(|_| "pki v3: invalid root pin")?;
     let raw = read(&policy.join("tbs.cbor"))?;
-    let ed = read(&policy.join("ed25519.sig"))?;
     let pq = read(&policy.join("mldsa65.sig"))?;
-    let context = verify_network_policy(&raw, &ed, &pq, &pin, net, now)
+    let context = verify_network_policy(&raw, &pq, &pin, net, now)
         .map_err(|_| "pki v3: policy rejected")?
         .require_default_runtime()
         .map_err(|_| "pki v3: non-default policy")?;
@@ -101,18 +99,15 @@ pub fn prepare(args: &[String]) -> Result<(), String> {
             identity_hash: id_hash,
         }],
     };
-    let root_ed = read(&ca.join("root.ed25519.key"))?;
     let root_pq = read(&ca.join("root.mldsa65.key"))?;
     let signed = boreas_pki::node_directory::signing::sign_membership_offline(
-        &body, &pin, &context, &root_ed, &root_pq, now,
+        &body, &pin, &context, &root_pq, now,
     )
     .map_err(|_| "pki v3: membership signing rejected")?;
     fs::create_dir(&out).map_err(|_| "pki v3: output directory must not exist")?;
     output(&out.join("membership.signed"), &signed)?;
-    output(&out.join("root-ed25519.der"), &roots.root_ed25519_pub_der)?;
     output(&out.join("root-mldsa65.der"), &roots.root_mldsa65_pub_der)?;
     output(&out.join("network-policy.tbs"), &raw)?;
-    output(&out.join("network-policy.ed25519.sig"), &ed)?;
     output(&out.join("network-policy.mldsa65.sig"), &pq)?;
     println!(
         "{{\"command\":\"pki.v3-prepare\",\"status\":\"ok\",\"core\":1,\"membership_sequence\":1}}"

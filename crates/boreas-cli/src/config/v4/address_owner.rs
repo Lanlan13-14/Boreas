@@ -227,7 +227,6 @@ pub struct ServerDeps<'a, C> {
     pub fence: &'a VerifiedFence,
     pub pool: &'a Pool,
     pub core: &'a VerifiedCoreOperational,
-    pub ed_der: &'a [u8],
     pub pq_der: &'a [u8],
     pub current: &'a Rc<RefCell<C>>,
 }
@@ -311,7 +310,7 @@ impl<P: Checkpoint, C: CurrentState> ServerOwner<P, C> {
         // `LeaseSigner::new` verifies the derived public keys against
         // `core.core_public_keys()`; a key pair that does not match the
         // verified operational grant fails construction here.
-        let signer = LeaseSigner::new(deps.core.clone(), deps.ed_der, deps.pq_der)
+        let signer = LeaseSigner::new(deps.core.clone(), deps.pq_der)
             .map_err(|_| AddressOwnerError::MissingDependency("lease signer construction"))?;
         let authority = build_authority(deps);
         let now = LeaseTime::from_micros(now_us);
@@ -1204,7 +1203,6 @@ impl ClientStateStore for FileStateStore {
 /// caller but whose client-side state transition has not happened yet.
 pub struct ClientOwner<S: ClientStateStore> {
     device_identity: Option<boreas_pki::v4_device_identity::VerifiedDeviceIdentity>,
-    device_ed_der: Vec<u8>,
     device_pq_der: Vec<u8>,
     client: AddressClient,
     stream: Option<AddressStream>,
@@ -1237,7 +1235,6 @@ impl<S: ClientStateStore> ClientOwner<S> {
         Ok(Self {
             client,
             device_identity: None,
-            device_ed_der: Vec::new(),
             device_pq_der: Vec::new(),
             stream: Some(stream),
             store,
@@ -1265,7 +1262,6 @@ impl<S: ClientStateStore> ClientOwner<S> {
         Ok(Self {
             client,
             device_identity: None,
-            device_ed_der: Vec::new(),
             device_pq_der: Vec::new(),
             stream: None,
             store,
@@ -1324,7 +1320,6 @@ impl<S: ClientStateStore> ClientOwner<S> {
         client: boreas_tunnel::v4_address_client::AddressClient,
         store: S,
         identity: boreas_pki::v4_device_identity::VerifiedDeviceIdentity,
-        ed_der: Vec<u8>,
         pq_der: Vec<u8>,
     ) -> Result<Self, AddressOwnerError> {
         use boreas_pki::v4_device_identity::verify_local_key_binding;
@@ -1333,12 +1328,11 @@ impl<S: ClientStateStore> ClientOwner<S> {
                 boreas_tunnel::v4_address_client::Error::InvalidTransition,
             ));
         }
-        verify_local_key_binding(&identity, &ed_der, &pq_der)
+        verify_local_key_binding(&identity, &pq_der)
             .map_err(|_| AddressOwnerError::Unauthorized)?;
         Ok(Self {
             client,
             device_identity: Some(identity),
-            device_ed_der: ed_der,
             device_pq_der: pq_der,
             stream: None,
             store,
@@ -1390,7 +1384,7 @@ impl<S: ClientStateStore> ClientOwner<S> {
                 )
                 .map_err(|_| AddressOwnerError::Unauthorized)?;
                 let envelope = sign_for_identity(
-                    &body, &identity, attachment, &self.device_ed_der, &self.device_pq_der, now_us,
+                    &body, &identity, attachment, &self.device_pq_der, now_us,
                 )
                 .map_err(|_| AddressOwnerError::Unauthorized)?;
                 Ok(Some(body.into_message(envelope)))

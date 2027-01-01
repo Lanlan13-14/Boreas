@@ -1,4 +1,4 @@
-//! NetworkRoot-authorized, independently dual-signed DNS authority verification.
+//! NetworkRoot-authorized, ML-DSA-65-only DNS authority verification (v2).
 //!
 //! # Separation of duties
 //!
@@ -9,7 +9,7 @@
 //!    The grant's purpose byte and key id are fixed by the candidate profile, so an
 //!    identity, route, status or core-operational authorization cannot be replayed
 //!    as a DNS issuer.
-//! 2. That separate DNS signer then dual-signs a
+//! 2. That separate DNS signer then ML-DSA-65-signs a
 //!    [`boreas_proto::dns_authority::DnsAuthority`] describing the zone, the
 //!    permanent VIP claims and the authoritative records.
 //!
@@ -18,7 +18,7 @@
 //! key pairs remains an operational requirement of this separation.
 //!
 //! Both token types have private fields and no public constructor: they exist only
-//! after the corresponding dual signatures verified against the pinned keys, the
+//! after the corresponding ML-DSA-65 signature verified against the pinned key, the
 //! verified `NetworkPolicy` digest and the caller-supplied UTC clock. A missing
 //! or failed check yields no token at all, so callers cannot fail open.
 //!
@@ -62,8 +62,6 @@ use boreas_proto::dns_authority::{DnsAuthority, DnsSignerGrant, MAX_TBS_LEN, TYP
 use crate::VerifiedNetworkContext;
 use crate::root_authorization::NetworkRootPin;
 
-/// Ed25519 signature length accepted for every dual-signed object here.
-pub const ED25519_SIGNATURE_LEN: usize = 64;
 /// ML-DSA-65 signature length; ML-DSA-87 is not accepted by this profile.
 pub const MLDSA65_SIGNATURE_LEN: usize = 3309;
 /// This slice accepts only the initial signer generation. Rotation is disabled
@@ -80,7 +78,6 @@ pub enum Error {
     WrongRootKey,
     InvalidTime,
     InvalidSignatureLength,
-    InvalidEdSignature,
     InvalidMlDsaSignature,
     /// The grant was authorized for another purpose than the DNS signer.
     WrongPurpose,
@@ -120,14 +117,13 @@ pub struct DnsSignerPin {
     generation: u64,
     not_before: u64,
     expires: u64,
-    ed25519_public_key_der: Vec<u8>,
     mldsa_public_key_der: Vec<u8>,
-    /// SHA-256 of the exact grant TBS whose two root signatures verified.
+    /// SHA-256 of the exact grant TBS whose root ML-DSA-65 signature verified.
     grant_digest: [u8; 32],
 }
 
 impl DnsSignerPin {
-    /// Verify a NetworkRoot dual signature over a DNS signer grant.
+    /// Verify a NetworkRoot ML-DSA-65 signature over a DNS signer grant.
     ///
     /// The grant must name this network, the *exact* verified policy digest, the
     /// fixed DNS signer key id and the ML-DSA-65 parameter set, and `now` must be
@@ -138,16 +134,13 @@ impl DnsSignerPin {
     /// explicitly disabled rather than silently reusing an old authority.
     pub fn verify_grant(
         raw_tbs: &[u8],
-        ed25519_signature: &[u8],
         mldsa_signature: &[u8],
         root: &NetworkRootPin,
         policy: &VerifiedNetworkContext,
         now: u64,
     ) -> Result<Self, Error> {
         let grant = decode_grant(raw_tbs)?;
-        if ed25519_signature.len() != ED25519_SIGNATURE_LEN
-            || mldsa_signature.len() != MLDSA65_SIGNATURE_LEN
-        {
+        if mldsa_signature.len() != MLDSA65_SIGNATURE_LEN {
             return Err(Error::InvalidSignatureLength);
         }
         if root.net_id() != policy.net_id() || grant.net_id != policy.net_id() {
@@ -179,15 +172,11 @@ impl DnsSignerPin {
         if now < grant.not_before || now >= grant.expires {
             return Err(Error::InvalidTime);
         }
-        let ed_root = PKey::public_key_from_der(root.ed25519_public_key_der())
-            .map_err(|_| Error::WrongRootKey)?;
         let pq_root = PKey::public_key_from_der(root.mldsa_public_key_der())
             .map_err(|_| Error::WrongRootKey)?;
-        verify_both(
-            &ed_root,
+        verify_mldsa(
             &pq_root,
             &DnsSignerGrant::signature_input(raw_tbs).map_err(|_| Error::InvalidCandidate)?,
-            ed25519_signature,
             mldsa_signature,
         )?;
         Ok(Self {
@@ -196,7 +185,6 @@ impl DnsSignerPin {
             generation: grant.signer_generation,
             not_before: grant.not_before,
             expires: grant.expires,
-            ed25519_public_key_der: grant.ed25519_public_key_der,
             mldsa_public_key_der: grant.mldsa_public_key_der,
             grant_digest: sha256(raw_tbs)?,
         })
@@ -266,7 +254,7 @@ pub struct VerifiedDnsAuthority {
 }
 
 impl VerifiedDnsAuthority {
-    /// Verify the DnsSigner dual signature over one authority object.
+    /// Verify the DnsSigner ML-DSA-65 signature over one authority object.
     ///
     /// The authority, the signer grant and the verified policy must agree on the
     /// network and on the exact policy digest, and `now` must be inside all three
@@ -274,16 +262,13 @@ impl VerifiedDnsAuthority {
     /// the policy carries no ULA against which it could be verified.
     pub fn verify(
         raw_tbs: &[u8],
-        ed25519_signature: &[u8],
         mldsa_signature: &[u8],
         signer: &DnsSignerPin,
         policy: &VerifiedNetworkContext,
         now: u64,
     ) -> Result<Self, Error> {
         let authority = decode_authority(raw_tbs)?;
-        if ed25519_signature.len() != ED25519_SIGNATURE_LEN
-            || mldsa_signature.len() != MLDSA65_SIGNATURE_LEN
-        {
+        if mldsa_signature.len() != MLDSA65_SIGNATURE_LEN {
             return Err(Error::InvalidSignatureLength);
         }
         if signer.net_id != policy.net_id()
@@ -306,15 +291,11 @@ impl VerifiedDnsAuthority {
         {
             return Err(Error::InvalidTime);
         }
-        let ed_signer = PKey::public_key_from_der(&signer.ed25519_public_key_der)
-            .map_err(|_| Error::WrongSignerKey)?;
         let pq_signer = PKey::public_key_from_der(&signer.mldsa_public_key_der)
             .map_err(|_| Error::WrongSignerKey)?;
-        verify_both(
-            &ed_signer,
+        verify_mldsa(
             &pq_signer,
             &DnsAuthority::signature_input(raw_tbs).map_err(|_| Error::InvalidCandidate)?,
-            ed25519_signature,
             mldsa_signature,
         )?;
         let zone = String::from_utf8(authority.zone).map_err(|_| Error::InvalidCandidate)?;
@@ -477,22 +458,13 @@ fn decode_authority(raw_tbs: &[u8]) -> Result<DnsAuthority, Error> {
     DnsAuthority::decode_tbs(raw_tbs).map_err(|_| Error::InvalidCandidate)
 }
 
-pub(crate) fn verify_both(
-    ed_key: &PKey<openssl::pkey::Public>,
+pub(crate) fn verify_mldsa(
     pq_key: &PKey<openssl::pkey::Public>,
     message: &[u8],
-    ed25519_signature: &[u8],
     mldsa_signature: &[u8],
 ) -> Result<(), Error> {
-    if !ed_key.is_a(KeyType::ED25519) || !pq_key.is_a(KeyType::ML_DSA_65) {
+    if !pq_key.is_a(KeyType::ML_DSA_65) {
         return Err(Error::WrongSignerKey);
-    }
-    let mut verifier = Verifier::new_without_digest(ed_key).map_err(|_| Error::Backend)?;
-    if !verifier
-        .verify_oneshot(ed25519_signature, message)
-        .map_err(|_| Error::Backend)?
-    {
-        return Err(Error::InvalidEdSignature);
     }
     let mut verifier = Verifier::new_without_digest(pq_key).map_err(|_| Error::Backend)?;
     if !verifier
@@ -528,33 +500,26 @@ mod tests {
 
     const NET: [u8; 16] = [7; 16];
 
-    fn keys(seed: u8) -> (PKey<Private>, PKey<Private>) {
-        (
-            PKey::generate_ed25519().unwrap(),
-            PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[seed; 32]).unwrap(),
-        )
+    fn pq_key(seed: u8) -> PKey<Private> {
+        PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[seed; 32]).unwrap()
     }
 
-    fn sign(ed: &PKey<Private>, pq: &PKey<Private>, message: &[u8]) -> (Vec<u8>, Vec<u8>) {
-        let mut signer = Signer::new_without_digest(ed).unwrap();
-        let ed_signature = signer.sign_oneshot_to_vec(message).unwrap();
-        let mut signer = Signer::new_without_digest(pq).unwrap();
-        (ed_signature, signer.sign_oneshot_to_vec(message).unwrap())
+    fn sign(pq: &PKey<Private>, message: &[u8]) -> Vec<u8> {
+        Signer::new_without_digest(pq)
+            .unwrap()
+            .sign_oneshot_to_vec(message)
+            .unwrap()
     }
 
     struct Fixture {
         root: NetworkRootPin,
         policy: VerifiedNetworkContext,
         grant_raw: Vec<u8>,
-        grant_ed: Vec<u8>,
         grant_pq: Vec<u8>,
         signer: DnsSignerPin,
         authority_raw: Vec<u8>,
-        authority_ed: Vec<u8>,
         authority_pq: Vec<u8>,
-        signer_ed: PKey<Private>,
         signer_pq: PKey<Private>,
-        root_ed: PKey<Private>,
         root_pq: PKey<Private>,
     }
 
@@ -566,12 +531,11 @@ mod tests {
     /// authority expiries, so freshness intersection can be tested without
     /// bypassing any signature or policy check.
     fn fixture_with(policy_expires: u64, grant_expires: u64, authority_expires: u64) -> Fixture {
-        let (root_ed, root_pq) = keys(11);
+        let root_pq = pq_key(11);
         // The root pin is the independently provisioned anchor. The policy,
         // the signer grant and the authority are each verified from real bytes.
         let root = NetworkRootPin::provisioned(
             NET,
-            root_ed.public_key_to_der().unwrap(),
             MldsaParameterSet::Mldsa65,
             root_pq.public_key_to_der().unwrap(),
         )
@@ -580,20 +544,20 @@ mod tests {
             net_id: NET,
             root_key_fingerprint: root.fingerprint().unwrap(),
             overlay_base: [10, 20, 0, 0],
-            version: 1,
+            version: boreas_proto::network_policy::SCHEMA_VERSION,
             seq: 1,
             issued_at: 1_000,
             expires: policy_expires,
         };
         let raw = candidate.encode_tbs().unwrap();
         let message = NetworkPolicyCandidate::signature_input(&raw).unwrap();
-        let (ed, pq) = sign(&root_ed, &root_pq, &message);
-        let policy = verify_network_policy(&raw, &ed, &pq, &root, NET, 1_500)
+        let pq = sign(&root_pq, &message);
+        let policy = verify_network_policy(&raw, &pq, &root, NET, 1_500)
             .unwrap()
             .require_default_runtime()
             .unwrap();
 
-        let (signer_ed, signer_pq) = keys(12);
+        let signer_pq = pq_key(12);
         let grant = DnsSignerGrant {
             net_id: NET,
             policy_digest: policy.policy_digest(),
@@ -601,16 +565,14 @@ mod tests {
             sequence: 1,
             not_before: 1_000,
             expires: grant_expires,
-            ed25519_public_key_der: signer_ed.public_key_to_der().unwrap(),
             mldsa_parameter_set: MLDSA_PARAMETER_SET_65,
             mldsa_public_key_der: signer_pq.public_key_to_der().unwrap(),
         };
         let grant_raw = grant.encode_tbs().unwrap();
         let message = DnsSignerGrant::signature_input(&grant_raw).unwrap();
-        let (grant_ed, grant_pq) = sign(&root_ed, &root_pq, &message);
-        let signer =
-            DnsSignerPin::verify_grant(&grant_raw, &grant_ed, &grant_pq, &root, &policy, 1_500)
-                .unwrap();
+        let grant_pq = sign(&root_pq, &message);
+        let signer = DnsSignerPin::verify_grant(&grant_raw, &grant_pq, &root, &policy, 1_500)
+            .unwrap();
 
         let authority = DnsAuthority {
             net_id: NET,
@@ -632,39 +594,28 @@ mod tests {
         };
         let authority_raw = authority.encode_tbs().unwrap();
         let message = DnsAuthority::signature_input(&authority_raw).unwrap();
-        let (authority_ed, authority_pq) = sign(&signer_ed, &signer_pq, &message);
+        let authority_pq = sign(&signer_pq, &message);
         Fixture {
             root,
             policy,
             grant_raw,
-            grant_ed,
             grant_pq,
             signer,
             authority_raw,
-            authority_ed,
             authority_pq,
-            signer_ed,
             signer_pq,
-            root_ed,
             root_pq,
         }
     }
 
     #[test]
-    fn real_dual_signatures_verify_for_grant_and_authority() {
+    fn real_mldsa_signatures_verify_for_grant_and_authority() {
         let f = fixture();
-        let signer = DnsSignerPin::verify_grant(
-            &f.grant_raw,
-            &f.grant_ed,
-            &f.grant_pq,
-            &f.root,
-            &f.policy,
-            1_500,
-        )
-        .unwrap();
+        let signer =
+            DnsSignerPin::verify_grant(&f.grant_raw, &f.grant_pq, &f.root, &f.policy, 1_500)
+                .unwrap();
         let authority = VerifiedDnsAuthority::verify(
             &f.authority_raw,
-            &f.authority_ed,
             &f.authority_pq,
             &signer,
             &f.policy,
@@ -697,7 +648,6 @@ mod tests {
         let f = fixture_with(2_000, 1_800, 1_900);
         let authority = VerifiedDnsAuthority::verify(
             &f.authority_raw,
-            &f.authority_ed,
             &f.authority_pq,
             &f.signer,
             &f.policy,
@@ -716,8 +666,7 @@ mod tests {
         assert_eq!(
             VerifiedDnsAuthority::verify(
                 &f.authority_raw,
-                &f.authority_ed,
-                &f.authority_pq,
+                    &f.authority_pq,
                 &f.signer,
                 &f.policy,
                 1_850,
@@ -731,7 +680,6 @@ mod tests {
         let p = fixture_with(1_700, 2_000, 1_900);
         let policy_bound = VerifiedDnsAuthority::verify(
             &p.authority_raw,
-            &p.authority_ed,
             &p.authority_pq,
             &p.signer,
             &p.policy,
@@ -770,49 +718,22 @@ mod tests {
         );
     }
 
+
     #[test]
-    fn both_signatures_are_independent_for_both_objects() {
+    fn both_objects_require_their_mldsa_signature() {
         let f = fixture();
-        let mut ed = f.grant_ed.clone();
-        ed[0] ^= 1;
-        assert_eq!(
-            DnsSignerPin::verify_grant(&f.grant_raw, &ed, &f.grant_pq, &f.root, &f.policy, 1_500)
-                .unwrap_err(),
-            Error::InvalidEdSignature
-        );
         let mut pq = f.grant_pq.clone();
         pq[0] ^= 1;
         assert_eq!(
-            DnsSignerPin::verify_grant(&f.grant_raw, &f.grant_ed, &pq, &f.root, &f.policy, 1_500)
+            DnsSignerPin::verify_grant(&f.grant_raw, &pq, &f.root, &f.policy, 1_500)
                 .unwrap_err(),
             Error::InvalidMlDsaSignature
-        );
-        let mut ed = f.authority_ed.clone();
-        ed[0] ^= 1;
-        assert_eq!(
-            VerifiedDnsAuthority::verify(
-                &f.authority_raw,
-                &ed,
-                &f.authority_pq,
-                &f.signer,
-                &f.policy,
-                1_500
-            )
-            .unwrap_err(),
-            Error::InvalidEdSignature
         );
         let mut pq = f.authority_pq.clone();
         pq[0] ^= 1;
         assert_eq!(
-            VerifiedDnsAuthority::verify(
-                &f.authority_raw,
-                &f.authority_ed,
-                &pq,
-                &f.signer,
-                &f.policy,
-                1_500
-            )
-            .unwrap_err(),
+            VerifiedDnsAuthority::verify(&f.authority_raw, &pq, &f.signer, &f.policy, 1_500)
+                .unwrap_err(),
             Error::InvalidMlDsaSignature
         );
     }
@@ -823,19 +744,6 @@ mod tests {
         assert_eq!(
             DnsSignerPin::verify_grant(
                 &f.grant_raw,
-                &f.grant_ed[..ED25519_SIGNATURE_LEN - 1],
-                &f.grant_pq,
-                &f.root,
-                &f.policy,
-                1_500
-            )
-            .unwrap_err(),
-            Error::InvalidSignatureLength
-        );
-        assert_eq!(
-            DnsSignerPin::verify_grant(
-                &f.grant_raw,
-                &f.grant_ed,
                 &f.grant_pq[..MLDSA65_SIGNATURE_LEN - 1],
                 &f.root,
                 &f.policy,
@@ -846,21 +754,13 @@ mod tests {
         );
         for now in [999, 2_000] {
             assert_eq!(
-                DnsSignerPin::verify_grant(
-                    &f.grant_raw,
-                    &f.grant_ed,
-                    &f.grant_pq,
-                    &f.root,
-                    &f.policy,
-                    now
-                )
-                .unwrap_err(),
+                DnsSignerPin::verify_grant(&f.grant_raw, &f.grant_pq, &f.root, &f.policy, now)
+                    .unwrap_err(),
                 Error::InvalidTime
             );
             assert_eq!(
                 VerifiedDnsAuthority::verify(
                     &f.authority_raw,
-                    &f.authority_ed,
                     &f.authority_pq,
                     &f.signer,
                     &f.policy,
@@ -889,10 +789,9 @@ mod tests {
             Error::PolicyMismatch
         );
 
-        let (other_ed, other_pq) = keys(21);
+        let other_pq = pq_key(21);
         let other = NetworkRootPin::provisioned(
             NET,
-            other_ed.public_key_to_der().unwrap(),
             MldsaParameterSet::Mldsa65,
             other_pq.public_key_to_der().unwrap(),
         )
@@ -900,7 +799,6 @@ mod tests {
         assert_eq!(
             DnsSignerPin::verify_grant(
                 &f.grant_raw,
-                &f.grant_ed,
                 &f.grant_pq,
                 &other,
                 &f.policy,
@@ -927,8 +825,8 @@ mod tests {
     fn verify_resigned_grant(f: &Fixture, grant: &DnsSignerGrant) -> Result<DnsSignerPin, Error> {
         let raw = grant.encode_tbs().unwrap();
         let message = DnsSignerGrant::signature_input(&raw).unwrap();
-        let (ed, pq) = sign(&f.root_ed, &f.root_pq, &message);
-        DnsSignerPin::verify_grant(&raw, &ed, &pq, &f.root, &f.policy, 1_500)
+        let pq = sign(&f.root_pq, &message);
+        DnsSignerPin::verify_grant(&raw, &pq, &f.root, &f.policy, 1_500)
     }
 
     fn verify_resigned_authority(
@@ -937,8 +835,8 @@ mod tests {
     ) -> Result<VerifiedDnsAuthority, Error> {
         let raw = authority.encode_tbs().unwrap();
         let message = DnsAuthority::signature_input(&raw).unwrap();
-        let (ed, pq) = sign(&f.signer_ed, &f.signer_pq, &message);
-        VerifiedDnsAuthority::verify(&raw, &ed, &pq, &f.signer, &f.policy, 1_500)
+        let pq = sign(&f.signer_pq, &message);
+        VerifiedDnsAuthority::verify(&raw, &pq, &f.signer, &f.policy, 1_500)
     }
 
     #[test]
@@ -947,12 +845,12 @@ mod tests {
         // A correctly formed authority signed by a key the grant did not
         // authorize must not verify.
         let message = DnsAuthority::signature_input(&f.authority_raw).unwrap();
-        let (other_ed, other_pq) = keys(31);
-        let (ed, pq) = sign(&other_ed, &other_pq, &message);
+        let other_pq = pq_key(31);
+        let pq = sign(&other_pq, &message);
         assert_eq!(
-            VerifiedDnsAuthority::verify(&f.authority_raw, &ed, &pq, &f.signer, &f.policy, 1_500)
+            VerifiedDnsAuthority::verify(&f.authority_raw, &pq, &f.signer, &f.policy, 1_500)
                 .unwrap_err(),
-            Error::InvalidEdSignature
+            Error::InvalidMlDsaSignature
         );
 
         let mut other_policy = DnsAuthority::decode_tbs(&f.authority_raw).unwrap();
@@ -990,10 +888,90 @@ mod tests {
             .expect("authority signer key id");
         raw[at] = b'x';
         let message = DnsAuthority::signature_input(&raw).unwrap();
-        let (ed, pq) = sign(&f.signer_ed, &f.signer_pq, &message);
+        let pq = sign(&f.signer_pq, &message);
         assert_eq!(
-            VerifiedDnsAuthority::verify(&raw, &ed, &pq, &f.signer, &f.policy, 1_500).unwrap_err(),
+            VerifiedDnsAuthority::verify(&raw, &pq, &f.signer, &f.policy, 1_500).unwrap_err(),
             Error::InvalidCandidate
         );
+    }
+
+    #[test]
+    fn v1_tbs_is_rejected_even_when_resigned_with_mldsa() {
+        // The retired v1 layout (schema 1, dns-authority-v1, Ed25519 signer-key
+        // entry) must never verify under the v2 profile, even if an attacker
+        // re-signs the v1 bytes with the correct ML-DSA-65 key: decode fails
+        // closed before any signature check, so rewrapping cannot succeed.
+        let f = fixture();
+        let grant = DnsSignerGrant::decode_tbs(&f.grant_raw).unwrap();
+        let v1_raw = grant_v1_tbs(&grant);
+        let message = DnsSignerGrant::signature_input(&v1_raw).unwrap();
+        let pq = sign(&f.root_pq, &message);
+        assert_eq!(
+            DnsSignerPin::verify_grant(&v1_raw, &pq, &f.root, &f.policy, 1_500).unwrap_err(),
+            Error::InvalidCandidate
+        );
+        // And a v1 signature-domain input (version byte 1) never matches a v2
+        // signature: signing the v1-domain bytes must not verify.
+        let mut v1_domain = DnsSignerGrant::signature_input(&f.grant_raw).unwrap();
+        v1_domain[20] = 1; // domain is 19 bytes, then 2-byte version at [19..21]
+        let pq_v1 = sign(&f.root_pq, &v1_domain);
+        assert_eq!(
+            DnsSignerPin::verify_grant(&f.grant_raw, &pq_v1, &f.root, &f.policy, 1_500)
+                .unwrap_err(),
+            Error::InvalidMlDsaSignature
+        );
+    }
+
+    /// Build the retired v1 grant TBS bytes (schema 1, key id v1, signer-key
+    /// map with an Ed25519 entry) for `grant` to prove fail-closed rejection.
+    fn grant_v1_tbs(grant: &DnsSignerGrant) -> Vec<u8> {
+        use boreas_proto::dns_authority::DNS_SIGNER_PURPOSE;
+        fn head(out: &mut Vec<u8>, major: u8, n: u64) {
+            if n < 24 {
+                out.push(major << 5 | n as u8);
+            } else if n <= 255 {
+                out.extend([major << 5 | 24, n as u8]);
+            } else if n <= 65535 {
+                out.push(major << 5 | 25);
+                out.extend_from_slice(&(n as u16).to_be_bytes());
+            } else {
+                out.push(major << 5 | 27);
+                out.extend_from_slice(&n.to_be_bytes());
+            }
+        }
+        let mut out = Vec::new();
+        head(&mut out, 5, 10);
+        head(&mut out, 0, 0);
+        head(&mut out, 2, grant.net_id.len() as u64);
+        out.extend_from_slice(&grant.net_id);
+        head(&mut out, 0, 1);
+        head(&mut out, 2, grant.policy_digest.len() as u64);
+        out.extend_from_slice(&grant.policy_digest);
+        head(&mut out, 0, 2);
+        head(&mut out, 0, 1); // v1 schema
+        head(&mut out, 0, 3);
+        head(&mut out, 0, DNS_SIGNER_PURPOSE);
+        head(&mut out, 0, 4);
+        head(&mut out, 2, b"dns-authority-v1".len() as u64);
+        out.extend_from_slice(b"dns-authority-v1");
+        head(&mut out, 0, 5);
+        head(&mut out, 0, grant.signer_generation);
+        head(&mut out, 0, 6);
+        head(&mut out, 0, grant.sequence);
+        head(&mut out, 0, 7);
+        head(&mut out, 0, grant.not_before);
+        head(&mut out, 0, 8);
+        head(&mut out, 0, grant.expires);
+        head(&mut out, 0, 9);
+        head(&mut out, 5, 3);
+        head(&mut out, 0, 0);
+        head(&mut out, 2, 44);
+        out.extend_from_slice(&[0xaa; 44]);
+        head(&mut out, 0, 1);
+        head(&mut out, 0, grant.mldsa_parameter_set);
+        head(&mut out, 0, 2);
+        head(&mut out, 2, grant.mldsa_public_key_der.len() as u64);
+        out.extend_from_slice(&grant.mldsa_public_key_der);
+        out
     }
 }

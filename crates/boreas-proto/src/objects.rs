@@ -16,7 +16,13 @@ pub fn attachment_circuit_epoch(object:&ManagementObject)->Result<(u64,u64),Erro
  let epoch=u64::from_be_bytes(ext.value[..8].try_into().map_err(|_|Error::InvalidField("attachment circuit epoch"))?);let started=u64::from_be_bytes(ext.value[8..].try_into().map_err(|_|Error::InvalidField("attachment circuit epoch"))?);
  if epoch==0||epoch>object.seq||started>object.issued_at{return Err(Error::InvalidField("attachment circuit epoch"));}Ok((epoch,started))
 }
-const SCHEMA_VERSION: u64 = 1;
+/// Management-object schema version.
+///
+/// v1 (Ed25519 + ML-DSA dual-signature) is NOT accepted here: v2 is the
+/// ML-DSA-only format and any other version is rejected with
+/// [`Error::UnsupportedSchemaVersion`] before body parsing, so a v1
+/// encoding can never be silently reinterpreted under v2.
+pub const SCHEMA_VERSION: u64 = 2;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
@@ -91,10 +97,6 @@ pub struct NodeIdentity {
     pub role: NodeRole,
     pub mldsa_parameter_set: MldsaParameterSet,
     pub identity_pub_mldsa: Vec<u8>,
-    /// Node Ed25519 management-signing public key (raw 32 bytes).
-    /// TLS authentication remains ML-DSA; this key binds the management
-    /// Ed25519 signature required alongside ML-DSA.
-    pub identity_pub_ed25519: [u8; 32],
     pub identity_generation: u64,
     pub not_before: u64,
     pub expires: u64,
@@ -202,6 +204,10 @@ pub enum Error {
     DuplicateOrUnknownField,
     UnknownObjectType,
     UnknownCriticalExtension(u64),
+    /// The TBS carried a schema_version other than [`SCHEMA_VERSION`].
+    /// v1 (dual Ed25519+ML-DSA) encodings land here and are never
+    /// reinterpreted as v2.
+    UnsupportedSchemaVersion(u64),
     InvalidField(&'static str),
     ObjectTypeMismatch,
     LengthOverflow,
@@ -421,8 +427,7 @@ fn body_value(body: &ObjectBody) -> Result<V, Error> {
             (8, u(x.identity_generation)),
             (9, u(x.not_before)),
             (10, u(x.expires)),
-            (11, b(&x.identity_pub_ed25519)),
-            (12, b(&x.scope)),
+            (11, b(&x.scope)),
         ]),
         ObjectBody::AttachmentLease(x) => map(vec![
             (0, u(x.node_id as u64)),
@@ -489,7 +494,10 @@ fn parse_body(ty: ObjectType, v: &V) -> Result<ObjectBody, Error> {
     };
     Ok(match ty {
         ObjectType::NodeIdentity => {
-            check_fields(m, 12)?;
+            // v2: 12 fields (keys 0..=11); the v1 Ed25519 key was key 11
+            // and scope was key 12. A 13-field (v1-shaped) body rejects
+            // as DuplicateOrUnknownField instead of falling back.
+            check_fields(m, 11)?;
             ObjectBody::NodeIdentity(NodeIdentity {
                 net_id: bytes(get(m, 0)?)?,
                 node_id: u16::try_from(num(get(m, 1)?)?)
@@ -504,8 +512,7 @@ fn parse_body(ty: ObjectType, v: &V) -> Result<ObjectBody, Error> {
                 identity_generation: num(get(m, 8)?)?,
                 not_before: num(get(m, 9)?)?,
                 expires: num(get(m, 10)?)?,
-                identity_pub_ed25519: bytes(get(m, 11)?)?,
-                scope: blob(get(m, 12)?, MAX_SCOPE_LEN)?,
+                scope: blob(get(m, 11)?, MAX_SCOPE_LEN)?,
             })
         }
         ObjectType::AttachmentLease => {
@@ -716,10 +723,14 @@ fn validate_context(x: &ManagementObject, overlay_base: [u8; 4]) -> Result<(), E
                 }
                 || body.identity_generation == 0
                 || body.expires <= body.not_before
+                // v2 allowlist: active management NodeIdentity keys are
+                // ML-DSA-65 only. The shared `MldsaParameterSet` enum keeps
+                // `Mldsa87` for other domains, but a v2 NodeIdentity that
+                // declares it is rejected here (never downgraded).
+                || body.mldsa_parameter_set != MldsaParameterSet::Mldsa65
                 || body.scope.len() > MAX_SCOPE_LEN
                 || body.identity_pub_mldsa.is_empty()
                 || body.identity_pub_mldsa.len() > 8192
-                || body.identity_pub_ed25519 == [0; 32]
             {
                 return Err(Error::InvalidField(
                     "NodeIdentity common/body mismatch or bound",
@@ -932,8 +943,11 @@ pub fn decode_tbs_for_overlay(
         return Err(Error::InvalidField("envelope map"));
     };
     check_fields(&m, 10)?;
-    if num(get(&m, 0)?)? != SCHEMA_VERSION {
-        return Err(Error::InvalidField("schema_version"));
+    // Version gate runs before any body parsing: v1 encodings (including
+    // the dual Ed25519+ML-DSA NodeIdentity) fail here, never fallback.
+    let schema_version = num(get(&m, 0)?)?;
+    if schema_version != SCHEMA_VERSION {
+        return Err(Error::UnsupportedSchemaVersion(schema_version));
     }
     let ty = ObjectType::try_from(num(get(&m, 1)?)?)?;
     check_overlay(overlay_base, ty)?;
@@ -1012,7 +1026,7 @@ pub fn signature_input(
 mod tests {
     use super::*;
     const FIXTURES: &str =
-        include_str!("../../../docs/protocol/vectors/management-objects-candidate-v1.json");
+        include_str!("../../../docs/protocol/vectors/management-objects-candidate-v2.json");
     fn fixture_document() -> serde_json::Value {
         serde_json::from_str(FIXTURES).expect("management fixture JSON")
     }
@@ -1394,5 +1408,182 @@ mod tests {
             })
             .collect();
         assert_eq!(got, expected);
+    }
+
+    // ------------------------------------------------------------------
+    // v2 ML-DSA-only slice: NodeIdentity no longer carries an Ed25519 key
+    // and v1 (schema_version 1) encodings are rejected, never fallback.
+    // ------------------------------------------------------------------
+
+    fn v2_node_identity_object() -> ManagementObject {
+        ManagementObject {
+            net_id: [0x5a; 16],
+            issuer_key_id: vec![1],
+            issuer_generation: 1,
+            subject_identity: SubjectIdentity::Node(0x0101),
+            seq: 1,
+            issued_at: 10,
+            expires: 20,
+            extensions: vec![],
+            body: ObjectBody::NodeIdentity(NodeIdentity {
+                net_id: [0x5a; 16],
+                node_id: 0x0101,
+                home_core_id: 2,
+                vip: [10, 20, 2, 1],
+                vip6: [0; 16],
+                role: NodeRole::Core,
+                mldsa_parameter_set: MldsaParameterSet::Mldsa65,
+                identity_pub_mldsa: vec![1; 32],
+                identity_generation: 1,
+                not_before: 10,
+                expires: 20,
+                scope: vec![],
+            }),
+        }
+    }
+
+    #[test]
+    fn v2_node_identity_round_trips_without_ed25519() {
+        assert_eq!(SCHEMA_VERSION, 2);
+        let object = v2_node_identity_object();
+        let encoded = encode_tbs(&object).unwrap();
+        let decoded = decode_tbs(&encoded).unwrap();
+        assert_eq!(decoded, object);
+        assert_eq!(encode_tbs(&decoded).unwrap(), encoded);
+    }
+
+    #[test]
+    fn v1_encodings_reject_as_version_error() {
+        // Current fixed vectors are v2. Hand-build a v1 envelope so this
+        // assertion continues to test legacy rejection rather than rejecting
+        // fixtures that the v2 round-trip tests require to decode.
+        let v1_body = map(vec![
+            (0, b(&[0x5a; 16])),
+            (1, u(0x0101)),
+            (2, u(2)),
+            (3, b(&[10, 20, 2, 1])),
+            (4, b(&[0; 16])),
+            (5, u(2)),
+            (6, u(1)),
+            (7, b(&[1; 32])),
+            (8, u(1)),
+            (9, u(10)),
+            (10, u(20)),
+            (11, b(&[0x55; 32])),
+            (12, b(&[])),
+        ]);
+        let v1_envelope = map(vec![
+            (0, u(1)),
+            (1, u(1)),
+            (2, b(&[0x5a; 16])),
+            (3, b(&[1])),
+            (4, u(1)),
+            (5, arr(vec![u(1), u(0x0101)])),
+            (6, u(1)),
+            (7, u(10)),
+            (8, u(20)),
+            (9, v1_body),
+            (10, arr(vec![])),
+        ]);
+        let mut v1_raw = Vec::new();
+        encode(&v1_envelope, &mut v1_raw);
+        assert_eq!(
+            decode_tbs(&v1_raw),
+            Err(Error::UnsupportedSchemaVersion(1))
+        );
+        // A v2-stamped NodeIdentity body with the v1 13-field shape
+        // (Ed25519 key at 11, scope at 12) is also rejected, not rescued.
+        let legacy_body = map(vec![
+            (0, b(&[0x5a; 16])),
+            (1, u(0x0101)),
+            (2, u(2)),
+            (3, b(&[10, 20, 2, 1])),
+            (4, b(&[0; 16])),
+            (5, u(2)),
+            (6, u(1)),
+            (7, b(&[1; 32])),
+            (8, u(1)),
+            (9, u(10)),
+            (10, u(20)),
+            (11, b(&[0x55; 32])),
+            (12, b(&[])),
+        ]);
+        let envelope = map(vec![
+            (0, u(2)),
+            (1, u(1)),
+            (2, b(&[0x5a; 16])),
+            (3, b(&[1])),
+            (4, u(1)),
+            (5, arr(vec![u(1), u(0x0101)])),
+            (6, u(1)),
+            (7, u(10)),
+            (8, u(20)),
+            (9, legacy_body),
+            (10, arr(vec![])),
+        ]);
+        let mut raw = Vec::new();
+        encode(&envelope, &mut raw);
+        assert_eq!(
+            decode_tbs(&raw),
+            Err(Error::DuplicateOrUnknownField)
+        );
+    }
+
+    #[test]
+    fn v2_node_identity_rejects_mldsa87_parameter_set() {
+        // ML-DSA-87 stays a registered value of the shared enum, but an
+        // active v2 NodeIdentity body declaring it must be rejected
+        // (never reinterpreted as ML-DSA-65), even when the identity
+        // public-key blob is shaped like an ML-DSA-87 key. Hand-encode
+        // the TBS (field 6 = 2, 2592-byte key) because `encode_tbs` now
+        // refuses to emit such a body at all.
+        let body = map(vec![
+            (0, b(&[0x5a; 16])),
+            (1, u(0x0101)),
+            (2, u(2)),
+            (3, b(&[10, 20, 2, 1])),
+            (4, b(&[0; 16])),
+            (5, u(2)),
+            (6, u(2)), // ML-DSA-87 parameter set
+            (7, b(&vec![7; 2592])),
+            (8, u(1)),
+            (9, u(10)),
+            (10, u(20)),
+            (11, b(&[])),
+        ]);
+        let envelope = map(vec![
+            (0, u(2)),
+            (1, u(1)),
+            (2, b(&[0x5a; 16])),
+            (3, b(&[1])),
+            (4, u(1)),
+            (5, arr(vec![u(1), u(0x0101)])),
+            (6, u(1)),
+            (7, u(10)),
+            (8, u(20)),
+            (9, body),
+            (10, arr(vec![])),
+        ]);
+        let mut raw = Vec::new();
+        encode(&envelope, &mut raw);
+        assert_eq!(
+            decode_tbs(&raw),
+            Err(Error::InvalidField(
+                "NodeIdentity common/body mismatch or bound"
+            ))
+        );
+        // And the typed encoder must refuse to produce it in the first place.
+        let mut object = v2_node_identity_object();
+        let ObjectBody::NodeIdentity(identity) = &mut object.body else {
+            panic!("fixture is a NodeIdentity");
+        };
+        identity.mldsa_parameter_set = MldsaParameterSet::Mldsa87;
+        identity.identity_pub_mldsa = vec![7; 2592];
+        assert_eq!(
+            encode_tbs(&object),
+            Err(Error::InvalidField(
+                "NodeIdentity common/body mismatch or bound"
+            ))
+        );
     }
 }

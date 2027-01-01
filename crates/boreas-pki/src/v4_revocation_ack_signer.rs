@@ -30,7 +30,6 @@ pub struct OperationalAckSigner {
     expires: u64,
     residual_digest: [u8; 32],
     used: bool,
-    ed: PKey<Private>,
     pq: PKey<Private>,
 }
 impl OperationalAckSigner {
@@ -46,7 +45,6 @@ impl OperationalAckSigner {
         now: u64,
         expires: u64,
         residual_digest: [u8; 32],
-        ed_der: &[u8],
         pq_der: &[u8],
     ) -> io::Result<Self> {
         membership.check_current(&policy, now).map_err(|_| invalid())?;
@@ -61,14 +59,12 @@ impl OperationalAckSigner {
             || expires <= now || expires > end || expires > policy.validity().1
             || expires > membership.body().expires
         { return Err(invalid()); }
-        let ed = PKey::private_key_from_der(ed_der).map_err(|_| invalid())?;
         let pq = PKey::private_key_from_der(pq_der).map_err(|_| invalid())?;
-        if !ed.is_a(KeyType::ED25519) || !pq.is_a(KeyType::ML_DSA_65)
-            || ed.public_key_to_der().map_err(|_| invalid())? != record.ed25519_public_key_der
+        if !pq.is_a(KeyType::ML_DSA_65)
             || pq.public_key_to_der().map_err(|_| invalid())? != record.mldsa_public_key_der
         { return Err(invalid()); }
         Ok(Self { grant, membership, policy, core, generation, authorization_epoch,
-            now, expires, residual_digest, used: false, ed, pq })
+            now, expires, residual_digest, used: false, pq })
     }
 }
 impl AckSigner for OperationalAckSigner {
@@ -101,8 +97,7 @@ impl AckSigner for OperationalAckSigner {
         };
         let tbs = body.encode().map_err(|_| invalid())?;
         let input = wire::signature_input(&tbs).map_err(|_| invalid())?;
-        let ed25519 = Signer::new_without_digest(&self.ed).and_then(|mut s| s.sign_oneshot_to_vec(&input)).map_err(|_| invalid())?;
         let mldsa65 = Signer::new_without_digest(&self.pq).and_then(|mut s| s.sign_oneshot_to_vec(&input)).map_err(|_| invalid())?;
-        Envelope { tbs, ed25519, mldsa65 }.encode().map_err(|_| invalid())
+        Envelope { tbs, mldsa65 }.encode().map_err(|_| invalid())
     }
 }

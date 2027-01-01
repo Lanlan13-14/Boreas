@@ -32,14 +32,13 @@ fn event_and_ack_roundtrip_and_signing_domains() {
     assert_eq!(Statement::decode(&tbs).unwrap(), event);
     let input = signature_input(&tbs).unwrap();
     assert_eq!(&input[..DOMAIN.len()], DOMAIN);
-    assert_eq!(&input[DOMAIN.len()..DOMAIN.len() + 3], &[0, 1, EVENT_TYPE]);
+    assert_eq!(&input[DOMAIN.len()..DOMAIN.len() + 3], &[0, 2, EVENT_TYPE]);
     assert_eq!(
         &input[DOMAIN.len() + 3..DOMAIN.len() + 11],
         &(tbs.len() as u64).to_be_bytes()
     );
     let e = Envelope {
         tbs,
-        ed25519: vec![9; 64],
         mldsa65: vec![10; 3309],
     };
     let raw = e.encode().unwrap();
@@ -63,6 +62,17 @@ fn event_and_ack_roundtrip_and_signing_domains() {
     assert_eq!(Statement::decode(&tbs).unwrap(), ack);
     assert_eq!(signature_input(&tbs).unwrap()[DOMAIN.len() + 2], ACK_TYPE);
 }
+#[test]
+fn rejects_legacy_dual_signature_envelope() {
+    let tbs = event().encode().unwrap();
+    let mut v1 = Vec::new();
+    map(&mut v1, 3);
+    pair_b(&mut v1, 0, &tbs);
+    pair_b(&mut v1, 1, &[0x22; 64]);
+    pair_b(&mut v1, 2, &[0x33; PQ_SIGNATURE_LEN]);
+    assert!(Envelope::decode(&v1).is_err());
+}
+
 #[test]
 fn rejects_truncation_wrong_type_and_noncanonical_input() {
     let raw = event().encode().unwrap();
@@ -91,7 +101,6 @@ fn rejects_truncation_wrong_type_and_noncanonical_input() {
     assert!(bad.encode().is_err());
     let mut e = Envelope {
         tbs: raw,
-        ed25519: vec![0; 64],
         mldsa65: vec![0; 3309],
     };
     e.mldsa65.pop();

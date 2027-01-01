@@ -4,10 +4,10 @@
 //! two copied hosts with the same statement are NOT mutually fenced.
 
 use crate::{v4_address::Pool, v4_address_directory::VerifiedDirectory,
-    v4_core_trust::verify_root_signatures, root_authorization::NetworkRootPin};
+    v4_core_trust::verify_root_signature, root_authorization::NetworkRootPin};
 
-pub const DOMAIN: &[u8] = b"BOREAS-V4-ALLOCATOR-FENCE\0";
-const MAGIC: &[u8; 8] = b"BAFENCE\x01";
+pub const DOMAIN: &[u8] = b"BOREAS-V4-ALLOCATOR-FENCE-V2\0";
+const MAGIC: &[u8; 8] = b"BAFENCE\x02";
 pub const FENCE_LEN: usize = 121;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -87,7 +87,7 @@ impl VerifiedFence {
 /// Expected sequence/hash MUST be obtained independently from a current,
 /// rollback-resistant control-plane head, not from the supplied statement.
 #[allow(clippy::too_many_arguments)]
-pub fn verify(raw: &[u8], ed: &[u8], pq: &[u8], root: &NetworkRootPin,
+pub fn verify(raw: &[u8], pq: &[u8], root: &NetworkRootPin,
     directory: &VerifiedDirectory, pool: &Pool, expected_sequence: u64,
     expected_digest: [u8; 32], expected_core_generation: u64, now: u64)
     -> Result<VerifiedFence, Error> {
@@ -105,6 +105,31 @@ pub fn verify(raw: &[u8], ed: &[u8], pq: &[u8], root: &NetworkRootPin,
         || directory.pool(c.core(), c.ack_timeout(), c.lease_ttl(), c.hold_floor(), c.hold_ceiling())
             .map_or(true, |verified| &verified != pool)
     { return Err(Error); }
-    verify_root_signatures(root, DOMAIN, raw, ed, pq).map_err(|_| Error)?;
+    verify_root_signature(root, DOMAIN, raw, pq).map_err(|_| Error)?;
     Ok(VerifiedFence { statement: s, digest })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn v1_magic_is_rejected_at_decode() {
+        let base = Statement {
+            net: [3; 16],
+            directory_hash: [9; 32],
+            directory_sequence: 1,
+            core: 1,
+            core_generation: 1,
+            allocator_epoch: 1,
+            incarnation: [7; 16],
+            sequence: 1,
+            not_before: 10,
+            expires: 100,
+        };
+        let raw = base.encode().unwrap();
+        assert!(Statement::decode(&raw).is_ok()); // v2 positive control
+        let mut v1 = raw.clone();
+        v1[7] = 1; // retired v1 MAGIC version byte (BAFENCE\x01)
+        assert!(Statement::decode(&v1).is_err());
+    }
 }

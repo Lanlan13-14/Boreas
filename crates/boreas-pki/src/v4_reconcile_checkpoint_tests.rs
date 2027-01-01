@@ -25,26 +25,28 @@ struct Fixture {
     pin: NetworkRootPin, policy: VerifiedNetworkContext,
 }
 impl Fixture {
-    fn new() -> Self {
-        let root = pair(1); let core = pair(2);
-        let pin = NetworkRootPin::provisioned(NET, root.0.public_key_to_der().unwrap(), MldsaParameterSet::Mldsa65, root.1.public_key_to_der().unwrap()).unwrap();
-        let p = NetworkPolicyCandidate { net_id: NET, root_key_fingerprint: pin.fingerprint().unwrap(), overlay_base: [10,20,0,0], version: 1, seq: 1, issued_at: 100, expires: 10_000 };
+    fn new_seeded(root_seed: u8, core_seed: u8) -> Self {
+        let root = pair(root_seed); let core = pair(core_seed);
+        let pin = NetworkRootPin::provisioned(NET, MldsaParameterSet::Mldsa65, root.1.public_key_to_der().unwrap()).unwrap();
+        let p = NetworkPolicyCandidate { net_id: NET, root_key_fingerprint: pin.fingerprint().unwrap(), overlay_base: [10,20,0,0], version: boreas_proto::network_policy::SCHEMA_VERSION, seq: 1, issued_at: 100, expires: 10_000 };
         let raw = p.encode_tbs().unwrap(); let msg = NetworkPolicyCandidate::signature_input(&raw).unwrap();
-        let policy = crate::verify_network_policy(&raw, &sign(&root.0, &msg), &sign(&root.1, &msg), &pin, NET, 100).unwrap().require_default_runtime().unwrap();
+        let policy = crate::verify_network_policy(&raw, &sign(&root.1, &msg), &pin, NET, 100).unwrap().require_default_runtime().unwrap();
         Self { root, core, pin, policy }
     }
+    fn new() -> Self { Self::new_seeded(1, 2) }
+    fn other() -> Self { Self::new_seeded(3, 4) }
     fn membership(&self, seq: u64, identity: u8) -> VerifiedMembership {
         let m = Membership { net: NET, root: self.policy.root_key_fingerprint(), policy: self.policy.policy_digest(), seq, issued: 100, expires: 900,
             members: vec![Member { core: 1, identity_generation: 1, identity_hash: [identity; 32] }] };
-        let raw = signing::sign_membership_offline(&m, &self.pin, &self.policy, &self.root.0.private_key_to_der().unwrap(), &self.root.1.private_key_to_der().unwrap(), 100).unwrap();
+        let raw = signing::sign_membership_offline(&m, &self.pin, &self.policy, &self.root.1.private_key_to_der().unwrap(), 100).unwrap();
         node_directory::verify_membership(&raw, &self.pin, &self.policy, 100).unwrap()
     }
     fn grant(&self, generation: u64, id: u8, expires: u64) -> VerifiedIssuerAuthorization {
         let c = RootAuthorizationCandidate { net_id: NET, issuer_key_id: vec![id], issuer_generation: generation, purpose: Purpose::CoreOperational,
-            ed25519_public_key_der: self.core.0.public_key_to_der().unwrap(), mldsa_parameter_set: MldsaParameterSet::Mldsa65,
+ mldsa_parameter_set: MldsaParameterSet::Mldsa65,
             mldsa_public_key_der: self.core.1.public_key_to_der().unwrap(), scope: Scope::CoreOperational { core_id: 1 }, not_before: 100, expires, chain_depth: 1, may_delegate: false };
-        let raw = c.encode_candidate().unwrap(); let mut msg = b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE\0".to_vec(); msg.extend_from_slice(&raw);
-        root_authorization::verify_raw(&raw, &sign(&self.root.0, &msg), &sign(&self.root.1, &msg), &self.pin, NET, 100).unwrap()
+        let raw = c.encode_candidate().unwrap(); let mut msg = b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE-V2\0".to_vec(); msg.extend_from_slice(&raw);
+        root_authorization::verify_raw(&raw, &sign(&self.root.1, &msg), &self.pin, NET, 100).unwrap()
     }
 }
 struct Paths { dir: PathBuf, state: PathBuf, cp: PathBuf, owner: u32 }
@@ -109,7 +111,7 @@ fn equal_version_conflict_is_durably_frozen() {
 
 #[test]
 fn missing_duplicate_expired_and_wrong_binding_fail_closed() {
-    let f = Fixture::new(); let other = Fixture::new(); let p = Paths::new();
+    let f = Fixture::new(); let other = Fixture::other(); let p = Paths::new();
     let m = f.membership(1, 1); let g = f.grant(1, 1, 800); let other_g = other.grant(1, 1, 800);
     let mut s = ReconcileCheckpoint::create(&p.state, p.owner, &f.policy, p.anchor(), 100).unwrap();
     assert!(s.observe(&f.policy, &m, &[], 100).is_err());

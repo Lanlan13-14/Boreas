@@ -15,7 +15,8 @@ use crate::config::v4::model::{
     Addressing, Body, Config, Core, Enrollment, EnrollmentMode, Grant, Limits, NetworkId,
     PublicBlob, Role, Routing, Secret, Trust,
 };
-use boreas_pki::enrollment::{CsrPolicy, EXPERIMENTAL_ED25519_CSR_POP_OID, ONLINE_CSR_POP_OID};
+use crate::config::v4::schema::ENROLLMENT_CSR_POP_MLDSA65_PKCS10;
+use boreas_pki::enrollment::CsrPolicy;
 use std::path::Path;
 
 fn online_enrollment() -> Enrollment {
@@ -23,7 +24,7 @@ fn online_enrollment() -> Enrollment {
         enabled: true,
         mode: EnrollmentMode::Online,
         state: Some("enrollment.journal".to_owned()),
-        csr_pop_oid: Some(EXPERIMENTAL_ED25519_CSR_POP_OID.to_owned()),
+        csr_pop: Some(ENROLLMENT_CSR_POP_MLDSA65_PKCS10.to_owned()),
         identity_ttl_seconds: Some(3600),
     }
 }
@@ -45,7 +46,6 @@ fn core_config(enrollment: Enrollment, grant: bool) -> Config {
         routing: Routing::default(),
         body: Body::Core(Core {
             private: Secret::from_validated("test-private".to_owned()),
-            operational_ed25519_private: None,
             certificate: None,
             root_grant: Grant::from_validated("test-root-grant".to_owned()),
             revocation_grant: Grant::from_validated("test-revocation-grant".to_owned()),
@@ -68,8 +68,8 @@ fn admit_error(config: &Config) -> EnrollmentAdmitError {
 }
 
 #[test]
-fn online_oid_constant_stays_the_existing_experimental_value() {
-    assert_eq!(ONLINE_CSR_POP_OID, Some(EXPERIMENTAL_ED25519_CSR_POP_OID));
+fn csr_pop_closed_set_has_exactly_the_ml_dsa65_pkcs10_value() {
+    assert_eq!(ENROLLMENT_CSR_POP_MLDSA65_PKCS10, "mldsa65-pkcs10");
 }
 
 #[test]
@@ -77,13 +77,10 @@ fn policy_accepts_only_a_fully_online_core() {
     let policy = OnlineEnrollmentPolicy::from_config(&online_config())
         .expect("online core must be accepted");
     assert_eq!(policy.journal_name(), "enrollment.journal");
-    assert_eq!(policy.csr_pop_oid(), EXPERIMENTAL_ED25519_CSR_POP_OID);
+    assert_eq!(policy.csr_pop(), ENROLLMENT_CSR_POP_MLDSA65_PKCS10);
     assert_eq!(policy.identity_ttl_us(), 3600 * 1_000_000);
-    // The constructor never rewrites the OID to any other value.
-    assert_eq!(
-        policy.csr_pop_oid(),
-        ONLINE_CSR_POP_OID.expect("online OID is defined")
-    );
+    // The constructor never rewrites the opt-in to any other value.
+    assert_eq!(policy.csr_pop(), "mldsa65-pkcs10");
 }
 
 #[test]
@@ -101,10 +98,10 @@ fn half_present_online_fields_are_refused() {
         admit_error(&core_config(enrollment, true)).code(),
         "E_ENROLL_INPUT"
     );
-    let mut missing_oid = online_enrollment();
-    missing_oid.csr_pop_oid = None;
+    let mut missing_pop = online_enrollment();
+    missing_pop.csr_pop = None;
     assert_eq!(
-        admit_error(&core_config(missing_oid, true)).code(),
+        admit_error(&core_config(missing_pop, true)).code(),
         "E_ENROLL_INPUT"
     );
     let mut missing_ttl = online_enrollment();
@@ -122,13 +119,24 @@ fn missing_grant_returns_not_online() {
 }
 
 #[test]
-fn other_oid_is_rejected_not_rewritten() {
-    let mut other = online_enrollment();
-    other.csr_pop_oid = Some("1.3.6.1.4.1.55555.9.9".to_owned());
-    assert_eq!(
-        admit_error(&core_config(other, true)).code(),
-        "E_ENROLL_CSR_POLICY"
-    );
+fn other_csr_pop_values_are_rejected_not_rewritten() {
+    // Closed set: the retired OID string, near-miss spellings and the empty
+    // value are all refused, never rewritten to the ML-DSA-65 opt-in.
+    for value in [
+        "1.3.6.1.4.1.55555.1.1",
+        "ed25519",
+        "mldsa65",
+        "MLDSA65-PKCS10",
+        "",
+    ] {
+        let mut other = online_enrollment();
+        other.csr_pop = Some(value.to_owned());
+        assert_eq!(
+            admit_error(&core_config(other, true)).code(),
+            "E_ENROLL_CSR_POLICY",
+            "csr-pop {value:?} must be refused"
+        );
+    }
 }
 
 #[test]
@@ -220,15 +228,19 @@ fn journal_path_accepts_absolute_state_root_and_refuses_unsafe_paths() {
 }
 
 #[test]
-fn csr_policy_only_permits_online_issuance_for_the_configured_oid() {
+fn csr_policy_only_permits_online_issuance_for_the_ml_dsa65_opt_in() {
     let policy = OnlineEnrollmentPolicy::from_config(&online_config())
         .expect("online core must be accepted");
-    let csr_policy = policy.csr_policy().expect("configured OID must build");
+    let csr_policy = policy
+        .csr_policy()
+        .expect("configured opt-in must build the ML-DSA-65 policy");
     assert!(csr_policy.permits_online_issuance());
+    assert!(csr_policy.is_ml_dsa65_pkcs10());
+    assert_eq!(csr_policy, CsrPolicy::ml_dsa65_pkcs10());
+    // Default/disabled stays fail-closed.
     let disabled = CsrPolicy::disabled();
     assert!(!disabled.permits_online_issuance());
-    let other = CsrPolicy::with_ed25519_pop_oid("1.3.6.1.4.1.55555.9.9").expect("shape must build");
-    assert!(!other.permits_online_issuance());
+    assert!(!disabled.is_ml_dsa65_pkcs10());
 }
 
 #[test]

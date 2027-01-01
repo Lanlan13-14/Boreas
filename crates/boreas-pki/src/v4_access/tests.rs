@@ -29,27 +29,19 @@ const ACCESS_NOT_BEFORE: u64 = 1_200;
 const ACCESS_EXPIRES: u64 = 10_000;
 
 struct RootKeys {
-    ed: PKey<Private>,
     pq: PKey<Private>,
 }
 
-fn pair(seed: u8) -> (PKey<Private>, PKey<Private>) {
-    (
-        PKey::generate_ed25519().expect("Ed25519 key"),
-        PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[seed; 32])
-            .expect("ML-DSA-65 key"),
-    )
-}
-
 fn root_keys(seed: u8) -> RootKeys {
-    let (ed, pq) = pair(seed);
-    RootKeys { ed, pq }
+    RootKeys {
+        pq: PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[seed; 32])
+            .expect("ML-DSA-65 key"),
+    }
 }
 
 fn pin_for(root: &RootKeys, net_id: [u8; 16]) -> NetworkRootPin {
     NetworkRootPin::provisioned(
         net_id,
-        root.ed.public_key_to_der().expect("root Ed SPKI"),
         MldsaParameterSet::Mldsa65,
         root.pq.public_key_to_der().expect("root PQ SPKI"),
     )
@@ -72,16 +64,15 @@ fn policy_at(
         net_id,
         root_key_fingerprint: pin.fingerprint().expect("fingerprint"),
         overlay_base: [10, 20, 0, 0],
-        version: 1,
+        version: boreas_proto::network_policy::SCHEMA_VERSION,
         seq: 1,
         issued_at: not_before,
         expires,
     };
     let raw = candidate.encode_tbs().expect("policy TBS");
     let message = NetworkPolicyCandidate::signature_input(&raw).expect("policy signing input");
-    let ed = sign(&root.ed, &message);
     let pq = sign(&root.pq, &message);
-    verify_network_policy(&raw, &ed, &pq, pin, net_id, NOW)
+    verify_network_policy(&raw, &pq, pin, net_id, NOW)
         .expect("verify policy")
         .require_default_runtime()
         .expect("default policy")
@@ -119,10 +110,10 @@ fn expected_access() -> ExpectedInitialAccess {
     }
 }
 
-fn signed(root: &RootKeys, raw: &[u8]) -> (Vec<u8>, Vec<u8>) {
+fn signed(root: &RootKeys, raw: &[u8]) -> Vec<u8> {
     let mut message = SIGNING_DOMAIN.to_vec();
     message.extend_from_slice(raw);
-    (sign(&root.ed, &message), sign(&root.pq, &message))
+    sign(&root.pq, &message)
 }
 
 struct Fixture {
@@ -131,7 +122,6 @@ struct Fixture {
     policy: VerifiedNetworkContext,
     statement: InitialAccessStatement,
     raw: Vec<u8>,
-    ed25519_signature: Vec<u8>,
     mldsa65_signature: Vec<u8>,
 }
 
@@ -141,14 +131,13 @@ fn fixture() -> Fixture {
     let policy = policy(&root, &pin);
     let statement = statement(&policy);
     let raw = statement.encode_tbs().expect("statement TBS");
-    let (ed25519_signature, mldsa65_signature) = signed(&root, &raw);
+    let mldsa65_signature = signed(&root, &raw);
     Fixture {
         root,
         pin,
         policy,
         statement,
         raw,
-        ed25519_signature,
         mldsa65_signature,
     }
 }
@@ -156,14 +145,12 @@ fn fixture() -> Fixture {
 fn verify(
     fixture: &Fixture,
     statement: &[u8],
-    ed25519_signature: &[u8],
     mldsa65_signature: &[u8],
     expected: ExpectedInitialAccess,
     now_us: u64,
 ) -> Result<VerifiedInitialAccess, Error> {
     verify_initial_access(&InitialAccessVerification {
         statement,
-        ed25519_signature,
         mldsa65_signature,
         root: &fixture.pin,
         policy: &fixture.policy,
@@ -172,18 +159,18 @@ fn verify(
     })
 }
 
-fn signed_mutation(fixture: &Fixture, offset: usize, bytes: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+fn signed_mutation(fixture: &Fixture, offset: usize, bytes: &[u8]) -> (Vec<u8>, Vec<u8>) {
     let mut raw = fixture.raw.clone();
     raw[offset..offset + bytes.len()].copy_from_slice(bytes);
-    let (ed25519_signature, mldsa65_signature) = signed(&fixture.root, &raw);
-    (raw, ed25519_signature, mldsa65_signature)
+    let mldsa65_signature = signed(&fixture.root, &raw);
+    (raw, mldsa65_signature)
 }
 
 #[test]
-fn real_root_dual_signature_round_trip_exposes_only_verified_facts() {
+fn real_root_mldsa_signature_round_trip_exposes_only_verified_facts() {
     let fixture = fixture();
     assert_eq!(fixture.raw.len(), INITIAL_ACCESS_TBS_LEN);
-    assert_eq!(fixture.raw[0], 1);
+    assert_eq!(fixture.raw[0], 2);
     assert_eq!(fixture.raw[1], OBJECT_TYPE_ACCESS_AUTHORIZATION);
     assert_eq!(fixture.raw[1], 3);
     assert_eq!(fixture.raw[2], 1);
@@ -198,7 +185,6 @@ fn real_root_dual_signature_round_trip_exposes_only_verified_facts() {
     let verified = verify(
         &fixture,
         &fixture.raw,
-        &fixture.ed25519_signature,
         &fixture.mldsa65_signature,
         expected_access(),
         NOW,
@@ -319,7 +305,6 @@ fn expected_subject_target_epoch_and_network_mismatches_fail() {
         verify(
             &fixture,
             &fixture.raw,
-            &fixture.ed25519_signature,
             &fixture.mldsa65_signature,
             expected,
             NOW
@@ -333,7 +318,6 @@ fn expected_subject_target_epoch_and_network_mismatches_fail() {
         verify(
             &fixture,
             &fixture.raw,
-            &fixture.ed25519_signature,
             &fixture.mldsa65_signature,
             expected,
             NOW
@@ -347,7 +331,6 @@ fn expected_subject_target_epoch_and_network_mismatches_fail() {
         verify(
             &fixture,
             &fixture.raw,
-            &fixture.ed25519_signature,
             &fixture.mldsa65_signature,
             expected,
             NOW
@@ -361,7 +344,6 @@ fn expected_subject_target_epoch_and_network_mismatches_fail() {
         verify(
             &fixture,
             &fixture.raw,
-            &fixture.ed25519_signature,
             &fixture.mldsa65_signature,
             expected,
             NOW
@@ -375,7 +357,6 @@ fn expected_subject_target_epoch_and_network_mismatches_fail() {
         verify(
             &fixture,
             &fixture.raw,
-            &fixture.ed25519_signature,
             &fixture.mldsa65_signature,
             expected,
             NOW
@@ -389,7 +370,6 @@ fn expected_subject_target_epoch_and_network_mismatches_fail() {
         verify(
             &fixture,
             &fixture.raw,
-            &fixture.ed25519_signature,
             &fixture.mldsa65_signature,
             expected,
             NOW
@@ -403,21 +383,21 @@ fn initial_only_kind_and_epoch_cannot_be_reauthorization() {
     let fixture = fixture();
     let mut expected = expected_access();
     expected.access_epoch = 2;
-    let (raw, ed, pq) = signed_mutation(&fixture, 31, &2u64.to_be_bytes());
+    let (raw, pq) = signed_mutation(&fixture, 31, &2u64.to_be_bytes());
     assert_eq!(
-        verify(&fixture, &raw, &ed, &pq, expected, NOW),
+        verify(&fixture, &raw, &pq, expected, NOW),
         Err(Error::InvalidAccessEpoch)
     );
 
-    let (raw, ed, pq) = signed_mutation(&fixture, 3, &[2]);
+    let (raw, pq) = signed_mutation(&fixture, 3, &[2]);
     assert_eq!(
-        verify(&fixture, &raw, &ed, &pq, expected_access(), NOW),
+        verify(&fixture, &raw, &pq, expected_access(), NOW),
         Err(Error::UnsupportedKind)
     );
 
-    let (raw, ed, pq) = signed_mutation(&fixture, 4, &[2]);
+    let (raw, pq) = signed_mutation(&fixture, 4, &[2]);
     assert_eq!(
-        verify(&fixture, &raw, &ed, &pq, expected_access(), NOW),
+        verify(&fixture, &raw, &pq, expected_access(), NOW),
         Err(Error::UnsupportedSubject)
     );
 }
@@ -433,9 +413,9 @@ fn forbidden_unknown_and_empty_capabilities_fail_closed() {
         (1 << 6, Error::ForbiddenCapability),
         (1 << 7, Error::UnknownCapability),
     ] {
-        let (raw, ed, pq) = signed_mutation(&fixture, 48, &[bits]);
+        let (raw, pq) = signed_mutation(&fixture, 48, &[bits]);
         assert_eq!(
-            verify(&fixture, &raw, &ed, &pq, expected_access(), NOW),
+            verify(&fixture, &raw, &pq, expected_access(), NOW),
             Err(error),
             "bitmap {bits:#010b}"
         );
@@ -472,8 +452,8 @@ fn forbidden_unknown_and_empty_capabilities_fail_closed() {
     let mut only_address = fixture.statement.clone();
     only_address.capabilities = AccessCapabilities::ADDRESS;
     let raw = only_address.encode_tbs().expect("address-only TBS");
-    let (ed, pq) = signed(&fixture.root, &raw);
-    let verified = verify(&fixture, &raw, &ed, &pq, expected_access(), NOW).expect("address-only");
+    let pq = signed(&fixture.root, &raw);
+    let verified = verify(&fixture, &raw, &pq, expected_access(), NOW).expect("address-only");
     assert!(verified.grants(AccessCapabilities::ADDRESS));
     assert!(!verified.grants(AccessCapabilities::ATTACH));
     assert!(!verified.grants(AccessCapabilities::BUSINESS));
@@ -495,20 +475,20 @@ fn network_policy_root_and_time_bindings_are_enforced() {
     let mut other_network = fixture.statement.clone();
     other_network.net_id = OTHER_NET;
     let raw = other_network.encode_tbs().expect("other network TBS");
-    let (ed, pq) = signed(&fixture.root, &raw);
+    let pq = signed(&fixture.root, &raw);
     let mut expected = expected_access();
     expected.net_id = OTHER_NET;
     assert_eq!(
-        verify(&fixture, &raw, &ed, &pq, expected, NOW),
+        verify(&fixture, &raw, &pq, expected, NOW),
         Err(Error::WrongNetwork)
     );
 
     let mut other_policy = fixture.statement.clone();
     other_policy.network_policy_digest = [0x77; 32];
     let raw = other_policy.encode_tbs().expect("other policy TBS");
-    let (ed, pq) = signed(&fixture.root, &raw);
+    let pq = signed(&fixture.root, &raw);
     assert_eq!(
-        verify(&fixture, &raw, &ed, &pq, expected_access(), NOW),
+        verify(&fixture, &raw, &pq, expected_access(), NOW),
         Err(Error::WrongPolicyDigest)
     );
 
@@ -518,7 +498,6 @@ fn network_policy_root_and_time_bindings_are_enforced() {
     assert_eq!(
         verify_initial_access(&InitialAccessVerification {
             statement: &fixture.raw,
-            ed25519_signature: &fixture.ed25519_signature,
             mldsa65_signature: &fixture.mldsa65_signature,
             root: &fixture.pin,
             policy: &other_policy,
@@ -530,7 +509,6 @@ fn network_policy_root_and_time_bindings_are_enforced() {
     assert_eq!(
         verify_initial_access(&InitialAccessVerification {
             statement: &fixture.raw,
-            ed25519_signature: &fixture.ed25519_signature,
             mldsa65_signature: &fixture.mldsa65_signature,
             root: &other_pin,
             policy: &fixture.policy,
@@ -551,7 +529,6 @@ fn network_policy_root_and_time_bindings_are_enforced() {
     assert_eq!(
         verify_initial_access(&InitialAccessVerification {
             statement: &fixture.raw,
-            ed25519_signature: &fixture.ed25519_signature,
             mldsa65_signature: &fixture.mldsa65_signature,
             root: &fixture.pin,
             policy: &other_net_policy,
@@ -565,7 +542,6 @@ fn network_policy_root_and_time_bindings_are_enforced() {
         verify(
             &fixture,
             &fixture.raw,
-            &fixture.ed25519_signature,
             &fixture.mldsa65_signature,
             expected_access(),
             ACCESS_NOT_BEFORE - 1
@@ -576,7 +552,6 @@ fn network_policy_root_and_time_bindings_are_enforced() {
         verify(
             &fixture,
             &fixture.raw,
-            &fixture.ed25519_signature,
             &fixture.mldsa65_signature,
             expected_access(),
             ACCESS_EXPIRES
@@ -587,7 +562,6 @@ fn network_policy_root_and_time_bindings_are_enforced() {
         verify(
             &fixture,
             &fixture.raw,
-            &fixture.ed25519_signature,
             &fixture.mldsa65_signature,
             expected_access(),
             POLICY_EXPIRES
@@ -599,13 +573,13 @@ fn network_policy_root_and_time_bindings_are_enforced() {
     outlives_policy.not_before = 500;
     outlives_policy.expires = 30_000;
     let raw = outlives_policy.encode_tbs().expect("policy-window TBS");
-    let (ed, pq) = signed(&fixture.root, &raw);
+    let pq = signed(&fixture.root, &raw);
     assert_eq!(
-        verify(&fixture, &raw, &ed, &pq, expected_access(), 800),
+        verify(&fixture, &raw, &pq, expected_access(), 800),
         Err(Error::StalePolicy)
     );
     assert_eq!(
-        verify(&fixture, &raw, &ed, &pq, expected_access(), 25_000),
+        verify(&fixture, &raw, &pq, expected_access(), 25_000),
         Err(Error::StalePolicy)
     );
 }
@@ -614,18 +588,18 @@ fn network_policy_root_and_time_bindings_are_enforced() {
 fn signature_domain_and_root_key_failures_are_rejected() {
     let fixture = fixture();
 
-    let mut bad_ed = fixture.ed25519_signature.clone();
-    bad_ed[0] ^= 1;
+    // ML-DSA-only: a corrupted signature is refused with the ML-DSA error variant.
+    let mut bad_sig = fixture.mldsa65_signature.clone();
+    bad_sig[0] ^= 1;
     assert_eq!(
         verify(
             &fixture,
             &fixture.raw,
-            &bad_ed,
-            &fixture.mldsa65_signature,
+            &bad_sig,
             expected_access(),
             NOW
         ),
-        Err(Error::InvalidEdSignature)
+        Err(Error::InvalidMlDsaSignature)
     );
 
     let mut bad_pq = fixture.mldsa65_signature.clone();
@@ -634,7 +608,6 @@ fn signature_domain_and_root_key_failures_are_rejected() {
         verify(
             &fixture,
             &fixture.raw,
-            &fixture.ed25519_signature,
             &bad_pq,
             expected_access(),
             NOW
@@ -646,8 +619,7 @@ fn signature_domain_and_root_key_failures_are_rejected() {
         verify(
             &fixture,
             &fixture.raw,
-            &fixture.ed25519_signature[..0],
-            &fixture.mldsa65_signature,
+            &[],
             expected_access(),
             NOW
         ),
@@ -657,7 +629,6 @@ fn signature_domain_and_root_key_failures_are_rejected() {
         verify(
             &fixture,
             &fixture.raw,
-            &fixture.ed25519_signature,
             &fixture.mldsa65_signature[..0],
             expected_access(),
             NOW
@@ -668,8 +639,7 @@ fn signature_domain_and_root_key_failures_are_rejected() {
         verify(
             &fixture,
             &fixture.raw,
-            &fixture.ed25519_signature[..fixture.ed25519_signature.len() - 1],
-            &fixture.mldsa65_signature,
+            &fixture.mldsa65_signature[..10],
             expected_access(),
             NOW
         ),
@@ -679,7 +649,6 @@ fn signature_domain_and_root_key_failures_are_rejected() {
         verify(
             &fixture,
             &fixture.raw,
-            &fixture.ed25519_signature,
             &fixture.mldsa65_signature[..fixture.mldsa65_signature.len() - 1],
             expected_access(),
             NOW
@@ -688,19 +657,18 @@ fn signature_domain_and_root_key_failures_are_rejected() {
     );
 
     let other = root_keys(91);
-    let (ed, pq) = signed(&other, &fixture.raw);
+    let pq = signed(&other, &fixture.raw);
     assert_eq!(
-        verify(&fixture, &fixture.raw, &ed, &pq, expected_access(), NOW),
-        Err(Error::InvalidEdSignature)
+        verify(&fixture, &fixture.raw, &pq, expected_access(), NOW),
+        Err(Error::InvalidMlDsaSignature)
     );
 
     let mut cross_domain = ATTACHMENT_DOMAIN.to_vec();
     cross_domain.extend_from_slice(&fixture.raw);
-    let ed = sign(&fixture.root.ed, &cross_domain);
     let pq = sign(&fixture.root.pq, &cross_domain);
     assert_eq!(
-        verify(&fixture, &fixture.raw, &ed, &pq, expected_access(), NOW),
-        Err(Error::InvalidEdSignature)
+        verify(&fixture, &fixture.raw, &pq, expected_access(), NOW),
+        Err(Error::InvalidMlDsaSignature)
     );
 
     for domain in [
@@ -730,7 +698,7 @@ fn fixed_shape_rejects_wrong_constants_zero_fields_and_trailing_data() {
     );
 
     for (offset, value, error) in [
-        (0, 2, Error::UnsupportedVersion),
+        (0, 1, Error::UnsupportedVersion),
         (1, 4, Error::WrongObjectType),
         (2, 2, Error::UnsupportedAuthority),
         (3, 2, Error::UnsupportedKind),
@@ -741,9 +709,9 @@ fn fixed_shape_rejects_wrong_constants_zero_fields_and_trailing_data() {
         assert_eq!(InitialAccessStatement::decode_tbs(&raw), Err(error));
     }
 
-    let (raw, ed, pq) = signed_mutation(&fixture, 97, &[1; 16]);
+    let (raw, pq) = signed_mutation(&fixture, 97, &[1; 16]);
     assert_eq!(
-        verify(&fixture, &raw, &ed, &pq, expected_access(), NOW),
+        verify(&fixture, &raw, &pq, expected_access(), NOW),
         Err(Error::InvalidAuthorityRef)
     );
 
@@ -770,9 +738,9 @@ fn fixed_shape_rejects_wrong_constants_zero_fields_and_trailing_data() {
         (89, &out_of_range[..], Error::InvalidValidity),
     ];
     for (offset, bytes, error) in cases {
-        let (raw, ed, pq) = signed_mutation(&fixture, offset, bytes);
+        let (raw, pq) = signed_mutation(&fixture, offset, bytes);
         assert_eq!(
-            verify(&fixture, &raw, &ed, &pq, expected_access(), NOW),
+            verify(&fixture, &raw, &pq, expected_access(), NOW),
             Err(error),
             "offset {offset}"
         );

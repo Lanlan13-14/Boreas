@@ -81,7 +81,7 @@
 //!
 //! ```text
 //! offset  len  field
-//! 0       1    schema version = 1
+//! 0       1    schema version = 2
 //! 1       1    object type = 6 (StaticAssignment)
 //! 2       1    authority = 1 (NetworkRoot)
 //! 3       16   net_id, non-zero
@@ -100,7 +100,7 @@
 //! ```
 //!
 //! Signatures cover `SIGNING_DOMAIN || raw_tbs`, where [`SIGNING_DOMAIN`] is
-//! `b"BOREAS-V4-STATIC-ASSIGNMENT\0"`. The domain is distinct from the
+//! `b"BOREAS-V4-STATIC-ASSIGNMENT-V2\0"`. The domain is distinct from the
 //! management-object, root-authorization, Core-hop, and Edge-hop domains, so no
 //! statement of another family can be replayed here. A future version must use
 //! a new domain, not reuse this one.
@@ -131,7 +131,7 @@ use std::fmt;
 use crate::{
     MAX_HOME_CORE_ID,
     network_policy::VerifiedNetworkContext,
-    v4_core_trust::{RootSignatureError, verify_root_signatures},
+    v4_core_trust::{RootSignatureError, verify_root_signature},
     v4_static::{StaticAssignment as LedgerAssignment, V4Address},
     root_authorization::NetworkRootPin,
 };
@@ -143,16 +143,16 @@ pub const STATIC_ASSIGNMENT_TBS_LEN: usize = 117;
 
 /// Domain separator for both NetworkRoot signatures.
 ///
-/// The bytes are `b"BOREAS-V4-STATIC-ASSIGNMENT\0"`. A future version must use
+/// The bytes are `b"BOREAS-V4-STATIC-ASSIGNMENT-V2\0"`. A future version must use
 /// a different domain.
-pub const SIGNING_DOMAIN: &[u8] = b"BOREAS-V4-STATIC-ASSIGNMENT\0";
+pub const SIGNING_DOMAIN: &[u8] = b"BOREAS-V4-STATIC-ASSIGNMENT-V2\0";
 
-const SCHEMA_VERSION: u8 = 1;
+const SCHEMA_VERSION: u8 = 2;
 const OBJECT_TYPE_STATIC_ASSIGNMENT: u8 = 6;
 const PREFIX_LEN_HOST: u8 = 32;
 const DEVICE_SUBJECT_TAG: u8 = 1;
 
-/// The signer authority accepted by schema version 1.
+/// The signer authority accepted by schema version 2.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum StaticAssignmentAuthority {
@@ -515,8 +515,6 @@ impl VerifiedStaticAssignment {
 pub struct StaticAssignmentVerification<'a> {
     /// Exact canonical 117-byte assignment TBS, as received.
     pub statement: &'a [u8],
-    /// Ed25519 signature over `SIGNING_DOMAIN || statement`.
-    pub ed25519_signature: &'a [u8],
     /// ML-DSA-65 signature over `SIGNING_DOMAIN || statement`.
     pub mldsa65_signature: &'a [u8],
     /// Independently provisioned NetworkRoot public-key pin.
@@ -577,11 +575,10 @@ pub fn verify_static_assignment(
         return Err(StaticTrustError::StalePolicy);
     }
 
-    verify_root_signatures(
+    verify_root_signature(
         input.root,
         SIGNING_DOMAIN,
         input.statement,
-        input.ed25519_signature,
         input.mldsa65_signature,
     )?;
 
@@ -611,7 +608,7 @@ pub fn verify_static_assignment(
 pub enum StaticTrustError {
     /// The statement is not exactly [`STATIC_ASSIGNMENT_TBS_LEN`] bytes.
     InvalidLength,
-    /// The schema version is not 1.
+    /// The schema version is not 2.
     UnsupportedVersion,
     /// The object type is not `StaticAssignment` (6).
     WrongObjectType,
@@ -661,8 +658,6 @@ pub enum StaticTrustError {
     MissingSignature,
     /// A signature is present but has the wrong length.
     InvalidSignatureLength,
-    /// The Ed25519 signature does not verify.
-    InvalidEdSignature,
     /// The ML-DSA-65 signature does not verify.
     InvalidMlDsaSignature,
     /// The OpenSSL backend failed.
@@ -675,7 +670,6 @@ impl From<RootSignatureError> for StaticTrustError {
             RootSignatureError::InvalidRootKey => Self::InvalidRootKey,
             RootSignatureError::MissingSignature => Self::MissingSignature,
             RootSignatureError::InvalidSignatureLength => Self::InvalidSignatureLength,
-            RootSignatureError::InvalidEdSignature => Self::InvalidEdSignature,
             RootSignatureError::InvalidMlDsaSignature => Self::InvalidMlDsaSignature,
             RootSignatureError::Backend => Self::Backend,
         }

@@ -71,13 +71,10 @@ fn verified_default_policy() -> VerifiedNetworkContext {
         use boreas_proto::network_policy::NetworkPolicyCandidate;
         use boreas_proto::objects::MldsaParameterSet;
         use openssl::sign::Signer;
-        let ed = PKey::private_key_from_raw_bytes(&[0x39; 32], openssl::pkey::Id::ED25519)
-            .expect("policy Ed root");
         let pq = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[0x73; 32])
             .expect("policy ML-DSA root");
         let pin = boreas_pki::root_authorization::NetworkRootPin::provisioned(
             NET,
-            ed.public_key_to_der().unwrap(),
             MldsaParameterSet::Mldsa65,
             pq.public_key_to_der().unwrap(),
         )
@@ -86,18 +83,16 @@ fn verified_default_policy() -> VerifiedNetworkContext {
             net_id: NET,
             root_key_fingerprint: pin.fingerprint().unwrap(),
             overlay_base: [10, 20, 0, 0],
-            version: 1,
+            version: boreas_proto::network_policy::SCHEMA_VERSION,
             seq: 1,
             issued_at: 1,
             expires: u64::MAX,
         };
         let raw = candidate.encode_tbs().unwrap();
         let message = NetworkPolicyCandidate::signature_input(&raw).unwrap();
-        let mut signer = Signer::new_without_digest(&ed).unwrap();
-        let ed_sig = signer.sign_oneshot_to_vec(&message).unwrap();
         let mut signer = Signer::new_without_digest(&pq).unwrap();
         let pq_sig = signer.sign_oneshot_to_vec(&message).unwrap();
-        verify_network_policy(&raw, &ed_sig, &pq_sig, &pin, NET, 2)
+        verify_network_policy(&raw, &pq_sig, &pin, NET, 2)
             .unwrap()
             .require_default_runtime()
             .unwrap()
@@ -550,20 +545,12 @@ fn signed_identity_fixture(
         .expect("parse signed CSR")
         .to_der()
         .expect("CSR DER");
-    let node_ed = PKey::generate_ed25519().expect("ephemeral node Ed25519 key");
-    let ed_public: [u8; 32] = node_ed
-        .raw_public_key()
-        .expect("node Ed25519 public key")
-        .try_into()
-        .expect("Ed25519 length");
-    let issuer_ed = PKey::generate_ed25519().expect("ephemeral issuer Ed25519 key");
     let issuer_ml = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[node as u8; 32])
         .expect("ephemeral issuer ML-DSA key");
     let authority = IdentityAuthority::from_pkcs8_der(
         NET,
         b"loopback-test-ia".to_vec(),
         1,
-        &issuer_ed.private_key_to_pkcs8().expect("issuer Ed PKCS8"),
         &issuer_ml
             .private_key_to_pkcs8()
             .expect("issuer ML-DSA PKCS8"),
@@ -583,7 +570,6 @@ fn signed_identity_fixture(
                     ObjectRole::EnrollmentService => PkiNodeRole::EnrollmentService,
                 },
                 identity_generation: generation,
-                identity_pub_ed25519: ed_public,
                 not_before_us: 1_000_000,
                 expires_us: 9_000_000_000_000_000,
                 scope: Vec::new(),
@@ -597,7 +583,7 @@ fn signed_identity_fixture(
     );
     let signed = authority
         .sign_node_identity(body)
-        .expect("dual-sign NodeIdentity");
+        .expect("sign NodeIdentity");
     let issuer = authority.issuer_record(scope).expect("issuer record");
     (signed, issuer)
 }
@@ -664,7 +650,7 @@ fn extractor(a: &VerifiedObject, b: &VerifiedObject) -> Arc<PkiIdentityExtractor
 }
 
 #[test]
-fn signed_identity_requires_trusted_issuer_and_both_original_signatures() {
+fn signed_identity_requires_trusted_issuer_and_original_mldsa_signature() {
     use boreas_pki::management::Error;
 
     let t = Temp::new();
@@ -677,7 +663,7 @@ fn signed_identity_requires_trusted_issuer_and_both_original_signatures() {
         }
         trust.verify_and_authorize(&candidate.encode().unwrap(), 2_000_000)
     };
-    let original = verify(&signed, true).expect("original dual-signed identity is valid");
+    let original = verify(&signed, true).expect("original ML-DSA-signed identity is valid");
     assert_eq!(original.raw_tbs(), signed.raw_tbs.as_slice());
     assert_eq!(original.raw_signed_object(), signed.encode().unwrap().as_slice());
     let ObjectBody::NodeIdentity(body) = &original.object().body else {
@@ -691,10 +677,6 @@ fn signed_identity_requires_trusted_issuer_and_both_original_signatures() {
         .unwrap();
     assert_eq!(body.identity_pub_mldsa, edge_key);
     assert!(matches!(verify(&signed, false), Err(Error::UnknownIssuer)));
-
-    let mut bad_ed = signed.clone();
-    bad_ed.signers[0].ed25519[0] ^= 1;
-    assert!(matches!(verify(&bad_ed, true), Err(Error::InvalidEd25519Signature)));
 
     let mut bad_ml = signed.clone();
     bad_ml.signers[0].mldsa[0] ^= 1;
@@ -715,7 +697,7 @@ fn signed_identity_requires_trusted_issuer_and_both_original_signatures() {
     original_body.identity_pub_mldsa = other_body.identity_pub_mldsa;
     let mut swapped_tbs = signed.clone();
     swapped_tbs.raw_tbs = boreas_proto::objects::encode_tbs(&object).unwrap();
-    assert!(matches!(verify(&swapped_tbs, true), Err(Error::InvalidEd25519Signature)));
+    assert!(matches!(verify(&swapped_tbs, true), Err(Error::InvalidMlDsaSignature)));
 }
 
 #[test]

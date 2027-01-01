@@ -65,7 +65,7 @@ SUBTYPE_CAPS = {
     17: 4096,
     18: 256,
     19: 256,
-    20: 19767,
+    20: 19703,
     21: 6,
 }
 
@@ -96,11 +96,16 @@ ENROLLMENT_RESPONSE_FIXED = 1 + 1 + 1 + 16 + 32 + 2 + 8 + 16 + 2
 MAX_ENROLLMENT_DER = 8 * 1024
 
 MAX_SIGNED_OBJECT = 16 * 1024
-SIGNED_OBJECT_VERSION = 1
-SIGNED_OBJECT_SCHEMA_VERSION = 1
-ED25519_SIG_LEN = 64  # mandatory: every signer carries both signature families
-MLDSA_LEN = {1: 3309, 2: 4627}  # 1 = ML-DSA-65, 2 = ML-DSA-87
-MLDSA_NAMES = {1: "mldsa65", 2: "mldsa87"}
+# v2 (ML-DSA-only): wire/schema version 2, no Ed25519 signature slot.
+# v1 dual Ed25519+ML-DSA envelopes reject at the version gates below
+# with bad_signed_object_version / bad_signed_object_schema_version.
+SIGNED_OBJECT_VERSION = 2
+SIGNED_OBJECT_SCHEMA_VERSION = 2
+# v2 management allowlist: ML-DSA-65 (1) only. ML-DSA-87 (2) remains a
+# registered value of the shared Rust enum for other domains, but active
+# v2 SignedObject signers declaring it are rejected, never accepted.
+MLDSA_LEN = {1: 3309}
+MLDSA_NAMES = {1: "mldsa65"}
 SIGNER_PRIMARY = 1
 SIGNER_CO_SIGN = 2
 OBJECT_TYPE_ATTACHMENT_LEASE = 2
@@ -388,15 +393,15 @@ def parse_signed_object(
     if not data:
         raise Reject("bad_signed_object")
     reader = _Reader(data)
-    version = reader.u8("bad_signed_object")
+    version = reader.u8("bad_signed_object_version")
     if version != SIGNED_OBJECT_VERSION:
-        raise Reject("bad_signed_object")
+        raise Reject("bad_signed_object_version")
     object_type = reader.u8("bad_signed_object")
     if not 1 <= object_type <= 6:
         raise Reject("bad_object_type")
-    schema_version = reader.u16("bad_signed_object")
+    schema_version = reader.u16("bad_signed_object_schema_version")
     if schema_version != SIGNED_OBJECT_SCHEMA_VERSION:
-        raise Reject("bad_signed_object")
+        raise Reject("bad_signed_object_schema_version")
     signer_count = reader.u8("bad_signed_object")
     if not 1 <= signer_count <= MAX_SIGNERS:
         raise Reject("bad_signed_object")
@@ -409,10 +414,6 @@ def parse_signed_object(
             raise Reject("invalid_field")
         if index > 0 and role != SIGNER_CO_SIGN:
             raise Reject("invalid_field")
-        ed25519_present = None
-        # Ed25519 is mandatory and fixed-length: there is no presence byte, and
-        # an ML-DSA-only signer is not accepted.
-        ed25519 = reader.take(ED25519_SIG_LEN, "wrong_signature_length")
         parameter_set = reader.u8("bad_signature_algorithm")
         if parameter_set not in MLDSA_LEN:
             raise Reject("bad_signature_algorithm")
@@ -423,11 +424,6 @@ def parse_signed_object(
         signers.append(
             {
                 "role": "primary" if role == SIGNER_PRIMARY else "cosign",
-                # Not read from the wire: Ed25519 is mandatory, so its presence
-                # is a constant of the format. Both `ed25519_len` and the legacy
-                # boolean are reported so either `expected` shape matches.
-                "ed25519_present": True,
-                "ed25519_len": len(ed25519),
                 "mldsa": MLDSA_NAMES[parameter_set],
                 "mldsa_len": len(signature),
             }
@@ -728,7 +724,7 @@ def parse_control(data: bytes, tbs_decoder: Callable[[bytes], dict[str, Any]] | 
     if subtype == 20:
         if data == b"\x14\x00":
             return {"message": "IdentityRevocation", "evidence_hex": None}
-        if len(data) > 3383 and data.startswith(b"\x14\x01BRIR\x00\x00\x00\x01"):
+        if len(data) > 3317 and data.startswith(b"\x14\x01BRIR\x00\x00\x00\x02"):
             return {"message": "IdentityRevocation", "evidence_hex": data[2:].hex()}
         raise Reject("wrong_length")
     # Lease / Lsa / Grant / Revoke: subtype + exactly one SignedObject envelope,
@@ -783,11 +779,10 @@ def verify_control_document(
         return ["control root: expected JSON object"]
     if document.get("status") != "candidate-not-frozen":
         errors.append("control status: expected candidate-not-frozen")
-    if document.get("format") != "boreas-control-messages-v1":
+    if document.get("format") != "boreas-control-messages-v2":
         errors.append(
-            "control format: expected boreas-control-messages-v1 "
-            f"(got {document.get('format')!r}); the 51/52-byte payload layout is superseded "
-            "by the 68-byte session layout"
+            "control format: expected boreas-control-messages-v2 (ML-DSA-only) "
+            f"(got {document.get('format')!r}); v1 (boreas-control-messages-v1, dual Ed25519+ML-DSA) is rejected, never reinterpreted as v2"
         )
     vectors = document.get("vectors")
     if not isinstance(vectors, list) or not vectors:
@@ -922,7 +917,7 @@ def main(argv: list[str] | None = None) -> int:
         print("usage: python tools/control_vectors.py [control-vectors.json]", file=sys.stderr)
         return 2
     root = Path(__file__).resolve().parents[1]
-    path = Path(args[0]) if args else root / "docs/protocol/vectors/control-messages-candidate-v1.json"
+    path = Path(args[0]) if args else root / "docs/protocol/vectors/control-messages-candidate-v2.json"
     try:
         document = load_document(path)
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:

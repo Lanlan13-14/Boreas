@@ -13,12 +13,12 @@ use std::{
 use super::super::super::model::Config;
 use super::super::super::{load, merge, source};
 use super::{
-    CORE_CLASSES, DEFAULT_STREAMS_PER_SESSION, DIAL_BUDGET, DurableStore, EDGE_CLASSES,
-    HELLO_CONN_WINDOW, HELLO_MAX_FRAME, PeerEntrance, REJECT_BACKOFF, RunError, StateRoot,
-    accept_bounded, admission_expiry, advance_time, classify_peer_role, gate, handshake_deadline,
-    ATTACHMENT_STATE, is_attach_fin, is_core_attach_fin, limits_for, peer_ingress_rejection, peer_named_rejection,
-    reject_pause, retryable_establishment, sockets_overlap, time_before_expiry, time_not_before,
-    transport_name,
+    ATTACHMENT_STATE, CORE_CLASSES, DEFAULT_STREAMS_PER_SESSION, DIAL_BUDGET, DurableStore,
+    EDGE_CLASSES, HELLO_CONN_WINDOW, HELLO_MAX_FRAME, PeerEntrance, REJECT_BACKOFF, RunError,
+    StateRoot, accept_bounded, admission_expiry, advance_time, classify_peer_role, gate,
+    handshake_deadline, is_attach_fin, is_core_attach_fin, limits_for, peer_ingress_rejection,
+    peer_named_rejection, reject_pause, retryable_establishment, sockets_overlap,
+    time_before_expiry, time_not_before, transport_name,
 };
 use boreas_tunnel::v4_endpoint::V4Transport;
 
@@ -367,7 +367,7 @@ fn gate_admits_dynamic_edge_shape_but_runtime_owner_fails_closed() {
     let mut online = core_text(true, false);
     online.push_str(
         "mode = \"online\"\nstate = \"enrollment.journal\"\n\
-         csr-pop-oid = \"1.3.6.1.4.1.55555.1.1\"\nidentity-ttl-seconds = 3600\n",
+         csr-pop = \"mldsa65-pkcs10\"\nidentity-ttl-seconds = 3600\n",
     );
     let core = config_from(&online);
     assert!(matches!(
@@ -525,10 +525,20 @@ fn attachment_snapshot_reconnect_is_atomic_and_replay_protected() {
             .unwrap();
     }
     let reopened = DurableStore::open(&derived).unwrap();
-    assert_eq!(reopened.read_attach_epoch(ATTACHMENT_STATE).unwrap(), Some(2));
-    assert_eq!(reopened.read_permit_position(ATTACHMENT_STATE).unwrap(), Some(second));
     assert_eq!(
-        reopened.read_attachment_state(ATTACHMENT_STATE).unwrap().unwrap().payload,
+        reopened.read_attach_epoch(ATTACHMENT_STATE).unwrap(),
+        Some(2)
+    );
+    assert_eq!(
+        reopened.read_permit_position(ATTACHMENT_STATE).unwrap(),
+        Some(second)
+    );
+    assert_eq!(
+        reopened
+            .read_attachment_state(ATTACHMENT_STATE)
+            .unwrap()
+            .unwrap()
+            .payload,
         b"signed-second"
     );
     assert!(matches!(

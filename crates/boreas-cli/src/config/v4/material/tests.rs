@@ -60,15 +60,12 @@ fn mldsa_key(seed: u8) -> PKey<Private> {
 }
 
 fn roots_bundle() -> RootsBundle {
-    let ed = PKey::generate_ed25519().expect("in-process Ed25519 key");
     let pq = mldsa_key(7);
     RootsBundle {
         net_id: NET,
-        root_ed25519_pub_der: ed.public_key_to_der().expect("Ed25519 SPKI"),
         root_mldsa65_pub_der: pq.public_key_to_der().expect("ML-DSA-65 SPKI"),
         authorizations: vec![SignedRootAuthorization {
             raw_candidate: vec![1],
-            ed25519_signature: vec![2; 64],
             mldsa_signature: vec![3; 3309],
         }],
     }
@@ -174,15 +171,12 @@ fn common_hop_table(roots: &RootsBundle) -> Table {
     let mut hop = Table::new();
     insert_string(&mut hop, "roots", &base64(&roots.encode().expect("roots")));
     insert_string(&mut hop, "identity-ca", &pem("CERTIFICATE", &[0x30, 0x00]));
-    insert_string(&mut hop, "policy-ed25519", &hex(&[0u8; 64]));
     insert_string(&mut hop, "policy-mldsa65", &hex(&[0u8; 3309]));
     insert_integer(&mut hop, "core-id", i64::from(CORE_ID));
     insert_integer(&mut hop, "core-generation", CORE_GENERATION as i64);
     insert_string(&mut hop, "core-hop", &base64(&core_hop));
-    insert_string(&mut hop, "core-hop-ed25519", &hex(&[0u8; 64]));
     insert_string(&mut hop, "core-hop-mldsa65", &hex(&[0u8; 3309]));
     insert_string(&mut hop, "access", &base64(&access));
-    insert_string(&mut hop, "access-ed25519", &hex(&[0u8; 64]));
     insert_string(&mut hop, "access-mldsa65", &hex(&[0u8; 3309]));
     insert_integer(&mut hop, "edge-device-id", i64::from(EDGE_DEVICE_ID));
     insert_integer(&mut hop, "edge-identity-generation", EDGE_GENERATION as i64);
@@ -192,17 +186,14 @@ fn common_hop_table(roots: &RootsBundle) -> Table {
 fn edge_hop_table(roots: &RootsBundle) -> Table {
     let mut hop = common_hop_table(roots);
     insert_string(&mut hop, "core-operational", &base64(&[4, 5, 6]));
-    insert_string(&mut hop, "operational-ed25519", &hex(&[0u8; 64]));
     insert_string(&mut hop, "operational-mldsa65", &hex(&[0u8; 3309]));
     let edge_hop = edge_hop_statement().encode_tbs().expect("edge hop TBS");
     insert_string(&mut hop, "edge-hop", &base64(&edge_hop));
-    insert_string(&mut hop, "edge-hop-ed25519", &hex(&[0u8; 64]));
     insert_string(&mut hop, "edge-hop-mldsa65", &hex(&[0u8; 3309]));
     let static_assignment = static_assignment_statement()
         .encode_tbs()
         .expect("static assignment TBS");
     insert_string(&mut hop, "static-assignment", &base64(&static_assignment));
-    insert_string(&mut hop, "static-assignment-ed25519", &hex(&[0u8; 64]));
     insert_string(&mut hop, "static-assignment-mldsa65", &hex(&[0u8; 3309]));
     hop
 }
@@ -213,15 +204,11 @@ fn core_hop_table(roots: &RootsBundle) -> Table {
     let static_assignment = static_assignment_statement()
         .encode_tbs()
         .expect("static assignment TBS");
-    insert_string(&mut hop, "operational-ed25519", &hex(&[0u8; 64]));
     insert_string(&mut hop, "operational-mldsa65", &hex(&[0u8; 3309]));
-    insert_string(&mut hop, "revocation-ed25519", &hex(&[0u8; 64]));
     insert_string(&mut hop, "revocation-mldsa65", &hex(&[0u8; 3309]));
     insert_string(&mut hop, "edge-hop", &base64(&edge_hop));
-    insert_string(&mut hop, "edge-hop-ed25519", &hex(&[0u8; 64]));
     insert_string(&mut hop, "edge-hop-mldsa65", &hex(&[0u8; 3309]));
     insert_string(&mut hop, "static-assignment", &base64(&static_assignment));
-    insert_string(&mut hop, "static-assignment-ed25519", &hex(&[0u8; 64]));
     insert_string(&mut hop, "static-assignment-mldsa65", &hex(&[0u8; 3309]));
     hop
 }
@@ -286,7 +273,6 @@ version = 4
 [node]
 role = "core"
 private = """{private_key}"""
-operational-ed25519-private = """{ed25519_private_key}"""
 certificate = """{certificate}"""
 root-grant = "{root_grant}"
 revocation-grant = "{revocation}"
@@ -307,7 +293,6 @@ static = ["10.20.1.8/32=edge"]
         root_grant = base64(&[1, 2, 3]),
         revocation = base64(&revoke),
         policy = base64(&[0x80]),
-        ed25519_private_key = pem("PRIVATE KEY", &[0x30, 0x02, 0x01, 0x00]),
     );
     let mut table: Table = toml::from_str(&source).expect("core TOML");
     table.insert("hop".to_owned(), Value::Table(core_hop_table(&roots)));
@@ -543,7 +528,6 @@ fn static_and_dynamic_assignment_presence_are_enforced() {
         .expect("table hop");
     for key in [
         "static-assignment",
-        "static-assignment-ed25519",
         "static-assignment-mldsa65",
     ] {
         config_hop.remove(key);

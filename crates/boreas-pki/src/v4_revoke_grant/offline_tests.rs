@@ -11,7 +11,6 @@ use super::*;
 fn verify_offline_with_hop(
     fixture: &Fixture,
     raw: &[u8],
-    ed_sig: &[u8],
     pq_sig: &[u8],
     expected_core: ExpectedRevokerCore,
     signed_hop: &RootSignedCoreHop,
@@ -19,7 +18,6 @@ fn verify_offline_with_hop(
 ) -> Result<VerifiedOfflineRevokerGrant, RevokeGrantError> {
     verify_offline_current_revoker_grant(&OfflineRevokerGrantVerification {
         grant: raw,
-        ed25519_signature: ed_sig,
         mldsa65_signature: pq_sig,
         root: &fixture.pin,
         policy: &fixture.policy,
@@ -32,7 +30,6 @@ fn verify_offline_with_hop(
 fn verify_offline_raw(
     fixture: &Fixture,
     raw: &[u8],
-    ed_sig: &[u8],
     pq_sig: &[u8],
     expected_core: ExpectedRevokerCore,
     now: u64,
@@ -40,7 +37,6 @@ fn verify_offline_raw(
     verify_offline_with_hop(
         fixture,
         raw,
-        ed_sig,
         pq_sig,
         expected_core,
         &fixture.signed_hop,
@@ -55,7 +51,6 @@ fn verify_offline_fixture(
     verify_offline_raw(
         fixture,
         &fixture.raw,
-        &fixture.ed_sig,
         &fixture.pq_sig,
         expected(),
         now,
@@ -69,8 +64,8 @@ fn verify_offline_statement(
     now: u64,
 ) -> Result<VerifiedOfflineRevokerGrant, RevokeGrantError> {
     let raw = statement.encode_tbs().expect("statement encodes");
-    let (ed_sig, pq_sig) = sign_domain(&fixture.keys, SIGNING_DOMAIN, &raw);
-    verify_offline_raw(fixture, &raw, &ed_sig, &pq_sig, expected_core, now)
+    let pq_sig = sign_domain(&fixture.keys, SIGNING_DOMAIN, &raw);
+    verify_offline_raw(fixture, &raw, &pq_sig, expected_core, now)
 }
 
 #[test]
@@ -151,7 +146,6 @@ fn offline_grant_must_match_the_signed_hop_claim() {
         verify_offline_with_hop(
             &fixture,
             &fixture.raw,
-            &fixture.ed_sig,
             &fixture.pq_sig,
             expected(),
             &other_claim,
@@ -185,7 +179,6 @@ fn offline_grant_refuses_other_core_or_generation_on_either_side() {
         verify_offline_raw(
             &fixture,
             &fixture.raw,
-            &fixture.ed_sig,
             &fixture.pq_sig,
             other_expected,
             NOW
@@ -197,7 +190,6 @@ fn offline_grant_refuses_other_core_or_generation_on_either_side() {
         verify_offline_raw(
             &fixture,
             &fixture.raw,
-            &fixture.ed_sig,
             &fixture.pq_sig,
             other_expected,
             NOW
@@ -223,7 +215,6 @@ fn offline_grant_refuses_other_core_or_generation_on_either_side() {
         verify_offline_with_hop(
             &fixture,
             &fixture.raw,
-            &fixture.ed_sig,
             &fixture.pq_sig,
             expected(),
             &other_core_hop,
@@ -247,7 +238,6 @@ fn offline_grant_refuses_other_core_or_generation_on_either_side() {
         verify_offline_with_hop(
             &fixture,
             &fixture.raw,
-            &fixture.ed_sig,
             &fixture.pq_sig,
             expected(),
             &other_generation_hop,
@@ -286,7 +276,6 @@ fn offline_grant_refuses_other_network_policy_or_root() {
         verify_offline_with_hop(
             &fixture,
             &fixture.raw,
-            &fixture.ed_sig,
             &fixture.pq_sig,
             expected(),
             &other_policy_hop,
@@ -307,7 +296,6 @@ fn offline_grant_refuses_other_network_policy_or_root() {
     let other_pin = root_pin(&root_keys(21), NET_ID);
     let input = OfflineRevokerGrantVerification {
         grant: &fixture.raw,
-        ed25519_signature: &fixture.ed_sig,
         mldsa65_signature: &fixture.pq_sig,
         root: &other_pin,
         policy: &fixture.policy,
@@ -324,7 +312,6 @@ fn offline_grant_refuses_other_network_policy_or_root() {
     let wrong_net_pin = root_pin(&fixture.keys, [8; 16]);
     let input = OfflineRevokerGrantVerification {
         grant: &fixture.raw,
-        ed25519_signature: &fixture.ed_sig,
         mldsa65_signature: &fixture.pq_sig,
         root: &wrong_net_pin,
         policy: &fixture.policy,
@@ -366,7 +353,6 @@ fn offline_grant_signed_hop_must_come_from_the_same_root() {
     );
     let input = OfflineRevokerGrantVerification {
         grant: &fixture.raw,
-        ed25519_signature: &fixture.ed_sig,
         mldsa65_signature: &fixture.pq_sig,
         root: &fixture.pin,
         policy: &fixture.policy,
@@ -383,7 +369,6 @@ fn offline_grant_signed_hop_must_come_from_the_same_root() {
     // (signed by our root) is refused on the policy digest before signatures.
     let input = OfflineRevokerGrantVerification {
         grant: &fixture.raw,
-        ed25519_signature: &fixture.ed_sig,
         mldsa65_signature: &fixture.pq_sig,
         root: &other_pin,
         policy: &other_policy,
@@ -436,7 +421,6 @@ fn offline_grant_validity_is_half_open_and_includes_the_hop_window() {
         verify_offline_with_hop(
             &fixture,
             &fixture.raw,
-            &fixture.ed_sig,
             &fixture.pq_sig,
             expected(),
             &hop,
@@ -448,7 +432,6 @@ fn offline_grant_validity_is_half_open_and_includes_the_hop_window() {
         verify_offline_with_hop(
             &fixture,
             &fixture.raw,
-            &fixture.ed_sig,
             &fixture.pq_sig,
             expected(),
             &hop,
@@ -472,7 +455,6 @@ fn offline_grant_validity_is_half_open_and_includes_the_hop_window() {
         verify_offline_with_hop(
             &fixture,
             &fixture.raw,
-            &fixture.ed_sig,
             &fixture.pq_sig,
             expected(),
             &future_hop,
@@ -484,7 +466,6 @@ fn offline_grant_validity_is_half_open_and_includes_the_hop_window() {
         verify_offline_with_hop(
             &fixture,
             &fixture.raw,
-            &fixture.ed_sig,
             &fixture.pq_sig,
             expected(),
             &future_hop,
@@ -495,24 +476,23 @@ fn offline_grant_validity_is_half_open_and_includes_the_hop_window() {
 }
 
 #[test]
-fn offline_grant_requires_both_real_root_signatures() {
+fn offline_grant_requires_real_root_mldsa_signature() {
     let fixture = fixture();
     let runtime_keys = root_keys(31);
 
-    // A complete dual signature from a non-root key pair is not enough.
-    let (ed, pq) = sign_domain(&runtime_keys, SIGNING_DOMAIN, &fixture.raw);
+    // A complete ML-DSA signature from a non-root key is not enough.
+    let pq = sign_domain(&runtime_keys, SIGNING_DOMAIN, &fixture.raw);
     assert_eq!(
-        verify_offline_raw(&fixture, &fixture.raw, &ed, &pq, expected(), NOW),
-        Err(RevokeGrantError::InvalidEdSignature)
+        verify_offline_raw(&fixture, &fixture.raw, &pq, expected(), NOW),
+        Err(RevokeGrantError::InvalidMlDsaSignature)
     );
 
-    // Mixing one genuine root signature with a runtime one is refused.
-    let (_, runtime_pq) = sign_domain(&runtime_keys, SIGNING_DOMAIN, &fixture.raw);
+    // Mixing a genuine root signature with a runtime one is refused.
+    let runtime_pq = sign_domain(&runtime_keys, SIGNING_DOMAIN, &fixture.raw);
     assert_eq!(
         verify_offline_raw(
             &fixture,
             &fixture.raw,
-            &fixture.ed_sig,
             &runtime_pq,
             expected(),
             NOW
@@ -526,20 +506,16 @@ fn offline_grant_requires_both_real_root_signatures() {
             &fixture,
             &fixture.raw,
             &[],
-            &fixture.pq_sig,
             expected(),
             NOW
         ),
         Err(RevokeGrantError::MissingSignature)
     );
-    let mut truncated_ed = fixture.ed_sig.clone();
-    truncated_ed.pop();
     assert_eq!(
         verify_offline_raw(
             &fixture,
             &fixture.raw,
-            &truncated_ed,
-            &fixture.pq_sig,
+            &fixture.pq_sig[..3308],
             expected(),
             NOW
         ),
@@ -552,7 +528,6 @@ fn offline_grant_requires_both_real_root_signatures() {
         verify_offline_raw(
             &fixture,
             &fixture.raw,
-            &fixture.ed_sig,
             &corrupt_pq,
             expected(),
             NOW
@@ -568,7 +543,6 @@ fn offline_grant_requires_both_real_root_signatures() {
         verify_offline_raw(
             &fixture,
             &tampered,
-            &fixture.ed_sig,
             &fixture.pq_sig,
             expected(),
             NOW
@@ -587,7 +561,6 @@ fn offline_grant_rejects_malformed_layout_before_any_trust_input() {
         verify_offline_raw(
             &fixture,
             &short,
-            &fixture.ed_sig,
             &fixture.pq_sig,
             expected(),
             NOW
@@ -601,7 +574,6 @@ fn offline_grant_rejects_malformed_layout_before_any_trust_input() {
         verify_offline_raw(
             &fixture,
             &runtime_authority,
-            &fixture.ed_sig,
             &fixture.pq_sig,
             expected(),
             NOW
@@ -615,7 +587,6 @@ fn offline_grant_rejects_malformed_layout_before_any_trust_input() {
         verify_offline_raw(
             &fixture,
             &narrow,
-            &fixture.ed_sig,
             &fixture.pq_sig,
             expected(),
             NOW
@@ -631,37 +602,37 @@ fn offline_and_session_verifiers_agree_on_every_field_binding() {
     // the signature step is rejected by the session path identically.
     let fixture = fixture();
 
-    type RawCase<'a> = (&'a [u8], &'a [u8], &'a [u8], ExpectedRevokerCore);
+    type RawCase<'a> = (&'a [u8], &'a [u8], ExpectedRevokerCore);
     let cases: Vec<RawCase<'_>> =
-        vec![(&fixture.raw, &fixture.ed_sig, &fixture.pq_sig, expected())];
-    let (raw, ed, pq, expected_core) = cases[0];
-    let offline = verify_offline_raw(&fixture, raw, ed, pq, expected_core, NOW);
-    let session = verify_raw(&fixture, raw, ed, pq, expected_core, NOW);
+        vec![(&fixture.raw, &fixture.pq_sig, expected())];
+    let (raw, pq, expected_core) = cases[0];
+    let offline = verify_offline_raw(&fixture, raw, pq, expected_core, NOW);
+    let session = verify_raw(&fixture, raw, pq, expected_core, NOW);
     assert!(offline.is_ok() && session.is_ok());
 
     let mut statement = fixture.statement.clone();
     statement.core_id = CORE_ID + 1;
     let raw = statement.encode_tbs().expect("encodes");
-    let (ed, pq) = sign_domain(&fixture.keys, SIGNING_DOMAIN, &raw);
+    let pq = sign_domain(&fixture.keys, SIGNING_DOMAIN, &raw);
     assert_eq!(
-        verify_offline_raw(&fixture, &raw, &ed, &pq, expected(), NOW).map(|_| ()),
-        verify_raw(&fixture, &raw, &ed, &pq, expected(), NOW).map(|_| ())
+        verify_offline_raw(&fixture, &raw, &pq, expected(), NOW).map(|_| ()),
+        verify_raw(&fixture, &raw, &pq, expected(), NOW).map(|_| ())
     );
     assert_eq!(
-        verify_offline_raw(&fixture, &raw, &ed, &pq, expected(), NOW),
+        verify_offline_raw(&fixture, &raw, &pq, expected(), NOW),
         Err(RevokeGrantError::WrongCore)
     );
 
     let mut statement = fixture.statement.clone();
     statement.core_hop_spki_sha256 = [9; 32];
     let raw = statement.encode_tbs().expect("encodes");
-    let (ed, pq) = sign_domain(&fixture.keys, SIGNING_DOMAIN, &raw);
+    let pq = sign_domain(&fixture.keys, SIGNING_DOMAIN, &raw);
     assert_eq!(
-        verify_offline_raw(&fixture, &raw, &ed, &pq, expected(), NOW).map(|_| ()),
-        verify_raw(&fixture, &raw, &ed, &pq, expected(), NOW).map(|_| ())
+        verify_offline_raw(&fixture, &raw, &pq, expected(), NOW).map(|_| ()),
+        verify_raw(&fixture, &raw, &pq, expected(), NOW).map(|_| ())
     );
     assert_eq!(
-        verify_offline_raw(&fixture, &raw, &ed, &pq, expected(), NOW),
+        verify_offline_raw(&fixture, &raw, &pq, expected(), NOW),
         Err(RevokeGrantError::WrongCoreHopKey)
     );
 
@@ -677,9 +648,9 @@ fn offline_and_session_verifiers_agree_on_every_field_binding() {
 
     // A non-root signature is refused identically.
     let runtime_keys = root_keys(31);
-    let (ed, pq) = sign_domain(&runtime_keys, SIGNING_DOMAIN, &fixture.raw);
+    let pq = sign_domain(&runtime_keys, SIGNING_DOMAIN, &fixture.raw);
     assert_eq!(
-        verify_offline_raw(&fixture, &fixture.raw, &ed, &pq, expected(), NOW).map(|_| ()),
-        verify_raw(&fixture, &fixture.raw, &ed, &pq, expected(), NOW).map(|_| ())
+        verify_offline_raw(&fixture, &fixture.raw, &pq, expected(), NOW).map(|_| ()),
+        verify_raw(&fixture, &fixture.raw, &pq, expected(), NOW).map(|_| ())
     );
 }

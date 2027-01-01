@@ -24,7 +24,7 @@ sys.path.insert(0, str(ROOT / "tools" / "interop"))
 
 import verify  # noqa: E402
 
-VECTORS = ROOT / "docs" / "protocol" / "vectors" / "control-messages-candidate-v1.json"
+VECTORS = ROOT / "docs" / "protocol" / "vectors" / "control-messages-candidate-v2.json"
 CORPUS = ROOT / "tools" / "interop" / "mutation-corpus.json"
 
 
@@ -67,7 +67,7 @@ def build() -> dict:
     ).hexdigest()
     return {
         "schema": "boreas-mutation-corpus-v1",
-        "source": "docs/protocol/vectors/control-messages-candidate-v1.json",
+        "source": "docs/protocol/vectors/control-messages-candidate-v2.json",
         "sha256": digest,
         "cases": cases,
     }

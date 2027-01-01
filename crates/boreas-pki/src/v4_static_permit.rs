@@ -85,10 +85,9 @@ pub const STATIC_USE_PERMIT_TBS_LEN: usize = 167;
 pub const OBJECT_TYPE_STATIC_USE_PERMIT: u8 = 7;
 
 /// Domain separator for both Core signatures.
-pub const SIGNING_DOMAIN: &[u8] = b"BOREAS-V4-STATIC-USE-PERMIT\0";
+pub const SIGNING_DOMAIN: &[u8] = b"BOREAS-V4-STATIC-USE-PERMIT-V2\0";
 
 const SCHEMA_VERSION: u8 = 1;
-const ED25519_SIGNATURE_LEN: usize = 64;
 const MLDSA65_SIGNATURE_LEN: usize = 3309;
 
 /// Failure classes. Variants are fieldless and never echo key material.
@@ -128,7 +127,6 @@ pub enum Error {
     PermitIdReused,
     UnsupportedInstance,
     InvalidSignatureLength,
-    InvalidEdSignature,
     InvalidMlDsaSignature,
     KeyMismatch,
     Backend,
@@ -270,25 +268,19 @@ fn is_usable_unicast(address: [u8; 4]) -> bool {
     first != 0 && first != 127 && first < 224
 }
 
-/// A raw permit TBS plus both Core signatures.
+/// A raw permit TBS plus the Core ML-DSA-65 signature (v2).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SignedStaticUsePermit {
     tbs: Vec<u8>,
-    ed25519_signature: Vec<u8>,
     mldsa65_signature: Vec<u8>,
 }
 
 impl SignedStaticUsePermit {
     /// Wrap exact TBS and signature bytes. No trust is implied.
     #[must_use]
-    pub fn from_parts(
-        tbs: Vec<u8>,
-        ed25519_signature: Vec<u8>,
-        mldsa65_signature: Vec<u8>,
-    ) -> Self {
+    pub fn from_parts(tbs: Vec<u8>, mldsa65_signature: Vec<u8>) -> Self {
         Self {
             tbs,
-            ed25519_signature,
             mldsa65_signature,
         }
     }
@@ -297,12 +289,6 @@ impl SignedStaticUsePermit {
     #[must_use]
     pub fn tbs(&self) -> &[u8] {
         &self.tbs
-    }
-
-    /// Ed25519 signature bytes.
-    #[must_use]
-    pub fn ed25519_signature(&self) -> &[u8] {
-        &self.ed25519_signature
     }
 
     /// ML-DSA-65 signature bytes.
@@ -328,7 +314,6 @@ pub struct PermitPosition {
 /// NetworkRoot key is therefore not the runtime signer.
 pub struct CoreStaticPermitSigner {
     authorization: VerifiedCoreOperational,
-    ed25519: PKey<Private>,
     mldsa65: PKey<Private>,
 }
 
@@ -336,23 +321,15 @@ impl CoreStaticPermitSigner {
     /// Bind provisioned private keys to the verified CoreOperational token.
     pub fn new(
         authorization: VerifiedCoreOperational,
-        ed25519_private_key_der: &[u8],
         mldsa65_private_key_der: &[u8],
     ) -> Result<Self, Error> {
-        let ed25519 =
-            PKey::private_key_from_der(ed25519_private_key_der).map_err(|_| Error::KeyMismatch)?;
         let mldsa65 =
             PKey::private_key_from_der(mldsa65_private_key_der).map_err(|_| Error::KeyMismatch)?;
-        if !ed25519.is_a(KeyType::ED25519) || !mldsa65.is_a(KeyType::ML_DSA_65) {
+        if !mldsa65.is_a(KeyType::ML_DSA_65) {
             return Err(Error::KeyMismatch);
         }
-        let (authorized_ed, authorized_pq) = authorization.core_public_keys();
-        if ed25519
-            .public_key_to_der()
-            .map_err(|_| Error::KeyMismatch)?
-            .as_slice()
-            != authorized_ed
-            || mldsa65
+        let authorized_pq = authorization.core_public_key();
+        if mldsa65
                 .public_key_to_der()
                 .map_err(|_| Error::KeyMismatch)?
                 .as_slice()
@@ -362,7 +339,6 @@ impl CoreStaticPermitSigner {
         }
         Ok(Self {
             authorization,
-            ed25519,
             mldsa65,
         })
     }
@@ -412,15 +388,11 @@ impl CoreStaticPermitSigner {
         let mut message = Vec::with_capacity(SIGNING_DOMAIN.len() + raw.len());
         message.extend_from_slice(SIGNING_DOMAIN);
         message.extend_from_slice(&raw);
-        let mut ed = Signer::new_without_digest(&self.ed25519).map_err(|_| Error::Backend)?;
-        let ed_sig = ed
-            .sign_oneshot_to_vec(&message)
-            .map_err(|_| Error::Backend)?;
         let mut pq = Signer::new_without_digest(&self.mldsa65).map_err(|_| Error::Backend)?;
         let pq_sig = pq
             .sign_oneshot_to_vec(&message)
             .map_err(|_| Error::Backend)?;
-        Ok(SignedStaticUsePermit::from_parts(raw, ed_sig, pq_sig))
+        Ok(SignedStaticUsePermit::from_parts(raw, pq_sig))
     }
 }
 
@@ -561,7 +533,6 @@ pub fn verify_static_use_permit(
     verify_core_signatures(
         input.core,
         input.signed.tbs(),
-        input.signed.ed25519_signature(),
         input.signed.mldsa65_signature(),
     )?;
     Ok(VerifiedStaticUsePermit {
@@ -771,36 +742,26 @@ fn check_sequence(previous: Option<PermitPosition>, body: &StaticUsePermit) -> R
 fn verify_core_signatures(
     core: &VerifiedCoreOperational,
     raw: &[u8],
-    ed25519_signature: &[u8],
     mldsa65_signature: &[u8],
 ) -> Result<(), Error> {
     if raw.len() != STATIC_USE_PERMIT_TBS_LEN {
         return Err(Error::InvalidPermit);
     }
-    if ed25519_signature.is_empty() || mldsa65_signature.is_empty() {
+    if mldsa65_signature.is_empty() {
         return Err(Error::InvalidSignatureLength);
     }
-    if ed25519_signature.len() != ED25519_SIGNATURE_LEN
-        || mldsa65_signature.len() != MLDSA65_SIGNATURE_LEN
+    if mldsa65_signature.len() != MLDSA65_SIGNATURE_LEN
     {
         return Err(Error::InvalidSignatureLength);
     }
-    let (ed_der, pq_der) = core.core_public_keys();
-    let ed_key = PKey::public_key_from_der(ed_der).map_err(|_| Error::KeyMismatch)?;
+    let pq_der = core.core_public_key();
     let pq_key = PKey::public_key_from_der(pq_der).map_err(|_| Error::KeyMismatch)?;
-    if !ed_key.is_a(KeyType::ED25519) || !pq_key.is_a(KeyType::ML_DSA_65) {
+    if !pq_key.is_a(KeyType::ML_DSA_65) {
         return Err(Error::KeyMismatch);
     }
     let mut message = Vec::with_capacity(SIGNING_DOMAIN.len() + raw.len());
     message.extend_from_slice(SIGNING_DOMAIN);
     message.extend_from_slice(raw);
-    let mut ed = Verifier::new_without_digest(&ed_key).map_err(|_| Error::Backend)?;
-    if !ed
-        .verify_oneshot(ed25519_signature, &message)
-        .map_err(|_| Error::Backend)?
-    {
-        return Err(Error::InvalidEdSignature);
-    }
     let mut pq = Verifier::new_without_digest(&pq_key).map_err(|_| Error::Backend)?;
     if !pq
         .verify_oneshot(mldsa65_signature, &message)

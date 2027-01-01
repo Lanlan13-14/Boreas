@@ -158,7 +158,9 @@ use crate::{
 };
 
 /// Version of the bounded ATTACH request/response bodies.
-pub const ATTACH_WIRE_VERSION: u8 = 1;
+/// v2 responses carry ML-DSA-65 signatures only; v1 (with 64-byte Ed25519
+/// segments) is rejected by exact length and version checks.
+pub const ATTACH_WIRE_VERSION: u8 = 2;
 /// `AttachRequest.flags` bit 0: request grant-only dynamic bootstrap (no static permit).
 pub const REQUEST_FLAG_DYNAMIC_BOOTSTRAP: u8 = 0x01;
 #[allow(dead_code)]
@@ -166,9 +168,6 @@ pub const REQUEST_FLAGS_KNOWN: u8 = REQUEST_FLAG_DYNAMIC_BOOTSTRAP;
 
 /// Exact request body length.
 pub const ATTACH_REQUEST_LEN: usize = 78;
-
-/// Exact Ed25519 signature length used by both signed objects.
-pub const ED25519_SIGNATURE_LEN: usize = 64;
 
 /// Exact ML-DSA-65 signature length used by both signed objects.
 pub const MLDSA65_SIGNATURE_LEN: usize = 3309;
@@ -180,10 +179,8 @@ const PERMIT_TBS_LEN: usize = boreas_pki::v4_static_permit::STATIC_USE_PERMIT_TB
 /// Exact response body length; fixed, bounded, and below the 16 KiB frame cap.
 pub const ATTACH_RESPONSE_LEN: usize = RESPONSE_PREFIX_LEN
     + ATTACHMENT_TBS_LEN
-    + ED25519_SIGNATURE_LEN
     + MLDSA65_SIGNATURE_LEN
     + PERMIT_TBS_LEN
-    + ED25519_SIGNATURE_LEN
     + MLDSA65_SIGNATURE_LEN;
 
 /// A fresh bounded ATTACH request.
@@ -454,11 +451,9 @@ impl AttachResponse {
         out.push(if self.permit.is_some() { 0 } else { 1 });
         out.extend_from_slice(&self.server_nonce);
         out.extend_from_slice(self.grant.tbs());
-        out.extend_from_slice(self.grant.ed25519_signature());
         out.extend_from_slice(self.grant.mldsa65_signature());
         if let Some(permit) = &self.permit {
             out.extend_from_slice(permit.tbs());
-            out.extend_from_slice(permit.ed25519_signature());
             out.extend_from_slice(permit.mldsa65_signature());
         }
         out
@@ -466,7 +461,7 @@ impl AttachResponse {
 
     pub fn parse(payload: &[u8]) -> Result<Self, AttachError> {
         const GRANT_ONLY_LEN: usize =
-            RESPONSE_PREFIX_LEN + ATTACHMENT_TBS_LEN + ED25519_SIGNATURE_LEN + MLDSA65_SIGNATURE_LEN;
+            RESPONSE_PREFIX_LEN + ATTACHMENT_TBS_LEN + MLDSA65_SIGNATURE_LEN;
         if payload.len() < GRANT_ONLY_LEN
             || payload[0] != ATTACH_WIRE_VERSION
             || !matches!(payload[1], 0 | 1)
@@ -497,29 +492,21 @@ impl AttachResponse {
 fn split_grant(payload: &[u8], offset: &mut usize) -> Option<SignedAttachmentGrant> {
     let tbs = payload.get(*offset..*offset + ATTACHMENT_TBS_LEN)?.to_vec();
     *offset += ATTACHMENT_TBS_LEN;
-    let ed = payload
-        .get(*offset..*offset + ED25519_SIGNATURE_LEN)?
-        .to_vec();
-    *offset += ED25519_SIGNATURE_LEN;
     let pq = payload
         .get(*offset..*offset + MLDSA65_SIGNATURE_LEN)?
         .to_vec();
     *offset += MLDSA65_SIGNATURE_LEN;
-    Some(SignedAttachmentGrant::from_parts(tbs, ed, pq))
+    Some(SignedAttachmentGrant::from_parts(tbs, pq))
 }
 
 fn split_permit(payload: &[u8], offset: &mut usize) -> Option<SignedStaticUsePermit> {
     let tbs = payload.get(*offset..*offset + PERMIT_TBS_LEN)?.to_vec();
     *offset += PERMIT_TBS_LEN;
-    let ed = payload
-        .get(*offset..*offset + ED25519_SIGNATURE_LEN)?
-        .to_vec();
-    *offset += ED25519_SIGNATURE_LEN;
     let pq = payload
         .get(*offset..*offset + MLDSA65_SIGNATURE_LEN)?
         .to_vec();
     *offset += MLDSA65_SIGNATURE_LEN;
-    Some(SignedStaticUsePermit::from_parts(tbs, ed, pq))
+    Some(SignedStaticUsePermit::from_parts(tbs, pq))
 }
 
 /// The address authorization one ATTACH handoff may seal.

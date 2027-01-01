@@ -1,6 +1,6 @@
 //! Unit tests for the v4 named Edge hop key-binding verifier.
 //!
-//! These tests generate ephemeral Ed25519 and ML-DSA-65 keys in-process. They
+//! These tests generate ephemeral ML-DSA-65 keys in-process. They
 //! run only where `boreas-pki` is built with `openssl-backend` and the OpenSSL
 //! provider supports ML-DSA-65 (the CI `rust-tls` job). They perform no I/O,
 //! start no listener, and use no CLI.
@@ -20,13 +20,13 @@ const HOME_CORE_ID: u8 = 4;
 const DEVICE_ID: u16 = 0x0302;
 const GENERATION: u64 = 3;
 const NOW: u64 = 10;
-const EXPECTED_DOMAIN: &[u8] = b"BOREAS-V4-NAMED-EDGE-HOP-KEY-BINDING\0";
-const CORE_DOMAIN: &[u8] = b"BOREAS-V4-CORE-HOP-KEY-BINDING\0";
+const EXPECTED_DOMAIN: &[u8] = b"BOREAS-V4-NAMED-EDGE-HOP-KEY-BINDING-V2\0";
+const CORE_DOMAIN: &[u8] = b"BOREAS-V4-CORE-HOP-KEY-BINDING-V2\0";
 
 /// Independent fixed vector for the 127-byte TBS layout. It is not produced by
 /// [`NamedEdgeHopStatement::encode_tbs`].
 const FIXED_TBS_HEX: &str = "
-    01 02 02 01 11 11 11 11 11 11 11 11 11 11 11 11
+    02 02 02 01 11 11 11 11 11 11 11 11 11 11 11 11
     11 11 11 11 03 02 04 01 02 03 04 05 06 07 08 22
     22 22 22 22 22 22 22 22 22 22 22 22 22 22 22 22
     22 22 22 22 22 22 22 22 22 22 22 22 22 22 22 33
@@ -37,13 +37,11 @@ const FIXED_TBS_HEX: &str = "
 ";
 
 struct RootKeys {
-    ed: PKey<Private>,
     pq: PKey<Private>,
 }
 
 fn root_keys(seed: u8) -> RootKeys {
     RootKeys {
-        ed: PKey::generate_ed25519().expect("generate Ed25519 root key"),
         pq: PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[seed; 32])
             .expect("generate ML-DSA-65 root key"),
     }
@@ -52,7 +50,6 @@ fn root_keys(seed: u8) -> RootKeys {
 fn root_pin(keys: &RootKeys, net_id: [u8; 16]) -> NetworkRootPin {
     NetworkRootPin::provisioned(
         net_id,
-        keys.ed.public_key_to_der().expect("Ed25519 root SPKI"),
         boreas_proto::objects::MldsaParameterSet::Mldsa65,
         keys.pq.public_key_to_der().expect("ML-DSA-65 root SPKI"),
     )
@@ -64,15 +61,15 @@ fn sign(key: &PKey<Private>, message: &[u8]) -> Vec<u8> {
     signer.sign_oneshot_to_vec(message).expect("sign")
 }
 
-fn sign_statement(keys: &RootKeys, raw: &[u8]) -> (Vec<u8>, Vec<u8>) {
+fn sign_statement(keys: &RootKeys, raw: &[u8]) -> Vec<u8> {
     let mut message = SIGNING_DOMAIN.to_vec();
     message.extend_from_slice(raw);
-    (sign(&keys.ed, &message), sign(&keys.pq, &message))
+    sign(&keys.pq, &message)
 }
 
-fn sign_policy(keys: &RootKeys, raw: &[u8]) -> (Vec<u8>, Vec<u8>) {
+fn sign_policy(keys: &RootKeys, raw: &[u8]) -> Vec<u8> {
     let message = NetworkPolicyCandidate::signature_input(raw).expect("policy signing input");
-    (sign(&keys.ed, &message), sign(&keys.pq, &message))
+    sign(&keys.pq, &message)
 }
 
 struct Fixture {
@@ -82,7 +79,6 @@ struct Fixture {
     peer_spki: Vec<u8>,
     statement: NamedEdgeHopStatement,
     raw: Vec<u8>,
-    ed_sig: Vec<u8>,
     pq_sig: Vec<u8>,
 }
 
@@ -102,16 +98,15 @@ fn fixture_with_windows(
         net_id: NET_ID,
         root_key_fingerprint: pin.fingerprint().expect("pin fingerprint"),
         overlay_base: [10, 20, 0, 0],
-        version: 1,
+        version: boreas_proto::network_policy::SCHEMA_VERSION,
         seq: 1,
         issued_at: policy_not_before,
         expires: policy_expires,
     };
     let policy_raw = policy_candidate.encode_tbs().expect("policy TBS");
-    let (policy_ed, policy_pq) = sign_policy(&keys, &policy_raw);
+    let policy_pq = sign_policy(&keys, &policy_raw);
     let policy = verify_network_policy(
         &policy_raw,
-        &policy_ed,
         &policy_pq,
         &pin,
         NET_ID,
@@ -137,7 +132,7 @@ fn fixture_with_windows(
         expires: statement_expires,
     };
     let raw = statement.encode_tbs().expect("statement TBS");
-    let (ed_sig, pq_sig) = sign_statement(&keys, &raw);
+    let pq_sig = sign_statement(&keys, &raw);
     Fixture {
         keys,
         pin,
@@ -145,7 +140,6 @@ fn fixture_with_windows(
         peer_spki,
         statement,
         raw,
-        ed_sig,
         pq_sig,
     }
 }
@@ -154,7 +148,6 @@ impl Fixture {
     fn check(&self) -> Check {
         Check {
             raw: self.raw.clone(),
-            ed_sig: self.ed_sig.clone(),
             pq_sig: self.pq_sig.clone(),
             pin: self.pin.clone(),
             expected: ExpectedNamedEdgeHop::new(DEVICE_ID, GENERATION).expect("expected edge"),
@@ -167,7 +160,6 @@ impl Fixture {
 
 struct Check {
     raw: Vec<u8>,
-    ed_sig: Vec<u8>,
     pq_sig: Vec<u8>,
     pin: NetworkRootPin,
     expected: ExpectedNamedEdgeHop,
@@ -180,7 +172,6 @@ impl Check {
     fn run(&self) -> Result<VerifiedNamedEdgeHop, EdgeHopTrustError> {
         verify_named_edge_hop_binding(&NamedEdgeHopVerification {
             statement: self.raw.as_slice(),
-            ed25519_signature: self.ed_sig.as_slice(),
             mldsa65_signature: self.pq_sig.as_slice(),
             root: &self.pin,
             expected_edge: self.expected,
@@ -194,15 +185,15 @@ impl Check {
 fn signed_statement(
     keys: &RootKeys,
     statement: &NamedEdgeHopStatement,
-) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+) -> (Vec<u8>, Vec<u8>) {
     let raw = statement.encode_tbs().expect("statement TBS");
-    let (ed_sig, pq_sig) = sign_statement(keys, &raw);
-    (raw, ed_sig, pq_sig)
+    let pq_sig = sign_statement(keys, &raw);
+    (raw, pq_sig)
 }
 
-fn resigned_raw(fixture: &Fixture, raw: Vec<u8>) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
-    let (ed_sig, pq_sig) = sign_statement(&fixture.keys, &raw);
-    (raw, ed_sig, pq_sig)
+fn resigned_raw(fixture: &Fixture, raw: Vec<u8>) -> (Vec<u8>, Vec<u8>) {
+    let pq_sig = sign_statement(&fixture.keys, &raw);
+    (raw, pq_sig)
 }
 
 fn with_byte(mut raw: Vec<u8>, offset: usize, value: u8) -> Vec<u8> {
@@ -406,7 +397,7 @@ fn rejects_non_v4_statement_shape_even_when_resigned() {
     for (name, raw, expected) in [
         (
             "schema version",
-            with_byte(fixture.raw.clone(), 0, 2),
+            with_byte(fixture.raw.clone(), 0, 1),
             EdgeHopTrustError::UnsupportedVersion,
         ),
         (
@@ -493,10 +484,9 @@ fn rejects_non_v4_statement_shape_even_when_resigned() {
             EdgeHopTrustError::InvalidValidity,
         ),
     ] {
-        let (raw, ed_sig, pq_sig) = resigned_raw(&fixture, raw);
+        let (raw, pq_sig) = resigned_raw(&fixture, raw);
         let mut check = fixture.check();
         check.raw = raw;
-        check.ed_sig = ed_sig;
         check.pq_sig = pq_sig;
         assert_eq!(check.run(), Err(expected), "{name}");
     }
@@ -531,29 +521,26 @@ fn rejects_wrong_network_policy_edge_and_time() {
 
     let mut statement = fixture.statement.clone();
     statement.net_id = [4; 16];
-    let (raw, ed_sig, pq_sig) = signed_statement(&fixture.keys, &statement);
+    let (raw, pq_sig) = signed_statement(&fixture.keys, &statement);
     let mut check = fixture.check();
     check.raw = raw;
-    check.ed_sig = ed_sig;
     check.pq_sig = pq_sig;
     assert_eq!(check.run(), Err(EdgeHopTrustError::WrongNetwork));
 
     let mut statement = fixture.statement.clone();
     statement.network_policy_digest = [9; 32];
-    let (raw, ed_sig, pq_sig) = signed_statement(&fixture.keys, &statement);
+    let (raw, pq_sig) = signed_statement(&fixture.keys, &statement);
     let mut check = fixture.check();
     check.raw = raw;
-    check.ed_sig = ed_sig;
     check.pq_sig = pq_sig;
     assert_eq!(check.run(), Err(EdgeHopTrustError::WrongPolicyDigest));
 
     let mut statement = fixture.statement.clone();
     statement.device_id = 0x0202;
     statement.home_core_id = 3;
-    let (raw, ed_sig, pq_sig) = signed_statement(&fixture.keys, &statement);
+    let (raw, pq_sig) = signed_statement(&fixture.keys, &statement);
     let mut check = fixture.check();
     check.raw = raw;
-    check.ed_sig = ed_sig;
     check.pq_sig = pq_sig;
     assert_eq!(check.run(), Err(EdgeHopTrustError::WrongEdge));
 
@@ -623,17 +610,11 @@ fn rejects_wrong_root_pin_and_wrong_peer_key() {
 fn rejects_missing_truncated_wrong_algorithm_or_corrupt_signatures() {
     let fixture = fixture();
 
-    let mut check = fixture.check();
-    check.ed_sig.clear();
-    assert_eq!(check.run(), Err(EdgeHopTrustError::MissingSignature));
 
     let mut check = fixture.check();
     check.pq_sig.clear();
     assert_eq!(check.run(), Err(EdgeHopTrustError::MissingSignature));
 
-    let mut check = fixture.check();
-    check.ed_sig.truncate(63);
-    assert_eq!(check.run(), Err(EdgeHopTrustError::InvalidSignatureLength));
 
     let mut check = fixture.check();
     let truncated_len = fixture.pq_sig.len() - 1;
@@ -648,11 +629,11 @@ fn rejects_missing_truncated_wrong_algorithm_or_corrupt_signatures() {
     check.pq_sig = sign(&pq87, &message);
     assert_eq!(check.run(), Err(EdgeHopTrustError::InvalidSignatureLength));
 
-    let mut bad_ed = fixture.ed_sig.clone();
-    bad_ed[0] ^= 1;
+    let mut bad_pq2 = fixture.pq_sig.clone();
+    bad_pq2[0] ^= 1;
     let mut check = fixture.check();
-    check.ed_sig = bad_ed;
-    assert_eq!(check.run(), Err(EdgeHopTrustError::InvalidEdSignature));
+    check.pq_sig = bad_pq2;
+    assert_eq!(check.run(), Err(EdgeHopTrustError::InvalidMlDsaSignature));
 
     let mut bad_pq = fixture.pq_sig.clone();
     bad_pq[0] ^= 1;
@@ -667,16 +648,14 @@ fn signatures_are_domain_separated_from_core_and_undomained_messages() {
     assert_ne!(SIGNING_DOMAIN, CORE_DOMAIN);
 
     let mut check = fixture.check();
-    check.ed_sig = sign(&fixture.keys.ed, &fixture.raw);
     check.pq_sig = sign(&fixture.keys.pq, &fixture.raw);
-    assert_eq!(check.run(), Err(EdgeHopTrustError::InvalidEdSignature));
+    assert_eq!(check.run(), Err(EdgeHopTrustError::InvalidMlDsaSignature));
 
     let mut core_message = CORE_DOMAIN.to_vec();
     core_message.extend_from_slice(&fixture.raw);
     let mut check = fixture.check();
-    check.ed_sig = sign(&fixture.keys.ed, &core_message);
     check.pq_sig = sign(&fixture.keys.pq, &core_message);
-    assert_eq!(check.run(), Err(EdgeHopTrustError::InvalidEdSignature));
+    assert_eq!(check.run(), Err(EdgeHopTrustError::InvalidMlDsaSignature));
 }
 
 #[test]

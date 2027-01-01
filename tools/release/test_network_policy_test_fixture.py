@@ -26,12 +26,12 @@ class FixtureEncodingTests(unittest.TestCase):
         # Deterministic full TBS bytes anchor canonical CBOR layout and 10.20/16.
         self.assertEqual(
             tbs.hex(),
-            "ab000101070250" + bytes.fromhex("0123456789abcdef0123456789abcdef").hex() + "034f6e6574776f726b2d726f6f742d763104010581030607071a000f4240081a001e848009a50050"
+            "ab000201070250" + bytes.fromhex("0123456789abcdef0123456789abcdef").hex() + "034f6e6574776f726b2d726f6f742d763204010581030607071a000f4240081a001e848009a50050"
             + bytes.fromhex("0123456789abcdef0123456789abcdef").hex() + "01440a1400000210035820" + "a5" * 32 + "04000a80",
         )
         self.assertEqual(
             fixture.signature_input(tbs),
-            b"BOREAS-MGMT-OBJECT\0" + b"\x00\x01\x07" + len(tbs).to_bytes(8, "big") + tbs,
+            b"BOREAS-MGMT-OBJECT\0" + b"\x00\x02\x07" + len(tbs).to_bytes(8, "big") + tbs,
         )
 
     def test_refuses_noncanonical_scope_and_invalid_window(self):

@@ -17,7 +17,7 @@
 //!   after a restart without re-running the signer.
 //!
 //! Request handling is deliberately ordered: proof-of-possession is verified
-//! (dual Ed25519 / ML-DSA-65 signatures plus the request-digest binding)
+//! (ML-DSA-65 proof of possession plus the request-digest binding)
 //! *before* the ledger is touched, so a forged request can never consume an
 //! issuance slot. Only after PoP passes does the ledger claim / propose /
 //! commit run, with the caller-supplied signer producing the artifact bytes
@@ -36,7 +36,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use super::atomic_store::PrivateStateDir;
-use super::enroll_client_core::{sha256, EnrollRequestWire, InflightEnrollment};
+use super::enroll_client_core::{sha256, enrollment_secret_proof, EnrollRequestWire, InflightEnrollment};
 use super::enroll_state_machine::{
     EnrollReplyData, EnrollRequestData, InviteMode, InviteSpec, PersistentInviteService,
 };
@@ -504,7 +504,7 @@ impl ServerInviteCoordinator {
     ///
     /// 1. Assemble the [`EnrollRequestWire`] and verify it with
     ///    [`InflightEnrollment::verify_request`] — the request digest must
-    ///    bind both public keys and both PoP signatures must verify. Any
+    ///    bind the ML-DSA-65 public key and the PoP signature must verify. Any
     ///    failure returns before the ledger is touched.
     /// 2. Check the secret proof: the HMAC in `secret_proof` must match the
     ///    proof computed from the stored channel secret for this invitation
@@ -529,9 +529,7 @@ impl ServerInviteCoordinator {
         invite_id: [u8; 16],
         transaction_id: [u8; 16],
         request_digest: [u8; 32],
-        ed_pub_der: Vec<u8>,
         mldsa_pub_der: Vec<u8>,
-        pop_ed: Vec<u8>,
         pop_mldsa: Vec<u8>,
         secret_proof: [u8; 32],
         signer: &dyn Fn(u64) -> Result<Vec<u8>, String>,
@@ -541,9 +539,7 @@ impl ServerInviteCoordinator {
             invite_id,
             transaction_id,
             request_digest,
-            ed_pub_der,
             mldsa_pub_der,
-            pop_ed,
             pop_mldsa,
             secret_proof,
         };
@@ -558,22 +554,7 @@ impl ServerInviteCoordinator {
                 return (1, 0, [0u8; 32], Vec::new(), "INVITE_REJECTED".to_string());
             }
         };
-        let expected_proof = {
-            // Mirrors the proof `InflightEnrollment::build_request` computes
-            // with `secret32 = Some(..)`: HMAC-SHA256(secret, domain ||
-            // transaction_id || invite_id || request_digest) using the
-            // client's domain-separated message. Rebuilt here from the
-            // stored secret (enroll_client_core keeps its HMAC private, but
-            // the message construction is the documented wire contract).
-            let mut msg = Vec::with_capacity(
-                b"boreas-enroll-secret-proof-v1".len() + 16 + 16 + 32,
-            );
-            msg.extend_from_slice(b"boreas-enroll-secret-proof-v1");
-            msg.extend_from_slice(&transaction_id);
-            msg.extend_from_slice(&invite_id);
-            msg.extend_from_slice(&request_digest);
-            hmac_sha256(&secret32, &msg)
-        };
+        let expected_proof = enrollment_secret_proof(&secret32, &transaction_id, &invite_id, &request_digest);
         if !constant_time_eq(&expected_proof, &secret_proof) {
             return (
                 3,
@@ -586,9 +567,9 @@ impl ServerInviteCoordinator {
 
         // -- Step 3: ledger claim / propose / commit with injected signer. --
         // The public-key binding presented to the ledger is SHA-256 over the
-        // Ed25519 public key DER — a stable fingerprint of the subject key
+        // ML-DSA-65 public key DER — a stable fingerprint of the subject key
         // that the recovery path re-checks for transaction identity.
-        let public_key_binding = sha256(&wire.ed_pub_der);
+        let public_key_binding = sha256(&wire.mldsa_pub_der);
         let req = EnrollRequestData {
             invite_id,
             transaction_id,
@@ -677,19 +658,6 @@ impl ServerInviteCoordinator {
     }
 }
 
-/// HMAC-SHA256 (RFC 2104) over the client core's pure-Rust SHA-256 — the same
-/// construction `enroll_client_core::build_request` uses for `secret_proof`.
-fn hmac_sha256(key: &[u8; 32], message: &[u8]) -> [u8; 32] {
-    let mut key_block = [0u8; 64];
-    key_block[..32].copy_from_slice(key);
-    let mut inner: Vec<u8> = key_block.iter().map(|b| b ^ 0x36).collect();
-    inner.extend_from_slice(message);
-    let inner_hash = sha256(&inner);
-    let mut outer: Vec<u8> = key_block.iter().map(|b| b ^ 0x5c).collect();
-    outer.extend_from_slice(&inner_hash);
-    sha256(&outer)
-}
-
 /// Persist one issued artifact under `artifacts_dir/<ordinal>.bin` with mode
 /// `0600`, atomically (temp file + fsync + rename + directory fsync) via the
 /// shared private-directory writer.
@@ -759,7 +727,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// Build a real client request (real Ed25519 + ML-DSA-65 PoP signatures)
+    /// Build a real client request (real ML-DSA-65 PoP)
     /// against the invitation parsed back out of `link`.
     fn client_request(
         root: &Path,
@@ -800,9 +768,7 @@ mod tests {
             wire.invite_id,
             wire.transaction_id,
             wire.request_digest,
-            wire.ed_pub_der.clone(),
             wire.mldsa_pub_der.clone(),
-            wire.pop_ed.clone(),
             wire.pop_mldsa.clone(),
             wire.secret_proof,
             signer,
@@ -928,8 +894,8 @@ mod tests {
         let signer = signer_fn();
 
         let mut bad = wire.clone();
-        // Corrupt the Ed25519 PoP signature.
-        bad.pop_ed[0] ^= 0xff;
+        // Corrupt the ML-DSA-65 PoP signature.
+        bad.pop_mldsa[0] ^= 0xff;
         let (status, ordinal, digest, bytes, err) = handle(&mut coord, NOW_US, &bad, &signer);
         assert_eq!(status, 4);
         assert_eq!(err, "POP_INVALID");
@@ -937,10 +903,9 @@ mod tests {
         assert_eq!(digest, [0u8; 32]);
         assert!(bytes.is_empty());
 
-        // Also corrupt the ML-DSA PoP on a fresh copy: same refusal.
+        // Also corrupt the key binding on a fresh copy: same refusal.
         let mut bad2 = wire.clone();
-        let n = bad2.pop_mldsa.len();
-        bad2.pop_mldsa[n - 1] ^= 0x01;
+        bad2.request_digest[0] ^= 0x01;
         let (status2, _, _, _, err2) = handle(&mut coord, NOW_US, &bad2, &signer);
         assert_eq!(status2, 4);
         assert_eq!(err2, "POP_INVALID");
@@ -1021,7 +986,7 @@ mod tests {
         .expect("second inflight");
         let wire2 = second.build_request(Some(&secret32)).expect("build");
         assert_ne!(wire2.transaction_id, wire1.transaction_id);
-        assert_ne!(wire2.ed_pub_der, wire1.ed_pub_der);
+        assert_ne!(wire2.mldsa_pub_der, wire1.mldsa_pub_der);
 
         let (status, _ord, _dig, bytes, err) =
             handle(&mut coord, NOW_US + 1_000_000, &wire2, &signer);

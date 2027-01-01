@@ -11,7 +11,7 @@ The root of trust is a `NetworkRootPin` provisioned out of band: `net_id`, Ed255
 - `expected_root_fingerprint` = `NetworkRootPin::fingerprint()` (SHA-256 over the `BOREAS-NETWORK-ROOT-PIN-FINGERPRINT\0` domain, net ID, algorithm tag, length-prefixed key DER) MUST be supplied independently of `roots.cbor` and the binary. The fingerprint correlates an external pin; it is not proof of provenance.
 - It is optional for the legacy v1 default path and **MUST** be present whenever a `BRRB0002` bundle or a non-default prefix is evaluated. Missing expectation on those paths MUST reject. The source (config, CLI/environment, or an operator pin file) is an open review question; this candidate adds **no** config field and does not relax `Config::validate`.
 - [`verify_all`](../../crates/boreas-pki/src/provisioning.rs#L220-L248) derives a pin from the bundle's own keys and returns that fingerprint. That value is a correlation identifier only; treating it as policy provenance is a trust-boundary error.
-- The policy signer MUST be the pinned `NetworkRoot` directly. `ReleaseRoot`, `IdentityAuthority`, `RouteAuthority`, `StatusSigner`, and any delegated `RootAuthorizationCandidate` chain MUST NOT sign or stand in for the policy. Root rotation and delegation are out of scope; `issuer_key_id = b"network-root-v1"` and `issuer_generation = 1` are fixed candidate constants, not a rotation mechanism.
+- The policy signer MUST be the pinned `NetworkRoot` directly. `ReleaseRoot`, `IdentityAuthority`, `RouteAuthority`, `StatusSigner`, and any delegated `RootAuthorizationCandidate` chain MUST NOT sign or stand in for the policy. Root rotation and delegation are out of scope; `issuer_key_id = b"network-root-v2"` and `issuer_generation = 1` are fixed v2 constants (`SCHEMA_VERSION = 2`), not a rotation mechanism.
 
 ## 2. Signed object
 
@@ -21,17 +21,17 @@ The management envelope (the object body plus envelope fields) is the exact TBS.
 
 | Key | Field | Required value |
 |---:|---|---|
-| 0 | `schema_version` | `1` |
+| 0 | `schema_version` | `2` (`SCHEMA_VERSION`); v1 MUST reject explicitly, no fallback |
 | 1 | `object_type` | `7` |
 | 2 | `net_id` | 16 bytes, non-zero |
-| 3 | `issuer_key_id` | `b"network-root-v1"` |
+| 3 | `issuer_key_id` | `b"network-root-v2"` (`ISSUER_KEY_ID`) |
 | 4 | `issuer_generation` | `1` |
 | 5 | `subject_identity` | `[3]` (`Network`) |
 | 6 | `seq` | `>= 1` |
 | 7 | `issued_at` | Unix UTC µs |
 | 8 | `expires` | Unix UTC µs; `issued_at < expires` |
 | 9 | `body` | body map below |
-| 10 | `extensions` | empty array in v1; unknown critical extensions reject |
+| 10 | `extensions` | empty array; unknown critical extensions reject |
 
 Body is one deterministic-CBOR map with exactly keys `0..=4`:
 
@@ -58,7 +58,7 @@ message = b"BOREAS-MGMT-OBJECT\0" || u16be(schema_version) || u8(object_type)
         || u64be(raw_tbs_len) || raw_tbs
 ```
 
-This is exactly [`objects::signature_input(raw_tbs, NetworkPolicy, 1)`](../../crates/boreas-proto/src/objects.rs#L925-L940). The field widths were checked in the current implementation, not assumed: `SIGNATURE_DOMAIN` is 19 bytes, `schema_version` is encoded as a two-byte big-endian `u16`, `object_type` as one `u8`, and the TBS length as an eight-byte big-endian `u64` ([objects.rs](../../crates/boreas-proto/src/objects.rs#L933-L938)). The verifier MUST pass the retained `raw_tbs`; a re-encoded substitute MUST NOT be accepted.
+This is exactly `NetworkPolicyCandidate::signature_input` with `SIGNATURE_DOMAIN_VERSION = 2` (v1 domain version 1 MUST NOT be constructed). The field widths were checked in the current implementation, not assumed: `SIGNATURE_DOMAIN` is 19 bytes, `schema_version` is encoded as a two-byte big-endian `u16`, `object_type` as one `u8`, and the TBS length as an eight-byte big-endian `u64` ([objects.rs](../../crates/boreas-proto/src/objects.rs#L933-L938)). The verifier MUST pass the retained `raw_tbs`; a re-encoded substitute MUST NOT be accepted.
 
 | Signature | Length | Rule |
 |---|---:|---|
@@ -133,6 +133,8 @@ Non-claims: this is not a wire freeze, implementation, security proof, or produc
 
 ## Parser slice implementation status (2026-11-16)
 
-Implemented in the isolated `boreas_proto::network_policy` module: bounded (16 KiB) deterministic-CBOR TBS encoder/parser for the candidate envelope and body, exact-byte round-trip parsing, RFC1918 canonical `/16` validation, and the documented `BOREAS-MGMT-OBJECT\0 || u16be(1) || u8(7) || u64be(len) || raw_tbs` signature-input adapter. Candidate object type `7` is encoded as a domain-specific numeric constant; the existing `ObjectType` enum remains unchanged. Fixed positive/negative byte-vector unit tests cover round-trip, malformed/non-shortest data, unsupported extension/critical field, trailing bytes, bad prefix and size cap.
+Implemented in the isolated `boreas_proto::network_policy` module: bounded (16 KiB) deterministic-CBOR TBS encoder/parser for the candidate envelope and body, exact-byte round-trip parsing, RFC1918 canonical `/16` validation, and the documented `BOREAS-MGMT-OBJECT\0 || u16be(2) || u8(7) || u64be(len) || raw_tbs` signature-input adapter. Candidate object type `7` is encoded as a domain-specific numeric constant; the existing `ObjectType` enum remains unchanged. Fixed positive/negative byte-vector unit tests cover round-trip, malformed/non-shortest data, unsupported extension/critical field, trailing bytes, bad prefix and size cap.
+
+**v2 explicit version gate:** the TBS schema, issuer id (`network-root-v2`) and signature-domain version all moved to 2 together (`SCHEMA_VERSION` / `SIGNATURE_DOMAIN_VERSION`, generation still 1). v1 TBS bytes — including a correctly v1-signed policy presented against the independent pin — MUST reject with `UnsupportedSchemaVersion` at decode/verify and in `require_default_runtime`; there is no v1 fallback. Independent pin fingerprint, freshness window, routing/scope checks are unchanged.
 
 This slice does **not** implement either signature verification (including the required dual-signature AND), issue or return any `VerifiedToken`, integrate a bundle carrier, modify daemon/config behavior, or open a custom overlay prefix. Signature verification remains the next slice; no production acceptance or wire freeze is claimed. No local tests/build/syntax/format checks were run for this slice.

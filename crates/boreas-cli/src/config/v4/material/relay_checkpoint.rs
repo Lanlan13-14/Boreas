@@ -495,16 +495,15 @@ mod tests {
     fn fixture() -> (PKey<Private>, PKey<Private>, NetworkRootPin, VerifiedNetworkContextForTest) {
         use std::sync::OnceLock;
         static CACHE: OnceLock<(PKey<Private>, PKey<Private>)> = OnceLock::new();
+        // ML-DSA-only migration: `ed` slot now holds the same ML-DSA-65
+        // key (kept for source-shape compatibility); production reads pq.
         let (ed, pq) = CACHE.get_or_init(|| {
-            (
-                PKey::generate_ed25519().unwrap(),
-                PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[7; 32]).unwrap(),
-            )
+            let pq = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[7; 32]).unwrap();
+            (pq.clone(), pq)
         }).clone();
         let net = [3; 16];
         let pin = NetworkRootPin::provisioned(
             net,
-            ed.public_key_to_der().unwrap(),
             MldsaParameterSet::Mldsa65,
             pq.public_key_to_der().unwrap(),
         )
@@ -513,14 +512,14 @@ mod tests {
             net_id: net,
             root_key_fingerprint: pin.fingerprint().unwrap(),
             overlay_base: [10, 20, 0, 0],
-            version: 1,
+            version: boreas_proto::network_policy::SCHEMA_VERSION,
             seq: 1,
             issued_at: 10,
             expires: 1000,
         };
         let policy_raw = candidate.encode_tbs().unwrap();
         let m = NetworkPolicyCandidate::signature_input(&policy_raw).unwrap();
-        let policy = verify_network_policy(&policy_raw, &sign(&ed, &m), &sign(&pq, &m), &pin, net, 15)
+        let policy = verify_network_policy(&policy_raw, &sign(&pq, &m), &pin, net, 15)
             .unwrap()
             .require_default_runtime()
             .unwrap();
@@ -529,7 +528,7 @@ mod tests {
     type VerifiedNetworkContextForTest = boreas_pki::VerifiedNetworkContext;
 
     fn grant(policy_digest: [u8; 32], sequence: u64) -> VerifiedCoreRelayGrant {
-        let (ed, pq, pin, policy) = fixture();
+        let (_ed, pq, pin, policy) = fixture();
         let g = CoreRelayGrant {
             net: [3; 16],
             policy_digest,
@@ -554,7 +553,7 @@ mod tests {
         let raw = g.encode().unwrap();
         let mut msg = RELAY_DOMAIN.to_vec();
         msg.extend_from_slice(&raw);
-        verify_relay(&raw, &sign(&ed, &msg), &sign(&pq, &msg), &pin, &policy, 50).unwrap()
+        verify_relay(&raw, &sign(&pq, &msg), &pin, &policy, 50).unwrap()
     }
 
     fn tmpdir(tag: &str) -> PathBuf {
@@ -605,13 +604,14 @@ mod tests {
         let owner = fs::metadata(&dir).unwrap().uid();
         let (_ed, _pq, _pin, policy_a) = fixture();
         // Foreign root+policy, same net/policy validity shape, validly signed.
-        let ed2 = PKey::generate_ed25519().unwrap();
+        let pq2_pre = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[20; 32]).unwrap();
+        let _ed2 = pq2_pre.clone();
         let pq2 = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[21; 32]).unwrap();
-        let pin2 = NetworkRootPin::provisioned([3; 16], ed2.public_key_to_der().unwrap(), MldsaParameterSet::Mldsa65, pq2.public_key_to_der().unwrap()).unwrap();
-        let cand2 = NetworkPolicyCandidate { net_id: [3; 16], root_key_fingerprint: pin2.fingerprint().unwrap(), overlay_base: [10, 20, 0, 0], version: 1, seq: 1, issued_at: 10, expires: 1000 };
+        let pin2 = NetworkRootPin::provisioned([3; 16], MldsaParameterSet::Mldsa65, pq2.public_key_to_der().unwrap()).unwrap();
+        let cand2 = NetworkPolicyCandidate { net_id: [3; 16], root_key_fingerprint: pin2.fingerprint().unwrap(), overlay_base: [10, 20, 0, 0], version: boreas_proto::network_policy::SCHEMA_VERSION, seq: 1, issued_at: 10, expires: 1000 };
         let raw2 = cand2.encode_tbs().unwrap();
         let m2 = NetworkPolicyCandidate::signature_input(&raw2).unwrap();
-        let policy_b = verify_network_policy(&raw2, &sign(&ed2, &m2), &sign(&pq2, &m2), &pin2, [3; 16], 15).unwrap().require_default_runtime().unwrap();
+        let policy_b = verify_network_policy(&raw2, &sign(&pq2, &m2), &pin2, [3; 16], 15).unwrap().require_default_runtime().unwrap();
         // Foreign grant verified under foreign root/policy.
         let g = CoreRelayGrant {
             net: [3; 16], policy_digest: policy_b.policy_digest(),
@@ -624,7 +624,7 @@ mod tests {
         };
         let raw = g.encode().unwrap();
         let mut msg = RELAY_DOMAIN.to_vec(); msg.extend_from_slice(&raw);
-        let foreign = verify_relay(&raw, &sign(&ed2, &msg), &sign(&pq2, &msg), &pin2, &policy_b, 50).unwrap();
+        let foreign = verify_relay(&raw, &sign(&pq2, &msg), &pin2, &policy_b, 50).unwrap();
         let anchor_path = dir.join("relay.anchor");
         let path = dir.join("relay.checkpoint");
         let anchor = LocalCheckpoint::create(&anchor_path, owner).unwrap();
@@ -655,13 +655,14 @@ mod tests {
         let owner = fs::metadata(&dir).unwrap().uid();
         let (_ed, _pq, _pin, policy_a) = fixture();
         // Foreign policy: different net/root (fresh keys, net [9;16]).
-        let ed2 = PKey::generate_ed25519().unwrap();
+        let pq2_pre = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[20; 32]).unwrap();
+        let _ed2 = pq2_pre.clone();
         let pq2 = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[8; 32]).unwrap();
-        let pin2 = NetworkRootPin::provisioned([9; 16], ed2.public_key_to_der().unwrap(), MldsaParameterSet::Mldsa65, pq2.public_key_to_der().unwrap()).unwrap();
-        let cand2 = NetworkPolicyCandidate { net_id: [9; 16], root_key_fingerprint: pin2.fingerprint().unwrap(), overlay_base: [10, 20, 0, 0], version: 1, seq: 1, issued_at: 10, expires: 1000 };
+        let pin2 = NetworkRootPin::provisioned([9; 16], MldsaParameterSet::Mldsa65, pq2.public_key_to_der().unwrap()).unwrap();
+        let cand2 = NetworkPolicyCandidate { net_id: [9; 16], root_key_fingerprint: pin2.fingerprint().unwrap(), overlay_base: [10, 20, 0, 0], version: boreas_proto::network_policy::SCHEMA_VERSION, seq: 1, issued_at: 10, expires: 1000 };
         let raw2 = cand2.encode_tbs().unwrap();
         let m2 = NetworkPolicyCandidate::signature_input(&raw2).unwrap();
-        let policy_b = verify_network_policy(&raw2, &sign(&ed2, &m2), &sign(&pq2, &m2), &pin2, [9; 16], 15).unwrap().require_default_runtime().unwrap();
+        let policy_b = verify_network_policy(&raw2, &sign(&pq2, &m2), &pin2, [9; 16], 15).unwrap().require_default_runtime().unwrap();
         let anchor_path = dir.join("relay.anchor");
         let path = dir.join("relay.checkpoint");
         let anchor = LocalCheckpoint::create(&anchor_path, owner).unwrap();

@@ -339,10 +339,7 @@ fn three_core_business_relay_over_kernel_tun() {
         ],
         relay_pairs: vec![(1, 3), (3, 1)],
         state_dirs: state_dirs.clone(),
-        root_keys: Some((
-            PKey::generate_ed25519().unwrap(),
-            crate::config::v4::control_provision::gen_mldsa65(),
-        )),
+        root_keys: Some(crate::config::v4::control_provision::gen_mldsa65()),
         // Host octet 7; full device_id is derived per home Core by Task C.
         edge_slots: vec![(7u8, 1, [10, 20, 1, 7])],
         // Signed Endpoints hosts (Task C re-signs each Core's Endpoints
@@ -362,8 +359,9 @@ fn three_core_business_relay_over_kernel_tun() {
     // separately for Core and Edge (the old fixture bug) produced two
     // different keypairs for the same device_id+generation, so the Core
     // verified the SignedAck against the first public key while the Edge
-    // signed with the second. The tuple is (envelope, ed_pem, pq_pem).
-    let mut slot_identities: Vec<(Vec<u8>, String, String)> = Vec::new();
+    // signed with the second. The tuple is (envelope, pq_pem) in the
+    // ML-DSA-only layout.
+    let mut slot_identities: Vec<(Vec<u8>, String)> = Vec::new();
     for member in provisioned.iter() {
         let pc = &member.control;
         let slot = &member.slots[0];

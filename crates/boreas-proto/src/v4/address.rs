@@ -6,10 +6,15 @@
 //! runtime. This candidate format is not a frozen interoperable wire registry.
 
 const MAGIC: &[u8; 4] = b"BADD";
+/// Address frame version byte (offset 4). v1 frames are rejected.
+pub const FRAME_VERSION: u8 = 2;
+/// Message tag for the v2 ML-DSA-65-only SignedAck. The v1 SignedAck tag (7,
+/// dual-signed with a 64-byte Ed25519 segment) is rejected, never parsed.
+pub const SIGNED_ACK_TAG_V2: u8 = 9;
 /// SignedAck bytes outside the variable-length body: header and binding
-/// (66) plus both signatures.
-const SIGNED_ACK_SIGNATURES: usize =
-    crate::v4_device_lease_ack::ED_SIGNATURE_LEN + crate::v4_device_lease_ack::PQ_SIGNATURE_LEN;
+/// (66) plus the ML-DSA-65 signature (v2; the v1 64-byte Ed25519 segment
+/// is rejected, never fallen back to).
+const SIGNED_ACK_SIGNATURES: usize = crate::v4_device_lease_ack::PQ_SIGNATURE_LEN;
 const SIGNED_ACK_FIXED: usize = 66 + SIGNED_ACK_SIGNATURES;
 pub const MAX_MESSAGE: usize = 4096;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,10 +41,10 @@ pub enum Message {
         lease: [u8; 16], epoch: u64, session: [u8; 16], address: [u8; 4],
         correlation: [u8; 16], certificate_hash: [u8; 32], expires: u64,
     },
-    /// Candidate dual-signed device ACK with independently decodable TBS.
+    /// Candidate ML-DSA-65-signed device ACK (v2) with independently decodable TBS.
     SignedAck {
         lease: [u8; 16], epoch: u64, session: [u8; 16], address: [u8; 4],
-        correlation: [u8; 16], tbs: Vec<u8>, ed25519: Vec<u8>, mldsa65: Vec<u8>,
+        correlation: [u8; 16], tbs: Vec<u8>, mldsa65: Vec<u8>,
     },
     Renew {
         lease: [u8; 16],
@@ -65,7 +70,7 @@ pub enum Message {
 impl Message {
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
         let mut b = MAGIC.to_vec();
-        b.push(1);
+        b.push(FRAME_VERSION);
         match self {
             Self::Allocate { nonce } => {
                 if *nonce == [0; 16] {
@@ -108,22 +113,20 @@ impl Message {
                 b.extend_from_slice(&expires.to_be_bytes());
             }
             Self::SignedAck { lease, epoch, session, address, correlation,
-                tbs, ed25519, mldsa65 } => {
+                tbs, mldsa65 } => {
                 if *correlation == [0; 16]
                     || !(crate::v4_device_lease_ack::TBS_MIN_LEN
                         ..=crate::v4_device_lease_ack::TBS_MAX_LEN)
                         .contains(&tbs.len())
-                    || ed25519.len() != crate::v4_device_lease_ack::ED_SIGNATURE_LEN
                     || mldsa65.len() != crate::v4_device_lease_ack::PQ_SIGNATURE_LEN
                 { return Err(Error); }
                 // Decode now, rather than deferring an alternate body encoding
                 // until after a live-authority or persistence operation.
                 crate::v4_device_lease_ack::AckBody::decode(tbs).map_err(|_| Error)?;
-                b.push(7);
+                b.push(SIGNED_ACK_TAG_V2);
                 binding(&mut b, lease, *epoch, session, address)?;
                 b.extend_from_slice(correlation);
                 b.extend_from_slice(tbs);
-                b.extend_from_slice(ed25519);
                 b.extend_from_slice(mldsa65);
             }
             Self::Renew {
@@ -144,7 +147,7 @@ impl Message {
         Ok(b)
     }
     pub fn decode(raw: &[u8]) -> Result<Self, Error> {
-        if raw.len() < 6 || raw.len() > MAX_MESSAGE || &raw[..4] != MAGIC || raw[4] != 1 {
+        if raw.len() < 6 || raw.len() > MAX_MESSAGE || &raw[..4] != MAGIC || raw[4] != FRAME_VERSION {
             return Err(Error);
         }
         let fixed = |offset: usize| -> Result<[u8; 16], Error> {
@@ -171,14 +174,13 @@ impl Message {
                 correlation: fixed(50)?, certificate_hash: raw[66..98].try_into().map_err(|_| Error)?,
                 expires: u64::from_be_bytes(raw[98..106].try_into().map_err(|_| Error)?),
             },
-            // Fixed fields, then the canonical body, then both fixed-size
-            // signatures: the body length follows from the total length.
-            7 if (SIGNED_ACK_FIXED + crate::v4_device_lease_ack::TBS_MIN_LEN
+            // Fixed fields, then the canonical body, then the fixed-size
+            // ML-DSA-65 signature: the body length follows from the total length.
+            SIGNED_ACK_TAG_V2 if (SIGNED_ACK_FIXED + crate::v4_device_lease_ack::TBS_MIN_LEN
                 ..=SIGNED_ACK_FIXED + crate::v4_device_lease_ack::TBS_MAX_LEN)
                 .contains(&raw.len()) =>
             {
                 let tbs_end = raw.len() - SIGNED_ACK_SIGNATURES;
-                let ed_end = tbs_end + crate::v4_device_lease_ack::ED_SIGNATURE_LEN;
                 let body = crate::v4_device_lease_ack::AckBody::decode(&raw[66..tbs_end])
                     .map_err(|_| Error)?;
                 let lease = fixed(6)?;
@@ -192,8 +194,8 @@ impl Message {
                     || body.address != address || body.nonce != correlation
                 { return Err(Error); }
                 Self::SignedAck { lease, epoch, session, address, correlation,
-                    tbs: raw[66..tbs_end].to_vec(), ed25519: raw[tbs_end..ed_end].to_vec(),
-                    mldsa65: raw[ed_end..].to_vec() }
+                    tbs: raw[66..tbs_end].to_vec(),
+                    mldsa65: raw[tbs_end..].to_vec() }
             }
     tag @ (3..=5 | 8) if raw.len() == if tag == 3 { 66 } else { 50 } => {
                 let lease = fixed(6)?;
@@ -257,7 +259,7 @@ mod tests {
     fn signed_ack_outer_fields_must_match_signed_body() {
         let message = Message::SignedAck { lease: [1; 16], epoch: 1, session: [2; 16],
             address: [10, 1, 1, 1], correlation: [3; 16], tbs: signed_tbs(),
-            ed25519: vec![4; 64], mldsa65: vec![5; 3309] };
+            mldsa65: vec![5; 3309] };
         let raw = message.encode().unwrap();
         for offset in [6, 22, 30, 46, 50] {
             let mut bad = raw.clone(); bad[offset] ^= 1;
@@ -279,7 +281,7 @@ mod tests {
             assert!(tbs.len() > crate::v4_device_lease_ack::TBS_LEN);
             let message = Message::SignedAck { lease: [1; 16], epoch: lease_epoch, session: [2; 16],
                 address: [10, 1, 1, 1], correlation: [3; 16], tbs,
-                ed25519: vec![4; 64], mldsa65: vec![5; 3309] };
+                mldsa65: vec![5; 3309] };
             let raw = message.encode().unwrap();
             assert_eq!(Message::decode(&raw).unwrap(), message);
             for n in [raw.len() - 1, raw.len() + 1] {
@@ -308,7 +310,7 @@ mod tests {
                 certificate_hash: [4; 32], expires: 100 },
             Message::SignedAck {
                 lease: [1; 16], epoch: 1, session: [2; 16], address: [10, 1, 1, 1],
-                correlation: [3; 16], tbs: signed_tbs(), ed25519: vec![4; 64],
+                correlation: [3; 16], tbs: signed_tbs(),
                 mldsa65: vec![5; 3309],
             },
             Message::Renew {
@@ -354,4 +356,35 @@ mod tests {
             .is_err()
         );
     }
+    #[test]
+    fn v1_signed_ack_frame_is_rejected_and_v2_tag_is_used() {
+        let message = Message::SignedAck { lease: [1; 16], epoch: 1, session: [2; 16],
+            address: [10, 1, 1, 1], correlation: [3; 16], tbs: signed_tbs(),
+            mldsa65: vec![5; 3309] };
+        let raw = message.encode().unwrap();
+        assert_eq!(raw[4], FRAME_VERSION);
+        assert_eq!(raw[5], SIGNED_ACK_TAG_V2);
+        assert_eq!(Message::decode(&raw).unwrap(), message);
+        // v1 frame version byte.
+        let mut v1_version = raw.clone();
+        v1_version[4] = 1;
+        assert!(Message::decode(&v1_version).is_err());
+        // v1 SignedAck tag (7) carrying the v2 layout.
+        let mut v1_tag = raw.clone();
+        v1_tag[5] = 7;
+        assert!(Message::decode(&v1_tag).is_err());
+        // v1 dual-signed layout: tag 7 with a 64-byte Ed25519 segment inserted
+        // before the ML-DSA-65 signature.
+        let mut v1_dual = raw[..66].to_vec();
+        v1_dual[4] = 1;
+        v1_dual[5] = 7;
+        v1_dual.extend_from_slice(&raw[66..]);
+        v1_dual.splice(66 + signed_tbs().len()..66 + signed_tbs().len(), vec![4u8; 64]);
+        assert!(Message::decode(&v1_dual).is_err());
+        // Truncated / extended v2 SignedAck still rejected.
+        let mut short = raw.clone();
+        short.pop();
+        assert!(Message::decode(&short).is_err());
+    }
+
 }

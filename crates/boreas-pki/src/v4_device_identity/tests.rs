@@ -9,19 +9,14 @@ fn sign(key: &PKey<Private>, bytes: &[u8]) -> Vec<u8> {
         .sign_oneshot_to_vec(bytes)
         .unwrap()
 }
-fn pair(seed: u8) -> (PKey<Private>, PKey<Private>) {
-    (
-        PKey::generate_ed25519().unwrap(),
-        PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[seed; 32]).unwrap(),
-    )
+fn pq_only(seed: u8) -> PKey<Private> {
+    PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[seed; 32]).unwrap()
 }
+const ROOT_DOMAIN: &[u8] = b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE-V2\0";
 struct Fixture {
-    root_ed: PKey<Private>,
     root_pq: PKey<Private>,
     pin: NetworkRootPin,
-    ia_ed: PKey<Private>,
     ia_pq: PKey<Private>,
-    device_ed: PKey<Private>,
     device_pq: PKey<Private>,
     grant: VerifiedIssuerAuthorization,
     policy: VerifiedNetworkContext,
@@ -31,12 +26,11 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let net = [0x31; 16];
-        let (root_ed, root_pq) = pair(1);
-        let (ia_ed, ia_pq) = pair(2);
-        let (device_ed, device_pq) = pair(3);
+        let root_pq = pq_only(1);
+        let ia_pq = pq_only(2);
+        let device_pq = pq_only(3);
         let pin = NetworkRootPin::provisioned(
             net,
-            root_ed.public_key_to_der().unwrap(),
             MldsaParameterSet::Mldsa65,
             root_pq.public_key_to_der().unwrap(),
         )
@@ -45,7 +39,7 @@ impl Fixture {
             net_id: net,
             root_key_fingerprint: pin.fingerprint().unwrap(),
             overlay_base: [10, 20, 0, 0],
-            version: 1,
+            version: boreas_proto::network_policy::SCHEMA_VERSION,
             seq: 1,
             issued_at: 100,
             expires: 1000,
@@ -54,7 +48,6 @@ impl Fixture {
         let msg = NetworkPolicyCandidate::signature_input(&tbs).unwrap();
         let policy = crate::verify_network_policy(
             &tbs,
-            &sign(&root_ed, &msg),
             &sign(&root_pq, &msg),
             &pin,
             net,
@@ -68,7 +61,6 @@ impl Fixture {
             issuer_key_id: vec![3],
             issuer_generation: 7,
             purpose: Purpose::Identity,
-            ed25519_public_key_der: ia_ed.public_key_to_der().unwrap(),
             mldsa_parameter_set: MldsaParameterSet::Mldsa65,
             mldsa_public_key_der: ia_pq.public_key_to_der().unwrap(),
             scope: Scope::Identity {
@@ -81,11 +73,10 @@ impl Fixture {
             may_delegate: false,
         };
         let tbs = candidate.encode_candidate().unwrap();
-        let mut msg = b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE\0".to_vec();
+        let mut msg = ROOT_DOMAIN.to_vec();
         msg.extend_from_slice(&tbs);
         let grant = root_authorization::verify_raw(
             &tbs,
-            &sign(&root_ed, &msg),
             &sign(&root_pq, &msg),
             &pin,
             net,
@@ -104,7 +95,6 @@ impl Fixture {
             expires: 800,
             previous_object_hash: None,
             home_core_id: 1,
-            ed25519_pub: device_ed.raw_public_key().unwrap().try_into().unwrap(),
             mldsa_pub: device_pq.raw_public_key().unwrap(),
             policy_epoch: 5,
             scope: vec![1, 2, 3],
@@ -117,12 +107,9 @@ impl Fixture {
             issuer_epoch: 4,
         };
         Self {
-            root_ed,
             root_pq,
             pin,
-            ia_ed,
             ia_pq,
-            device_ed,
             device_pq,
             grant,
             policy,
@@ -135,7 +122,6 @@ impl Fixture {
         let input = wire::signature_input(&tbs).unwrap();
         wire::Envelope {
             tbs,
-            ed25519: sign(&self.ia_ed, &input),
             mldsa65: sign(&self.ia_pq, &input),
         }
     }
@@ -163,7 +149,6 @@ fn stable_identity_tbs_golden_vectors() {
         expires: 800,
         previous_object_hash: None,
         home_core_id: 1,
-        ed25519_pub: [0x33; 32],
         mldsa_pub: vec![0x44; 1952],
         policy_epoch: 5,
         scope: vec![1, 2, 3],
@@ -182,7 +167,7 @@ fn stable_identity_tbs_golden_vectors() {
 }
 
 #[test]
-fn identity_dual_signatures_local_binding_and_provisioning() {
+fn identity_mldsa_only_signatures_local_binding_and_provisioning() {
     let f = Fixture::new();
     let raw = issue(
         &f.statement,
@@ -190,7 +175,6 @@ fn identity_dual_signatures_local_binding_and_provisioning() {
         &f.policy,
         f.expected,
         150,
-        &f.ia_ed.private_key_to_der().unwrap(),
         &f.ia_pq.private_key_to_der().unwrap(),
     )
     .unwrap();
@@ -200,7 +184,6 @@ fn identity_dual_signatures_local_binding_and_provisioning() {
         &f.policy,
         f.expected,
         150,
-        &f.device_ed.private_key_to_der().unwrap(),
         &f.device_pq.private_key_to_der().unwrap(),
     )
     .unwrap();
@@ -214,11 +197,10 @@ fn identity_dual_signatures_local_binding_and_provisioning() {
     );
     verify_local_key_binding(
         &verified,
-        &f.device_ed.private_key_to_der().unwrap(),
         &f.device_pq.private_key_to_der().unwrap(),
     )
     .unwrap();
-    let (other_ed, other_pq) = pair(4);
+    let other_pq = pq_only(4);
     assert!(
         provision_local(
             &raw,
@@ -226,23 +208,13 @@ fn identity_dual_signatures_local_binding_and_provisioning() {
             &f.policy,
             f.expected,
             150,
-            &other_ed.private_key_to_der().unwrap(),
-            &f.device_pq.private_key_to_der().unwrap()
+            &other_pq.private_key_to_der().unwrap()
         )
         .is_err()
     );
     assert!(
         verify_local_key_binding(
             &verified,
-            &other_ed.private_key_to_der().unwrap(),
-            &f.device_pq.private_key_to_der().unwrap()
-        )
-        .is_err()
-    );
-    assert!(
-        verify_local_key_binding(
-            &verified,
-            &f.device_ed.private_key_to_der().unwrap(),
             &other_pq.private_key_to_der().unwrap()
         )
         .is_err()
@@ -254,43 +226,25 @@ fn identity_dual_signatures_local_binding_and_provisioning() {
             &f.policy,
             f.expected,
             150,
-            &other_ed.private_key_to_der().unwrap(),
-            &f.ia_pq.private_key_to_der().unwrap()
-        )
-        .is_err()
-    );
-    assert!(
-        issue(
-            &f.statement,
-            &f.grant,
-            &f.policy,
-            f.expected,
-            150,
-            &f.ia_ed.private_key_to_der().unwrap(),
             &other_pq.private_key_to_der().unwrap()
         )
         .is_err()
     );
     let msg = b"caller-supplied protocol transcript";
-    let ed = sign(&f.device_ed, msg);
     let pq = sign(&f.device_pq, msg);
-    verified.verify_dual_signature(msg, &ed, &pq, 150).unwrap();
-    assert!(verified.verify_dual_signature(msg, &ed, &pq, 800).is_err());
+    verified.verify_mldsa_signature(msg, &pq, 150).unwrap();
+    assert!(verified.verify_mldsa_signature(msg, &pq, 800).is_err());
     assert!(
         verified
-            .verify_dual_signature(b"other transcript", &ed, &pq, 150)
+            .verify_mldsa_signature(b"other transcript", &pq, 150)
             .is_err()
     );
     assert!(
         verified
-            .verify_dual_signature(msg, &sign(&other_ed, msg), &pq, 150)
+            .verify_mldsa_signature(msg, &sign(&other_pq, msg), 150)
             .is_err()
     );
-    assert!(
-        verified
-            .verify_dual_signature(msg, &ed, &sign(&other_pq, msg), 150)
-            .is_err()
-    );
+    assert!(verified.verify_mldsa_signature(msg, &pq[..64], 150).is_err());
 }
 
 #[test]
@@ -299,20 +253,11 @@ fn reject_signature_swaps_tampering_and_cross_domain_replay() {
     let signed = f.sign_statement(&f.statement);
     let raw = signed.encode().unwrap();
     assert!(f.verify(&raw, f.expected, 150).is_ok());
-    for which in 0..2 {
-        let mut bad = signed.clone();
-        if which == 0 {
-            bad.ed25519[0] ^= 1;
-        } else {
-            bad.mldsa65[0] ^= 1;
-        }
-        assert!(f.verify(&bad.encode().unwrap(), f.expected, 150).is_err());
-    }
-    let (wrong_ed, wrong_pq) = pair(9);
-    let input = wire::signature_input(&signed.tbs).unwrap();
     let mut bad = signed.clone();
-    bad.ed25519 = sign(&wrong_ed, &input);
+    bad.mldsa65[0] ^= 1;
     assert!(f.verify(&bad.encode().unwrap(), f.expected, 150).is_err());
+    let wrong_pq = pq_only(9);
+    let input = wire::signature_input(&signed.tbs).unwrap();
     let mut bad = signed.clone();
     bad.mldsa65 = sign(&wrong_pq, &input);
     assert!(f.verify(&bad.encode().unwrap(), f.expected, 150).is_err());
@@ -324,8 +269,13 @@ fn reject_signature_swaps_tampering_and_cross_domain_replay() {
     let mut wrong_domain = b"BOREAS-NEXT-REVOKE\0".to_vec();
     wrong_domain.extend_from_slice(&input[wire::DOMAIN.len()..]);
     let mut bad = signed;
-    bad.ed25519 = sign(&f.ia_ed, &wrong_domain);
     bad.mldsa65 = sign(&f.ia_pq, &wrong_domain);
+    assert!(f.verify(&bad.encode().unwrap(), f.expected, 150).is_err());
+    // A v1-domain (BOREAS-NEXT-IDENTITY) signature must not verify under v2.
+    let mut v1_domain = b"BOREAS-NEXT-IDENTITY\0".to_vec();
+    v1_domain.extend_from_slice(&input[b"BOREAS-NEXT-IDENTITY-V2\0".len()..]);
+    let mut bad = f.sign_statement(&f.statement);
+    bad.mldsa65 = sign(&f.ia_pq, &v1_domain);
     assert!(f.verify(&bad.encode().unwrap(), f.expected, 150).is_err());
 }
 
@@ -433,10 +383,9 @@ fn canonical_bounded_parser_rejects_alternates_and_extensions() {
 fn root_delegation_must_verify_and_authorize_identity_edge_and_home_core() {
     let f = Fixture::new();
     let net = f.statement.net_id;
-    let (root_ed, root_pq) = pair(20);
+    let root_pq = pq_only(20);
     let pin = NetworkRootPin::provisioned(
         net,
-        root_ed.public_key_to_der().unwrap(),
         MldsaParameterSet::Mldsa65,
         root_pq.public_key_to_der().unwrap(),
     )
@@ -446,7 +395,6 @@ fn root_delegation_must_verify_and_authorize_identity_edge_and_home_core() {
         issuer_key_id: vec![3],
         issuer_generation: 7,
         purpose: Purpose::Identity,
-        ed25519_public_key_der: f.ia_ed.public_key_to_der().unwrap(),
         mldsa_parameter_set: MldsaParameterSet::Mldsa65,
         mldsa_public_key_der: f.ia_pq.public_key_to_der().unwrap(),
         scope: Scope::Identity {
@@ -459,17 +407,13 @@ fn root_delegation_must_verify_and_authorize_identity_edge_and_home_core() {
         may_delegate: false,
     };
     let tbs = candidate.encode_candidate().unwrap();
-    let mut input = b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE\0".to_vec();
+    let mut input = ROOT_DOMAIN.to_vec();
     input.extend_from_slice(&tbs);
-    let sig_ed = sign(&root_ed, &input);
     let sig_pq = sign(&root_pq, &input);
-    let mut corrupt = sig_ed.clone();
-    corrupt[0] ^= 1;
-    assert!(root_authorization::verify_raw(&tbs, &corrupt, &sig_pq, &pin, net, 150).is_err());
     let mut corrupt = sig_pq.clone();
     corrupt[0] ^= 1;
-    assert!(root_authorization::verify_raw(&tbs, &sig_ed, &corrupt, &pin, net, 150).is_err());
-    let foreign = root_authorization::verify_raw(&tbs, &sig_ed, &sig_pq, &pin, net, 150).unwrap();
+    assert!(root_authorization::verify_raw(&tbs, &corrupt, &pin, net, 150).is_err());
+    let foreign = root_authorization::verify_raw(&tbs, &sig_pq, &pin, net, 150).unwrap();
     let raw = f.sign_statement(&f.statement).encode().unwrap();
     assert!(verify(&raw, &foreign, &f.policy, f.expected, 150).is_err());
     // Even with a correctly signed issuer and matching raw keys, the policy's
@@ -487,11 +431,10 @@ fn root_delegation_must_verify_and_authorize_identity_edge_and_home_core() {
         let mut altered = candidate.clone();
         altered.scope = scope;
         let tbs = altered.encode_candidate().unwrap();
-        let mut input = b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE\0".to_vec();
+        let mut input = ROOT_DOMAIN.to_vec();
         input.extend_from_slice(&tbs);
         let grant = root_authorization::verify_raw(
             &tbs,
-            &sign(&f.root_ed, &input),
             &sign(&f.root_pq, &input),
             &f.pin,
             net,
@@ -500,4 +443,25 @@ fn root_delegation_must_verify_and_authorize_identity_edge_and_home_core() {
         .unwrap();
         assert!(verify(&raw, &grant, &f.policy, f.expected, 150).is_err());
     }
+}
+
+#[test]
+fn v1_dual_signature_envelope_is_rejected() {
+    let f = Fixture::new();
+    let v2 = f.statement.encode().unwrap();
+    assert!(wire::DeviceIdentity::decode(&v2).is_ok());
+    // v1-shaped envelope: 3-entry map {0:tbs, 1:ed25519-64, 2:mldsa65-3309}.
+    let mut v1_env = vec![0xa3u8];
+    let put = |b: &mut Vec<u8>, k: u8, v: &[u8]| {
+        b.push(k);
+        let n = v.len();
+        if n < 24 { b.push(0x40 | n as u8); }
+        else if n <= 255 { b.extend_from_slice(&[0x58, n as u8]); }
+        else { b.push(0x59); b.extend_from_slice(&(n as u16).to_be_bytes()); }
+        b.extend_from_slice(v);
+    };
+    put(&mut v1_env, 0, &v2);
+    put(&mut v1_env, 1, &[9u8; 64]);
+    put(&mut v1_env, 2, &[10u8; 3309]);
+    assert!(wire::Envelope::decode(&v1_env).is_err());
 }

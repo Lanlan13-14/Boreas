@@ -3,11 +3,11 @@
 //! Two objects are defined, and neither extends `objects::ObjectType` nor the
 //! management-object profile:
 //!
-//! * [`DnsSignerGrant`] — a NetworkRoot dual-signed authorization of one
+//! * [`DnsSignerGrant`] — a NetworkRoot ML-DSA-65-signed authorization of one
 //!   separate DNS signer key pair. Its `purpose` byte and `signer_key_id` are
 //!   fixed, so an identity-authority or route-authority grant cannot be replayed
 //!   as a DNS issuer.
-//! * [`DnsAuthority`] — a DnsSigner dual-signed zone/VIP/record authority. It is
+//! * [`DnsAuthority`] — a DnsSigner ML-DSA-65-signed zone/VIP/record authority. It is
 //!   bound to one exact verified NetworkPolicy TBS digest, one zone origin, one
 //!   permanent VIP claim per node id, and one record set whose addresses must be
 //!   claimed by that same object.
@@ -33,7 +33,14 @@ use crate::objects::SIGNATURE_DOMAIN;
 /// Hard cap applied before parsing any candidate; identical to the sibling
 /// candidate profile so one bound covers every management-plane object.
 pub const MAX_TBS_LEN: usize = 16 * 1024;
-pub const SCHEMA_VERSION: u64 = 1;
+/// ML-DSA-65-only profile version. The v1 dual-signed layout (Ed25519 key field
+/// in the grant's signer-key map and signature-domain version byte 1) is
+/// rejected structurally: v1 TBS bytes fail the schema-version and key-map
+/// checks, and v1 signature inputs are never constructed here.
+pub const SCHEMA_VERSION: u64 = 2;
+/// Version byte placed in the domain-separated signature input. v1 used `1`;
+/// this profile only constructs/verifies version `2`.
+pub const SIGNATURE_DOMAIN_VERSION: u16 = 2;
 /// Candidate object types for the domain-separated signature input. These are
 /// deliberately *not* `objects::ObjectType` discriminants.
 pub const SIGNER_GRANT_OBJECT_TYPE: u8 = 8;
@@ -42,15 +49,14 @@ pub const AUTHORITY_OBJECT_TYPE: u8 = 9;
 /// core-operational grants use other values in their own profiles.
 pub const DNS_SIGNER_PURPOSE: u64 = 1;
 /// The signer key id this profile accepts. It is distinct from
-/// `network-policy`'s `network-root-v1` and from any identity issuer key id.
-pub const DNS_SIGNER_KEY_ID: &[u8] = b"dns-authority-v1";
+/// `network-policy`'s `network-root-v2` and from any identity issuer key id.
+pub const DNS_SIGNER_KEY_ID: &[u8] = b"dns-authority-v2";
 /// ML-DSA-65 is the only parameter set the reviewed backend verifies here.
 pub const MLDSA_PARAMETER_SET_65: u64 = 65;
 pub const TYPE_A: u16 = 1;
 pub const TYPE_AAAA: u16 = 28;
 pub const MAX_ZONE_LEN: usize = 253;
 pub const MAX_LABEL_LEN: usize = 63;
-pub const MAX_ED25519_KEY_DER: usize = 256;
 pub const MAX_MLDSA_KEY_DER: usize = 2048;
 pub const MAX_VIP_CLAIMS: usize = 64;
 pub const MAX_RECORDS: usize = 128;
@@ -64,7 +70,7 @@ pub enum Error {
 }
 
 /// NetworkRoot-authorized DNS signer key binding. Untrusted until the pki layer
-/// verifies both root signatures over [`DnsSignerGrant::signature_input`].
+/// verifies the root ML-DSA-65 signature over [`DnsSignerGrant::signature_input`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DnsSignerGrant {
     pub net_id: [u8; 16],
@@ -73,7 +79,6 @@ pub struct DnsSignerGrant {
     pub sequence: u64,
     pub not_before: u64,
     pub expires: u64,
-    pub ed25519_public_key_der: Vec<u8>,
     pub mldsa_parameter_set: u64,
     pub mldsa_public_key_der: Vec<u8>,
 }
@@ -101,7 +106,7 @@ pub struct DnsRecordEntry {
 }
 
 /// DnsSigner-authorized zone/VIP/record authority. Untrusted until the pki layer
-/// verifies both signer signatures over [`DnsAuthority::signature_input`].
+/// verifies the signer ML-DSA-65 signature over [`DnsAuthority::signature_input`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DnsAuthority {
     pub net_id: [u8; 16],
@@ -130,11 +135,6 @@ impl DnsSignerGrant {
         }
         if self.not_before >= self.expires {
             return Err(Error::Invalid("time window"));
-        }
-        if self.ed25519_public_key_der.is_empty()
-            || self.ed25519_public_key_der.len() > MAX_ED25519_KEY_DER
-        {
-            return Err(Error::Invalid("ed25519 key"));
         }
         if self.mldsa_parameter_set != MLDSA_PARAMETER_SET_65 {
             return Err(Error::Invalid("mldsa parameter set"));
@@ -171,12 +171,10 @@ impl DnsSignerGrant {
         uint(&mut out, 8);
         uint(&mut out, self.expires);
         uint(&mut out, 9);
-        map(&mut out, 3);
+        map(&mut out, 2);
         uint(&mut out, 0);
-        bytes(&mut out, &self.ed25519_public_key_der);
-        uint(&mut out, 1);
         uint(&mut out, self.mldsa_parameter_set);
-        uint(&mut out, 2);
+        uint(&mut out, 1);
         bytes(&mut out, &self.mldsa_public_key_der);
         if out.len() > MAX_TBS_LEN {
             return Err(Error::TooLarge);
@@ -205,7 +203,7 @@ impl DnsSignerGrant {
             return Err(Error::Invalid("purpose"));
         }
         r.key(4)?;
-        if r.blob(MAX_ED25519_KEY_DER + DNS_SIGNER_KEY_ID.len())? != DNS_SIGNER_KEY_ID {
+        if r.blob(256 + DNS_SIGNER_KEY_ID.len())? != DNS_SIGNER_KEY_ID {
             return Err(Error::Invalid("signer key id"));
         }
         r.key(5)?;
@@ -217,12 +215,10 @@ impl DnsSignerGrant {
         r.key(8)?;
         let expires = r.uint()?;
         r.key(9)?;
-        r.container(5, 3)?;
+        r.container(5, 2)?;
         r.key(0)?;
-        let ed25519_public_key_der = r.blob(MAX_ED25519_KEY_DER)?.to_vec();
-        r.key(1)?;
         let mldsa_parameter_set = r.uint()?;
-        r.key(2)?;
+        r.key(1)?;
         let mldsa_public_key_der = r.blob(MAX_MLDSA_KEY_DER)?.to_vec();
         if r.i != raw.len() {
             return Err(Error::Invalid("trailing bytes"));
@@ -234,7 +230,6 @@ impl DnsSignerGrant {
             sequence,
             not_before,
             expires,
-            ed25519_public_key_der,
             mldsa_parameter_set,
             mldsa_public_key_der,
         };
@@ -242,7 +237,7 @@ impl DnsSignerGrant {
         Ok(value)
     }
 
-    /// Domain-separated bytes for the NetworkRoot Ed25519 + ML-DSA AND check.
+    /// Domain-separated bytes for the NetworkRoot ML-DSA-65 check (v2 domain).
     pub fn signature_input(raw_tbs: &[u8]) -> Result<Vec<u8>, Error> {
         signature_input(raw_tbs, SIGNER_GRANT_OBJECT_TYPE)
     }
@@ -417,7 +412,7 @@ impl DnsAuthority {
         r.key(6)?;
         let expires = r.uint()?;
         r.key(7)?;
-        if r.blob(MAX_ED25519_KEY_DER)? != DNS_SIGNER_KEY_ID {
+        if r.blob(256)? != DNS_SIGNER_KEY_ID {
             return Err(Error::Invalid("signer key id"));
         }
         r.key(8)?;
@@ -472,7 +467,7 @@ impl DnsAuthority {
         Ok(value)
     }
 
-    /// Domain-separated bytes for the DnsSigner Ed25519 + ML-DSA AND check.
+    /// Domain-separated bytes for the DnsSigner ML-DSA-65 check (v2 domain).
     pub fn signature_input(raw_tbs: &[u8]) -> Result<Vec<u8>, Error> {
         signature_input(raw_tbs, AUTHORITY_OBJECT_TYPE)
     }
@@ -484,7 +479,7 @@ pub(crate) fn signature_input(raw_tbs: &[u8], object_type: u8) -> Result<Vec<u8>
     }
     let mut out = Vec::with_capacity(SIGNATURE_DOMAIN.len() + 11 + raw_tbs.len());
     out.extend_from_slice(SIGNATURE_DOMAIN);
-    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&SIGNATURE_DOMAIN_VERSION.to_be_bytes());
     out.push(object_type);
     out.extend_from_slice(&(raw_tbs.len() as u64).to_be_bytes());
     out.extend_from_slice(raw_tbs);
@@ -697,8 +692,8 @@ mod tests {
         }
     }
 
-    /// Independent fixed vector: map(10), net_id, policy digest, schema, zone,
-    /// sequence, issued, expires, signer key id, one VIP claim, one A record.
+    /// Independent fixed vector (v2): map(10), net_id, policy digest, schema 2,
+    /// zone, sequence, issued, expires, signer key id v2, one VIP claim, one A record.
     const POSITIVE_AUTHORITY_TBS: &str = concat!(
         "aa 00 50 ",
         "01 01 01 01 01 01 01 01 ",
@@ -708,8 +703,8 @@ mod tests {
         "02 02 02 02 02 02 02 02 ",
         "02 02 02 02 02 02 02 02 ",
         "02 02 02 02 02 02 02 02 ",
-        "02 01 03 49 62 2e 65 78 61 6d 70 6c 65 04 01 05 0a 06 14 ",
-        "07 50 64 6e 73 2d 61 75 74 68 6f 72 69 74 79 2d 76 31 ",
+        "02 02 03 49 62 2e 65 78 61 6d 70 6c 65 04 01 05 0a 06 14 ",
+        "07 50 64 6e 73 2d 61 75 74 68 6f 72 69 74 79 2d 76 32 ",
         "08 81 a3 00 19 03 01 01 44 0a 14 03 01 02 50 ",
         "00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 ",
         "09 81 a3 00 4b 61 2e 62 2e 65 78 61 6d 70 6c 65 01 01 02 44 0a 14 03 01",
@@ -722,7 +717,7 @@ mod tests {
         assert_eq!(raw.len(), 146);
         assert_eq!(DnsAuthority::decode_tbs(&raw).unwrap(), authority_sample());
         assert_eq!(authority_sample().encode_tbs().unwrap(), raw);
-        let mut expected = b"BOREAS-MGMT-OBJECT\0\x00\x01\x09\0\0\0\0\0\0\0\x92".to_vec();
+        let mut expected = b"BOREAS-MGMT-OBJECT\0\x00\x02\x09\0\0\0\0\0\0\0\x92".to_vec();
         expected.extend_from_slice(&raw);
         assert_eq!(
             DnsAuthority::signature_input(&raw).unwrap(),
@@ -740,7 +735,6 @@ mod tests {
             sequence: 3,
             not_before: 10,
             expires: 20,
-            ed25519_public_key_der: vec![0xaa; 44],
             mldsa_parameter_set: MLDSA_PARAMETER_SET_65,
             mldsa_public_key_der: vec![0xbb; 1975],
         };
@@ -754,19 +748,74 @@ mod tests {
             DnsSignerGrant::signature_input(&raw).unwrap(),
             DnsAuthority::signature_input(&raw).unwrap()
         );
-        // An identity issuer key id is not a DNS signer key id.
-        let mut identity = grant.clone();
-        identity.ed25519_public_key_der = vec![0xaa; 44];
-        assert_eq!(identity.encode_tbs().unwrap(), raw);
+        // The signer-key map is ML-DSA-only (2 entries): a v1-shaped map with
+        // an Ed25519 entry inserted is rejected, never re-wrapped.
         let mut wrong_param = grant.clone();
         wrong_param.mldsa_parameter_set = 87;
         assert_eq!(
             wrong_param.encode_tbs(),
             Err(Error::Invalid("mldsa parameter set"))
         );
-        let mut empty_key = grant;
-        empty_key.ed25519_public_key_der.clear();
-        assert_eq!(empty_key.encode_tbs(), Err(Error::Invalid("ed25519 key")));
+        let mut empty_key = grant.clone();
+        empty_key.mldsa_public_key_der.clear();
+        assert_eq!(empty_key.encode_tbs(), Err(Error::Invalid("mldsa key")));
+        // v1 authority TBS (schema 1, dns-authority-v1 key id) is rejected.
+        let v1 = hex(POSITIVE_AUTHORITY_TBS_V1);
+        assert!(DnsAuthority::decode_tbs(&v1).is_err());
+        // A v1 grant TBS (schema 1, 3-entry signer-key map with Ed25519) is
+        // rejected even when its trailing structure is otherwise canonical.
+        assert!(DnsSignerGrant::decode_tbs(&grant_v1_tbs(&grant)).is_err());
+    }
+
+    /// The retired v1 authority encoding: schema 1 and key id `dns-authority-v1`.
+    const POSITIVE_AUTHORITY_TBS_V1: &str = concat!(
+        "aa 00 50 ",
+        "01 01 01 01 01 01 01 01 ",
+        "01 01 01 01 01 01 01 01 ",
+        "01 58 20 ",
+        "02 02 02 02 02 02 02 02 ",
+        "02 02 02 02 02 02 02 02 ",
+        "02 02 02 02 02 02 02 02 ",
+        "02 02 02 02 02 02 02 02 ",
+        "02 01 03 49 62 2e 65 78 61 6d 70 6c 65 04 01 05 0a 06 14 ",
+        "07 50 64 6e 73 2d 61 75 74 68 6f 72 69 74 79 2d 76 31 ",
+        "08 81 a3 00 19 03 01 01 44 0a 14 03 01 02 50 ",
+        "00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 ",
+        "09 81 a3 00 4b 61 2e 62 2e 65 78 61 6d 70 6c 65 01 01 02 44 0a 14 03 01",
+    );
+
+    /// Build the retired v1 grant TBS bytes for `grant` (schema 1, purpose/key-id
+    /// v1, signer-key map with an Ed25519 entry first) to prove fail-closed rejection.
+    fn grant_v1_tbs(grant: &DnsSignerGrant) -> Vec<u8> {
+        let mut out = Vec::new();
+        map(&mut out, 10);
+        uint(&mut out, 0);
+        bytes(&mut out, &grant.net_id);
+        uint(&mut out, 1);
+        bytes(&mut out, &grant.policy_digest);
+        uint(&mut out, 2);
+        uint(&mut out, 1); // v1 schema
+        uint(&mut out, 3);
+        uint(&mut out, DNS_SIGNER_PURPOSE);
+        uint(&mut out, 4);
+        bytes(&mut out, b"dns-authority-v1");
+        uint(&mut out, 5);
+        uint(&mut out, grant.signer_generation);
+        uint(&mut out, 6);
+        uint(&mut out, grant.sequence);
+        uint(&mut out, 7);
+        uint(&mut out, grant.not_before);
+        uint(&mut out, 8);
+        uint(&mut out, grant.expires);
+        uint(&mut out, 9);
+        map(&mut out, 3);
+        uint(&mut out, 0);
+        bytes(&mut out, &[0xaa; 44]); // v1 Ed25519 entry
+        uint(&mut out, 1);
+        uint(&mut out, grant.mldsa_parameter_set);
+        uint(&mut out, 2);
+        bytes(&mut out, &grant.mldsa_public_key_der);
+        out
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 //! Four real nodes on loopback: one `IdentityAuthority`, an Edge/Core pair, a
 //! Core/Core pair, a single Core relay hop, and a directory built from real
-//! dual-signed management objects. These are library-level TLS tests: they
+//! ML-DSA-65-signed management objects. These are library-level TLS tests: they
 //! start no daemon process and wait for no daemon readiness.
 //!
 //! What this file demonstrates:
@@ -15,7 +15,7 @@
 //!   relay budget is derived from [`MeshTopology`], but the topology remains a
 //!   planning model and is not a route authorization;
 //! * endpoint-to-endpoint E2E TLS over one authenticated hop session;
-//! * a `DirectoryIngest` fed with real dual-signed `NodeIdentity`, `AttachmentLease`
+//! * a `DirectoryIngest` fed with real ML-DSA-65-signed `NodeIdentity`, `AttachmentLease`
 //!   and `CoreLsa` objects, converged across two replicas over bounded pages, with
 //!   an unverifiable object rejected and a same-version fork preserved as two
 //!   original signed objects.
@@ -68,7 +68,7 @@ use boreas_tunnel::{
     PqWgInnerAcceptor, PqWgInnerConnector, VerifiedNodeIdentity,
 };
 use openssl::{
-    pkey::{Id, KeyType, PKey, Private},
+    pkey::{KeyType, PKey, Private},
     sha::sha256,
     sign::Signer,
     x509::{X509, X509Req},
@@ -341,13 +341,10 @@ fn pki() -> &'static Temp {
 fn verified_default_policy() -> VerifiedNetworkContext {
     static POLICY: OnceLock<VerifiedNetworkContext> = OnceLock::new();
     *POLICY.get_or_init(|| {
-        let ed =
-            PKey::private_key_from_raw_bytes(&[0x39; 32], Id::ED25519).expect("policy Ed root");
         let pq = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[0x73; 32])
             .expect("policy ML-DSA root");
         let pin = boreas_pki::root_authorization::NetworkRootPin::provisioned(
             NET,
-            ed.public_key_to_der().expect("policy Ed public"),
             MldsaParameterSet::Mldsa65,
             pq.public_key_to_der().expect("policy ML-DSA public"),
         )
@@ -356,35 +353,30 @@ fn verified_default_policy() -> VerifiedNetworkContext {
             net_id: NET,
             root_key_fingerprint: pin.fingerprint().expect("fingerprint"),
             overlay_base: [10, 20, 0, 0],
-            version: 1,
+            version: boreas_proto::network_policy::SCHEMA_VERSION,
             seq: 1,
             issued_at: 1,
             expires: u64::MAX,
         };
         let raw = candidate.encode_tbs().expect("policy TBS");
         let message = NetworkPolicyCandidate::signature_input(&raw).expect("policy input");
-        let mut ed_signer = Signer::new_without_digest(&ed).expect("policy Ed signer");
-        let ed_sig = ed_signer
-            .sign_oneshot_to_vec(&message)
-            .expect("policy Ed signature");
         let mut pq_signer = Signer::new_without_digest(&pq).expect("policy ML-DSA signer");
         let pq_sig = pq_signer
             .sign_oneshot_to_vec(&message)
             .expect("policy ML-DSA signature");
-        verify_network_policy(&raw, &ed_sig, &pq_sig, &pin, NET, NOW_US)
+        verify_network_policy(&raw, &pq_sig, &pin, NET, NOW_US)
             .expect("signed network policy")
             .require_default_runtime()
             .expect("default runtime policy")
     })
 }
 
-/// One node's real identity material. The Ed25519 and ML-DSA private keys are
-/// the node's own management-signing keys, not a test shortcut: they are the
-/// keys bound into the signed `NodeIdentity`.
+/// One node's real identity material. The ML-DSA private key is the node's
+/// own management-signing key, not a test shortcut: it is the key bound into
+/// the signed `NodeIdentity`.
 struct IssuedNode {
     object: VerifiedObject,
     node_id: u16,
-    ed: PKey<Private>,
     ml: PKey<Private>,
 }
 
@@ -394,7 +386,6 @@ struct NodeSpec {
     vip_octet: u8,
     generation: u64,
     role: ObjectRole,
-    ed_seed: u8,
 }
 
 fn pki_role(role: ObjectRole) -> PkiNodeRole {
@@ -406,14 +397,12 @@ fn pki_role(role: ObjectRole) -> PkiNodeRole {
 }
 
 fn identity_authority() -> IdentityAuthority {
-    let ed = PKey::private_key_from_raw_bytes(&[0x51; 32], Id::ED25519).expect("issuer Ed");
     let ml = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[0x52; 32])
         .expect("issuer ML-DSA");
     IdentityAuthority::from_pkcs8_der(
         NET,
         b"mesh-test-identity-authority".to_vec(),
         1,
-        &ed.private_key_to_pkcs8().expect("issuer Ed PKCS8"),
         &ml.private_key_to_pkcs8().expect("issuer ML-DSA PKCS8"),
     )
     .expect("IdentityAuthority")
@@ -437,13 +426,6 @@ fn issue_node(
         .expect("parse signed CSR")
         .to_der()
         .expect("CSR DER");
-    let ed = PKey::private_key_from_raw_bytes(&[spec.ed_seed; 32], Id::ED25519)
-        .expect("node Ed25519 key");
-    let ed_public: [u8; 32] = ed
-        .raw_public_key()
-        .expect("node Ed25519 public")
-        .try_into()
-        .expect("Ed25519 length");
     let node_id = boreas_pki::node_id(spec.home_core, spec.vip_octet, pki_role(spec.role))
         .expect("node id mapping");
     let body = authority
@@ -454,7 +436,6 @@ fn issue_node(
                 vip_octet: spec.vip_octet,
                 role: pki_role(spec.role),
                 identity_generation: spec.generation,
-                identity_pub_ed25519: ed_public,
                 not_before_us: 1_000_000,
                 expires_us: 9_000_000_000_000_000,
                 scope: Vec::new(),
@@ -468,37 +449,29 @@ fn issue_node(
     );
     let signed = authority
         .sign_node_identity(body)
-        .expect("dual-sign NodeIdentity");
+        .expect("sign NodeIdentity");
     let object = trust
         .verify_and_authorize(&signed.encode().expect("encode identity"), NOW_US)
         .expect("ManagementTrust verifies signature, scope, sequence and time");
-    IssuedNode {
-        object,
-        node_id,
-        ed,
-        ml,
-    }
+    IssuedNode { object, node_id, ml }
 }
 
-// --- dual-signed lease and LSA objects ---------------------------------------
+// --- ML-DSA-65-signed lease and LSA objects ----------------------------------
 
 /// A Core's own `CoreOperationalKey`: it may only sign that Core's LSA and that
 /// Core's lease countersignatures (§2.2).
 struct CoreOperationalKey {
     key_id: Vec<u8>,
     core_id: u8,
-    ed: PKey<Private>,
     ml: PKey<Private>,
 }
 
 fn core_operational_key(core_id: u8, seed: u8) -> CoreOperationalKey {
-    let ed = PKey::private_key_from_raw_bytes(&[seed; 32], Id::ED25519).expect("core Ed25519");
     let ml = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[seed; 32])
         .expect("core ML-DSA");
     CoreOperationalKey {
         key_id: format!("core-{core_id}-operational").into_bytes(),
         core_id,
-        ed,
         ml,
     }
 }
@@ -511,7 +484,6 @@ impl CoreOperationalKey {
             authority: Authority::CoreOperationalKey {
                 core_id: self.core_id,
             },
-            ed25519_public_key_der: self.ed.public_key_to_der().expect("core Ed public"),
             mldsa_parameter_set: MldsaParameterSet::Mldsa65,
             mldsa_public_key_der: self.ml.public_key_to_der().expect("core ML-DSA public"),
             // A CoreOperationalKey has no identity/route scope; `may_issue_for_core`
@@ -521,22 +493,10 @@ impl CoreOperationalKey {
     }
 }
 
-fn signer(
-    role: SignerRole,
-    ed: &PKey<Private>,
-    ml: &PKey<Private>,
-    message: &[u8],
-) -> SignerSignatures {
-    let mut ed_signer = Signer::new_without_digest(ed).expect("Ed25519 signer");
-    let ed25519: [u8; 64] = ed_signer
-        .sign_oneshot_to_vec(message)
-        .expect("Ed25519 signature")
-        .try_into()
-        .expect("Ed25519 length");
+fn signer(role: SignerRole, ml: &PKey<Private>, message: &[u8]) -> SignerSignatures {
     let mut ml_signer = Signer::new_without_digest(ml).expect("ML-DSA signer");
     SignerSignatures {
         role,
-        ed25519,
         mldsa_parameter_set: MldsaParameterSet::Mldsa65,
         mldsa: ml_signer
             .sign_oneshot_to_vec(message)
@@ -583,8 +543,8 @@ fn signed_lease(core: &CoreOperationalKey, node: &IssuedNode, spec: LeaseSpec) -
     )
     .expect("lease signature input");
     let signers = vec![
-        signer(SignerRole::Primary, &node.ed, &node.ml, &message),
-        signer(SignerRole::CoSign, &core.ed, &core.ml, &message),
+        signer(SignerRole::Primary, &node.ml, &message),
+        signer(SignerRole::CoSign, &core.ml, &message),
     ];
     SignedObject {
         object_type: ObjectType::AttachmentLease,
@@ -609,8 +569,8 @@ fn resign_lease(core: &CoreOperationalKey, node: &IssuedNode, signed: &SignedObj
         object_type: signed.object_type,
         raw_tbs: signed.raw_tbs.clone(),
         signers: vec![
-            signer(SignerRole::Primary, &node.ed, &node.ml, &message),
-            signer(SignerRole::CoSign, &core.ed, &core.ml, &message),
+            signer(SignerRole::Primary, &node.ml, &message),
+            signer(SignerRole::CoSign, &core.ml, &message),
         ],
     }
     .encode()
@@ -644,7 +604,7 @@ fn signed_lsa(core: &CoreOperationalKey, core_generation: u64, seq: u64) -> Vec<
     SignedObject {
         object_type: ObjectType::CoreLsa,
         raw_tbs,
-        signers: vec![signer(SignerRole::Primary, &core.ed, &core.ml, &message)],
+        signers: vec![signer(SignerRole::Primary, &core.ml, &message)],
     }
     .encode()
     .expect("signed LSA")
@@ -731,7 +691,6 @@ fn build() -> (
             vip_octet: 2,
             generation: EDGE_GENERATION,
             role: ObjectRole::Edge,
-            ed_seed: 0x71,
         },
         NodeSpec {
             leaf: "core-b",
@@ -739,7 +698,6 @@ fn build() -> (
             vip_octet: 1,
             generation: CORE_B_GENERATION,
             role: ObjectRole::Core,
-            ed_seed: 0x72,
         },
         NodeSpec {
             leaf: "core-c",
@@ -747,7 +705,6 @@ fn build() -> (
             vip_octet: 1,
             generation: CORE_C_GENERATION,
             role: ObjectRole::Core,
-            ed_seed: 0x73,
         },
         NodeSpec {
             leaf: "edge-d",
@@ -755,7 +712,6 @@ fn build() -> (
             vip_octet: 2,
             generation: EDGE_D_GENERATION,
             role: ObjectRole::Edge,
-            ed_seed: 0x74,
         },
     ];
     let mut nodes = BTreeMap::new();

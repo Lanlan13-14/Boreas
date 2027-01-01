@@ -3,7 +3,7 @@
 //! The claim API accepts an opaque verified-request token with private fields and no public
 //! unchecked constructor. With `openssl-backend`, [`EnrollmentStore::claim_from_request`] is
 //! the only production path from Enrollment control bytes to that token: it decodes the
-//! candidate request, checks the ML-DSA PKCS#10 proof and the Ed25519 CSR extension, then
+//! candidate request, checks the ML-DSA-65 PKCS#10 self-signature proof of possession, then
 //! compares the bearer secret in constant time against the configured invitation.
 //! [`EnrollmentStore::issue`] signs the journaled CSR. Neither call authenticates a transport,
 //! proves the invitation was provisioned by a trusted operator, nor checks that `now_us`
@@ -12,10 +12,9 @@
 //! filesystem administrator or arbitrary journal rewriting.
 //!
 //! `online` is a constrained cryptographic issuance adapter over this store. It is not a
-//! network listener and does not register a new enterprise OID: online CSR proof-of-possession
-//! is accepted only for the existing experimental constant
-//! [`EXPERIMENTAL_ED25519_CSR_POP_OID`]. Callers must still apply the live fail-closed
-//! revocation and current-authority fence before invoking it.
+//! network listener: online CSR proof of possession is the ML-DSA-65 PKCS#10 self-signature,
+//! admitted only under the explicit [`CsrPolicy::ml_dsa65_pkcs10`] opt-in. Callers must still
+//! apply the live fail-closed revocation and current-authority fence before invoking it.
 //!
 //! Durability is platform-scoped: Unix fsyncs the parent directory after creating/removing
 //! journal and lock entries. Windows currently syncs file data only and does not flush
@@ -54,47 +53,43 @@ const MAX_SLOTS: usize = 4_016;
 pub const MAX_CSR_BYTES: usize = 16 * 1024;
 pub const RECOVERY_WINDOW_US: u64 = 24 * 60 * 60 * 1_000_000;
 
-/// Candidate CSR policy for the phase-0/offline Ed25519 management-key proof.
+/// CSR proof-of-possession policy for the explicit online CSR issuance mode.
 ///
-/// The OID is deployment configuration, not a protocol constant. Tests and offline
-/// provisioning may use an explicitly unregistered candidate OID; production must replace
-/// it with a formally assigned enterprise OID (gate tracked in the ADR).
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// The only accepted proof is the ML-DSA-65 PKCS#10 self-signature over the exact
+/// CSR DER (see `verify_ml_dsa_csr`). There is no OID-valued configuration in this
+/// flow any more: [`CsrPolicy::disabled`] is the default and stays fail-closed, and
+/// [`CsrPolicy::ml_dsa65_pkcs10`] is the explicit closed-set opt-in. No other value
+/// can be constructed, so a disabled or absent opt-in never permits issuance.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CsrPolicy {
-    ed25519_pop_oid: Option<String>,
+    ml_dsa65_pkcs10: bool,
 }
 impl CsrPolicy {
+    /// Default fail-closed policy: no CSR proof of possession is accepted.
     pub const fn disabled() -> Self {
         Self {
-            ed25519_pop_oid: None,
+            ml_dsa65_pkcs10: false,
         }
-    }
-    pub fn with_ed25519_pop_oid(oid: impl Into<String>) -> Result<Self, EnrollmentError> {
-        let oid = oid.into();
-        if oid.is_empty()
-            || oid.len() > 128
-            || oid.starts_with('.')
-            || oid.ends_with('.')
-            || !oid
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || byte == b'.')
-        {
-            return Err(EnrollmentError::InvalidCsrPolicy);
-        }
-        Ok(Self {
-            ed25519_pop_oid: Some(oid),
-        })
-    }
-    pub fn ed25519_pop_oid(&self) -> Option<&str> {
-        self.ed25519_pop_oid.as_deref()
     }
 
-    /// Online issuance is allowed only when this policy names
-    /// [`ONLINE_CSR_POP_OID`]. That value is the existing experimental CSR PoP OID,
-    /// not a newly registered enterprise OID. A disabled policy, or any other OID,
+    /// Explicit opt-in: accept a CSR only when its ML-DSA-65 PKCS#10
+    /// self-signature verifies against the public key carried in the exact DER.
+    pub const fn ml_dsa65_pkcs10() -> Self {
+        Self {
+            ml_dsa65_pkcs10: true,
+        }
+    }
+
+    /// Whether the explicit ML-DSA-65 PKCS#10 opt-in was given.
+    pub const fn is_ml_dsa65_pkcs10(self) -> bool {
+        self.ml_dsa65_pkcs10
+    }
+
+    /// Online issuance is allowed only under the explicit
+    /// [`CsrPolicy::ml_dsa65_pkcs10`] opt-in. A [`CsrPolicy::disabled`] policy
     /// does not permit online issuance.
     pub fn permits_online_issuance(&self) -> bool {
-        self.ed25519_pop_oid() == ONLINE_CSR_POP_OID
+        self.ml_dsa65_pkcs10
     }
 }
 
@@ -186,7 +181,6 @@ pub struct VerifiedEnrollmentRequest {
     raw_csr_der: Vec<u8>,
     role: NodeRole,
     home_core_id: u8,
-    identity_pub_ed25519: [u8; 32],
 }
 impl fmt::Debug for VerifiedEnrollmentRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -198,7 +192,6 @@ impl fmt::Debug for VerifiedEnrollmentRequest {
             .field("raw_csr_len", &self.raw_csr_der.len())
             .field("role", &self.role)
             .field("home_core_id", &self.home_core_id)
-            .field("identity_pub_ed25519", &self.identity_pub_ed25519)
             .finish()
     }
 }
@@ -211,7 +204,6 @@ struct VerifiedCsrFields {
     raw_csr_sha256: [u8; 32],
     role: NodeRole,
     home_core_id: u8,
-    identity_pub_ed25519: [u8; 32],
 }
 
 impl VerifiedEnrollmentRequest {
@@ -228,13 +220,9 @@ impl VerifiedEnrollmentRequest {
             raw_csr_sha256,
             role,
             home_core_id,
-            identity_pub_ed25519,
         } = fields;
         if raw_csr_der.is_empty() || raw_csr_der.len() > MAX_CSR_BYTES {
             return Err(EnrollmentError::CsrTooLarge);
-        }
-        if identity_pub_ed25519 == [0; 32] {
-            return Err(EnrollmentError::InvalidIdentityKey);
         }
         Ok(Self {
             invite_id,
@@ -244,7 +232,6 @@ impl VerifiedEnrollmentRequest {
             raw_csr_der,
             role,
             home_core_id,
-            identity_pub_ed25519,
         })
     }
     #[cfg(test)]
@@ -311,7 +298,6 @@ struct Tx {
     enrollment_id: [u8; 16],
     csr_hash: [u8; 32],
     csr_der: Vec<u8>,
-    identity_pub_ed25519: [u8; 32],
 }
 
 #[derive(Debug)]
@@ -335,10 +321,7 @@ pub enum EnrollmentError {
     InvalidCsr,
     UnsupportedCsrKey,
     CsrProofOfPossession,
-    InvalidCsrPolicy,
     CsrPolicyMissing,
-    InvalidCsrExtension,
-    Ed25519ProofOfPossession,
     InvalidIdentityKey,
     IdentityAuthorityRejected,
     InvalidIdentityValidity,
@@ -410,12 +393,11 @@ impl EnrollmentStore {
         Self::open_with_csr_policy(path, fence, invites, slots, CsrPolicy::disabled())
     }
 
-    /// Open with an explicit CSR Ed25519 management-key policy.
+    /// Open with an explicit CSR proof-of-possession policy.
     ///
-    /// `CsrPolicy::disabled()` rejects CSR-based Ed binding. Online issuance through
-    /// [`online`] opts in only with [`ONLINE_CSR_POP_OID`], which aliases the existing
-    /// experimental constant [`EXPERIMENTAL_ED25519_CSR_POP_OID`]. That is configuration
-    /// of an unregistered candidate OID, not a newly assigned enterprise OID.
+    /// `CsrPolicy::disabled()` (the [`Self::open`] default) rejects CSR admission.
+    /// Online issuance through [`online`] opts in only with
+    /// [`CsrPolicy::ml_dsa65_pkcs10`].
     pub fn open_with_csr_policy(
         path: impl AsRef<Path>,
         fence: WriterFence,
@@ -547,10 +529,7 @@ impl EnrollmentStore {
             return Err(EnrollmentError::InviteScopeMismatch);
         }
         if let Some(tx) = self.transactions.get(&pair) {
-            if tx.csr_hash != req.raw_csr_sha256
-                || tx.csr_der != req.raw_csr_der
-                || tx.identity_pub_ed25519 != req.identity_pub_ed25519
-            {
+            if tx.csr_hash != req.raw_csr_sha256 || tx.csr_der != req.raw_csr_der {
                 return Err(EnrollmentError::InviteBoundToDifferentRequest);
             }
             if now_us > tx.result.recovery_until_us {
@@ -606,7 +585,6 @@ impl EnrollmentStore {
             enrollment_id: req.enrollment_id,
             csr_hash: req.raw_csr_sha256,
             csr_der: req.raw_csr_der.clone(),
-            identity_pub_ed25519: req.identity_pub_ed25519,
         };
         // The watermark is a separate durable record written before the binding.
         // A crash after this write may skip a number, but can never move backwards.
@@ -761,7 +739,7 @@ impl EnrollmentStore {
             if tx.csr_der.as_slice() == csr_der {
                 // The exact DER was already verified when first admitted. Recovery retries
                 // reuse that decision instead of paying for a second ML-DSA verification;
-                // the Ed key is the one durably bound to that exact DER.
+                // that exact DER is the one durably bound to this transaction.
                 return VerifiedEnrollmentRequest::from_verified_csr(VerifiedCsrFields {
                     invite_id,
                     enrollment_id,
@@ -770,7 +748,6 @@ impl EnrollmentStore {
                     raw_csr_sha256: tx.csr_hash,
                     role: invite.role,
                     home_core_id: invite.home_core_id,
-                    identity_pub_ed25519: tx.identity_pub_ed25519,
                 });
             }
             // A bound transaction cannot be rebound to different bytes; reject cheaply.
@@ -782,11 +759,10 @@ impl EnrollmentStore {
         if now_us >= invite.expires_at_us {
             return Err(EnrollmentError::InviteExpired);
         }
-        let oid = self
-            .csr_policy
-            .ed25519_pop_oid()
-            .ok_or(EnrollmentError::CsrPolicyMissing)?;
-        let (csr_hash, identity_pub_ed25519) = verify_ml_dsa_csr(csr_der, oid)?;
+        if !self.csr_policy.is_ml_dsa65_pkcs10() {
+            return Err(EnrollmentError::CsrPolicyMissing);
+        }
+        let csr_hash = verify_ml_dsa_csr(csr_der)?;
         VerifiedEnrollmentRequest::from_verified_csr(VerifiedCsrFields {
             invite_id,
             enrollment_id,
@@ -795,7 +771,6 @@ impl EnrollmentStore {
             raw_csr_sha256: csr_hash,
             role: invite.role,
             home_core_id: invite.home_core_id,
-            identity_pub_ed25519,
         })
     }
 
@@ -823,7 +798,6 @@ impl EnrollmentStore {
         let invite_id = req.invite_id;
         let enrollment_id = req.enrollment_id;
         let bearer_secret = req.bearer_secret;
-        let identity_pub_ed25519 = req.identity_pub_ed25519;
         let claimed = self.claim(req, now_us)?;
         if claimed.phase != EnrollmentPhase::Prepared {
             return Ok(claimed);
@@ -840,7 +814,6 @@ impl EnrollmentStore {
             vip_octet: claimed.slot.vip_octet,
             role,
             identity_generation: claimed.identity_generation,
-            identity_pub_ed25519,
             not_before_us: validity.not_before_us,
             expires_us: validity.expires_us,
             scope: validity.scope,
@@ -868,7 +841,7 @@ impl EnrollmentStore {
     /// kind `1`). This verifies:
     /// - the request framing, version, and non-zero ids/secret/CSR bounds;
     /// - that `csr_hash` equals SHA-256 of the exact CSR DER after `verify_ml_dsa_csr`
-    ///   accepts the PKCS#10 self-signature and the configured Ed25519 PoP extension;
+    ///   accepts the ML-DSA-65 PKCS#10 self-signature;
     /// - the invitation bearer secret (constant time), expiry, and role/home-core scope.
     ///
     /// It does **not** verify a transport, the operator that provisioned the invitation,
@@ -905,7 +878,7 @@ impl EnrollmentStore {
     /// Role, home core, node id, generation, and validity come from the prepared
     /// slot and `validity`, never from the CSR subject.
     ///
-    /// This does **not** re-check the invitation bearer, the Ed25519 CSR extension,
+    /// This does **not** re-check the invitation bearer, the CSR self-signature,
     /// or a transport. A transaction that is already [`EnrollmentPhase::Issued`]
     /// returns the persisted bytes. Any other phase is refused. A crash after the
     /// issued record is durable returns that same node id and the same bytes; it
@@ -1391,7 +1364,6 @@ fn encode_tx(w: &mut Vec<u8>, tx: &Tx) {
     w.extend_from_slice(&tx.invite_id);
     w.extend_from_slice(&tx.enrollment_id);
     w.extend_from_slice(&tx.csr_hash);
-    w.extend_from_slice(&tx.identity_pub_ed25519);
     w.push(match tx.result.phase {
         EnrollmentPhase::Prepared => 1,
         EnrollmentPhase::Issued => 2,
@@ -1413,10 +1385,6 @@ fn decode_tx(r: &mut Reader<'_>) -> Result<Tx, EnrollmentError> {
     let invite_id = r.array16()?;
     let enrollment_id = r.array16()?;
     let csr_hash = r.array32()?;
-    let identity_pub_ed25519 = r.array32()?;
-    if identity_pub_ed25519 == [0; 32] {
-        return Err(EnrollmentError::CorruptJournal);
-    }
     let phase = match r.u8()? {
         1 => EnrollmentPhase::Prepared,
         2 => EnrollmentPhase::Issued,
@@ -1458,7 +1426,6 @@ fn decode_tx(r: &mut Reader<'_>) -> Result<Tx, EnrollmentError> {
         enrollment_id,
         csr_hash,
         csr_der,
-        identity_pub_ed25519,
         result: EnrollmentResult {
             phase,
             node_id,
@@ -1514,32 +1481,17 @@ impl<'a> Reader<'a> {
             .map_err(|_| EnrollmentError::CorruptJournal)
     }
 }
-/// Candidate, explicitly unregistered OID for Ed25519 CSR proof-of-possession.
-/// This is not a formally assigned enterprise OID. Online issuance uses the same
-/// value through [`ONLINE_CSR_POP_OID`]; it does not introduce another OID.
-pub const EXPERIMENTAL_ED25519_CSR_POP_OID: &str = "1.3.6.1.4.1.55555.1.1";
-
-/// CSR PoP OID accepted by [`online`]. It is [`Some`] of the existing experimental
-/// constant, so a store opened with that policy can issue instead of failing closed
-/// on an empty OID. It is still not a registered enterprise OID.
-pub const ONLINE_CSR_POP_OID: Option<&str> = Some(EXPERIMENTAL_ED25519_CSR_POP_OID);
-#[cfg(feature = "openssl-backend")]
-const ED25519_POP_DOMAIN: &[u8] = b"BOREAS-NODE-ED25519-POP-v1\0";
-#[cfg(feature = "openssl-backend")]
-const ED25519_POP_PAYLOAD_LEN: usize = 1 + 32 + 64;
-
 /// Verify a standard PKCS#10 DER request carrying an ML-DSA-65 key.
 ///
-/// `X509Req::verify` performs the actual proof-of-possession check. Re-encoding and
-/// comparing the whole DER rejects trailing bytes that some decoders would ignore.
-/// The Ed25519 management key is carried only by the configured CSR extension and must
-/// prove possession over a fixed domain bound to the CSR's ML-DSA public key. The returned
-/// digest is over the exact bytes persisted by the journal.
+/// `X509Req::verify` performs the actual proof-of-possession check: the
+/// ML-DSA-65 self-signature over the certification request info must verify
+/// against the public key carried in the exact DER. Re-encoding and comparing
+/// the whole DER rejects trailing bytes that some decoders would ignore. There
+/// is no Ed25519 extension in this flow any more; the PKCS#10 self-signature
+/// is the proof of possession. The returned digest is over the exact bytes
+/// persisted by the journal.
 #[cfg(feature = "openssl-backend")]
-fn verify_ml_dsa_csr(
-    csr_der: &[u8],
-    ed25519_pop_oid: &str,
-) -> Result<([u8; 32], [u8; 32]), EnrollmentError> {
+fn verify_ml_dsa_csr(csr_der: &[u8]) -> Result<[u8; 32], EnrollmentError> {
     if csr_der.is_empty() || csr_der.len() > MAX_CSR_BYTES {
         return Err(EnrollmentError::CsrTooLarge);
     }
@@ -1563,193 +1515,11 @@ fn verify_ml_dsa_csr(
     if !proof_of_possession {
         return Err(EnrollmentError::CsrProofOfPossession);
     }
-    let ml_dsa_public = public_key
-        .raw_public_key()
-        .map_err(|_| EnrollmentError::InvalidCsr)?;
-    let ed25519_public = verify_csr_ed25519_extension(&request, ed25519_pop_oid, &ml_dsa_public)?;
     let digest = hash(MessageDigest::sha256(), csr_der).map_err(|_| EnrollmentError::InvalidCsr)?;
     let digest_bytes: &[u8] = digest.as_ref();
     let mut csr_hash = [0u8; 32];
     csr_hash.copy_from_slice(digest_bytes);
-    Ok((csr_hash, ed25519_public))
-}
-
-#[cfg(feature = "openssl-backend")]
-fn verify_csr_ed25519_extension(
-    request: &X509Req,
-    oid: &str,
-    ml_dsa_public: &[u8],
-) -> Result<[u8; 32], EnrollmentError> {
-    let expected_oid = encode_oid_der(oid).map_err(|_| EnrollmentError::InvalidCsrPolicy)?;
-    let extensions = request
-        .extensions()
-        .map_err(|_| EnrollmentError::InvalidCsrExtension)?;
-    let mut matched: Option<(bool, Vec<u8>)> = None;
-    for extension in &extensions {
-        let der = extension
-            .to_der()
-            .map_err(|_| EnrollmentError::InvalidCsrExtension)?;
-        let (extension_oid_der, critical, value) = parse_extension_der(&der)?;
-        if extension_oid_der == expected_oid {
-            if matched.is_some() {
-                return Err(EnrollmentError::InvalidCsrExtension);
-            }
-            matched = Some((critical, value));
-        }
-    }
-    let (critical, value) = matched.ok_or(EnrollmentError::InvalidCsrExtension)?;
-    if !critical || value.len() != ED25519_POP_PAYLOAD_LEN || value[0] != 1 {
-        return Err(EnrollmentError::InvalidCsrExtension);
-    }
-    let mut ed25519_public = [0u8; 32];
-    ed25519_public.copy_from_slice(&value[1..33]);
-    if ed25519_public == [0; 32] {
-        return Err(EnrollmentError::InvalidCsrExtension);
-    }
-    let mut message = Vec::with_capacity(ED25519_POP_DOMAIN.len() + 32 + ml_dsa_public.len());
-    message.extend_from_slice(ED25519_POP_DOMAIN);
-    message.extend_from_slice(&ed25519_public);
-    message.extend_from_slice(ml_dsa_public);
-    let ed_key =
-        openssl::pkey::PKey::public_key_from_raw_bytes(&ed25519_public, openssl::pkey::Id::ED25519)
-            .map_err(|_| EnrollmentError::InvalidCsrExtension)?;
-    let mut verifier = openssl::sign::Verifier::new_without_digest(&ed_key)
-        .map_err(|_| EnrollmentError::InvalidCsrExtension)?;
-    if !verifier
-        .verify_oneshot(&value[33..97], &message)
-        .map_err(|_| EnrollmentError::InvalidCsrExtension)?
-    {
-        return Err(EnrollmentError::Ed25519ProofOfPossession);
-    }
-    Ok(ed25519_public)
-}
-
-#[cfg(feature = "openssl-backend")]
-fn encode_oid_der(oid: &str) -> Result<Vec<u8>, EnrollmentError> {
-    let arcs: Result<Vec<u64>, _> = oid.split('.').map(str::parse).collect();
-    let arcs = arcs.map_err(|_| EnrollmentError::InvalidCsrPolicy)?;
-    if arcs.len() < 2
-        || arcs[0] > 2
-        || (arcs[0] < 2 && arcs[1] > 39)
-        || oid
-            .split('.')
-            .zip(&arcs)
-            .any(|(text, arc)| text != arc.to_string())
-    {
-        return Err(EnrollmentError::InvalidCsrPolicy);
-    }
-
-    fn append_base128(mut value: u128, output: &mut Vec<u8>) {
-        let mut encoded = [0u8; 19];
-        let mut index = encoded.len() - 1;
-        encoded[index] = (value & 0x7f) as u8;
-        while value >= 0x80 {
-            value >>= 7;
-            index -= 1;
-            encoded[index] = (value & 0x7f) as u8 | 0x80;
-        }
-        output.extend_from_slice(&encoded[index..]);
-    }
-
-    let first_subidentifier = u128::from(arcs[0]) * 40 + u128::from(arcs[1]);
-    let mut content = Vec::new();
-    append_base128(first_subidentifier, &mut content);
-    for arc in &arcs[2..] {
-        append_base128(u128::from(*arc), &mut content);
-    }
-
-    let mut der = Vec::with_capacity(content.len() + 2);
-    der.push(0x06);
-    if content.len() < 128 {
-        der.push(content.len() as u8);
-    } else {
-        let bytes = content.len().to_be_bytes();
-        let first_nonzero = bytes
-            .iter()
-            .position(|byte| *byte != 0)
-            .ok_or(EnrollmentError::InvalidCsrPolicy)?;
-        let length_bytes = &bytes[first_nonzero..];
-        der.push(
-            0x80 | u8::try_from(length_bytes.len())
-                .map_err(|_| EnrollmentError::InvalidCsrPolicy)?,
-        );
-        der.extend_from_slice(length_bytes);
-    }
-    der.extend_from_slice(&content);
-    Ok(der)
-}
-
-#[cfg(feature = "openssl-backend")]
-fn parse_extension_der(der: &[u8]) -> Result<(Vec<u8>, bool, Vec<u8>), EnrollmentError> {
-    let mut position = 0usize;
-    let (tag, content_start, content_end) = der_take(der, &mut position)?;
-    if tag != 0x30 || content_end != der.len() {
-        return Err(EnrollmentError::InvalidCsrExtension);
-    }
-    let mut inner = content_start;
-    let oid_tlv_start = inner;
-    let (oid_tag, _oid_start, oid_end) = der_take(der, &mut inner)?;
-    if oid_tag != 0x06 {
-        return Err(EnrollmentError::InvalidCsrExtension);
-    }
-    let oid = der[oid_tlv_start..oid_end].to_vec();
-    let before_boolean = inner;
-    let (boolean_tag, boolean_start, boolean_end) = der_take(der, &mut inner)?;
-    let critical = if boolean_tag == 0x01 {
-        if boolean_end != boolean_start + 1 {
-            return Err(EnrollmentError::InvalidCsrExtension);
-        }
-        match der[boolean_start] {
-            0xff => true,
-            0x00 => false,
-            _ => return Err(EnrollmentError::InvalidCsrExtension),
-        }
-    } else {
-        inner = before_boolean;
-        false
-    };
-    let (value_tag, value_start, value_end) = der_take(der, &mut inner)?;
-    if value_tag != 0x04 || value_end != content_end || inner != content_end {
-        return Err(EnrollmentError::InvalidCsrExtension);
-    }
-    Ok((oid, critical, der[value_start..value_end].to_vec()))
-}
-
-#[cfg(feature = "openssl-backend")]
-fn der_take(der: &[u8], position: &mut usize) -> Result<(u8, usize, usize), EnrollmentError> {
-    let tag = *der
-        .get(*position)
-        .ok_or(EnrollmentError::InvalidCsrExtension)?;
-    if tag & 0x1f == 0x1f {
-        return Err(EnrollmentError::InvalidCsrExtension);
-    }
-    let length_byte = *der
-        .get(*position + 1)
-        .ok_or(EnrollmentError::InvalidCsrExtension)?;
-    let (length, header_len) = if length_byte & 0x80 == 0 {
-        (usize::from(length_byte), 2usize)
-    } else {
-        let count = usize::from(length_byte & 0x7f);
-        if count == 0 || count > 3 || der.len() < *position + 2 + count {
-            return Err(EnrollmentError::InvalidCsrExtension);
-        }
-        let mut length = 0usize;
-        for offset in 0..count {
-            length = (length << 8) | usize::from(der[*position + 2 + offset]);
-        }
-        (length, 2 + count)
-    };
-    let content_start = (*position)
-        .checked_add(header_len)
-        .ok_or(EnrollmentError::InvalidCsrExtension)?;
-    let content_end = content_start
-        .checked_add(length)
-        .ok_or(EnrollmentError::InvalidCsrExtension)?;
-    if content_end > der.len() {
-        return Err(EnrollmentError::InvalidCsrExtension);
-    }
-    *position = content_end;
-    Ok((tag, content_start, content_end))
+    Ok(csr_hash)
 }
 
 #[cfg(feature = "openssl-backend")]
@@ -1765,8 +1535,8 @@ fn decode_enrollment_request(
 
 /// Build and dual-sign the node identity for a journaled prepared transaction.
 ///
-/// The ML-DSA PKCS#10 proof is verified again by the authority. The Ed25519 PoP
-/// extension is not re-checked here: it was checked when the CSR was admitted.
+/// The ML-DSA PKCS#10 proof is verified again by the authority. The CSR
+/// self-signature is not re-checked here: it was checked when the CSR was admitted.
 /// `validity` is deployment input and is not derived from the CSR.
 #[cfg(feature = "openssl-backend")]
 fn sign_prepared_identity(
@@ -1785,7 +1555,6 @@ fn sign_prepared_identity(
         vip_octet: prepared.result.slot.vip_octet,
         role,
         identity_generation: prepared.result.identity_generation,
-        identity_pub_ed25519: prepared.identity_pub_ed25519,
         not_before_us: validity.not_before_us,
         expires_us: validity.expires_us,
         scope: validity.scope,
@@ -2006,7 +1775,6 @@ mod tests {
             raw_csr_sha256: digest,
             role: NodeRole::Edge,
             home_core_id: 1,
-            identity_pub_ed25519: [8; 32],
         })
         .unwrap()
     }
@@ -2296,30 +2064,6 @@ mod tests {
     }
 
     #[cfg(feature = "openssl-backend")]
-    #[test]
-    fn oid_der_encoding_matches_asn1_rules() {
-        assert_eq!(
-            encode_oid_der("1.3.6.1.4.1.55555.1.1").unwrap(),
-            vec![
-                0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x83, 0xb2, 0x03, 0x01, 0x01
-            ]
-        );
-        assert_eq!(
-            encode_oid_der("2.999.3").unwrap(),
-            vec![0x06, 0x03, 0x88, 0x37, 0x03]
-        );
-        assert!(encode_oid_der("2.18446744073709551615").is_ok());
-        assert!(encode_oid_der("2.18446744073709551616").is_err());
-
-        let long_oid = format!("1.2{}", ".1".repeat(127));
-        let encoded = encode_oid_der(&long_oid).unwrap();
-        assert_eq!(&encoded[..3], &[0x06, 0x81, 0x80]);
-        assert_eq!(encoded.len(), 131);
-        assert!(encode_oid_der("1.03.6").is_err());
-        assert!(encode_oid_der("+1.3.6").is_err());
-    }
-
-    #[cfg(feature = "openssl-backend")]
     fn csr_from_key(key: &openssl::pkey::PKey<openssl::pkey::Private>) -> Vec<u8> {
         use openssl::hash::MessageDigest;
         use openssl::x509::{X509NameBuilder, X509ReqBuilder};
@@ -2335,33 +2079,12 @@ mod tests {
         builder.build().to_der().unwrap()
     }
     #[cfg(feature = "openssl-backend")]
-    fn csr_with_ed25519_pop(
-        ml_key: &openssl::pkey::PKey<openssl::pkey::Private>,
-        ed_key: &openssl::pkey::PKey<openssl::pkey::Private>,
-        oid: &str,
+    fn csr_signed_by_other_key(
+        carried_key: &openssl::pkey::PKey<openssl::pkey::Private>,
+        signing_key: &openssl::pkey::PKey<openssl::pkey::Private>,
     ) -> Vec<u8> {
-        use openssl::asn1::{Asn1Object, Asn1OctetString};
         use openssl::hash::MessageDigest;
-        use openssl::sign::Signer;
-        use openssl::stack::Stack;
-        use openssl::x509::{X509Extension, X509NameBuilder, X509ReqBuilder};
-        let ml_public = ml_key.raw_public_key().unwrap();
-        let ed_public = ed_key.raw_public_key().unwrap();
-        let mut pop_message = Vec::new();
-        pop_message.extend_from_slice(ED25519_POP_DOMAIN);
-        pop_message.extend_from_slice(&ed_public);
-        pop_message.extend_from_slice(&ml_public);
-        let mut signer = Signer::new_without_digest(ed_key).unwrap();
-        let ed_signature = signer.sign_oneshot_to_vec(&pop_message).unwrap();
-        let mut payload = vec![1u8];
-        payload.extend_from_slice(&ed_public);
-        payload.extend_from_slice(&ed_signature);
-        let oid_object = Asn1Object::from_str(oid).unwrap();
-        let octets = Asn1OctetString::new_from_bytes(&payload).unwrap();
-        let extension =
-            X509Extension::new_from_der(oid_object.as_ref(), true, octets.as_ref()).unwrap();
-        let mut extensions = Stack::new().unwrap();
-        extensions.push(extension).unwrap();
+        use openssl::x509::{X509NameBuilder, X509ReqBuilder};
         let mut name = X509NameBuilder::new().unwrap();
         name.append_entry_by_text("CN", "boreas-enrollment-test")
             .unwrap();
@@ -2369,9 +2092,8 @@ mod tests {
         let mut builder = X509ReqBuilder::new().unwrap();
         builder.set_version(0).unwrap();
         builder.set_subject_name(&name).unwrap();
-        builder.set_pubkey(ml_key).unwrap();
-        builder.add_extensions(&extensions).unwrap();
-        builder.sign(ml_key, MessageDigest::null()).unwrap();
+        builder.set_pubkey(carried_key).unwrap();
+        builder.sign(signing_key, MessageDigest::null()).unwrap();
         builder.build().to_der().unwrap()
     }
     #[cfg(feature = "openssl-backend")]
@@ -2389,11 +2111,9 @@ mod tests {
     fn real_csr_admission_and_identity_signing_vertical_path() {
         use crate::management::{IdentityAuthority, ManagementTrust, verify_signed_identity};
         let path = temp_path();
-        let policy = CsrPolicy::with_ed25519_pop_oid(EXPERIMENTAL_ED25519_CSR_POP_OID).unwrap();
+        let policy = CsrPolicy::ml_dsa65_pkcs10();
         let csr_key = ml_dsa_key(11);
-        let node_ed_key = openssl::pkey::PKey::generate_ed25519().unwrap();
-        let node_ed_public: [u8; 32] = node_ed_key.raw_public_key().unwrap().try_into().unwrap();
-        let csr = csr_with_ed25519_pop(&csr_key, &node_ed_key, EXPERIMENTAL_ED25519_CSR_POP_OID);
+        let csr = csr_from_key(&csr_key);
         let expected_identity_public = csr_key.raw_public_key().unwrap();
         let ed_key = openssl::pkey::PKey::generate_ed25519().unwrap();
         let authority_key = ml_dsa_key(12);
@@ -2401,7 +2121,6 @@ mod tests {
             [0x42; 16],
             vec![1],
             1,
-            &ed_key.private_key_to_pkcs8().unwrap(),
             &authority_key.private_key_to_pkcs8().unwrap(),
         )
         .unwrap();
@@ -2411,11 +2130,10 @@ mod tests {
                 vec![2],
                 1,
                 &ed_key.private_key_to_pkcs8().unwrap(),
-                &ed_key.private_key_to_pkcs8().unwrap(),
             ),
             Err(crate::management::Error::InvalidIssuerKey)
         ));
-        let mut store = setup_with_policy(&path, policy.clone());
+        let mut store = setup_with_policy(&path, policy);
         let request = store
             .verify_csr_request([1; 16], [9; 16], &[7; 32], &csr, 1)
             .unwrap();
@@ -2460,14 +2178,13 @@ mod tests {
                     body.identity_pub_mldsa.as_slice(),
                     expected_identity_public.as_slice()
                 );
-                assert_eq!(body.identity_pub_ed25519, node_ed_public);
                 assert_eq!(body.scope.as_slice(), &[1, 2, 3]);
             }
             _ => panic!("expected a NodeIdentity object"),
         }
         // Retry after restart must return the exact persisted signed result and the same slot.
         drop(store);
-        let mut store = setup_with_policy(&path, policy.clone());
+        let mut store = setup_with_policy(&path, policy);
         let retry = store
             .verify_csr_request([1; 16], [9; 16], &[7; 32], &csr, 2)
             .unwrap();
@@ -2488,7 +2205,7 @@ mod tests {
         // A tampered CSR must fail the actual PKCS#10 proof/parsing on a fresh store,
         // not merely hit the already-bound cheap rejection path.
         let tamper_path = temp_path();
-        let tamper_store = setup_with_policy(&tamper_path, policy.clone());
+        let tamper_store = setup_with_policy(&tamper_path, policy);
         let mut tampered = csr.clone();
         let last = tampered.len() - 1;
         tampered[last] ^= 0x01;
@@ -2497,10 +2214,31 @@ mod tests {
                 .verify_csr_request([1; 16], [9; 16], &[7; 32], &tampered, 1)
                 .is_err()
         );
+        // A well-formed ML-DSA-65 CSR whose PKCS#10 signature was made by a
+        // different key than the carried public key must fail the genuine
+        // self-signature proof of possession, not merely DER parsing.
+        assert!(matches!(
+            tamper_store.verify_csr_request(
+                [1; 16],
+                [9; 16],
+                &[7; 32],
+                &csr_signed_by_other_key(&csr_key, &ml_dsa_key(21)),
+                1
+            ),
+            Err(EnrollmentError::CsrProofOfPossession)
+        ));
+        // Trailing bytes after an otherwise valid CSR are rejected by the
+        // canonical re-encode comparison.
+        let mut trailing = csr.clone();
+        trailing.push(0x00);
+        assert!(matches!(
+            tamper_store.verify_csr_request([1; 16], [9; 16], &[7; 32], &trailing, 1),
+            Err(EnrollmentError::InvalidCsr)
+        ));
         cleanup(&tamper_path);
         // A valid CSR for the wrong algorithm is rejected, not silently downgraded.
         let ed_path = temp_path();
-        let ed_store = setup_with_policy(&ed_path, policy.clone());
+        let ed_store = setup_with_policy(&ed_path, policy);
         let ed_csr_key = openssl::pkey::PKey::generate_ed25519().unwrap();
         let ed_csr = csr_from_key(&ed_csr_key);
         assert!(matches!(
@@ -2508,6 +2246,28 @@ mod tests {
             Err(EnrollmentError::UnsupportedCsrKey)
         ));
         cleanup(&ed_path);
+        drop(store);
+        cleanup(&path);
+    }
+    #[cfg(feature = "openssl-backend")]
+    #[test]
+    fn disabled_csr_policy_rejects_even_a_valid_ml_dsa_csr() {
+        // Default/fail-closed: without the explicit opt-in, a genuine
+        // ML-DSA-65 PKCS#10 CSR is refused at the policy gate.
+        assert!(!CsrPolicy::disabled().permits_online_issuance());
+        assert!(!CsrPolicy::disabled().is_ml_dsa65_pkcs10());
+        assert!(CsrPolicy::ml_dsa65_pkcs10().permits_online_issuance());
+        assert!(CsrPolicy::ml_dsa65_pkcs10().is_ml_dsa65_pkcs10());
+        assert_eq!(CsrPolicy::disabled(), CsrPolicy::disabled());
+        assert_ne!(CsrPolicy::ml_dsa65_pkcs10(), CsrPolicy::disabled());
+
+        let path = temp_path();
+        let store = setup_with_policy(&path, CsrPolicy::disabled());
+        let csr = csr_from_key(&ml_dsa_key(11));
+        assert!(matches!(
+            store.verify_csr_request([1; 16], [9; 16], &[7; 32], &csr, 1),
+            Err(EnrollmentError::CsrPolicyMissing)
+        ));
         drop(store);
         cleanup(&path);
     }

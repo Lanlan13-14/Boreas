@@ -1,4 +1,4 @@
-# Authority-specific revocation candidate v1
+# Authority-specific revocation candidate v1 (carrier/schema v2)
 
 Status: **candidate protocol with Linux runtime Identity/Core denial, scoped grant/lease checks and Identity-only mesh distribution; not a `G-REVOKE` claim.** The signed object is independent of `StatusSnapshot.revocations`, `objects::ObjectType` and the status-relay model. Production status policy continues to reject non-empty snapshot revocations. Core, Route and Direct decisions use local publication only.
 
@@ -6,14 +6,14 @@ Status: **candidate protocol with Linux runtime Identity/Core denial, scoped gra
 
 Master plan §3.4 assigns each revocation class its own issuing authority: `IdentityAuthority` for identity revocation, `NetworkRoot` for Core revocation, `RouteAuthority` for route revocation, and the Core's own `CoreOperationalKey` for direct-grant revocation. A `StatusSnapshot` is signed only by `StatusSigner`, so it cannot prove any of those authorities. Carrying entries in a status snapshot only moves the ambiguity.
 
-This candidate therefore defines one authority-specific object with an independent signature domain. It does not add an `objects::ObjectType` discriminant and does not reuse the `ManagementObject` envelope. The wire carrier is the canonical TBS bytes plus the mandatory Ed25519 and ML-DSA signatures; the exact TBS is what both signatures cover.
+This candidate therefore defines one authority-specific object with an independent signature domain. It does not add an `objects::ObjectType` discriminant and does not reuse the `ManagementObject` envelope. The wire carrier is the canonical TBS bytes plus the mandatory ML-DSA-65 signature only (v2); there is no Ed25519 signature slot. The exact TBS is what the signature covers.
 
 ## Wire object
 
 Canonical deterministic CBOR, unsigned integer keys, ascending:
 
 ```text
-object = {0: version(1),
+object = {0: version(2),
           1: net_id(16),
           2: class,                 ; 1 Identity | 2 Core | 3 Route | 4 Direct
           3: subject_node_id,
@@ -35,12 +35,12 @@ object = {0: version(1),
 | `Route` | exactly one prefix | canonical length | 0 | that one route prefix |
 | `Direct` | empty | 0 | 1..=16 | grants issued by the named Core's exact issuer key ID/generation; **not** inferred from home Core |
 
-Structural rules: `subject_node_id` must be a permanent overlay slot (home Core 1..=16, host octet 1 or 2..=251); a `Core` subject must be a Core slot (octet 1); a `Route` prefix is IPv4 `/8..=/32` or IPv6 `/48..=/128` with all host bits zero. `Identity`, `Core` and `Direct` require an empty prefix. `seq`, `identity_generation` and `issuer_generation` are non-zero. The schema version is 1; the whole map is mandatory.
+Structural rules: `subject_node_id` must be a permanent overlay slot (home Core 1..=16, host octet 1 or 2..=251); a `Core` subject must be a Core slot (octet 1); a `Route` prefix is IPv4 `/8..=/32` or IPv6 `/48..=/128` with all host bits zero. `Identity`, `Core` and `Direct` require an empty prefix. `seq`, `identity_generation` and `issuer_generation` are non-zero. The schema version is 2; the whole map is mandatory. The v1 schema and v1 carrier magics reject.
 
 The signature input is domain-separated:
 
 ```text
-"BOREAS-AUTHORITY-REVOCATION\0" || u16(1) || u8(1) || u64(len(tbs)) || tbs
+"BOREAS-AUTHORITY-REVOCATION-V2\0" || u16(1) || u8(1) || u64(len(tbs)) || tbs
 ```
 
 The object type byte is independent of `objects::ObjectType` and of the DNS authority profile. A signature over a management object, a status snapshot or a DNS object cannot be replayed as this object.
@@ -56,24 +56,24 @@ The verifier never accepts a caller-selected authority. It looks up the provisio
 | `Route` | `RouteAuthority` | The canonical prefix must be inside an authorized prefix pool of the same address family. The decision matches one exact grant prefix, not a subtree. |
 | `Direct` | `CoreOperationalKey { core_id }` | The issuer's Core must equal the signed scope Core, never inferred from the beneficiary's home Core. |
 
-The verifier checks canonical TBS, network, the half-open signed validity interval, the exact provisioned issuer key ID and generation, the issuer's half-open delegation window (if delegated), and the class and scope. It verifies Ed25519 **and** ML-DSA-65 over the exact domain-separated TBS before producing a token. Verified delegation tokens and the pinned root must agree on the root fingerprint regardless of installation order. The local `add_issuer` API is explicit out-of-band trust input, not a substitute for checking a root authorization in production. No snapshot signer or other fallback authority is accepted.
+The verifier checks canonical TBS, network, the half-open signed validity interval, the exact provisioned issuer key ID and generation, the issuer's half-open delegation window (if delegated), and the class and scope. It verifies ML-DSA-65 over the exact domain-separated TBS before producing a token. Verified delegation tokens and the pinned root must agree on the root fingerprint regardless of installation order. The local `add_issuer` API is explicit out-of-band trust input, not a substitute for checking a root authorization in production. No snapshot signer or other fallback authority is accepted.
 
 ## Opaque token
 
 `VerifiedAuthorityRevocation` has private fields and no public constructor. It exposes read-only getters for network, class, subject, identity generation, issuer key id/generation, the canonical class scope, sequence, the revocation object's validity window, the issuer grant's validity window, a digest of the exact TBS, and `is_fresh_at(now)`. There is no signing capability in the token.
 
-The token proves only that this exact object and both signatures verified against a provisioned authority and that **both** the object and its issuer-grant intervals contained the caller-supplied UTC. It does **not** prove current freshness after the caller keeps it, durable anti-replay, global sequence monotonicity, clock trust or cleanup of any live resource. `freshness()` is the intersection of the object and issuer-grant windows, and `is_fresh_at` uses it. The daemon makes a separate durable acceptance decision before querying the resulting denial for its own endpoints.
+The token proves only that this exact object and the signature verified against a provisioned authority and that **both** the object and its issuer-grant intervals contained the caller-supplied UTC. It does **not** prove current freshness after the caller keeps it, durable anti-replay, global sequence monotonicity, clock trust or cleanup of any live resource. `freshness()` is the intersection of the object and issuer-grant windows, and `is_fresh_at` uses it. The daemon makes a separate durable acceptance decision before querying the resulting denial for its own endpoints.
 
 ## Linux daemon delivery and replay state
 
-Publish optional regular files by atomic rename in the material directory (beside `status.signed`). Restrict write access to that directory. Each file carries one decision: eight header bytes, 64-byte Ed25519 signature, 3309-byte ML-DSA-65 signature, then exact canonical TBS.
+Publish optional regular files by atomic rename in the material directory (beside `status.signed`). Restrict write access to that directory. Each file carries one decision: eight header bytes, 3309-byte ML-DSA-65 signature (header = 3317 bytes total, no Ed25519 slot), then exact canonical TBS (<=16384 bytes; carrier <=19701 bytes).
 
 | Mailbox | Header | Signed class |
 | --- | --- | --- |
-| `identity-revocation.signed` | `BRIR\0\0\0\x01` | Identity |
-| `core-revocation.signed` | `BRSR\0\0\0\x01` | Core |
-| `route-revocation.signed` | `BRSR\0\0\0\x01` | Route |
-| `direct-revocation.signed` | `BRSR\0\0\0\x01` | Direct |
+| `identity-revocation.signed` | `BRIR\0\0\0\x02` | Identity |
+| `core-revocation.signed` | `BRSR\0\0\0\x02` | Core |
+| `route-revocation.signed` | `BRSR\0\0\0\x02` | Route |
+| `direct-revocation.signed` | `BRSR\0\0\0\x02` | Direct |
 
 The mailbox name and header must match the signed class; neither is authority. Missing input is not an undo. Malformed, untrusted, conflicting or unpersistable input fails the gate, not as a new verified denial. A lower sequence is stale; the mesh runtime mailbox watcher treats it as a no-op only after successful verification against an already committed higher sequence for that exact scope.
 
@@ -87,7 +87,7 @@ Both `serve` and `connect` check denials at startup and before forwarding on eac
 
 `boreas node mesh-probe` loads the optional material-directory mailbox and uses `state_dir/status.state`, opened with the same NetworkRoot-bound IdentityAuthority and StatusSigner grants as mesh admission. The store is exclusively owned; for the same node, it can supply local state to a daemon configured to use that exact path only when the other process is not holding the store lock. The generic `daemon serve|connect` does not implement this network exchange.
 
-After strict pq768 hop authentication, Probe ping/pong and dual-signed LSA exchange, two explicitly configured Core neighbors exchange `IdentityRevocation` (`0x14`). The dialer sends its batch first; the listener receives and verifies before sending its batch. Body is `0x14 0x01 || BRIR carrier` (one unmodified committed decision) or exactly `0x14 0x00` (end). Max 16 evidence frames plus one end per direction; the body cap is 19,767 bytes. The existing absolute attempt, signed policy, status, identity and LSA cutoffs still apply. This candidate mesh extension uses a formerly reserved subtype; both peers must support it. An old peer or unexpected frame fails the adjacency, without a legacy `Revoke` fallback. No success state is inferred from a remote peer's end marker.
+After strict pq768 hop authentication, Probe ping/pong and dual-signed LSA exchange, two explicitly configured Core neighbors exchange `IdentityRevocation` (`0x14`). The dialer sends its batch first; the listener receives and verifies before sending its batch. Body is `0x14 0x01 || BRIR carrier` (one unmodified committed decision) or exactly `0x14 0x00` (end). Max 16 evidence frames plus one end per direction; the body cap is 19,703 bytes (= 2 + 3317 + 16384). The existing absolute attempt, signed policy, status, identity and LSA cutoffs still apply. This candidate mesh extension uses a formerly reserved subtype; both peers must support it. An old peer or unexpected frame fails the adjacency, without a legacy `Revoke` fallback. No success state is inferred from a remote peer's end marker.
 
 Every receiving Core independently checks and persists evidence using the same trust, scope, generation and admission window as local submission. Lower sequence on the wire is a no-op only after the full authority check and only when a newer denial for that exact authority/slot/generation is already durable. Invalid signatures/authority/scope, conflicts, unusable state, excess input and persistence errors fail the exchange. Batches are bounded but not atomic: a verified, committed denial survives a later rejected frame. The wire never conveys a peer's acceptance time. Relaying is limited to decisions still within the object and issuer-grant windows; expiration never lifts a local denial. No status, policy or LSA TTL renews through this exchange.
 
@@ -104,4 +104,4 @@ No scoped peer delivery, background gossip, partition/delivery guarantee, genera
 
 ## Tests
 
-The unit regressions cover canonical encoding, both signatures, exact class authority and grant lifetime, mismatched root/pin order, scope isolation, v2-to-v3 reopen, and stale/conflicting sequence handling. Direct tests distinguish the matching grant from a grant signed by another key on the same Core, the same key ID in a successor issuer generation, and a grant signed by a different Core. The live Identity tests retain adjacency distribution and held-resource teardown coverage. The Linux netns test publishes a local NetworkRoot-signed Core decision during business, checks cancellation and a fresh healthy path, verifies mailbox deletion/restart do not resurrect the denied path, and compares the administrator-installed route before and after. These regressions are intended for the repository's batched CI; this document does not claim a passing run.
+The unit regressions cover canonical encoding, the signature, exact class authority and grant lifetime, mismatched root/pin order, scope isolation, v2-to-v3 reopen, and stale/conflicting sequence handling. Direct tests distinguish the matching grant from a grant signed by another key on the same Core, the same key ID in a successor issuer generation, and a grant signed by a different Core. The live Identity tests retain adjacency distribution and held-resource teardown coverage. The Linux netns test publishes a local NetworkRoot-signed Core decision during business, checks cancellation and a fresh healthy path, verifies mailbox deletion/restart do not resurrect the denied path, and compares the administrator-installed route before and after. These regressions are intended for the repository's batched CI; this document does not claim a passing run.

@@ -379,18 +379,15 @@ fn certificate_is_emitted_immediately_after_private() {
 }
 
 #[test]
-fn operational_ed25519_private_is_redacted_after_private() {
-    let core_source = CORE_WSS.replace(
-        "private = \"node-private-canary\"",
-        "private = \"node-private-canary\"\noperational-ed25519-private = \"op-private-canary\"",
+fn device_mldsa65_private_is_redacted() {
+    let source = EDGE.replace(
+        "[credential]\n",
+        "[credential]\ndevice-mldsa65-private = \"device-private-canary\"\n",
     );
-    let document = redacted_toml(&parse(&core_source));
-    assert!(
-        document.contains(
-            "[node]\nrole = \"core\"\nprivate = \"\"\noperational-ed25519-private = \"\"\n"
-        )
-    );
-    assert!(!document.contains("op-private-canary"));
+    assert_ne!(source, EDGE);
+    let document = redacted_toml(&parse(&source));
+    assert!(document.contains("device-mldsa65-private = \"\""));
+    assert!(!document.contains("device-private-canary"));
 }
 
 #[test]
@@ -641,10 +638,9 @@ fn digest_ignores_formatting_comments_and_key_order() {
 /// Nested `[core.control]` fixture: every string leaf is a canary, nested at
 /// every depth the schema's verbatim storage allows (array of tables, inline
 /// table, table value, integer and boolean leaves).
-fn control_source(manifest: &str, reverse: bool) -> String {
+fn control_source(_manifest: &str, reverse: bool) -> String {
     let mut entries: Vec<String> = vec![
         "manifest = \"manifest-canary\"".to_string(),
-        format!("manifest-ed25519 = \"{manifest}\""),
         "manifest-mldsa65 = \"mldsa-canary\"".to_string(),
         "grants = [\n  { grant = \"grant-canary\", ed25519 = \"ed-canary\", mldsa65 = \"pq-canary\" },\n  { grant = \"grant-two-canary\", ed25519 = \"ed-two-canary\", mldsa65 = \"pq-two-canary\" },\n]".to_string(),
         "revokers = [\n  { revocation-grant = \"revocation-grant-canary\", ed25519 = \"revocation-ed-canary\", mldsa65 = \"revocation-pq-canary\" },\n  { revocation-grant = \"revocation-grant-two-canary\", ed25519 = \"revocation-ed-two-canary\", mldsa65 = \"revocation-pq-two-canary\" },\n]".to_string(),
@@ -678,7 +674,7 @@ fn control_key_reorder_renders_identically_and_keeps_exact_strings() {
     let canonical = canonical_toml_for_test(&left);
     assert_eq!(canonical.matches("[core.control]").count(), 1);
     assert!(canonical.contains("\n[core.control]\nmanifest = \"manifest-canary\"\n"));
-    assert!(canonical.contains("manifest-ed25519 = \"sig-one\"\n"));
+    assert!(canonical.contains("manifest-mldsa65 = \"mldsa-canary\"\n"));
     assert!(canonical.contains("grant = \"grant-canary\""));
     assert!(canonical.contains("ed25519 = \"status-ed-canary\""));
     assert!(canonical.contains("token = 7\n"));
@@ -706,7 +702,10 @@ fn control_key_reorder_renders_identically_and_keeps_exact_strings() {
             && order("[core.control.fence]\n") < order("[[core.control.relay-grants]]\n"),
         "peer-hops between status and peers; relay-grants after fence"
     );
-    assert_eq!(canonical.matches("[[core.control.relay-grants]]\n").count(), 1);
+    assert_eq!(
+        canonical.matches("[[core.control.relay-grants]]\n").count(),
+        1
+    );
 }
 
 #[test]
@@ -733,7 +732,7 @@ fn control_compact_signature_spelling_is_preserved_verbatim_and_redacted() {
 }
 
 #[test]
-fn control_key_set_is_exactly_eleven_schema_keys() {
+fn control_key_set_is_exactly_ten_schema_keys() {
     let canonical = canonical_toml_for_test(&parse(&control_source("sig-one", false)));
     let table: Table = toml::from_str(&canonical).expect("canonical output parses");
     let control = table
@@ -750,7 +749,6 @@ fn control_key_set_is_exactly_eleven_schema_keys() {
             "grants",
             "key-bindings",
             "manifest",
-            "manifest-ed25519",
             "manifest-mldsa65",
             "peer-hops",
             "peers",
@@ -759,7 +757,7 @@ fn control_key_set_is_exactly_eleven_schema_keys() {
             "status",
         ]
     );
-    assert_eq!(keys.len(), 11);
+    assert_eq!(keys.len(), 10);
 }
 
 #[test]
@@ -786,10 +784,9 @@ fn control_canaries_never_appear_in_redacted_output() {
     assert!(document.contains("\n[core.control]\n"));
     assert_eq!(document.matches("[core.control]").count(), 1);
     assert!(document.contains("manifest = \"\"\n"));
-    assert!(document.contains("manifest-ed25519 = \"\"\n"));
+    assert!(document.contains("manifest-mldsa65 = \"\"\n"));
     for canary in [
         "manifest-canary",
-        "sig-canary",
         "mldsa-canary",
         "grant-canary",
         "ed-canary",
@@ -863,7 +860,7 @@ fn digest_changes_when_control_content_changes() {
     // A nested leaf change, an array-element change and an integer change must
     // each move the digest; redaction hides all of them.
     for changed in [
-        control_source("sig-two", false),
+        control_source("sig-one", false).replace("mldsa-canary", "mldsa-rotated"),
         control_source("sig-one", false).replace("grant-canary", "grant-ROTATED"),
         control_source("sig-one", false).replace("hop-one-canary", "hop-ROTATED"),
         control_source("sig-one", false).replace("token = 7", "token = 8"),
@@ -905,7 +902,6 @@ fn control_digest_and_redaction_cover_nested_tables_and_arrays_of_tables() {
     let document = redacted_toml(&left);
     for canary in [
         "manifest-canary",
-        "sig-canary",
         "grant-canary",
         "ed-canary",
         "pq-canary",

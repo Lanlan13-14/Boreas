@@ -63,24 +63,15 @@ fn provision_and_load(tag: &str) -> (PathBuf, PathBuf, OfflineAuthorityMaterial)
 /// Client-side device key pair: private keys stay here; only DER public keys
 /// cross to the server issuer.
 struct ClientDevice {
-    ed_priv_der: Vec<u8>,
     pq_priv_der: Vec<u8>,
-    ed_pub_der: Vec<u8>,
     pq_pub_der: Vec<u8>,
 }
 
 fn client_device(seed: u8) -> ClientDevice {
-    // Ed25519 seed-expansion is unavailable in this OpenSSL build; generate
-    // randomly like the reference issuer does. The seed only disambiguates
-    // impostor keys for the PoP negative case via a second random pair.
-    let _ = seed;
-    let ed = PKey::generate_ed25519().expect("client ed25519");
     let pq = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[seed.wrapping_add(1); 32])
         .expect("client mldsa65");
     ClientDevice {
-        ed_priv_der: ed.private_key_to_der().expect("ed der"),
         pq_priv_der: pq.private_key_to_der().expect("pq der"),
-        ed_pub_der: ed.public_key_to_der().expect("ed pub der"),
         pq_pub_der: pq.public_key_to_der().expect("pq pub der"),
     }
 }
@@ -99,13 +90,6 @@ fn with_client_device_keys(minimized: &str, client: &ClientDevice) -> String {
     // Re-render via toml crate for the credential table only is fragile;
     // instead splice the keys into the expanded document text.
     full.push_str(&toml::to_string(&toml::Value::Table(expanded)).expect("render expanded"));
-    let ed_pem = String::from_utf8(
-        PKey::private_key_from_der(&client.ed_priv_der)
-            .expect("client ed")
-            .private_key_to_pem_pkcs8()
-            .expect("ed pem"),
-    )
-    .expect("utf8");
     let pq_pem = String::from_utf8(
         PKey::private_key_from_der(&client.pq_priv_der)
             .expect("client pq")
@@ -122,11 +106,7 @@ fn with_client_device_keys(minimized: &str, client: &ClientDevice) -> String {
     // Insert right after the [credential] header.
     let marker = "[credential]";
     let at = full.find(marker).expect("credential section") + marker.len();
-    let inject = format!(
-        "\ndevice-ed25519-private = {}\ndevice-mldsa65-private = {}\n",
-        q(&ed_pem),
-        q(&pq_pem)
-    );
+    let inject = format!("\ndevice-mldsa65-private = {}\n", q(&pq_pem));
     full.insert_str(at, &inject);
     full
 }
@@ -175,7 +155,6 @@ fn issue_dynamic_for_client_keys_verifies_end_to_end() {
     let client = client_device(0x11);
     let issued = issuer
         .issue_for_client_keys(
-            &client.ed_pub_der,
             &client.pq_pub_der,
             0x00C8,
             1,
@@ -186,7 +165,7 @@ fn issue_dynamic_for_client_keys_verifies_end_to_end() {
     assert_eq!(issued.assigned_device_id, 0x00C8);
     assert_eq!(issued.identity_generation, 1);
     assert_eq!(issued.address_line, None);
-    assert!(issued.credential_private.starts_with("bvc1:"));
+    assert!(issued.credential_private.starts_with("bvc2:"));
     assert_eq!(issued.result_digest, sha256(&issued.artifact_bytes));
 
     let text = String::from_utf8(issued.artifact_bytes.clone()).expect("utf8 toml");
@@ -209,7 +188,6 @@ fn issue_static_for_client_keys_verifies_end_to_end() {
     // reserved 10.20.3.7; Material verifies the root-signed assignment.
     let issued = issuer
         .issue_for_client_keys(
-            &client.ed_pub_der,
             &client.pq_pub_der,
             0x00C9,
             1,
@@ -220,7 +198,7 @@ fn issue_static_for_client_keys_verifies_end_to_end() {
     assert_eq!(issued.address_line, Some(Ipv4Addr::new(10, 20, 3, 50)));
 
     let text = String::from_utf8(issued.artifact_bytes.clone()).expect("utf8 toml");
-    // The minimal bvc1: form hides the address inside the bundle expansion;
+    // The minimal bvc2: form hides the address inside the bundle expansion;
     // verify through the real loader either way.
     let provisioned = verify_artifact(&tmp, "edge-static.toml", &text, now);
     let edge = provisioned.as_edge().expect("provisioned edge");
@@ -238,10 +216,10 @@ fn issuance_replay_with_persisted_artifact_returns_identical_bytes() {
     let now = now_us();
     let client = client_device(0x33);
 
-    // First issuance signs fresh Ed25519+ML-DSA-65 (both randomized by design);
+    // First issuance signs fresh ML-DSA-65 (randomized by design);
     // crash-safe idempotency replays the persisted artifact bytes, never re-signs.
     let a = issuer
-        .issue_for_client_keys(&client.ed_pub_der, &client.pq_pub_der, 0x00CA, 1, None, now)
+        .issue_for_client_keys(&client.pq_pub_der, 0x00CA, 1, None, now)
         .expect("issue a");
     let store_dir = tmp.join("artifacts");
     fs::create_dir_all(&store_dir).unwrap();
@@ -251,10 +229,9 @@ fn issuance_replay_with_persisted_artifact_returns_identical_bytes() {
     assert_eq!(openssl::sha::sha256(&replayed).as_slice(), a.result_digest.as_slice());
 
     // Signed identities bind the exact client public keys and can prove possession
-    // of the client private keys (verified in the other test via verify_dual_signature).
+    // of the client private key (verified in the other test via verify_mldsa_signature).
     let s1 = issuer
         .issue_for_client_keys(
-            &client.ed_pub_der,
             &client.pq_pub_der,
             0x00CB,
             1,
@@ -275,20 +252,20 @@ fn illegal_client_keys_are_rejected() {
 
     // Empty DER.
     assert!(issuer
-        .issue_for_client_keys(&[], &client.pq_pub_der, 0x00CB, 1, None, now)
+        .issue_for_client_keys(&[], 0x00CB, 1, None, now)
         .is_err());
     // All-zero garbage DER.
     assert!(issuer
-        .issue_for_client_keys(&[0u8; 32], &client.pq_pub_der, 0x00CB, 1, None, now)
+        .issue_for_client_keys(&[0u8; 32], 0x00CB, 1, None, now)
         .is_err());
     assert!(issuer
-        .issue_for_client_keys(&client.ed_pub_der, &[0u8; 64], 0x00CB, 1, None, now)
+        .issue_for_client_keys(&[0u8; 64], 0x00CB, 1, None, now)
         .is_err());
-    // Swapped: Ed25519 DER in the ML-DSA slot and vice versa.
+    // Wrong key type in the ML-DSA slot: an Ed25519 SPKI must be rejected.
+    let ed_wrong = PKey::generate_ed25519().expect("wrong-type key");
     assert!(issuer
         .issue_for_client_keys(
-            &client.pq_pub_der,
-            &client.ed_pub_der,
+            &ed_wrong.public_key_to_der().expect("ed spki"),
             0x00CB,
             1,
             None,
@@ -299,7 +276,7 @@ fn illegal_client_keys_are_rejected() {
     let mut trunc = client.pq_pub_der.clone();
     trunc.truncate(16);
     assert!(issuer
-        .issue_for_client_keys(&client.ed_pub_der, &trunc, 0x00CB, 1, None, now)
+        .issue_for_client_keys(&trunc, 0x00CB, 1, None, now)
         .is_err());
     let _ = fs::remove_dir_all(&tmp);
 }
@@ -313,14 +290,13 @@ fn zero_ids_and_reserved_static_rejected_and_client_key_signs() {
     let client = client_device(0x55);
 
     assert!(issuer
-        .issue_for_client_keys(&client.ed_pub_der, &client.pq_pub_der, 0, 1, None, now)
+        .issue_for_client_keys(&client.pq_pub_der, 0, 1, None, now)
         .is_err());
     assert!(issuer
-        .issue_for_client_keys(&client.ed_pub_der, &client.pq_pub_der, 0x00CC, 0, None, now)
+        .issue_for_client_keys(&client.pq_pub_der, 0x00CC, 0, None, now)
         .is_err());
     assert!(issuer
         .issue_for_client_keys(
-            &client.ed_pub_der,
             &client.pq_pub_der,
             0x00CC,
             1,
@@ -329,11 +305,10 @@ fn zero_ids_and_reserved_static_rejected_and_client_key_signs() {
         )
         .is_err());
 
-    // Issue, then prove the client's own private keys produce valid dual
-    // signatures over the identity the server just signed for them.
+    // Issue, then prove the client's own private key produces a valid
+    // ML-DSA-65 signature over the identity the server just signed for them.
     let issued = issuer
         .issue_for_client_keys(
-            &client.ed_pub_der,
             &client.pq_pub_der,
             0x00CC,
             1,
@@ -347,37 +322,29 @@ fn zero_ids_and_reserved_static_rejected_and_client_key_signs() {
     let dyn_ctx = edge.dynamic_context().expect("dynamic ctx");
     let verified_identity = dyn_ctx.identity();
 
-    // Statement binds the client's raw public keys.
+    // Statement binds the client's raw ML-DSA public key.
     let stmt = verified_identity.statement();
-    let ed_client = PKey::private_key_from_der(&client.ed_priv_der).expect("client ed priv");
     let pq_client = PKey::private_key_from_der(&client.pq_priv_der).expect("client pq priv");
-    assert_eq!(
-        stmt.ed25519_pub.as_slice(),
-        ed_client.raw_public_key().unwrap().as_slice()
-    );
     assert_eq!(
         stmt.mldsa_pub.as_slice(),
         pq_client.raw_public_key().unwrap().as_slice()
     );
 
-    // Dual-sign an ACK-shaped domain-separation input with the client keys
+    // Sign an ACK-shaped domain-separation input with the client key
     // and verify against the issued identity (what SignedAck PoP does).
     let message = b"BOREAS-SERVER-ISSUER-POP-TEST\0signed-ack-simulation";
-    let ed_sig = sign1(&ed_client, message);
     let pq_sig = sign1(&pq_client, message);
     verified_identity
-        .verify_dual_signature(message, &ed_sig, &pq_sig, now)
-        .expect("client dual signature must verify against issued identity");
+        .verify_mldsa_signature(message, &pq_sig, now)
+        .expect("client ML-DSA signature must verify against issued identity");
 
-    // The server's own keys cannot impersonate: signing with a different
+    // Another device key cannot impersonate: signing with a different
     // device keypair must fail against this identity.
     let impostor = client_device(0x66);
-    let ed_imp = PKey::private_key_from_der(&impostor.ed_priv_der).unwrap();
     let pq_imp = PKey::private_key_from_der(&impostor.pq_priv_der).unwrap();
-    let bad_ed = sign1(&ed_imp, message);
     let bad_pq = sign1(&pq_imp, message);
     assert!(verified_identity
-        .verify_dual_signature(message, &bad_ed, &bad_pq, now)
+        .verify_mldsa_signature(message, &bad_pq, now)
         .is_err());
     let _ = fs::remove_dir_all(&tmp);
 }

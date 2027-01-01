@@ -1,10 +1,12 @@
-//! Isolated V1 DNS service entitlement snapshot; not a control message or zone authority.
+//! Isolated V2 DNS service entitlement snapshot; not a control message or zone authority.
+//! V2 is ML-DSA-65-only and shares the `dns_authority` v2 signature domain;
+//! v1 TBS bytes (schema 1) and v1 signature inputs are rejected, never re-wrapped.
 use crate::dns_authority::{self, Reader, array, bytes, map, uint};
 use crate::objects::valid_node_id;
 
 pub use crate::dns_authority::Error;
 
-pub const SCHEMA_VERSION: u64 = 1;
+pub const SCHEMA_VERSION: u64 = 2;
 /// Signature discriminator only; not an `ObjectType` or control registry entry.
 pub const CANDIDATE_OBJECT_TYPE: u8 = 10;
 pub const MAX_TBS_LEN: usize = 4 * 1024;
@@ -49,7 +51,7 @@ pub struct DnsServiceGrant {
     pub capabilities: Capabilities,
 }
 
-/// Untrusted typed TBS. The type represents V1 only; the version is explicit on wire.
+/// Untrusted typed TBS. The type represents V2 only; the version is explicit on wire.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DnsServicePolicy {
     pub net_id: [u8; 16],
@@ -194,7 +196,7 @@ mod tests {
 
     fn vector() -> Vec<u8> {
         concat!(
-            "a7 00 01 01 50 ",
+            "a7 00 02 01 50 ",
             "01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 ",
             "02 58 20 ",
             "02 02 02 02 02 02 02 02 02 02 02 02 02 02 02 02 ",
@@ -218,7 +220,7 @@ mod tests {
         );
         assert_eq!(policy.grants[1].subject.identity_generation, 3);
         assert_eq!(policy.encode_tbs().unwrap(), raw);
-        let mut message = b"BOREAS-MGMT-OBJECT\0\x00\x01\x0a\0\0\0\0\0\0\0\x48".to_vec();
+        let mut message = b"BOREAS-MGMT-OBJECT\0\x00\x02\x0a\0\0\0\0\0\0\0\x48".to_vec();
         message.extend_from_slice(&raw);
         assert_eq!(DnsServicePolicy::signature_input(&raw).unwrap(), message);
     }
@@ -227,7 +229,8 @@ mod tests {
     fn rejects_noncanonical_ambiguous_or_unbounded_objects() {
         let raw = vector();
         for (offset, value) in [
-            (2, 2),     // unknown schema
+            (2, 1),     // retired v1 schema: rejected, never re-wrapped
+            (2, 3),     // unknown schema
             (21, 1),    // duplicate map key
             (63, 0x9f), // indefinite grants
             (66, 0),    // zero generation

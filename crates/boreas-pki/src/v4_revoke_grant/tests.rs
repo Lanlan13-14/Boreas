@@ -1,6 +1,6 @@
 //! Unit tests for the v4 `EdgeAccessRevoker` grant verifier.
 //!
-//! These tests generate ephemeral Ed25519 and ML-DSA-65 keys in-process and
+//! These tests generate ephemeral ML-DSA-65 keys in-process and
 //! build a real Core hop token, a real NetworkPolicy, and a real dual-signed
 //! grant. They run only where `boreas-pki` is built with `openssl-backend` and
 //! the OpenSSL provider supports ML-DSA-65. Durable-log tests use temporary
@@ -36,13 +36,11 @@ const EPOCH: u64 = 7;
 const NOW: u64 = 1_000;
 
 struct RootKeys {
-    ed: PKey<Private>,
     pq: PKey<Private>,
 }
 
 fn root_keys(seed: u8) -> RootKeys {
     RootKeys {
-        ed: PKey::generate_ed25519().expect("generate Ed25519 key"),
         pq: PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[seed; 32])
             .expect("generate ML-DSA-65 key"),
     }
@@ -51,7 +49,6 @@ fn root_keys(seed: u8) -> RootKeys {
 fn root_pin(keys: &RootKeys, net_id: [u8; 16]) -> NetworkRootPin {
     NetworkRootPin::provisioned(
         net_id,
-        keys.ed.public_key_to_der().expect("Ed25519 SPKI"),
         boreas_proto::objects::MldsaParameterSet::Mldsa65,
         keys.pq.public_key_to_der().expect("ML-DSA-65 SPKI"),
     )
@@ -70,9 +67,9 @@ fn domain_message(domain: &[u8], raw: &[u8]) -> Vec<u8> {
     message
 }
 
-fn sign_domain(keys: &RootKeys, domain: &[u8], raw: &[u8]) -> (Vec<u8>, Vec<u8>) {
+fn sign_domain(keys: &RootKeys, domain: &[u8], raw: &[u8]) -> Vec<u8> {
     let message = domain_message(domain, raw);
-    (sign(&keys.ed, &message), sign(&keys.pq, &message))
+    sign(&keys.pq, &message)
 }
 
 fn sha256(bytes: &[u8]) -> [u8; 32] {
@@ -101,17 +98,17 @@ fn policy_context(
         net_id: NET_ID,
         root_key_fingerprint: pin.fingerprint().expect("pin fingerprint"),
         overlay_base: [10, 20, 0, 0],
-        version: 1,
+        version: boreas_proto::network_policy::SCHEMA_VERSION,
         seq,
         issued_at: not_before,
         expires,
     };
     let raw = candidate.encode_tbs().expect("policy TBS");
-    let (ed, pq) = {
+    let pq = {
         let message = NetworkPolicyCandidate::signature_input(&raw).expect("policy signing input");
-        (sign(&keys.ed, &message), sign(&keys.pq, &message))
+        sign(&keys.pq, &message)
     };
-    verify_network_policy(&raw, &ed, &pq, pin, NET_ID, now)
+    verify_network_policy(&raw, &pq, pin, NET_ID, now)
         .expect("verify policy")
         .require_default_runtime()
         .expect("default runtime policy")
@@ -148,10 +145,9 @@ fn core_hop_token(
         expires,
     };
     let raw = statement.encode_tbs().expect("hop TBS");
-    let (ed, pq) = sign_domain(keys, CORE_HOP_SIGNING_DOMAIN, &raw);
+    let pq = sign_domain(keys, CORE_HOP_SIGNING_DOMAIN, &raw);
     verify_core_hop_key_binding(&CoreHopVerification {
         statement: &raw,
-        ed25519_signature: &ed,
         mldsa65_signature: &pq,
         root: pin,
         expected_core: ExpectedCoreHop::new(core_id, generation).expect("expected hop core"),
@@ -188,10 +184,9 @@ fn root_signed_hop(
         expires,
     };
     let raw = statement.encode_tbs().expect("hop TBS");
-    let (ed, pq) = sign_domain(keys, CORE_HOP_SIGNING_DOMAIN, &raw);
+    let pq = sign_domain(keys, CORE_HOP_SIGNING_DOMAIN, &raw);
     verify_core_hop_statement(&CoreHopStatementVerification {
         statement: &raw,
-        ed25519_signature: &ed,
         mldsa65_signature: &pq,
         root: pin,
         expected_core: ExpectedCoreHop::new(core_id, generation).expect("expected hop core"),
@@ -238,7 +233,6 @@ struct Fixture {
     signed_hop: RootSignedCoreHop,
     statement: RevokeGrantStatement,
     raw: Vec<u8>,
-    ed_sig: Vec<u8>,
     pq_sig: Vec<u8>,
 }
 
@@ -299,7 +293,7 @@ fn fixture_with_windows(
         grant_expires,
     );
     let raw = statement.encode_tbs().expect("grant TBS");
-    let (ed_sig, pq_sig) = sign_domain(&keys, SIGNING_DOMAIN, &raw);
+    let pq_sig = sign_domain(&keys, SIGNING_DOMAIN, &raw);
     Fixture {
         keys,
         pin,
@@ -309,7 +303,6 @@ fn fixture_with_windows(
         signed_hop,
         statement,
         raw,
-        ed_sig,
         pq_sig,
     }
 }
@@ -317,7 +310,6 @@ fn fixture_with_windows(
 fn verify_with_hop(
     fixture: &Fixture,
     raw: &[u8],
-    ed_sig: &[u8],
     pq_sig: &[u8],
     expected_core: ExpectedRevokerCore,
     hop: &VerifiedCoreHopKey,
@@ -325,7 +317,6 @@ fn verify_with_hop(
 ) -> Result<VerifiedEdgeAccessRevokeScope, RevokeGrantError> {
     verify_edge_access_revoker_grant(&RevokeGrantVerification {
         grant: raw,
-        ed25519_signature: ed_sig,
         mldsa65_signature: pq_sig,
         root: &fixture.pin,
         policy: &fixture.policy,
@@ -338,7 +329,6 @@ fn verify_with_hop(
 fn verify_raw(
     fixture: &Fixture,
     raw: &[u8],
-    ed_sig: &[u8],
     pq_sig: &[u8],
     expected_core: ExpectedRevokerCore,
     now: u64,
@@ -346,7 +336,6 @@ fn verify_raw(
     verify_with_hop(
         fixture,
         raw,
-        ed_sig,
         pq_sig,
         expected_core,
         &fixture.hop,
@@ -361,7 +350,6 @@ fn verify_fixture(
     verify_raw(
         fixture,
         &fixture.raw,
-        &fixture.ed_sig,
         &fixture.pq_sig,
         expected(),
         now,
@@ -375,8 +363,8 @@ fn verify_statement(
     now: u64,
 ) -> Result<VerifiedEdgeAccessRevokeScope, RevokeGrantError> {
     let raw = statement.encode_tbs().expect("statement encodes");
-    let (ed_sig, pq_sig) = sign_domain(&fixture.keys, SIGNING_DOMAIN, &raw);
-    verify_raw(fixture, &raw, &ed_sig, &pq_sig, expected_core, now)
+    let pq_sig = sign_domain(&fixture.keys, SIGNING_DOMAIN, &raw);
+    verify_raw(fixture, &raw, &pq_sig, expected_core, now)
 }
 
 #[test]
@@ -409,7 +397,7 @@ fn tbs_layout_is_fixed_width_and_domain_separated() {
     let raw = &fixture.raw;
 
     assert_eq!(raw.len(), EDGE_ACCESS_REVOKER_GRANT_TBS_LEN);
-    assert_eq!(raw[0], 1);
+    assert_eq!(raw[0], 2);
     assert_eq!(raw[1], 3);
     assert_eq!(raw[2], 3);
     assert_eq!(raw[3], 1);
@@ -432,10 +420,10 @@ fn tbs_layout_is_fixed_width_and_domain_separated() {
 
     // The same bytes signed under the Core hop domain must not verify here.
     assert_ne!(SIGNING_DOMAIN, CORE_HOP_SIGNING_DOMAIN);
-    let (ed, pq) = sign_domain(&fixture.keys, CORE_HOP_SIGNING_DOMAIN, raw);
+    let pq = sign_domain(&fixture.keys, CORE_HOP_SIGNING_DOMAIN, raw);
     assert_eq!(
-        verify_raw(&fixture, raw, &ed, &pq, expected(), NOW),
-        Err(RevokeGrantError::InvalidEdSignature)
+        verify_raw(&fixture, raw, &pq, expected(), NOW),
+        Err(RevokeGrantError::InvalidMlDsaSignature)
     );
 }
 
@@ -450,9 +438,9 @@ fn runtime_root_authority_is_forbidden() {
         Err(RevokeGrantError::RuntimeAuthorityForbidden)
     );
     // Even a correctly signed runtime-authority grant is refused at decode.
-    let (ed, pq) = sign_domain(&fixture.keys, SIGNING_DOMAIN, &raw);
+    let pq = sign_domain(&fixture.keys, SIGNING_DOMAIN, &raw);
     assert_eq!(
-        verify_raw(&fixture, &raw, &ed, &pq, expected(), NOW),
+        verify_raw(&fixture, &raw, &pq, expected(), NOW),
         Err(RevokeGrantError::RuntimeAuthorityForbidden)
     );
 
@@ -560,7 +548,6 @@ fn wrong_core_or_generation_is_refused() {
         verify_raw(
             &fixture,
             &fixture.raw,
-            &fixture.ed_sig,
             &fixture.pq_sig,
             other_expected,
             NOW
@@ -597,7 +584,6 @@ fn grant_must_bind_the_verified_core_hop_key() {
         verify_with_hop(
             &fixture,
             &fixture.raw,
-            &fixture.ed_sig,
             &fixture.pq_sig,
             expected(),
             &other_core_hop,
@@ -621,7 +607,6 @@ fn grant_must_bind_the_verified_core_hop_key() {
         verify_with_hop(
             &fixture,
             &fixture.raw,
-            &fixture.ed_sig,
             &fixture.pq_sig,
             expected(),
             &other_generation_hop,
@@ -650,7 +635,6 @@ fn hop_token_must_use_the_verified_policy() {
         verify_with_hop(
             &fixture,
             &fixture.raw,
-            &fixture.ed_sig,
             &fixture.pq_sig,
             expected(),
             &other_hop,
@@ -698,12 +682,11 @@ fn signed_fields_cannot_be_changed_without_a_new_root_signature() {
         verify_raw(
             &fixture,
             &raw,
-            &fixture.ed_sig,
             &fixture.pq_sig,
             expected(),
             NOW
         ),
-        Err(RevokeGrantError::InvalidEdSignature)
+        Err(RevokeGrantError::InvalidMlDsaSignature)
     );
 
     // A substituted hop digest is refused by the hop binding, before the
@@ -714,7 +697,6 @@ fn signed_fields_cannot_be_changed_without_a_new_root_signature() {
         verify_raw(
             &fixture,
             &raw,
-            &fixture.ed_sig,
             &fixture.pq_sig,
             expected(),
             NOW
@@ -752,7 +734,6 @@ fn wrong_root_pin_or_network_is_refused() {
     let other_pin = root_pin(&root_keys(21), NET_ID);
     let input = RevokeGrantVerification {
         grant: &fixture.raw,
-        ed25519_signature: &fixture.ed_sig,
         mldsa65_signature: &fixture.pq_sig,
         root: &other_pin,
         policy: &fixture.policy,
@@ -768,7 +749,6 @@ fn wrong_root_pin_or_network_is_refused() {
     let wrong_net_pin = root_pin(&fixture.keys, [8; 16]);
     let input = RevokeGrantVerification {
         grant: &fixture.raw,
-        ed25519_signature: &fixture.ed_sig,
         mldsa65_signature: &fixture.pq_sig,
         root: &wrong_net_pin,
         policy: &fixture.policy,
@@ -787,21 +767,20 @@ fn non_root_signer_is_refused() {
     let fixture = fixture();
     let runtime_keys = root_keys(31);
 
-    // A complete dual signature from an online/runtime key pair is not enough:
+    // A complete ML-DSA signature from an online/runtime key is not enough:
     // only the pinned NetworkRoot signs.
-    let (ed, pq) = sign_domain(&runtime_keys, SIGNING_DOMAIN, &fixture.raw);
+    let pq = sign_domain(&runtime_keys, SIGNING_DOMAIN, &fixture.raw);
     assert_eq!(
-        verify_raw(&fixture, &fixture.raw, &ed, &pq, expected(), NOW),
-        Err(RevokeGrantError::InvalidEdSignature)
+        verify_raw(&fixture, &fixture.raw, &pq, expected(), NOW),
+        Err(RevokeGrantError::InvalidMlDsaSignature)
     );
 
     // Mixing one genuine root signature with a runtime signature is refused too.
-    let (_, runtime_pq) = sign_domain(&runtime_keys, SIGNING_DOMAIN, &fixture.raw);
+    let runtime_pq = sign_domain(&runtime_keys, SIGNING_DOMAIN, &fixture.raw);
     assert_eq!(
         verify_raw(
             &fixture,
             &fixture.raw,
-            &fixture.ed_sig,
             &runtime_pq,
             expected(),
             NOW
@@ -819,7 +798,6 @@ fn missing_truncated_wrong_algorithm_or_corrupt_signatures_are_refused() {
             &fixture,
             &fixture.raw,
             &[],
-            &fixture.pq_sig,
             expected(),
             NOW
         ),
@@ -829,7 +807,6 @@ fn missing_truncated_wrong_algorithm_or_corrupt_signatures_are_refused() {
         verify_raw(
             &fixture,
             &fixture.raw,
-            &fixture.ed_sig,
             &[],
             expected(),
             NOW
@@ -840,25 +817,12 @@ fn missing_truncated_wrong_algorithm_or_corrupt_signatures_are_refused() {
         verify_raw(
             &fixture,
             &fixture.raw,
-            &fixture.ed_sig[..63],
-            &fixture.pq_sig,
-            expected(),
-            NOW
-        ),
-        Err(RevokeGrantError::InvalidSignatureLength)
-    );
-    assert_eq!(
-        verify_raw(
-            &fixture,
-            &fixture.raw,
-            &fixture.ed_sig,
             &fixture.pq_sig[..3308],
             expected(),
             NOW
         ),
         Err(RevokeGrantError::InvalidSignatureLength)
     );
-
     let message = domain_message(SIGNING_DOMAIN, &fixture.raw);
     let pq87 = PKey::private_key_from_seed(None, KeyType::ML_DSA_87, None, &[12; 32])
         .expect("generate ML-DSA-87 key");
@@ -866,26 +830,11 @@ fn missing_truncated_wrong_algorithm_or_corrupt_signatures_are_refused() {
         verify_raw(
             &fixture,
             &fixture.raw,
-            &fixture.ed_sig,
             &sign(&pq87, &message),
             expected(),
             NOW
         ),
         Err(RevokeGrantError::InvalidSignatureLength)
-    );
-
-    let mut bad_ed = fixture.ed_sig.clone();
-    bad_ed[0] ^= 1;
-    assert_eq!(
-        verify_raw(
-            &fixture,
-            &fixture.raw,
-            &bad_ed,
-            &fixture.pq_sig,
-            expected(),
-            NOW
-        ),
-        Err(RevokeGrantError::InvalidEdSignature)
     );
 
     let mut bad_pq = fixture.pq_sig.clone();
@@ -894,7 +843,19 @@ fn missing_truncated_wrong_algorithm_or_corrupt_signatures_are_refused() {
         verify_raw(
             &fixture,
             &fixture.raw,
-            &fixture.ed_sig,
+            &bad_pq,
+            expected(),
+            NOW
+        ),
+        Err(RevokeGrantError::InvalidMlDsaSignature)
+    );
+
+    let mut bad_pq = fixture.pq_sig.clone();
+    bad_pq[0] ^= 1;
+    assert_eq!(
+        verify_raw(
+            &fixture,
+            &fixture.raw,
             &bad_pq,
             expected(),
             NOW
@@ -919,7 +880,7 @@ fn decode_rejects_malformed_layout_before_any_trust_input() {
     );
 
     for (offset, value, expected) in [
-        (0usize, 2u8, RevokeGrantError::UnsupportedVersion),
+        (0usize, 1u8, RevokeGrantError::UnsupportedVersion),
         (1, 1, RevokeGrantError::WrongStatementType),
         (2, 1, RevokeGrantError::WrongUsage),
         (20, 0, RevokeGrantError::InvalidCoreId),

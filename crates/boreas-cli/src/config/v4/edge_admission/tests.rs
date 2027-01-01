@@ -204,7 +204,7 @@ fn altered_mixed_foreign_or_expired_records_are_refused() {
         assert!(mixed.verify(&config, lab.now_us).is_err(), "swapped {key}");
     }
     // One flipped hex digit in each signature.
-    for key in dynamic_keys().filter(|k| k.ends_with("ed25519") || k.ends_with("mldsa65")) {
+    for key in dynamic_keys().filter(|k| k.ends_with("mldsa65")) {
         let mut bad = record.clone();
         let mut text = bad.evidence[key].as_str().unwrap().to_owned();
         let digit = if text.starts_with('0') { "1" } else { "0" };
@@ -222,7 +222,14 @@ fn altered_mixed_foreign_or_expired_records_are_refused() {
     let text = record.encode();
     assert!(EdgeAdmission::parse(&format!("{text}extra = 1\n")).is_none());
     assert!(EdgeAdmission::parse(&text.replace(KIND, "other")).is_none());
-    assert!(EdgeAdmission::parse("version = 1\n").is_none());
+    let current = format!("version = {RECORD_VERSION}\n");
+    assert!(text.starts_with(&current));
+    let legacy = text.replacen(&current, "version = 1\n", 1);
+    assert!(EdgeAdmission::parse(&legacy).is_none());
+    let legacy_signature = "00".repeat(64);
+    let dual_signed = format!("{legacy}edge-hop-ed25519 = \"{legacy_signature}\"\naccess-ed25519 = \"{legacy_signature}\"\n");
+    assert!(EdgeAdmission::parse(&dual_signed).is_none());
+    assert!(EdgeAdmission::parse(&dual_signed.replacen("version = 1\n", &current, 1)).is_none());
 }
 
 /// Whatever the operator commands print about a minimal document, no part of
@@ -234,12 +241,12 @@ fn operator_output_never_reveals_the_bundled_credential() {
     let written = load(&path).unwrap();
     let debug = format!("{:?}", written.config);
     let text = fs::read_to_string(&path).unwrap();
-    let bundle = text.split("bvc1:").nth(1).unwrap().split('"').next().unwrap().to_owned();
+    let bundle = text.split("bvc2:").nth(1).unwrap().split('"').next().unwrap().to_owned();
     let runtime = written.into_runtime();
     let super::super::model::Body::Edge(edge) = &runtime.body else { panic!("Edge") };
-    let keys: Vec<&str> = [Some(&edge.credential), edge.device_ed25519_private.as_ref(), edge.device_mldsa65_private.as_ref()]
+    let keys: Vec<&str> = [Some(&edge.credential), edge.device_mldsa65_private.as_ref()]
         .into_iter()
-        .map(|secret| secret.expect("three private keys").expose())
+        .map(|secret| secret.expect("two private keys").expose())
         .collect();
     // Every 24-character window that could identify a secret. Runs of one byte
     // (padding in public signed objects) identify nothing.
@@ -256,7 +263,7 @@ fn operator_output_never_reveals_the_bundled_credential() {
     assert!(private.len() > 100 && bundled.len() > 1000);
 
     let damaged = lab.root.join("issued/damaged.toml");
-    write_private(&damaged, &text.replacen("bvc1:", "bvc1:AAAA", 1)).unwrap();
+    write_private(&damaged, &text.replacen("bvc2:", "bvc2:AAAA", 1)).unwrap();
     let run = |args: &[&str]| crate::config::v4::run(&args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>());
     let (good, bad) = (path.to_str().unwrap(), damaged.to_str().unwrap());
     let shown = run(&["show", good, "--redacted"]);
@@ -274,11 +281,12 @@ fn operator_output_never_reveals_the_bundled_credential() {
         run(&["show", bad, "--redacted"]),
         (0, debug, String::new()),
     ];
-    let reveals = |output: &str, secrets: &[String]| secrets.iter().any(|window| output.contains(window.as_str()));
     for (index, (_, stdout, stderr)) in outputs.iter().chain([&expanded]).enumerate() {
         for output in [stdout, stderr] {
-            assert!(!output.contains("PRIVATE KEY") && !reveals(output, &private), "output {index} reveals a key");
-            assert!(index == outputs.len() || !reveals(output, &bundled), "output {index} reveals the bundle");
+            let private_hits: Vec<usize> = private.iter().enumerate().filter_map(|(n, window)| output.contains(window).then_some(n)).collect();
+            let bundle_hits: Vec<usize> = bundled.iter().enumerate().filter_map(|(n, window)| output.contains(window).then_some(n)).collect();
+            assert!(!output.contains("PRIVATE KEY") && private_hits.is_empty(), "output {index} reveals key windows {private_hits:?} ({} bytes)", output.len());
+            assert!(index == outputs.len() || bundle_hits.is_empty(), "output {index} reveals bundle windows {bundle_hits:?} ({} bytes)", output.len());
         }
     }
 }

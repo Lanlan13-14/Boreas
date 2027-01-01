@@ -29,6 +29,11 @@ class Reject(ValueError):
 
 KIND_NAMES = {1: "Control", 2: "HopIpBatch", 3: "RelayCircuit"}
 MAX_BODY = 65_536
+# v2 (ML-DSA-only): management schema_version and format markers.
+# v1 encodings (schema_version 1, dual Ed25519+ML-DSA) are rejected
+# with an explicit version error and never reinterpreted as v2.
+SCHEMA_VERSION = 2
+MANAGEMENT_FORMAT = "boreas-management-object-tbs-v2"
 
 
 def parse_app_header(data: bytes) -> dict[str, Any]:
@@ -227,7 +232,9 @@ def parse_management_tbs(data: bytes) -> dict[str, Any]:
     if set(envelope) != set(range(11)):
         raise Reject("invalid_field")
     schema, object_type, net_id, issuer_id, issuer_generation, subject_raw, seq, issued_at, expires, body_raw, ext_raw = (envelope[i] for i in range(11))
-    if schema != 1 or not _uint(object_type, 6, 1) or not _bytes(net_id, 16, 16):
+    if schema != SCHEMA_VERSION:
+        raise Reject("unsupported_schema_version")
+    if not _uint(object_type, 6, 1) or not _bytes(net_id, 16, 16):
         raise Reject("invalid_field")
     if not _bytes(issuer_id, 1, 64) or not _uint(issuer_generation, minimum=1):
         raise Reject("invalid_field")
@@ -250,15 +257,15 @@ def parse_management_tbs(data: bytes) -> dict[str, Any]:
             raise Reject("unknown_critical_extension")
 
     name = {1: "NodeIdentity", 2: "AttachmentLease", 3: "CoreLsa", 4: "RouteGrant", 5: "DirectGrant", 6: "StatusSnapshot"}[object_type]
-    required = {1: set(range(13)), 2: set(range(6)), 3: set(range(4)), 4: set(range(7)), 5: set(range(6)), 6: set(range(4))}[object_type]
+    required = {1: set(range(12)), 2: set(range(6)), 3: set(range(4)), 4: set(range(7)), 5: set(range(6)), 6: set(range(4))}[object_type]
     if set(body) != required:
         raise Reject("invalid_field")
     semantic: dict[str, Any] = {"object_type": name}
     if object_type == 1:
-        # Candidate revision 2: body key 11 is identity_pub_ed25519[32] and scope
-        # moved to key 12. The Ed25519 key is the management-signing key, not the
-        # TLS key; this decoder only enforces its shape and nonzero value.
-        node_id, home, vip, vip6, role, param, pub, generation, not_before, body_expires, ed25519, scope = (body[i] for i in range(1, 13))
+        # v2: body keys 0..11 only. Key 11 is scope; there is no Ed25519
+        # key (the v1 key at 11 with scope at 12 is rejected above by the
+        # field-count check, and v1 schema_version=1 by the version gate).
+        _net0, node_id, home, vip, vip6, role, param, pub, generation, not_before, body_expires, scope = (body[i] for i in range(12))
         if (
             not _bytes(body[0], 16, 16)
             or body[0] != net_id
@@ -273,8 +280,6 @@ def parse_management_tbs(data: bytes) -> dict[str, Any]:
             or not _uint(not_before)
             or not _uint(body_expires)
             or body_expires <= not_before
-            or not _bytes(ed25519, 32, 32)
-            or ed25519 == bytes(32)
             or not _bytes(scope, 0, 1024)
         ):
             raise Reject("invalid_field")
@@ -298,7 +303,7 @@ def parse_management_tbs(data: bytes) -> dict[str, Any]:
             or expires != body_expires
         ):
             raise Reject("invalid_field")
-        semantic.update({"net_id_hex": net_id.hex(), "issuer_key_id_hex": issuer_id.hex(), "issuer_generation": issuer_generation, "subject": ["Node", node_id], "seq": seq, "issued_at": issued_at, "expires": expires, "identity_pub_ed25519_hex": ed25519.hex()})
+        semantic.update({"net_id_hex": net_id.hex(), "issuer_key_id_hex": issuer_id.hex(), "issuer_generation": issuer_generation, "subject": ["Node", node_id], "seq": seq, "issued_at": issued_at, "expires": expires})
     elif object_type == 2:
         node_id, identity_gen, attach_gen, target_core, not_before, body_expires = (body[i] for i in range(6))
         if not _uint(node_id,65535) or not _uint(identity_gen,minimum=1) or not _uint(attach_gen,minimum=1) or not _uint(target_core,16,1) or not _uint(not_before) or not _uint(body_expires) or body_expires <= not_before or subject_kind != "Node" or subject_id != node_id or issued_at != not_before or expires != body_expires:
@@ -441,8 +446,8 @@ def verify_management_document(document: Any) -> list[str]:
     errors: list[str] = []
     if document.get("status") != "candidate-not-frozen":
         errors.append("management status: expected candidate-not-frozen")
-    if document.get("format") != "boreas-management-object-tbs-v1":
-        errors.append("management format: unsupported")
+    if document.get("format") != MANAGEMENT_FORMAT:
+        errors.append(f"management format: expected {MANAGEMENT_FORMAT} (got {document.get('format')!r}); v1 (boreas-management-object-tbs-v1) is rejected")
     vectors = document.get("vectors")
     if not isinstance(vectors, list):
         return errors + ["management vectors: expected array"]
@@ -559,10 +564,10 @@ def main(argv: list[str] | None = None) -> int:
     root = Path(__file__).resolve().parents[1]
     proto_path = Path(args[0]) if args else root / "docs/protocol/vectors/candidate-vectors-v1.json"
     management_path = (
-        Path(args[1]) if len(args) > 1 else root / "docs/protocol/vectors/management-objects-candidate-v1.json"
+        Path(args[1]) if len(args) > 1 else root / "docs/protocol/vectors/management-objects-candidate-v2.json"
     )
     control_path = (
-        Path(args[2]) if len(args) > 2 else root / "docs/protocol/vectors/control-messages-candidate-v1.json"
+        Path(args[2]) if len(args) > 2 else root / "docs/protocol/vectors/control-messages-candidate-v2.json"
     )
     errors: list[str] = []
     documents: list[tuple[str, Any]] = []

@@ -1,4 +1,4 @@
-//! Static DNS service policy verification, not live DNS authorization.
+//! Static DNS service policy verification (ML-DSA-65-only, v2), not live DNS authorization.
 
 use std::fmt;
 
@@ -10,7 +10,7 @@ use openssl::pkey::PKey;
 
 use crate::{
     NetworkRootPin, VerifiedNetworkPolicy,
-    dns_authority::{self, ED25519_SIGNATURE_LEN, MLDSA65_SIGNATURE_LEN, verify_both},
+    dns_authority::{self, MLDSA65_SIGNATURE_LEN, verify_mldsa},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -21,7 +21,6 @@ pub enum Error {
     WrongRootKey,
     InvalidTime,
     InvalidSignatureLength,
-    InvalidEdSignature,
     InvalidMlDsaSignature,
     Backend,
 }
@@ -34,8 +33,8 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// Opaque proof of canonical bytes, exact NetworkPolicy binding and both root
-/// signatures. This snapshot does not select the current policy or authenticate a peer.
+/// Opaque proof of canonical bytes, exact NetworkPolicy binding and the root
+/// ML-DSA-65 signature. This snapshot does not select the current policy or authenticate a peer.
 #[derive(Clone, Debug)]
 pub struct VerifiedDnsServicePolicy {
     body: DnsServicePolicy,
@@ -46,15 +45,12 @@ impl VerifiedDnsServicePolicy {
     /// interval. `now` is caller-supplied UTC Unix microseconds; end is exclusive.
     pub fn verify(
         raw_tbs: &[u8],
-        ed25519_signature: &[u8],
         mldsa_signature: &[u8],
         root: &NetworkRootPin,
         policy: &VerifiedNetworkPolicy,
         now: u64,
     ) -> Result<Self, Error> {
-        if ed25519_signature.len() != ED25519_SIGNATURE_LEN
-            || mldsa_signature.len() != MLDSA65_SIGNATURE_LEN
-        {
+        if mldsa_signature.len() != MLDSA65_SIGNATURE_LEN {
             return Err(Error::InvalidSignatureLength);
         }
         let body = DnsServicePolicy::decode_tbs(raw_tbs).map_err(|_| Error::InvalidCandidate)?;
@@ -79,19 +75,9 @@ impl VerifiedDnsServicePolicy {
         }
         let message =
             DnsServicePolicy::signature_input(raw_tbs).map_err(|_| Error::InvalidCandidate)?;
-        let ed_root = PKey::public_key_from_der(root.ed25519_public_key_der())
-            .map_err(|_| Error::WrongRootKey)?;
         let pq_root = PKey::public_key_from_der(root.mldsa_public_key_der())
             .map_err(|_| Error::WrongRootKey)?;
-        verify_both(
-            &ed_root,
-            &pq_root,
-            &message,
-            ed25519_signature,
-            mldsa_signature,
-        )
-        .map_err(|error| match error {
-            dns_authority::Error::InvalidEdSignature => Error::InvalidEdSignature,
+        verify_mldsa(&pq_root, &message, mldsa_signature).map_err(|error| match error {
             dns_authority::Error::InvalidMlDsaSignature => Error::InvalidMlDsaSignature,
             dns_authority::Error::WrongSignerKey => Error::WrongRootKey,
             _ => Error::Backend,
@@ -163,7 +149,6 @@ mod tests {
     };
 
     struct Fixture {
-        ed: PKey<Private>,
         pq: PKey<Private>,
         pin: NetworkRootPin,
         network: VerifiedNetworkPolicy,
@@ -171,18 +156,18 @@ mod tests {
     }
 
     impl Fixture {
-        fn new() -> Self {
-            let ed = PKey::generate_ed25519().unwrap();
+        fn new() -> Self { Self::with_seed(42) }
+        fn other() -> Self { Self::with_seed(43) }
+        fn with_seed(seed: u8) -> Self {
             let pq =
-                PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[42; 32]).unwrap();
+                PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[seed; 32]).unwrap();
             let pin = NetworkRootPin::provisioned(
                 NET,
-                ed.public_key_to_der().unwrap(),
                 MldsaParameterSet::Mldsa65,
                 pq.public_key_to_der().unwrap(),
             )
             .unwrap();
-            let network = network(&ed, &pq, &pin, 1);
+            let network = network(&pq, &pin, 1);
             let body = DnsServicePolicy {
                 net_id: NET,
                 policy_digest: network.policy_digest(),
@@ -201,7 +186,6 @@ mod tests {
                 ],
             };
             Self {
-                ed,
                 pq,
                 pin,
                 network,
@@ -209,55 +193,45 @@ mod tests {
             }
         }
 
-        fn sign(&self, body: &DnsServicePolicy) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        fn sign(&self, body: &DnsServicePolicy) -> (Vec<u8>, Vec<u8>) {
             let raw = body.encode_tbs().unwrap();
             let message = DnsServicePolicy::signature_input(&raw).unwrap();
-            let (ed, pq) = sign(&self.ed, &self.pq, &message);
-            (raw, ed, pq)
+            let pq = sign(&self.pq, &message);
+            (raw, pq)
         }
     }
 
-    fn sign(ed: &PKey<Private>, pq: &PKey<Private>, message: &[u8]) -> (Vec<u8>, Vec<u8>) {
-        let one = |key: &PKey<Private>| {
-            Signer::new_without_digest(key)
-                .unwrap()
-                .sign_oneshot_to_vec(message)
-                .unwrap()
-        };
-        (one(ed), one(pq))
+    fn sign(pq: &PKey<Private>, message: &[u8]) -> Vec<u8> {
+        Signer::new_without_digest(pq)
+            .unwrap()
+            .sign_oneshot_to_vec(message)
+            .unwrap()
     }
 
-    fn network(
-        ed: &PKey<Private>,
-        pq: &PKey<Private>,
-        pin: &NetworkRootPin,
-        seq: u64,
-    ) -> VerifiedNetworkPolicy {
+    fn network(pq: &PKey<Private>, pin: &NetworkRootPin, seq: u64) -> VerifiedNetworkPolicy {
         let raw = NetworkPolicyCandidate {
             net_id: NET,
             root_key_fingerprint: pin.fingerprint().unwrap(),
             overlay_base: [10, 20, 0, 0],
-            version: 1,
+            version: boreas_proto::network_policy::SCHEMA_VERSION,
             seq,
             issued_at: 10,
             expires: 100,
         }
         .encode_tbs()
         .unwrap();
-        let (ed, pq) = sign(
-            ed,
+        let pq = sign(
             pq,
             &NetworkPolicyCandidate::signature_input(&raw).unwrap(),
         );
-        crate::verify_network_policy(&raw, &ed, &pq, pin, NET, 50).unwrap()
+        crate::verify_network_policy(&raw, &pq, pin, NET, 50).unwrap()
     }
 
     #[test]
     fn matches_exact_live_network_binding_and_separate_grants() {
         let f = Fixture::new();
-        let (raw, ed, pq) = f.sign(&f.body);
-        let token =
-            VerifiedDnsServicePolicy::verify(&raw, &ed, &pq, &f.pin, &f.network, 20).unwrap();
+        let (raw, pq) = f.sign(&f.body);
+        let token = VerifiedDnsServicePolicy::verify(&raw, &pq, &f.pin, &f.network, 20).unwrap();
         assert_eq!(token.sequence(), 2);
         let matches = |subject, capability, now| {
             token.has_grant_at(&f.network, NET, subject, capability, now)
@@ -289,16 +263,16 @@ mod tests {
             50
         ));
         assert!(!token.has_grant_at(&f.network, [8; 16], CORE, Capability::Advertise, 50));
-        let replacement = network(&f.ed, &f.pq, &f.pin, 2);
+        let replacement = network(&f.pq, &f.pin, 2);
         assert!(!token.has_grant_at(&replacement, NET, CORE, Capability::Advertise, 50));
         assert_eq!(
-            VerifiedDnsServicePolicy::verify(&raw, &ed, &pq, &f.pin, &replacement, 50).unwrap_err(),
+            VerifiedDnsServicePolicy::verify(&raw, &pq, &f.pin, &replacement, 50).unwrap_err(),
             Error::PolicyMismatch
         );
         for now in [19, 80, 100] {
             assert!(!matches(CORE, Capability::Advertise, now));
             assert_eq!(
-                VerifiedDnsServicePolicy::verify(&raw, &ed, &pq, &f.pin, &f.network, now)
+                VerifiedDnsServicePolicy::verify(&raw, &pq, &f.pin, &f.network, now)
                     .unwrap_err(),
                 Error::InvalidTime
             );
@@ -331,58 +305,63 @@ mod tests {
                 Error::InvalidTime,
             ),
         ] {
-            let (raw, ed, pq) = f.sign(&body);
+            let (raw, pq) = f.sign(&body);
             assert_eq!(
-                VerifiedDnsServicePolicy::verify(&raw, &ed, &pq, &f.pin, &f.network, 50)
-                    .unwrap_err(),
+                VerifiedDnsServicePolicy::verify(&raw, &pq, &f.pin, &f.network, 50).unwrap_err(),
                 expected
             );
         }
     }
 
     #[test]
-    fn requires_both_root_signatures_in_the_service_policy_domain() {
+    fn requires_root_mldsa_signature_in_the_service_policy_domain() {
         let f = Fixture::new();
-        let (raw, ed, pq) = f.sign(&f.body);
-        let wrong_domain = NetworkPolicyCandidate::signature_input(&raw).unwrap();
-        let (wrong_ed, wrong_pq) = sign(&f.ed, &f.pq, &wrong_domain);
-        let other = Fixture::new();
-        for (ed, pq, root, expected) in [
+        let (raw, pq) = f.sign(&f.body);
+        // Wrong object type (7 = network-policy candidate) under the v2 domain version.
+        let mut wrong_domain = boreas_proto::objects::SIGNATURE_DOMAIN.to_vec();
+        wrong_domain.extend_from_slice(&2u16.to_be_bytes());
+        wrong_domain.push(7);
+        wrong_domain.extend_from_slice(&(raw.len() as u64).to_be_bytes());
+        wrong_domain.extend_from_slice(&raw);
+        let wrong_pq = sign(&f.pq, &wrong_domain);
+        let other = Fixture::other();
+        for (sig, root, expected) in [
+            (wrong_pq.as_slice(), &f.pin, Error::InvalidMlDsaSignature),
+            (pq.as_slice(), &other.pin, Error::WrongRootKey),
             (
-                wrong_ed.as_slice(),
-                pq.as_slice(),
-                &f.pin,
-                Error::InvalidEdSignature,
-            ),
-            (
-                ed.as_slice(),
-                wrong_pq.as_slice(),
-                &f.pin,
-                Error::InvalidMlDsaSignature,
-            ),
-            (
-                ed.as_slice(),
-                pq.as_slice(),
-                &other.pin,
-                Error::WrongRootKey,
-            ),
-            (
-                &ed[..63],
-                pq.as_slice(),
-                &f.pin,
-                Error::InvalidSignatureLength,
-            ),
-            (
-                ed.as_slice(),
                 &pq[..3308],
                 &f.pin,
                 Error::InvalidSignatureLength,
             ),
         ] {
             assert_eq!(
-                VerifiedDnsServicePolicy::verify(&raw, ed, pq, root, &f.network, 50).unwrap_err(),
+                VerifiedDnsServicePolicy::verify(&raw, sig, root, &f.network, 50).unwrap_err(),
                 expected
             );
         }
+    }
+
+    #[test]
+    fn v1_tbs_is_rejected_even_when_resigned_with_mldsa() {
+        // The retired v1 layout (schema 1) must never verify under v2, even
+        // re-signed with the correct ML-DSA-65 key over the v2 domain.
+        let f = Fixture::new();
+        let (raw, _pq) = f.sign(&f.body);
+        let mut v1 = raw.clone();
+        v1[2] = 1; // schema-version field: v2 -> v1
+        let message = DnsServicePolicy::signature_input(&v1).unwrap();
+        let pq = sign(&f.pq, &message);
+        assert_eq!(
+            VerifiedDnsServicePolicy::verify(&v1, &pq, &f.pin, &f.network, 50).unwrap_err(),
+            Error::InvalidCandidate
+        );
+        // A signature over the retired v1 domain (version byte 1) never matches.
+        let mut v1_domain = DnsServicePolicy::signature_input(&raw).unwrap();
+        v1_domain[20] = 1;
+        let pq_v1 = sign(&f.pq, &v1_domain);
+        assert_eq!(
+            VerifiedDnsServicePolicy::verify(&raw, &pq_v1, &f.pin, &f.network, 50).unwrap_err(),
+            Error::InvalidMlDsaSignature
+        );
     }
 }

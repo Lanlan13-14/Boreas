@@ -1,4 +1,4 @@
-# RootAuthorization candidate v1 (not frozen)
+# RootAuthorization candidate v2 — ML-DSA-65 only (not frozen)
 
 **Status:** implementation candidate for the P01/P03 vertical slice; not a protocol freeze. The
 master plan and runtime contract remain authoritative, and this document does not mark either
@@ -10,25 +10,24 @@ It must be reconciled with the provisioning/genesis and chain schema before any 
 ## Candidate authorization object
 
 A canonical CBOR map using unsigned integer keys in ascending order, definite lengths only,
-shortest integer encodings, no duplicate keys, and no trailing bytes. Schema version is 1.
-Candidate fields (keys 0–13, matching the unsigned-integer-key/shortest-head discipline in `management-objects-v1.md`; this independent provisioning object does not claim to be a `ManagementObject`):
+shortest integer encodings, no duplicate keys, and no trailing bytes. Schema version is 2 (ML-DSA-65 only; v1 dual Ed25519+ML-DSA candidates are rejected, never reinterpreted).
+Candidate fields (keys 0–12, matching the unsigned-integer-key/shortest-head discipline in `management-objects-v1.md`; this independent provisioning object does not claim to be a `ManagementObject`):
 
 | Key | Value |
 |---|---|
-| 0 | schema version `1` |
+| 0 | schema version `2` |
 | 1 | `net_id`, exactly 16 bytes |
 | 2 | issuer key ID, 1–64 bytes |
 | 3 | issuer generation, positive unsigned integer |
 | 4 | purpose: Identity=1, Route=2, Status=3, CoreOperational=4 |
-| 5 | issuer Ed25519 SubjectPublicKeyInfo DER, at most 4096 bytes |
-| 6 | issuer ML-DSA parameter set (65=1, 87=2) |
-| 7 | issuer ML-DSA SubjectPublicKeyInfo DER, at most 4096 bytes |
-| 8 | scope encoded as a canonical CBOR byte string (purpose-specific shape below) |
-| 9 | not-before Unix microseconds |
-| 10 | expiry Unix microseconds; strictly greater than not-before |
-| 11 | chain depth, exactly 1 in this candidate |
-| 12 | may-delegate, CBOR simple boolean `false` (`0xf4`), exactly; integer `0` is not equivalent and is rejected |
-| 13 | extensions, currently exactly an empty array (unknown critical extensions cannot be smuggled) |
+| 5 | issuer ML-DSA parameter set, exactly `1` (ML-DSA-65); `2` (ML-DSA-87) and any other value reject |
+| 6 | issuer ML-DSA SubjectPublicKeyInfo DER, at most 4096 bytes |
+| 7 | scope encoded as a canonical CBOR byte string (purpose-specific shape below) |
+| 8 | not-before Unix microseconds |
+| 9 | expiry Unix microseconds; strictly greater than not-before |
+| 10 | chain depth, exactly 1 in this candidate |
+| 11 | may-delegate, CBOR simple boolean `false` (`0xf4`), exactly; integer `0` is not equivalent and is rejected |
+| 12 | extensions, currently exactly an empty array (unknown critical extensions cannot be smuggled) |
 
 The complete candidate is capped at 16 KiB. The bounded parser limits maps to 16 entries, arrays to
 256 entries, and nesting to depth 8 (root depth 0); declared collection sizes are rejected before
@@ -51,24 +50,26 @@ Scope shapes, themselves canonical CBOR:
 ## Signatures and trust input
 
 The issuer authorization is signed by an independently provisioned, network-specific
-`NetworkRootPin`, which contains Ed25519 and ML-DSA public keys. The distinct API type prevents
+`NetworkRootPin`, which contains only an ML-DSA-65 public key (no Ed25519 key). The distinct API type prevents
 accidental in-process substitution of a `ReleaseRoot` value, but it cannot distinguish copied DER;
 correct NetworkRoot provenance is an independent out-of-band provisioning responsibility. Signatures cover the exact complete
 canonical candidate bytes, not a re-encoded replacement:
 
-`b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE\0" || raw_candidate`
+`b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE-V2\0" || raw_candidate`
 
-Both Ed25519 (64 bytes) **and** the selected root ML-DSA signature (ML-DSA-65: 3309 bytes,
-ML-DSA-87: 4627 bytes) are mandatory (AND). Both root keys must be parsed/type-checked by the
-OpenSSL 3.5+ backend. Network ID, issuer ID/generation, delegated public key pair, purpose, scope,
+Only the root ML-DSA-65 signature (3309 bytes) is mandatory; there is no Ed25519 signature
+and no ML-DSA-87 path. The root key must be parsed/type-checked as ML-DSA-65 by the
+OpenSSL 3.5+ backend. Network ID, issuer ID/generation, delegated ML-DSA public key, purpose, scope,
 and validity are bound by the signed raw bytes. Reject wrong network, not-yet-valid, expired,
-key-type/parameter mismatch, or either failed signature. Verify network/purpose/scope/time policy
+key-type/parameter mismatch, or a failed signature. A v1 candidate (schema version 1, 14 keys
+0..13 with an Ed25519 DER field at key 5) rejects at the field-count/version gates and is
+never reinterpreted as v2. Verify network/purpose/scope/time policy
 before invoking signature verification. No caller-provided boolean/verifier trait is trusted.
 
 ## Rust slice and limitations
 
 With `boreas-pki/openssl-backend`, `root_authorization::verify(candidate, raw_candidate,
-ed25519_signature, mldsa_signature, network_root_pin, expected_net_id, trusted_now_us)` yields a
+mldsa_signature, network_root_pin, expected_net_id, trusted_now_us)` yields a
 private-field `VerifiedIssuerAuthorization`; the only export to `ManagementTrust` is the controlled
 `issuer_record()` accessor. Without the feature the module is not compiled (and no success path is
 available). The copied `IssuerRecord` does not carry validity, so this is not perpetual trust: a
@@ -85,6 +86,6 @@ clarify scope serialization and chain/root rotation semantics, and align the can
 the provisioning contract. In particular, this direct-root-only slice rejects delegation and does
 not implement sequence persistence, root rotation, revocation, or durable replay. A Rust test checks
 the same fixed raw bytes as the independent structural RootAuthorization vectors in
-`security-bindings-candidate-v1.json` (the fixture file itself is not yet loaded by Rust); its synthetic key byte strings are not DER and are decoded
+`security-bindings-candidate-v2.json` (the fixture file itself is not yet loaded by Rust); its synthetic key byte strings are not DER and are decoded
 for structure/re-encoding only, never accepted as cryptographic keys. The same fixture family checks
 delegation `true` (CBOR `0xf5`) and integer-zero-instead-of-false rejection.

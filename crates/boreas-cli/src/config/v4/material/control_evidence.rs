@@ -16,7 +16,7 @@ use boreas_proto::node_directory::{self, Endpoints, Locator, Service};
 use toml::{Table, Value};
 
 use super::{
-    ED25519_SIGNATURE_LEN, MLDSA65_SIGNATURE_LEN, MaterialError, decode_base64, decode_hex_array,
+    MLDSA65_SIGNATURE_LEN, MaterialError, decode_base64, decode_hex_array,
     decode_signature_box,
 };
 use crate::config::v4::model::{CORE_CONTROL_MAX, Config};
@@ -47,33 +47,27 @@ pub(crate) const MAX_RELAY_GRANTS: usize = 16;
 /// checks are intentionally not performed by this parser.
 pub(crate) struct ControlEvidence {
     pub manifest: Vec<u8>,
-    pub manifest_ed25519: [u8; ED25519_SIGNATURE_LEN],
     pub manifest_mldsa65: Box<[u8; MLDSA65_SIGNATURE_LEN]>,
     pub grants: Vec<Vec<u8>>,
-    pub grant_ed25519: Vec<[u8; ED25519_SIGNATURE_LEN]>,
     #[allow(
         clippy::vec_box,
         reason = "boxes keep large fixed-size ML-DSA signatures off stack during bounded accumulation"
     )]
     pub grant_mldsa65: Vec<Box<[u8; MLDSA65_SIGNATURE_LEN]>>,
     pub revokers: Vec<Vec<u8>>,
-    pub revoker_ed25519: Vec<[u8; ED25519_SIGNATURE_LEN]>,
     #[allow(
         clippy::vec_box,
         reason = "boxes keep large fixed-size ML-DSA signatures off stack during bounded accumulation"
     )]
     pub revoker_mldsa65: Vec<Box<[u8; MLDSA65_SIGNATURE_LEN]>>,
     pub key_bindings: Vec<Vec<u8>>,
-    pub key_binding_ed25519: Vec<[u8; ED25519_SIGNATURE_LEN]>,
     #[allow(
         clippy::vec_box,
         reason = "boxes keep large fixed-size ML-DSA signatures off stack during bounded accumulation"
     )]
     pub key_binding_mldsa65: Vec<Box<[u8; MLDSA65_SIGNATURE_LEN]>>,
-    pub ed25519_spki: Vec<Vec<u8>>,
     pub mldsa65_spki: Vec<Vec<u8>>,
     pub status: Vec<u8>,
-    pub status_ed25519: [u8; ED25519_SIGNATURE_LEN],
     pub status_mldsa65: Box<[u8; MLDSA65_SIGNATURE_LEN]>,
     pub peers: Vec<PeerEvidence>,
     /// Root-signed Core-hop statements parallel to `peers`, one per entry in
@@ -103,9 +97,8 @@ pub(crate) struct PeerEvidence {
 /// signature bytes are fixed-shape and kept untrusted here.
 pub(crate) struct CoreRelayEvidence {
     pub grant: Vec<u8>,
-    pub ed25519: [u8; ED25519_SIGNATURE_LEN],
     #[allow(
-        clippy::large_enum_variant,
+        clippy::vec_box,
         reason = "boxed ML-DSA-65 signature keeps the evidence struct off the stack"
     )]
     pub mldsa65: Box<[u8; MLDSA65_SIGNATURE_LEN]>,
@@ -113,7 +106,6 @@ pub(crate) struct CoreRelayEvidence {
 
 pub(crate) struct CoreHopEvidence {
     pub statement: Vec<u8>,
-    pub ed25519: [u8; ED25519_SIGNATURE_LEN],
     pub mldsa65: Box<[u8; MLDSA65_SIGNATURE_LEN]>,
 }
 
@@ -195,55 +187,35 @@ fn decode(table: &Table) -> Result<ControlEvidence, MaterialError> {
         return Err(MaterialError::ControlEvidenceInvalid);
     }
     let mut grant_raw = Vec::with_capacity(grants.len());
-    let mut grant_ed = Vec::with_capacity(grants.len());
     let mut grant_pq = Vec::with_capacity(grants.len());
     for grant in &grants {
-        let (raw, ed, pq) = signed_object(grant, &["grant", "ed25519", "mldsa65"], MAX_GRANT)?;
+        let (raw, pq) = signed_object(grant, &["grant", "mldsa65"], MAX_GRANT)?;
         grant_raw.push(raw);
-        grant_ed.push(ed);
         grant_pq.push(pq);
     }
     let mut revoker_raw = Vec::with_capacity(revokers.len());
-    let mut revoker_ed = Vec::with_capacity(revokers.len());
     let mut revoker_pq = Vec::with_capacity(revokers.len());
     for revoker in &revokers {
-        let (raw, ed, pq) = signed_object(
+        let (raw, pq) = signed_object(
             revoker,
-            &["revocation-grant", "ed25519", "mldsa65"],
+            &["revocation-grant", "mldsa65"],
             MAX_REVOCATION_GRANT,
         )?;
         revoker_raw.push(raw);
-        revoker_ed.push(ed);
         revoker_pq.push(pq);
     }
     let mut binding_raw = Vec::with_capacity(bindings.len());
-    let mut binding_ed = Vec::with_capacity(bindings.len());
     let mut binding_pq = Vec::with_capacity(bindings.len());
-    let mut ed_spki = Vec::with_capacity(bindings.len());
     let mut pq_spki = Vec::with_capacity(bindings.len());
     for binding in &bindings {
-        reject_unknown(
-            binding,
-            &[
-                "binding",
-                "ed25519",
-                "mldsa65",
-                "ed25519-spki",
-                "mldsa65-spki",
-            ],
-        )?;
+        reject_unknown(binding, &["binding", "mldsa65", "mldsa65-spki"])?;
         let raw = decode_base64(required_str(binding, "binding")?, MAX_KEY_BINDING)?;
         boreas_pki::v4_revocation_event::KeyBinding::decode(&raw)
             .map_err(|_| MaterialError::ControlEvidenceInvalid)?;
         binding_raw.push(raw);
-        binding_ed.push(decode_hex_array(required_str(binding, "ed25519")?)?);
         binding_pq.push(decode_signature_box::<MLDSA65_SIGNATURE_LEN>(required_str(
             binding, "mldsa65",
         )?)?);
-        ed_spki.push(decode_base64(
-            required_str(binding, "ed25519-spki")?,
-            MAX_SPKI,
-        )?);
         pq_spki.push(decode_base64(
             required_str(binding, "mldsa65-spki")?,
             MAX_SPKI,
@@ -253,8 +225,8 @@ fn decode(table: &Table) -> Result<ControlEvidence, MaterialError> {
         .get("status")
         .and_then(Value::as_table)
         .ok_or(MaterialError::ControlEvidenceInvalid)?;
-    let (status_raw, status_ed, status_pq) =
-        signed_object(status, &["snapshot", "ed25519", "mldsa65"], MAX_STATUS)?;
+    let (status_raw, status_pq) =
+        signed_object(status, &["snapshot", "mldsa65"], MAX_STATUS)?;
     // The snapshot is a signed management envelope. Its TBS is not the raw
     // value, so this layer only bounds it. StatusStore verifies type, issuer,
     // both signatures and freshness before the snapshot can arm a peer.
@@ -284,9 +256,9 @@ fn decode(table: &Table) -> Result<ControlEvidence, MaterialError> {
         // structurally decoded, never verified: this layer neither pins the
         // root nor compares a SPKI, and it never produces a
         // `VerifiedCoreHopKey`.
-        let (statement, ed25519, mldsa65) = signed_object(
+        let (statement, mldsa65) = signed_object(
             hop,
-            &["statement", "ed25519", "mldsa65"],
+            &["statement", "mldsa65"],
             MAX_PEER_HOP_STATEMENT,
         )?;
         if statement.len() != MAX_PEER_HOP_STATEMENT {
@@ -294,11 +266,7 @@ fn decode(table: &Table) -> Result<ControlEvidence, MaterialError> {
         }
         let decoded = CoreHopStatement::decode_tbs(&statement)
             .map_err(|_| MaterialError::ControlEvidenceInvalid)?;
-        hop_values.push(CoreHopEvidence {
-            statement,
-            ed25519,
-            mldsa65,
-        });
+        hop_values.push(CoreHopEvidence { statement, mldsa65 });
         // Only the decoded statement identifies a duplicate. The raw TBS or
         // the signature shape is not an identity: a repeated (CoreID,
         // generation) pair, or one CoreID named with two different
@@ -312,26 +280,20 @@ fn decode(table: &Table) -> Result<ControlEvidence, MaterialError> {
     }
     // Optional `relay-grants`: absent = no relay (empty vec, legacy path).
     // Present must be a non-empty array of at most MAX_RELAY_GRANTS tables,
-    // each strictly {grant,ed25519,mldsa65} with a canonical 210-byte grant.
+    // each strictly {grant,mldsa65} with a canonical 210-byte grant.
     // Duplicate ordered (local_core,peer_core) pairs reject the whole set.
     let relay_grants = parse_relay_grants(table)?;
     Ok(ControlEvidence {
         manifest,
-        manifest_ed25519: decode_hex_array(required_str(table, "manifest-ed25519")?)?,
         manifest_mldsa65: decode_signature_box(required_str(table, "manifest-mldsa65")?)?,
         grants: grant_raw,
-        grant_ed25519: grant_ed,
         grant_mldsa65: grant_pq,
         revokers: revoker_raw,
-        revoker_ed25519: revoker_ed,
         revoker_mldsa65: revoker_pq,
         key_bindings: binding_raw,
-        key_binding_ed25519: binding_ed,
         key_binding_mldsa65: binding_pq,
-        ed25519_spki: ed_spki,
         mldsa65_spki: pq_spki,
         status: status_raw,
-        status_ed25519: status_ed,
         status_mldsa65: status_pq,
         peers: peer_values,
         peer_hops: hop_values,
@@ -360,8 +322,8 @@ fn parse_relay_grants(table: &Table) -> Result<Vec<CoreRelayEvidence>, MaterialE
         let entry_table = entry
             .as_table()
             .ok_or(MaterialError::ControlEvidenceInvalid)?;
-        let (grant, ed25519, mldsa65) =
-            signed_object(entry_table, &["grant", "ed25519", "mldsa65"], 1024)?;
+        let (grant, mldsa65) =
+            signed_object(entry_table, &["grant", "mldsa65"], 1024)?;
         // Canonical fixed-length form only; decode also re-encodes and
         // compares byte-for-byte, so non-canonical spellings never pass.
         let decoded = boreas_pki::v4_core_relay::CoreRelayGrant::decode(&grant)
@@ -371,11 +333,7 @@ fn parse_relay_grants(table: &Table) -> Result<Vec<CoreRelayEvidence>, MaterialE
             return Err(MaterialError::ControlEvidenceInvalid);
         }
         pairs.push(pair);
-        out.push(CoreRelayEvidence {
-            grant,
-            ed25519,
-            mldsa65,
-        });
+        out.push(CoreRelayEvidence { grant, mldsa65 });
     }
     Ok(out)
 }
@@ -525,21 +483,12 @@ fn signed_object(
     table: &Table,
     keys: &[&str],
     limit: usize,
-) -> Result<
-    (
-        Vec<u8>,
-        [u8; ED25519_SIGNATURE_LEN],
-        Box<[u8; MLDSA65_SIGNATURE_LEN]>,
-    ),
-    MaterialError,
-> {
+) -> Result<(Vec<u8>, Box<[u8; MLDSA65_SIGNATURE_LEN]>), MaterialError> {
     reject_unknown(table, keys)?;
     Ok((
         decode_base64(required_str(table, keys[0])?, limit)
             .map_err(|_| MaterialError::ControlEvidenceInvalid)?,
-        decode_hex_array(required_str(table, keys[1])?)
-            .map_err(|_| MaterialError::ControlEvidenceInvalid)?,
-        decode_signature_box(required_str(table, keys[2])?)
+        decode_signature_box(required_str(table, keys[1])?)
             .map_err(|_| MaterialError::ControlEvidenceInvalid)?,
     ))
 }
@@ -662,7 +611,6 @@ mod tests {
         KeyBinding {
             grant_digest: [0x44; 32],
             key_id: [0x77; 16],
-            ed_spki_hash: [1; 32],
             pq_spki_hash: [2; 32],
             not_before: 1,
             expires: 100,
@@ -697,7 +645,6 @@ mod tests {
         Envelope {
             kind: node_directory::ENDPOINT_TYPE,
             tbs,
-            ed: vec![0; 64],
             pq: vec![0; 3309],
         }
         .encode()
@@ -723,7 +670,6 @@ mod tests {
     fn signed(raw: &[u8], key: &str) -> Table {
         let mut table = Table::new();
         table.insert(key.to_owned(), Value::String(b64(raw)));
-        table.insert("ed25519".to_owned(), Value::String(hex(&[0; 64])));
         table.insert("mldsa65".to_owned(), Value::String(hex(&[0; 3309])));
         table
     }
@@ -732,7 +678,6 @@ mod tests {
     fn control_table(members: &[(u8, u64, u8)]) -> Table {
         let mut table = Table::new();
         table.insert("manifest".to_owned(), Value::String(b64(&manifest())));
-        table.insert("manifest-ed25519".to_owned(), Value::String(hex(&[0; 64])));
         table.insert(
             "manifest-mldsa65".to_owned(),
             Value::String(hex(&[0; 3309])),
@@ -750,12 +695,8 @@ mod tests {
                 .collect(),
         );
         let mut bindings = Vec::new();
-        for (index, _) in members.iter().enumerate() {
+        for _ in members.iter() {
             let mut table = signed(&key_binding(), "binding");
-            table.insert(
-                "ed25519-spki".to_owned(),
-                Value::String(b64(&[0x30, index as u8])),
-            );
             table.insert("mldsa65-spki".to_owned(), Value::String(b64(&[0x30, 9])));
             bindings.push(Value::Table(table));
         }
@@ -821,7 +762,6 @@ mod tests {
             assert_eq!(peer.identity, [*core]);
             assert_eq!(hop.statement, hop_tbs(*core, *generation, *hash));
             // The exact fixed-size signature shapes are preserved verbatim.
-            assert_eq!(hop.ed25519, [0u8; 64]);
             assert_eq!(hop.mldsa65.as_ref(), &[0u8; 3309]);
         }
         // ML-DSA-65 signatures keep the decoder's boxed fixed-size shape.
@@ -915,7 +855,7 @@ mod tests {
         // Two entries with byte-identical placeholder signatures but distinct
         // CoreIDs are not duplicates: the signature shape is not an identity.
         let evidence = decode_ok(&TWO);
-        assert_eq!(evidence.peer_hops[0].ed25519, evidence.peer_hops[1].ed25519);
+        assert_eq!(evidence.peer_hops[0].mldsa65, evidence.peer_hops[1].mldsa65);
         assert_ne!(
             evidence.peer_hops[0].statement,
             evidence.peer_hops[1].statement
@@ -972,9 +912,10 @@ mod tests {
                 entry.insert("statement".to_owned(), Value::String(b64(&raw)));
             });
         }
-        // Wrong signature shapes.
+        // Wrong signature shapes (legacy 64-byte Ed25519 length is not
+        // an ML-DSA-65 signature and must be refused).
         mutate(&|entry| {
-            entry.insert("ed25519".to_owned(), Value::String(hex(&[0; 63])));
+            entry.insert("mldsa65".to_owned(), Value::String(hex(&[0; 64])));
         });
         mutate(&|entry| {
             entry.insert("mldsa65".to_owned(), Value::String(hex(&[0; 3308])));
@@ -1033,7 +974,7 @@ mod tests {
         let evidence = decode(&table).expect("relay grants decode");
         assert_eq!(evidence.relay_grants.len(), 2);
         assert_eq!(evidence.relay_grants[0].grant, relay_grant_bytes(1, 2));
-        assert_eq!(evidence.relay_grants[0].ed25519, [0u8; 64]);
+        assert_eq!(evidence.relay_grants[0].mldsa65.as_ref(), &[0u8; 3309]);
         assert_eq!(evidence.relay_grants[1].mldsa65.as_ref(), &[0u8; 3309]);
     }
 
@@ -1079,7 +1020,7 @@ mod tests {
         for mutate in [
             |e: &mut Table| { e.insert("spki".to_owned(), Value::String("canary".to_owned())); },
             |e: &mut Table| { e.insert("grant".to_owned(), Value::String(b64(&relay_grant_bytes(1, 2)[..209]))); },
-            |e: &mut Table| { e.insert("ed25519".to_owned(), Value::String(hex(&[0u8; 63]))); },
+            |e: &mut Table| { e.insert("mldsa65".to_owned(), Value::String(hex(&[0u8; 64]))); },
             |e: &mut Table| { e.insert("mldsa65".to_owned(), Value::String(hex(&[0u8; 3310]))); },
             |e: &mut Table| { e.remove("mldsa65"); },
         ] {

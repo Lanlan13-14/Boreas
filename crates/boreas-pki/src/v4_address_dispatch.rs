@@ -420,7 +420,7 @@ fn dispatch_inner<P: Checkpoint, C: CurrentState>(
             }
             Message::Ack { .. } => Err(Error::Unauthorized),
             Message::SignedAck { lease, epoch, session, address, correlation,
-                tbs, ed25519, mldsa65 } => {
+                tbs, mldsa65 } => {
                 let identity = identity.ok_or(Error::Unauthorized)?;
                 let b = binding(*lease, *epoch, *session, *address)?;
                 // This is the exact durable certificate, not an ACK-provided
@@ -433,7 +433,7 @@ fn dispatch_inner<P: Checkpoint, C: CurrentState>(
                 // Keep the canonical request intact for request-bound live
                 // authority checks throughout verification and commit.
                 let envelope = boreas_proto::v4_device_lease_ack::Envelope {
-                    tbs: tbs.clone(), ed25519: ed25519.clone(),
+                    tbs: tbs.clone(),
                     mldsa65: mldsa65.clone(),
                 };
                 let verified = crate::v4_device_lease_ack::verify_identity(&envelope, &expected,
@@ -527,7 +527,7 @@ mod tests {
         let mk = |lease: [u8; 16], epoch: u64, session: [u8; 16], address: [u8; 4]| {
             let mut wire = Vec::with_capacity(50);
             wire.extend_from_slice(b"BADD");
-            wire.push(1);
+            wire.push(2);
             wire.push(4);
             wire.extend_from_slice(&lease);
             wire.extend_from_slice(&epoch.to_be_bytes());

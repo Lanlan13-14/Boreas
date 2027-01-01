@@ -7,7 +7,7 @@ use boreas_pki::management::{
     IssuerRecord, IssuerScope, MANAGEMENT_SCHEMA_VERSION, ManagementTrust,
 };
 use boreas_pki::status_store::{AuthenticatedPeer, Error, StatusStore};
-use boreas_proto::messages::{ED25519_SIGNATURE_LEN, SignedObject, SignerRole, SignerSignatures};
+use boreas_proto::messages::{SignedObject, SignerRole, SignerSignatures};
 use boreas_proto::objects::{
     ManagementObject, MldsaParameterSet, ObjectType, StatusSnapshot, SubjectIdentity,
 };
@@ -22,7 +22,6 @@ const REVOKED_GENERATION: u64 = 1;
 
 struct StatusSigner {
     key_id: Vec<u8>,
-    ed25519: PKey<Private>,
     mldsa: PKey<Private>,
 }
 
@@ -30,7 +29,6 @@ impl StatusSigner {
     fn generate() -> Self {
         Self {
             key_id: vec![7],
-            ed25519: PKey::generate_ed25519().unwrap(),
             mldsa: PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[7; 32]).unwrap(),
         }
     }
@@ -40,7 +38,6 @@ impl StatusSigner {
             issuer_key_id: self.key_id.clone(),
             issuer_generation: 1,
             authority: Authority::StatusSigner,
-            ed25519_public_key_der: self.ed25519.public_key_to_der().unwrap(),
             mldsa_parameter_set: MldsaParameterSet::Mldsa65,
             mldsa_public_key_der: self.mldsa.public_key_to_der().unwrap(),
             scope: IssuerScope::default(),
@@ -71,12 +68,6 @@ impl StatusSigner {
             MANAGEMENT_SCHEMA_VERSION,
         )
         .unwrap();
-        let mut ed_signer = Signer::new_without_digest(&self.ed25519).unwrap();
-        let ed25519: [u8; ED25519_SIGNATURE_LEN] = ed_signer
-            .sign_oneshot_to_vec(&message)
-            .unwrap()
-            .try_into()
-            .unwrap();
         let mut mldsa_signer = Signer::new_without_digest(&self.mldsa).unwrap();
         let mldsa = mldsa_signer.sign_oneshot_to_vec(&message).unwrap();
         SignedObject {
@@ -84,7 +75,6 @@ impl StatusSigner {
             raw_tbs,
             signers: vec![SignerSignatures {
                 role: SignerRole::Primary,
-                ed25519,
                 mldsa_parameter_set: MldsaParameterSet::Mldsa65,
                 mldsa,
             }],

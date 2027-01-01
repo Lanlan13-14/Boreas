@@ -87,7 +87,7 @@
 //!
 //! ```text
 //! offset  len  field
-//! 0       1    schema version = 1
+//! 0       1    schema version = 2
 //! 1       1    object type = 3 (AccessAuthorization)
 //! 2       1    authority = 1 (NetworkRoot, direct)
 //! 3       1    kind = 1 (initial)
@@ -106,7 +106,7 @@
 //! ```
 //!
 //! Both signatures cover `SIGNING_DOMAIN || raw_tbs`. The domain is
-//! `b"BOREAS-V4-INITIAL-ACCESS\0"` and is distinct from the lifecycle CBOR
+//! `b"BOREAS-V4-INITIAL-ACCESS-V2\0"` and is distinct from the lifecycle CBOR
 //! `BOREAS-NEXT-ACCESS\0` namespace, the Core hop, Edge hop, `AttachmentGrant`,
 //! `StaticAssignment`, `StaticUsePermit` and root-authorization domains.
 //!
@@ -131,7 +131,7 @@ use std::fmt;
 use crate::{
     MAX_HOME_CORE_ID,
     network_policy::VerifiedNetworkContext,
-    v4_core_trust::{MAX_TRUSTED_TIME_US, RootSignatureError, verify_root_signatures},
+    v4_core_trust::{MAX_TRUSTED_TIME_US, RootSignatureError, verify_root_signature},
     v4_static_trust::DeviceSubject,
     root_authorization::NetworkRootPin,
 };
@@ -147,13 +147,13 @@ pub const INITIAL_ACCESS_EPOCH: u64 = 1;
 
 /// Domain separator for both NetworkRoot signatures.
 ///
-/// The bytes are `b"BOREAS-V4-INITIAL-ACCESS\0"`. This is deliberately not the
+/// The bytes are `b"BOREAS-V4-INITIAL-ACCESS-V2\0"`. This is deliberately not the
 /// lifecycle CBOR `BOREAS-NEXT-ACCESS\0` domain and not one of the hop,
 /// attachment or static-address domains. A future statement version must use a
 /// new domain, not reuse this one.
-pub const SIGNING_DOMAIN: &[u8] = b"BOREAS-V4-INITIAL-ACCESS\0";
+pub const SIGNING_DOMAIN: &[u8] = b"BOREAS-V4-INITIAL-ACCESS-V2\0";
 
-const SCHEMA_VERSION: u8 = 1;
+const SCHEMA_VERSION: u8 = 2;
 const AUTHORITY_NETWORK_ROOT: u8 = 1;
 const KIND_INITIAL: u8 = 1;
 const SUBJECT_DEVICE: u8 = 1;
@@ -163,7 +163,7 @@ const SUBJECT_DEVICE: u8 = 1;
 pub enum Error {
     /// The statement is not exactly [`INITIAL_ACCESS_TBS_LEN`] bytes.
     InvalidLength,
-    /// The schema version is not 1.
+    /// The schema version is not 2.
     UnsupportedVersion,
     /// The object type is not `AccessAuthorization` (3).
     WrongObjectType,
@@ -225,8 +225,6 @@ pub enum Error {
     MissingSignature,
     /// A signature is present but has the wrong length.
     InvalidSignatureLength,
-    /// The Ed25519 signature does not verify.
-    InvalidEdSignature,
     /// The ML-DSA-65 signature does not verify.
     InvalidMlDsaSignature,
     /// The OpenSSL backend failed.
@@ -247,7 +245,6 @@ impl From<RootSignatureError> for Error {
             RootSignatureError::InvalidRootKey => Self::InvalidRootKey,
             RootSignatureError::MissingSignature => Self::MissingSignature,
             RootSignatureError::InvalidSignatureLength => Self::InvalidSignatureLength,
-            RootSignatureError::InvalidEdSignature => Self::InvalidEdSignature,
             RootSignatureError::InvalidMlDsaSignature => Self::InvalidMlDsaSignature,
             RootSignatureError::Backend => Self::Backend,
         }
@@ -501,8 +498,6 @@ pub struct ExpectedInitialAccess {
 pub struct InitialAccessVerification<'a> {
     /// Exact canonical 113-byte statement TBS, as received.
     pub statement: &'a [u8],
-    /// Ed25519 signature over `SIGNING_DOMAIN || statement`.
-    pub ed25519_signature: &'a [u8],
     /// ML-DSA-65 signature over `SIGNING_DOMAIN || statement`.
     pub mldsa65_signature: &'a [u8],
     /// Independently provisioned NetworkRoot public-key pin.
@@ -719,11 +714,10 @@ pub fn verify_initial_access(
         return Err(Error::StalePolicy);
     }
 
-    verify_root_signatures(
+    verify_root_signature(
         input.root,
         SIGNING_DOMAIN,
         input.statement,
-        input.ed25519_signature,
         input.mldsa65_signature,
     )?;
 

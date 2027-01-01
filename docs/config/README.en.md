@@ -352,11 +352,12 @@ The exact coupling between `[enrollment]` and `[node].enrollment-grant`
 - Requires `enabled = true` **and** `mode = "online"` **and** the presence of
   `[node].enrollment-grant`.
 - `state` (a single relative journal filename, ≤64 bytes, no separators/parent
-  directory/hidden names), `csr-pop-oid` (a numeric dotted OID, ≤128 bytes, no
-  leading/trailing/double dots; only its shape is checked, registration is not)
+  directory/hidden names), `csr-pop` (the closed-set opt-in
+  `"mldsa65-pkcs10"`; any other value is refused; the retired `csr-pop-oid`
+  key is an unknown field with no alias)
   and `identity-ttl-seconds` (60..=86400) are all required when
   `enabled = true ∧ mode = "online"`.
-- `enabled = false` with `state`/`csr-pop-oid`/`identity-ttl-seconds` set →
+- `enabled = false` with `state`/`csr-pop`/`identity-ttl-seconds` set →
   `E_UNUSED_SECRET`; `enabled = false` with `[node].enrollment-grant` →
   `E_UNUSED_SECRET`; `enabled = true` without `mode = "online"` (including an
   omitted `mode`) → `E_ENUM`; `enabled = true ∧ mode = "online"` without

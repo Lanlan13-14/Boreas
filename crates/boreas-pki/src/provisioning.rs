@@ -5,9 +5,9 @@
 //!   `IdentityAuthority` (`Purpose::Identity`) and `StatusSigner` (`Purpose::Status`)
 //!   into a deterministic `roots.cbor`-compatible `RootsBundle`.
 //! - `IdentityAuthority` signs node ML-DSA-65 X.509 v3 leaf certificates (under its
-//!   ML-DSA-65 X.509 CA) and dual-signs (`Ed25519 + ML-DSA-65` AND) canonical
+//!   ML-DSA-65 X.509 CA) and signs (ML-DSA-65 only) canonical
 //!   `NodeIdentity` management objects bound to the exact same ML-DSA-65 public key.
-//! - `StatusSigner` dual-signs (`Ed25519 + ML-DSA-65` AND) bounded `StatusSnapshot`
+//! - `StatusSigner` signs (ML-DSA-65 only) bounded `StatusSnapshot`
 //!   objects (`next_update - issued_at <= 24 h`).
 //! - Node material directories never receive `NetworkRoot`, `IdentityAuthority`, or
 //!   `StatusSigner` private keys.
@@ -52,8 +52,10 @@ use crate::root_authorization::{
 };
 use crate::{Authority, NodeRole, STATUS_MAX_AGE_US, expected_vip, node_id};
 
-const ROOTS_BUNDLE_MAGIC: &[u8; 8] = b"BRRB0001";
-const ROOT_AUTH_DOMAIN: &[u8] = b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE\0";
+/// v2 roots bundle: ML-DSA-65-only root key and candidate signatures.
+/// v1 (`BRRB0001`, with Ed25519 key/signature segments) is rejected.
+const ROOTS_BUNDLE_MAGIC: &[u8; 8] = b"BRRB0002";
+const ROOT_AUTH_DOMAIN: &[u8] = crate::root_authorization::SIGNING_DOMAIN;
 const MAX_ROOTS_BUNDLE_BYTES: usize = 128 * 1024;
 // Sixteen operational scopes plus distinct IdentityAuthority and StatusSigner.
 const MAX_BUNDLE_AUTH_RECORDS: usize = 18;
@@ -131,16 +133,14 @@ impl From<std::io::Error> for ProvisionError {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SignedRootAuthorization {
     pub raw_candidate: Vec<u8>,
-    pub ed25519_signature: Vec<u8>,
     pub mldsa_signature: Vec<u8>,
 }
 
-/// Deterministic `roots.cbor` container binding `NetworkRoot` public keys and
-/// its dual-signed `RootAuthorizationCandidate` delegations.
+/// Deterministic `roots.cbor` container binding the `NetworkRoot` public key and
+/// its ML-DSA-65-signed `RootAuthorizationCandidate` delegations.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RootsBundle {
     pub net_id: [u8; 16],
-    pub root_ed25519_pub_der: Vec<u8>,
     pub root_mldsa65_pub_der: Vec<u8>,
     pub authorizations: Vec<SignedRootAuthorization>,
 }
@@ -148,7 +148,6 @@ pub struct RootsBundle {
 impl RootsBundle {
     pub fn encode(&self) -> Result<Vec<u8>, ProvisionError> {
         if self.net_id == [0u8; 16]
-            || self.root_ed25519_pub_der.is_empty()
             || self.root_mldsa65_pub_der.is_empty()
             || self.authorizations.is_empty()
             || self.authorizations.len() > MAX_BUNDLE_AUTH_RECORDS
@@ -158,14 +157,12 @@ impl RootsBundle {
         let mut out = Vec::new();
         out.extend_from_slice(ROOTS_BUNDLE_MAGIC);
         out.extend_from_slice(&self.net_id);
-        push_len_bytes(&mut out, &self.root_ed25519_pub_der)?;
         push_len_bytes(&mut out, &self.root_mldsa65_pub_der)?;
         let count = u16::try_from(self.authorizations.len())
             .map_err(|_| ProvisionError::MalformedRootsBundle)?;
         out.extend_from_slice(&count.to_be_bytes());
         for auth in &self.authorizations {
             push_len_bytes(&mut out, &auth.raw_candidate)?;
-            push_len_bytes(&mut out, &auth.ed25519_signature)?;
             push_len_bytes(&mut out, &auth.mldsa_signature)?;
         }
         if out.len() > MAX_ROOTS_BUNDLE_BYTES {
@@ -189,7 +186,6 @@ impl RootsBundle {
         if net_id == [0u8; 16] {
             return Err(ProvisionError::MalformedRootsBundle);
         }
-        let root_ed25519_pub_der = read_len_bytes(bytes, &mut cursor)?;
         let root_mldsa65_pub_der = read_len_bytes(bytes, &mut cursor)?;
         if cursor + 2 > bytes.len() {
             return Err(ProvisionError::MalformedRootsBundle);
@@ -202,11 +198,9 @@ impl RootsBundle {
         let mut authorizations = Vec::with_capacity(count);
         for _ in 0..count {
             let raw_candidate = read_len_bytes(bytes, &mut cursor)?;
-            let ed25519_signature = read_len_bytes(bytes, &mut cursor)?;
             let mldsa_signature = read_len_bytes(bytes, &mut cursor)?;
             authorizations.push(SignedRootAuthorization {
                 raw_candidate,
-                ed25519_signature,
                 mldsa_signature,
             });
         }
@@ -215,7 +209,6 @@ impl RootsBundle {
         }
         Ok(Self {
             net_id,
-            root_ed25519_pub_der,
             root_mldsa65_pub_der,
             authorizations,
         })
@@ -226,7 +219,6 @@ impl RootsBundle {
     pub fn network_root_pin(&self) -> Result<NetworkRootPin, ProvisionError> {
         Ok(NetworkRootPin::provisioned(
             self.net_id,
-            self.root_ed25519_pub_der.clone(),
             MldsaParameterSet::Mldsa65,
             self.root_mldsa65_pub_der.clone(),
         )?)
@@ -247,7 +239,6 @@ impl RootsBundle {
         for entry in &self.authorizations {
             let auth = root_authorization::verify_raw(
                 &entry.raw_candidate,
-                &entry.ed25519_signature,
                 &entry.mldsa_signature,
                 &pin,
                 expected_net_id,
@@ -377,7 +368,7 @@ pub fn init_ca_dir(ca_dir: &Path, params: &CaInitParams) -> Result<CaInitSummary
         ));
     }
     ensure_private_dir(ca_dir)?;
-    if ca_dir.join("root.ed25519.key").exists() || ca_dir.join("roots.cbor").exists() {
+    if ca_dir.join("root.mldsa65.key").exists() || ca_dir.join("roots.cbor").exists() {
         return Err(ProvisionError::AlreadyExists);
     }
 
@@ -388,22 +379,14 @@ pub fn init_ca_dir(ca_dir: &Path, params: &CaInitParams) -> Result<CaInitSummary
         .checked_add(span_us)
         .ok_or(ProvisionError::InvalidParameter("validity_days overflow"))?;
 
-    // 1. Offline NetworkRoot (Ed25519 + ML-DSA-65).
-    let root_ed = generate_ed25519()?;
+    // 1. Offline NetworkRoot (ML-DSA-65 only).
     let root_ml = generate_mldsa65()?;
-    let root_ed_pub = root_ed
-        .public_key_to_der()
-        .map_err(|_| ProvisionError::OpenSsl("root ed25519 pub der"))?;
     let root_ml_pub = root_ml
         .public_key_to_der()
         .map_err(|_| ProvisionError::OpenSsl("root mldsa65 pub der"))?;
 
-    // 2. Separated IdentityAuthority (Ed25519 + ML-DSA-65 + ML-DSA-65 X.509 CA).
-    let ia_ed = generate_ed25519()?;
+    // 2. Separated IdentityAuthority (ML-DSA-65 + ML-DSA-65 X.509 CA).
     let ia_ml = generate_mldsa65()?;
-    let ia_ed_pub = ia_ed
-        .public_key_to_der()
-        .map_err(|_| ProvisionError::OpenSsl("ia ed25519 pub der"))?;
     let ia_ml_pub = ia_ml
         .public_key_to_der()
         .map_err(|_| ProvisionError::OpenSsl("ia mldsa65 pub der"))?;
@@ -414,12 +397,8 @@ pub fn init_ca_dir(ca_dir: &Path, params: &CaInitParams) -> Result<CaInitSummary
         expires_us,
     )?;
 
-    // 3. Separated StatusSigner (Ed25519 + ML-DSA-65).
-    let status_ed = generate_ed25519()?;
+    // 3. Separated StatusSigner (ML-DSA-65 only).
     let status_ml = generate_mldsa65()?;
-    let status_ed_pub = status_ed
-        .public_key_to_der()
-        .map_err(|_| ProvisionError::OpenSsl("status ed25519 pub der"))?;
     let status_ml_pub = status_ml
         .public_key_to_der()
         .map_err(|_| ProvisionError::OpenSsl("status mldsa65 pub der"))?;
@@ -439,7 +418,6 @@ pub fn init_ca_dir(ca_dir: &Path, params: &CaInitParams) -> Result<CaInitSummary
         issuer_key_id: IA_KEY_ID.to_vec(),
         issuer_generation: params.issuer_generation,
         purpose: Purpose::Identity,
-        ed25519_public_key_der: ia_ed_pub.clone(),
         mldsa_parameter_set: MldsaParameterSet::Mldsa65,
         mldsa_public_key_der: ia_ml_pub.clone(),
         scope: Scope::Identity {
@@ -456,7 +434,6 @@ pub fn init_ca_dir(ca_dir: &Path, params: &CaInitParams) -> Result<CaInitSummary
         issuer_key_id: STATUS_KEY_ID.to_vec(),
         issuer_generation: params.issuer_generation,
         purpose: Purpose::Status,
-        ed25519_public_key_der: status_ed_pub.clone(),
         mldsa_parameter_set: MldsaParameterSet::Mldsa65,
         mldsa_public_key_der: status_ml_pub.clone(),
         scope: Scope::Status,
@@ -465,12 +442,11 @@ pub fn init_ca_dir(ca_dir: &Path, params: &CaInitParams) -> Result<CaInitSummary
         chain_depth: MAX_CHAIN_DEPTH,
         may_delegate: false,
     };
-    let signed_ia = sign_root_auth(&ia_candidate, &root_ed, &root_ml)?;
-    let signed_status = sign_root_auth(&status_candidate, &root_ed, &root_ml)?;
+    let signed_ia = sign_root_auth(&ia_candidate, &root_ml)?;
+    let signed_status = sign_root_auth(&status_candidate, &root_ml)?;
 
     let bundle = RootsBundle {
         net_id: params.net_id,
-        root_ed25519_pub_der: root_ed_pub,
         root_mldsa65_pub_der: root_ml_pub,
         authorizations: vec![signed_ia, signed_status],
     };
@@ -479,34 +455,16 @@ pub fn init_ca_dir(ca_dir: &Path, params: &CaInitParams) -> Result<CaInitSummary
 
     // Persist private keys (0600, create_new) and public metadata.
     write_secret_new(
-        &ca_dir.join("root.ed25519.key"),
-        &root_ed
-            .private_key_to_pkcs8()
-            .map_err(|_| ProvisionError::OpenSsl("root ed pkcs8"))?,
-    )?;
-    write_secret_new(
         &ca_dir.join("root.mldsa65.key"),
         &root_ml
             .private_key_to_pkcs8()
             .map_err(|_| ProvisionError::OpenSsl("root ml pkcs8"))?,
     )?;
     write_secret_new(
-        &ca_dir.join("ia.ed25519.key"),
-        &ia_ed
-            .private_key_to_pkcs8()
-            .map_err(|_| ProvisionError::OpenSsl("ia ed pkcs8"))?,
-    )?;
-    write_secret_new(
         &ca_dir.join("ia.mldsa65.key"),
         &ia_ml
             .private_key_to_pkcs8()
             .map_err(|_| ProvisionError::OpenSsl("ia ml pkcs8"))?,
-    )?;
-    write_secret_new(
-        &ca_dir.join("status.ed25519.key"),
-        &status_ed
-            .private_key_to_pkcs8()
-            .map_err(|_| ProvisionError::OpenSsl("status ed pkcs8"))?,
     )?;
     write_secret_new(
         &ca_dir.join("status.mldsa65.key"),
@@ -529,9 +487,7 @@ pub fn init_ca_dir(ca_dir: &Path, params: &CaInitParams) -> Result<CaInitSummary
         &ca_dir.join("issuer.generation"),
         params.issuer_generation.to_string().as_bytes(),
     )?;
-    write_public_atomic(&ca_dir.join("ia.ed25519.pub.der"), &ia_ed_pub)?;
     write_public_atomic(&ca_dir.join("ia.mldsa65.pub.der"), &ia_ml_pub)?;
-    write_public_atomic(&ca_dir.join("status.ed25519.pub.der"), &status_ed_pub)?;
     write_public_atomic(&ca_dir.join("status.mldsa65.pub.der"), &status_ml_pub)?;
     write_public_atomic(
         &ca_dir.join("identity-ca.pem"),
@@ -598,12 +554,10 @@ pub fn issue_node_dir(
 
     let net_id = read_net_id_hex(&ca_dir.join("net_id.hex"))?;
     let issuer_generation = read_u64_ascii(&ca_dir.join("issuer.generation"))?;
-    let ia_ed_pkcs8 = read_bounded(&ca_dir.join("ia.ed25519.key"))?;
     let ia_ml_pkcs8 = read_bounded(&ca_dir.join("ia.mldsa65.key"))?;
     let ia_ca_pem = read_bounded(&ca_dir.join("identity-ca.pem"))?;
     let outer_ca_pem = read_bounded(&ca_dir.join("outer-ca.pem"))?;
     let roots_cbor = read_bounded(&ca_dir.join("roots.cbor"))?;
-    let ia_ed_pub = read_bounded(&ca_dir.join("ia.ed25519.pub.der"))?;
     let ia_ml_pub = read_bounded(&ca_dir.join("ia.mldsa65.pub.der"))?;
 
     let ia_ca_cert =
@@ -614,7 +568,6 @@ pub fn issue_node_dir(
         net_id,
         IA_KEY_ID.to_vec(),
         issuer_generation,
-        &ia_ed_pkcs8,
         &ia_ml_pkcs8,
     )?;
 
@@ -626,12 +579,6 @@ pub fn issue_node_dir(
 
     // Local node keys (unique per node, never shared).
     let node_ml_key = generate_mldsa65()?;
-    let node_ed_key = generate_ed25519()?;
-    let node_ed_pub: [u8; 32] = node_ed_key
-        .raw_public_key()
-        .map_err(|_| ProvisionError::OpenSsl("node ed25519 raw pub"))?
-        .try_into()
-        .map_err(|_| ProvisionError::OpenSsl("node ed25519 pub len"))?;
 
     let cn = format!("node-{computed_node_id}.boreas.internal");
     let csr_der = build_mldsa65_csr(&node_ml_key, &cn)?;
@@ -670,7 +617,6 @@ pub fn issue_node_dir(
             vip_octet: params.vip_octet,
             role: params.role,
             identity_generation: params.identity_generation,
-            identity_pub_ed25519: node_ed_pub,
             not_before_us,
             expires_us,
             scope: Vec::new(),
@@ -684,12 +630,6 @@ pub fn issue_node_dir(
 
     // Write node secrets and public verification files.
     write_secret_new(&out_dir.join("identity.key"), &node_ml_pem)?;
-    write_secret_new(
-        &out_dir.join("identity.ed25519.key"),
-        &node_ed_key
-            .private_key_to_pem_pkcs8()
-            .map_err(|_| ProvisionError::OpenSsl("node ed25519 pem"))?,
-    )?;
     write_public_atomic(&out_dir.join("identity.pem"), &leaf_pem)?;
     write_public_atomic(&out_dir.join("identity-ca.pem"), &ia_ca_pem)?;
     write_public_atomic(&out_dir.join("outer-ca.pem"), &outer_ca_pem)?;
@@ -701,7 +641,6 @@ pub fn issue_node_dir(
         &out_dir.join("issuer.generation"),
         issuer_generation.to_string().as_bytes(),
     )?;
-    write_public_atomic(&out_dir.join("issuer.ed25519.der"), &ia_ed_pub)?;
     write_public_atomic(&out_dir.join("issuer.mldsa.der"), &ia_ml_pub)?;
 
     if params.role == NodeRole::Core
@@ -761,7 +700,7 @@ pub fn issue_node_dir(
     })
 }
 
-/// Sign a canonical `StatusSnapshot` (`Ed25519 + ML-DSA-65` AND) with `StatusSigner`.
+/// Sign a canonical `StatusSnapshot` (ML-DSA-65 only) with `StatusSigner`.
 /// Enforces §3.4: `next_update - issued_at <= 24 h` (`86_400 s`).
 pub fn sign_status_file(
     ca_dir: &Path,
@@ -790,13 +729,10 @@ pub fn sign_status_file(
 
     let net_id = read_net_id_hex(&ca_dir.join("net_id.hex"))?;
     let issuer_generation = read_u64_ascii(&ca_dir.join("issuer.generation"))?;
-    let status_ed_pkcs8 = read_bounded(&ca_dir.join("status.ed25519.key"))?;
     let status_ml_pkcs8 = read_bounded(&ca_dir.join("status.mldsa65.key"))?;
-    let status_ed = PKey::private_key_from_der(&status_ed_pkcs8)
-        .map_err(|_| ProvisionError::OpenSsl("parse status ed key"))?;
     let status_ml = PKey::private_key_from_der(&status_ml_pkcs8)
         .map_err(|_| ProvisionError::OpenSsl("parse status ml key"))?;
-    if !status_ed.is_a(KeyType::ED25519) || !status_ml.is_a(KeyType::ML_DSA_65) {
+    if !status_ml.is_a(KeyType::ML_DSA_65) {
         return Err(ProvisionError::OpenSsl("status signer key type mismatch"));
     }
 
@@ -824,13 +760,12 @@ pub fn sign_status_file(
         MANAGEMENT_SCHEMA_VERSION,
     )
     .map_err(|_| ProvisionError::OpenSsl("status sig input"))?;
-    let (ed_sig, ml_sig) = dual_sign(&sig_msg, &status_ed, &status_ml)?;
+    let ml_sig = sign_mldsa65(&sig_msg, &status_ml)?;
     let signed = SignedObject {
         object_type: ObjectType::StatusSnapshot,
         raw_tbs,
         signers: vec![SignerSignatures {
             role: SignerRole::Primary,
-            ed25519: ed_sig,
             mldsa_parameter_set: MldsaParameterSet::Mldsa65,
             mldsa: ml_sig,
         }],
@@ -848,10 +783,10 @@ pub fn sign_status_file(
     })
 }
 
-/// Sign a canonical `NetworkPolicyCandidate` (`Ed25519 + ML-DSA-65` AND) under the
-/// offline `NetworkRoot` keys in `ca_dir` and write the five public verification
-/// artifacts (`tbs.cbor`, `ed25519.sig`, `mldsa65.sig`, `root-ed25519.der`,
-/// `root-mldsa65.der`) into `out_dir`. Private keys never leave `ca_dir`.
+/// Sign a canonical `NetworkPolicyCandidate` (ML-DSA-65 only) under the
+/// offline `NetworkRoot` key in `ca_dir` and write the three public verification
+/// artifacts (`tbs.cbor`, `mldsa65.sig`, `root-mldsa65.der`) into `out_dir`.
+/// Private keys never leave `ca_dir`.
 pub fn sign_network_policy_dir(
     ca_dir: &Path,
     out_dir: &Path,
@@ -898,34 +833,23 @@ pub fn sign_network_policy_dir_for_overlay(
         .ok_or(ProvisionError::InvalidParameter("expires_us overflow"))?;
 
     let net_id = read_net_id_hex(&ca_dir.join("net_id.hex"))?;
-    let root_ed_pkcs8 = read_bounded(&ca_dir.join("root.ed25519.key"))?;
     let root_ml_pkcs8 = read_bounded(&ca_dir.join("root.mldsa65.key"))?;
-    let root_ed = PKey::private_key_from_der(&root_ed_pkcs8)
-        .map_err(|_| ProvisionError::OpenSsl("parse root ed25519 key"))?;
     let root_ml = PKey::private_key_from_der(&root_ml_pkcs8)
         .map_err(|_| ProvisionError::OpenSsl("parse root mldsa65 key"))?;
-    if !root_ed.is_a(KeyType::ED25519) || !root_ml.is_a(KeyType::ML_DSA_65) {
+    if !root_ml.is_a(KeyType::ML_DSA_65) {
         return Err(ProvisionError::OpenSsl("root key type mismatch"));
     }
-    let root_ed_pub = root_ed
-        .public_key_to_der()
-        .map_err(|_| ProvisionError::OpenSsl("root ed25519 pub der"))?;
     let root_ml_pub = root_ml
         .public_key_to_der()
         .map_err(|_| ProvisionError::OpenSsl("root mldsa65 pub der"))?;
-    let pin = NetworkRootPin::provisioned(
-        net_id,
-        root_ed_pub.clone(),
-        MldsaParameterSet::Mldsa65,
-        root_ml_pub.clone(),
-    )?;
+    let pin = NetworkRootPin::provisioned(net_id, MldsaParameterSet::Mldsa65, root_ml_pub.clone())?;
     let root_fp = pin.fingerprint()?;
 
     let candidate = NetworkPolicyCandidate {
         net_id,
         root_key_fingerprint: root_fp,
         overlay_base: overlay.base(),
-        version: 1,
+        version: boreas_proto::network_policy::SCHEMA_VERSION,
         seq: sequence,
         issued_at: issued_at_us,
         expires: expires_us,
@@ -935,10 +859,10 @@ pub fn sign_network_policy_dir_for_overlay(
         .map_err(|_| ProvisionError::OpenSsl("encode network policy tbs"))?;
     let sig_msg = NetworkPolicyCandidate::signature_input(&raw_tbs)
         .map_err(|_| ProvisionError::OpenSsl("network policy sig input"))?;
-    let (ed_sig, ml_sig) = dual_sign(&sig_msg, &root_ed, &root_ml)?;
+    let ml_sig = sign_mldsa65(&sig_msg, &root_ml)?;
 
     // Self-verify against the constructed root pin before publishing to out_dir.
-    crate::verify_network_policy(&raw_tbs, &ed_sig, &ml_sig, &pin, net_id, now_us)
+    crate::verify_network_policy(&raw_tbs, &ml_sig, &pin, net_id, now_us)
         .map_err(|_| ProvisionError::OpenSsl("verify generated network policy"))?;
 
     if overlay == crate::OverlayPrefix::DEFAULT {
@@ -954,9 +878,7 @@ pub fn sign_network_policy_dir_for_overlay(
         fs::create_dir(out_dir)?;
     }
     write_public_atomic(&out_dir.join("tbs.cbor"), &raw_tbs)?;
-    write_public_atomic(&out_dir.join("ed25519.sig"), &ed_sig)?;
     write_public_atomic(&out_dir.join("mldsa65.sig"), &ml_sig)?;
-    write_public_atomic(&out_dir.join("root-ed25519.der"), &root_ed_pub)?;
     write_public_atomic(&out_dir.join("root-mldsa65.der"), &root_ml_pub)?;
 
     Ok(NetworkPolicySummary {
@@ -1252,10 +1174,6 @@ fn verify_status_file_against_trust(
 }
 
 // --- Cryptographic & X.509 helpers -------------------------------------------
-
-fn generate_ed25519() -> Result<PKey<Private>, ProvisionError> {
-    PKey::generate_ed25519().map_err(|_| ProvisionError::OpenSsl("generate Ed25519"))
-}
 
 fn generate_mldsa65() -> Result<PKey<Private>, ProvisionError> {
     let mut seed = [0u8; 32];
@@ -1613,35 +1531,20 @@ fn build_p256_leaf_cert(
 
 fn sign_root_auth(
     candidate: &RootAuthorizationCandidate,
-    root_ed: &PKey<Private>,
     root_ml: &PKey<Private>,
 ) -> Result<SignedRootAuthorization, ProvisionError> {
     let raw_candidate = candidate.encode_candidate()?;
     let mut msg = Vec::with_capacity(ROOT_AUTH_DOMAIN.len() + raw_candidate.len());
     msg.extend_from_slice(ROOT_AUTH_DOMAIN);
     msg.extend_from_slice(&raw_candidate);
-    let (ed_sig, ml_sig) = dual_sign(&msg, root_ed, root_ml)?;
+    let ml_sig = sign_mldsa65(&msg, root_ml)?;
     Ok(SignedRootAuthorization {
         raw_candidate,
-        ed25519_signature: ed_sig.to_vec(),
         mldsa_signature: ml_sig,
     })
 }
 
-fn dual_sign(
-    message: &[u8],
-    ed_key: &PKey<Private>,
-    ml_key: &PKey<Private>,
-) -> Result<([u8; 64], Vec<u8>), ProvisionError> {
-    let mut ed_signer = Signer::new_without_digest(ed_key)
-        .map_err(|_| ProvisionError::OpenSsl("Ed25519 signer"))?;
-    let ed_vec = ed_signer
-        .sign_oneshot_to_vec(message)
-        .map_err(|_| ProvisionError::OpenSsl("Ed25519 sign"))?;
-    let ed_sig: [u8; 64] = ed_vec
-        .try_into()
-        .map_err(|_| ProvisionError::OpenSsl("Ed25519 sig len"))?;
-
+fn sign_mldsa65(message: &[u8], ml_key: &PKey<Private>) -> Result<Vec<u8>, ProvisionError> {
     let mut ml_signer =
         Signer::new_without_digest(ml_key).map_err(|_| ProvisionError::OpenSsl("ML-DSA signer"))?;
     let ml_sig = ml_signer
@@ -1650,7 +1553,7 @@ fn dual_sign(
     if ml_sig.len() != MLDSA65_SIG_LEN {
         return Err(ProvisionError::OpenSsl("ML-DSA-65 sig len"));
     }
-    Ok((ed_sig, ml_sig))
+    Ok(ml_sig)
 }
 
 // --- Safe bounded filesystem & encoding helpers ------------------------------
@@ -2033,14 +1936,12 @@ mod tests {
         assert!(!out.0.join("root.mldsa65.key").exists());
 
         let tbs = fs::read(out.0.join("tbs.cbor")).unwrap();
-        let ed_sig = fs::read(out.0.join("ed25519.sig")).unwrap();
         let ml_sig = fs::read(out.0.join("mldsa65.sig")).unwrap();
-        let ed_der = fs::read(out.0.join("root-ed25519.der")).unwrap();
         let ml_der = fs::read(out.0.join("root-mldsa65.der")).unwrap();
-        let pin = NetworkRootPin::provisioned(net_id, ed_der, MldsaParameterSet::Mldsa65, ml_der)
+        let pin = NetworkRootPin::provisioned(net_id, MldsaParameterSet::Mldsa65, ml_der)
             .unwrap();
         let verified =
-            crate::verify_network_policy(&tbs, &ed_sig, &ml_sig, &pin, net_id, now_us).unwrap();
+            crate::verify_network_policy(&tbs, &ml_sig, &pin, net_id, now_us).unwrap();
         assert_eq!(verified.seq(), 7);
         assert_eq!(verified.overlay_base(), [10, 20, 0, 0]);
     }

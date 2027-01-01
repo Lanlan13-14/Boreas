@@ -1,6 +1,6 @@
 # Candidate Control message payloads v1
 
-**Status: candidate / not frozen. Revision 5.** This document and `boreas-proto::messages` define the candidate typed wire formats for TLS session negotiation, enrollment, directory/management distribution, probes, drain notices and circuit control. They do **not** define TLS, certificate policy, signature verification, identity authorization, circuit TLS, or production route policy. Fixed raw vectors live in `vectors/control-messages-candidate-v1.json` and are decoded by Rust tests; the independent Python checker is authoritative evidence only after it is wired into CI.
+**Status: candidate / not frozen. Revision 5.** This document and `boreas-proto::messages` define the candidate typed wire formats for TLS session negotiation, enrollment, directory/management distribution, probes, drain notices and circuit control. They do **not** define TLS, certificate policy, signature verification, identity authorization, circuit TLS, or production route policy. Fixed raw vectors live in `vectors/control-messages-candidate-v2.json` and are decoded by Rust tests; the independent Python checker is authoritative evidence only after it is wired into CI.
 
 ## Encoding conventions
 
@@ -26,7 +26,7 @@ Every registered control subtype has a typed schema. There is no opaque fallback
 | `0x11` | CircuitAccept | matching CircuitOpen exists | 4096 | CircuitAccept |
 | `0x12` | CircuitReset | circuit opening or established | 256 | CircuitReset |
 | `0x13` | CircuitClose | circuit established | 256 | CircuitClose |
-| `0x14` | IdentityRevocation | accepted Core–Core, e2e-required, neither opening nor established circuit | 19767 | independent signed carrier or end marker |
+| `0x14` | IdentityRevocation | accepted Core–Core, e2e-required, neither opening nor established circuit | 19703 | independent signed carrier (v2 ML-DSA-only) or end marker |
 | `0x15` | MeshPath | accepted Core–Core, e2e-required, neither opening nor established circuit | 6 | ordered slot proposal |
 
 `0x00`, `0x0B..=0x0F` and `0x16..=0xFF` are unregistered and reject with `unknown_subtype`. Mesh `0x14` and `0x15` are candidate extensions to the base registry, not used by the generic daemon. See [authority-specific revocation](authority-revocation-v1.md#explicit-core-adjacency-distribution-and-route-denial) for the bounded exchange and the distinction from legacy `0x08`.
@@ -196,7 +196,7 @@ Stable category strings used by vectors/logs: `empty_body`, `unknown_subtype`, `
 
 ## Vectors and evidence status
 
-`vectors/control-messages-candidate-v1.json` (format `boreas-control-messages-v1`) contains fixed positive/negative vectors for SessionHello/Accept, RelayFragment, Enrollment, DirectoryPage, Probe, Drain, the four circuit messages and SignedObject envelopes (including malformed version/type/algorithm/length and signer-count cases). Each vector declares `kind` (`control`, `relay`, or `signed_object`); `relay` entries carry the 30-byte prefix body without a subtype byte. Rust tests decode those exact bytes and assert the stable category; they do not generate expected bytes from the decoder. The independent Python checker in `tools/` verifies the same document without importing Rust.
+`vectors/control-messages-candidate-v2.json` (format `boreas-control-messages-v2`, ML-DSA-only SignedObject v2; v1 dual Ed25519+ML-DSA envelopes reject at the version gates) contains fixed positive/negative vectors for SessionHello/Accept, RelayFragment, Enrollment, DirectoryPage, Probe, Drain, the four circuit messages and SignedObject envelopes (including malformed version/type/algorithm/length and signer-count cases). Each vector declares `kind` (`control`, `relay`, or `signed_object`); `relay` entries carry the 30-byte prefix body without a subtype byte. Rust tests decode those exact bytes and assert the stable category; they do not generate expected bytes from the decoder. The independent Python checker in `tools/` verifies the same document without importing Rust.
 
 ## Security and integration boundary
 

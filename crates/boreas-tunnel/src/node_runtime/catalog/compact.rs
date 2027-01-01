@@ -64,7 +64,7 @@ use std::os::unix::fs::FileExt;
  fn record(seq:u64)->RawObject{
   use boreas_proto::{objects::{self,CoreLsa,ManagementObject,ObjectBody,ObjectType,SubjectIdentity,MldsaParameterSet},messages::{SignedObject,SignerSignatures,SignerRole}};
   let object=ManagementObject{net_id:[1;16],issuer_key_id:b"scoped-core".to_vec(),issuer_generation:1,subject_identity:SubjectIdentity::Core(1),seq,issued_at:100,expires:200,extensions:Vec::new(),body:ObjectBody::CoreLsa(CoreLsa{core_id:1,core_generation:1,seq,neighbors:Vec::new()})};
-  RawObject{kind:ObjectKind::Lsa,bytes:SignedObject{object_type:ObjectType::CoreLsa,raw_tbs:objects::encode_tbs(&object).unwrap(),signers:vec![SignerSignatures{role:SignerRole::Primary,ed25519:[1;64],mldsa_parameter_set:MldsaParameterSet::Mldsa65,mldsa:vec![1;3309]}]}.encode().unwrap()}
+  RawObject{kind:ObjectKind::Lsa,bytes:SignedObject{object_type:ObjectType::CoreLsa,raw_tbs:objects::encode_tbs(&object).unwrap(),signers:vec![SignerSignatures{role:SignerRole::Primary,mldsa_parameter_set:MldsaParameterSet::Mldsa65,mldsa:vec![1;3309]}]}.encode().unwrap()}
  }
  #[test]fn compact_keeps_highest_slot_version_original_and_writer_lock_across_restarts(){
   let path=std::env::temp_dir().join(format!("boreas-catalog-compact-{}",std::process::id()));fs::create_dir(&path).unwrap();fs::set_permissions(&path,fs::Permissions::from_mode(0o700)).unwrap();let owner=fs::metadata(&path).unwrap().uid();let file=path.join("catalog");let(mut journal,_)=Catalog::open(&file,owner,[1;16],[2;32]).unwrap();

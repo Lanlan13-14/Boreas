@@ -155,15 +155,16 @@ fn read(path: &Path, max: usize) -> Result<Vec<u8>, String> {
 
 struct Object {
     tbs: Vec<u8>,
-    ed: Vec<u8>,
     pq: Vec<u8>,
 }
 
 impl Object {
+    /// v2 (ML-DSA-65-only) artifact layout: `{name}.tbs` + `{name}.mldsa65.sig`.
+    /// A stray v1 `{name}.ed25519.sig` is never read as evidence, and v1
+    /// TBS/signature-domain bytes still fail verification downstream.
     fn load(dir: &Path, name: &str, max_tbs: usize) -> Result<Self, String> {
         Ok(Self {
             tbs: read(&dir.join(format!("{name}.tbs")), max_tbs)?,
-            ed: read(&dir.join(format!("{name}.ed25519.sig")), 64)?,
             pq: read(&dir.join(format!("{name}.mldsa65.sig")), 3309)?,
         })
     }
@@ -221,11 +222,11 @@ impl PinnedDns {
             .map_err(|e| format!("daemon: DNS network context: {e}"))?;
         let started = Instant::now();
         let now = super::now_utc_us()?;
-        let service = VerifiedDnsServicePolicy::verify(&s.tbs, &s.ed, &s.pq, root, &network, now)
+        let service = VerifiedDnsServicePolicy::verify(&s.tbs, &s.pq, root, &network, now)
             .map_err(|e| format!("daemon: DNS service policy rejected: {e}"))?;
-        let grant = DnsSignerPin::verify_grant(&g.tbs, &g.ed, &g.pq, root, &context, now)
+        let grant = DnsSignerPin::verify_grant(&g.tbs, &g.pq, root, &context, now)
             .map_err(|e| format!("daemon: DNS signer grant rejected: {e}"))?;
-        let authority = VerifiedDnsAuthority::verify(&a.tbs, &a.ed, &a.pq, &grant, &context, now)
+        let authority = VerifiedDnsAuthority::verify(&a.tbs, &a.pq, &grant, &context, now)
             .map_err(|e| format!("daemon: DNS authority rejected: {e}"))?;
         if authority.zone() != zone {
             return Err("daemon: configured quarantine suffix differs from signed DNS zone".into());

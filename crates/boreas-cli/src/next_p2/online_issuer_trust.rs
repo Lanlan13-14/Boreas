@@ -39,7 +39,7 @@ use openssl::{
 
 /// 与 `boreas-pki` 根授权验证器相同的签名域（逐字节对齐，禁止漂移）。
 #[cfg(feature = "openssl-inner-tls")]
-const ROOT_AUTH_DOMAIN: &[u8] = b"BOREAS-ROOT-AUTHORIZATION-CANDIDATE\0";
+const ROOT_AUTH_DOMAIN: &[u8] = boreas_pki::root_authorization::SIGNING_DOMAIN;
 #[cfg(feature = "openssl-inner-tls")]
 const ED_SIG_LEN: usize = 64;
 #[cfg(feature = "openssl-inner-tls")]
@@ -50,7 +50,7 @@ const MAX_VALIDITY_HOURS: u64 = 24 * 366;
 #[cfg(feature = "openssl-inner-tls")]
 const BUNDLE_MAGIC: &[u8] = b"BOREAS-ONLINE-ISSUER-BUNDLE\0";
 #[cfg(feature = "openssl-inner-tls")]
-const BUNDLE_VERSION: u8 = 1;
+const BUNDLE_VERSION: u8 = 2;
 #[cfg(feature = "openssl-inner-tls")]
 const BUNDLE_FILENAME: &str = "online-issuer.bundle";
 #[cfg(feature = "openssl-inner-tls")]
@@ -64,9 +64,7 @@ const MAX_PQ_SIG_BYTES: usize = 8192;
 pub struct OnlineIssuerBundle {
     /// 原始 RootAuthorization envelope（candidate 编码字节，`verify_raw` 直接消费）
     pub grant_bytes: Vec<u8>,
-    pub grant_ed_sig: [u8; 64],
     pub grant_pq_sig: Vec<u8>, // ML-DSA-65 签名 3309 字节
-    pub ia_ed_pkcs8_pem: Vec<u8>,
     pub ia_pq_pkcs8_pem: Vec<u8>,
     pub net_id: [u8; 16],
 }
@@ -79,34 +77,26 @@ fn sign_oneshot(key: &PKey<openssl::pkey::Private>, msg: &[u8]) -> Result<Vec<u8
         .map_err(|e| format!("ONLINE_ISSUER_SIGN_FAILED: {e}"))
 }
 
-/// 双签 candidate（域 || canonical CBOR），与根授权验证器逐字节对齐。
+/// ML-DSA-65 签名 candidate（v2 域 || canonical CBOR），与根授权验证器逐字节对齐。
 #[cfg(feature = "openssl-inner-tls")]
 fn root_sign_candidate(
-    root_ed: &PKey<openssl::pkey::Private>,
     root_pq: &PKey<openssl::pkey::Private>,
     candidate: &RootAuthorizationCandidate,
-) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), String> {
+) -> Result<(Vec<u8>, Vec<u8>), String> {
     let raw = candidate
         .encode_candidate()
         .map_err(|e| format!("ONLINE_ISSUER_CANDIDATE_ENCODE_FAILED: {e:?}"))?;
     let mut msg = Vec::with_capacity(ROOT_AUTH_DOMAIN.len() + raw.len());
     msg.extend_from_slice(ROOT_AUTH_DOMAIN);
     msg.extend_from_slice(&raw);
-    let ed = sign_oneshot(root_ed, &msg)?;
     let pq = sign_oneshot(root_pq, &msg)?;
-    if ed.len() != ED_SIG_LEN {
-        return Err(format!(
-            "ONLINE_ISSUER_ED_SIG_LEN_INVALID: {} bytes",
-            ed.len()
-        ));
-    }
     if pq.len() != MLDSA65_SIG_LEN {
         return Err(format!(
             "ONLINE_ISSUER_PQ_SIG_LEN_INVALID: {} bytes, want ML-DSA-65 {MLDSA65_SIG_LEN}",
             pq.len()
         ));
     }
-    Ok((raw, ed, pq))
+    Ok((raw, pq))
 }
 
 /// 离线生成：输入 NetworkRoot 的两个私钥 PEM 与 NetworkID、允许在线签发的
@@ -116,7 +106,6 @@ fn root_sign_candidate(
 /// 严禁把 roles 写成 Core 或包含 Core——本函数硬编码 roles = [Edge]。
 #[cfg(feature = "openssl-inner-tls")]
 pub fn issue_online_issuer_bundle(
-    root_ed_pkcs8_pem: &[u8],
     root_pq_pkcs8_pem: &[u8],
     net_id: [u8; 16],
     home_cores: Vec<u8>,
@@ -160,13 +149,8 @@ pub fn issue_online_issuer_bundle(
     cores.sort_unstable();
     cores.dedup();
 
-    let root_ed = PKey::private_key_from_pem(root_ed_pkcs8_pem)
-        .map_err(|e| format!("ONLINE_ISSUER_ROOT_ED_PARSE_FAILED: {e}"))?;
     let root_pq = PKey::private_key_from_pem(root_pq_pkcs8_pem)
         .map_err(|e| format!("ONLINE_ISSUER_ROOT_PQ_PARSE_FAILED: {e}"))?;
-    if !root_ed.is_a(KeyType::ED25519) {
-        return Err("ONLINE_ISSUER_ROOT_ED_TYPE_INVALID: root Ed25519 key required".into());
-    }
     if !root_pq.is_a(KeyType::ML_DSA_65) {
         return Err(
             "ONLINE_ISSUER_ROOT_PQ_TYPE_INVALID: root ML-DSA-65 key required (3309-byte signatures)"
@@ -175,25 +159,19 @@ pub fn issue_online_issuer_bundle(
     }
 
     // 全新受限在线 IA 密钥对（每次签发都是新钥，绝不复用根钥）。
-    let ia_ed = PKey::generate_ed25519()
-        .map_err(|e| format!("ONLINE_ISSUER_IA_ED_GENERATE_FAILED: {e}"))?;
     let mut ia_pq_seed = [0u8; 32];
     openssl::rand::rand_bytes(&mut ia_pq_seed)
         .map_err(|e| format!("ONLINE_ISSUER_RAND_FAILED: {e}"))?;
     let ia_pq = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &ia_pq_seed)
         .map_err(|e| format!("ONLINE_ISSUER_IA_PQ_GENERATE_FAILED: {e}"))?;
 
-    let ia_ed_der = ia_ed
-        .public_key_to_der()
-        .map_err(|e| format!("ONLINE_ISSUER_IA_ED_PUBKEY_FAILED: {e}"))?;
     let ia_pq_der = ia_pq
         .public_key_to_der()
         .map_err(|e| format!("ONLINE_ISSUER_IA_PQ_PUBKEY_FAILED: {e}"))?;
 
-    // issuer_key_id 由公钥指纹派生（net_id || ed_der || pq_der 的 SHA-256 前 8 字节）。
-    let mut id_input = Vec::with_capacity(16 + ia_ed_der.len() + ia_pq_der.len());
+    // issuer_key_id 由公钥指纹派生（net_id || pq_der 的 SHA-256 前 8 字节）。
+    let mut id_input = Vec::with_capacity(16 + ia_pq_der.len());
     id_input.extend_from_slice(&net_id);
-    id_input.extend_from_slice(&ia_ed_der);
     id_input.extend_from_slice(&ia_pq_der);
     let id_digest = openssl::hash::hash(MessageDigest::sha256(), &id_input)
         .map_err(|e| format!("ONLINE_ISSUER_KEY_ID_DIGEST_FAILED: {e}"))?;
@@ -207,7 +185,6 @@ pub fn issue_online_issuer_bundle(
         issuer_key_id,
         issuer_generation: 1,
         purpose: Purpose::Identity,
-        ed25519_public_key_der: ia_ed_der,
         mldsa_parameter_set: MldsaParameterSet::Mldsa65,
         mldsa_public_key_der: ia_pq_der,
         scope: Scope::Identity {
@@ -219,23 +196,15 @@ pub fn issue_online_issuer_bundle(
         chain_depth: MAX_CHAIN_DEPTH,
         may_delegate: false,
     };
-    let (grant_bytes, ed_sig, pq_sig) = root_sign_candidate(&root_ed, &root_pq, &candidate)?;
-    let grant_ed_sig: [u8; 64] = ed_sig
-        .try_into()
-        .map_err(|_| "ONLINE_ISSUER_ED_SIG_LEN_INVALID".to_string())?;
+    let (grant_bytes, pq_sig) = root_sign_candidate(&root_pq, &candidate)?;
 
-    let ia_ed_pkcs8_pem = ia_ed
-        .private_key_to_pem_pkcs8()
-        .map_err(|e| format!("ONLINE_ISSUER_IA_ED_EXPORT_FAILED: {e}"))?;
     let ia_pq_pkcs8_pem = ia_pq
         .private_key_to_pem_pkcs8()
         .map_err(|e| format!("ONLINE_ISSUER_IA_PQ_EXPORT_FAILED: {e}"))?;
 
     let bundle = OnlineIssuerBundle {
         grant_bytes,
-        grant_ed_sig,
         grant_pq_sig: pq_sig,
-        ia_ed_pkcs8_pem,
         ia_pq_pkcs8_pem,
         net_id,
     };
@@ -243,9 +212,6 @@ pub fn issue_online_issuer_bundle(
     // 生成即自检：用根公钥构造 pin 全量验证（含私钥-授权匹配），不符绝不返回。
     let pin = NetworkRootPin::provisioned(
         net_id,
-        root_ed
-            .public_key_to_der()
-            .map_err(|e| format!("ONLINE_ISSUER_ROOT_ED_PUBKEY_FAILED: {e}"))?,
         MldsaParameterSet::Mldsa65,
         root_pq
             .public_key_to_der()
@@ -270,10 +236,9 @@ impl OnlineIssuerBundle {
         if pin.net_id() != self.net_id {
             return Err("ONLINE_ISSUER_WRONG_NETWORK: pin net_id differs from bundle net_id".into());
         }
-        if self.grant_ed_sig.len() != ED_SIG_LEN || self.grant_pq_sig.len() != MLDSA65_SIG_LEN {
+        if self.grant_pq_sig.len() != MLDSA65_SIG_LEN {
             return Err(format!(
-                "ONLINE_ISSUER_SIG_LEN_INVALID: ed {} bytes, pq {} bytes (want 64 / {MLDSA65_SIG_LEN})",
-                self.grant_ed_sig.len(),
+                "ONLINE_ISSUER_SIG_LEN_INVALID: pq {} bytes (want {MLDSA65_SIG_LEN})",
                 self.grant_pq_sig.len()
             ));
         }
@@ -327,7 +292,6 @@ impl OnlineIssuerBundle {
         // 授权链双签名验证（根公钥 pin + 网络 + 时间窗 + 规范编码）。
         let verified = verify_root_authorization(
             &self.grant_bytes,
-            &self.grant_ed_sig,
             &self.grant_pq_sig,
             pin,
             self.net_id,
@@ -346,8 +310,7 @@ impl OnlineIssuerBundle {
         {
             return Err("ONLINE_ISSUER_VERIFIED_SCOPE_INVALID: verified scope is not Edge-only with the grant home cores".into());
         }
-        if record.ed25519_public_key_der != candidate.ed25519_public_key_der
-            || record.mldsa_public_key_der != candidate.mldsa_public_key_der
+        if record.mldsa_public_key_der != candidate.mldsa_public_key_der
         {
             return Err("ONLINE_ISSUER_VERIFIED_KEYS_MISMATCH".into());
         }
@@ -355,20 +318,6 @@ impl OnlineIssuerBundle {
         // 本地私钥 ↔ 授权公钥逐字节匹配：加载私钥、导出 SPKI DER 比对。
         if candidate.mldsa_parameter_set != MldsaParameterSet::Mldsa65 {
             return Err("ONLINE_ISSUER_PQ_PARAMSET_INVALID: ML-DSA-65 required".into());
-        }
-        let ia_ed = PKey::private_key_from_pem(&self.ia_ed_pkcs8_pem)
-            .map_err(|e| format!("ONLINE_ISSUER_IA_ED_PARSE_FAILED: {e}"))?;
-        if !ia_ed.is_a(KeyType::ED25519) {
-            return Err("ONLINE_ISSUER_IA_ED_TYPE_INVALID".into());
-        }
-        let ia_ed_der = ia_ed
-            .public_key_to_der()
-            .map_err(|e| format!("ONLINE_ISSUER_IA_ED_PUBKEY_FAILED: {e}"))?;
-        if ia_ed_der != candidate.ed25519_public_key_der {
-            return Err(
-                "ONLINE_ISSUER_ED_KEY_MISMATCH: stored Ed25519 private key does not match grant public key"
-                    .into(),
-            );
         }
         let ia_pq = PKey::private_key_from_pem(&self.ia_pq_pkcs8_pem)
             .map_err(|e| format!("ONLINE_ISSUER_IA_PQ_PARSE_FAILED: {e}"))?;
@@ -388,13 +337,11 @@ impl OnlineIssuerBundle {
     }
 
     /// 序列化：magic || version || len-prefixed 字段 || SHA-256(payload)。
-    /// 字段顺序：grant_bytes, grant_ed_sig, grant_pq_sig, ia_ed_pem, ia_pq_pem, net_id。
+    /// 字段顺序（v2）：grant_bytes, grant_pq_sig, ia_pq_pem, net_id。
     pub fn to_file_bytes(&self) -> Vec<u8> {
-        let fields: [&[u8]; 6] = [
+        let fields: [&[u8]; 4] = [
             &self.grant_bytes,
-            &self.grant_ed_sig,
             &self.grant_pq_sig,
-            &self.ia_ed_pkcs8_pem,
             &self.ia_pq_pkcs8_pem,
             &self.net_id,
         ];
@@ -432,15 +379,8 @@ impl OnlineIssuerBundle {
             return Err(err("unsupported version"));
         }
         pos += 1;
-        let mut fields: Vec<Vec<u8>> = Vec::with_capacity(6);
-        let caps = [
-            MAX_GRANT_BYTES,
-            ED_SIG_LEN,
-            MAX_PQ_SIG_BYTES,
-            MAX_PEM_BYTES,
-            MAX_PEM_BYTES,
-            16usize,
-        ];
+        let mut fields: Vec<Vec<u8>> = Vec::with_capacity(4);
+        let caps = [MAX_GRANT_BYTES, MAX_PQ_SIG_BYTES, MAX_PEM_BYTES, 16usize];
         for (i, cap) in caps.iter().enumerate() {
             let len_bytes = payload
                 .get(pos..pos + 8)
@@ -459,25 +399,17 @@ impl OnlineIssuerBundle {
         if pos != payload.len() {
             return Err(err("trailing bytes after fields"));
         }
-        let grant_ed_sig: [u8; 64] = fields[1]
-            .as_slice()
-            .try_into()
-            .map_err(|_| err("grant_ed_sig must be 64 bytes"))?;
-        let net_id: [u8; 16] = fields[5]
+        let net_id: [u8; 16] = fields[3]
             .as_slice()
             .try_into()
             .map_err(|_| err("net_id must be 16 bytes"))?;
         let mut fields = fields.into_iter();
         let grant_bytes = fields.next().expect("field 0");
-        let _ = fields.next(); // grant_ed_sig，已解析为定长数组
-        let grant_pq_sig = fields.next().expect("field 2");
-        let ia_ed_pkcs8_pem = fields.next().expect("field 3");
-        let ia_pq_pkcs8_pem = fields.next().expect("field 4");
+        let grant_pq_sig = fields.next().expect("field 1");
+        let ia_pq_pkcs8_pem = fields.next().expect("field 2");
         Ok(Self {
             grant_bytes,
-            grant_ed_sig,
             grant_pq_sig,
-            ia_ed_pkcs8_pem,
             ia_pq_pkcs8_pem,
             net_id,
         })
@@ -631,27 +563,20 @@ mod tests {
     const NET_ID: [u8; 16] = [0x42; 16];
     const NOW_US: u64 = 1_700_000_000_000_000;
 
-    fn test_root(seed_pq: u8) -> (Vec<u8>, Vec<u8>, NetworkRootPin) {
-        let ed = PKey::generate_ed25519().unwrap();
+    fn test_root(seed_pq: u8) -> (Vec<u8>, NetworkRootPin) {
         let pq = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[seed_pq; 32]).unwrap();
         let pin = NetworkRootPin::provisioned(
             NET_ID,
-            ed.public_key_to_der().unwrap(),
             MldsaParameterSet::Mldsa65,
             pq.public_key_to_der().unwrap(),
         )
         .unwrap();
-        (
-            ed.private_key_to_pem_pkcs8().unwrap(),
-            pq.private_key_to_pem_pkcs8().unwrap(),
-            pin,
-        )
+        (pq.private_key_to_pem_pkcs8().unwrap(), pin)
     }
 
     fn issue_ok(home_cores: Vec<u8>, validity_hours: u64) -> (OnlineIssuerBundle, NetworkRootPin) {
-        let (root_ed_pem, root_pq_pem, pin) = test_root(7);
+        let (root_pq_pem, pin) = test_root(7);
         let bundle = issue_online_issuer_bundle(
-            &root_ed_pem,
             &root_pq_pem,
             NET_ID,
             home_cores,
@@ -682,7 +607,6 @@ mod tests {
     fn issue_and_verify_against_pin() {
         let (bundle, pin) = issue_ok(vec![1], 720);
         assert_eq!(bundle.net_id, NET_ID);
-        assert_eq!(bundle.grant_ed_sig.len(), 64);
         assert_eq!(bundle.grant_pq_sig.len(), 3309);
         bundle.verify_against_pin(&pin, NOW_US).unwrap();
         // 授权候选确实为 Edge-only、不可再委托、限定 home core 1。
@@ -711,9 +635,7 @@ mod tests {
         );
         let loaded = OnlineIssuerBundle::load_from_dir(&dir).unwrap();
         assert_eq!(loaded.grant_bytes, bundle.grant_bytes);
-        assert_eq!(loaded.grant_ed_sig, bundle.grant_ed_sig);
         assert_eq!(loaded.grant_pq_sig, bundle.grant_pq_sig);
-        assert_eq!(loaded.ia_ed_pkcs8_pem, bundle.ia_ed_pkcs8_pem);
         assert_eq!(loaded.ia_pq_pkcs8_pem, bundle.ia_pq_pkcs8_pem);
         loaded.verify_against_pin(&pin, NOW_US).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
@@ -722,17 +644,17 @@ mod tests {
     #[test]
     fn wrong_root_pin_is_rejected() {
         let (bundle, _pin) = issue_ok(vec![1], 720);
-        let (_e2, _p2, wrong_pin) = test_root(99);
+        let (_p2, wrong_pin) = test_root(99);
         assert!(bundle.verify_against_pin(&wrong_pin, NOW_US).is_err());
     }
 
     #[test]
     fn mismatched_private_key_is_rejected() {
         let (mut bundle, pin) = issue_ok(vec![1], 720);
-        let other = PKey::generate_ed25519().unwrap();
-        bundle.ia_ed_pkcs8_pem = other.private_key_to_pem_pkcs8().unwrap();
+        let other = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[77; 32]).unwrap();
+        bundle.ia_pq_pkcs8_pem = other.private_key_to_pem_pkcs8().unwrap();
         let err = bundle.verify_against_pin(&pin, NOW_US).unwrap_err();
-        assert!(err.contains("ED_KEY_MISMATCH"), "{err}");
+        assert!(err.contains("PQ_KEY_MISMATCH"), "{err}");
     }
 
     #[test]
@@ -746,12 +668,12 @@ mod tests {
 
     #[test]
     fn invalid_home_cores_and_validity_are_rejected_at_issue() {
-        let (root_ed_pem, root_pq_pem, _pin) = test_root(7);
-        assert!(issue_online_issuer_bundle(&root_ed_pem, &root_pq_pem, NET_ID, vec![], 720, NOW_US).is_err());
-        assert!(issue_online_issuer_bundle(&root_ed_pem, &root_pq_pem, NET_ID, vec![0], 720, NOW_US).is_err());
-        assert!(issue_online_issuer_bundle(&root_ed_pem, &root_pq_pem, NET_ID, vec![17], 720, NOW_US).is_err());
-        assert!(issue_online_issuer_bundle(&root_ed_pem, &root_pq_pem, NET_ID, vec![1], 0, NOW_US).is_err());
-        assert!(issue_online_issuer_bundle(&root_ed_pem, &root_pq_pem, NET_ID, vec![1], 24 * 366 + 1, NOW_US).is_err());
+        let (root_pq_pem, _pin) = test_root(7);
+        assert!(issue_online_issuer_bundle(&root_pq_pem, NET_ID, vec![], 720, NOW_US).is_err());
+        assert!(issue_online_issuer_bundle(&root_pq_pem, NET_ID, vec![0], 720, NOW_US).is_err());
+        assert!(issue_online_issuer_bundle(&root_pq_pem, NET_ID, vec![17], 720, NOW_US).is_err());
+        assert!(issue_online_issuer_bundle(&root_pq_pem, NET_ID, vec![1], 0, NOW_US).is_err());
+        assert!(issue_online_issuer_bundle(&root_pq_pem, NET_ID, vec![1], 24 * 366 + 1, NOW_US).is_err());
     }
 
     #[cfg(unix)]
@@ -794,18 +716,15 @@ mod tests {
 
         // 真根签名 roles=[Edge, Core] 的恶意授权 -> verify 层角色闸门拒绝
         // （证明是校验器、而非仅签发器，挡住 Core 身份签发权）。
-        let (root_ed_pem, root_pq_pem, pin2) = test_root(7);
-        let root_ed = PKey::private_key_from_pem(&root_ed_pem).unwrap();
+        let (root_pq_pem, pin2) = test_root(7);
         let root_pq = PKey::private_key_from_pem(&root_pq_pem).unwrap();
         let (good, _pin) = issue_ok(vec![1], 720);
-        let ia_ed = PKey::private_key_from_pem(&good.ia_ed_pkcs8_pem).unwrap();
         let ia_pq = PKey::private_key_from_pem(&good.ia_pq_pkcs8_pem).unwrap();
         let cand = RootAuthorizationCandidate {
             net_id: NET_ID,
             issuer_key_id: b"evil-core-issuer".to_vec(),
             issuer_generation: 1,
             purpose: Purpose::Identity,
-            ed25519_public_key_der: ia_ed.public_key_to_der().unwrap(),
             mldsa_parameter_set: MldsaParameterSet::Mldsa65,
             mldsa_public_key_der: ia_pq.public_key_to_der().unwrap(),
             scope: Scope::Identity {
@@ -817,12 +736,10 @@ mod tests {
             chain_depth: MAX_CHAIN_DEPTH,
             may_delegate: false,
         };
-        let (raw, ed_sig, pq_sig) = root_sign_candidate(&root_ed, &root_pq, &cand).unwrap();
+        let (raw, pq_sig) = root_sign_candidate(&root_pq, &cand).unwrap();
         let evil = OnlineIssuerBundle {
             grant_bytes: raw,
-            grant_ed_sig: ed_sig.try_into().unwrap(),
             grant_pq_sig: pq_sig,
-            ia_ed_pkcs8_pem: good.ia_ed_pkcs8_pem.clone(),
             ia_pq_pkcs8_pem: good.ia_pq_pkcs8_pem.clone(),
             net_id: NET_ID,
         };
@@ -831,7 +748,6 @@ mod tests {
         // 才能确定性命中角色闸门——下面以 evil 自带根公钥构造 pin 精确断言。
         let pin_for_evil = NetworkRootPin::provisioned(
             NET_ID,
-            root_ed.public_key_to_der().unwrap(),
             MldsaParameterSet::Mldsa65,
             root_pq.public_key_to_der().unwrap(),
         )

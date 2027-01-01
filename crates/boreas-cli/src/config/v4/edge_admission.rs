@@ -33,23 +33,21 @@ use super::{
 /// Directory below the Core state root.
 pub const DIRECTORY: &str = "admitted-edges";
 const KIND: &str = "boreas-edge-admission";
+const RECORD_VERSION: i64 = 2;
 const MAX_RECORD: u64 = 64 * 1024;
-const COMMON_KEYS: [&str; 7] = [
+const COMMON_KEYS: [&str; 5] = [
     "edge-hop",
-    "edge-hop-ed25519",
     "edge-hop-mldsa65",
     "access",
-    "access-ed25519",
     "access-mldsa65",
     "edge-spki",
 ];
 /// A pool lease needs the device's own signing identity.
 const DYNAMIC_KEYS: [&str; 1] = ["device-identity"];
 /// A fixed address needs the root's signature on it.
-const STATIC_KEYS: [&str; 4] = [
+const STATIC_KEYS: [&str; 3] = [
     "static-address",
     "static-assignment",
-    "static-assignment-ed25519",
     "static-assignment-mldsa65",
 ];
 const INTEGER_KEYS: [&str; 2] = ["edge-device-id", "edge-identity-generation"];
@@ -91,7 +89,7 @@ impl EdgeAdmission {
 
     pub fn parse(text: &str) -> Option<Self> {
         let mut table: Table = text.parse().ok()?;
-        if table.remove("version")?.as_integer() != Some(1)
+        if table.remove("version")?.as_integer() != Some(RECORD_VERSION)
             || table.remove("kind")?.as_str() != Some(KIND)
         {
             return None;
@@ -121,7 +119,7 @@ impl EdgeAdmission {
     }
 
     pub fn encode(&self) -> String {
-        format!("version = 1\nkind = \"{KIND}\"\n{}", self.evidence)
+        format!("version = {RECORD_VERSION}\nkind = \"{KIND}\"\n{}", self.evidence)
     }
 
     /// Evidence keys, spelled exactly as in a v4 `[hop]` table.

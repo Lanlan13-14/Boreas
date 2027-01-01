@@ -27,8 +27,8 @@ fn sign_one(key: &PKey<Private>, msg: &[u8]) -> Result<Vec<u8>, String> {
 
 /// Root-authorize a `RouteAuthority` issuer and produce one signed
 /// `RouteGrant` management object covering `prefix_ip/prefix_len` for
-/// `subject_node_id`. Returns `(root_authorization, route_grant_envelope)`.
-pub type IssuedRouteGrant = (VerifiedIssuerAuthorization, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
+/// `subject_node_id`. Returns `(root_authorization, raw_candidate, root_ml_sig, route_grant_envelope)`.
+pub type IssuedRouteGrant = (VerifiedIssuerAuthorization, Vec<u8>, Vec<u8>, Vec<u8>);
 
 #[allow(clippy::too_many_arguments)]
 pub fn issue_route_authority_and_grant(
@@ -38,7 +38,6 @@ pub fn issue_route_authority_and_grant(
     prefix_len: u8,
     now_us: u64,
     expires_us: u64,
-    root_ed: &PKey<Private>,
     root_pq: &PKey<Private>,
     pin: &boreas_pki::NetworkRootPin,
 ) -> Result<IssuedRouteGrant, String> {
@@ -46,16 +45,13 @@ pub fn issue_route_authority_and_grant(
     use boreas_pki::root_authorization::{RootAuthorizationCandidate, Scope};
     use boreas_proto::objects::ManagementObject;
 
-    let route_ed = PKey::generate_ed25519().map_err(|e| e.to_string())?;
     let route_pq = gen_mldsa65();
-    let route_ed_der = route_ed.public_key_to_der().map_err(|e| e.to_string())?;
     let route_pq_der = route_pq.public_key_to_der().map_err(|e| e.to_string())?;
     let cand = RootAuthorizationCandidate {
         net_id,
-        issuer_key_id: openssl::sha::sha256(&route_ed_der).to_vec(),
+        issuer_key_id: openssl::sha::sha256(&route_pq_der).to_vec(),
         issuer_generation: 1,
         purpose: Purpose::Route,
-        ed25519_public_key_der: route_ed_der,
         mldsa_parameter_set: MldsaParameterSet::Mldsa65,
         mldsa_public_key_der: route_pq_der,
         scope: Scope::Route {
@@ -69,9 +65,9 @@ pub fn issue_route_authority_and_grant(
         chain_depth: 1,
         may_delegate: false,
     };
-    let (raw_ra, ed_ra, pq_ra) = root_authorize(root_ed, root_pq, &cand);
+    let (raw_ra, pq_ra) = root_authorize(root_pq, &cand);
     let root_auth = boreas_pki::root_authorization::verify(
-        &cand, &raw_ra, &ed_ra, &pq_ra, pin, net_id, now_us,
+        &cand, &raw_ra, &pq_ra, pin, net_id, now_us,
     )
     .map_err(|e| format!("route root auth verify: {e:?}"))?;
 
@@ -98,20 +94,14 @@ pub fn issue_route_authority_and_grant(
     };
     let raw_tbs = boreas_proto::objects::encode_tbs(&mo)
         .map_err(|e| format!("route grant tbs: {e:?}"))?;
-    let msg = signature_input(&raw_tbs, ObjectType::RouteGrant, 1)
+    let msg = signature_input(&raw_tbs, ObjectType::RouteGrant, boreas_pki::management::MANAGEMENT_SCHEMA_VERSION)
         .map_err(|e| format!("route grant sig input: {e:?}"))?;
-    let ed_vec = sign_one(&route_ed, &msg)?;
-    let ed25519: [u8; 64] = ed_vec
-        .as_slice()
-        .try_into()
-        .map_err(|_| "ed25519 sig length")?;
     let mldsa = sign_one(&route_pq, &msg)?;
     let signed_obj = SignedObject {
         object_type: ObjectType::RouteGrant,
         raw_tbs,
         signers: vec![SignerSignatures {
             role: SignerRole::Primary,
-            ed25519,
             mldsa_parameter_set: MldsaParameterSet::Mldsa65,
             mldsa,
         }],
@@ -119,7 +109,7 @@ pub fn issue_route_authority_and_grant(
     let envelope = signed_obj
         .encode()
         .map_err(|e| format!("route grant envelope: {e:?}"))?;
-    Ok((root_auth, raw_ra, ed_ra, pq_ra, envelope))
+    Ok((root_auth, raw_ra, pq_ra, envelope))
 }
 
 /// Verify a signed `RouteGrant` envelope via `ManagementTrust` (root-authorized
@@ -407,7 +397,6 @@ pub fn build_verified_route_plan_checked(
             let root_auth = boreas_pki::root_authorization::verify(
                 &cand,
                 &rg_cfg.root_auth_raw,
-                &rg_cfg.root_auth_ed,
                 &rg_cfg.root_auth_pq,
                 pin,
                 net_id,
@@ -549,7 +538,6 @@ mod tests {
     /// fail loudly (never silently skip) when it does not.
     fn fixture(grant_ip: [u8; 4], grant_len: u8) -> Fixture {
         let now = now_us();
-        let root_ed = PKey::generate_ed25519().expect("ed25519 root keygen");
         let root_pq = super::super::control_provision::gen_mldsa65();
         assert!(
             PKey::private_key_from_seed(None, openssl::pkey::KeyType::ML_DSA_65, None, &[3; 32])
@@ -575,19 +563,17 @@ mod tests {
         };
         let pc = super::super::control_provision::provision_single_member(
             &spec,
-            root_ed.clone(),
             root_pq.clone(),
         )
         .expect("provision single member for route authority tests");
         let expires = now + 86_400 * 1_000_000;
-        let (_root_auth, ra_raw, ra_ed, ra_pq, env) = issue_route_authority_and_grant(
+        let (_root_auth, ra_raw, ra_pq, env) = issue_route_authority_and_grant(
             net_id,
             SUBJECT,
             Ipv4Addr::from(grant_ip),
             grant_len,
             now,
             expires,
-            &root_ed,
             &root_pq,
             &pc.root_pin,
         )
@@ -597,7 +583,6 @@ mod tests {
             route_grant: Some(super::super::model::RouteGrantConfig {
                 envelope: env,
                 root_auth_raw: ra_raw,
-                root_auth_ed: ra_ed,
                 root_auth_pq: ra_pq,
             }),
             ..Default::default()

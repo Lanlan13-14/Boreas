@@ -1,4 +1,4 @@
-//! `bvc1:` credential bundles: a self-contained, minimal Edge document.
+//! `bvc2:` credential bundles: a self-contained, minimal Edge document.
 //!
 //! An Edge document needs only `endpoint`, `[credential].private` and
 //! `[trust]` (plus one `address` line when static). Everything else the runtime
@@ -11,8 +11,8 @@
 //! bundle contains private keys and is as secret as the keys themselves.
 //!
 //! ```text
-//! "bvc1:" + standard base64 of
-//!   "BVC1" | count u16 | count * ( key_len u8 | key | kind u8 | value )
+//! "bvc2:" + standard base64 of
+//!   "BVC2" | count u16 | count * ( key_len u8 | key | kind u8 | value )
 //!   kind 0 text, 2 lowercase hex, 3 canonical base64: len u32 | bytes
 //!   kind 1 integer: u64
 //! ```
@@ -21,8 +21,8 @@
 
 use toml::{Table, Value};
 
-pub const PREFIX: &str = "bvc1:";
-const MAGIC: &[u8; 4] = b"BVC1";
+pub const PREFIX: &str = "bvc2:";
+const MAGIC: &[u8; 4] = b"BVC2";
 const MAX_ENTRIES: usize = 64;
 const MAX_KEY: usize = 64;
 /// A dynamic Edge carries about 86 KiB of certificates and signatures.
@@ -31,10 +31,9 @@ const MAX_RAW: usize = 96 * 1024;
 pub const MAX_TEXT: usize = MAX_RAW.div_ceil(3) * 4 + PREFIX.len();
 /// Sections a bundle may fill, with the keys that must stay on disk instead.
 const SECTIONS: [&str; 3] = ["hop", "credential", "business"];
-const ROUTE_GRANT_KEYS: [&str; 4] = [
+const ROUTE_GRANT_KEYS: [&str; 3] = [
     "route-grant",
     "route-grant-authorization",
-    "route-grant-ed25519",
     "route-grant-mldsa65",
 ];
 
@@ -57,14 +56,14 @@ impl std::fmt::Display for BundleError {
         f.write_str(match self {
             Self::TooLarge => "E_CREDENTIAL_BUNDLE_TOO_LARGE",
             Self::Malformed => "E_CREDENTIAL_BUNDLE_MALFORMED",
-            Self::Ambiguous => "E_CREDENTIAL_BUNDLE_AMBIGUOUS: a bvc1 credential replaces [hop], the other [credential] keys and route-grant",
+            Self::Ambiguous => "E_CREDENTIAL_BUNDLE_AMBIGUOUS: a bvc2 credential replaces [hop], the other [credential] keys and route-grant",
         })
     }
 }
 
 fn bundle_text(document: &Table) -> Option<&str> {
     let text = document.get("credential")?.get("private")?.as_str()?;
-    text.starts_with(PREFIX).then_some(text)
+    (text.starts_with(PREFIX) || text.starts_with("bvc1:")).then_some(text)
 }
 
 /// The full document behind a minimal one, or `None` when it has no bundle.

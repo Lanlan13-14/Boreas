@@ -94,16 +94,17 @@ def relay(direction=0, offset=0, payload=b"abc", hops=8, declared=None, circuit=
     )
 
 
-def envelope(object_type=1, tbs=b"\x00", signers=((1, 1),)):
-    """Build a SignedObject envelope.
+def envelope(object_type=1, tbs=b"\x00", signers=((1, 1),), version=2, schema_version=2):
+    """Build a v2 SignedObject envelope (ML-DSA-only).
 
-    Signer wire order is role u8, Ed25519[64] (mandatory, no presence byte),
-    ML-DSA parameter set u8, ML-DSA length u16, ML-DSA signature. Both signature
-    families are always present; an ML-DSA-only signer is not a valid encoding.
+    Wire order: version u8 (=2), object_type u8, schema_version u16 (=2),
+    signer_count u8, then per signer: role u8, ML-DSA parameter set u8,
+    ML-DSA length u16, ML-DSA signature. There is no Ed25519 slot; v1
+    dual-signature envelopes are rejected at the version gates.
     """
-    out = bytes([1, object_type]) + (1).to_bytes(2, "big") + bytes([len(signers)])
+    out = bytes([version, object_type]) + schema_version.to_bytes(2, "big") + bytes([len(signers)])
     for role, param in signers:
-        out += bytes([role]) + b"\x00" * control.ED25519_SIG_LEN
+        out += bytes([role])
         out += bytes([param]) + control.MLDSA_LEN[param].to_bytes(2, "big")
         out += b"\x00" * control.MLDSA_LEN[param]
     out += len(tbs).to_bytes(4, "big") + tbs
@@ -113,7 +114,7 @@ def envelope(object_type=1, tbs=b"\x00", signers=((1, 1),)):
 def management_node_tbs():
     """Fixed NodeIdentity TBS bytes taken from the management fixture."""
     fixture = json.loads(
-        (ROOT / "docs/protocol/vectors/management-objects-candidate-v1.json").read_text(encoding="utf-8")
+        (ROOT / "docs/protocol/vectors/management-objects-candidate-v2.json").read_text(encoding="utf-8")
     )
     vector = next(v for v in fixture["vectors"] if v.get("id") == "node-identity-minimal-valid")
     return bytes.fromhex(vector["raw_tbs_hex"])
@@ -283,9 +284,40 @@ class RegistryTests(unittest.TestCase):
     def test_identity_revocation_control_carries_exact_evidence(self):
         end = control.parse_control(bytes.fromhex("1400"))
         self.assertEqual(end, {"message": "IdentityRevocation", "evidence_hex": None})
-        carrier = b"BRIR\0\0\0\x01" + bytes(64 + 3309) + b"\xa0"
+        # v2 ML-DSA-only carrier: BRIR v2 header (8) + ML-DSA-65 (3309) = 3317,
+        # no Ed25519 slot; control body cap 2 + 3317 + 16384 = 19703.
+        self.assertEqual(control.SUBTYPE_CAPS[0x14], 19703)
+        carrier = b"BRIR\0\0\0\x02" + bytes(3309) + b"\xa0"
         parsed = control.parse_control(b"\x14\x01" + carrier)
         self.assertEqual(parsed["evidence_hex"], carrier.hex())
+
+    def test_identity_revocation_v1_carrier_is_rejected(self):
+        # Legacy v1 carrier: BRIR v1 magic with dual Ed25519+ML-DSA header
+        # (8 + 64 + 3309 = 3381) must not be accepted by the v2 parser.
+        legacy = b"BRIR\0\0\0\x01" + bytes(64 + 3309) + b"\xa0"
+        with self.assertRaises(control.Reject) as caught:
+            control.parse_control(b"\x14\x01" + legacy)
+        self.assertEqual(caught.exception.category, "wrong_length")
+        # v1 magic alone (ML-DSA-only length) also rejects: magic version gate.
+        legacy2 = b"BRIR\0\0\0\x01" + bytes(3309) + b"\xa0"
+        with self.assertRaises(control.Reject) as caught:
+            control.parse_control(b"\x14\x01" + legacy2)
+        self.assertEqual(caught.exception.category, "wrong_length")
+
+    def test_identity_revocation_exact_size_bounds(self):
+        # Python structurally accepts any carrier longer than the 3317-byte
+        # header (Rust `decode_identity_revocation_carrier` requires raw.len()
+        # > header, then TBS parsing bounds it); max carrier (3317 + 16384)
+        # body fits cap 19703 exactly, one more byte exceeds it.
+        header_only = b"BRIR\0\0\0\x02" + bytes(3309)
+        self.assertEqual(len(header_only), 3317)
+        max_carrier = header_only + b"\xa0" * 16384
+        self.assertEqual(len(b"\x14\x01" + max_carrier), 19703)
+        parsed = control.parse_control(b"\x14\x01" + max_carrier)
+        self.assertEqual(parsed["evidence_hex"], max_carrier.hex())
+        with self.assertRaises(control.Reject) as caught:
+            control.parse_control(b"\x14\x01" + max_carrier + b"\x00")
+        self.assertEqual(caught.exception.category, "body_too_large")
 
     def test_mesh_path_registry_and_strict_body(self):
         self.assertEqual(control.SUBTYPE_CAPS[0x15], 6)
@@ -348,11 +380,14 @@ class SignedObjectTests(unittest.TestCase):
         tbs = self.management_node_tbs()
         good = envelope(object_type=1, tbs=tbs)
         cases = (
-            ("bad_signed_object", bytes([2]) + good[1:]),
-            ("bad_object_type", bytes([1, 9]) + good[2:]),
-            # Byte offsets: 70 = ML-DSA parameter set, 71..73 = declared signature len.
-            ("wrong_signature_length", good[:71] + (3308).to_bytes(2, "big") + good[73:]),
-            ("bad_signature_algorithm", good[:70] + bytes([3]) + good[71:]),
+            ("bad_signed_object_version", bytes([3]) + good[1:]),
+            ("bad_signed_object_version", bytes([1]) + good[1:]),
+            ("bad_signed_object_schema_version", good[:2] + (1).to_bytes(2, "big") + good[4:]),
+            ("bad_object_type", bytes([2, 9]) + good[2:]),
+            # Byte offsets in v2: 0 ver, 1 type, 2..4 schema, 4 count, 5 role,
+            # 6 = ML-DSA parameter set, 7..9 = declared len.
+            ("wrong_signature_length", good[:7] + (3308).to_bytes(2, "big") + good[9:]),
+            ("bad_signature_algorithm", good[:6] + bytes([3]) + good[7:]),
             ("signed_object_too_large", good + b"\x00" * (control.MAX_SIGNED_OBJECT + 1 - len(good))),
         )
         for category, raw in cases:
@@ -368,14 +403,32 @@ class SignedObjectTests(unittest.TestCase):
             control.parse_signed_object(one_signer)
         self.assertEqual(caught.exception.category, "missing_cosignature")
 
-        two_signers = envelope(object_type=1, tbs=tbs, signers=((1, 1), (2, 2)))
+        two_signers = envelope(object_type=1, tbs=tbs, signers=((1, 1), (2, 1)))
         with self.assertRaises(control.Reject) as caught:
             control.parse_signed_object(two_signers)
         self.assertEqual(caught.exception.category, "unexpected_cosignature")
 
+    def test_mldsa87_signer_rejected_by_v2_allowlist(self):
+        # ML-DSA-87 (parameter set 2) is outside the active v2 management
+        # allowlist: a well-formed 87-sized signer must reject as
+        # bad_signature_algorithm, never be truncated to ML-DSA-65.
+        tbs = self.management_node_tbs()
+        raw = (
+            bytes([2, 1])
+            + (2).to_bytes(2, "big")
+            + bytes([1, 1, 2])
+            + (4627).to_bytes(2, "big")
+            + b"\x00" * 4627
+            + len(tbs).to_bytes(4, "big")
+            + tbs
+        )
+        with self.assertRaises(control.Reject) as caught:
+            control.parse_signed_object(raw)
+        self.assertEqual(caught.exception.category, "bad_signature_algorithm")
+
     def test_cosignature_must_not_come_first(self):
         tbs = self.management_node_tbs()
-        bad_order = envelope(object_type=2, tbs=tbs, signers=((2, 1), (1, 2)))
+        bad_order = envelope(object_type=2, tbs=tbs, signers=((2, 1), (1, 1)))
         with self.assertRaises(control.Reject) as caught:
             control.parse_signed_object(bad_order)
         self.assertEqual(caught.exception.category, "invalid_field")
@@ -444,16 +497,16 @@ class DocumentTests(unittest.TestCase):
     def test_stale_format_is_rejected_with_actionable_message(self):
         document = {
             "status": "candidate-not-frozen",
-            "format": "boreas-control-payload-fixed-v1",
+            "format": "boreas-control-messages-v1",
             "vectors": [{"id": "x", "valid": True, "expected_hex": HELLO_HEX}],
         }
         errors = control.verify_control_document(document)
-        self.assertTrue(any("superseded" in error for error in errors), errors)
+        self.assertTrue(any("boreas-control-messages-v2" in error and "v1" in error for error in errors), errors)
 
     def test_valid_vector_document_passes(self):
         document = {
             "status": "candidate-not-frozen",
-            "format": "boreas-control-messages-v1",
+            "format": "boreas-control-messages-v2",
             "vectors": [
                 {"id": "hello", "valid": True, "expected_hex": HELLO_HEX, "expected": {"source_node_id": 1}},
                 {
@@ -479,7 +532,7 @@ class DocumentTests(unittest.TestCase):
     def test_expected_mismatch_and_wrong_error_are_reported(self):
         document = {
             "status": "candidate-not-frozen",
-            "format": "boreas-control-messages-v1",
+            "format": "boreas-control-messages-v2",
             "vectors": [
                 {"id": "lie", "valid": True, "expected_hex": HELLO_HEX, "expected": {"source_node_id": 99}},
                 {
@@ -499,7 +552,7 @@ class DocumentTests(unittest.TestCase):
         vector = {"id": "dup", "valid": True, "expected_hex": HELLO_HEX}
         document = {
             "status": "candidate-not-frozen",
-            "format": "boreas-control-messages-v1",
+            "format": "boreas-control-messages-v2",
             "vectors": [vector, dict(vector)],
         }
         errors = control.verify_control_document(document)
@@ -507,46 +560,55 @@ class DocumentTests(unittest.TestCase):
 
 
 class EnvelopeLayoutTests(unittest.TestCase):
-    def test_ed25519_is_mandatory_and_fixed_length(self):
+    def test_signer_has_no_ed25519_slot(self):
         parsed = control.parse_signed_object(envelope(object_type=1, tbs=b"\x00"))
         signer = parsed["signers"][0]
-        self.assertTrue(signer["ed25519_present"])
-        self.assertEqual(signer["ed25519_len"], control.ED25519_SIG_LEN)
+        self.assertNotIn("ed25519_present", signer)
+        self.assertNotIn("ed25519_len", signer)
+        self.assertEqual(signer["mldsa"], "mldsa65")
+        self.assertEqual(signer["mldsa_len"], 3309)
+        self.assertEqual(parsed["version"], 2)
+        self.assertEqual(parsed["schema_version"], 2)
+        self.assertEqual(control.SIGNED_OBJECT_VERSION, 2)
+        self.assertEqual(control.SIGNED_OBJECT_SCHEMA_VERSION, 2)
+        self.assertFalse(hasattr(control, "ED25519_SIG_LEN"))
 
-    def test_legacy_presence_byte_encoding_is_rejected(self):
-        # The superseded layout inserted a 0/1 presence byte after the role and
-        # allowed an ML-DSA-only signer. Re-encoding that shape must not parse.
+    def test_v1_wire_and_schema_versions_reject_at_version_gates(self):
+        # v1 schema version under a v2 wire header.
+        with self.assertRaises(control.Reject) as caught:
+            control.parse_signed_object(envelope(object_type=1, tbs=b"\x00", schema_version=1))
+        self.assertEqual(caught.exception.category, "bad_signed_object_schema_version")
+        # v1 wire version (dual Ed25519+ML-DSA envelopes land here).
+        with self.assertRaises(control.Reject) as caught:
+            control.parse_signed_object(envelope(object_type=1, tbs=b"\x00", version=1))
+        self.assertEqual(caught.exception.category, "bad_signed_object_version")
+
+    def test_handbuilt_v1_dual_signature_envelope_is_rejected(self):
+        # Legacy layout: version 1, role, Ed25519[64], param, len, sig.
         legacy = (
-            bytes([1, 1])
-            + (1).to_bytes(2, "big")
-            + bytes([1])
-            + bytes([1])  # role
-            + bytes([0])  # legacy ed25519_present = 0
-            + bytes([1])  # parameter set
-            + (3309).to_bytes(2, "big")
-            + b"\x00" * 3309
-            + (1).to_bytes(4, "big")
-            + b"\x00"
+            bytes([1, 1]) + (1).to_bytes(2, "big") + bytes([1])
+            + bytes([1]) + b"\x11" * 64
+            + bytes([1]) + (3309).to_bytes(2, "big") + b"\x22" * 3309
+            + (1).to_bytes(4, "big") + b"\x00"
         )
         with self.assertRaises(control.Reject) as caught:
             control.parse_signed_object(legacy)
-        self.assertEqual(caught.exception.category, "bad_signature_algorithm")
+        self.assertEqual(caught.exception.category, "bad_signed_object_version")
 
     def test_exact_size_boundary(self):
-        # 5 header + 68 signer + 3309 signature + 4 length + tbs = 16384
-        tbs_len = control.MAX_SIGNED_OBJECT - (5 + (1 + 64 + 1 + 2) + 3309 + 4)
+        # 5 header + (1 role + 1 param + 2 len) + 3309 signature + 4 length + tbs = 16384
+        tbs_len = control.MAX_SIGNED_OBJECT - (5 + (1 + 1 + 2) + 3309 + 4)
         raw = envelope(object_type=1, tbs=b"\x00" * tbs_len)
         self.assertEqual(len(raw), control.MAX_SIGNED_OBJECT)
         self.assertEqual(control.parse_signed_object(raw)["raw_tbs_len"], tbs_len)
-
         with self.assertRaises(control.Reject) as caught:
             control.parse_signed_object(raw + b"\x00")
         self.assertEqual(caught.exception.category, "signed_object_too_large")
 
     def test_signer_count_and_structural_faults(self):
         cases = (
-            ("bad_signed_object", bytes([1, 1, 0, 1, 0]) + (1).to_bytes(4, "big") + b"\x00"),
-            ("bad_signed_object", bytes([1, 1, 0, 1, 3]) + (1).to_bytes(4, "big") + b"\x00"),
+            ("bad_signed_object", bytes([2, 1, 0, 2, 0]) + (1).to_bytes(4, "big") + b"\x00"),
+            ("bad_signed_object", bytes([2, 1, 0, 2, 3]) + (1).to_bytes(4, "big") + b"\x00"),
             ("invalid_field", envelope(object_type=1, tbs=b"")),
             ("invalid_field", envelope(object_type=1, tbs=b"\x00") + b"\x00"),
         )
@@ -555,7 +617,6 @@ class EnvelopeLayoutTests(unittest.TestCase):
                 with self.assertRaises(control.Reject) as caught:
                     control.parse_signed_object(raw)
                 self.assertEqual(caught.exception.category, category)
-
 
 class EnrollmentTests(unittest.TestCase):
     def test_request_minimal(self):
@@ -625,7 +686,7 @@ class DirectoryPageTests(unittest.TestCase):
             ("invalid_field", directory_page(count=17)),
             ("invalid_field", directory_page(declared_len=0)),
             ("wrong_length", directory_page() + b"\x00"),
-            ("bad_signed_object", directory_page(envelopes=[bytes([2]) + envelope()[1:]])),
+            ("bad_signed_object_version", directory_page(envelopes=[bytes([1]) + envelope()[1:]])),
         )
         for category, raw in cases:
             with self.subTest(category=category):
@@ -644,7 +705,7 @@ class SubtypeObjectTypeTests(unittest.TestCase):
     def test_each_subtype_accepts_only_its_registered_object_types(self):
         tbs = b"\x00"
         # A structurally valid AttachmentLease envelope: two signers, Lease type.
-        lease_shaped = envelope(object_type=2, tbs=tbs, signers=((1, 1), (2, 2)))
+        lease_shaped = envelope(object_type=2, tbs=tbs, signers=((1, 1), (2, 1)))
         parsed = control.parse_control(bytes([control.SUBTYPE_LEASE]) + lease_shaped)
         self.assertEqual(parsed["message"], "Lease")
         self.assertEqual(parsed["object_type"], 2)
@@ -701,7 +762,7 @@ class SessionPairRoleTests(unittest.TestCase):
     def test_pair_document_uses_accept_source_role(self):
         document = {
             "status": "candidate-not-frozen",
-            "format": "boreas-control-messages-v1",
+            "format": "boreas-control-messages-v2",
             "vectors": [{"id": "hello", "valid": True, "expected_hex": HELLO_HEX}],
             "session_pairs": [
                 {
@@ -734,7 +795,7 @@ class MainTests(unittest.TestCase):
     def test_exit_codes_and_usage(self):
         document = {
             "status": "candidate-not-frozen",
-            "format": "boreas-control-messages-v1",
+            "format": "boreas-control-messages-v2",
             "vectors": [{"id": "hello", "valid": True, "expected_hex": HELLO_HEX}],
         }
         with tempfile.TemporaryDirectory() as tmp:
@@ -743,10 +804,10 @@ class MainTests(unittest.TestCase):
                 self.assertEqual(control.main([str(good)]), 0)
             self.assertIn("PASS: 1 control vectors", out.getvalue())
 
-            stale = self._write(tmp, "stale.json", dict(document, format="boreas-control-payload-fixed-v1"))
+            stale = self._write(tmp, "stale.json", dict(document, format="boreas-control-messages-v1"))
             with contextlib.redirect_stderr(io.StringIO()) as err:
                 self.assertEqual(control.main([str(stale)]), 1)
-            self.assertIn("superseded", err.getvalue())
+            self.assertIn("v1", err.getvalue())
 
             with contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(control.main([str(Path(tmp) / "missing.json")]), 2)
@@ -757,7 +818,7 @@ class VerifyVectorsDelegationTests(unittest.TestCase):
     def test_verify_vectors_delegates_with_the_independent_tbs_decoder(self):
         document = {
             "status": "candidate-not-frozen",
-            "format": "boreas-control-messages-v1",
+            "format": "boreas-control-messages-v2",
             "vectors": [
                 {"id": "hello", "valid": True, "expected_hex": HELLO_HEX},
                 {
@@ -829,7 +890,7 @@ class DrainRetryBoundaryTests(unittest.TestCase):
 
     def test_fixture_pins_the_3601_rejection(self):
         fixture = json.loads(
-            (ROOT / "docs/protocol/vectors/control-messages-candidate-v1.json").read_text(encoding="utf-8")
+            (ROOT / "docs/protocol/vectors/control-messages-candidate-v2.json").read_text(encoding="utf-8")
         )
         by_id = {vector["id"]: vector for vector in fixture["vectors"]}
         too_large = by_id["drain-retry-too-large"]
@@ -912,7 +973,7 @@ def node_identity_tbs_with_nonzero_net():
 
     The management fixture uses a zero net_id, which a valid issued enrollment
     response cannot carry. Only the two bstr payloads change; the canonical map
-    shape and the Ed25519 key stay untouched.
+    shape stays untouched (v2: no Ed25519 key).
     """
     raw = management_node_tbs()
     patched = raw.replace(b"\x02\x50" + bytes(16), b"\x02\x50" + bytes([1]) * 16, 1)
@@ -995,7 +1056,7 @@ class DecoderBoundaryTests(unittest.TestCase):
 class DirectoryPageLayoutTests(unittest.TestCase):
     def test_fixture_entry_length_matches_embedded_envelope(self):
         fixture = json.loads(
-            (ROOT / "docs/protocol/vectors/control-messages-candidate-v1.json").read_text(encoding="utf-8")
+            (ROOT / "docs/protocol/vectors/control-messages-candidate-v2.json").read_text(encoding="utf-8")
         )
         vector = next(item for item in fixture["vectors"] if item["id"] == "directory-page-minimal")
         body = bytes.fromhex(vector["expected_hex"])
@@ -1021,7 +1082,7 @@ class ControlFixtureLayoutTests(unittest.TestCase):
 
     def test_fixture_keeps_all_54_vectors_and_4_pairs(self):
         fixture = json.loads(
-            (ROOT / "docs/protocol/vectors/control-messages-candidate-v1.json").read_text(encoding="utf-8")
+            (ROOT / "docs/protocol/vectors/control-messages-candidate-v2.json").read_text(encoding="utf-8")
         )
         self.assertEqual(len(fixture["vectors"]), 54)
         self.assertEqual(len(fixture["session_pairs"]), 4)
