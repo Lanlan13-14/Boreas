@@ -45,7 +45,7 @@ To bring up dynamic leasing plus the encrypted data plane quickly in a lab on a 
 sudo boreas config provision-core /etc/boreas-lab --port 7443
 ```
 
-The legacy two-positional form is still accepted: `boreas config provision-core <out-dir> <core-state-dir> [--port <port>] [--force]`, but an explicit `<core-state-dir>` must equal the production path above or the command fails with `E_PROVISION_STATE_PATH_MISMATCH` and prints the expected path (it never silently writes to a directory the runtime does not read). `--force` allows overwriting existing `core.toml`/`edge.toml` and key files; by default nothing is overwritten.
+The legacy two-positional form is still accepted: `boreas config provision-core <out-dir> <core-state-dir> [options]`, but an explicit `<core-state-dir>` must equal the production path above or the command fails with `E_PROVISION_STATE_PATH_MISMATCH` and prints the expected path (it never silently writes to a directory the runtime does not read). `--force` allows overwriting existing `core.toml`/`edge.toml` and key files; by default nothing is overwritten.
 
 Outputs:
 
@@ -53,9 +53,56 @@ Outputs:
 - pre-created Core checkpoints and revocation-log state in `/var/lib/boreas/v4/52525252525252525252525252525252/core/default` (owner is the invoking user — root under `sudo` — whole chain `0700`);
 - this run's lab root and IdentityAuthority private keys in `/etc/boreas-lab/root-keys/` (`network-root-mldsa65.pem`) and `/etc/boreas-lab/ia-keys/` (`identity-authority-mldsa65.pem`), directories `0700`, files `0600`. These are this lab network's offline signing keys: keep them offline and reuse the same directory for later Edges instead of rotating roots;
 - the Core and Edge configs include `[addressing].dynamic = true`, pool `10.20.50.0/26` (leases drawn from `10.20.50.10`–`10.20.50.40`), the complete 21-key dynamic `[hop]` bundle, Edge `device-mldsa65-private`, and `[business]` enabled for UDP `51820` with a signed `RouteGrant` covering `10.20.0.0/16`;
-- default listener and dial locator are `127.0.0.1:7443`. For two physical hosts, edit `core.toml` (`[[listen]].address` and `advertise`) and `edge.toml` (`endpoint`) to use Core's reachable IP (for example `0.0.0.0:7443`, `direct://203.0.113.10:7443`).
+- the status signer's private key in `/etc/boreas-lab/status-keys/` (`status-signer-mldsa65.pem`, `0600`), used to [renew the status snapshot](#renewing-the-status-snapshot-required-every-24-hours);
+- without `--advertise` the Core listens on `127.0.0.1` only, for trying it out on one host.
 
-> **Lab-material scope:** `provision-core` generates a **brand-new network root key pair on every run** (and persists it together with the IdentityAuthority private keys under `root-keys/`/`ia-keys/` for reuse), a fixed lab `net_id`, 24-hour material validity and fixed address ranges. It is intended for functional verification and integration testing. For a production network, issue material from your existing offline network CA.
+For two hosts, name the address Edges really connect to with `--advertise`; `core.toml` and `edge.toml` then need no editing:
+
+```sh
+# Direct
+sudo boreas config provision-core /etc/boreas-lab --advertise direct://203.0.113.10:7443
+# WSS
+sudo boreas config provision-core /etc/boreas-lab --advertise wss://vpn.example.com/tunnel \
+  --certificate-chain fullchain.pem --private-key privkey.pem
+```
+
+The address goes into the signed Core endpoints, `[[listen]]` and every Edge issued later, and the Core listens on that port on all interfaces. Add `--port <local port>` if the Core sits behind a CDN or port forward and listens on a different one. With a single Core, editing `[[listen]]` and `endpoint` by hand still works, but the signed endpoints do not follow; multi-Core relay checks them, so do not edit there.
+
+> **Lab-material scope:** `provision-core` generates a **brand-new network root key pair on every run** (and persists it together with the IdentityAuthority private keys under `root-keys/`/`ia-keys/` for reuse), a fixed lab `net_id` and fixed address ranges. All material expires after 24 hours by default and must then be generated and distributed again; extend that with `--validity-hours <N>` (at most 8784). It is intended for functional verification and integration testing. For a production network, issue material from your existing offline network CA.
+
+### Renewing the status snapshot (required every 24 hours)
+
+A Core accepts Edges only while it holds a current signed status snapshot, and the protocol limits one to 24 hours regardless of `--validity-hours`. Before it expires, run on the Core host:
+
+```sh
+sudo boreas config renew-status /etc/boreas-lab/core.toml --signing-dir /etc/boreas-lab
+```
+
+This signs and verifies the next snapshot and installs it in the Core state directory. A running Core takes it over within seconds, without a restart and without disturbing connected Edges. With less than 6 hours left the Core logs a reminder every hour. After expiry it keeps running but refuses every Edge until a renewal arrives. A Core started with an expired snapshot exits with an error; renew it and start again.
+
+`--signing-dir` only needs `status-keys/`. That key can sign nothing but status snapshots, so it may stay on the Core host for a scheduled job, while `root-keys/` and `ia-keys/` belong offline. A systemd timer does it:
+
+```ini
+# /etc/systemd/system/boreas-status.service
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/boreas config renew-status /etc/boreas-lab/core.toml --signing-dir /etc/boreas-lab
+
+# /etc/systemd/system/boreas-status.timer
+[Timer]
+OnCalendar=*-*-* 00/8:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now boreas-status.timer
+```
+
+Networks generated by older versions did not keep the status signer's key and cannot be renewed. Generate them once more: stop the Core, move its old state directory away and run `provision-core`.
 
 ### Issuing another dynamic Edge (no root rotation, no Core restart)
 
@@ -81,7 +128,7 @@ Add `--static-address 10.20.3.20` to issue an Edge with a **static address**: it
 
 Output is `<out-dir>/edge-<device-id>.toml` (file `0600`, directory `0700`; an existing file is an error unless `--force`). Issuance checks that the signing root pin equals the Core `[trust].root-pin`, that all four private-key files are `0600` and non-symlink, and self-verifies the result in-process (`load` + `Material::from_config` + `provision(now_us)`) before writing anything. The new Edge has no top-level `address`, and its `RouteGrant` `subject_node_id` equals `--device-id`.
 
-For cross-host lab testing, after setting Core's listener/advertised addresses and the Edge's `endpoint`, copy `edge.toml` to the Edge securely (it contains private keys) and set mode `0600` and owner `root`:
+For cross-host lab testing, copy `edge.toml` to the Edge securely (it contains private keys) and set mode `0600` and owner `root`:
 
 ```sh
 sudo install -m 0600 -o root -g root edge.toml /etc/boreas/edge.toml
@@ -383,6 +430,10 @@ See the [WSS deployment guide](wss.en.md) for DNS, certificates and full verific
 - **`check` unknown key or group errors:** follow the JSON `code` and `path`; the dynamic bundle is 21 all-or-nothing keys; `route-grant*` is an all-four group; static Edges must not carry dynamic-bundle keys or `device-*-private`.
 - **`check` passes but startup reports material/signature errors:** `check` does not verify signatures. Replace every `<...>` with real issued material, embed PEM/base64 contents (not file paths), use padded standard base64 and lowercase hex, keep `root-pin` 64 lowercase hex chars, and sync system clocks.
 - **Dynamic lease allocation fails:** check Core `addressing.dynamic = true` with a non-empty `pool`, matching 21-key dynamic bundles from the same directory/fence/epoch on both ends, Edge device private keys matching `device-identity`, and accurate time.
+- **Core reports `signed status snapshot has expired`:** run [`renew-status`](#renewing-the-status-snapshot-required-every-24-hours), then start it again.
+- **Edge keeps reconnecting:** an Edge does not exit when its connection, the CDN or the Core is down. The `connection lost` and `connection failed` lines in its log give the error and the time of the next attempt. Certificate, signature and revocation errors are not retried.
+- **`attachment is not valid yet`:** the Edge clock is more than 60 seconds behind the Core; it recovers once the time is synchronized.
+- **`the server certificate is not trusted`:** the Edge uses the CAs of the host (install `ca-certificates` on Debian/Ubuntu); name a private CA with the environment variable `SSL_CERT_FILE`.
 - **Connection timeout or WSS failure:** `advertise` and `endpoint` must match host/port/path; TCP port must be reachable; for WSS check certificate SAN, chain and Upgrade proxying.
 - **Session connects but UDP test gets no replies:** both configs must have `business.enabled = true`; make sure the destination port is in `allowed-udp-ports` (random client source ports are allowed, and only replies to admitted request flows pass the reverse check); verify TUN address and `10.20.0.0/16` route with `ip`.
 - **Missing TUN or `ip` errors:** `sudo modprobe tun`, verify `/dev/net/tun`, and install `iproute2`.
