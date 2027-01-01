@@ -176,14 +176,18 @@ impl From<io::Error> for TunnelError {
 
 #[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
 pub(crate) fn tls_transport_eof(error: &io::Error) -> bool {
-    // OpenSSL 3 headers: ERR_LIB_SSL and SSL_R_UNEXPECTED_EOF_WHILE_READING.
-    // Only this exact reason is truncation; alerts and bad MAC are not.
     error.get_ref()
         .and_then(|inner| inner.downcast_ref::<openssl::ssl::Error>())
-        .and_then(openssl::ssl::Error::ssl_error)
-        .is_some_and(|stack| {
-            matches!(stack.errors(), [e] if e.library_code() == 20 && e.reason_code() == 294)
-        })
+        .is_some_and(ssl_transport_eof)
+}
+
+#[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
+pub(crate) fn ssl_transport_eof(error: &openssl::ssl::Error) -> bool {
+    // OpenSSL 3 headers: ERR_LIB_SSL and SSL_R_UNEXPECTED_EOF_WHILE_READING.
+    // Only this exact reason is truncation; alerts and bad MAC are not.
+    error.ssl_error().is_some_and(|stack| {
+        matches!(stack.errors(), [e] if e.library_code() == 20 && e.reason_code() == 294)
+    })
 }
 
 impl From<crate::ws_endpoint::WsEndpointError> for TunnelError {

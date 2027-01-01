@@ -77,6 +77,9 @@ pub(crate) fn classify_session_io(error: SessionIoError) -> BridgeError {
             | std::io::ErrorKind::BrokenPipe
             | std::io::ErrorKind::UnexpectedEof
             | std::io::ErrorKind::NotConnected
+            | std::io::ErrorKind::HostUnreachable
+            | std::io::ErrorKind::NetworkUnreachable
+            | std::io::ErrorKind::NetworkDown
             | std::io::ErrorKind::TimedOut,
         )) => BridgeError::TransportLost,
         SessionIoError::Frame(_)
@@ -1133,6 +1136,16 @@ mod tests {
             ))),
             BridgeError::TransportLost
         );
+        for kind in [
+            ErrorKind::HostUnreachable,
+            ErrorKind::NetworkUnreachable,
+            ErrorKind::NetworkDown,
+        ] {
+            assert_eq!(
+                classify_session_io(SessionIoError::Transport(InnerProgressError::Transport(kind))),
+                BridgeError::TransportLost
+            );
+        }
         assert_eq!(
             classify_session_io(SessionIoError::Transport(InnerProgressError::Transport(
                 ErrorKind::PermissionDenied

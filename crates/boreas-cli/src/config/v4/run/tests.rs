@@ -271,10 +271,11 @@ fn shared_entrance_routes_roles_to_distinct_drivers() {
 }
 
 #[test]
-fn retry_is_limited_to_transient_pre_attach_failures() {
+fn retry_is_limited_to_path_failures() {
     use boreas_tunnel::v4_hello_exchange::HelloExchangeError as Hello;
     use boreas_tunnel::v4_inner_named::NamedInnerError as Named;
     use boreas_tunnel::v4_transport::V4TransportError as Transport;
+    use boreas_tunnel::ws::WsError;
     assert!(retryable_establishment(&RunError::Dial(Transport::Dial(
         std::io::ErrorKind::ConnectionRefused
     ))));
@@ -288,8 +289,39 @@ fn retry_is_limited_to_transient_pre_attach_failures() {
         std::io::ErrorKind::InvalidData
     ))));
     assert!(retryable_establishment(&RunError::Named(Named::Deadline)));
-    assert!(!retryable_establishment(&RunError::Named(Named::Transport)));
+    assert!(retryable_establishment(&RunError::Named(Named::Transport)));
+    assert!(!retryable_establishment(&RunError::Named(Named::Handshake)));
     assert!(retryable_establishment(&RunError::Hello(Hello::Closed)));
+    // After a reboot the network and the name server may not be up yet.
+    for kind in [
+        std::io::ErrorKind::NetworkUnreachable,
+        std::io::ErrorKind::HostUnreachable,
+        std::io::ErrorKind::NetworkDown,
+    ] {
+        assert!(retryable_establishment(&RunError::Dial(Transport::Dial(kind))));
+    }
+    assert!(retryable_establishment(&RunError::Dial(Transport::Resolve(
+        std::io::ErrorKind::Other
+    ))));
+    // A CDN answers 5xx while its origin, the Core, restarts.
+    for error in [
+        WsError::Unavailable(521),
+        WsError::Closed,
+        WsError::Io(std::io::ErrorKind::ConnectionReset),
+    ] {
+        assert!(retryable_establishment(&RunError::Dial(Transport::Upgrade(error))));
+    }
+    for error in [
+        WsError::BadStatus,
+        WsError::BadUpgrade,
+        WsError::BadAcceptKey,
+        WsError::Io(std::io::ErrorKind::InvalidData),
+    ] {
+        assert!(!retryable_establishment(&RunError::Dial(Transport::Upgrade(error))));
+    }
+    assert!(!retryable_establishment(&RunError::Dial(Transport::OuterTls(
+        "outer TLS rejected the connection"
+    ))));
     assert!(!retryable_establishment(&RunError::Dial(
         Transport::Redirect(boreas_tunnel::WsEndpointError::RedirectLoop)
     )));
@@ -302,9 +334,16 @@ fn retry_is_limited_to_transient_pre_attach_failures() {
     assert!(!retryable_establishment(&RunError::Attach(
         super::AttachError::Io
     )));
-    assert!(!retryable_establishment(&RunError::Business(
-        super::SessionError::TransportLost
+    for error in [super::AttachError::TransportLost, super::AttachError::HeartbeatTimeout] {
+        assert!(retryable_establishment(&RunError::Attach(error)));
+    }
+    assert!(retryable_establishment(&RunError::AttachTimeout));
+    assert!(!retryable_establishment(&RunError::Attach(
+        super::AttachError::EpochReplay
     )));
+    for error in [super::SessionError::TransportLost, super::SessionError::HeartbeatTimeout] {
+        assert!(retryable_establishment(&RunError::Business(error)));
+    }
     assert!(!retryable_establishment(&RunError::Business(
         super::SessionError::Authorization
     )));
@@ -982,7 +1021,11 @@ fn unauthenticated_peer_errors_are_not_retried_as_edge_failures() {
         NamedInnerError::Profile,
     ] {
         assert!(peer_named_rejection(error), "{error}");
-        assert!(!retryable_establishment(&RunError::Named(error)));
+        assert_eq!(
+            retryable_establishment(&RunError::Named(error)),
+            error == NamedInnerError::Transport,
+            "{error}"
+        );
     }
     for error in [
         NamedInnerError::LocalIdentity,

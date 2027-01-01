@@ -1062,7 +1062,16 @@ mod native {
                 scheduler,
             ) {
                 Err(error) if role == Role::Edge && retryable_establishment(&error) => {
-                    retry_wait(&mut retry_round)?;
+                    if attempt.elapsed() >= STABLE_SESSION {
+                        retry_round = 0;
+                    }
+                    let delay = retry_delay(&mut retry_round)?;
+                    eprintln!(
+                        "boreas: connection failed: {}; retry {retry_round} in {:.1}s",
+                        error.render(),
+                        delay.as_secs_f32()
+                    );
+                    std::thread::sleep(delay);
                 }
                 // The session ended without a refusal: its window closed or
                 // the connection was lost. Start over with a completely fresh
@@ -1072,14 +1081,19 @@ mod native {
                     if attempt.elapsed() >= STABLE_SESSION {
                         retry_round = 0;
                     }
-                    retry_wait(&mut retry_round)?;
+                    let delay = retry_delay(&mut retry_round)?;
+                    eprintln!(
+                        "boreas: session ended: {ended}; reconnecting in {:.1}s",
+                        delay.as_secs_f32()
+                    );
+                    std::thread::sleep(delay);
                 }
                 result => return result,
             }
         }
     }
 
-    fn retry_wait(retry_round: &mut u32) -> Result<(), RunError> {
+    fn retry_delay(retry_round: &mut u32) -> Result<Duration, RunError> {
         use boreas_tunnel::v4_link_retry::{JitterSample, ReconnectPolicy};
         let mut sample = None;
         for _ in 0..16 {
@@ -1093,8 +1107,7 @@ mod native {
         let sample = sample.ok_or(RunError::Entropy)?;
         let delay = ReconnectPolicy::DEFAULT.delay(*retry_round, sample);
         *retry_round = retry_round.saturating_add(1);
-        std::thread::sleep(delay);
-        Ok(())
+        Ok(delay)
     }
 
     fn session_ended_normally(summary: &str) -> bool {
@@ -1102,12 +1115,15 @@ mod native {
         summary == SESSION_EXPIRED || summary == SESSION_PEER_CLOSED
     }
 
-    /// Security, protocol, revocation, state and ambiguous transport failures
-    /// are intentionally terminal; never turn a trust failure into a retry.
+    /// A failure of the path to the Core: nothing was refused, so a later,
+    /// completely fresh attempt may succeed. Security, protocol, revocation,
+    /// state and ambiguous failures are intentionally terminal; never turn a
+    /// trust failure into a retry.
     fn retryable_establishment(error: &RunError) -> bool {
         use boreas_tunnel::v4_hello_exchange::HelloExchangeError;
         use boreas_tunnel::v4_inner_named::NamedInnerError;
         use boreas_tunnel::v4_transport::V4TransportError;
+        use boreas_tunnel::ws::WsError;
         fn transient_io(kind: io::ErrorKind) -> bool {
             matches!(
                 kind,
@@ -1121,22 +1137,35 @@ mod native {
                     | io::ErrorKind::NotConnected
                     | io::ErrorKind::NotFound
                     | io::ErrorKind::WouldBlock
+                    | io::ErrorKind::HostUnreachable
+                    | io::ErrorKind::NetworkUnreachable
+                    | io::ErrorKind::NetworkDown
             )
         }
         match error {
-            RunError::Dial(V4TransportError::Deadline) => true,
+            // The resolver reports every lookup failure, including a name
+            // server that is not reachable yet, without a usable kind.
+            RunError::Dial(V4TransportError::Deadline | V4TransportError::Resolve(_)) => true,
             RunError::Dial(
                 V4TransportError::Dial(kind)
-                | V4TransportError::Resolve(kind)
-                | V4TransportError::Io(kind),
+                | V4TransportError::Io(kind)
+                | V4TransportError::Upgrade(WsError::Io(kind)),
             ) => transient_io(*kind),
-            RunError::Named(NamedInnerError::Deadline) => true,
+            RunError::Dial(V4TransportError::Upgrade(
+                WsError::Closed | WsError::Unavailable(_),
+            )) => true,
+            RunError::Named(NamedInnerError::Deadline | NamedInnerError::Transport) => true,
             RunError::Hello(
                 HelloExchangeError::Deadline
                 | HelloExchangeError::Closed
                 | HelloExchangeError::WriteZero,
             ) => true,
             RunError::Hello(HelloExchangeError::Io(kind)) => transient_io(*kind),
+            RunError::AttachTimeout
+            | RunError::Attach(AttachError::TransportLost | AttachError::HeartbeatTimeout)
+            | RunError::Business(SessionError::TransportLost | SessionError::HeartbeatTimeout) => {
+                true
+            }
             _ => false,
         }
     }

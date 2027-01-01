@@ -102,6 +102,9 @@ pub enum WsError {
     DuplicateHeader,
     /// Status line was not `HTTP/1.1 101` or a supported upgrade redirect.
     BadStatus,
+    /// The server or a proxy in front of it cannot serve the request now:
+    /// 408, 429 or any 5xx, for example a CDN whose origin is down.
+    Unavailable(u16),
     /// A supported redirect did not provide a nonempty Location field.
     MissingLocation,
     /// `Upgrade` header missing or not `websocket`.
@@ -173,6 +176,20 @@ impl std::fmt::Display for WsError {
 }
 
 impl std::error::Error for WsError {}
+
+/// The transport loss behind a stream error, if that is all it was.
+///
+/// `WsStream` ends with `InvalidData` for whatever stopped it, also when the
+/// connection underneath was merely cut. Callers that treat a lost connection
+/// differently from a framing violation ask here.
+pub(crate) fn lost_transport(error: &io::Error) -> Option<io::ErrorKind> {
+    match error.get_ref()?.downcast_ref::<WsError>()? {
+        WsError::Closed => Some(io::ErrorKind::UnexpectedEof),
+        WsError::Timeout => Some(io::ErrorKind::TimedOut),
+        WsError::Io(kind) => Some(*kind),
+        _ => None,
+    }
+}
 
 fn map_io(error: io::Error) -> WsError {
     match error.kind() {
@@ -1645,6 +1662,7 @@ pub(crate) fn client_upgrade_until<T: Read + Write>(
             return Ok(ClientUpgrade::Redirect(location.to_owned()));
         }
         101 => {}
+        code @ (408 | 429 | 500..=599) => return Err(WsError::Unavailable(code)),
         _ => return Err(WsError::BadStatus),
     }
     let upgrade = head.field("upgrade")?.ok_or(WsError::BadUpgrade)?;

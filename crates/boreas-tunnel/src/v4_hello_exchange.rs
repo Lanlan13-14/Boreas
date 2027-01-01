@@ -905,7 +905,7 @@ fn flush_deadline<S: Duplex + ?Sized>(
 }
 
 fn map_io(error: io::Error) -> HelloExchangeError {
-    match error.kind() {
+    match crate::ws::lost_transport(&error).unwrap_or(error.kind()) {
         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => HelloExchangeError::Deadline,
         io::ErrorKind::UnexpectedEof => HelloExchangeError::Closed,
         kind => HelloExchangeError::Io(kind),

@@ -549,6 +549,11 @@ fn map_outer_tls(error: TunnelError) -> V4TransportError {
         TunnelError::Timeout => V4TransportError::Deadline,
         TunnelError::Io(kind) => V4TransportError::Io(kind),
         TunnelError::Closed => V4TransportError::Io(io::ErrorKind::ConnectionAborted),
+        // The connector reports a cut or stalled handshake by reason text.
+        TunnelError::InnerTls("outer handshake reset") => {
+            V4TransportError::Io(io::ErrorKind::ConnectionReset)
+        }
+        TunnelError::InnerTls("outer tls timeout") => V4TransportError::Deadline,
         _ => V4TransportError::OuterTls("outer TLS rejected the connection"),
     }
 }

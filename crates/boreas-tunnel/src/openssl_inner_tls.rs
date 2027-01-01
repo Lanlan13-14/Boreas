@@ -885,7 +885,11 @@ fn outer_tls_reason<S>(
         openssl::ssl::HandshakeError::Failure(stream)
         | openssl::ssl::HandshakeError::WouldBlock(stream) => stream.error(),
     };
-    let kind = io_error.io_error().map(io::Error::kind);
+    let kind = if crate::error::ssl_transport_eof(io_error) {
+        Some(io::ErrorKind::UnexpectedEof)
+    } else {
+        io_error.io_error().map(io::Error::kind)
+    };
     match (stage, kind) {
         (_, Some(io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)) => "outer tls timeout",
         (

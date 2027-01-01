@@ -233,6 +233,14 @@ pub enum NamedInnerError {
     Exporter,
 }
 
+/// A lost byte stream is not a refusal. Everything else stays one coarse class.
+fn handshake_failure(error: boreas_crypto::backend::BackendError) -> NamedInnerError {
+    match error {
+        boreas_crypto::backend::BackendError::Transport => NamedInnerError::Transport,
+        _ => NamedInnerError::Handshake,
+    }
+}
+
 impl NamedInnerError {
     /// Static diagnostic text with no input bytes and no numbers.
     #[must_use]
@@ -847,7 +855,7 @@ impl NamedEdgeClient {
         let established = self
             .connector
             .connect(transport.into_stream())
-            .map_err(|_| NamedInnerError::Handshake)?;
+            .map_err(handshake_failure)?;
         self.authorize(established, class, now_us)
     }
 
@@ -1184,7 +1192,7 @@ impl NamedCoreAcceptor {
         let established = self
             .acceptor
             .accept(transport.into_stream())
-            .map_err(|_| NamedInnerError::Handshake)?;
+            .map_err(handshake_failure)?;
         self.authorize(established, class, now_us, admitted)
     }
 

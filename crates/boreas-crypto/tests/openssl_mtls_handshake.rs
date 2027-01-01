@@ -1443,13 +1443,8 @@ fn malformed_and_truncated_ciphertext_fail_closed_promptly() {
     match acceptor.accept(InterruptionShield(transport)) {
         Ok(_) => panic!("acceptor completed a handshake on an empty transport"),
         Err(error) => assert!(
-            matches!(
-                error,
-                BackendError::Handshake
-                    | BackendError::PeerCertificateVerification
-                    | BackendError::WrongPeerKeyType
-                    | BackendError::WrongChainSignatureAlgorithm
-            ),
+            // Nothing was refused here: the byte stream simply ended.
+            matches!(error, BackendError::Transport),
             "empty stream failed with unexpected error {error:?}"
         ),
     }

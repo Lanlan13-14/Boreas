@@ -649,9 +649,12 @@ impl<T> InnerProgress<T> {
     }
 }
 
-/// Distinguish the reviewed v4 heartbeat timeout from other WSS errors.
+/// Distinguish the reviewed v4 heartbeat timeout and a lost connection from
+/// other WSS errors.
 fn classify_outer_protocol(error: &io::Error) -> InnerProgressError {
-    if matches!(
+    if let Some(kind) = crate::ws::lost_transport(error) {
+        InnerProgressError::Transport(kind)
+    } else if matches!(
         error
             .get_ref()
             .and_then(|inner| inner.downcast_ref::<WsError>()),
@@ -660,6 +663,22 @@ fn classify_outer_protocol(error: &io::Error) -> InnerProgressError {
         InnerProgressError::WssHeartbeatTimeout
     } else {
         InnerProgressError::OuterProtocol
+    }
+}
+
+/// Classify a fatal plaintext operation. A socket error under the record layer
+/// is a lost connection; only what TLS itself rejects is a record failure.
+fn classify_record_failure(error: &io::Error) -> InnerProgressError {
+    match error.kind() {
+        io::ErrorKind::InvalidData => classify_outer_protocol(error),
+        kind @ (io::ErrorKind::ConnectionReset
+        | io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::BrokenPipe
+        | io::ErrorKind::NotConnected
+        | io::ErrorKind::HostUnreachable
+        | io::ErrorKind::NetworkUnreachable
+        | io::ErrorKind::NetworkDown) => InnerProgressError::Transport(kind),
+        _ => InnerProgressError::RecordLayer,
     }
 }
 
@@ -875,13 +894,9 @@ impl<T: PlaintextIo> InnerProgress<T> {
                         self.mark_closed();
                         return Ok(ReadOutcome::Closed);
                     }
-                    io::ErrorKind::InvalidData => {
-                        self.mark_failed();
-                        return Err(classify_outer_protocol(&error));
-                    }
                     _ => {
                         self.mark_failed();
-                        return Err(InnerProgressError::RecordLayer);
+                        return Err(classify_record_failure(&error));
                     }
                 },
             }
@@ -983,13 +998,9 @@ impl<T: PlaintextIo> InnerProgress<T> {
                         self.mark_closed();
                         return Ok(IdlePump::Closed);
                     }
-                    io::ErrorKind::InvalidData => {
-                        self.mark_failed();
-                        return Err(classify_outer_protocol(&error));
-                    }
                     _ => {
                         self.mark_failed();
-                        return Err(InnerProgressError::RecordLayer);
+                        return Err(classify_record_failure(&error));
                     }
                 },
             }
@@ -1195,10 +1206,10 @@ impl<T: PlaintextIo> InnerProgress<T> {
                         io::ErrorKind::Interrupted => Attempt::Interrupted,
                         io::ErrorKind::TimedOut => Attempt::Timeout,
                         io::ErrorKind::UnexpectedEof => Attempt::Closed,
-                        io::ErrorKind::InvalidData => {
-                            Attempt::OuterProtocol(classify_outer_protocol(&error))
-                        }
-                        _ => Attempt::RecordLayer,
+                        _ => match classify_record_failure(&error) {
+                            InnerProgressError::RecordLayer => Attempt::RecordLayer,
+                            failure => Attempt::OuterProtocol(failure),
+                        },
                     },
                 }
             };

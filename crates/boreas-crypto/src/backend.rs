@@ -228,6 +228,9 @@ pub enum BackendError {
     OpenSslConfiguration,
     /// The handshake did not complete.
     Handshake,
+    /// The byte stream under the handshake failed, ended or timed out. The peer
+    /// neither refused this identity nor was refused.
+    Transport,
     /// OpenSSL completed the handshake but certificate verification failed.
     PeerCertificateVerification,
     /// The peer presented a verified certificate with the wrong key type.
@@ -258,6 +261,7 @@ impl core::fmt::Debug for BackendError {
             Self::LocalIdentityMismatch => write!(formatter, "LocalIdentityMismatch"),
             Self::OpenSslConfiguration => write!(formatter, "OpenSslConfiguration"),
             Self::Handshake => write!(formatter, "Handshake"),
+            Self::Transport => write!(formatter, "Transport"),
             Self::PeerCertificateVerification => {
                 write!(formatter, "PeerCertificateVerification")
             }
@@ -436,6 +440,28 @@ pub enum DriveState {
     /// The TLS handshake finished locally; call [`HandshakeDriver::finish`] to
     /// run the same certificate/negotiation checks as the blocking API.
     Complete,
+}
+
+/// Separate a lost transport from a handshake that failed on its own terms.
+///
+/// Only an I/O error of the byte stream, or its end in the middle of the
+/// handshake, counts as transport loss. An alert, a certificate refusal and
+/// every other TLS failure stays [`BackendError::Handshake`].
+fn handshake_failure<S>(error: &openssl::ssl::HandshakeError<S>) -> BackendError {
+    use openssl::ssl::HandshakeError;
+    let error = match error {
+        HandshakeError::SetupFailure(_) => return BackendError::Handshake,
+        HandshakeError::Failure(stream) | HandshakeError::WouldBlock(stream) => stream.error(),
+    };
+    // OpenSSL headers: ERR_LIB_SSL and SSL_R_UNEXPECTED_EOF_WHILE_READING.
+    let ended = error.ssl_error().is_some_and(|stack| {
+        matches!(stack.errors(), [e] if e.library_code() == 20 && e.reason_code() == 294)
+    });
+    if ended || error.code() == ErrorCode::SYSCALL || error.io_error().is_some() {
+        BackendError::Transport
+    } else {
+        BackendError::Handshake
+    }
 }
 
 /// Non-blocking handshake driver for a WebSocket payload byte stream.
@@ -692,7 +718,7 @@ impl OpenSslConnector {
         let stream = self
             .new_ssl()?
             .connect(transport)
-            .map_err(|_| BackendError::Handshake)?;
+            .map_err(|error| handshake_failure(&error))?;
         finish_established(stream, self.policy)
     }
 
@@ -764,7 +790,7 @@ impl OpenSslAcceptor {
         let stream = self
             .new_ssl()?
             .accept(transport)
-            .map_err(|_| BackendError::Handshake)?;
+            .map_err(|error| handshake_failure(&error))?;
         finish_established(stream, self.policy)
     }
 

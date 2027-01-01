@@ -265,6 +265,7 @@ fn drive_business_live(
     let mut sched_fn = || -> Result<(), String> {
         drive_scheduler_turn(scheduler).map_err(|e| format!("scheduler: {e:?}"))
     };
+    eprintln!("boreas: connected to the core");
     bl::run_session_loop(
         business,
         bl::TunView::linux(tun),
