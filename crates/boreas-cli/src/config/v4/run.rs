@@ -104,13 +104,12 @@ pub(crate) fn start_with_provider(
     }
 }
 
-/// Decide whether one argument has the v4 configuration path *shape*.
-///
-/// This is intentionally a grammar check, not a filesystem probe: an unknown
-/// bare word stays an unknown subcommand and is never `stat`ed. Accepted
-/// shapes are an absolute path, anything containing a separator (including
-/// `./`), or a lower-case `.toml` file name. The guarded source layer still
-/// rejects parent components, the bare root and an empty path.
+/// The verified private state directory of the Core `config` describes.
+#[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
+pub(crate) fn core_state_root(config: &super::model::Config) -> Result<std::path::PathBuf, String> {
+    native::core_state_root(config).map_err(|error| error.to_string())
+}
+
 /// Private directory holding the admission records of the Core `config` names.
 #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
 pub(crate) fn admitted_edges_directory(
@@ -119,6 +118,13 @@ pub(crate) fn admitted_edges_directory(
     native::admitted_edges_directory(config).ok()
 }
 
+/// Decide whether one argument has the v4 configuration path *shape*.
+///
+/// This is intentionally a grammar check, not a filesystem probe: an unknown
+/// bare word stays an unknown subcommand and is never `stat`ed. Accepted
+/// shapes are an absolute path, anything containing a separator (including
+/// `./`), or a lower-case `.toml` file name. The guarded source layer still
+/// rejects parent components, the bare root and an empty path.
 pub(crate) fn path_argument(args: &[String]) -> Option<&str> {
     let [argument] = args else {
         return None;
@@ -227,12 +233,11 @@ mod native {
 
     /// Bound on one TCP connect/accept and the following named handshake.
     const START_BUDGET: Duration = Duration::from_secs(30);
-    /// Bound on one core accept wait. A Core with no Edge exits, it does not
-    /// wait forever outside a service manager. Rejected peers do not extend it.
-    const ACCEPT_BUDGET: Duration = Duration::from_secs(60);
+    /// Bound on reconciling a multi-member directory before the Core starts
+    /// accepting. Waiting for an Edge is not bounded.
+    const RECONCILE_BUDGET: Duration = Duration::from_secs(60);
     /// Absolute ceiling for one unauthenticated ingress attempt: outer TLS,
-    /// upgrade, and named inner TLS. It is never refreshed per byte, and it is
-    /// clipped by whatever remains of `ACCEPT_BUDGET`.
+    /// upgrade, and named inner TLS. It is never refreshed per byte.
     const DIAL_BUDGET: Duration = Duration::from_secs(15);
     /// Bound on one blocking HELLO read/write. The exchange itself also refuses
     /// work past one absolute deadline; short reads do not grant a new budget.
@@ -461,7 +466,7 @@ mod native {
             )
             .map_err(RunError::RevocationStartup)?;
             let deadline = Instant::now()
-                .checked_add(ACCEPT_BUDGET)
+                .checked_add(RECONCILE_BUDGET)
                 .ok_or(RunError::Deadline)?;
             // Bounded pre-drive only: the BUSINESS run loop below owns the
             // shared listeners together with the Mixed handshake workers,
@@ -587,16 +592,6 @@ mod native {
     trait ReconciliationDriver {
         fn drive_once(&mut self) -> Result<(), RunError>;
 
-        /// Whether any roster peer slot is currently proved ready. The run
-        /// loop counts this as activity so a Core hosting no local Edge
-        /// (e.g. a pure relay transit Core) does not idle-exit on the
-        /// first-peer accept budget while its Core peers are live.
-        /// Default `false`: drivers without ready-state never keep the
-        /// loop alive by assertion.
-        fn has_live_peer(&self) -> bool {
-            false
-        }
-
         /// Offer the run loop's already-verified Core entrance to the
         /// matching reconciliation slot as its responder leg, returning
         /// `true` only when the peer was adopted. Object-safe (by-value
@@ -646,13 +641,6 @@ mod native {
             // like `drive_core_reconciliation`.
             self.drive_reconciliation_once()
                 .map_err(RunError::RevocationStartup)
-        }
-
-        fn has_live_peer(&self) -> bool {
-            // Cached slot-ready booleans only: `true` is written solely
-            // after a `synchronized(true)` proof with both directions
-            // installed, and every import clears them. Never a guess.
-            self.any_ready()
         }
 
         fn offer_peer_exchange(
@@ -1062,7 +1050,16 @@ mod native {
                 scheduler,
             ) {
                 Err(error) if role == Role::Edge && retryable_establishment(&error) => {
-                    retry_wait(&mut retry_round)?;
+                    if attempt.elapsed() >= STABLE_SESSION {
+                        retry_round = 0;
+                    }
+                    let delay = retry_delay(&mut retry_round)?;
+                    eprintln!(
+                        "boreas: connection failed: {}; retry {retry_round} in {:.1}s",
+                        error.render(),
+                        delay.as_secs_f32()
+                    );
+                    std::thread::sleep(delay);
                 }
                 // The session ended without a refusal: its window closed or
                 // the connection was lost. Start over with a completely fresh
@@ -1072,14 +1069,19 @@ mod native {
                     if attempt.elapsed() >= STABLE_SESSION {
                         retry_round = 0;
                     }
-                    retry_wait(&mut retry_round)?;
+                    let delay = retry_delay(&mut retry_round)?;
+                    eprintln!(
+                        "boreas: session ended: {ended}; reconnecting in {:.1}s",
+                        delay.as_secs_f32()
+                    );
+                    std::thread::sleep(delay);
                 }
                 result => return result,
             }
         }
     }
 
-    fn retry_wait(retry_round: &mut u32) -> Result<(), RunError> {
+    fn retry_delay(retry_round: &mut u32) -> Result<Duration, RunError> {
         use boreas_tunnel::v4_link_retry::{JitterSample, ReconnectPolicy};
         let mut sample = None;
         for _ in 0..16 {
@@ -1093,8 +1095,7 @@ mod native {
         let sample = sample.ok_or(RunError::Entropy)?;
         let delay = ReconnectPolicy::DEFAULT.delay(*retry_round, sample);
         *retry_round = retry_round.saturating_add(1);
-        std::thread::sleep(delay);
-        Ok(())
+        Ok(delay)
     }
 
     fn session_ended_normally(summary: &str) -> bool {
@@ -1102,12 +1103,15 @@ mod native {
         summary == SESSION_EXPIRED || summary == SESSION_PEER_CLOSED
     }
 
-    /// Security, protocol, revocation, state and ambiguous transport failures
-    /// are intentionally terminal; never turn a trust failure into a retry.
+    /// A failure of the path to the Core: nothing was refused, so a later,
+    /// completely fresh attempt may succeed. Security, protocol, revocation,
+    /// state and ambiguous failures are intentionally terminal; never turn a
+    /// trust failure into a retry.
     fn retryable_establishment(error: &RunError) -> bool {
         use boreas_tunnel::v4_hello_exchange::HelloExchangeError;
         use boreas_tunnel::v4_inner_named::NamedInnerError;
         use boreas_tunnel::v4_transport::V4TransportError;
+        use boreas_tunnel::ws::WsError;
         fn transient_io(kind: io::ErrorKind) -> bool {
             matches!(
                 kind,
@@ -1121,22 +1125,41 @@ mod native {
                     | io::ErrorKind::NotConnected
                     | io::ErrorKind::NotFound
                     | io::ErrorKind::WouldBlock
+                    | io::ErrorKind::HostUnreachable
+                    | io::ErrorKind::NetworkUnreachable
+                    | io::ErrorKind::NetworkDown
             )
         }
         match error {
-            RunError::Dial(V4TransportError::Deadline) => true,
+            // The resolver reports every lookup failure, including a name
+            // server that is not reachable yet, without a usable kind.
+            RunError::Dial(V4TransportError::Deadline | V4TransportError::Resolve(_)) => true,
             RunError::Dial(
                 V4TransportError::Dial(kind)
-                | V4TransportError::Resolve(kind)
-                | V4TransportError::Io(kind),
+                | V4TransportError::Io(kind)
+                | V4TransportError::Upgrade(WsError::Io(kind)),
             ) => transient_io(*kind),
-            RunError::Named(NamedInnerError::Deadline) => true,
+            RunError::Dial(V4TransportError::Upgrade(
+                WsError::Closed | WsError::Unavailable(_),
+            )) => true,
+            RunError::Named(NamedInnerError::Deadline | NamedInnerError::Transport) => true,
             RunError::Hello(
                 HelloExchangeError::Deadline
                 | HelloExchangeError::Closed
                 | HelloExchangeError::WriteZero,
             ) => true,
             RunError::Hello(HelloExchangeError::Io(kind)) => transient_io(*kind),
+            // The Core signed for a time this host has not reached. Nothing was
+            // accepted; after a reboot the clock is usually about to be set.
+            RunError::Attach(
+                AttachError::Attachment(boreas_pki::v4_attach::Error::NotYetValid)
+                | AttachError::Permit(boreas_pki::v4_static_permit::Error::NotYetValid),
+            ) => true,
+            RunError::AttachTimeout
+            | RunError::Attach(AttachError::TransportLost | AttachError::HeartbeatTimeout)
+            | RunError::Business(SessionError::TransportLost | SessionError::HeartbeatTimeout) => {
+                true
+            }
             _ => false,
         }
     }
@@ -2507,14 +2530,19 @@ mod native {
         Ok(now)
     }
 
-    /// Verified admission directory of the Core `config` describes.
-    pub(crate) fn admitted_edges_directory(config: &Config) -> Result<PathBuf, RunError> {
+    /// State directory of the Core `config` describes, created or verified.
+    pub(crate) fn core_state_root(config: &Config) -> Result<PathBuf, RunError> {
         if config.role != Role::Core {
             return Err(RunError::RoleMismatch);
         }
         let root = StateRoot::derive(config)?;
         root.ensure()?;
-        Ok(root.admitted_edges())
+        Ok(root.path)
+    }
+
+    /// Verified admission directory of the Core `config` describes.
+    pub(crate) fn admitted_edges_directory(config: &Config) -> Result<PathBuf, RunError> {
+        Ok(core_state_root(config)?.join(super::super::edge_admission::DIRECTORY))
     }
 
     /// Fixed, derived, owner-bound state root.
@@ -3247,8 +3275,8 @@ mod native {
     /// Each listener is one transport on its own socket. Direct and WSS are
     /// never accepted from the same fd, and a byte is never sniffed to choose
     /// a class. An unauthenticated scanner, a failed outer handshake, or a
-    /// named-peer refusal closes only that socket. The listeners stay open and
-    /// the global deadline is not restarted. Local certificate, key, clock, or
+    /// named-peer refusal closes only that socket. The listeners stay open, and
+    /// waiting for a peer has no deadline. Local certificate, key, clock, or
     /// listener failures are terminal: they are not retried and they never
     /// grant an identity. At most two listeners are admitted; this loop does
     /// not add concurrent sessions.
@@ -3260,12 +3288,7 @@ mod native {
     /// Idle yielding: when a scan finds no queued connection, one bounded
     /// scheduler turn is driven before the next scan, so a multi-member
     /// Core keeps reconciling its peer slots while it waits for an Edge.
-    /// `None` (a single-member Core) keeps the plain 20ms sleep. The turn
-    /// has no budget input: a due slot can block up to the scheduler's 15s
-    /// per-leg deadline (per due slot, not per turn), so the wall clock may
-    /// overrun the accept deadline by one turn — but the absolute deadline
-    /// is rechecked after the turn returns, a late socket is closed, and
-    /// `AcceptTimeout` is returned; the 60s budget is never extended.
+    /// `None` (a single-member Core) keeps the plain 20ms sleep.
     fn accept_core(
         plan: &super::super::plan::CorePlan<'_>,
         acceptor: &NamedCoreAcceptor,
@@ -3280,9 +3303,6 @@ mod native {
         if outer.len() != listeners.len() {
             return Err(RunError::HelloProfile);
         }
-        let deadline = Instant::now()
-            .checked_add(ACCEPT_BUDGET)
-            .ok_or(RunError::Deadline)?;
         let mut rejected = 0u32;
         // Rotating the start index keeps a busy listener from starving the
         // other. The scan itself is still one pass over every socket, and the
@@ -3293,33 +3313,20 @@ mod native {
                 Ok(found) => found,
                 Err(AcceptScan::Idle) => {
                     // No queued connection this pass: yield one bounded
-                    // scheduler turn, then recheck the clock. The absolute
-                    // deadline is recomputed from `Instant::now()` after
-                    // the turn returns, never preserved across it, so a
-                    // 15s leg cannot extend the 60s accept budget; the
-                    // next scan also drops a socket accepted after the
-                    // deadline as a timeout. Without a scheduler there is
-                    // nothing to drive, so keep the plain 20ms sleep.
+                    // scheduler turn. Without a scheduler there is nothing
+                    // to drive, so keep the plain 20ms sleep.
                     if let Some(driver) = scheduler.as_mut() {
                         driver.drive_once()?;
                     }
-                    if Instant::now() >= deadline {
-                        return Err(RunError::AcceptTimeout);
-                    }
-                    std::thread::sleep(
-                        Duration::from_millis(20)
-                            .min(deadline.saturating_duration_since(Instant::now())),
-                    );
+                    std::thread::sleep(Duration::from_millis(20));
                     continue;
                 }
                 Err(AcceptScan::Bind) => return Err(RunError::Bind),
             };
-            if Instant::now() >= deadline {
-                drop(tcp);
-                return Err(RunError::AcceptTimeout);
-            }
             cursor = index.saturating_add(1);
-            let handshake_deadline = handshake_deadline(deadline)?;
+            let handshake_deadline = Instant::now()
+                .checked_add(DIAL_BUDGET)
+                .ok_or(RunError::Deadline)?;
             // Outer and inner TLS install a fresh socket timeout on each read.
             // This watchdog keeps the original absolute deadline: one byte does
             // not buy another `DIAL_BUDGET`, and the thread is joined before
@@ -3358,16 +3365,16 @@ mod native {
                 Err(RunError::HttpComplete) => {
                     // A browser received the static page; no authentication or
                     // session was created. Yield briefly and keep accepting peers.
-                    reject_pause(&mut rejected, deadline);
+                    reject_pause(&mut rejected);
                     continue;
                 }
                 Err(error) if peer_ingress_rejection(&error) => {
-                    reject_pause(&mut rejected, deadline);
+                    reject_pause(&mut rejected);
                     continue;
                 }
                 Err(error) => return Err(error),
             };
-            // The accept deadline may be much longer than an authorization's
+            // Waiting for a peer may take much longer than an authorization's
             // remaining validity, so do not authenticate against bind-time UTC.
             // A rejected peer is not an identity and does not move the floor.
             let handshake_now = observe_time(utc_floor)?;
@@ -3379,7 +3386,7 @@ mod native {
                     return Ok((inner, class, handshake_deadline));
                 }
                 Err(error) if peer_named_rejection(error) => {
-                    reject_pause(&mut rejected, deadline);
+                    reject_pause(&mut rejected);
                 }
                 Err(error) => return Err(RunError::Named(error)),
             }
@@ -3523,31 +3530,15 @@ mod native {
         }
     }
 
-    /// Short absolute budget for this socket, never past the global deadline.
-    pub(crate) fn handshake_deadline(global: Instant) -> Result<Instant, RunError> {
-        let now = Instant::now();
-        if now >= global {
-            return Err(RunError::AcceptTimeout);
-        }
-        let remaining = global.saturating_duration_since(now);
-        if remaining.is_zero() {
-            return Err(RunError::AcceptTimeout);
-        }
-        Ok(now + remaining.min(DIAL_BUDGET))
-    }
-
-    /// Back off only the retry, and only inside the original accept deadline.
-    pub(crate) fn reject_pause(rejected: &mut u32, deadline: Instant) {
+    /// Pause after a rejected peer; consecutive rejections pause longer.
+    pub(crate) fn reject_pause(rejected: &mut u32) {
         *rejected = rejected.saturating_add(1);
         let steps = rejected.saturating_sub(REJECT_BACKOFF_AFTER);
         let mut pause = REJECT_BACKOFF;
         for _ in 0..steps.min(4) {
             pause = pause.saturating_mul(2).min(REJECT_BACKOFF_CAP);
         }
-        let pause = pause.min(deadline.saturating_duration_since(Instant::now()));
-        if !pause.is_zero() {
-            std::thread::sleep(pause);
-        }
+        std::thread::sleep(pause);
     }
 
     /// Peer/scanner failures of the outer accept. Local path, budget, and
@@ -3570,7 +3561,7 @@ mod native {
     /// trust-anchor, policy, exporter, and validity failures stop the listener:
     /// `Validity` is also how the local anchor and policy clock fail, and the
     /// scope variants stay terminal because a stable local scope mismatch would
-    /// otherwise retry until the accept deadline. No variant grants an identity.
+    /// otherwise retry forever. No variant grants an identity.
     pub(crate) fn peer_named_rejection(
         error: boreas_tunnel::v4_inner_named::NamedInnerError,
     ) -> bool {
@@ -3634,55 +3625,6 @@ mod native {
         }
     }
 
-    /// One non-blocking pass, then a short sleep, until `deadline`.
-    ///
-    /// `start` is the first listener examined. A full queue on listener 0 must
-    /// not hide a peer already waiting on listener 1: each call begins one slot
-    /// later, and every WouldBlock listener is still visited in the same pass.
-    /// The returned socket is taken only while the absolute deadline is still
-    /// in the future; a late accept is closed and reported as a timeout. The
-    /// deadline is never refreshed by a byte or by another listener.
-    ///
-    /// Kept as the scheduler-free loop for callers with no driver; the Core
-    /// accept loop uses [`accept_scan`] so it can yield a scheduler turn
-    /// between passes instead of sleeping.
-    #[allow(
-        dead_code,
-        reason = "scheduler-free accept loop: production Core loop uses accept_scan; this helper is exercised only by tests"
-    )]
-    fn accept_bounded(
-        listeners: &[TcpListener],
-        start: usize,
-        deadline: Instant,
-    ) -> Result<(usize, TcpStream), RunError> {
-        if listeners.is_empty() {
-            return Err(RunError::Bind);
-        }
-        let start = start % listeners.len();
-        loop {
-            if Instant::now() >= deadline {
-                return Err(RunError::AcceptTimeout);
-            }
-            match accept_scan(listeners, start) {
-                Ok(found) => {
-                    if Instant::now() >= deadline {
-                        drop(found.1);
-                        return Err(RunError::AcceptTimeout);
-                    }
-                    return Ok(found);
-                }
-                Err(AcceptScan::Idle) => {}
-                Err(AcceptScan::Bind) => return Err(RunError::Bind),
-            }
-            let pause =
-                Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now()));
-            if pause.is_zero() {
-                return Err(RunError::AcceptTimeout);
-            }
-            std::thread::sleep(pause);
-        }
-    }
-
     /// Why one non-blocking scan did not deliver a socket.
     enum AcceptScan {
         /// Every listener was `WouldBlock`/`Interrupted`: the queue is idle,
@@ -3697,9 +3639,10 @@ mod native {
     /// Never sleeps and never blocks the caller: `Ok` means a socket was
     /// taken (already switched to blocking mode), `Idle` means all
     /// listeners are empty this pass, `Bind` means a terminal listener
-    /// error. The caller owns the absolute deadline and the idle sleep or
-    /// scheduler yield between passes, which is exactly what lets
-    /// `accept_core` drive the reconciliation scheduler while idle.
+    /// error. The caller owns the idle sleep or scheduler yield between
+    /// passes, which is exactly what lets `accept_core` drive the
+    /// reconciliation scheduler while idle. Starting one slot after the last
+    /// served listener keeps a busy one from hiding the other.
     fn accept_scan(
         listeners: &[TcpListener],
         start: usize,
@@ -5326,7 +5269,6 @@ mod native {
         DurableConflict,
         Entropy,
         Bind,
-        AcceptTimeout,
         Deadline,
         Dial(boreas_tunnel::v4_transport::V4TransportError),
         /// A browser page was served; this connection has no session to attach.
@@ -5465,7 +5407,6 @@ mod native {
                 Self::DurableConflict => "E_RUNTIME_DURABLE_CONFLICT",
                 Self::Entropy => "E_RUNTIME_ENTROPY",
                 Self::Bind => "E_RUNTIME_BIND",
-                Self::AcceptTimeout => "E_RUNTIME_ACCEPT_TIMEOUT",
                 Self::Deadline => "E_RUNTIME_DEADLINE",
                 Self::Dial(_) => "E_RUNTIME_TRANSPORT",
                 Self::HttpComplete => "E_RUNTIME_HTTP_COMPLETE",
@@ -5582,9 +5523,6 @@ mod native {
                 }
                 Self::Entropy => formatter.write_str("system entropy is unavailable"),
                 Self::Bind => formatter.write_str("listener bind or accept failed"),
-                Self::AcceptTimeout => {
-                    formatter.write_str("no peer arrived within the accept deadline")
-                }
                 Self::Deadline => formatter.write_str("startup deadline could not be represented"),
                 Self::HelloProfile => formatter.write_str("native v4 HELLO profile is unavailable"),
                 Self::NamedCoreHop => {

@@ -56,6 +56,11 @@ const POOL_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// Cadence of the control plane's per-session revocation/ownership check;
 /// well inside `SHARED_FRESHNESS_WINDOW_US`.
 const FRESHNESS_INTERVAL: Duration = Duration::from_millis(100);
+/// How often a running Core looks for a renewed status snapshot.
+const STATUS_INTERVAL: Duration = Duration::from_secs(2);
+/// Remaining validity below which the Core asks for a renewal, every hour.
+const STATUS_WARNING: Duration = Duration::from_secs(6 * 3600);
+const STATUS_WARNING_INTERVAL: Duration = Duration::from_secs(3600);
 
 /// Set by the first SIGTERM or SIGINT; see [`StopSignals`].
 static STOP_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -291,6 +296,76 @@ fn handshake_failure_is_peer(error: &RunError) -> bool {
         RunError::Hello(_) => true,
         other => peer_ingress_rejection(other),
     }
+}
+
+/// Takes over renewed status snapshots and tells the operator in time when one
+/// is needed: without a current snapshot the Core refuses every Edge.
+#[derive(Default)]
+struct StatusRenewal {
+    checked: Option<Instant>,
+    warned: Option<Instant>,
+    expired: bool,
+}
+
+impl StatusRenewal {
+    fn run<C, F>(
+        &mut self,
+        startup: &super::super::revocation_runtime::CoreStartup<C, F>,
+        utc: u64,
+    ) where
+        C: boreas_pki::v4_address_store::Checkpoint + Send + 'static,
+        F: FnMut(
+                &boreas_proto::v4_revocation::Statement,
+                &boreas_pki::v4_revoke_fence::Impact,
+                u64,
+            ) -> io::Result<boreas_pki::v4_revocation_log::FenceState>
+            + Send
+            + 'static,
+    {
+        let now = Instant::now();
+        if self.checked.is_some_and(|last| now.duration_since(last) < STATUS_INTERVAL) {
+            return;
+        }
+        self.checked = Some(now);
+        let renewed = startup.renew_status(utc, now);
+        let left = startup.status_remaining(utc).unwrap_or_default();
+        let minutes = left.as_secs() / 60;
+        let (hours, minutes) = (minutes / 60, minutes % 60);
+        match renewed {
+            Ok(true) => {
+                *self = Self { checked: self.checked, ..Self::default() };
+                eprintln!("boreas: status snapshot renewed, valid for {hours}h {minutes}m");
+            }
+            Ok(false) => {}
+            Err(error) => {
+                eprintln!("boreas: status snapshot renewal refused: {}", error.text());
+            }
+        }
+        if left.is_zero() {
+            if !std::mem::replace(&mut self.expired, true) {
+                eprintln!(
+                    "boreas: status snapshot expired: refusing every Edge until `boreas config renew-status` installs a new one"
+                );
+            }
+        } else if left < STATUS_WARNING
+            && self.warned.is_none_or(|last| now.duration_since(last) >= STATUS_WARNING_INTERVAL)
+        {
+            self.warned = Some(now);
+            eprintln!(
+                "boreas: status snapshot expires in {hours}h {minutes}m; renew it with `boreas config renew-status`"
+            );
+        }
+    }
+}
+
+/// Whether the startup gate refused for a reason that can pass while the Core
+/// runs: peers not reconciled yet, or a status snapshot waiting for renewal.
+fn pending_gate(error: &io::Error) -> Option<super::super::revocation_runtime::StartupError> {
+    use super::super::revocation_runtime::StartupError;
+    let text = error.to_string();
+    [StartupError::Unsynchronized, StartupError::StatusExpired]
+        .into_iter()
+        .find(|pending| pending.text() == text)
 }
 
 /// Reports why connections are refused, without peer data and rate limited:
@@ -1027,16 +1102,11 @@ where
     // and Core relay adoption re-proves it too. Only a missing provider
     // or a provider error is terminal at entry.
     match provider.map(StartupProvider::check) {
-        // `startup_gate` surfaces not-yet-synchronized as io::Error(Unsynchronized
-        // text); treat that exact pending verdict as Ok(false) here — the
-        // loop must run to become synchronized. All other provider errors
-        // stay terminal.
+        // `startup_gate` surfaces not-yet-synchronized as an io::Error with
+        // that text; treat a pending verdict as Ok(false) here — the loop
+        // must run to get past it. All other provider errors stay terminal.
         Some(Ok(true)) | Some(Ok(false)) => {}
-        Some(Err(error))
-            if error.to_string()
-                == super::super::revocation_runtime::StartupError::Unsynchronized.text() =>
-        {
-        }
+        Some(Err(ref error)) if pending_gate(error).is_some() => {}
         Some(Err(error)) => {
             return Err(RunError::RevocationFence(
                 super::super::revocation_fence::FenceError::Provider(error),
@@ -1268,10 +1338,9 @@ where
         let mut refusals = RefusalLog::default();
         let mut waiter = bl::Waiter::default();
         let mut cursor = 0usize;
-        let mut ever_served = false;
-        let mut idle_since = Instant::now();
         let mut last_pool_tick = Instant::now();
         let mut last_freshness = Instant::now();
+        let mut status_renewal = StatusRenewal::default();
         let mut relay_broadcast_done = false;
         let outcome = 'run_core: loop {
             // Adopt completed relay dials (non-blocking). Owner contract:
@@ -1518,10 +1587,19 @@ where
                         continue;
                     }
                     Some(Err(ref e))
-                        if e.to_string()
-                            == super::super::revocation_runtime::StartupError::Unsynchronized
-                                .text() =>
+                        if pending_gate(e)
+                            == Some(super::super::revocation_runtime::StartupError::StatusExpired) =>
                     {
+                        connections.remove(&handshake.connection);
+                        refusals.report(
+                            "attach",
+                            &RunError::RevocationStartup(
+                                super::super::revocation_runtime::StartupError::StatusExpired,
+                            ),
+                        );
+                        continue;
+                    }
+                    Some(Err(ref e)) if pending_gate(e).is_some() => {
                         if since.elapsed() < SUPERSEDE_BUDGET {
                             waiting.push((handshake, since));
                             continue;
@@ -1666,7 +1744,6 @@ where
                 target.sessions += 1;
                 target.wake.notify();
                 sessions.insert(session_id, record);
-                ever_served = true;
             }
 
             // 6. Pool requests from live sessions (Renew / Release / ...).
@@ -1715,6 +1792,11 @@ where
             // 8. Revocation/ownership freshness for every live session.
             if last_freshness.elapsed() >= FRESHNESS_INTERVAL {
                 last_freshness = Instant::now();
+                // Never with a made-up time: the status store would take it for
+                // a clock rollback and stay latched. The refresh reports it.
+                if let Ok(utc) = observe_time(utc_floor) {
+                    status_renewal.run(startup, utc);
+                }
                 if let Err(error) = refresh_core_freshness(startup, &sessions, utc_floor) {
                     break 'run_core Err(error);
                 }
@@ -1793,20 +1875,8 @@ where
                 }
             }
 
-            let scheduler_live = scheduler
-                .as_ref()
-                .is_some_and(|s| s.has_live_peer());
-            if ever_served
-                || scheduler_live
-                || pending_handshakes + attaching.len() + waiting.len() > 0
-            {
-                idle_since = Instant::now();
-            } else if idle_since.elapsed() >= ACCEPT_BUDGET {
-                // Same first-peer contract as the single-session listener.
-                // Once it has served an Edge the Core keeps listening when
-                // sessions end, so Edges can leave and rejoin at any time.
-                break 'run_core Err(RunError::AcceptTimeout);
-            }
+            // A Core without any Edge keeps listening: Edges arrive, leave and
+            // rejoin at any time, also long after the Core started.
             if progressed {
                 continue;
             }

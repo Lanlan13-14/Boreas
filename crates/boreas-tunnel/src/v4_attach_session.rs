@@ -112,7 +112,7 @@ use boreas_pki::{
     v4_access::{AccessCapabilities, VerifiedInitialAccess},
     v4_address_directory::VerifiedDirectory,
     v4_attach::{
-        AttachmentExpectation, AttachmentGrant, AttachmentGrantVerification, ChannelBinding,
+        AttachmentExpectation, AttachmentGrant, AttachmentGrantVerification, peer_window_start, ChannelBinding,
         CoreAttachmentSigner, SignedAttachmentGrant, VerifiedAttachmentGrant,
         VerifiedCoreOperational, verify_attachment_grant,
     },
@@ -2431,6 +2431,15 @@ impl AttachServer {
         if expires <= now_us {
             return Err(AttachError::Expired);
         }
+        let start = peer_window_start(
+            now_us,
+            &[
+                self.initial_access.validity().0,
+                self.core.authorization_validity().0,
+                self.core.hop_validity().0,
+                assignment.map_or(0, |a| a.validity().0),
+            ],
+        );
         let server_nonce = fresh_nonce(request.client_nonce())?;
         let attachment_id = fresh_id()?;
         let grant = AttachmentGrant::new(
@@ -2445,7 +2454,7 @@ impl AttachServer {
             self.core.identity_generation(),
             request.client_nonce(),
             server_nonce,
-            now_us,
+            start,
             expires,
         )
         .map_err(AttachError::Attachment)?;
@@ -2538,7 +2547,7 @@ impl AttachServer {
                 assignment,
                 &verified_grant,
                 &acquisition.permit(),
-                now_us,
+                start,
                 expires,
                 self.previous_permit,
                 now_us,
@@ -5111,6 +5120,10 @@ impl AttachError {
             Self::DataWithoutContext => "attach data has no live stream context",
             Self::OpenRejected { .. } => "attach stream open was rejected",
             Self::OpenRefused { .. } => "attach stream open was refused",
+            Self::Attachment(boreas_pki::v4_attach::Error::NotYetValid)
+            | Self::Permit(boreas_pki::v4_static_permit::Error::NotYetValid) => {
+                "attachment is not valid yet: the local clock is behind the core's"
+            }
             Self::Attachment(_) => "attachment grant verification failed",
             Self::Permit(_) => "static use permit verification failed",
             Self::Static(_) => "static permit ledger refused the attachment",

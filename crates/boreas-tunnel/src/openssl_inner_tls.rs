@@ -34,13 +34,13 @@ use boreas_pki::management::VerifiedObject;
 use boreas_proto::objects::{MldsaParameterSet, NodeRole as ObjectRole, ObjectBody};
 use openssl::sha::sha256;
 use openssl::ssl::{
-    SslAcceptor, SslConnector, SslFiletype, SslMethod, SslOptions, SslSessionCacheMode,
+    SslAcceptor, SslConnector, SslConnectorBuilder, SslFiletype, SslMethod, SslOptions, SslSessionCacheMode,
     SslVerifyMode, SslVersion,
 };
 use openssl::x509::X509;
 
 use crate::e2e::{CircuitStream, E2eEstablished, E2eStream, E2eTlsBackend};
-use crate::error::TunnelError;
+use crate::error::{TunnelError, UNTRUSTED_OUTER_CERTIFICATE};
 use crate::stream::Duplex;
 use crate::tls::{
     EstablishedInner, InnerTlsAcceptor, InnerTlsConnector, InnerTlsSession, OuterTlsAcceptor,
@@ -676,7 +676,7 @@ const OUTER_ALPN: &[u8] = b"\x08http/1.1";
 /// tickets and the client session cache are off, so a reused context cannot
 /// resume a previous handshake. [`SslConnector::connect`] still allocates a
 /// fresh `Ssl`, sends that connection's SNI, and verifies that hostname.
-fn outer_client_builder() -> Result<openssl::ssl::SslConnectorBuilder, TunnelError> {
+fn outer_client_builder() -> Result<SslConnectorBuilder, TunnelError> {
     let mut builder = SslConnector::builder(SslMethod::tls_client())
         .map_err(|_| TunnelError::InnerTls("outer tls context"))?;
     builder
@@ -724,9 +724,7 @@ impl OpenSslOuterTlsConnector {
 
     pub fn web_pki() -> Result<Self, TunnelError> {
         let mut builder = outer_client_builder()?;
-        builder
-            .set_default_verify_paths()
-            .map_err(|_| TunnelError::InnerTls("web pki roots"))?;
+        trust_web_pki(&mut builder)?;
         Ok(Self {
             connector: builder.build(),
         })
@@ -758,9 +756,7 @@ impl OpenSslOuterTlsConnector {
     /// accepting an explicitly provisioned private `outer-ca.pem`.
     pub fn with_web_pki_and_roots(root_pem: &[u8]) -> Result<Self, TunnelError> {
         let mut builder = outer_client_builder()?;
-        builder
-            .set_default_verify_paths()
-            .map_err(|_| TunnelError::InnerTls("web pki roots"))?;
+        trust_web_pki(&mut builder)?;
         let roots = X509::stack_from_pem(root_pem)
             .map_err(|_| TunnelError::InnerTls("root certificate"))?;
         if roots.is_empty() {
@@ -876,6 +872,33 @@ impl OuterTlsAcceptor for OpenSslOuterTlsAcceptor {
     }
 }
 
+/// Where Linux distributions keep the bundle of public CAs.
+const SYSTEM_CA_BUNDLES: [&str; 5] = [
+    "/etc/ssl/certs/ca-certificates.crt",                // Debian, Ubuntu, Arch
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", // Fedora, RHEL
+    "/etc/pki/tls/certs/ca-bundle.crt",                  // older RHEL
+    "/etc/ssl/ca-bundle.pem",                            // openSUSE
+    "/etc/ssl/cert.pem",                                 // Alpine
+];
+
+/// Trust the CAs of this host.
+///
+/// OpenSSL looks in the directory it was configured with, which for a
+/// statically linked release exists on the build machine only, so the bundle
+/// of the distribution is added. An operator who names the CAs with
+/// `SSL_CERT_FILE` or `SSL_CERT_DIR` gets exactly those.
+fn trust_web_pki(builder: &mut SslConnectorBuilder) -> Result<(), TunnelError> {
+    let failed = |_| TunnelError::InnerTls("web pki roots");
+    builder.set_default_verify_paths().map_err(failed)?;
+    if ["SSL_CERT_FILE", "SSL_CERT_DIR"].iter().any(|name| std::env::var_os(name).is_some()) {
+        return Ok(());
+    }
+    match SYSTEM_CA_BUNDLES.iter().find(|path| Path::new(path).is_file()) {
+        Some(bundle) => builder.set_ca_file(bundle).map_err(failed),
+        None => Ok(()),
+    }
+}
+
 fn outer_tls_reason<S>(
     stage: &'static str,
     error: &openssl::ssl::HandshakeError<S>,
@@ -883,18 +906,33 @@ fn outer_tls_reason<S>(
     let io_error = match error {
         openssl::ssl::HandshakeError::SetupFailure(_) => return "outer tls setup",
         openssl::ssl::HandshakeError::Failure(stream)
+            if stage == "outer handshake"
+                && stream.ssl().verify_result() != openssl::x509::X509VerifyResult::OK =>
+        {
+            return UNTRUSTED_OUTER_CERTIFICATE;
+        }
+        openssl::ssl::HandshakeError::Failure(stream)
         | openssl::ssl::HandshakeError::WouldBlock(stream) => stream.error(),
     };
-    let kind = io_error.io_error().map(io::Error::kind);
+    let kind = boreas_crypto::backend::transport_loss(io_error)
+        .or_else(|| io_error.io_error().map(io::Error::kind));
+    let lost = matches!(
+        kind,
+        Some(
+            io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::BrokenPipe
+                | io::ErrorKind::NotConnected
+                | io::ErrorKind::UnexpectedEof
+                | io::ErrorKind::HostUnreachable
+                | io::ErrorKind::NetworkUnreachable
+                | io::ErrorKind::NetworkDown
+        )
+    );
     match (stage, kind) {
         (_, Some(io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)) => "outer tls timeout",
-        (
-            "outer handshake",
-            Some(io::ErrorKind::ConnectionReset | io::ErrorKind::UnexpectedEof),
-        ) => "outer handshake reset",
-        ("outer accept", Some(io::ErrorKind::ConnectionReset | io::ErrorKind::UnexpectedEof)) => {
-            "outer accept reset"
-        }
+        ("outer handshake", _) if lost => "outer handshake reset",
+        ("outer accept", _) if lost => "outer accept reset",
         ("outer handshake", _) => "outer handshake",
         _ => "outer accept",
     }
@@ -1043,6 +1081,17 @@ pub fn loopback_echo(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The directory this OpenSSL was configured with need not exist here.
+    #[test]
+    fn the_host_ca_bundle_is_trusted_without_any_environment() {
+        let named = ["SSL_CERT_FILE", "SSL_CERT_DIR"].iter().any(|n| std::env::var_os(n).is_some());
+        if named || !SYSTEM_CA_BUNDLES.iter().any(|path| Path::new(path).is_file()) {
+            return;
+        }
+        let connector = OpenSslOuterTlsConnector::web_pki().unwrap();
+        assert!(!connector.connector.context().cert_store().all_certificates().is_empty());
+    }
 
     #[test]
     fn seam_refuses_anything_but_the_pq768_policy() {

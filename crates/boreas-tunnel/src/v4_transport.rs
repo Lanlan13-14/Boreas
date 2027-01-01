@@ -157,6 +157,7 @@ use std::{
 
 use crate::{
     TunnelError,
+    error::UNTRUSTED_OUTER_CERTIFICATE,
     stream::{DeadlineIo, Duplex},
     tls::{OuterTlsAcceptor, OuterTlsConnector},
     v4_endpoint::V4Transport,
@@ -549,6 +550,14 @@ fn map_outer_tls(error: TunnelError) -> V4TransportError {
         TunnelError::Timeout => V4TransportError::Deadline,
         TunnelError::Io(kind) => V4TransportError::Io(kind),
         TunnelError::Closed => V4TransportError::Io(io::ErrorKind::ConnectionAborted),
+        // The connector reports a cut or stalled handshake by reason text.
+        TunnelError::InnerTls("outer handshake reset") => {
+            V4TransportError::Io(io::ErrorKind::ConnectionReset)
+        }
+        TunnelError::InnerTls("outer tls timeout") => V4TransportError::Deadline,
+        TunnelError::InnerTls(reason @ UNTRUSTED_OUTER_CERTIFICATE) => {
+            V4TransportError::OuterTls(reason)
+        }
         _ => V4TransportError::OuterTls("outer TLS rejected the connection"),
     }
 }

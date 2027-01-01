@@ -36,7 +36,7 @@ fn offline_provisioned_dynamic_core_material_provisions_and_opens_core() {
         overlay_base: [10, 20, 0, 0],
         core_id,
         core_generation: core_gen,
-        listen_port: port,
+        advertise: Entrance::loopback(port).advertise,
         state_dir: tmp.join("core-state"),
         now_us,
         validity_us: 3600 * 1_000_000,
@@ -97,7 +97,7 @@ fn offline_provisioned_dynamic_core_material_provisions_and_opens_core() {
         &slot,
         Some((&dyn_bundle, lease_policy, &dev_keys.0)),
         &static_entry,
-        port,
+        &Entrance::loopback(port),
         &pool_cidr,
     );
     assert!(core_text.len() <= merge::MAX_SINGLE_FILE_BYTES);
@@ -107,7 +107,7 @@ fn offline_provisioned_dynamic_core_material_provisions_and_opens_core() {
         Some(dev_keys.clone()),
         Some(&dyn_bundle),
         true,
-        port,
+        &Entrance::loopback(port),
     );
 
     // (a) Both parse through `load::validate(Shape::SingleFile, ...)` and `merge` + `schema::parse_document`.
@@ -193,7 +193,7 @@ fn offline_provisioned_dynamic_core_material_provisions_and_opens_core() {
     edge_prov.edge_client().expect("dynamic edge_client construction");
 
     // Static Edge on the same Core/slot also provisions and builds a NamedEdgeClient.
-    let static_edge_text = render_edge_toml(&pc, &slot, None, None, false, port);
+    let static_edge_text = render_edge_toml(&pc, &slot, None, None, false, &Entrance::loopback(port));
     let static_edge_cfg = load::validate(
         source::Shape::SingleFile,
         &[merge::Part::new(0, "<single>", &static_edge_text)],
@@ -211,7 +211,7 @@ fn offline_provisioned_dynamic_core_material_provisions_and_opens_core() {
     static_edge_prov.edge_client().expect("static edge_client construction");
 
     // Purely static Core (`dynamic = None`) still renders a valid static Core TOML.
-    let static_core_text = render_core_toml(&pc, &slot, None, &static_entry, port, "");
+    let static_core_text = render_core_toml(&pc, &slot, None, &static_entry, &Entrance::loopback(port), "");
     let static_core_cfg = load::validate(
         source::Shape::SingleFile,
         &[merge::Part::new(0, "<single>", &static_core_text)],
@@ -332,7 +332,7 @@ fn three_core_joint_provision_prepares_all_cores_with_relay() {
         let lease_policy = member.bundle.lease_policy;
         let static_entry = format!("{}/32=edge1", ipv4(slot.static_ipv4));
         let pool_cidr = member.bundle.pool_cidr();
-        let core_text = render_core_toml(pc, &slot, Some((&member.bundle, lease_policy, &dev_keys.0)), &static_entry, port, &pool_cidr);
+        let core_text = render_core_toml(pc, &slot, Some((&member.bundle, lease_policy, &dev_keys.0)), &static_entry, &Entrance::loopback(port), &pool_cidr);
         eprintln!("MEASURE core={core_id} total_bytes={} control_bytes={}", core_text.len(), pc.control_toml.len());
         // Compact `base64:` ML-DSA-65 signature spelling keeps the whole
         // 3-Core joint document inside the existing 256KiB single-file
@@ -394,14 +394,63 @@ fn three_core_joint_provision_prepares_all_cores_with_relay() {
             Instant::now(),
         )
         .unwrap_or_else(|e| panic!("core {core_id} arm_local_status: {e:?}"));
+        let status = armed.status().unwrap();
         for probe in [now_us, now_us + 3_000_000] {
-            let remotes = revocation_runtime::remote_core_peers(&armed, probe, Instant::now())
+            let remotes = revocation_runtime::remote_core_peers(&armed, &status, probe, Instant::now())
                 .unwrap_or_else(|e| panic!("core {core_id} remote_core_peers@{probe}: {e:?}"));
             assert_eq!(remotes.len(), 2, "core {core_id} remote peers@{probe}");
-            let local = revocation_runtime::local_core_peer(&armed, probe, Instant::now())
+            let local = revocation_runtime::local_core_peer(&armed, &status, probe, Instant::now())
                 .unwrap_or_else(|e| panic!("core {core_id} local_core_peer@{probe}: {e:?}"));
             assert_eq!(local.core_id(), core_id, "core {core_id} local id@{probe}");
         }
     }
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn an_advertised_address_is_signed_and_handed_to_edges() {
+    use crate::config::v4::model::Body;
+    use crate::config::v4::revocation_runtime::{directory_locator, start_reconciliation};
+
+    let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("/root"), PathBuf::from);
+    let root = home.join(format!("boreas-test-advertise-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let key = gen_mldsa65();
+    let far = u64::from(u32::MAX) * 1_000_000;
+    let chain = X509::from_der(&build_self_signed_ca(&key, "cdn.test", far).unwrap()).unwrap();
+    let pem = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap();
+    let chain = pem(chain.to_pem().unwrap());
+    let tls = Some((chain.clone(), pem(key.private_key_to_pem_pkcs8().unwrap())));
+    let other = Some((chain, pem(gen_mldsa65().private_key_to_pem_pkcs8().unwrap())));
+
+    let wss: V4Endpoint = "wss://cdn.test/tunnel".parse().unwrap();
+    let direct: V4Endpoint = "direct://192.0.2.7:7443".parse().unwrap();
+    assert!(Entrance::public(&wss, None, None).is_err());
+    assert!(Entrance::public(&wss, None, other).is_err());
+    assert!(Entrance::public(&direct, None, tls.clone()).is_err());
+
+    let cases = [
+        (&wss, None, tls.clone(), "0.0.0.0:443"),
+        (&wss, Some(8443), tls, "0.0.0.0:8443"),
+        (&direct, None, None, "0.0.0.0:7443"),
+        (&"direct://[2001:db8::1]:7443".parse().unwrap(), None, None, "[::]:7443"),
+    ];
+    for (index, (endpoint, port, tls, bind)) in cases.into_iter().enumerate() {
+        let (out, state) = (root.join(format!("out-{index}")), root.join(format!("state-{index}")));
+        ensure_0700_chain(&root).unwrap();
+        let entrance = Entrance::public(endpoint, port, tls).unwrap();
+        let options = ProvisionOptions { entrance, ..Default::default() };
+        let (core, edge) = provision_to_dir_opts(&out, &state, &options).unwrap();
+
+        let config = load::load(&core).unwrap().config;
+        let prepared = start_reconciliation(&config, now_utc_us()).unwrap();
+        let signed = directory_locator(prepared.local_endpoints().unwrap()).unwrap();
+        assert_eq!(&signed, endpoint);
+        let Body::Core(body) = &config.body else { panic!("not a Core") };
+        assert_eq!(body.listeners[0].advertise.as_str(), endpoint.to_string());
+        assert_eq!(body.listeners[0].bind.socket().to_string(), bind);
+        let Body::Edge(body) = load::load(&edge).unwrap().config.body else { panic!("not an Edge") };
+        assert_eq!(body.endpoint.as_str(), endpoint.to_string());
+    }
+    let _ = fs::remove_dir_all(&root);
 }

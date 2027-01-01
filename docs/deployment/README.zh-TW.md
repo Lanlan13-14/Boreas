@@ -44,7 +44,7 @@ sudo install -d -m 0700 /etc/boreas
 sudo boreas config provision-core /etc/boreas-lab --port 7443
 ```
 
-舊兩參數形式仍相容：`boreas config provision-core <out-dir> <core-state-dir> [--port <port>] [--force]`，但顯式傳入的 `<core-state-dir>` 必須恰等於上述正式路徑，否則明確報 `E_PROVISION_STATE_PATH_MISMATCH` 並印出期望路徑（不會靜默寫入執行時期不讀的目錄）。新增 `--force` 時允許覆寫既有 `core.toml`/`edge.toml` 與金鑰檔案；預設不覆寫。
+舊兩參數形式仍相容：`boreas config provision-core <out-dir> <core-state-dir> [選項]`，但顯式傳入的 `<core-state-dir>` 必須恰等於上述正式路徑，否則明確報 `E_PROVISION_STATE_PATH_MISMATCH` 並印出期望路徑（不會靜默寫入執行時期不讀的目錄）。新增 `--force` 時允許覆寫既有 `core.toml`/`edge.toml` 與金鑰檔案；預設不覆寫。
 
 產生結果：
 
@@ -52,9 +52,56 @@ sudo boreas config provision-core /etc/boreas-lab --port 7443
 - 預置 Core checkpoint / 撤銷日誌狀態位於 `/var/lib/boreas/v4/52525252525252525252525252525252/core/default`（屬主為執行使用者，`sudo` 下為 root，整條鏈 `0700`）；
 - 本次實驗的根私鑰與 IdentityAuthority 私鑰落盤在 `/etc/boreas-lab/root-keys/`（`network-root-mldsa65.pem`）與 `/etc/boreas-lab/ia-keys/`（`identity-authority-mldsa65.pem`），目錄 `0700`、檔案 `0600`。這是本實驗網路的離線簽發根，請離線保管；後續追加 Edge 時複用同一目錄，不要每次換根；
 - 設定已包含 `[addressing].dynamic = true`、動態池 `10.20.50.0/26`（租約取自 `10.20.50.10`–`10.20.50.40`）、完整 21 鍵動態 `[hop]` 材料、Edge 的 `device-mldsa65-private`，以及啟用的 `[business]`（UDP `51820`，含覆蓋 `10.20.0.0/16` 的簽章 `RouteGrant`）；
-- 預設監聽與撥號位址皆為 `127.0.0.1:7443`。跨實體主機使用時，將 `core.toml` 的 `[[listen]].address` 與 `advertise`、`edge.toml` 的 `endpoint` 改成 Core 可達 IP（例如 `0.0.0.0:7443`、`direct://203.0.113.10:7443`）。
+- 狀態簽章私鑰位於 `/etc/boreas-lab/status-keys/`（`status-signer-mldsa65.pem`，`0600`），用於[續期狀態快照](#續期狀態快照core-每-24-小時必須執行)；
+- 不加 `--advertise` 時只監聽 `127.0.0.1`，僅供單機試用。
 
-> **實驗材料範圍**：`provision-core` 每次執行都會**產生全新的網路根金鑰對**（並連同 IdentityAuthority 私鑰一起落盤到 `root-keys/`/`ia-keys/` 供後續複用）、固定實驗 `net_id`、24 小時材料效期與固定位址段，適合功能驗證與整合測試。正式網路請由既有離線網路 CA 簽發材料。
+跨主機部署時用 `--advertise` 寫明 Edge 實際連線的位址，無需再手動修改 `core.toml` 與 `edge.toml`：
+
+```sh
+# Direct
+sudo boreas config provision-core /etc/boreas-lab --advertise direct://203.0.113.10:7443
+# WSS
+sudo boreas config provision-core /etc/boreas-lab --advertise wss://vpn.example.com/tunnel \
+  --certificate-chain fullchain.pem --private-key privkey.pem
+```
+
+該位址會寫入簽章的 Core 端點、`[[listen]]` 與之後簽發的每台 Edge，Core 在所有網卡上監聽同一連接埠。Core 位於 CDN 或連接埠轉發之後、本機連接埠不同時，再加 `--port <本機連接埠>`。單 Core 部署事後手動改 `[[listen]]` 與 `endpoint` 仍可運作，但簽章端點不會隨之改變；多 Core 中繼會核對簽章端點，不能手動改。
+
+> **實驗材料範圍**：`provision-core` 每次執行都會**產生全新的網路根金鑰對**（並連同 IdentityAuthority 私鑰一起落盤到 `root-keys/`/`ia-keys/` 供後續複用）、固定實驗 `net_id` 與固定位址段。全部材料預設 24 小時後失效，屆時須重新產生並重新分發；以 `--validity-hours <N>`（最長 8784）延長，適合功能驗證與整合測試。正式網路請由既有離線網路 CA 簽發材料。
+
+### 續期狀態快照（Core 每 24 小時必須執行）
+
+Core 只在持有有效的簽章狀態快照時接受 Edge，協定規定一份快照最長 24 小時，與 `--validity-hours` 無關。到期前在 Core 主機上執行：
+
+```sh
+sudo boreas config renew-status /etc/boreas-lab/core.toml --signing-dir /etc/boreas-lab
+```
+
+命令簽發並驗證下一份快照，寫入 Core 狀態目錄。執行中的 Core 幾秒內自動採用，無需重啟，也不影響在線 Edge。剩餘不足 6 小時時 Core 每小時在日誌中提醒一次；過期後 Core 保持執行但拒絕所有 Edge，續期後自動恢復。過期狀態下啟動 Core 會直接報錯退出，續期後再啟動即可。
+
+`--signing-dir` 只需要 `status-keys/`：它只能簽狀態快照，可以留在 Core 主機上供排程使用；`root-keys/` 與 `ia-keys/` 仍應離線保管。建議用 systemd 定時執行：
+
+```ini
+# /etc/systemd/system/boreas-status.service
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/boreas config renew-status /etc/boreas-lab/core.toml --signing-dir /etc/boreas-lab
+
+# /etc/systemd/system/boreas-status.timer
+[Timer]
+OnCalendar=*-*-* 00/8:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now boreas-status.timer
+```
+
+舊版本產生的網路沒有保存狀態簽章私鑰，無法續期，須用新版本重新產生一次：先停止 Core，移走舊的 Core 狀態目錄，再執行 `provision-core`。
 
 ### 追加簽發新的動態 Edge（不換根、不重啟 Core）
 
@@ -364,6 +411,10 @@ Core listener 設 `transport = "wss"`，`address` 為本機 TLS socket，`advert
 
 - **設定權限錯誤：** 目錄 `0700`、檔案 `0600`、屬主為執行使用者（通常 root）；Edge 使用單一檔案路徑。
 - **動態分配失敗：** 檢查 Core `dynamic = true` 且 `pool` 非空、雙端 21 鍵動態束完整且同屬一組 directory/fence/epoch、Edge 兩個 device 私鑰與 `device-identity` 相符、系統時鐘準確。
+- **Core 報 `signed status snapshot has expired`：** 執行 [`renew-status`](#續期狀態快照core-每-24-小時必須執行) 後再啟動。
+- **Edge 一直重連：** 連線中斷、CDN 或 Core 不可用時 Edge 不退出，日誌中的 `connection lost`、`connection failed` 行給出具體錯誤與下次重試時間。憑證、簽章或撤銷類錯誤不會重試。
+- **`attachment is not valid yet`：** Edge 時鐘比 Core 慢 60 秒以上，同步時間後自動恢復。
+- **`the server certificate is not trusted`：** Edge 使用系統 CA（Debian/Ubuntu 需安裝 `ca-certificates`）；自簽 CA 以環境變數 `SSL_CERT_FILE` 指定。
 - **隧道已連但業務無回包：** 兩端皆設 `business.enabled = true`；確認目的連接埠在 `allowed-udp-ports` 內（來源連接埠可用隨機埠，ACL 會自動放行對應回程）；以 `ip -4 addr` / `ip -4 route` 確認隧道位址與路由。
 - **找不到 TUN 或 `ip`：** `sudo modprobe tun` 並安裝 `iproute2`。
 

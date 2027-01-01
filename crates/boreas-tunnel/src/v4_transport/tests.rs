@@ -561,6 +561,43 @@ fn redirect_then_upgrade(
     (address, calls, server)
 }
 
+/// A CDN whose origin is down still completes TLS and answers the upgrade.
+/// The caller must be able to tell that from a wrong path or a refusal.
+#[test]
+fn wss_dial_tells_an_unavailable_service_from_a_refusal() {
+    for (status, expected) in [
+        ("521 Origin Down", WsError::Unavailable(521)),
+        ("502 Bad Gateway", WsError::Unavailable(502)),
+        ("429 Too Many Requests", WsError::Unavailable(429)),
+        ("404 Not Found", WsError::BadStatus),
+        ("403 Forbidden", WsError::BadStatus),
+        ("200 OK", WsError::BadStatus),
+    ] {
+        let (listener, address) = loopback();
+        let server = thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().expect("accept");
+            tcp.set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("timeout");
+            read_head(&mut tcp, 16 * 1024);
+            write!(tcp, "HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n").expect("write status");
+        });
+        let endpoint = WsEndpoint::parse("wss://core.example/tunnel")
+            .expect("url")
+            .with_overrides(Some(address), Some("core.example"), Some("core.example"))
+            .expect("overrides");
+        let result = dial_wss(
+            &SystemDialer,
+            &SystemWsEndpointResolver,
+            &endpoint,
+            &TestOnlyPlaintextOuter,
+            WsKeepaliveInterval::default(),
+            deadline_in(5),
+        );
+        assert_eq!(result.err(), Some(V4TransportError::Upgrade(expected)));
+        server.join().expect("server");
+    }
+}
+
 /// A rejected redirect leaves the fixture blocked in `accept` for a second
 /// request that will never come. Connect once and close: the fixture reads an
 /// empty head and exits, so `join` cannot hang the test run.

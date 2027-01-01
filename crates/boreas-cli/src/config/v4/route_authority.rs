@@ -556,7 +556,7 @@ mod tests {
             overlay_base: [10, 20, 0, 0],
             core_id: CORE_ID,
             core_generation: 1,
-            listen_port: 19443,
+            advertise: "direct://127.0.0.1:19443".to_owned(),
             state_dir: dir.join("core-state"),
             now_us: now,
             validity_us: 86_400 * 1_000_000,

@@ -15,7 +15,7 @@ use std::{
     io,
     net::TcpListener,
     path::Path,
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -29,7 +29,7 @@ use boreas_pki::{
         verify_membership,
     },
     root_authorization::{VerifiedIssuerAuthorization, verify_raw as verify_root_authorization},
-    status_store::StatusStore,
+    status_store::{self, StatusStore},
     v4_address_store::{Checkpoint, LocalCheckpoint},
     v4_core_trust::{
         CoreHopStatementVerification, ExpectedCoreHop, RootSignedCoreHop, verify_core_hop_statement,
@@ -78,6 +78,7 @@ use super::material::{self, Material, MaterialError, ProvisionedCore, Provisione
 use super::model::{Config, Transport};
 use super::plan::CorePlan;
 use super::revocation_fence::{Action, LiveRevocationProvider};
+use super::status_renewal::{self, SignedStatus};
 
 /// At most sixteen members, including this Core's publication.
 const MAX_DIRECTORY_PEERS: usize = 16;
@@ -131,6 +132,13 @@ pub enum StartupError {
     /// Operator evidence has no signed status snapshot, or the snapshot cannot
     /// be bound to a root-authorized `StatusSigner`.
     StatusMissing,
+    /// The snapshot was valid once. Only a renewal helps.
+    StatusExpired,
+    /// The snapshot is malformed, for another network or not signed by the
+    /// authorized `StatusSigner`.
+    StatusInvalid,
+    /// The durable status store cannot be used.
+    StatusStore,
     /// The local identity, membership and endpoint tuple does not form a
     /// current `CorePeer`.
     CorePeerMismatch,
@@ -166,6 +174,15 @@ impl StartupError {
             Self::Unsynchronized => "core reconciliation is not current",
             Self::Time => "trusted clock is outside the authorized window",
             Self::StatusMissing => "signed status snapshot is absent or not root-authorized",
+            Self::StatusExpired => {
+                "signed status snapshot has expired; renew it with `boreas config renew-status`"
+            }
+            Self::StatusInvalid => {
+                "signed status snapshot is malformed or not signed by this Core's status signer"
+            }
+            Self::StatusStore => {
+                "durable status store is damaged, frozen or in use by another process"
+            }
             Self::CorePeerMismatch => "local core identity does not match membership and endpoints",
             Self::GrantMissing => "current operational grant is missing for a directory member",
             Self::BindMissing => "session revoker binding is absent or mismatched",
@@ -324,12 +341,59 @@ struct RetainedPeer {
 
 /// Durable status and the trust that revalidates the local identity.
 /// `CorePeer` borrows both, so they have to outlive `synchronized`.
+/// The store alone changes while the Core runs, when its snapshot is renewed.
 struct LocalAdmission {
-    status: StatusStore,
+    status: RwLock<StatusStore>,
     trust: ManagementTrust,
+    renewal: Mutex<status_renewal::Watch>,
+}
+
+/// Keeps the status store still while a `CorePeer` borrows it.
+pub struct StatusView<'a> {
+    store: RwLockReadGuard<'a, StatusStore>,
+    trust: &'a ManagementTrust,
+}
+
+impl StatusView<'_> {
+    /// Tell an expired snapshot from every other reason to refuse a peer.
+    fn check_current(&self, utc: u64, mono: Instant) -> Result<(), StartupError> {
+        self.store
+            .check_active_snapshot(utc, mono)
+            .map_err(|error| status_error(&error))
+    }
+}
+
+fn status_error(error: &status_store::Error) -> StartupError {
+    use boreas_pki::PolicyError;
+    use status_store::Error;
+    match error {
+        Error::NotFresh | Error::Policy(PolicyError::SnapshotExpired) => StartupError::StatusExpired,
+        Error::ClockRollback | Error::Policy(PolicyError::SnapshotFromFuture) => StartupError::Time,
+        Error::BadStatus
+        | Error::WrongNetwork
+        | Error::TooLarge
+        | Error::Policy(_)
+        | Error::RevocationPermission => StartupError::StatusInvalid,
+        _ => StartupError::StatusStore,
+    }
 }
 
 impl<A> PreparedControl<A> {
+    /// The armed status store and its trust, for building `CorePeer`s.
+    /// Hold it only as long as those peers.
+    pub fn status(&self) -> Result<StatusView<'_>, StartupError> {
+        let admission = self.admission.as_ref().ok_or(StartupError::StatusMissing)?;
+        Ok(StatusView {
+            store: admission.status.read().map_err(|_| StartupError::StatusStore)?,
+            trust: &admission.trust,
+        })
+    }
+
+    /// The snapshot in the Core document, which covers the first day.
+    pub fn configured_status(&self) -> SignedStatus {
+        SignedStatus::new(self.evidence.status.clone(), self.evidence.status_mldsa65.to_vec())
+    }
+
     pub fn core(&self) -> &ProvisionedCore {
         &self.core
     }
@@ -1376,7 +1440,7 @@ where
     arm_local_status(&mut prepared, state_dir, owner_uid, now_us, Instant::now())?;
     // Prove the local tuple before the owner is published. The proof is
     // rebuilt at the gate because it borrows the status store.
-    let _local = local_core_peer(&prepared, now_us, Instant::now())?;
+    let _ = local_core_peer(&prepared, &prepared.status()?, now_us, Instant::now())?;
     // The view stays open for the owner's lifetime through `prepared.authority`.
     // Its checkpoint lock is the anti-rollback gate; lookups are not
     // substituted for synchronized.
@@ -1546,18 +1610,30 @@ pub fn arm_local_status<A>(
         root,
         revocations,
     )
-    .map_err(|_| StartupError::StatusMissing)?;
-    let snapshot = signed_status(&prepared.evidence).map_err(|_| StartupError::EvidenceInvalid)?;
-    status
-        .accept_signed_snapshot(&snapshot, utc, mono)
-        .map_err(|_| StartupError::StatusMissing)?;
+    .map_err(|error| status_error(&error))?;
+    let configured = prepared.configured_status();
+    let snapshot = match status_renewal::installed(state_dir) {
+        Ok(Some(renewed)) if renewed.sequence() > configured.sequence() => renewed,
+        Ok(_) => configured,
+        Err(_) => return Err(StartupError::StatusInvalid),
+    };
+    let snapshot = snapshot.envelope().ok_or(StartupError::EvidenceInvalid)?;
+    match status.accept_signed_snapshot(&snapshot, utc, mono) {
+        Ok(_) => {}
+        // The store may already hold a later one; that one decides below.
+        Err(status_store::Error::Policy(
+            boreas_pki::PolicyError::SequenceNotIncreasing
+            | boreas_pki::PolicyError::SnapshotExpired,
+        )) => {}
+        Err(error) => return Err(status_error(&error)),
+    }
     // After a restart the same snapshot is a duplicate, which by design never
     // renews anything, so this process would hold no deadline and refuse to
     // start ever again. Re-derive it from the persisted, verified snapshot;
     // an expired, frozen or rolled-back store is still refused here.
     status
         .current_fresh(utc, mono)
-        .map_err(|_| StartupError::StatusMissing)?;
+        .map_err(|error| status_error(&error))?;
     // A second trust with the same issuers accepts the identity into its
     // replay slot. verify_core_peer revalidates against this trust and checks
     // that the store was opened with the same issuers.
@@ -1587,8 +1663,9 @@ pub fn arm_local_status<A>(
             .map_err(|_| StartupError::CorePeerMismatch)?;
     }
     prepared.admission = Some(LocalAdmission {
-        status,
+        status: RwLock::new(status),
         trust: peer_trust,
+        renewal: Mutex::new(status_renewal::Watch::new(state_dir)),
     });
     Ok(())
 }
@@ -1598,6 +1675,7 @@ pub fn arm_local_status<A>(
 /// There is no unchecked `CorePeer` constructor.
 pub fn local_core_peer<'a, A>(
     prepared: &'a PreparedControl<A>,
+    status: &'a StatusView<'_>,
     utc: u64,
     mono: Instant,
 ) -> Result<CorePeer<'a>, StartupError> {
@@ -1607,22 +1685,19 @@ pub fn local_core_peer<'a, A>(
     let endpoints = prepared
         .local_endpoints
         .as_ref()
-        .ok_or(StartupError::StatusMissing)?;
-    let admission = prepared
-        .admission
-        .as_ref()
-        .ok_or(StartupError::StatusMissing)?;
+        .ok_or(StartupError::EvidenceMissing)?;
+    status.check_current(utc, mono)?;
     let reconciliation = prepared
         .core
         .reconciliation_material()
         .ok_or(StartupError::EvidenceMissing)?;
     verify_core_peer(
         reconciliation.identity().raw_signed_object(),
-        &admission.trust,
+        status.trust,
         &prepared.membership,
         endpoints,
         &prepared.core.policy(),
-        &admission.status,
+        &status.store,
         utc,
         mono,
     )
@@ -1637,6 +1712,7 @@ pub fn local_core_peer<'a, A>(
 /// `index` follows `remote_endpoints` / membership order of non-local members.
 pub fn remote_core_peer<'a, A>(
     prepared: &'a PreparedControl<A>,
+    status: &'a StatusView<'_>,
     index: usize,
     utc: u64,
     mono: Instant,
@@ -1645,20 +1721,17 @@ pub fn remote_core_peer<'a, A>(
         .remote_peers
         .get(index)
         .ok_or(StartupError::CorePeerMismatch)?;
-    let admission = prepared
-        .admission
-        .as_ref()
-        .ok_or(StartupError::StatusMissing)?;
-    if !admission.status.has_same_authorities(&admission.trust) {
+    status.check_current(utc, mono)?;
+    if !status.store.has_same_authorities(status.trust) {
         return Err(StartupError::CorePeerMismatch);
     }
     verify_core_peer(
         &peer.identity,
-        &admission.trust,
+        status.trust,
         &prepared.membership,
         &peer.endpoints,
         &prepared.core.policy(),
-        &admission.status,
+        &status.store,
         utc,
         mono,
     )
@@ -1673,34 +1746,15 @@ pub fn remote_core_peer<'a, A>(
 /// for a one-member directory.
 pub fn remote_core_peers<'a, A>(
     prepared: &'a PreparedControl<A>,
+    status: &'a StatusView<'_>,
     utc: u64,
     mono: Instant,
 ) -> Result<Vec<CorePeer<'a>>, StartupError> {
     let mut peers = Vec::with_capacity(prepared.remote_peers.len());
     for (index, _) in prepared.remote_peers.iter().enumerate() {
-        peers.push(remote_core_peer(prepared, index, utc, mono)?);
+        peers.push(remote_core_peer(prepared, status, index, utc, mono)?);
     }
     Ok(peers)
-}
-
-/// Assemble the exact management envelope. The parser kept the snapshot TBS
-/// and the two signatures separate; `StatusStore` only accepts the envelope.
-fn signed_status(evidence: &material::control_evidence::ControlEvidence) -> io::Result<Vec<u8>> {
-    use boreas_proto::{
-        messages::{SignedObject, SignerRole, SignerSignatures},
-        objects::{MldsaParameterSet, ObjectType},
-    };
-    SignedObject {
-        object_type: ObjectType::StatusSnapshot,
-        raw_tbs: evidence.status.clone(),
-        signers: vec![SignerSignatures {
-            role: SignerRole::Primary,
-            mldsa_parameter_set: MldsaParameterSet::Mldsa65,
-            mldsa: evidence.status_mldsa65.to_vec(),
-        }],
-    }
-    .encode()
-    .map_err(|_| io::Error::other("operator control evidence is invalid"))
 }
 
 /// Owner plus the control that can rebuild its local `CorePeer`.
@@ -1748,6 +1802,36 @@ where
         bind_session_revoker_from_exchange(&self.prepared, exchange, now)
     }
 
+    /// Accept a snapshot that `renew-status` installed since the last call.
+    /// `Ok(true)` if it replaced the current one. A refused renewal leaves the
+    /// current snapshot in force until that expires.
+    pub fn renew_status(&self, utc: u64, mono: Instant) -> Result<bool, StartupError> {
+        let admission = self.prepared.admission.as_ref().ok_or(StartupError::StatusMissing)?;
+        let renewed = admission
+            .renewal
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .poll()
+            .map_err(|_| StartupError::StatusInvalid)?;
+        let Some(renewed) = renewed else {
+            return Ok(false);
+        };
+        let envelope = renewed.envelope().ok_or(StartupError::StatusInvalid)?;
+        admission
+            .status
+            .write()
+            .map_err(|_| StartupError::StatusStore)?
+            .accept_signed_snapshot(&envelope, utc, mono)
+            .map(|result| result == boreas_pki::SnapshotResult::Accepted)
+            .map_err(|error| status_error(&error))
+    }
+
+    /// How long the current snapshot still lasts; zero once it has expired.
+    pub fn status_remaining(&self, utc: u64) -> Result<Duration, StartupError> {
+        let until = self.prepared.status()?.store.active_valid_until();
+        Ok(Duration::from_micros(until.unwrap_or(0).saturating_sub(utc)))
+    }
+
     /// Ask the owner whether this Core is current. A missing grant, a missing
     /// status snapshot, or an identity that does not match the owner is `Err`,
     /// never `Ok(false)` and never `Ok(true)`.
@@ -1774,7 +1858,8 @@ where
                 return Err(StartupError::GrantMissing);
             }
         }
-        let local = local_core_peer(&self.prepared, utc, mono)?;
+        let status = self.prepared.status()?;
+        let local = local_core_peer(&self.prepared, &status, utc, mono)?;
         let identity = self
             .prepared
             .core
@@ -1788,7 +1873,7 @@ where
         {
             return Err(StartupError::CorePeerMismatch);
         }
-        let remotes = remote_core_peers(&self.prepared, utc, mono)?;
+        let remotes = remote_core_peers(&self.prepared, &status, utc, mono)?;
         let grants = GrantSet::from_prepared(&self.prepared);
         if remotes.is_empty() {
             return self
@@ -2711,7 +2796,8 @@ where
     C: Checkpoint + Send + 'static,
     F: FnMut(&Statement, &Impact, u64) -> io::Result<FenceState> + Send + 'static,
 {
-    let remotes = remote_core_peers(&startup.prepared, utc, mono)?;
+    let status = startup.prepared.status()?;
+    let remotes = remote_core_peers(&startup.prepared, &status, utc, mono)?;
     if remotes.len() > MAX_DIRECTORY_PEERS {
         return Err(StartupError::CorePeerMismatch);
     }
@@ -4038,8 +4124,9 @@ where
     ) -> Result<(), StartupError> {
         let owner = self.startup.owner();
         let prepared = self.startup.prepared();
-        let local = local_core_peer(prepared, utc, mono)?;
-        let peer = remote_core_peer(prepared, self.remote_index(locator)?, utc, mono)?;
+        let status = prepared.status()?;
+        let local = local_core_peer(prepared, &status, utc, mono)?;
+        let peer = remote_core_peer(prepared, &status, self.remote_index(locator)?, utc, mono)?;
         let grants = GrantSet::from_prepared(prepared);
         let authority = prepared
             .authority
@@ -4163,8 +4250,9 @@ where
         mono: Instant,
     ) -> Result<PollOutcome, StartupError> {
         let prepared = self.startup.prepared();
-        let local = local_core_peer(prepared, utc, mono)?;
-        let peer = remote_core_peer(prepared, self.remote_index(locator)?, utc, mono)?;
+        let status = prepared.status()?;
+        let local = local_core_peer(prepared, &status, utc, mono)?;
+        let peer = remote_core_peer(prepared, &status, self.remote_index(locator)?, utc, mono)?;
         let grants = GrantSet::from_prepared(prepared);
         let authority = prepared
             .authority
@@ -5312,7 +5400,7 @@ pub fn start_reconciliation(
 #[cfg(test)]
 mod startup_gate_tests {
     use super::{
-        CoreStartup, PreparedControl, StartupError, local_core_peer, open_core, remote_core_peer,
+        CoreStartup, PreparedControl, StartupError, StatusView, local_core_peer, open_core, remote_core_peer,
         remote_core_peers, startup_gate,
     };
     use std::time::Instant;
@@ -5340,7 +5428,7 @@ mod startup_gate_tests {
             utc: u64,
             mono: Instant,
         ) -> Result<(), StartupError> {
-            local_core_peer(prepared, utc, mono).map(|_| ())
+            local_core_peer(prepared, &prepared.status()?, utc, mono).map(|_| ())
         }
         let _ = check::<()>;
         assert_eq!(
@@ -5487,21 +5575,23 @@ mod startup_gate_tests {
             {
                 return Err(StartupError::CorePeerMismatch);
             }
-            if !remote_core_peers(prepared, utc, mono)?.is_empty() {
+            let status = prepared.status()?;
+            if !remote_core_peers(prepared, &status, utc, mono)?.is_empty() {
                 return Err(StartupError::CorePeerMismatch);
             }
-            remote_core_peer(prepared, 0, utc, mono).map(|_| ())
+            remote_core_peer(prepared, &status, 0, utc, mono).map(|_| ())
         }
         let _ = absent::<()>;
-        fn unarmed<A>(
-            prepared: &PreparedControl<A>,
+        fn unarmed<'a, A>(
+            prepared: &'a PreparedControl<A>,
+            status: &'a StatusView<'_>,
             utc: u64,
             mono: Instant,
-        ) -> Result<Vec<boreas_pki::node_directory::CorePeer<'_>>, StartupError> {
+        ) -> Result<Vec<boreas_pki::node_directory::CorePeer<'a>>, StartupError> {
             if prepared.remote_peer_count() == 0 || prepared.status_armed() {
                 return Err(StartupError::StatusMissing);
             }
-            remote_core_peers(prepared, utc, mono)
+            remote_core_peers(prepared, status, utc, mono)
         }
         let _ = unarmed::<()>;
         assert_eq!(

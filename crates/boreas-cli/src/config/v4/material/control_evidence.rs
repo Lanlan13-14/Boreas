@@ -226,7 +226,7 @@ fn decode(table: &Table) -> Result<ControlEvidence, MaterialError> {
         .and_then(Value::as_table)
         .ok_or(MaterialError::ControlEvidenceInvalid)?;
     let (status_raw, status_pq) =
-        signed_object(status, &["snapshot", "mldsa65"], MAX_STATUS)?;
+        status_object(status)?;
     // The snapshot is a signed management envelope. Its TBS is not the raw
     // value, so this layer only bounds it. StatusStore verifies type, issuer,
     // both signatures and freshness before the snapshot can arm a peer.
@@ -479,6 +479,13 @@ fn parse_endpoints(value: &Value) -> Result<Vec<u8>, MaterialError> {
     clippy::type_complexity,
     reason = "fixed signed evidence tuple keeps the three verified payloads adjacent and avoids per-object heap allocation"
 )]
+/// The two signed fields of `[core.control.status]`, also used by a renewal.
+pub(crate) fn status_object(
+    table: &Table,
+) -> Result<(Vec<u8>, Box<[u8; MLDSA65_SIGNATURE_LEN]>), MaterialError> {
+    signed_object(table, &["snapshot", "mldsa65"], MAX_STATUS)
+}
+
 fn signed_object(
     table: &Table,
     keys: &[&str],

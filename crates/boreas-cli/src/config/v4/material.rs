@@ -250,7 +250,9 @@ impl fmt::Display for MaterialError {
                 formatter.write_str("static assignment material is not valid for this address")
             }
             Self::StaticAssignmentScope => {
-                formatter.write_str("static assignment scope is not the first named slice")
+                formatter.write_str(
+                    "[addressing].static must hold exactly one address, that of the Edge this document names; add more Edges with `issue-dynamic-edge --static-address` and `admit-edge`",
+                )
             }
             Self::DynamicMaterial => formatter.write_str(
                 "signed dynamic-address material is missing, partial, misbound or no longer valid",
@@ -2305,10 +2307,7 @@ fn core_static_address(core: &Core) -> Result<[u8; 4], MaterialError> {
     // Before this dynamic slice, any dynamic flag was a scope refusal:
     // keep that so an unprovisioned dynamic Core stays
     // `StaticAssignmentScope` — a config shape refusal, never disguised
-    // dynamic authority.
-    if core.addressing.dynamic && core.addressing.statics.len() != 1 {
-        return Err(MaterialError::StaticAssignmentScope);
-    }
+    // dynamic authority. Further static Edges have an admission record each.
     if core.addressing.statics.len() != 1 {
         return Err(MaterialError::StaticAssignmentScope);
     }

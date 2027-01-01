@@ -16,7 +16,8 @@
 - [v4 設定契約](config-v4-contract.zh-TW.md)：schema、正規化、簽章物件和驗證規則。
 - [Core 範例](config/core.example.toml)、[Edge 範例](config/edge.example.toml)：結構範例，不含可直接使用的簽章憑證。
 - [註冊和 PKI](enrollment/README.zh-TW.md)：root pin、policy、節點身分、地址許可、Core grant 和控制證據。
-- `boreas config provision-core <out-dir> <core-state-dir> [--port <port>]`（Linux `openssl-inner-tls`）可產生全新隨機根的實驗 Core + 動態 Edge 材料（含 21 鍵動態束、裝置私鑰、`RouteGrant` 與 UDP `[business]`），僅供實驗室使用。
+- `boreas config provision-core <out-dir> [<core-state-dir>] [--advertise <endpoint>] [--port <port>] [--validity-hours <N>]`（Linux `openssl-inner-tls`）可產生全新隨機根的實驗 Core + 動態 Edge 材料（含 21 鍵動態束、裝置私鑰、`RouteGrant` 與 UDP `[business]`），僅供實驗室使用。
+- `boreas config renew-status <core.toml> --signing-dir <dir>`：續簽 Core 的狀態快照，每 24 小時至少一次，執行中的 Core 自動採用，見[雙機部署](deployment/README.zh-TW.md#續期狀態快照core-每-24-小時必須執行)。
 - `boreas pki --help` 列出離線 CA、身分和 policy 簽發、材料檢查，以及 Core request/authorize/LSA 命令的確切參數。需要 PKI 功能時使用含 `openssl-inner-tls` 且具 ML-DSA-65 支援的 OpenSSL 3.6+ 建置。
 
 ```sh

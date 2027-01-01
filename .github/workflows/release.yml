@@ -88,7 +88,7 @@ jobs:
           set -euo pipefail
           bash tools/dependencies/fetch-openssl.sh openssl-src
           cd openssl-src
-          ./Configure linux-x86_64 no-quic no-cms no-siv no-shared no-tests --prefix="$OPENSSL_PREFIX" --openssldir="$OPENSSL_PREFIX/ssl"
+          ./Configure linux-x86_64 no-quic no-cms no-siv no-shared no-tests --prefix="$OPENSSL_PREFIX" --openssldir=/etc/boreas/openssl
           make -j"$(nproc)"
           make install_sw
           mkdir -p "$OPENSSL_PREFIX/ssl"
@@ -105,6 +105,11 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --locked --release -p boreas-cli --features openssl-inner-tls
+          # OpenSSL loads openssl.cnf from this directory on every host the
+          # release runs on. It must never be one of the build machine.
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            grep -aFq 'OPENSSLDIR: "/etc/boreas/openssl"' target/release/boreas
+          fi
       - name: Package
         shell: bash
         env:

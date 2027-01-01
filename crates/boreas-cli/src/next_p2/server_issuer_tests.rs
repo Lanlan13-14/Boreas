@@ -6,7 +6,7 @@
 //! `load` + `Material::from_config` + `provision(now_us)`.
 
 use super::*;
-use crate::config::v4::control_provision::{ensure_0700_chain, provision_to_dir_opts};
+use crate::config::v4::control_provision::{Entrance, ProvisionOptions, ensure_0700_chain, provision_to_dir_opts};
 use crate::config::v4::load::load;
 use crate::config::v4::material::Material;
 use openssl::pkey::KeyType;
@@ -52,7 +52,7 @@ fn provision_and_load(tag: &str) -> (PathBuf, PathBuf, OfflineAuthorityMaterial)
     let state_dir = tmp.join("core-state");
     ensure_0700_chain(&state_dir).expect("ensure state chain");
     let (core_path, _edge_path) =
-        provision_to_dir_opts(&out_dir, &state_dir, 19444, 300, true)
+        provision_to_dir_opts(&out_dir, &state_dir, &ProvisionOptions { entrance: Entrance::loopback(19444), force: true, ..Default::default() })
             .expect("provision_to_dir_opts");
     let now = now_us();
     let issuer = OfflineAuthorityMaterial::load_from_core(&core_path, &out_dir, now)

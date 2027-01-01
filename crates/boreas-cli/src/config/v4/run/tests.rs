@@ -13,10 +13,10 @@ use std::{
 use super::super::super::model::Config;
 use super::super::super::{load, merge, source};
 use super::{
-    ATTACHMENT_STATE, CORE_CLASSES, DEFAULT_STREAMS_PER_SESSION, DIAL_BUDGET, DurableStore,
-    EDGE_CLASSES, HELLO_CONN_WINDOW, HELLO_MAX_FRAME, PeerEntrance, REJECT_BACKOFF, RunError,
-    StateRoot, accept_bounded, admission_expiry, advance_time, classify_peer_role, gate,
-    handshake_deadline, is_attach_fin, is_core_attach_fin, limits_for, peer_ingress_rejection,
+    ATTACHMENT_STATE, AcceptScan, CORE_CLASSES, DEFAULT_STREAMS_PER_SESSION, DurableStore,
+    EDGE_CLASSES, HELLO_CONN_WINDOW, HELLO_MAX_FRAME, PeerEntrance, REJECT_BACKOFF,
+    REJECT_BACKOFF_CAP, RunError, StateRoot, accept_scan, admission_expiry, advance_time,
+    classify_peer_role, gate, is_attach_fin, is_core_attach_fin, limits_for, peer_ingress_rejection,
     peer_named_rejection, reject_pause, retryable_establishment, sockets_overlap,
     time_before_expiry, time_not_before, transport_name,
 };
@@ -271,10 +271,11 @@ fn shared_entrance_routes_roles_to_distinct_drivers() {
 }
 
 #[test]
-fn retry_is_limited_to_transient_pre_attach_failures() {
+fn retry_is_limited_to_path_failures() {
     use boreas_tunnel::v4_hello_exchange::HelloExchangeError as Hello;
     use boreas_tunnel::v4_inner_named::NamedInnerError as Named;
     use boreas_tunnel::v4_transport::V4TransportError as Transport;
+    use boreas_tunnel::ws::WsError;
     assert!(retryable_establishment(&RunError::Dial(Transport::Dial(
         std::io::ErrorKind::ConnectionRefused
     ))));
@@ -288,8 +289,39 @@ fn retry_is_limited_to_transient_pre_attach_failures() {
         std::io::ErrorKind::InvalidData
     ))));
     assert!(retryable_establishment(&RunError::Named(Named::Deadline)));
-    assert!(!retryable_establishment(&RunError::Named(Named::Transport)));
+    assert!(retryable_establishment(&RunError::Named(Named::Transport)));
+    assert!(!retryable_establishment(&RunError::Named(Named::Handshake)));
     assert!(retryable_establishment(&RunError::Hello(Hello::Closed)));
+    // After a reboot the network and the name server may not be up yet.
+    for kind in [
+        std::io::ErrorKind::NetworkUnreachable,
+        std::io::ErrorKind::HostUnreachable,
+        std::io::ErrorKind::NetworkDown,
+    ] {
+        assert!(retryable_establishment(&RunError::Dial(Transport::Dial(kind))));
+    }
+    assert!(retryable_establishment(&RunError::Dial(Transport::Resolve(
+        std::io::ErrorKind::Other
+    ))));
+    // A CDN answers 5xx while its origin, the Core, restarts.
+    for error in [
+        WsError::Unavailable(521),
+        WsError::Closed,
+        WsError::Io(std::io::ErrorKind::ConnectionReset),
+    ] {
+        assert!(retryable_establishment(&RunError::Dial(Transport::Upgrade(error))));
+    }
+    for error in [
+        WsError::BadStatus,
+        WsError::BadUpgrade,
+        WsError::BadAcceptKey,
+        WsError::Io(std::io::ErrorKind::InvalidData),
+    ] {
+        assert!(!retryable_establishment(&RunError::Dial(Transport::Upgrade(error))));
+    }
+    assert!(!retryable_establishment(&RunError::Dial(Transport::OuterTls(
+        "outer TLS rejected the connection"
+    ))));
     assert!(!retryable_establishment(&RunError::Dial(
         Transport::Redirect(boreas_tunnel::WsEndpointError::RedirectLoop)
     )));
@@ -302,9 +334,23 @@ fn retry_is_limited_to_transient_pre_attach_failures() {
     assert!(!retryable_establishment(&RunError::Attach(
         super::AttachError::Io
     )));
-    assert!(!retryable_establishment(&RunError::Business(
-        super::SessionError::TransportLost
+    for error in [super::AttachError::TransportLost, super::AttachError::HeartbeatTimeout] {
+        assert!(retryable_establishment(&RunError::Attach(error)));
+    }
+    assert!(retryable_establishment(&RunError::AttachTimeout));
+    // This clock is behind the Core's, as it may be right after a reboot.
+    assert!(retryable_establishment(&RunError::Attach(
+        super::AttachError::Attachment(boreas_pki::v4_attach::Error::NotYetValid)
     )));
+    assert!(!retryable_establishment(&RunError::Attach(
+        super::AttachError::Attachment(boreas_pki::v4_attach::Error::InvalidMlDsaSignature)
+    )));
+    assert!(!retryable_establishment(&RunError::Attach(
+        super::AttachError::EpochReplay
+    )));
+    for error in [super::SessionError::TransportLost, super::SessionError::HeartbeatTimeout] {
+        assert!(retryable_establishment(&RunError::Business(error)));
+    }
     assert!(!retryable_establishment(&RunError::Business(
         super::SessionError::Authorization
     )));
@@ -884,40 +930,36 @@ fn production_handoff_only_accepts_fin_for_the_attach_stream() {
     ));
 }
 
+/// Scan until a queued connection shows up; a fresh one may take a moment.
+fn accept_queued(listeners: &[std::net::TcpListener], start: usize) -> usize {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    loop {
+        match accept_scan(listeners, start) {
+            Ok((index, _)) => return index,
+            Err(AcceptScan::Idle) => assert!(std::time::Instant::now() < until),
+            Err(AcceptScan::Bind) => panic!("listener failed"),
+        }
+    }
+}
+
 #[test]
-fn listener_selection_accepts_either_socket_and_enforces_deadline() {
-    use std::{
-        net::{TcpListener, TcpStream},
-        time::{Duration, Instant},
-    };
+fn listener_selection_accepts_either_socket_and_reports_idle() {
+    use std::net::{TcpListener, TcpStream};
     let first = TcpListener::bind("127.0.0.1:0").unwrap();
     let second = TcpListener::bind("127.0.0.1:0").unwrap();
     first.set_nonblocking(true).unwrap();
     second.set_nonblocking(true).unwrap();
     let listeners = [first, second];
     let _client = TcpStream::connect(listeners[1].local_addr().unwrap()).unwrap();
-    let (index, _accepted) =
-        accept_bounded(&listeners, 0, Instant::now() + Duration::from_secs(1)).unwrap();
-    assert_eq!(index, 1);
+    assert_eq!(accept_queued(&listeners, 0), 1);
     let _client = TcpStream::connect(listeners[0].local_addr().unwrap()).unwrap();
-    let (index, _accepted) =
-        accept_bounded(&listeners, 0, Instant::now() + Duration::from_secs(1)).unwrap();
-    assert_eq!(index, 0);
-    assert!(matches!(
-        accept_bounded(&listeners, 0, Instant::now()),
-        Err(RunError::AcceptTimeout)
-    ));
-    assert!(matches!(
-        accept_bounded(&[], 0, Instant::now()),
-        Err(RunError::Bind)
-    ));
+    assert_eq!(accept_queued(&listeners, 0), 0);
+    assert!(matches!(accept_scan(&listeners, 0), Err(AcceptScan::Idle)));
+    assert!(matches!(accept_scan(&[], 0), Err(AcceptScan::Bind)));
 }
 #[test]
 fn a_busy_listener_cannot_hide_the_other_socket() {
-    use std::{
-        net::{TcpListener, TcpStream},
-        time::{Duration, Instant},
-    };
+    use std::net::{TcpListener, TcpStream};
     let first = TcpListener::bind("127.0.0.1:0").unwrap();
     let second = TcpListener::bind("127.0.0.1:0").unwrap();
     first.set_nonblocking(true).unwrap();
@@ -930,12 +972,11 @@ fn a_busy_listener_cannot_hide_the_other_socket() {
     let _busy_b = TcpStream::connect(busy).unwrap();
     let _quiet = TcpStream::connect(quiet).unwrap();
     let listeners = [first, second];
-    let deadline = Instant::now() + Duration::from_secs(1);
-    let (first_index, _) = accept_bounded(&listeners, 0, deadline).unwrap();
+    let first_index = accept_queued(&listeners, 0);
     assert_eq!(first_index, 0);
-    let (second_index, _) = accept_bounded(&listeners, first_index + 1, deadline).unwrap();
     assert_eq!(
-        second_index, 1,
+        accept_queued(&listeners, first_index + 1),
+        1,
         "listener 1 must be served before listener 0's backlog"
     );
 }
@@ -982,7 +1023,11 @@ fn unauthenticated_peer_errors_are_not_retried_as_edge_failures() {
         NamedInnerError::Profile,
     ] {
         assert!(peer_named_rejection(error), "{error}");
-        assert!(!retryable_establishment(&RunError::Named(error)));
+        assert_eq!(
+            retryable_establishment(&RunError::Named(error)),
+            error == NamedInnerError::Transport,
+            "{error}"
+        );
     }
     for error in [
         NamedInnerError::LocalIdentity,
@@ -999,35 +1044,19 @@ fn unauthenticated_peer_errors_are_not_retried_as_edge_failures() {
 }
 
 #[test]
-fn each_handshake_budget_is_clipped_by_the_global_deadline() {
-    use std::time::{Duration, Instant};
-    let soon = Instant::now() + Duration::from_millis(40);
-    let clipped = handshake_deadline(soon).unwrap();
-    assert!(clipped <= soon);
-    assert!(clipped.saturating_duration_since(Instant::now()) <= DIAL_BUDGET);
-    assert!(matches!(
-        handshake_deadline(Instant::now()),
-        Err(RunError::AcceptTimeout)
-    ));
-    let far = Instant::now() + DIAL_BUDGET + Duration::from_secs(30);
-    let bounded = handshake_deadline(far).unwrap();
-    let left = bounded.saturating_duration_since(Instant::now());
-    assert!(left <= DIAL_BUDGET);
-    assert!(left + Duration::from_millis(50) >= DIAL_BUDGET);
-}
-
-#[test]
-fn rejected_peer_backoff_stays_inside_the_original_deadline() {
-    use std::time::{Duration, Instant};
-    let deadline = Instant::now() + Duration::from_millis(5);
+fn rejected_peer_backoff_grows_to_its_cap() {
     let mut rejected = 0u32;
-    let started = Instant::now();
-    reject_pause(&mut rejected, deadline);
+    let started = std::time::Instant::now();
+    reject_pause(&mut rejected);
     assert_eq!(rejected, 1);
-    assert!(started.elapsed() <= REJECT_BACKOFF + Duration::from_millis(50));
-    assert!(Instant::now() <= deadline + Duration::from_millis(50));
-    reject_pause(&mut rejected, Instant::now());
-    assert_eq!(rejected, 2);
+    assert!(started.elapsed() >= REJECT_BACKOFF);
+    rejected = 1_000;
+    let started = std::time::Instant::now();
+    reject_pause(&mut rejected);
+    assert!(started.elapsed() >= REJECT_BACKOFF_CAP);
+    rejected = u32::MAX;
+    reject_pause(&mut rejected);
+    assert_eq!(rejected, u32::MAX);
 }
 
 #[test]

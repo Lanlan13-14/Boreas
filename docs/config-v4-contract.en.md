@@ -108,4 +108,4 @@ boreas /etc/boreas/node.toml
 
 `check` validates the TOML structure, field names, and types. `show --redacted` displays the parsed configuration with secret values redacted. `digest` prints its canonical digest. Start the node by passing the configuration path as the only positional argument.
 
-To generate a fresh isolated lab bundle (one dynamic Core plus one dynamic Edge, with a newly generated test root — lab use only): `boreas config provision-core <out-dir> <core-state-dir> [--port <port>]` (Linux `openssl-inner-tls` builds only; `<core-state-dir>` must match the Core's actual state root).
+To generate a fresh isolated lab bundle (one dynamic Core plus one dynamic Edge, with a newly generated test root — lab use only): `boreas config provision-core <out-dir> [<core-state-dir>] [--advertise <endpoint>] [--port <port>] [--validity-hours <N>]` (Linux `openssl-inner-tls` builds only; `<core-state-dir>` must match the Core's actual state root).

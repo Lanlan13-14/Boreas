@@ -1928,6 +1928,12 @@ fn static_request_without_a_core_assignment_is_refused_before_commit() {
 }
 
 fn drive_attached_owners(use_wss: bool) -> AttachedOwners {
+    drive_attached_owners_with_edge_lag(use_wss, 0)
+}
+
+/// `edge_lag_us` is how far the Edge clock is behind the Core during ATTACH.
+fn drive_attached_owners_with_edge_lag(use_wss: bool, edge_lag_us: u64) -> AttachedOwners {
+    let edge_now_us = real_tls::NOW_US - edge_lag_us;
     let material = real_tls::material();
     let (edge, core) = if use_wss {
         real_tls::wss_pair(&material.edge_client(), &material.core_acceptor())
@@ -1983,7 +1989,7 @@ fn drive_attached_owners(use_wss: bool) -> AttachedOwners {
         request,
         REQUEST_ID,
         REQUEST_KEY,
-        real_tls::NOW_US,
+        edge_now_us,
         now,
         Box::new(EdgeRecorder(Arc::new(Mutex::new(EdgeRecord::default())))),
     )
@@ -2019,7 +2025,7 @@ fn drive_attached_owners(use_wss: bool) -> AttachedOwners {
     assert_eq!(error, BridgeError::Busy);
     core = *returned;
     // Consuming failure returns the real owner, usable to continue the exchange.
-    let (error, returned) = match edge.into_business_session(real_tls::NOW_US, now, 1, 2) {
+    let (error, returned) = match edge.into_business_session(edge_now_us, now, 1, 2) {
         Err(value) => value,
         Ok(_) => panic!("handoff before ingest"),
     };
@@ -2030,7 +2036,7 @@ fn drive_attached_owners(use_wss: bool) -> AttachedOwners {
     let mut committed = false;
     while attached.is_none() || !committed {
         if attached.is_none()
-            && let EdgeAttachEvent::Attached(value) = edge.poll(real_tls::NOW_US, now).unwrap()
+            && let EdgeAttachEvent::Attached(value) = edge.poll(edge_now_us, now).unwrap()
         {
             attached = Some(value);
         }
@@ -2572,8 +2578,19 @@ fn real_seal_binds_address_class_and_utc(use_wss: bool) {
                 - 1
         )
     );
-    assert!(seal.grant().validity().0 == real_tls::NOW_US);
-    assert!(seal.permit().expect("static seal permit").validity().0 == real_tls::NOW_US);
+    // Both start early enough for a peer clock that is slightly behind, but
+    // not before the assignment they depend on.
+    let start = seal.grant().validity().0;
+    assert!(start < real_tls::NOW_US);
+    assert!(
+        start
+            >= seal
+                .assignment()
+                .expect("static seal assignment")
+                .validity()
+                .0
+    );
+    assert_eq!(seal.permit().expect("static seal permit").validity().0, start);
     let expired = [
         seal.grant().validity().1,
         seal.permit().expect("static seal permit").validity().1,
@@ -2759,6 +2776,18 @@ fn edge_attach_rejects_guard_beyond_verified_deadline() {
         Box::new(EdgeRecorder(Arc::new(Mutex::new(EdgeRecord::default())))),
     );
     assert!(matches!(result, Err(AttachError::AccessMismatch)));
+}
+
+/// Right after a reboot the Edge clock may still be behind the Core's. The
+/// grant is signed for a start inside that difference, so the first attachment
+/// succeeds instead of being refused as not yet valid.
+#[test]
+fn an_edge_clock_slightly_behind_the_core_still_attaches() {
+    for use_wss in [false, true] {
+        let owners = drive_attached_owners_with_edge_lag(use_wss, 50_000);
+        assert!(owners.attached.grant.validity().0 <= real_tls::NOW_US - 50_000);
+        assert!(owners.attached.permit.validity().0 >= owners.attached.grant.validity().0);
+    }
 }
 
 #[test]

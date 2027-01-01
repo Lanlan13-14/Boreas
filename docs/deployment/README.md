@@ -44,7 +44,7 @@ sudo install -d -m 0700 /etc/boreas
 sudo boreas config provision-core /etc/boreas-lab --port 7443
 ```
 
-旧两参数形式仍兼容：`boreas config provision-core <out-dir> <core-state-dir> [--port <port>] [--force]`，但显式传入的 `<core-state-dir>` 必须恰等于上面的生产路径，否则明确报 `E_PROVISION_STATE_PATH_MISMATCH` 并打印期望路径（不会静默写到运行时不读的目录）。新增 `--force` 时允许覆盖已存在的 `core.toml`/`edge.toml` 与密钥文件；默认不覆盖。
+旧两参数形式仍兼容：`boreas config provision-core <out-dir> <core-state-dir> [选项]`，但显式传入的 `<core-state-dir>` 必须恰等于上面的生产路径，否则明确报 `E_PROVISION_STATE_PATH_MISMATCH` 并打印期望路径（不会静默写到运行时不读的目录）。新增 `--force` 时允许覆盖已存在的 `core.toml`/`edge.toml` 与密钥文件；默认不覆盖。
 
 生成结果：
 
@@ -52,9 +52,56 @@ sudo boreas config provision-core /etc/boreas-lab --port 7443
 - 预置好的 Core checkpoint / 撤销日志状态文件位于 `/var/lib/boreas/v4/52525252525252525252525252525252/core/default`，owner 为执行命令的用户（用 `sudo` 即为 root，整条链 `0700`）；
 - 本次实验的根私钥与 IdentityAuthority 私钥落盘在 `/etc/boreas-lab/root-keys/`（`network-root-mldsa65.pem`）与 `/etc/boreas-lab/ia-keys/`（`identity-authority-mldsa65.pem`），目录 `0700`、文件 `0600`。这是本实验网络的离线签发根，请离线保管；后续追加 Edge 时复用同一目录，不要每次换根；
 - 配置已包含：`[addressing].dynamic = true`、动态池 `10.20.50.0/26`（租约范围 `10.20.50.10`–`10.20.50.40`）、完整的 21 键动态 `[hop]` 材料、Edge 的 `device-mldsa65-private`、以及启用的 `[business]`（UDP `51820`，含签名 `RouteGrant` 覆盖 `10.20.0.0/16`）；
-- 默认监听与拨号地址都是 `127.0.0.1:7443`。跨两台主机部署时，把 `core.toml` 中 `[[listen]]` 的 `address` 和 `advertise`、以及 `edge.toml` 的 `endpoint` 改成 Core 的可达 IP（例如 `0.0.0.0:7443`、`direct://203.0.113.10:7443` 与 `direct://203.0.113.10:7443`）。
+- 状态签名私钥在 `/etc/boreas-lab/status-keys/`（`status-signer-mldsa65.pem`，`0600`），用于[续期状态快照](#续期状态快照core-每-24-小时必须执行)；
+- 不加 `--advertise` 时只监听 `127.0.0.1`，仅供单机试用。
 
-> **实验材料边界**：`provision-core` 每次运行都会**新生成一对网络根密钥**（并连同 IdentityAuthority 私钥一起落盘到 `root-keys/`/`ia-keys/` 供后续复用）、固定实验 `net_id`、24 小时材料有效期和固定地址段，适合功能验证与联调。正式生产网络请按下一节用离线网络 CA 为既有根体系签发材料。
+跨主机部署时用 `--advertise` 写明 Edge 实际连接的地址，无需再手工修改 `core.toml` 和 `edge.toml`：
+
+```sh
+# Direct
+sudo boreas config provision-core /etc/boreas-lab --advertise direct://203.0.113.10:7443
+# WSS
+sudo boreas config provision-core /etc/boreas-lab --advertise wss://vpn.example.com/tunnel \
+  --certificate-chain fullchain.pem --private-key privkey.pem
+```
+
+该地址会写入签名的 Core 端点、`[[listen]]` 与之后签发的每台 Edge，Core 在所有网卡上监听同一端口。Core 位于 CDN 或端口转发之后、本机端口不同时，再加 `--port <本机端口>`。单 Core 部署事后手工改 `[[listen]]` 与 `endpoint` 仍可工作，但签名端点不会随之改变；多 Core 中继会核对签名端点，不能手工改。
+
+> **实验材料边界**：`provision-core` 每次运行都会**新生成一对网络根密钥**（并连同 IdentityAuthority 私钥一起落盘到 `root-keys/`/`ia-keys/` 供后续复用）、固定实验 `net_id` 和固定地址段。全部材料默认 24 小时后失效，届时须重新生成并重新分发；用 `--validity-hours <N>`（最长 8784）延长，适合功能验证与联调。正式生产网络请按下一节用离线网络 CA 为既有根体系签发材料。
+
+### 续期状态快照（Core 每 24 小时必须执行）
+
+Core 只在持有有效的签名状态快照时接受 Edge，协议规定一份快照最长 24 小时，与 `--validity-hours` 无关。到期前在 Core 主机上执行：
+
+```sh
+sudo boreas config renew-status /etc/boreas-lab/core.toml --signing-dir /etc/boreas-lab
+```
+
+命令签发并验证下一份快照，写入 Core 状态目录。运行中的 Core 几秒内自动采用，无需重启，也不影响在线 Edge。剩余不足 6 小时时 Core 每小时在日志中提醒一次；过期后 Core 保持运行但拒绝所有 Edge，续期后自动恢复。过期状态下启动 Core 会直接报错退出，续期后再启动即可。
+
+`--signing-dir` 只需要 `status-keys/`：它只能签状态快照，可以留在 Core 主机上供定时任务使用；`root-keys/` 与 `ia-keys/` 仍应离线保管。建议用 systemd 定时执行：
+
+```ini
+# /etc/systemd/system/boreas-status.service
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/boreas config renew-status /etc/boreas-lab/core.toml --signing-dir /etc/boreas-lab
+
+# /etc/systemd/system/boreas-status.timer
+[Timer]
+OnCalendar=*-*-* 00/8:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now boreas-status.timer
+```
+
+旧版本生成的网络没有保存状态签名私钥，无法续期，须用新版本重新生成一次：先停止 Core，移走旧的 Core 状态目录，再执行 `provision-core`。
 
 ### 追加签发新的动态 Edge（不换根、不重启 Core）
 
@@ -75,11 +122,11 @@ sudo boreas config admit-edge /etc/boreas-lab/core.toml /etc/boreas-lab/edges/ed
 
 Edge 文件默认是**极简格式**：只有 `endpoint`、`[credential].private`、`[trust]`（静态地址另加一行 `address`），全部签名材料与设备私钥打包在 `bvc2:` 凭据里，因此整个文件都要按私钥保管。`--full-materials` 输出逐项展开的旧格式；已有的完整格式可用 `boreas config minimize-edge <edge.toml> <新文件>` 转换。不写 `--udp-port` 表示允许 overlay 成员间的全部 IPv4 流量。
 
-加 `--static-address 10.20.3.20` 可签发**静态地址** Edge：文件只多一行 `address`，同样需要 `admit-edge`。地址必须在 overlay 网段内，且不能与地址池、Core 或其他设备冲突。同一设备换网络后会立即接管自己的地址，其他设备不能接管。
+加 `--static-address 10.20.3.20` 可签发**静态地址** Edge：文件只多一行 `address`，同样需要 `admit-edge`。地址必须在 overlay 网段内，且不能与地址池、Core 或其他设备冲突。静态 Edge 数量不限：`[addressing].static` 只登记 Core 文档指名的那一台，其余的不要写进去，用 `admit-edge` 登记。同一设备换网络后会立即接管自己的地址，其他设备不能接管。
 
 输出为 `<out-dir>/edge-<device-id>.toml`（文件 `0600`、目录 `0700`；已存在时默认报错，`--force` 才覆盖）。签发时会校验 signing 根公钥 pin 与 Core `[trust].root-pin` 完全一致、4 个私钥文件均为 `0600` 且非 symlink，并在进程内对生成文件跑真实 `load` + `Material::from_config` + `provision(now_us)` 验签，通过才写盘。生成的 Edge 顶层无 `address`，`RouteGrant` 的 `subject_node_id` 等于 `--device-id`。
 
-跨机使用快速实验配置时，在 Core 上改好 `core.toml` 的监听/公布地址与 `edge.toml` 的 `endpoint` 后，安全地把 `edge.toml` 复制到 Edge（其中含有该 Edge 的私钥）：
+跨机使用快速实验配置时，安全地把 `edge.toml` 复制到 Edge（其中含有该 Edge 的私钥）：
 
 ```sh
 sudo install -m 0600 -o root -g root edge.toml /etc/boreas/edge.toml
@@ -383,6 +430,10 @@ Core listener 设 `transport = "wss"`，本机 `address` 绑定 TLS 端口，对
 - **`check` 报未知字段或键组合错误：** 按 JSON 中的 `code` 与 `path` 修改；动态束 21 键必须全写或全不写；`route-grant*` 四键必须成组；静态 Edge 不要写动态束或 `device-*-private`。
 - **`check` 通过但启动报材料/签名错误：** `check` 不验签。检查 `<...>` 是否都已替换为真实材料、PEM 是否为内容而非文件路径、base64 是否带标准 padding、hex 是否小写、`root-pin` 是否 64 位小写 hex、系统时钟是否在有效期内。
 - **动态分配失败：** 核对 Core `[addressing].dynamic = true` 且 `pool` 非空、Core 与动态 Edge 的动态束来自同一 directory/fence/epoch、Edge 两个 device 私钥与 `device-identity` 公钥匹配。
+- **Core 报 `signed status snapshot has expired`：** 执行 [`renew-status`](#续期状态快照core-每-24-小时必须执行) 后再启动。
+- **Edge 一直重连：** 连接中断、CDN 或 Core 不可用时 Edge 不退出，日志中的 `connection lost`、`connection failed` 行给出具体错误和下次重试时间。证书、签名或吊销类错误不会重试。
+- **`attachment is not valid yet`：** Edge 时钟比 Core 慢 60 秒以上，同步时间后自动恢复。
+- **`the server certificate is not trusted`：** Edge 使用系统 CA（Debian/Ubuntu 需安装 `ca-certificates`）；自签 CA 用环境变量 `SSL_CERT_FILE` 指定。
 - **Edge 连接超时或 WSS 失败：** 核对 `advertise` 与 `endpoint` 的 IP/域名、端口与路径一致，防火墙放行 TCP 端口；WSS 另查证书 SAN 是否覆盖域名、完整证书链是否正确。
 - **隧道已建立但业务测试无回包：** 确认两端 `business.enabled = true`；确认目标端口在 `allowed-udp-ports` 列表内（源端口可为随机端口，ACL 会自动放行对应回程四元组；端口 0 与未授权目的端口会被拒绝）；`ip -4 addr` 与 `ip -4 route` 确认隧道接口有对应地址和 `10.20.0.0/16` 路由。
 - **找不到 TUN 或 `ip` 报错：** `sudo modprobe tun`，确认 `/dev/net/tun` 存在且可写，安装 `iproute2`。

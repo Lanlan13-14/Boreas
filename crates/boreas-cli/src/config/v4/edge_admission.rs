@@ -230,7 +230,7 @@ fn record_path(directory: &Path, key_sha256: [u8; 32]) -> PathBuf {
 }
 
 /// Read one bounded, owner-only regular file without following a symlink.
-fn read_private(path: &Path) -> Option<String> {
+pub fn read_private(path: &Path) -> Option<String> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)

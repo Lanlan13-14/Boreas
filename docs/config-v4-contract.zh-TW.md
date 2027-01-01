@@ -108,4 +108,4 @@ boreas /etc/boreas/node.toml
 
 `check` 驗證 TOML 結構、欄位名稱和型別。`show --redacted` 顯示已遮蔽機密值的設定；`digest` 輸出標準化摘要。啟動節點時將設定路徑作為唯一位置參數。
 
-快速產生一套隔離的單 Core + 動態 Edge 實驗材料（每次產生全新測試根，僅供實驗環境）：`boreas config provision-core <out-dir> <core-state-dir> [--port <port>]`（僅 Linux `openssl-inner-tls` 建置；`<core-state-dir>` 須對應 Core 實際狀態根）。
+快速產生一套隔離的單 Core + 動態 Edge 實驗材料（每次產生全新測試根，僅供實驗環境）：`boreas config provision-core <out-dir> [<core-state-dir>] [--advertise <endpoint>] [--port <port>] [--validity-hours <N>]`（僅 Linux `openssl-inner-tls` 建置；`<core-state-dir>` 須對應 Core 實際狀態根）。

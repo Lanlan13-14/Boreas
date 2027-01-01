@@ -389,7 +389,7 @@ mod tests {
     #[allow(unused_imports)]
     use std::os::unix::fs::MetadataExt;
     use super::*;
-    use crate::config::v4::control_provision::{ensure_0700_chain, provision_to_dir_opts};
+    use crate::config::v4::control_provision::{Entrance, ProvisionOptions, ensure_0700_chain, provision_to_dir_opts};
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -502,7 +502,7 @@ mod tests {
         };
         let cfg_dir = root.join("cfg");
         std::fs::create_dir_all(&cfg_dir).unwrap();
-        let (core_toml, _edge_toml) = provision_to_dir_opts(&cfg_dir, &state_dir, free_port, 300, false).unwrap();
+        let (core_toml, _edge_toml) = provision_to_dir_opts(&cfg_dir, &state_dir, &ProvisionOptions { entrance: Entrance::loopback(free_port), ..Default::default() }).unwrap();
         // Load offline issuer from persisted root/IA keys in cfg_dir.
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_micros() as u64;
         let issuer = OfflineAuthorityMaterial::load_from_core(&core_toml, &cfg_dir, now).expect("load offline issuer");
@@ -575,7 +575,7 @@ mod tests {
 
     #[test]
     fn end_to_end_online_enrollment_over_real_wss_tls() {
-        use crate::config::v4::control_provision::{ensure_0700_chain, provision_to_dir_opts};
+        use crate::config::v4::control_provision::{Entrance, ProvisionOptions, ensure_0700_chain, provision_to_dir_opts};
         use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
         use openssl::ssl::{SslAcceptor, SslMethod};
         use openssl::x509::X509NameBuilder;
@@ -599,7 +599,7 @@ mod tests {
         };
         let cfg_dir = root.join("cfg");
         std::fs::create_dir_all(&cfg_dir).unwrap();
-        let (core_toml, _) = provision_to_dir_opts(&cfg_dir, &state_dir, free_port, 300, false).unwrap();
+        let (core_toml, _) = provision_to_dir_opts(&cfg_dir, &state_dir, &ProvisionOptions { entrance: Entrance::loopback(free_port), ..Default::default() }).unwrap();
 
         // 2. Self-signed outer TLS cert with SAN=IP:127.0.0.1 + DNS:localhost, and CA trust for client.
         let ec_pkey = openssl::ec::EcKey::generate(&openssl::ec::EcGroup::from_curve_name(openssl::nid::Nid::X9_62_PRIME256V1).unwrap()).unwrap();

@@ -9,11 +9,16 @@
 * `[business]` is on by default. With no port lists, all non-fragmented IPv4 traffic between overlay members is allowed; list ports to restrict it, or set `enabled = false`.
 * Edges other than the one named in the Core document must be admitted with `boreas config admit-edge`. A running Core picks the record up without a restart.
 * `issue-dynamic-edge` writes a minimal document with a bundled `bvc1:` credential; `--full-materials` keeps the old form and `minimize-edge` converts existing files. Without `--udp-port` no port restriction is written.
+* `provision-core` also writes the status signer's key to `status-keys/`. The Core needs a new status snapshot at least every 24 hours: schedule `boreas config renew-status`. Networks provisioned by older versions have no such key and must be provisioned once more.
+* A Core waits for Edges without a limit instead of exiting after 60 seconds, and keeps running while its status snapshot is expired, refusing Edges until it is renewed.
 * Edges request 24 h attachments instead of 300 s, still capped by every signed window behind them. Revocation remains checked live by the Core.
 
 ### Added
 
 * One Core serves many Edges at once over a single TUN, including Edge-to-Edge traffic, and keeps running when sessions end. Its data plane uses several threads.
+* `boreas config renew-status` signs the Core's next status snapshot; a running Core takes it over without a restart and asks for it six hours ahead.
+* `provision-core --advertise` signs the `direct://` or `wss://` address Edges really connect to, and `--validity-hours` extends the 24 h default lifetime of the material. TLS certificates follow it, also in `issue-dynamic-edge`.
+* An Edge logs every lost connection and failed attempt with its error and the time of the next one.
 * `issue-dynamic-edge --static-address` issues static Edges. Any number can be online next to dynamic ones, and each keeps its address across reconnects.
 * A Core stops cleanly on SIGTERM and SIGINT, and reports refused connections on stderr by error code.
 * Edges re-authenticate automatically after expiry, connection loss or a Core restart. Refused attachments stay terminal.
@@ -21,6 +26,10 @@
 
 ### Fixed
 
+* The status snapshot of a provisioned Core expired after 30 minutes and could not be renewed. An expired, an invalid and an absent snapshot are now reported as different errors.
+* An Edge exited when a CDN or a restarted Core cut its connection, answered with a 5xx status, or could not be resolved or reached.
+* An Edge whose clock was slightly behind the Core, as after a reboot, refused its attachment and exited. Up to 60 seconds are tolerated now, and beyond that it retries.
+* Release builds found no CA certificates and refused every WSS server without `SSL_CERT_FILE`. They also looked for `openssl.cnf` in a directory of the build machine.
 * A Core could not start a second time on its own state.
 * Every session ended after 300 seconds and the Edge process exited.
 * An Edge renewed its lease only once per session, and lease confirmation failed once an epoch reached 24.

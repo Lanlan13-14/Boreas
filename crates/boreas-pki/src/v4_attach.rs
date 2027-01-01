@@ -581,6 +581,25 @@ impl VerifiedCoreOperational {
     }
 }
 
+/// Start of a window signed at `now_us` for a peer that checks it at once.
+///
+/// The peer compares the start with its own clock. Two synchronised hosts
+/// still differ by milliseconds, and one that just booted by seconds, so a
+/// window starting at the signer's exact time is refused as not yet valid by
+/// every peer whose clock is behind. The start moves back by the tolerated
+/// clock difference but never before the start of any window it depends on.
+#[must_use]
+pub fn peer_window_start(now_us: u64, depends_on: &[u64]) -> u64 {
+    depends_on
+        .iter()
+        .copied()
+        .fold(
+            now_us.saturating_sub(crate::CLOCK_ROLLBACK_TOLERANCE_US).max(1),
+            u64::max,
+        )
+        .min(now_us)
+}
+
 fn within((not_before, expires): (u64, u64), now_us: u64) -> bool {
     now_us >= not_before && now_us < expires
 }

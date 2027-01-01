@@ -188,7 +188,7 @@ fn collect_logs(lab_pids: &[u32]) -> String {
 fn three_core_business_relay_over_kernel_tun() {
     use crate::config::v4::control_provision::{
         provision_multi_core, render_core_toml,
-        render_edge_toml, MultiCoreSpec,
+        render_edge_toml, Entrance, MultiCoreSpec,
     };
     use openssl::pkey::{KeyType, PKey};
 
@@ -394,7 +394,7 @@ fn three_core_business_relay_over_kernel_tun() {
             &slot,
             Some((&member.bundle, member.bundle.lease_policy, &dev.0)),
             &static_entry,
-            ports[index],
+            &Entrance::loopback(ports[index]),
             &pool_cidr,
         );
         // listen binds the bridge address; advertise MUST equal the signed
@@ -436,7 +436,7 @@ fn three_core_business_relay_over_kernel_tun() {
             Some(&slot_identities[core_index].0),
             "Edge/Core DeviceIdentity envelope mismatch for slot {core_index}"
         );
-        let text = render_edge_toml(pc, &slot, Some(dev), Some(&member.bundle), true, ports[core_index]);
+        let text = render_edge_toml(pc, &slot, Some(dev), Some(&member.bundle), true, &Entrance::loopback(ports[core_index]));
         let text = rewrite(&text, "", "", &format!("direct://{}:{}", listen[core_index], ports[core_index]));
         let _ = ns_ip;
         let path = cfg_dir.join(name);

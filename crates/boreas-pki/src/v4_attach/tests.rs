@@ -570,6 +570,18 @@ fn validity_is_half_open_and_not_yet_valid_is_rejected() {
 }
 
 #[test]
+fn a_peer_window_starts_early_but_inside_every_window_it_depends_on() {
+    let tolerance = crate::CLOCK_ROLLBACK_TOLERANCE_US;
+    let now = 10 * tolerance;
+    assert_eq!(peer_window_start(now, &[]), now - tolerance);
+    assert_eq!(peer_window_start(now, &[0, 1]), now - tolerance);
+    assert_eq!(peer_window_start(now, &[now - 5, now - 9]), now - 5);
+    // Never in the signer's future, and never the forbidden zero start.
+    assert_eq!(peer_window_start(now, &[now + 1]), now);
+    assert_eq!(peer_window_start(5, &[]), 1);
+}
+
+#[test]
 fn wrong_signature_and_wrong_runtime_key_fail() {
     let fixture = fixture();
     let signer = signer(&fixture);
@@ -1174,13 +1186,15 @@ fn dynamic_certificate_is_persisted_before_publication_and_replayed_exactly() {
     };
     assert_eq!(cert, retry);
     let envelope = crate::v4_dynamic_lease::SignedLease::decode(&retry).unwrap();
+    let issued = signer.issue_start(&directory, &attachment, NOW);
+    assert!(issued < NOW, "a peer clock behind this one must accept the lease");
     crate::v4_dynamic_lease::verify(
         &envelope,
         &f.core,
         &directory,
         &attachment,
         binding,
-        NOW,
+        issued,
         NOW + 100,
         NOW + 1,
     )
@@ -1192,7 +1206,7 @@ fn dynamic_certificate_is_persisted_before_publication_and_replayed_exactly() {
             &directory,
             &attachment,
             binding,
-            NOW,
+            issued,
             NOW + 100,
             NOW + 100
         )
@@ -1208,7 +1222,7 @@ fn dynamic_certificate_is_persisted_before_publication_and_replayed_exactly() {
                 &directory,
                 &attachment,
                 binding,
-                NOW,
+                issued,
                 NOW + 100,
                 NOW + 1
             )
@@ -1862,7 +1876,8 @@ fn dispatch_renew_commits_one_snapshot_and_failure_writes_no_row() {
     )
     .unwrap();
     assert_eq!(accepted.binding(), next_binding);
-    assert!(accepted.issued() > NOW && accepted.expires() > accepted.issued());
+    assert!(accepted.issued() <= NOW + 1 && accepted.expires() > accepted.issued());
+    assert!(accepted.issued() >= attachment.validity().0);
     crate::v4_dynamic_lease::verify(
         &renewed_signed,
         &f.core,
@@ -2341,7 +2356,7 @@ mod current_lease_regressions {
             assert!(before.windows(encoded.len()).any(|window| window == encoded));
             assert_eq!(std::fs::read(path).unwrap(), before);
             crate::v4_dynamic_lease::verify(&current.certificate, &f.core, directory, attachment,
-                binding, NOW, NOW + 100, NOW).unwrap();
+                binding, signer.issue_start(directory, attachment, NOW), NOW + 100, NOW).unwrap();
             let again = current_lease(a, access, attachment, directory, signer, binding,
                 LeaseTime::from_micros(NOW)).unwrap();
             assert_eq!(again.certificate.encode().unwrap(), encoded);

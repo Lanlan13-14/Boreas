@@ -1528,6 +1528,9 @@ impl<'a> SessionPump<'a> {
                 let outcome = if self.window_closing() {
                     Ok(SESSION_EXPIRED.to_owned())
                 } else if connection_ended(&error) {
+                    if self.spec.is_edge {
+                        eprintln!("boreas: connection lost: {error}");
+                    }
                     Ok(SESSION_PEER_CLOSED.to_owned())
                 } else {
                     Err(error)
@@ -1543,8 +1546,12 @@ pub const SESSION_EXPIRED: &str = "business-pump-finished";
 /// The authenticated connection is gone.
 pub const SESSION_PEER_CLOSED: &str = "business-peer-closed";
 
+/// A Core that stops answering renewals is a lost connection too: the next
+/// attachment asks it for a lease again.
+const RENEW_TIMEOUT: &str = "renew transaction timed out";
+
 fn connection_ended(error: &str) -> bool {
-    ["Protocol", "Closed", "Deadline", "Transport", "HeartbeatTimeout"]
+    ["Protocol", "Closed", "Deadline", "Transport", "HeartbeatTimeout", RENEW_TIMEOUT]
         .iter()
         .any(|kind| error.contains(kind))
 }
@@ -1819,7 +1826,7 @@ impl SessionPump<'_> {
             }
         }
         if !done && now_us.saturating_sub(self.renew_start_us) > 15_000_000 {
-            return Err("renew transaction timed out".into());
+            return Err(RENEW_TIMEOUT.into());
         }
         if done {
             // The owner consumed the store; take it back for the next turn.

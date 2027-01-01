@@ -439,3 +439,58 @@ fn permanently_blocked_ciphertext_output_expires_original_queue_deadline() {
         io::ErrorKind::TimedOut
     );
 }
+
+/// A proxy that drops a connection sends no close_notify. That is a lost
+/// transport, reported the same way through every layer above this one.
+#[test]
+fn a_cut_connection_is_an_ended_transport_not_an_unknown_error() {
+    use crate::ws::{WsLimits, WsRole, WsStream};
+    fn cut(mut step: impl FnMut() -> io::Result<()>) -> io::Error {
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            match step() {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => return e,
+            }
+            assert!(Instant::now() < until, "the cut was never reported");
+        }
+    }
+    let (mut client, server) = pair();
+    client.enable_progress().unwrap();
+    drop(server);
+    let mut out = [0; 16];
+    let error = cut(|| {
+        client.progress_io()?;
+        client.read(&mut out).map(|n| assert_ne!(n, 0))
+    });
+    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+
+    // An outstanding read makes the progress step itself observe the cut.
+    let (client, server) = pair();
+    let mut ws = WsStream::new(client, WsRole::Client, WsLimits::default());
+    ws.enable_progress().unwrap();
+    assert_eq!(
+        ws.read(&mut out).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    drop(server);
+    let error = cut(|| ws.progress_io().map(|_| ()));
+    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+
+    // A write finds the cut first when nothing was being read.
+    let (mut client, server) = pair();
+    client.enable_progress().unwrap();
+    drop(server);
+    let error = cut(|| {
+        client.write_all(b"late")?;
+        client.progress_io().map(|_| ())
+    });
+    assert!(
+        matches!(
+            error.kind(),
+            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset | io::ErrorKind::UnexpectedEof
+        ),
+        "{error:?}"
+    );
+}

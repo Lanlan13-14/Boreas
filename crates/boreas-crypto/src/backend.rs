@@ -228,6 +228,9 @@ pub enum BackendError {
     OpenSslConfiguration,
     /// The handshake did not complete.
     Handshake,
+    /// The byte stream under the handshake failed, ended or timed out. The peer
+    /// neither refused this identity nor was refused.
+    Transport,
     /// OpenSSL completed the handshake but certificate verification failed.
     PeerCertificateVerification,
     /// The peer presented a verified certificate with the wrong key type.
@@ -258,6 +261,7 @@ impl core::fmt::Debug for BackendError {
             Self::LocalIdentityMismatch => write!(formatter, "LocalIdentityMismatch"),
             Self::OpenSslConfiguration => write!(formatter, "OpenSslConfiguration"),
             Self::Handshake => write!(formatter, "Handshake"),
+            Self::Transport => write!(formatter, "Transport"),
             Self::PeerCertificateVerification => {
                 write!(formatter, "PeerCertificateVerification")
             }
@@ -357,7 +361,7 @@ impl<S: Read + Write> EstablishedStream<S> {
     /// zero. Callers on dedicated authenticated paths must not report the
     /// latter as a successful shutdown.
     pub fn read_with_authenticated_eof(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let read = self.stream.read(buf)?;
+        let read = self.read(buf)?;
         if read == 0
             && !buf.is_empty()
             && !self
@@ -406,21 +410,63 @@ fn map_tls_io_error(error: openssl::ssl::Error) -> io::Error {
     } else {
         // Preserve an actual transport failure (including a typed v4
         // heartbeat timeout), but do not expose OpenSSL's diagnostic stack.
-        error
-            .into_io_error()
-            .unwrap_or_else(|_| io::Error::other("TLS record I/O failed"))
+        error.into_io_error().unwrap_or_else(|error| {
+            transport_loss(&error).map_or_else(
+                || io::Error::other("TLS record I/O failed"),
+                io::Error::from,
+            )
+        })
     }
+}
+
+/// How the byte stream under a TLS connection was lost, when OpenSSL reports
+/// that without an I/O error.
+///
+/// A stream that ends without `close_notify` has its own reason code. A failed
+/// write leaves a system error on OpenSSL's stack, and the I/O error of the
+/// stream is then not available; after an end of the stream this is the alert
+/// that could not be sent any more. Anything else on the stack, such as a bad
+/// record or an alert of the peer, is a TLS failure and gives `None`.
+#[must_use]
+pub fn transport_loss(error: &openssl::ssl::Error) -> Option<io::ErrorKind> {
+    // OpenSSL headers: ERR_LIB_SYS, ERR_LIB_SSL and
+    // SSL_R_UNEXPECTED_EOF_WHILE_READING.
+    let system = |e: &openssl::error::Error| e.library_code() == 2;
+    let ended = |e: &openssl::error::Error| e.library_code() == 20 && e.reason_code() == 294;
+    let stack = error.ssl_error().map_or(&[][..], ErrorStack::errors);
+    match stack {
+        [first, rest @ ..] if ended(first) && rest.iter().all(system) => {
+            Some(io::ErrorKind::UnexpectedEof)
+        }
+        _ if error.code() == ErrorCode::SYSCALL
+            && error.io_error().is_none()
+            && stack.iter().all(system) =>
+        {
+            Some(io::ErrorKind::BrokenPipe)
+        }
+        _ => None,
+    }
+}
+
+/// [`transport_loss`] for an error that passed through `Read` or `Write`.
+#[must_use]
+pub fn io_transport_loss(error: &io::Error) -> Option<io::ErrorKind> {
+    transport_loss(error.get_ref()?.downcast_ref::<openssl::ssl::Error>()?)
+}
+
+fn blocking_io_error(error: io::Error) -> io::Error {
+    io_transport_loss(&error).map_or(error, io::Error::from)
 }
 
 impl<S: Read + Write> Read for EstablishedStream<S> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.stream.read(buf)
+        self.stream.read(buf).map_err(blocking_io_error)
     }
 }
 
 impl<S: Read + Write> Write for EstablishedStream<S> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.stream.write(buf)
+        self.stream.write(buf).map_err(blocking_io_error)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -436,6 +482,24 @@ pub enum DriveState {
     /// The TLS handshake finished locally; call [`HandshakeDriver::finish`] to
     /// run the same certificate/negotiation checks as the blocking API.
     Complete,
+}
+
+/// Separate a lost transport from a handshake that failed on its own terms.
+///
+/// Only an I/O error of the byte stream, or its end in the middle of the
+/// handshake, counts as transport loss. An alert, a certificate refusal and
+/// every other TLS failure stays [`BackendError::Handshake`].
+fn handshake_failure<S>(error: &openssl::ssl::HandshakeError<S>) -> BackendError {
+    use openssl::ssl::HandshakeError;
+    let error = match error {
+        HandshakeError::SetupFailure(_) => return BackendError::Handshake,
+        HandshakeError::Failure(stream) | HandshakeError::WouldBlock(stream) => stream.error(),
+    };
+    if transport_loss(error).is_some() || error.io_error().is_some() {
+        BackendError::Transport
+    } else {
+        BackendError::Handshake
+    }
 }
 
 /// Non-blocking handshake driver for a WebSocket payload byte stream.
@@ -692,7 +756,7 @@ impl OpenSslConnector {
         let stream = self
             .new_ssl()?
             .connect(transport)
-            .map_err(|_| BackendError::Handshake)?;
+            .map_err(|error| handshake_failure(&error))?;
         finish_established(stream, self.policy)
     }
 
@@ -764,7 +828,7 @@ impl OpenSslAcceptor {
         let stream = self
             .new_ssl()?
             .accept(transport)
-            .map_err(|_| BackendError::Handshake)?;
+            .map_err(|error| handshake_failure(&error))?;
         finish_established(stream, self.policy)
     }
 
