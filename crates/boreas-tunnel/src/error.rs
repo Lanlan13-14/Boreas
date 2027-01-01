@@ -16,6 +16,10 @@ use crate::relay::RelayError;
 use crate::resource::AdmissionError;
 use crate::ws::WsError;
 
+/// The server certificate did not verify against the trusted CAs or the name.
+pub(crate) const UNTRUSTED_OUTER_CERTIFICATE: &str =
+    "the server certificate is not trusted; check its name, the CA bundle of this host or SSL_CERT_FILE";
+
 /// Why a `SessionHello` / `SessionAccept` was rejected. The variants are the
 /// authorization decisions themselves, so callers and tests can assert on the
 /// exact rule that fired without parsing text.
