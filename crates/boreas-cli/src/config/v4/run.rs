@@ -104,13 +104,6 @@ pub(crate) fn start_with_provider(
     }
 }
 
-/// Decide whether one argument has the v4 configuration path *shape*.
-///
-/// This is intentionally a grammar check, not a filesystem probe: an unknown
-/// bare word stays an unknown subcommand and is never `stat`ed. Accepted
-/// shapes are an absolute path, anything containing a separator (including
-/// `./`), or a lower-case `.toml` file name. The guarded source layer still
-/// rejects parent components, the bare root and an empty path.
 /// The verified private state directory of the Core `config` describes.
 #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
 pub(crate) fn core_state_root(config: &super::model::Config) -> Result<std::path::PathBuf, String> {
@@ -125,6 +118,13 @@ pub(crate) fn admitted_edges_directory(
     native::admitted_edges_directory(config).ok()
 }
 
+/// Decide whether one argument has the v4 configuration path *shape*.
+///
+/// This is intentionally a grammar check, not a filesystem probe: an unknown
+/// bare word stays an unknown subcommand and is never `stat`ed. Accepted
+/// shapes are an absolute path, anything containing a separator (including
+/// `./`), or a lower-case `.toml` file name. The guarded source layer still
+/// rejects parent components, the bare root and an empty path.
 pub(crate) fn path_argument(args: &[String]) -> Option<&str> {
     let [argument] = args else {
         return None;

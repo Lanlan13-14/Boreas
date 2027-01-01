@@ -1792,7 +1792,11 @@ where
             // 8. Revocation/ownership freshness for every live session.
             if last_freshness.elapsed() >= FRESHNESS_INTERVAL {
                 last_freshness = Instant::now();
-                status_renewal.run(startup, observe_time(utc_floor).unwrap_or(0));
+                // Never with a made-up time: the status store would take it for
+                // a clock rollback and stay latched. The refresh reports it.
+                if let Ok(utc) = observe_time(utc_floor) {
+                    status_renewal.run(startup, utc);
+                }
                 if let Err(error) = refresh_core_freshness(startup, &sessions, utc_floor) {
                     break 'run_core Err(error);
                 }
