@@ -303,10 +303,34 @@ impl std::io::Write for DuplexStreamAdapter {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> { self.inner.write(b) }
     fn flush(&mut self) -> std::io::Result<()> { self.inner.flush() }
 }
+/// The Core also hands ordinary tunnel peers on through this adapter, so every
+/// transport hook must reach the real stream. A trait default here would
+/// refuse the WSS heartbeat, drop socket timeouts or hide queued output. Only
+/// `is_raw_socket` keeps its default: this adapter is never the raw socket.
 impl boreas_tunnel::stream::Duplex for DuplexStreamAdapter {
     fn has_buffered_input(&self) -> bool {
         self.prefix_pos < self.prefix.len() || self.inner.has_buffered_input()
     }
+    fn send_close_notify(&mut self) -> std::io::Result<()> { self.inner.send_close_notify() }
+    fn enable_progress(&mut self) -> std::io::Result<bool> { self.inner.enable_progress() }
+    fn progress_io(&mut self) -> std::io::Result<boreas_tunnel::stream::ProgressIo> { self.inner.progress_io() }
+    fn has_pending_output(&self) -> bool { self.inner.has_pending_output() }
+    fn wait_progress(&self, timeout: Duration, write: bool) -> std::io::Result<()> {
+        // The replayed byte is above the socket; waiting there would miss it.
+        if self.prefix_pos < self.prefix.len() { return Ok(()); }
+        self.inner.wait_progress(timeout, write)
+    }
+    fn readiness_fd(&self) -> Option<i32> { self.inner.readiness_fd() }
+    fn configure_v4_wss_heartbeat(
+        &mut self,
+        interval: Option<boreas_tunnel::ws::WsKeepaliveInterval>,
+    ) -> std::io::Result<()> {
+        self.inner.configure_v4_wss_heartbeat(interval)
+    }
+    fn next_wss_heartbeat_wake(&self) -> Option<std::time::Instant> { self.inner.next_wss_heartbeat_wake() }
+    fn v4_wss_matched_pongs(&self) -> Option<u64> { self.inner.v4_wss_matched_pongs() }
+    fn set_io_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> { self.inner.set_io_timeout(timeout) }
+    fn clear_handshake_deadline(&self) -> std::io::Result<()> { self.inner.clear_handshake_deadline() }
 }
 
 pub fn connect_transport_endpoint(endpoint: &str) -> Result<InviteIo, String> {
@@ -391,6 +415,86 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    /// The Core wraps every WSS tunnel peer in the replay adapter. Each hook
+    /// must reach the wrapped stream; a trait default broke ATTACH over WSS.
+    #[test]
+    fn replay_adapter_forwards_transport_hooks() {
+        use boreas_tunnel::stream::{Duplex, ProgressIo};
+        use std::io::{Read, Write};
+        use std::sync::{Arc, Mutex};
+
+        struct Probe(Arc<Mutex<Vec<&'static str>>>);
+        impl Probe {
+            fn hit(&self, name: &'static str) { self.0.lock().unwrap().push(name); }
+        }
+        impl Read for Probe {
+            fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> { b[0] = 7; Ok(1) }
+        }
+        impl Write for Probe {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> { Ok(b.len()) }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        impl Duplex for Probe {
+            fn has_buffered_input(&self) -> bool { false }
+            fn send_close_notify(&mut self) -> std::io::Result<()> { self.hit("close_notify"); Ok(()) }
+            fn enable_progress(&mut self) -> std::io::Result<bool> { self.hit("enable"); Ok(true) }
+            fn progress_io(&mut self) -> std::io::Result<ProgressIo> {
+                self.hit("progress");
+                Ok(ProgressIo { advanced: true, ..Default::default() })
+            }
+            fn has_pending_output(&self) -> bool { true }
+            fn wait_progress(&self, timeout: Duration, write: bool) -> std::io::Result<()> {
+                assert_eq!((timeout, write), (Duration::from_millis(7), true));
+                self.hit("wait");
+                Ok(())
+            }
+            fn readiness_fd(&self) -> Option<i32> { Some(42) }
+            fn configure_v4_wss_heartbeat(
+                &mut self,
+                interval: Option<boreas_tunnel::ws::WsKeepaliveInterval>,
+            ) -> std::io::Result<()> {
+                assert!(interval.is_some());
+                self.hit("heartbeat");
+                Ok(())
+            }
+            fn next_wss_heartbeat_wake(&self) -> Option<std::time::Instant> { Some(std::time::Instant::now()) }
+            fn v4_wss_matched_pongs(&self) -> Option<u64> { Some(3) }
+            fn set_io_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+                assert_eq!(timeout, Some(Duration::from_millis(5)));
+                self.hit("timeout");
+                Ok(())
+            }
+            fn clear_handshake_deadline(&self) -> std::io::Result<()> { self.hit("clear"); Ok(()) }
+        }
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut io = DuplexStreamAdapter { inner: Box::new(Probe(calls.clone())), prefix: vec![0x16], prefix_pos: 0 };
+        // A replayed byte is readable at once, whatever the socket reports.
+        assert!(io.has_buffered_input());
+        io.wait_progress(Duration::ZERO, false).unwrap();
+        assert!(calls.lock().unwrap().is_empty());
+        let mut byte = [0u8; 4];
+        assert_eq!(io.read(&mut byte).unwrap(), 1);
+        assert_eq!(byte[0], 0x16);
+        assert!(!io.has_buffered_input());
+
+        io.configure_v4_wss_heartbeat(Some(boreas_tunnel::ws::WsKeepaliveInterval::new(30).unwrap())).unwrap();
+        assert!(io.enable_progress().unwrap());
+        assert!(io.progress_io().unwrap().advanced);
+        io.wait_progress(Duration::from_millis(7), true).unwrap();
+        io.set_io_timeout(Some(Duration::from_millis(5))).unwrap();
+        io.clear_handshake_deadline().unwrap();
+        io.send_close_notify().unwrap();
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["heartbeat", "enable", "progress", "wait", "timeout", "clear", "close_notify"]
+        );
+        assert!(io.has_pending_output());
+        assert_eq!(io.readiness_fd(), Some(42));
+        assert!(io.next_wss_heartbeat_wake().is_some());
+        assert_eq!(io.v4_wss_matched_pongs(), Some(3));
+    }
 
     #[test]
     fn end_to_end_online_enrollment_over_real_tcp_loopback() {

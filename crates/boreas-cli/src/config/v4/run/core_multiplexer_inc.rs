@@ -905,7 +905,7 @@ fn core_data_plane(setup: DataPlaneSetup) {
                 }
             }
             match router.turn() {
-                Ok(moved) => { pass_moved |= moved; progressed |= moved; }
+                Ok(moved) => pass_moved |= moved,
                 Err(error) => {
                     report(DataPlaneEvent::Fatal(format!("shared TUN failed: {error:?}")));
                     return;
@@ -941,6 +941,9 @@ fn core_data_plane(setup: DataPlaneSetup) {
                     router.deliver_relay_inbound(pkts);
                 }
             }
+            // Session work counts too: when another thread reads the packets, this
+            // router moves none, and the wait below would back off as if idle.
+            progressed |= pass_moved;
             if !pass_moved {
                 break;
             }

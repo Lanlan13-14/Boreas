@@ -8,6 +8,7 @@ use crate::{
     v4_session_bridge::{BridgeError, SessionBridge},
     v4_stream::StreamId,
 };
+use boreas_proto::v4::frame::HEADER_LEN;
 use std::{
     collections::VecDeque,
     io::{self, Read, Write},
@@ -16,8 +17,29 @@ use std::{
 };
 
 const CAP: usize = 8 * 1024 * 1024;
-/// One maximal STREAM_DATA payload per direction and turn.
+/// Largest STREAM_DATA payload accepted per read.
 const QUANTUM: usize = 16 * 1024;
+/// STREAM_DATA payload this end sends per frame. A 16 KiB payload plus its mux
+/// header exceeds one TLS record, so each full frame would cost a second,
+/// nearly empty record in every TLS layer. Leaving room for the mux header, the
+/// inner record, a masked WebSocket header and the outer record keeps one frame
+/// in one record on Direct and on WSS. This only sends less than the peer's
+/// advertised `max_frame`; no limit changes.
+const SEND_QUANTUM: usize =
+    QUANTUM - (HEADER_LEN + TLS_RECORD_OVERHEAD + WS_CLIENT_HEADER + TLS_RECORD_OVERHEAD);
+/// TLS 1.3 record header, inner content type and AEAD tag.
+const TLS_RECORD_OVERHEAD: usize = 5 + 1 + 16;
+/// RFC 6455 header of a masked frame with a 16-bit length.
+const WS_CLIENT_HEADER: usize = 2 + 2 + 4;
+// One full frame stays within one record per TLS layer, and its outer
+// ciphertext fits the outer TLS queue in one piece.
+const _: () = {
+    let max_plaintext = 16 * 1024;
+    let inner = SEND_QUANTUM + HEADER_LEN;
+    let outer = inner + TLS_RECORD_OVERHEAD + WS_CLIENT_HEADER;
+    assert!(inner <= max_plaintext && outer <= max_plaintext);
+    assert!(outer + TLS_RECORD_OVERHEAD <= crate::stream::queued_tls::QUEUE_BYTES);
+};
 
 struct State {
     to_owner: VecDeque<u8>,
@@ -125,7 +147,7 @@ impl BusinessPipeOwner {
         for _ in 0..8 {
             if state.to_owner.is_empty() { break; }
             let bytes = &mut self.scratch;
-            let len = state.to_owner.len().min(QUANTUM);
+            let len = state.to_owner.len().min(SEND_QUANTUM);
             let (front, back) = state.to_owner.as_slices();
             let first = front.len().min(len);
             bytes[..first].copy_from_slice(&front[..first]);
@@ -160,7 +182,6 @@ impl BusinessPipeOwner {
                 Ok(n) => {
                     state.to_worker.extend(&bytes[..n]);
                     progressed = true;
-                    if n < bytes.len().min(QUANTUM) { break; }
                 }
                 Err(BridgeError::Busy) => break,
                 Err(e) => {

@@ -485,6 +485,34 @@ fn real_pq_two_business_streams_packets_bad_identity_revocation_and_tun_boundary
         thread::yield_now();
     }
     assert_eq!(received, burst);
+    // Mixed packet sizes through a receive buffer that earlier bursts already
+    // filled. One E2E record carries 16 KiB; the first packet shifts the stream
+    // so that the length prefix of packet 24 ends before that boundary, ends on
+    // it, is split by it, or starts on it.
+    for start in 16_381..=16_384usize {
+        let mut mixed: Vec<Vec<u8>> = (0..60usize)
+            .map(|i| packet([10, 1, 0, 2], [10, 1, 0, 1], &vec![i as u8; 1 + (i * 389) % 1400]))
+            .collect();
+        let offset = |packets: &[Vec<u8>]| packets[..24].iter().map(|p| p.len() + 2).sum::<usize>();
+        let shift = start - offset(&mixed);
+        mixed[0] = packet([10, 1, 0, 2], [10, 1, 0, 1], &vec![0xAA; 1 + shift]);
+        assert_eq!(offset(&mixed), start);
+        for p in &mixed {
+            ta.inject(p).unwrap();
+        }
+        let mut received = Vec::new();
+        while Instant::now() < deadline && received.len() < mixed.len() {
+            a.poll_authorized(now, now_us).unwrap();
+            b.poll_authorized(now, now_us).unwrap();
+            oa.tick().unwrap();
+            ob.tick().unwrap();
+            while let Some(p) = hb.read_packet().unwrap() {
+                received.push(p);
+            }
+            thread::yield_now();
+        }
+        assert_eq!(received, mixed);
+    }
     for _ in 0..64 {
         a.poll_authorized(now, now_us).unwrap();
         b.poll_authorized(now, now_us).unwrap();
