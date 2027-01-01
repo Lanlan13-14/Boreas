@@ -81,11 +81,32 @@ jobs:
         run: sudo apt-get update && sudo apt-get install --no-install-recommends -y musl-tools binutils file
       - if: matrix.platform == 'linux'
         run: rustup target add x86_64-unknown-linux-musl
-      - name: Test and build
-        shell: bash
+      - if: matrix.platform == 'linux'
+        name: Build reviewed OpenSSL (static, musl-independent build via Configure)
+        env:
+          OPENSSL_PREFIX: ${{ github.workspace }}/.openssl
+          OPENSSL_CONF: ${{ github.workspace }}/.openssl/ssl/openssl.cnf
         run: |
           set -euo pipefail
-          cargo build --locked --release -p boreas-cli --target ${{ matrix.target }}
+          bash tools/dependencies/fetch-openssl.sh openssl-src
+          cd openssl-src
+          ./Configure linux-x86_64 no-quic no-cms no-siv no-shared no-tests --prefix="$OPENSSL_PREFIX" --openssldir="$OPENSSL_PREFIX/ssl"
+          make -j"$(nproc)"
+          make install_sw
+          mkdir -p "$OPENSSL_PREFIX/ssl"
+          printf '%s\n' 'openssl_conf = openssl_init' '' '[openssl_init]' 'providers = provider_sect' '' '[provider_sect]' 'default = default_sect' '' '[default_sect]' 'activate = 1' > "$OPENSSL_CONF"
+          cd "$GITHUB_WORKSPACE"
+          bash tools/dependencies/verify-openssl-build.sh openssl-src "$OPENSSL_PREFIX" openssl-runtime.txt openssl-build.txt
+      - name: Test and build
+        shell: bash
+        env:
+          OPENSSL_PREFIX: ${{ github.workspace }}/.openssl
+          OPENSSL_DIR: ${{ github.workspace }}/.openssl
+          OPENSSL_STATIC: '1'
+          OPENSSL_NO_VENDOR: '1'
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p boreas-cli --features openssl-inner-tls --target ${{ matrix.target }}
       - if: matrix.platform == 'linux'
         run: python tools/release/verify_static_linux.py --binary target/${{ matrix.target }}/release/boreas --target ${{ matrix.target }} --out static-linkage.json
       - name: Package
