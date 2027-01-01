@@ -82,7 +82,7 @@ jobs:
       - if: matrix.platform == 'linux'
         run: rustup target add x86_64-unknown-linux-musl
       - if: matrix.platform == 'linux'
-        name: Build reviewed OpenSSL (static, musl-independent build via Configure)
+        name: Build reviewed OpenSSL (musl-gcc, static)
         env:
           OPENSSL_PREFIX: ${{ github.workspace }}/.openssl
           OPENSSL_CONF: ${{ github.workspace }}/.openssl/ssl/openssl.cnf
@@ -90,7 +90,7 @@ jobs:
           set -euo pipefail
           bash tools/dependencies/fetch-openssl.sh openssl-src
           cd openssl-src
-          ./Configure linux-x86_64 no-quic no-cms no-siv no-shared no-tests --prefix="$OPENSSL_PREFIX" --openssldir="$OPENSSL_PREFIX/ssl"
+          CC=musl-gcc ./Configure linux-x86_64 no-quic no-cms no-siv no-shared no-tests --prefix="$OPENSSL_PREFIX" --openssldir="$OPENSSL_PREFIX/ssl"
           make -j"$(nproc)"
           make install_sw
           mkdir -p "$OPENSSL_PREFIX/ssl"
