@@ -167,31 +167,16 @@ impl From<io::Error> for TunnelError {
             return Self::Ws(*ws);
         }
         #[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
-        if tls_transport_eof(&error) {
-            return Self::Closed;
-        }
+        let error = match boreas_crypto::backend::io_transport_loss(&error) {
+            Some(kind) => kind.into(),
+            None => error,
+        };
         match error.kind() {
             io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => Self::Timeout,
             io::ErrorKind::UnexpectedEof => Self::Closed,
             kind => Self::Io(kind),
         }
     }
-}
-
-#[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
-pub(crate) fn tls_transport_eof(error: &io::Error) -> bool {
-    error.get_ref()
-        .and_then(|inner| inner.downcast_ref::<openssl::ssl::Error>())
-        .is_some_and(ssl_transport_eof)
-}
-
-#[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
-pub(crate) fn ssl_transport_eof(error: &openssl::ssl::Error) -> bool {
-    // OpenSSL 3 headers: ERR_LIB_SSL and SSL_R_UNEXPECTED_EOF_WHILE_READING.
-    // Only this exact reason is truncation; alerts and bad MAC are not.
-    error.ssl_error().is_some_and(|stack| {
-        matches!(stack.errors(), [e] if e.library_code() == 20 && e.reason_code() == 294)
-    })
 }
 
 impl From<crate::ws_endpoint::WsEndpointError> for TunnelError {

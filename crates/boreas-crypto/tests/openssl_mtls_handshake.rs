@@ -931,6 +931,33 @@ fn stream_read_exact(
 // Tests.
 // ---------------------------------------------------------------------------
 
+/// A peer that vanishes is a lost transport in both directions. OpenSSL keeps
+/// the cause of a failed write to itself, so that one needs its own mapping.
+#[test]
+fn a_vanished_peer_is_a_lost_transport_for_reads_and_writes() {
+    let Some(pki) = TestPki::create("vanished-peer") else {
+        return;
+    };
+    let (connector, acceptor) = make_pair(&pki.client_identity(), &pki.server_identity());
+    let connected = || {
+        let (client, server) = run_mtls_with(&connector, &acceptor);
+        // Session tickets are off, so the client has nothing left to read. An
+        // explicit shutdown also reaches a copy of the socket that a parallel
+        // test holds for a moment while it starts a process.
+        let mut server = server.expect("acceptor").0;
+        server.get_mut().0.shutdown(std::net::Shutdown::Both).expect("shutdown");
+        client.expect("connector").0
+    };
+    let error = connected().write_plaintext(b"late").unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe, "{error:?}");
+    let error = connected().write(b"late").unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe, "{error:?}");
+    let error = connected().read_plaintext(&mut [0; 8]).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof, "{error:?}");
+    let error = connected().read(&mut [0; 8]).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof, "{error:?}");
+}
+
 /// Happy path: real mutual handshake, peer-certificate identity, strict
 /// negotiated facts, plaintext ping/pong + 32 KiB blob in both directions,
 /// and -- over three consecutive handshakes on the same endpoints -- a
@@ -1314,13 +1341,18 @@ enum ClientView {
 /// `client_view`, the connector) must fail promptly with the backend's
 /// coarse handshake/verification errors -- never a hang, never a
 /// policy-mismatch error leaking through as if a handshake had completed
-/// with weak parameters.
+/// with weak parameters. The end that refuses must say so. It may close while
+/// the other end is still sending, which then sees only a lost transport.
 fn assert_both_fail_promptly(
     case: &str,
     client: &PemIdentity,
     server: &PemIdentity,
     client_view: ClientView,
 ) {
+    let refused = match client_view {
+        ClientView::MayComplete => "connector",
+        ClientView::MustFail => "acceptor",
+    };
     let (client_result, server_result) = run_mtls(client, server);
     for (end, result) in [("connector", &client_result), ("acceptor", &server_result)] {
         match result {
@@ -1341,7 +1373,7 @@ fn assert_both_fail_promptly(
                             | BackendError::PeerCertificateVerification
                             | BackendError::WrongPeerKeyType
                             | BackendError::WrongChainSignatureAlgorithm
-                    ),
+                    ) || (end == refused && matches!(error, BackendError::Transport)),
                     "{case}: {end} failed with unexpected error {error:?}"
                 );
                 assert!(

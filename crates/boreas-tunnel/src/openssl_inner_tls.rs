@@ -914,20 +914,25 @@ fn outer_tls_reason<S>(
         openssl::ssl::HandshakeError::Failure(stream)
         | openssl::ssl::HandshakeError::WouldBlock(stream) => stream.error(),
     };
-    let kind = if crate::error::ssl_transport_eof(io_error) {
-        Some(io::ErrorKind::UnexpectedEof)
-    } else {
-        io_error.io_error().map(io::Error::kind)
-    };
+    let kind = boreas_crypto::backend::transport_loss(io_error)
+        .or_else(|| io_error.io_error().map(io::Error::kind));
+    let lost = matches!(
+        kind,
+        Some(
+            io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::BrokenPipe
+                | io::ErrorKind::NotConnected
+                | io::ErrorKind::UnexpectedEof
+                | io::ErrorKind::HostUnreachable
+                | io::ErrorKind::NetworkUnreachable
+                | io::ErrorKind::NetworkDown
+        )
+    );
     match (stage, kind) {
         (_, Some(io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)) => "outer tls timeout",
-        (
-            "outer handshake",
-            Some(io::ErrorKind::ConnectionReset | io::ErrorKind::UnexpectedEof),
-        ) => "outer handshake reset",
-        ("outer accept", Some(io::ErrorKind::ConnectionReset | io::ErrorKind::UnexpectedEof)) => {
-            "outer accept reset"
-        }
+        ("outer handshake", _) if lost => "outer handshake reset",
+        ("outer accept", _) if lost => "outer accept reset",
         ("outer handshake", _) => "outer handshake",
         _ => "outer accept",
     }

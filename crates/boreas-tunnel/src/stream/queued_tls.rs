@@ -224,13 +224,12 @@ fn tls_error(error: openssl::ssl::Error) -> io::Error {
     if matches!(error.code(), ErrorCode::WANT_READ | ErrorCode::WANT_WRITE) {
         pending_error()
     } else {
-        let error = error.into_io_error().unwrap_or_else(io::Error::other);
         // A connection cut without close_notify is an ended transport, not an
         // unknown failure. `authenticated_eof` still tells it from a clean end.
-        if crate::error::tls_transport_eof(&error) {
-            return io::ErrorKind::UnexpectedEof.into();
-        }
-        error
+        error.into_io_error().unwrap_or_else(|error| {
+            boreas_crypto::backend::transport_loss(&error)
+                .map_or_else(|| io::Error::other(error), io::Error::from)
+        })
     }
 }
 impl<S: Duplex> QueuedTls<S> {

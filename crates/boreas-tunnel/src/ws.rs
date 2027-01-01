@@ -182,6 +182,7 @@ impl std::error::Error for WsError {}
 /// `WsStream` ends with `InvalidData` for whatever stopped it, also when the
 /// connection underneath was merely cut. Callers that treat a lost connection
 /// differently from a framing violation ask here.
+#[cfg(feature = "openssl-inner-tls")]
 pub(crate) fn lost_transport(error: &io::Error) -> Option<io::ErrorKind> {
     match error.get_ref()?.downcast_ref::<WsError>()? {
         WsError::Closed => Some(io::ErrorKind::UnexpectedEof),
@@ -192,12 +193,15 @@ pub(crate) fn lost_transport(error: &io::Error) -> Option<io::ErrorKind> {
 }
 
 fn map_io(error: io::Error) -> WsError {
+    #[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
+    let error = match boreas_crypto::backend::io_transport_loss(&error) {
+        Some(kind) => kind.into(),
+        None => error,
+    };
     match error.kind() {
         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => WsError::Timeout,
         io::ErrorKind::UnexpectedEof => WsError::Closed,
         io::ErrorKind::Interrupted => WsError::Timeout,
-        #[cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
-        io::ErrorKind::Other if crate::error::tls_transport_eof(&error) => WsError::Closed,
         kind => WsError::Io(kind),
     }
 }

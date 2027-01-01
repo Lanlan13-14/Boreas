@@ -477,4 +477,20 @@ fn a_cut_connection_is_an_ended_transport_not_an_unknown_error() {
     drop(server);
     let error = cut(|| ws.progress_io().map(|_| ()));
     assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+
+    // A write finds the cut first when nothing was being read.
+    let (mut client, server) = pair();
+    client.enable_progress().unwrap();
+    drop(server);
+    let error = cut(|| {
+        client.write_all(b"late")?;
+        client.progress_io().map(|_| ())
+    });
+    assert!(
+        matches!(
+            error.kind(),
+            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset | io::ErrorKind::UnexpectedEof
+        ),
+        "{error:?}"
+    );
 }
