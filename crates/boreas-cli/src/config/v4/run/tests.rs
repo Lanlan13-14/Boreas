@@ -338,6 +338,13 @@ fn retry_is_limited_to_path_failures() {
         assert!(retryable_establishment(&RunError::Attach(error)));
     }
     assert!(retryable_establishment(&RunError::AttachTimeout));
+    // This clock is behind the Core's, as it may be right after a reboot.
+    assert!(retryable_establishment(&RunError::Attach(
+        super::AttachError::Attachment(boreas_pki::v4_attach::Error::NotYetValid)
+    )));
+    assert!(!retryable_establishment(&RunError::Attach(
+        super::AttachError::Attachment(boreas_pki::v4_attach::Error::InvalidMlDsaSignature)
+    )));
     assert!(!retryable_establishment(&RunError::Attach(
         super::AttachError::EpochReplay
     )));

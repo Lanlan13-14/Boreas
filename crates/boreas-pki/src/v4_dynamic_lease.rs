@@ -168,6 +168,23 @@ impl LeaseSigner {
     pub(crate) fn verified_core(&self) -> &VerifiedCoreOperational {
         &self.core
     }
+    /// Issue time for a lease the peer verifies with its own clock.
+    pub(crate) fn issue_start(
+        &self,
+        directory: &VerifiedDirectory,
+        attachment: &VerifiedAttachmentGrant,
+        now: u64,
+    ) -> u64 {
+        crate::v4_attach::peer_window_start(
+            now,
+            &[
+                attachment.validity().0,
+                directory.validity().0,
+                self.core.authorization_validity().0,
+                self.core.hop_validity().0,
+            ],
+        )
+    }
     pub(crate) fn deadline(&self) -> u64 {
         self.core
             .authorization_validity()

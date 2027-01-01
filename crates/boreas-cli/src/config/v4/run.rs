@@ -1161,6 +1161,12 @@ mod native {
                 | HelloExchangeError::WriteZero,
             ) => true,
             RunError::Hello(HelloExchangeError::Io(kind)) => transient_io(*kind),
+            // The Core signed for a time this host has not reached. Nothing was
+            // accepted; after a reboot the clock is usually about to be set.
+            RunError::Attach(
+                AttachError::Attachment(boreas_pki::v4_attach::Error::NotYetValid)
+                | AttachError::Permit(boreas_pki::v4_static_permit::Error::NotYetValid),
+            ) => true,
             RunError::AttachTimeout
             | RunError::Attach(AttachError::TransportLost | AttachError::HeartbeatTimeout)
             | RunError::Business(SessionError::TransportLost | SessionError::HeartbeatTimeout) => {

@@ -820,7 +820,14 @@ impl<S: DurableStore, A: LiveAuthority> Allocator<S, A> {
             raw.clone()
         } else {
             signer
-                .sign(directory, attachment, binding, now.micros(), expires, now.micros())
+                .sign(
+                    directory,
+                    attachment,
+                    binding,
+                    signer.issue_start(directory, attachment, now.micros()),
+                    expires,
+                    now.micros(),
+                )
                 .map_err(|_| Error::Unauthorized)?
                 .encode()
                 .map_err(|_| Error::InvalidRequest)?
@@ -982,7 +989,7 @@ impl<S: DurableStore, A: LiveAuthority> Allocator<S, A> {
                     directory,
                     attachment,
                     next,
-                    now.micros(),
+                    signer.issue_start(directory, attachment, now.micros()),
                     request_deadline,
                     now.micros(),
                 )
@@ -1123,7 +1130,7 @@ impl<S: DurableStore, A: LiveAuthority> Allocator<S, A> {
                     directory,
                     attachment,
                     binding,
-                    now.micros(),
+                    signer.issue_start(directory, attachment, now.micros()),
                     expires,
                     now.micros(),
                 )
