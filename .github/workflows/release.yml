@@ -67,7 +67,7 @@ jobs:
           # next_p2/local_ban_list.rs and next_exec.rs call Unix-only APIs
           # (libc, os::unix, mode()) without cfg gates. Re-add once ported.
           # - {target: x86_64-pc-windows-msvc, runner: windows-2025, platform: windows}
-          - {target: aarch64-apple-darwin, runner: macos-15, platform: macos}
+          - {target: aarch64-apple-darwin, runner: macos-26, platform: macos}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
     steps:
