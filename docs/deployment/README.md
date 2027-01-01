@@ -50,8 +50,8 @@ sudo boreas config provision-core /etc/boreas-lab --port 7443
 
 - `/etc/boreas-lab/core.toml` 与 `/etc/boreas-lab/edge.toml`（权限 `0600`，目录 `0700`），`create_new` 写入（目录里已有同名文件时会报错，换个新目录即可）；
 - 预置好的 Core checkpoint / 撤销日志状态文件位于 `/var/lib/boreas/v4/52525252525252525252525252525252/core/default`，owner 为执行命令的用户（用 `sudo` 即为 root，整条链 `0700`）；
-- 本次实验的根私钥与 IdentityAuthority 私钥落盘在 `/etc/boreas-lab/root-keys/`（`network-root-ed25519.pem`、`network-root-mldsa65.pem`）与 `/etc/boreas-lab/ia-keys/`（`identity-authority-ed25519.pem`、`identity-authority-mldsa65.pem`），目录 `0700`、文件 `0600`。这是本实验网络的离线签发根，请离线保管；后续追加 Edge 时复用同一目录，不要每次换根；
-- 配置已包含：`[addressing].dynamic = true`、动态池 `10.20.50.0/26`（租约范围 `10.20.50.10`–`10.20.50.40`）、完整的 21 键动态 `[hop]` 材料、Edge 的 `device-ed25519-private` / `device-mldsa65-private`、以及启用的 `[business]`（UDP `51820`，含签名 `RouteGrant` 覆盖 `10.20.0.0/16`）；
+- 本次实验的根私钥与 IdentityAuthority 私钥落盘在 `/etc/boreas-lab/root-keys/`（`network-root-mldsa65.pem`）与 `/etc/boreas-lab/ia-keys/`（`identity-authority-mldsa65.pem`），目录 `0700`、文件 `0600`。这是本实验网络的离线签发根，请离线保管；后续追加 Edge 时复用同一目录，不要每次换根；
+- 配置已包含：`[addressing].dynamic = true`、动态池 `10.20.50.0/26`（租约范围 `10.20.50.10`–`10.20.50.40`）、完整的 21 键动态 `[hop]` 材料、Edge 的 `device-mldsa65-private`、以及启用的 `[business]`（UDP `51820`，含签名 `RouteGrant` 覆盖 `10.20.0.0/16`）；
 - 默认监听与拨号地址都是 `127.0.0.1:7443`。跨两台主机部署时，把 `core.toml` 中 `[[listen]]` 的 `address` 和 `advertise`、以及 `edge.toml` 的 `endpoint` 改成 Core 的可达 IP（例如 `0.0.0.0:7443`、`direct://203.0.113.10:7443` 与 `direct://203.0.113.10:7443`）。
 
 > **实验材料边界**：`provision-core` 每次运行都会**新生成一对网络根密钥**（并连同 IdentityAuthority 私钥一起落盘到 `root-keys/`/`ia-keys/` 供后续复用）、固定实验 `net_id`、24 小时材料有效期和固定地址段，适合功能验证与联调。正式生产网络请按下一节用离线网络 CA 为既有根体系签发材料。
@@ -105,7 +105,6 @@ private = "<core-private-credential>"
 certificate = "<core-hop-certificate-pem>"
 root-grant = "<signed-core-grant>"
 revocation-grant = "<signed-revocation-grant>"
-operational-ed25519-private = "<core-operational-ed25519-private-pem>"
 
 [trust]
 network = "00112233445566778899aabbccddeeff"
@@ -163,7 +162,6 @@ allowed-tcp-ports = []
 renew-before-seconds = 8
 route-grant = "<base64 RouteGrant envelope>"
 route-grant-authorization = "<base64 root authorization candidate>"
-route-grant-ed25519 = "<lowercase hex root-auth Ed25519 signature>"
 route-grant-mldsa65 = "<lowercase hex root-auth ML-DSA-65 signature>"
 ```
 
@@ -195,26 +193,20 @@ policy = "<base64 签名策略 TBS>"
 [hop]
 roots = "<base64 roots bundle>"
 identity-ca = "<identity CA certificate PEM>"
-policy-ed25519 = "<64 位小写 hex 签名>"
 policy-mldsa65 = "<小写 hex 签名>"
 core-id = 1
 core-generation = 1
 core-hop = "<base64 core-hop TBS>"
-core-hop-ed25519 = "<小写 hex 签名>"
 core-hop-mldsa65 = "<小写 hex 签名>"
 access = "<base64 initial-access TBS>"
-access-ed25519 = "<小写 hex 签名>"
 access-mldsa65 = "<小写 hex 签名>"
 edge-device-id = 2
 edge-identity-generation = 1
 core-operational = "<base64 Core operational grant>"
-operational-ed25519 = "<小写 hex 签名>"
 operational-mldsa65 = "<小写 hex 签名>"
 edge-hop = "<base64 edge-hop TBS>"
-edge-hop-ed25519 = "<小写 hex 签名>"
 edge-hop-mldsa65 = "<小写 hex 签名>"
 static-assignment = "<base64 static assignment TBS>"
-static-assignment-ed25519 = "<小写 hex 签名>"
 static-assignment-mldsa65 = "<小写 hex 签名>"
 
 [routing]
@@ -229,7 +221,6 @@ allowed-tcp-ports = []
 renew-before-seconds = 8
 route-grant = "<base64 RouteGrant envelope>"
 route-grant-authorization = "<base64 root authorization candidate>"
-route-grant-ed25519 = "<lowercase hex signature>"
 route-grant-mldsa65 = "<lowercase hex signature>"
 ```
 
@@ -239,7 +230,7 @@ route-grant-mldsa65 = "<lowercase hex signature>"
 
 动态 Edge 与静态 Edge 的差异：
 
-- **省略**顶层 `address`，**不写** `[hop]` 里的 `static-assignment` / `static-assignment-ed25519` / `static-assignment-mldsa65`；
+- **省略**顶层 `address`，**不写** `[hop]` 里的 `static-assignment` / `static-assignment-mldsa65`；
 - `[hop]` 写入完整 21 键动态材料束（绑定同一网络、目标 Core、Edge `device_id` 与代际）；
 - `[credential]` 增加两个用于动态租约 ACK 持有证明的私钥（PKCS#8 PEM，公钥须与 `device-identity` 一致）：
 
@@ -247,7 +238,6 @@ route-grant-mldsa65 = "<lowercase hex signature>"
 [credential]
 private = "<edge-hop-private-credential>"
 certificate = "<edge-certificate-pem>"
-device-ed25519-private = "<device-ed25519-pkcs8-pem>"
 device-mldsa65-private = "<device-mldsa65-pkcs8-pem>"
 ```
 
@@ -415,7 +405,7 @@ Boreas 支持“一个 TOML + `boreas <toml>` 启动”之外的**在线一次�
    ```sh
    boreas enroll 'boreas-enroll://...' --output ./edge.toml
    ```
-   客户端在本地生成 Ed25519 与 ML-DSA-65 密钥对并做 PoP 双签，通过加密邀请通道向 Core 提交；服务端原子核销次数（持久化写前日志，断电重启不会重复扣减次数；若首次响应丢失，客户端用同一 `transaction_id` 重试即可取回第一次的签发产物，绝不重签）。客户端收到 TOML 后**用本地私钥真实运行 `Material::provision` 验签**后才写出文件。加 `--start` 参数可在写出后直接启动。
+   客户端在本地生成 ML-DSA-65 密钥对并做 PoP 签名，通过加密邀请通道向 Core 提交；服务端原子核销次数（持久化写前日志，断电重启不会重复扣减次数；若首次响应丢失，客户端用同一 `transaction_id` 重试即可取回第一次的签发产物，绝不重签）。客户端收到 TOML 后**用本地私钥真实运行 `Material::provision` 验签**后才写出文件。加 `--start` 参数可在写出后直接启动。
 
 3. **邀请列表与撤销**：
    - `boreas invite list <core.toml>` 查看本机邀请及核销/吊销状态；

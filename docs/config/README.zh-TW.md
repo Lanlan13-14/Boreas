@@ -157,8 +157,8 @@ advertise = "direct://203.0.113.10:7443"
 - `[node].root-grant` / `[node].revocation-grant`：必填公開 grant 材料，各 ≤16 KiB；不是金鑰。`root-grant` 是此 Core 的身份授權來源；`revocation-grant` 授權 Core 使用已簽發的 Edge 撤銷範圍。結構層只查非空/控制字元，不猜編碼；簽名私鑰在 `[node]`，`[core.control]` 不放私鑰。
 - `[node].enrollment-grant`：可選，且與 `[enrollment]` 緊密耦合（見下文
   「Enrollment」精確規則；`E_UNUSED_SECRET` / `E_MISSING_FIELD` 強制耦合）。
-- `[node].certificate`、`[node].operational-ed25519-private`（可選）：身分憑證 PEM
-  內容與額外 operational 簽名金鑰。
+- `[node].certificate`：身分憑證 PEM
+  內容。
 - `[[listen]]`（必填；1–2 筆）：每筆恰選 `direct` 或 `wss` 之一；每種傳輸至多一筆，
   兩個 listener 須綁定不同 socket。`address` 為字面 IPv4/IPv6 socket 且埠非零
   （拒 port 0、群播/廣播、IPv6 scope id）；`advertise` 為 Edge 撥號的公開 locator，
@@ -195,7 +195,7 @@ identity CA 錨、initial access、雙 hop 綁定、CoreOperational grant 範圍
 revocation 範圍、靜態地址指派或動態位址束含有效窗）。**`check` 不驗算其中任何一項。**
 動態 Edge 省略 `static-assignment*`，改帶完整 21 鍵動態束；完整鍵名與編碼見 [v4 設定契約](../config-v4-contract.zh-TW.md) 與英文詳表。
 
-鍵集按角色不同 —— Edge 表含 `roots`、`identity-ca`、`policy-ed25519/mldsa65`、
+鍵集按角色不同 —— Edge 表含 `roots`、`identity-ca`、`policy-mldsa65`、
 `core-id`、`core-generation`、三個 `core-hop-*`、`access*`、`edge-device-id`、
 `edge-identity-generation`、`edge-hop*`、`core-operational` 與 `operational-*`、
 `static-assignment*`；Core 表另含 `revocation-*`、`membership`、`local-identity`
@@ -218,7 +218,7 @@ revocation 範圍、靜態地址指派或動態位址束含有效窗）。**`che
 - `[addressing].pool` 為規範 IPv4 CIDR（host bits 為零、前綴 8..=32、至多 16 筆、
   兩兩不交，`E_POOL_*`）；pool 僅在 `dynamic = true` 時有意義
   （`E_POOL_REQUIRES_DYNAMIC` / `E_MISSING_FIELD`），static 條目不可落入 pool
-  （`E_STATIC_IN_POOL`）。Core 啟用 `dynamic = true` 時須配置非空 `pool`；Core 與動態 Edge 的 `[hop]` 必須攜帶完整的 21 鍵簽章動態束（directory、fence、device-identity、issuer 授權、epoch、租約時長與獨立 pin 的防回滾 head），動態 Edge 另需 `[credential].device-ed25519-private` 與 `device-mldsa65-private`。
+  （`E_STATIC_IN_POOL`）。Core 啟用 `dynamic = true` 時須配置非空 `pool`；Core 與動態 Edge 的 `[hop]` 必須攜帶完整的 21 鍵簽章動態束（directory、fence、device-identity、issuer 授權、epoch、租約時長與獨立 pin 的防回滾 head），動態 Edge 另需 `[credential].device-mldsa65-private`。
 
 ## WSS 回落頁
 
@@ -259,14 +259,13 @@ allowed-tcp-ports = []
 renew-before-seconds = 8
 route-grant = "<base64 RouteGrant envelope>"
 route-grant-authorization = "<base64 root authorization>"
-route-grant-ed25519 = "<lowercase hex signature>"
 route-grant-mldsa65 = "<lowercase hex signature>"
 ```
 
 - `enabled`：布林，預設 `true`。
 - `allowed-udp-ports` / `allowed-tcp-ports`：整數陣列，每項 `1..=65535`、各至多 64 個並自動去重；**兩個列表都為空（預設）表示允許 overlay 成員之間的全部非分片 IPv4 流量**；任一列表非空即成為嚴格的服務連接埠白名單，需要限制連接埠的部署必須明確列出。ACL 精確匹配會話雙端 overlay IP 與協定，並將每個列出連接埠 `P` 視為服務連接埠：任一端可用任意非零來源連接埠連向對端 `P`；已放行請求記錄在有界流表（最多 4096 筆，滿時淘汰最舊）中，只放行這些已放行請求的精確反向四元組回包。偽造 `sport=P` 發往未請求目的連接埠（如 `9999`）、未列出連接埠/協定、非 IPv4 與 IP 分片封包皆拒絕。
 - `renew-before-seconds`：整數秒，`1..=3600`，預設 `20`。動態 Edge 在租約接近到期時經同一加密會話的 ADDRESS lane 續租，先持久化新狀態再更新會話綁定；釋放或租約到期會觸發清理。
-- `route-grant`：可選的 base64 `RouteGrant` envelope。不填時僅安裝根簽章網路策略中的 overlay 網段路由，其他前綴一律需要 `RouteGrant`。一旦填寫，必須同時填齊四個鍵：`route-grant`（envelope）、`route-grant-authorization`（base64 根授權候選）、`route-grant-ed25519` 與 `route-grant-mldsa65`（小寫 hex 根授權簽名）；由網路 RouteAuthority 簽發。運行時會重新驗根授權與 `RouteGrant` 雙簽、issuer 權限、有效期與 IPv4 前綴，並據此產生路由計畫。預設路由 `0.0.0.0/0` 永不作為轉發路由安裝。
+- `route-grant`：可選的 base64 `RouteGrant` envelope。不填時僅安裝根簽章網路策略中的 overlay 網段路由，其他前綴一律需要 `RouteGrant`。一旦填寫，必須同時填齊三個鍵：`route-grant`（envelope）、`route-grant-authorization`（base64 根授權候選）與 `route-grant-mldsa65`（小寫 hex 根授權簽名）；由網路 RouteAuthority 簽發。運行時會重新驗根授權與 `RouteGrant` 的 ML-DSA-65 簽章、issuer 權限、有效期與 IPv4 前綴，並據此產生路由計畫。預設路由 `0.0.0.0/0` 永不作為轉發路由安裝。
 
 ### `[routing]`
 

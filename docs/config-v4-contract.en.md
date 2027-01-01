@@ -21,26 +21,20 @@ policy = "<signed-policy-base64>"
 [hop]
 roots = "<roots-bundle-base64>"
 identity-ca = "<identity-ca-certificate-pem>"
-policy-ed25519 = "<policy-signature-hex>"
 policy-mldsa65 = "<policy-signature-hex>"
 core-id = 1
 core-generation = 1
 core-hop = "<core-hop-tbs-base64>"
-core-hop-ed25519 = "<core-hop-signature-hex>"
 core-hop-mldsa65 = "<core-hop-signature-hex>"
 access = "<initial-access-tbs-base64>"
-access-ed25519 = "<access-signature-hex>"
 access-mldsa65 = "<access-signature-hex>"
 edge-device-id = 2
 edge-identity-generation = 1
 core-operational = "<core-operational-grant-base64>"
-operational-ed25519 = "<operational-signature-hex>"
 operational-mldsa65 = "<operational-signature-hex>"
 edge-hop = "<edge-hop-tbs-base64>"
-edge-hop-ed25519 = "<edge-hop-signature-hex>"
 edge-hop-mldsa65 = "<edge-hop-signature-hex>"
 static-assignment = "<static-assignment-tbs-base64>"
-static-assignment-ed25519 = "<assignment-signature-hex>"
 static-assignment-mldsa65 = "<assignment-signature-hex>"
 
 [routing]
@@ -49,7 +43,7 @@ accept = []
 advertise = []
 ```
 
-An Edge's `endpoint` uses `direct://IP:port` (IP literal only) or `wss://host[:port]/path` (hostname or IP). DNS/CNAME, multi-IP TCP racing, WSS HTTP redirects and listener options are documented in the [detailed v4 configuration reference](config/README.en.md). A static Edge uses a network-admin-issued IPv4 `/32` `address` plus matching `static-assignment` material. A dynamic Edge omits top-level `address` and `static-assignment*`, supplies the complete 21-key signed dynamic `[hop]` bundle (directory, fence, device identity, issuer authorization, epochs, lease durations and pinned anti-rollback heads), and provides matching `device-ed25519-private` / `device-mldsa65-private` keys in `[credential]`.
+An Edge's `endpoint` uses `direct://IP:port` (IP literal only) or `wss://host[:port]/path` (hostname or IP). DNS/CNAME, multi-IP TCP racing, WSS HTTP redirects and listener options are documented in the [detailed v4 configuration reference](config/README.en.md). A static Edge uses a network-admin-issued IPv4 `/32` `address` plus matching `static-assignment` material. A dynamic Edge omits top-level `address` and `static-assignment*`, supplies the complete 21-key signed dynamic `[hop]` bundle (directory, fence, device identity, issuer authorization, epochs, lease durations and pinned anti-rollback heads), and provides matching `device-mldsa65-private` / `device-mldsa65-private` keys in `[credential]`.
 
 ## Core
 
@@ -99,7 +93,7 @@ A Core enables dynamic leasing with `[addressing].dynamic = true` and a non-empt
 
 `[business]` on Core and Edge enables the post-ATTACH encrypted IPv4 UDP/TCP data plane (default `enabled = true`). With `allowed-udp-ports` and `allowed-tcp-ports` both empty (the default), all non-fragmented IPv4 traffic between overlay members is allowed; any listed port makes both a strict allow-list (each port `1..=65535`, up to 64 per list). That ACL admits any non-zero source port to a listed service port `P` and only admits exact reverse flows of admitted requests (tracked in a bounded flow table), denying unrequested destination ports and spoofed replies; unlisted ports/protocols and IP fragments are not forwarded. `renew-before-seconds` (default `20`, range `1..=3600`) controls proactive lease renewal.
 
-`route-grant`, `route-grant-authorization`, `route-grant-ed25519` and `route-grant-mldsa65` form an optional four-key signed route-authorization group issued by RouteAuthority. `RouteGrant` dual signatures and root authorization are verified at runtime to derive route plans. `[routing].accept` / `advertise` (canonical IPv4 prefixes `8..=32`, up to 64 each) and `accept-overlay` express local route intent alongside verified `RouteGrant` authorization; `allow-default = true` and `0.0.0.0/0` remain refused. Addresses and routes are installed, rolled back and cleaned up by a session-bound Linux guard.
+`route-grant`, `route-grant-authorization` and `route-grant-mldsa65` form an optional three-key signed route-authorization group issued by RouteAuthority. `RouteGrant` dual signatures and root authorization are verified at runtime to derive route plans. `[routing].accept` / `advertise` (canonical IPv4 prefixes `8..=32`, up to 64 each) and `accept-overlay` express local route intent alongside verified `RouteGrant` authorization; `allow-default = true` and `0.0.0.0/0` remain refused. Addresses and routes are installed, rolled back and cleaned up by a session-bound Linux guard.
 
 `[enrollment]` online mode couples `enabled = true`, `mode = "online"`, `[node].enrollment-grant` and the journal/OID/TTL fields; standard offline-provisioned deployments keep `enabled = false`.
 

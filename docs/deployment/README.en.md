@@ -51,8 +51,8 @@ Outputs:
 
 - `/etc/boreas-lab/core.toml` and `/etc/boreas-lab/edge.toml` (files `0600`, directory `0700`), created with `create_new` (use a fresh directory if they already exist);
 - pre-created Core checkpoints and revocation-log state in `/var/lib/boreas/v4/52525252525252525252525252525252/core/default` (owner is the invoking user — root under `sudo` — whole chain `0700`);
-- this run's lab root and IdentityAuthority private keys in `/etc/boreas-lab/root-keys/` (`network-root-ed25519.pem`, `network-root-mldsa65.pem`) and `/etc/boreas-lab/ia-keys/` (`identity-authority-ed25519.pem`, `identity-authority-mldsa65.pem`), directories `0700`, files `0600`. These are this lab network's offline signing keys: keep them offline and reuse the same directory for later Edges instead of rotating roots;
-- the Core and Edge configs include `[addressing].dynamic = true`, pool `10.20.50.0/26` (leases drawn from `10.20.50.10`–`10.20.50.40`), the complete 21-key dynamic `[hop]` bundle, Edge `device-ed25519-private` / `device-mldsa65-private`, and `[business]` enabled for UDP `51820` with a signed `RouteGrant` covering `10.20.0.0/16`;
+- this run's lab root and IdentityAuthority private keys in `/etc/boreas-lab/root-keys/` (`network-root-mldsa65.pem`) and `/etc/boreas-lab/ia-keys/` (`identity-authority-mldsa65.pem`), directories `0700`, files `0600`. These are this lab network's offline signing keys: keep them offline and reuse the same directory for later Edges instead of rotating roots;
+- the Core and Edge configs include `[addressing].dynamic = true`, pool `10.20.50.0/26` (leases drawn from `10.20.50.10`–`10.20.50.40`), the complete 21-key dynamic `[hop]` bundle, Edge `device-mldsa65-private`, and `[business]` enabled for UDP `51820` with a signed `RouteGrant` covering `10.20.0.0/16`;
 - default listener and dial locator are `127.0.0.1:7443`. For two physical hosts, edit `core.toml` (`[[listen]].address` and `advertise`) and `edge.toml` (`endpoint`) to use Core's reachable IP (for example `0.0.0.0:7443`, `direct://203.0.113.10:7443`).
 
 > **Lab-material scope:** `provision-core` generates a **brand-new network root key pair on every run** (and persists it together with the IdentityAuthority private keys under `root-keys/`/`ia-keys/` for reuse), a fixed lab `net_id`, 24-hour material validity and fixed address ranges. It is intended for functional verification and integration testing. For a production network, issue material from your existing offline network CA.
@@ -107,7 +107,6 @@ private = "<core-private-credential>"
 certificate = "<core-hop-certificate-pem>"
 root-grant = "<signed-core-grant>"
 revocation-grant = "<signed-revocation-grant>"
-operational-ed25519-private = "<core-operational-ed25519-private-pem>"
 
 [trust]
 network = "00112233445566778899aabbccddeeff"
@@ -165,7 +164,6 @@ allowed-tcp-ports = []
 renew-before-seconds = 8
 route-grant = "<base64 RouteGrant envelope>"
 route-grant-authorization = "<base64 root authorization candidate>"
-route-grant-ed25519 = "<lowercase hex root-auth Ed25519 signature>"
 route-grant-mldsa65 = "<lowercase hex root-auth ML-DSA-65 signature>"
 ```
 
@@ -197,26 +195,20 @@ policy = "<base64 signed policy TBS>"
 [hop]
 roots = "<base64 roots bundle>"
 identity-ca = "<identity CA certificate PEM>"
-policy-ed25519 = "<64 lowercase hex signature>"
 policy-mldsa65 = "<lowercase hex signature>"
 core-id = 1
 core-generation = 1
 core-hop = "<base64 core-hop TBS>"
-core-hop-ed25519 = "<lowercase hex signature>"
 core-hop-mldsa65 = "<lowercase hex signature>"
 access = "<base64 initial-access TBS>"
-access-ed25519 = "<lowercase hex signature>"
 access-mldsa65 = "<lowercase hex signature>"
 edge-device-id = 2
 edge-identity-generation = 1
 core-operational = "<base64 Core operational grant>"
-operational-ed25519 = "<lowercase hex signature>"
 operational-mldsa65 = "<lowercase hex signature>"
 edge-hop = "<base64 edge-hop TBS>"
-edge-hop-ed25519 = "<lowercase hex signature>"
 edge-hop-mldsa65 = "<lowercase hex signature>"
 static-assignment = "<base64 static assignment TBS>"
-static-assignment-ed25519 = "<lowercase hex signature>"
 static-assignment-mldsa65 = "<lowercase hex signature>"
 
 [routing]
@@ -231,7 +223,6 @@ allowed-tcp-ports = []
 renew-before-seconds = 8
 route-grant = "<base64 RouteGrant envelope>"
 route-grant-authorization = "<base64 root authorization candidate>"
-route-grant-ed25519 = "<lowercase hex signature>"
 route-grant-mldsa65 = "<lowercase hex signature>"
 ```
 
@@ -241,7 +232,7 @@ In Core's `[addressing].static` entry `"10.20.1.20/32=edge-a"`, the part after `
 
 Differences from a static Edge:
 
-- **omit** top-level `address`, and **omit** `static-assignment`, `static-assignment-ed25519` and `static-assignment-mldsa65` from `[hop]`;
+- **omit** top-level `address`, and **omit** `static-assignment` and `static-assignment-mldsa65` from `[hop]`;
 - include the complete 21-key dynamic `[hop]` bundle bound to the same network, target Core, Edge `device_id` and identity generation;
 - add the two device signing private keys to `[credential]` (PKCS#8 PEM, public keys matching `device-identity`), used to sign ACK proofs of possession:
 
@@ -249,7 +240,6 @@ Differences from a static Edge:
 [credential]
 private = "<edge-hop-private-credential>"
 certificate = "<edge-certificate-pem>"
-device-ed25519-private = "<device-ed25519-pkcs8-pem>"
 device-mldsa65-private = "<device-mldsa65-pkcs8-pem>"
 ```
 

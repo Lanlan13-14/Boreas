@@ -33,7 +33,7 @@ static = ["10.20.1.20/32=edge-a"]
 ```
 
 - Core's process-wide `DynamicPoolRuntime` pool owner is opened once per Core process (backed by persistent on-disk allocator state under Core's state root) and serves lease allocation, signed ACK, renewal, release, quarantine and reclamation.
-- Each dynamic Edge omits top-level `address` and `static-assignment*`, carries the complete 21-key signed dynamic `[hop]` bundle bound to its own `device_id` / `identity_generation`, and sets `[credential].device-ed25519-private` and `device-mldsa65-private`.
+- Each dynamic Edge omits top-level `address` and `static-assignment*`, carries the complete 21-key signed dynamic `[hop]` bundle bound to its own `device_id` / `identity_generation`, and sets `[credential].device-mldsa65-private`.
 - A Core may keep static reservations while also offering a dynamic pool; static reservations must not overlap pool CIDRs (`E_STATIC_IN_POOL`).
 - Give every Edge its own credential and device identity — never share `device-identity` or private keys across Edges.
 
@@ -76,7 +76,6 @@ allowed-tcp-ports = []
 renew-before-seconds = 8
 route-grant = "<base64 RouteGrant envelope>"
 route-grant-authorization = "<base64 root authorization>"
-route-grant-ed25519 = "<lowercase hex signature>"
 route-grant-mldsa65 = "<lowercase hex signature>"
 ```
 
@@ -95,7 +94,7 @@ endpoint = "direct://203.0.113.10:7443"
 
 [credential]
 private = "<edge-private-credential>"
-# Dynamic Edges also set device-ed25519-private and device-mldsa65-private.
+# Dynamic Edges also set device-mldsa65-private.
 
 [trust]
 network = "00112233445566778899aabbccddeeff"
@@ -114,7 +113,6 @@ allowed-tcp-ports = []
 renew-before-seconds = 8
 route-grant = "<base64 RouteGrant envelope>"
 route-grant-authorization = "<base64 root authorization>"
-route-grant-ed25519 = "<lowercase hex signature>"
 route-grant-mldsa65 = "<lowercase hex signature>"
 ```
 

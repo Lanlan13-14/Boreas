@@ -17,7 +17,7 @@ Edge 主机 ───────── 加密隧道 ─────────
 - 通过 Linux TUN 接口传送 IPv4 流量，支持 Direct TCP 与 WebSocket Secure（WSS）传输。
 - 支持静态地址指派，也支持 Core 进程级地址池 owner 统一管理的动态租约分配、签名确认、持久化、自动续租与释放。
 - 在 `[business]` 中启用加密业务数据面：E2E 加密承载 IPv4 UDP/TCP 流量，按端口 ACL 放行，并按签名 `RouteGrant` 安装和管理 overlay 路由。
-- 使用节点私有凭据、Ed25519 + ML-DSA-65 双签名网络策略与身份材料，支持 WSS 域名、证书、HTTP 重定向和内置浏览器回落页。
+- 使用节点私有凭据、ML-DSA-65 签名网络策略与身份材料，支持 WSS 域名、证书、HTTP 重定向和内置浏览器回落页。
 
 Boreas v4 使用版本化 TOML 配置描述 Core 和 Edge。Core 配置监听器、网络信任、静态预留或动态地址池、路由策略与 `[core.control]` 控制材料；每台 Edge 配置 Core `endpoint`、节点凭据、静态 `address` 或动态地址材料，以及 `[business]` 和 `[routing]`。
 

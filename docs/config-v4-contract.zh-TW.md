@@ -21,26 +21,20 @@ policy = "<base64 簽章策略>"
 [hop]
 roots = "<base64 roots bundle>"
 identity-ca = "<identity CA certificate PEM>"
-policy-ed25519 = "<策略簽章十六進位>"
 policy-mldsa65 = "<策略簽章十六進位>"
 core-id = 1
 core-generation = 1
 core-hop = "<base64 core-hop TBS>"
-core-hop-ed25519 = "<core-hop 簽章十六進位>"
 core-hop-mldsa65 = "<core-hop 簽章十六進位>"
 access = "<base64 initial-access TBS>"
-access-ed25519 = "<access 簽章十六進位>"
 access-mldsa65 = "<access 簽章十六進位>"
 edge-device-id = 2
 edge-identity-generation = 1
 core-operational = "<base64 Core operational grant>"
-operational-ed25519 = "<operational 簽章十六進位>"
 operational-mldsa65 = "<operational 簽章十六進位>"
 edge-hop = "<base64 edge-hop TBS>"
-edge-hop-ed25519 = "<edge-hop 簽章十六進位>"
 edge-hop-mldsa65 = "<edge-hop 簽章十六進位>"
 static-assignment = "<base64 static assignment TBS>"
-static-assignment-ed25519 = "<assignment 簽章十六進位>"
 static-assignment-mldsa65 = "<assignment 簽章十六進位>"
 
 [routing]
@@ -49,7 +43,7 @@ accept = []
 advertise = []
 ```
 
-Edge 的 `endpoint` 使用 `direct://IP:port`（只接受 IP 字面值）或 `wss://host[:port]/path`（可用 hostname 或 IP）。DNS/CNAME、多 IP TCP 競速、WSS HTTP 重定向和 listener 選項，請看[詳細 v4 設定參考](config/README.zh-TW.md)。靜態 Edge 使用網路管理員簽發的 `/32` `address` 與對應 `static-assignment` 材料；動態 Edge 省略頂層 `address` 與 `static-assignment*`，改在 `[hop]` 提供完整 21 鍵簽章動態束（directory、fence、device identity、issuer 授權、epoch、租約時長與防回滾 head），並在 `[credential]` 提供相符的 `device-ed25519-private` 與 `device-mldsa65-private`。
+Edge 的 `endpoint` 使用 `direct://IP:port`（只接受 IP 字面值）或 `wss://host[:port]/path`（可用 hostname 或 IP）。DNS/CNAME、多 IP TCP 競速、WSS HTTP 重定向和 listener 選項，請看[詳細 v4 設定參考](config/README.zh-TW.md)。靜態 Edge 使用網路管理員簽發的 `/32` `address` 與對應 `static-assignment` 材料；動態 Edge 省略頂層 `address` 與 `static-assignment*`，改在 `[hop]` 提供完整 21 鍵簽章動態束（directory、fence、device identity、issuer 授權、epoch、租約時長與防回滾 head），並在 `[credential]` 提供相符的 `device-mldsa65-private` 與 `device-mldsa65-private`。
 
 ## Core
 
@@ -99,7 +93,7 @@ Core 設定 `[addressing].dynamic = true` 並提供非空規範 `pool`（IPv4 CI
 
 `[business]` 在 Core 和 Edge 上啟用 ATTACH 後的加密 IPv4 UDP/TCP 資料面，預設 `enabled = true`。`allowed-udp-ports` / `allowed-tcp-ports` 均為空（預設）時放行 overlay 成員之間的全部非分片 IPv4 流量，任一非空即為嚴格白名單（每項 `1..=65535`，各至多 64 項）；白名單 ACL 允許非零來源連接埠存取列出的服務連接埠 `P` 並只放行已放行請求的反向流（有界流表追蹤），未授權目的連接埠與偽造回程拒絕，未列出連接埠、協定與 IP 分片不轉發。`renew-before-seconds` 預設 `20`（`1..=3600`），控制動態 Edge 提前續租窗口。
 
-`route-grant`、`route-grant-authorization`、`route-grant-ed25519`、`route-grant-mldsa65` 是四鍵一組的可選簽章路由授權（base64 envelope/根授權候選 + 小寫 hex 根授權簽名），由 RouteAuthority 簽發並在運行時驗簽後產生路由計畫。`[routing]` 的 `accept`/`advertise`（規範 IPv4 前綴 `8..=32`，各至多 64 條）和 `accept-overlay` 表達本機路由意圖並配合已驗證 `RouteGrant` 使用；`allow-default = true` 與 `0.0.0.0/0` 仍會被拒絕。位址與路由由會話綁定的 Linux guard 負責安裝、回滾與退出清理。
+`route-grant`、`route-grant-authorization`、`route-grant-mldsa65` 是三鍵一組的可選簽章路由授權（base64 envelope/根授權候選 + 小寫 hex 根授權簽名），由 RouteAuthority 簽發並在運行時驗簽後產生路由計畫。`[routing]` 的 `accept`/`advertise`（規範 IPv4 前綴 `8..=32`，各至多 64 條）和 `accept-overlay` 表達本機路由意圖並配合已驗證 `RouteGrant` 使用；`allow-default = true` 與 `0.0.0.0/0` 仍會被拒絕。位址與路由由會話綁定的 Linux guard 負責安裝、回滾與退出清理。
 
 `[enrollment]` 線上模式需 `enabled = true`、`mode = "online"` 與 `[node].enrollment-grant` 以及對應 journal/OID/TTL 欄位成組出現；標準離線預簽發部署保持預設 `enabled = false`。
 

@@ -203,9 +203,6 @@ Core 两种连接都可能发生，两个都可写。省略用 120 秒。
 
 Core 私有凭据，规则同 `[credential].private`。
 
-### `[node].operational-ed25519-private` — 字符串 / 可选 / 默认省略
-
-附加 operational 签名密钥 PEM，需要时按管理员提供的 named 材料填写。
 
 ### `[node].certificate` — 字符串 / 可选 / 默认省略
 
@@ -308,63 +305,57 @@ schema 允许不写 `[hop]`，因此 `config check` 的最小 fixture 可以省�
   解码后与 `network`、`root-pin` 比对（不验签）。
 - `identity-ca` — 字符串（单个有界 PEM CERTIFICATE 块）。身份 CA 证书，
   `provision` 用它建信任锚。
-- `policy-ed25519` / `policy-mldsa65` — 字符串（定长小写 hex 签名）。
-  对 `[trust].policy` 的双签名，`provision` 验策略签名用。
+- `policy-mldsa65` — 字符串（定长小写 hex 签名）。
+  对 `[trust].policy` 的 ML-DSA-65 签名，`provision` 验策略签名用。
 - `core-id` — 整数（u8，1..=16）。目标 Core 编号；须与 core-hop 声明一致。
 - `core-generation` — 非零无符号整数（u64）。目标 Core 代际；须与 core-hop 一致。
-- `core-hop` / `core-hop-ed25519` / `core-hop-mldsa65` — 字符串（base64 声明 +
-  双 hex 签名）。Core 的 hop 绑定声明，`provision` 验签。
-- `access` / `access-ed25519` / `access-mldsa65` — 字符串（base64 声明 + 双签名）。
+- `core-hop` / `core-hop-mldsa65` — 字符串（base64 声明 +
+  ML-DSA-65 hex 签名）。Core 的 hop 绑定声明，`provision` 验签。
+- `access` / `access-mldsa65` — 字符串（base64 声明 + ML-DSA-65 签名）。
   初始 access 声明，`provision` 验 Edge 准入。
 - `edge-device-id` — 整数（非零 u16）。数字 device id，须与已签 edge-hop 一致。
 - `edge-identity-generation` — 非零无符号整数（u64）。Edge 身份代际，须与 edge-hop 一致。
-- `edge-hop` / `edge-hop-ed25519` / `edge-hop-mldsa65` — 字符串（声明 + 双签名）。
+- `edge-hop` / `edge-hop-mldsa65` — 字符串（声明 + ML-DSA-65 签名）。
   Edge 的 hop 绑定声明，`provision` 验签，并须盖住 Edge 自身 `address`。
-- `core-operational`（Edge）/ `operational-ed25519` / `operational-mldsa65` —
+- `core-operational`（Edge）/ `operational-mldsa65` —
   字符串。CoreOperational 授权，`provision` 检查其 grant 范围。
-- `revocation-ed25519` / `revocation-mldsa65`（Core）— 字符串。
+- `revocation-mldsa65`（Core）— 字符串。
   撤销范围签名，`provision` 检查 revocation 范围。
 - `membership` / `local-identity` / `identity-authority` /
-  `identity-authority-ed25519` / `identity-authority-mldsa65`（Core，可选整组）—
+  `identity-authority-mldsa65`（Core，可选整组）—
   字符串。Core 身份授权候选，五个要么全有要么全无；`provision` 验签。
-- `static-assignment` / `static-assignment-ed25519` / `static-assignment-mldsa65` —
+- `static-assignment` / `static-assignment-mldsa65` —
   字符串（仅静态 Edge）。静态地址指派签名，`provision` 验其覆盖 Edge `address`；动态 Edge 不写这三个键。
 - 动态地址束（Core 开 `dynamic = true` 或 Edge 省略 `address` 时 21 键全部必填、静态路径一个都不能写）：
-  `directory` / `directory-ed25519` / `directory-mldsa65`（根签地址目录）、
-  `fence` / `fence-ed25519` / `fence-mldsa65`（allocator fence 陈述与双签）、
+  `directory` / `directory-mldsa65`（根签地址目录）、
+  `fence` / `fence-mldsa65`（allocator fence 陈述与 ML-DSA-65 签名）、
   `device-identity`（签名的设备身份 envelope）、
-  `issuer-authorization` / `issuer-ed25519` / `issuer-mldsa65`（IdentityAuthority 根授权与双签）、
+  `issuer-authorization` / `issuer-mldsa65`（IdentityAuthority 根授权与 ML-DSA-65 签名）、
   整数 `allocator-epoch`、`issuer-epoch`（非零）以及正整数秒 `ack-timeout-seconds`、`lease-ttl-seconds`、
   `hold-floor-seconds`、`hold-ceiling-seconds`、`release-hold-seconds`，
   以及独立 pin 的防回滚头 `directory-head-sequence` / `directory-head-hash`（64 位小写 hex）和
   `fence-head-sequence` / `fence-head-digest`（64 位小写 hex）。
-  动态 Edge 还必须在 `[credential]` 配 `device-ed25519-private` 和 `device-mldsa65-private`
+  动态 Edge 还必须在 `[credential]` 配 `device-mldsa65-private`
   （与该 Edge `device-identity` 中公钥匹配的 PKCS#8 PEM 私钥），用于对动态租约 SignedAck 做持有证明签名。
 
 ```toml
 [hop]
 roots = "<base64 roots bundle>"
 identity-ca = "<PEM CERTIFICATE 内容>"
-policy-ed25519 = "<64 位小写 hex>"
 policy-mldsa65 = "<小写 hex 签名>"
 core-id = 1
 core-generation = 1
 core-hop = "<base64 CoreHop 声明>"
-core-hop-ed25519 = "<hex 签名>"
 core-hop-mldsa65 = "<hex 签名>"
 access = "<base64 初始 access 声明>"
-access-ed25519 = "<hex 签名>"
 access-mldsa65 = "<hex 签名>"
 edge-device-id = 7
 edge-identity-generation = 1
 edge-hop = "<base64 EdgeHop 声明>"
-edge-hop-ed25519 = "<hex 签名>"
 edge-hop-mldsa65 = "<hex 签名>"
 core-operational = "<base64 CoreOperational 声明>"
-operational-ed25519 = "<hex 签名>"
 operational-mldsa65 = "<hex 签名>"
 static-assignment = "<base64 静态指派声明>"
-static-assignment-ed25519 = "<hex 签名>"
 static-assignment-mldsa65 = "<hex 签名>"
 ```
 
@@ -374,7 +365,7 @@ static-assignment-mldsa65 = "<hex 签名>"
 ### `[core.control]`（Core 可选）— 表 / 无默认
 
 Core 自包含的公开控制证据（替代旧独立 control 文件），只放公开签名对象，
-不放任何私钥：`manifest` / `manifest-ed25519` / `manifest-mldsa65`（控制清单与
+不放任何私钥：`manifest` / `manifest-mldsa65`（控制清单与
 签名）、`grants`（授权对象列表）、`revokers`（撤销者）、`key-bindings`（密钥绑定）、
 `status`（状态证据）、`peer-hops` / `peers`（对端 hop/节点证据）、`fence`（围栏
 证据）。未知键会被拒；语义解码在启动材料层做。缺失时 revocation 门不就绪，
@@ -394,7 +385,6 @@ allowed-tcp-ports = []
 renew-before-seconds = 8
 route-grant = "<base64 RouteGrant envelope>"
 route-grant-authorization = "<base64 root authorization>"
-route-grant-ed25519 = "<lowercase hex signature>"
 route-grant-mldsa65 = "<lowercase hex signature>"
 ```
 
@@ -403,7 +393,7 @@ route-grant-mldsa65 = "<lowercase hex signature>"
 - `enabled`：布尔，默认 `true`。
 - `allowed-udp-ports` / `allowed-tcp-ports`：整数数组，每项 `1..=65535`，各最多 64 个、自动去重。**两个列表都为空（默认）表示允许 overlay 成员之间的全部非分片 IPv4 流量**；任一列表非空即变为严格的服务端口白名单。需要限制端口的部署必须显式写出列表。ACL 按会话两端的 overlay 地址精确匹配地址、协议与端口，并把列表中的每个端口 `P` 视为服务端口：任一端可用任意非零源端口向对端服务端口 `P` 发起连接，ACL 内部维护容量有界（最多 4096 条）的已放行请求流表，只放行这些已登记请求的精确反向四元组回包（幂等登记，溢出时淘汰最旧流而非拒绝新流）。伪造 `sport=P` 发往未请求的目的端口 `9999` 或任何未授权目的端口都会被拒绝；非 IPv4、IP 分片报文也不进入转发。
 - `renew-before-seconds`：整数秒，`1..=3600`，默认 `20`。动态 Edge 在租约剩余有效期进入该窗口（或达到内部检查周期）时通过同一加密会话的 ADDRESS lane 发起续租，并原子持久化新状态后再推进会话绑定；释放或租约失效会触发对应状态清理。
-- `route-grant`：可选字符串，base64 编码的签名 `RouteGrant` envelope。它与 `route-grant-authorization`、`route-grant-ed25519`、`route-grant-mldsa65` 组成四字段集合：写了 `route-grant` 就必须四个键全部写齐；全部不写时，仅安装根签名网络策略中的 overlay 网段路由；其他前缀一律需要 `RouteGrant`。四键由网络管理员用 RouteAuthority 签发，分别表示授权对象 envelope、签发者根授权候选、根授权的 Ed25519/ML-DSA-65 签名（小写 hex）。
+- `route-grant`：可选字符串，base64 编码的签名 `RouteGrant` envelope。它与 `route-grant-authorization`、`route-grant-mldsa65` 组成三字段集合：写了 `route-grant` 就必须三个键全部写齐；全部不写时，仅安装根签名网络策略中的 overlay 网段路由；其他前缀一律需要 `RouteGrant`。三项由网络管理员用 RouteAuthority 签发，分别表示授权对象 envelope、签发者根授权候选、根授权的 ML-DSA-65 签名（小写 hex）。
 - 运行时会重新验证 `route-grant-authorization` 的根签名与范围，并通过 `ManagementTrust` 验证 `RouteGrant` 的双签名、issuer 权限（必须是 `RouteAuthority`）、有效期与前缀合法性，据此生成 overlay route plan。默认路由（`0.0.0.0/0`）永远不作为转发路由安装。
 
 ### `[routing]` — 本地路由意图

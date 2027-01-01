@@ -17,7 +17,7 @@ Edge host ───────── encrypted tunnel ────────�
 - Carries IPv4 traffic through Linux TUN interfaces over Direct TCP or WebSocket Secure (WSS).
 - Supports static address assignments as well as dynamic leases managed by a Core process-wide pool owner: signed allocation and acknowledgement, durable client state, automatic renewal, release and lifecycle cleanup.
 - Runs an encrypted business data plane when enabled in `[business]`: E2E-encrypted IPv4 UDP/TCP traffic, port-based ACLs, and overlay routes installed and managed from signed `RouteGrant` authorization.
-- Uses per-node credentials and Ed25519 + ML-DSA-65 dual-signed network policy and identity material, with WSS hostnames, certificates, HTTP redirects and an optional built-in browser fallback page.
+- Uses per-node credentials and ML-DSA-65-signed network policy and identity material, with WSS hostnames, certificates, HTTP redirects and an optional built-in browser fallback page.
 
 Boreas v4 uses versioned TOML configuration for Core and Edge nodes. A Core defines its listeners, network trust, static reservations or dynamic pool, routing policy and `[core.control]` evidence. Each Edge defines its Core `endpoint`, node credential, static `address` or dynamic-address material, and `[business]` / `[routing]` policy.
 

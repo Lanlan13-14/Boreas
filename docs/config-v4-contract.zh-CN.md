@@ -21,26 +21,20 @@ policy = "<base64 签名策略>"
 [hop]
 roots = "<base64 roots bundle>"
 identity-ca = "<identity CA certificate PEM>"
-policy-ed25519 = "<小写十六进制策略签名>"
 policy-mldsa65 = "<小写十六进制策略签名>"
 core-id = 1
 core-generation = 1
 core-hop = "<base64 core-hop TBS>"
-core-hop-ed25519 = "<小写十六进制签名>"
 core-hop-mldsa65 = "<小写十六进制签名>"
 access = "<base64 initial-access TBS>"
-access-ed25519 = "<小写十六进制签名>"
 access-mldsa65 = "<小写十六进制签名>"
 edge-device-id = 2
 edge-identity-generation = 1
 core-operational = "<base64 Core operational grant>"
-operational-ed25519 = "<小写十六进制签名>"
 operational-mldsa65 = "<小写十六进制签名>"
 edge-hop = "<base64 edge-hop TBS>"
-edge-hop-ed25519 = "<小写十六进制签名>"
 edge-hop-mldsa65 = "<小写十六进制签名>"
 static-assignment = "<base64 static-assignment TBS>"
-static-assignment-ed25519 = "<小写十六进制签名>"
 static-assignment-mldsa65 = "<小写十六进制签名>"
 
 [routing]
@@ -49,7 +43,7 @@ accept = []
 advertise = []
 ```
 
-Edge 使用网络管理员签发的静态 IPv4 `/32` 地址和对应 `static-assignment` 材料；若省略顶层 `address`，则选择动态租约模式，此时不写 `static-assignment*`，改为在 `[hop]` 提供完整 21 键签名动态束（directory/fence/device-identity/issuer 授权、epoch、租约时长和防回滚 head），并在 `[credential]` 提供匹配的 `device-ed25519-private` 与 `device-mldsa65-private`。
+Edge 使用网络管理员签发的静态 IPv4 `/32` 地址和对应 `static-assignment` 材料；若省略顶层 `address`，则选择动态租约模式，此时不写 `static-assignment*`，改为在 `[hop]` 提供完整 21 键签名动态束（directory/fence/device-identity/issuer 授权、epoch、租约时长和防回滚 head），并在 `[credential]` 提供匹配的 `device-mldsa65-private` 与 `device-mldsa65-private`。
 
 ## Core
 

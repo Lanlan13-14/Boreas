@@ -177,8 +177,8 @@ Field roles:
 - `[node].enrollment-grant`: optional, and tightly coupled to `[enrollment]`
   (see "Enrollment" below for the exact rules); `E_UNUSED_SECRET` /
   `E_MISSING_FIELD` enforce the coupling.
-- `[node].certificate`, `[node].operational-ed25519-private` (optional): identity
-  certificate PEM body and the additional operational signing key.
+- `[node].certificate`: identity
+  certificate PEM body.
 - `[[listen]]` (required; 1–2 entries): each entry picks exactly one of `direct`
   or `wss`; each transport may appear at most once and the two listeners must bind
   different sockets. `address` is the literal IPv4/IPv6 socket with a non-zero port
@@ -226,7 +226,7 @@ CoreOperational grant scope, the revocation scope and the static assignment —
 with trusted time as a parameter. **`check` never verifies any of these.**
 
 Key sets differ by role — the Edge table carries `roots`, `identity-ca`,
-`policy-ed25519/mldsa65`, `core-id`, `core-generation`, the three `core-hop-*`,
+`policy-mldsa65`, `core-id`, `core-generation`, the three `core-hop-*`,
 `access*`, `edge-device-id`, `edge-identity-generation`, `edge-hop*`,
 `core-operational` with `operational-*`, and `static-assignment*`; the Core table
 additionally carries `revocation-*`, `membership`, `local-identity` and
@@ -234,14 +234,14 @@ additionally carries `revocation-*`, `membership`, `local-identity` and
 together or not at all). The signed static-assignment TBS must cover the Edge's
 own address on static Edges; dynamic Edges omit `static-assignment*` and carry the complete 21-key dynamic bundle instead:
 
-- `directory`, `directory-ed25519`, `directory-mldsa65`: root-signed address directory TBS and dual signatures.
-- `fence`, `fence-ed25519`, `fence-mldsa65`: 121-byte allocator fence statement and dual signatures.
+- `directory`, `directory-mldsa65`: root-signed address directory TBS and its ML-DSA-65 signature.
+- `fence`, `fence-mldsa65`: 121-byte allocator fence statement and its ML-DSA-65 signature.
 - `device-identity`: signed device-identity envelope for this Edge.
-- `issuer-authorization`, `issuer-ed25519`, `issuer-mldsa65`: root authorization of the IdentityAuthority and dual signatures.
+- `issuer-authorization`, `issuer-mldsa65`: root authorization of the IdentityAuthority and its ML-DSA-65 signature.
 - Non-zero integers `allocator-epoch`, `issuer-epoch`, and positive durations in seconds `ack-timeout-seconds`, `lease-ttl-seconds`, `hold-floor-seconds`, `hold-ceiling-seconds`, `release-hold-seconds`.
 - Independently pinned anti-rollback heads `directory-head-sequence` / `directory-head-hash` (64 lowercase hex) and `fence-head-sequence` / `fence-head-digest` (64 lowercase hex).
 
-The bundle is all-or-nothing (21 keys): static documents carry none of them. Dynamic Edges also require `device-ed25519-private` and `device-mldsa65-private` in `[credential]` (PKCS#8 PEM private keys matching the public keys in `device-identity`) to sign lease ACK proofs of possession.
+The bundle is all-or-nothing (21 keys): static documents carry none of them. Dynamic Edges also require `device-mldsa65-private` in `[credential]` (PKCS#8 PEM private keys matching the public keys in `device-identity`) to sign lease ACK proofs of possession.
 
 ## Static addresses and device ids
 
@@ -322,7 +322,6 @@ allowed-tcp-ports = []
 renew-before-seconds = 8
 route-grant = "<base64 RouteGrant envelope>"
 route-grant-authorization = "<base64 root authorization>"
-route-grant-ed25519 = "<lowercase hex signature>"
 route-grant-mldsa65 = "<lowercase hex signature>"
 ```
 
@@ -331,7 +330,7 @@ Field rules:
 - `enabled`: bool, default `true`.
 - `allowed-udp-ports` / `allowed-tcp-ports`: integer arrays, each port `1..=65535`, at most 64 entries per list (duplicates removed). **With both lists empty (the default), all non-fragmented IPv4 traffic between overlay members is allowed**; any listed port turns both lists into a strict service allow-list, so deployments that must restrict ports have to list them. The packet ACL matches exact session endpoints (local IP, remote IP and protocol) and treats each listed port `P` as a service port: either endpoint may connect to the peer's port `P` from any non-zero source port. Admitted requests are recorded in a bounded flow table (up to 4096 entries, FIFO eviction of the oldest on overflow) and only exact reverse five-tuples of admitted requests are allowed back. Spoofed `sport=P` packets to unrequested destination ports (such as `9999`), unlisted ports/protocols, non-IPv4 packets and IP fragments are all denied.
 - `renew-before-seconds`: integer seconds, `1..=3600`, default `20`. A dynamic Edge starts lease renewal on the ADDRESS lane of the established session as lease expiry approaches; new durable client state is persisted before the session binding advances. Release or lease expiry triggers the corresponding cleanup.
-- `route-grant`: optional base64 `RouteGrant` envelope. It forms an all-four-or-none group with `route-grant-authorization` (base64 root authorization candidate), `route-grant-ed25519` and `route-grant-mldsa65` (lowercase hex root-authorization signatures). Write all four when supplying signed route authorization, or omit all four: then only the overlay route named by the root-signed network policy is installed, and any other prefix still needs a `RouteGrant`. Material is issued by the network's RouteAuthority.
+- `route-grant`: optional base64 `RouteGrant` envelope. It forms an all-three-or-none group with `route-grant-authorization` (base64 root authorization candidate) and `route-grant-mldsa65` (lowercase hex root-authorization signatures). Write all four when supplying signed route authorization, or omit all four: then only the overlay route named by the root-signed network policy is installed, and any other prefix still needs a `RouteGrant`. Material is issued by the network's RouteAuthority.
 - At runtime the root authorization signature and scope are re-verified, and `ManagementTrust` verifies the `RouteGrant` dual signatures, `RouteAuthority` issuer authority, validity window and canonical IPv4 prefix before deriving a route plan. Default routes (`0.0.0.0/0`) are never installed for forwarding.
 
 ### `[routing]`

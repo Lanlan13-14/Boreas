@@ -50,8 +50,8 @@ sudo boreas config provision-core /etc/boreas-lab --port 7443
 
 - `/etc/boreas-lab/core.toml` 與 `/etc/boreas-lab/edge.toml`（檔案 `0600`、目錄 `0700`），以 `create_new` 寫入（同名檔已存在時會報錯，換新目錄即可）；
 - 預置 Core checkpoint / 撤銷日誌狀態位於 `/var/lib/boreas/v4/52525252525252525252525252525252/core/default`（屬主為執行使用者，`sudo` 下為 root，整條鏈 `0700`）；
-- 本次實驗的根私鑰與 IdentityAuthority 私鑰落盤在 `/etc/boreas-lab/root-keys/`（`network-root-ed25519.pem`、`network-root-mldsa65.pem`）與 `/etc/boreas-lab/ia-keys/`（`identity-authority-ed25519.pem`、`identity-authority-mldsa65.pem`），目錄 `0700`、檔案 `0600`。這是本實驗網路的離線簽發根，請離線保管；後續追加 Edge 時複用同一目錄，不要每次換根；
-- 設定已包含 `[addressing].dynamic = true`、動態池 `10.20.50.0/26`（租約取自 `10.20.50.10`–`10.20.50.40`）、完整 21 鍵動態 `[hop]` 材料、Edge 的 `device-ed25519-private` / `device-mldsa65-private`，以及啟用的 `[business]`（UDP `51820`，含覆蓋 `10.20.0.0/16` 的簽章 `RouteGrant`）；
+- 本次實驗的根私鑰與 IdentityAuthority 私鑰落盤在 `/etc/boreas-lab/root-keys/`（`network-root-mldsa65.pem`）與 `/etc/boreas-lab/ia-keys/`（`identity-authority-mldsa65.pem`），目錄 `0700`、檔案 `0600`。這是本實驗網路的離線簽發根，請離線保管；後續追加 Edge 時複用同一目錄，不要每次換根；
+- 設定已包含 `[addressing].dynamic = true`、動態池 `10.20.50.0/26`（租約取自 `10.20.50.10`–`10.20.50.40`）、完整 21 鍵動態 `[hop]` 材料、Edge 的 `device-mldsa65-private`，以及啟用的 `[business]`（UDP `51820`，含覆蓋 `10.20.0.0/16` 的簽章 `RouteGrant`）；
 - 預設監聽與撥號位址皆為 `127.0.0.1:7443`。跨實體主機使用時，將 `core.toml` 的 `[[listen]].address` 與 `advertise`、`edge.toml` 的 `endpoint` 改成 Core 可達 IP（例如 `0.0.0.0:7443`、`direct://203.0.113.10:7443`）。
 
 > **實驗材料範圍**：`provision-core` 每次執行都會**產生全新的網路根金鑰對**（並連同 IdentityAuthority 私鑰一起落盤到 `root-keys/`/`ia-keys/` 供後續複用）、固定實驗 `net_id`、24 小時材料效期與固定位址段，適合功能驗證與整合測試。正式網路請由既有離線網路 CA 簽發材料。
@@ -105,7 +105,6 @@ private = "<core-private-credential>"
 certificate = "<core-hop-certificate-pem>"
 root-grant = "<signed-core-grant>"
 revocation-grant = "<signed-revocation-grant>"
-operational-ed25519-private = "<core-operational-ed25519-private-pem>"
 
 [trust]
 network = "00112233445566778899aabbccddeeff"
@@ -163,7 +162,6 @@ allowed-tcp-ports = []
 renew-before-seconds = 8
 route-grant = "<base64 RouteGrant envelope>"
 route-grant-authorization = "<base64 root authorization candidate>"
-route-grant-ed25519 = "<lowercase hex root-auth Ed25519 signature>"
 route-grant-mldsa65 = "<lowercase hex root-auth ML-DSA-65 signature>"
 ```
 
@@ -195,26 +193,20 @@ policy = "<base64 簽章策略 TBS>"
 [hop]
 roots = "<base64 roots bundle>"
 identity-ca = "<identity CA certificate PEM>"
-policy-ed25519 = "<64 位小寫 hex 簽名>"
 policy-mldsa65 = "<小寫 hex 簽名>"
 core-id = 1
 core-generation = 1
 core-hop = "<base64 core-hop TBS>"
-core-hop-ed25519 = "<小寫 hex 簽名>"
 core-hop-mldsa65 = "<小寫 hex 簽名>"
 access = "<base64 initial-access TBS>"
-access-ed25519 = "<小寫 hex 簽名>"
 access-mldsa65 = "<小寫 hex 簽名>"
 edge-device-id = 2
 edge-identity-generation = 1
 core-operational = "<base64 Core operational grant>"
-operational-ed25519 = "<小寫 hex 簽名>"
 operational-mldsa65 = "<小寫 hex 簽名>"
 edge-hop = "<base64 edge-hop TBS>"
-edge-hop-ed25519 = "<小寫 hex 簽名>"
 edge-hop-mldsa65 = "<小寫 hex 簽名>"
 static-assignment = "<base64 static assignment TBS>"
-static-assignment-ed25519 = "<小寫 hex 簽名>"
 static-assignment-mldsa65 = "<小寫 hex 簽名>"
 
 [routing]
@@ -229,7 +221,6 @@ allowed-tcp-ports = []
 renew-before-seconds = 8
 route-grant = "<base64 RouteGrant envelope>"
 route-grant-authorization = "<base64 root authorization candidate>"
-route-grant-ed25519 = "<小寫 hex 簽名>"
 route-grant-mldsa65 = "<小寫 hex 簽名>"
 ```
 
@@ -239,7 +230,7 @@ Core `[addressing].static` 的 `"10.20.1.20/32=edge-a"` 中，`=` 後是小寫 d
 
 與靜態 Edge 的差異：
 
-- **省略**頂層 `address`，**不寫** `[hop]` 的 `static-assignment` / `static-assignment-ed25519` / `static-assignment-mldsa65`；
+- **省略**頂層 `address`，**不寫** `[hop]` 的 `static-assignment` / `static-assignment-mldsa65`；
 - `[hop]` 寫入完整 21 鍵動態材料束（綁定同一網路、目標 Core、Edge `device_id` 與代際）；
 - `[credential]` 增加兩個用於動態租約 ACK 持有證明簽章的私鑰（PKCS#8 PEM，公鑰須與 `device-identity` 相符）：
 
@@ -247,7 +238,6 @@ Core `[addressing].static` 的 `"10.20.1.20/32=edge-a"` 中，`=` 後是小寫 d
 [credential]
 private = "<edge-hop-private-credential>"
 certificate = "<edge-certificate-pem>"
-device-ed25519-private = "<device-ed25519-pkcs8-pem>"
 device-mldsa65-private = "<device-mldsa65-pkcs8-pem>"
 ```
 

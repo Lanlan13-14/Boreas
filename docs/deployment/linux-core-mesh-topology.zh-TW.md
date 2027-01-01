@@ -33,7 +33,7 @@ static = ["10.20.1.20/32=edge-a"]
 ```
 
 - Core 的進程級 `DynamicPoolRuntime` 位址池 owner 在進程啟動時開啟一次（以 Core 狀態根下的磁碟 allocator 持久化為基礎），負責租約分配、簽章 ACK、續租、釋放、隔離期與回收。
-- 每台動態 Edge 省略頂層 `address` 與 `static-assignment*`，攜帶綁定自身 `device_id` / `identity_generation` 的完整 21 鍵動態 `[hop]` 束，以及 `[credential]` 的兩個裝置簽章私鑰（`device-ed25519-private` / `device-mldsa65-private`）。
+- 每台動態 Edge 省略頂層 `address` 與 `static-assignment*`，攜帶綁定自身 `device_id` / `identity_generation` 的完整 21 鍵動態 `[hop]` 束，以及 `[credential]` 的兩個裝置簽章私鑰（`device-mldsa65-private`）。
 - 靜態預留與動態池可並存，但位址不可重疊（`E_STATIC_IN_POOL`）。每台 Edge 必須有獨立憑據與裝置身分，不得共用私鑰或 `device-identity`。
 
 ## Core 與 Edge 結構範例
@@ -77,7 +77,6 @@ allowed-tcp-ports = []
 renew-before-seconds = 8
 route-grant = "<base64 RouteGrant envelope>"
 route-grant-authorization = "<base64 root authorization>"
-route-grant-ed25519 = "<lowercase hex signature>"
 route-grant-mldsa65 = "<lowercase hex signature>"
 ```
 

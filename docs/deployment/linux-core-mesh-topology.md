@@ -57,7 +57,6 @@ policy = "<base64 签名策略>"
 
 [core.control]
 manifest = "<signed-control-manifest>"
-manifest-ed25519 = "<ed25519-signature>"
 manifest-mldsa65 = "<mldsa65-signature>"
 grants = ["<signed-grant>"]
 revokers = ["<signed-revoker>"]
@@ -89,7 +88,6 @@ allowed-tcp-ports = []
 renew-before-seconds = 8
 route-grant = "<base64 RouteGrant envelope>"
 route-grant-authorization = "<base64 root authorization>"
-route-grant-ed25519 = "<lowercase hex signature>"
 route-grant-mldsa65 = "<lowercase hex signature>"
 ```
 
@@ -108,7 +106,7 @@ endpoint = "direct://203.0.113.10:7443"
 
 [credential]
 private = "<edge-private-credential>"
-# 动态 Edge 另加 device-ed25519-private / device-mldsa65-private
+# 动态 Edge 另加 device-mldsa65-private
 
 [trust]
 network = "00112233445566778899aabbccddeeff"
@@ -127,7 +125,6 @@ allowed-tcp-ports = []
 renew-before-seconds = 8
 route-grant = "<base64 RouteGrant envelope>"
 route-grant-authorization = "<base64 root authorization>"
-route-grant-ed25519 = "<lowercase hex signature>"
 route-grant-mldsa65 = "<lowercase hex signature>"
 ```
 

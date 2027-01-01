@@ -17,7 +17,7 @@ Edge 主機 ───────── 加密隧道 ─────────
 - 透過 Linux TUN 介面傳送 IPv4 流量，支援 Direct TCP 與 WebSocket Secure（WSS）傳輸。
 - 支援靜態位址指派，也支援由 Core 進程級位址池 owner 統一管理的動態租約分配、簽章確認、持久化、自動續租與釋放。
 - 在 `[business]` 中啟用加密業務資料面：E2E 加密承載 IPv4 UDP/TCP 流量，按連接埠 ACL 放行，並按簽章 `RouteGrant` 安裝和管理 overlay 路由。
-- 使用節點私有憑據與 Ed25519 + ML-DSA-65 雙簽章網路策略和身分材料，支援 WSS 網域、憑證、HTTP 重定向和內建瀏覽器回落頁。
+- 使用節點私有憑據與 ML-DSA-65 簽章網路策略和身分材料，支援 WSS 網域、憑證、HTTP 重定向和內建瀏覽器回落頁。
 
 Boreas v4 使用版本化 TOML 設定描述 Core 和 Edge。Core 設定監聽器、網路信任、靜態預留或動態位址池、路由策略與 `[core.control]` 控制材料；每台 Edge 設定 Core `endpoint`、節點憑據、靜態 `address` 或動態位址材料，以及 `[business]` 和 `[routing]`。
 

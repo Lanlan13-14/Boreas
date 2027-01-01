@@ -27,5 +27,4 @@ advertise = []
 # renew-before-seconds = 8
 # route-grant = "<base64 RouteGrant envelope>"
 # route-grant-authorization = "<base64 root authorization>"
-# route-grant-ed25519 = "<lowercase hex signature>"
 # route-grant-mldsa65 = "<lowercase hex signature>"

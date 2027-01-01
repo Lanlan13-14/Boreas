@@ -23,7 +23,7 @@ policy = "<base64 签名策略>"
 # Local route intent: fill prefixes covered by your signed RouteGrant, or keep empty
 # for point-to-point overlay reachability. For dynamic addressing, omit top-level
 # `address` and `static-assignment*` and supply the 21-key signed dynamic bundle
-# plus [credential].device-ed25519-private / device-mldsa65-private.
+# plus [credential].device-mldsa65-private.
 [routing]
 accept-overlay = false
 accept = []
@@ -37,5 +37,4 @@ advertise = []
 # renew-before-seconds = 8
 # route-grant = "<base64 RouteGrant envelope>"
 # route-grant-authorization = "<base64 root authorization>"
-# route-grant-ed25519 = "<lowercase hex signature>"
 # route-grant-mldsa65 = "<lowercase hex signature>"
