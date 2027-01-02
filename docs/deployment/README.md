@@ -487,9 +487,12 @@ Boreas 支持“一个 TOML + `boreas <toml>` 启动”之外的**在线一次�
    ```
    命令输出一条 `boreas-enroll://v1?...#...` 链接。秘密只编码在 `#` fragment 中，不会进入 HTTP 请求路径或代理日志。
 
+   签名密钥默认取自 `<core.toml 目录>`（`provision-core` 落盘的 `root-keys/` 与 `ia-keys/`）。静态邀请：`boreas invite create <core.toml> --mode static --address <ipv4/32>`——`--mode static` 在纯静态 Core（`provision-core --static`）与动态 Core 上均可签发指定地址的 Edge；`--mode dynamic`（默认）需要动态 Core 的地址池，纯静态 Core 上会被拒绝（提示改用 `--mode static --address ...`）。
+
 2. **新 Edge 一键入网**：
    ```sh
    boreas enroll 'boreas-enroll://...' --output ./edge.toml
+   在线入网得到的 Edge 由签发它的 Core **自动登记准入**（`admit-edge` 等价动作；静态邀请另写入静态地址预留），无需再单独跑 `admit-edge`；随后运行 `boreas edge.toml`（或 `boreas enroll ... --start`）即可。`enroll` 会把产物与邀请链接里的根钉（链接参数 `pin`）和网络 ID（`net`）比对，不一致直接拒绝、不会写出文件。
    ```
    客户端在本地生成 ML-DSA-65 密钥对并做 PoP 签名，通过加密邀请通道向 Core 提交；服务端原子核销次数（持久化写前日志，断电重启不会重复扣减次数；若首次响应丢失，客户端用同一 `transaction_id` 重试即可取回第一次的签发产物，绝不重签）。客户端收到 TOML 后**用本地私钥真实运行 `Material::provision` 验签**后才写出文件。加 `--start` 参数可在写出后直接启动。
 

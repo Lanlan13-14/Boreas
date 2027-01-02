@@ -145,8 +145,11 @@ mod live_cmds {
         // Persist where to find issuer keys so the Core listener process can load it too.
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).ok();
-        std::fs::write(dir.join("issuer-meta.txt"), format!("{}\n{}\n", core_config.display(), signing_dir.display()))
+        let meta_path = dir.join("issuer-meta.txt");
+        std::fs::write(&meta_path, format!("{}\n{}\n", core_config.display(), signing_dir.display()))
             .map_err(|e| format!("persist issuer-meta.txt: {e}"))?;
+        std::fs::set_permissions(&meta_path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("chmod issuer-meta.txt: {e}"))?;
         crate::next_p2::online_invite_runtime::register_offline_issuer(&dir, auth);
         crate::next_p2::server_issuer::OfflineAuthorityMaterial::load_from_core(core_config, signing_dir, now_us)
     }
@@ -159,8 +162,63 @@ mod live_cmds {
 fn invite_create(a: crate::next_p4::next_cli_spec::InviteCreateArgs) -> Result<String, String> {
     use live_cmds::*;
     let dir = core_state_dir(&a.core_config)?;
-    let sdir = signing_dir_for(&a.core_config, None);
-    let _issuer = issuer_for(&a.core_config, &sdir)?;
+    let sdir = a.signing_dir.clone().unwrap_or_else(|| signing_dir_for(&a.core_config, None));
+    // Lightweight preflight of static intent before persisting issuer-meta or
+    // creating an invitation record, so operators never emit unusable links.
+    if matches!(a.mode, crate::next_p4::next_cli_spec::InviteMode::Static) {
+        let raw = a.address.as_deref().ok_or("--mode static requires --address <ipv4/32>")?;
+        let ip_str = raw.strip_suffix("/32").unwrap_or(raw);
+        let ip: std::net::Ipv4Addr = ip_str.parse().map_err(|_| "invalid --address")?;
+        let cfg = crate::config::v4::load::load(&a.core_config)
+            .map_err(|e| format!("load core config: {e}"))?
+            .config;
+        let core_mat = crate::config::v4::material::Material::from_config(&cfg)
+            .map_err(|e| format!("core material: {e:?}"))?;
+        let core_prov = match core_mat.provision(now_unix_us()?).map_err(|e| format!("core provision: {e:?}"))? {
+            crate::config::v4::material::ProvisionedMaterial::Core(c) => c,
+            _ => return Err("config is not a Core".into()),
+        };
+        let policy = core_prov.policy();
+        let overlay = boreas_pki::OverlayPrefix::new(policy.overlay_base(), boreas_pki::OverlayPrefix::PREFIX_LEN)
+            .map_err(|_| "core overlay")?;
+        let oct = ip.octets();
+        let base = overlay.base();
+        let mask = u32::MAX << (32 - u32::from(overlay.prefix_len()));
+        if (u32::from(ip) & mask) != u32::from(std::net::Ipv4Addr::from(base)) || oct[3] == 0 || oct[3] == 255 {
+            return Err(format!("static address {ip} is not a usable host address inside the Core overlay {overlay}"));
+        }
+        let core_vip = boreas_pki::expected_vip_in(overlay, core_prov.own_core().core_id(), 1, boreas_pki::NodeRole::Core)
+            .map_err(|_| "core vip")?;
+        if ip == std::net::Ipv4Addr::from(core_vip) {
+            return Err(format!("static address {ip} is the Core's own VIP"));
+        }
+        if core_prov.dynamic_context().is_some_and(|d| d.pool().addresses().iter().any(|l| l.address() == ip)) {
+            return Err(format!("static address {ip} overlaps the Core's dynamic pool"));
+        }
+        if core_prov.static_assignment().is_some_and(|t| std::net::Ipv4Addr::from(t.address().octets()) == ip) {
+            return Err(format!("static address {ip} belongs to the Edge named by the Core config"));
+        }
+        let state_root = crate::config::v4::run::core_state_root_for_config(&cfg).map_err(|e| format!("core state root: {e}"))?;
+        let reservations = crate::config::v4::static_reservation::read(&state_root)?;
+        if reservations.get_address(ip).is_some() {
+            return Err(format!("static address {ip} is already reserved on this Core"));
+        }
+        let admitted_dir = state_root.join(crate::config::v4::edge_admission::DIRECTORY);
+        if let Ok(entries) = std::fs::read_dir(&admitted_dir) {
+            for entry in entries.flatten() {
+                if let Some(rec) = crate::config::v4::edge_admission::read_private(&entry.path())
+                    .and_then(|t| crate::config::v4::edge_admission::EdgeAdmission::parse(&t))
+                    && rec.static_address() == Some(ip)
+                {
+                    return Err(format!("static address {ip} is already admitted on this Core"));
+                }
+            }
+        }
+    }
+    let issuer = issuer_for(&a.core_config, &sdir)?;
+    if matches!(a.mode, crate::next_p4::next_cli_spec::InviteMode::Dynamic) && !issuer.is_dynamic() {
+        return Err("static Core has no dynamic pool; use --mode static --address <ipv4/32>".into());
+    }
     // Extract network hex and root pin hex from core TOML via regex-free parsing.
     let text = std::fs::read_to_string(&a.core_config).map_err(|e| e.to_string())?;
     let table: toml::Table = toml::from_str(&text).map_err(|e| e.to_string())?;
@@ -171,13 +229,26 @@ fn invite_create(a: crate::next_p4::next_cli_spec::InviteCreateArgs) -> Result<S
     let endpoint = table.get("listen").and_then(|v| v.as_array()).and_then(|arr| arr.first())
         .and_then(|v| v.get("advertise")).and_then(|v| v.as_str()).unwrap_or("direct://127.0.0.1:7443").to_owned();
 
-    let coord = crate::next_p2::online_invite_runtime::coordinator_for_dir(&crate::next_p2::online_invite_runtime::invite_state_dir(&dir))?;
-    let mut c = coord.lock().map_err(|_| "lock".to_owned())?;
-    let mode = match a.mode {
-        crate::next_p4::next_cli_spec::InviteMode::Group => crate::next_p2::enroll_state_machine::InviteMode::Group,
-        _ => crate::next_p2::enroll_state_machine::InviteMode::Device,
+    let intent = match a.mode {
+        crate::next_p4::next_cli_spec::InviteMode::Static => {
+            let raw = a.address.as_deref().ok_or("--mode static requires --address <ipv4/32>")?;
+            let ip_str = raw.strip_suffix("/32").unwrap_or(raw);
+            let ip: std::net::Ipv4Addr = ip_str.parse().map_err(|_| "invalid --address")?;
+            crate::next_p2::invite_service_loop::EnrollmentIntent::Static { address: ip }
+        }
+        crate::next_p4::next_cli_spec::InviteMode::Dynamic => {
+            crate::next_p2::invite_service_loop::EnrollmentIntent::Dynamic { group: false }
+        }
+        crate::next_p4::next_cli_spec::InviteMode::Group => {
+            crate::next_p2::invite_service_loop::EnrollmentIntent::Dynamic { group: true }
+        }
     };
-    c.create_invitation(&endpoint, &network_hex, &root_pin_hex, mode, a.max_uses, a.ttl_hours.saturating_mul(3600), now_unix_us()?)
+    let coord_dir = crate::next_p2::online_invite_runtime::invite_state_dir(&dir);
+    let coord = crate::next_p2::online_invite_runtime::coordinator_for_dir(&coord_dir)?;
+    let mut c = coord.lock().map_err(|_| "lock".to_owned())?;
+    let _dir_lock = crate::next_p2::online_invite_runtime::lock_coordinator_dir(&coord_dir)?;
+    c.reload_from_disk(now_unix_us()?)?;
+    c.create_invitation_with_intent(&endpoint, &network_hex, &root_pin_hex, intent, a.max_uses, a.ttl_hours.saturating_mul(3600), now_unix_us()?)
 }
 
 fn now_unix_us() -> Result<u64, String> {
@@ -227,11 +298,21 @@ fn invite_revoke(core_config: &Path, id_hex: &str) -> (u8, String, String) {
     let Ok(coord) = crate::next_p2::online_invite_runtime::coordinator_for_dir(&sdir) else {
         return (1, String::new(), "cannot open invite store".into());
     };
+    let now = now_unix_us().unwrap_or(1);
     match coord.lock() {
-        Ok(mut c) => match c.revoke_invitation(&invite_id, now_unix_us().unwrap_or(1)) {
-            Ok(()) => (0, format!("invitation {id_hex} revoked\n"), String::new()),
-            Err(e) => (1, String::new(), e),
-        },
+        Ok(mut c) => {
+            let _dir_lock = match crate::next_p2::online_invite_runtime::lock_coordinator_dir(&sdir) {
+                Ok(l) => l,
+                Err(e) => return (1, String::new(), e),
+            };
+            if let Err(e) = c.reload_from_disk(now) {
+                return (1, String::new(), e);
+            }
+            match c.revoke_invitation(&invite_id, now) {
+                Ok(()) => (0, format!("invitation {id_hex} revoked\n"), String::new()),
+                Err(e) => (1, String::new(), e),
+            }
+        }
         Err(_) => (1, String::new(), "lock poisoned".into()),
     }
 }
@@ -339,7 +420,7 @@ fn trusted_test_home() -> PathBuf {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::os::unix::fs::DirBuilderExt;
 
@@ -367,6 +448,30 @@ mod tests {
         assert!(out_dir.join("core.draft.toml").exists());
         let (rc3, _, _) = try_dispatch(&args2).unwrap();
         assert_ne!(rc3, 0);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
+    #[test]
+    fn invite_create_dynamic_on_static_core_rejected() {
+        use crate::config::v4::control_provision::{Entrance, ProvisionOptions, ensure_0700_chain, provision_to_dir_opts};
+        let home = trusted_test_home();
+        let base = home.join(format!(".boreas-invite-static-cli-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&base).unwrap();
+        let state_dir = base.join("core-state");
+        ensure_0700_chain(&state_dir).unwrap();
+        let cfg_dir = base.join("cfg");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let free_port = { let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap(); l.local_addr().unwrap().port() };
+        let (core_toml, _) = provision_to_dir_opts(&cfg_dir, &state_dir, &ProvisionOptions { entrance: Entrance::loopback(free_port), dynamic: false, ..Default::default() }).expect("provision static core");
+        let args = vec!["invite".to_owned(), "create".to_owned(), core_toml.display().to_string()];
+        let (rc, _out, err) = try_dispatch(&args).expect("invite handled");
+        assert_ne!(rc, 0);
+        assert!(err.contains("static Core has no dynamic pool"), "err={err}");
+        let args2 = vec!["invite".to_owned(), "create".to_owned(), core_toml.display().to_string(), "--mode".to_owned(), "static".to_owned()];
+        let (_rc2, _o2, err2) = try_dispatch(&args2).expect("invite static handled");
+        assert!(err2.contains("--mode static requires --address"), "err2={err2}");
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -403,5 +508,30 @@ mod tests {
         assert_eq!(st_res.0, 0, "status err: {}", st_res.2);
         assert!(st_res.1.contains("active_bans=1"), "status out: {}", st_res.1);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(all(test, target_os = "linux", feature = "openssl-inner-tls"))]
+    pub(crate) fn invite_create_for_test(
+        core_config: &std::path::Path,
+        static_ip: Option<std::net::Ipv4Addr>,
+        signing_dir: Option<&str>,
+    ) -> Result<String, String> {
+        let (mode, address) = match static_ip {
+            Some(ip) => (
+                crate::next_p4::next_cli_spec::InviteMode::Static,
+                Some(format!("{ip}/32")),
+            ),
+            None => (crate::next_p4::next_cli_spec::InviteMode::Dynamic, None),
+        };
+        invite_create(crate::next_p4::next_cli_spec::InviteCreateArgs {
+            core_config: core_config.to_path_buf(),
+            max_uses: 1,
+            ttl_hours: 1,
+            address,
+            label: None,
+            mode,
+            recovery_hours: 1,
+            signing_dir: signing_dir.map(std::path::PathBuf::from),
+        })
     }
 }

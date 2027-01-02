@@ -18,6 +18,10 @@ pub fn invite_state_dir(core_state_dir: &Path) -> PathBuf {
     core_state_dir.join("next-invites")
 }
 
+fn enrollment_intent_dynamic() -> super::invite_service_loop::EnrollmentIntent {
+    crate::next_p2::invite_service_loop::EnrollmentIntent::Dynamic { group: false }
+}
+
 fn now_us() -> Result<u64, String> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -46,6 +50,49 @@ pub fn coordinator_for_dir(state_dir: &Path) -> Result<Arc<Mutex<ServerInviteCoo
     Ok(map.entry(key).or_insert_with(|| arc).clone())
 }
 
+/// Cross-process exclusive lock on an invitation coordinator directory.
+///
+/// A long-running Core and `boreas invite create` / `invite revoke` run in
+/// separate processes and share `policies.bin` / `ops.log` / `invite-secrets.bin`.
+/// Always acquire the in-process coordinator `Mutex` first, then this flock,
+/// then call `reload_from_disk` before mutating or reading the ledger.
+pub struct CoordinatorDirLock {
+    file: std::fs::File,
+}
+
+impl Drop for CoordinatorDirLock {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd as _;
+        // SAFETY: valid owned file descriptor; lock released best-effort on close.
+        unsafe {
+            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+pub fn lock_coordinator_dir(state_dir: &Path) -> Result<CoordinatorDirLock, String> {
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    use std::os::unix::io::AsRawFd as _;
+    std::fs::create_dir_all(state_dir).map_err(|e| format!("create invite state dir: {e}"))?;
+    std::fs::set_permissions(state_dir, std::fs::Permissions::from_mode(0o700))
+    .map_err(|e| format!("chmod invite state dir: {e}"))?;
+    let path = state_dir.join(".coordinator.lock");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|e| format!("open coordinator lock: {e}"))?;
+    // SAFETY: valid file descriptor, blocking exclusive flock.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+    if rc != 0 {
+        return Err(format!("flock coordinator lock failed: {}", std::io::Error::last_os_error()));
+    }
+    Ok(CoordinatorDirLock { file })
+}
+
 static ISSUERS: std::sync::OnceLock<Mutex<std::collections::HashMap<PathBuf, Arc<OfflineAuthorityMaterial>>>> = std::sync::OnceLock::new();
 fn issuers() -> &'static Mutex<std::collections::HashMap<PathBuf, Arc<OfflineAuthorityMaterial>>> {
     ISSUERS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
@@ -58,10 +105,10 @@ pub fn register_offline_issuer(state_dir: &Path, issuer: OfflineAuthorityMateria
 }
 
 fn get_or_load_issuer(state_dir: &Path) -> Result<Arc<OfflineAuthorityMaterial>, String> {
-    if let Some(arc) = issuers().lock().map_err(|_| "issuer cache".to_owned())?.get(state_dir).cloned() {
-        return Ok(arc);
-    }
     // Load from persisted metadata: state_dir/issuer-meta.txt stores "core_toml\nsigning_dir".
+    // Always re-read from disk (invitation is a low-frequency operation): a
+    // separate `boreas invite create` process updates `issuer-meta.txt` after
+    // this Core process already cached an issuer.
     let meta = std::fs::read_to_string(state_dir.join("issuer-meta.txt"))
         .map_err(|_| "ISSUER_UNAVAILABLE: issuer metadata not configured".to_owned())?;
     let mut lines = meta.lines();
@@ -121,21 +168,59 @@ fn handle_psk_conversation<S: std::io::Read + std::io::Write>(
 
     let issuer = get_or_load_issuer(core_state_dir)?;
     let now = now_us()?;
-    let (status, reference_ordinal, result_digest, artifact_bytes, error_message_code) = {
-        let mut c = coord.lock().map_err(|_| "coordinator lock poisoned".to_owned())?;
-        c.handle_enroll_request(
-            now, invite_id, transaction_id, request_digest,
-            mldsa_pub_der.clone(),
-            pop_mldsa, secret_proof,
-            &move |ordinal: u64| -> Result<Vec<u8>, String> {
-                let host = 2u16 + ((ordinal.wrapping_sub(1) * 7) % 240) as u16;
-                let b = issuer.issue_for_client_keys(&mldsa_pub_der, host, 1, None, now)?;
-                Ok(b.artifact_bytes)
-            },
-        )
-    };
+    let mut guard = coord.lock().map_err(|_| "coordinator lock poisoned".to_owned())?;
+    let coord_dir = invite_state_dir(core_state_dir);
+    let _dir_lock = lock_coordinator_dir(&coord_dir)?;
+    if let Err(_e) = guard.reload_from_disk(now) {
+        drop(guard);
+        stream.write_msg(&WireMessage::EnrollReply {
+            status: 2, reference_ordinal: 0, result_digest: [0; 32], artifact_bytes: Vec::new(),
+            error_message_code: "LEDGER_UNAVAILABLE".into(),
+        }.to_frame()?)?;
+        return Ok(());
+    }
+    let intent = guard.intent_for(&invite_id).unwrap_or(enrollment_intent_dynamic());
+    if matches!(intent, super::invite_service_loop::EnrollmentIntent::Dynamic { .. }) && !issuer.is_dynamic() {
+        drop(guard);
+        stream.write_msg(&WireMessage::EnrollReply {
+            status: 2, reference_ordinal: 0, result_digest: [0; 32], artifact_bytes: Vec::new(),
+            error_message_code: "CORE_NOT_DYNAMIC".into(),
+        }.to_frame()?)?;
+        return Ok(());
+    }
+    let owned_pub = mldsa_pub_der.clone();
+    let issuer_inner = issuer.clone();
+    let (status0, reference_ordinal0, result_digest0, artifact_bytes0, error_message_code0) = guard.handle_enroll_request(
+        now, invite_id, transaction_id, request_digest,
+        mldsa_pub_der.clone(),
+        pop_mldsa, secret_proof,
+        &move |ordinal: u64| -> Result<Vec<u8>, String> {
+            let static_ip = match intent {
+                super::invite_service_loop::EnrollmentIntent::Static { address } => Some(address),
+                super::invite_service_loop::EnrollmentIntent::Dynamic { .. } => None,
+            };
+            let device_id = issuer_inner.pick_unused_device_id(ordinal, core_state_dir);
+            let b = issuer_inner.issue_for_client_keys(&owned_pub, device_id, 1, static_ip, now)?;
+            Ok(b.artifact_bytes)
+        },
+    );
+    drop(guard);
+    drop(_dir_lock);
+    let (mut status, reference_ordinal, result_digest, mut artifact_bytes, mut error_message_code) =
+        (status0, reference_ordinal0, result_digest0, artifact_bytes0, error_message_code0);
+    if status == 0 {
+        if issuer.ensure_admission_for_artifact(core_state_dir, &artifact_bytes, now_us()?).is_err() {
+            status = 2;
+            artifact_bytes = Vec::new();
+            error_message_code = "ADMISSION_FAILED".into();
+        }
+    }
     let reply = WireMessage::EnrollReply {
-        status, reference_ordinal, result_digest, artifact_bytes, error_message_code,
+        status,
+        reference_ordinal: if status == 0 { reference_ordinal } else { 0 },
+        result_digest: if status == 0 { result_digest } else { [0; 32] },
+        artifact_bytes,
+        error_message_code,
     };
     stream.write_msg(&reply.to_frame()?)?;
     Ok(())
@@ -160,7 +245,7 @@ pub fn client_enroll_online(
     if let Some(ref b64) = inflight.delivered_result_b64 {
         let decoded = super::enroll_client_core::b64_decode(b64)?;
         let text = std::str::from_utf8(&decoded).map_err(|_| "saved artifact is not valid UTF-8")?;
-        let ready = prepare_artifact_with_client_key(text, &inflight)?;
+        let ready = prepare_artifact_with_client_key(text, &inflight, &params)?;
         write_output_toml(output, ready.as_bytes(), force)?;
         super::enroll_client_core::clear_inflight(state_dir, &link_id_hex)?;
         return Ok(());
@@ -188,7 +273,7 @@ pub fn client_enroll_online(
             }
             let text = std::str::from_utf8(&artifact_bytes)
                 .map_err(|_| "server artifact is not valid UTF-8")?;
-            let ready = prepare_artifact_with_client_key(text, &inflight)?;
+            let ready = prepare_artifact_with_client_key(text, &inflight, &params)?;
             super::enroll_client_core::record_delivered_result(
                 state_dir, invite_id, &link_id_hex, &artifact_bytes, &result_digest,
             )?;
@@ -203,26 +288,43 @@ pub fn client_enroll_online(
 fn prepare_artifact_with_client_key(
     artifact_text: &str,
     inflight: &super::enroll_client_core::InflightEnrollment,
+    params: &InviteLinkParams,
 ) -> Result<String, String> {
     use crate::config::v4::{credential_bundle, load, material};
     let table: toml::Table = toml::from_str(artifact_text).map_err(|e| e.to_string())?;
     let mut full = credential_bundle::expand(&table).map_err(|e| format!("{e:?}"))?
         .unwrap_or(table);
+    let is_static = full.get("address").is_some();
     let credential = full.get_mut("credential").and_then(toml::Value::as_table_mut)
         .ok_or("server artifact missing credential table")?;
     if credential.contains_key("device-mldsa65-private") {
         return Err("server artifact includes a device private key".into());
     }
-    let key = openssl::pkey::PKey::private_key_from_seed(
-        None, openssl::pkey::KeyType::ML_DSA_65, None, &inflight.mldsa_seed,
-    ).map_err(|e| e.to_string())?;
-    let pem = String::from_utf8(key.private_key_to_pem_pkcs8().map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
-    credential.insert("device-mldsa65-private".into(), toml::Value::String(pem));
+    if is_static {
+        if !credential.contains_key("private") || !credential.contains_key("certificate") {
+            return Err("server static artifact missing credential private/certificate".into());
+        }
+    } else {
+        let key = openssl::pkey::PKey::private_key_from_seed(
+            None, openssl::pkey::KeyType::ML_DSA_65, None, &inflight.mldsa_seed,
+        ).map_err(|e| e.to_string())?;
+        let pem = String::from_utf8(key.private_key_to_pem_pkcs8().map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        credential.insert("device-mldsa65-private".into(), toml::Value::String(pem));
+    }
     let ready = credential_bundle::minimize(&full).map_err(|e| e.to_string())?;
     let cfg = load::runtime_from_text(&ready).map_err(|e| format!("artifact load failed: {e}"))?;
+    if !cfg.trust.root_pin.as_str().eq_ignore_ascii_case(&params.root_pin_hex) {
+        return Err("enroll artifact root-pin does not match invite link".into());
+    }
+    if !cfg.trust.network.to_hex().eq_ignore_ascii_case(&params.network_hex) {
+        return Err("enroll artifact network does not match invite link".into());
+    }
     let m = material::Material::from_config(&cfg).map_err(|e| format!("artifact material invalid: {e:?}"))?;
-    let _ = m.provision(now_us()?).map_err(|e| format!("artifact provision failed: {e:?}"))?;
+    let p = m.provision(now_us()?).map_err(|e| format!("artifact provision failed: {e:?}"))?;
+    if p.as_edge().is_none() {
+        return Err("artifact is not an Edge".into());
+    }
     Ok(ready)
 }
 
@@ -520,7 +622,8 @@ mod tests {
         let link = {
             let coord = coordinator_for_dir(&invite_state_dir(&core_state_for_server)).unwrap();
             let mut c = coord.lock().unwrap();
-            c.create_invitation(&endpoint, "52525252525252525252525252525252", &"a".repeat(64), super::super::enroll_state_machine::InviteMode::Device, 1, 3600, now).unwrap()
+            let (net_hex, pin_hex) = core_net_pin(&core_toml);
+            c.create_invitation(&endpoint, &net_hex, &pin_hex, super::super::enroll_state_machine::InviteMode::Device, 1, 3600, now).unwrap()
         };
         // Share issuer with server coordinator (tests use fixed root pin 'a'*64 for link field; server uses loaded lab root).
         let _ = issuer;
@@ -644,7 +747,8 @@ mod tests {
         let link = {
             let coord = coordinator_for_dir(&invite_state_dir(&server_root)).unwrap();
             let mut c = coord.lock().unwrap();
-            c.create_invitation(&endpoint, "52525252525252525252525252525252", &"a".repeat(64), super::super::enroll_state_machine::InviteMode::Device, 1, 3600, now).unwrap()
+            let (net_hex, pin_hex) = core_net_pin(&core_toml);
+            c.create_invitation(&endpoint, &net_hex, &pin_hex, super::super::enroll_state_machine::InviteMode::Device, 1, 3600, now).unwrap()
         };
         std::fs::write(server_root.join("issuer-meta.txt"), format!("{}\n{}\n", core_toml.display(), cfg_dir.display())).unwrap();
 
@@ -721,4 +825,390 @@ mod tests {
         let _ = server_handle.join();
         let _ = std::fs::remove_dir_all(&root);
     }
+    fn core_net_pin(core_toml: &Path) -> (String, String) {
+        let text = std::fs::read_to_string(core_toml).unwrap();
+        let table: toml::Table = toml::from_str(&text).unwrap();
+        let trust = table.get("trust").and_then(|v| v.as_table()).expect("trust");
+        let net = trust.get("network").and_then(|v| v.as_str()).unwrap().to_owned();
+        let pin = trust.get("root-pin").and_then(|v| v.as_str()).unwrap().to_owned();
+        (net, pin)
+    }
+
+    fn trusted_test_root(tag: &str) -> PathBuf {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let euid = unsafe { libc::geteuid() };
+        let base_dir = {
+            let cand = [
+                if euid == 0 { "/root".to_owned() } else { String::new() },
+                std::env::var("HOME").unwrap_or_default(),
+            ];
+            cand.into_iter().find(|c| {
+                if c.is_empty() { return false; }
+                std::fs::metadata(c).map(|m| m.is_dir() && m.uid() == euid && (m.mode() & 0o022) == 0).unwrap_or(false)
+            }).unwrap_or_else(|| {
+                if euid == 0 { "/root".to_owned() } else { panic!("no private home") }
+            })
+        };
+        let root = PathBuf::from(base_dir).join(format!(".boreas-invite-{tag}-{}-{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&root).unwrap();
+        root
+    }
+
+    fn spawn_invite_server(listener: std::net::TcpListener, server_root: PathBuf, count: usize) -> std::thread::JoinHandle<()> {
+        listener.set_nonblocking(true).unwrap();
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(25);
+            let mut served = 0;
+            while served < count && std::time::Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((tcp, _)) => {
+                        served += 1;
+                        let sr = server_root.clone();
+                        std::thread::spawn(move || { let _ = serve_invitation_socket(tcp, &sr); });
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(20)),
+                    Err(_) => break,
+                }
+            }
+        })
+    }
+
+    fn setup_static_test(tag: &str, dynamic: bool) -> (PathBuf, PathBuf, PathBuf, PathBuf, String, String) {
+        let root = trusted_test_root(tag);
+        let state_dir = root.join("core-state");
+        ensure_0700_chain(&state_dir).unwrap();
+        let free_port = { let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap(); l.local_addr().unwrap().port() };
+        let cfg_dir = root.join("cfg");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let (core_toml, _edge) = provision_to_dir_opts(&cfg_dir, &state_dir, &ProvisionOptions { entrance: Entrance::loopback(free_port), dynamic, ..Default::default() }).unwrap();
+        let server_root = root.join("server-invites");
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&server_root).unwrap();
+        std::fs::write(server_root.join("issuer-meta.txt"), format!("{}\n{}\n", core_toml.display(), cfg_dir.display())).unwrap();
+        let (net, pin) = core_net_pin(&core_toml);
+        (root, core_toml, cfg_dir, server_root, net, pin)
+    }
+
+    #[test]
+    fn static_invite_on_static_core_enrolls_admits_and_attaches_real_tls() {
+        use std::net::Ipv4Addr;
+        let (root, core_toml, cfg_dir, server_root, net_hex, pin_hex) = setup_static_test("static-static", false);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_micros() as u64;
+        let issuer = OfflineAuthorityMaterial::load_from_core(&core_toml, &cfg_dir, now).expect("load issuer");
+        assert!(!issuer.is_dynamic());
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let endpoint = format!("direct://127.0.0.1:{port}");
+        let link = {
+            let coord = coordinator_for_dir(&invite_state_dir(&server_root)).unwrap();
+            let mut c = coord.lock().unwrap();
+            c.create_invitation_with_intent(&endpoint, &net_hex, &pin_hex, super::super::invite_service_loop::EnrollmentIntent::Static { address: Ipv4Addr::new(10, 20, 3, 44) }, 1, 3600, now).unwrap()
+        };
+        let handle = spawn_invite_server(listener, server_root.clone(), 1);
+        let client_state = root.join("client1");
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&client_state).unwrap();
+        let out_edge = root.join("edge-static.toml");
+        client_enroll_online(&link, &out_edge, &client_state, false).expect("static enroll on static core");
+        let _ = handle.join();
+        let text = std::fs::read_to_string(&out_edge).unwrap();
+        assert!(text.contains("10.20.3.44/32"), "static address in output: {text}");
+        assert!(!text.contains("device-mldsa65-private"), "static must not carry device private key");
+        let mode = std::fs::metadata(&out_edge).unwrap().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let cfg = crate::config::v4::load::runtime_from_text(&text).unwrap();
+        let prov = crate::config::v4::material::Material::from_config(&cfg).unwrap().provision(now).unwrap();
+        assert!(prov.as_edge().is_some());
+        // admission record
+        let admitted_dir = server_root.join("admitted-edges");
+        let tomls: Vec<PathBuf> = std::fs::read_dir(&admitted_dir).unwrap().filter_map(|e| { let p = e.ok()?.path(); (p.extension().is_some_and(|x| x == "toml")).then_some(p) }).collect();
+        assert_eq!(tomls.len(), 1, "exactly one admission record");
+        let rec_text = std::fs::read_to_string(&tomls[0]).unwrap();
+        let record = crate::config::v4::edge_admission::EdgeAdmission::parse(&rec_text).expect("parse admission");
+        assert_eq!(record.static_address(), Some(Ipv4Addr::new(10, 20, 3, 44)));
+        // static reservation store present
+        let res_path = server_root.join(crate::config::v4::static_reservation::DIRECTORY);
+        assert!(res_path.exists(), "static-reservations dir exists");
+        let store = crate::config::v4::static_reservation::read(&server_root).expect("read reservation store");
+        assert!(store.get_address(Ipv4Addr::new(10, 20, 3, 44)).is_some(), "address reserved");
+        // Real mTLS attach proof
+        let core_cfg = crate::config::v4::load::load(&core_toml).unwrap().into_runtime();
+        let core_prov = crate::config::v4::material::Material::from_config(&core_cfg).unwrap().provision(now).unwrap();
+        assert!(core_prov.as_edge().is_none());
+        let acceptor = match &core_prov { crate::config::v4::material::ProvisionedMaterial::Core(c) => c.core_acceptor().unwrap(), _ => panic!("core") };
+        let edge_prov = prov.as_edge().unwrap();
+        let edge_client = edge_prov.edge_client().unwrap();
+        let mtls_listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mtls_addr = mtls_listener.local_addr().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let client_transport = boreas_tunnel::v4_transport::dial_direct(&boreas_tunnel::v4_transport::SystemDialer, mtls_addr, deadline).unwrap();
+        let (tcp, _) = mtls_listener.accept().unwrap();
+        let server_transport = boreas_tunnel::v4_transport::DirectIngress::new().accept(tcp, deadline).unwrap();
+        let admissions = admitted_dir.clone();
+        let core_cfg2 = core_cfg.clone();
+        let (server_res, client_res) = std::thread::scope(|s| {
+            let srv = s.spawn(move || {
+                let now2 = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_micros() as u64;
+                let admitted = std::cell::RefCell::new(None::<Box<crate::config::v4::material::ProvisionedCore>>);
+                let lookup = |key: [u8; 32]| {
+                    let record = crate::config::v4::edge_admission::lookup(&admissions, key)?;
+                    let material = record.provision(&core_cfg2, now2).ok()?;
+                    if record.static_address().is_some() {
+                        let state_root = admissions.parent()?;
+                        if crate::config::v4::static_reservation::check_admitted(state_root, &material).is_err() { return None; }
+                    }
+                    let evidence = material.edge_hop_evidence().ok()?;
+                    *admitted.borrow_mut() = Some(material);
+                    Some(evidence)
+                };
+                acceptor.accept_with_admitted_edges(server_transport, now2, &lookup)
+            });
+            let c = edge_client.connect(client_transport, now);
+            (srv.join().unwrap(), c)
+        });
+        assert!(server_res.is_ok(), "core mTLS accept admitted: {:?}", server_res.err());
+        assert!(client_res.is_ok(), "edge mTLS connect: {:?}", client_res.err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn static_invite_on_dynamic_core_works_and_duplicate_address_refused() {
+        use std::net::Ipv4Addr;
+        let (root, _core_toml, _cfg_dir, server_root, net_hex, pin_hex) = setup_static_test("static-dyn", true);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_micros() as u64;
+        let addr = Ipv4Addr::new(10, 20, 3, 77);
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let endpoint = format!("direct://127.0.0.1:{port}");
+        let link1 = {
+            let coord = coordinator_for_dir(&invite_state_dir(&server_root)).unwrap();
+            let mut c = coord.lock().unwrap();
+            c.create_invitation_with_intent(&endpoint, &net_hex, &pin_hex, super::super::invite_service_loop::EnrollmentIntent::Static { address: addr }, 1, 3600, now).unwrap()
+        };
+        let handle = spawn_invite_server(listener, server_root.clone(), 2);
+        let c1 = root.join("client1");
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&c1).unwrap();
+        let out1 = root.join("edge1.toml");
+        client_enroll_online(&link1, &out1, &c1, false).expect("static on dynamic core enrolls");
+        let text1 = std::fs::read_to_string(&out1).unwrap();
+        assert!(text1.contains("10.20.3.77/32"));
+        let cfg1 = crate::config::v4::load::runtime_from_text(&text1).unwrap();
+        let _ = crate::config::v4::material::Material::from_config(&cfg1).unwrap().provision(now).unwrap();
+        // second invite same address, different client state
+        let link2 = {
+            let coord = coordinator_for_dir(&invite_state_dir(&server_root)).unwrap();
+            let mut c = coord.lock().unwrap();
+            c.create_invitation_with_intent(&endpoint, &net_hex, &pin_hex, super::super::invite_service_loop::EnrollmentIntent::Static { address: addr }, 1, 3600, now).unwrap()
+        };
+        let c2 = root.join("client2");
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&c2).unwrap();
+        let out2 = root.join("edge2.toml");
+        let r2 = client_enroll_online(&link2, &out2, &c2, false);
+        assert!(r2.is_err(), "duplicate static address must be refused: {r2:?}");
+        assert!(!out2.exists(), "duplicate output must not be written");
+        let _ = handle.join();
+        let admitted_dir = server_root.join("admitted-edges");
+        let count = std::fs::read_dir(&admitted_dir).map(|rd| rd.filter_map(|e| e.ok()).filter(|e| e.path().extension().is_some_and(|x| x == "toml")).count()).unwrap_or(0);
+        assert_eq!(count, 1, "only first admission remains");
+        let store = crate::config::v4::static_reservation::read(&server_root).expect("store");
+        assert!(store.get_address(addr).is_some());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn enroll_refuses_artifact_when_link_root_pin_differs() {
+        let (root, _core_toml, _cfg_dir, server_root, net_hex, pin_hex) = setup_static_test("pin-mismatch", true);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_micros() as u64;
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let endpoint = format!("direct://127.0.0.1:{port}");
+        let link = {
+            let coord = coordinator_for_dir(&invite_state_dir(&server_root)).unwrap();
+            let mut c = coord.lock().unwrap();
+            c.create_invitation_with_intent(&endpoint, &net_hex, &pin_hex, crate::next_p2::invite_service_loop::EnrollmentIntent::Dynamic { group: false }, 1, 3600, now).unwrap()
+        };
+        let handle = spawn_invite_server(listener, server_root.clone(), 1);
+        let mut bad_pin = pin_hex.clone();
+        let first = bad_pin.chars().next().unwrap();
+        let repl = if first == '0' { '1' } else { '0' };
+        bad_pin.replace_range(..1, &repl.to_string());
+        let bad_link = link.replace(&format!("pin={pin_hex}"), &format!("pin={bad_pin}"));
+        assert_ne!(bad_link, link, "link pin param replaced");
+        let cs = root.join("client1");
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&cs).unwrap();
+        let out = root.join("edge.toml");
+        let r = client_enroll_online(&bad_link, &out, &cs, false);
+        let _ = handle.join();
+        assert!(r.is_err() && r.as_ref().unwrap_err().contains("root-pin"), "pin mismatch refused: {r:?}");
+        assert!(!out.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dynamic_invite_on_static_core_is_refused() {
+        let (root, _core_toml, _cfg_dir, server_root, net_hex, pin_hex) = setup_static_test("dyn-on-static", false);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_micros() as u64;
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let endpoint = format!("direct://127.0.0.1:{port}");
+        let link = {
+            let coord = coordinator_for_dir(&invite_state_dir(&server_root)).unwrap();
+            let mut c = coord.lock().unwrap();
+            c.create_invitation_with_intent(&endpoint, &net_hex, &pin_hex, crate::next_p2::invite_service_loop::EnrollmentIntent::Dynamic { group: false }, 1, 3600, now).unwrap()
+        };
+        let handle = spawn_invite_server(listener, server_root.clone(), 1);
+        let cs = root.join("client1");
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&cs).unwrap();
+        let out = root.join("edge.toml");
+        let r = client_enroll_online(&link, &out, &cs, false);
+        let _ = handle.join();
+        assert!(r.is_err(), "dynamic on static core refused: {r:?}");
+        assert!(!out.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+
+    #[test]
+    fn running_core_cached_coordinator_sees_invites_created_by_another_process() {
+        let (root, _core_toml, _cfg_dir, server_root, net_hex, pin_hex) = setup_static_test("xproc", false);
+        // 1. Simulate an already-running Core process that has cached its coordinator
+        //    (empty ledger) BEFORE any invitation exists.
+        let cached_core_coord = coordinator_for_dir(&invite_state_dir(&server_root)).unwrap();
+        // Touch the cache so it definitely holds the empty in-memory state.
+        {
+            let guard = cached_core_coord.lock().unwrap();
+            assert!(guard.intent_for(&[0x42; 16]).is_none());
+        }
+        // 2. Simulate a SEPARATE `boreas invite create` process that opens the on-disk
+        //    state independently (fresh instance, no shared memory), writes under flock.
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let endpoint = format!("direct://127.0.0.1:{port}");
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_micros() as u64;
+        let link = {
+            let mut fresh_cli_proc = ServerInviteCoordinator::open(&invite_state_dir(&server_root), now).unwrap();
+            let _flock = lock_coordinator_dir(&invite_state_dir(&server_root)).unwrap();
+            fresh_cli_proc.reload_from_disk(now).unwrap();
+            fresh_cli_proc.create_invitation_with_intent(
+                &endpoint, &net_hex, &pin_hex,
+                super::super::invite_service_loop::EnrollmentIntent::Static { address: std::net::Ipv4Addr::new(10, 20, 3, 88) },
+                1, 3600, now,
+            ).unwrap()
+        };
+        // 3. Core serves the enrollment using its previously-cached coordinator handle.
+        let handle = spawn_invite_server(listener, server_root.clone(), 1);
+        let cs = root.join("client");
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&cs).unwrap();
+        let out = root.join("edge.toml");
+        let r = client_enroll_online(&link, &out, &cs, false);
+        let _ = handle.join();
+        assert!(r.is_ok(), "running Core with cached coordinator must see cross-process invite: {r:?}");
+        assert!(out.exists());
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert!(text.contains("10.20.3.88"), "enrolled static IP present");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn real_running_core_process_serves_invite_created_after_core_started() {
+        if std::env::var_os("BOREAS_INVITE_CHILD_CORE").is_some() {
+            let cfg = std::env::var("BOREAS_INVITE_CHILD_CONFIG").expect("child config path");
+            let result = crate::config::v4::run::start(&[cfg]);
+            panic!("real invite test Core exited: {result:?}");
+        }
+        let base_root = trusted_test_root("realcore-live");
+        let runtime_state_base = base_root.join("state-base");
+        let net_hex = "52525252525252525252525252525252";
+        let core_state_root = runtime_state_base
+            .join("v4")
+            .join(net_hex)
+            .join("core")
+            .join("default");
+        ensure_0700_chain(&core_state_root).unwrap();
+        let free_port = { let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap(); l.local_addr().unwrap().port() };
+        let cfg_dir = base_root.join("cfg");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let (core_toml, _edge) = provision_to_dir_opts(
+            &cfg_dir,
+            &core_state_root,
+            &ProvisionOptions { dynamic: false, entrance: Entrance::loopback(free_port), ..Default::default() },
+        )
+        .unwrap();
+        // Business disabled so this real Core process runs in the sandbox without a kernel TUN;
+        // its listener still serves invitations via accept_core PSK sniffing.
+        let raw = std::fs::read_to_string(&core_toml).unwrap();
+        let mut tbl: toml::Table = toml::from_str(&raw).unwrap();
+        if let Some(biz) = tbl.get_mut("business").and_then(toml::Value::as_table_mut) {
+            biz.insert("enabled".to_owned(), toml::Value::Boolean(false));
+        }
+        std::fs::write(&core_toml, toml::to_string(&tbl).unwrap()).unwrap();
+        std::fs::set_permissions(&core_toml, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let exe = std::env::current_exe().unwrap();
+        let mut child = std::process::Command::new(exe)
+            .args(["next_p2::online_invite_runtime::tests::real_running_core_process_serves_invite_created_after_core_started", "--exact", "--nocapture"])
+            .env("BOREAS_INVITE_CHILD_CORE", "1")
+            .env("BOREAS_INVITE_CHILD_CONFIG", &core_toml)
+            .env("BOREAS_TEST_STATE_BASE", &runtime_state_base)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn real Core child process");
+
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port));
+        let mut up = false;
+        for _ in 0..80 {
+            if let Ok(Some(status)) = child.try_wait() {
+                let mut err = String::new();
+                if let Some(mut se) = child.stderr.take() { use std::io::Read as _; let _ = se.read_to_string(&mut err); }
+                panic!("Core child exited early ({status}) before serving invitations: {err}");
+            }
+            if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok() {
+                up = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(up, "real Core listener did not bind in time");
+
+        // Operator creates a static invitation AFTER the Core process has already started.
+        // SAFETY: set and cleared synchronously on this test thread before any other thread reads it.
+        unsafe { std::env::set_var("BOREAS_TEST_STATE_BASE", &runtime_state_base); }
+        let link_res = crate::next_exec::tests::invite_create_for_test(&core_toml, Some(std::net::Ipv4Addr::new(10, 20, 3, 95)), cfg_dir.to_str());
+        unsafe { std::env::remove_var("BOREAS_TEST_STATE_BASE"); }
+        let link = match link_res {
+            Ok(l) => l,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("invite_create after Core started failed: {e}");
+            }
+        };
+
+        let cs = base_root.join("client-state");
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&cs).unwrap();
+        let out = base_root.join("enrolled-edge.toml");
+        let enroll_result = client_enroll_online(&link, &out, &cs, false);
+        if let Err(ref e) = enroll_result {
+            let _ = child.kill();
+            let out = child.wait_with_output().unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            panic!("client_enroll_online against live Core failed: {e}; child stderr: {stderr}");
+        }
+        enroll_result.unwrap();
+        assert!(out.exists(), "enrolled Edge file written");
+
+        // Admission record must exist inside the LIVE Core's real state root.
+        let admissions_dir = core_state_root.join(crate::config::v4::edge_admission::DIRECTORY);
+        let entries: Vec<_> = std::fs::read_dir(&admissions_dir)
+            .expect("live Core state root has admitted-edges")
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "toml"))
+            .collect();
+        assert_eq!(entries.len(), 1, "exactly one admitted record installed in live Core state root");
+
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&base_root);
+    }
+
 }

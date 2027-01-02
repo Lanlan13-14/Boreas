@@ -1304,7 +1304,7 @@ mod native {
                     let listeners = listeners.ok_or(RunError::NamedCoreHop)?;
                     let outer = outer.ok_or(RunError::HelloProfile)?;
                     let (inner, class, handshake_deadline) =
-                        accept_core(plan, acceptor, listeners, outer, utc_floor, scheduler)?;
+                        accept_core(&config, plan, acceptor, listeners, outer, utc_floor, scheduler)?;
                     let keepalive = match class {
                         V4Transport::Direct => plan.direct_ping_interval(),
                         V4Transport::Wss => plan.wss_ping_interval(),
@@ -3314,6 +3314,7 @@ mod native {
     /// Core keeps reconciling its peer slots while it waits for an Edge.
     /// `None` (a single-member Core) keeps the plain 20ms sleep.
     fn accept_core(
+        config: &Config,
         plan: &super::super::plan::CorePlan<'_>,
         acceptor: &NamedCoreAcceptor,
         listeners: &[TcpListener],
@@ -3358,6 +3359,21 @@ mod native {
             // again by its own absolute read loop.
             let watch = HandshakeWatch::arm(&tcp, handshake_deadline)?;
             let ingress = &plan.ingress()[index];
+            // Online invitation multiplexing on this listener (same contract
+            // as the BUSINESS multi-session accept loop): raw Direct PSK
+            // sockets start with 0x42 rather than a TLS ClientHello 0x16.
+            // `watch` bounds any peer that connects without sending bytes.
+            if matches!(ingress, CoreIngress::Direct { .. })
+                && crate::next_p2::psk_transport::tcp_first_byte_peek(&tcp).ok()
+                    == Some(crate::next_p2::psk_transport::PSK_MAGIC_BYTE)
+            {
+                if let Ok(root) = StateRoot::derive(config) {
+                    let _ = crate::next_p2::online_invite_runtime::serve_invitation_socket(tcp, &root.path);
+                }
+                drop(watch);
+                reject_pause(&mut rejected);
+                continue;
+            }
             let admitted = match ingress {
                 CoreIngress::Direct { ingress, .. } => ingress
                     .accept(tcp, handshake_deadline)
