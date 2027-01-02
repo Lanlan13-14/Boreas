@@ -210,7 +210,7 @@ mod tests {
         let pq = sign(&keys.pq, &input);
         verify_network_policy(&raw, &pq, pin, NET_ID, NOW)
             .expect("verify ML-DSA-signed policy")
-            .require_default_runtime()
+            .require_v4_runtime()
             .expect("runtime policy")
     }
 

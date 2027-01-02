@@ -1,4 +1,16 @@
 #!/bin/sh
+# Fail closed before this retired harness can create files or invoke installer tools.
+echo 'RETIRED: test-real-install.sh uses retired legacy boreas pki provisioning and is disabled; see tools/deploy/test-install.sh.' >&2
+exit 2
+# RETIRED (P0-3): this harness provisioned node materials with the retired
+# legacy `boreas pki init-ca` / `issue-node` / `verify-bundle` commands and
+# installed placeholder (unsigned) policy inputs that the production
+# installer now cryptographically rejects via the retained
+# `boreas pki verify-policy`. It cannot run without weakening installer
+# verification, so it is retired together with those CLI entries; the
+# installer mechanics it covered are exercised by tools/deploy/test-install.sh
+# (fake candidate) and by the v4 binary smokes in CI. Kept for history; do not
+# wire into CI.
 # Actions-only integration harness: install a freshly compiled static candidate
 # using the production installer and real host id/stat/readelf/hash utilities.
 set -eu

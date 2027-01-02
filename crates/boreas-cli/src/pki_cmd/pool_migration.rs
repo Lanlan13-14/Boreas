@@ -153,8 +153,8 @@ fn trust_inputs(
         3309,
         "invalid ML-DSA-65 signature file",
     )?;
-    let policy = verify_network_policy(&tbs, &pq, &pin, roots.net_id, now)
-        .map_err(|e| e.to_string())?;
+    let policy =
+        verify_network_policy(&tbs, &pq, &pin, roots.net_id, now).map_err(|e| e.to_string())?;
     let envelope = SignedObject::decode(legacy).map_err(|_| "invalid legacy identity envelope")?;
     let source =
         objects::decode_tbs(&envelope.raw_tbs).map_err(|_| "invalid legacy identity TBS")?;
@@ -198,41 +198,64 @@ mod tests {
         let policy = temp.join("policy");
         let staged = temp.join("staged.signed");
         let now = super::super::now_utc_us().unwrap();
-        let ca_summary = init_ca_dir(&ca, &CaInitParams {
-            net_id: [19; 16],
-            issuer_generation: 1,
-            now_us: now,
-            validity_days: 30,
-        })
+        let ca_summary = init_ca_dir(
+            &ca,
+            &CaInitParams {
+                net_id: [19; 16],
+                issuer_generation: 1,
+                now_us: now,
+                validity_days: 30,
+            },
+        )
         .unwrap();
-        issue_node_dir(&ca, &source, &NodeIssueParams {
-            role: NodeRole::Edge,
-            home_core_id: 1,
-            vip_octet: 2,
-            identity_generation: 1,
-            now_us: now,
-            validity_hours: 48,
-            outer_san_dns: None,
-            outer_ca_issued: false,
-        })
+        issue_node_dir(
+            &ca,
+            &source,
+            &NodeIssueParams {
+                role: NodeRole::Edge,
+                home_core_id: 1,
+                vip_octet: 2,
+                identity_generation: 1,
+                now_us: now,
+                validity_hours: 48,
+                outer_san_dns: None,
+                outer_ca_issued: false,
+            },
+        )
         .unwrap();
 
+        // CLI dispatch must retire both pool-migration entries (P0-3)...
         let invoke = |argv: &[&str]| {
             super::super::run_pki_command(
                 &argv.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>(),
             )
         };
-        invoke(&[
-            "sign-policy",
-            "--ca-dir",
-            ca.to_str().unwrap(),
-            "--out-dir",
-            policy.to_str().unwrap(),
-            "--sequence",
-            "3",
-            "--overlay-prefix",
-            "172.19.0.0/16",
-        ])
+        for retired in ["stage-pool-migration", "verify-pool-migration"] {
+            let err = invoke(&[retired]).unwrap_err();
+            assert!(err.contains("is retired"), "{retired}: {err}");
+        }
+        // ...while the retained in-process composition below stays exercised.
+        let invoke_direct = |argv: &[&str]| {
+            super::super::pool_migration::run(
+                argv[0],
+                &argv[1..]
+                    .iter()
+                    .map(|a| (*a).to_owned())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        // The retired `sign-policy` CLI entry is unreachable; sign through the
+        // retained library API (same overlay + sequence as before).
+        boreas_pki::provisioning::sign_network_policy_dir_for_overlay(
+            &ca,
+            &policy,
+            3,
+            now,
+            3600,
+            "172.19.0.0/16"
+                .parse::<boreas_pki::OverlayPrefix>()
+                .unwrap(),
+        )
         .unwrap();
         let path = |base: &std::path::Path, name| base.join(name).to_str().unwrap().to_owned();
         let legacy = path(&source, "local.signed");
@@ -260,13 +283,21 @@ mod tests {
         stage.extend(common);
         let wrong_fingerprint = "0".repeat(64);
         stage.push(&wrong_fingerprint);
-        assert!(invoke(&stage).unwrap_err().contains("independently pinned"));
+        assert!(
+            invoke_direct(&stage)
+                .unwrap_err()
+                .contains("independently pinned")
+        );
         assert!(!staged.exists());
         stage.pop();
         stage.push(&ca_summary.root_fingerprint_hex);
-        invoke(&stage).unwrap();
+        invoke_direct(&stage).unwrap();
         let original = fs::read(&staged).unwrap();
-        assert!(invoke(&stage).unwrap_err().contains("new staging output"));
+        assert!(
+            invoke_direct(&stage)
+                .unwrap_err()
+                .contains("new staging output")
+        );
         assert_eq!(fs::read(&staged).unwrap(), original);
 
         let mut verify = vec![
@@ -277,6 +308,6 @@ mod tests {
         verify.extend(common);
         verify.push(&ca_summary.root_fingerprint_hex);
         fs::remove_file(ca.join("ia.mldsa65.key")).unwrap();
-        invoke(&verify).unwrap();
+        invoke_direct(&verify).unwrap();
     }
 }

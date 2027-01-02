@@ -24,7 +24,7 @@ use openssl::pkey::{PKey, Private};
 use openssl::x509::X509;
 
 use super::control_provision::{
-    DynamicBundleSet, DynamicLeasePolicy, hex, issue_edge_bootstrap_slot,
+    DynamicLeasePolicy, hex, issue_edge_bootstrap_slot,
 };
 use super::load::load;
 use super::material::{Material, ProvisionedMaterial};
@@ -276,21 +276,23 @@ fn load_signing_keys(args: &IssueEdgeArgs) -> Result<SigningKeys, String> {
     Ok(SigningKeys { root_pq, ia_pq_pem })
 }
 
-fn route_prefix_from_core(config: &super::model::Config) -> (Ipv4Addr, u8) {
-    if let Some(cfg) = config.business.route_grant.as_ref()
-        && let Ok(signed) = boreas_proto::messages::SignedObject::decode(&cfg.envelope)
-        && let Ok(mo) = boreas_proto::objects::decode_tbs(&signed.raw_tbs)
-        && let boreas_proto::objects::ObjectBody::RouteGrant(rg) = &mo.body
-        && rg.prefix.len() == 4
-    {
-        return (
-            Ipv4Addr::new(rg.prefix[0], rg.prefix[1], rg.prefix[2], rg.prefix[3]),
-            rg.prefix_len,
-        );
-    }
-    (Ipv4Addr::new(10, 20, 0, 0), 16)
+/// Overlay prefix for the new Edge's RouteGrant, derived from the Core's
+/// verified signed policy — never from the (unsigned, or any fixed
+/// default) config text. The signed policy names exactly one overlay
+/// `/16`; the grant must cover that prefix and nothing wider.
+fn route_prefix_from_core(
+    policy: &boreas_pki::VerifiedNetworkContext,
+) -> Result<(Ipv4Addr, u8), String> {
+    let overlay = boreas_pki::OverlayPrefix::new(
+        policy.overlay_base(),
+        boreas_pki::OverlayPrefix::PREFIX_LEN,
+    )
+    .map_err(|_| "E_ISSUE_POLICY_OVERLAY".to_owned())?;
+    Ok((Ipv4Addr::from(overlay.base()), overlay.prefix_len()))
 }
 
+/// Issue a RouteAuthority grant scoped to the signed-policy overlay only.
+///
 fn b64_std(bytes: &[u8]) -> String {
     super::control_provision::b64(bytes)
 }
@@ -437,10 +439,15 @@ fn issue_edge_inner(
         return Err("E_ISSUE_ROOT_PIN_MISMATCH".into());
     }
 
-    // 3+4. Mode-specific addressing material. Dynamic re-issues the
-    // Core's directory/fence byte-identically (heads equality proves
-    // it) and signs a fresh DeviceIdentity. Static needs neither: its
-    // only authority is the root-signed assignment in the slot below,
+    // 3+4. Mode-specific addressing material. Dynamic copies the Core's
+    // already-verified directory/fence/issuer-authorization/heads/epoch/
+    // lease fields verbatim (see the render step: every dynamic `[hop]`
+    // field except `device-identity` comes straight from the Core's
+    // verified `[hop]`) and signs a fresh DeviceIdentity. Regenerating a
+    // directory here would only be deterministic for a single-range
+    // Core; a joint multi-Core directory carries every Core's range, so
+    // it must be copied exactly, never re-issued. Static needs neither:
+    // its only authority is the root-signed assignment in the slot below,
     // with the validity window capped by the verified policy.
     #[allow(clippy::type_complexity)]
     let (home_core_id, core_generation, start, expires, dynamic_parts): (
@@ -448,13 +455,7 @@ fn issue_edge_inner(
         u64,
         u64,
         u64,
-        Option<(
-            DynamicBundleSet,
-            DynamicLeasePolicy,
-            u64,
-            (Vec<u8>, String),
-            [u8; 4],
-        )>,
+        Option<(DynamicLeasePolicy, u64, (Vec<u8>, String), [u8; 4])>,
     ) = if mode == IssueMode::Static {
         let dynamic = dynamic_opt.as_ref();
         let home_core_id = core.own_core().core_id();
@@ -518,9 +519,14 @@ fn issue_edge_inner(
             std::mem::swap(&mut first_oct, &mut last_oct);
         }
 
-        // The Core's dynamic bundle was issued for a fixed validity window;
-        // reuse the directory validity so re-signing stays inside it.
+        // The signed directory/fence/issuer objects were issued for a
+        // fixed validity window; the copied bundle stays inside it, and
+        // the fresh identity/slot/grant windows are capped by it too.
         let (bundle_start, bundle_expiry) = dynamic.directory_validity();
+        let (fence_start, fence_expiry) = dynamic.fence_validity();
+        let (identity_start, identity_expiry) = dynamic.identity_validity();
+        let window_start = bundle_start.max(fence_start).max(identity_start);
+        let window_expiry = bundle_expiry.min(fence_expiry).min(identity_expiry);
         let validity_us = args
             .validity_hours
             .checked_mul(3600 * 1_000_000)
@@ -528,35 +534,54 @@ fn issue_edge_inner(
         let expires = now
             .checked_add(validity_us)
             .ok_or("E_ISSUE_INVALID_VALIDITY")?
-            .min(bundle_expiry);
-        if expires <= now {
+            .min(window_expiry);
+        if expires <= now || expires <= window_start {
             return Err("E_ISSUE_VALIDITY_WINDOW".into());
         }
-        let start = now.saturating_sub(120_000_000).max(bundle_start).max(1);
+        let start = now.saturating_sub(120_000_000).max(window_start).max(1);
 
-        // Re-issue an identical directory+fence with the signing root (same
-        // range/epochs/heads because the statement bytes are deterministic in
-        // those inputs and the root is pin-equal).
-        let bundle = DynamicBundleSet::generate_with_lease_policy(
-            &keys.root_pq,
-            &signing_pin,
-            &policy,
-            home_core_id,
-            core_generation,
-            first_oct,
-            last_oct,
-            bundle_start,
-            bundle_expiry,
-            now,
-            lease_policy,
-        )?;
-        if bundle.directory_head_hash != dynamic.directory_head_hash()
-            || bundle.directory_sequence != dynamic.directory_head_sequence()
-            || bundle.fence_head_digest != dynamic.fence_head_digest()
-            || bundle.fence_sequence != dynamic.fence_head_sequence()
-            || bundle.allocator_epoch != dynamic.allocator_epoch()
+        // The Core's verified directory must be the signed joint
+        // directory: it carries this Core's range at the verified
+        // allocator epoch (extra peer ranges are expected on a joint
+        // Core and are copied verbatim below). Anything else is a Core
+        // whose dynamic material does not bind to itself — refuse
+        // rather than mint an Edge against a mismatched directory.
+        let own_range = dynamic
+            .directory()
+            .ranges()
+            .iter()
+            .find(|r| r.core == home_core_id)
+            .ok_or("E_ISSUE_DIRECTORY_CORE_RANGE")?;
+        if own_range.allocator_epoch != dynamic.allocator_epoch()
+            || u32::from_be_bytes(first_oct) != own_range.first
+            || u32::from_be_bytes(last_oct) != own_range.last
+            || dynamic.directory().sequence() != dynamic.directory_head_sequence()
+            || dynamic.directory().hash() != dynamic.directory_head_hash()
         {
-            return Err("E_ISSUE_BUNDLE_MISMATCH".into());
+            return Err("E_ISSUE_DIRECTORY_MISMATCH".into());
+        }
+        let fence_stmt = dynamic.fence().statement();
+        if fence_stmt.core != home_core_id
+            || fence_stmt.allocator_epoch != dynamic.allocator_epoch()
+            || fence_stmt.sequence != dynamic.fence_head_sequence()
+            || fence_stmt.directory_hash != dynamic.directory_head_hash()
+            || fence_stmt.directory_sequence != dynamic.directory_head_sequence()
+        {
+            return Err("E_ISSUE_FENCE_MISMATCH".into());
+        }
+
+        // The supplied IA signing key must be the key the Core's verified
+        // issuer authorization names; otherwise the fresh identity below
+        // could never verify against that authorization.
+        {
+            let ia_pq = PKey::private_key_from_pem(keys.ia_pq_pem.as_bytes())
+                .map_err(|e| format!("E_ISSUE_KEY_PARSE: {e}"))?;
+            let ia_der = ia_pq
+                .public_key_to_der()
+                .map_err(|e| format!("E_ISSUE_KEY_PARSE: {e}"))?;
+            if ia_der != issuer_record.mldsa_public_key_der {
+                return Err("E_ISSUE_IA_KEY_MISMATCH".into());
+            }
         }
 
         // Fresh device identity (epoch taken from the Core bundle).
@@ -604,7 +629,7 @@ fn issue_edge_inner(
             core_generation,
             start,
             expires,
-            Some((bundle, lease_policy, issuer_epoch, dev_keys, first_oct)),
+            Some((lease_policy, issuer_epoch, dev_keys, first_oct)),
         )
     };
     let is_static = mode == IssueMode::Static || args.static_address.is_some();
@@ -629,7 +654,7 @@ fn issue_edge_inner(
     } else if let Some(ip) = args.static_address.or(args.static_reserve_ip) {
         ip.octets()
     } else {
-        dynamic_parts.as_ref().expect("dynamic parts").4
+        dynamic_parts.as_ref().expect("dynamic parts").3
     };
     let slot = issue_edge_bootstrap_slot(
         &keys.root_pq,
@@ -648,17 +673,11 @@ fn issue_edge_inner(
         expires,
     );
 
-    let (prefix_ip, prefix_len) = route_prefix_from_core(config);
+    let (prefix_ip, prefix_len) = route_prefix_from_core(&policy)?;
     let (_route_auth, ra_raw, ra_pq, grant_env) =
-        super::route_authority::issue_route_authority_and_grant(
-            net_id,
-            args.device_id,
-            prefix_ip,
-            prefix_len,
-            now,
-            expires,
-            &keys.root_pq,
-            &pin,
+        super::route_authority::issue_route_authority_and_grant_in_overlay(
+            net_id, args.device_id, prefix_ip, prefix_len, policy.overlay_base(),
+            now, expires, &keys.root_pq, &pin,
         )?;
 
     // 6. Render the Edge TOML. The [hop] dynamic fields are copied from the
@@ -710,14 +729,11 @@ fn issue_edge_inner(
         format!("\"{escaped}\"")
     };
 
-    let (dev_keys_opt, lease_policy_opt, issuer_epoch_opt, bundle_opt) = match &dynamic_parts {
-        Some((bundle, lease_policy, issuer_epoch, dev_keys, _)) => (
-            Some(dev_keys),
-            Some(*lease_policy),
-            Some(*issuer_epoch),
-            Some(bundle),
-        ),
-        None => (None, None, None, None),
+    let (dev_keys_opt, lease_policy_opt, issuer_epoch_opt) = match &dynamic_parts {
+        Some((lease_policy, issuer_epoch, dev_keys, _)) => {
+            (Some(dev_keys), Some(*lease_policy), Some(*issuer_epoch))
+        }
+        None => (None, None, None),
     };
     let device_identity_b64 =
         dev_keys_opt.map_or_else(String::new, |dev_keys| b64_std(&dev_keys.0));
@@ -796,8 +812,10 @@ fn issue_edge_inner(
     } else {
         let lease_policy = lease_policy_opt.expect("dynamic lease policy");
         let issuer_epoch = issuer_epoch_opt.expect("dynamic issuer epoch");
-        let _ = bundle_opt;
-        // dynamic bundle: copied verbatim except device-identity
+        // Dynamic bundle: the Core's already-verified public directory,
+        // fence, issuer-authorization and heads are copied verbatim from
+        // its `[hop]` (single-range or joint multi-range directory
+        // alike); only `device-identity` above is newly signed.
         for key in [
             "directory",
             "directory-mldsa65",
@@ -929,7 +947,15 @@ fn check_static_intent(
         return Err("E_ISSUE_STATIC_ADDRESS_NOT_OVERLAY".into());
     }
     let own = core.own_core();
-    let vip = boreas_pki::expected_vip(own.core_id(), 1, boreas_pki::NodeRole::Core)
+    // Derive the Core VIP inside the signed-policy overlay, never the
+    // hardcoded default overlay: on a non-default overlay the default
+    // VIP would point at a different network entirely.
+    let overlay = boreas_pki::OverlayPrefix::new(
+        policy.overlay_base(),
+        boreas_pki::OverlayPrefix::PREFIX_LEN,
+    )
+    .map_err(|_| "E_ISSUE_STATIC_CORE_VIP".to_owned())?;
+    let vip = boreas_pki::expected_vip_in(overlay, own.core_id(), 1, boreas_pki::NodeRole::Core)
         .map_err(|_| "E_ISSUE_STATIC_CORE_VIP".to_owned())?;
     if address == Ipv4Addr::from(vip) {
         return Err("E_ISSUE_STATIC_ADDRESS_IS_CORE".into());

@@ -1,4 +1,11 @@
 #!/usr/bin/env bash
+# Direct execution is disabled; sourcing also fails immediately under the
+# guarded parent script's `set -e` before any replica work can run.
+echo 'RETIRED: netns_dns_replica.sh uses retired PKI/daemon workflows; refusing to run.' >&2
+return 2 || exit 2
+# RETIRED (P0-3): this script drives retired legacy v1-v3 PKI/daemon CLI entries
+# (see crates/boreas-cli/src/main.rs LEGACY_PKI_RETIRED_SUBCOMMANDS). Kept for
+# history; do not wire into CI.
 # Sourced only by netns_daemon_smoke.sh; uses its signed PKI fixtures and cleanup.
 
 replica_wait() {

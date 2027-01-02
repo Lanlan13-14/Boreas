@@ -35,6 +35,8 @@ mod plan;
 #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
 pub(crate) mod provision_edge_cli;
 #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
+pub(crate) mod provision_mesh_cli;
+#[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
 pub(crate) mod relay_controller;
 #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
 pub(crate) mod revocation_fence;

@@ -199,7 +199,21 @@ Field roles:
 - `[enrollment]` (optional, defaults `enabled = false`): see "Enrollment".
 - `[limits]` (optional): `sessions` 1..=1024 (default 256),
   `streams-per-session` 1..=64 (default 64), `buffer-bytes`
-  1 MiB..=256 MiB (default 32 MiB).
+  1 MiB..=256 MiB (default 32 MiB). Runtime mapping:
+  `streams-per-session` becomes HELLO `max_streams` (Core ACKs are
+  additionally clipped to the peer's advertisement). `sessions` is
+  enforced on the BUSINESS-enabled multi-session Core: a slot is
+  reserved before ATTACH starts, so at the limit further Edges are
+  refused before ATTACH (live sessions keep running; the refused Edge
+  reconnects with backoff). It does not change the business-disabled
+  single-session path, which serves one session by construction.
+  `buffer-bytes` is parsed/rendered but **inert**: the v4 session
+  contract has no process-global buffer pool to bind it to (lane and
+  connection windows are protocol constants, and credit windows do not
+  bound allocated memory), so it does not limit anything yet.
+  (`provision-mesh --limits-sessions` /
+  `--limits-streams-per-session` / `--limits-buffer-bytes` render the same
+  table; the same runtime mapping applies.)
 - `wss-ping-interval-seconds` / `direct-ping-interval-seconds` (optional): a Core
   may dial either transport, so both intervals are always effective on Core;
   omitted means that transport's default.

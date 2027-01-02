@@ -33,15 +33,15 @@ use boreas_pki::v4_revoke_grant::{
     EDGE_ACCESS_REVOKER_GRANT_TBS_LEN, GrantAuthority, RevokeCapabilities, RevokeGrantStatement,
     RevokeScope, SIGNING_DOMAIN as REVOKE_GRANT_DOMAIN,
 };
-use boreas_pki::{NodeRole, expected_vip};
+use boreas_pki::NodeRole;
 use boreas_proto::messages::{SignedObject, SignerRole, SignerSignatures};
 use boreas_proto::node_directory::{
     ENDPOINT_TYPE, Envelope as DirEnvelope, Endpoints, Locator, MEMBERSHIP_TYPE, Member,
     Membership, Service,
 };
 use boreas_proto::objects::{
-    ManagementObject, MldsaParameterSet, NodeIdentity, ObjectBody, ObjectType, StatusSnapshot,
-    SubjectIdentity, encode_tbs, signature_input,
+    Extension as ObjectExtension, ManagementObject, MldsaParameterSet, NodeIdentity, ObjectBody,
+    ObjectType, StatusSnapshot, SubjectIdentity, encode_tbs, encode_tbs_for_overlay, signature_input,
 };
 use boreas_proto::revocation::RevocationPayload;
 use boreas_proto::v4_device_identity::{
@@ -436,6 +436,39 @@ pub fn provision_single_member_with_ia(
     root_pq: PKey<Private>,
     shared_ia: Option<&SharedIdentityAuthority>,
 ) -> Result<ProvisionedCoreControl, String> {
+    provision_single_member_inner(spec, root_pq, IaSource::Shared(shared_ia), None)
+}
+
+/// Where the IdentityAuthority key of a single-member provision comes from.
+pub enum IaSource<'a> {
+    /// Legacy path: a joint provision supplies its one shared IA.
+    Shared(Option<&'a SharedIdentityAuthority>),
+    /// Reuse an existing IA private key (same-root rebuild). The root still
+    /// (re-)authorizes this exact public key for the new validity window;
+    /// callers must already have verified the key against the previous
+    /// Core's authorization (see [`load_reuse_keys`]).
+    Reused(PKey<Private>),
+}
+
+pub fn provision_single_member_inner(
+    spec: &SingleCoreSpec,
+    root_pq: PKey<Private>,
+    ia_source: IaSource<'_>,
+    status_key: Option<PKey<Private>>,
+) -> Result<ProvisionedCoreControl, String> {
+    provision_single_member_with_material_keys(spec, root_pq, ia_source, status_key, None)
+}
+
+/// Like `provision_single_member_inner`, additionally reusing the Core TLS /
+/// operational key when rebuilding an existing Core so old Edges' pinned
+/// `core-hop` SPKI continues to verify.
+fn provision_single_member_with_material_keys(
+    spec: &SingleCoreSpec,
+    root_pq: PKey<Private>,
+    ia_source: IaSource<'_>,
+    status_key: Option<PKey<Private>>,
+    core_tls_key: Option<PKey<Private>>,
+) -> Result<ProvisionedCoreControl, String> {
     let pin = NetworkRootPin::provisioned(
         spec.net_id,
         MldsaParameterSet::Mldsa65,
@@ -468,8 +501,8 @@ pub fn provision_single_member_with_ia(
     // node identity is signed by the same root-authorized IA keys; the
     // single-member path generates its own (legacy behaviour, unchanged).
     let (ia_pq, ia_cert_der, ia_cert_pem, ia_cert, ia_key_id, ia_generation, ia_raw, ia_sig_pq) =
-        match shared_ia {
-            Some(shared) => {
+        match ia_source {
+            IaSource::Shared(Some(shared)) => {
                 let cert = X509::from_der(&shared.cert_der).map_err(|e| e.to_string())?;
                 (
                     shared.pq.clone(),
@@ -482,11 +515,16 @@ pub fn provision_single_member_with_ia(
                     shared.sig_pq.clone(),
                 )
             }
-            None => {
-                let mut seed_ia = [0u8; 32];
-                openssl::rand::rand_bytes(&mut seed_ia).map_err(|e| e.to_string())?;
-                let ia_pq = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &seed_ia)
-                    .map_err(|e| e.to_string())?;
+            IaSource::Shared(None) | IaSource::Reused(_) => {
+                let ia_pq = match ia_source {
+                    IaSource::Reused(key) => key,
+                    _ => {
+                        let mut seed_ia = [0u8; 32];
+                        openssl::rand::rand_bytes(&mut seed_ia).map_err(|e| e.to_string())?;
+                        PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &seed_ia)
+                            .map_err(|e| e.to_string())?
+                    }
+                };
                 // Build self-signed IA cert with ML-DSA-65 key so inner TLS anchor (`single_ml_dsa_spki`) passes:
                 let ia_cert_der = build_self_signed_ca(&ia_pq, "Boreas Provisioned IdentityAuthority", expires)?;
                 let ia_cert_pem = String::from_utf8(
@@ -529,10 +567,18 @@ pub fn provision_single_member_with_ia(
         };
 
     // 3. StatusSigner key + root authorization grant (`Purpose::Status`/`Scope::Status`)
-    let mut seed_st = [0u8; 32];
-    openssl::rand::rand_bytes(&mut seed_st).map_err(|e| e.to_string())?;
-    let st_pq = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &seed_st)
-        .map_err(|e| e.to_string())?;
+    // A reused status key keeps its existing identity (key id/generation and
+    // public key); the root (re-)authorizes exactly that key for the new
+    // window below. Callers verify the key against the previous Core first.
+    let st_pq = match status_key {
+        Some(key) => key,
+        None => {
+            let mut seed_st = [0u8; 32];
+            openssl::rand::rand_bytes(&mut seed_st).map_err(|e| e.to_string())?;
+            PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &seed_st)
+                .map_err(|e| e.to_string())?
+        }
+    };
     let st_key_id = b"status-signer-1".to_vec();
     let st_candidate = RootAuthorizationCandidate {
         net_id: spec.net_id,
@@ -567,10 +613,15 @@ pub fn provision_single_member_with_ia(
     let roots_bundle_bytes = roots_bundle.encode().map_err(|e| format!("roots: {e:?}"))?;
 
     // 4. Core TLS leaf (ML-DSA-65) signed by IA + Core operational ML-DSA-65 key.
-    let mut seed_tls = [0u8; 32];
-    openssl::rand::rand_bytes(&mut seed_tls).map_err(|e| e.to_string())?;
-    let tls_pq_key = PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &seed_tls)
-        .map_err(|e| e.to_string())?;
+    let tls_pq_key = match core_tls_key {
+        Some(key) => key,
+        None => {
+            let mut seed_tls = [0u8; 32];
+            openssl::rand::rand_bytes(&mut seed_tls).map_err(|e| e.to_string())?;
+            PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &seed_tls)
+                .map_err(|e| e.to_string())?
+        }
+    };
     let tls_cn = format!("core-{}.boreas.internal", spec.core_id);
     let tls_cert_der = issue_leaf_cert_with_ca(&tls_pq_key, &ia_cert, &ia_pq, &tls_cn, expires);
     let tls_cert_x509 = X509::from_der(&tls_cert_der).map_err(|e| e.to_string())?;
@@ -673,7 +724,14 @@ pub fn provision_single_member_with_ia(
 
     // 8. NodeIdentity signed by IdentityAuthority (its ML-DSA pubkey must match Core TLS cert pubkey!)
     let node_ml_raw = tls_pq_key.raw_public_key().map_err(|e| e.to_string())?;
-    let vip = expected_vip(spec.core_id, 1, NodeRole::Core).map_err(|e| format!("vip: {e:?}"))?;
+    let vip = boreas_pki::expected_vip_in(
+        boreas_pki::OverlayPrefix::new(spec.overlay_base, boreas_pki::OverlayPrefix::PREFIX_LEN)
+            .map_err(|e| format!("vip overlay: {e:?}"))?,
+        spec.core_id,
+        1,
+        NodeRole::Core,
+    )
+    .map_err(|e| format!("vip: {e:?}"))?;
     let node_id_val = boreas_pki::node_id(spec.core_id, 1, NodeRole::Core)
         .map_err(|e| format!("node id: {e:?}"))?;
     let node_body = NodeIdentity {
@@ -690,6 +748,24 @@ pub fn provision_single_member_with_ia(
         expires,
         scope: Vec::new(),
     };
+    // Freshly provisioned non-default identities carry an explicit signed
+    // policy binding (digest of this exact policy TBS) instead of legacy
+    // migration evidence. The default overlay keeps its empty-extension
+    // legacy wire form byte-for-byte.
+    let overlay_prefix = boreas_pki::OverlayPrefix::new(
+        spec.overlay_base,
+        boreas_pki::OverlayPrefix::PREFIX_LEN,
+    )
+    .map_err(|e| format!("node overlay: {e:?}"))?;
+    let node_extensions = if overlay_prefix == boreas_pki::OverlayPrefix::DEFAULT {
+        Vec::new()
+    } else {
+        vec![ObjectExtension {
+            id: boreas_proto::objects::OVERLAY_POLICY_BINDING_EXTENSION,
+            critical: true,
+            value: policy_digest_of(&policy_tbs).to_vec(),
+        }]
+    };
     let node_obj = ManagementObject {
         net_id: spec.net_id,
         issuer_key_id: ia_key_id.clone(),
@@ -698,10 +774,11 @@ pub fn provision_single_member_with_ia(
         seq: spec.core_generation,
         issued_at: start,
         expires,
-        extensions: Vec::new(),
+        extensions: node_extensions,
         body: ObjectBody::NodeIdentity(node_body),
     };
-    let node_tbs = encode_tbs(&node_obj).map_err(|e| format!("node tbs: {e:?}"))?;
+    let node_tbs = encode_tbs_for_overlay(&node_obj, overlay_prefix.base())
+        .map_err(|e| format!("node tbs: {e:?}"))?;
     let node_sig_msg = signature_input(&node_tbs, ObjectType::NodeIdentity, MANAGEMENT_SCHEMA_VERSION)
         .map_err(|e| format!("node sig input: {e:?}"))?;
     let identity_hash = openssl::sha::sha256(&node_tbs);
@@ -714,7 +791,9 @@ pub fn provision_single_member_with_ia(
             mldsa: sign1(&ia_pq, &node_sig_msg),
         }],
     };
-    let identity_envelope_raw = node_signed.encode().map_err(|e| format!("node signed: {e:?}"))?;
+    let identity_envelope_raw = node_signed
+        .encode_for_overlay(overlay_prefix.base())
+        .map_err(|e| format!("node signed: {e:?}"))?;
 
     // 9. Membership (signed by NetworkRoot over DOMAIN || MEMBERSHIP_TYPE || len || TBS)
     let membership = Membership {
@@ -831,7 +910,7 @@ pub fn provision_single_member_with_ia(
 
     let policy_verified = boreas_pki::verify_network_policy(&policy_tbs, &policy_pq, &pin, spec.net_id, spec.now_us)
         .map_err(|e| format!("verify policy: {e:?}"))?
-        .require_default_runtime()
+        .require_v4_runtime()
         .map_err(|e| format!("require default: {e:?}"))?;
 
     // (b) reconcile.anchor + reconcile.checkpoint: ReconcileCheckpoint::create on an EMPTY anchor.
@@ -917,7 +996,7 @@ pub fn provision_single_member_with_ia(
         sig_compact(&ia_sig_pq),
     );
 
-    let policy_verified = boreas_pki::verify_network_policy(&policy_tbs, &policy_pq, &pin, spec.net_id, spec.now_us).map_err(|e| format!("verify policy: {e:?}"))?.require_default_runtime().map_err(|e| format!("require default: {e:?}"))?;
+    let policy_verified = boreas_pki::verify_network_policy(&policy_tbs, &policy_pq, &pin, spec.net_id, spec.now_us).map_err(|e| format!("verify policy: {e:?}"))?.require_v4_runtime().map_err(|e| format!("require default: {e:?}"))?;
     Ok(ProvisionedCoreControl {
         root_pin: pin,
         policy_tbs: policy_tbs.clone(),
@@ -2603,7 +2682,422 @@ pub const LAB_NET_HEX: &str = "52525252525252525252525252525252";
 /// Production Core state root derived by `StateRoot::derive` for the lab
 /// network: `/var/lib/boreas/v4/<network-hex>/core/default`.
 pub fn default_core_state_dir() -> PathBuf {
-    PathBuf::from(format!("/var/lib/boreas/v4/{LAB_NET_HEX}/core/default"))
+    default_core_state_dir_for([0x52; 16], 1)
+}
+
+/// Production Core state root for an arbitrary network/core identity:
+/// `/var/lib/boreas/v4/<network-hex>/core/default` for core 1, otherwise
+/// `/var/lib/boreas/v4/<network-hex>/core/core-<id>`.
+pub fn default_core_state_dir_for(net_id: [u8; 16], core_id: u8) -> PathBuf {
+    let instance =
+        if core_id == 1 { "default".to_owned() } else { format!("core-{core_id}") };
+    PathBuf::from(format!("/var/lib/boreas/v4/{}/core/{instance}", hex(&net_id)))
+}
+
+/// Existing signing keys to reuse for a same-root rebuild. All-or-nothing:
+/// a caller either supplies all three keys or none, so a partial reuse can
+/// never silently mint a fresh root, IdentityAuthority or status signer.
+pub struct ReuseKeys {
+    pub root_pq: PKey<Private>,
+    pub ia_pq: PKey<Private>,
+    pub status_pq: PKey<Private>,
+    /// Directories the keys were loaded from (for the same-dir skip below).
+    pub root_keys_dir: PathBuf,
+    pub ia_keys_dir: PathBuf,
+    pub status_keys_dir: PathBuf,
+}
+
+impl ReuseKeys {
+    /// Load and verify the three existing keys from their directories.
+    /// `core_toml` (when given) is the previous Core document the reused
+    /// keys must match exactly; see [`load_reuse_keys`].
+    pub fn load(
+        root_keys_dir: &Path,
+        ia_keys_dir: &Path,
+        status_keys_dir: &Path,
+        net_id: [u8; 16],
+        start_us: u64,
+        expires_us: u64,
+        core_toml: Option<&Path>,
+    ) -> Result<Self, String> {
+        load_reuse_keys_impl(
+            root_keys_dir,
+            ia_keys_dir,
+            status_keys_dir,
+            net_id,
+            start_us,
+            expires_us,
+            core_toml,
+        )
+    }
+}
+
+/// Read one private-key file without following symlinks: regular owner-only
+/// file (mode 0600, owned by the caller), PKCS#8 PEM, ML-DSA-65 only.
+fn read_reuse_key(path: &Path) -> Result<PKey<Private>, String> {
+    use std::os::unix::fs::MetadataExt;
+    let md = fs::symlink_metadata(path)
+        .map_err(|e| format!("E_PROVISION_REUSE_KEY: {}: {e}", path.display()))?;
+    if md.file_type().is_symlink() || !md.is_file() {
+        return Err(format!(
+            "E_PROVISION_REUSE_KEY: {} must be a regular file, not a symlink",
+            path.display()
+        ));
+    }
+    if md.mode() & 0o077 != 0 {
+        return Err(format!(
+            "E_PROVISION_REUSE_KEY_PERMISSIONS: {} must be mode 0600",
+            path.display()
+        ));
+    }
+    // SAFETY: geteuid is a pure getter.
+    let euid = unsafe { libc::geteuid() };
+    if md.uid() != euid {
+        return Err(format!(
+            "E_PROVISION_REUSE_KEY: {} is not owned by the current user",
+            path.display()
+        ));
+    }
+    let pem = fs::read_to_string(path)
+        .map_err(|e| format!("E_PROVISION_REUSE_KEY: {}: {e}", path.display()))?;
+    if !pem.contains("-----BEGIN PRIVATE KEY-----") {
+        return Err(format!(
+            "E_PROVISION_REUSE_KEY_PARSE: {} is not a PKCS#8 PRIVATE KEY PEM",
+            path.display()
+        ));
+    }
+    let key = PKey::private_key_from_pem(pem.as_bytes())
+        .map_err(|e| format!("E_PROVISION_REUSE_KEY_PARSE: {}: {e}", path.display()))?;
+    if !key.is_a(KeyType::ML_DSA_65) {
+        return Err(format!(
+            "E_PROVISION_REUSE_KEY_TYPE: {} is not an ML-DSA-65 key",
+            path.display()
+        ));
+    }
+    Ok(key)
+}
+
+fn check_reuse_dir_not_symlink(path: &Path) -> Result<(), String> {
+    let md = fs::symlink_metadata(path)
+        .map_err(|e| format!("E_PROVISION_REUSE_KEY: {}: {e}", path.display()))?;
+    if md.file_type().is_symlink() || !md.is_dir() {
+        return Err(format!(
+            "E_PROVISION_REUSE_KEY: {} must be a directory, not a symlink",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Load and verify the three existing signing keys for a same-root rebuild.
+///
+/// Everything is checked in memory before the caller writes anything:
+/// modes/symlinks/key type, pairwise distinctness, that the root can
+/// re-authorize the IA and status public keys (candidate sign + verify
+/// against the pin derived from the reused root under `net_id`), and —
+/// when a previous `core.toml` sits next to the root keys directory (the
+/// `--reuse-keys-from <provision-out-dir>` layout) — that all three public
+/// keys are exactly the ones that Core's root-signed bundle authorizes
+/// (root pin equality included). A reused status key that the existing
+/// Core does not name is rejected, never silently re-authorized.
+pub fn load_reuse_keys(
+    root_keys_dir: &Path,
+    ia_keys_dir: &Path,
+    status_keys_dir: &Path,
+    net_id: [u8; 16],
+    start_us: u64,
+    expires_us: u64,
+) -> Result<ReuseKeys, String> {
+    load_reuse_keys_impl(
+        root_keys_dir,
+        ia_keys_dir,
+        status_keys_dir,
+        net_id,
+        start_us,
+        expires_us,
+        None,
+    )
+}
+
+fn load_reuse_keys_impl(
+    root_keys_dir: &Path,
+    ia_keys_dir: &Path,
+    status_keys_dir: &Path,
+    net_id: [u8; 16],
+    start_us: u64,
+    expires_us: u64,
+    core_toml: Option<&Path>,
+) -> Result<ReuseKeys, String> {    for dir in [root_keys_dir, ia_keys_dir, status_keys_dir] {
+        check_reuse_dir_not_symlink(dir)?;
+    }
+    let root_pq = read_reuse_key(&root_keys_dir.join("network-root-mldsa65.pem"))?;
+    let ia_pq = read_reuse_key(&ia_keys_dir.join("identity-authority-mldsa65.pem"))?;
+    let status_pq =
+        read_reuse_key(&status_keys_dir.join(super::status_renewal::KEY_FILE))?;
+    let der = |key: &PKey<Private>| key.public_key_to_der().map_err(|e| e.to_string());
+    let (root_der, ia_der, status_der) = (der(&root_pq)?, der(&ia_pq)?, der(&status_pq)?);
+    if root_der == ia_der || root_der == status_der || ia_der == status_der {
+        return Err(
+            "E_PROVISION_REUSE_KEYS: root, IdentityAuthority and status keys must be distinct"
+                .into(),
+        );
+    }
+    let pin = NetworkRootPin::provisioned(net_id, MldsaParameterSet::Mldsa65, root_der.clone())
+        .map_err(|e| format!("E_PROVISION_REUSE_ROOT_PIN: {e:?}"))?;
+    // The reused root must be able to authorize the reused IA/status keys.
+    for (purpose, key_der) in [
+        (
+            Purpose::Identity,
+            ia_der.clone(),
+        ),
+        (Purpose::Status, status_der.clone()),
+    ] {
+        let scope = match purpose {
+            Purpose::Identity => Scope::Identity {
+                roles: vec![NodeRole::Edge, NodeRole::Core],
+                home_cores: (1..=16).collect(),
+            },
+            _ => Scope::Status,
+        };
+        let candidate = RootAuthorizationCandidate {
+            net_id,
+            issuer_key_id: match purpose {
+                Purpose::Identity => b"ia-control-1".to_vec(),
+                _ => b"status-signer-1".to_vec(),
+            },
+            issuer_generation: 1,
+            purpose,
+            mldsa_parameter_set: MldsaParameterSet::Mldsa65,
+            mldsa_public_key_der: key_der,
+            scope,
+            not_before: start_us,
+            expires: expires_us,
+            chain_depth: MAX_CHAIN_DEPTH,
+            may_delegate: false,
+        };
+        let (raw, sig) = root_authorize(&root_pq, &candidate);
+        boreas_pki::root_authorization::verify(&candidate, &raw, &sig, &pin, net_id, start_us)
+            .map_err(|e| format!("E_PROVISION_REUSE_AUTHORIZE: {e:?}"))?;
+    }
+    // Existing-Core relationship check: against the explicit previous Core
+    // document when given, else the one sitting next to the root keys
+    // (the --reuse-keys-from <provision-out-dir> layout).
+    let existing_core = match core_toml {
+        Some(path) => Some(path.to_path_buf()),
+        None => root_keys_dir
+            .parent()
+            .map(|parent| parent.join("core.toml"))
+            .filter(|path| path.is_file()),
+    };
+    if let Some(core_path) = &existing_core {
+        let loaded = super::load::load(core_path)
+            .map_err(|e| format!("E_PROVISION_REUSE_CORE: {}: {e}", core_path.display()))?;
+        verify_reuse_against_core(
+            &loaded.config,
+            &pin,
+            &root_der,
+            &ia_der,
+            &status_der,
+            start_us.saturating_add(120_000_000),
+        )?;
+    }
+    Ok(ReuseKeys {
+        root_pq,
+        ia_pq,
+        status_pq,
+        root_keys_dir: root_keys_dir.to_path_buf(),
+        ia_keys_dir: ia_keys_dir.to_path_buf(),
+        status_keys_dir: status_keys_dir.to_path_buf(),
+    })
+}
+
+/// Verify reused keys against the root-signed bundle of an existing Core:
+/// same root pin, and the bundle's IdentityAuthority / StatusSigner public
+/// keys are exactly the reused IA/status keys.
+fn verify_reuse_against_core(
+    config: &super::model::Config,
+    pin: &NetworkRootPin,
+    root_der: &[u8],
+    ia_der: &[u8],
+    status_der: &[u8],
+    now_us: u64,
+) -> Result<(), String> {
+    use boreas_pki::Authority;
+    let hop = config.hop.as_ref().ok_or("E_PROVISION_REUSE_CORE: existing Core has no [hop]")?;
+    let roots_b64 = hop
+        .get("roots")
+        .and_then(|v| v.as_str())
+        .ok_or("E_PROVISION_REUSE_CORE: existing Core has no roots bundle")?;
+    let roots_raw = openssl::base64::decode_block(roots_b64)
+        .map_err(|e| format!("E_PROVISION_REUSE_CORE: roots bundle: {e}"))?;
+    let bundle = boreas_pki::provisioning::RootsBundle::decode(&roots_raw)
+        .map_err(|e| format!("E_PROVISION_REUSE_CORE: roots bundle: {e:?}"))?;
+    if bundle.net_id != pin.net_id() || bundle.root_mldsa65_pub_der != root_der {
+        return Err(
+            "E_PROVISION_REUSE_ROOT_PIN_MISMATCH: reused root is not the existing Core root"
+                .into(),
+        );
+    }
+    let (_fp, authorizations) = bundle
+        .verify_all(pin.net_id(), now_us)
+        .map_err(|e| format!("E_PROVISION_REUSE_CORE: existing bundle does not verify: {e:?}"))?;
+    let mut have = (false, false);
+    for auth in &authorizations {
+        let record = auth.issuer_record();
+        match record.authority {
+            Authority::IdentityAuthority => {
+                have.0 = true;
+                if record.mldsa_public_key_der != ia_der {
+                    return Err("E_PROVISION_REUSE_IA_MISMATCH: reused IdentityAuthority is not the existing Core's IA".into());
+                }
+            }
+            Authority::StatusSigner => {
+                have.1 = true;
+                if record.mldsa_public_key_der != status_der {
+                    return Err("E_PROVISION_REUSE_STATUS_MISMATCH: reused status key is not named by the existing Core authorization".into());
+                }
+            }
+            _ => {}
+        }
+    }
+    if !have.0 || !have.1 {
+        return Err(
+            "E_PROVISION_REUSE_CORE: existing bundle lacks IA or StatusSigner authorization"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Extract the signed `hop_spki_sha256` commitment from a Core document's
+/// `[hop]` (`core-hop` TBS bytes).
+fn core_spki_digest_from_hop(config: &super::model::Config) -> Result<[u8; 32], String> {
+    let hop = config.hop.as_ref().ok_or("E_PROVISION_REUSE_CORE_TLS: no [hop]")?;
+    let raw = hop
+        .get("core-hop")
+        .and_then(|v| v.as_str())
+        .ok_or("E_PROVISION_REUSE_CORE_TLS: missing core-hop")?;
+    let decoded = openssl::base64::decode_block(raw).map_err(|e| e.to_string())?;
+    let stmt = boreas_pki::v4_core_trust::CoreHopStatement::decode_tbs(&decoded)
+        .map_err(|e| format!("core-hop decode: {e:?}"))?;
+    Ok(stmt.hop_spki_sha256)
+}
+
+/// Preflight one directory that will receive output files: every existing
+/// ancestor component must be a real directory (never a symlink), and an
+/// existing leaf must be a directory too. Missing components are fine --
+/// they will be created after all preflights pass. Runs entirely before
+/// any state mutation (in particular before the Core checkpoint is pinned).
+fn preflight_dir_chain(dir: &Path) -> Result<(), String> {
+    let mut cur = PathBuf::new();
+    for comp in dir.components() {
+        match comp {
+            std::path::Component::RootDir => cur.push("/"),
+            std::path::Component::CurDir => cur.push("."),
+            std::path::Component::ParentDir => cur.push(".."),
+            std::path::Component::Normal(name) => cur.push(name),
+            std::path::Component::Prefix(prefix) => cur.push(prefix.as_os_str()),
+        }
+        match fs::symlink_metadata(&cur) {
+            Ok(md) => {
+                if md.file_type().is_symlink() {
+                    return Err(format!(
+                        "E_PROVISION_OUTPUT_SYMLINK: {} is a symlink",
+                        cur.display()
+                    ));
+                }
+                if !md.is_dir() {
+                    return Err(format!(
+                        "E_PROVISION_OUTPUT_NOT_DIR: {} is not a directory",
+                        cur.display()
+                    ));
+                }
+            }
+            Err(_) => {
+                // Nothing below a missing component can exist yet.
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Preflight one output file leaf: no symlink, must be a regular file when
+/// present, and may only exist when `force` is set (or when the caller will
+/// skip writing it, e.g. a reused key already in place). Directories are
+/// refused in all cases.
+fn preflight_output_file(path: &Path, force: bool) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(md) => {
+            if md.file_type().is_symlink() {
+                return Err(format!(
+                    "E_PROVISION_OUTPUT_SYMLINK: {} is a symlink",
+                    path.display()
+                ));
+            }
+            if !md.is_file() {
+                return Err(format!(
+                    "E_PROVISION_OUTPUT_NOT_FILE: {} is not a regular file",
+                    path.display()
+                ));
+            }
+            if !force {
+                return Err(format!(
+                    "E_PROVISION_OUTPUT_EXISTS: {} already exists (pass --force to replace)",
+                    path.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(_) => Ok(()),
+    }
+}
+
+/// Stage `content` as a new 0600 file `staging` inside its (already
+/// private) parent directory. Never touches the final name; the caller
+/// renames it into place only after every output is staged, so a failure
+/// midway leaves previous outputs intact instead of truncations.
+fn stage_private_file(staging: &Path, content: &str) -> Result<(), String> {
+    use std::fs::OpenOptions;
+    use std::io::Write as _;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true).mode(0o600);
+    #[cfg(target_os = "linux")]
+    opts.custom_flags(libc::O_NOFOLLOW);
+    let mut file = opts
+        .open(staging)
+        .map_err(|e| format!("stage {}: {e}", staging.display()))?;
+    fs::set_permissions(staging, fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("chmod {}: {e}", staging.display()))?;
+    file.write_all(content.as_bytes())
+        .map_err(|e| format!("write {}: {e}", staging.display()))?;
+    file.sync_all().map_err(|e| format!("sync {}: {e}", staging.display()))?;
+    Ok(())
+}
+
+/// Random staging path next to `target` (same filesystem, hence atomic
+/// rename), in the already-private output directory.
+fn staging_path_for(target: &Path) -> Result<PathBuf, String> {
+    let mut rand = [0u8; 16];
+    openssl::rand::rand_bytes(&mut rand).map_err(|e| format!("rng: {e}"))?;
+    let suffix: String = rand.iter().map(|b| format!("{b:02x}")).collect();
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "provision".to_owned());
+    Ok(target.with_file_name(format!(".{name}.staging-{suffix}")))
+}
+
+/// Create `dir` (and missing parents) at 0700 when it is missing, then
+/// tighten an existing leaf to 0700. Ancestors were already preflighted.
+fn ensure_private_leaf_dir(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    if fs::symlink_metadata(dir).is_err() {
+        fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+    }
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("chmod {}: {e}", dir.display()))
 }
 
 /// Persist one private-key PEM to `path` with mode `0600`, refusing symlinks
@@ -2643,6 +3137,32 @@ pub struct ProvisionOptions {
     pub dynamic: bool,
     /// Lifetime of everything provisioned except the status snapshot.
     pub validity_hours: u64,
+    /// Network identity (default: the historical lab network `0x52..52`).
+    pub net_id: [u8; 16],
+    /// Home Core slot, 1..=16 (default 1).
+    pub core_id: u8,
+    /// Overlay `/16` base, RFC1918 (default `10.20.0.0`). Non-default bases
+    /// are signed into the policy and bound into fresh identities; see
+    /// [`validate_provision_options`].
+    pub overlay_base: [u8; 4],
+    /// Fixed address of the bootstrap Edge named by the generated Core
+    /// (the sample Edge document). Distinct from
+    /// `issue-dynamic-edge --static-address`, which signs an *additional*
+    /// Edge. Default `10.20.3.7`.
+    pub static_ip: [u8; 4],
+    /// First/last address of the dynamic pool (defaults `10.20.50.10` / `.40`).
+    pub pool_first: [u8; 4],
+    pub pool_last: [u8; 4],
+    /// Existing root/IA/status keys for a same-root rebuild (all-or-nothing).
+    pub reuse: Option<ReuseKeys>,
+    /// Fragments of the reused keys loaded later inside
+    /// [`provision_to_dir_opts`] from these directories (the CLI fills the
+    /// directories; loading itself happens there, before any write, so the
+    /// validity window and the previous-Core check use one clock).
+    pub reuse_dirs: Option<(PathBuf, PathBuf, PathBuf)>,
+    /// Previous Core document the reused keys must match (see
+    /// [`ReuseKeys::load`]); falls back to `<root-keys-dir>/../core.toml`.
+    pub reuse_core_toml: Option<PathBuf>,
     /// Replace existing files in the output directory.
     pub force: bool,
 }
@@ -2652,8 +3172,88 @@ pub const MAX_VALIDITY_HOURS: u64 = 24 * 366;
 
 impl Default for ProvisionOptions {
     fn default() -> Self {
-        Self { entrance: Entrance::loopback(19443), lease_ttl_seconds: 300, dynamic: true, validity_hours: 24, force: false }
+        Self {
+            entrance: Entrance::loopback(19443),
+            lease_ttl_seconds: 300,
+            dynamic: true,
+            validity_hours: 24,
+            net_id: [0x52; 16],
+            core_id: 1,
+            overlay_base: [10, 20, 0, 0],
+            static_ip: [10, 20, 3, 7],
+            pool_first: [10, 20, 50, 10],
+            pool_last: [10, 20, 50, 40],
+            reuse: None,
+            reuse_dirs: None,
+            reuse_core_toml: None,
+            force: false,
+        }
     }
+}
+
+/// Validate the address/network choices before anything is signed or
+/// written. Stable `E_PROVISION_*` codes, no operator input echoed.
+pub fn validate_provision_options(options: &ProvisionOptions) -> Result<(), String> {
+    if options.validity_hours == 0 || options.validity_hours > MAX_VALIDITY_HOURS {
+        return Err(format!("validity must be 1..={MAX_VALIDITY_HOURS} hours"));
+    }
+    if options.net_id == [0u8; 16] {
+        return Err("E_PROVISION_INVALID_NET_ID: net-id must be non-zero".into());
+    }
+    if !(1..=boreas_pki::MAX_HOME_CORE_ID).contains(&options.core_id) {
+        return Err("E_PROVISION_INVALID_CORE_ID: core-id must be 1..=16".into());
+    }
+    // Any well-formed RFC1918 /16 is provisionable: the generated policy
+    // signs the base, freshly provisioned identities carry a policy-binding
+    // extension for that exact policy digest, and runtime verification is
+    // bound to the verified policy. The default 10.20.0.0/16 keeps its
+    // legacy wire form (empty extensions) unchanged.
+    let overlay = boreas_pki::OverlayPrefix::new(
+        options.overlay_base,
+        boreas_pki::OverlayPrefix::PREFIX_LEN,
+    )
+    .map_err(|_| {
+        "E_PROVISION_INVALID_OVERLAY_PREFIX: expected an RFC1918 /16 network address such as 10.20.0.0/16"
+            .to_owned()
+    })?;
+    let base = overlay.base();
+    let inside = |ip: [u8; 4]| ip[0] == base[0] && ip[1] == base[1];
+    let usable = |ip: [u8; 4]| inside(ip) && (1..=254).contains(&ip[3]);
+    let core_vip = [base[0], base[1], options.core_id, 1];
+    if !usable(options.static_ip) || options.static_ip == core_vip {
+        return Err(
+            "E_PROVISION_INVALID_STATIC_ADDRESS: must be a usable overlay address other than the Core VIP"
+                .into(),
+        );
+    }
+    if !options.dynamic {
+        return Ok(());
+    }
+    let (first, last) = (options.pool_first, options.pool_last);
+    if !usable(first) || !usable(last) || first[..3] != last[..3] || first > last {
+        return Err(
+            "E_PROVISION_INVALID_POOL_RANGE: pool must be an ascending range of usable addresses within one overlay /24"
+                .into(),
+        );
+    }
+    let (s, f, l) = (
+        u32::from_be_bytes(options.static_ip),
+        u32::from_be_bytes(first),
+        u32::from_be_bytes(last),
+    );
+    let in_pool = |ip: u32| (f..=l).contains(&ip);
+    if in_pool(s) {
+        return Err(
+            "E_PROVISION_INVALID_STATIC_ADDRESS: static address lies inside the dynamic pool range"
+                .into(),
+        );
+    }
+    if in_pool(u32::from_be_bytes(core_vip)) {
+        return Err(
+            "E_PROVISION_INVALID_POOL_RANGE: pool range contains the Core VIP".into(),
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2669,38 +3269,190 @@ pub fn provision_to_dir(
 }
 
 /// Provision one Core with one Edge: `core.toml`, `edge.toml` and the signing
-/// keys in `out_dir`, the pinned checkpoints in `state_dir`. Dynamic leasing
-/// is enabled by default; set `options.dynamic = false` for a static-only pair.
+/// keys in `out_dir`, the pinned checkpoints in `state_dir`. Dynamic leasing is the default.
+///
+/// With [`ProvisionOptions::reuse`] the root pin is preserved (same reused
+/// root key under the same network id) and the existing
+/// manifest checkpoint is never overwritten: if `state_dir` already holds
+/// one, the call fails before signing or writing anything, so a same-root
+/// rebuild cannot silently replace the Core identity or destroy its state.
 pub fn provision_to_dir_opts(
     out_dir: &Path,
     state_dir: &Path,
     options: &ProvisionOptions,
 ) -> Result<(PathBuf, PathBuf), String> {
-    let &ProvisionOptions { ref entrance, lease_ttl_seconds, dynamic, validity_hours, force } = options;
-    if validity_hours == 0 || validity_hours > MAX_VALIDITY_HOURS {
-        return Err(format!("validity must be 1..={MAX_VALIDITY_HOURS} hours"));
-    }
+    let &ProvisionOptions { ref entrance, lease_ttl_seconds, dynamic, validity_hours, force, .. } =
+        options;
+    validate_provision_options(options)?;
+    let (net_id, core_id, core_gen, static_ip) =
+        (options.net_id, options.core_id, 1u64, options.static_ip);
     let validity_us = validity_hours * 3600 * 1_000_000;
     use std::fs::{self, OpenOptions};
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::PermissionsExt;
     use std::time::{SystemTime, UNIX_EPOCH};
     let now_us = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|e| e.to_string())?
         .as_micros() as u64;
+    // Load reused keys from directories first (read-only, fully verified
+    // in memory) so no file is created before a bad reuse is rejected.
+    // An already-loaded `reuse` takes precedence; the two are never merged.
+    let loaded_reuse;
+    let reuse_keys: Option<&ReuseKeys> = match (&options.reuse, &options.reuse_dirs) {
+        (Some(keys), _) => Some(keys),
+        (None, Some((root_dir, ia_dir, status_dir))) => {
+            let fallback_core = root_dir.parent().map(|dir| dir.join("core.toml")).filter(|p| p.is_file());
+            let prior_core = options.reuse_core_toml.as_deref().or(fallback_core.as_deref());
+            loaded_reuse = load_reuse_keys_impl(
+                root_dir,
+                ia_dir,
+                status_dir,
+                net_id,
+                now_us.saturating_sub(120_000_000).max(1),
+                now_us.saturating_add(validity_us),
+                prior_core,
+            )?;
+            Some(&loaded_reuse)
+        }
+        (None, None) => None,
+    };
+    // Reuse guard, before any signing or writing: an existing manifest
+    // checkpoint pins this state directory to one Core identity. A reused
+    // (rebuilt) Core must use a fresh state directory.
+    let checkpoint = state_dir.join("manifest.checkpoint");
+    if reuse_keys.is_some()
+        && (fs::symlink_metadata(&checkpoint).is_ok()
+            || fs::symlink_metadata(side_lock(&checkpoint)).is_ok())
+    {
+        return Err(format!(
+            "E_PROVISION_CHECKPOINT_EXISTS: refusing to reuse keys over existing {} (use a fresh core state directory)",
+            checkpoint.display()
+        ));
+    }
+    // Complete output preflight BEFORE creating directories or pinning any
+    // Core state: every output path (core.toml, the sample edge.toml and
+    // the three key files) plus every existing ancestor component must be
+    // usable, with force semantics already applied. A symlink/conflict
+    // here must fail before provision_single_member_inner writes the
+    // manifest checkpoint, so a failed run never leaves pinned state
+    // without its configs.
+    let core_path = out_dir.join("core.toml");
+    let edge_path = out_dir.join("edge.toml");
+    let key_leaf = |sub: &str, name: &str| out_dir.join(sub).join(name);
+    let reuse_same_dir = |sub: &str, src: &Path| -> bool {
+        let dst = out_dir.join(sub);
+        fs::canonicalize(&dst).ok() == fs::canonicalize(src).ok()
+            && fs::canonicalize(src).is_ok()
+    };
+    preflight_dir_chain(out_dir)?;
+    preflight_dir_chain(state_dir)?;
+    preflight_output_file(&core_path, force)?;
+    preflight_output_file(&edge_path, force)?;
+    for (sub, name) in [
+        ("root-keys", "network-root-mldsa65.pem"),
+        ("ia-keys", "identity-authority-mldsa65.pem"),
+        (
+            super::status_renewal::KEY_DIRECTORY,
+            super::status_renewal::KEY_FILE,
+        ),
+    ] {
+        let src = match reuse_keys {
+            Some(reuse) if sub == "root-keys" => Some(reuse.root_keys_dir.as_path()),
+            Some(reuse) if sub == "ia-keys" => Some(reuse.ia_keys_dir.as_path()),
+            Some(reuse) if sub == super::status_renewal::KEY_DIRECTORY => {
+                Some(reuse.status_keys_dir.as_path())
+            }
+            _ => None,
+        };
+        if let Some(src) = src
+            && reuse_same_dir(sub, src)
+        {
+            // The verified reused key is already in place; nothing to
+            // write, hence no force requirement on that leaf. Still refuse
+            // a symlinked destination directory chain (canonicalize above
+            // already resolves it -- an alias would compare equal and
+            // silently skip; require the literal chain to be symlink-free).
+            preflight_dir_chain(&out_dir.join(sub))?;
+            continue;
+        }
+        preflight_dir_chain(&out_dir.join(sub))?;
+        preflight_output_file(&key_leaf(sub, name), force)?;
+    }
+    // A reuse source directory aliased (via symlink or `..`) onto an
+    // output subdirectory must not silently become the destination:
+    // preflight_dir_chain rejects symlinked destination components, and
+    // here we also reject exact aliasing through a *different* spelling
+    // that preflight cannot see (canonical equality without same-dir).
+    if let Some(reuse) = reuse_keys {
+        for (sub, src) in [
+            ("root-keys", reuse.root_keys_dir.as_path()),
+            ("ia-keys", reuse.ia_keys_dir.as_path()),
+            (super::status_renewal::KEY_DIRECTORY, reuse.status_keys_dir.as_path()),
+        ] {
+            let dst = out_dir.join(sub);
+            if fs::canonicalize(&dst).ok() == fs::canonicalize(src).ok()
+                && fs::canonicalize(src).is_ok()
+                && dst != src
+            {
+                return Err(format!(
+                    "E_PROVISION_REUSE_ALIAS: reuse source {} aliases output directory {}",
+                    src.display(),
+                    dst.display()
+                ));
+            }
+        }
+    }
     fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
     fs::set_permissions(out_dir, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
     ensure_0700_chain(state_dir)?;
 
-    let root_pq = gen_mldsa65();
-    let net_id: [u8; 16] = [0x52; 16];
-    let core_id = 1u8;
-    let core_gen = 1u64;
-    let static_ip = [10, 20, 3, 7];
+    let core_tls_key = match reuse_keys {
+        Some(reuse) => {
+            let prior_core = options
+                .reuse_core_toml
+                .clone()
+                .or_else(|| reuse.root_keys_dir.parent().map(|dir| dir.join("core.toml")).filter(|p| p.is_file()));
+            match prior_core {
+                Some(path) => {
+                    let loaded = super::load::load(&path)
+                        .map_err(|e| format!("E_PROVISION_REUSE_CORE_TLS: {}: {e}", path.display()))?;
+                    let body = match &loaded.config.body {
+                        super::model::Body::Core(body) => body,
+                        _ => return Err("E_PROVISION_REUSE_CORE_TLS: prior document is not a Core".into()),
+                    };
+                    let key = PKey::private_key_from_pem(body.private.expose().as_bytes())
+                        .map_err(|e| format!("E_PROVISION_REUSE_CORE_TLS: key parse: {e}"))?;
+                    if !key.is_a(KeyType::ML_DSA_65) {
+                        return Err("E_PROVISION_REUSE_CORE_TLS: key is not ML-DSA-65".into());
+                    }
+                    // Material::provision on a reconstructed candidate proves the old
+                    // certificate still matches this private key. Here we also require
+                    // the private key's public half to match the prior `core-hop` SPKI
+                    // digest embedded in the signed hop material so old Edge pins stay valid.
+                    let pub_der = key.public_key_to_der().map_err(|e| e.to_string())?;
+                    let expected_core = core_spki_digest_from_hop(&loaded.config)?;
+                    if openssl::sha::sha256(&pub_der) != expected_core {
+                        return Err("E_PROVISION_REUSE_CORE_TLS: prior Core certificate/SPKI does not match private key".into());
+                    }
+                    Some(key)
+                }
+                None => None,
+            }
+        }
+        None => None,
+    };
+    let (root_pq, ia_source, status_key) = match reuse_keys {
+        Some(reuse) => (
+            reuse.root_pq.clone(),
+            IaSource::Reused(reuse.ia_pq.clone()),
+            Some(reuse.status_pq.clone()),
+        ),
+        None => (gen_mldsa65(), IaSource::Shared(None), None),
+    };
 
     let spec = SingleCoreSpec {
         net_id,
-        overlay_base: [10, 20, 0, 0],
+        overlay_base: options.overlay_base,
         core_id,
         core_generation: core_gen,
         advertise: entrance.advertise.clone(),
@@ -2708,7 +3460,7 @@ pub fn provision_to_dir_opts(
         now_us,
         validity_us,
     };
-    let pc = provision_single_member(&spec, root_pq.clone())?;
+    let pc = provision_single_member_with_material_keys(&spec, root_pq.clone(), ia_source, status_key, core_tls_key)?;
     let ia_pq = PKey::private_key_from_pem(pc.ia_pq_key_pem.as_bytes()).map_err(|e| e.to_string())?;
     let ia_x509 = X509::from_der(&pc.ia_cert_der).map_err(|e| e.to_string())?;
 
@@ -2722,7 +3474,10 @@ pub fn provision_to_dir_opts(
         core_id,
         core_gen,
         &pc.core_spki_der,
-        0x0007,
+        // Bootstrap Edge slot for this Core (host octet 7; core 1 keeps the
+        // historical device id 0x0007).
+        boreas_pki::node_id(core_id, 7, NodeRole::Edge)
+            .map_err(|e| format!("bootstrap edge slot: {e:?}"))?,
         1,
         static_ip,
         now_us - 120_000_000,
@@ -2743,8 +3498,8 @@ pub fn provision_to_dir_opts(
             &pc.policy,
             core_id,
             core_gen,
-            [10, 20, 50, 10],
-            [10, 20, 50, 40],
+            options.pool_first,
+            options.pool_last,
             now_us - 120_000_000,
             now_us + validity_us,
             now_us,
@@ -2758,15 +3513,16 @@ pub fn provision_to_dir_opts(
     };
 
     let static_entry = format!("{}/32=edge1", ipv4(static_ip));
-    // Issue root-authorized RouteAuthority + signed RouteGrant covering 10.20.0.0/16 for the Edge.
+    // Issue root-authorized RouteAuthority + signed RouteGrant covering the signed overlay /16 for the Edge.
     // ATTACH session peer.node_id() == slot.device_id (see v4_attach_session),
     // so the grant subject is the device id itself, not a derived node id.
     let (_route_root_auth, route_ra_raw, route_ra_pq, route_grant_env) =
-        crate::config::v4::route_authority::issue_route_authority_and_grant(
+        crate::config::v4::route_authority::issue_route_authority_and_grant_in_overlay(
             net_id,
             slot.device_id,
-            std::net::Ipv4Addr::new(10, 20, 0, 0),
+            std::net::Ipv4Addr::from(options.overlay_base),
             16,
+            options.overlay_base,
             now_us,
             now_us + validity_us,
             &root_pq,
@@ -2811,6 +3567,10 @@ pub fn provision_to_dir_opts(
         ),
         None => render_core_toml(&pc, &slot, None, &static_entry, entrance, ""),
     };
+    if core_id != 1 {
+        core_toml.insert_str("version = 4\n".len(), &format!("instance = \"core-{core_id}\"\n"));
+    }
+    core_toml.push_str(&super::model::Limits::default().provision_toml());
     core_toml.push_str(&biz_block);
 
     let mut edge_toml = match dynamic_material.as_ref() {
@@ -2826,33 +3586,41 @@ pub fn provision_to_dir_opts(
     };
     edge_toml.push_str(&biz_block);
 
-    let write_toml = |p: &Path, content: &str| -> Result<(), String> {
-        let linked = fs::symlink_metadata(p).is_ok_and(|md| md.file_type().is_symlink());
-        if linked {
-            return Err(format!("refusing symlink file: {}", p.display()));
-        }
-        let mut opts = OpenOptions::new();
-        opts.write(true).mode(0o600);
-        if force {
-            opts.create(true).truncate(true);
-        } else {
-            opts.create_new(true);
-        }
-        let mut file = opts
-            .open(p)
-            .map_err(|e| format!("create {}: {e}", p.display()))?;
-        fs::set_permissions(p, fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("chmod {}: {e}", p.display()))?;
-        use std::io::Write as _;
-        file.write_all(content.as_bytes())
-            .map_err(|e| format!("write {}: {e}", p.display()))?;
-        file.sync_all().map_err(|e| e.to_string())?;
+    // Self-verify the exact documents through the real loader +
+    // Material::provision before anything is written: a generated config
+    // must genuinely provision, not merely render.
+    for (label, text) in [("core.toml", &core_toml), ("edge.toml", &edge_toml)] {
+        let config = super::load::runtime_from_text(text)
+            .map_err(|e| format!("self-verify {label}: parse: {e}"))?;
+        super::material::Material::from_config(&config)
+            .map_err(|e| format!("self-verify {label}: material: {e:?}"))?
+            .provision(now_us)
+            .map_err(|e| format!("self-verify {label}: provision: {e:?}"))?;
+    }
+
+    // Stage every output next to its final name (0600, create_new,
+    // O_NOFOLLOW), then rename into place. Preflight already proved the
+    // names usable; staging means a failure or a `--force` rerun never
+    // truncates a previous good output before its replacement is complete,
+    // and key files are never left half-written. (OpenOptions is used by
+    // stage_private_file now; keep the import for the helper scope.)
+    let _ = &OpenOptions::new;
+    let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let stage_one = |staged: &mut Vec<(PathBuf, PathBuf)>,
+                     target: &Path,
+                     content: &str|
+     -> Result<(), String> {
+        let staging = staging_path_for(target)?;
+        stage_private_file(&staging, content).inspect_err(|_| {
+            let _ = fs::remove_file(&staging);
+        })?;
+        staged.push((staging, target.to_path_buf()));
         Ok(())
     };
-    let core_path = out_dir.join("core.toml");
-    let edge_path = out_dir.join("edge.toml");
-    write_toml(&core_path, &core_toml)?;
-    write_toml(&edge_path, &edge_toml)?;
+    let mut stage_result = stage_one(&mut staged, &core_path, &core_toml);
+    if stage_result.is_ok() {
+        stage_result = stage_one(&mut staged, &edge_path, &edge_toml);
+    }
 
     // Persist the lab root + IdentityAuthority private keys so operators can
     // issue further dynamic Edges against this same root (`issue-dynamic-edge`)
@@ -2878,17 +3646,62 @@ pub fn provision_to_dir_opts(
             [(super::status_renewal::KEY_FILE, pc.status_pq_key_pem.clone())],
         ),
     ];
-    for (sub, files) in key_groups {
-        let dir = out_dir.join(sub);
-        if fs::symlink_metadata(&dir).is_ok_and(|md| md.file_type().is_symlink()) {
-            return Err(format!("refusing symlink directory: {}", dir.display()));
+    if stage_result.is_ok() {
+        for (sub, files) in &key_groups {
+            let dir = out_dir.join(sub);
+            // Rewriting into the very directory a reused key was loaded
+            // from would fail create_new (or need force); the verified
+            // file is already correct there, so leave it untouched. The
+            // preflight already rejected aliased/symlinked spellings.
+            let source_dir = match reuse_keys {
+                Some(reuse) if *sub == "root-keys" => Some(reuse.root_keys_dir.as_path()),
+                Some(reuse) if *sub == "ia-keys" => Some(reuse.ia_keys_dir.as_path()),
+                Some(reuse) if *sub == super::status_renewal::KEY_DIRECTORY => {
+                    Some(reuse.status_keys_dir.as_path())
+                }
+                _ => None,
+            };
+            if let Some(src) = source_dir
+                && fs::canonicalize(&dir).ok() == fs::canonicalize(src).ok()
+                && fs::canonicalize(src).is_ok()
+            {
+                continue;
+            }
+            if let Err(e) = ensure_private_leaf_dir(&dir) {
+                stage_result = Err(e);
+                break;
+            }
+            for (name, pem) in files {
+                if let Err(e) = stage_one(&mut staged, &dir.join(name), pem) {
+                    stage_result = Err(e);
+                    break;
+                }
+            }
+            if stage_result.is_err() {
+                break;
+            }
         }
-        fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("chmod {}: {e}", dir.display()))?;
-        for (name, pem) in files {
-            write_private_pem(&dir.join(name), &pem, force)?;
+    }
+    if let Err(e) = stage_result {
+        for (staging, _) in &staged {
+            let _ = fs::remove_file(staging);
         }
+        return Err(e);
+    }
+    // Commit: rename staged files into place (same directory/filesystem,
+    // hence atomic per file). Preflight proved the names; a rename over an
+    // existing file replaces it only under --force semantics, which the
+    // preflight already enforced for the non-force case.
+    for (staging, target) in &staged {
+        if let Err(e) = fs::rename(staging, target) {
+            // Best effort: remove not-yet-committed staging files.
+            for (pending, _) in &staged {
+                let _ = fs::remove_file(pending);
+            }
+            return Err(format!("commit {} -> {}: {e}", staging.display(), target.display()));
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(target, fs::Permissions::from_mode(0o600));
     }
     Ok((core_path, edge_path))
 }

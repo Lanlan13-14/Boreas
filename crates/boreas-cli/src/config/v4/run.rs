@@ -3733,7 +3733,13 @@ mod native {
         let own_core = provisioned.own_core();
         let core_node = core_node_id(own_core.core_id())?;
         let core_generation = own_core.identity_generation();
-        let local = local_limits(EDGE_CLASSES | CORE_CLASSES)?;
+        // Configured [limits].streams-per-session caps this Core's HELLO
+        // advertisement (and, via clip_limits_for below, every ACK grant).
+        // `sessions` is enforced at admission in `run_core_multi`
+        // (pre-spawn reservation, before ATTACH); `buffer-bytes` remains
+        // inert — see model::Limits mapping for both.
+        let configured = configured_core_limits(config);
+        let local = hello_limits_for(EDGE_CLASSES | CORE_CLASSES, configured)?;
         let policy = HelloPolicy::new(
             EndpointRole::Core,
             NetworkId::from_local(net).ok_or(RunError::HelloProfile)?,
@@ -3766,7 +3772,7 @@ mod native {
                 if granted == 0 {
                     return Err(boreas_tunnel::v4_hello_exchange::HelloExchangeError::AckBuild);
                 }
-                let limits = clip_limits(granted, hello.limits())
+                let limits = clip_limits_for(granted, hello.limits(), configured)
                     .map_err(|_| boreas_tunnel::v4_hello_exchange::HelloExchangeError::AckBuild)?;
                 HelloAck::new(HelloAckFields {
                     version: HELLO_VERSION,
@@ -3788,7 +3794,7 @@ mod native {
                 if granted == 0 {
                     return Err(boreas_tunnel::v4_hello_exchange::HelloExchangeError::AckBuild);
                 }
-                let limits = clip_limits(granted, hello.limits())
+                let limits = clip_limits_for(granted, hello.limits(), configured)
                     .map_err(|_| boreas_tunnel::v4_hello_exchange::HelloExchangeError::AckBuild)?;
                 HelloAck::new(HelloAckFields {
                     version: HELLO_VERSION,
@@ -3836,6 +3842,19 @@ mod native {
         Ok(u64::from_be_bytes(random_nonzero()?))
     }
 
+    /// Configured `[limits]` for a Core document. Edges have no `[limits]`
+    /// section (schema forbids it), so they keep the model defaults.
+    /// Only `streams_per_session` reaches the wire here (HELLO
+    /// `max_streams`); `sessions` is enforced at admission in
+    /// `run_core_multi`, and `buffer_bytes` remains inert (see
+    /// `model::Limits` mapping note).
+    fn configured_core_limits(config: &Config) -> Option<super::super::model::Limits> {
+        match &config.body {
+            Body::Core(core) => Some(core.limits),
+            Body::Edge(_) => None,
+        }
+    }
+
     fn local_limits(classes: u16) -> Result<Limits, RunError> {
         limits_for(classes)
     }
@@ -3843,8 +3862,17 @@ mod native {
     /// This Core's limits for `classes`, never above what the peer advertised
     /// for itself. A conforming peer refuses an ACK that exceeds its own
     /// limits, so this is what lets an older Edge keep connecting.
+    #[cfg(test)]
     fn clip_limits(classes: u16, peer: Limits) -> Result<Limits, RunError> {
-        let own = limits_for(classes)?;
+        clip_limits_for(classes, peer, None)
+    }
+
+    fn clip_limits_for(
+        classes: u16,
+        peer: Limits,
+        configured: Option<super::super::model::Limits>,
+    ) -> Result<Limits, RunError> {
+        let own = hello_limits_for(classes, configured)?;
         let (own_lanes, peer_lanes) = (own.lanes().as_array(), peer.lanes().as_array());
         Limits::new(
             own.conn_window().min(peer.conn_window()),
@@ -3860,6 +3888,36 @@ mod native {
     /// reviewed ceiling, BUSINESS its own, and every other lane exactly zero. The lane mask therefore equals
     /// the class bitmap by construction.
     fn limits_for(classes: u16) -> Result<Limits, RunError> {
+        hello_limits_for(classes, None)
+    }
+
+    /// HELLO limits for `classes`, with `max_streams` taken from the
+    /// configured `[limits].streams-per-session` when present.
+    ///
+    /// Enforcement contract (P2-2): the configured value is validated
+    /// against the model bounds here (defense in depth — the schema already
+    /// enforces them) and becomes HELLO `max_streams`. A Core therefore
+    /// never advertises more concurrent streams per session than its
+    /// document allows, and `clip_limits_for` additionally clips every ACK
+    /// to the peer's own advertisement, so a lower-configured Edge keeps
+    /// working. `sessions` and `buffer_bytes` deliberately do NOT enter
+    /// this structure: `sessions` is an admission count enforced against
+    /// the control plane's live+attaching ledger in `run_core_multi`,
+    /// and `buffer_bytes` has no v4 buffer-pool seam to bind to (see
+    /// `model::Limits`); pretending otherwise would fake parameterization.
+    fn hello_limits_for(
+        classes: u16,
+        configured: Option<super::super::model::Limits>,
+    ) -> Result<Limits, RunError> {
+        let streams = match configured {
+            Some(limits)
+                if (1..=super::super::model::STREAMS_PER_SESSION_MAX).contains(&limits.streams_per_session) =>
+            {
+                limits.streams_per_session
+            }
+            Some(_) => return Err(RunError::HelloProfile),
+            None => DEFAULT_STREAMS_PER_SESSION,
+        };
         let lanes: [u32; 8] = std::array::from_fn(|index| {
             if classes & (1u16 << index) == 0 {
                 0
@@ -3876,7 +3934,7 @@ mod native {
         Limits::new(
             HELLO_CONN_WINDOW,
             HELLO_STREAM_WINDOW,
-            DEFAULT_STREAMS_PER_SESSION,
+            streams,
             HELLO_MAX_FRAME,
             LaneCeilings::from_array(lanes),
         )
@@ -5299,6 +5357,13 @@ mod native {
         /// key or lease material): the code stays `E_RUNTIME_PERMIT` and
         /// the refusal stays fail-closed, but the branch is diagnosable.
         Permit(&'static str),
+        /// Configured `[limits].sessions` admission refused this Edge
+        /// before ATTACH: the Core already serves (or is attaching) the
+        /// configured number of sessions. Per-connection only — live
+        /// sessions keep running, nothing is evicted, and the peer's
+        /// reconnect-with-backoff is the retry path. Rate-limited into
+        /// the normal refusal log like every other attach refusal.
+        SessionLimit,
         LinuxNet(super::super::linux_net::LinuxNetFailure),
         NetworkCleanup,
         RouteAuthorityUnavailable,
@@ -5430,6 +5495,7 @@ mod native {
                 Self::AttachExpiry => "E_RUNTIME_ATTACH_EXPIRY",
                 Self::AttachTimeout => "E_RUNTIME_ATTACH_TIMEOUT",
                 Self::Permit(_) => "E_RUNTIME_PERMIT",
+                Self::SessionLimit => "E_RUNTIME_SESSION_LIMIT",
                 Self::LinuxNet(_) => "E_RUNTIME_LINUX_NET",
                 Self::NetworkCleanup => "E_RUNTIME_NETWORK_CLEANUP",
                 Self::RouteAuthorityUnavailable => "E_RUNTIME_ROUTE_AUTHORITY",
@@ -5550,6 +5616,9 @@ mod native {
                     formatter.write_str(tag)?;
                     formatter.write_str("]")
                 }
+                Self::SessionLimit => formatter.write_str(
+                    "[limits].sessions reached: connection refused before ATTACH; no lease issued, no route installed",
+                ),
                 Self::RouteAuthorityUnavailable => {
                     formatter.write_str("configured routes have no independent grant authority")
                 }

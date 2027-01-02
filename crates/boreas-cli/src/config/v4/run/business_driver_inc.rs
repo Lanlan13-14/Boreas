@@ -22,7 +22,7 @@ fn root_pin_and_policy_at(
     // unchanged.
     let pq_sig = decode_policy_pq_sig(pq_hex).ok_or(RunError::Permit("rootpin-policy-signature"))?;
     let policy = boreas_pki::verify_network_policy(&raw_policy, &pq_sig, &pin, net_id, now_us)
-        .and_then(|p| p.require_default_runtime())
+        .and_then(|p| p.require_v4_runtime())
         .map_err(|_| RunError::Permit("rootpin-policy-verify"))?;
     Ok((pin, policy))
 }
@@ -166,8 +166,14 @@ fn edge_session_start(
     };
     let edge_ip = std::net::Ipv4Addr::from(address);
     let core_vip = std::net::Ipv4Addr::from(
-        boreas_pki::expected_vip(outcome.grant.target_core_id(), 1, boreas_pki::NodeRole::Core)
-            .map_err(|_| RunError::Permit("unspecified"))?,
+        boreas_pki::expected_vip_in(
+            boreas_pki::OverlayPrefix::new(policy.overlay_base(), boreas_pki::OverlayPrefix::PREFIX_LEN)
+                .map_err(|_| RunError::Permit("unspecified"))?,
+            outcome.grant.target_core_id(),
+            1,
+            boreas_pki::NodeRole::Core,
+        )
+        .map_err(|_| RunError::Permit("unspecified"))?,
     );
     // An Edge reaches every overlay member through its Core; the Core binds
     // each relayed packet to the sending member's own address.

@@ -46,37 +46,9 @@ policy = "<signed-policy-base64>"
 
 公開簽署控制證據設定在 `[core.control]`。欄位請參閱[設定契約](../config-v4-contract.zh-TW.md)。範例值是佔位文字，請使用網路管理員簽發的實際材料。
 
-## 多 Core 設定材料
+## 多 Core 設定材料（舊 CLI 已退役）
 
-Core mesh 使用離線 PKI 子命令產生 request、grant 和 LSA。先在新 Core 的安全環境產生 request 與私鑰材料：
-
-```sh
-boreas pki core-request /secure/core-b-private 00112233445566778899aabbccddeeff 12 7 30
-```
-
-參數依序為私鑰材料目錄、network ID、Core ID、issuer generation 和有效天數。只把公開 `core.request` 送給離線 CA；CA 以既有 roots 授權：
-
-```sh
-boreas pki core-authorize /secure/offline-ca /secure/previous-roots.pem core.request /out/authorized-roots.pem 12
-```
-
-新 Core 以本機私鑰及授權 roots 簽署 LSA：
-
-```sh
-boreas pki core-sign-lsa /secure/core-b-private /etc/boreas/roots.pem /out/core-b.lsa 7 1 300 11:12:500
-```
-
-參數為私鑰目錄、roots、輸出檔案、Core generation、遞增 sequence、TTL 秒數，以及可選的 `peer:rtt-ms:loss-ppm` 觀測。私鑰留在本機；只分發簽章公開 grant/LSA，並把匹配的 peer、fence、revocation 證據加入各 Core 的 `[core.control]`。每台 Core 必須使用唯一身分，相關簽章記錄 generation 必須一致。peer 材料包可用 `boreas pki verify-bundle --material-dir <DIR> --roots <FILE> --require-peer` 驗證。
-
-## 驗證材料包
-
-檢查已簽發且採用 CLI 支援格式的節點材料包：
-
-```sh
-boreas pki verify-bundle --material-dir /etc/boreas/materials --roots /etc/boreas/roots.pem --require-peer
-```
-
-`--material-dir` 指向材料目錄；`--roots` 提供用來驗證簽章的公開 roots；`--require-peer` 要求 bundle 含有 peer 證據。可用子命令以 `boreas pki --help` 為準。需要 PKI CLI 的建置須啟用 `openssl-inner-tls` 並使用 OpenSSL 3.6 或更新版本。
+多 Core 控制證據由網路管理員簽發至各 Core 的 `[core.control]`：每台 Core 使用唯一 Core ID 與私鑰，跨節點只分發簽署的公開 grant/LSA 與匹配的 peer/fence/revocation 證據，generation 必須一致。舊離線子命令 `core-request`、`core-authorize`、`core-sign-lsa` 已退役（退出碼 2，見文末說明），不要再以腳本呼叫；用原生 v4 設定執行節點：`boreas <v4-config.toml>`。保留的離線驗證是 `boreas pki verify-policy`（見 `boreas pki --help`）；舊 `verify-bundle` 材料目錄檢查無 CLI 後繼，v4 執行階段會在啟動時對設定內嵌的簽署材料做密碼學校驗。
 
 ## 相關文件
 
@@ -85,35 +57,19 @@ boreas pki verify-bundle --material-dir /etc/boreas/materials --roots /etc/borea
 - [雙主機部署](../deployment/README.zh-TW.md)
 
 
-## PKI 簽發命令會產生甚麼
-
-以下命令建立簽發輸出；目錄名稱由管理員選擇。限制私鑰目錄的存取，只有所屬節點需要的私鑰才部署到該節點：
-
-```sh
-boreas pki init-ca --ca-dir /secure/offline-ca --net-id <32HEX> --generation 1 --validity-days 365
-boreas pki issue-node --ca-dir /secure/offline-ca --out-dir /out/edge-a --role edge --home-core 1 --vip-octet 20 --generation 1 --validity-hours 720
-boreas pki sign-status --ca-dir /secure/offline-ca --out /out/status.signed --sequence 1 --ttl-seconds 3600
-```
-
-`init-ca` 建立離線根材料和初始 roots；`issue-node` 建立節點身分材料包，Core ID 與 VIP 尾碼都明確指定；`sign-status` 簽署網路狀態。ID、generation、network ID 和期限需依 policy 分配。完整參數及其他簽署命令以 `boreas pki --help` 為準。CA 私鑰留在離線環境；只將所屬節點的私有憑據放到該節點，公開簽章記錄填入對應 v4 欄位；部署前執行 `verify-bundle`。
-
-
-## 生成哪些 PKI 材料
-
-CLI 支持的通用材料命令使用具名选项。以下演示应由离线 CA 管理员执行，替换策略指定的 ID 和期限：
-
-```sh
-boreas pki init-ca --ca-dir /secure/offline-ca --net-id <32HEX> --generation 1 --validity-days 365
-boreas pki sign-policy --ca-dir /secure/offline-ca --out-dir /out/policy --sequence 1 --ttl-seconds 3600 --overlay-prefix 10.20.0.0/16
-boreas pki issue-node --ca-dir /secure/offline-ca --out-dir /out/edge-a --role edge --home-core 1 --vip-octet 20 --generation 1 --validity-hours 720
-boreas pki sign-status --ca-dir /secure/offline-ca --out /out/status --sequence 1 --ttl-seconds 3600
-boreas pki verify-bundle --material-dir /out/edge-a --roots /out/roots.pem
-```
-
-`init-ca` 建立根金鑰及初始 roots；`sign-policy` 產生含 overlay prefix 的簽署策略；`issue-node` 為指定角色/Core/VIP 簽發節點包；`sign-status` 產生有序號和 TTL 的簽署狀態；最後驗證材料包。以上指令列使用 CLI 的實際參數名稱與格式；路徑、網路、身份、generation 和 TTL 請由部署 policy 分配。
+舊離線 PKI 簽發命令已退役，請勿以腳本呼叫（見文末說明）。
 
 ## 動態位址與 BUSINESS 路由授權材料
 
-靜態 Edge 的位址授權是簽章 `static-assignment`（`[hop].static-assignment*`）。動態租約使用另一組離線簽發物件：`AddressDirectory`（池 CIDR 與 allocator epoch）、121 位元組 allocator `Fence` statement、Edge 的 `DeviceIdentity` envelope、ML-DSA-65 簽章的 IdentityAuthority `issuer-authorization`、租約時長參數、epoch 與獨立 pin 的 directory/fence head —— 對應動態 `[hop]` 的 21 個鍵（見[設定參考](../config/README.zh-TW.md)）。動態 Edge 另持有與 `device-identity` 公鑰相符的兩把裝置簽章私鑰（`device-mldsa65-private`）用於 ACK 持有證明。
+靜態 Edge 的位址授權是簽章 `static-assignment`（`[hop].static-assignment*`），並經 Core 的 admission record（`admit-edge` 安裝、逐連線重驗簽）接入。Core `[addressing].static` 不是實際靜態 Edge 的 allowlist——它恰好一條，只能是 provision Core 時指名的首個命名 Edge 的 attach/bootstrap 切片；其餘靜態 Edge 不寫進該欄位。動態租約使用另一組離線簽發物件：`AddressDirectory`（池 CIDR 與 allocator epoch）、121 位元組 allocator `Fence` statement、Edge 的 `DeviceIdentity` envelope、ML-DSA-65 簽章的 IdentityAuthority `issuer-authorization`、租約時長參數、epoch 與獨立 pin 的 directory/fence head —— 對應動態 `[hop]` 的 21 個鍵（見[設定參考](../config/README.zh-TW.md)）。動態 Edge 另持有與 `device-identity` 公鑰相符的兩把裝置簽章私鑰（`device-mldsa65-private`）用於 ACK 持有證明。
 
-安裝 overlay 路由需要 RouteAuthority 簽發的 `RouteGrant` 與根授權（`[business].route-grant` 四鍵組）。根私鑰留在離線環境；`boreas config provision-core` 可產生自洽的實驗根與範例材料。
+安裝 overlay 路由需要 RouteAuthority 簽發的 `RouteGrant` 與根授權（`[business].route-grant` 四鍵組）。根私鑰留在離線環境；`boreas config provision-core` 可產生自洽的實驗根與範例材料（其 `edge.toml` 是範例 bootstrap，不是 admission record）。靜態 Edge 簽發已支援：動態/靜態 Core 均可用 `boreas config issue-static-edge <core.toml> <out> --static-address <ip> --signing-dir <dir> --device-id <n>`（靜態預留儲存 + 簽章指派），純靜態 Core 用 `provision-core --static` 產生；但簽章本身不自動登記，仍須經 Core 的 admission record（`admit-edge` 安裝）登記後才被接受。`[addressing].static` 仍只含 provision 指名的首台 bootstrap，不是全部靜態 Edge 的放行名單。
+
+### 原生簽發入口（正式部署）
+
+- 單台 Core：`boreas config provision-core <out-dir> [--advertise <endpoint>] [--overlay-prefix <RFC1918 /16>]`。`--overlay-prefix` 必須是 RFC1918 `/16`（預設 `10.20.0.0/16`），簽入 policy 並綁定新身分。產生的 `edge.toml` 是範例 bootstrap Edge 文件，**不是 admission record**：只有 Core 文件指名的首台 Edge 由此接入，其餘 Edge 用 `issue-dynamic-edge`（動態 Core）或 `issue-static-edge`（動態/靜態 Core 簽靜態 Edge，含靜態預留儲存）簽發並經 `admit-edge` 登記。
+- 同根重建／複用既有根體系：再加 `--reuse-keys-from <舊 provision 輸出目錄>`，複用既有的 root + IdentityAuthority + 狀態簽發三套私鑰（all-or-nothing，亦可用 `--root-keys-dir`/`--ia-keys-dir`/`--status-keys-dir` 三項分別指定；寫入前驗簽、root pin 不變、既有 manifest checkpoint 不覆寫）。不要每次重建都換根。
+- 多台 Core：`boreas config provision-mesh <out-dir> --state-base /var/lib/boreas --core <id>:<host-ip>:<port> ...`（多台共用一個 NetworkRoot + IdentityAuthority，上限以 `boreas config --help` 為權威；`--state-base` 只能是執行時期狀態根）。每台的範例 Edge 同樣只是 bootstrap，不是 admission record。
+- 狀態快照：每台 Core 的簽章狀態快照最長 24 小時，與 `--validity-hours` 無關，到期前用 `boreas config renew-status <core.toml> --signing-dir <dir>` 續簽（執行中的 Core 自動採用）。單台 Core 的 `--signing-dir` 是 provision 輸出目錄；mesh 時每台 Core 用自己的 `<out>/status-keys/core-<id>` 目錄（見[雙機部署](../deployment/README.zh-TW.md)）。
+
+> **舊離線 PKI CLI 已退役（P0-3）：** `boreas pki init-ca, sign-policy, issue-node, sign-status, verify-bundle, core-request, core-authorize, core-sign-lsa, stage-pool-migration, verify-pool-migration` 現於分發層以退出碼 `2` 退役，並提示原生 v4 遷移路徑（`boreas <v4-config.toml>`，舊設定用 `boreas migrate inspect` / `boreas migrate plan`）。保留的命令是 `boreas pki verify-policy`（離線 ML-DSA-65 策略驗證，見 `boreas pki --help`）。簽署材料由網路管理員簽發至上文 v4 欄位，用原生 v4 設定執行節點。

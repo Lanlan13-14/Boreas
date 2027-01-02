@@ -609,7 +609,7 @@ impl Material {
             now_us,
         )
         .map_err(|_| MaterialError::Policy)?
-        .require_default_runtime()
+        .require_v4_runtime()
         .map_err(|_| MaterialError::Policy)?;
         if policy.net_id() != self.network || policy.root_key_fingerprint() != self.root_fingerprint
         {
@@ -1434,7 +1434,7 @@ impl ReconciliationBytes {
             .add_verified_issuer(&identity_authorization)
             .map_err(|_| MaterialError::ReconciliationMaterial)?;
         trust
-            .verify_and_authorize(&self.identity, now)
+            .verify_and_authorize_in_policy(&self.identity, policy, now)
             .map_err(|_| MaterialError::ReconciliationMaterial)?;
         // Revalidation also requires the issuer to be delegated by this policy's
         // root and the exact object to occupy the current in-memory replay slot.

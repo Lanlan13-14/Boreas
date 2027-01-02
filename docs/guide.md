@@ -16,9 +16,10 @@
 - [规范配置契约](config-v4-contract.zh-CN.md)：字段类型、签名材料、归一化和验证规则；用于编写或审阅配置生成器。
 - [Core 配置示例](config/core.example.toml) 和 [Edge 配置示例](config/edge.example.toml)：结构示例，不是可直接启动的真实凭据。
 - [身份与网络材料](enrollment/README.md)：root pin、策略、节点私钥、地址许可、Core grants 与 `[core.control]` 公开证据用途。
-- `boreas config provision-core <out-dir> [<core-state-dir>] [--advertise <endpoint>] [--port <port>] [--validity-hours <N>] [--static]`（Linux `openssl-inner-tls`）：生成一套全新随机根的实验 Core+Edge 配置，默认启用动态分配；加 `--static` 则同时生成纯静态 Core 与匹配的静态 Edge，不带动态地址束或设备签名私钥。`issue-dynamic-edge` 仍要求 Core 为动态模式；对静态 Core 追加静态 Edge 用 `boreas config issue-static-edge <core.toml> <out-dir> --static-address <ipv4> --signing-dir <dir> --device-id <u16>`：它按 Core 状态根原子预留地址（独立预留存储，不改 Core TOML 的单条命名预留），签出 Edge 与 `edge-<id>.admission.toml`；把记录用 `admit-edge` 装到 Core 上后，运行中的 Core 会复验预留与签名指派一致才放行。实验专用，正式 CA 签发见[双机部署](deployment/README.md)说明。
-- `boreas config renew-status <core.toml> --signing-dir <dir>`：续签 Core 的状态快照，每 24 小时至少一次，运行中的 Core 自动采用，见[双机部署](deployment/README.md#续期状态快照core-每-24-小时必须执行)。
-- `boreas pki --help`：离线 CA/节点签发、状态与策略签名、材料包验证、Core mesh request/authorize/LSA 子命令；按功能要求使用支持 OpenSSL 3.6+ ML-DSA-65 的 `openssl-inner-tls` 构建。生产私钥应在签发环境内生成与保管。
+- `boreas config provision-core <out-dir> [<core-state-dir>] [--advertise <endpoint>] [--port <port>] [--validity-hours <N>] [--static]`（Linux `openssl-inner-tls`）：生成一套全新随机根的实验 Core+Edge 配置，默认启用动态分配；加 `--static` 则同时生成纯静态 Core 与匹配的静态 Edge，不带动态地址束或设备签名私钥。`issue-dynamic-edge` 仍要求 Core 为动态模式；追加静态 Edge 用 `boreas config issue-static-edge <core.toml> <out-dir> --static-address <ipv4> --signing-dir <dir> --device-id <u16>`（动态 Core 与静态 Core 均适用；纯静态 Core 用 `provision-core --static` 生成）：它按 Core 状态根原子预留地址（独立预留存储，不改 Core TOML 的单条命名预留），签出 Edge 与 `edge-<id>.admission.toml`；把记录用 `admit-edge` 装到 Core 上后，运行中的 Core 会复验预留与签名指派一致才放行。
+- `boreas config renew-status <core.toml> --signing-dir <dir>`：续签 Core 的状态快照，每台最长 24 小时、至少每日一次，运行中的 Core 自动采用，见[双机部署](deployment/README.md#续期状态快照core-每-24-小时必须执行)。mesh 场景每台 Core 用自己的 `--signing-dir <out>/status-keys/core-<id>`。
+- `boreas config provision-mesh <out-dir> --state-base /var/lib/boreas --core <id>:<host-ip>:<port> ...`：多台 Core 共用一个根一次签发（上限以 `boreas config --help` 为权威），见[Core 拓扑](deployment/linux-core-mesh-topology.md)。`provision-core`/`provision-mesh` 生成的样例 Edge 只是 bootstrap 样例，不是 admission record，其余 Edge 须 `issue-dynamic-edge` / `issue-static-edge` + `admit-edge`；同根重签用 `provision-core --reuse-keys-from <旧输出目录>`。
+- `boreas pki --help`：仅保留 `verify-policy` 离线策略验证；旧离线 PKI 签发子命令（init-ca 等 10 条）已于 P0-3 退役（退出码 2），签名材料由网络管理员签发至 v4 字段。相关构建需支持 OpenSSL ML-DSA-65 的 `openssl-inner-tls`。生产私钥应在签发环境内生成与保管。
 
 常用配置命令：
 
@@ -50,10 +51,10 @@ DNS 能力分为 DNS 封包解析、service policy、上游选择、权威/副�
 ## Core mesh、会话与撤销
 
 - **单 Core 多 Edge**：见[拓扑教程](deployment/linux-core-mesh-topology.md)。每个 Edge 用独立凭据和静态地址许可。
-- **多 Core**：每个 Core 要有独立 Core 身份、network-issued Core peer-hop/peer/fence 证据和匹配代际；端口/endpoint 只是网络位置，不能替代签名成员关系。`boreas pki core-request`、`core-authorize`、`core-sign-lsa` 的实际参数见 `boreas pki --help`；安全地生成/分发控制材料后再按拓扑教程逐 Core 部署。
+- **多 Core**：每个 Core 要有独立 Core 身份、network-issued Core peer-hop/peer/fence 证据和匹配代际；端口/endpoint 只是网络位置，不能替代签名成员关系。旧离线 mesh 子命令已退役（见 `boreas pki --help` 的退役说明，退出码 2）；控制材料由网络管理员签发至 `[core.control]` 后再按拓扑教程逐 Core 部署。
 - **HELLO/ATTACH**：命名内层 TLS 验证 peer identity，HELLO 协商角色/能力，ATTACH 建立有期限的节点会话；运维材料必须由签发端与目标 Core/Edge 对应。
 - **revocation/reconcile**：撤销 fence 与 owner 驱动用于判断 Core 控制面状态；相关协议在 `docs/protocol/` 的 revocation/reconcile 文档，运维设计见 `engineering/handshake-stage-evidence.md`。不要把已连通 TCP 当作 session 已授权。
-- **Addressing（静态与动态地址）**：静态 Edge 用 `address` + Core `[addressing].static` 预留 + 签名 `static-assignment`；动态 Edge 省略 `address`，Core 设 `dynamic = true` 与 `pool`，由 Core 进程级 `DynamicPoolRuntime` owner 统一分配租约。动态 Edge 通过同一连接的 grant-only ATTACH 后打开 ADDRESS lane，完成 ALLOCATE → ASSIGN → SignedAck（设备私钥 PoP）→ AckResult，持久化客户端 Active 状态，并在 `[business]` 启用后按 `renew-before-seconds` 自动续租、按 `release` 释放并进入隔离回收。双方 `[hop]` 必须携带同一网络签发的完整 21 键动态束与防回滚 head；只写 `pool` 字段本身不产生签名授权。
+- **Addressing（静态与动态地址）**：静态 Edge 用 `address` + 签名 `static-assignment`（经 admission record 接入；Core `[addressing].static` 只登记 provision 时指名的首台命名 Edge 的一条 bootstrap，不是静态 Edge 的 allowlist）；动态 Edge 省略 `address`，Core 设 `dynamic = true` 与 `pool`，由 Core 进程级 `DynamicPoolRuntime` owner 统一分配租约。动态 Edge 通过同一连接的 grant-only ATTACH 后打开 ADDRESS lane，完成 ALLOCATE → ASSIGN → SignedAck（设备私钥 PoP）→ AckResult，持久化客户端 Active 状态，并在 `[business]` 启用后按 `renew-before-seconds` 自动续租、按 `release` 释放并进入隔离回收。双方 `[hop]` 必须携带同一网络签发的完整 21 键动态束与防回滚 head；只写 `pool` 字段本身不产生签名授权。
 - **BUSINESS 加密数据面与 `RouteGrant`**：`[business]` 默认开启（`enabled = false` 可关闭）；端口列表为空时放行 overlay 成员间全部流量，非空即为严格白名单。Core 与 Edge 在 TUN 安装完成后建立 PQ E2E 加密 BUSINESS 会话转发 IPv4 UDP/TCP。ACL 精确匹配会话两端 overlay IP、协议与端口（列出的端口是服务端口，客户端可用任意非零源端口）；`route-grant` 四键组提供 RouteAuthority 签名授权，运行时验签后生成路由计划。Linux 内核 TUN 接口名形如 `boreas0`；实测可用与 CI 一致的 UDP 回显脚本验证（见[双机部署 §4.3](deployment/README.md#43-验证加密-udp-业务与-acl)）。
 - **Convergence**：`v4_reconcile`、revocation checkpoint 和 owner 协调成员/撤销状态；编码与事务边界见 protocol 文档。消费方使用目标 Core 的 signed authority 和 checkpoint，不把某个 Core 的本地缓存当成全网状态。
 
@@ -63,7 +64,7 @@ DNS 能力分为 DNS 封包解析、service policy、上游选择、权威/副�
 |---|---|---|
 | `boreas <config>` | 加载单个 v4 Core/Edge TOML 并启动角色 runtime | 双机部署、WSS、Core topology |
 | `boreas config check/show/digest` | 静态检查、脱敏查看、配置摘要 | 本页“配置与节点材料”及配置参考 |
-| `boreas pki ...` | 离线签发/验证网络材料 | `boreas pki --help`、身份材料教程 |
+| `boreas pki verify-policy` | 离线 ML-DSA-65 策略验证（旧 PKI 签发命令已退役，见 `boreas pki --help`） | `boreas pki --help`、身份材料教程 |
 | `boreas status/menu/console` | 状态视图和本地运维控制界面 | `boreas help` 与 `crates/boreas-cli/src/main.rs` 的命令参数 |
 | `boreas node/daemon/ctl` | 现有专项服务和 socket 控制入口 | 依子命令 `--help`；配置前核对它接受的配置版本和运行平台 |
 | `boreas update-check/update` | 查询或执行签名验证后的更新流程 | `boreas update-check --help`、`boreas update --help` |

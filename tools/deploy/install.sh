@@ -2,12 +2,20 @@
 # Boreas POSIX deployment helper. Installs an already-built static binary; it never builds one.
 #
 # What this script proves: the staged bytes match an operator-supplied SHA-256, the
-# ELF is statically linked and matches this host architecture, and node materials
-# contain no CA/authority private keys. What it does NOT prove: that the digest or
-# the binary came from a trusted publisher, that the policy inputs are signed by a
-# trusted network root, or that the NetworkRoot pins are authentic. The digest must
-# arrive through a channel independent of the binary source; the daemon re-verifies
-# the policy signatures and pins at every start and fails closed.
+# ELF is statically linked and matches this host architecture, node materials
+# contain no CA/authority private keys, and -- when the candidate was built with
+# `openssl-inner-tls` -- the staged network policy verifies cryptographically
+# against the separately supplied ML-DSA-65 NetworkRoot pin via the retained
+# `boreas pki verify-policy` command (exact staged bytes, fail closed).
+# What it does NOT prove: that the digest or the binary came from a trusted
+# publisher, that the NetworkRoot pin itself is authentic, or anything about the
+# legacy v1-v3 material directory contents (the retired `pki verify-bundle`
+# cryptographic check over that directory is gone; the native v4 runtime never
+# reads that directory -- it cryptographically verifies the signed material
+# embedded in the v4 config itself via Material::provision before binding).
+# The digest and pins must arrive through a channel independent of the binary
+# source; the v4 runtime re-verifies policy signatures and pins at every start
+# and fails closed.
 set -eu
 umask 077
 
@@ -30,10 +38,13 @@ SERVICE=none
 START=0
 DRY_RUN=0
 
-# Exact node-material file names produced by `boreas pki issue-node`, plus the
-# `peer.signed` object added by peer exchange. Anything else is refused.
+# Exact legacy node-material file names (formerly produced by the retired
+# `boreas pki issue-node`, plus the `peer.signed` object added by peer
+# exchange). Anything else is refused. Contents are carried for the legacy
+# install shape only; the native v4 runtime does not read this directory.
 MATERIAL_ALLOW='identity.pem identity.key identity.ed25519.key identity-ca.pem outer.pem outer.key outer-ca.pem issuer.key-id issuer.generation issuer.ed25519.der issuer.mldsa.der local.signed peer.signed status.signed roots.cbor'
-# CA/authority private keys created by `boreas pki init-ca`. These names are the
+# CA/authority private keys formerly created by the retired `boreas pki init-ca`.
+# These names are the
 # real ones (see crates/boreas-pki/src/provisioning.rs); they must never travel
 # to a node.
 CA_DENY='root.ed25519.key root.mldsa65.key ia.ed25519.key ia.mldsa65.key status.ed25519.key status.mldsa65.key outer-ca.key'
@@ -445,7 +456,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
   [ "$(hash_of "$LOCAL_BIN")" = "$(printf '%s' "$SHA256" | tr 'A-F' 'a-f')" ] || fail 'SHA-256 mismatch'
   check_static_elf "$LOCAL_BIN"
   printf '%s\n' "DRY RUN: SHA-256, static-ELF, architecture, path, material and policy-input checks passed for $LOCAL_BIN"
-  printf '%s\n' "DRY RUN: would install release $RELEASE_ID under $PREFIX, canonicalize the config with config-migrate, check its net_id, copy materials and policy inputs, run doctor/config-check/verify-bundle, write a bundle manifest, atomically publish the five release-scoped policy inputs into state/ and then move the active pointer."
+  printf '%s\n' "DRY RUN: would install release $RELEASE_ID under $PREFIX, canonicalize the config with config-migrate, check its net_id, copy materials and policy inputs, run doctor/config-check/pki verify-policy, write a bundle manifest, atomically publish the five release-scoped policy inputs into state/ and then move the active pointer."
   [ "$SERVICE" = none ] || printf '%s\n' "DRY RUN: would render and install the $SERVICE template; would start only if --start was supplied."
   printf '%s\n' 'DRY RUN: no candidate binary, service manager or filesystem write was performed.'
   exit 0
@@ -659,7 +670,20 @@ rm -f -- "$STAGE/config.source.toml"
 # Only after hash, ELF and canonical-config checks may the candidate be executed.
 "$CANDIDATE" doctor >/dev/null || fail 'candidate doctor failed'
 "$CANDIDATE" config-check "$STAGE/config.toml" >/dev/null || fail 'candidate config-check failed'
-"$CANDIDATE" pki verify-bundle --material-dir "$STAGE/materials" --require-peer >/dev/null || fail 'candidate verify-bundle failed'
+# Cryptographic check over the exact staged policy bytes, using the retained
+# `pki verify-policy` (ML-DSA-65 signature against the separately supplied pin
+# for --network-id). This replaces the retired `pki verify-bundle` material-dir
+# check: it is a real signature verification, NOT a structural substitute, and
+# a candidate built without `openssl-inner-tls` fails here closed. The legacy
+# materials directory itself is no longer cryptographically checked by this
+# script (see header): the native v4 runtime cryptographically verifies the
+# signed material embedded in the v4 config at startup instead.
+"$CANDIDATE" pki verify-policy \
+  --tbs-file "$STAGE/policy-inputs/policy.tbs" \
+  --mldsa65-signature-file "$STAGE/policy-inputs/policy.mldsa65.sig" \
+  --net-id "$NETWORK_ID" \
+  --root-mldsa65-der "$STAGE/policy-inputs/root.mldsa65.der" >/dev/null \
+  || fail 'candidate pki verify-policy failed (staged policy does not verify against the supplied ML-DSA-65 pin)'
 
 # Deterministic bundle manifest: binary, canonical config, every policy input
 # and every material file. Re-entry is accepted only when the whole bundle is

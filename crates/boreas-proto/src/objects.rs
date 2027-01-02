@@ -9,6 +9,11 @@ pub const SIGNATURE_DOMAIN: &[u8] = b"BOREAS-MGMT-OBJECT\0";
 /// Dual-signed stable circuit epoch, independent of renewable lease sequence.
 /// Eight-byte epoch plus its eight-byte start time; legacy leases use seq.
 pub const ATTACHMENT_CIRCUIT_EPOCH_EXTENSION:u64=0x4252_4145;
+/// Fresh-provisioning policy binding for a non-default overlay NodeIdentity:
+/// SHA-256 of the exact signed NetworkPolicy TBS that authorizes the
+/// identity's VIP prefix. Unlike the offline migration extension it carries
+/// no legacy-source evidence and never claims a migration happened.
+pub const OVERLAY_POLICY_BINDING_EXTENSION: u64 = 0x4252_5042;
 pub fn attachment_circuit_epoch(object:&ManagementObject)->Result<(u64,u64),Error>{
  if !matches!(object.body,ObjectBody::AttachmentLease(_)){return Err(Error::InvalidField("attachment circuit epoch"));}
  let Some(ext)=object.extensions.iter().find(|e|e.id==ATTACHMENT_CIRCUIT_EPOCH_EXTENSION)else{return Ok((object.seq,object.issued_at));};
@@ -634,6 +639,12 @@ fn check_extension(extension: &Extension, overlay_base: [u8; 4]) -> Result<(), E
         if !extension.critical || extension.value.len() != 64 {
             return Err(Error::InvalidField("IPv4 pool migration evidence"));
         }
+    } else if extension.id == OVERLAY_POLICY_BINDING_EXTENSION
+        && overlay_base != DEFAULT_IDENTITY_OVERLAY
+    {
+        if !extension.critical || extension.value.len() != 32 {
+            return Err(Error::InvalidField("IPv4 overlay policy binding"));
+        }
     } else if extension.critical {
         return Err(Error::UnknownCriticalExtension(extension.id));
     }
@@ -693,9 +704,15 @@ fn validate_context(x: &ManagementObject, overlay_base: [u8; 4]) -> Result<(), E
     }
     if overlay_base != DEFAULT_IDENTITY_OVERLAY
         && !matches!(x.extensions.as_slice(), [extension]
-            if extension.id == OFFLINE_IPV4_POOL_MIGRATION_EXTENSION
+            if (extension.id == OFFLINE_IPV4_POOL_MIGRATION_EXTENSION
                 && extension.critical && extension.value.len() == 64)
+            || (extension.id == OVERLAY_POLICY_BINDING_EXTENSION
+                && extension.critical && extension.value.len() == 32))
     {
+        // A non-default NodeIdentity must carry exactly one explicit
+        // authorization for its prefix: offline migration evidence, or a
+        // freshly provisioned binding to the signed policy digest. The
+        // default overlay keeps its legacy empty-extension wire form.
         return Err(Error::InvalidField("IPv4 pool migration evidence"));
     }
     match &x.body {

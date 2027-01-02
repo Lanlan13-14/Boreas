@@ -1,5 +1,9 @@
-//! End-to-end integration tests for `boreas pki`, `boreas daemon` (`--virtual-tun`),
-//! and `boreas ctl` / `boreas status --socket` when built with `openssl-inner-tls`.
+//! RETIRED (P0-3): formerly end-to-end integration tests for `boreas pki`,
+//! `boreas daemon` (`--virtual-tun`), and `boreas ctl` / `boreas status --socket`.
+//! Every test drives the retired v1-v3 daemon/ctl runtime (Phase G) and/or the
+//! retired offline PKI CLI (P0-3), so all tests are `#[ignore]`d and kept for
+//! history only. Library-level coverage of the retained provisioning APIs lives
+//! in boreas-pki unit tests; v4 runtime coverage lives in config::v4 tests.
 
 #![cfg(all(feature = "openssl-inner-tls", target_os = "linux"))]
 
@@ -303,7 +307,7 @@ fn publish_identity_revocation(material: &Path, raw: &[u8]) -> PathBuf {
 }
 
 #[test]
-#[ignore = "legacy v1-v3 daemon runtime retired in Next Phase G; use v4 `boreas <config>` and migrate tools"]
+#[ignore = "RETIRED (P0-3): legacy v1-v3 daemon runtime and offline PKI CLI retired (Phase G + P0-3); use v4 `boreas <config>` and migrate tools — kept ignored for history, do not un-ignore"]
 fn live_identity_revocation_closes_the_authenticated_circuit_and_survives_restart() {
     let pair = Pair::provision("identity-revoke");
     let core_state = pair.new_state("core");
@@ -507,7 +511,7 @@ fn spawn_connect_with_roots(
 }
 
 #[test]
-#[ignore = "legacy v1-v3 daemon runtime retired in Next Phase G; use v4 `boreas <config>` and migrate tools"]
+#[ignore = "RETIRED (P0-3): legacy v1-v3 daemon runtime and offline PKI CLI retired (Phase G + P0-3); use v4 `boreas <config>` and migrate tools — kept ignored for history, do not un-ignore"]
 fn revoking_the_local_generation_closes_active_and_standby_without_promotion() {
     let pair = Pair::provision("identity-revoke-standby");
     let active_state = pair.new_state("active");
@@ -571,7 +575,7 @@ fn revoking_the_local_generation_closes_active_and_standby_without_promotion() {
 /// hop session on the backup ingress, and when the primary ingress dies it must
 /// rebuild the E2E circuit on the standby with both VIPs unchanged.
 #[test]
-#[ignore = "legacy v1-v3 daemon runtime retired in Next Phase G; use v4 `boreas <config>` and migrate tools"]
+#[ignore = "RETIRED (P0-3): legacy v1-v3 daemon runtime and offline PKI CLI retired (Phase G + P0-3); use v4 `boreas <config>` and migrate tools — kept ignored for history, do not un-ignore"]
 fn wss_without_imported_ca_uses_default_roots_and_rejects_bad_names() {
     for (trusted, name, expected) in [
         (true, "wss.boreas.test", true),
@@ -614,7 +618,7 @@ fn wss_without_imported_ca_uses_default_roots_and_rejects_bad_names() {
 /// default-interval idle window; the built-in default Ping itself is
 /// covered by `boreas-tunnel` WS unit tests and the netns production smoke.
 #[test]
-#[ignore = "legacy v1-v3 daemon runtime retired in Next Phase G; use v4 `boreas <config>` and migrate tools"]
+#[ignore = "RETIRED (P0-3): legacy v1-v3 daemon runtime and offline PKI CLI retired (Phase G + P0-3); use v4 `boreas <config>` and migrate tools — kept ignored for history, do not un-ignore"]
 fn real_wss_scanners_custom_path_and_idle_stability() {
     use std::io::{Read, Write};
     use std::net::TcpStream;
@@ -807,13 +811,13 @@ fn real_wss_scanners_custom_path_and_idle_stability() {
 }
 
 #[test]
-#[ignore = "legacy v1-v3 daemon runtime retired in Next Phase G; use v4 `boreas <config>` and migrate tools"]
+#[ignore = "RETIRED (P0-3): legacy v1-v3 daemon runtime and offline PKI CLI retired (Phase G + P0-3); use v4 `boreas <config>` and migrate tools — kept ignored for history, do not un-ignore"]
 fn same_core_standby_path_takes_over_after_the_primary_ingress_dies() {
     exercise_standby("direct");
 }
 
 #[test]
-#[ignore = "legacy v1-v3 daemon runtime retired in Next Phase G; use v4 `boreas <config>` and migrate tools"]
+#[ignore = "RETIRED (P0-3): legacy v1-v3 daemon runtime and offline PKI CLI retired (Phase G + P0-3); use v4 `boreas <config>` and migrate tools — kept ignored for history, do not un-ignore"]
 fn private_ca_wss_standby_path_takes_over_after_primary_dies() {
     exercise_standby("cdn-wss");
 }
@@ -1015,7 +1019,7 @@ fn exercise_standby(transport: &str) {
 /// standby dialler must stay absent (`standby_attempts == 0`) and a later loss of
 /// that active backup must fail closed.
 #[test]
-#[ignore = "legacy v1-v3 daemon runtime retired in Next Phase G; use v4 `boreas <config>` and migrate tools"]
+#[ignore = "RETIRED (P0-3): legacy v1-v3 daemon runtime and offline PKI CLI retired (Phase G + P0-3); use v4 `boreas <config>` and migrate tools — kept ignored for history, do not un-ignore"]
 fn initial_primary_refusal_falls_back_once_without_dialling_the_active_backup_as_standby() {
     let pair = Pair::provision("initial-fallback");
     let core_state = pair.new_state("core");
@@ -1131,7 +1135,7 @@ fn initial_primary_refusal_falls_back_once_without_dialling_the_active_backup_as
 /// cannot pass the inner pq768 SPKI binding, so no standby ever becomes ready and
 /// losing the primary is fail-closed rather than a hijack to `10.20.2.1`.
 #[test]
-#[ignore = "legacy v1-v3 daemon runtime retired in Next Phase G; use v4 `boreas <config>` and migrate tools"]
+#[ignore = "RETIRED (P0-3): legacy v1-v3 daemon runtime and offline PKI CLI retired (Phase G + P0-3); use v4 `boreas <config>` and migrate tools — kept ignored for history, do not un-ignore"]
 fn a_second_core_at_the_backup_endpoint_is_never_trusted_from_config() {
     let pair = Pair::provision("second-core");
     let core2_mat = pair.root.0.join("core2-mat");
@@ -1297,7 +1301,7 @@ fn a_second_core_at_the_backup_endpoint_is_never_trusted_from_config() {
 }
 
 #[test]
-#[ignore = "legacy v1-v3 daemon runtime retired in Next Phase G; use v4 `boreas <config>` and migrate tools"]
+#[ignore = "RETIRED (P0-3): legacy v1-v3 daemon runtime and offline PKI CLI retired (Phase G + P0-3); use v4 `boreas <config>` and migrate tools — kept ignored for history, do not un-ignore"]
 fn business_modes_require_explicit_durable_status_binding() {
     for mode in ["serve", "connect"] {
         let out = Command::new(bin()).args(["daemon", mode]).output().unwrap();
@@ -1335,7 +1339,7 @@ fn business_modes_require_explicit_durable_status_binding() {
 }
 
 #[test]
-#[ignore = "legacy v1-v3 daemon runtime retired in Next Phase G; use v4 `boreas <config>` and migrate tools"]
+#[ignore = "RETIRED (P0-3): legacy v1-v3 daemon runtime and offline PKI CLI retired (Phase G + P0-3); use v4 `boreas <config>` and migrate tools — kept ignored for history, do not un-ignore"]
 fn cli_offline_pki_to_live_pq768_e2e_daemon_and_status_expiry_fail_closed() {
     let root = TempDir::new("full");
     let ca_dir = root.0.join("ca");

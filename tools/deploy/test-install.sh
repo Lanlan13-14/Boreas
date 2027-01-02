@@ -284,6 +284,17 @@ case "$1" in
     printf '\n%s\n%s\n' '[uplink]' 'primary = "wan"'
     ;;
   config-check) [ -f "$2" ] || { echo 'fake config-check: missing file' >&2; exit 3; } ;;
+  pki)
+    # Retained cryptographic entry point: require the exact staged policy
+    # inputs the installer must pass (tbs, ML-DSA-65 signature, pin) so a
+    # wiring regression that drops them fails this harness.
+    case "$2" in
+      verify-policy)
+        [ -f "$4" ] && [ -f "$6" ] && [ -f "${10}" ] || { echo 'fake verify-policy: missing staged input' >&2; exit 3; }
+        ;;
+      *) echo 'fake pki: retired or unknown subcommand' >&2; exit 2 ;;
+    esac
+    ;;
   *) exit 0 ;;
 esac
 exit 0
@@ -726,7 +737,8 @@ if grep '^config-check ' "$CAND_LOG" | grep -q 'config\.source\.toml'; then
   bail 'config-check was pointed at the discarded source config'
 fi
 pass 'config-check was not pointed at config.source.toml'
-assert_contains "$CAND_LOG" 'verify-bundle'
+assert_contains "$CAND_LOG" 'pki verify-policy'
+assert_not_contains "$CAND_LOG" 'verify-bundle'
 assert_not_contains "$SYSTEM_LOG" 'systemctl'
 
 for mode in extra duplicate malformed; do

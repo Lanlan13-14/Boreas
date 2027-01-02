@@ -1,4 +1,20 @@
+# Signed IPv4 pool migration: offline staging only — RETIRED (P0-3)
+
+> **Retired:** the `boreas pki stage-pool-migration` / `verify-pool-migration`
+> CLI entries (and the `sign-policy` entry this flow depended on) are retired
+> at dispatch with exit code 2 and a native-v4 migration pointer. This
+> document is kept for history; do not script these commands. The underlying
+> library composition (`boreas_pki::management::verify_ipv4_pool_migration`
+> and the provisioning APIs) remains available in-process, but there is no
+> supported CLI staging workflow and no supported IPv4 pool-migration
+> activation path. Run nodes from native v4 configs (`boreas <v4-config.toml>`);
+> audit legacy configs with `boreas migrate inspect` / `boreas migrate plan`.
+> The retained offline check is `boreas pki verify-policy`.
+
 # Signed IPv4 pool migration: offline staging only
+
+> **Historical example only — do not execute:** `init-ca`, `sign-policy`, `stage-pool-migration`, and `verify-pool-migration` below have been retired from the Boreas CLI (exit code 2). There is no supported CLI pool-migration staging or activation path. The fenced command block is retained only as a record of the former workflow. Use native v4 provisioning for the default supported overlay; do not use these commands operationally.
+
 
 This slice stages one IPv4-only Core or Edge identity from the legacy
 `10.20.0.0/16` overlay for a different canonical RFC1918 `/16`. It does not
@@ -7,7 +23,7 @@ activate a target prefix or migrate any running network. A policy prefix is stil
 genesis-immutable in live state; do not delete/reset an existing watermark to
 work around its prefix-change rejection.
 
-## Offline sequence
+## Former offline sequence (retired commands — do not run)
 
 Use an offline CA, a separate operator-controlled staging directory, a verified
 current/unrevoked source `local.signed`, and a NetworkRoot fingerprint obtained
@@ -37,7 +53,7 @@ boreas pki verify-pool-migration --staged-identity "$STAGING/node.signed" \
   --mldsa65-signature-file "$CANDIDATE/mldsa65.sig"
 ```
 
-Verification needs no CA secret. Both commands report `prefix_active:false`.
+> The commands below are retired and exit 2 without running. Verification needs no CA secret. Both commands formerly reported `prefix_active:false`.
 The stage command creates a new output file and refuses any existing path. If
 an interrupted write leaves a partial file, discard it and use a new output
 path. These commands do not establish source revocation/current generation or a

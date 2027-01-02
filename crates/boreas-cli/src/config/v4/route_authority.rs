@@ -41,10 +41,42 @@ pub fn issue_route_authority_and_grant(
     root_pq: &PKey<Private>,
     pin: &boreas_pki::NetworkRootPin,
 ) -> Result<IssuedRouteGrant, String> {
+    let raw = prefix_ip.octets();
+    issue_route_authority_and_grant_in_overlay(
+        net_id,
+        subject_node_id,
+        prefix_ip,
+        prefix_len,
+        [raw[0], raw[1], 0, 0],
+        now_us,
+        expires_us,
+        root_pq,
+        pin,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn issue_route_authority_and_grant_in_overlay(
+    net_id: [u8; 16],
+    subject_node_id: u16,
+    prefix_ip: Ipv4Addr,
+    prefix_len: u8,
+    scope_base: [u8; 4],
+    now_us: u64,
+    expires_us: u64,
+    root_pq: &PKey<Private>,
+    pin: &boreas_pki::NetworkRootPin,
+) -> Result<IssuedRouteGrant, String> {
     use boreas_pki::management::AllowedPrefix;
     use boreas_pki::root_authorization::{RootAuthorizationCandidate, Scope};
     use boreas_proto::objects::ManagementObject;
 
+    let scope_prefix = AllowedPrefix::new(scope_base.to_vec(), 16)
+        .map_err(|e| format!("allowed prefix: {e:?}"))?;
+    let scope_mask = u32::MAX << (32 - 16);
+    if prefix_len < 16 || u32::from_be_bytes(scope_base) & scope_mask != u32::from(prefix_ip) & scope_mask {
+        return Err("E_ISSUE_ROUTE_PREFIX_OUTSIDE_OVERLAY".into());
+    }
     let route_pq = gen_mldsa65();
     let route_pq_der = route_pq.public_key_to_der().map_err(|e| e.to_string())?;
     let cand = RootAuthorizationCandidate {
@@ -55,10 +87,7 @@ pub fn issue_route_authority_and_grant(
         mldsa_parameter_set: MldsaParameterSet::Mldsa65,
         mldsa_public_key_der: route_pq_der,
         scope: Scope::Route {
-            prefixes: vec![
-                AllowedPrefix::new(vec![10, 20, 0, 0], 16)
-                    .map_err(|e| format!("allowed prefix: {e:?}"))?,
-            ],
+            prefixes: vec![scope_prefix],
         },
         not_before: now_us.saturating_sub(120_000_000).max(1),
         expires: expires_us,

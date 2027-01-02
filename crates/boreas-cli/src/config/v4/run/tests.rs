@@ -16,9 +16,10 @@ use super::{
     ATTACHMENT_STATE, AcceptScan, CORE_CLASSES, DEFAULT_STREAMS_PER_SESSION, DurableStore,
     EDGE_CLASSES, HELLO_CONN_WINDOW, HELLO_MAX_FRAME, PeerEntrance, REJECT_BACKOFF,
     REJECT_BACKOFF_CAP, RunError, StateRoot, accept_scan, admission_expiry, advance_time,
-    classify_peer_role, gate, is_attach_fin, is_core_attach_fin, limits_for, peer_ingress_rejection,
-    peer_named_rejection, reject_pause, retryable_establishment, sockets_overlap,
-    time_before_expiry, time_not_before, transport_name,
+    SessionSlots, classify_peer_role, clip_limits, gate, hello_limits_for, is_attach_fin,
+    is_core_attach_fin, limits_for, peer_ingress_rejection, peer_named_rejection, reject_pause,
+    retryable_establishment, sockets_overlap, time_before_expiry, time_not_before,
+    transport_name,
 };
 use boreas_tunnel::v4_endpoint::V4Transport;
 
@@ -810,6 +811,92 @@ fn hello_limits_match_the_class_bitmap_exactly() {
     );
     assert!(limits.lanes().total() <= u64::from(limits.conn_window()));
 }
+#[test]
+fn configured_streams_per_session_caps_hello_max_streams() {
+    use crate::config::v4::model::Limits as ConfigLimits;
+    // Configured value flows into HELLO max_streams.
+    let configured = ConfigLimits { sessions: 8, streams_per_session: 8, buffer_bytes: 2 * 1024 * 1024 };
+    let limits = hello_limits_for(EDGE_CLASSES | CORE_CLASSES, Some(configured)).expect("configured limits");
+    assert_eq!(limits.max_streams(), 8);
+    // Windows/frames stay session-contract constants (not config-owned).
+    assert_eq!(limits.conn_window(), HELLO_CONN_WINDOW);
+    assert_eq!(limits.max_frame(), HELLO_MAX_FRAME);
+    // sessions/buffer-bytes do not enter HELLO limits: two configs differing
+    // only in sessions/buffer-bytes produce byte-identical HELLO limits.
+    // (`sessions` binds at admission in `run_core_multi`, not on the wire;
+    // `buffer-bytes` has no v4 seam — see `model::Limits`.)
+    let other = ConfigLimits { sessions: 1024, streams_per_session: 8, buffer_bytes: 256 * 1024 * 1024 };
+    let limits_other = hello_limits_for(EDGE_CLASSES | CORE_CLASSES, Some(other)).expect("other limits");
+    assert_eq!(limits, limits_other);
+    // Default (no [limits]) keeps the model default of 64.
+    assert_eq!(limits_for(EDGE_CLASSES).expect("default limits").max_streams(), DEFAULT_STREAMS_PER_SESSION);
+    // Out-of-model configured value is refused, never clamped silently.
+    let bogus = ConfigLimits { sessions: 8, streams_per_session: 65, buffer_bytes: 2 * 1024 * 1024 };
+    assert!(matches!(hello_limits_for(EDGE_CLASSES, Some(bogus)), Err(RunError::HelloProfile)));
+    let bogus_zero = ConfigLimits { sessions: 8, streams_per_session: 0, buffer_bytes: 2 * 1024 * 1024 };
+    assert!(matches!(hello_limits_for(EDGE_CLASSES, Some(bogus_zero)), Err(RunError::HelloProfile)));
+    // ACK clipping: a peer advertising fewer streams pulls the grant down;
+    // a configured cap below the peer advertisement still wins.
+    let peer_fewer = hello_limits_for(EDGE_CLASSES, Some(ConfigLimits { sessions: 8, streams_per_session: 4, buffer_bytes: 2 * 1024 * 1024 })).expect("peer limits");
+    let clipped = clip_limits(EDGE_CLASSES, peer_fewer).expect("clip to peer");
+    assert_eq!(clipped.max_streams(), 4);
+}
+
+#[test]
+fn configured_sessions_limit_binds_admission_before_attach() {
+    // `[limits].sessions` (here 2) admits exactly two attach reservations;
+    // the third is refused with nothing reserved. This is the pure-ledger
+    // half of the `run_core_multi` gate: on the control thread the same
+    // `try_reserve_attach` runs before the attach worker spawns, so a
+    // refused Edge never reaches durable ATTACH / ADDRESS / handoff.
+    let mut slots = SessionSlots::new();
+    assert!(slots.try_reserve_attach(2));
+    assert!(slots.try_reserve_attach(2));
+    assert!(!slots.try_reserve_attach(2), "third attach must be refused at the limit");
+    assert_eq!(slots.used(), 2);
+    assert_eq!((slots.live, slots.attaching), (0, 2));
+
+    // A failed attach releases its reservation: exactly one new attach fits.
+    slots.attach_failed();
+    assert_eq!(slots.used(), 1);
+    assert!(slots.try_reserve_attach(2));
+    assert!(!slots.try_reserve_attach(2));
+
+    // Success moves attaching -> live without changing `used`, so racing
+    // completions admitted against pre-spawn reservations can never push
+    // the Core over the limit (no check-then-act gap: reservation precedes
+    // the worker, admission only relabels it).
+    slots.attach_succeeded();
+    slots.attach_succeeded();
+    assert_eq!((slots.live, slots.attaching), (2, 0));
+    assert!(!slots.try_reserve_attach(2));
+
+    // A live session ending frees exactly one slot for a later reconnect.
+    slots.session_ended();
+    assert_eq!(slots.used(), 1);
+    assert!(slots.try_reserve_attach(2));
+    assert!(!slots.try_reserve_attach(2));
+
+    // Releases are saturating: stray/duplicate releases floor at zero and
+    // can never manufacture negative usage (extra capacity) out of thin air.
+    let mut drained = SessionSlots::new();
+    drained.attach_failed();
+    drained.attach_succeeded();
+    drained.session_ended();
+    assert_eq!(drained.used(), 0);
+    assert!(drained.try_reserve_attach(1));
+    assert!(!drained.try_reserve_attach(1), "stray releases must not widen capacity");
+
+    // Limit 0 is unreachable via the schema (1..=SESSIONS_MAX) but the
+    // ledger still fails closed rather than treating it as unlimited.
+    let mut zero = SessionSlots::new();
+    assert!(!zero.try_reserve_attach(0));
+    assert_eq!(zero.used(), 0);
+
+    // The refusal renders its own diagnosable code, never a generic permit.
+    assert_eq!(RunError::SessionLimit.code(), "E_RUNTIME_SESSION_LIMIT");
+}
+
 #[test]
 fn same_socket_never_shares_a_transport() {
     use std::net::SocketAddr;

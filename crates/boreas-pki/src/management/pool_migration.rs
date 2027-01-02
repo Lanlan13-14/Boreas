@@ -1,4 +1,9 @@
-//! Offline staging only: no published identity, replay update, or runtime token.
+//! Offline migration staging plus fresh-provisioning policy binding.
+//! Migration staging publishes no identity and advances no replay slot; the
+//! fresh path (`sign_fresh_node_identity_for_policy` in `management.rs`)
+//! binds a newly provisioned identity to its verified policy without any
+//! legacy source. Runtime admission of both forms goes through
+//! `ManagementTrust::verify_and_authorize_in_policy`.
 
 use super::{Error, IdentityAuthority, ManagementTrust, VerifiedObject};
 use crate::root_authorization::VerifiedIssuerAuthorization;

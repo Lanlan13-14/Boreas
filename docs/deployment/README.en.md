@@ -37,7 +37,8 @@ sudo install -d -m 0700 /etc/boreas
 To bring up dynamic leasing plus the encrypted data plane quickly in a lab on a Linux `openssl-inner-tls` binary, generate a complete self-consistent bundle:
 
 ```sh
-# The lab generator uses fixed net_id = 52...52 and Core instance = "default".
+# Defaults use the historical lab profile: net_id = 52...52 and Core instance = "default";
+# --net-id / --core-id / --overlay-prefix / --static-address / --pool-range parameterize the network (below).
 # When <core-state-dir> is omitted, the generator writes the pre-pinned Core
 # state directly to the production state root
 # /var/lib/boreas/v4/52525252525252525252525252525252/core/default
@@ -68,7 +69,41 @@ sudo boreas config provision-core /etc/boreas-lab --advertise wss://vpn.example.
 
 The address goes into the signed Core endpoints, `[[listen]]` and every Edge issued later, and the Core listens on that port on all interfaces. Add `--port <local port>` if the Core sits behind a CDN or port forward and listens on a different one. With a single Core, editing `[[listen]]` and `endpoint` by hand still works, but the signed endpoints do not follow; multi-Core relay checks them, so do not edit there.
 
-> **Lab-material scope:** `provision-core` generates a **brand-new network root key pair on every run** (and persists it together with the IdentityAuthority private keys under `root-keys/`/`ia-keys/` for reuse), a fixed lab `net_id` and fixed address ranges. All material expires after 24 hours by default and must then be generated and distributed again; extend that with `--validity-hours <N>` (at most 8784). It is intended for functional verification and integration testing. For a production network, issue material from your existing offline network CA.
+> **Lab-material scope:** without any reuse options, `provision-core` defaults to a fresh random root + IdentityAuthority + status signer (persisted under `root-keys/`/`ia-keys/`/`status-keys/` for later `issue-*-edge`/`renew-status` use) with the historical lab defaults (`net_id = 52…52`, Core slot 1, `10.20.0.0/16`, bootstrap address `10.20.3.7`, pool `10.20.50.10`–`10.20.50.40`); `--net-id`/`--core-id`/`--overlay-prefix`/`--static-address`/`--pool-range` parameterize the generated network, `--static` generates a static-only Core, and same-root rebuilds reuse keys via `--reuse-keys-from` etc. (below). All material expires after 24 hours by default and must then be generated and distributed again; extend that with `--validity-hours <N>` (at most 8784). It is intended for functional verification and integration testing. For production, use the native v4 issuance entry points (`provision-core`/`provision-mesh`, or material issued by the network administrator into the v4 fields); the legacy offline network-CA `boreas pki` flow retired in P0-3.
+
+#### Optional parameters and same-root rebuilds
+
+`provision-core` also accepts these native options (full syntax: `boreas config --help`):
+
+- `--net-id <32hex>`: network ID (32 hex digits, non-zero; default historical lab value `5252…52`).
+- `--core-id <1..16>`: Core slot ID, 1..16 (default 1).
+- `--overlay-prefix <A.B.C.D/16>`: the overlay network, which **must be an RFC1918 `/16`** (default `10.20.0.0/16`); the chosen network is signed into the policy and bound into the fresh identities.
+- `--static-address <ipv4>`: fixed address of the bootstrap sample Edge named by the generated Core (default `10.20.3.7`); must be a usable overlay address other than the Core VIP. Distinct from `issue-dynamic-edge --static-address`, which signs an *additional* Edge.
+- `--pool-range <first>-<last>`: dynamic pool first/last addresses (e.g. `10.20.50.10-10.20.50.40`, the default); must be an ascending range of usable addresses within one overlay `/24`, excluding the Core VIP and the bootstrap static address.
+- `--static`: generate a static-only Core (`dynamic = false`, empty pool) with its matching static sample Edge, without the dynamic bundle or device signing key; add further static Edges to a static Core with `issue-static-edge` + `admit-edge` (reservation store: see below).
+- `--reuse-keys-from <prior provision output dir>`: for a same-root rebuild, reuse the existing root + IdentityAuthority + status-signer keys (all-or-nothing: either `--reuse-keys-from`, or all of `--root-keys-dir`/`--ia-keys-dir`/`--status-keys-dir`; verified before writing — non-symlink dirs/files, `0600`, ML-DSA-65, pairwise distinct, and, when a prior `core.toml` exists, that all three public keys are exactly those authorized by that Core's root-signed bundle; the root pin is preserved and an existing manifest checkpoint in the state directory is never overwritten, so point a same-root rebuild at a fresh state dir). Rebuild example:
+
+  ```sh
+  sudo boreas config provision-core /etc/boreas-lab --reuse-keys-from /etc/boreas-lab
+  ```
+- The generated `edge.toml` is a **sample bootstrap Edge document, not an admission record**: only that first named Edge is admitted by virtue of being named in the Core document; every other Edge must be issued with `issue-dynamic-edge` (dynamic Core) or `issue-static-edge` (static Edge on a dynamic or static Core, with the static reservation store) and installed with `admit-edge` (below) — do not treat the sample file as an admission record.
+
+#### Multi-Core topology (`provision-mesh`)
+
+For several Cores, issue them in one step with the native `provision-mesh` (multiple Cores under one shared NetworkRoot + IdentityAuthority — see `boreas config --help` for the authoritative limit; status keys are stored per Core):
+
+```sh
+sudo boreas config provision-mesh /etc/boreas-mesh --state-base /var/lib/boreas \
+  --core 1:203.0.113.11:19501 --core 2:203.0.113.12:19502
+```
+
+`--state-base` must be the runtime state root `/var/lib/boreas`, and each `--core <id>:<host-ip>:<port>` gives one Core's ID and publicly reachable endpoint (the signed Endpoints locator). Outputs are `<out>/core-<id>.toml` (plus one sample `edge-<id>.toml` per Core by default; `--no-edge` disables it), checkpoints pre-pinned under `/var/lib/boreas/v4/<net-hex>/core/core-<id>`, the shared offline root/IA private keys under `<out>/root-keys/` and `<out>/ia-keys/`, and each Core's status-signer private key under `<out>/status-keys/core-<id>/`. To renew one Core's status snapshot, point `renew-status --signing-dir` at that Core's own directory (`<out>/status-keys/core-<id>`):
+
+```sh
+sudo boreas config renew-status /etc/boreas-mesh/core-1.toml --signing-dir /etc/boreas-mesh/status-keys/core-1
+```
+
+Other mesh options (per-Core ranges `--range`, relay grants `--relay`, validity, and the `[limits]` flags `--limits-sessions`/`--limits-streams-per-session`/`--limits-buffer-bytes`) are listed by `boreas config --help`. As with `provision-core`, a mesh sample Edge is only a bootstrap sample, not an admission record; further Edges still need `issue-dynamic-edge`/`issue-static-edge` + `admit-edge`.
 
 ### Renewing the status snapshot (required every 24 hours)
 
@@ -124,7 +159,7 @@ sudo boreas config admit-edge /etc/boreas-lab/core.toml /etc/boreas-lab/edges/ed
 
 The Edge file is **minimal** by default: `endpoint`, `[credential].private` and `[trust]` (plus one `address` line when static). All signed material and the device keys are packed into the `bvc2:` credential, so treat the whole file as a private key. `--full-materials` writes the spelled-out form, and `boreas config minimize-edge <edge.toml> <new-file>` converts an existing file. Without `--udp-port`, all IPv4 traffic between overlay members is allowed.
 
-Add `--static-address 10.20.3.20` to issue an Edge with a **static address**: its document has one extra `address` line and needs `admit-edge` as well. The address must be inside the overlay and must not clash with the pool, the Core or another device. A device that returns from another network takes over its own address at once; no other device can.
+Add `--static-address 10.20.3.20` to issue an Edge with a **static address** (dynamic-Core path): its document has one extra `address` line and needs `admit-edge` as well. For a static Core (or the reservation-store path on a dynamic Core) use `issue-static-edge`. The address must be inside the overlay and must not clash with the pool, the Core or another device. A device that returns from another network takes over its own address at once; no other device can.
 
 Output is `<out-dir>/edge-<device-id>.toml` (file `0600`, directory `0700`; an existing file is an error unless `--force`). Issuance checks that the signing root pin equals the Core `[trust].root-pin`, that all four private-key files are `0600` and non-symlink, and self-verifies the result in-process (`load` + `Material::from_config` + `provision(now_us)`) before writing anything. The new Edge has no top-level `address`, and its `RouteGrant` `subject_node_id` equals `--device-id`.
 
@@ -273,7 +308,7 @@ route-grant-authorization = "<base64 root authorization candidate>"
 route-grant-mldsa65 = "<lowercase hex signature>"
 ```
 
-In Core's `[addressing].static` entry `"10.20.1.20/32=edge-a"`, the part after `=` is a lowercase device label (`edge-a`), not the numeric signed `[hop].edge-device-id`. Edge `address` must match both Core's reservation and the address covered by the signed `static-assignment`.
+Core's `[addressing].static` holds exactly one entry — the attach/bootstrap slice of the first named Edge chosen at provision time (`"10.20.1.20/32=edge-a"`; the part after `=` is a lowercase device label such as `edge-a`, not the numeric signed `[hop].edge-device-id`). It is not an allowlist of actual static Edges: an Edge's actual static address is decided by its signed `static-assignment` together with the Core's admission record (installed via `admit-edge`); only the first named Edge's top-level `address` must additionally match this bootstrap entry.
 
 ### 3.2 Dynamic-lease Edge
 
