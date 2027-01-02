@@ -455,22 +455,32 @@ pub(crate) mod tests {
     #[test]
     fn invite_create_dynamic_on_static_core_rejected() {
         use crate::config::v4::control_provision::{Entrance, ProvisionOptions, ensure_0700_chain, provision_to_dir_opts};
+        use std::os::unix::fs::PermissionsExt as _;
         let home = trusted_test_home();
-        let base = home.join(format!(".boreas-invite-static-cli-{}", std::process::id()));
+        let base = home.join(format!(".boreas-invite-static-cli-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&base).unwrap();
-        let state_dir = base.join("core-state");
-        ensure_0700_chain(&state_dir).unwrap();
+        let state_base = base.join("state-base");
+        let core_state_root = state_base.join("v4").join("52525252525252525252525252525252").join("core").join("default");
+        ensure_0700_chain(&core_state_root).unwrap();
         let cfg_dir = base.join("cfg");
         std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::set_permissions(&cfg_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let free_port = { let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap(); l.local_addr().unwrap().port() };
-        let (core_toml, _) = provision_to_dir_opts(&cfg_dir, &state_dir, &ProvisionOptions { entrance: Entrance::loopback(free_port), dynamic: false, ..Default::default() }).expect("provision static core");
+        let (core_toml, _) = provision_to_dir_opts(
+            &cfg_dir,
+            &core_state_root,
+            &ProvisionOptions { entrance: Entrance::loopback(free_port), dynamic: false, ..Default::default() },
+        ).expect("provision static core");
+        // SAFETY: scoped to this synchronous test block and restored immediately after.
+        unsafe { std::env::set_var("BOREAS_TEST_STATE_BASE", &state_base); }
         let args = vec!["invite".to_owned(), "create".to_owned(), core_toml.display().to_string()];
         let (rc, _out, err) = try_dispatch(&args).expect("invite handled");
-        assert_ne!(rc, 0);
-        assert!(err.contains("static Core has no dynamic pool"), "err={err}");
         let args2 = vec!["invite".to_owned(), "create".to_owned(), core_toml.display().to_string(), "--mode".to_owned(), "static".to_owned()];
         let (_rc2, _o2, err2) = try_dispatch(&args2).expect("invite static handled");
+        unsafe { std::env::remove_var("BOREAS_TEST_STATE_BASE"); }
+        assert_ne!(rc, 0);
+        assert!(err.contains("static Core has no dynamic pool"), "err={err}");
         assert!(err2.contains("--mode static requires --address"), "err2={err2}");
         let _ = std::fs::remove_dir_all(&base);
     }

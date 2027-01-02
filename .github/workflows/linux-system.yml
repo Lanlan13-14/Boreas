@@ -12,19 +12,28 @@ on:
     paths:
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - '.cargo/**'
       - 'crates/**'
-      - 'tools/release/netns_daemon_smoke.sh'
-      - 'tools/dependencies/fetch-openssl.sh'
-      - 'tools/dependencies/verify-openssl-build.sh'
-      - 'tools/dependencies/openssl-source.lock.toml'
-      - '.github/workflows/linux-system.yml'
+      - 'tools/**'
+      - 'docs/engineering/gates.json'
+      - '.github/workflows/**'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.cargo/**'
+      - 'crates/**'
+      - 'tools/**'
+      - 'docs/engineering/gates.json'
+      - '.github/workflows/**'
 
 permissions:
   contents: read
   actions: read
 
 concurrency:
-  group: linux-network-acceptance-${{ github.ref }}
+  group: linux-network-acceptance-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
