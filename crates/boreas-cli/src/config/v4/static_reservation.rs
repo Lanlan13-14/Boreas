@@ -332,14 +332,31 @@ pub fn check_admitted(state_root: &Path, admitted: &ProvisionedCore) -> Result<(
     let store = read(state_root).map_err(|e| format!("E_ADMIT_RESERVATION_STORE: {e}"))?;
     match (store.get_device(device_id), store.get_address(address)) {
         (Some(by_device), Some(by_address))
-            if by_device == by_address && matches(admitted, by_device) => Ok(()),
+            if by_device == by_address && matches(admitted, by_device) =>
+        {
+            Ok(())
+        }
         (None, _) | (_, None) => Err("E_ADMIT_RESERVATION_MISSING".into()),
         _ => Err("E_ADMIT_RESERVATION_MISMATCH".into()),
     }
 }
 
-/// Admission-time check: verify the record against the Core, then require
-/// its exact static assignment to already be reserved before installation.
+/// Admission-time check: verify the record against the Core, then make
+/// sure its exact static assignment is reserved before installation.
+///
+/// `issue-static-edge` already writes the reservation, so in that flow
+/// this is a pure equality check. But a static Edge issued through
+/// `issue_dynamic_edge(static_address = Some(..))` — the legacy lab
+/// path, e.g. a dynamic Core handing out a fixed address — never
+/// touches this store, and `admit-edge` is the first moment the Core
+/// sees the signed assignment. To stay backward compatible, a missing
+/// reservation is therefore registered here, atomically under the
+/// reservation lock, from the already-verified assignment. An existing
+/// reservation for the device or the address that does not match the
+/// verified assignment exactly is a conflict and is rejected; an
+/// identical one is an idempotent no-op (re-admitting the same record).
+/// The runtime gate [`check_admitted`] stays strict: once admitted, a
+/// static Edge is only accepted while its reservation matches exactly.
 pub fn check_admission(
     state_root: &Path,
     config: &super::model::Config,
@@ -360,11 +377,47 @@ pub fn check_admission(
     if assigned_address != address {
         return Err("E_ADMIT_RESERVATION_MISMATCH".into());
     }
-    let store = read(state_root).map_err(|e| format!("E_ADMIT_RESERVATION_STORE: {e}"))?;
-    match (store.get_device(access.device_id()), store.get_address(address)) {
+    // The reservation this verified assignment describes, spelled the
+    // same way `issue-static-edge` writes it and `matches` compares it.
+    let anchor = assignment.anchor();
+    let (not_before, expires) = assignment.validity();
+    if not_before >= expires {
+        return Err("E_ADMIT_RESERVATION_MISMATCH".into());
+    }
+    let reservation = Reservation {
+        device_id: access.device_id(),
+        identity_generation: access.identity_generation(),
+        address,
+        core_id: anchor.core_id,
+        core_generation: anchor.generation,
+        assignment_epoch: assignment.assignment_epoch(),
+        policy_digest: assignment.network_policy_digest(),
+        not_before,
+        expires,
+    };
+    let _lock = lock(state_root)?;
+    let mut store = read(state_root).map_err(|e| format!("E_ADMIT_RESERVATION_STORE: {e}"))?;
+    match (
+        store.get_device(reservation.device_id),
+        store.get_address(address),
+    ) {
+        (None, None) => {
+            // Never reserved (existing static issuance on a dynamic
+            // Core): register the verified assignment. `upsert`
+            // re-checks uniqueness under the lock.
+            store
+                .upsert(reservation)
+                .map_err(|e| format!("E_ADMIT_RESERVATION_MISMATCH: {e}"))?;
+            write(state_root, &store).map_err(|e| format!("E_ADMIT_RESERVATION_STORE: {e}"))?;
+            Ok(())
+        }
         (Some(by_device), Some(by_address))
-            if by_device == by_address && matches(&admitted, by_device) => Ok(()),
-        (None, _) | (_, None) => Err("E_ADMIT_RESERVATION_MISSING".into()),
+            if by_device == by_address && *by_device == reservation =>
+        {
+            // Already reserved by `issue-static-edge` (or a previous
+            // admission of this same record): idempotent.
+            Ok(())
+        }
         _ => Err("E_ADMIT_RESERVATION_MISMATCH".into()),
     }
 }

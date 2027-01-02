@@ -622,3 +622,107 @@ fn issue_static_edge_rejects_duplicates_and_bad_inputs() {
     let _ = fs::remove_dir_all(&tmp);
     let _ = fs::remove_dir_all(&other);
 }
+
+/// Regression for the Linux acceptance failure
+/// `admit-edge failed: E_ADMIT_RESERVATION_MISSING`: a static Edge issued
+/// through the legacy dynamic path (`issue_dynamic_edge` with a static
+/// address against a dynamic Core) has no reservation-store entry, so
+/// `admit-edge` must register the verified assignment instead of
+/// refusing it — while still refusing a conflicting reservation, and
+/// while an identical reservation (the `issue-static-edge` flow) stays
+/// an idempotent no-op.
+#[test]
+fn admit_static_edge_without_reservation_auto_registers_and_refuses_conflicts() {
+    PKey::private_key_from_seed(None, openssl::pkey::KeyType::ML_DSA_65, None, &[3; 32])
+        .expect("test backend must support ML-DSA-65 (do not silently skip)");
+    // Dynamic Core fixture: the exact shape of the failing acceptance
+    // test (NetLab issues static Edges through `issue_dynamic_edge`).
+    let tmp = tmp_root("admit-static-auto-register");
+    let core_path = provision_core_and_edge(&tmp);
+    let lab = tmp.join("lab");
+    let now = now_utc_us();
+    let out = tmp.join("issued-auto");
+    let address = Ipv4Addr::new(10, 20, 3, 20);
+
+    let path = issue_dynamic_edge(&static_issue_args(&core_path, &out, &lab, 0x0031, address))
+        .expect("issue static edge through dynamic path");
+    let record_path = admission_path(&path);
+    let record = crate::config::v4::edge_admission::EdgeAdmission::parse(
+        &fs::read_to_string(&record_path).expect("read admission"),
+    )
+    .expect("parse admission");
+    let core_config = load(&core_path).expect("load core").config;
+
+    // Fresh state root with no reservation store at all: admission
+    // must succeed and register the verified assignment.
+    let state_root = tmp.join("admit-state");
+    crate::config::v4::static_reservation::check_admission(
+        &state_root,
+        &core_config,
+        &record,
+        now,
+    )
+    .expect("admit auto-registers missing reservation");
+    let store = crate::config::v4::static_reservation::read(&state_root)
+        .expect("read reservations after auto-register");
+    let reservation = store.get_address(address).expect("address reserved");
+    assert_eq!(reservation.device_id, 0x0031);
+    assert_eq!(reservation.identity_generation, 1);
+    // The runtime gate now accepts the admitted material exactly.
+    let admitted = record.provision(&core_config, now).expect("admitted provision");
+    crate::config::v4::static_reservation::check_admitted(&state_root, &admitted)
+        .expect("auto-registered reservation matches admitted material");
+
+    // Re-admitting the identical record is idempotent.
+    crate::config::v4::static_reservation::check_admission(
+        &state_root,
+        &core_config,
+        &record,
+        now,
+    )
+    .expect("re-admission is idempotent");
+
+    // A conflicting pre-existing reservation for the same device
+    // (different assignment epoch) must be refused, not overwritten.
+    let conflict_root = tmp.join("conflict-state");
+    {
+        let _lock = crate::config::v4::static_reservation::lock(&conflict_root)
+            .expect("reservation lock");
+        let mut conflict_store = crate::config::v4::static_reservation::ReservationStore::default();
+        conflict_store
+            .upsert(crate::config::v4::static_reservation::Reservation {
+                device_id: 0x0031,
+                identity_generation: 1,
+                address,
+                core_id: reservation.core_id,
+                core_generation: reservation.core_generation,
+                assignment_epoch: reservation.assignment_epoch + 1,
+                policy_digest: reservation.policy_digest,
+                not_before: reservation.not_before,
+                expires: reservation.expires,
+            })
+            .expect("seed conflicting reservation");
+        crate::config::v4::static_reservation::write(&conflict_root, &conflict_store)
+            .expect("write conflicting reservation");
+    }
+    let err = crate::config::v4::static_reservation::check_admission(
+        &conflict_root,
+        &core_config,
+        &record,
+        now,
+    )
+    .expect_err("conflicting reservation must be refused");
+    assert!(
+        err.contains("E_ADMIT_RESERVATION_MISMATCH"),
+        "unexpected: {err}"
+    );
+    // And the conflicting entry must be left untouched.
+    let store = crate::config::v4::static_reservation::read(&conflict_root)
+        .expect("read conflict store");
+    assert_eq!(
+        store.get_device(0x0031).expect("device still reserved").assignment_epoch,
+        reservation.assignment_epoch + 1
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
