@@ -474,6 +474,54 @@ impl ControlEvidence {
 /// Role-specific body.
 // The Core body is much larger than the Edge body. Boxing would only move the
 // allocation to every Core parse; the enum is matched by reference in practice.
+/// Maximum number of public locators (primary + alternatives) on an Edge or
+/// Core listener, matching the signed `Endpoints` locator bound.
+pub const MAX_ALTERNATE_LOCATORS: usize = 8;
+
+impl Edge {
+    /// Ordered candidate endpoints: primary `endpoint` first, then `endpoints`.
+    pub fn ordered_endpoints(&self) -> Vec<&Endpoint> {
+        std::iter::once(&self.endpoint)
+            .chain(self.endpoints.iter())
+            .collect()
+    }
+}
+
+impl Core {
+    /// Public locators on Core's WSS listeners (or Direct when `wss` is false),
+    /// ordered with `listeners[0]` advertise first, deduplicated, bounded by
+    /// `MAX_ALTERNATE_LOCATORS`.
+    pub fn public_locators_matching(&self, wss: bool) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for listener in &self.listeners {
+            let matches_scheme = if wss {
+                listener.transport == Transport::Wss
+            } else {
+                listener.transport == Transport::Direct
+            };
+            if !matches_scheme {
+                continue;
+            }
+            for ep in listener.ordered_advertises() {
+                if !out.iter().any(|u| u == ep.as_str()) {
+                    out.push(ep.as_str().to_owned());
+                }
+            }
+        }
+        out.truncate(MAX_ALTERNATE_LOCATORS);
+        out
+    }
+}
+
+impl Listener {
+    /// Ordered public locators for this listener: `advertise` first.
+    pub fn ordered_advertises(&self) -> Vec<&Endpoint> {
+        std::iter::once(&self.advertise)
+            .chain(self.advertise_aliases.iter())
+            .collect()
+    }
+}
+
 #[allow(
     clippy::large_enum_variant,
     reason = "one document is parsed per startup or reload, never in a hot loop"
@@ -488,6 +536,10 @@ pub enum Body {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Edge {
     pub endpoint: Endpoint,
+    /// Additional ordered candidate locators after `endpoint` (all same
+    /// transport class). Empty when no fallback domains are configured, so
+    /// legacy configurations keep identical canonical bytes.
+    pub endpoints: Vec<Endpoint>,
     /// `Some` means static, `None` means dynamic. Exactly the one-line difference.
     pub address: Option<Ipv4Addr>,
     pub credential: Secret,
@@ -532,6 +584,9 @@ pub struct Listener {
     pub transport: Transport,
     pub bind: BindAddr,
     pub advertise: Endpoint,
+    /// Additional public WSS/Direct domain aliases served by this exact same
+    /// listener socket (for example multiple regional CDNs fronting one Core).
+    pub advertise_aliases: Vec<Endpoint>,
     /// Accepted intent flag; `true` is refused in this phase, so this is `false`.
     pub fallback_page: bool,
     pub tls: Option<TlsMaterial>,

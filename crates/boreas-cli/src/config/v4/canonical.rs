@@ -221,6 +221,7 @@ fn emit(config: &Config, sink: &mut impl Sink) {
 /// [trust], [hop], [routing]`.
 fn emit_edge(config: &Config, edge: &Edge, sink: &mut impl Sink) {
     write_string(sink, "endpoint", edge.endpoint.as_str());
+    write_endpoint_array(sink, "endpoints", &edge.endpoints);
     if let Some(address) = edge.address {
         write_string(sink, "address", &format!("{address}/32"));
     }
@@ -438,6 +439,7 @@ fn emit_listener(listener: &Listener, sink: &mut impl Sink) {
     );
     write_string(sink, "address", &listener.bind.to_string());
     write_string(sink, "advertise", listener.advertise.as_str());
+    write_endpoint_array(sink, "advertise-aliases", &listener.advertise_aliases);
     // `random-path` and `fallback-page` are wss-scoped fields. The model pins
     // `random-path` to false; `fallback-page` is emitted as accepted.
     if let Some(tls) = &listener.tls {
@@ -480,6 +482,21 @@ fn write_string(sink: &mut impl Sink, key: &str, value: &str) {
     write_quoted(value, |chunk| quoted.push_str(chunk));
     sink.text(&quoted);
     sink.text("\n");
+}
+
+fn write_endpoint_array(sink: &mut impl Sink, key: &str, values: &[super::model::Endpoint]) {
+    if values.is_empty() {
+        return;
+    }
+    sink.text(key);
+    sink.text(" = [");
+    for (index, value) in values.iter().enumerate() {
+        if index > 0 {
+            sink.text(", ");
+        }
+        write_quoted(value.as_str(), |chunk| sink.text(chunk));
+    }
+    sink.text("]\n");
 }
 
 fn write_protected(sink: &mut impl Sink, key: &str, value: &str) {

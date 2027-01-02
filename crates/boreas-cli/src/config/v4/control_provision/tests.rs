@@ -40,6 +40,7 @@ fn offline_provisioned_dynamic_core_material_provisions_and_opens_core() {
         state_dir: tmp.join("core-state"),
         now_us,
         validity_us: 3600 * 1_000_000,
+        advertise_aliases: Vec::new(),
     };
     let pc = provision_single_member(&spec, root_pq.clone()).expect("provision core");
     let ia_pq = PKey::private_key_from_pem(pc.ia_pq_key_pem.as_bytes()).unwrap();
@@ -956,4 +957,57 @@ fn provision_force_replace_is_atomic_and_reuse_alias_rejected() {
     assert!(!state_c.join("manifest.checkpoint").exists());
     let _ = fs::set_permissions(&root, fs::Permissions::from_mode(0o700));
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn provision_wss_advertise_aliases_signed_and_written_and_validated_before_state() {
+    let key = gen_mldsa65();
+    let root = provision_test_root("advertise-alias");
+    let far = u64::from(u32::MAX) * 1_000_000;
+    let der = build_self_signed_ca(&key, "cn-cdn.example.test", far).unwrap();
+    let cert_pem = String::from_utf8(X509::from_der(&der).unwrap().to_pem().unwrap()).unwrap();
+    let key_pem = String::from_utf8(key.private_key_to_pem_pkcs8().unwrap()).unwrap();
+
+    let primary: V4Endpoint = "wss://cn-cdn.example.test:8443/tunnel".parse().unwrap();
+    let entrance = Entrance::public(&primary, Some(19443), Some((cert_pem, key_pem))).unwrap();
+    let out_a = root.join("out-a");
+    let state_a = root.join("state-a");
+    let opts = ProvisionOptions {
+        entrance,
+        validity_hours: 4,
+        advertise_aliases: vec![
+            "wss://global-cdn.example.test:8443/tunnel".to_owned(),
+            "wss://us-cdn.example.test:8443/tunnel".to_owned(),
+        ],
+        ..Default::default()
+    };
+    let (core_path, edge_path) = provision_to_dir_opts(&out_a, &state_a, &opts).expect("provision with aliases");
+    let core_cfg = load::load(&core_path).unwrap().config;
+    match &core_cfg.body {
+        super::super::model::Body::Core(c) => {
+            assert_eq!(c.listeners[0].advertise.as_str(), "wss://cn-cdn.example.test:8443/tunnel");
+            assert_eq!(c.listeners[0].advertise_aliases.len(), 2);
+        }
+        _ => unreachable!(),
+    }
+    // Signed Endpoints carry all three locators.
+
+    let edge_cfg = load::load(&edge_path).unwrap().config;
+    match &edge_cfg.body {
+        super::super::model::Body::Edge(b) => assert_eq!(b.endpoints.len(), 2, "bootstrap Edge receives alias endpoints"),
+        _ => unreachable!(),
+    }
+
+    // Negative: different path alias refused before any checkpoint exists.
+    let out_b = root.join("out-b");
+    let state_b = root.join("state-b");
+    let bad = ProvisionOptions {
+        entrance: opts.entrance.clone(),
+        validity_hours: 4,
+        advertise_aliases: vec!["wss://global-cdn.example.test:8443/other".to_owned()],
+        ..Default::default()
+    };
+    let err = provision_to_dir_opts(&out_b, &state_b, &bad).unwrap_err();
+    assert!(err.contains("E_PROVISION_INVALID_ADVERTISE_ALIAS"), "{err}");
+    assert!(!state_b.join("manifest.checkpoint").exists());
 }

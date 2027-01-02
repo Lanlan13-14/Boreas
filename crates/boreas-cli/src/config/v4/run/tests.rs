@@ -1432,7 +1432,6 @@ fn direct_domain_localhost_resolves_multiple_ips_and_completes_real_tls_handshak
     use boreas_tunnel::v4_transport::{DirectIngress, SystemDialer, dial_direct_resolved};
     use boreas_tunnel::ws_endpoint::SystemWsEndpointResolver;
     use std::time::Duration;
-    use openssl::pkey::PKey;
 
     let localhost_ips: Vec<std::net::IpAddr> = std::net::ToSocketAddrs::to_socket_addrs(&("localhost", 0))
         .map(|it| it.map(|sa| sa.ip()).collect())
@@ -1461,10 +1460,11 @@ fn direct_domain_localhost_resolves_multiple_ips_and_completes_real_tls_handshak
         state_dir: state_dir.clone(),
         now_us,
         validity_us: 3600 * 1_000_000,
+        advertise_aliases: Vec::new(),
     };
     let mut pc = provision_single_member(&spec, root_pq.clone()).expect("provision single member");
     let _ = &mut pc;
-    let ia_key = PKey::private_key_from_pem(pc.ia_pq_key_pem.as_bytes()).unwrap();
+    let ia_key = openssl::pkey::PKey::private_key_from_pem(pc.ia_pq_key_pem.as_bytes()).unwrap();
     let ia_cert = openssl::x509::X509::from_der(&pc.ia_cert_der).unwrap();
     let slot = issue_edge_bootstrap_slot(
         &root_pq, &ia_key, &ia_cert, &pc.root_pin, &pc.policy, net_id, 1, 1, &pc.core_spki_der,
@@ -1516,6 +1516,166 @@ fn direct_domain_localhost_resolves_multiple_ips_and_completes_real_tls_handshak
             .expect("direct://localhost multi-IP dial");
         assert_eq!(transport.class(), V4Transport::Direct);
         let inner = client.connect(transport, now_us).expect("Edge inner handshake over domain dial");
+        drop(inner);
+        server.join().unwrap();
+    });
+    let _ = std::fs::remove_dir_all(&state_dir);
+}
+
+#[test]
+fn try_edge_candidates_rotates_only_on_retryable_errors_in_priority_order() {
+    use super::super::super::plan::{Egress, RuntimePlan};
+    let edge_text = r#"
+version = 4
+endpoint = "wss://cn-cdn.example.com/tunnel"
+endpoints = ["wss://global-cdn.example.com/tunnel", "wss://us-cdn.example.com/tunnel"]
+
+[credential]
+private = "fixture-credential-not-a-real-key"
+
+[trust]
+network = "00112233445566778899aabbccddeeff"
+root-pin = "fixture-root-pin"
+policy = "fixture-policy"
+"#;
+    let cfg = crate::config::v4::load::runtime_from_text(edge_text).unwrap();
+    let plan = RuntimePlan::new(&cfg).unwrap();
+    let candidates = plan.as_edge().unwrap().outgoing_all();
+    assert_eq!(candidates.len(), 3);
+
+    // 1. Candidate 0 fails retryable -> candidate 1 succeeds in the same round.
+    let mut seen = Vec::new();
+    let (val, idx) = super::try_edge_candidates(candidates, |c| {
+        let host = match c {
+            Egress::Wss { endpoint, .. } => endpoint.url().host().to_owned(),
+            _ => unreachable!(),
+        };
+        seen.push(host);
+        if seen.len() == 1 {
+            Err(RunError::Dial(boreas_tunnel::v4_transport::V4TransportError::Dial(std::io::ErrorKind::ConnectionRefused)))
+        } else {
+            Ok(42)
+        }
+    }).unwrap();
+    assert_eq!(val, 42);
+    assert_eq!(idx, 1);
+    assert_eq!(seen, vec!["cn-cdn.example.com".to_owned(), "global-cdn.example.com".to_owned()]);
+
+    // 2. Non-retryable trust/auth refusal on candidate 0 never rotates.
+    let mut calls = 0;
+    let err = super::try_edge_candidates(candidates, |_| -> Result<(), RunError> {
+        calls += 1;
+        Err(RunError::Time) // Time is non-retryable
+    }).unwrap_err();
+    assert_eq!(calls, 1);
+    assert!(!retryable_establishment(&err));
+
+    // 3. All candidates fail retryable -> returns a retryable error after trying all 3.
+    let mut calls = 0;
+    let err = super::try_edge_candidates(candidates, |_| -> Result<(), RunError> {
+        calls += 1;
+        Err(RunError::Dial(boreas_tunnel::v4_transport::V4TransportError::Dial(std::io::ErrorKind::ConnectionRefused)))
+    }).unwrap_err();
+    assert_eq!(calls, 3);
+    assert!(retryable_establishment(&err));
+
+    // 4. Single candidate unchanged (one call, error propagated).
+    let single = &candidates[..1];
+    let mut calls = 0;
+    let _ = super::try_edge_candidates(single, |_| -> Result<(), RunError> {
+        calls += 1;
+        Err(RunError::Dial(boreas_tunnel::v4_transport::V4TransportError::Dial(std::io::ErrorKind::ConnectionRefused)))
+    });
+    assert_eq!(calls, 1);
+}
+
+#[test]
+fn edge_multi_domain_plan_skips_unreachable_first_and_handshakes_on_second() {
+    use super::super::super::control_provision::{
+        Entrance, SingleCoreSpec, gen_mldsa65, issue_edge_bootstrap_slot,
+        provision_single_member, render_edge_toml,
+    };
+    use crate::config::v4::material::{Material, ProvisionedMaterial};
+    use std::time::Duration;
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from("/root"));
+    let state_dir = home.join(format!(".boreas-multi-edge-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&state_dir);
+    crate::config::v4::control_provision::ensure_0700_chain(&state_dir).unwrap();
+    let free_port = { let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); l.local_addr().unwrap().port() };
+    // Reserve a port then drop its listener so connecting to it gets ConnectionRefused.
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let now_us = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_micros() as u64;
+    let net_id = [0x67; 16];
+    let root_pq = gen_mldsa65();
+    let spec = SingleCoreSpec {
+        net_id,
+        overlay_base: [10, 20, 0, 0],
+        core_id: 1,
+        core_generation: 1,
+        advertise: format!("direct://127.0.0.1:{free_port}").parse().unwrap(),
+        state_dir: state_dir.clone(),
+        now_us,
+        validity_us: 3600 * 1_000_000,
+        advertise_aliases: Vec::new(),
+    };
+    let pc = provision_single_member(&spec, root_pq.clone()).unwrap();
+    let ia_key = openssl::pkey::PKey::private_key_from_pem(pc.ia_pq_key_pem.as_bytes()).unwrap();
+    let ia_cert = openssl::x509::X509::from_der(&pc.ia_cert_der).unwrap();
+    let slot = issue_edge_bootstrap_slot(
+        &root_pq, &ia_key, &ia_cert, &pc.root_pin, &pc.policy, net_id, 1, 1, &pc.core_spki_der,
+        0x0007, 1, [10, 20, 3, 7], now_us.saturating_sub(120_000_000), now_us + 3600 * 1_000_000,
+    );
+    let live_ep = format!("direct://127.0.0.1:{free_port}");
+    let dead_ep = format!("direct://127.0.0.1:{closed_port}");
+    let base_edge = render_edge_toml(&pc, &slot, None, None, false, &Entrance::loopback(free_port));
+    let edge_text = base_edge.replace(
+        &format!("endpoint = \"{live_ep}\""),
+        &format!("endpoint = \"{dead_ep}\"\nendpoints = [\"{live_ep}\"]"),
+    );
+    assert!(edge_text.contains("endpoints = ["), "edge text: {edge_text}");
+    let edge_cfg = crate::config::v4::load::runtime_from_text(&edge_text).unwrap();
+    let plan = crate::config::v4::plan::RuntimePlan::new(&edge_cfg).unwrap();
+    let candidates = plan.as_edge().unwrap().outgoing_all();
+    assert_eq!(candidates.len(), 2);
+    let edge_prov = match Material::from_config(&edge_cfg).unwrap().provision(now_us).unwrap() {
+        ProvisionedMaterial::Edge(e) => e,
+        _ => unreachable!(),
+    };
+    // Build Core acceptor from a matching single-listener Core doc with no aliases.
+    let core_text = super::super::super::control_provision::render_core_toml(
+        &pc, &slot, None, "10.20.3.7/32=edge1", &Entrance::loopback(free_port), "",
+    );
+    let core_cfg = crate::config::v4::load::runtime_from_text(&core_text).unwrap();
+    let core_prov = match Material::from_config(&core_cfg).unwrap().provision(now_us).unwrap() {
+        ProvisionedMaterial::Core(c) => c,
+        _ => unreachable!(),
+    };
+    let listener = std::net::TcpListener::bind(("127.0.0.1", free_port)).unwrap();
+    let acceptor = core_prov.core_acceptor().unwrap();
+    let client = edge_prov.edge_client().unwrap();
+    std::thread::scope(|s| {
+        let server = s.spawn(|| {
+            let (tcp, _) = listener.accept().unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let transport = boreas_tunnel::v4_transport::DirectIngress::new().accept(tcp, deadline).unwrap();
+            acceptor.accept(transport, now_us).expect("Core accepts Edge that failed over")
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let (transport, chosen) = super::try_edge_candidates(candidates, |cand| {
+            let host_port = cand.direct_host_port().unwrap();
+            boreas_tunnel::v4_transport::dial_direct_resolved(
+                &boreas_tunnel::v4_transport::SystemDialer,
+                &boreas_tunnel::ws_endpoint::SystemWsEndpointResolver,
+                host_port.0,
+                host_port.1,
+                deadline,
+            ).map_err(RunError::Dial)
+        }).expect("Edge fails over to second candidate");
+        assert_eq!(chosen, 1, "must have selected the second (live) candidate");
+        let inner = client.connect(transport, now_us).expect("mTLS handshake on second candidate");
         drop(inner);
         server.join().unwrap();
     });

@@ -340,6 +340,7 @@ const EDGE_KEYS: &[&str] = &[
     "routing",
     "business",
     "hop",
+    "endpoints",
 ];
 const CORE_KEYS: &[&str] = &[
     "version",
@@ -396,6 +397,7 @@ const LISTENER_KEYS: &[&str] = &[
     "transport",
     "address",
     "advertise",
+    "advertise-aliases",
     "random-path",
     "fallback-page",
     "certificate-chain",
@@ -577,6 +579,16 @@ fn parse_edge_document(table: &Table) -> Result<Config, ConfigError> {
 
     let instance = instance(table)?;
     let endpoint = endpoint_field(table, "endpoint", top("endpoint"))?;
+    let endpoints = endpoint_array_field(table, "endpoints", top("endpoints"))?;
+    let endpoint_count = 1 + endpoints.len();
+    if endpoint_count > super::model::MAX_ALTERNATE_LOCATORS {
+        return Err(fail(ErrorCode::Range, top("endpoints")));
+    }
+    for alt in &endpoints {
+        if alt.kind() != endpoint.kind() || alt == &endpoint || endpoints.iter().filter(|e| e == &alt).count() > 1 {
+            return Err(fail(ErrorCode::EndpointAdvertiseMismatch, top("endpoints")));
+        }
+    }
     let requested_wss = parse_ping_interval(
         table,
         "wss-ping-interval-seconds",
@@ -658,6 +670,7 @@ fn parse_edge_document(table: &Table) -> Result<Config, ConfigError> {
         routing,
         body: Body::Edge(Edge {
             endpoint,
+            endpoints,
             address,
             credential: private,
             certificate,
@@ -1274,6 +1287,25 @@ fn listener(entry: &Value, index: u16) -> Result<Listener, ConfigError> {
     if advertise.kind() != expected {
         return Err(fail(ErrorCode::EndpointAdvertiseMismatch, at("advertise")));
     }
+    let advertise_aliases = endpoint_array_field(table, "advertise-aliases", at("advertise-aliases"))?;
+    if 1 + advertise_aliases.len() > super::model::MAX_ALTERNATE_LOCATORS {
+        return Err(fail(ErrorCode::Range, at("advertise-aliases")));
+    }
+    for alt in &advertise_aliases {
+        if alt.kind() != advertise.kind() || alt == &advertise || advertise_aliases.iter().filter(|e| e == &alt).count() > 1 {
+            return Err(fail(ErrorCode::EndpointAdvertiseMismatch, at("advertise-aliases")));
+        }
+        let alt_loc: Result<boreas_tunnel::v4_endpoint::V4Endpoint, _> = alt.as_str().parse();
+        let primary_loc: Result<boreas_tunnel::v4_endpoint::V4Endpoint, _> = advertise.as_str().parse();
+        let same_origin = match (alt_loc.ok().and_then(|u| u.wss_url().cloned()), primary_loc.ok().and_then(|u| u.wss_url().cloned())) {
+            (Some(a), Some(b)) => a.port() == b.port() && a.path() == b.path(),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_origin {
+            return Err(fail(ErrorCode::EndpointAdvertiseMismatch, at("advertise-aliases")));
+        }
+    }
     if table.get("random-path").is_some() && transport != Transport::Wss {
         return Err(fail(ErrorCode::ListenerFieldScope, at("random-path")));
     }
@@ -1313,6 +1345,7 @@ fn listener(entry: &Value, index: u16) -> Result<Listener, ConfigError> {
         transport,
         bind,
         advertise,
+        advertise_aliases,
         fallback_page,
         tls,
     })
@@ -1410,6 +1443,17 @@ fn bind_field(table: &Table, key: &str, path: FieldPath) -> Result<BindAddr, Con
         return Err(fail(ErrorCode::ListenerBindInvalid, path));
     }
     Ok(BindAddr::from_checked(socket))
+}
+
+fn endpoint_array_field(table: &Table, key: &str, path: FieldPath) -> Result<Vec<Endpoint>, ConfigError> {
+    let Some(value) = table.get(key) else { return Ok(Vec::new()); };
+    let arr = value.as_array().ok_or_else(|| fail(ErrorCode::CanonicalForm, path))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let raw = string_at(entry, path)?;
+        out.push(endpoint_value(raw, path)?);
+    }
+    Ok(out)
 }
 
 fn endpoint_field(table: &Table, key: &str, path: FieldPath) -> Result<Endpoint, ConfigError> {

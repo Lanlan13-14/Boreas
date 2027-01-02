@@ -10,7 +10,7 @@ use super::{
     source::Shape,
 };
 
-const USAGE: &str = "boreas config provision-core <out-dir> [<core-state-dir>] [--advertise <endpoint>] [--certificate-chain <pem> --private-key <pem>] [--port <port>] [--validity-hours <N>] [--net-id <32hex>] [--core-id <1..16>] [--overlay-prefix <A.B.C.D/16>] [--static] [--static-address <ipv4>] [--pool-range <first>-<last>] [--reuse-keys-from <provision-out-dir> | --root-keys-dir <dir> --ia-keys-dir <dir> --status-keys-dir <dir>] [--force]
+const USAGE: &str = "boreas config provision-core <out-dir> [<core-state-dir>] [--advertise <endpoint>] [--advertise-alias <endpoint>] [--certificate-chain <pem> --private-key <pem>] [--port <port>] [--validity-hours <N>] [--net-id <32hex>] [--core-id <1..16>] [--overlay-prefix <A.B.C.D/16>] [--static] [--static-address <ipv4>] [--pool-range <first>-<last>] [--reuse-keys-from <provision-out-dir> | --root-keys-dir <dir> --ia-keys-dir <dir> --status-keys-dir <dir>] [--force]
                      boreas config provision-mesh <out-dir> --state-base /var/lib/boreas --core <id>:<host-ip>:<port> --core <id>:<host-ip>:<port> (2..=16 Cores) [--range <id>:<first>-<last>] [--relay <a>-<b>] [--limits-sessions <n>] [--limits-streams-per-session <n>] [--limits-buffer-bytes <n>] [--no-edge] [--force]
                      boreas config renew-status <core-toml> --signing-dir <dir>
                      boreas config issue-dynamic-edge <existing-core-toml> <out-dir> --signing-dir <dir> --device-id <u16> [--device-label <label>] [--static-address <ipv4>] [--static-reserve-ip <ipv4>] [--validity-hours <N>] [--lease-ttl-seconds <S>] [--udp-port <port>] [--root-keys-dir <dir>] [--ia-keys-dir <dir>] [--full-materials] [--force]
@@ -280,6 +280,7 @@ fn run_provision_core(args: &[String]) -> (u8, String, String) {
     let mut positional: Vec<&str> = Vec::new();
     let mut port = None;
     let mut advertise = None;
+    let mut advertise_aliases: Vec<String> = Vec::new();
     let (mut chain, mut key) = (None, None);
     let mut validity_hours = defaults.validity_hours;
     let mut net_id = defaults.net_id;
@@ -316,6 +317,13 @@ fn run_provision_core(args: &[String]) -> (u8, String, String) {
                     return (2, String::new(), "E_PROVISION_INVALID_ADVERTISE: expected direct://<ip-or-hostname>:<port> or wss://<host>[:<port>][/<path>]".into());
                 };
                 advertise = Some(endpoint);
+            }
+            "--advertise-alias" => {
+                i += 1;
+                let Some(Ok(endpoint)) = args.get(i).map(|raw| raw.parse::<V4Endpoint>()) else {
+                    return (2, String::new(), "E_PROVISION_INVALID_ADVERTISE_ALIAS: expected wss://host[:port]/path or direct://ip-or-host:port".into());
+                };
+                advertise_aliases.push(endpoint.to_string());
             }
             flag @ ("--certificate-chain" | "--private-key") => {
                 i += 1;
@@ -538,6 +546,7 @@ fn run_provision_core(args: &[String]) -> (u8, String, String) {
             pool_last,
             reuse_dirs,
             force,
+            advertise_aliases,
             ..Default::default()
         },
     ) {

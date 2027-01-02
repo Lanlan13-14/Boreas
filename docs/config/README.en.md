@@ -299,6 +299,12 @@ The bundle is all-or-nothing (21 keys): static documents carry none of them. Dyn
   material in `[hop]`; the Core process-owned allocator then handles allocation,
   ACK, renewal, release and quarantine. A config-only pool never authorizes a lease.
 
+**Multi-CDN domains and failover (WSS and Direct):** keep the preferred entry in `endpoint` (e.g. `wss://cn-cdn.example.com/tunnel`) and list alternative domains in `endpoints = ["wss://global-cdn.example.com/tunnel", ...]`. Every entry must share the `endpoint` scheme (no mixing WSS and Direct), be distinct, and total at most 8 including `endpoint`. On retryable path/transport failures (DNS failure, connect timeout, TLS outer failure, WS upgrade failure) Edge immediately tries the next domain in the same round; backoff applies only after all candidates fail, and the next round starts from the preferred `endpoint`. Identity/trust/admission refusals never rotate domains. Each candidate uses its own domain for TLS SNI and HTTP Host, and Core identity is still verified against the root-signed `core-hop` ML-DSA SPKI. Outer TLS verifies each candidate domain certificate (CDN edge cert or trusted SAN). Omitting `endpoints` preserves exact legacy behavior and `config_hash`. An Edge `endpoint` matches a Core public domain (`[[listen]].advertise` or one of that listener's `advertise-aliases`) with the same path.
+
+## `advertise-aliases` — array of strings / listener only / default `[]`
+
+Additional public domain aliases served by this exact same listener socket (for fronting one Core with different regional CDNs). Every alias must share the `advertise` scheme; WSS aliases must also share `advertise`'s port and path so one WSS ingress serves them all. Aliases must be distinct and total at most 8 including `advertise`. Core still binds only ONE local socket (`address`) — do not add duplicate `[[listen]]` entries. All locators are signed into `Endpoints`, and Edges issued by `issue-dynamic-edge` / `issue-static-edge` / `invite` automatically receive `endpoints` fallbacks. With `provision-core`, pass repeatable `--advertise-alias <wss-url>`.
+
 ## WSS fallback page
 
 If a WSS listener sets `fallback-page = true` (the default is `false`), a browser

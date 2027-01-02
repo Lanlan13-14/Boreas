@@ -225,6 +225,12 @@ revocation 範圍、靜態地址指派或動態位址束含有效窗）。**`che
   （`E_POOL_REQUIRES_DYNAMIC` / `E_MISSING_FIELD`），static 條目不可落入 pool
   （`E_STATIC_IN_POOL`）。Core 啟用 `dynamic = true` 時須配置非空 `pool`；Core 與動態 Edge 的 `[hop]` 必須攜帶完整的 21 鍵簽章動態束（directory、fence、device-identity、issuer 授權、epoch、租約時長與獨立 pin 的防回滾 head），動態 Edge 另需 `[credential].device-mldsa65-private`。
 
+**多 CDN 域名與故障切換（WSS 和 Direct 均可用）**：首選仍寫在 `endpoint`（例如 `wss://cn-cdn.example.com/tunnel`），備選域名寫在 `endpoints = ["wss://global-cdn.example.com/tunnel", ...]`。規則：`endpoints` 所有項目必須與 `endpoint` 同 scheme（不可混用 WSS 和 Direct），互不重複，含 `endpoint` 最多 8 個。切換行為：若遇到網路/路徑類失敗（DNS 失敗、連線超時、TLS 外層失敗、WS 升級失敗），同一輪內立即嘗試下一個備選域名；所有候選都失敗後才進入指數退避，下一輪重新從首選開始。身份/信任/准入拒絕類錯誤絕不換域名，立即失敗。每個候選用各自域名做 TLS SNI 和 HTTP Host；Core 身份仍由根簽名的 `core-hop` ML-DSA 公鑰指紋驗證。外層 TLS 驗證每個候選域名的憑證（CDN 邊緣憑證或受信 SAN）。不配置 `endpoints` 時行為與雜湊不變。
+
+## `advertise-aliases` — 字串陣列 / listener / 預設 `[]`
+
+同一監聽 socket 額外服務的公開域名列表（用於一臺 Core 套多個地域 CDN）。每個別名必須與 `advertise` 同 scheme；WSS 別名還必須與 `advertise` 同連接埠和路徑；不可重複，含 `advertise` 最多 8 個。Core 只開一個本機 socket（`address`），不可為同一 transport 寫多條 `[[listen]]`。所有域名會簽入 `Endpoints`，`issue-dynamic-edge` / `issue-static-edge` / `invite` 簽出的 Edge 會自動帶 `endpoints` 備選。`provision-core` 可重複傳 `--advertise-alias <wss-url>`。
+
 ## WSS 回落頁
 
 WSS listener 設 `fallback-page = true`（預設 `false`）時，瀏覽器送出不帶 Upgrade 頭的普通
