@@ -592,8 +592,9 @@ pub fn dial_direct(
 /// Dial the Direct class from a `(host, port)` pair, resolving DNS hostnames
 /// through the same bounded resolver and latency race WSS uses.
 ///
-/// If `host` parses as an [`IpAddr`] it is dialled directly through
-/// [`dial_lowest_latency`] (single candidate — resolver never consulted).
+/// If `host` parses as an [`IpAddr`] it uses the exact plain [`dial_direct`]
+/// single-socket path (resolver never consulted); a single resolved domain
+/// address does the same.
 /// Otherwise `resolver.resolve(host, port, deadline)` supplies the candidate
 /// set (the resolver already caps at [`MAX_DIAL_ADDRESSES`], deduplicates and
 /// follows A/AAAA/CNAME via the system resolver); an empty result is rejected
@@ -607,21 +608,23 @@ pub fn dial_direct_resolved(
     deadline: Instant,
 ) -> Result<TransportSession, V4TransportError> {
     remaining(deadline)?;
-    let tcp = match host.parse::<IpAddr>() {
-        Ok(ip) => dial_lowest_latency(dialer, &[SocketAddr::new(ip, port)], deadline)?,
-        Err(_) => {
-            let addresses = resolver
-                .resolve(host, port, deadline)
-                .map_err(|error| V4TransportError::Resolve(error.kind()))?;
-            if addresses.is_empty() {
-                return Err(V4TransportError::Resolve(io::ErrorKind::InvalidInput));
-            }
-            if addresses.len() > MAX_DIAL_ADDRESSES {
-                return Err(V4TransportError::Resolve(io::ErrorKind::InvalidInput));
-            }
-            remaining(deadline)?;
-            dial_lowest_latency(dialer, &addresses, deadline)?
-        }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return dial_direct(dialer, SocketAddr::new(ip, port), deadline);
+    }
+    let addresses = resolver
+        .resolve(host, port, deadline)
+        .map_err(|error| V4TransportError::Resolve(error.kind()))?;
+    if addresses.is_empty() || addresses.len() > MAX_DIAL_ADDRESSES {
+        return Err(V4TransportError::Resolve(io::ErrorKind::InvalidInput));
+    }
+    remaining(deadline)?;
+    let tcp = if addresses.len() == 1 {
+        // Single resolved address: identical path to plain IP Direct.
+        dialer
+            .dial(addresses[0], deadline)
+            .map_err(|error| V4TransportError::Dial(error.kind()))?
+    } else {
+        dial_lowest_latency(dialer, &addresses, deadline)?
     };
     remaining(deadline)?;
     Ok(TransportSession {
