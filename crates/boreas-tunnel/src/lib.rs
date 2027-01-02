@@ -179,6 +179,8 @@ pub use tls::{
     EstablishedInner, InnerTlsAcceptor, InnerTlsConnector, InnerTlsSession, OuterTlsAcceptor,
     OuterTlsConnector, PeerIdentity, PeerIdentityExtractor, TransportMode,
 };
+pub use v4_endpoint::{DirectTarget, V4Endpoint, V4EndpointError, V4Transport};
+pub use v4_transport::dial_direct_resolved;
 pub use ws_endpoint::{
     MAX_WS_REDIRECTS, RedirectChain, SystemWsEndpointResolver, WsEndpoint, WsEndpointError,
     WsEndpointResolver, WsScheme, WsUrl,

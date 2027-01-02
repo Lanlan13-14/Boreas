@@ -407,6 +407,96 @@ fn direct_dial_reports_a_connect_failure_as_a_dial_error() {
     );
 }
 
+/// Resolver stub returning fixed candidates; records whether it was consulted.
+struct FixedResolver {
+    addresses: Vec<SocketAddr>,
+    calls: AtomicUsize,
+}
+
+impl crate::ws_endpoint::WsEndpointResolver for FixedResolver {
+    fn resolve(
+        &self,
+        _host: &str,
+        port: u16,
+        _deadline: Instant,
+    ) -> io::Result<Vec<SocketAddr>> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        Ok(self
+            .addresses
+            .iter()
+            .map(|address| SocketAddr::new(address.ip(), port))
+            .collect())
+    }
+}
+
+#[test]
+fn dial_direct_resolved_hostname_resolves_and_dials_direct_class() {
+    let (listener, address) = loopback();
+    let server = thread::spawn(move || {
+        let (mut tcp, _) = listener.accept().expect("accept");
+        tcp.write_all(b"HWv1").expect("write");
+        tcp.flush().expect("flush");
+    });
+    let resolver = FixedResolver {
+        addresses: vec![address],
+        calls: AtomicUsize::new(0),
+    };
+    let session = dial_direct_resolved(
+        &SystemDialer,
+        &resolver,
+        "core1.example.test",
+        address.port(),
+        deadline_in(5),
+    )
+    .expect("resolved direct dial");
+    assert_eq!(resolver.calls.load(Ordering::Relaxed), 1);
+    assert_eq!(session.class(), V4Transport::Direct);
+    assert_eq!(session.keepalive(), None);
+    let mut stream = session.into_stream();
+    read_exact_within(&mut stream, b"HWv1");
+    server.join().expect("server");
+}
+
+#[test]
+fn dial_direct_resolved_ip_literal_skips_resolver() {
+    let (listener, address) = loopback();
+    let server = thread::spawn(move || {
+        let (_tcp, _) = listener.accept().expect("accept");
+    });
+    let session = dial_direct_resolved(
+        &SystemDialer,
+        &NoResolve,
+        "127.0.0.1",
+        address.port(),
+        deadline_in(5),
+    )
+    .expect("ip direct dial");
+    assert_eq!(session.class(), V4Transport::Direct);
+    assert_eq!(session.keepalive(), None);
+    drop(session);
+    server.join().expect("server");
+}
+
+#[test]
+fn dial_direct_resolved_rejects_empty_resolution() {
+    let resolver = FixedResolver {
+        addresses: Vec::new(),
+        calls: AtomicUsize::new(0),
+    };
+    let error = dial_direct_resolved(
+        &SystemDialer,
+        &resolver,
+        "core1.example.test",
+        7443,
+        deadline_in(5),
+    )
+    .err();
+    assert!(
+        matches!(error, Some(V4TransportError::Resolve(_))),
+        "expected Resolve(..), got {error:?}"
+    );
+}
+
 #[test]
 fn expired_deadline_fails_before_any_dial_and_budget_overflow_is_explicit() {
     let dialer = CountingDialer::default();

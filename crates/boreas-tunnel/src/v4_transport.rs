@@ -151,7 +151,7 @@
 
 use std::{
     fmt, io,
-    net::{SocketAddr, TcpStream},
+    net::{IpAddr, SocketAddr, TcpStream},
     time::{Duration, Instant},
 };
 
@@ -493,6 +493,9 @@ pub fn dial_lowest_latency(
     addresses: &[SocketAddr],
     deadline: Instant,
 ) -> Result<TcpStream, V4TransportError> {
+    if addresses.is_empty() {
+        return Err(V4TransportError::Dial(io::ErrorKind::InvalidInput));
+    }
     dialer
         .connect_candidates(addresses, deadline)
         .map_err(|error| {
@@ -578,6 +581,48 @@ pub fn dial_direct(
     let tcp = dialer
         .dial(address, deadline)
         .map_err(|error| V4TransportError::Dial(error.kind()))?;
+    remaining(deadline)?;
+    Ok(TransportSession {
+        stream: Box::new(DeadlineIo::new(tcp, deadline, false)),
+        class: V4Transport::Direct,
+        keepalive: None,
+    })
+}
+
+/// Dial the Direct class from a `(host, port)` pair, resolving DNS hostnames
+/// through the same bounded resolver and latency race WSS uses.
+///
+/// If `host` parses as an [`IpAddr`] it is dialled directly through
+/// [`dial_lowest_latency`] (single candidate — resolver never consulted).
+/// Otherwise `resolver.resolve(host, port, deadline)` supplies the candidate
+/// set (the resolver already caps at [`MAX_DIAL_ADDRESSES`], deduplicates and
+/// follows A/AAAA/CNAME via the system resolver); an empty result is rejected
+/// and the slice is raced exactly as in [`dial_wss`]. Wraps identically to
+/// [`dial_direct`]: `class: V4Transport::Direct`, `keepalive: None`.
+pub fn dial_direct_resolved(
+    dialer: &dyn TransportDialer,
+    resolver: &dyn WsEndpointResolver,
+    host: &str,
+    port: u16,
+    deadline: Instant,
+) -> Result<TransportSession, V4TransportError> {
+    remaining(deadline)?;
+    let tcp = match host.parse::<IpAddr>() {
+        Ok(ip) => dial_lowest_latency(dialer, &[SocketAddr::new(ip, port)], deadline)?,
+        Err(_) => {
+            let addresses = resolver
+                .resolve(host, port, deadline)
+                .map_err(|error| V4TransportError::Resolve(error.kind()))?;
+            if addresses.is_empty() {
+                return Err(V4TransportError::Resolve(io::ErrorKind::InvalidInput));
+            }
+            if addresses.len() > MAX_DIAL_ADDRESSES {
+                return Err(V4TransportError::Resolve(io::ErrorKind::InvalidInput));
+            }
+            remaining(deadline)?;
+            dial_lowest_latency(dialer, &addresses, deadline)?
+        }
+    };
     remaining(deadline)?;
     Ok(TransportSession {
         stream: Box::new(DeadlineIo::new(tcp, deadline, false)),

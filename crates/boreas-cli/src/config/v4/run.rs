@@ -211,7 +211,7 @@ mod native {
         v4_hello_policy::{CoreTarget, EndpointRole, HelloPolicy, NetworkId},
         v4_inner_named::{NamedCoreAcceptor, NamedEdgeClient, VerifiedNamedInner},
         v4_session_policy::LocalCoreTarget,
-        v4_transport::{SystemDialer, dial_direct, dial_wss},
+        v4_transport::{SystemDialer, dial_direct_resolved, dial_wss},
         ws::WsKeepaliveInterval,
         ws_endpoint::SystemWsEndpointResolver,
     };
@@ -3234,9 +3234,14 @@ mod native {
             .checked_add(START_BUDGET)
             .ok_or(RunError::Deadline)?;
         let transport = match egress {
-            Egress::Direct { address, .. } => {
-                dial_direct(&SystemDialer, *address, deadline).map_err(RunError::Dial)?
-            }
+            Egress::Direct { host, port, .. } => dial_direct_resolved(
+                &SystemDialer,
+                &SystemWsEndpointResolver,
+                host,
+                *port,
+                deadline,
+            )
+            .map_err(RunError::Dial)?,
             Egress::Wss {
                 endpoint,
                 ping_interval,

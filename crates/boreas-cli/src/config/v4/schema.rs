@@ -162,7 +162,9 @@ impl ErrorCode {
             Self::EndpointUnsupportedScheme => {
                 "locator must be exact lowercase direct:// or wss://"
             }
-            Self::EndpointInvalidDirect => "direct locator is not a valid numeric endpoint",
+            Self::EndpointInvalidDirect => {
+                "direct locator is not a valid numeric IP or DNS hostname endpoint with a port"
+            }
             Self::EndpointInvalidWss => "wss locator is not a valid explicit WSS endpoint",
             Self::EndpointAdvertiseMismatch => {
                 "advertised locator scheme does not match the listener transport"

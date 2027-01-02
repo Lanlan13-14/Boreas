@@ -75,14 +75,22 @@ input; `show`/`digest` refusals go to stderr. See the error index at the end.
 | WSS HTTP redirects | 301/302/307/308 followed, max 5; wss→ws downgrade forbidden; loops refused; each follow re-dials + TLS + upgrade | automatic, no config |
 | Hostname resolves to multiple IPs | System-resolver results are deduplicated and capped at 16; batches of up to 4 TCP handshakes race, and after the first success the fastest TCP connect seen within 25ms wins; max 500ms per batch (non-ICMP, non-end-to-end latency). TLS/upgrade run only on that winner; if they fail, the other IPs in the batch are not retried | automatic |
 | Built-in browser page | `fallback-page = true`: GET/HEAD without Upgrade (any valid target, commonly `/`) returns the built-in page; never redirects | Core WSS `[[listen]].fallback-page` |
-| Hostname on Direct | No: `direct://` takes IP literals only | — |
+| Hostname on Direct | Yes: Edge `endpoint` and Core `[[listen]].advertise` accept `direct://<domain>:<port>`; dialled via the system resolver (A/AAAA/CNAME) with exactly the WSS multi-IP logic (max 16 deduplicated addresses, batches of up to 4 racing, non-blocking TCP race picks the fastest; no HTTP/TLS redirects). `provision-core --advertise direct://<domain>:<port>` works too (binds `0.0.0.0:<port>`) | Edge `endpoint`, Core `[[listen]].advertise`, `provision-core --advertise` |
 | Hostname on Core bind | No: `listen.address` takes IP:port literals only | — |
 | Random/rotating tunnel path | No: no `random-path` control; path comes from `advertise`/`endpoint` | — |
 | Static or dynamic addresses | Static assignments and signed dynamic lease allocation are supported; dynamic Edges need complete verified dynamic `[hop]` material | Edge `address`, Core `[addressing]`, dynamic `[hop]` |
 | BUSINESS IPv4 forwarding | Explicit `[business]` enables ACL-limited encrypted UDP/TCP forwarding over Linux TUN; on by default, `[business].enabled = false` turns it off | `[business]`, signed `RouteGrant`, TUN |
 
 > Hostnames / DNS / redirects are **endpoint**-layer capabilities (the
-> `advertise`/`endpoint` locators); Edge `address = "10.20.1.20/32"` is always an overlay address.
+> `advertise`/`endpoint` locators, for Direct as well as WSS); Edge
+> `address = "10.20.1.20/32"` is always an overlay address.
+>
+> **Security boundary**: a hostname is only an addressing entry point. After
+> connecting, the peer Core is still strictly authenticated by the
+> root-signed `core-hop` public-key fingerprint (ML-DSA certificate SPKI
+> check bound to `core-hop`), so DNS hijack/poisoning can only cause a
+> connection failure (availability risk) — a forged Core cannot pass
+> authentication.
 
 ## Minimal Edge sample (schema fixture)
 
@@ -104,7 +112,7 @@ policy = "fixture-policy"
 
 The TOML shape is identical to the schema test's positive fixture. The `fixture-*` values above are test labels, not signed network material, so `check` passes structure validation but startup cannot use this sample as a real node.
 
-- `endpoint` (required on Edge; forbidden on Core): `direct://IP:port` accepts IP literals only; `wss://host[:port][/path]` accepts a DNS hostname or IP literal (default port 443). The system resolver handles A/AAAA records; CNAME is configured at DNS, not TOML. TLS verifies against the original hostname; IP literals are checked against an IP SAN. Maximum locator length is 1024 ASCII bytes; query, fragment and userinfo are refused. Must exactly match a Core `advertise`.
+- `endpoint` (required on Edge; forbidden on Core): `direct://IP-or-hostname:port` accepts an IP literal or a DNS hostname (resolved at dial time with the same multi-IP race as WSS; no HTTP/TLS redirects); `wss://host[:port][/path]` accepts a DNS hostname or IP literal (default port 443). The system resolver handles A/AAAA records; CNAME is configured at DNS, not TOML. TLS verifies against the original hostname; IP literals are checked against an IP SAN. Maximum locator length is 1024 ASCII bytes; query, fragment and userinfo are refused. Must exactly match a Core `advertise`.
 - `address` (optional): a static overlay address, which must be a canonical `/32`
   host address (`E_ADDRESS_NOT_HOST32`). If omitted, the Edge selects the dynamic path:
   it must carry complete administrator-issued `[hop]` dynamic material bound to the

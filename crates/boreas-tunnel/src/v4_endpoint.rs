@@ -8,6 +8,98 @@ use std::{
     str::FromStr,
 };
 
+/// IP-literal check used before the DNS-hostname path: a host that looks like an
+/// IPv4 literal must parse as one (rejecting ambiguous spellings such as octal,
+/// hex, leading-zero or short forms), never fall through to hostname validation.
+fn looks_like_ipv4_literal(host: &str) -> bool {
+    // A hostname label may also be all-numeric; only a host whose first label
+    // is numeric and whose every label is decimal digits can be an attempted
+    // IPv4 literal. `192.0.2.1` matches; `123.example` does not.
+    host.split('.')
+        .all(|label| !label.is_empty() && label.bytes().all(|b| b.is_ascii_digit()))
+        && host.contains('.')
+}
+
+/// Canonical ASCII DNS hostname check shared with the locator parser: non-empty
+/// labels, each 1..=63 chars, ASCII alphanumeric or `-`, never starting or
+/// ending with `-`. An optional single trailing dot is stripped by the caller
+/// (matching [`WsUrl`] canonicalization); `..` therefore still fails here
+/// because a remaining empty label is rejected. More than 253 bytes fails.
+fn canonical_dns_hostname(host: &str) -> Option<String> {
+    if host.is_empty() || host.len() > 253 || !host.is_ascii() {
+        return None;
+    }
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if host.is_empty() {
+        return None;
+    }
+    for label in host.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return None;
+        }
+    }
+    Some(host.to_ascii_lowercase())
+}
+
+/// The dial target of a `direct://` locator: either a validated numeric IP
+/// literal or a canonical (lowercase, trailing-dot-stripped) ASCII DNS
+/// hostname. Display of the Address variant is byte-identical to the historical
+/// `SocketAddr` form ([`IpAddr::to_canonical`] already applied at parse time).
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub enum DirectTarget {
+    Address(SocketAddr),
+    Hostname { host: String, port: u16 },
+}
+
+impl DirectTarget {
+    /// The host string suitable for resolution: canonical IP text for
+    /// [`Self::Address`] (owned, since no text is stored), the stored
+    /// lowercase hostname for [`Self::Hostname`] (borrowed).
+    pub fn host(&self) -> std::borrow::Cow<'_, str> {
+        match self {
+            DirectTarget::Address(address) => {
+                std::borrow::Cow::Owned(address.ip().to_string())
+            }
+            DirectTarget::Hostname { host, .. } => std::borrow::Cow::Borrowed(host.as_str()),
+        }
+    }
+
+    pub fn port(&self) -> u16 {
+        match self {
+            DirectTarget::Address(address) => address.port(),
+            DirectTarget::Hostname { port, .. } => *port,
+        }
+    }
+
+    /// `Some(address)` only for an IP literal; `None` for a DNS hostname.
+    pub fn socket_addr(&self) -> Option<SocketAddr> {
+        match self {
+            DirectTarget::Address(address) => Some(*address),
+            DirectTarget::Hostname { .. } => None,
+        }
+    }
+
+    pub fn is_hostname(&self) -> bool {
+        matches!(self, DirectTarget::Hostname { .. })
+    }
+}
+
+impl fmt::Display for DirectTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DirectTarget::Address(address) => write!(f, "{address}"),
+            DirectTarget::Hostname { host, port } => write!(f, "{host}:{port}"),
+        }
+    }
+}
+
 use crate::ws_endpoint::WsUrl;
 
 /// Shared limit for v4 configuration and endpoint objects, including scheme.
@@ -24,7 +116,7 @@ pub struct V4Endpoint(Locator);
 
 #[derive(Clone, Eq, Hash, PartialEq)]
 enum Locator {
-    Direct(SocketAddr),
+    Direct(DirectTarget),
     Wss(WsUrl),
 }
 
@@ -40,7 +132,7 @@ impl fmt::Display for V4EndpointError {
         f.write_str(match self {
             Self::UnsupportedScheme => "endpoint requires direct:// or wss://",
             Self::InvalidDirect => {
-                "invalid Direct endpoint; expected a numeric unicast address and port"
+                "invalid Direct endpoint; expected a numeric unicast address or DNS hostname and port"
             }
             Self::InvalidWss => "invalid WSS endpoint; expected wss://host[:port][/path]",
         })
@@ -57,9 +149,31 @@ impl V4Endpoint {
         }
     }
 
+    /// Backward-compatible: `Some` only when the host is an IP literal.
+    /// Domain hosts return `None`; such callers must not dial via this
+    /// method — use [`Self::direct_host_port`] / [`Self::direct_target`]
+    /// with resolution instead.
     pub fn direct_address(&self) -> Option<SocketAddr> {
-        match self.0 {
-            Locator::Direct(address) => Some(address),
+        match &self.0 {
+            Locator::Direct(target) => target.socket_addr(),
+            Locator::Wss(_) => None,
+        }
+    }
+
+    /// `(host, port)` for a Direct locator. For an IP literal the host is
+    /// its canonical text; for a DNS hostname it is the lowercase,
+    /// trailing-dot-stripped hostname. `None` for WSS.
+    pub fn direct_host_port(&self) -> Option<(std::borrow::Cow<'_, str>, u16)> {
+        match &self.0 {
+            Locator::Direct(target) => Some((target.host(), target.port())),
+            Locator::Wss(_) => None,
+        }
+    }
+
+    /// The full Direct dial target (IP literal or DNS hostname). `None` for WSS.
+    pub fn direct_target(&self) -> Option<&DirectTarget> {
+        match &self.0 {
+            Locator::Direct(target) => Some(target),
             Locator::Wss(_) => None,
         }
     }
@@ -89,21 +203,67 @@ impl FromStr for V4Endpoint {
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         if let Some(authority) = value.strip_prefix("direct://") {
-            // SocketAddr itself accepts numeric IPv6 scope ids. Locators are
-            // portable across peers and cannot depend on a local interface id.
-            if authority.len() > 64 || authority.contains('%') {
+            if value.len() > MAX_V4_ENDPOINT_BYTES || authority.contains('%') {
                 return Err(V4EndpointError::InvalidDirect);
             }
-            let address: SocketAddr = authority
+            // Bracketed form is always an IPv6 literal (SocketAddr itself
+            // accepts numeric IPv6 scope ids; `%` is rejected above because
+            // locators cannot depend on a local interface id).
+            if authority.starts_with('[') {
+                let address: SocketAddr = authority
+                    .parse()
+                    .map_err(|_| V4EndpointError::InvalidDirect)?;
+                if address.port() == 0 || !is_usable_ip(address.ip()) {
+                    return Err(V4EndpointError::InvalidDirect);
+                }
+                return Ok(Self(Locator::Direct(DirectTarget::Address(
+                    SocketAddr::new(address.ip().to_canonical(), address.port()),
+                ))));
+            }
+            // Reject any authority punctuation that cannot appear in an
+            // `host:port` pair (userinfo, path, query, fragment, brackets).
+            if authority.is_empty()
+                || authority.bytes().any(|b| {
+                    matches!(b, b'@' | b'?' | b'#' | b'/' | b'\\' | b'[' | b']')
+                })
+            {
+                return Err(V4EndpointError::InvalidDirect);
+            }
+            let (host, port_str) = authority
+                .rsplit_once(':')
+                .ok_or(V4EndpointError::InvalidDirect)?;
+            if host.contains(':') || host.is_empty() || port_str.is_empty() {
+                return Err(V4EndpointError::InvalidDirect);
+            }
+            if !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(V4EndpointError::InvalidDirect);
+            }
+            let port: u16 = port_str
                 .parse()
                 .map_err(|_| V4EndpointError::InvalidDirect)?;
-            if address.port() == 0 || !is_usable_ip(address.ip()) {
+            if port == 0 {
                 return Err(V4EndpointError::InvalidDirect);
             }
-            return Ok(Self(Locator::Direct(SocketAddr::new(
-                address.ip().to_canonical(),
-                address.port(),
-            ))));
+            // Numeric IPv4: require exact canonical form so ambiguous
+            // spellings (leading zeros, short/hex forms) never silently
+            // become hostnames.
+            if let Ok(ip) = host.parse::<IpAddr>() {
+                if !is_usable_ip(ip) {
+                    return Err(V4EndpointError::InvalidDirect);
+                }
+                return Ok(Self(Locator::Direct(DirectTarget::Address(
+                    SocketAddr::new(ip.to_canonical(), port),
+                ))));
+            }
+            if looks_like_ipv4_literal(host) {
+                return Err(V4EndpointError::InvalidDirect);
+            }
+            let host = canonical_dns_hostname(host)
+                .ok_or(V4EndpointError::InvalidDirect)?;
+            return Ok(Self(Locator::Direct(DirectTarget::Hostname {
+                host,
+                port,
+            })));
         }
         if value.starts_with("wss://") {
             if value.len() > MAX_V4_ENDPOINT_BYTES {
@@ -139,7 +299,7 @@ impl fmt::Debug for V4Endpoint {
 impl fmt::Display for V4Endpoint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.0 {
-            Locator::Direct(address) => write!(f, "direct://{address}"),
+            Locator::Direct(target) => write!(f, "direct://{target}"),
             Locator::Wss(url) => write!(f, "{url}"),
         }
     }
@@ -168,6 +328,16 @@ mod tests {
                 V4Transport::Direct,
             ),
             (
+                "direct://host:443",
+                "direct://host:443",
+                V4Transport::Direct,
+            ),
+            (
+                "direct://CORE1.Example.Test.:7443",
+                "direct://core1.example.test:7443",
+                V4Transport::Direct,
+            ),
+            (
                 "wss://CORE.example.:443/a/../node",
                 "wss://core.example/node",
                 V4Transport::Wss,
@@ -182,9 +352,20 @@ mod tests {
             assert_eq!(endpoint.transport(), transport);
             assert_eq!(endpoint.to_string(), canonical);
             assert_eq!(canonical.parse::<V4Endpoint>().unwrap(), endpoint);
+            // direct_address() is Some only for IP-literal Direct hosts.
+            let expect_ip = transport == V4Transport::Direct
+                && !input.starts_with("direct://host")
+                && !input.contains("Example");
+            assert_eq!(endpoint.direct_address().is_some(), expect_ip, "{input}");
             assert_eq!(
-                endpoint.direct_address().is_some(),
-                transport == V4Transport::Direct
+                endpoint.direct_host_port().is_some(),
+                transport == V4Transport::Direct,
+                "{input}"
+            );
+            assert_eq!(
+                endpoint.direct_target().is_some(),
+                transport == V4Transport::Direct,
+                "{input}"
             );
             assert_eq!(
                 endpoint.wss_url().is_some(),
@@ -201,7 +382,15 @@ mod tests {
             "WSS://host/path",
             "tls://host:443",
             "host:443",
-            "direct://host:443",
+            "direct://-bad:443",
+            "direct://bad-.example:443",
+            "direct://a..b:443",
+            "direct://user@host:443",
+            "direct://host:443/path",
+            "direct://host:0",
+            "direct://host",
+            "direct://host:65536",
+            "direct://ho_st:443",
             "direct://192.0.2.1",
             "direct://192.0.2.1:0",
             "direct://192.0.2.1:65536",
@@ -227,6 +416,36 @@ mod tests {
         ] {
             assert!(input.parse::<V4Endpoint>().is_err(), "accepted {input:?}");
         }
+    }
+
+    #[test]
+    fn direct_hostname_canonicalizes_case_and_trailing_dot_and_exposes_host_port() {
+        let endpoint: V4Endpoint = "direct://CORE1.Example.Test.:7443".parse().unwrap();
+        assert_eq!(endpoint.to_string(), "direct://core1.example.test:7443");
+        assert_eq!(endpoint.direct_address(), None);
+        let (host, port) = endpoint.direct_host_port().expect("direct");
+        assert_eq!(host.as_ref(), "core1.example.test");
+        assert_eq!(port, 7443);
+        let target = endpoint.direct_target().expect("target");
+        assert!(target.is_hostname());
+        assert_eq!(target.socket_addr(), None);
+        assert_eq!(target.port(), 7443);
+        assert_eq!(target.host().as_ref(), "core1.example.test");
+        // Round-trip: the canonical string parses to an equal endpoint, and
+        // Display output is a fixed point of parse+Display.
+        assert_eq!(
+            endpoint.to_string().parse::<V4Endpoint>().unwrap(),
+            endpoint
+        );
+        // Numeric forms keep direct_address() semantics.
+        let numeric: V4Endpoint = "direct://127.0.0.1:7443".parse().unwrap();
+        assert_eq!(
+            numeric.direct_address(),
+            Some("127.0.0.1:7443".parse::<SocketAddr>().unwrap())
+        );
+        let (host, port) = numeric.direct_host_port().expect("direct");
+        assert_eq!(host.as_ref(), "127.0.0.1");
+        assert_eq!(port, 7443);
     }
 
     #[test]

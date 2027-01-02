@@ -4897,12 +4897,18 @@ pub fn dial_core(
     )
     .map_err(|_| StartupError::Authority)?;
     let transport = match endpoint.transport() {
-        V4Transport::Direct => v4_transport::dial_direct(
-            &SystemDialer,
-            endpoint.direct_address().ok_or(StartupError::Transport)?,
-            deadline,
-        )
-        .map_err(|_| StartupError::Transport)?,
+        V4Transport::Direct => {
+            let (host, port) =
+                endpoint.direct_host_port().ok_or(StartupError::Transport)?;
+            v4_transport::dial_direct_resolved(
+                &SystemDialer,
+                &SystemWsEndpointResolver,
+                &host,
+                port,
+                deadline,
+            )
+            .map_err(|_| StartupError::Transport)?
+        }
         V4Transport::Wss => {
             let url = endpoint.wss_url().ok_or(StartupError::Transport)?;
             let ws = boreas_tunnel::ws_endpoint::WsEndpoint::parse(&url.to_string())
@@ -4964,12 +4970,18 @@ pub fn dial_relay_core(
     )
     .map_err(|_| StartupError::Authority)?;
     let transport = match endpoint.transport() {
-        V4Transport::Direct => v4_transport::dial_direct(
-            &SystemDialer,
-            endpoint.direct_address().ok_or(StartupError::Transport)?,
-            deadline,
-        )
-        .map_err(|_| StartupError::Transport)?,
+        V4Transport::Direct => {
+            let (host, port) =
+                endpoint.direct_host_port().ok_or(StartupError::Transport)?;
+            v4_transport::dial_direct_resolved(
+                &SystemDialer,
+                &SystemWsEndpointResolver,
+                &host,
+                port,
+                deadline,
+            )
+            .map_err(|_| StartupError::Transport)?
+        }
         V4Transport::Wss => {
             let url = endpoint.wss_url().ok_or(StartupError::Transport)?;
             let ws = boreas_tunnel::ws_endpoint::WsEndpoint::parse(&url.to_string())

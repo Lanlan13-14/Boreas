@@ -363,9 +363,13 @@ impl EdgePlan {
 /// `PING`/`PONG` inside the tunnel, not an OS TCP keepalive.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Egress {
-    /// Literal Direct address, taken from the canonical locator.
+    /// Direct target host, taken from the canonical locator. For a numeric
+    /// locator this is the IP literal's canonical string; for a domain
+    /// locator it is the lowercase canonical DNS hostname. Dialling resolves
+    /// a hostname via the system resolver with the same multi-IP race as WSS.
     Direct {
-        address: SocketAddr,
+        host: String,
+        port: u16,
         /// Exact local Direct `PING`/`PONG` interval.
         ping_interval: WsKeepaliveInterval,
     },
@@ -385,9 +389,23 @@ impl Egress {
         }
     }
 
+    /// `Some((host, port))` for any Direct egress: an IP-literal host
+    /// string for numeric locators, or the canonical DNS hostname for
+    /// domain locators. `None` for WSS.
+    pub fn direct_host_port(&self) -> Option<(&str, u16)> {
+        match self {
+            Self::Direct { host, port, .. } => Some((host.as_str(), *port)),
+            Self::Wss { .. } => None,
+        }
+    }
+
+    /// `Some` only when the Direct host is a literal IP address. A domain
+    /// Direct egress deliberately has no `SocketAddr` until resolution.
     pub fn direct_address(&self) -> Option<SocketAddr> {
         match self {
-            Self::Direct { address, .. } => Some(*address),
+            Self::Direct { host, port, .. } => {
+                host.parse().ok().map(|ip| SocketAddr::new(ip, *port))
+            }
             Self::Wss { .. } => None,
         }
     }
@@ -433,10 +451,14 @@ fn egress_from(
     wss_ping_interval: Option<WsKeepaliveInterval>,
 ) -> Result<Egress, PlanError> {
     match locator.transport() {
-        V4Transport::Direct => Ok(Egress::Direct {
-            address: locator.direct_address().ok_or(PlanError::Locator)?,
-            ping_interval: direct_ping_interval.ok_or(PlanError::PingIntervalMissing)?,
-        }),
+        V4Transport::Direct => {
+            let (host, port) = locator.direct_host_port().ok_or(PlanError::Locator)?;
+            Ok(Egress::Direct {
+                host: host.into_owned(),
+                port,
+                ping_interval: direct_ping_interval.ok_or(PlanError::PingIntervalMissing)?,
+            })
+        }
         V4Transport::Wss => {
             let ping_interval = wss_ping_interval.ok_or(PlanError::PingIntervalMissing)?;
             let url = locator.wss_url().ok_or(PlanError::Locator)?.clone();

@@ -715,7 +715,7 @@ struct SessionGuard {
 6. **序列单调**：`seq` 按 `(net_id, core)` 单调；回退即整份作废（不取较大者）。
 7. **时间窗**：`issued ≤ now < expires`，时钟偏移 ≤ 300 s，`expires - issued ≤ 7 d`。
 8. **locator 结构**：1..=8，`(transport,url)` 不重复，按该键排序。
-9. **locator 语法**：`direct://` 必须是数值 `SocketAddr`，端口非 0、非 unspecified、非 multicast；`wss://` 必须是主机名或合法 IPv6 字面量 + 可选非 0 端口 + 可选路径，**无** query/fragment/userinfo，ASCII，总长 ≤ 1024。该解析器由 `v4_endpoint::V4Endpoint` 提供（负责人实现），本契约只消费。
+9. **locator 语法**：`direct://` 接受数值 `IP:port`（IPv4 或带方括号的 IPv6，端口非 0、非 unspecified、非 multicast）或合法 DNS 域名加非 0 端口（`direct://host:port`，无路径/query/fragment/userinfo，仅字母数字、`-` 与 `.` 分隔标签），Core 校验 `Endpoints` 的 `node_directory::validate_url` 与 Edge/Core 配置 `V4Endpoint` 遵循同一规则；`wss://` 必须是主机名或合法 IPv6 字面量 + 可选非 0 端口 + 可选路径，**无** query/fragment/userinfo，ASCII，总长 ≤ 1024。域名仅在拨号时经系统解析器解析（A/AAAA/CNAME），定位符解析本身离线、不发起网络请求；Core 身份仍由根签名 `core-hop` 绑定的 ML-DSA 公钥指纹认证。
 10. **能力位**：未知位置位 → 整份作废，不忽略。
 11. `priority`/`region`/`capacity` 只参与排序，不参与授权。
 

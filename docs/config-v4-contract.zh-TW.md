@@ -43,7 +43,7 @@ accept = []
 advertise = []
 ```
 
-Edge 的 `endpoint` 使用 `direct://IP:port`（只接受 IP 字面值）或 `wss://host[:port]/path`（可用 hostname 或 IP）。DNS/CNAME、多 IP TCP 競速、WSS HTTP 重定向和 listener 選項，請看[詳細 v4 設定參考](config/README.zh-TW.md)。靜態 Edge 使用網路管理員簽發的 `/32` `address` 與對應 `static-assignment` 材料；動態 Edge 省略頂層 `address` 與 `static-assignment*`，改在 `[hop]` 提供完整 21 鍵簽章動態束（directory、fence、device identity、issuer 授權、epoch、租約時長與防回滾 head），並在 `[credential]` 提供相符的 `device-mldsa65-private` 與 `device-mldsa65-private`。
+Edge 的 `endpoint` 使用 `direct://host:port`（IP 字面值或 DNS hostname，與 WSS 一樣走系統解析與多 IP TCP 競速）或 `wss://host[:port]/path`（可用 hostname 或 IP）。DNS/CNAME、多 IP TCP 競速、WSS HTTP 重定向和 listener 選項，請看[詳細 v4 設定參考](config/README.zh-TW.md)。靜態 Edge 使用網路管理員簽發的 `/32` `address` 與對應 `static-assignment` 材料；動態 Edge 省略頂層 `address` 與 `static-assignment*`，改在 `[hop]` 提供完整 21 鍵簽章動態束（directory、fence、device identity、issuer 授權、epoch、租約時長與防回滾 head），並在 `[credential]` 提供相符的 `device-mldsa65-private` 與 `device-mldsa65-private`。
 
 ## Core
 
@@ -81,7 +81,7 @@ advertise = []
 enabled = false
 ```
 
-Edge 的 `endpoint` 使用 `direct://IP:port`（只接受 IP 字面值）或 `wss://host[:port]/path`（可用 hostname 或 IP）。DNS/CNAME、多 IP TCP 競速、WSS HTTP 重定向和 listener 選項，請看[詳細 v4 設定參考](config/README.zh-TW.md)。Edge 的靜態位址由網路管理員簽發，並在 Core `[addressing].static` 保留相同位址；Core 和 Edge 使用相同 network ID、root pin 和簽章策略，各自保有私有憑據及 hop 材料。
+Edge 的 `endpoint` 使用 `direct://host:port`（IP 字面值或 DNS hostname，與 WSS 一樣走系統解析與多 IP TCP 競速）或 `wss://host[:port]/path`（可用 hostname 或 IP）。DNS/CNAME、多 IP TCP 競速、WSS HTTP 重定向和 listener 選項，請看[詳細 v4 設定參考](config/README.zh-TW.md)。Edge 的靜態位址由網路管理員簽發，並在 Core `[addressing].static` 保留相同位址；Core 和 Edge 使用相同 network ID、root pin 和簽章策略，各自保有私有憑據及 hop 材料。
 
 ## 監聽器與 Core 控制證據
 
