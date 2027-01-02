@@ -261,6 +261,7 @@ fn provision_static_core_and_edge_verify_without_dynamic_material() {
         .replacen("pool = [\"10.20.50.0/26\"]", "pool = []", 1);
     let static_flag_path = tmp.join("dynamic-flag-disabled.toml");
     fs::write(&static_flag_path, static_flag_text).expect("write altered Core");
+    set_mode(&static_flag_path, 0o600);
     let altered = load(&static_flag_path).expect("schema accepts empty static pool");
     assert_eq!(
         Material::from_config(&altered.config).unwrap_err(),
