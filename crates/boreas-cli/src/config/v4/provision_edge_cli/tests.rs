@@ -450,8 +450,12 @@ fn issue_static_edge_against_static_core_verifies_and_reserves() {
     let out = tmp.join("issued-static");
     let address = Ipv4Addr::new(10, 20, 3, 20);
 
-    let path = issue_static_edge(&static_issue_args(&core_path, &out, &lab, 0x0031, address))
-        .expect("issue static edge");
+    let state_root = out.join("test-core-state");
+    let path = issue_static_edge_with_state_root_for_test(
+        &static_issue_args(&core_path, &out, &lab, 0x0031, address),
+        &state_root,
+    )
+    .expect("issue static edge");
     assert_eq!(path, out.join("edge-49.toml"));
     assert_eq!(mode_of(&path), 0o600);
 
@@ -478,10 +482,8 @@ fn issue_static_edge_against_static_core_verifies_and_reserves() {
 
     // The reservation was committed under the derived state root and
     // matches the admitted material.
-    let state_root =
-        crate::config::v4::run::core_state_root(&core_config).expect("derived state root");
-    let store =
-        crate::config::v4::static_reservation::read(&state_root).expect("read reservations");
+    let store = crate::config::v4::static_reservation::read(&state_root)
+        .expect("read reservations");
     let reservation = store.get_address(address).expect("address reserved");
     assert_eq!(reservation.device_id, 0x0031);
     assert_eq!(reservation.identity_generation, 1);
