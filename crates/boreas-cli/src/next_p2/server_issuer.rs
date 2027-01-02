@@ -94,6 +94,13 @@ pub struct OfflineAuthorityMaterial {
     core_operational_b64: String,
     /// Verified dynamic bundle parameters copied from the Core document.
     dynamic: Option<DynamicParams>,
+    /// The full verified Core `Config`, cloned at load time from
+    /// `load::load` + `Material::provision` evidence, so admission
+    /// verification (`EdgeAdmission::verify`) and reservation checks can
+    /// run without re-reading the Core document from disk. `Config`
+    /// derives `Clone` (`config::v4::model`), so this is a cheap clone of
+    /// already-verified public material (no private keys).
+    core_cfg: crate::config::v4::model::Config,
     /// Route authority + grant template recovered from the Core document's
     /// `[business]` route grant. The grant envelope itself is per-device;
     /// the authority keys are recovered once and reused so server-side
@@ -303,6 +310,11 @@ impl OfflineAuthorityMaterial {
         // Verify the Core document end-to-end before trusting any of it.
         let loaded = load(core_toml).map_err(|e| e.to_string())?;
         let config_owned = loaded.into_runtime();
+        // Clone the verified Config up front so the stored `core_cfg` field
+        // owns its copy before the code below borrows pieces of
+        // `config_owned` (`config.hop`, `config.body`, ...). `Config`
+        // derives `Clone` in `config::v4::model`.
+        let core_cfg = config_owned.clone();
         let config = &config_owned;
         if config.role != Role::Core {
             return Err("E_SERVER_ISSUER_CORE_REQUIRED".into());
@@ -434,9 +446,224 @@ impl OfflineAuthorityMaterial {
             endpoint,
             core_operational_b64,
             dynamic,
+            core_cfg,
             route_template,
             next_device_id: std::sync::atomic::AtomicU16::new(DEFAULT_FIRST_DEVICE_ID),
         })
+    }
+
+    /// Whether this Core was provisioned with dynamic address leasing
+    /// (`dynamic: Some(..)` at load, `None` on a static Core).
+    pub fn is_dynamic(&self) -> bool {
+        self.dynamic.is_some()
+    }
+
+    /// This Core's permanent home slot (`1..=16`).
+    pub fn home_core_id(&self) -> u8 {
+        self.home_core_id
+    }
+
+    /// The verified Core `Config` captured at load time (full
+    /// `load` + `Material::provision` evidence). Admission verification
+    /// runs against exactly this document.
+    pub fn core_cfg(&self) -> &crate::config::v4::model::Config {
+        &self.core_cfg
+    }
+
+    /// Pick a device id encoding this Core's home slot that does not
+    /// collide with (a) the reservation store under `state_root`, (b) any
+    /// installed admitted-edge record under
+    /// `state_root/admitted-edges/`, or (c) the Core's own named bootstrap
+    /// Edge (`edge-device-id` in the Core `[hop]` table).
+    ///
+    /// Probes up to 240 candidate slots deterministically from `ordinal`
+    /// (the issuance ordinal): slot `2 + ((ordinal-1)*7 + attempt*13) % 250`,
+    /// keeping host slots `2..=251` (`device_id = ((home_core-1) << 8) | slot`).
+    /// If every probed candidate collides (saturated slot space), falls
+    /// back to the first candidate — the caller's durable ledger /
+    /// reservation authority will then refuse the duplicate rather than
+    /// this helper inventing an out-of-slot id. `home_core_id` is in
+    /// `1..=16` (provision-validated), so `u16::from(home_core_id) - 1`
+    /// never underflows.
+    pub fn pick_unused_device_id(&self, ordinal: u64, state_root: &std::path::Path) -> u16 {
+        let base_high = u16::from(self.home_core_id) - 1;
+        // The Core's named bootstrap Edge device id, if readable.
+        let named_edge_device_id = self
+            .core_hop
+            .get("edge-device-id")
+            .and_then(|v| v.as_integer());
+        // Reservation-store device ids under the Core state root.
+        let store = crate::config::v4::static_reservation::read(state_root).ok();
+        // Device ids already admitted under state_root/admitted-edges/.
+        let mut admitted_device_ids: Vec<i64> = Vec::new();
+        let admissions_dir =
+            state_root.join(crate::config::v4::edge_admission::DIRECTORY);
+        if let Ok(entries) = fs::read_dir(&admissions_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if let Some(record) = crate::config::v4::edge_admission::read_private(&path)
+                    .and_then(|text| {
+                        crate::config::v4::edge_admission::EdgeAdmission::parse(&text)
+                    })
+                {
+                    if let Some(device_id) = record.device_id() {
+                        admitted_device_ids.push(device_id);
+                    }
+                }
+            }
+        }
+        let mut first_candidate: Option<u16> = None;
+        for attempt in 0..240u16 {
+            let slot = 2 + ((ordinal.saturating_sub(1).saturating_mul(7)
+                + u64::from(attempt) * 13)
+                % 250) as u16;
+            if !(2..=251).contains(&slot) {
+                continue;
+            }
+            let cand = (base_high << 8) | slot;
+            if first_candidate.is_none() {
+                first_candidate = Some(cand);
+            }
+            if named_edge_device_id == Some(i64::from(cand)) {
+                continue;
+            }
+            if store
+                .as_ref()
+                .is_some_and(|s| s.get_device(cand).is_some())
+            {
+                continue;
+            }
+            if admitted_device_ids.contains(&i64::from(cand)) {
+                continue;
+            }
+            return cand;
+        }
+        // Saturated probe window: return the first candidate and let the
+        // durable ledger/reservation authority refuse the collision.
+        first_candidate.unwrap_or((base_high << 8) | 2)
+    }
+
+    /// Verify a freshly issued Edge artifact against this Core and install
+    /// it as an admitted Edge under `state_root`, reserving its static
+    /// address first when it has one.
+    ///
+    /// `state_root` MUST be the Core state root — the same path the
+    /// running Core derives its `admitted-edges/` directory from
+    /// (`StateRoot::derive(config).path`, whose `admitted-edges` child the
+    /// multiplexer lookup uses as `admissions`, with
+    /// `state_root = admissions.parent()` for the reservation check). In
+    /// the online invite runtime, `serve_invitation_socket(tcp,
+    /// core_state_dir)` receives `core_state_dir` which in production IS
+    /// that state root, so callers pass `core_state_dir` verbatim — NOT
+    /// `invite_state_dir(core_state_dir)`.
+    ///
+    /// Steps: expand the minimized credential bundle, project the signed
+    /// hop evidence (`EdgeAdmission::from_edge_hop` with the leaf SPKI from
+    /// the artifact certificate), run the full cryptographic + static
+    /// validity verification (`EdgeAdmission::verify` against the stored
+    /// verified Core config — Core VIP, named-Edge address, dynamic-pool
+    /// overlap, root signatures, policy digest, validity), then for static
+    /// artifacts refuse a different installed key already holding the
+    /// address (`STATIC_ADDRESS_TAKEN`), register/check the reservation
+    /// (`static_reservation::check_admission`, which creates
+    /// `<state_root>/static-reservations/` at mode 0700 via
+    /// `ensure_private_dir_chain` plus the store directory — confirmed in
+    /// `static_reservation.rs` `lock` and `ensure_store_dir`, so a freshly
+    /// created `state_root` works), and finally install the admission
+    /// record (`edge_admission::install`, 0700 dir / 0600 file, idempotent
+    /// by key-SHA-256 filename).
+    pub fn ensure_admission_for_artifact(
+        &self,
+        state_root: &std::path::Path,
+        artifact_bytes: &[u8],
+        now_us: u64,
+    ) -> Result<(), String> {
+        use crate::config::v4::edge_admission::EdgeAdmission;
+        let table: toml::Table = std::str::from_utf8(artifact_bytes)
+            .map_err(|_| "artifact utf8".to_owned())?
+            .parse()
+            .map_err(|_| "artifact toml".to_owned())?;
+        let full = crate::config::v4::credential_bundle::expand(&table)
+            .map_err(|e| format!("expand: {e:?}"))?
+            .unwrap_or(table);
+        let address: Option<Ipv4Addr> = full
+            .get("address")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.strip_suffix("/32").or(Some(s)))
+            .and_then(|s| s.parse().ok());
+        let hop = full
+            .get("hop")
+            .and_then(|v| v.as_table())
+            .ok_or("artifact missing hop")?;
+        let cert_pem = full
+            .get("credential")
+            .and_then(|v| v.as_table())
+            .and_then(|c| c.get("certificate"))
+            .and_then(|v| v.as_str())
+            .ok_or("artifact missing certificate")?;
+        let spki = openssl::x509::X509::from_pem(cert_pem.as_bytes())
+            .and_then(|c| c.public_key())
+            .and_then(|k| k.public_key_to_der())
+            .map_err(|e| format!("cert spki: {e}"))?;
+        let record = EdgeAdmission::from_edge_hop(hop, &spki, address)
+            .ok_or("incomplete hop evidence for admission")?;
+        let key_sha256 = record.verify(&self.core_cfg, now_us)?;
+        let admissions_dir =
+            state_root.join(crate::config::v4::edge_admission::DIRECTORY);
+        if let Some(addr) = record.static_address() {
+            // Pre-check: a *different* installed key must not already hold
+            // this static address. (Same key re-installs idempotently; its
+            // file is `{hex(key_sha256)}.toml`.) Reservation ownership
+            // itself is left to `check_admission`, the authority.
+            let own_name = format!(
+                "{}.toml",
+                key_sha256.iter().map(|b| format!("{b:02x}")).collect::<String>()
+            );
+            if let Ok(entries) = fs::read_dir(&admissions_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let is_own = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n == own_name);
+                    if is_own {
+                        continue;
+                    }
+                    if let Some(other) =
+                        crate::config::v4::edge_admission::read_private(&path)
+                            .and_then(|text| EdgeAdmission::parse(&text))
+                    {
+                        if other.static_address() == Some(addr)
+                            && other.device_id() != record.device_id()
+                        {
+                            return Err(
+                                "STATIC_ADDRESS_TAKEN: address already admitted to another Edge"
+                                    .to_owned(),
+                            );
+                        }
+                    }
+                }
+            }
+            // `check_admission` locks internally (creating
+            // `<state_root>/static-reservations/` 0700 via
+            // `ensure_store_dir`), inserts the reservation when missing,
+            // accepts an identical existing reservation, and rejects
+            // device/address mismatches.
+            crate::config::v4::static_reservation::check_admission(
+                state_root,
+                &self.core_cfg,
+                &record,
+                now_us,
+            )?;
+        }
+        crate::config::v4::edge_admission::install(&admissions_dir, key_sha256, &record)?;
+        if record.static_address().is_some() {
+            // Extra assert: the installed record provisions and passes the
+            // runtime reservation gate exactly as the Core lookup does.
+            let admitted = record.provision(&self.core_cfg, now_us)?;
+            crate::config::v4::static_reservation::check_admitted(state_root, &admitted)?;
+        }
+        Ok(())
     }
 
     /// Next device id this allocator would hand out (starts at
@@ -1083,3 +1310,187 @@ fn issue_route_grant_deterministic(
 #[cfg(all(test, feature = "openssl-inner-tls"))]
 #[path = "server_issuer_tests.rs"]
 mod tests;
+
+/// Inline tests for the admission/intent helpers added on
+/// [`OfflineAuthorityMaterial`] (`is_dynamic`, `pick_unused_device_id`,
+/// `ensure_admission_for_artifact`). Kept inside this file (not the
+/// external `server_issuer_tests.rs`) per task file ownership.
+#[cfg(all(test, feature = "openssl-inner-tls"))]
+mod admission_helper_tests {
+    use super::*;
+    use crate::config::v4::control_provision::{
+        ensure_0700_chain, provision_to_dir_opts, Entrance, ProvisionOptions,
+    };
+    use std::os::unix::fs::MetadataExt as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn now_us() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_micros() as u64
+    }
+
+    /// Private 0700 temp root under `$HOME` (never `/tmp`: ancestor-unsafe
+    /// checks reject world-writable ancestors). Verifies owner == euid and
+    /// mode `& 0o022 == 0`, mirroring `online_invite_runtime` tests.
+    fn tmp_root(tag: &str) -> PathBuf {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/var/lib"));
+        let parent = home.join(format!(".boreas-admit-helper-{}", std::process::id()));
+        fs::create_dir_all(&parent).expect("fixture parent");
+        let _ = fs::set_permissions(&parent, fs::Permissions::from_mode(0o700));
+        let dir = parent.join(format!("boreas-admit-test-{tag}-{unique}-{seq}"));
+        fs::create_dir_all(&dir).expect("tmp root");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod tmp root");
+        let md = fs::metadata(&dir).expect("tmp root metadata");
+        let euid = unsafe { libc::geteuid() };
+        assert_eq!(md.uid(), euid, "tmp root must be owned by euid");
+        assert_eq!(md.permissions().mode() & 0o022, 0, "tmp root must be owner-only");
+        assert_eq!(md.permissions().mode() & 0o777, 0o700);
+        dir
+    }
+
+    fn provision_and_load(tag: &str, dynamic: bool) -> (PathBuf, OfflineAuthorityMaterial) {
+        // Fail loudly (never skip) when the backend lacks ML-DSA-65.
+        PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[7; 32])
+            .expect("test backend must support ML-DSA-65 (do not silently skip)");
+        let tmp = tmp_root(tag);
+        let out_dir = tmp.join("lab");
+        let state_dir = tmp.join("core-state");
+        ensure_0700_chain(&state_dir).expect("ensure state chain");
+        let (core_path, _edge_path) = provision_to_dir_opts(
+            &out_dir,
+            &state_dir,
+            &ProvisionOptions {
+                entrance: Entrance::loopback(19444),
+                dynamic,
+                force: true,
+                ..Default::default()
+            },
+        )
+        .expect("provision_to_dir_opts");
+        let issuer = OfflineAuthorityMaterial::load_from_core(&core_path, &out_dir, now_us())
+            .expect("load_from_core must succeed from persisted keys");
+        (tmp, issuer)
+    }
+
+    fn client_pq_pub_der(seed: u8) -> Vec<u8> {
+        PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[seed; 32])
+            .expect("client mldsa65")
+            .public_key_to_der()
+            .expect("pq pub der")
+    }
+
+    #[test]
+    fn is_dynamic_reflects_provision_mode_and_home_core_id() {
+        let (tmp_dyn, dyn_issuer) = provision_and_load("dynflag", true);
+        assert!(dyn_issuer.is_dynamic());
+        assert_eq!(dyn_issuer.home_core_id(), 1);
+        assert_eq!(dyn_issuer.core_cfg().role, Role::Core);
+        let _ = fs::remove_dir_all(&tmp_dyn);
+
+        let (tmp_static, static_issuer) = provision_and_load("staticflag", false);
+        assert!(!static_issuer.is_dynamic());
+        assert_eq!(static_issuer.home_core_id(), 1);
+        let _ = fs::remove_dir_all(&tmp_static);
+    }
+
+    #[test]
+    fn ensure_admission_static_on_static_core_reserves_and_admits() {
+        let (tmp, issuer) = provision_and_load("admitstatic", false);
+        assert!(!issuer.is_dynamic());
+        let now = now_us();
+        // Fresh Core state root for reservations/admissions. Parent chain
+        // is created 0700 by ensure_0700_chain; check_admission then
+        // creates <state_root>/static-reservations/ itself.
+        let state_root = tmp.join("admit-state");
+        ensure_0700_chain(&state_root).expect("ensure admit state chain");
+
+        let addr1 = Ipv4Addr::new(10, 20, 3, 50);
+        let addr2 = Ipv4Addr::new(10, 20, 3, 51);
+        let first = issuer
+            .issue_for_client_keys(&client_pq_pub_der(0x21), 0x00C8, 1, Some(addr1), now)
+            .expect("issue static #1");
+        issuer
+            .ensure_admission_for_artifact(&state_root, &first.artifact_bytes, now)
+            .expect("admit static #1");
+        // Idempotent re-admission of the same artifact succeeds.
+        issuer
+            .ensure_admission_for_artifact(&state_root, &first.artifact_bytes, now)
+            .expect("re-admit static #1 is idempotent");
+
+        let store = crate::config::v4::static_reservation::read(&state_root)
+            .expect("read reservation store");
+        let reserved = store
+            .get_address(addr1)
+            .expect("reservation for addr1 recorded");
+        assert_eq!(reserved.device_id, 0x00C8);
+        assert_eq!(reserved.address, addr1);
+
+        // Runtime gate passes for the admitted record.
+        let table: toml::Table =
+            std::str::from_utf8(&first.artifact_bytes).unwrap().parse().unwrap();
+        let full = crate::config::v4::credential_bundle::expand(&table)
+            .unwrap()
+            .unwrap_or(table);
+        let hop = full.get("hop").and_then(|v| v.as_table()).expect("hop");
+        let cert_pem = full
+            .get("credential")
+            .and_then(|v| v.as_table())
+            .and_then(|c| c.get("certificate"))
+            .and_then(|v| v.as_str())
+            .expect("certificate");
+        let spki = X509::from_pem(cert_pem.as_bytes())
+            .and_then(|c| c.public_key())
+            .and_then(|k| k.public_key_to_der())
+            .expect("leaf spki");
+        let record = crate::config::v4::edge_admission::EdgeAdmission::from_edge_hop(
+            hop,
+            &spki,
+            Some(addr1),
+        )
+        .expect("admission record");
+        let admitted = record.provision(issuer.core_cfg(), now).expect("provision record");
+        crate::config::v4::static_reservation::check_admitted(&state_root, &admitted)
+            .expect("check_admitted passes after admission");
+
+        // A second artifact with a DIFFERENT static IP (different key) succeeds.
+        let second = issuer
+            .issue_for_client_keys(&client_pq_pub_der(0x22), 0x00C9, 1, Some(addr2), now)
+            .expect("issue static #2");
+        issuer
+            .ensure_admission_for_artifact(&state_root, &second.artifact_bytes, now)
+            .expect("admit static #2 with different IP");
+
+        // The SAME static IP with a different key/device is refused.
+        let intruder = issuer
+            .issue_for_client_keys(&client_pq_pub_der(0x23), 0x00CA, 1, Some(addr1), now)
+            .expect("issue static intruder on addr1");
+        let err = issuer
+            .ensure_admission_for_artifact(&state_root, &intruder.artifact_bytes, now)
+            .expect_err("same IP, different key must be refused");
+        assert!(
+            err.contains("STATIC_ADDRESS_TAKEN") || err.contains("RESERVATION"),
+            "unexpected refusal: {err}"
+        );
+
+        // pick_unused_device_id avoids reserved + admitted ids and stays
+        // in this Core's (home=1) slot space.
+        let picked = issuer.pick_unused_device_id(1, &state_root);
+        assert_eq!(picked >> 8, 0, "home core 1 high byte");
+        assert!((2..=251).contains(&(picked & 0xff)), "host slot 2..=251");
+        assert_ne!(picked, 0x00C8);
+        assert_ne!(picked, 0x00C9);
+        assert_ne!(picked, 0x00CA);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

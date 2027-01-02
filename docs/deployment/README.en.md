@@ -474,3 +474,8 @@ See the [WSS deployment guide](wss.en.md) for DNS, certificates and full verific
 - **Missing TUN or `ip` errors:** `sudo modprobe tun`, verify `/dev/net/tun`, and install `iproute2`.
 
 For multi-Edge and multi-Core layouts see the [Core topology guide](linux-core-mesh-topology.en.md).
+## Online invite enrollment
+
+- `boreas invite create <core.toml> --mode static --address <ipv4/32>` works on both a static-only Core (`provision-core --static`) and a dynamic Core; `--mode dynamic` needs a dynamic Core pool and is rejected on a static-only Core (the error points to `--mode static --address ...`). Signing keys default to the `<core.toml directory>` (`root-keys/` and `ia-keys/` from `provision-core`).
+- An online-enrolled Edge is automatically admitted on the issuing Core (a static reservation is recorded for static invites), so no separate `admit-edge` is required; run `boreas enroll <link> --output edge.toml`, then `boreas edge.toml` (or `enroll ... --start`).
+- `enroll` verifies the artifact's root pin (`pin`) and network ID (`net`) against the invite link and refuses mismatches without writing the output file.

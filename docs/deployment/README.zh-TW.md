@@ -454,3 +454,8 @@ Core listener 設 `transport = "wss"`，`address` 為本機 TLS socket，`advert
 - **找不到 TUN 或 `ip`：** `sudo modprobe tun` 並安裝 `iproute2`。
 
 多 Edge 與多 Core 拓撲見 [Core 拓撲教程](linux-core-mesh-topology.zh-TW.md)。
+## 線上邀請入網
+
+- `boreas invite create <core.toml> --mode static --address <ipv4/32>` 在純靜態 Core（`provision-core --static`）與動態 Core 上均可簽發；`--mode dynamic` 需要動態 Core 位址池，純靜態 Core 上會被拒絕。簽署金鑰預設取自 `<core.toml 目錄>`（`provision-core` 的 `root-keys/` 與 `ia-keys/`）。
+- 線上入網的 Edge 由簽發 Core 自動准入（靜態邀請另寫靜態預留），無需再跑 `admit-edge`；執行 `boreas enroll <link> --output edge.toml` 後直接 `boreas edge.toml`（或 `enroll ... --start`）。
+- `enroll` 會比對產物的 root pin（`pin`）與 network ID（`net`）是否與邀請連結一致，不一致直接拒絕且不寫檔。

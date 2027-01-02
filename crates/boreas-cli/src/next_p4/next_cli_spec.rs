@@ -58,6 +58,9 @@ pub struct InviteCreateArgs {
     pub label: Option<String>,
     pub mode: InviteMode,
     pub recovery_hours: u64,
+    /// Optional directory holding `root-keys/` and `ia-keys/` (defaults to
+    /// the Core TOML's directory).
+    pub signing_dir: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -285,6 +288,7 @@ fn parse_invite_create(tokens: &[String]) -> Result<NextCliCommand, String> {
             value_flag("address"),
             value_flag("label"),
             value_flag("recovery-hours"),
+            value_flag("signing-dir"),
         ],
     )?;
     let pos = expect_positionals(&parsed, 1, "boreas invite create <core-config.toml>")?;
@@ -342,6 +346,7 @@ fn parse_invite_create(tokens: &[String]) -> Result<NextCliCommand, String> {
         label,
         mode,
         recovery_hours,
+        signing_dir: parsed.get("signing-dir").map(|v| non_empty_path(v, "signing-dir")).transpose()?,
     }))
 }
 
@@ -554,8 +559,8 @@ pub fn parse_next_cli(args: &[String]) -> Result<NextCliCommand, String> {
 pub fn next_cli_help() -> &'static str {
     "boreas Next subcommands:\n\
      \n\
-     invite create <core-config.toml> [--max-uses <u32>] [--ttl-hours <u64>] [--mode <dynamic|static|group>] [--address <ipv4/32>] [--label <string>] [--recovery-hours <u64>]\n\
-     \x20 invite create issues an enrollment invitation. Defaults: --max-uses 1 (range 1..=10000), --ttl-hours 24 (range 1..=87600), --mode dynamic, --recovery-hours 6 (must be <= --ttl-hours). --address is required with --mode static and forbidden otherwise; it must be a valid IPv4 address with a /32 prefix. --label is at most 64 characters with no control characters.\n\
+     invite create <core-config.toml> [--max-uses <u32>] [--ttl-hours <u64>] [--mode <dynamic|static|group>] [--address <ipv4/32>] [--signing-dir <dir>] [--label <string>] [--recovery-hours <u64>]\n\
+     \x20 invite create issues an enrollment invitation. Defaults: --max-uses 1 (range 1..=10000), --ttl-hours 24 (range 1..=87600), --mode dynamic, --recovery-hours 6 (must be <= --ttl-hours). --address is required with --mode static and forbidden otherwise; it must be a valid IPv4 address with a /32 prefix (allowed on both static-only and dynamic Cores). --mode dynamic requires a Core with a dynamic pool. --signing-dir overrides the directory holding root-keys/ and ia-keys/ (defaults to the Core TOML directory). --label is at most 64 characters with no control characters.\n\
      invite list <core-config.toml> [--json]\n\
      \x20 invite list lists outstanding invitations for the given core config.\n\
      invite revoke <core-config.toml> --id <32hex>\n\
@@ -600,6 +605,7 @@ mod tests {
                 label: None,
                 mode: InviteMode::Dynamic,
                 recovery_hours: 6,
+                signing_dir: None,
             })
         );
     }

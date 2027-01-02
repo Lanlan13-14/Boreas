@@ -44,6 +44,16 @@ use super::invite_link::InviteLinkParams;
 
 /// File name of the secret library inside the coordinator state directory.
 const SECRETS_FILE: &str = "invite-secrets.bin";
+/// File name of the separate enrollment-intent library inside the same
+/// coordinator state directory (`0600`, atomic writes via
+/// [`PrivateStateDir`]). Kept apart from `invite-secrets.bin` so the
+/// legacy `BISS1` format never changes.
+const INTENTS_FILE: &str = "invite-intents.bin";
+/// Magic header of `invite-intents.bin`.
+const INTENTS_MAGIC: &[u8; 5] = b"BIIN1";
+/// Upper bound accepted for an intents file on open (each record is
+/// 21 bytes; generous sanity cap well above the ledger invitation cap).
+const MAX_INTENTS_BYTES: usize = 1024 * 1024;
 /// Subdirectory of the coordinator state directory holding ledger files.
 const LEDGER_DIR: &str = "ledger";
 /// Subdirectory holding issued artifact bytes, one file per ordinal.
@@ -133,6 +143,122 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         acc |= a[i] ^ b[i];
     }
     acc == 0
+}
+
+// ---------------------------------------------------------------------------
+// EnrollmentIntent persistence (invite-intents.bin)
+// ---------------------------------------------------------------------------
+
+/// What a freshly issued Edge enrollment must look like for one invitation:
+/// either a dynamic-pool lease (optionally a shared group credential) or a
+/// root-signed static address assignment.
+///
+/// Persisted per invitation id in `invite-intents.bin` inside the same
+/// `0700` coordinator state directory as `invite-secrets.bin`, so the intent
+/// survives process/coordinator restart without touching the legacy
+/// `BISS1` secrets format:
+///
+/// ```text
+/// "BIIN1" || u32 BE record_count ||
+///   per record: invite_id(16) || kind(1: 0=Dynamic{group:false},
+///               1=Dynamic{group:true}, 2=Static) ||
+///               address(4, only for kind 2)
+/// || SHA-256(all preceding bytes)
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EnrollmentIntent {
+    Dynamic { group: bool },
+    Static { address: std::net::Ipv4Addr },
+}
+
+fn encode_intents_file(intents: &BTreeMap<[u8; 16], EnrollmentIntent>) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(INTENTS_MAGIC);
+    out.extend_from_slice(&(intents.len() as u32).to_be_bytes());
+    for (invite_id, intent) in intents {
+        out.extend_from_slice(invite_id);
+        match intent {
+            EnrollmentIntent::Dynamic { group: false } => out.push(0),
+            EnrollmentIntent::Dynamic { group: true } => out.push(1),
+            EnrollmentIntent::Static { address } => {
+                out.push(2);
+                out.extend_from_slice(&address.octets());
+            }
+        }
+    }
+    let checksum = sha256(&out);
+    out.extend_from_slice(&checksum);
+    out
+}
+
+fn decode_intents_file(bytes: &[u8]) -> Result<BTreeMap<[u8; 16], EnrollmentIntent>, String> {
+    let corrupt = |msg: &str| format!("invite-intents.bin corrupt: {msg}");
+    if bytes.len() < INTENTS_MAGIC.len() + 4 + CHECKSUM_LEN {
+        return Err(corrupt("file too short"));
+    }
+    let (body, checksum) = bytes.split_at(bytes.len() - CHECKSUM_LEN);
+    if sha256(body) != checksum {
+        return Err(corrupt("checksum mismatch"));
+    }
+    if &body[..5] != INTENTS_MAGIC {
+        return Err(corrupt("bad magic"));
+    }
+    let count = u32::from_be_bytes([body[5], body[6], body[7], body[8]]) as usize;
+    let mut pos = 9usize;
+    let mut out: BTreeMap<[u8; 16], EnrollmentIntent> = BTreeMap::new();
+    for _ in 0..count {
+        if pos + 17 > body.len() {
+            return Err(corrupt("truncated record"));
+        }
+        let mut invite_id = [0u8; 16];
+        invite_id.copy_from_slice(&body[pos..pos + 16]);
+        pos += 16;
+        let intent = match body[pos] {
+            0 => EnrollmentIntent::Dynamic { group: false },
+            1 => EnrollmentIntent::Dynamic { group: true },
+            2 => {
+                if pos + 5 > body.len() {
+                    return Err(corrupt("truncated static address"));
+                }
+                EnrollmentIntent::Static {
+                    address: std::net::Ipv4Addr::from([
+                        body[pos + 1],
+                        body[pos + 2],
+                        body[pos + 3],
+                        body[pos + 4],
+                    ]),
+                }
+            }
+            other => return Err(corrupt(&format!("invalid intent kind {other}"))),
+        };
+        pos += 1;
+        if matches!(intent, EnrollmentIntent::Static { .. }) {
+            pos += 4;
+        }
+        if out.insert(invite_id, intent).is_some() {
+            return Err(corrupt("duplicate invitation id"));
+        }
+    }
+    if pos != body.len() {
+        return Err(corrupt("trailing bytes after records"));
+    }
+    Ok(out)
+}
+
+/// Open (or initialize) the intent library inside `state_dir`.
+///
+/// Missing file starts empty and is created `0600` immediately, mirroring
+/// [`InviteSecretStore::open`]. `PrivateStateDir` is not `Clone`, so every
+/// read/write opens a fresh handle on the same directory.
+fn open_intents(state_dir: &Path) -> Result<BTreeMap<[u8; 16], EnrollmentIntent>, String> {
+    let dir = PrivateStateDir::open(state_dir)?;
+    match dir.read(INTENTS_FILE, MAX_INTENTS_BYTES)? {
+        Some(bytes) => decode_intents_file(&bytes),
+        None => {
+            dir.write_atomic(INTENTS_FILE, &encode_intents_file(&BTreeMap::new()))?;
+            Ok(BTreeMap::new())
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -363,6 +489,10 @@ fn decode_secrets_file(bytes: &[u8]) -> Result<BTreeMap<[u8; 16], ([u8; 32], Str
 pub struct ServerInviteCoordinator {
     pub ledger: PersistentInviteService,
     pub secrets: InviteSecretStore,
+    /// Coordinator state directory (intents file lives beside the secrets).
+    state_dir: PathBuf,
+    /// Durably persisted enrollment intent per invitation id.
+    intents: BTreeMap<[u8; 16], EnrollmentIntent>,
     pub artifacts_dir: PathBuf,
 }
 
@@ -383,11 +513,31 @@ impl ServerInviteCoordinator {
             .map_err(|e| format!("open artifacts dir: {e}"))?;
         let ledger = PersistentInviteService::open(&state_dir.join(LEDGER_DIR), now_us)?;
         let secrets = InviteSecretStore::open(state_dir)?;
+        let intents = open_intents(state_dir)?;
         Ok(Self {
             ledger,
             secrets,
+            state_dir: state_dir.to_path_buf(),
+            intents,
             artifacts_dir,
         })
+    }
+
+    /// Reload this coordinator's in-memory ledger, secret store, and
+    /// enrollment intents from disk while the caller holds the cross-process
+    /// coordinator directory lock. A running Core and a separate
+    /// `boreas invite create` / `invite revoke` process share the same
+    /// on-disk state; without a reload a long-lived Core would keep stale
+    /// in-memory policies and reject invitations created after it cached
+    /// its coordinator.
+    pub fn reload_from_disk(&mut self, now_us: u64) -> Result<(), String> {
+        let ledger = PersistentInviteService::open(&self.state_dir.join(LEDGER_DIR), now_us)?;
+        let secrets = InviteSecretStore::open(&self.state_dir)?;
+        let intents = open_intents(&self.state_dir)?;
+        self.ledger = ledger;
+        self.secrets = secrets;
+        self.intents = intents;
+        Ok(())
     }
 
     /// Create a fresh invitation: mint a random invitation id and 32-byte
@@ -414,6 +564,109 @@ impl ServerInviteCoordinator {
         ttl_secs: u64,
         now_us: u64,
     ) -> Result<String, String> {
+        let intent = match mode {
+            InviteMode::Group => EnrollmentIntent::Dynamic { group: true },
+            InviteMode::Device => EnrollmentIntent::Dynamic { group: false },
+        };
+        self.create_invitation_with_intent(
+            endpoint,
+            network_hex,
+            root_pin_hex,
+            intent,
+            max_successes,
+            ttl_secs,
+            now_us,
+        )
+    }
+
+    /// Return the persisted enrollment intent for `invite_id`, if known.
+    ///
+    /// Rule (single, documented fallback): if a stored intent exists it is
+    /// returned exactly; otherwise, when `invite_id` exists in the secrets
+    /// store (created before intent persistence existed, or via the legacy
+    /// path), returns `Some(EnrollmentIntent::Dynamic { group: false })`;
+    /// when `invite_id` is unknown to the secrets store, returns `None`.
+    /// Callers may additionally `unwrap_or(Dynamic { group: false })`.
+    pub fn intent_for(&self, invite_id: &[u8; 16]) -> Option<EnrollmentIntent> {
+        if let Some(intent) = self.intents.get(invite_id) {
+            return Some(intent.clone());
+        }
+        if self.secrets.get_secret(invite_id).is_some() {
+            return Some(EnrollmentIntent::Dynamic { group: false });
+        }
+        None
+    }
+
+    /// Persist the whole in-memory intent map to `invite-intents.bin`
+    /// (`0600`, atomic via a fresh [`PrivateStateDir`] handle).
+    fn save_intents_to_disk(&self) -> Result<(), String> {
+        let dir = PrivateStateDir::open(&self.state_dir)?;
+        dir.write_atomic(INTENTS_FILE, &encode_intents_file(&self.intents))
+    }
+
+    /// Create a fresh invitation with an explicit enrollment intent.
+    ///
+    /// Delegates creation to [`Self::create_invitation_inner`] (secret
+    /// persisted first, then ledger policy, then link rendering), then
+    /// persists `intent` for the new invitation id to disk and memory. If
+    /// intent persistence fails, the created invitation is rolled back
+    /// best-effort (intent removed, ledger invitation revoked, secret
+    /// record dropped) so map/disk stay consistent, and `Err` is returned
+    /// instead of a link whose intent would be lost on restart.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_invitation_with_intent(
+        &mut self,
+        endpoint: &str,
+        network_hex: &str,
+        root_pin_hex: &str,
+        intent: EnrollmentIntent,
+        max_successes: u32,
+        ttl_secs: u64,
+        now_us: u64,
+    ) -> Result<String, String> {
+        let mode = match &intent {
+            EnrollmentIntent::Dynamic { group: true } => InviteMode::Group,
+            EnrollmentIntent::Dynamic { group: false } => InviteMode::Device,
+            // The ledger only knows Group/Device; a static intent is a
+            // dynamic-ledger invitation whose issuance is pinned to one
+            // static address by the caller via `intent_for`. Device mode
+            // (one identity per success) is the correct ledger shape.
+            EnrollmentIntent::Static { .. } => InviteMode::Device,
+        };
+        let (link, invite_id) = self.create_invitation_inner(
+            endpoint,
+            network_hex,
+            root_pin_hex,
+            mode,
+            max_successes,
+            ttl_secs,
+            now_us,
+        )?;
+        self.intents.insert(invite_id, intent);
+        if let Err(e) = self.save_intents_to_disk() {
+            self.intents.remove(&invite_id);
+            let _ = self.ledger.revoke_invitation(invite_id, now_us);
+            self.secrets.secrets.remove(&invite_id);
+            let _ = self.secrets.save_to_disk();
+            return Err(format!("persist enrollment intent: {e}"));
+        }
+        Ok(link)
+    }
+
+    /// Core creation logic shared by [`Self::create_invitation`] /
+    /// [`Self::create_invitation_with_intent`]: returns
+    /// `(link, invite_id)`.
+    #[allow(clippy::too_many_arguments)]
+    fn create_invitation_inner(
+        &mut self,
+        endpoint: &str,
+        network_hex: &str,
+        root_pin_hex: &str,
+        mode: InviteMode,
+        max_successes: u32,
+        ttl_secs: u64,
+        now_us: u64,
+    ) -> Result<(String, [u8; 16]), String> {
         if ttl_secs == 0 {
             return Err("ttl_secs must be non-zero".to_string());
         }
@@ -479,7 +732,8 @@ impl ServerInviteCoordinator {
             secret_b64url: b64url_encode(&secret32),
             expires_unix,
         };
-        params.to_link()
+        let link = params.to_link()?;
+        Ok((link, invite_id))
     }
 
     /// Handle one enrollment request whose encrypted channel has already been
@@ -1053,6 +1307,127 @@ mod tests {
             entries[1],
             (id_b, "direct://10.0.0.5:51820".to_string(), 1_950_000_000, true)
         );
+        cleanup(&root);
+    }
+
+    #[test]
+    fn enrollment_intent_persists_across_reopen_and_legacy_falls_back() {
+        let root = fresh_state_dir("intent");
+        let server_dir = root.join("server");
+        let (static_id, group_id, legacy_id) = {
+            let mut coord =
+                ServerInviteCoordinator::open(&server_dir, NOW_US).expect("open coordinator");
+            let parse_id = |link: &str| {
+                let parsed = InviteLinkParams::from_link(link).expect("parse link");
+                let mut id = [0u8; 16];
+                id.copy_from_slice(&hex_bytes(&parsed.invite_id_hex));
+                id
+            };
+            let static_link = coord
+                .create_invitation_with_intent(
+                    ENDPOINT,
+                    NETWORK_HEX,
+                    PIN_HEX,
+                    EnrollmentIntent::Static {
+                        address: std::net::Ipv4Addr::new(10, 20, 3, 50),
+                    },
+                    1,
+                    3600,
+                    NOW_US,
+                )
+                .expect("create static intent invitation");
+            let group_link = coord
+                .create_invitation_with_intent(
+                    ENDPOINT,
+                    NETWORK_HEX,
+                    PIN_HEX,
+                    EnrollmentIntent::Dynamic { group: true },
+                    1,
+                    3600,
+                    NOW_US,
+                )
+                .expect("create dynamic-group intent invitation");
+            let legacy_link = coord
+                .create_invitation(
+                    ENDPOINT,
+                    NETWORK_HEX,
+                    PIN_HEX,
+                    InviteMode::Device,
+                    1,
+                    3600,
+                    NOW_US,
+                )
+                .expect("create legacy invitation");
+            let ids = (parse_id(&static_link), parse_id(&group_link), parse_id(&legacy_link));
+            // In-memory intents are exact before restart.
+            assert_eq!(
+                coord.intent_for(&ids.0),
+                Some(EnrollmentIntent::Static {
+                    address: std::net::Ipv4Addr::new(10, 20, 3, 50)
+                })
+            );
+            assert_eq!(
+                coord.intent_for(&ids.1),
+                Some(EnrollmentIntent::Dynamic { group: true })
+            );
+            assert_eq!(
+                coord.intent_for(&ids.2),
+                Some(EnrollmentIntent::Dynamic { group: false })
+            );
+            assert_eq!(coord.intent_for(&[0xFF; 16]), None);
+            ids
+        };
+
+        // Fresh coordinator on the same dir (bypass any global caches):
+        // intents are reloaded from invite-intents.bin on disk.
+        let coord = ServerInviteCoordinator::open(&server_dir, NOW_US + 10_000_000)
+            .expect("reopen coordinator");
+        assert_eq!(
+            coord.intent_for(&static_id),
+            Some(EnrollmentIntent::Static {
+                address: std::net::Ipv4Addr::new(10, 20, 3, 50)
+            })
+        );
+        assert_eq!(
+            coord.intent_for(&group_id),
+            Some(EnrollmentIntent::Dynamic { group: true })
+        );
+        assert_eq!(
+            coord.intent_for(&legacy_id),
+            Some(EnrollmentIntent::Dynamic { group: false })
+        );
+        assert_eq!(coord.intent_for(&[0xEE; 16]), None);
+        // Intents file is a separate 0600 file beside the secrets file.
+        let intents_path = server_dir.join(INTENTS_FILE);
+        assert_eq!(
+            std::fs::metadata(&intents_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        cleanup(&root);
+    }
+
+    #[test]
+    fn enrollment_intent_legacy_secret_without_stored_intent_falls_back() {
+        // Simulate a pre-intent-persistence directory: only a secret record
+        // exists (created directly through the legacy store API, with no
+        // invite-intents.bin entry). intent_for must return the documented
+        // Dynamic{group:false} fallback for known ids, None for unknown.
+        let root = fresh_state_dir("intentlegacy");
+        let server_dir = root.join("server");
+        let known_id = [0x42; 16];
+        {
+            let mut store = InviteSecretStore::open(&server_dir).expect("open store");
+            store
+                .insert(known_id, [0x7A; 32], ENDPOINT.to_string(), 1_900_000_000)
+                .expect("insert legacy secret");
+        }
+        let coord = ServerInviteCoordinator::open(&server_dir, NOW_US)
+            .expect("open coordinator");
+        assert_eq!(
+            coord.intent_for(&known_id),
+            Some(EnrollmentIntent::Dynamic { group: false })
+        );
+        assert_eq!(coord.intent_for(&[0x43; 16]), None);
         cleanup(&root);
     }
 }
