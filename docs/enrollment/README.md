@@ -54,7 +54,7 @@ policy = "<signed-policy-base64>"
 
 - 单台 Core：`boreas config provision-core <out-dir> [--advertise <endpoint>] [--overlay-prefix <RFC1918 /16>]`。`--overlay-prefix` 必须是 RFC1918 `/16`（默认 `10.20.0.0/16`），签入 policy 并绑定新身份。`provision-core` 生成的 `edge.toml` 是样例 bootstrap Edge 文档，**不是 admission record**：只有 Core 文档指名的首台 Edge 由此接入，其余 Edge 用 `issue-dynamic-edge`（动态 Core）或 `issue-static-edge`（动态/静态 Core 签静态 Edge，含静态预留存储）签发并经 `admit-edge` 登记。
 - 同根重建/复用既有根体系：再加 `--reuse-keys-from <旧 provision 输出目录>`，复用既有的 root + IdentityAuthority + 状态签发三套私钥（all-or-nothing，也可用 `--root-keys-dir`/`--ia-keys-dir`/`--status-keys-dir` 三项分别指定；写入前验签、root pin 不变、已有 manifest checkpoint 不覆盖）。不要每次重建都换根。
-- 多台 Core：`boreas config provision-mesh <out-dir> --state-base /var/lib/boreas --core <id>:<host-ip>:<port> ...`（多台共用一个 NetworkRoot + IdentityAuthority，上限以 `boreas config --help` 为权威；`--state-base` 只能是运行时状态根）。每台的样例 Edge 同样只是 bootstrap，不是 admission record。
+- 多台 Core：`boreas config provision-mesh <out-dir> --state-base /var/lib/boreas --core <id>:<host-ip>:<port> ...`（2–16 台共用一个 NetworkRoot + IdentityAuthority；`--state-base` 只能是运行时状态根 `/var/lib/boreas`）。每台的样例 Edge 同样只是 bootstrap，不是 admission record。
 - 状态快照：每台 Core 的签名状态快照最长 24 小时，与 `--validity-hours` 无关，到期前用 `boreas config renew-status <core.toml> --signing-dir <dir>` 续签（运行中的 Core 自动采用）。单台 Core 的 `--signing-dir` 是 provision 输出目录；mesh 时每台 Core 用自己的 `<out>/status-keys/core-<id>` 目录（见[双机部署](../deployment/README.md)）。
 
 ## 相关文档

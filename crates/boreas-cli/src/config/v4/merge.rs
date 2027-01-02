@@ -57,13 +57,13 @@ pub const MAX_PARTS: usize = 32;
 /// Maximum bytes in one directory member.
 ///
 /// Kept in sync with `source::MAX_MEMBER_BYTES`.
-pub const MAX_PART_BYTES: usize = 64 * 1024;
+pub const MAX_PART_BYTES: usize = 256 * 1024;
 /// Maximum bytes in the single-file representation.
-pub const MAX_SINGLE_FILE_BYTES: usize = 256 * 1024;
+pub const MAX_SINGLE_FILE_BYTES: usize = 1024 * 1024;
 /// Maximum combined input bytes across all parts.
 ///
 /// Kept in sync with `source::MAX_DOCUMENT_BYTES`.
-pub const MAX_TOTAL_BYTES: usize = 256 * 1024;
+pub const MAX_TOTAL_BYTES: usize = 1024 * 1024;
 /// Maximum table/array nesting accepted after parsing.
 pub const MAX_DEPTH: usize = 32;
 

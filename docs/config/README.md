@@ -9,6 +9,8 @@ v4 配置描述一个节点：它是谁、连哪里、监听哪里、信任哪�
 
 每个节点只存自己的私有凭据（Edge 在 `[credential]`，Core 在 `[node]`）。
 
+大小上限：整份配置文档最大 1 MiB（与 `[core.control]` 的 `CORE_CONTROL_MAX` 一致）；Core 可用目录分片（每个文件最大 256 KiB、最多 32 片），Edge 必须是单文件。
+
 ## 校验分层：check、解码、验签是三件事
 
 ```sh
@@ -448,7 +450,7 @@ identity-ttl-seconds = 3600
 ### `streams-per-session` — 整数 / 可选 / 默认 64（1..=64）
 ### `buffer-bytes` — 整数 / 可选 / 默认 33554432（1 MiB..=256 MiB）
 
-`[limits]` 只在 Core 上有，**可编辑**：直接改 Core 配置文件后重启 Core 生效（也可用 `provision-mesh --limits-sessions`/`--limits-streams-per-session`/`--limits-buffer-bytes` 在签发时写入）。Edge 不得有 `[limits]`。运行时语义：`sessions` 只在启用 BUSINESS 的多-session Core 上强制（slot 在 ATTACH 开始前预留，达上限后新 Edge 在 ATTACH 前被拒绝、已在线会话不受影响；业务禁用单-session 路径不受影响，天然只服务一个会话）；`streams-per-session` 成为 HELLO 的 `max_streams`（Core 的 ACK 还会按对端通告裁剪，即协商值）；`buffer-bytes` 只解析渲染、**不强制任何上限**（当前没有可绑定的进程级缓冲池，lane/连接窗口是协议常量），先用默认，压测后再调。
+`[limits]` 只在 Core 上有，**可编辑**：直接改 Core 配置文件后重启 Core 生效（也可用 `provision-mesh --limits-sessions`/`--limits-streams-per-session`/`--limits-buffer-bytes` 在签发时写入）。Edge 不得有 `[limits]`。运行时语义：`sessions` 只在启用 BUSINESS 的多-session Core 上强制（slot 在 ATTACH 开始前预留，达上限后新 Edge 在 ATTACH 前被拒绝、已在线会话不受影响；业务禁用单-session 路径不受影响，天然只服务一个会话）；`streams-per-session` 成为 HELLO 的 `max_streams`（Core 的 ACK 还会按对端通告裁剪，即协商值）；`buffer-bytes` 是每会话接收/缓冲预算：等比例缩放 HELLO 的 `conn_window`、`stream_window` 与 BUSINESS 等 lane 上限（32 MiB 基线与历史契约逐位一致，1 MiB..=256 MiB 均合法，`max_frame` 不变），Core 的 ACK 按对端通告裁剪，协商值直接成为会话信用账本的 lane 上限，超额在途字节被拒绝。
 
 ## 常见误配速查
 

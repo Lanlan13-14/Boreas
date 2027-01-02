@@ -16,7 +16,7 @@ use super::{
     ATTACHMENT_STATE, AcceptScan, CORE_CLASSES, DEFAULT_STREAMS_PER_SESSION, DurableStore,
     EDGE_CLASSES, HELLO_CONN_WINDOW, HELLO_MAX_FRAME, PeerEntrance, REJECT_BACKOFF,
     REJECT_BACKOFF_CAP, RunError, StateRoot, accept_scan, admission_expiry, advance_time,
-    SessionSlots, classify_peer_role, clip_limits, gate, hello_limits_for, is_attach_fin,
+    SessionSlots, classify_peer_role, clip_limits, clip_limits_for, gate, hello_limits_for, is_attach_fin,
     is_core_attach_fin, limits_for, peer_ingress_rejection, peer_named_rejection, reject_pause,
     retryable_establishment, sockets_overlap, time_before_expiry, time_not_before,
     transport_name,
@@ -818,16 +818,28 @@ fn configured_streams_per_session_caps_hello_max_streams() {
     let configured = ConfigLimits { sessions: 8, streams_per_session: 8, buffer_bytes: 2 * 1024 * 1024 };
     let limits = hello_limits_for(EDGE_CLASSES | CORE_CLASSES, Some(configured)).expect("configured limits");
     assert_eq!(limits.max_streams(), 8);
-    // Windows/frames stay session-contract constants (not config-owned).
-    assert_eq!(limits.conn_window(), HELLO_CONN_WINDOW);
+    // buffer-bytes scales the windows: 2 MiB is 1/16 of the 32 MiB baseline,
+    // so conn_window and the BUSINESS ceiling shrink proportionally while
+    // max_frame (a protocol cap, not a config-owned size) never changes.
+    assert_eq!(limits.conn_window(), 2 * 1024 * 1024);
+    assert_eq!(limits.stream_window(), 1024 * 1024);
     assert_eq!(limits.max_frame(), HELLO_MAX_FRAME);
-    // sessions/buffer-bytes do not enter HELLO limits: two configs differing
-    // only in sessions/buffer-bytes produce byte-identical HELLO limits.
-    // (`sessions` binds at admission in `run_core_multi`, not on the wire;
-    // `buffer-bytes` has no v4 seam — see `model::Limits`.)
-    let other = ConfigLimits { sessions: 1024, streams_per_session: 8, buffer_bytes: 256 * 1024 * 1024 };
+    assert_eq!(limits.lanes().ceiling(6), Some(1024 * 1024));
+    assert!(limits.lanes().total() <= u64::from(limits.conn_window()));
+    // `sessions` does NOT enter HELLO limits (it binds at admission in
+    // `run_core_multi`, not on the wire): two configs differing only in
+    // sessions, at the same buffer-bytes, produce identical HELLO limits.
+    let other_sessions = ConfigLimits { sessions: 1024, streams_per_session: 8, buffer_bytes: 2 * 1024 * 1024 };
+    let limits_other_sessions = hello_limits_for(EDGE_CLASSES | CORE_CLASSES, Some(other_sessions)).expect("other sessions limits");
+    assert_eq!(limits, limits_other_sessions);
+    // buffer-bytes DOES enter HELLO limits: 256 MiB (8x baseline) widens the
+    // negotiated window budget, still with lanes sum <= conn_window.
+    let other = ConfigLimits { sessions: 8, streams_per_session: 8, buffer_bytes: 256 * 1024 * 1024 };
     let limits_other = hello_limits_for(EDGE_CLASSES | CORE_CLASSES, Some(other)).expect("other limits");
-    assert_eq!(limits, limits_other);
+    assert_eq!(limits_other.conn_window(), 256 * 1024 * 1024);
+    assert_eq!(limits_other.lanes().ceiling(6), Some(128 * 1024 * 1024));
+    assert!(limits_other.lanes().total() <= u64::from(limits_other.conn_window()));
+    assert_ne!(limits, limits_other);
     // Default (no [limits]) keeps the model default of 64.
     assert_eq!(limits_for(EDGE_CLASSES).expect("default limits").max_streams(), DEFAULT_STREAMS_PER_SESSION);
     // Out-of-model configured value is refused, never clamped silently.
@@ -840,6 +852,156 @@ fn configured_streams_per_session_caps_hello_max_streams() {
     let peer_fewer = hello_limits_for(EDGE_CLASSES, Some(ConfigLimits { sessions: 8, streams_per_session: 4, buffer_bytes: 2 * 1024 * 1024 })).expect("peer limits");
     let clipped = clip_limits(EDGE_CLASSES, peer_fewer).expect("clip to peer");
     assert_eq!(clipped.max_streams(), 4);
+    // Out-of-range buffer_bytes is refused here too (defense in depth; the
+    // schema is the primary bounds check).
+    let bogus_buffer = ConfigLimits { sessions: 8, streams_per_session: 8, buffer_bytes: 512 * 1024 };
+    assert!(matches!(hello_limits_for(EDGE_CLASSES, Some(bogus_buffer)), Err(RunError::HelloProfile)));
+    let bogus_buffer_hi = ConfigLimits { sessions: 8, streams_per_session: 8, buffer_bytes: 512 * 1024 * 1024 };
+    assert!(matches!(hello_limits_for(EDGE_CLASSES, Some(bogus_buffer_hi)), Err(RunError::HelloProfile)));
+}
+
+#[test]
+fn buffer_bytes_baseline_keeps_hello_limits_bit_identical() {
+    use crate::config::v4::model::Limits as ConfigLimits;
+    // Baseline: default (no [limits]) and explicit 32 MiB must produce the
+    // exact historical advertisement, field for field, so existing HELLO
+    // golden vectors and peer ceilings are unaffected.
+    let baseline = limits_for(EDGE_CLASSES | CORE_CLASSES).expect("baseline limits");
+    let configured_baseline = hello_limits_for(
+        EDGE_CLASSES | CORE_CLASSES,
+        Some(ConfigLimits { sessions: 256, streams_per_session: DEFAULT_STREAMS_PER_SESSION, buffer_bytes: 32 * 1024 * 1024 }),
+    )
+    .expect("configured baseline limits");
+    assert_eq!(baseline, configured_baseline);
+    assert_eq!(baseline.conn_window(), HELLO_CONN_WINDOW);
+    assert_eq!(baseline.stream_window(), 16 * 1024 * 1024);
+    assert_eq!(baseline.lanes().ceiling(6), Some(16 * 1024 * 1024));
+    assert_eq!(baseline.lanes().ceiling(4), Some(8_192));
+    assert_eq!(baseline.lanes().ceiling(1), Some(4_096));
+    assert_eq!(baseline.lanes().total(), 16_777_216 + 8_192 + 5 * 4_096);
+    // Explicit every-field equivalence: an explicitly configured default
+    // `[limits]` (Some(Limits::default())) advertises exactly what no
+    // `[limits]` section (None) advertises — every scalar and every lane.
+    let explicit_default = hello_limits_for(
+        EDGE_CLASSES | CORE_CLASSES,
+        Some(ConfigLimits::default()),
+    )
+    .expect("explicit default limits");
+    assert_eq!(explicit_default.conn_window(), baseline.conn_window());
+    assert_eq!(explicit_default.stream_window(), baseline.stream_window());
+    assert_eq!(explicit_default.max_streams(), baseline.max_streams());
+    assert_eq!(explicit_default.max_frame(), baseline.max_frame());
+    assert_eq!(explicit_default.lanes().as_array(), baseline.lanes().as_array());
+    assert_eq!(explicit_default, baseline);
+    // Protocol roundtrip: the baseline advertisement encodes and decodes to
+    // the same Limits (the wire shape a conforming peer validates).
+    use boreas_proto::v4::hello::{HELLO_VERSION as PROTO_HELLO_VERSION, Hello, HelloFields, Mode as HelloMode, TargetCore};
+    let hello = Hello::new(HelloFields {
+        version_min: PROTO_HELLO_VERSION,
+        version_max: PROTO_HELLO_VERSION,
+        net_id: [7u8; 16],
+        target_core: TargetCore::new(1, 1).expect("target core"),
+        mode: HelloMode::Device,
+        capabilities: 0,
+        limits: baseline,
+        classes: EDGE_CLASSES | CORE_CLASSES,
+        conn_epoch: 1,
+    })
+    .expect("valid hello");
+    let decoded = Hello::parse(&hello.encode()).expect("decode baseline hello");
+    assert_eq!(decoded.limits(), baseline);
+    assert_eq!(decoded.encode(), hello.encode());
+}
+
+#[test]
+fn buffer_bytes_scales_windows_and_ack_clips_to_smaller_peer() {
+    use crate::config::v4::model::Limits as ConfigLimits;
+    // Schema minimum 1 MiB (1/32 of baseline): HELLO structural rules allow
+    // it (only 0 < stream_window <= conn_window and lanes sum <= conn_window
+    // are required), so no floor-raising is needed. BUSINESS scales to
+    // 512 KiB; the small lanes keep their floors and the sum stays inside.
+    let tiny = hello_limits_for(
+        EDGE_CLASSES | CORE_CLASSES,
+        Some(ConfigLimits { sessions: 8, streams_per_session: 8, buffer_bytes: 1024 * 1024 }),
+    )
+    .expect("1 MiB limits");
+    assert_eq!(tiny.conn_window(), 1024 * 1024);
+    assert_eq!(tiny.stream_window(), 512 * 1024);
+    assert_eq!(tiny.lanes().ceiling(6), Some(512 * 1024));
+    assert_eq!(tiny.lanes().ceiling(4), Some(8_192), "ATTACH lane floor keeps the signed response admissible");
+    assert_eq!(tiny.lanes().ceiling(1), Some(4_096), "small-lane floor is its baseline ceiling, never above it");
+    assert!(tiny.lanes().total() <= u64::from(tiny.conn_window()));
+    assert_eq!(tiny.max_streams(), 8, "streams-per-session is unaffected by buffer scaling");
+    assert_eq!(tiny.max_frame(), HELLO_MAX_FRAME, "frame cap never scales");
+
+    // ACK clipping respects the peer's smaller window in both directions:
+    // a baseline Core answering a 1 MiB Edge grants at most 1 MiB, and a
+    // 1 MiB Core answering a baseline Edge grants at most its own 1 MiB.
+    let baseline_peer = limits_for(EDGE_CLASSES).expect("baseline peer");
+    let clipped = clip_limits(EDGE_CLASSES, tiny).expect("clip to tiny peer");
+    assert_eq!(clipped.conn_window(), 1024 * 1024);
+    assert_eq!(clipped.lanes().ceiling(6), Some(512 * 1024));
+    assert!(clipped.lanes().total() <= u64::from(clipped.conn_window()));
+    let _ = baseline_peer;
+    let tiny_core_clip = clip_limits_for(
+        EDGE_CLASSES,
+        baseline_peer,
+        Some(ConfigLimits { sessions: 8, streams_per_session: 8, buffer_bytes: 1024 * 1024 }),
+    )
+    .expect("tiny core clips baseline peer");
+    assert_eq!(tiny_core_clip.conn_window(), 1024 * 1024);
+    assert_eq!(tiny_core_clip.stream_window(), 512 * 1024);
+    assert!(tiny_core_clip.lanes().total() <= u64::from(tiny_core_clip.conn_window()));
+
+    // Raising above baseline widens the budget without breaking the frame
+    // cap or the lane-sum invariant: 64 MiB -> BUSINESS 32 MiB.
+    let wide = hello_limits_for(
+        EDGE_CLASSES | CORE_CLASSES,
+        Some(ConfigLimits { sessions: 8, streams_per_session: 8, buffer_bytes: 64 * 1024 * 1024 }),
+    )
+    .expect("64 MiB limits");
+    assert_eq!(wide.conn_window(), 64 * 1024 * 1024);
+    assert_eq!(wide.lanes().ceiling(6), Some(32 * 1024 * 1024));
+    assert_eq!(wide.max_frame(), HELLO_MAX_FRAME);
+    assert!(wide.lanes().total() <= u64::from(wide.conn_window()));
+}
+
+#[test]
+fn buffer_bytes_budget_is_enforced_by_session_credit_gate() {
+    use crate::config::v4::model::Limits as ConfigLimits;
+    use boreas_tunnel::v4_credit::{CreditError, Lane, LaneLimits, ReceiverCredit, SenderCredit};
+    // The negotiated HELLO lane ceilings ARE the session credit capacities
+    // (SessionIo builds IoCredit from exactly these arrays). At 1 MiB the
+    // BUSINESS lane admits exactly its scaled 512 KiB ceiling and refuses
+    // one byte more, on both the sender and receiver ledgers.
+    let tiny = hello_limits_for(
+        EDGE_CLASSES,
+        Some(ConfigLimits { sessions: 8, streams_per_session: 8, buffer_bytes: 1024 * 1024 }),
+    )
+    .expect("1 MiB limits");
+    let lane_limits = LaneLimits::new(tiny.lanes().as_array());
+    let total = lane_limits.total();
+    let mut sender = SenderCredit::new(lane_limits, total).expect("sender ledger");
+    let business = Lane::Business;
+    assert_eq!(sender.available(business).expect("business available"), 512 * 1024);
+    sender.charge(business, 512 * 1024).expect("charge exactly the scaled ceiling");
+    assert_eq!(sender.available(business).expect("business drained"), 0);
+    assert_eq!(sender.charge(business, 1), Err(CreditError::CapacityExceeded));
+    let mut receiver = ReceiverCredit::new(lane_limits, total).expect("receiver ledger");
+    receiver.account(business, 512 * 1024).expect("accept exactly the scaled ceiling");
+    assert_eq!(receiver.account(business, 1), Err(CreditError::CapacityExceeded));
+    // Control lanes keep their floors: ATTACH still admits its ~7 KiB
+    // response at the schema minimum budget.
+    let attach = Lane::Attach;
+    assert_eq!(sender.available(attach).expect("attach available"), 8_192);
+    // At the baseline the same ledgers admit the historical 16 MiB BUSINESS
+    // window, proving the gate follows the configured budget, not a constant.
+    let baseline = limits_for(EDGE_CLASSES).expect("baseline limits");
+    let baseline_limits = LaneLimits::new(baseline.lanes().as_array());
+    let mut baseline_sender = SenderCredit::new(baseline_limits, baseline_limits.total()).expect("baseline ledger");
+    assert_eq!(baseline_sender.available(business).expect("baseline available"), 16 * 1024 * 1024);
+    baseline_sender.charge(business, 16 * 1024 * 1024).expect("charge baseline ceiling");
+    assert_eq!(baseline_sender.charge(business, 1), Err(CreditError::CapacityExceeded));
 }
 
 #[test]

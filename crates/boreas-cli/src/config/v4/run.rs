@@ -263,12 +263,26 @@ mod native {
     /// A session that lasted this long resets the reconnect backoff.
     const STABLE_SESSION: Duration = Duration::from_secs(60);
 
-    /// Session-contract windows. Configuration deliberately does not own these.
-    /// The whole connection; must cover every lane ceiling below.
+    /// Session-contract baseline windows at `buffer-bytes` = 32 MiB. Configured
+    /// `buffer_bytes` scales `HELLO_CONN_WINDOW`, the stream window and the
+    /// lane ceilings proportionally from this baseline (see `hello_limits_for`);
+    /// at the baseline the advertised HELLO `Limits` bytes are bit-for-bit the
+    /// pre-knob values below. The whole connection; must cover every lane
+    /// ceiling below.
+    #[cfg(test)]
     const HELLO_CONN_WINDOW: u32 = 32 * 1024 * 1024;
-    const HELLO_STREAM_WINDOW: u32 = HELLO_BUSINESS_CEILING;
     const HELLO_MAX_FRAME: u32 = 16_384;
+    const HELLO_ATTACH_CEILING: u32 = 8_192;
     const HELLO_LANE_CEILING: u32 = 4_096;
+    /// Smallest scaled lane ceilings. The ATTACH lane floor covers the signed
+    /// ATTACH response (~7 KiB); every other enabled lane keeps at least its
+    /// baseline ceiling (4 KiB) so a scaled-down session still carries
+    /// control traffic. Every floor is <= its baseline ceiling, so at the
+    /// 32 MiB default the advertised lanes are exactly the historical ones;
+    /// the lane-sum invariant is enforced by construction in
+    /// `hello_limits_for` and rechecked by `Limits::new`.
+    const HELLO_BUSINESS_FLOOR: u32 = 2 * HELLO_MAX_FRAME;
+    const HELLO_LANE_FLOOR: u32 = HELLO_LANE_CEILING;
     /// BUSINESS bytes in flight per direction. Throughput cannot exceed one
     /// window per round trip, so this is sized for real WAN paths: 1 MiB
     /// carries about 168 Mbit/s at 50 ms, where 4 KiB carried 0.65.
@@ -3733,11 +3747,10 @@ mod native {
         let own_core = provisioned.own_core();
         let core_node = core_node_id(own_core.core_id())?;
         let core_generation = own_core.identity_generation();
-        // Configured [limits].streams-per-session caps this Core's HELLO
-        // advertisement (and, via clip_limits_for below, every ACK grant).
-        // `sessions` is enforced at admission in `run_core_multi`
-        // (pre-spawn reservation, before ATTACH); `buffer-bytes` remains
-        // inert — see model::Limits mapping for both.
+        // Configured [limits].streams-per-session and .buffer-bytes cap this
+        // Core's HELLO advertisement (and, via clip_limits_for below, every
+        // ACK grant). `sessions` is enforced at admission in `run_core_multi`
+        // (pre-spawn reservation, before ATTACH) — see model::Limits.
         let configured = configured_core_limits(config);
         let local = hello_limits_for(EDGE_CLASSES | CORE_CLASSES, configured)?;
         let policy = HelloPolicy::new(
@@ -3844,10 +3857,9 @@ mod native {
 
     /// Configured `[limits]` for a Core document. Edges have no `[limits]`
     /// section (schema forbids it), so they keep the model defaults.
-    /// Only `streams_per_session` reaches the wire here (HELLO
-    /// `max_streams`); `sessions` is enforced at admission in
-    /// `run_core_multi`, and `buffer_bytes` remains inert (see
-    /// `model::Limits` mapping note).
+    /// `streams_per_session` and `buffer_bytes` reach the wire here (HELLO
+    /// `max_streams`, windows and lane ceilings); `sessions` is enforced at
+    /// admission in `run_core_multi` (see `model::Limits` mapping note).
     fn configured_core_limits(config: &Config) -> Option<super::super::model::Limits> {
         match &config.body {
             Body::Core(core) => Some(core.limits),
@@ -3891,49 +3903,115 @@ mod native {
         hello_limits_for(classes, None)
     }
 
-    /// HELLO limits for `classes`, with `max_streams` taken from the
-    /// configured `[limits].streams-per-session` when present.
+    /// HELLO limits for `classes`, with `max_streams` from the configured
+    /// `[limits].streams-per-session` and windows/ceilings scaled by the
+    /// configured `[limits].buffer-bytes` when present.
     ///
-    /// Enforcement contract (P2-2): the configured value is validated
+    /// Enforcement contract (P2-2): both configured values are validated
     /// against the model bounds here (defense in depth — the schema already
-    /// enforces them) and becomes HELLO `max_streams`. A Core therefore
-    /// never advertises more concurrent streams per session than its
-    /// document allows, and `clip_limits_for` additionally clips every ACK
-    /// to the peer's own advertisement, so a lower-configured Edge keeps
-    /// working. `sessions` and `buffer_bytes` deliberately do NOT enter
-    /// this structure: `sessions` is an admission count enforced against
-    /// the control plane's live+attaching ledger in `run_core_multi`,
-    /// and `buffer_bytes` has no v4 buffer-pool seam to bind to (see
-    /// `model::Limits`); pretending otherwise would fake parameterization.
+    /// enforces them). A Core therefore never advertises more concurrent
+    /// streams per session, nor a larger per-session receive/buffering
+    /// window, than its document allows, and `clip_limits_for` additionally
+    /// clips every ACK to the peer's own advertisement, so a
+    /// lower-configured Edge keeps working. `sessions` deliberately does
+    /// NOT enter this structure: it is an admission count enforced against
+    /// the control plane's live+attaching ledger in `run_core_multi`.
+    ///
+    /// `buffer_bytes` scaling (baseline 32 MiB = `HELLO_CONN_WINDOW`, ratio
+    /// `r = buffer_bytes / 32 MiB` kept as an exact rational):
+    /// * `conn_window = buffer_bytes`, `stream_window = conn_window / 2`
+    ///   (both bit-identical to the baseline at 32 MiB, and `HELLO` requires
+    ///   only `0 < stream_window <= conn_window`, so the schema minimum of
+    ///   1 MiB is protocol-valid with no floor-raising).
+    /// * BUSINESS lane = `HELLO_BUSINESS_CEILING * r`, floored at
+    ///   `HELLO_BUSINESS_FLOOR` (32 KiB); ATTACH lane =
+    ///   `max(HELLO_ATTACH_CEILING * r, HELLO_ATTACH_CEILING)` so the signed
+    ///   ~7 KiB ATTACH response always fits; every other enabled lane =
+    ///   `HELLO_LANE_CEILING * r`, floored at `HELLO_LANE_FLOOR` (its own
+    ///   4 KiB baseline, so non-BUSINESS lanes never scale below baseline).
+    ///   At the baseline each is exactly the historical ceiling.
+    /// * Lane sum is then hard-capped at `conn_window` by trimming BUSINESS
+    ///   first, then the remaining lanes in index order; the floors above sum
+    ///   to far below the 1 MiB schema minimum, so the cap never has to break
+    ///   a floor at any schema-valid value, and `Limits::new` rechecks
+    ///   `sum <= conn_window`. At or above the baseline the scaled lane sum
+    ///   is already within `conn_window`, so trimming never cuts a lane
+    ///   below its baseline-scaled value there.
+    /// * `max_frame` never scales: it stays at the protocol cap (16 KiB), so
+    ///   raising `buffer-bytes` only widens credit windows, never frame sizes.
+    ///
+    /// The negotiated `Limits` reach the session credit ledgers unchanged
+    /// (`SessionIo::enable_credit` -> `IoCredit`), so the scaled windows are
+    /// the enforced per-session budget, not just an advertisement.
     fn hello_limits_for(
         classes: u16,
         configured: Option<super::super::model::Limits>,
     ) -> Result<Limits, RunError> {
-        let streams = match configured {
+        let (streams, buffer_bytes) = match configured {
             Some(limits)
-                if (1..=super::super::model::STREAMS_PER_SESSION_MAX).contains(&limits.streams_per_session) =>
+                if (1..=super::super::model::STREAMS_PER_SESSION_MAX)
+                    .contains(&limits.streams_per_session)
+                    && (super::super::model::BUFFER_BYTES_MIN
+                        ..=super::super::model::BUFFER_BYTES_MAX)
+                        .contains(&limits.buffer_bytes) =>
             {
-                limits.streams_per_session
+                (limits.streams_per_session, limits.buffer_bytes)
             }
             Some(_) => return Err(RunError::HelloProfile),
-            None => DEFAULT_STREAMS_PER_SESSION,
+            None => (DEFAULT_STREAMS_PER_SESSION, super::super::model::DEFAULT_BUFFER_BYTES),
         };
-        let lanes: [u32; 8] = std::array::from_fn(|index| {
+        let conn_window = u32::try_from(buffer_bytes)
+            .map_err(|_| RunError::HelloProfile)?;
+        let stream_window = conn_window / 2;
+        // Exact-rational scaling from the baseline: ceil(baseline * bytes / baseline_bytes)
+        // rounds a scaled ceiling UP to whole bytes so a raised budget never
+        // advertises less than the exact proportion, while at the baseline
+        // (and at exact multiples) it is the historical value bit-for-bit.
+        let scale = |baseline: u32, floor: u32| -> u32 {
+            let scaled = (u64::from(baseline) * buffer_bytes as u64)
+                .div_ceil(super::super::model::DEFAULT_BUFFER_BYTES as u64);
+            // The floor only binds when scaling DOWN from the baseline; at
+            // or above the baseline the scaled value already meets or
+            // exceeds the historical ceiling, so capping the floor at the
+            // baseline keeps the 32 MiB advertisement bit-identical.
+            let floor = floor.min(baseline);
+            u32::try_from(scaled).unwrap_or(u32::MAX).max(floor)
+        };
+        let mut lanes: [u32; 8] = std::array::from_fn(|index| {
             if classes & (1u16 << index) == 0 {
                 0
             } else if index == 3 {
                 // The signed ATTACH response is ~7 KiB; a 4 KiB receive
-                // window would make a conforming peer refuse it.
-                8_192
+                // window would make a conforming peer refuse it. The floor
+                // is the baseline ceiling itself, so scaling down never
+                // shrinks this lane below what the response needs.
+                scale(HELLO_ATTACH_CEILING, HELLO_ATTACH_CEILING)
             } else if index == 5 {
-                HELLO_BUSINESS_CEILING
+                scale(HELLO_BUSINESS_CEILING, HELLO_BUSINESS_FLOOR)
             } else {
-                HELLO_LANE_CEILING
+                scale(HELLO_LANE_CEILING, HELLO_LANE_FLOOR)
             }
         });
+        // Hard invariant: sum(lanes) <= conn_window. Trim BUSINESS first,
+        // then the remaining enabled lanes in index order. The floors sum
+        // far below the 1 MiB schema minimum, so trimming never reaches a
+        // floor at any valid configuration; `Limits::new` rechecks anyway.
+        let mut total: u64 = lanes.iter().map(|lane| u64::from(*lane)).sum();
+        if total > u64::from(conn_window) {
+            let order = [5usize, 0, 1, 2, 3, 4, 6, 7];
+            for index in order {
+                if total <= u64::from(conn_window) {
+                    break;
+                }
+                let excess = total - u64::from(conn_window);
+                let cut = (u64::from(lanes[index])).min(excess) as u32;
+                lanes[index] -= cut;
+                total -= u64::from(cut);
+            }
+        }
         Limits::new(
-            HELLO_CONN_WINDOW,
-            HELLO_STREAM_WINDOW,
+            conn_window,
+            stream_window,
             streams,
             HELLO_MAX_FRAME,
             LaneCeilings::from_array(lanes),

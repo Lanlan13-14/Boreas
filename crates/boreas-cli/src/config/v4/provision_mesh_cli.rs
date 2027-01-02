@@ -1,10 +1,6 @@
 //! Native v4 multi-Core (`provision-mesh`) operator command.
 //!
-//! ONE shared NetworkRoot + IdentityAuthority for 2..=3 Cores (see
-//! `MAX_MESH_CORES`: real generated documents at the maximum shape
-//! measure ~243 KiB at 3 Cores and exceed the hard 256 KiB single-file
-//! document limit at 4, so 4+ is refused before any state is created)
-//! (the
+//! ONE shared NetworkRoot + IdentityAuthority for 2..=MAX_MESH_CORES Cores (the
 //! `control_provision::provision_multi_core` joint path). This is the ONLY
 //! multi-Core provisioning surface: it never uses the retired v3 PKI flow.
 //!
@@ -42,13 +38,9 @@
 //!
 //! Limits: `--limits-sessions`, `--limits-streams-per-session` and
 //! `--limits-buffer-bytes` are validated against the model bounds and
-//! rendered verbatim into each Core document's `[limits]` table.
-//! `streams-per-session` is enforced at runtime (HELLO `max_streams`,
-//! clipped by the peer) and `sessions` is enforced at admission on the
-//! BUSINESS-enabled multi-session Core (refused before ATTACH at the
-//! limit); only `buffer-bytes` remains INERT — the v4 runtime has no
-//! process-global buffer-pool seam for it yet. See `run.rs` /
-//! `model::Limits` runtime mapping.
+//! rendered verbatim into each Core document's `[limits]` table; all three
+//! are enforced at runtime (`sessions` at admission before ATTACH,
+//! `streams-per-session` and `buffer-bytes` via negotiated HELLO windows).
 
 #![cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
 
@@ -74,30 +66,22 @@ use super::{
 /// produce documents the production runtime cannot run, so it is refused.
 pub const PRODUCTION_STATE_BASE: &str = "/var/lib/boreas";
 
-/// Largest mesh that reliably fits the hard 256 KiB single-file document
-/// budget (`source::MAX_DOCUMENT_BYTES`, never raised here). Measured on
-/// real generated documents at the maximum shape (3 Cores, EVERY directed
-/// relay pair both ways, `[limits]` present, `[business]` appended):
-/// the largest Core document is 255,148 B — under 256 KiB (262,144 B)
-/// with ~7 KiB headroom — and Edge documents are ~102 KiB. Every embedded
-/// signature is fixed-size ML-DSA-65, so these lengths are deterministic
-/// across runs (only host/port digit counts vary, by bytes). At 4 Cores
-/// the Core document already exceeds the limit (`E_DOC_TOO_LARGE` in
-/// `runtime_from_text`), so the CLI caps at 3 and refuses larger counts
-/// BEFORE creating state dirs.
-pub const MAX_MESH_CORES: usize = 3;
+/// `MAX_MEMBERS` in `material/control_evidence.rs` caps each Core's peer
+/// and grant arrays at 16, and `provision_multi_core` accepts 2..=16 Cores.
+/// The v4 document budget is 1 MiB (`source::MAX_DOCUMENT_BYTES`), aligned
+/// with `[core.control]`'s own `CORE_CONTROL_MAX` (1 MiB).
+pub const MAX_MESH_CORES: usize = 16;
 
-/// Safety margin kept under `source::MAX_DOCUMENT_BYTES` (256 KiB) for
-/// rendered Core/Edge documents; the 3-Core maximum shape above
-/// (255,148 B) respects even this guard with ~3 KiB to spare.
+/// Safety margin kept under `source::MAX_DOCUMENT_BYTES` (1 MiB) for
+/// rendered Core/Edge documents.
 pub const MESH_DOC_SAFETY_MARGIN_BYTES: usize = 4 * 1024;
 
-/// Hard single-file document budget rendered mesh documents must respect
+/// Single-file document budget rendered mesh documents must respect
 /// (`source::MAX_DOCUMENT_BYTES` / `merge::MAX_SINGLE_FILE_BYTES`).
-pub const MESH_MAX_DOCUMENT_BYTES: usize = 256 * 1024;
+pub const MESH_MAX_DOCUMENT_BYTES: usize = 1024 * 1024;
 
 pub(super) const USAGE: &str = "boreas config provision-mesh <out-dir> --state-base /var/lib/boreas --core <id>:<host-ip>:<port>[:<generation>] [--core ...] [--range <id>:<first>-<last>] [--relay <a>-<b>] [--validity-hours <N>] [--lease-ttl-seconds <S>] [--limits-sessions <N>] [--limits-streams-per-session <N>] [--limits-buffer-bytes <N>] [--no-edge] [--force]\n\
-provision-mesh: 2..=3 Cores under ONE shared NetworkRoot + IdentityAuthority (native v4 only, never the retired v3 PKI flow). Each Core is written to <out-dir>/core-<id>.toml (+ edge-<id>.toml unless --no-edge) with instance = \"core-<id>\", and its checkpoints are pre-pinned under <state-base>/v4/<net-hex>/core/core-<id> (0700 chain). Shared offline root/IA/status keys are written under <out-dir>/root-keys/, <out-dir>/ia-keys/ and <out-dir>/status-keys/ (0600). --core advertises direct://<host-ip>:<port> (the signed Endpoints locator) and binds that host; generation defaults to 1. --range defaults to one aligned span per Core (10.20.<n>.128-254, epoch 1). --relay <a>-<b> authorizes a directed relay grant (repeat for both directions). Everything is valid for --validity-hours (default 24) except the status snapshot (<=24h; renew per Core with renew-status). Refuses when any target manifest.checkpoint already exists; --force replaces only output documents/keys, never checkpoints. [limits] flags are range-validated and rendered verbatim; streams-per-session (HELLO max_streams) and sessions (admission before ATTACH on the multi-session Core) are enforced — buffer-bytes remains INERT (see run.rs).";
+provision-mesh: 2..=16 Cores under ONE shared NetworkRoot + IdentityAuthority (native v4 only, never the retired v3 PKI flow). Each Core is written to <out-dir>/core-<id>.toml (+ edge-<id>.toml unless --no-edge) with instance = \"core-<id>\", and its checkpoints are pre-pinned under <state-base>/v4/<net-hex>/core/core-<id> (0700 chain). Shared offline root/IA/status keys are written under <out-dir>/root-keys/, <out-dir>/ia-keys/ and <out-dir>/status-keys/ (0600). --core advertises direct://<host-ip>:<port> (the signed Endpoints locator) and binds that host; generation defaults to 1. --range defaults to one aligned span per Core (10.20.<n>.128-254, epoch 1). --relay <a>-<b> authorizes a directed relay grant (repeat for both directions). Everything is valid for --validity-hours (default 24) except the status snapshot (<=24h; renew per Core with renew-status). Refuses when any target manifest.checkpoint already exists; --force replaces only output documents/keys, never checkpoints. [limits] flags are range-validated and rendered verbatim; streams-per-session (HELLO max_streams), sessions (admission before ATTACH on the multi-session Core) and buffer-bytes (HELLO window budget) are all enforced at runtime.";
 
 /// One `--core <id>:<host-ip>:<port>[:<generation>]` entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -337,7 +321,7 @@ pub fn parse_mesh_args(args: &[String]) -> Result<MeshArgs, String> {
     }
     if cores.len() < 2 || cores.len() > MAX_MESH_CORES {
         return Err(format!(
-            "E_MESH_CORE_COUNT: multi-core requires 2..={MAX_MESH_CORES} cores (256 KiB document limit)"
+            "E_MESH_CORE_COUNT: multi-core requires 2..={MAX_MESH_CORES} cores"
         ));
     }
     let mut ids: BTreeSet<u8> = BTreeSet::new();
@@ -646,7 +630,7 @@ pub fn provision_mesh(args: &MeshArgs) -> Result<Vec<PathBuf>, String> {
     // collision) are re-checked here against the EFFECTIVE ranges.
     if args.cores.len() < 2 || args.cores.len() > MAX_MESH_CORES {
         return Err(format!(
-            "E_MESH_CORE_COUNT: multi-core requires 2..={MAX_MESH_CORES} cores (256 KiB document limit)"
+            "E_MESH_CORE_COUNT: multi-core requires 2..={MAX_MESH_CORES} cores"
         ));
     }
     let core_ids: BTreeSet<u8> = args.cores.iter().map(|c| c.core_id).collect();
@@ -862,7 +846,7 @@ pub fn provision_mesh(args: &MeshArgs) -> Result<Vec<PathBuf>, String> {
         if config.instance != instance_for(entry.core_id) {
             return Err(format!("core {} rendered instance mismatch", entry.core_id));
         }
-        let core_material = super::material::Material::from_config(&config)
+        let core_material = crate::config::v4::material::Material::from_config(&config)
             .map_err(|e| format!("core {} material decode: {e:?}", entry.core_id))?
             .provision(now_us)
             .map_err(|_| format!("core {} material provision failed", entry.core_id))?;
@@ -874,7 +858,7 @@ pub fn provision_mesh(args: &MeshArgs) -> Result<Vec<PathBuf>, String> {
         if let Some(edge) = &edge_text {
             let edge_config = load::runtime_from_text(edge)
                 .map_err(|e| format!("edge {} rendered document failed load: {e}", entry.core_id))?;
-            let edge_material = super::material::Material::from_config(&edge_config)
+            let edge_material = crate::config::v4::material::Material::from_config(&edge_config)
                 .map_err(|e| format!("edge {} material decode: {e:?}", entry.core_id))?
                 .provision(now_us)
                 .map_err(|_| format!("edge {} material provision failed", entry.core_id))?;
@@ -988,7 +972,7 @@ pub fn run(args: &[String]) -> (u8, String, String) {
                 parsed.validity_hours,
             ));
             if parsed.limits.is_some() {
-                stdout.push_str("limits=rendered (streams-per-session via HELLO max_streams and sessions at admission enforced; buffer-bytes INERT today)\n");
+                stdout.push_str("limits=rendered (streams-per-session via HELLO max_streams, sessions at admission, and buffer-bytes via negotiated HELLO windows enforced)\n");
             }
             (0, stdout, String::new())
         }
@@ -1314,7 +1298,7 @@ mod tests {
             max_core_len = max_core_len.max(text.len());
             assert!(
                 text.len() < MESH_MAX_DOCUMENT_BYTES,
-                "core {core_id} {}B must stay under 256 KiB",
+                "core {core_id} {}B must stay under 1 MiB",
                 text.len()
             );
             assert!(
@@ -1371,6 +1355,63 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+
+    #[test]
+    fn mesh_16core_full_mesh_provisions_loads_and_provisions_under_1mib_limit() {
+        use std::os::unix::fs::PermissionsExt;
+        if openssl::pkey::PKey::private_key_from_seed(None, openssl::pkey::KeyType::ML_DSA_65, None, &[3; 32]).is_err() {
+            return;
+        }
+        let base = mesh_test_base("16core-full");
+        let out_dir = base.join("out");
+        let state_base = base.join("state");
+        let mut relay_pairs = Vec::new();
+        for a in 1..=16u8 {
+            for b in 1..=16u8 {
+                if a != b {
+                    relay_pairs.push((a, b));
+                }
+            }
+        }
+        let cores: Vec<MeshCoreEntry> = (1..=16u8)
+            .map(|id| MeshCoreEntry {
+                core_id: id,
+                generation: 1,
+                port: 19500 + u16::from(id),
+                host: Ipv4Addr::new(10, 210, 0, id),
+            })
+            .collect();
+        let args = MeshArgs {
+            out_dir: out_dir.clone(),
+            state_base: state_base.clone(),
+            cores,
+            ranges: Vec::new(),
+            relay_pairs,
+            validity_hours: 24,
+            lease_ttl_seconds: 300,
+            limits: Some(Limits { sessions: 256, streams_per_session: 32, buffer_bytes: 32 * 1024 * 1024 }),
+            with_edge: true,
+            force: false,
+        };
+        let written = provision_mesh(&args).expect("16-core full-mesh provision must succeed");
+        assert_eq!(written.len(), 16);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_micros() as u64;
+        for (index, path) in written.iter().enumerate() {
+            let text = std::fs::read_to_string(path).unwrap();
+            eprintln!("MEASURE core-{} full-mesh bytes={} (limit={})", index + 1, text.len(), MESH_MAX_DOCUMENT_BYTES);
+            assert!(text.len() <= MESH_MAX_DOCUMENT_BYTES, "core {} must fit in 1 MiB", index + 1);
+            assert!(std::fs::metadata(path).unwrap().permissions().mode() & 0o777 == 0o600);
+            let loaded = load::load(path).expect("real on-disk loader accepts generated 16-core document");
+            let mat = crate::config::v4::material::Material::from_config(&loaded.config).unwrap().provision(now).unwrap();
+            assert_eq!(mat.role(), Role::Core);
+            let edge_path = out_dir.join(format!("edge-{}.toml", index + 1));
+            let edge_loaded = load::load(&edge_path).expect("edge document loads");
+            let edge_mat = crate::config::v4::material::Material::from_config(&edge_loaded.config).unwrap().provision(now).unwrap();
+            assert_eq!(edge_mat.role(), Role::Edge);
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn mesh_core_count_above_limit_rejected_before_any_state_created() {
         if openssl::pkey::PKey::private_key_from_seed(None, openssl::pkey::KeyType::ML_DSA_65, None, &[3; 32]).is_err() {
@@ -1379,21 +1420,22 @@ mod tests {
         let base = mesh_test_base("over-limit");
         let out_dir = base.join("out");
         let state_base = base.join("state");
-        // Parser: 4 cores refused with E_MESH_CORE_COUNT.
-        let (status, _, stderr) = call(&[
-            out_dir.to_str().unwrap(),
-            "--state-base", "/var/lib/boreas",
-            "--core", "1:127.0.0.1:19551", "--core", "2:127.0.0.1:19552",
-            "--core", "3:127.0.0.1:19553", "--core", "4:127.0.0.1:19554",
-        ]);
+        // Parser: 17 cores refused with E_MESH_CORE_COUNT (16 is supported).
+        let mut cli_args = vec![out_dir.to_str().unwrap().to_owned(), "--state-base".to_owned(), "/var/lib/boreas".to_owned()];
+        for i in 0..17u8 {
+            cli_args.push("--core".to_owned());
+            cli_args.push(format!("{}:127.0.0.1:{}", (i % 16) + 1, 19600 + u16::from(i)));
+        }
+        let refs: Vec<&str> = cli_args.iter().map(String::as_str).collect();
+        let (status, _, stderr) = call(&refs);
         assert_eq!(status, 2);
         assert!(stderr.contains("E_MESH_CORE_COUNT"), "{stderr}");
-        // Programmatic MeshArgs with 4 cores: refused in provision_mesh
+        // Programmatic MeshArgs with 17 cores: refused in provision_mesh
         // BEFORE any state dir / checkpoint / out dir is created.
         let args = MeshArgs {
             out_dir: out_dir.clone(),
             state_base: state_base.clone(),
-            cores: (1..=4u8).map(|id| MeshCoreEntry { core_id: id, generation: 1, port: 19550 + u16::from(id), host: Ipv4Addr::new(127, 0, 0, 1) }).collect(),
+            cores: (0..17u8).map(|i| MeshCoreEntry { core_id: (i % 16) + 1, generation: 1, port: 19600 + u16::from(i), host: Ipv4Addr::new(127, 0, 0, 1) }).collect(),
             ranges: Vec::new(),
             relay_pairs: Vec::new(),
             validity_hours: 1,
@@ -1402,7 +1444,7 @@ mod tests {
             with_edge: true,
             force: false,
         };
-        let error = provision_mesh(&args).expect_err("4-core mesh must refuse");
+        let error = provision_mesh(&args).expect_err("17-core mesh must refuse");
         assert!(error.contains("E_MESH_CORE_COUNT"), "{error}");
         assert!(!state_base.exists(), "no state base created: {}", state_base.display());
         assert!(!out_dir.exists(), "no out dir created: {}", out_dir.display());

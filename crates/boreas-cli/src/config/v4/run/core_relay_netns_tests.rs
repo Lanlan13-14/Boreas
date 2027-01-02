@@ -130,19 +130,19 @@ fn write_core_shards(dir: &Path, core_text: &str) {
     for (path, value) in entries {
         let mut next = current.clone();
         insert(&mut next, &path, value.clone());
-        if toml::to_string(&next).unwrap().len() > 64 * 1024 && !current.is_empty() {
+        if toml::to_string(&next).unwrap().len() > crate::config::v4::source::MAX_MEMBER_BYTES && !current.is_empty() {
             chunks.push(toml::to_string(&current).unwrap());
             current = toml::Table::new();
             insert(&mut current, &path, value);
         } else {
             current = next;
         }
-        assert!(toml::to_string(&current).unwrap().len() <= 64 * 1024,
+        assert!(toml::to_string(&current).unwrap().len() <= crate::config::v4::source::MAX_MEMBER_BYTES,
             "one opaque configuration leaf exceeds source member budget");
     }
     if !current.is_empty() { chunks.push(toml::to_string(&current).unwrap()); }
     assert!(chunks.len() <= 32);
-    assert!(chunks.iter().map(String::len).sum::<usize>() <= 256 * 1024,
+    assert!(chunks.iter().map(String::len).sum::<usize>() <= crate::config::v4::source::MAX_DOCUMENT_BYTES,
         "rendered directory exceeds production total byte budget");
     fs::create_dir_all(dir).unwrap();
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
@@ -406,8 +406,7 @@ fn three_core_business_relay_over_kernel_tun() {
             &format!("direct://{}:{}", listen[index], ports[index]),
             "",
         );
-        // The joint three-Core document exceeds the 256 KiB single-file
-        // cap: write directory shards and prove the REAL load entry
+        // Exercise the directory-shard form: write directory shards and prove the REAL load entry
         // (load::load over the directory) accepts them before spawning.
         let dir = cfg_dir.join(format!("core{}", index + 1));
         write_core_shards(&dir, &text);
