@@ -308,7 +308,7 @@ enum IssueMode {
 /// Core issuing logic, path-parameterised for tests. Returns the written
 /// Edge TOML path on success.
 pub fn issue_dynamic_edge(args: &IssueEdgeArgs) -> Result<PathBuf, String> {
-    issue_edge_inner(args, IssueMode::Dynamic)
+    issue_edge_inner(args, IssueMode::Dynamic, None)
 }
 
 /// Issue one additional static Edge against an existing Core.
@@ -320,6 +320,20 @@ pub fn issue_dynamic_edge(args: &IssueEdgeArgs) -> Result<PathBuf, String> {
 /// anything is written, and the signed admission record is re-verified
 /// against the verified Core before the reservation is committed.
 pub fn issue_static_edge(args: &IssueEdgeArgs) -> Result<PathBuf, String> {
+    issue_static_edge_inner(args, None)
+}
+
+#[cfg(test)]
+pub(crate) fn issue_static_edge_with_state_root_for_test(
+    args: &IssueEdgeArgs,
+    state_root: &Path,
+) -> Result<PathBuf, String> {
+    issue_static_edge_inner(args, Some(state_root.to_path_buf()))
+}
+fn issue_static_edge_inner(
+    args: &IssueEdgeArgs,
+    state_root_override: Option<PathBuf>,
+) -> Result<PathBuf, String> {
     if args.static_address.is_none() {
         return Err("E_ISSUE_STATIC_ADDRESS_REQUIRED".into());
     }
@@ -329,10 +343,14 @@ pub fn issue_static_edge(args: &IssueEdgeArgs) -> Result<PathBuf, String> {
     if args.lease_ttl_seconds.is_some() {
         return Err("E_ISSUE_STATIC_LEASE_TTL_UNSUPPORTED".into());
     }
-    issue_edge_inner(args, IssueMode::Static)
+    issue_edge_inner(args, IssueMode::Static, state_root_override)
 }
 
-fn issue_edge_inner(args: &IssueEdgeArgs, mode: IssueMode) -> Result<PathBuf, String> {
+fn issue_edge_inner(
+    args: &IssueEdgeArgs,
+    mode: IssueMode,
+    state_root_override: Option<PathBuf>,
+) -> Result<PathBuf, String> {
     if args.device_id == 0 {
         return Err("E_ISSUE_INVALID_DEVICE_ID".into());
     }
@@ -383,8 +401,16 @@ fn issue_edge_inner(args: &IssueEdgeArgs, mode: IssueMode) -> Result<PathBuf, St
         // Serialize reservation commits per Core state root, then
         // re-read both the reservation store and the installed
         // admission directory under the lock before signing anything.
-        let state_root = super::run::core_state_root(config)
-            .map_err(|e| format!("E_ISSUE_STATIC_STATE_ROOT: {e}"))?;
+        let state_root = if let Some(path) = state_root_override.as_ref() {
+            fs::create_dir_all(path)
+                .map_err(|e| format!("E_ISSUE_STATIC_STATE_ROOT: {e}"))?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("E_ISSUE_STATIC_STATE_ROOT: {e}"))?;
+            path.clone()
+        } else {
+            super::run::core_state_root(config)
+                .map_err(|e| format!("E_ISSUE_STATIC_STATE_ROOT: {e}"))?
+        };
         let lock = super::static_reservation::lock(&state_root)?;
         let store = super::static_reservation::read(&state_root)?;
         check_reservation_available(&store, args.device_id, address)?;

@@ -513,11 +513,17 @@ fn issue_static_edge_rejects_duplicates_and_bad_inputs() {
     let out = tmp.join("issued-static-neg");
     let address = Ipv4Addr::new(10, 20, 3, 20);
 
-    issue_static_edge(&static_issue_args(&core_path, &out, &lab, 0x0031, address))
+    issue_static_edge_with_state_root_for_test(
+        &static_issue_args(&core_path, &out, &lab, 0x0031, address),
+        &out.join("test-core-state"),
+    )
         .expect("first issue");
 
     // Same address, different device.
-    let err = issue_static_edge(&static_issue_args(&core_path, &out, &lab, 0x0032, address))
+    let err = issue_static_edge_with_state_root_for_test(
+        &static_issue_args(&core_path, &out, &lab, 0x0032, address),
+        &out.join("test-core-state"),
+    )
         .expect_err("address reuse must be refused");
     assert!(
         err.contains("E_ISSUE_STATIC_ADDRESS_TAKEN"),
@@ -526,13 +532,16 @@ fn issue_static_edge_rejects_duplicates_and_bad_inputs() {
     assert!(!out.join("edge-50.toml").exists());
 
     // Same device, different address.
-    let err = issue_static_edge(&static_issue_args(
-        &core_path,
-        &out,
-        &lab,
-        0x0031,
-        Ipv4Addr::new(10, 20, 3, 21),
-    ))
+    let err = issue_static_edge_with_state_root_for_test(
+        &static_issue_args(
+            &core_path,
+            &out,
+            &lab,
+            0x0031,
+            Ipv4Addr::new(10, 20, 3, 21),
+        ),
+        &out.join("test-core-state"),
+    )
     .expect_err("device reuse must be refused");
     assert!(
         err.contains("E_ISSUE_STATIC_DEVICE_RESERVED"),
@@ -567,19 +576,25 @@ fn issue_static_edge_rejects_duplicates_and_bad_inputs() {
             "E_ISSUE_STATIC_ADDRESS_NOT_OVERLAY",
         ),
     ] {
-        let err = issue_static_edge(&static_issue_args(&core_path, &out, &lab, device, addr))
-            .expect_err("must be refused");
+        let err = issue_static_edge_with_state_root_for_test(
+            &static_issue_args(&core_path, &out, &lab, device, addr),
+            &out.join("test-core-state"),
+        )
+        .expect_err("must be refused");
         assert!(err.contains(code), "expected {code}, got {err}");
     }
 
     // Wrong signing root.
-    let err = issue_static_edge(&static_issue_args(
-        &core_path,
-        &out,
-        &other_lab,
-        0x0034,
-        Ipv4Addr::new(10, 20, 3, 31),
-    ))
+    let err = issue_static_edge_with_state_root_for_test(
+        &static_issue_args(
+            &core_path,
+            &out,
+            &other_lab,
+            0x0034,
+            Ipv4Addr::new(10, 20, 3, 31),
+        ),
+        &out.join("test-core-state"),
+    )
     .expect_err("wrong root must be refused");
     assert!(
         err.contains("E_ISSUE_ROOT_PIN_MISMATCH"),
