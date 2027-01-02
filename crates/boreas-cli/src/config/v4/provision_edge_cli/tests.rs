@@ -406,3 +406,202 @@ fn issue_preserves_core_ttl_and_rejects_mismatched_ttl() {
     assert!(!out.join("edge-86.toml").exists());
     let _ = fs::remove_dir_all(&tmp);
 }
+
+fn provision_static_lab(tmp: &Path) -> (PathBuf, PathBuf) {
+    // Returns (core_path, lab_dir) for a pure static Core fixture whose
+    // derived state root lives under `tmp/state-base` via the test
+    // override the runtime already honours.
+    let out_dir = tmp.join("lab");
+    let state_dir = tmp.join("core-state");
+    ensure_0700_chain(&state_dir).expect("ensure state chain");
+    let (core_path, _edge_path) = provision_to_dir_opts(
+        &out_dir,
+        &state_dir,
+        &ProvisionOptions {
+            entrance: Entrance::loopback(19445),
+            dynamic: false,
+            force: true,
+            ..Default::default()
+        },
+    )
+    .expect("provision static lab");
+    (core_path, out_dir)
+}
+
+fn static_issue_args(
+    core_toml: &Path,
+    out_dir: &Path,
+    signing_dir: &Path,
+    device_id: u16,
+    address: Ipv4Addr,
+) -> IssueEdgeArgs {
+    let mut args = issue_args(core_toml, out_dir, signing_dir, device_id);
+    args.static_address = Some(address);
+    args
+}
+
+#[test]
+fn issue_static_edge_against_static_core_verifies_and_reserves() {
+    PKey::private_key_from_seed(None, openssl::pkey::KeyType::ML_DSA_65, None, &[3; 32])
+        .expect("test backend must support ML-DSA-65 (do not silently skip)");
+    let tmp = tmp_root("issue-static");
+    let (core_path, lab) = provision_static_lab(&tmp);
+    let now = now_utc_us();
+    let out = tmp.join("issued-static");
+    let address = Ipv4Addr::new(10, 20, 3, 20);
+
+    let path = issue_static_edge(&static_issue_args(&core_path, &out, &lab, 0x0031, address))
+        .expect("issue static edge");
+    assert_eq!(path, out.join("edge-49.toml"));
+    assert_eq!(mode_of(&path), 0o600);
+
+    // Edge self-verifies as a static Edge with no dynamic material.
+    let provisioned = verify_toml(&path, now);
+    let edge = provisioned.as_edge().expect("provisioned edge");
+    assert!(edge.dynamic_context().is_none());
+    let assignment = edge.static_assignment().expect("static assignment");
+    assert_eq!(assignment.address().octets(), address.octets());
+    assert_eq!(device_id_of(&path), 0x0031);
+    let text = fs::read_to_string(&path).expect("read edge toml");
+    assert!(!text.contains("device-mldsa65-private"));
+    assert!(!text.contains("device-identity"));
+
+    // Admission record verifies against the Core exactly as admit-edge
+    // and the runtime will check it.
+    let record_path = admission_path(&path);
+    let record_text = fs::read_to_string(&record_path).expect("read admission");
+    let record = crate::config::v4::edge_admission::EdgeAdmission::parse(&record_text)
+        .expect("parse admission");
+    assert_eq!(record.static_address(), Some(address));
+    let core_config = load(&core_path).expect("load core").config;
+    record.verify(&core_config, now).expect("record verifies");
+
+    // The reservation was committed under the derived state root and
+    // matches the admitted material.
+    let state_root =
+        crate::config::v4::run::core_state_root(&core_config).expect("derived state root");
+    let store =
+        crate::config::v4::static_reservation::read(&state_root).expect("read reservations");
+    let reservation = store.get_address(address).expect("address reserved");
+    assert_eq!(reservation.device_id, 0x0031);
+    assert_eq!(reservation.identity_generation, 1);
+    assert_eq!(store.get_device(0x0031), Some(reservation));
+    let admitted = record
+        .provision(&core_config, now)
+        .expect("admitted provision");
+    crate::config::v4::static_reservation::check_admitted(&state_root, &admitted)
+        .expect("reservation matches admitted material");
+
+    // Core TOML untouched: still exactly one named static row.
+    let loaded_core = load(&core_path).expect("reload core");
+    let crate::config::v4::model::Body::Core(core_body) = &loaded_core.config.body else {
+        panic!("expected Core body");
+    };
+    assert_eq!(core_body.addressing.statics.len(), 1);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn issue_static_edge_rejects_duplicates_and_bad_inputs() {
+    PKey::private_key_from_seed(None, openssl::pkey::KeyType::ML_DSA_65, None, &[3; 32])
+        .expect("test backend must support ML-DSA-65 (do not silently skip)");
+    let tmp = tmp_root("issue-static-negative");
+    let (core_path, lab) = provision_static_lab(&tmp);
+    let other = tmp_root("issue-static-other");
+    let (_other_core, other_lab) = provision_static_lab(&other);
+    let out = tmp.join("issued-static-neg");
+    let address = Ipv4Addr::new(10, 20, 3, 20);
+
+    issue_static_edge(&static_issue_args(&core_path, &out, &lab, 0x0031, address))
+        .expect("first issue");
+
+    // Same address, different device.
+    let err = issue_static_edge(&static_issue_args(&core_path, &out, &lab, 0x0032, address))
+        .expect_err("address reuse must be refused");
+    assert!(
+        err.contains("E_ISSUE_STATIC_ADDRESS_TAKEN"),
+        "unexpected: {err}"
+    );
+    assert!(!out.join("edge-50.toml").exists());
+
+    // Same device, different address.
+    let err = issue_static_edge(&static_issue_args(
+        &core_path,
+        &out,
+        &lab,
+        0x0031,
+        Ipv4Addr::new(10, 20, 3, 21),
+    ))
+    .expect_err("device reuse must be refused");
+    assert!(
+        err.contains("E_ISSUE_STATIC_DEVICE_RESERVED"),
+        "unexpected: {err}"
+    );
+
+    // Named Edge device / address, Core VIP, outside overlay, network addr.
+    for (device, addr, code) in [
+        (
+            0x0007u16,
+            Ipv4Addr::new(10, 20, 3, 30),
+            "E_ISSUE_STATIC_DEVICE_IS_NAMED_EDGE",
+        ),
+        (
+            0x0033,
+            Ipv4Addr::new(10, 20, 3, 7),
+            "E_ISSUE_STATIC_ADDRESS_IS_NAMED_EDGE",
+        ),
+        (
+            0x0033,
+            Ipv4Addr::new(10, 20, 1, 1),
+            "E_ISSUE_STATIC_ADDRESS_IS_CORE",
+        ),
+        (
+            0x0033,
+            Ipv4Addr::new(10, 21, 0, 5),
+            "E_ISSUE_STATIC_ADDRESS_NOT_OVERLAY",
+        ),
+        (
+            0x0033,
+            Ipv4Addr::new(10, 20, 0, 0),
+            "E_ISSUE_STATIC_ADDRESS_NOT_OVERLAY",
+        ),
+    ] {
+        let err = issue_static_edge(&static_issue_args(&core_path, &out, &lab, device, addr))
+            .expect_err("must be refused");
+        assert!(err.contains(code), "expected {code}, got {err}");
+    }
+
+    // Wrong signing root.
+    let err = issue_static_edge(&static_issue_args(
+        &core_path,
+        &out,
+        &other_lab,
+        0x0034,
+        Ipv4Addr::new(10, 20, 3, 31),
+    ))
+    .expect_err("wrong root must be refused");
+    assert!(
+        err.contains("E_ISSUE_ROOT_PIN_MISMATCH"),
+        "unexpected: {err}"
+    );
+    assert!(!out.join("edge-52.toml").exists());
+
+    // Missing static address / lease TTL are refused before signing.
+    let mut no_addr = issue_args(&core_path, &out, &lab, 0x0035);
+    let err = issue_static_edge(&no_addr).expect_err("address required");
+    assert!(
+        err.contains("E_ISSUE_STATIC_ADDRESS_REQUIRED"),
+        "unexpected: {err}"
+    );
+    no_addr.static_address = Some(Ipv4Addr::new(10, 20, 3, 32));
+    no_addr.lease_ttl_seconds = Some(300);
+    let err = issue_static_edge(&no_addr).expect_err("lease ttl unsupported");
+    assert!(
+        err.contains("E_ISSUE_STATIC_LEASE_TTL_UNSUPPORTED"),
+        "unexpected: {err}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+    let _ = fs::remove_dir_all(&other);
+}

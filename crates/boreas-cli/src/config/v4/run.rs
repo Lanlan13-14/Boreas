@@ -118,6 +118,20 @@ pub(crate) fn admitted_edges_directory(
     native::admitted_edges_directory(config).ok()
 }
 
+/// Verified private state root for CLI issuance/admission helpers.
+#[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
+pub(crate) fn core_state_root_for_config(
+    config: &super::model::Config,
+) -> Result<std::path::PathBuf, String> {
+    native::core_state_root(config).map_err(|error| error.to_string())
+}
+
+/// Create-or-verify a private directory path for a state sub-store.
+#[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
+pub(crate) fn ensure_private_dir_chain(path: &std::path::Path) -> Result<(), String> {
+    native::ensure_private_dir_chain(path).map_err(|error| error.to_string())
+}
+
 /// Decide whether one argument has the v4 configuration path *shape*.
 ///
 /// This is intentionally a grammar check, not a filesystem probe: an unknown
@@ -138,23 +152,10 @@ pub(crate) fn path_argument(args: &[String]) -> Option<&str> {
 }
 
 #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
-pub(crate) fn core_state_root_for_config(config: &super::model::Config) -> Result<std::path::PathBuf, String> {
-    native::core_state_root_for_config(config)
-}
-
-#[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
 mod native {
     pub(crate) use super::super::core_relay_runtime::{
         CoreRelayRuntime, is_relay_classes, relay_open_permitted,
     };
-    pub(crate) fn core_state_root_for_config(config: &Config) -> Result<PathBuf, String> {
-        let base = std::env::var_os("BOREAS_TEST_STATE_BASE")
-            .filter(|v| Path::new(v).is_absolute())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(INSTALL_BASE));
-        StateRoot::derive_under(&base, config).map(|r| r.path).map_err(|e| format!("state root error: {e}"))
-    }
-
 
     use std::sync::Arc;
     use boreas_proto::v4::open::{StreamOpen, StreamOpenFields};
@@ -2538,6 +2539,10 @@ mod native {
         let root = StateRoot::derive(config)?;
         root.ensure()?;
         Ok(root.path)
+    }
+
+    pub(crate) fn ensure_private_dir_chain(path: &Path) -> Result<(), RunError> {
+        ensure_dir(path, path, true)
     }
 
     /// Verified admission directory of the Core `config` describes.

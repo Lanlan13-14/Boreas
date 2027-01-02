@@ -585,6 +585,17 @@ fn core_handshake_worker(
     let lookup = |key: [u8; 32]| {
         let record = super::super::edge_admission::lookup(admissions, key)?;
         let material = record.provision(config, now_us).ok()?;
+        if record.static_address().is_some() {
+            let state_root = admissions.parent()?;
+            if admissions
+                .file_name()
+                .is_none_or(|name| name != super::super::edge_admission::DIRECTORY)
+                || super::super::static_reservation::check_admitted(&state_root, &material)
+                    .is_err()
+            {
+                return None;
+            }
+        }
         let evidence = material.edge_hop_evidence().ok()?;
         *admitted.borrow_mut() = Some(Arc::from(material));
         Some(evidence)

@@ -108,4 +108,4 @@ boreas /etc/boreas/node.toml
 
 `check` 驗證 TOML 結構、欄位名稱和型別。`show --redacted` 顯示已遮蔽機密值的設定；`digest` 輸出標準化摘要。啟動節點時將設定路徑作為唯一位置參數。
 
-快速產生一套隔離的單 Core + Edge 實驗材料（每次產生全新測試根，僅供實驗環境）：`boreas config provision-core <out-dir> [<core-state-dir>] [--advertise <endpoint>] [--port <port>] [--validity-hours <N>] [--static]`（僅 Linux `openssl-inner-tls` 建置；`<core-state-dir>` 須對應 Core 實際狀態根）。預設同時產生動態 Core 與 Edge；加上 `--static` 則產生不含動態材料的純靜態 Core 與相符 Edge。`issue-dynamic-edge` 仍要求動態 Core；追加靜態 Edge 請由既有離線 CA 簽發。
+快速產生一套隔離的單 Core + Edge 實驗材料（每次產生全新測試根，僅供實驗環境）：`boreas config provision-core <out-dir> [<core-state-dir>] [--advertise <endpoint>] [--port <port>] [--validity-hours <N>] [--static]`（僅 Linux `openssl-inner-tls` 建置；`<core-state-dir>` 須對應 Core 實際狀態根）。預設同時產生動態 Core 與 Edge；加上 `--static` 則產生不含動態材料的純靜態 Core 與相符 Edge。`issue-dynamic-edge` 仍要求動態 Core；追加靜態 Edge 使用 `issue-static-edge`，位址預留寫入 Core 狀態根的獨立預留儲存（Core TOML 只保留指名 Edge 的一條預留），紀錄經 `admit-edge` 安裝後，執行期會複驗預留與簽章指派一致。

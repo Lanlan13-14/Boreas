@@ -9,7 +9,7 @@
 * `[business]` is on by default. With no port lists, all non-fragmented IPv4 traffic between overlay members is allowed; list ports to restrict it, or set `enabled = false`.
 * Edges other than the one named in the Core document must be admitted with `boreas config admit-edge`. A running Core picks the record up without a restart.
 * `issue-dynamic-edge` writes a minimal document with a bundled `bvc1:` credential; `--full-materials` keeps the old form and `minimize-edge` converts existing files. Without `--udp-port` no port restriction is written.
-* `provision-core --static` generates a static-only Core and matching static Edge; the default remains dynamic. `issue-dynamic-edge` still requires a dynamic Core.
+* `provision-core --static` generates a static-only Core and matching static Edge; the default remains dynamic. `issue-dynamic-edge` still requires a dynamic Core; `boreas config issue-static-edge` adds further static Edges to a static Core, atomically reserving address+device in the Core state's reservation store (the Core TOML keeps its single named reservation) and writing the admission record to install with `admit-edge`.
 * A Core waits for Edges without a limit instead of exiting after 60 seconds, and keeps running while its status snapshot is expired, refusing Edges until it is renewed.
 * Edges request 24 h attachments instead of 300 s, still capped by every signed window behind them. Revocation remains checked live by the Core.
 
@@ -19,7 +19,7 @@
 * `boreas config renew-status` signs the Core's next status snapshot; a running Core takes it over without a restart and asks for it six hours ahead.
 * `provision-core --advertise` signs the `direct://` or `wss://` address Edges really connect to, and `--validity-hours` extends the 24 h default lifetime of the material. TLS certificates follow it, also in `issue-dynamic-edge`.
 * An Edge logs every lost connection and failed attempt with its error and the time of the next one.
-* `issue-dynamic-edge --static-address` issues static Edges. Any number can be online next to dynamic ones, and each keeps its address across reconnects.
+* `issue-dynamic-edge --static-address` issues static Edges. Any number can be online next to dynamic ones, and each keeps its address across reconnects. On a static Core, `issue-static-edge` is the matching entry point.
 * A Core stops cleanly on SIGTERM and SIGINT, and reports refused connections on stderr by error code.
 * Edges re-authenticate automatically after expiry, connection loss or a Core restart. Refused attachments stay terminal.
 * Without a `RouteGrant`, the overlay route comes from the root-signed network policy; other prefixes still need a grant.

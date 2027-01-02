@@ -16,7 +16,7 @@
 - [v4 設定契約](config-v4-contract.zh-TW.md)：schema、正規化、簽章物件和驗證規則。
 - [Core 範例](config/core.example.toml)、[Edge 範例](config/edge.example.toml)：結構範例，不含可直接使用的簽章憑證。
 - [註冊和 PKI](enrollment/README.zh-TW.md)：root pin、policy、節點身分、地址許可、Core grant 和控制證據。
-- `boreas config provision-core <out-dir> [<core-state-dir>] [--advertise <endpoint>] [--port <port>] [--validity-hours <N>] [--static]`（Linux `openssl-inner-tls`）可產生全新隨機根的實驗 Core + Edge 材料，預設啟用動態租約；加上 `--static` 則產生純靜態 Core 與相符的靜態 Edge，不含動態地址束或設備簽章私鑰。`issue-dynamic-edge` 仍要求 Core 為動態模式；追加靜態 Edge 請使用既有離線 CA 簽發。僅供實驗室使用。
+- `boreas config provision-core <out-dir> [<core-state-dir>] [--advertise <endpoint>] [--port <port>] [--validity-hours <N>] [--static]`（Linux `openssl-inner-tls`）可產生全新隨機根的實驗 Core + Edge 材料，預設啟用動態租約；加上 `--static` 則產生純靜態 Core 與相符的靜態 Edge，不含動態地址束或設備簽章私鑰。`issue-dynamic-edge` 仍要求 Core 為動態模式；對靜態 Core 追加靜態 Edge 使用 `boreas config issue-static-edge <core.toml> <out-dir> --static-address <ipv4> --signing-dir <dir> --device-id <u16>`：它按 Core 狀態根原子預留位址（獨立預留儲存，不改 Core TOML 的單條指名預留），再以 `admit-edge` 安裝回傳的入場記錄；執行中的 Core 會複驗預留與簽章指派一致才放行。僅供實驗室使用。
 - `boreas config renew-status <core.toml> --signing-dir <dir>`：續簽 Core 的狀態快照，每 24 小時至少一次，執行中的 Core 自動採用，見[雙機部署](deployment/README.zh-TW.md#續期狀態快照core-每-24-小時必須執行)。
 - `boreas pki --help` 列出離線 CA、身分和 policy 簽發、材料檢查，以及 Core request/authorize/LSA 命令的確切參數。需要 PKI 功能時使用含 `openssl-inner-tls` 且具 ML-DSA-65 支援的 OpenSSL 3.6+ 建置。
 

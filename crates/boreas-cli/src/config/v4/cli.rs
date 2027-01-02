@@ -13,6 +13,7 @@ use super::{
 const USAGE: &str = "boreas config provision-core <out-dir> [<core-state-dir>] [--advertise <endpoint>] [--certificate-chain <pem> --private-key <pem>] [--port <port>] [--validity-hours <N>] [--static] [--force]
                      boreas config renew-status <core-toml> --signing-dir <dir>
                      boreas config issue-dynamic-edge <existing-core-toml> <out-dir> --signing-dir <dir> --device-id <u16> [--device-label <label>] [--static-address <ipv4>] [--static-reserve-ip <ipv4>] [--validity-hours <N>] [--lease-ttl-seconds <S>] [--udp-port <port>] [--root-keys-dir <dir>] [--ia-keys-dir <dir>] [--full-materials] [--force]
+                     boreas config issue-static-edge <existing-core-toml> <out-dir> --static-address <ipv4> --signing-dir <dir> --device-id <u16> [--device-label <label>] [--validity-hours <N>] [--udp-port <port>] [--root-keys-dir <dir>] [--ia-keys-dir <dir>] [--full-materials] [--force]
                      boreas config minimize-edge <edge-toml> <out-toml>
                      boreas config admit-edge <core-toml> <edge-N.admission.toml>
                      boreas config sign-revocation <core-config> <event.tbs> <binding> <root-mldsa65.sig> <mldsa65.der> (openssl-inner-tls; hex envelope)\n\
@@ -25,7 +26,7 @@ const USAGE: &str = "boreas config provision-core <out-dir> [<core-state-dir>] [
                      independently reviewed v4 candidate and does not parse legacy sources.\n\
                      Offline tools; check/show/digest do not verify signatures or start a node.\n\
                      Check and digest can include a local-sensitive fingerprint: do not publish it.
-                     provision-core lab-only: generates a dynamic Core+Edge by default; --static instead generates a static Core+Edge (no dynamic allocator or device signing key). issue-dynamic-edge requires a dynamic Core. The Core listens on 127.0.0.1 unless --advertise names the address Edges connect to, direct://<ip>:<port> or wss://<host>[:<port>][/<path>] (this one with the PEM files of its TLS certificate); the address is signed, and --port sets the local port if it differs, as behind a CDN. Without <core-state-dir> the Core checkpoint is written to the production state root /var/lib/boreas/v4/52525252525252525252525252525252/core/default (0700 chain). Every run generates a fresh random lab root + IdentityAuthority and persists their private keys under <out-dir>/root-keys/ and <out-dir>/ia-keys/ (0600) for later issue-dynamic-edge calls. Everything it signs is valid for --validity-hours (default 24), except the Core's status snapshot, which never lasts longer than 24 hours: renew-status signs the next one with <out-dir>/status-keys/ and installs it in the Core state directory, where a running Core picks it up without a restart. An explicit <core-state-dir> must equal that production path or the command fails with E_PROVISION_STATE_PATH_MISMATCH. issue-dynamic-edge reuses the existing Core root/IA keys (--signing-dir may be the provision-core <out-dir>, a flat dir with both ML-DSA-65 PEMs, or --root-keys-dir/--ia-keys-dir); it never rotates the root and self-verifies the new Edge before writing (0600). It also writes edge-<id>.admission.toml, a public record without private keys: install it on the Core host with admit-edge, which a running Core picks up without a restart.";
+                     provision-core lab-only: generates a dynamic Core+Edge by default; --static instead generates a static Core+Edge (no dynamic allocator or device signing key). issue-dynamic-edge requires a dynamic Core; issue-static-edge issues a further static Edge against a static (or dynamic) Core and atomically reserves its address in the Core state's reservation store — the Core TOML's single [addressing].static row stays the named Edge's anchor, so install the returned admission record with admit-edge afterwards. The Core listens on 127.0.0.1 unless --advertise names the address Edges connect to, direct://<ip>:<port> or wss://<host>[:<port>][/<path>] (this one with the PEM files of its TLS certificate); the address is signed, and --port sets the local port if it differs, as behind a CDN. Without <core-state-dir> the Core checkpoint is written to the production state root /var/lib/boreas/v4/52525252525252525252525252525252/core/default (0700 chain). Every run generates a fresh random lab root + IdentityAuthority and persists their private keys under <out-dir>/root-keys/ and <out-dir>/ia-keys/ (0600) for later issue-dynamic-edge calls. Everything it signs is valid for --validity-hours (default 24), except the Core's status snapshot, which never lasts longer than 24 hours: renew-status signs the next one with <out-dir>/status-keys/ and installs it in the Core state directory, where a running Core picks it up without a restart. An explicit <core-state-dir> must equal that production path or the command fails with E_PROVISION_STATE_PATH_MISMATCH. issue-dynamic-edge reuses the existing Core root/IA keys (--signing-dir may be the provision-core <out-dir>, a flat dir with both ML-DSA-65 PEMs, or --root-keys-dir/--ia-keys-dir); it never rotates the root and self-verifies the new Edge before writing (0600). It also writes edge-<id>.admission.toml, a public record without private keys: install it on the Core host with admit-edge, which a running Core picks up without a restart.";
 
 #[derive(Clone, Copy)]
 enum Command {
@@ -43,6 +44,17 @@ pub(crate) fn run(args: &[String]) -> (u8, String, String) {
     }
     if let Some(rest) = args.strip_prefix(&["provision-core".to_owned()]) {
         return run_provision_core(rest);
+    }
+    if let Some(rest) = args.strip_prefix(&["issue-static-edge".to_owned()]) {
+        #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
+        {
+            return super::provision_edge_cli::run_static(rest);
+        }
+        #[cfg(not(all(target_os = "linux", feature = "openssl-inner-tls")))]
+        {
+            let _ = rest;
+            return (2, String::new(), "E_ISSUE_PLATFORM_UNSUPPORTED".into());
+        }
     }
     if let Some(rest) = args.strip_prefix(&["issue-dynamic-edge".to_owned()]) {
         #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
@@ -243,7 +255,11 @@ fn run_provision_core(args: &[String]) -> (u8, String, String) {
                 let Some(Ok(pem)) = args.get(i).map(std::fs::read_to_string) else {
                     return (2, String::new(), format!("E_PROVISION_UNREADABLE: {flag}"));
                 };
-                *(if flag == "--private-key" { &mut key } else { &mut chain }) = Some(pem);
+                *(if flag == "--private-key" {
+                    &mut key
+                } else {
+                    &mut chain
+                }) = Some(pem);
             }
             "--validity-hours" => {
                 i += 1;
@@ -272,12 +288,20 @@ fn run_provision_core(args: &[String]) -> (u8, String, String) {
         (None, None) => None,
         (Some(chain), Some(key)) => Some((chain, key)),
         _ => {
-            return (2, String::new(), "E_PROVISION_USAGE: --certificate-chain and --private-key belong together".into());
+            return (
+                2,
+                String::new(),
+                "E_PROVISION_USAGE: --certificate-chain and --private-key belong together".into(),
+            );
         }
     };
     let entrance = match &advertise {
         None if tls.is_some() => {
-            return (2, String::new(), "E_PROVISION_USAGE: --certificate-chain needs --advertise wss://...".into());
+            return (
+                2,
+                String::new(),
+                "E_PROVISION_USAGE: --certificate-chain needs --advertise wss://...".into(),
+            );
         }
         None => Entrance::loopback(port.unwrap_or(19443)),
         Some(endpoint) => match Entrance::public(endpoint, port, tls) {
@@ -305,7 +329,13 @@ fn run_provision_core(args: &[String]) -> (u8, String, String) {
     match super::control_provision::provision_to_dir_opts(
         Path::new(&out_dir),
         Path::new(&state_dir),
-        &ProvisionOptions { entrance, validity_hours, dynamic, force, ..Default::default() },
+        &ProvisionOptions {
+            entrance,
+            validity_hours,
+            dynamic,
+            force,
+            ..Default::default()
+        },
     ) {
         Ok((core, edge)) => (
             0,

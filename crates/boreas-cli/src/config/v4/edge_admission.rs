@@ -15,9 +15,9 @@
 //! connections; revoking an Edge remains the job of a signed revocation.
 
 use std::{
-    net::Ipv4Addr,
     fs::{self, DirBuilder, File, OpenOptions},
     io::{Read as _, Write as _},
+    net::Ipv4Addr,
     os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _},
     path::{Path, PathBuf},
 };
@@ -60,7 +60,11 @@ pub struct EdgeAdmission {
 
 impl EdgeAdmission {
     fn address_keys(is_static: bool) -> &'static [&'static str] {
-        if is_static { &STATIC_KEYS } else { &DYNAMIC_KEYS }
+        if is_static {
+            &STATIC_KEYS
+        } else {
+            &DYNAMIC_KEYS
+        }
     }
 
     /// Project the public evidence out of an Edge `[hop]` table. Only the
@@ -98,7 +102,9 @@ impl EdgeAdmission {
         let mut texts = COMMON_KEYS.iter().chain(address);
         if table.len() != COMMON_KEYS.len() + address.len() + INTEGER_KEYS.len()
             || !texts.all(|key| table.get(*key).is_some_and(toml::Value::is_str))
-            || !INTEGER_KEYS.iter().all(|key| table.get(*key).is_some_and(toml::Value::is_integer))
+            || !INTEGER_KEYS
+                .iter()
+                .all(|key| table.get(*key).is_some_and(toml::Value::is_integer))
         {
             return None;
         }
@@ -114,12 +120,15 @@ impl EdgeAdmission {
         self.evidence.get("static-address")?.as_str()?.parse().ok()
     }
 
-    fn device_id(&self) -> Option<i64> {
+    pub fn device_id(&self) -> Option<i64> {
         self.evidence.get("edge-device-id")?.as_integer()
     }
 
     pub fn encode(&self) -> String {
-        format!("version = {RECORD_VERSION}\nkind = \"{KIND}\"\n{}", self.evidence)
+        format!(
+            "version = {RECORD_VERSION}\nkind = \"{KIND}\"\n{}",
+            self.evidence
+        )
     }
 
     /// Evidence keys, spelled exactly as in a v4 `[hop]` table.
@@ -156,7 +165,8 @@ impl EdgeAdmission {
             check_static_address(config, &core, address, now_us)?;
         }
         let spki = self.edge_spki().ok_or("edge-spki")?;
-        core.verify_edge_key(&spki, now_us).map_err(|e| format!("{e:?}"))
+        core.verify_edge_key(&spki, now_us)
+            .map_err(|e| format!("{e:?}"))
     }
 }
 
@@ -172,7 +182,10 @@ fn check_static_address(
     let policy = admitted.policy();
     let prefix = boreas_pki::OverlayPrefix::PREFIX_LEN;
     let mask = u32::MAX << (32 - u32::from(prefix));
-    let (raw, base) = (u32::from(address), u32::from(Ipv4Addr::from(policy.overlay_base())));
+    let (raw, base) = (
+        u32::from(address),
+        u32::from(Ipv4Addr::from(policy.overlay_base())),
+    );
     if raw & mask != base || raw == base || raw | mask == u32::MAX {
         return Err("static address is not a member of the signed overlay".into());
     }
@@ -185,15 +198,20 @@ fn check_static_address(
     if address == Ipv4Addr::from(vip) {
         return Err("static address is the Core's own".into());
     }
-    if named.static_assignment().is_some_and(|taken| taken.address().octets() == address.octets())
+    if named
+        .static_assignment()
+        .is_some_and(|taken| taken.address().octets() == address.octets())
         && named.initial_access().device_id() != admitted.initial_access().device_id()
     {
         return Err("static address belongs to the Edge the Core document names".into());
     }
-    if named
-        .dynamic_context()
-        .is_some_and(|dynamic| dynamic.pool().addresses().iter().any(|leased| leased.address() == address))
-    {
+    if named.dynamic_context().is_some_and(|dynamic| {
+        dynamic
+            .pool()
+            .addresses()
+            .iter()
+            .any(|leased| leased.address() == address)
+    }) {
         return Err("static address is inside the dynamic pool".into());
     }
     Ok(())
@@ -239,7 +257,8 @@ pub fn read_private(path: &Path) -> Option<String> {
     let meta = file.metadata().ok()?;
     // SAFETY: `geteuid` is a pure getter with no arguments or preconditions.
     let euid = unsafe { libc::geteuid() };
-    if !meta.is_file() || meta.uid() != euid || meta.mode() & 0o077 != 0 || meta.len() > MAX_RECORD {
+    if !meta.is_file() || meta.uid() != euid || meta.mode() & 0o077 != 0 || meta.len() > MAX_RECORD
+    {
         return None;
     }
     let mut text = String::new();
@@ -254,7 +273,11 @@ pub fn lookup(directory: &Path, key_sha256: [u8; 32]) -> Option<EdgeAdmission> {
 }
 
 /// Atomically install a verified record. Reinstalling the same key replaces it.
-pub fn install(directory: &Path, key_sha256: [u8; 32], record: &EdgeAdmission) -> Result<PathBuf, String> {
+pub fn install(
+    directory: &Path,
+    key_sha256: [u8; 32],
+    record: &EdgeAdmission,
+) -> Result<PathBuf, String> {
     let io = |e: std::io::Error| format!("E_ADMIT_WRITE: {e}");
     match DirBuilder::new().mode(0o700).create(directory) {
         Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(io(e)),
@@ -266,7 +289,9 @@ pub fn install(directory: &Path, key_sha256: [u8; 32], record: &EdgeAdmission) -
     }
     let target = record_path(directory, key_sha256);
     write_private(&target, &record.encode()).map_err(io)?;
-    File::open(directory).and_then(|d| d.sync_all()).map_err(io)?;
+    File::open(directory)
+        .and_then(|d| d.sync_all())
+        .map_err(io)?;
     Ok(target)
 }
 
@@ -294,13 +319,20 @@ pub fn write_private(target: &Path, text: &str) -> std::io::Result<()> {
 
 /// `admit-edge <core.toml> <edge-N.admission.toml>`: verify, then install.
 pub fn admit_edge(core_toml: &Path, record: &Path, now_us: u64) -> Result<PathBuf, String> {
-    let config = load(core_toml).map_err(|e| format!("E_ADMIT_CORE: {e}"))?.config;
+    let config = load(core_toml)
+        .map_err(|e| format!("E_ADMIT_CORE: {e}"))?
+        .config;
     let record = read_private(record)
         .and_then(|text| EdgeAdmission::parse(&text))
         .ok_or("E_ADMIT_RECORD")?;
     let key = record
         .verify(&config, now_us)
         .map_err(|e| format!("E_ADMIT_VERIFY: {e}"))?;
+    if record.static_address().is_some() {
+        let root = super::run::core_state_root_for_config(&config)
+            .map_err(|e| format!("E_ADMIT_STATE_ROOT: {e}"))?;
+        super::static_reservation::check_admission(&root, &config, &record, now_us)?;
+    }
     let directory = super::run::admitted_edges_directory(&config).ok_or("E_ADMIT_STATE_ROOT")?;
     check_unclaimed(&directory, &record)?;
     install(&directory, key, &record)
@@ -308,7 +340,11 @@ pub fn admit_edge(core_toml: &Path, record: &Path, now_us: u64) -> Result<PathBu
 
 pub fn run(args: &[String]) -> (u8, String, String) {
     let [core, record] = args else {
-        return (2, String::new(), "E_ADMIT_USAGE: admit-edge <core-toml> <edge-admission-toml>".into());
+        return (
+            2,
+            String::new(),
+            "E_ADMIT_USAGE: admit-edge <core-toml> <edge-admission-toml>".into(),
+        );
     };
     let now_us = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

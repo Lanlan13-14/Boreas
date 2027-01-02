@@ -108,4 +108,4 @@ boreas /etc/boreas/node.toml
 
 `check` 校验配置结构、字段和类型；`show --redacted` 输出脱敏配置；`digest` 输出规范化摘要。使用配置文件路径作为唯一启动参数。
 
-快速生成一套隔离的单 Core + Edge 实验材料（每次生成全新测试根，仅用于实验环境）：`boreas config provision-core <out-dir> [<core-state-dir>] [--advertise <endpoint>] [--port <port>] [--validity-hours <N>] [--static]`（仅 Linux `openssl-inner-tls` 构建；`<core-state-dir>` 须对应 Core 实际状态根）。默认同时生成动态 Core 和动态 Edge；加 `--static` 则生成关闭动态分配的静态 Core 与匹配的静态 Edge（不携带动态束）。`issue-dynamic-edge` 仍要求动态 Core；追加静态 Edge 由既有离线 CA 签发。
+快速生成一套隔离的单 Core + Edge 实验材料（每次生成全新测试根，仅用于实验环境）：`boreas config provision-core <out-dir> [<core-state-dir>] [--advertise <endpoint>] [--port <port>] [--validity-hours <N>] [--static]`（仅 Linux `openssl-inner-tls` 构建；`<core-state-dir>` 须对应 Core 实际状态根）。默认同时生成动态 Core 和动态 Edge；加 `--static` 则生成关闭动态分配的静态 Core 与匹配的静态 Edge（不携带动态束）。`issue-dynamic-edge` 仍要求动态 Core；追加静态 Edge 用 `issue-static-edge`（地址预留写入 Core 状态根的独立预留存储，Core TOML 只保留指名 Edge 的一条预留；记录经 `admit-edge` 安装后，运行时复验预留与签名指派一致）。

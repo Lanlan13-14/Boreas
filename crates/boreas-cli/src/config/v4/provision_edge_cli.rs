@@ -78,16 +78,16 @@ impl IssueEdgeArgs {
             let a = args[i].as_str();
             let take = |i: &mut usize| -> Result<String, String> {
                 *i += 1;
-                args.get(*i).cloned().ok_or_else(|| "E_ISSUE_USAGE".to_owned())
+                args.get(*i)
+                    .cloned()
+                    .ok_or_else(|| "E_ISSUE_USAGE".to_owned())
             };
             match a {
                 "--signing-dir" => signing_dir = Some(PathBuf::from(take(&mut i)?)),
                 "--root-keys-dir" | "--root-keys" => {
                     root_keys_dir = Some(PathBuf::from(take(&mut i)?))
                 }
-                "--ia-keys-dir" | "--ia-keys" => {
-                    ia_keys_dir = Some(PathBuf::from(take(&mut i)?))
-                }
+                "--ia-keys-dir" | "--ia-keys" => ia_keys_dir = Some(PathBuf::from(take(&mut i)?)),
                 "--device-id" | "--device" => {
                     let v = take(&mut i)?;
                     let parsed = v
@@ -201,8 +201,8 @@ fn now_us() -> Result<u64, String> {
 
 /// Reject symlinked directories/files and group/other-readable key files.
 fn read_signing_key(path: &Path) -> Result<String, String> {
-    let md = fs::symlink_metadata(path)
-        .map_err(|e| format!("signing key {}: {e}", path.display()))?;
+    let md =
+        fs::symlink_metadata(path).map_err(|e| format!("signing key {}: {e}", path.display()))?;
     if md.file_type().is_symlink() {
         return Err(format!("E_ISSUE_KEY_SYMLINK: {}", path.display()));
     }
@@ -220,8 +220,8 @@ fn read_signing_key(path: &Path) -> Result<String, String> {
 }
 
 fn check_dir_not_symlink(path: &Path) -> Result<(), String> {
-    let md = fs::symlink_metadata(path)
-        .map_err(|e| format!("signing dir {}: {e}", path.display()))?;
+    let md =
+        fs::symlink_metadata(path).map_err(|e| format!("signing dir {}: {e}", path.display()))?;
     if md.file_type().is_symlink() {
         return Err(format!("E_ISSUE_KEY_SYMLINK: {}", path.display()));
     }
@@ -235,16 +235,21 @@ fn check_dir_not_symlink(path: &Path) -> Result<(), String> {
 fn resolve_key_paths(args: &IssueEdgeArgs) -> (PathBuf, PathBuf) {
     let root_dir = args.root_keys_dir.clone().unwrap_or_else(|| {
         let nested = args.signing_dir.join("root-keys");
-        if nested.is_dir() { nested } else { args.signing_dir.clone() }
+        if nested.is_dir() {
+            nested
+        } else {
+            args.signing_dir.clone()
+        }
     });
     let ia_dir = args.ia_keys_dir.clone().unwrap_or_else(|| {
         let nested = args.signing_dir.join("ia-keys");
-        if nested.is_dir() { nested } else { args.signing_dir.clone() }
+        if nested.is_dir() {
+            nested
+        } else {
+            args.signing_dir.clone()
+        }
     });
-    (
-        root_dir.join(ROOT_PQ_FILE),
-        ia_dir.join(IA_PQ_FILE),
-    )
+    (root_dir.join(ROOT_PQ_FILE), ia_dir.join(IA_PQ_FILE))
 }
 
 struct SigningKeys {
@@ -294,11 +299,47 @@ fn hex_lo(bytes: &[u8]) -> String {
     hex(bytes)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum IssueMode {
+    Dynamic,
+    Static,
+}
+
 /// Core issuing logic, path-parameterised for tests. Returns the written
 /// Edge TOML path on success.
 pub fn issue_dynamic_edge(args: &IssueEdgeArgs) -> Result<PathBuf, String> {
+    issue_edge_inner(args, IssueMode::Dynamic)
+}
+
+/// Issue one additional static Edge against an existing Core.
+///
+/// The Core may be static (`dynamic = false`) or dynamic; the new Edge
+/// always carries a root-signed static assignment and no dynamic
+/// material. The address + device are atomically reserved in the
+/// Core state's reservation store (see `static_reservation`) before
+/// anything is written, and the signed admission record is re-verified
+/// against the verified Core before the reservation is committed.
+pub fn issue_static_edge(args: &IssueEdgeArgs) -> Result<PathBuf, String> {
+    if args.static_address.is_none() {
+        return Err("E_ISSUE_STATIC_ADDRESS_REQUIRED".into());
+    }
+    if args.static_reserve_ip.is_some() {
+        return Err("E_ISSUE_STATIC_RESERVE_UNSUPPORTED".into());
+    }
+    if args.lease_ttl_seconds.is_some() {
+        return Err("E_ISSUE_STATIC_LEASE_TTL_UNSUPPORTED".into());
+    }
+    issue_edge_inner(args, IssueMode::Static)
+}
+
+fn issue_edge_inner(args: &IssueEdgeArgs, mode: IssueMode) -> Result<PathBuf, String> {
     if args.device_id == 0 {
         return Err("E_ISSUE_INVALID_DEVICE_ID".into());
+    }
+    if mode == IssueMode::Static
+        && args.validity_hours > super::control_provision::MAX_VALIDITY_HOURS
+    {
+        return Err("E_ISSUE_INVALID_VALIDITY".into());
     }
     let keys = load_signing_keys(args)?;
 
@@ -308,17 +349,48 @@ pub fn issue_dynamic_edge(args: &IssueEdgeArgs) -> Result<PathBuf, String> {
     if config.role != Role::Core {
         return Err("E_ISSUE_CORE_REQUIRED".into());
     }
-    let material = Material::from_config(config).map_err(|e| format!("E_ISSUE_CORE_MATERIAL: {e:?}"))?;
+    let material =
+        Material::from_config(config).map_err(|e| format!("E_ISSUE_CORE_MATERIAL: {e:?}"))?;
     let now = now_us()?;
-    let provisioned = material.provision(now).map_err(|e| format!("E_ISSUE_CORE_PROVISION: {e:?}"))?;
+    let provisioned = material
+        .provision(now)
+        .map_err(|e| format!("E_ISSUE_CORE_PROVISION: {e:?}"))?;
     let core = provisioned.as_core().ok_or("E_ISSUE_CORE_REQUIRED")?;
-    let dynamic = core
-        .dynamic_context()
-        .ok_or("E_ISSUE_CORE_NOT_DYNAMIC")?
-        .clone();
+    // Static issuance is the path for static Cores (`dynamic_context`
+    // is `None` there by construction). On a dynamic Core the static
+    // path is still available but the address must not fall in the pool.
+    let dynamic_opt = core.dynamic_context().cloned();
+    if mode == IssueMode::Dynamic && dynamic_opt.is_none() {
+        return Err("E_ISSUE_CORE_NOT_DYNAMIC".into());
+    }
     let policy = core.policy();
     let pin = core.network_root_pin().clone();
     let net_id = config.trust.network.octets();
+
+    // Static pre-checks against the *verified* Core and its named Edge.
+    // A reservation alone grants nothing; these only fail fast before
+    // signing so a doomed issuance leaves no files behind.
+    let mut reservation_guard: Option<(
+        PathBuf,
+        super::static_reservation::ReservationLock,
+        super::static_reservation::ReservationStore,
+    )> = None;
+    if mode == IssueMode::Static {
+        let address = args
+            .static_address
+            .ok_or("E_ISSUE_STATIC_ADDRESS_REQUIRED")?;
+        check_static_intent(config, core, args.device_id, address, now)?;
+        // Serialize reservation commits per Core state root, then
+        // re-read both the reservation store and the installed
+        // admission directory under the lock before signing anything.
+        let state_root = super::run::core_state_root(config)
+            .map_err(|e| format!("E_ISSUE_STATIC_STATE_ROOT: {e}"))?;
+        let lock = super::static_reservation::lock(&state_root)?;
+        let store = super::static_reservation::read(&state_root)?;
+        check_reservation_available(&store, args.device_id, address)?;
+        check_admission_directory_available(config, &state_root, args.device_id, address, now)?;
+        reservation_guard = Some((state_root, lock, store));
+    }
 
     // 2. Root pin equality: signing root must be the Core's root.
     let signing_pin = boreas_pki::root_authorization::NetworkRootPin::provisioned(
@@ -329,133 +401,187 @@ pub fn issue_dynamic_edge(args: &IssueEdgeArgs) -> Result<PathBuf, String> {
             .map_err(|e| e.to_string())?,
     )
     .map_err(|e| format!("E_ISSUE_ROOT_PIN: {e:?}"))?;
-    let signing_fp = signing_pin.fingerprint().map_err(|e| format!("E_ISSUE_ROOT_PIN: {e:?}"))?;
-    let core_fp = pin.fingerprint().map_err(|e| format!("E_ISSUE_ROOT_PIN: {e:?}"))?;
+    let signing_fp = signing_pin
+        .fingerprint()
+        .map_err(|e| format!("E_ISSUE_ROOT_PIN: {e:?}"))?;
+    let core_fp = pin
+        .fingerprint()
+        .map_err(|e| format!("E_ISSUE_ROOT_PIN: {e:?}"))?;
     if signing_fp != core_fp {
         return Err("E_ISSUE_ROOT_PIN_MISMATCH".into());
     }
 
-    // 3. Bundle parameters from the verified Core bundle.
-    let identity_stmt = dynamic.identity().statement().clone();
-    let issuer_record = dynamic.issuer_authorization().issuer_record();
-    if identity_stmt.issuer_authorization_epoch != dynamic.issuer_epoch() {
-        return Err("E_ISSUE_ISSUER_EPOCH_MISMATCH".into());
-    }
-    let issuer_epoch = dynamic.issuer_epoch();
-    let home_core_id = identity_stmt.home_core_id;
-    let core_generation = core.own_core().identity_generation();
-    let lease = dynamic.lease_policy();
-    let to_secs = |d: boreas_pki::v4_lease::LeaseDuration| d.micros() / 1_000_000;
-    let lease_policy = DynamicLeasePolicy {
-        ack_timeout_seconds: to_secs(lease.0).max(1),
-        // Pool context (ack/ttl/hold windows) MUST equal Core's verified pool.
-        lease_ttl_seconds: args
-            .lease_ttl_seconds
-            .unwrap_or_else(|| to_secs(lease.1).max(1)),
-        hold_floor_seconds: to_secs(lease.2).max(1),
-        hold_ceiling_seconds: to_secs(lease.3).max(1),
-        release_hold_seconds: to_secs(lease.4).max(1),
-    };
-    if lease_policy.lease_ttl_seconds != to_secs(lease.1).max(1) {
-        // A dynamic pool has one allocator context on Core. Emitting a
-        // different TTL on a new Edge would desynchronize pool context checks.
-        return Err("E_ISSUE_TTL_MISMATCH".into());
-    }
-    let addresses = dynamic.pool().addresses();
-    if addresses.is_empty() {
-        return Err("E_ISSUE_POOL_EMPTY".into());
-    }
-    let first = addresses[0].address();
-    let last = addresses[addresses.len() - 1].address();
-    let mut first_oct = first.octets();
-    let mut last_oct = last.octets();
-    if u32::from_be_bytes(first_oct) > u32::from_be_bytes(last_oct) {
-        std::mem::swap(&mut first_oct, &mut last_oct);
-    }
-
-    // The Core's dynamic bundle was issued for a fixed validity window;
-    // reuse the directory validity so re-signing stays inside it.
-    let (bundle_start, bundle_expiry) = dynamic.directory_validity();
-    let validity_us = args
-        .validity_hours
-        .checked_mul(3600 * 1_000_000)
-        .ok_or("E_ISSUE_INVALID_VALIDITY")?;
-    let expires = now
-        .checked_add(validity_us)
-        .ok_or("E_ISSUE_INVALID_VALIDITY")?
-        .min(bundle_expiry);
-    if expires <= now {
-        return Err("E_ISSUE_VALIDITY_WINDOW".into());
-    }
-    let start = now.saturating_sub(120_000_000).max(bundle_start).max(1);
-
-    // Re-issue an identical directory+fence with the signing root (same
-    // range/epochs/heads because the statement bytes are deterministic in
-    // those inputs and the root is pin-equal).
-    let bundle = DynamicBundleSet::generate_with_lease_policy(
-        &keys.root_pq,
-        &signing_pin,
-        &policy,
-        home_core_id,
-        core_generation,
-        first_oct,
-        last_oct,
-        bundle_start,
-        bundle_expiry,
-        now,
-        lease_policy,
-    )?;
-    // Heads equality below proves the reproduced directory/fence statements
-    // are byte-identical to the verified Core bundle.
-    if bundle.directory_head_hash != dynamic.directory_head_hash()
-        || bundle.directory_sequence != dynamic.directory_head_sequence()
-        || bundle.fence_head_digest != dynamic.fence_head_digest()
-        || bundle.fence_sequence != dynamic.fence_head_sequence()
-        || bundle.allocator_epoch != dynamic.allocator_epoch()
-    {
-        return Err("E_ISSUE_BUNDLE_MISMATCH".into());
-    }
-
-    // 4. Fresh device identity for the new device (epoch taken from the
-    //    Core bundle, not assumed).
-    let dev_keys: (Vec<u8>, String) = {
-        // Manual issuance so issuer_authorization_epoch = Core bundle epoch.
-        let ia_pq = PKey::private_key_from_pem(keys.ia_pq_pem.as_bytes())
-            .map_err(|e| format!("E_ISSUE_KEY_PARSE: {e}"))?;
-        let dev_pq = super::control_provision::gen_mldsa65();
-        let stmt = boreas_proto::v4_device_identity::DeviceIdentity {
-            net_id,
-            issuer_key_id: issuer_record.issuer_key_id.clone(),
-            issuer_generation: issuer_record.issuer_generation,
-            issuer_authorization_epoch: issuer_epoch,
-            device_id: args.device_id,
-            identity_generation: 1,
-            seq: 1,
-            not_before: start,
-            expires,
-            previous_object_hash: None,
-            home_core_id,
-            mldsa_pub: dev_pq.raw_public_key().map_err(|e| e.to_string())?,
-            policy_epoch: policy.seq(),
-            scope: vec![1],
-        };
-        let tbs = stmt.encode().map_err(|e| format!("E_ISSUE_IDENTITY: {e:?}"))?;
-        let input = boreas_proto::v4_device_identity::signature_input(&tbs)
-            .map_err(|e| format!("E_ISSUE_IDENTITY: {e:?}"))?;
-        let envelope = boreas_proto::v4_device_identity::Envelope {
-            tbs,
-            mldsa65: super::control_provision::sign1(&ia_pq, &input),
+    // 3+4. Mode-specific addressing material. Dynamic re-issues the
+    // Core's directory/fence byte-identically (heads equality proves
+    // it) and signs a fresh DeviceIdentity. Static needs neither: its
+    // only authority is the root-signed assignment in the slot below,
+    // with the validity window capped by the verified policy.
+    #[allow(clippy::type_complexity)]
+    let (home_core_id, core_generation, start, expires, dynamic_parts): (
+        u8,
+        u64,
+        u64,
+        u64,
+        Option<(
+            DynamicBundleSet,
+            DynamicLeasePolicy,
+            u64,
+            (Vec<u8>, String),
+            [u8; 4],
+        )>,
+    ) = if mode == IssueMode::Static {
+        let dynamic = dynamic_opt.as_ref();
+        let home_core_id = core.own_core().core_id();
+        let core_generation = core.own_core().identity_generation();
+        let (policy_start, policy_expiry) = policy.validity();
+        let validity_us = args
+            .validity_hours
+            .checked_mul(3600 * 1_000_000)
+            .ok_or("E_ISSUE_INVALID_VALIDITY")?;
+        let expires = now
+            .checked_add(validity_us)
+            .ok_or("E_ISSUE_INVALID_VALIDITY")?
+            .min(policy_expiry);
+        if expires <= now || expires <= policy_start {
+            return Err("E_ISSUE_VALIDITY_WINDOW".into());
         }
-        .encode()
-        .map_err(|e| format!("E_ISSUE_IDENTITY: {e:?}"))?;
-        let pq_pem = String::from_utf8(
-            dev_pq
-                .private_key_to_pem_pkcs8()
-                .map_err(|e| e.to_string())?,
+        let start = now.saturating_sub(120_000_000).max(policy_start).max(1);
+        let first = dynamic.map_or(args.static_address.unwrap().octets(), |d| {
+            d.pool().addresses()[0].address().octets()
+        });
+        (home_core_id, core_generation, start, expires, {
+            let _ = first;
+            None
+        })
+    } else {
+        let dynamic = dynamic_opt.as_ref().expect("dynamic checked above");
+        let identity_stmt = dynamic.identity().statement().clone();
+        let issuer_record = dynamic.issuer_authorization().issuer_record();
+        if identity_stmt.issuer_authorization_epoch != dynamic.issuer_epoch() {
+            return Err("E_ISSUE_ISSUER_EPOCH_MISMATCH".into());
+        }
+        let issuer_epoch = dynamic.issuer_epoch();
+        let home_core_id = identity_stmt.home_core_id;
+        let core_generation = core.own_core().identity_generation();
+        let lease = dynamic.lease_policy();
+        let to_secs = |d: boreas_pki::v4_lease::LeaseDuration| d.micros() / 1_000_000;
+        let lease_policy = DynamicLeasePolicy {
+            ack_timeout_seconds: to_secs(lease.0).max(1),
+            // Pool context (ack/ttl/hold windows) MUST equal Core's verified pool.
+            lease_ttl_seconds: args
+                .lease_ttl_seconds
+                .unwrap_or_else(|| to_secs(lease.1).max(1)),
+            hold_floor_seconds: to_secs(lease.2).max(1),
+            hold_ceiling_seconds: to_secs(lease.3).max(1),
+            release_hold_seconds: to_secs(lease.4).max(1),
+        };
+        if lease_policy.lease_ttl_seconds != to_secs(lease.1).max(1) {
+            // A dynamic pool has one allocator context on Core. Emitting a
+            // different TTL on a new Edge would desynchronize pool context checks.
+            return Err("E_ISSUE_TTL_MISMATCH".into());
+        }
+        let addresses = dynamic.pool().addresses();
+        if addresses.is_empty() {
+            return Err("E_ISSUE_POOL_EMPTY".into());
+        }
+        let first = addresses[0].address();
+        let last = addresses[addresses.len() - 1].address();
+        let mut first_oct = first.octets();
+        let mut last_oct = last.octets();
+        if u32::from_be_bytes(first_oct) > u32::from_be_bytes(last_oct) {
+            std::mem::swap(&mut first_oct, &mut last_oct);
+        }
+
+        // The Core's dynamic bundle was issued for a fixed validity window;
+        // reuse the directory validity so re-signing stays inside it.
+        let (bundle_start, bundle_expiry) = dynamic.directory_validity();
+        let validity_us = args
+            .validity_hours
+            .checked_mul(3600 * 1_000_000)
+            .ok_or("E_ISSUE_INVALID_VALIDITY")?;
+        let expires = now
+            .checked_add(validity_us)
+            .ok_or("E_ISSUE_INVALID_VALIDITY")?
+            .min(bundle_expiry);
+        if expires <= now {
+            return Err("E_ISSUE_VALIDITY_WINDOW".into());
+        }
+        let start = now.saturating_sub(120_000_000).max(bundle_start).max(1);
+
+        // Re-issue an identical directory+fence with the signing root (same
+        // range/epochs/heads because the statement bytes are deterministic in
+        // those inputs and the root is pin-equal).
+        let bundle = DynamicBundleSet::generate_with_lease_policy(
+            &keys.root_pq,
+            &signing_pin,
+            &policy,
+            home_core_id,
+            core_generation,
+            first_oct,
+            last_oct,
+            bundle_start,
+            bundle_expiry,
+            now,
+            lease_policy,
+        )?;
+        if bundle.directory_head_hash != dynamic.directory_head_hash()
+            || bundle.directory_sequence != dynamic.directory_head_sequence()
+            || bundle.fence_head_digest != dynamic.fence_head_digest()
+            || bundle.fence_sequence != dynamic.fence_head_sequence()
+            || bundle.allocator_epoch != dynamic.allocator_epoch()
+        {
+            return Err("E_ISSUE_BUNDLE_MISMATCH".into());
+        }
+
+        // Fresh device identity (epoch taken from the Core bundle).
+        let dev_keys: (Vec<u8>, String) = {
+            let ia_pq = PKey::private_key_from_pem(keys.ia_pq_pem.as_bytes())
+                .map_err(|e| format!("E_ISSUE_KEY_PARSE: {e}"))?;
+            let dev_pq = super::control_provision::gen_mldsa65();
+            let stmt = boreas_proto::v4_device_identity::DeviceIdentity {
+                net_id,
+                issuer_key_id: issuer_record.issuer_key_id.clone(),
+                issuer_generation: issuer_record.issuer_generation,
+                issuer_authorization_epoch: issuer_epoch,
+                device_id: args.device_id,
+                identity_generation: 1,
+                seq: 1,
+                not_before: start,
+                expires,
+                previous_object_hash: None,
+                home_core_id,
+                mldsa_pub: dev_pq.raw_public_key().map_err(|e| e.to_string())?,
+                policy_epoch: policy.seq(),
+                scope: vec![1],
+            };
+            let tbs = stmt
+                .encode()
+                .map_err(|e| format!("E_ISSUE_IDENTITY: {e:?}"))?;
+            let input = boreas_proto::v4_device_identity::signature_input(&tbs)
+                .map_err(|e| format!("E_ISSUE_IDENTITY: {e:?}"))?;
+            let envelope = boreas_proto::v4_device_identity::Envelope {
+                tbs,
+                mldsa65: super::control_provision::sign1(&ia_pq, &input),
+            }
+            .encode()
+            .map_err(|e| format!("E_ISSUE_IDENTITY: {e:?}"))?;
+            let pq_pem = String::from_utf8(
+                dev_pq
+                    .private_key_to_pem_pkcs8()
+                    .map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+            (envelope, pq_pem)
+        };
+        (
+            home_core_id,
+            core_generation,
+            start,
+            expires,
+            Some((bundle, lease_policy, issuer_epoch, dev_keys, first_oct)),
         )
-        .map_err(|e| e.to_string())?;
-        (envelope, pq_pem)
     };
+    let is_static = mode == IssueMode::Static || args.static_address.is_some();
 
     // 5. Bootstrap slot + RouteGrant for the new device.
     let ia_pq_key = PKey::private_key_from_pem(keys.ia_pq_pem.as_bytes())
@@ -467,15 +593,18 @@ pub fn issue_dynamic_edge(args: &IssueEdgeArgs) -> Result<PathBuf, String> {
             .ok_or("E_ISSUE_CORE_MATERIAL")?
             .to_owned()
     };
-    let ia_cert = X509::from_pem(ia_cert_pem.as_bytes())
-        .map_err(|e| format!("E_ISSUE_IA_CERT: {e}"))?;
+    let ia_cert =
+        X509::from_pem(ia_cert_pem.as_bytes()).map_err(|e| format!("E_ISSUE_IA_CERT: {e}"))?;
     if args.static_address.is_some() && args.static_reserve_ip.is_some() {
         return Err("E_ISSUE_USAGE".into());
     }
-    let static_ip = args
-        .static_address
-        .or(args.static_reserve_ip)
-        .map_or(first_oct, |ip| ip.octets());
+    let static_ip = if mode == IssueMode::Static {
+        args.static_address.expect("static checked above").octets()
+    } else if let Some(ip) = args.static_address.or(args.static_reserve_ip) {
+        ip.octets()
+    } else {
+        dynamic_parts.as_ref().expect("dynamic parts").4
+    };
     let slot = issue_edge_bootstrap_slot(
         &keys.root_pq,
         &ia_pq_key,
@@ -555,7 +684,17 @@ pub fn issue_dynamic_edge(args: &IssueEdgeArgs) -> Result<PathBuf, String> {
         format!("\"{escaped}\"")
     };
 
-    let device_identity_b64 = b64_std(&dev_keys.0);
+    let (dev_keys_opt, lease_policy_opt, issuer_epoch_opt, bundle_opt) = match &dynamic_parts {
+        Some((bundle, lease_policy, issuer_epoch, dev_keys, _)) => (
+            Some(dev_keys),
+            Some(*lease_policy),
+            Some(*issuer_epoch),
+            Some(bundle),
+        ),
+        None => (None, None, None, None),
+    };
+    let device_identity_b64 =
+        dev_keys_opt.map_or_else(String::new, |dev_keys| b64_std(&dev_keys.0));
     let mut text = String::new();
     text.push_str("version = 4\n");
     text.push_str(&format!("endpoint = {}\n", toml_q(&endpoint)));
@@ -564,8 +703,12 @@ pub fn issue_dynamic_edge(args: &IssueEdgeArgs) -> Result<PathBuf, String> {
     }
     text.push_str("[credential]\n");
     text.push_str(&format!("private = {}\n", toml_q(&slot.edge_tls_key_pem)));
-    text.push_str(&format!("certificate = {}\n", toml_q(&slot.edge_tls_cert_pem)));
-    if args.static_address.is_none() {
+    text.push_str(&format!(
+        "certificate = {}\n",
+        toml_q(&slot.edge_tls_cert_pem)
+    ));
+    if !is_static {
+        let dev_keys = dev_keys_opt.expect("dynamic device keys");
         text.push_str(&format!(
             "device-mldsa65-private = {}\n",
             toml_q(&dev_keys.1)
@@ -573,10 +716,7 @@ pub fn issue_dynamic_edge(args: &IssueEdgeArgs) -> Result<PathBuf, String> {
     }
     text.push_str("[trust]\n");
     text.push_str(&format!("network = \"{}\"\n", hex(&net_id)));
-    text.push_str(&format!(
-        "root-pin = \"{}\"\n",
-        hex(&core_fp)
-    ));
+    text.push_str(&format!("root-pin = \"{}\"\n", hex(&core_fp)));
     text.push_str(&format!(
         "policy = {}\n",
         toml_q(config.trust.policy.as_str())
@@ -596,7 +736,10 @@ pub fn issue_dynamic_edge(args: &IssueEdgeArgs) -> Result<PathBuf, String> {
         get_u64("core-id")?,
         get_u64("core-generation")?
     ));
-    text.push_str(&format!("identity-ca = {}\n", toml_q(&get_str("identity-ca")?)));
+    text.push_str(&format!(
+        "identity-ca = {}\n",
+        toml_q(&get_str("identity-ca")?)
+    ));
     // Edge `core-operational` is the Core's root operational grant, which
     // the Core document carries as [node].root-grant (not a [hop] key).
     let core_operational_b64 = match &config.body {
@@ -605,15 +748,29 @@ pub fn issue_dynamic_edge(args: &IssueEdgeArgs) -> Result<PathBuf, String> {
     };
     text.push_str(&format!("core-operational = \"{core_operational_b64}\"\n"));
     // access + edge-hop from the fresh slot
-    text.push_str(&format!("access = \"{}\"\n", b64_std(&slot.initial_access_tbs)));
-    text.push_str(&format!("access-mldsa65 = \"{}\"\n", slot.initial_access_pq_hex));
+    text.push_str(&format!(
+        "access = \"{}\"\n",
+        b64_std(&slot.initial_access_tbs)
+    ));
+    text.push_str(&format!(
+        "access-mldsa65 = \"{}\"\n",
+        slot.initial_access_pq_hex
+    ));
     text.push_str(&format!("edge-device-id = {}\n", args.device_id));
     text.push_str("edge-identity-generation = 1\n");
     text.push_str(&format!("edge-hop = \"{}\"\n", b64_std(&slot.edge_hop_tbs)));
-    text.push_str(&format!("edge-hop-mldsa65 = \"{}\"\n", slot.edge_hop_pq_hex));
-    if args.static_address.is_some() {
-        text.push_str(&super::control_provision::render_static_assignment_hop(&slot));
+    text.push_str(&format!(
+        "edge-hop-mldsa65 = \"{}\"\n",
+        slot.edge_hop_pq_hex
+    ));
+    if is_static {
+        text.push_str(&super::control_provision::render_static_assignment_hop(
+            &slot,
+        ));
     } else {
+        let lease_policy = lease_policy_opt.expect("dynamic lease policy");
+        let issuer_epoch = issuer_epoch_opt.expect("dynamic issuer epoch");
+        let _ = bundle_opt;
         // dynamic bundle: copied verbatim except device-identity
         for key in [
             "directory",
@@ -628,12 +785,30 @@ pub fn issue_dynamic_edge(args: &IssueEdgeArgs) -> Result<PathBuf, String> {
             text.push_str(&format!("{key} = \"{}\"\n", get_str(key)?));
         }
         text.push_str(&format!("device-identity = \"{device_identity_b64}\"\n"));
-        text.push_str(&format!("allocator-epoch = {}\n", get_u64("allocator-epoch")?));
-        text.push_str(&format!("ack-timeout-seconds = {}\n", get_u64("ack-timeout-seconds")?));
-        text.push_str(&format!("lease-ttl-seconds = {}\n", lease_policy.lease_ttl_seconds));
-        text.push_str(&format!("hold-floor-seconds = {}\n", get_u64("hold-floor-seconds")?));
-        text.push_str(&format!("hold-ceiling-seconds = {}\n", get_u64("hold-ceiling-seconds")?));
-        text.push_str(&format!("release-hold-seconds = {}\n", get_u64("release-hold-seconds")?));
+        text.push_str(&format!(
+            "allocator-epoch = {}\n",
+            get_u64("allocator-epoch")?
+        ));
+        text.push_str(&format!(
+            "ack-timeout-seconds = {}\n",
+            get_u64("ack-timeout-seconds")?
+        ));
+        text.push_str(&format!(
+            "lease-ttl-seconds = {}\n",
+            lease_policy.lease_ttl_seconds
+        ));
+        text.push_str(&format!(
+            "hold-floor-seconds = {}\n",
+            get_u64("hold-floor-seconds")?
+        ));
+        text.push_str(&format!(
+            "hold-ceiling-seconds = {}\n",
+            get_u64("hold-ceiling-seconds")?
+        ));
+        text.push_str(&format!(
+            "release-hold-seconds = {}\n",
+            get_u64("release-hold-seconds")?
+        ));
         text.push_str(&format!("issuer-epoch = {}\n", issuer_epoch));
         text.push_str(&format!(
             "directory-head-sequence = {}\n",
@@ -650,9 +825,7 @@ pub fn issue_dynamic_edge(args: &IssueEdgeArgs) -> Result<PathBuf, String> {
     // shared with other users on real Linux hosts), self-verify the exact
     // staged file through the real loader + Material::provision, then
     // atomically rename into place on success.
-    let out_path = args
-        .out_dir
-        .join(format!("edge-{}.toml", args.device_id));
+    let out_path = args.out_dir.join(format!("edge-{}.toml", args.device_id));
     if !args.full_materials {
         let full: toml::Table = text.parse().map_err(|_| "E_ISSUE_RENDER")?;
         text = super::credential_bundle::minimize(&full).map_err(|e| e.to_string())?;
@@ -662,25 +835,178 @@ pub fn issue_dynamic_edge(args: &IssueEdgeArgs) -> Result<PathBuf, String> {
     write_verified_edge(&args.out_dir, &out_path, &text, now, args.force)?;
     super::edge_admission::write_private(&admission_path(&out_path), &record.encode())
         .map_err(|e| format!("E_ISSUE_ADMISSION: {e}"))?;
+    if let Some((state_root, _lock, _store)) = reservation_guard {
+        // Re-read under the lock: another issuer may have committed
+        // while this one was signing. The Edge files above are already
+        // renamed, so a late conflict here must roll them back rather
+        // than strand an unreserved (therefore unadmittable) Edge.
+        // A malformed or unreadable store is fatal: reusing the
+        // in-memory snapshot could double-book an address written by
+        // another issuer between the pre-check and this commit.
+        let mut fresh = match super::static_reservation::read(&state_root) {
+            Ok(store) => store,
+            Err(e) => {
+                let _ = fs::remove_file(&out_path);
+                let _ = fs::remove_file(admission_path(&out_path));
+                return Err(e);
+            }
+        };
+        let reservation = super::static_reservation::Reservation {
+            device_id: args.device_id,
+            identity_generation: 1,
+            address: Ipv4Addr::from(static_ip),
+            core_id: home_core_id,
+            core_generation,
+            assignment_epoch: 1,
+            policy_digest: policy.policy_digest(),
+            not_before: start,
+            expires,
+        };
+        match fresh.upsert(reservation) {
+            Ok(()) => {
+                if let Err(e) = super::static_reservation::write(&state_root, &fresh) {
+                    let _ = fs::remove_file(&out_path);
+                    let _ = fs::remove_file(admission_path(&out_path));
+                    return Err(e);
+                }
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&out_path);
+                let _ = fs::remove_file(admission_path(&out_path));
+                return Err(e);
+            }
+        }
+    }
     Ok(out_path)
 }
 
+/// Fail-fast checks of a requested static address against the verified
+/// Core: overlay membership, Core VIP, the named Edge, and (on a
+/// dynamic Core) the verified pool. Mirrors `edge_admission`'s
+/// `check_static_address`; the signed assignment is still the only
+/// authority, this just refuses before signing.
+fn check_static_intent(
+    config: &super::model::Config,
+    core: &super::material::ProvisionedCore,
+    device_id: u16,
+    address: Ipv4Addr,
+    _now: u64,
+) -> Result<(), String> {
+    let policy = core.policy();
+    let prefix = boreas_pki::OverlayPrefix::PREFIX_LEN;
+    let mask = u32::MAX << (32 - u32::from(prefix));
+    let (raw, base) = (
+        u32::from(address),
+        u32::from(Ipv4Addr::from(policy.overlay_base())),
+    );
+    if raw & mask != base || raw == base || raw | mask == u32::MAX {
+        return Err("E_ISSUE_STATIC_ADDRESS_NOT_OVERLAY".into());
+    }
+    let own = core.own_core();
+    let vip = boreas_pki::expected_vip(own.core_id(), 1, boreas_pki::NodeRole::Core)
+        .map_err(|_| "E_ISSUE_STATIC_CORE_VIP".to_owned())?;
+    if address == Ipv4Addr::from(vip) {
+        return Err("E_ISSUE_STATIC_ADDRESS_IS_CORE".into());
+    }
+    if device_id == core.initial_access().device_id() {
+        return Err("E_ISSUE_STATIC_DEVICE_IS_NAMED_EDGE".into());
+    }
+    if let Some(named) = core.static_assignment()
+        && Ipv4Addr::from(named.address().octets()) == address
+    {
+        return Err("E_ISSUE_STATIC_ADDRESS_IS_NAMED_EDGE".into());
+    }
+    let is_dynamic_core = matches!(&config.body, Body::Core(c) if c.addressing.dynamic);
+    if is_dynamic_core
+        && core
+            .dynamic_context()
+            .is_some_and(|d| d.pool().addresses().iter().any(|a| a.address() == address))
+    {
+        return Err("E_ISSUE_STATIC_ADDRESS_IN_POOL".into());
+    }
+    Ok(())
+}
+
+fn check_reservation_available(
+    store: &super::static_reservation::ReservationStore,
+    device_id: u16,
+    address: Ipv4Addr,
+) -> Result<(), String> {
+    if store.get_device(device_id).is_some() {
+        return Err(format!(
+            "E_ISSUE_STATIC_DEVICE_RESERVED: device {device_id} already has a static reservation"
+        ));
+    }
+    if let Some(holder) = store.get_address(address) {
+        return Err(format!(
+            "E_ISSUE_STATIC_ADDRESS_TAKEN: {address} already reserved by device {}",
+            holder.device_id
+        ));
+    }
+    Ok(())
+}
+
+/// Refuse when an already-installed admission record holds this
+/// address (or this device) — the reservation store and the admission
+/// directory must never disagree about a live holder.
+fn check_admission_directory_available(
+    config: &super::model::Config,
+    state_root: &Path,
+    device_id: u16,
+    address: Ipv4Addr,
+    now: u64,
+) -> Result<(), String> {
+    let directory = state_root.join(super::edge_admission::DIRECTORY);
+    let entries = match fs::read_dir(&directory) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("E_ISSUE_STATIC_ADMISSION_DIR: {e}")),
+    };
+    for entry in entries {
+        let path = entry
+            .map_err(|e| format!("E_ISSUE_STATIC_ADMISSION_DIR: {e}"))?
+            .path();
+        let Some(text) = super::edge_admission::read_private(&path) else {
+            continue;
+        };
+        let Some(record) = super::edge_admission::EdgeAdmission::parse(&text) else {
+            continue;
+        };
+        // Only still-valid holders block: an expired record is dead
+        // weight, and `verify` re-checks the window. Parse failures
+        // above are ignored for the same reason `lookup` ignores them.
+        if record.verify(config, now).is_err() {
+            continue;
+        }
+        if record.static_address() == Some(address) {
+            return Err(format!(
+                "E_ISSUE_STATIC_ADDRESS_TAKEN: {address} already admitted by {}",
+                path.display()
+            ));
+        }
+        if record.device_id() == Some(i64::from(device_id)) {
+            return Err(format!(
+                "E_ISSUE_STATIC_DEVICE_ADMITTED: device {device_id} already admitted by {}",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
 
 fn ensure_private_out_dir(dir: &Path, _force: bool) -> Result<(), String> {
     if fs::symlink_metadata(dir).is_ok_and(|md| md.file_type().is_symlink()) {
         return Err(format!("E_ISSUE_OUT_SYMLINK: {}", dir.display()));
     }
     if !dir.exists() {
-        fs::create_dir_all(dir)
-            .map_err(|e| format!("E_ISSUE_OUT_DIR: mkdir: {e}"))?;
+        fs::create_dir_all(dir).map_err(|e| format!("E_ISSUE_OUT_DIR: mkdir: {e}"))?;
     }
     // Restrict only the output directory itself (and newly created missing
     // parents under a private staging root) to 0700; never chmod system or
     // pre-existing parent directories such as $HOME (0755 is safe for load()).
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
         .map_err(|e| format!("E_ISSUE_OUT_DIR: chmod: {e}"))?;
-    let md = fs::metadata(dir)
-        .map_err(|e| format!("E_ISSUE_OUT_DIR: metadata: {e}"))?;
+    let md = fs::metadata(dir).map_err(|e| format!("E_ISSUE_OUT_DIR: metadata: {e}"))?;
     let euid = unsafe { libc::geteuid() };
     if md.uid() != euid {
         return Err("E_ISSUE_OUT_DIR: directory not owned by current user".into());
@@ -709,8 +1035,7 @@ fn write_verified_edge(
     // Random 128-bit name inside the already-private 0700 out_dir; create_new
     // plus O_NOFOLLOW prevents pre-creation, symlink redirection and collisions.
     let mut rand_bytes = [0u8; 16];
-    openssl::rand::rand_bytes(&mut rand_bytes)
-        .map_err(|e| format!("E_ISSUE_WRITE: rng: {e}"))?;
+    openssl::rand::rand_bytes(&mut rand_bytes).map_err(|e| format!("E_ISSUE_WRITE: rng: {e}"))?;
     let rand_hex: String = rand_bytes.iter().map(|b| format!("{b:02x}")).collect();
     let staging = out_dir.join(format!(".edge-staging-{rand_hex}.toml"));
 
@@ -741,16 +1066,13 @@ fn write_verified_edge(
     // 0700 private directory chain) and Material::from_config + provision.
     let verify_result = (|| -> Result<(), String> {
         let config = load(&staging).map_err(|e| e.to_string())?.into_runtime();
-        let material =
-            Material::from_config(&config).map_err(|e| format!("{e:?}"))?;
+        let material = Material::from_config(&config).map_err(|e| format!("{e:?}"))?;
         let provisioned = material
             .provision(now)
             .map_err(|e| format!("E_ISSUE_SELF_VERIFY: {e:?}"))?;
         match provisioned {
             ProvisionedMaterial::Edge(_) => Ok(()),
-            ProvisionedMaterial::Core(_) => {
-                Err("E_ISSUE_SELF_VERIFY: not an Edge".into())
-            }
+            ProvisionedMaterial::Core(_) => Err("E_ISSUE_SELF_VERIFY: not an Edge".into()),
         }
     })();
     if let Err(e) = verify_result {
@@ -787,8 +1109,8 @@ fn admission_record(
     edge_cert_pem: &str,
     now: u64,
 ) -> Result<super::edge_admission::EdgeAdmission, String> {
-    let edge = super::load::runtime_from_text(edge_text)
-        .map_err(|e| format!("E_ISSUE_ADMISSION: {e}"))?;
+    let edge =
+        super::load::runtime_from_text(edge_text).map_err(|e| format!("E_ISSUE_ADMISSION: {e}"))?;
     let address = match &edge.body {
         Body::Edge(body) => body.address,
         Body::Core(_) => return Err("E_ISSUE_ADMISSION: role".into()),
@@ -813,7 +1135,11 @@ fn admission_record(
 /// file is left untouched.
 pub fn run_minimize(args: &[String]) -> (u8, String, String) {
     let [source, target] = args else {
-        return (2, String::new(), "E_MINIMIZE_USAGE: minimize-edge <edge-toml> <out-toml>".into());
+        return (
+            2,
+            String::new(),
+            "E_MINIMIZE_USAGE: minimize-edge <edge-toml> <out-toml>".into(),
+        );
     };
     let (source, target) = (Path::new(source), Path::new(target));
     let result = (|| {
@@ -823,7 +1149,10 @@ pub fn run_minimize(args: &[String]) -> (u8, String, String) {
             .parse()
             .map_err(|_| "E_MINIMIZE_READ")?;
         let text = super::credential_bundle::minimize(&full).map_err(|e| e.to_string())?;
-        let out_dir = target.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let out_dir = target
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
         write_verified_edge(out_dir, target, &text, now_us()?, false)
     })();
     match result {
@@ -834,14 +1163,40 @@ pub fn run_minimize(args: &[String]) -> (u8, String, String) {
 
 /// CLI entrypoint: `issue-dynamic-edge <core.toml> <out-dir> --signing-dir ..`.
 pub fn run(args: &[String]) -> (u8, String, String) {
+    run_issue(args, false)
+}
+
+/// CLI entrypoint: `issue-static-edge <core.toml> <out-dir> --static-address <ipv4> --signing-dir ..`.
+pub fn run_static(args: &[String]) -> (u8, String, String) {
+    run_issue(args, true)
+}
+
+fn run_issue(args: &[String], static_mode: bool) -> (u8, String, String) {
     let parsed = match IssueEdgeArgs::parse(args) {
         Ok(v) => v,
         Err(code) => return (2, String::new(), code),
     };
-    match issue_dynamic_edge(&parsed) {
+    if static_mode {
+        if parsed.static_address.is_none() {
+            return (2, String::new(), "E_ISSUE_STATIC_ADDRESS_REQUIRED".into());
+        }
+        if parsed.static_reserve_ip.is_some() || parsed.lease_ttl_seconds.is_some() {
+            return (2, String::new(), "E_ISSUE_USAGE".into());
+        }
+    }
+    let result = if static_mode {
+        issue_static_edge(&parsed)
+    } else {
+        issue_dynamic_edge(&parsed)
+    };
+    match result {
         Ok(path) => (
             0,
-            format!("edge={}\nadmission={}\n", path.display(), admission_path(&path).display()),
+            format!(
+                "edge={}\nadmission={}\n",
+                path.display(),
+                admission_path(&path).display()
+            ),
             String::new(),
         ),
         Err(e) => {

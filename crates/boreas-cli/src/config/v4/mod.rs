@@ -10,6 +10,8 @@ mod canonical;
 mod cli;
 #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
 pub(crate) mod control_provision;
+#[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
+pub(crate) mod core_relay_runtime;
 #[cfg(feature = "openssl-inner-tls")]
 #[cfg_attr(
     not(target_os = "linux"),
@@ -33,20 +35,20 @@ mod plan;
 #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
 pub(crate) mod provision_edge_cli;
 #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
+pub(crate) mod relay_controller;
+#[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
 pub(crate) mod revocation_fence;
 #[cfg(all(target_os = "linux", feature = "openssl-inner-tls", test))]
 pub mod revocation_provider;
 #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
 pub mod revocation_runtime;
-pub(crate) mod run;
-#[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
-pub(crate) mod core_relay_runtime;
-#[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
-pub(crate) mod relay_controller;
 #[cfg(feature = "openssl-inner-tls")]
 pub(crate) mod route_authority;
+pub(crate) mod run;
 pub(crate) mod schema;
 pub(crate) mod source;
+#[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
+pub(crate) mod static_reservation;
 #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
 pub(crate) mod status_renewal;
 
