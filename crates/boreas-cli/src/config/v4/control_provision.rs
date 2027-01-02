@@ -2638,6 +2638,9 @@ pub(crate) fn write_private_pem(path: &Path, pem: &str, force: bool) -> Result<(
 pub struct ProvisionOptions {
     pub entrance: Entrance,
     pub lease_ttl_seconds: u64,
+    /// Enable signed dynamic address leasing in the generated Core and Edge.
+    /// Defaults to true to preserve the existing provision-core behavior.
+    pub dynamic: bool,
     /// Lifetime of everything provisioned except the status snapshot.
     pub validity_hours: u64,
     /// Replace existing files in the output directory.
@@ -2649,7 +2652,7 @@ pub const MAX_VALIDITY_HOURS: u64 = 24 * 366;
 
 impl Default for ProvisionOptions {
     fn default() -> Self {
-        Self { entrance: Entrance::loopback(19443), lease_ttl_seconds: 300, validity_hours: 24, force: false }
+        Self { entrance: Entrance::loopback(19443), lease_ttl_seconds: 300, dynamic: true, validity_hours: 24, force: false }
     }
 }
 
@@ -2666,13 +2669,14 @@ pub fn provision_to_dir(
 }
 
 /// Provision one Core with one Edge: `core.toml`, `edge.toml` and the signing
-/// keys in `out_dir`, the pinned checkpoints in `state_dir`.
+/// keys in `out_dir`, the pinned checkpoints in `state_dir`. Dynamic leasing
+/// is enabled by default; set `options.dynamic = false` for a static-only pair.
 pub fn provision_to_dir_opts(
     out_dir: &Path,
     state_dir: &Path,
     options: &ProvisionOptions,
 ) -> Result<(PathBuf, PathBuf), String> {
-    let &ProvisionOptions { ref entrance, lease_ttl_seconds, validity_hours, force } = options;
+    let &ProvisionOptions { ref entrance, lease_ttl_seconds, dynamic, validity_hours, force } = options;
     if validity_hours == 0 || validity_hours > MAX_VALIDITY_HOURS {
         return Err(format!("validity must be 1..={MAX_VALIDITY_HOURS} hours"));
     }
@@ -2732,24 +2736,28 @@ pub fn provision_to_dir_opts(
         hold_ceiling_seconds: 60,
         release_hold_seconds: 10,
     };
-    let dyn_bundle = DynamicBundleSet::generate_with_lease_policy(
-        &root_pq,
-        &pc.root_pin,
-        &pc.policy,
-        core_id,
-        core_gen,
-        [10, 20, 50, 10],
-        [10, 20, 50, 40],
-        now_us - 120_000_000,
-        now_us + validity_us,
-        now_us,
-        lease_policy,
-    )?;
-    let dev_keys = dynamic_edge_device_identity(&pc, &slot, now_us - 60_000_000, now_us + validity_us);
-    slot.device_identity = Some(dev_keys.clone());
+    let dynamic_material = if dynamic {
+        let bundle = DynamicBundleSet::generate_with_lease_policy(
+            &root_pq,
+            &pc.root_pin,
+            &pc.policy,
+            core_id,
+            core_gen,
+            [10, 20, 50, 10],
+            [10, 20, 50, 40],
+            now_us - 120_000_000,
+            now_us + validity_us,
+            now_us,
+            lease_policy,
+        )?;
+        let dev_keys = dynamic_edge_device_identity(&pc, &slot, now_us - 60_000_000, now_us + validity_us);
+        slot.device_identity = Some(dev_keys.clone());
+        Some((bundle, dev_keys))
+    } else {
+        None
+    };
 
     let static_entry = format!("{}/32=edge1", ipv4(static_ip));
-    let pool_cidr = dyn_bundle.pool_cidr();
     // Issue root-authorized RouteAuthority + signed RouteGrant covering 10.20.0.0/16 for the Edge.
     // ATTACH session peer.node_id() == slot.device_id (see v4_attach_session),
     // so the grant subject is the device id itself, not a derived node id.
@@ -2788,24 +2796,34 @@ pub fn provision_to_dir_opts(
     let _ = b64_std;
     let _ = hex_lo;
 
-    let mut core_toml = render_core_toml(
-        &pc,
-        &slot,
-        Some((&dyn_bundle, lease_policy, &dev_keys.0)),
-        &static_entry,
-        entrance,
-        &pool_cidr,
-    );
+    let pool_cidr = dynamic_material
+        .as_ref()
+        .map(|(bundle, _)| bundle.pool_cidr())
+        .unwrap_or_default();
+    let mut core_toml = match dynamic_material.as_ref() {
+        Some((bundle, dev_keys)) => render_core_toml(
+            &pc,
+            &slot,
+            Some((bundle, lease_policy, &dev_keys.0)),
+            &static_entry,
+            entrance,
+            &pool_cidr,
+        ),
+        None => render_core_toml(&pc, &slot, None, &static_entry, entrance, ""),
+    };
     core_toml.push_str(&biz_block);
 
-    let mut edge_toml = render_edge_toml(
-        &pc,
-        &slot,
-        Some(dev_keys),
-        Some(&dyn_bundle),
-        true,
-        entrance,
-    );
+    let mut edge_toml = match dynamic_material.as_ref() {
+        Some((bundle, dev_keys)) => render_edge_toml(
+            &pc,
+            &slot,
+            Some(dev_keys.clone()),
+            Some(bundle),
+            true,
+            entrance,
+        ),
+        None => render_edge_toml(&pc, &slot, None, None, false, entrance),
+    };
     edge_toml.push_str(&biz_block);
 
     let write_toml = |p: &Path, content: &str| -> Result<(), String> {

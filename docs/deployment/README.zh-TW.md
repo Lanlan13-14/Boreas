@@ -51,7 +51,7 @@ sudo boreas config provision-core /etc/boreas-lab --port 7443
 - `/etc/boreas-lab/core.toml` 與 `/etc/boreas-lab/edge.toml`（檔案 `0600`、目錄 `0700`），以 `create_new` 寫入（同名檔已存在時會報錯，換新目錄即可）；
 - 預置 Core checkpoint / 撤銷日誌狀態位於 `/var/lib/boreas/v4/52525252525252525252525252525252/core/default`（屬主為執行使用者，`sudo` 下為 root，整條鏈 `0700`）；
 - 本次實驗的根私鑰與 IdentityAuthority 私鑰落盤在 `/etc/boreas-lab/root-keys/`（`network-root-mldsa65.pem`）與 `/etc/boreas-lab/ia-keys/`（`identity-authority-mldsa65.pem`），目錄 `0700`、檔案 `0600`。這是本實驗網路的離線簽發根，請離線保管；後續追加 Edge 時複用同一目錄，不要每次換根；
-- 設定已包含 `[addressing].dynamic = true`、動態池 `10.20.50.0/26`（租約取自 `10.20.50.10`–`10.20.50.40`）、完整 21 鍵動態 `[hop]` 材料、Edge 的 `device-mldsa65-private`，以及啟用的 `[business]`（UDP `51820`，含覆蓋 `10.20.0.0/16` 的簽章 `RouteGrant`）；
+- 設定預設包含 `[addressing].dynamic = true`、動態池 `10.20.50.0/26`（租約取自 `10.20.50.10`–`10.20.50.40`）、完整動態 `[hop]` 材料、Edge 的 `device-mldsa65-private`，以及啟用的 `[business]`（UDP `51820`，含覆蓋 `10.20.0.0/16` 的簽章 `RouteGrant`）。使用 `--static` 時 Core 為 `dynamic = false` 且 pool 為空，兩份設定都不含動態 `[hop]` 束，Edge 改用 `address = "10.20.3.7/32"` 與簽章靜態指派。`issue-dynamic-edge` 僅適用於動態 Core。
 - 狀態簽章私鑰位於 `/etc/boreas-lab/status-keys/`（`status-signer-mldsa65.pem`，`0600`），用於[續期狀態快照](#續期狀態快照core-每-24-小時必須執行)；
 - 不加 `--advertise` 時只監聽 `127.0.0.1`，僅供單機試用。
 

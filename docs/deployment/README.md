@@ -51,7 +51,7 @@ sudo boreas config provision-core /etc/boreas-lab --port 7443
 - `/etc/boreas-lab/core.toml` 与 `/etc/boreas-lab/edge.toml`（权限 `0600`，目录 `0700`），`create_new` 写入（目录里已有同名文件时会报错，换个新目录即可）；
 - 预置好的 Core checkpoint / 撤销日志状态文件位于 `/var/lib/boreas/v4/52525252525252525252525252525252/core/default`，owner 为执行命令的用户（用 `sudo` 即为 root，整条链 `0700`）；
 - 本次实验的根私钥与 IdentityAuthority 私钥落盘在 `/etc/boreas-lab/root-keys/`（`network-root-mldsa65.pem`）与 `/etc/boreas-lab/ia-keys/`（`identity-authority-mldsa65.pem`），目录 `0700`、文件 `0600`。这是本实验网络的离线签发根，请离线保管；后续追加 Edge 时复用同一目录，不要每次换根；
-- 配置已包含：`[addressing].dynamic = true`、动态池 `10.20.50.0/26`（租约范围 `10.20.50.10`–`10.20.50.40`）、完整的 21 键动态 `[hop]` 材料、Edge 的 `device-mldsa65-private`、以及启用的 `[business]`（UDP `51820`，含签名 `RouteGrant` 覆盖 `10.20.0.0/16`）；
+- 配置已包含：默认 `[addressing].dynamic = true`、动态池 `10.20.50.0/26`（租约范围 `10.20.50.10`–`10.20.50.40`）、完整的动态 `[hop]` 材料、Edge `device-mldsa65-private`、以及启用的 `[business]`（UDP `51820`，含签名 `RouteGrant` 覆盖 `10.20.0.0/16`）；用 `--static` 时 Core 为 `dynamic = false` 且池为空，Core/Edge 都不带动态 `[hop]` 束，Edge 使用 `address = "10.20.3.7/32"` 与签名静态指派。`issue-dynamic-edge` 仅能用于动态 Core。
 - 状态签名私钥在 `/etc/boreas-lab/status-keys/`（`status-signer-mldsa65.pem`，`0600`），用于[续期状态快照](#续期状态快照core-每-24-小时必须执行)；
 - 不加 `--advertise` 时只监听 `127.0.0.1`，仅供单机试用。
 

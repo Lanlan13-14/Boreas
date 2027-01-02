@@ -16,7 +16,7 @@
 - [规范配置契约](config-v4-contract.zh-CN.md)：字段类型、签名材料、归一化和验证规则；用于编写或审阅配置生成器。
 - [Core 配置示例](config/core.example.toml) 和 [Edge 配置示例](config/edge.example.toml)：结构示例，不是可直接启动的真实凭据。
 - [身份与网络材料](enrollment/README.md)：root pin、策略、节点私钥、地址许可、Core grants 与 `[core.control]` 公开证据用途。
-- `boreas config provision-core <out-dir> [<core-state-dir>] [--advertise <endpoint>] [--port <port>] [--validity-hours <N>]`（Linux `openssl-inner-tls`）：生成一套全新随机根的实验 Core+动态 Edge 配置（含 21 键动态材料、device 私钥、`RouteGrant` 与 UDP `[business]`）。实验专用，正式 CA 签发见[双机部署](deployment/README.md)说明。
+- `boreas config provision-core <out-dir> [<core-state-dir>] [--advertise <endpoint>] [--port <port>] [--validity-hours <N>] [--static]`（Linux `openssl-inner-tls`）：生成一套全新随机根的实验 Core+Edge 配置，默认启用动态分配；加 `--static` 则同时生成纯静态 Core 与匹配的静态 Edge，不带动态地址束或设备签名私钥。`issue-dynamic-edge` 仍要求 Core 为动态模式；静态 Core 后续 Edge 应由既有离线 CA 签发。实验专用，正式 CA 签发见[双机部署](deployment/README.md)说明。
 - `boreas config renew-status <core.toml> --signing-dir <dir>`：续签 Core 的状态快照，每 24 小时至少一次，运行中的 Core 自动采用，见[双机部署](deployment/README.md#续期状态快照core-每-24-小时必须执行)。
 - `boreas pki --help`：离线 CA/节点签发、状态与策略签名、材料包验证、Core mesh request/authorize/LSA 子命令；按功能要求使用支持 OpenSSL 3.6+ ML-DSA-65 的 `openssl-inner-tls` 构建。生产私钥应在签发环境内生成与保管。
 

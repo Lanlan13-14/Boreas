@@ -10,7 +10,7 @@ use super::{
     source::Shape,
 };
 
-const USAGE: &str = "boreas config provision-core <out-dir> [<core-state-dir>] [--advertise <endpoint>] [--certificate-chain <pem> --private-key <pem>] [--port <port>] [--validity-hours <N>] [--force]
+const USAGE: &str = "boreas config provision-core <out-dir> [<core-state-dir>] [--advertise <endpoint>] [--certificate-chain <pem> --private-key <pem>] [--port <port>] [--validity-hours <N>] [--static] [--force]
                      boreas config renew-status <core-toml> --signing-dir <dir>
                      boreas config issue-dynamic-edge <existing-core-toml> <out-dir> --signing-dir <dir> --device-id <u16> [--device-label <label>] [--static-address <ipv4>] [--static-reserve-ip <ipv4>] [--validity-hours <N>] [--lease-ttl-seconds <S>] [--udp-port <port>] [--root-keys-dir <dir>] [--ia-keys-dir <dir>] [--full-materials] [--force]
                      boreas config minimize-edge <edge-toml> <out-toml>
@@ -25,7 +25,7 @@ const USAGE: &str = "boreas config provision-core <out-dir> [<core-state-dir>] [
                      independently reviewed v4 candidate and does not parse legacy sources.\n\
                      Offline tools; check/show/digest do not verify signatures or start a node.\n\
                      Check and digest can include a local-sensitive fingerprint: do not publish it.
-                     provision-core lab-only: the Core listens on 127.0.0.1 unless --advertise names the address Edges connect to, direct://<ip>:<port> or wss://<host>[:<port>][/<path>] (this one with the PEM files of its TLS certificate); the address is signed, and --port sets the local port if it differs, as behind a CDN. Without <core-state-dir> the Core checkpoint is written to the production state root /var/lib/boreas/v4/52525252525252525252525252525252/core/default (0700 chain). Every run generates a fresh random lab root + IdentityAuthority and persists their private keys under <out-dir>/root-keys/ and <out-dir>/ia-keys/ (0600) for later issue-dynamic-edge calls. Everything it signs is valid for --validity-hours (default 24), except the Core's status snapshot, which never lasts longer than 24 hours: renew-status signs the next one with <out-dir>/status-keys/ and installs it in the Core state directory, where a running Core picks it up without a restart. An explicit <core-state-dir> must equal that production path or the command fails with E_PROVISION_STATE_PATH_MISMATCH. issue-dynamic-edge reuses the existing Core root/IA keys (--signing-dir may be the provision-core <out-dir>, a flat dir with both ML-DSA-65 PEMs, or --root-keys-dir/--ia-keys-dir); it never rotates the root and self-verifies the new Edge before writing (0600). It also writes edge-<id>.admission.toml, a public record without private keys: install it on the Core host with admit-edge, which a running Core picks up without a restart.";
+                     provision-core lab-only: generates a dynamic Core+Edge by default; --static instead generates a static Core+Edge (no dynamic allocator or device signing key). issue-dynamic-edge requires a dynamic Core. The Core listens on 127.0.0.1 unless --advertise names the address Edges connect to, direct://<ip>:<port> or wss://<host>[:<port>][/<path>] (this one with the PEM files of its TLS certificate); the address is signed, and --port sets the local port if it differs, as behind a CDN. Without <core-state-dir> the Core checkpoint is written to the production state root /var/lib/boreas/v4/52525252525252525252525252525252/core/default (0700 chain). Every run generates a fresh random lab root + IdentityAuthority and persists their private keys under <out-dir>/root-keys/ and <out-dir>/ia-keys/ (0600) for later issue-dynamic-edge calls. Everything it signs is valid for --validity-hours (default 24), except the Core's status snapshot, which never lasts longer than 24 hours: renew-status signs the next one with <out-dir>/status-keys/ and installs it in the Core state directory, where a running Core picks it up without a restart. An explicit <core-state-dir> must equal that production path or the command fails with E_PROVISION_STATE_PATH_MISMATCH. issue-dynamic-edge reuses the existing Core root/IA keys (--signing-dir may be the provision-core <out-dir>, a flat dir with both ML-DSA-65 PEMs, or --root-keys-dir/--ia-keys-dir); it never rotates the root and self-verifies the new Edge before writing (0600). It also writes edge-<id>.admission.toml, a public record without private keys: install it on the Core host with admit-edge, which a running Core picks up without a restart.";
 
 #[derive(Clone, Copy)]
 enum Command {
@@ -213,6 +213,7 @@ fn run_provision_core(args: &[String]) -> (u8, String, String) {
     let mut advertise = None;
     let (mut chain, mut key) = (None, None);
     let mut validity_hours = ProvisionOptions::default().validity_hours;
+    let mut dynamic = true;
     let mut force = false;
     let mut i = 0usize;
     while i < args.len() {
@@ -255,6 +256,7 @@ fn run_provision_core(args: &[String]) -> (u8, String, String) {
                 };
                 validity_hours = parsed;
             }
+            "--static" => dynamic = false,
             "--force" => force = true,
             other if other.starts_with('-') => {
                 return (2, String::new(), "E_PROVISION_USAGE".into());
@@ -303,7 +305,7 @@ fn run_provision_core(args: &[String]) -> (u8, String, String) {
     match super::control_provision::provision_to_dir_opts(
         Path::new(&out_dir),
         Path::new(&state_dir),
-        &ProvisionOptions { entrance, validity_hours, force, ..Default::default() },
+        &ProvisionOptions { entrance, validity_hours, dynamic, force, ..Default::default() },
     ) {
         Ok((core, edge)) => (
             0,
