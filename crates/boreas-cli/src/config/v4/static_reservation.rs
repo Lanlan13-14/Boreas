@@ -356,19 +356,6 @@ pub fn check_admission(
         .static_assignment()
         .ok_or("E_ADMIT_RESERVATION_NOT_STATIC")?;
     let access = admitted.initial_access();
-    let anchor = assignment.anchor();
-    let (not_before, expires) = assignment.validity();
-    let reservation = Reservation {
-        device_id: access.device_id(),
-        identity_generation: access.identity_generation(),
-        address,
-        core_id: anchor.core_id,
-        core_generation: anchor.generation,
-        assignment_epoch: assignment.assignment_epoch(),
-        policy_digest: assignment.network_policy_digest(),
-        not_before,
-        expires,
-    };
     let assigned_address = Ipv4Addr::from(assignment.address().octets());
     if assigned_address != address {
         return Err("E_ADMIT_RESERVATION_MISMATCH".into());
@@ -376,7 +363,7 @@ pub fn check_admission(
     let store = read(state_root).map_err(|e| format!("E_ADMIT_RESERVATION_STORE: {e}"))?;
     match (store.get_device(access.device_id()), store.get_address(address)) {
         (Some(by_device), Some(by_address))
-            if by_device == by_address && *by_device == reservation => Ok(()),
+            if by_device == by_address && matches(&admitted, by_device) => Ok(()),
         (None, _) | (_, None) => Err("E_ADMIT_RESERVATION_MISSING".into()),
         _ => Err("E_ADMIT_RESERVATION_MISMATCH".into()),
     }
