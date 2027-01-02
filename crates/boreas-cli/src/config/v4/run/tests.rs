@@ -1423,56 +1423,77 @@ fn dial_direct_resolved_races_candidates_and_resolve_is_retryable() {
 
 #[test]
 fn direct_domain_localhost_resolves_multiple_ips_and_completes_real_tls_handshake() {
-    use super::super::super::control_provision::{ProvisionOptions, provision_to_dir_opts, Entrance};
+    use super::super::super::control_provision::{
+        Entrance, SingleCoreSpec, gen_mldsa65,
+        issue_edge_bootstrap_slot, provision_single_member, render_core_toml, render_edge_toml,
+    };
     use super::super::super::material::{Material, ProvisionedMaterial};
-    use boreas_tunnel::v4_transport::{DirectIngress, SystemDialer, dial_direct_resolved};
     use boreas_tunnel::v4_endpoint::V4Transport;
-    use std::time::Duration;
+    use boreas_tunnel::v4_transport::{DirectIngress, SystemDialer, dial_direct_resolved};
     use boreas_tunnel::ws_endpoint::SystemWsEndpointResolver;
+    use std::time::Duration;
+    use openssl::pkey::PKey;
 
     let localhost_ips: Vec<std::net::IpAddr> = std::net::ToSocketAddrs::to_socket_addrs(&("localhost", 0))
         .map(|it| it.map(|sa| sa.ip()).collect())
         .unwrap_or_default();
     if !localhost_ips.contains(&std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)) {
-        // Environments without an /etc/hosts localhost mapping are outside scope.
         return;
     }
 
-    let root = std::env::temp_dir().join(format!("boreas-direct-domain-tls-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
-    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    // Pure in-memory provisioning: never touches /tmp (world-writable on CI),
+    // so `runtime_from_text` + Material::provision are identical across
+    // root, non-root and sandboxed CI runners.
     let free_port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let now_us = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros() as u64;
+    let root_pq = gen_mldsa65();
+    let net_id = [0x52; 16];
+    let state_dir = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from("/root")).join(format!(".boreas-dd-mem-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&state_dir);
+    super::super::super::control_provision::ensure_0700_chain(&state_dir).unwrap();
 
-    // Provision a named Edge on the SAME root/system and rewrite its endpoint
-    // to the domain form `direct://localhost:<port>` (same canonical string as
-    // a domain `advertise`).
-    let state = root.join("state");
-    super::super::super::control_provision::ensure_0700_chain(&state).unwrap();
-    let opts = ProvisionOptions {
-        entrance: Entrance::public(
-            &format!("direct://127.0.0.1:{free_port}").parse().unwrap(),
-            None,
-            None,
-        ).unwrap(),
-        force: true,
-        ..Default::default()
+    let spec = SingleCoreSpec {
+        net_id,
+        overlay_base: [10, 20, 0, 0],
+        core_id: 1,
+        core_generation: 1,
+        advertise: format!("direct://127.0.0.1:{free_port}").parse().unwrap(),
+        state_dir: state_dir.clone(),
+        now_us,
+        validity_us: 3600 * 1_000_000,
     };
-    let (core_path, edge_path) = provision_to_dir_opts(&root.join("cfg"), &state, &opts).expect("provision domain test pair");
-    let core_cfg = crate::config::v4::load::load(&core_path).unwrap().config;
-    let mut edge_raw = std::fs::read_to_string(&edge_path).unwrap();
-    edge_raw = edge_raw.replace(&format!("direct://127.0.0.1:{free_port}"), &format!("direct://localhost:{free_port}"));
-    let edge_path2 = root.join("edge-domain.toml");
-    std::fs::write(&edge_path2, edge_raw).unwrap();
-    std::fs::set_permissions(&edge_path2, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let edge_cfg = crate::config::v4::load::load(&edge_path2).unwrap().config;
-    match &edge_cfg.body { crate::config::v4::model::Body::Edge(b) => assert_eq!(b.endpoint.as_str(), format!("direct://localhost:{free_port}")), _ => unreachable!() }
+    let mut pc = provision_single_member(&spec, root_pq.clone()).expect("provision single member");
+    let _ = &mut pc;
+    let ia_key = PKey::private_key_from_pem(pc.ia_pq_key_pem.as_bytes()).unwrap();
+    let ia_cert = openssl::x509::X509::from_der(&pc.ia_cert_der).unwrap();
+    let slot = issue_edge_bootstrap_slot(
+        &root_pq, &ia_key, &ia_cert, &pc.root_pin, &pc.policy, net_id, 1, 1, &pc.core_spki_der,
+        0x0007, 1, [10, 20, 3, 7], now_us.saturating_sub(120_000_000), now_us + 3600 * 1_000_000,
+    );
+    let entrance = Entrance::loopback(free_port);
 
-    let core_prov = match Material::from_config(&core_cfg).unwrap().provision(now_utc_us_for_test()).unwrap() {
+    // Build Core TOML via domain advertise: direct://localhost:<port> on Core, same on Edge.
+    let domain_endpoint: boreas_tunnel::v4_endpoint::V4Endpoint = format!("direct://localhost:{free_port}").parse().unwrap();
+    let core_text = render_core_toml(&pc, &slot, None, "10.20.3.7/32=edge1", &entrance, "");
+    let core_domain_text = core_text.replace(
+        &format!("advertise = \"direct://127.0.0.1:{free_port}\""),
+        &format!("advertise = \"{domain_endpoint}\""),
+    );
+    assert!(core_domain_text.contains(&format!("advertise = \"direct://localhost:{free_port}\"")));
+    let edge_text = render_edge_toml(&pc, &slot, None, None, false, &entrance);
+    let edge_domain_text = edge_text.replace(&format!("endpoint = \"direct://127.0.0.1:{free_port}\""), &format!("endpoint = \"{domain_endpoint}\""));
+    let core_cfg = crate::config::v4::load::runtime_from_text(&core_domain_text).expect("core domain text loads");
+    let edge_cfg = crate::config::v4::load::runtime_from_text(&edge_domain_text).expect("edge domain text loads");
+    match &edge_cfg.body {
+        crate::config::v4::model::Body::Edge(b) => assert_eq!(b.endpoint.as_str(), domain_endpoint.to_string()),
+        _ => unreachable!(),
+    }
+
+    let core_prov = match Material::from_config(&core_cfg).unwrap().provision(now_us).unwrap() {
         ProvisionedMaterial::Core(c) => c,
         _ => unreachable!(),
     };
-    let edge_prov = match Material::from_config(&edge_cfg).unwrap().provision(now_utc_us_for_test()).unwrap() {
+    let edge_prov = match Material::from_config(&edge_cfg).unwrap().provision(now_us).unwrap() {
         ProvisionedMaterial::Edge(e) => e,
         _ => unreachable!(),
     };
@@ -1480,14 +1501,13 @@ fn direct_domain_localhost_resolves_multiple_ips_and_completes_real_tls_handshak
     let listener = std::net::TcpListener::bind(("127.0.0.1", free_port)).unwrap();
     let acceptor = core_prov.core_acceptor().unwrap();
     let client = edge_prov.edge_client().unwrap();
-    let handshake_now = now_utc_us_for_test();
 
     std::thread::scope(|s| {
         let server = s.spawn(|| {
             let (tcp, _) = listener.accept().unwrap();
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
             let transport = DirectIngress::new().accept(tcp, deadline).unwrap();
-            acceptor.accept(transport, handshake_now).expect("Core accepts domain-dialed Edge")
+            acceptor.accept(transport, now_us).expect("Core accepts domain-dialed Edge")
         });
         // Bind only 127.0.0.1 (never ::1) -> domain resolves to both ::1 and 127.0.0.1;
         // multi-address race must still land on the reachable 127.0.0.1.
@@ -1495,15 +1515,9 @@ fn direct_domain_localhost_resolves_multiple_ips_and_completes_real_tls_handshak
         let transport = dial_direct_resolved(&SystemDialer, &SystemWsEndpointResolver, "localhost", free_port, deadline)
             .expect("direct://localhost multi-IP dial");
         assert_eq!(transport.class(), V4Transport::Direct);
-        let inner = client.connect(transport, handshake_now).expect("Edge inner handshake over domain dial");
+        let inner = client.connect(transport, now_us).expect("Edge inner handshake over domain dial");
         drop(inner);
         server.join().unwrap();
     });
-
-    let _ = std::fs::remove_dir_all(&root);
-
-}
-
-fn now_utc_us_for_test() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros() as u64
+    let _ = std::fs::remove_dir_all(&state_dir);
 }
