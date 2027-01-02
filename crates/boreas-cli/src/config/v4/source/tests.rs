@@ -288,7 +288,7 @@ fn v4_source_non_regular_shard_and_target_are_refused() {
 #[test]
 fn v4_source_member_and_document_size_limits() {
     let sandbox = Sandbox::new("size");
-    // Exactly 64 KiB is one legal shard; one byte more is not, even though a
+    // Exactly one MAX_MEMBER_BYTES shard is legal; one byte more is not, even though a
     // single-file document could still hold it.
     let exact = create_dir(&sandbox.path("exact"), 0o700);
     write_file(&exact.join("a.toml"), &b"a".repeat(MAX_MEMBER_BYTES), 0o600);
@@ -321,10 +321,11 @@ fn v4_source_member_and_document_size_limits() {
 fn v4_source_directory_total_and_count_limits() {
     let sandbox = Sandbox::new("totals");
     let total = create_dir(&sandbox.path("total"), 0o700);
-    for index in 0..5u8 {
+    let shard_len = MAX_MEMBER_BYTES / 4;
+    for index in 0..(MAX_DOCUMENT_BYTES / shard_len + 1) {
         write_file(
             &total.join(format!("{index:02}.toml")),
-            &b"a".repeat(60 * 1024),
+            &b"a".repeat(shard_len),
             0o600,
         );
     }
@@ -610,10 +611,10 @@ fn v4_source_nested_subdirectories_are_ignored_not_recursed() {
 }
 
 #[test]
-fn v4_source_directory_total_exactly_256kib_is_accepted_and_overflow_refused() {
+fn v4_source_directory_total_at_document_limit_is_accepted_and_overflow_refused() {
     let sandbox = Sandbox::new("total-exact");
     let exact = create_dir(&sandbox.path("exact"), 0o700);
-    for index in 0..4u8 {
+    for index in 0..(MAX_DOCUMENT_BYTES / MAX_MEMBER_BYTES) {
         write_file(
             &exact.join(format!("{index:02}.toml")),
             &b"a".repeat(MAX_MEMBER_BYTES),

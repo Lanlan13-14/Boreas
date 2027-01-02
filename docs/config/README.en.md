@@ -56,6 +56,8 @@ Run them in `check → show --redacted → digest → start` order.
   requires a single file** (a directory is refused with
   `E_DIR_EDGE_SINGLE_FILE`); Core may use directory shards (merged, then checked
   against the same schema), and shard names/layout do not enter the digest.
+  Size limits: one config document is at most 1 MiB (matching `[core.control]`'s
+  `CORE_CONTROL_MAX`); one shard file is at most 256 KiB, with at most 32 shards.
 - Other entry points: `check/show/digest` accept native v4 only;
   `legacy-review`/`legacy-candidate` are retired and refused without reading the
   path (`E_LEGACY_PARSER_UNAVAILABLE`); `legacy-verify` accepts only an
@@ -207,10 +209,13 @@ Field roles:
   refused before ATTACH (live sessions keep running; the refused Edge
   reconnects with backoff). It does not change the business-disabled
   single-session path, which serves one session by construction.
-  `buffer-bytes` is parsed/rendered but **inert**: the v4 session
-  contract has no process-global buffer pool to bind it to (lane and
-  connection windows are protocol constants, and credit windows do not
-  bound allocated memory), so it does not limit anything yet.
+  `buffer-bytes` is the per-session receive/buffering budget: it scales
+  HELLO `conn_window`, `stream_window` and the BUSINESS/lane ceilings
+  proportionally from the 32 MiB baseline (bit-identical at the default;
+  1 MiB..=256 MiB all valid; `max_frame` unchanged). Core ACKs are
+  clipped to the peer's advertisement, and the negotiated limits are
+  exactly the session credit-ledger lane ceilings, so in-flight bytes
+  above the configured budget are refused.
   (`provision-mesh --limits-sessions` /
   `--limits-streams-per-session` / `--limits-buffer-bytes` render the same
   table; the same runtime mapping applies.)

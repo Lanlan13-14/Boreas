@@ -149,13 +149,13 @@ sudo boreas config provision-mesh /etc/boreas-mesh --state-base /var/lib/boreas 
   --core 1:203.0.113.11:19501 --core 2:203.0.113.12:19502
 ```
 
-`provision-mesh` 让多台 Core 共用同一个 NetworkRoot + IdentityAuthority（台数上限以 `boreas config --help` 为权威，本文不硬编码）：`--state-base` 只能是运行时状态根 `/var/lib/boreas`，每个 `--core <id>:<host-ip>:<port>` 是一台 Core 的 ID 与对外端点。它写出 `<out>/core-<id>.toml` 与每台的样例 `edge-<id>.toml`（`--no-edge` 可关；样例只是 bootstrap，不是 admission record，其余 Edge 仍须 `issue-dynamic-edge`/`issue-static-edge` + `admit-edge`），checkpoint 预置在 `/var/lib/boreas/v4/<net-hex>/core/core-<id>`，共享 root/IA 私钥在 `<out>/root-keys/`、`<out>/ia-keys/`，每台 Core 的状态签发私钥在 `<out>/status-keys/core-<id>/`。每台 Core 的状态快照最长 24 小时（与 `--validity-hours` 无关，续期见[双机部署续期章节](README.md#续期状态快照core-每-24-小时必须执行)）；续期某台时 `--signing-dir` 指向该核目录：
+`provision-mesh` 让多台 Core 共用同一个 NetworkRoot + IdentityAuthority（支持 2–16 台 Core，配置单文件上限已提至 1 MiB，与 `[core.control]` 的 `CORE_CONTROL_MAX` 一致）：`--state-base` 只能是运行时状态根 `/var/lib/boreas`，每个 `--core <id>:<host-ip>:<port>` 是一台 Core 的 ID 与对外端点。它写出 `<out>/core-<id>.toml` 与每台的样例 `edge-<id>.toml`（`--no-edge` 可关；样例只是 bootstrap，不是 admission record，其余 Edge 仍须 `issue-dynamic-edge`/`issue-static-edge` + `admit-edge`），checkpoint 预置在 `/var/lib/boreas/v4/<net-hex>/core/core-<id>`，共享 root/IA 私钥在 `<out>/root-keys/`、`<out>/ia-keys/`，每台 Core 的状态签发私钥在 `<out>/status-keys/core-<id>/`。每台 Core 的状态快照最长 24 小时（与 `--validity-hours` 无关，续期见[双机部署续期章节](README.md#续期状态快照core-每-24-小时必须执行)）；续期某台时 `--signing-dir` 指向该核目录：
 
 ```sh
 sudo boreas config renew-status /etc/boreas-mesh/core-1.toml --signing-dir /etc/boreas-mesh/status-keys/core-1
 ```
 
-`[limits]` 可在 Core 配置中编辑（`sessions`/`streams-per-session`/`buffer-bytes`，或用 `provision-mesh --limits-*` 在签发时写入，改后重启 Core 生效）：`sessions` 只在启用 BUSINESS 的多-session Core 上强制（ATTACH 前预留名额，达上限拒绝新 Edge）；`streams-per-session` 经 HELLO 协商（Core 还按对端通告裁剪）；`buffer-bytes` 目前只解析渲染、**不强制任何上限**。静态 Edge 签发已支持：动态/静态 Core 均可用 `issue-static-edge`（静态预留存储 + 签名指派），`provision-core --static` 生成纯静态 Core；但签名本身不自动登记，`admit-edge` 安装 admission record 仍是接入必需步骤（见上文静态地址模式）。材料格式见[配置契约](../config-v4-contract.zh-CN.md)与[身份材料教程](../enrollment/README.md)。私钥留在各自 Core，跨节点只分发签过名的公开 grant/LSA 与 `[core.control]` 证据。
+`[limits]` 可在 Core 配置中编辑（`sessions`/`streams-per-session`/`buffer-bytes`，或用 `provision-mesh --limits-*` 在签发时写入，改后重启 Core 生效）：`sessions` 只在启用 BUSINESS 的多-session Core 上强制（ATTACH 前预留名额，达上限拒绝新 Edge）；`streams-per-session` 经 HELLO 协商（Core 还按对端通告裁剪）；`buffer-bytes` 是每会话接收/缓冲预算，经 HELLO 等比例缩放 `conn_window`/`stream_window`/lane 上限并成为会话信用账本上限（32 MiB 基线不变）。静态 Edge 签发已支持：动态/静态 Core 均可用 `issue-static-edge`（静态预留存储 + 签名指派），`provision-core --static` 生成纯静态 Core；但签名本身不自动登记，`admit-edge` 安装 admission record 仍是接入必需步骤（见上文静态地址模式）。材料格式见[配置契约](../config-v4-contract.zh-CN.md)与[身份材料教程](../enrollment/README.md)。私钥留在各自 Core，跨节点只分发签过名的公开 grant/LSA 与 `[core.control]` 证据。
 
 - Core 进程在启动时会绑定一次 listener，多成员目录下先驱动 `ReconciliationScheduler` 推进对账并确认 `synchronized` 后才开放业务接入；单成员目录直接通过对称启动门后服务 Edge。
 - 同一份 Edge 配置一次选择一个 Core `endpoint`；`endpoint` 字段本身不表示自动 failover。若要多入口备份，可在运维层配置多个 Edge 实例或按运维策略切换配置并重启。

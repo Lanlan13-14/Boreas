@@ -97,13 +97,13 @@ sudo boreas config provision-mesh /etc/boreas-mesh --state-base /var/lib/boreas 
   --core 1:203.0.113.11:19501 --core 2:203.0.113.12:19502
 ```
 
-`provision-mesh` 讓多台 Core 共用同一 NetworkRoot + IdentityAuthority（台數上限以 `boreas config --help` 為權威，本文不硬編碼）：`--state-base` 只能是執行時期狀態根 `/var/lib/boreas`，每個 `--core <id>:<host-ip>:<port>` 是一台 Core 的 ID 與對外端點。它寫出 `<out>/core-<id>.toml` 與每台的範例 `edge-<id>.toml`（`--no-edge` 可關；範例只是 bootstrap，不是 admission record，其餘 Edge 仍須 `issue-dynamic-edge`/`issue-static-edge` + `admit-edge`），checkpoint 預置於 `/var/lib/boreas/v4/<net-hex>/core/core-<id>`，共享 root/IA 私鑰在 `<out>/root-keys/`、`<out>/ia-keys/`，每台 Core 的狀態簽發私鑰在 `<out>/status-keys/core-<id>/`。每台 Core 的狀態快照最長 24 小時（與 `--validity-hours` 無關，續期見[雙機部署續期章節](README.zh-TW.md#續期狀態快照core-每-24-小時必須執行)）；續期某台時 `--signing-dir` 指向該核目錄：
+`provision-mesh` 讓多台 Core 共用同一 NetworkRoot + IdentityAuthority（支援 2–16 台 Core，設定單檔上限已提高至 1 MiB，與 `[core.control]` 的 `CORE_CONTROL_MAX` 一致）：`--state-base` 只能是執行時期狀態根 `/var/lib/boreas`，每個 `--core <id>:<host-ip>:<port>` 是一台 Core 的 ID 與對外端點。它寫出 `<out>/core-<id>.toml` 與每台的範例 `edge-<id>.toml`（`--no-edge` 可關；範例只是 bootstrap，不是 admission record，其餘 Edge 仍須 `issue-dynamic-edge`/`issue-static-edge` + `admit-edge`），checkpoint 預置於 `/var/lib/boreas/v4/<net-hex>/core/core-<id>`，共享 root/IA 私鑰在 `<out>/root-keys/`、`<out>/ia-keys/`，每台 Core 的狀態簽發私鑰在 `<out>/status-keys/core-<id>/`。每台 Core 的狀態快照最長 24 小時（與 `--validity-hours` 無關，續期見[雙機部署續期章節](README.zh-TW.md#續期狀態快照core-每-24-小時必須執行)）；續期某台時 `--signing-dir` 指向該核目錄：
 
 ```sh
 sudo boreas config renew-status /etc/boreas-mesh/core-1.toml --signing-dir /etc/boreas-mesh/status-keys/core-1
 ```
 
-`[limits]` 可在 Core 設定中編輯（`sessions`/`streams-per-session`/`buffer-bytes`，或用 `provision-mesh --limits-*` 在簽發時寫入，改後重啟 Core 生效）：`sessions` 只在啟用 BUSINESS 的多-session Core 上強制（ATTACH 前預留名額，達上限拒絕新 Edge）；`streams-per-session` 經 HELLO 協商（Core 另按對端通告裁剪）；`buffer-bytes` 目前只解析渲染、**不強制任何上限**。靜態 Edge 簽發已支援：動態/靜態 Core 均可用 `issue-static-edge`（靜態預留儲存 + 簽章指派），`provision-core --static` 產生純靜態 Core；但簽章本身不自動登記，`admit-edge` 安裝 admission record 仍是接入必需步驟（見上文靜態位址模式）。私鑰留在各自 Core，只分發簽過名的公開 grant/LSA 與 `[core.control]` 證據（參數見 `boreas config --help` 與[身分材料教程](../enrollment/README.zh-TW.md)）。
+`[limits]` 可在 Core 設定中編輯（`sessions`/`streams-per-session`/`buffer-bytes`，或用 `provision-mesh --limits-*` 在簽發時寫入，改後重啟 Core 生效）：`sessions` 只在啟用 BUSINESS 的多-session Core 上強制（ATTACH 前預留名額，達上限拒絕新 Edge）；`streams-per-session` 經 HELLO 協商（Core 另按對端通告裁剪）；`buffer-bytes` 是每會話接收/緩衝預算，經 HELLO 等比例縮放 `conn_window`/`stream_window`/lane 上限並成為會話信用帳本上限（32 MiB 基線不變）。靜態 Edge 簽發已支援：動態/靜態 Core 均可用 `issue-static-edge`（靜態預留儲存 + 簽章指派），`provision-core --static` 產生純靜態 Core；但簽章本身不自動登記，`admit-edge` 安裝 admission record 仍是接入必需步驟（見上文靜態位址模式）。私鑰留在各自 Core，只分發簽過名的公開 grant/LSA 與 `[core.control]` 證據（參數見 `boreas config --help` 與[身分材料教程](../enrollment/README.zh-TW.md)）。
 
 多成員 Core 啟動時會驅動 `ReconciliationScheduler` 並在 `synchronized` 門檻通過後服務接入。單份 Edge 設定一次選擇一個 Core `endpoint`，不代表自動 failover。跨 Core 業務路由分發、跨 Core 共享動態池與多會話並發 BUSINESS 泵等進一步工程項目尚未閉環。
 

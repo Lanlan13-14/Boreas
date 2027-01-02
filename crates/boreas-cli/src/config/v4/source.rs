@@ -53,10 +53,10 @@ use std::fmt;
 use std::path::Path;
 
 /// Hard upper bound on a whole v4 document (contract §6.1, §7.1).
-pub(crate) const MAX_DOCUMENT_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_DOCUMENT_BYTES: usize = 1024 * 1024;
 
 /// Hard upper bound on one directory shard, counted as actually read bytes.
-pub(crate) const MAX_MEMBER_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_MEMBER_BYTES: usize = 256 * 1024;
 
 /// Maximum number of shard documents in a directory view.
 pub(crate) const MAX_MEMBERS: usize = 32;
@@ -257,10 +257,10 @@ pub(crate) enum SourceError {
     Owner,
     /// The read failed, including a missing or unverified `/proc/self/fd`.
     ReadFailed,
-    /// The single document is empty or larger than 256 KiB.
+    /// The single document is empty or larger than 1 MiB.
     TooLarge,
-    /// A shard is empty or larger than 64 KiB, or the merged total exceeds
-    /// 256 KiB.
+    /// A shard is empty or larger than 256 KiB, or the merged total exceeds
+    /// 1 MiB.
     ShardTooLarge,
     /// More than 32 shards, or a directory scan exceeded its entry budget.
     ShardCount,
@@ -321,8 +321,8 @@ impl SourceError {
             Self::Permissions => "configuration file must be 0600 and its directory 0700",
             Self::Owner => "configuration must be owned by root or the effective user",
             Self::ReadFailed => "configuration could not be read",
-            Self::TooLarge => "configuration exceeds 256 KiB",
-            Self::ShardTooLarge => "configuration shard is empty or exceeds 64 KiB",
+            Self::TooLarge => "configuration exceeds 1 MiB",
+            Self::ShardTooLarge => "configuration shard is empty or exceeds 256 KiB",
             Self::ShardCount => "configuration directory exceeds its shard or entry budget",
             Self::ShardEmpty => "configuration directory has no shard documents",
             Self::ShardName => "configuration shard name is not a lowercase .toml name",

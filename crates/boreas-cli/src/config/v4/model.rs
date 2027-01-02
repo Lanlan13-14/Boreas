@@ -647,23 +647,25 @@ impl Enrollment {
 ///   path. The business-disabled single-session path serves one session
 ///   by construction, so any schema-valid limit (>= 1) cannot bind there;
 ///   unauthenticated handshakes stay bounded by their own unrelated caps.
-/// * `buffer_bytes` is parsed, range-validated and rendered
-///   (`[limits]` in canonical output, `provision-mesh --limits-*`) but
-///   remains INERT at runtime, deliberately. Its only historical
-///   semantics are v3's process-global byte-admission pool
-///   (`boreas_tunnel::resource::Admission::reserve_bytes`, wired in
-///   `node_v3.rs` as `bytes_global`); the v4 session contract has no
-///   such pool — lane/connection windows are HELLO constants
-///   (`conn_window` 32 MiB, BUSINESS ceiling 16 MiB) and the per-session
-///   `MuxQueue` budgets are session-contract constants
-///   (`LANE_QUEUE_BYTES` 16 MiB/lane). Reusing `conn_window` for
-///   `buffer_bytes` would (a) refuse or break far below the reviewed
-///   baseline for small values and (b) still not be a memory cap: credit
-///   windows bound in-flight STREAM_DATA payload, not allocated bytes
-///   (frame headers, TLS/WSS buffers, TUN route queues and VecDeque
-///   overhead all sit outside them). A real enforcement therefore needs
-///   a process-global byte ledger across every v4 queue — a redesign,
-///   not a parameter bind. Do not claim it limits anything until then.
+/// * `buffer_bytes` IS enforced, as the **per-session** receive/buffering
+///   budget (not v3's retired process-global byte pool): it becomes the
+///   HELLO `conn_window` (and proportionally `stream_window` and the lane
+///   ceilings) in `run.rs::hello_limits_for`, clipped against the peer's
+///   advertisement via `clip_limits` and validated by `limits_within` /
+///   `check_limits`. Baseline 32 MiB reproduces the historical session
+///   contract bit-for-bit; smaller values shrink the negotiated window
+///   (the schema minimum 1 MiB is protocol-valid: HELLO requires only
+///   `0 < stream_window <= conn_window`), larger values widen it up to the
+///   256 MiB schema maximum without changing `max_frame`. The negotiated
+///   `Limits` are the exact lane ceilings the session credit ledgers are
+///   built from (`SessionIo::enable_credit` -> `IoCredit`, consumed by
+///   `SessionBridge`), and the bridge's direction cap and `MuxQueue`
+///   budgets derive from the same negotiated limits, so the configured
+///   budget is the enforced in-flight STREAM_DATA budget per session —
+///   not an allocator/memory cap (frame headers, TLS/WSS buffers and
+///   queue overhead sit outside credit windows, as before). Edges have no
+///   `[limits]` section and keep the 32 MiB baseline; a Core configured
+///   smaller clips its ACKs to that smaller window.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Limits {
     pub sessions: u16,

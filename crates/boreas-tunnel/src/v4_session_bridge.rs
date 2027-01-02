@@ -28,12 +28,20 @@ use boreas_proto::v4::{
     open::StreamOpen,
 };
 
-/// Covers a full `MAX_DIRECTION_CREDIT` window of minimum-size E2E records, so
+/// Covers a full negotiated direction window of minimum-size E2E records, so
 /// a burst of tiny packets is bounded by credit and never closes the session.
 const MAX_INBOUND_FRAMES: usize = 256 * 1024;
-/// Accept ceiling for one direction's advertised credit, hence the bound on
-/// bytes one authenticated peer can make this session buffer.
-const MAX_DIRECTION_CREDIT: u64 = 32 * 1024 * 1024;
+/// Per-direction negotiated credit budget for `limits`: the advertised
+/// connection window. The pre-knob baseline was a fixed 32 MiB ceiling; a
+/// session negotiated with a larger `[limits].buffer-bytes` budget may
+/// advertise a lane total above it, so the guard is the negotiated
+/// `conn_window` itself (`lane_total <= conn_window`, already enforced by
+/// `Limits::new`) together with the schema/protocol maxima. The checks in
+/// `new` / `handoff_ready` compare the lane total against this negotiated
+/// budget — not against a bound re-derived from the lane total itself.
+fn direction_credit_budget(limits: boreas_proto::v4::hello::Limits) -> u64 {
+    u64::from(limits.conn_window())
+}
 const MAX_STREAMS: usize = 64;
 const MAX_QUEUED_PER_STREAM: usize = 512;
 const LANE_QUEUE_FRAMES: u64 = 1024;
@@ -173,6 +181,12 @@ pub(crate) struct SessionBridge {
     next_serial: u64,
     inbound_frames: usize,
     max_out_frame: usize,
+    /// Per-session negotiated direction budget (see `direction_credit_budget`):
+    /// the advertised `conn_window` of the larger negotiated direction. At
+    /// the 32 MiB baseline this is the historical fixed direction ceiling;
+    /// below/above the baseline it follows the negotiated
+    /// `[limits].buffer-bytes` budget.
+    direction_credit_budget: u64,
     granted: u16,
     refusal_code: u16,
     failed: bool,
@@ -235,7 +249,9 @@ impl SessionBridge {
         let cap = inbound.max_streams().min(outbound.max_streams()).min(64) as u8;
         let out_limits = LaneLimits::new(outbound.lanes().as_array());
         let in_limits = LaneLimits::new(inbound.lanes().as_array());
-        if out_limits.total() > MAX_DIRECTION_CREDIT || in_limits.total() > MAX_DIRECTION_CREDIT {
+        if out_limits.total() > direction_credit_budget(outbound)
+            || in_limits.total() > direction_credit_budget(inbound)
+        {
             return Err(BridgeError::Configuration);
         }
         let mut io = SessionIo::new(exchange, keepalive).map_err(|_| BridgeError::Io)?;
@@ -290,8 +306,8 @@ impl SessionBridge {
         if dispatch.role() != io.local_role()
             || dispatch.max_concurrent() > cap
             || dispatch.policy().local_target().node_id() != io.target_core_node()
-            || LaneLimits::new(outbound.lanes().as_array()).total() > MAX_DIRECTION_CREDIT
-            || LaneLimits::new(inbound.lanes().as_array()).total() > MAX_DIRECTION_CREDIT
+            || LaneLimits::new(outbound.lanes().as_array()).total() > direction_credit_budget(outbound)
+            || LaneLimits::new(inbound.lanes().as_array()).total() > direction_credit_budget(inbound)
         {
             return Err(BridgeError::Configuration);
         }
@@ -346,14 +362,35 @@ impl SessionBridge {
         ) {
             return Err((error, Box::new(handoff)));
         }
-        let lanes = [Budget::new(LANE_QUEUE_BYTES, LANE_QUEUE_FRAMES); LANE_COUNT];
+        // Local queue budgets follow the negotiated per-session window.
+        // Each enabled lane's queue budget is the larger of its negotiated
+        // OUTBOUND ceiling (what this side may charge) and the historical
+        // per-lane floor `LANE_QUEUE_BYTES`, so at the 32 MiB baseline every
+        // enabled lane keeps exactly the historical queue budget (control
+        // lanes negotiated at 4 KiB were always queued at 16 MiB), while a
+        // session negotiated UP above the baseline may queue its larger
+        // window. Scaling DOWN is enforced by the credit ledger itself
+        // (`IoCredit` rejects charges above the negotiated ceilings), which
+        // is the binding gate; the queue floor only avoids queue-starving
+        // control frames. Disabled lanes keep a zero byte budget. Frame
+        // caps are unchanged, and the session total is the sum of lane
+        // budgets plus the transport reserve.
+        let outbound_lane_ceilings = handoff.io.outbound_limits().lanes().as_array();
+        let lanes: [Budget; LANE_COUNT] = std::array::from_fn(|index| {
+            let negotiated = u64::from(outbound_lane_ceilings[index]);
+            let bytes = if negotiated == 0 {
+                0
+            } else {
+                negotiated.max(LANE_QUEUE_BYTES)
+            };
+            Budget::new(bytes, LANE_QUEUE_FRAMES)
+        });
         let round = [Budget::new(64 * 1024, 8); LANE_COUNT];
         let control = Budget::new(CONTROL_BYTES, CONTROL_FRAMES);
+        let lane_bytes_total: u64 = lanes.iter().map(|budget| budget.bytes()).sum();
+        let lane_frames_total: u64 = lanes.iter().map(|budget| budget.frames()).sum();
         let config = match QueueConfig::new(
-            Budget::new(
-                CONTROL_BYTES + LANE_QUEUE_BYTES * LANE_COUNT as u64,
-                CONTROL_FRAMES + LANE_QUEUE_FRAMES * LANE_COUNT as u64,
-            ),
+            Budget::new(CONTROL_BYTES + lane_bytes_total, CONTROL_FRAMES + lane_frames_total),
             control,
             lanes,
             round,
@@ -370,6 +407,8 @@ impl SessionBridge {
         } = handoff;
         let granted = io.granted_classes();
         let max_out_frame = io.outbound_limits().max_frame() as usize;
+        let direction_credit_budget = direction_credit_budget(io.inbound_limits())
+            .max(direction_credit_budget(io.outbound_limits()));
         Ok(Self {
             io,
             dispatch,
@@ -383,6 +422,7 @@ impl SessionBridge {
             next_serial: 1,
             inbound_frames: 0,
             max_out_frame,
+            direction_credit_budget,
             granted,
             refusal_code,
             failed: false,
@@ -506,7 +546,7 @@ impl SessionBridge {
             self.failed = true;
             return Err(BridgeError::Authorization);
         }
-        if self.credit.outbound_reserved(lane) > MAX_DIRECTION_CREDIT || self.credit.is_poisoned() {
+        if self.credit.outbound_reserved(lane) > self.direction_credit_budget || self.credit.is_poisoned() {
             self.failed = true;
             return Err(BridgeError::Credit);
         }
@@ -937,7 +977,7 @@ impl SessionBridge {
                     self.credit
                         .inbound_remaining(lane)
                         .map_err(|_| BridgeError::Credit)?,
-                ) > MAX_DIRECTION_CREDIT
+                ) > self.direction_credit_budget
                 {
                     return Err(BridgeError::Credit);
                 }

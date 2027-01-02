@@ -90,7 +90,7 @@ The address goes into the signed Core endpoints, `[[listen]]` and every Edge iss
 
 #### Multi-Core topology (`provision-mesh`)
 
-For several Cores, issue them in one step with the native `provision-mesh` (multiple Cores under one shared NetworkRoot + IdentityAuthority — see `boreas config --help` for the authoritative limit; status keys are stored per Core):
+For several Cores, issue them in one step with the native `provision-mesh` (2–16 Cores under one shared NetworkRoot + IdentityAuthority; status keys are stored per Core; single-file config budget is 1 MiB):
 
 ```sh
 sudo boreas config provision-mesh /etc/boreas-mesh --state-base /var/lib/boreas \

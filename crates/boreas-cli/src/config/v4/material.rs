@@ -32,7 +32,7 @@
 //!   ML-DSA-65 signatures additionally accept the compact `base64:`-prefixed
 //!   canonical Base64 spelling (see `decode_signature_box`); provisioning
 //!   renders only the compact form, which keeps multi-Core evidence inside
-//!   the 256 KiB document budget without changing any signed bytes.
+//!   the 1 MiB document budget without changing any signed bytes.
 //! * PEM is exactly one bounded `CERTIFICATE` or `PRIVATE KEY` block; private
 //!   key bytes are never rendered by `Debug`.
 //!

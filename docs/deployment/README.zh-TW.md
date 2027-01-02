@@ -89,7 +89,7 @@ sudo boreas config provision-core /etc/boreas-lab --advertise wss://vpn.example.
 
 #### 多 Core 拓撲（`provision-mesh`）
 
-多台 Core 請用原生 `provision-mesh` 一次簽發（多台 Core 共用同一 NetworkRoot + IdentityAuthority，台數上限以 `boreas config --help` 為權威，狀態私鑰按核分別落盤）：
+多台 Core 請用原生 `provision-mesh` 一次簽發（支援 2–16 台 Core 共用同一 NetworkRoot + IdentityAuthority，狀態私鑰按核分別落盤；設定單檔上限為 1 MiB，16 台全互聯也放得下）：
 
 ```sh
 sudo boreas config provision-mesh /etc/boreas-mesh --state-base /var/lib/boreas \
