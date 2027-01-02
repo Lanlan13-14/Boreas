@@ -174,8 +174,8 @@ advertise = "direct://203.0.113.10:7443"
 - `[addressing]`（可選，預設 `dynamic = false`、pool/static 皆空）：見「靜態地址與 device id」。
 - `[routing]`（可選）：見「路由」。
 - `[enrollment]`（可選，預設 `enabled = false`）：見「Enrollment」。
-- `[limits]`（可選）：`sessions` 1..=1024（預設 256）、`streams-per-session`
-  1..=64（預設 64）、`buffer-bytes` 1 MiB..=256 MiB（預設 32 MiB）。
+- `[limits]`（可選；只在 Core）：`sessions` 1..=1024（預設 256）、`streams-per-session`
+  1..=64（預設 64）、`buffer-bytes` 1 MiB..=256 MiB（預設 32 MiB）。此段可編輯：改 Core 設定後重啟 Core 生效（簽發時亦可用 `provision-mesh --limits-sessions`／`--limits-streams-per-session`／`--limits-buffer-bytes` 寫入）。`sessions` 只在啟用 BUSINESS 的多-session Core 強制（ATTACH 前預留名額，達上限拒絕新 Edge；業務禁用單-session 路徑不受影響）；`streams-per-session` 成為 HELLO 的 `max_streams`（Core ACK 另按對端通告裁剪，即協商值）；`buffer-bytes` 只解析渲染、**不強制任何上限**。
 - `wss-ping-interval-seconds` / `direct-ping-interval-seconds`（可選）：Core 可撥
   兩種傳輸，故兩者皆有效；省略即該傳輸預設值。
 

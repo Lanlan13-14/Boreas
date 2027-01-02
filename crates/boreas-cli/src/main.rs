@@ -5,8 +5,9 @@
 //! This slice contains the policy/config/console foundation. The production
 //! entry point is `boreas <config>` (native v4, `version = 4`). The legacy
 //! v1-v3 online runtime commands `node` (`serve` / `connect` / `run`),
-//! `daemon` (`serve` / `connect`), `ctl`, `config-save-candidate` and
-//! `pki v3-prepare` are retired at the dispatch layer (exit code 2 with a
+//! `daemon` (`serve` / `connect`), `ctl`, `config-save-candidate`,
+//! `pki v3-prepare` and the legacy offline PKI subcommands listed in
+//! `LEGACY_PKI_RETIRED_SUBCOMMANDS` are retired at the dispatch layer (exit code 2 with a
 //! migration pointer) and never reach `node::run`,
 //! `daemon::run_daemon_command` / `run_ctl_command`, or `pki_v3::prepare`;
 //! their code remains behind those retired entries for internal reuse
@@ -352,6 +353,23 @@ fn run(args: &[String], lang: Lang, stdout_tty: bool) -> (u8, String, String) {
 /// audit a legacy config offline with `migrate`. Kept as one shared message
 /// so every retired entry point (and every test) asserts the same text.
 const LEGACY_RUNTIME_RETIRED_MESSAGE: &str = "error: legacy v1-v3 runtime commands are retired; use `boreas <v4-config.toml>` to run a node, or `boreas migrate inspect <old>` / `boreas migrate plan <old> --out-dir <dir>` to audit legacy configs";
+const LEGACY_PKI_RETIRED_SUBCOMMANDS: &[&str] = &[
+    "init-ca",
+    "sign-policy",
+    "issue-node",
+    "sign-status",
+    "verify-bundle",
+    "core-request",
+    "core-authorize",
+    "core-sign-lsa",
+    "stage-pool-migration",
+    "verify-pool-migration",
+];
+fn legacy_pki_retired_message(command: &str) -> String {
+    format!(
+        "error: legacy v1-v3 offline PKI command `pki {command}` is retired; use native v4 provisioning (`boreas config provision-core` / `boreas config provision-mesh`); run a node with `boreas <v4-config.toml>`, or audit legacy configs with `boreas migrate inspect <old>` / `boreas migrate plan <old> --out-dir <dir>`; run `boreas pki --help` for the retained `verify-policy` command"
+    )
+}
 
 fn run_with_columns(
     args: &[String],
@@ -360,7 +378,8 @@ fn run_with_columns(
     columns: Option<usize>,
 ) -> (u8, String, String) {
     // Retired v1-v3 runtime entries (Phase G): `node` (all subcommands),
-    // `daemon`, `ctl`, `config-save-candidate` and `pki v3-prepare` never
+    // `daemon`, `ctl`, `config-save-candidate`, `pki v3-prepare` and the
+    // legacy offline PKI subcommands in `LEGACY_PKI_RETIRED_SUBCOMMANDS` never
     // reach their former runtime implementations. They are intercepted
     // before every other dispatch (including the v4 path-argument arm, so a
     // bare retired word can never be stat'ed as a config path) and fail
@@ -373,6 +392,14 @@ fn run_with_columns(
         }
         Some("pki") if args.get(1).map(String::as_str) == Some("v3-prepare") => {
             return (2, String::new(), LEGACY_RUNTIME_RETIRED_MESSAGE.into());
+        }
+        Some("pki")
+            if args.get(1).is_some_and(|command| {
+                LEGACY_PKI_RETIRED_SUBCOMMANDS.contains(&command.as_str())
+            }) =>
+        {
+            let command = args[1].as_str();
+            return (2, String::new(), legacy_pki_retired_message(command));
         }
         _ => {}
     }
@@ -400,8 +427,9 @@ fn run_with_columns(
         ),
         Some("confirm") => run_confirm(&args[1..]),
         // `node`, `daemon`, `ctl` and `config-save-candidate` are retired
-        // above (see LEGACY_RUNTIME_RETIRED_MESSAGE); `pki v3-prepare` is
-        // retired there too, while the other `pki` subcommands stay live.
+        // above (see LEGACY_RUNTIME_RETIRED_MESSAGE); `pki v3-prepare` and
+        // the legacy offline PKI subcommands are retired there too, while
+        // `pki verify-policy` stays live behind `pki_cmd`.
         Some("config") => config::v4::run(&args[1..]),
         Some("config-check") => run_config_check(&args[1..]),
         Some("config-migrate") => run_config_migrate(&args[1..]),
@@ -1757,12 +1785,14 @@ fn help_text() -> String {
      \x20                          start/stop require typing START / STOP exactly\n\
      \x20 boreas confirm hop-only|revoke:<id>|uninstall <phrase>\n\
      \x20                          records the phrase only; never applies it\n\
-     \x20 boreas pki init-ca|issue-node|sign-status|verify-bundle ...\n\
-     \x20                          offline ML-DSA-65 PKI management (openssl-inner-tls)\n\
+     \x20 boreas pki verify-policy ...  retained offline ML-DSA-65 policy verification (openssl-inner-tls)\n\
      \x20\n\
      RETIRED legacy runtime entries (v1-v3 are no longer runnable):\n\
-     \x20 boreas node ..., boreas daemon ..., boreas ctl ..., boreas config-save-candidate ...\n\
-     \x20 and boreas pki v3-prepare ... now exit 2 and print the migration pointer below;\n\
+     \x20 boreas node ..., boreas daemon ..., boreas ctl ..., boreas config-save-candidate ...,\n\
+     \x20 boreas pki v3-prepare ... and the legacy offline PKI subcommands\n\
+     \x20 (init-ca, sign-policy, issue-node, sign-status, verify-bundle, core-request,\n\
+     \x20 core-authorize, core-sign-lsa, stage-pool-migration, verify-pool-migration)\n\
+     \x20 now exit 2 and print the migration pointer below;\n\
      \x20 none of them starts a daemon. Use the v4 paths above instead.\n\n\
      `boreas <config>` accepts native v4 (`version = 4`) only; v1/v2/v3 documents\n\
      are rejected with E_VERSION_LEGACY and never converted or parsed as v4.\n\
@@ -1980,8 +2010,14 @@ uplinks = ["wss://hub-us-c.example.net"]
             let (code, stdout, stderr) = run(&args(daemon_args), Lang::En, false);
             assert_eq!(code, 2, "{daemon_args:?}");
             assert!(stdout.is_empty(), "{daemon_args:?}");
-            assert!(stderr.contains(EXPECTED_RETIRED), "{daemon_args:?} {stderr}");
-            assert!(stderr.contains("migrate inspect"), "{daemon_args:?} {stderr}");
+            assert!(
+                stderr.contains(EXPECTED_RETIRED),
+                "{daemon_args:?} {stderr}"
+            );
+            assert!(
+                stderr.contains("migrate inspect"),
+                "{daemon_args:?} {stderr}"
+            );
         }
     }
 
@@ -2110,7 +2146,15 @@ uplinks = ["wss://hub-us-c.example.net"]
         // while the retained helper above stays directly testable.
         let shapes: [&[&str]; 3] = [
             &["config-save-candidate"],
-            &["config-save-candidate", "--config", "x.toml", "--primary", "h:443", "--confirm", "SAVE"],
+            &[
+                "config-save-candidate",
+                "--config",
+                "x.toml",
+                "--primary",
+                "h:443",
+                "--confirm",
+                "SAVE",
+            ],
             &["config-save-candidate", "bogus"],
         ];
         for shape in shapes {
@@ -2238,6 +2282,11 @@ uplinks = ["wss://hub-us-c.example.net"]
         assert!(!stdout.contains("node run --config"));
         assert!(!stdout.contains("daemon serve|connect"));
         assert!(!stdout.contains("boreas pki v3-prepare ... (legacy"));
+        assert!(stdout.contains("boreas pki verify-policy ..."));
+        assert!(stdout.contains(
+            "init-ca, sign-policy, issue-node, sign-status, verify-bundle, core-request"
+        ));
+        assert!(!stdout.contains("boreas pki init-ca|"));
         assert!(!stdout.contains("No daemon, TLS backend, or networking is implemented."));
         // The three v4 paths are the ones the help leads with.
         assert!(stdout.contains("boreas <v4-config.toml>"));
@@ -2300,6 +2349,65 @@ uplinks = ["wss://hub-us-c.example.net"]
     }
 
     #[test]
+    fn legacy_offline_pki_subcommands_are_retired_but_verify_policy_stays() {
+        // P0-3: the 10 legacy v1-v3 offline PKI subcommands are intercepted
+        // at main dispatch in both feature builds, exit 2, name the retired
+        // command, and point at the native v4 path plus the retained
+        // `verify-policy` help. Their former implementations never run.
+        for command in [
+            "init-ca",
+            "sign-policy",
+            "issue-node",
+            "sign-status",
+            "verify-bundle",
+            "core-request",
+            "core-authorize",
+            "core-sign-lsa",
+            "stage-pool-migration",
+            "verify-pool-migration",
+        ] {
+            for shape in [
+                vec!["pki", command],
+                vec!["pki", command, "--ca-dir", "/boreas-tests/ca"],
+            ] {
+                let argv: Vec<String> = shape.iter().map(|s| (*s).to_string()).collect();
+                let (code, stdout, stderr) = run(&argv, Lang::En, false);
+                assert_eq!(code, 2, "{shape:?}");
+                assert!(stdout.is_empty(), "{shape:?}");
+                assert!(
+                    stderr.contains(&format!("`pki {command}` is retired")),
+                    "{shape:?} {stderr}"
+                );
+                assert!(stderr.contains("<v4-config.toml>"), "{shape:?} {stderr}");
+                assert!(stderr.contains("migrate inspect"), "{shape:?} {stderr}");
+                assert!(stderr.contains("migrate plan"), "{shape:?} {stderr}");
+                assert!(stderr.contains("verify-policy"), "{shape:?} {stderr}");
+            }
+        }
+        // Retained: `pki --help` still prints (with retirement notices) and
+        // `pki verify-policy` still reaches its verifier (here: a usage
+        // error for missing flags, never the retire message).
+        let (code, _, _) = run(&args(&["pki", "--help"]), Lang::En, false);
+        assert_eq!(code, 0);
+        // pki --help prints via println! inside pki_cmd (not captured by
+        // run()); assert the shared usage text directly instead.
+        let usage = crate::pki_cmd::pki_usage();
+        assert!(usage.contains("verify-policy"), "{usage}");
+        assert!(usage.contains("retired"), "{usage}");
+        assert!(usage.contains("init-ca"), "{usage}");
+        let (code, _, stderr) = run(
+            &args(&["pki", "verify-policy", "--unknown", "x"]),
+            Lang::En,
+            false,
+        );
+        assert_eq!(code, 2, "{stderr}");
+        assert!(
+            !stderr.contains("offline PKI command is retired"),
+            "{stderr}"
+        );
+    }
+
+    #[test]
     fn pki_v3_prepare_is_retired_but_other_pki_paths_stay() {
         // Retired `pki v3-prepare` (Phase G): exit 2 with the retire pointer
         // in both feature builds; the material-assembly code never runs.
@@ -2325,9 +2433,8 @@ uplinks = ["wss://hub-us-c.example.net"]
             assert!(stderr.contains("migrate inspect"), "{shape:?} {stderr}");
         }
 
-        // The rest of the `pki` surface is untouched: help still prints and
-        // an unknown subcommand is an ordinary exit-2 usage error, not the
-        // retire message.
+        // Help still prints and an unknown subcommand is an ordinary
+        // exit-2 usage error, not the retire message.
         let (code, _, _) = run(&args(&["pki", "--help"]), Lang::En, false);
         assert_eq!(code, 0);
         let (code, _, stderr) = run(&args(&["pki", "bogus-subcommand"]), Lang::En, false);

@@ -37,7 +37,28 @@ use openssl::hash::{MessageDigest, hash};
 use openssl::pkey::{KeyType, PKey, Private};
 use openssl::sign::{Signer, Verifier};
 
-use crate::{Authority, NodeRole, root_authorization::VerifiedIssuerAuthorization};
+use crate::{
+    Authority, NodeRole, VerifiedNetworkPolicy, root_authorization::VerifiedIssuerAuthorization,
+};
+
+/// Whether a non-default overlay NodeIdentity carries an explicit
+/// authorization for `policy_digest`: offline migration evidence whose
+/// destination half is this digest, or a fresh policy binding equal to it.
+fn overlay_binding_matches(object: &ManagementObject, policy_digest: [u8; 32]) -> bool {
+    let [extension] = object.extensions.as_slice() else {
+        return false;
+    };
+    if !extension.critical {
+        return false;
+    }
+    if extension.id == objects::OVERLAY_POLICY_BINDING_EXTENSION {
+        extension.value.as_slice() == policy_digest
+    } else if extension.id == objects::OFFLINE_IPV4_POOL_MIGRATION_EXTENSION {
+        extension.value.len() == 64 && extension.value[..32] == policy_digest
+    } else {
+        false
+    }
+}
 
 mod pool_migration;
 pub use pool_migration::verify_ipv4_pool_migration;
@@ -108,6 +129,9 @@ pub enum Error {
     InvalidTemplate,
     InvalidValidity,
     InvalidPoolMigration,
+    /// A non-default overlay identity whose policy binding does not match
+    /// the verified policy presented to the runtime entry point.
+    OverlayPolicyMismatch,
 }
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -446,6 +470,46 @@ impl ManagementTrust {
         self.verify_with_issuer_time(raw_signed_object, now_us, now_us)
     }
 
+    /// Policy-bound verification: the overlay and the expected policy digest
+    /// come from the caller's already verified [`crate::VerifiedNetworkContext`],
+    /// never from the identity bytes. Non-default NodeIdentity objects must
+    /// carry either offline migration evidence for this exact policy digest
+    /// or a fresh policy-binding extension naming it; anything else fails
+    /// closed. Non-identity objects keep the default-overlay wire rules.
+    pub fn verify_and_authorize_in_policy(
+        &mut self,
+        raw_signed_object: &[u8],
+        policy: &crate::VerifiedNetworkContext,
+        now_us: u64,
+    ) -> Result<VerifiedObject, Error> {
+        if self.net_id != policy.net_id() {
+            return Err(Error::WrongNetwork);
+        }
+        let overlay = crate::OverlayPrefix::new(policy.overlay_base(), crate::OverlayPrefix::PREFIX_LEN)
+            .map_err(|_| Error::InvalidPrefix)?;
+        if overlay == crate::OverlayPrefix::DEFAULT {
+            return self.verify_with_issuer_time(raw_signed_object, now_us, now_us);
+        }
+        let (start, end) = policy.validity();
+        if now_us < start || now_us >= end {
+            return Err(Error::Expired);
+        }
+        match SignedObject::decode(raw_signed_object) {
+            Ok(signed) if signed.object_type != ObjectType::NodeIdentity => {
+                return self.verify_with_issuer_time(raw_signed_object, now_us, now_us);
+            }
+            _ => {}
+        }
+        let verified = self.authenticate_in_overlay(raw_signed_object, now_us, now_us, None, overlay)?;
+        let issuer = self.issuers.get(&verified.object.issuer_key_id).ok_or(Error::UnknownIssuer)?;
+        if issuer.root_fingerprint != Some(policy.root_key_fingerprint())
+            || !overlay_binding_matches(&verified.object, policy.policy_digest())
+        {
+            return Err(Error::OverlayPolicyMismatch);
+        }
+        self.record_verified(raw_signed_object, verified)
+    }
+
     /// Reauthenticate a current v3 identity under the exact verified policy's
     /// root delegation, without advancing any replay watermark. This is not a
     /// status, membership or routing permission. OOB `add_issuer` anchors are
@@ -463,7 +527,17 @@ impl ManagementTrust {
         if now < start || now >= end {
             return Err(Error::Expired);
         }
-        let mut verified = self.authenticate_at(raw, now, now, None)?;
+        let overlay = crate::OverlayPrefix::new(policy.overlay_base(), crate::OverlayPrefix::PREFIX_LEN)
+            .map_err(|_| Error::InvalidPrefix)?;
+        let mut verified = self.authenticate_in_overlay(raw, now, now, None, overlay)?;
+        if overlay != crate::OverlayPrefix::DEFAULT {
+            let ObjectBody::NodeIdentity(_) = &verified.object.body else {
+                return Err(Error::UnknownNodeIdentity);
+            };
+            if !overlay_binding_matches(&verified.object, policy.policy_digest()) {
+                return Err(Error::OverlayPolicyMismatch);
+            }
+        }
         let ObjectBody::NodeIdentity(node) = &verified.object.body else {
             return Err(Error::UnknownNodeIdentity);
         };
@@ -606,12 +680,38 @@ impl ManagementTrust {
         issuer_now_us: u64,
         expected_lsa_core: Option<u8>,
     ) -> Result<VerifiedObject, Error> {
-        let mut verified = self.authenticate_at(
+        self.verify_at_in_overlay(
             raw_signed_object,
             object_now_us,
             issuer_now_us,
             expected_lsa_core,
+            crate::OverlayPrefix::DEFAULT,
+        )
+    }
+
+    fn verify_at_in_overlay(
+        &mut self,
+        raw_signed_object: &[u8],
+        object_now_us: u64,
+        issuer_now_us: u64,
+        expected_lsa_core: Option<u8>,
+        overlay: crate::OverlayPrefix,
+    ) -> Result<VerifiedObject, Error> {
+        let verified = self.authenticate_in_overlay(
+            raw_signed_object,
+            object_now_us,
+            issuer_now_us,
+            expected_lsa_core,
+            overlay,
         )?;
+        self.record_verified(raw_signed_object, verified)
+    }
+
+    fn record_verified(
+        &mut self,
+        raw_signed_object: &[u8],
+        mut verified: VerifiedObject,
+    ) -> Result<VerifiedObject, Error> {
         #[cfg(target_os = "linux")]
         if let ObjectBody::CoreLsa(lsa) = &verified.object.body {
             self.persist_core_lsa(lsa.core_id, &verified)?;
@@ -1065,6 +1165,38 @@ impl IdentityAuthority {
 
     pub fn sign_node_identity(&self, body: NodeIdentity) -> Result<SignedObject, Error> {
         self.sign_node_identity_in_overlay(body, crate::OverlayPrefix::DEFAULT, Vec::new())
+    }
+
+    /// Sign a freshly provisioned identity for a non-default overlay. The
+    /// caller supplies the verified policy whose digest is bound into the
+    /// identity; the VIP prefix must equal that policy's overlay and the
+    /// validity window must stay inside the policy window. No legacy source
+    /// is consulted and no migration evidence is fabricated.
+    pub fn sign_fresh_node_identity_for_policy(
+        &self,
+        body: NodeIdentity,
+        policy: &VerifiedNetworkPolicy,
+    ) -> Result<SignedObject, Error> {
+        let overlay = crate::OverlayPrefix::new(policy.overlay_base(), crate::OverlayPrefix::PREFIX_LEN)
+            .map_err(|_| Error::InvalidTemplate)?;
+        if overlay == crate::OverlayPrefix::DEFAULT
+            || body.net_id != policy.net_id()
+            || body.vip[..2] != overlay.base()[..2]
+            || body.vip[2] != body.home_core_id
+            || body.not_before < policy.validity().0
+            || body.expires > policy.validity().1
+        {
+            return Err(Error::InvalidTemplate);
+        }
+        self.sign_node_identity_in_overlay(
+            body,
+            overlay,
+            vec![objects::Extension {
+                id: objects::OVERLAY_POLICY_BINDING_EXTENSION,
+                critical: true,
+                value: policy.policy_digest().to_vec(),
+            }],
+        )
     }
 
     fn sign_node_identity_in_overlay(

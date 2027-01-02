@@ -183,6 +183,10 @@ impl VerifiedDirectory {
     pub fn validity(&self) -> (u64, u64) {
         (self.directory.not_before, self.directory.expires)
     }
+    /// Signed ranges of this verified directory, in encoded order.
+    pub fn ranges(&self) -> &[Range] {
+        &self.directory.ranges
+    }
     /// The caller supplies locally bounded operational timeouts; the signed
     /// ranges, static reservations, network, owner and epoch cannot be changed.
     pub fn pool(

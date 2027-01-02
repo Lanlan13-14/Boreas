@@ -10,7 +10,8 @@ use super::{
     source::Shape,
 };
 
-const USAGE: &str = "boreas config provision-core <out-dir> [<core-state-dir>] [--advertise <endpoint>] [--certificate-chain <pem> --private-key <pem>] [--port <port>] [--validity-hours <N>] [--static] [--force]
+const USAGE: &str = "boreas config provision-core <out-dir> [<core-state-dir>] [--advertise <endpoint>] [--certificate-chain <pem> --private-key <pem>] [--port <port>] [--validity-hours <N>] [--net-id <32hex>] [--core-id <1..16>] [--overlay-prefix <A.B.C.D/16>] [--static] [--static-address <ipv4>] [--pool-range <first>-<last>] [--reuse-keys-from <provision-out-dir> | --root-keys-dir <dir> --ia-keys-dir <dir> --status-keys-dir <dir>] [--force]
+                     boreas config provision-mesh <out-dir> --state-base /var/lib/boreas --core <id>:<host-ip>:<port> --core <id>:<host-ip>:<port> (2..=3 Cores) [--range <id>:<first>-<last>] [--relay <a>-<b>] [--limits-sessions <n>] [--limits-streams-per-session <n>] [--limits-buffer-bytes <n>] [--no-edge] [--force]
                      boreas config renew-status <core-toml> --signing-dir <dir>
                      boreas config issue-dynamic-edge <existing-core-toml> <out-dir> --signing-dir <dir> --device-id <u16> [--device-label <label>] [--static-address <ipv4>] [--static-reserve-ip <ipv4>] [--validity-hours <N>] [--lease-ttl-seconds <S>] [--udp-port <port>] [--root-keys-dir <dir>] [--ia-keys-dir <dir>] [--full-materials] [--force]
                      boreas config issue-static-edge <existing-core-toml> <out-dir> --static-address <ipv4> --signing-dir <dir> --device-id <u16> [--device-label <label>] [--validity-hours <N>] [--udp-port <port>] [--root-keys-dir <dir>] [--ia-keys-dir <dir>] [--full-materials] [--force]
@@ -26,7 +27,7 @@ const USAGE: &str = "boreas config provision-core <out-dir> [<core-state-dir>] [
                      independently reviewed v4 candidate and does not parse legacy sources.\n\
                      Offline tools; check/show/digest do not verify signatures or start a node.\n\
                      Check and digest can include a local-sensitive fingerprint: do not publish it.
-                     provision-core lab-only: generates a dynamic Core+Edge by default; --static instead generates a static Core+Edge (no dynamic allocator or device signing key). issue-dynamic-edge requires a dynamic Core; issue-static-edge issues a further static Edge against a static (or dynamic) Core and atomically reserves its address in the Core state's reservation store — the Core TOML's single [addressing].static row stays the named Edge's anchor, so install the returned admission record with admit-edge afterwards. The Core listens on 127.0.0.1 unless --advertise names the address Edges connect to, direct://<ip>:<port> or wss://<host>[:<port>][/<path>] (this one with the PEM files of its TLS certificate); the address is signed, and --port sets the local port if it differs, as behind a CDN. Without <core-state-dir> the Core checkpoint is written to the production state root /var/lib/boreas/v4/52525252525252525252525252525252/core/default (0700 chain). Every run generates a fresh random lab root + IdentityAuthority and persists their private keys under <out-dir>/root-keys/ and <out-dir>/ia-keys/ (0600) for later issue-dynamic-edge calls. Everything it signs is valid for --validity-hours (default 24), except the Core's status snapshot, which never lasts longer than 24 hours: renew-status signs the next one with <out-dir>/status-keys/ and installs it in the Core state directory, where a running Core picks it up without a restart. An explicit <core-state-dir> must equal that production path or the command fails with E_PROVISION_STATE_PATH_MISMATCH. issue-dynamic-edge reuses the existing Core root/IA keys (--signing-dir may be the provision-core <out-dir>, a flat dir with both ML-DSA-65 PEMs, or --root-keys-dir/--ia-keys-dir); it never rotates the root and self-verifies the new Edge before writing (0600). It also writes edge-<id>.admission.toml, a public record without private keys: install it on the Core host with admit-edge, which a running Core picks up without a restart.";
+                     provision-core: dynamic by default; --static generates a static-only pair. `issue-dynamic-edge` needs a dynamic Core; for static Cores use `issue-static-edge` then `admit-edge`. The Core listens on 127.0.0.1 unless --advertise names the address Edges connect to, direct://<ip>:<port> or wss://<host>[:<port>][/<path>] (this one with the PEM files of its TLS certificate); the address is signed, and --port sets the local port if it differs, as behind a CDN. Without <core-state-dir> the Core checkpoint is written to the production state root /var/lib/boreas/v4/52525252525252525252525252525252/core/default (0700 chain). By default every run generates a fresh random lab root + IdentityAuthority (+ status signer) and persists their private keys under <out-dir>/root-keys/, <out-dir>/ia-keys/ and <out-dir>/status-keys/ (0600) for later issue-dynamic-edge / renew-status calls. --net-id, --core-id, --overlay-prefix (any RFC1918 /16; signed into the policy and bound into fresh identities), --static-address (the bootstrap/sample Edge named by the generated Core; distinct from issue-dynamic-edge --static-address, which signs an additional Edge) and --pool-range parameterize the generated network; all defaults preserve the historical lab profile. --reuse-keys-from <prior provision out-dir> (or all three of --root-keys-dir/--ia-keys-dir/--status-keys-dir) reuses the existing root+IA+status keys for a same-root rebuild: all-or-nothing, verified before writing, the root pin is preserved, and an existing manifest checkpoint in the target state dir is never overwritten. The generated edge.toml is a sample bootstrap Edge document, not an admission record: use issue-dynamic-edge or issue-static-edge and then admit-edge. Everything it signs is valid for --validity-hours (default 24), except the Core's status snapshot, which never lasts longer than 24 hours: renew-status signs the next one with <out-dir>/status-keys/ and installs it in the Core state directory, where a running Core picks it up without a restart. An explicit <core-state-dir> must equal that production path or the command fails with E_PROVISION_STATE_PATH_MISMATCH. issue-dynamic-edge reuses the existing Core root/IA keys (--signing-dir may be the provision-core <out-dir>, a flat dir with both ML-DSA-65 PEMs, or --root-keys-dir/--ia-keys-dir); it never rotates the root and self-verifies the new Edge before writing (0600). It also writes edge-<id>.admission.toml, a public record without private keys: install it on the Core host with admit-edge, which a running Core picks up without a restart.";
 
 #[derive(Clone, Copy)]
 enum Command {
@@ -54,6 +55,17 @@ pub(crate) fn run(args: &[String]) -> (u8, String, String) {
         {
             let _ = rest;
             return (2, String::new(), "E_ISSUE_PLATFORM_UNSUPPORTED".into());
+        }
+    }
+    if let Some(rest) = args.strip_prefix(&["provision-mesh".to_owned()]) {
+        #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
+        {
+            return super::provision_mesh_cli::run(rest);
+        }
+        #[cfg(not(all(target_os = "linux", feature = "openssl-inner-tls")))]
+        {
+            let _ = rest;
+            return (2, String::new(), "E_MESH_PLATFORM_UNSUPPORTED".into());
         }
     }
     if let Some(rest) = args.strip_prefix(&["issue-dynamic-edge".to_owned()]) {
@@ -214,18 +226,73 @@ fn fail_load(command: Command, error: &LoadError) -> (u8, String, String) {
     }
 }
 
+/// Success stdout for `provision-core` (P2-3/P2-4): the sample bootstrap
+/// Edge is labelled as such (it is not an admission record), and the hard
+/// 24-hour status-snapshot expiry plus a text-only timer recipe are printed
+/// explicitly. Nothing here installs a timer or any system file.
+#[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
+fn provision_stdout(
+    core: &Path,
+    edge_sample: &Path,
+    state_dir: &Path,
+    out_dir: &Path,
+    validity_hours: u64,
+) -> String {
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let hard_expiry = now_s + (24 * 3600).min(validity_hours * 3600);
+    format!(
+        concat!(
+            "core={core}\n",
+            "edge-sample={edge} (sample bootstrap Edge named by core.toml; not an admission record -- ",
+            "add further Edges with issue-dynamic-edge + admit-edge)\n",
+            "core-state={state}\n",
+            "root-keys={root} ia-keys={ia} (offline root + IdentityAuthority private keys, 0600; keep offline and reuse with issue-dynamic-edge)\n",
+            "status-keys={status} (status signer private key, 0600)\n",
+            "valid-for={validity}h (core.toml and the sample edge; provision again before that)\n",
+            "status-snapshot-hard-expiry={hard_expiry} (unix seconds; the signed status snapshot never lasts longer than 24 hours, ",
+            "even when valid-for is longer)\n",
+            "renew-status=boreas config renew-status {core} --signing-dir {out} (run before the hard expiry above, at least daily; a running Core picks the new snapshot up without a restart)\n",
+            "timer=example only, NOT installed by this command: systemd boreas-status.timer with OnCalendar=daily and ",
+            "ExecStart=/usr/local/bin/boreas config renew-status {core} --signing-dir {out} (adjust the binary path; install the unit yourself)\n",
+        ),
+        core = core.display(),
+        edge = edge_sample.display(),
+        state = state_dir.display(),
+        root = out_dir.join("root-keys").display(),
+        ia = out_dir.join("ia-keys").display(),
+        status = out_dir.join(super::status_renewal::KEY_DIRECTORY).display(),
+        validity = validity_hours,
+        hard_expiry = hard_expiry,
+        out = out_dir.display(),
+    )
+}
+
 #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
 fn run_provision_core(args: &[String]) -> (u8, String, String) {
     use super::control_provision::{Entrance, MAX_VALIDITY_HOURS, ProvisionOptions};
     use boreas_tunnel::v4_endpoint::V4Endpoint;
+    use std::net::Ipv4Addr;
     use std::path::{Path, PathBuf};
-    let expected_state = super::control_provision::default_core_state_dir();
+    let defaults = ProvisionOptions::default();
     let mut positional: Vec<&str> = Vec::new();
     let mut port = None;
     let mut advertise = None;
     let (mut chain, mut key) = (None, None);
-    let mut validity_hours = ProvisionOptions::default().validity_hours;
-    let mut dynamic = true;
+    let mut validity_hours = defaults.validity_hours;
+    let mut net_id = defaults.net_id;
+    let mut core_id = defaults.core_id;
+    let mut overlay_base = defaults.overlay_base;
+    let mut static_ip = defaults.static_ip;
+    let mut pool_first = defaults.pool_first;
+    let mut pool_last = defaults.pool_last;
+    let mut reuse_from: Option<PathBuf> = None;
+    let mut root_keys_dir: Option<PathBuf> = None;
+    let mut ia_keys_dir: Option<PathBuf> = None;
+    let mut status_keys_dir: Option<PathBuf> = None;
+    let mut dynamic = defaults.dynamic;
     let mut force = false;
     let mut i = 0usize;
     while i < args.len() {
@@ -273,6 +340,111 @@ fn run_provision_core(args: &[String]) -> (u8, String, String) {
                 validity_hours = parsed;
             }
             "--static" => dynamic = false,
+            "--net-id" => {
+                i += 1;
+                let Some(raw) = args.get(i).map(|r| r.strip_prefix("0x").unwrap_or(r)) else {
+                    return (2, String::new(), "E_PROVISION_INVALID_NET_ID".into());
+                };
+                if raw.len() != 32
+                    || !raw.bytes().all(|b| b.is_ascii_hexdigit())
+                    || raw.bytes().all(|b| b == b'0')
+                {
+                    return (2, String::new(), "E_PROVISION_INVALID_NET_ID: expected 32 hex chars, non-zero".into());
+                }
+                let mut bytes = [0u8; 16];
+                for (j, chunk) in raw.as_bytes().chunks(2).enumerate() {
+                    let pair = std::str::from_utf8(chunk).unwrap_or("");
+                    bytes[j] = u8::from_str_radix(pair, 16).unwrap_or(0);
+                }
+                net_id = bytes;
+            }
+            "--core-id" => {
+                i += 1;
+                let Some(parsed) = args
+                    .get(i)
+                    .and_then(|raw| raw.parse::<u8>().ok())
+                    .filter(|id| (1..=16).contains(id))
+                else {
+                    return (2, String::new(), "E_PROVISION_INVALID_CORE_ID: expected 1..=16".into());
+                };
+                core_id = parsed;
+            }
+            "--overlay-prefix" => {
+                i += 1;
+                let Some(raw) = args.get(i) else {
+                    return (2, String::new(), "E_PROVISION_INVALID_OVERLAY_PREFIX".into());
+                };
+                let Some((addr, len)) = raw.split_once('/') else {
+                    return (2, String::new(), "E_PROVISION_INVALID_OVERLAY_PREFIX: expected <A.B.C.D>/16".into());
+                };
+                let parsed = addr.parse::<Ipv4Addr>().ok().filter(|_| len == "16");
+                match parsed {
+                    Some(ip) => overlay_base = ip.octets(),
+                    None => {
+                        return (2, String::new(), "E_PROVISION_INVALID_OVERLAY_PREFIX: expected an RFC1918 /16 network address".into());
+                    }
+                }
+            }
+            "--static-address" => {
+                i += 1;
+                let Some(raw) = args.get(i) else {
+                    return (2, String::new(), "E_PROVISION_INVALID_STATIC_ADDRESS".into());
+                };
+                match raw.strip_suffix("/32").unwrap_or(raw).parse::<Ipv4Addr>() {
+                    Ok(ip) => static_ip = ip.octets(),
+                    Err(_) => {
+                        return (2, String::new(), "E_PROVISION_INVALID_STATIC_ADDRESS: expected an IPv4 address".into());
+                    }
+                }
+            }
+            "--pool-range" => {
+                i += 1;
+                let Some(raw) = args.get(i) else {
+                    return (2, String::new(), "E_PROVISION_INVALID_POOL_RANGE".into());
+                };
+                let parsed = raw.split_once('-').and_then(|(a, b)| {
+                    let first = a.parse::<Ipv4Addr>().ok()?;
+                    let last = b.parse::<Ipv4Addr>().ok()?;
+                    Some((first.octets(), last.octets()))
+                });
+                match parsed {
+                    Some((first, last)) => {
+                        pool_first = first;
+                        pool_last = last;
+                    }
+                    None => {
+                        return (2, String::new(), "E_PROVISION_INVALID_POOL_RANGE: expected <first>-<last>".into());
+                    }
+                }
+            }
+            "--reuse-keys-from" => {
+                i += 1;
+                let Some(raw) = args.get(i) else {
+                    return (2, String::new(), "E_PROVISION_REUSE_INCOMPLETE".into());
+                };
+                reuse_from = Some(PathBuf::from(raw));
+            }
+            "--root-keys-dir" => {
+                i += 1;
+                let Some(raw) = args.get(i) else {
+                    return (2, String::new(), "E_PROVISION_REUSE_INCOMPLETE".into());
+                };
+                root_keys_dir = Some(PathBuf::from(raw));
+            }
+            "--ia-keys-dir" => {
+                i += 1;
+                let Some(raw) = args.get(i) else {
+                    return (2, String::new(), "E_PROVISION_REUSE_INCOMPLETE".into());
+                };
+                ia_keys_dir = Some(PathBuf::from(raw));
+            }
+            "--status-keys-dir" => {
+                i += 1;
+                let Some(raw) = args.get(i) else {
+                    return (2, String::new(), "E_PROVISION_REUSE_INCOMPLETE".into());
+                };
+                status_keys_dir = Some(PathBuf::from(raw));
+            }
             "--force" => force = true,
             other if other.starts_with('-') => {
                 return (2, String::new(), "E_PROVISION_USAGE".into());
@@ -309,6 +481,31 @@ fn run_provision_core(args: &[String]) -> (u8, String, String) {
             Err(error) => return (2, String::new(), format!("E_PROVISION_USAGE: {error}")),
         },
     };
+    // Reuse is all-or-nothing: either --reuse-keys-from, or all three
+    // explicit key dirs. A partial selection must never silently mint a
+    // fresh replacement key for the missing role.
+    let reuse_dirs = match (&reuse_from, &root_keys_dir, &ia_keys_dir, &status_keys_dir) {
+        (Some(from), None, None, None) => Some((
+            from.join("root-keys"),
+            from.join("ia-keys"),
+            from.join(super::status_renewal::KEY_DIRECTORY),
+        )),
+        (None, Some(root), Some(ia), Some(status)) => {
+            Some((root.clone(), ia.clone(), status.clone()))
+        }
+        (None, None, None, None) => None,
+        _ => {
+            return (
+                2,
+                String::new(),
+                "E_PROVISION_REUSE_INCOMPLETE: pass --reuse-keys-from <dir> or all of --root-keys-dir/--ia-keys-dir/--status-keys-dir"
+                    .into(),
+            );
+        }
+    };
+    // Keys are loaded and verified inside provision_to_dir_opts (single
+    // clock, before any write); the CLI only resolves the directories.
+    let expected_state = super::control_provision::default_core_state_dir_for(net_id, core_id);
     let out_dir = PathBuf::from(positional[0]);
     let state_dir: PathBuf = if positional.len() == 2 {
         let given = PathBuf::from(positional[1]);
@@ -333,21 +530,20 @@ fn run_provision_core(args: &[String]) -> (u8, String, String) {
             entrance,
             validity_hours,
             dynamic,
+            net_id,
+            core_id,
+            overlay_base,
+            static_ip,
+            pool_first,
+            pool_last,
+            reuse_dirs,
             force,
             ..Default::default()
         },
     ) {
         Ok((core, edge)) => (
             0,
-            format!(
-                "core={}\nedge={}\ncore-state={}\nroot-keys={} ia-keys={} (offline lab root + IdentityAuthority private keys, 0600; keep offline and reuse with issue-dynamic-edge)\nstatus-keys={} (status signer private key, 0600; the Core needs a new status snapshot at least every 24 hours, see renew-status)\nvalid-for={validity_hours}h (core.toml and edge.toml; provision again before that)\n",
-                core.display(),
-                edge.display(),
-                state_dir.display(),
-                out_dir.join("root-keys").display(),
-                out_dir.join("ia-keys").display(),
-                out_dir.join(super::status_renewal::KEY_DIRECTORY).display(),
-            ),
+            provision_stdout(&core, &edge, &state_dir, &out_dir, validity_hours),
             String::new(),
         ),
         Err(e) => (1, String::new(), format!("E_PROVISION_FAILED: {e}")),
@@ -394,6 +590,50 @@ mod tests {
             assert_eq!(stderr, "E_LEGACY_PARSER_UNAVAILABLE");
             assert!(!stderr.contains("CANARY-SECRET"));
         }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
+    #[test]
+    fn provision_core_rejects_bad_parameter_values() {
+        // Parse-level validation runs before any filesystem write.
+        let cases: &[(&[&str], &str)] = &[
+            (&["provision-core", "/nope/out", "--net-id", "xyz"], "E_PROVISION_INVALID_NET_ID"),
+            (&["provision-core", "/nope/out", "--net-id", "00000000000000000000000000000000"], "E_PROVISION_INVALID_NET_ID"),
+            (&["provision-core", "/nope/out", "--core-id", "17"], "E_PROVISION_INVALID_CORE_ID"),
+            (&["provision-core", "/nope/out", "--overlay-prefix", "10.20.0.0/24"], "E_PROVISION_INVALID_OVERLAY_PREFIX"),
+            (&["provision-core", "/nope/out", "--static-address", "not-an-ip"], "E_PROVISION_INVALID_STATIC_ADDRESS"),
+            (&["provision-core", "/nope/out", "--pool-range", "10.20.50.10"], "E_PROVISION_INVALID_POOL_RANGE"),
+            (&["provision-core", "/nope/out", "--root-keys-dir", "/nope/r"], "E_PROVISION_REUSE_INCOMPLETE"),
+            (
+                &["provision-core", "/nope/out", "--reuse-keys-from", "/nope/a", "--ia-keys-dir", "/nope/i"],
+                "E_PROVISION_REUSE_INCOMPLETE",
+            ),
+        ];
+        for (args, code) in cases {
+            let (status, stdout, stderr) = call(args);
+            assert_eq!(status, 2, "{args:?} -> {stderr}");
+            assert!(stdout.is_empty(), "{args:?}");
+            assert!(stderr.contains(code), "{args:?} -> {stderr}");
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
+    #[test]
+    fn provision_stdout_marks_sample_edge_and_hard_status_expiry() {
+        let out = provision_stdout(
+            std::path::Path::new("/tmp/lab/core.toml"),
+            std::path::Path::new("/tmp/lab/edge.toml"),
+            std::path::Path::new("/tmp/lab-state"),
+            std::path::Path::new("/tmp/lab"),
+            72,
+        );
+        assert!(out.contains("edge-sample=/tmp/lab/edge.toml"), "{out}");
+        assert!(out.contains("not an admission record"), "{out}");
+        assert!(out.contains("status-snapshot-hard-expiry="), "{out}");
+        assert!(out.contains("renew-status=boreas config renew-status"), "{out}");
+        assert!(out.contains("NOT installed by this command"), "{out}");
+        // The historical unqualified edge= key must not return (P2-4).
+        assert!(!out.lines().any(|l| l.starts_with("edge=")), "{out}");
     }
 
     #[test]

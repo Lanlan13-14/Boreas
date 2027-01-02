@@ -186,15 +186,21 @@ fn check_static_address(
         u32::from(address),
         u32::from(Ipv4Addr::from(policy.overlay_base())),
     );
-    if raw & mask != base || raw == base || raw | mask == u32::MAX {
+    if raw & mask != base || raw == base || raw | mask == base | !mask {
         return Err("static address is not a member of the signed overlay".into());
     }
     let named = match Material::from_config(config).and_then(|m| m.provision(now_us)) {
         Ok(ProvisionedMaterial::Core(core)) => core,
         _ => return Err("Core document does not verify".into()),
     };
-    let vip = boreas_pki::expected_vip(named.own_core().core_id(), 1, boreas_pki::NodeRole::Core)
-        .map_err(|_| "Core address")?;
+    let vip = boreas_pki::expected_vip_in(
+        boreas_pki::OverlayPrefix::new(policy.overlay_base(), boreas_pki::OverlayPrefix::PREFIX_LEN)
+            .map_err(|_| "Core policy overlay")?,
+        named.own_core().core_id(),
+        1,
+        boreas_pki::NodeRole::Core,
+    )
+    .map_err(|_| "Core address")?;
     if address == Ipv4Addr::from(vip) {
         return Err("static address is the Core's own".into());
     }

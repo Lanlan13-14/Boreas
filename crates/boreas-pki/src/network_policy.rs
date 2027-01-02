@@ -1,7 +1,9 @@
 //! Verification of NetworkPolicy candidates against a separately provisioned pin.
-//! Ordinary runtime conversion remains restricted to the default overlay.
-//! Custom conversion is internal to explicitly verified migration material. A static context is not a live
-//! freshness proof: renewal, trusted time and revocation remain separate gates.
+//! Runtime conversion accepts the default overlay and any other well-formed
+//! RFC1918 `/16` overlay that this signed policy itself carries; the policy
+//! signature is the authorization for the prefix, never the identity bytes.
+//! A static context is not a live freshness proof: renewal, trusted time and
+//! revocation remain separate gates.
 #![cfg(feature = "openssl-backend")]
 
 use crate::root_authorization::{self, NetworkRootPin};
@@ -50,20 +52,33 @@ impl VerifiedNetworkPolicy {
         self.policy_digest
     }
 
-    /// Convert verified policy to the currently supported runtime context.
-    /// A valid signature on a non-default prefix is not runtime permission.
+    /// Legacy runtime remains restricted to the original overlay.
     pub fn require_default_runtime(&self) -> Result<VerifiedNetworkContext, NetworkPolicyError> {
+        let context = self.require_v4_runtime()?;
+        if self.overlay_base != crate::OverlayPrefix::DEFAULT.base() {
+            return Err(NetworkPolicyError::UnsupportedRuntimePrefix);
+        }
+        Ok(context)
+    }
+
+    /// Convert verified policy to the native v4 runtime context.
+    /// The default overlay is always supported. A non-default overlay is
+    /// supported only when this verified policy itself names a well-formed
+    /// RFC1918 `/16` base; a malformed prefix is still refused here even if
+    /// it somehow reached verification.
+    pub fn require_v4_runtime(&self) -> Result<VerifiedNetworkContext, NetworkPolicyError> {
         // Explicit version gate (defense in depth): only v2 verified
         // policies become runtime contexts. decode_tbs + verify already
         // enforce this; keep the gate here so a widened decode cannot leak.
         if self.version != boreas_proto::network_policy::SCHEMA_VERSION {
             return Err(NetworkPolicyError::UnsupportedSchemaVersion);
         }
-        if self.overlay_base != crate::OverlayPrefix::DEFAULT.base() {
+        if crate::OverlayPrefix::new(self.overlay_base, crate::OverlayPrefix::PREFIX_LEN).is_err() {
             return Err(NetworkPolicyError::UnsupportedRuntimePrefix);
         }
         Ok(self.context())
     }
+
 
     pub(crate) fn context(&self) -> VerifiedNetworkContext {
         VerifiedNetworkContext {
@@ -376,7 +391,7 @@ mod tests {
     }
 
     #[test]
-    fn signed_private_prefix_is_verifiable_but_not_runtime_bindable() {
+    fn signed_private_prefix_becomes_runtime_context_only_with_its_own_base() {
         let pq = keys(11);
         let pin = make_pin(&pq);
         let candidate = NetworkPolicyCandidate {
@@ -392,9 +407,15 @@ mod tests {
         let ps = sign(&pq, &raw);
         let verified = verify_network_policy(&raw, &ps, &pin, [3; 16], 10).unwrap();
         assert_eq!(verified.overlay_base(), [10, 21, 0, 0]);
-        assert_eq!(
-            verified.require_default_runtime(),
-            Err(NetworkPolicyError::UnsupportedRuntimePrefix)
-        );
+        assert_eq!(verified.require_default_runtime().err(), Some(NetworkPolicyError::UnsupportedRuntimePrefix));
+        let context = verified.require_v4_runtime().unwrap();
+        assert_eq!(context.overlay_base(), [10, 21, 0, 0]);
+        assert_eq!(context.policy_digest(), verified.policy_digest());
+        // A malformed (non-/16-aligned or public) base is still refused.
+        let malformed = NetworkPolicyCandidate {
+            overlay_base: [172, 19, 0, 253],
+            ..candidate
+        };
+        assert!(malformed.encode_tbs().is_err());
     }
 }

@@ -1,15 +1,20 @@
 //! Offline PKI management subcommands (`boreas pki ...`, master plan §2.2 / §10.4).
 //!
-//! Default builds have no OpenSSL 3.6+ ML-DSA backend and fail closed (`exit 2`).
-//! With `openssl-inner-tls`, this provides:
-//! - `boreas pki init-ca --ca-dir <DIR> [--net-id <32HEX>] [--validity-days <N>]`
-//! - `boreas pki issue-node --ca-dir <DIR> --out-dir <DIR> --role core|edge --home-core <1..16> --vip-octet <1|2..251> [--generation <N>] [--validity-hours <N>] [--outer-san <DNS>]`
-//! - `boreas pki sign-status --ca-dir <DIR> --out <FILE> --sequence <N> [--ttl-seconds <1..86400>]`
-//! - `boreas pki sign-policy --ca-dir <DIR> --out-dir <DIR> --sequence <N> [--ttl-seconds <1..315360000>] [--overlay-prefix <RFC1918-/16>]`
-//! - `boreas pki verify-bundle --material-dir <DIR> [--roots <FILE>] [--require-peer]`
+//! The legacy v1-v3 offline PKI subcommands (init-ca, sign-policy,
+//! issue-node, sign-status, verify-bundle, core-request, core-authorize,
+//! core-sign-lsa, stage-pool-migration, verify-pool-migration) are retired
+//! at the `main` dispatch layer (exit 2 with a native-v4 migration path);
+//! their former implementations remain reachable only as library APIs in
+//! `boreas_pki::provisioning` / `management` for internal reuse. The one
+//! retained CLI subcommand is:
 //! - `boreas pki verify-policy --tbs-file <FILE> --mldsa65-signature-file <FILE> --net-id <32HEX> --root-mldsa65-der <FILE>`
 
-#[cfg(feature = "openssl-inner-tls")]
+// Retained for internal reuse only: the stage/verify-pool-migration CLI
+// entries are retired at `main` dispatch, so this module is no longer
+// wired into `run_pki_command`. Kept compiled under test so its library
+// composition stays exercised without offering a live CLI path.
+#[cfg(all(feature = "openssl-inner-tls", test))]
+#[allow(dead_code)]
 mod pool_migration;
 
 #[cfg(not(feature = "openssl-inner-tls"))]
@@ -23,20 +28,20 @@ pub fn run_pki_command(args: &[String]) -> Result<(), String> {
 
 pub fn pki_usage() -> &'static str {
     "Usage:
-  boreas pki init-ca --ca-dir <DIR> [--net-id <32HEX>] [--generation <N>] [--validity-days <1..3650>]
-  boreas pki issue-node --ca-dir <DIR> --out-dir <DIR> --role <core|edge> --home-core <1..16> --vip-octet <1..251> [--generation <N>] [--validity-hours <N>] [--outer-san <DNS>]
-  boreas pki sign-status --ca-dir <DIR> --out <FILE> --sequence <N> [--ttl-seconds <1..86400>]
-  boreas pki sign-policy --ca-dir <DIR> --out-dir <DIR> --sequence <N> [--ttl-seconds <1..315360000>] [--overlay-prefix <RFC1918-/16>]
-  [deprecated] boreas pki v3-prepare --ca-dir <DIR> --core-dir <DIR> --policy-dir <DIR> --out-dir <DIR>  # legacy v3 assembly only; not the v4 path
-  boreas pki stage-pool-migration --ca-dir <DIR> --out <NEW-FILE> <migration inputs>
-  boreas pki verify-pool-migration --staged-identity <FILE> <migration inputs>
-    migration inputs: --legacy-identity <FILE> --roots <FILE> --expected-root-fingerprint <64HEX>
-                      --tbs-file <FILE> --mldsa65-signature-file <FILE>
-  boreas pki core-request <new-private-dir> <net-id> <core> <issuer-generation> <validity-days>
-  boreas pki core-authorize <offline-ca-dir> <previous-roots> <core.request> <new-roots> <expected-core>
-  boreas pki core-sign-lsa <private-dir> <roots> <new-lsa> <core-generation> <seq> <ttl-seconds> [<peer:rtt-ms:loss-ppm>...]
-  boreas pki verify-bundle --material-dir <DIR> [--roots <FILE>] [--require-peer]
-  boreas pki verify-policy --tbs-file <FILE> --mldsa65-signature-file <FILE> --net-id <32HEX> --root-mldsa65-der <FILE> [--record-state --state-file <ABSOLUTE> (--expect-first-use | --expect-seq <N> --expect-hash <64HEX>)]"
+  boreas pki verify-policy --tbs-file <FILE> --mldsa65-signature-file <FILE> --net-id <32HEX> --root-mldsa65-der <FILE> [--record-state --state-file <ABSOLUTE> (--expect-first-use | --expect-seq <N> --expect-hash <64HEX>)]
+
+Retired legacy v1-v3 offline PKI subcommands (exit 2; use the native v4 path `boreas <v4-config.toml>` or `boreas migrate inspect <old>` / `boreas migrate plan <old> --out-dir <dir>`):
+  boreas pki init-ca ...
+  boreas pki sign-policy ...
+  boreas pki issue-node ...
+  boreas pki sign-status ...
+  boreas pki verify-bundle ...
+  boreas pki core-request ...
+  boreas pki core-authorize ...
+  boreas pki core-sign-lsa ...
+  boreas pki stage-pool-migration ...
+  boreas pki verify-pool-migration ...
+  boreas pki v3-prepare ...  # also retired"
 }
 
 #[cfg(feature = "openssl-inner-tls")]
@@ -47,23 +52,34 @@ pub fn run_pki_command(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
     match args[0].as_str() {
-        "init-ca" => cmd_init_ca(&args[1..]),
-        "issue-node" => cmd_issue_node(&args[1..]),
-        "sign-status" => cmd_sign_status(&args[1..]),
-        "sign-policy" => cmd_sign_policy(&args[1..]),
+        // Defense in depth: `main` already intercepts these before dispatch;
+        // reaching here (e.g. in-process callers) must still fail closed.
+        // The former implementations below are retained dead code for
+        // internal/library reuse and are never invoked from the CLI.
+        "init-ca"
+        | "sign-policy"
+        | "issue-node"
+        | "sign-status"
+        | "verify-bundle"
+        | "core-request"
+        | "core-authorize"
+        | "core-sign-lsa"
+        | "stage-pool-migration"
+        | "verify-pool-migration" => Err(format!(
+            "pki {}: legacy v1-v3 offline PKI command is retired; use the native v4 provisioning path: `boreas <v4-config.toml>`, or audit legacy configs with `boreas migrate inspect <old>` / `boreas migrate plan <old> --out-dir <dir>`; run `boreas pki --help` for the retained `verify-policy` command",
+            args[0]
+        )),
         "v3-prepare" => crate::pki_v3::prepare(&args[1..]),
-        command @ ("stage-pool-migration" | "verify-pool-migration") => {
-            pool_migration::run(command, &args[1..])
-        }
-        #[cfg(target_os = "linux")]
-        "core-request" | "core-authorize" | "core-sign-lsa" => core_mesh(args),
-        "verify-bundle" => cmd_verify_bundle(&args[1..]),
         "verify-policy" => cmd_verify_policy(&args[1..]),
         _ => Err("pki: unknown subcommand (run `boreas pki --help`)".to_string()),
     }
 }
 
 #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
+#[allow(
+    dead_code,
+    reason = "retired CLI entry retained for internal/library reuse; unreachable from main dispatch"
+)]
 fn core_mesh(args: &[String]) -> Result<(), String> {
     use boreas_pki::provisioning::{core_mesh as provision, parse_net_id_hex};
     use std::path::Path;
@@ -142,6 +158,7 @@ pub(crate) fn now_utc_us() -> Result<u64, String> {
 }
 
 #[cfg(feature = "openssl-inner-tls")]
+#[allow(dead_code, reason = "only used by the retained dead cmd_init_ca body")]
 fn random_net_id() -> Result<[u8; 16], String> {
     let raw = boreas_tunnel::csprng::random_array::<16>()
         .map_err(|_| "OS CSPRNG unavailable for net_id".to_string())?;
@@ -152,6 +169,10 @@ fn random_net_id() -> Result<[u8; 16], String> {
 }
 
 #[cfg(feature = "openssl-inner-tls")]
+#[allow(
+    dead_code,
+    reason = "retired CLI entry retained for internal/library reuse; unreachable from main dispatch"
+)]
 fn cmd_init_ca(args: &[String]) -> Result<(), String> {
     use boreas_pki::provisioning::{CaInitParams, init_ca_dir, parse_net_id_hex};
     use std::path::PathBuf;
@@ -214,6 +235,10 @@ fn cmd_init_ca(args: &[String]) -> Result<(), String> {
 }
 
 #[cfg(feature = "openssl-inner-tls")]
+#[allow(
+    dead_code,
+    reason = "retired CLI entry retained for internal/library reuse; unreachable from main dispatch"
+)]
 fn cmd_issue_node(args: &[String]) -> Result<(), String> {
     use boreas_pki::{
         NodeRole,
@@ -320,6 +345,10 @@ fn cmd_issue_node(args: &[String]) -> Result<(), String> {
 }
 
 #[cfg(feature = "openssl-inner-tls")]
+#[allow(
+    dead_code,
+    reason = "retired CLI entry retained for internal/library reuse; unreachable from main dispatch"
+)]
 fn cmd_sign_status(args: &[String]) -> Result<(), String> {
     use boreas_pki::provisioning::sign_status_file;
     use std::path::PathBuf;
@@ -370,6 +399,10 @@ fn cmd_sign_status(args: &[String]) -> Result<(), String> {
 }
 
 #[cfg(feature = "openssl-inner-tls")]
+#[allow(
+    dead_code,
+    reason = "retired CLI entry retained for internal/library reuse; unreachable from main dispatch"
+)]
 fn cmd_sign_policy(args: &[String]) -> Result<(), String> {
     use boreas_pki::{OverlayPrefix, provisioning::sign_network_policy_dir_for_overlay};
     use std::path::PathBuf;
@@ -767,12 +800,7 @@ mod verify_policy_cli_tests {
         (pq_key, fs::read(pq_pub).unwrap())
     }
 
-    fn sign(
-        dir: &Path,
-        keys: &(PathBuf, Vec<u8>),
-        tbs: &[u8],
-        suffix: &str,
-    ) -> Vec<u8> {
+    fn sign(dir: &Path, keys: &(PathBuf, Vec<u8>), tbs: &[u8], suffix: &str) -> Vec<u8> {
         let input = NetworkPolicyCandidate::signature_input(tbs).unwrap();
         let input_path = dir.join(format!("{suffix}.input"));
         let pq_sig_path = dir.join(format!("{suffix}.pq.sig"));
@@ -808,12 +836,7 @@ mod verify_policy_cli_tests {
         .unwrap()
     }
 
-    fn write_material(
-        dir: &Path,
-        tbs: &[u8],
-        pq_sig: &[u8],
-        pq_der: &[u8],
-    ) -> Vec<String> {
+    fn write_material(dir: &Path, tbs: &[u8], pq_sig: &[u8], pq_der: &[u8]) -> Vec<String> {
         let mut args = Vec::new();
         for (flag, name, bytes) in [
             ("--tbs-file", "tbs", tbs),
@@ -853,16 +876,12 @@ mod verify_policy_cli_tests {
         let tbs = policy(now_utc_us().unwrap(), pin.fingerprint().unwrap());
         let pq_sig = sign(&dir, &root, &tbs, "valid");
         let mut args = write_material(&dir, &tbs, &pq_sig, &root.1);
-        let original = ["tbs", "pq.sig", "pq.der"]
-            .map(|name| fs::read(dir.join(name)).unwrap());
+        let original = ["tbs", "pq.sig", "pq.der"].map(|name| fs::read(dir.join(name)).unwrap());
         assert!(
             invoke(&args).is_ok(),
             "valid signatures and current local time window should pass"
         );
-        for (name, expected) in ["tbs", "pq.sig", "pq.der"]
-            .into_iter()
-            .zip(&original)
-        {
+        for (name, expected) in ["tbs", "pq.sig", "pq.der"].into_iter().zip(&original) {
             assert_eq!(
                 fs::read(dir.join(name)).unwrap(),
                 *expected,
@@ -904,8 +923,8 @@ mod verify_policy_cli_tests {
         let expired_pq = sign(&dir, &root, &expired, "expired");
         args = write_material(&dir, &expired, &expired_pq, &root.1);
 
-        let expired_snapshot = ["tbs", "pq.sig", "pq.der"]
-            .map(|name| fs::read(dir.join(name)).unwrap());
+        let expired_snapshot =
+            ["tbs", "pq.sig", "pq.der"].map(|name| fs::read(dir.join(name)).unwrap());
         assert!(
             invoke(&args).is_err(),
             "a correctly signed expired candidate must fail"
@@ -1075,7 +1094,12 @@ mod verify_policy_cli_tests {
             args.extend(expected.iter().map(|x| (*x).to_string()));
             invoke(&args)
         };
-        let first = candidate(4, now.saturating_sub(60_000_000), [10, 20, 0, 0], boreas_proto::network_policy::SCHEMA_VERSION);
+        let first = candidate(
+            4,
+            now.saturating_sub(60_000_000),
+            [10, 20, 0, 0],
+            boreas_proto::network_policy::SCHEMA_VERSION,
+        );
         assert!(run_candidate(&first, "record-first", &["--expect-first-use"]).is_ok());
         let fingerprint = pin.fingerprint().unwrap();
         let store =
@@ -1097,7 +1121,12 @@ mod verify_policy_cli_tests {
             )
             .is_ok()
         );
-        let higher = candidate(5, now.saturating_sub(30_000_000), [10, 20, 0, 0], boreas_proto::network_policy::SCHEMA_VERSION);
+        let higher = candidate(
+            5,
+            now.saturating_sub(30_000_000),
+            [10, 20, 0, 0],
+            boreas_proto::network_policy::SCHEMA_VERSION,
+        );
         assert!(
             run_candidate(
                 &higher,
@@ -1112,7 +1141,12 @@ mod verify_policy_cli_tests {
                 .current_object_hash()
                 .unwrap(),
         );
-        let lower = candidate(3, now.saturating_sub(20_000_000), [10, 20, 0, 0], boreas_proto::network_policy::SCHEMA_VERSION);
+        let lower = candidate(
+            3,
+            now.saturating_sub(20_000_000),
+            [10, 20, 0, 0],
+            boreas_proto::network_policy::SCHEMA_VERSION,
+        );
         assert!(
             run_candidate(
                 &lower,
@@ -1121,7 +1155,12 @@ mod verify_policy_cli_tests {
             )
             .is_err()
         );
-        let conflict = candidate(6, now.saturating_sub(10_000_000), [10, 21, 0, 0], boreas_proto::network_policy::SCHEMA_VERSION);
+        let conflict = candidate(
+            6,
+            now.saturating_sub(10_000_000),
+            [10, 21, 0, 0],
+            boreas_proto::network_policy::SCHEMA_VERSION,
+        );
         assert!(
             run_candidate(
                 &conflict,
@@ -1203,34 +1242,29 @@ mod verify_policy_cli_tests {
 
     #[test]
     fn sign_policy_cli_round_trips_into_verify_policy() {
+        // The retired `init-ca`/`sign-policy` CLI entries are unreachable;
+        // generate the CA + signed policy through the retained library APIs
+        // (boreas_pki::provisioning), then exercise the retained
+        // `verify-policy` CLI entry end to end.
+        use boreas_pki::provisioning::{
+            CaInitParams, init_ca_dir, parse_net_id_hex, sign_network_policy_dir,
+        };
         let dir = temp_dir();
         let ca_dir = dir.join("ca");
         let out_dir = dir.join("out");
-        let ca_str = ca_dir.to_string_lossy().into_owned();
-        let out_str = out_dir.to_string_lossy().into_owned();
         let net_hex = "03030303030303030303030303030303";
-        run(&[
-            "init-ca",
-            "--ca-dir",
-            &ca_str,
-            "--net-id",
-            net_hex,
-            "--validity-days",
-            "30",
-        ])
-        .expect("init-ca");
-        run(&[
-            "sign-policy",
-            "--ca-dir",
-            &ca_str,
-            "--out-dir",
-            &out_str,
-            "--sequence",
-            "9",
-            "--ttl-seconds",
-            "3600",
-        ])
-        .expect("sign-policy");
+        init_ca_dir(
+            &ca_dir,
+            &CaInitParams {
+                net_id: parse_net_id_hex(net_hex).unwrap(),
+                issuer_generation: 1,
+                now_us: now_utc_us().unwrap(),
+                validity_days: 30,
+            },
+        )
+        .expect("init_ca_dir (library)");
+        sign_network_policy_dir(&ca_dir, &out_dir, 9, now_utc_us().unwrap(), 3600)
+            .expect("sign_network_policy_dir (library)");
         let tbs = out_dir.join("tbs.cbor").to_string_lossy().into_owned();
         let pq_sig = out_dir.join("mldsa65.sig").to_string_lossy().into_owned();
         let pq_der = out_dir
@@ -1254,6 +1288,10 @@ mod verify_policy_cli_tests {
 }
 
 #[cfg(feature = "openssl-inner-tls")]
+#[allow(
+    dead_code,
+    reason = "retired CLI entry retained for internal/library reuse; unreachable from main dispatch"
+)]
 fn cmd_verify_bundle(args: &[String]) -> Result<(), String> {
     use boreas_pki::provisioning::{hex_encode, verify_material_dir_with_roots};
     use boreas_proto::objects::ObjectBody;

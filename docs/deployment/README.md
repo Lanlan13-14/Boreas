@@ -37,7 +37,8 @@ sudo install -d -m 0700 /etc/boreas
 如果想先在实验环境中立刻跑通“动态租约 + 加密数据面”，且使用**启用 `openssl-inner-tls` 的 Linux 二进制**，可以直接生成一整套自洽材料：
 
 ```sh
-# 实验生成器固定使用 net_id = 52...52、Core instance = "default"。
+# 默认使用历史实验室配置：net_id = 52...52、Core instance = "default"；
+# 以下选项 --net-id / --core-id / --overlay-prefix / --static-address / --pool-range 可参数化网络（见下文）。
 # 省略 <core-state-dir> 时，生成器自动把预置 Core 状态直接写到生产状态根
 # /var/lib/boreas/v4/52525252525252525252525252525252/core/default，
 # 并把整条目录链收紧为 0700（无需再手工推算路径或逐级 chmod）。
@@ -67,7 +68,41 @@ sudo boreas config provision-core /etc/boreas-lab --advertise wss://vpn.example.
 
 该地址会写入签名的 Core 端点、`[[listen]]` 与之后签发的每台 Edge，Core 在所有网卡上监听同一端口。Core 位于 CDN 或端口转发之后、本机端口不同时，再加 `--port <本机端口>`。单 Core 部署事后手工改 `[[listen]]` 与 `endpoint` 仍可工作，但签名端点不会随之改变；多 Core 中继会核对签名端点，不能手工改。
 
-> **实验材料边界**：`provision-core` 每次运行都会**新生成一对网络根密钥**（并连同 IdentityAuthority 私钥一起落盘到 `root-keys/`/`ia-keys/` 供后续复用）、固定实验 `net_id` 和固定地址段。全部材料默认 24 小时后失效，届时须重新生成并重新分发；用 `--validity-hours <N>`（最长 8784）延长，适合功能验证与联调。正式生产网络请按下一节用离线网络 CA 为既有根体系签发材料。
+> **实验材料边界**：不带任何复用选项时，`provision-core` 默认新生成随机根 + IdentityAuthority + 状态签发私钥（落盘到 `root-keys/`/`ia-keys/`/`status-keys/` 供后续 `issue-*-edge`/`renew-status` 复用），并使用历史实验室默认参数（`net_id = 52…52`、Core 槽位 1、`10.20.0.0/16`、bootstrap 地址 `10.20.3.7`、池 `10.20.50.10`–`10.20.50.40`）；`--net-id`/`--core-id`/`--overlay-prefix`/`--static-address`/`--pool-range` 可参数化生成的网络，`--static` 生成纯静态 Core，同根重建用 `--reuse-keys-from` 等复用选项（见下文）。全部材料默认 24 小时后失效，届时须重新生成并重新分发；用 `--validity-hours <N>`（最长 8784）延长，适合功能验证与联调。生产网络请用原生 v4 签发入口（`provision-core`/`provision-mesh`，或网络管理员向 v4 字段签发材料）；旧离线网络 CA 的 `boreas pki` 签发流程已于 P0-3 退役。
+
+#### 可选参数与同根重建
+
+`provision-core` 还接受以下原生选项（完整语法以 `boreas config --help` 为准）：
+
+- `--net-id <32hex>`：网络 ID（32 位非零十六进制；默认历史实验室值 `5252…52`）。
+- `--core-id <1..16>`：Core 槽位 ID，范围 1..16（默认 1）。
+- `--overlay-prefix <A.B.C.D/16>`：overlay 网段，**必须是 RFC1918 的 `/16`**（默认 `10.20.0.0/16`）；选定的网段会被签入 policy 并绑定到新身份。
+- `--static-address <ipv4>`：生成 Core 所指名的 bootstrap 样例 Edge 的固定地址（默认 `10.20.3.7`），须为 overlay 内可用地址且非 Core VIP；与 `issue-dynamic-edge --static-address`（给追加 Edge 签发）不同——这里只决定样例 Edge。
+- `--pool-range <first>-<last>`：动态池首末地址（如 `10.20.50.10-10.20.50.40`，默认即此范围）；必须是同一 overlay `/24` 内递增的可用地址，且不得包含 Core VIP 或 bootstrap 静态地址。
+- `--static`：生成纯静态 Core（`dynamic = false`、池为空）与匹配的静态样例 Edge，不带动态束与设备签名私钥；之后给静态 Core 追加静态 Edge 用 `issue-static-edge` + `admit-edge`（预留存储说明见下文）。
+- `--reuse-keys-from <旧 provision 输出目录>`：同根重建时复用既有的 root + IdentityAuthority + 状态签发三套私钥（all-or-nothing：要么用 `--reuse-keys-from`，要么同时给出 `--root-keys-dir`/`--ia-keys-dir`/`--status-keys-dir`；写入前校验目录/文件非 symlink、`0600`、ML-DSA-65 与三把互不相同，旧 `core.toml` 存在时还校验三把公钥正是该 Core 根签 bundle 授权的；root pin 不变，状态目录里已有的 manifest checkpoint 绝不覆盖，故同根重建须指向新鲜的状态目录；复用同时保留 Core 的 TLS/operational 私钥（`core-hop` 的 SPKI 承诺不变），但因策略有效期重新签发，`network_policy_digest` 随之改变，存量 Edge 已下载的配置文件仍须用同一复用密钥重新下发后接入）。重建示例：
+
+  ```sh
+  sudo boreas config provision-core /etc/boreas-lab --reuse-keys-from /etc/boreas-lab
+  ```
+- 生成的 `edge.toml` 是**样例 bootstrap Edge 文档，不是 admission record**：只有该首台命名 Edge 由 Core 文档指名接入；其余 Edge 必须用 `issue-dynamic-edge`（动态 Core）或 `issue-static-edge`（动态/静态 Core 签静态 Edge，含静态预留存储）签发后经 `admit-edge` 登记（见下文），不能把样例文件当作登记记录。
+
+#### 多 Core 拓扑（`provision-mesh`）
+
+多台 Core 请用原生 `provision-mesh` 一次性签发（多台 Core 共用同一个 NetworkRoot + IdentityAuthority，台数上限以 `boreas config --help` 为权威，状态私钥按核分别落盘）：
+
+```sh
+sudo boreas config provision-mesh /etc/boreas-mesh --state-base /var/lib/boreas \
+  --core 1:203.0.113.11:19501 --core 2:203.0.113.12:19502
+```
+
+其中 `--state-base` 只能是运行时状态根 `/var/lib/boreas`，每个 `--core <id>:<host-ip>:<port>` 给出一台 Core 的 ID 与对外可达端点（签名端点 locator）。产物为 `<out>/core-<id>.toml`（及每台默认一台样例 `edge-<id>.toml`，`--no-edge` 可关），checkpoint 预置在 `/var/lib/boreas/v4/<net-hex>/core/core-<id>`，共享的 root/IA 离线私钥在 `<out>/root-keys/`、`<out>/ia-keys/`，每台 Core 的状态签发私钥在 `<out>/status-keys/core-<id>/`。续期某台 Core 的状态快照时，`renew-status` 的 `--signing-dir` 指向该核专属目录（`<out>/status-keys/core-<id>`）：
+
+```sh
+sudo boreas config renew-status /etc/boreas-mesh/core-1.toml --signing-dir /etc/boreas-mesh/status-keys/core-1
+```
+
+其余 mesh 选项（每核地址段 `--range`、中继授权 `--relay`、有效期、以及 `[limits]` 的 `--limits-sessions`/`--limits-streams-per-session`/`--limits-buffer-bytes`）见 `boreas config --help`；mesh 样例 Edge 同样只是 bootstrap 样例，不是 admission record，其余 Edge 仍须 `issue-dynamic-edge`/`issue-static-edge` + `admit-edge`。
 
 ### 续期状态快照（Core 每 24 小时必须执行）
 
@@ -122,7 +157,7 @@ sudo boreas config admit-edge /etc/boreas-lab/core.toml /etc/boreas-lab/edges/ed
 
 Edge 文件默认是**极简格式**：只有 `endpoint`、`[credential].private`、`[trust]`（静态地址另加一行 `address`），全部签名材料与设备私钥打包在 `bvc2:` 凭据里，因此整个文件都要按私钥保管。`--full-materials` 输出逐项展开的旧格式；已有的完整格式可用 `boreas config minimize-edge <edge.toml> <新文件>` 转换。不写 `--udp-port` 表示允许 overlay 成员间的全部 IPv4 流量。
 
-对动态 Core 加 `--static-address 10.20.3.20` 可签发**静态地址** Edge：文件只多一行 `address`，同样需要 `admit-edge`。对静态 Core 则用 `boreas config issue-static-edge <core.toml> <out-dir> --static-address 10.20.3.20 --signing-dir <dir> --device-id <u16>`：地址与设备在 Core 状态根的预留存储中原子登记（不改 Core TOML），产物含 Edge 文档与 `edge-<id>.admission.toml`，装好记录后运行中 Core 会同时复验签名指派与预留记录。地址必须在 overlay 网段内，且不能与地址池、Core 或其他设备冲突。`[addressing].static` 只登记 Core 文档指名的那一台，其余静态 Edge 不要写进去。同一设备换网络后会立即接管自己的地址，其他设备不能接管。
+对动态 Core 加 `--static-address 10.20.3.20` 可签发**静态地址** Edge（动态 Core 专用路径）：文件只多一行 `address`，同样需要 `admit-edge`。对静态 Core（或在动态 Core 上走预留存储路径）用 `issue-static-edge`。对静态 Core 则用 `boreas config issue-static-edge <core.toml> <out-dir> --static-address 10.20.3.20 --signing-dir <dir> --device-id <u16>`：地址与设备在 Core 状态根的预留存储中原子登记（不改 Core TOML），产物含 Edge 文档与 `edge-<id>.admission.toml`，装好记录后运行中 Core 会同时复验签名指派与预留记录。地址必须在 overlay 网段内，且不能与地址池、Core 或其他设备冲突。`[addressing].static` 只描述 Core 文档的命名 bootstrap Edge，并非全部静态 Edge 的放行名单；其余静态 Edge 不要写进去。同一设备换网络后会立即接管自己的地址，其他设备不能接管。
 
 输出为 `<out-dir>/edge-<device-id>.toml`（文件 `0600`、目录 `0700`；已存在时默认报错，`--force` 才覆盖）。签发时会校验 signing 根公钥 pin 与 Core `[trust].root-pin` 完全一致、4 个私钥文件均为 `0600` 且非 symlink，并在进程内对生成文件跑真实 `load` + `Material::from_config` + `provision(now_us)` 验签，通过才写盘。生成的 Edge 顶层无 `address`，`RouteGrant` 的 `subject_node_id` 等于 `--device-id`。
 
@@ -271,7 +306,7 @@ route-grant-authorization = "<base64 root authorization candidate>"
 route-grant-mldsa65 = "<lowercase hex signature>"
 ```
 
-`[addressing].static`（Core 侧）的 `"10.20.1.20/32=edge-a"` 中，`=` 后是小写 device 标识字符串（如 `edge-a`），与 `[hop].edge-device-id` 的数字 ID 是两个不同字段。Edge 顶层 `address` 必须与 Core 预留和签名 `static-assignment` 覆盖的地址一致。
+`[addressing].static`（Core 侧）只含 provision 时指名的首个命名 Edge 的一条 bootstrap 记录（`"10.20.1.20/32=edge-a"`，`=` 后是小写 device 标识字符串如 `edge-a`，与 `[hop].edge-device-id` 的数字 ID 是两个不同字段）；它不是实际静态 Edge 的 allowlist，其余静态 Edge 不写在这里。实际静态 Edge 的地址由该 Edge 的签名 `static-assignment` 决定，并经 `admit-edge` 的 admission record 接入（Core 对记录重验签后才认）；Core 文档指名的那台 Edge，其顶层 `address` 还必须与这条 bootstrap 记录一致。
 
 ### 3.2 动态租约 Edge
 
@@ -466,8 +501,8 @@ Boreas 支持“一个 TOML + `boreas <toml>` 启动”之外的**在线一次�
 
 4. **旧配置迁移审核（只读，绝不修改原文件）**：
    - `boreas migrate inspect <旧配置文件或目录>` 列出哪些项可保留、哪些必须离线重签（输出自动脱敏私钥）；
-   - `boreas migrate plan <源> --out-dir <目录>` 输出 `core.draft.toml`、`edge.draft.toml` 与 `MIGRATION-REVIEW.md`（带“草稿未激活”标记，绝不覆盖已有草稿）。
+   - `boreas migrate plan <源> --out-dir <目录>` 只输出审核用的 `core.draft.toml`、`edge.draft.toml` 与 `MIGRATION-REVIEW.md`（带“草稿未激活”标记，绝不覆盖已有草稿）；**草稿不可直接运行**，须按审核清单离线重签材料、用原生 `provision-core`/`provision-mesh`（或管理员签发）生成正式 v4 配置后才能启动，草稿本身不是可运行配置。
 
 > 邀请会话使用首字节 `0x42` 的 PSK 认证加密通道（AES-256-GCM + HKDF）。`direct://` 邀请与普通 TLS ClientHello（首字节 `0x16`）共享同一 TCP 监听端口；`wss://` 邀请在完成标准外层 TLS 与 WebSocket Upgrade 后（同样走正常配置的隧道路径，可直接经过 CDN 回源），在 WebSocket 数据帧里传输加密邀请流（首字节同为 `0x42`，而普通隧道首字节为内层 TLS 的 `0x16`），**同样无需额外开放端口**。若使用私有 CA 签发的 WSS 证书，可设环境变量 `BOREAS_ENROLL_CA_FILE=/path/to/ca.pem` 指定信任的根证书。
 >
-> **旧运行时命令已退役**：`boreas node`、`boreas daemon`、`boreas ctl`、`boreas config-save-candidate` 和 `boreas pki v3-prepare` 已退役（返回退出码 `2` 并提示使用 `boreas <v4-config>` 或 `boreas migrate inspect`）。离线只读检查 `config-check` 与旧配置迁移审核 `migrate inspect` / `migrate plan` 保持可用。
+> **旧运行时命令已退役**：`boreas node`、`boreas daemon`、`boreas ctl`、`boreas config-save-candidate`、`boreas pki v3-prepare` 和旧离线 PKI 子命令（`init-ca`、`sign-policy`、`issue-node`、`sign-status`、`verify-bundle`、`core-request`、`core-authorize`、`core-sign-lsa`、`stage-pool-migration`、`verify-pool-migration`）已退役（返回退出码 `2` 并提示使用 `boreas <v4-config>` 或 `boreas migrate inspect`）。离线只读检查 `config-check`、`boreas pki verify-policy` 与旧配置迁移审核 `migrate inspect` / `migrate plan` 保持可用。

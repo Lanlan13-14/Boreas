@@ -1,6 +1,8 @@
 use super::*;
 use crate::config::v4::control_provision::{
-    Entrance, ProvisionOptions, ensure_0700_chain, provision_to_dir_opts,
+    Entrance, MultiCoreSpec, ProvisionOptions, dynamic_edge_device_identity,
+    ensure_0700_chain, gen_mldsa65, provision_multi_core, provision_to_dir_opts,
+    render_core_toml, with_relay_grants,
 };
 use crate::config::v4::material::ProvisionedMaterial;
 use std::os::unix::fs::PermissionsExt;
@@ -723,6 +725,273 @@ fn admit_static_edge_without_reservation_auto_registers_and_refuses_conflicts() 
         store.get_device(0x0031).expect("device still reserved").assignment_epoch,
         reservation.assignment_epoch + 1
     );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// Write a PEM key file the way `issue_edge_inner`'s signing loader
+/// requires: owner-only (0600) file in a 0700 directory.
+fn write_signing_key(dir: &Path, name: &str, pem: &str) {
+    fs::create_dir_all(dir).expect("signing key dir");
+    set_mode(dir, 0o700);
+    let path = dir.join(name);
+    fs::write(&path, pem).expect("write signing key");
+    set_mode(&path, 0o600);
+}
+
+fn hop_str(path: &Path, key: &str) -> String {
+    let loaded = load(path).expect("load for hop");
+    loaded
+        .config
+        .hop
+        .as_ref()
+        .expect("hop table")
+        .get(key)
+        .and_then(|v| v.as_str())
+        .expect("hop key")
+        .to_owned()
+}
+
+/// A joint multi-Core directory carries every Core's range in ONE signed
+/// directory. `issue-dynamic-edge` must copy that directory (and its
+/// fence/heads/issuer fields) verbatim — regenerating a single-range
+/// directory would produce different heads and must not be attempted.
+#[test]
+fn issue_dynamic_edge_against_joint_directory_core_copies_verified_bundle() {
+    PKey::private_key_from_seed(None, openssl::pkey::KeyType::ML_DSA_65, None, &[3; 32])
+        .expect("test backend must support ML-DSA-65 (do not silently skip)");
+    let tmp = tmp_root("issue-joint");
+    let now = now_utc_us();
+    let u32ip = |a: u8, b: u8, c: u8, d: u8| u32::from_be_bytes([a, b, c, d]);
+    let root_pq = gen_mldsa65();
+    let spec = MultiCoreSpec {
+        net_id: [0x44; 16],
+        overlay_base: [10, 20, 0, 0],
+        cores: vec![(1, 1, 19511), (2, 1, 19512)],
+        now_us: now,
+        validity_us: 3600 * 1_000_000,
+        ranges: vec![
+            (1u8, 1u64, u32ip(10, 20, 1, 128), u32ip(10, 20, 1, 254)),
+            (2u8, 1u64, u32ip(10, 20, 2, 128), u32ip(10, 20, 2, 254)),
+        ],
+        relay_pairs: vec![(1, 2), (2, 1)],
+        state_dirs: vec![tmp.join("s1"), tmp.join("s2")],
+        core_hosts: vec![],
+        root_keys: Some(root_pq.clone()),
+        // One named-Edge slot per Core; full device id derived per home core.
+        edge_slots: vec![(7u8, 1, [10, 20, 1, 7])],
+    };
+    let provisioned = provision_multi_core(&spec).expect("provision 2 joint cores");
+    assert_eq!(provisioned.len(), 2);
+    let member = &provisioned[0];
+    assert_eq!(member.bundle.verified_directory.ranges().len(), 2);
+
+    // Render Core 1's real document exactly as the joint-provision test
+    // does, then add its relay grants so admission verifies it whole.
+    let pc = &member.control;
+    let mut slot = member.slots[0].clone();
+    let dev_keys = dynamic_edge_device_identity(
+        pc,
+        &slot,
+        now.saturating_sub(60_000_000).max(1),
+        now + 3600 * 1_000_000,
+    );
+    slot.device_identity = Some(dev_keys.clone());
+    let static_ip = slot.static_ipv4;
+    let static_entry = format!(
+        "{}.{}.{}.{}/32=edge1",
+        static_ip[0], static_ip[1], static_ip[2], static_ip[3]
+    );
+    let pool_cidr = member.bundle.pool_cidr();
+    let mut core_text = render_core_toml(
+        pc,
+        &slot,
+        Some((&member.bundle, member.bundle.lease_policy, &dev_keys.0)),
+        &static_entry,
+        &Entrance::loopback(19511),
+        &pool_cidr,
+    );
+    core_text = with_relay_grants(core_text, &member.relay_entries);
+    let core_path = tmp.join("joint-core.toml");
+    fs::write(&core_path, &core_text).expect("write joint core");
+    set_mode(&core_path, 0o600);
+
+    // The joint Core provisions on its own before we issue against it.
+    let core_before = verify_toml(&core_path, now);
+    let core_prov = core_before.as_core().expect("joint core material");
+    let joint = core_prov.dynamic_context().expect("joint dynamic context");
+    assert_eq!(joint.directory().ranges().len(), 2);
+
+    // Offline signing dir: the joint root + the shared IA key for Core 1.
+    let signing = tmp.join("signing");
+    let root_pem = String::from_utf8(
+        root_pq
+            .private_key_to_pem_pkcs8()
+            .expect("root pkcs8")
+            .to_vec(),
+    )
+    .expect("root pem utf8");
+    write_signing_key(
+        &signing.join("root-keys"),
+        "network-root-mldsa65.pem",
+        &root_pem,
+    );
+    write_signing_key(
+        &signing.join("ia-keys"),
+        "identity-authority-mldsa65.pem",
+        &pc.ia_pq_key_pem,
+    );
+
+    let out = tmp.join("issued-joint");
+    let path = issue_dynamic_edge(&issue_args(&core_path, &out, &signing, 0x0012))
+        .expect("issue dynamic edge against joint-directory core");
+    assert_eq!(path, out.join("edge-18.toml"));
+
+    // The issued Edge self-verifies (Material::provision ran inside the
+    // issuer) and keeps the joint directory byte-for-byte.
+    let provisioned_edge = verify_toml(&path, now);
+    let edge = provisioned_edge.as_edge().expect("issued edge");
+    let dyn_ctx = edge.require_dynamic_context().expect("dynamic context");
+    assert_eq!(dyn_ctx.identity().statement().device_id, 0x0012);
+    assert_eq!(dyn_ctx.directory().ranges().len(), 2);
+    assert_eq!(dyn_ctx.directory().hash(), joint.directory().hash());
+    assert_eq!(
+        dyn_ctx.directory_head_hash(),
+        joint.directory_head_hash()
+    );
+    assert_eq!(dyn_ctx.fence_head_digest(), joint.fence_head_digest());
+    assert_eq!(dyn_ctx.allocator_epoch(), joint.allocator_epoch());
+    assert_eq!(dyn_ctx.issuer_epoch(), joint.issuer_epoch());
+    for key in [
+        "directory",
+        "directory-mldsa65",
+        "fence",
+        "fence-mldsa65",
+        "issuer-authorization",
+        "issuer-mldsa65",
+        "directory-head-hash",
+        "fence-head-digest",
+    ] {
+        assert_eq!(
+            hop_str(&path, key),
+            hop_str(&core_path, key),
+            "joint bundle field {key} must be copied verbatim"
+        );
+    }
+    assert_eq!(device_id_of(&path), 0x0012);
+    assert_eq!(route_grant_subject(&path), 0x0012);
+
+    // Admission: the written record verifies and provisions against the
+    // joint Core exactly as `admit-edge` will check it.
+    let record = crate::config::v4::edge_admission::EdgeAdmission::parse(
+        &fs::read_to_string(admission_path(&path)).expect("read admission"),
+    )
+    .expect("parse admission");
+    assert_eq!(record.device_id(), Some(0x0012));
+    assert_eq!(record.static_address(), None);
+    let core_config = load(&core_path).expect("load joint core").config;
+    record.verify(&core_config, now).expect("record verifies");
+    let admitted = record.provision(&core_config, now).expect("admitted provision");
+    let admitted_dyn = admitted
+        .dynamic_context()
+        .expect("admitted dynamic context");
+    assert_eq!(admitted_dyn.directory().ranges().len(), 2);
+    assert_eq!(
+        admitted_dyn.identity().statement().device_id,
+        0x0012
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// Non-default signed overlay: the Core VIP check and the RouteGrant
+/// scope must come from the verified policy, not the hardcoded
+/// 10.20.0.0/16 default. Guards (3) against regression to `expected_vip`
+/// (default overlay) or the shared issuer's fixed 10.20 scope.
+#[test]
+fn non_default_overlay_core_vip_and_route_grant_derive_from_signed_policy() {
+    PKey::private_key_from_seed(None, openssl::pkey::KeyType::ML_DSA_65, None, &[3; 32])
+        .expect("test backend must support ML-DSA-65 (do not silently skip)");
+    let tmp = tmp_root("issue-nondefault-overlay");
+    let out_dir = tmp.join("lab");
+    let state_dir = tmp.join("core-state");
+    ensure_0700_chain(&state_dir).expect("ensure state chain");
+    let overlay: [u8; 4] = [192, 168, 0, 0];
+    let (core_path, _edge_path) = provision_to_dir_opts(
+        &out_dir,
+        &state_dir,
+        &ProvisionOptions {
+            entrance: Entrance::loopback(19446),
+            dynamic: false,
+            force: true,
+            overlay_base: overlay,
+            static_ip: [192, 168, 3, 7],
+            ..Default::default()
+        },
+    )
+    .expect("provision non-default overlay static core");
+    let lab = out_dir;
+    let now = now_utc_us();
+    let state_root = tmp.join("test-core-state");
+
+    // The signed-policy Core VIP is 192.168.1.1; issuing it as a static
+    // Edge address must be refused as the Core itself. (With the old
+    // default-overlay `expected_vip` this address would have slipped
+    // through the VIP check.)
+    let err = issue_static_edge_with_state_root_for_test(
+        &static_issue_args(
+            &core_path,
+            &tmp.join("issued-vip"),
+            &lab,
+            0x0033,
+            Ipv4Addr::new(192, 168, 1, 1),
+        ),
+        &state_root,
+    )
+    .expect_err("policy-overlay Core VIP must be refused");
+    assert!(
+        err.contains("E_ISSUE_STATIC_ADDRESS_IS_CORE"),
+        "unexpected: {err}"
+    );
+
+    // A free overlay address issues cleanly, and its RouteGrant covers
+    // the signed overlay — verified through the real management trust,
+    // which enforces the issuer scope.
+    let address = Ipv4Addr::new(192, 168, 3, 20);
+    let out = tmp.join("issued-nondefault");
+    let path = issue_static_edge_with_state_root_for_test(
+        &static_issue_args(&core_path, &out, &lab, 0x0031, address),
+        &state_root,
+    )
+    .expect("issue static edge on non-default overlay");
+    let provisioned = verify_toml(&path, now);
+    let edge = provisioned.as_edge().expect("provisioned edge");
+    assert!(edge.dynamic_context().is_none());
+    assert_eq!(
+        edge.static_assignment()
+            .expect("static assignment")
+            .address()
+            .octets(),
+        address.octets()
+    );
+
+    let loaded = load(&path).expect("load issued edge");
+    let envelope = loaded
+        .config
+        .business
+        .route_grant
+        .as_ref()
+        .expect("route grant configured")
+        .envelope
+        .clone();
+    let signed = boreas_proto::messages::SignedObject::decode(&envelope)
+        .expect("decode route grant envelope");
+    let mo = boreas_proto::objects::decode_tbs(&signed.raw_tbs).expect("decode route grant tbs");
+    let boreas_proto::objects::ObjectBody::RouteGrant(rg) = mo.body else {
+        panic!("expected RouteGrant body");
+    };
+    assert_eq!(rg.prefix, overlay.to_vec());
+    assert_eq!(rg.prefix_len, 16);
 
     let _ = fs::remove_dir_all(&tmp);
 }

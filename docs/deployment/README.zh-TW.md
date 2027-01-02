@@ -37,7 +37,8 @@ sudo install -d -m 0700 /etc/boreas
 若想先在實驗環境快速跑通「動態租約 + 加密資料面」，且使用啟用 `openssl-inner-tls` 的 Linux 二進位檔，可直接產生一整套自洽材料：
 
 ```sh
-# 實驗產生器固定 net_id = 52...52、Core instance = "default"。
+# 預設使用歷史實驗室設定：net_id = 52...52、Core instance = "default"；
+# 以下選項 --net-id / --core-id / --overlay-prefix / --static-address / --pool-range 可參數化網路（見下文）。
 # 省略 <core-state-dir> 時，產生器自動把預置 Core 狀態直接寫入正式狀態根
 # /var/lib/boreas/v4/52525252525252525252525252525252/core/default，
 # 並把整條目錄鏈收緊為 0700（不再需要手動推算路徑或逐級 chmod）。
@@ -67,7 +68,41 @@ sudo boreas config provision-core /etc/boreas-lab --advertise wss://vpn.example.
 
 該位址會寫入簽章的 Core 端點、`[[listen]]` 與之後簽發的每台 Edge，Core 在所有網卡上監聽同一連接埠。Core 位於 CDN 或連接埠轉發之後、本機連接埠不同時，再加 `--port <本機連接埠>`。單 Core 部署事後手動改 `[[listen]]` 與 `endpoint` 仍可運作，但簽章端點不會隨之改變；多 Core 中繼會核對簽章端點，不能手動改。
 
-> **實驗材料範圍**：`provision-core` 每次執行都會**產生全新的網路根金鑰對**（並連同 IdentityAuthority 私鑰一起落盤到 `root-keys/`/`ia-keys/` 供後續複用）、固定實驗 `net_id` 與固定位址段。全部材料預設 24 小時後失效，屆時須重新產生並重新分發；以 `--validity-hours <N>`（最長 8784）延長，適合功能驗證與整合測試。正式網路請由既有離線網路 CA 簽發材料。
+> **實驗材料範圍**：不帶任何複用選項時，`provision-core` 預設產生隨機根 + IdentityAuthority + 狀態簽發私鑰（落盤到 `root-keys/`/`ia-keys/`/`status-keys/` 供後續 `issue-*-edge`/`renew-status` 複用），並使用歷史實驗室預設參數（`net_id = 52…52`、Core 槽位 1、`10.20.0.0/16`、bootstrap 位址 `10.20.3.7`、池 `10.20.50.10`–`10.20.50.40`）；`--net-id`/`--core-id`/`--overlay-prefix`/`--static-address`/`--pool-range` 可參數化產生的網路，`--static` 產生純靜態 Core，同根重建用 `--reuse-keys-from` 等複用選項（見下文）。全部材料預設 24 小時後失效，屆時須重新產生並重新分發；以 `--validity-hours <N>`（最長 8784）延長，適合功能驗證與整合測試。正式網路請用原生 v4 簽發入口（`provision-core`/`provision-mesh`，或網路管理員向 v4 欄位簽發材料）；舊離線網路 CA 的 `boreas pki` 簽發流程已於 P0-3 退役。
+
+#### 可選參數與同根重建
+
+`provision-core` 另接受以下原生選項（完整語法以 `boreas config --help` 為準）：
+
+- `--net-id <32hex>`：網路 ID（32 位非零十六進位；預設歷史實驗室值 `5252…52`）。
+- `--core-id <1..16>`：Core 槽位 ID，範圍 1..16（預設 1）。
+- `--overlay-prefix <A.B.C.D/16>`：overlay 網段，**必須是 RFC1918 的 `/16`**（預設 `10.20.0.0/16`）；選定網段會簽入 policy 並綁定到新身分。
+- `--static-address <ipv4>`：產生 Core 所指名的 bootstrap 範例 Edge 的固定位址（預設 `10.20.3.7`），須為 overlay 內可用位址且非 Core VIP；與 `issue-dynamic-edge --static-address`（給追加 Edge 簽發）不同——這裡只決定範例 Edge。
+- `--pool-range <first>-<last>`：動態池首末位址（如 `10.20.50.10-10.20.50.40`，預設即此範圍）；必須是同一 overlay `/24` 內遞增的可用位址，且不得包含 Core VIP 或 bootstrap 靜態位址。
+- `--static`：產生純靜態 Core（`dynamic = false`、池為空）與相符的靜態範例 Edge，不帶動態束與裝置簽章私鑰；之後給靜態 Core 追加靜態 Edge 用 `issue-static-edge` + `admit-edge`（預留儲存說明見下文）。
+- `--reuse-keys-from <舊 provision 輸出目錄>`：同根重建時複用既有的 root + IdentityAuthority + 狀態簽發三套私鑰（all-or-nothing：要麼用 `--reuse-keys-from`，要麼同時給出 `--root-keys-dir`/`--ia-keys-dir`/`--status-keys-dir`；寫入前校驗目錄/檔案非 symlink、`0600`、ML-DSA-65 與三把互不相同，舊 `core.toml` 存在時還校驗三把公鑰正是該 Core 根簽 bundle 授權的；root pin 不變，狀態目錄裡既有的 manifest checkpoint 絕不覆寫，故同根重建須指向新鮮的狀態目錄）。重建範例：
+
+  ```sh
+  sudo boreas config provision-core /etc/boreas-lab --reuse-keys-from /etc/boreas-lab
+  ```
+- 產生的 `edge.toml` 是**範例 bootstrap Edge 文件，不是 admission record**：只有該首台命名 Edge 由 Core 文件指名接入；其餘 Edge 必須用 `issue-dynamic-edge`（動態 Core）或 `issue-static-edge`（動態/靜態 Core 簽靜態 Edge，含靜態預留儲存）簽發後經 `admit-edge` 登記（見下文），不能把範例檔當作登記記錄。
+
+#### 多 Core 拓撲（`provision-mesh`）
+
+多台 Core 請用原生 `provision-mesh` 一次簽發（多台 Core 共用同一 NetworkRoot + IdentityAuthority，台數上限以 `boreas config --help` 為權威，狀態私鑰按核分別落盤）：
+
+```sh
+sudo boreas config provision-mesh /etc/boreas-mesh --state-base /var/lib/boreas \
+  --core 1:203.0.113.11:19501 --core 2:203.0.113.12:19502
+```
+
+其中 `--state-base` 只能是執行時期狀態根 `/var/lib/boreas`，每個 `--core <id>:<host-ip>:<port>` 給出一台 Core 的 ID 與對外可達端點（簽章 Endpoints locator）。產物為 `<out>/core-<id>.toml`（及每台預設一台範例 `edge-<id>.toml`，`--no-edge` 可關），checkpoint 預置於 `/var/lib/boreas/v4/<net-hex>/core/core-<id>`，共享的 root/IA 離線私鑰在 `<out>/root-keys/`、`<out>/ia-keys/`，每台 Core 的狀態簽發私鑰在 `<out>/status-keys/core-<id>/`。續期某台 Core 的狀態快照時，`renew-status` 的 `--signing-dir` 指向該核專屬目錄（`<out>/status-keys/core-<id>`）：
+
+```sh
+sudo boreas config renew-status /etc/boreas-mesh/core-1.toml --signing-dir /etc/boreas-mesh/status-keys/core-1
+```
+
+其餘 mesh 選項（每核位址段 `--range`、中繼授權 `--relay`、有效期，以及 `[limits]` 的 `--limits-sessions`/`--limits-streams-per-session`/`--limits-buffer-bytes`）見 `boreas config --help`；mesh 範例 Edge 同樣只是 bootstrap 範例，不是 admission record，其餘 Edge 仍須 `issue-dynamic-edge`/`issue-static-edge` + `admit-edge`。
 
 ### 續期狀態快照（Core 每 24 小時必須執行）
 
@@ -122,7 +157,7 @@ sudo boreas config admit-edge /etc/boreas-lab/core.toml /etc/boreas-lab/edges/ed
 
 Edge 檔案預設為**極簡格式**：只有 `endpoint`、`[credential].private`、`[trust]`（靜態位址另加一行 `address`），全部簽章材料與裝置私鑰打包在 `bvc2:` 憑據中，因此整個檔案都要按私鑰保管。`--full-materials` 輸出逐項展開的舊格式；既有完整格式可用 `boreas config minimize-edge <edge.toml> <新檔案>` 轉換。不寫 `--udp-port` 表示允許 overlay 成員間的全部 IPv4 流量。
 
-加 `--static-address 10.20.3.20` 可簽發**靜態位址** Edge：檔案只多一行 `address`，同樣需要 `admit-edge`。位址必須在 overlay 網段內，且不能與位址池、Core 或其他裝置衝突。同一裝置換網路後會立即接管自己的位址，其他裝置不能接管。
+加 `--static-address 10.20.3.20` 可簽發**靜態位址** Edge（動態 Core 專用路徑）：檔案只多一行 `address`，同樣需要 `admit-edge`。對靜態 Core（或在動態 Core 上走預留儲存路徑）用 `issue-static-edge`。位址必須在 overlay 網段內，且不能與位址池、Core 或其他裝置衝突。同一裝置換網路後會立即接管自己的位址，其他裝置不能接管。
 
 輸出為 `<out-dir>/edge-<device-id>.toml`（檔案 `0600`、目錄 `0700`；已存在時預設報錯，`--force` 才覆寫）。簽發時會校驗 signing 根公鑰 pin 與 Core `[trust].root-pin` 完全一致、4 個私鑰檔案均為 `0600` 且非 symlink，並在進程內對產生檔案跑真實 `load` + `Material::from_config` + `provision(now_us)` 驗簽，通過才寫盤。產生的 Edge 頂層無 `address`，`RouteGrant` 的 `subject_node_id` 等於 `--device-id`。
 
@@ -271,7 +306,7 @@ route-grant-authorization = "<base64 root authorization candidate>"
 route-grant-mldsa65 = "<小寫 hex 簽名>"
 ```
 
-Core `[addressing].static` 的 `"10.20.1.20/32=edge-a"` 中，`=` 後是小寫 device 標籤，不是數字 `[hop].edge-device-id`。Edge `address` 必須與 Core 預留和簽章 `static-assignment` 覆蓋的位址一致。
+Core `[addressing].static` 恰好一條，只能是 provision 時指名的首個命名 Edge 的 attach/bootstrap 切片（`"10.20.1.20/32=edge-a"`，`=` 後是小寫 device 標籤如 `edge-a`，不是數字 `[hop].edge-device-id`）；它不是實際靜態 Edge 的 allowlist。實際靜態 Edge 的位址由其簽章 `static-assignment` 決定，並經 `admit-edge` 的 admission record 接入（Core 對記錄重驗簽後才認）；只有首台命名 Edge 的頂層 `address` 還須與這條 bootstrap 記錄一致。
 
 ### 3.2 動態租約 Edge
 

@@ -454,3 +454,492 @@ fn an_advertised_address_is_signed_and_handed_to_edges() {
     }
     let _ = fs::remove_dir_all(&root);
 }
+
+
+fn provision_test_root(tag: &str) -> PathBuf {
+    let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("/root"), PathBuf::from);
+    let root = home.join(format!("boreas-prov-test-{tag}-{}-{action}", std::process::id(), action = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    let _ = fs::remove_dir_all(&root);
+    ensure_0700_chain(&root).unwrap();
+    root
+}
+
+fn check_backend() {
+    PKey::private_key_from_seed(None, KeyType::ML_DSA_65, None, &[3; 32])
+        .expect("test backend must support ML-DSA-65 (do not silently skip)");
+}
+
+#[test]
+fn provision_options_validation_rejects_bad_ranges() {
+    check_backend();
+    let base = ProvisionOptions::default();
+    assert!(validate_provision_options(&base).is_ok(), "defaults must stay valid");
+
+    let zero_net = ProvisionOptions { net_id: [0u8; 16], ..ProvisionOptions::default() };
+    assert!(validate_provision_options(&zero_net).unwrap_err().contains("E_PROVISION_INVALID_NET_ID"));
+
+    let bad_core = ProvisionOptions { core_id: 17, ..ProvisionOptions::default() };
+    assert!(validate_provision_options(&bad_core).unwrap_err().contains("E_PROVISION_INVALID_CORE_ID"));
+
+    let public_overlay = ProvisionOptions { overlay_base: [8, 8, 0, 0], ..ProvisionOptions::default() };
+    assert!(validate_provision_options(&public_overlay).unwrap_err().contains("E_PROVISION_INVALID_OVERLAY_PREFIX"));
+
+    let non_default = ProvisionOptions {
+        overlay_base: [192, 168, 0, 0],
+        static_ip: [192, 168, 3, 7],
+        pool_first: [192, 168, 50, 10],
+        pool_last: [192, 168, 50, 40],
+        ..ProvisionOptions::default()
+    };
+    assert!(validate_provision_options(&non_default).is_ok());
+
+    let outside = ProvisionOptions { static_ip: [10, 99, 3, 7], ..ProvisionOptions::default() };
+    assert!(validate_provision_options(&outside).unwrap_err().contains("E_PROVISION_INVALID_STATIC_ADDRESS"));
+
+    let in_pool = ProvisionOptions { static_ip: [10, 20, 50, 20], ..ProvisionOptions::default() };
+    assert!(validate_provision_options(&in_pool).unwrap_err().contains("inside the dynamic pool"));
+
+    let reversed = ProvisionOptions {
+        pool_first: [10, 20, 50, 40],
+        pool_last: [10, 20, 50, 10],
+        ..ProvisionOptions::default()
+    };
+    assert!(validate_provision_options(&reversed).unwrap_err().contains("E_PROVISION_INVALID_POOL_RANGE"));
+
+    let core_vip_pool = ProvisionOptions {
+        pool_first: [10, 20, 1, 1],
+        pool_last: [10, 20, 1, 9],
+        ..ProvisionOptions::default()
+    };
+    assert!(validate_provision_options(&core_vip_pool).unwrap_err().contains("Core VIP"));
+
+    let core_vip_static = ProvisionOptions { static_ip: [10, 20, 1, 1], ..ProvisionOptions::default() };
+    assert!(validate_provision_options(&core_vip_static).unwrap_err().contains("E_PROVISION_INVALID_STATIC_ADDRESS"));
+}
+
+#[test]
+fn provision_custom_network_parameters_verify() {
+    check_backend();
+    let root = provision_test_root("custom-net");
+    let out = root.join("out");
+    let state = root.join("state");
+    ensure_0700_chain(&state).unwrap();
+    let options = ProvisionOptions {
+        net_id: [0x41; 16],
+        core_id: 3,
+        static_ip: [10, 20, 4, 9],
+        pool_first: [10, 20, 60, 10],
+        pool_last: [10, 20, 60, 20],
+        force: true,
+        ..Default::default()
+    };
+    let (core_path, edge_path) = provision_to_dir_opts(&out, &state, &options).expect("custom provision");
+    let now = now_utc_us();
+    for path in [&core_path, &edge_path] {
+        let loaded = load::load(path).expect("load generated");
+        material::Material::from_config(&loaded.config)
+            .expect("material from generated config")
+            .provision(now)
+            .expect("generated config must provision");
+    }
+    let core = load::load(&core_path).unwrap().config;
+    assert_eq!(core.trust.network.octets(), [0x41; 16]);
+    assert_eq!(core.instance, "core-3");
+    assert!(fs::read_to_string(&core_path).unwrap().contains("[limits]"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn provision_nondefault_rfc1918_172_19_core_and_dynamic_edge_startup() {
+    check_backend();
+    let root = provision_test_root("nondefault-17219");
+    let out = root.join("out");
+    let state = root.join("state");
+    ensure_0700_chain(&state).unwrap();
+    // 172.19.0.0/16 with matching static/pool members: the whole generated
+    // network must provision and the Core must reach synchronized startup
+    // state, exactly like the default-overlay lab profile.
+    let options = ProvisionOptions {
+        entrance: Entrance::loopback(19471),
+        net_id: [0x42; 16],
+        core_id: 2,
+        overlay_base: [172, 19, 0, 0],
+        static_ip: [172, 19, 3, 7],
+        pool_first: [172, 19, 50, 10],
+        pool_last: [172, 19, 50, 40],
+        force: true,
+        ..Default::default()
+    };
+    let (core_path, edge_path) = provision_to_dir_opts(&out, &state, &options)
+        .expect("provision 172.19 network");
+    let now = now_utc_us();
+
+    // Core: material provisions (policy-bound identity), acceptor builds,
+    // and open_core reaches synchronized with the pre-pinned checkpoint.
+    let core_loaded = load::load(&core_path).expect("load generated Core");
+    let core_mat = material::Material::from_config(&core_loaded.config)
+        .expect("Core material")
+        .provision(now)
+        .expect("172.19 Core must provision");
+    let ProvisionedMaterial::Core(ref core_prov) = core_mat else {
+        panic!("expected ProvisionedMaterial::Core");
+    };
+    assert_eq!(core_prov.policy().overlay_base(), [172, 19, 0, 0]);
+    assert!(core_prov.dynamic_context().is_some());
+    core_prov.core_acceptor().expect("172.19 core_acceptor");
+    let manifest_cp = LocalCheckpoint::open(
+        &state.join("manifest.checkpoint"),
+        unsafe { libc::geteuid() },
+    )
+    .expect("open pre-pinned manifest.checkpoint");
+    let startup = revocation_runtime::open_core(
+        &core_loaded.config,
+        &state,
+        unsafe { libc::geteuid() },
+        manifest_cp,
+        move |_stmt, _impact, _ts| Ok(boreas_pki::v4_revocation_log::FenceState::Fenced),
+        now,
+    )
+    .expect("open_core 172.19 cold start");
+    assert!(
+        startup
+            .synchronized(now + 1_000_000, Instant::now())
+            .expect("synchronized call"),
+        "172.19 Core must report synchronized=true"
+    );
+    drop(startup);
+    drop(core_mat);
+
+    // Dynamic Edge generated for this Core provisions with pool context
+    // inside 172.19 and builds its client.
+    let edge_loaded = load::load(&edge_path).expect("load generated Edge");
+    let edge_mat = material::Material::from_config(&edge_loaded.config)
+        .expect("Edge material")
+        .provision(now)
+        .expect("172.19 dynamic Edge must provision");
+    let ProvisionedMaterial::Edge(ref edge_prov) = edge_mat else {
+        panic!("expected ProvisionedMaterial::Edge");
+    };
+    assert_eq!(edge_prov.policy().overlay_base(), [172, 19, 0, 0]);
+    assert!(edge_prov.dynamic_context().is_some());
+    for leased in edge_prov.dynamic_context().unwrap().pool().addresses() {
+        assert_eq!(leased.address().octets()[..2], [172, 19]);
+    }
+    edge_prov.edge_client().expect("172.19 dynamic edge_client");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn provision_reuse_preserves_root_pin_and_refuses_existing_checkpoint() {
+    check_backend();
+    let root = provision_test_root("reuse");
+    let out_a = root.join("a");
+    let state_a = root.join("state-a");
+    ensure_0700_chain(&state_a).unwrap();
+    let (core_a, _edge_a) = provision_to_dir_opts(
+        &out_a,
+        &state_a,
+        &ProvisionOptions { force: true, ..Default::default() },
+    )
+    .expect("provision A");
+    let pin_a = load::load(&core_a).unwrap().config.trust.root_pin.as_str().to_owned();
+    let checkpoint = state_a.join("manifest.checkpoint");
+    let checkpoint_before = fs::read(&checkpoint).unwrap();
+
+    let reuse_dirs = (
+        out_a.join("root-keys"),
+        out_a.join("ia-keys"),
+        out_a.join(crate::config::v4::status_renewal::KEY_DIRECTORY),
+    );
+
+    // Same-root rebuild into a FRESH state directory keeps the root pin.
+    let out_b = root.join("b");
+    let state_b = root.join("state-b");
+    ensure_0700_chain(&state_b).unwrap();
+    let (core_b, _edge_b) = provision_to_dir_opts(
+        &out_b,
+        &state_b,
+        &ProvisionOptions { reuse_dirs: Some(reuse_dirs.clone()), force: true, ..Default::default() },
+    )
+    .expect("same-root rebuild");
+    let pin_b = load::load(&core_b).unwrap().config.trust.root_pin.as_str().to_owned();
+    assert_eq!(pin_a, pin_b, "root reuse must keep the same root pin");
+    // Rebuilt Core must keep the exact signed `core-hop` commitment (SPKI of the
+    // Core's TLS/operational key) so Edges provisioned from A still authenticate B.
+    let core_a_cfg = load::load(&core_a).unwrap().config;
+    let core_b_cfg = load::load(&core_b).unwrap().config;
+    let hop_a = core_a_cfg.hop.as_ref().unwrap();
+    let hop_b = core_b_cfg.hop.as_ref().unwrap();
+    assert_eq!(
+        core_spki_digest_from_hop(&core_a_cfg).unwrap(),
+        core_spki_digest_from_hop(&core_b_cfg).unwrap(),
+        "reused Core must keep the same TLS/operational SPKI committed in core-hop",
+    );
+    let _ = (hop_a, hop_b);
+    let rebuilt_core_prov = match material::Material::from_config(&core_b_cfg).unwrap().provision(now_utc_us()).unwrap() {
+        ProvisionedMaterial::Core(c) => c,
+        _ => unreachable!(),
+    };
+    // Old Edge A's `core-hop` commitment names the same SPKI the rebuilt Core B presents.
+    let digest_a = core_spki_digest_from_hop(&core_a_cfg).unwrap();
+    let hop_cert_b = rebuilt_core_prov.local_certificate_pem().to_vec();
+    let x509_b = openssl::x509::X509::from_pem(&hop_cert_b).unwrap();
+    let pkey_b = x509_b.public_key().unwrap();
+    assert_eq!(digest_a, openssl::sha::sha256(&pkey_b.public_key_to_der().unwrap()));
+
+    // Reuse over the existing state directory must refuse and leave the
+    // checkpoint byte-identical.
+    let out_c = root.join("c");
+    let err = provision_to_dir_opts(
+        &out_c,
+        &state_a,
+        &ProvisionOptions { reuse_dirs: Some(reuse_dirs), force: true, ..Default::default() },
+    )
+    .expect_err("reuse over existing checkpoint must be refused");
+    assert!(err.contains("E_PROVISION_CHECKPOINT_EXISTS"), "unexpected: {err}");
+    assert_eq!(fs::read(&checkpoint).unwrap(), checkpoint_before);
+
+    // A swapped status key (another lab's) must be rejected against the
+    // existing Core's authorization, before anything is written.
+    let out_d = root.join("d");
+    let state_d = root.join("state-d");
+    ensure_0700_chain(&state_d).unwrap();
+    let (_core_d, _edge_d) = provision_to_dir_opts(
+        &out_d,
+        &state_d,
+        &ProvisionOptions { force: true, ..Default::default() },
+    )
+    .expect("provision D (other status key)");
+    let mixed_status = root.join("mixed/status-keys");
+    fs::create_dir_all(&mixed_status).unwrap();
+    fs::copy(
+        out_d.join(crate::config::v4::status_renewal::KEY_DIRECTORY).join(crate::config::v4::status_renewal::KEY_FILE),
+        mixed_status.join(crate::config::v4::status_renewal::KEY_FILE),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&mixed_status, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(
+            mixed_status.join(crate::config::v4::status_renewal::KEY_FILE),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    }
+    // Point the mixed status dir at A's layout (parent holds A's core.toml
+    // via a symlink-free copy is unnecessary: reuse_core_toml is explicit).
+    let out_e = root.join("e");
+    let state_e = root.join("state-e");
+    ensure_0700_chain(&state_e).unwrap();
+    let err = provision_to_dir_opts(
+        &out_e,
+        &state_e,
+        &ProvisionOptions {
+            reuse_dirs: Some((
+                out_a.join("root-keys"),
+                out_a.join("ia-keys"),
+                mixed_status,
+            )),
+            reuse_core_toml: Some(core_a.clone()),
+            force: true,
+            ..Default::default()
+        },
+    )
+    .expect_err("foreign status key must be refused");
+    assert!(err.contains("E_PROVISION_REUSE_STATUS_MISMATCH"), "unexpected: {err}");
+    assert!(!out_e.join("core.toml").exists(), "nothing may be written on refused reuse");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn provision_reuse_rejects_permissive_and_non_mldsa_keys() {
+    check_backend();
+    let root = provision_test_root("reuse-bad");
+    let out_a = root.join("a");
+    let state_a = root.join("state-a");
+    ensure_0700_chain(&state_a).unwrap();
+    provision_to_dir_opts(&out_a, &state_a, &ProvisionOptions { force: true, ..Default::default() }).unwrap();
+
+    // Group-readable reused root key.
+    let loose_root = root.join("loose/root-keys");
+    fs::create_dir_all(&loose_root).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(root.join("loose"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&loose_root, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fs::copy(
+        out_a.join("root-keys/network-root-mldsa65.pem"),
+        loose_root.join("network-root-mldsa65.pem"),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            loose_root.join("network-root-mldsa65.pem"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+    }
+    let now = now_utc_us();
+    let err = load_reuse_keys(
+        &loose_root,
+        &out_a.join("ia-keys"),
+        &out_a.join(crate::config::v4::status_renewal::KEY_DIRECTORY),
+        [0x52; 16],
+        now,
+        now + 3_600_000_000,
+    )
+    .err().expect("permissive key must be refused");
+    assert!(err.contains("E_PROVISION_REUSE_KEY_PERMISSIONS"), "unexpected: {err}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+
+#[test]
+fn provision_preflight_rejects_symlink_and_conflicts_before_state() {
+    check_backend();
+    use std::os::unix::fs::PermissionsExt;
+    let root = provision_test_root("preflight");
+    let out = root.join("out");
+    let state = root.join("state");
+    ensure_0700_chain(&state).unwrap();
+    fs::create_dir_all(&out).unwrap();
+    fs::set_permissions(&out, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // 1. core.toml leaf is a symlink: rejected before checkpoint pinning.
+    std::os::unix::fs::symlink("elsewhere", out.join("core.toml")).unwrap();
+    let err = provision_to_dir_opts(
+        &out,
+        &state,
+        &ProvisionOptions { force: true, ..Default::default() },
+    )
+    .expect_err("symlinked core.toml must be refused");
+    assert!(err.contains("E_PROVISION_OUTPUT_SYMLINK"), "unexpected: {err}");
+    assert!(!state.join("manifest.checkpoint").exists(), "no pinned state may be left behind");
+    fs::remove_file(out.join("core.toml")).unwrap();
+
+    // 2. Existing outputs without --force: refused preflight, no state.
+    fs::write(out.join("core.toml"), b"old").unwrap();
+    fs::set_permissions(out.join("core.toml"), fs::Permissions::from_mode(0o600)).unwrap();
+    let err = provision_to_dir_opts(
+        &out,
+        &state,
+        &ProvisionOptions { force: false, ..Default::default() },
+    )
+    .expect_err("existing core.toml without force must be refused");
+    assert!(err.contains("E_PROVISION_OUTPUT_EXISTS"), "unexpected: {err}");
+    assert!(!state.join("manifest.checkpoint").exists());
+
+    // 3. Symlinked key subdirectory ancestor: refused, still no state.
+    fs::remove_file(out.join("core.toml")).unwrap();
+    let real_keys = root.join("real-root-keys");
+    fs::create_dir_all(&real_keys).unwrap();
+    std::os::unix::fs::symlink(&real_keys, out.join("root-keys")).unwrap();
+    let err = provision_to_dir_opts(
+        &out,
+        &state,
+        &ProvisionOptions { force: true, ..Default::default() },
+    )
+    .expect_err("symlinked root-keys dir must be refused");
+    assert!(err.contains("E_PROVISION_OUTPUT_SYMLINK"), "unexpected: {err}");
+    assert!(!state.join("manifest.checkpoint").exists());
+    fs::remove_file(out.join("root-keys")).unwrap();
+
+    // 4. A directory where edge.toml belongs: refused preflight.
+    fs::create_dir_all(out.join("edge.toml")).unwrap();
+    let err = provision_to_dir_opts(
+        &out,
+        &state,
+        &ProvisionOptions { force: true, ..Default::default() },
+    )
+    .expect_err("directory edge.toml must be refused");
+    assert!(err.contains("E_PROVISION_OUTPUT_NOT_FILE"), "unexpected: {err}");
+    assert!(!state.join("manifest.checkpoint").exists());
+    fs::remove_dir(out.join("edge.toml")).unwrap();
+
+    // 5. Clean run afterwards succeeds and leaves no staging files.
+    let (core_path, edge_path) = provision_to_dir_opts(
+        &out,
+        &state,
+        &ProvisionOptions { force: true, ..Default::default() },
+    )
+    .expect("clean rerun after refused preflights");
+    assert!(core_path.is_file() && edge_path.is_file());
+    assert!(state.join("manifest.checkpoint").exists());
+    for entry in fs::read_dir(&out).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(!name.contains("staging-"), "staging file left behind: {name}");
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn provision_force_replace_is_atomic_and_reuse_alias_rejected() {
+    check_backend();
+    use std::os::unix::fs::PermissionsExt;
+    let root = provision_test_root("atomic");
+    let out = root.join("out");
+    let state_a = root.join("state-a");
+    ensure_0700_chain(&state_a).unwrap();
+    let (core_a, _e) = provision_to_dir_opts(
+        &out,
+        &state_a,
+        &ProvisionOptions { force: true, ..Default::default() },
+    )
+    .expect("initial provision");
+    let first_core = fs::read(&core_a).unwrap();
+    let root_key = out.join("root-keys/network-root-mldsa65.pem");
+    let first_key = fs::read(&root_key).unwrap();
+
+    // --force rerun into a FRESH state dir replaces outputs wholesale;
+    // a mid-run failure would have been staged, never truncated. Simulate
+    // the failure path with a symlinked edge.toml leaf: the previous good
+    // core.toml/key must remain byte-identical.
+    let state_b = root.join("state-b");
+    ensure_0700_chain(&state_b).unwrap();
+    fs::remove_file(out.join("edge.toml")).unwrap();
+    std::os::unix::fs::symlink("nowhere", out.join("edge.toml")).unwrap();
+    let err = provision_to_dir_opts(
+        &out,
+        &state_b,
+        &ProvisionOptions { force: true, ..Default::default() },
+    )
+    .expect_err("symlinked edge.toml must be refused");
+    assert!(err.contains("E_PROVISION_OUTPUT_SYMLINK"), "unexpected: {err}");
+    assert_eq!(fs::read(&core_a).unwrap(), first_core, "previous core.toml must be intact");
+    assert_eq!(fs::read(&root_key).unwrap(), first_key, "previous key must be intact");
+    assert!(!state_b.join("manifest.checkpoint").exists());
+    fs::remove_file(out.join("edge.toml")).unwrap();
+
+    // --reuse-keys-from aliasing: output root-keys reached through a
+    // symlinked parent of the reuse source must be rejected, not silently
+    // treated as same-dir.
+    let alias_parent = root.join("alias-out");
+    fs::create_dir_all(&alias_parent).unwrap();
+    std::os::unix::fs::symlink(out.join("root-keys"), alias_parent.join("root-keys")).unwrap();
+    let state_c = root.join("state-c");
+    ensure_0700_chain(&state_c).unwrap();
+    let err = provision_to_dir_opts(
+        &alias_parent,
+        &state_c,
+        &ProvisionOptions {
+            reuse_dirs: Some((
+                out.join("root-keys"),
+                out.join("ia-keys"),
+                out.join(crate::config::v4::status_renewal::KEY_DIRECTORY),
+            )),
+            force: true,
+            ..Default::default()
+        },
+    )
+    .expect_err("aliased reuse destination must be refused");
+    assert!(
+        err.contains("E_PROVISION_OUTPUT_SYMLINK") || err.contains("E_PROVISION_REUSE_ALIAS"),
+        "unexpected: {err}"
+    );
+    assert!(!state_c.join("manifest.checkpoint").exists());
+    let _ = fs::set_permissions(&root, fs::Permissions::from_mode(0o700));
+    let _ = fs::remove_dir_all(&root);
+}

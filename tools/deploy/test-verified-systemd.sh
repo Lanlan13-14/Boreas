@@ -1,4 +1,12 @@
 #!/usr/bin/env bash
+# Fail closed before retired systemd setup or privileged operations.
+echo 'RETIRED: test-verified-systemd.sh uses retired legacy PKI and runtime paths; refusing to run.' >&2
+exit 2
+# RETIRED (P0-3): this harness provisioned its CA/materials/policy with the
+# retired legacy `boreas pki init-ca` / `issue-node` / `sign-policy` commands
+# and drove the retired v1-v3 daemon runtime. It is retired together with
+# those entries; v4 coverage lives in the config::v4 runtime tests and CI
+# binary smokes. Kept for history; do not wire into CI.
 # GitHub-hosted disposable Linux VM only. Provisioning needs administrator
 # permission; the actual unit, supervisor and daemon run as UID boreas.
 set -euo pipefail

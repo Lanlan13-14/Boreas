@@ -1044,9 +1044,12 @@ fn prepare_material(config: &Config, now_us: u64) -> Result<PreparedControl<()>,
         // Endpoint publication and identity bytes must name the same object.
         // Membership stores SHA-256 of the signed object's TBS. Hashing the
         // whole envelope would not match, so decode once and hash only TBS.
-        let tbs = boreas_proto::messages::SignedObject::decode(identity)
-            .map_err(|_| StartupError::CorePeerMismatch)?
-            .raw_tbs;
+        let tbs = boreas_proto::messages::SignedObject::decode_for_overlay(
+            identity,
+            policy.overlay_base(),
+        )
+        .map_err(|_| StartupError::CorePeerMismatch)?
+        .raw_tbs;
         if openssl::sha::sha256(&tbs) != member.identity_hash {
             return Err(StartupError::CorePeerMismatch);
         }
@@ -1648,7 +1651,7 @@ pub fn arm_local_status<A>(
             .map_err(|_| StartupError::Authority)?;
     }
     peer_trust
-        .verify_and_authorize(reconciliation.identity().raw_signed_object(), utc)
+        .verify_and_authorize_in_policy(reconciliation.identity().raw_signed_object(), &policy, utc)
         .map_err(|_| StartupError::CorePeerMismatch)?;
     // `verify_core_peer` revalidates every retained peer identity against
     // this trust and refuses one that is not the trust's current identity
@@ -1659,7 +1662,7 @@ pub fn arm_local_status<A>(
     // revalidation can prove the same object. Any failure refuses startup.
     for peer in &prepared.remote_peers {
         peer_trust
-            .verify_and_authorize(&peer.identity, utc)
+            .verify_and_authorize_in_policy(&peer.identity, &policy, utc)
             .map_err(|_| StartupError::CorePeerMismatch)?;
     }
     prepared.admission = Some(LocalAdmission {

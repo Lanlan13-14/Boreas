@@ -1,4 +1,10 @@
 #!/usr/bin/env bash
+# Fail closed before network namespaces, TUNs, or processes can be created.
+echo 'RETIRED: netns_daemon_smoke.sh depends on retired legacy PKI and daemon commands; refusing to run.' >&2
+exit 2
+# RETIRED (P0-3): this script drives retired legacy v1-v3 PKI/daemon CLI entries
+# (see crates/boreas-cli/src/main.rs LEGACY_PKI_RETIRED_SUBCOMMANDS). Kept for
+# history; do not wire into CI.
 # End-to-end Linux network-namespace verification of the real `boreas` binary:
 #   1. Offline PKI provisioning (`boreas pki init-ca` + `issue-node` + `verify-bundle`)
 #   2. Two isolated Linux network namespaces (`boreas-core-ns`, `boreas-edge-ns`)

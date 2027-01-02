@@ -629,11 +629,53 @@ impl Enrollment {
 
 /// Resource limits. Window and frame sizes are owned by the session contract and
 /// are deliberately absent here.
+///
+/// Runtime mapping (P2-2, stated exactly — no fake parameterization):
+/// * `streams_per_session` IS enforced: it becomes HELLO `max_streams`
+///   (`run.rs::hello_limits_for`), clipped against the peer's advertisement
+///   via `clip_limits` and validated against the local ceiling by
+///   `limits_within` in the HELLO exchange. Core-to-Core REVOKE/relay legs
+///   in `revocation_runtime.rs` cap it further at their session baselines
+///   (32), so a configured value above the baseline never widens those legs.
+/// * `sessions` IS enforced on the dynamic multi-session Core
+///   (`run_core_multi`): a slot is reserved on the control thread before
+///   the attach worker spawns (hence before any durable ATTACH commit or
+///   ADDRESS pool dispatch) and held until the session ends or the attach
+///   fails; at the limit the Edge is refused before ATTACH while live
+///   sessions keep running. Scope is exact: authenticated Edge sessions
+///   of this Core process (live + attaching) on the BUSINESS-enabled
+///   path. The business-disabled single-session path serves one session
+///   by construction, so any schema-valid limit (>= 1) cannot bind there;
+///   unauthenticated handshakes stay bounded by their own unrelated caps.
+/// * `buffer_bytes` is parsed, range-validated and rendered
+///   (`[limits]` in canonical output, `provision-mesh --limits-*`) but
+///   remains INERT at runtime, deliberately. Its only historical
+///   semantics are v3's process-global byte-admission pool
+///   (`boreas_tunnel::resource::Admission::reserve_bytes`, wired in
+///   `node_v3.rs` as `bytes_global`); the v4 session contract has no
+///   such pool — lane/connection windows are HELLO constants
+///   (`conn_window` 32 MiB, BUSINESS ceiling 16 MiB) and the per-session
+///   `MuxQueue` budgets are session-contract constants
+///   (`LANE_QUEUE_BYTES` 16 MiB/lane). Reusing `conn_window` for
+///   `buffer_bytes` would (a) refuse or break far below the reviewed
+///   baseline for small values and (b) still not be a memory cap: credit
+///   windows bound in-flight STREAM_DATA payload, not allocated bytes
+///   (frame headers, TLS/WSS buffers, TUN route queues and VecDeque
+///   overhead all sit outside them). A real enforcement therefore needs
+///   a process-global byte ledger across every v4 queue — a redesign,
+///   not a parameter bind. Do not claim it limits anything until then.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Limits {
     pub sessions: u16,
     pub streams_per_session: u16,
     pub buffer_bytes: usize,
+}
+
+impl Limits {
+    #[cfg(all(target_os = "linux", feature = "openssl-inner-tls"))]
+    pub(super) fn provision_toml(&self) -> String {
+        format!("\n[limits]\nsessions = {}\nstreams-per-session = {}\nbuffer-bytes = {}\n", self.sessions, self.streams_per_session, self.buffer_bytes)
+    }
 }
 
 impl Default for Limits {

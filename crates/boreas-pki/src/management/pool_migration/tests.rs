@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    NetworkPolicyError, NetworkRootPin,
+    NetworkRootPin,
     management::IssuerScope,
     root_authorization::{self, Purpose, RootAuthorizationCandidate, Scope},
     verify_network_policy,
@@ -143,10 +143,11 @@ impl Fixture {
 fn stages_verifiable_edge_and_core_but_does_not_activate_custom_policy() {
     let f = Fixture::new();
     let policy = f.policy(BASE, 3);
-    assert_eq!(
-        policy.require_default_runtime(),
-        Err(NetworkPolicyError::UnsupportedRuntimePrefix)
-    );
+    // The signed policy now yields a runtime context for its own base;
+    // activation still requires the policy-bound runtime entry point below
+    // (plain default-overlay verification keeps refusing the staged bytes).
+    let context = policy.require_v4_runtime().unwrap();
+    assert_eq!(context.overlay_base(), BASE);
     let mut core = f.source.clone();
     core.role = ObjectNodeRole::Core;
     core.home_core_id = 1;
@@ -185,6 +186,21 @@ fn stages_verifiable_edge_and_core_but_does_not_activate_custom_policy() {
         live.add_verified_issuer(&f.issuer).unwrap();
         assert!(live.verify_and_authorize(&staged, NOW).is_err());
         assert!(live.verify_and_authorize(&legacy, NOW).is_ok());
+        // Explicit policy-bound entry point admits the staged migration
+        // identity under this exact policy digest, and refuses it under a
+        // different-sequence policy.
+        let mut bound = ManagementTrust::new(NET);
+        bound.add_verified_issuer(&f.issuer).unwrap();
+        bound
+            .verify_and_authorize_in_policy(&staged, &context, NOW)
+            .unwrap();
+        let mut wrong = ManagementTrust::new(NET);
+        wrong.add_verified_issuer(&f.issuer).unwrap();
+        let other = f.policy(BASE, 4).require_v4_runtime().unwrap();
+        assert_eq!(
+            wrong.verify_and_authorize_in_policy(&staged, &other, NOW),
+            Err(Error::OverlayPolicyMismatch)
+        );
     }
 }
 

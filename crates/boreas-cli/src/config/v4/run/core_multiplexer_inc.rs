@@ -35,7 +35,82 @@ fn core_local_state_dir() -> Option<PathBuf> {
 /// accept queue until a worker finishes.
 const MAX_PENDING_HANDSHAKES: usize = 16;
 /// Authenticated devices attaching at the same time, waiting ones included.
+/// This bounds the pre-reservation queue only; it is NOT the configured
+/// `[limits].sessions` admission limit (see [`SessionSlots`]).
 const MAX_PENDING_ATTACHES: usize = 64;
+
+/// Reservation ledger for the configured `[limits].sessions` on the dynamic
+/// (multi-session, BUSINESS-enabled) Core.
+///
+/// Pure counting, mutated only on the control thread, so reservation and
+/// release are atomic with respect to competing attachment workers: a slot
+/// is reserved on the control thread BEFORE the attach worker is spawned
+/// (hence before any durable ATTACH commit or ADDRESS pool dispatch, the
+/// first irreversible steps), transferred from `attaching` to `live` when
+/// the sealed session is admitted, and released when the attachment fails
+/// or the live session ends. `used = live + attaching` therefore never
+/// exceeds the configured limit no matter how workers interleave, and a
+/// refused device never reaches ATTACH.
+///
+/// Scope, stated exactly: counts authenticated Edge sessions of this Core
+/// process (live plus attaching). It does not count unauthenticated
+/// handshakes (bounded separately by [`MAX_PENDING_HANDSHAKES`]), queued
+/// queued handshakes in `waiting` (bounded by [`MAX_PENDING_ATTACHES`]; they
+/// hold no reservation until the control thread clears them), Core-REVOKE
+/// or relay peers (never Edge sessions), or the single-session
+/// business-disabled Core path, which serves one session by construction
+/// so any schema-valid limit (>= 1) cannot bind there.
+///
+/// A limit of 0 — unreachable through the schema, which enforces
+/// `1..=SESSIONS_MAX` — refuses every reservation (fail closed); it is
+/// never silently widened to an unlimited or default value.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct SessionSlots {
+    live: usize,
+    attaching: usize,
+}
+
+impl SessionSlots {
+    const fn new() -> Self {
+        Self { live: 0, attaching: 0 }
+    }
+
+    const fn used(&self) -> usize {
+        self.live.saturating_add(self.attaching)
+    }
+
+    const fn has_room(&self, limit: usize) -> bool {
+        limit > 0 && self.used() < limit
+    }
+
+    /// Reserve one attach slot. Returns `false` — reserving nothing — when
+    /// the configured limit is already reached.
+    fn try_reserve_attach(&mut self, limit: usize) -> bool {
+        if !self.has_room(limit) {
+            return false;
+        }
+        self.attaching = self.attaching.saturating_add(1);
+        true
+    }
+
+    /// An attach worker finished and its sealed session was admitted:
+    /// the reservation becomes a live session (`used` is unchanged).
+    fn attach_succeeded(&mut self) {
+        self.attaching = self.attaching.saturating_sub(1);
+        self.live = self.live.saturating_add(1);
+    }
+
+    /// An attach worker failed (or could not be spawned): release its
+    /// reservation without touching live sessions.
+    fn attach_failed(&mut self) {
+        self.attaching = self.attaching.saturating_sub(1);
+    }
+
+    /// A live session ended and was retired by the control plane.
+    fn session_ended(&mut self) {
+        self.live = self.live.saturating_sub(1);
+    }
+}
 /// How long a device waits for its own previous session to be torn down.
 const SUPERSEDE_BUDGET: Duration = Duration::from_secs(5);
 /// How long an attachment waits for the pool owner's answer.
@@ -771,6 +846,8 @@ fn adopt_relay_controller_open(
         gate,
         wake,
         &grant,
+        boreas_pki::OverlayPrefix::new(policy.overlay_base(), boreas_pki::OverlayPrefix::PREFIX_LEN)
+            .map_err(|_| RunError::Permit("relay-overlay"))?,
         // Mono guard horizon: min(grant, directory, policy expiry) - now, ms.
         {
             let now_us = trusted_now_us().unwrap_or(0);
@@ -1144,6 +1221,12 @@ where
     let Body::Core(core) = &config.body else {
         return Err(RunError::RoleMismatch);
     };
+    // Configured `[limits].sessions` for this Core process. Schema-validated
+    // to `1..=SESSIONS_MAX` (default 256) before this point; the value is
+    // used verbatim — never clamped, widened or defaulted here. This is
+    // the dynamic multi-session path only; the business-disabled Core
+    // serves one session by construction (see `SessionSlots`).
+    let session_limit = usize::from(core.limits.sessions);
     let runtime_plan = RuntimePlan::new(&config).map_err(RunError::Plan)?;
     let plan = runtime_plan.as_core().ok_or(RunError::RoleMismatch)?;
     if listeners.is_empty() || listeners.len() > 2 || listeners.len() != plan.ingress().len() {
@@ -1161,8 +1244,14 @@ where
     let policy = provisioned.policy();
     let overlay = bl::overlay_from_policy(&policy).ok_or(RunError::Permit("overlay-prefix"))?;
     let core_vip = std::net::Ipv4Addr::from(
-        boreas_pki::expected_vip(provisioned.own_core().core_id(), 1, boreas_pki::NodeRole::Core)
-            .map_err(|_| RunError::Permit("core-vip-invalid"))?,
+        boreas_pki::expected_vip_in(
+            boreas_pki::OverlayPrefix::new(policy.overlay_base(), boreas_pki::OverlayPrefix::PREFIX_LEN)
+                .map_err(|_| RunError::Permit("core-vip-invalid"))?,
+            provisioned.own_core().core_id(),
+            1,
+            boreas_pki::NodeRole::Core,
+        )
+        .map_err(|_| RunError::Permit("core-vip-invalid"))?,
     );
     let mut network = core_shared_network(&config, provisioned_ref, core_vip)
         .inspect_err(|error| {
@@ -1258,6 +1347,10 @@ where
         }
 
         let mut sessions: std::collections::HashMap<[u8; 16], CoreSessionRecord> = std::collections::HashMap::new();
+        // `[limits].sessions` reservations (see `SessionSlots`): reserved
+        // before each attach worker spawns, live once admitted, released
+        // on failure or session end. Control-thread-only mutation.
+        let mut session_slots = SessionSlots::new();
         let mut pending_handshakes = 0usize;
         let mut attaching: std::collections::HashSet<DeviceKey> = std::collections::HashSet::new();
         let mut waiting: Vec<(CoreHandshake, Instant)> = Vec::new();
@@ -1635,6 +1728,23 @@ where
                         ));
                     }
                 }
+                // `[limits].sessions` admission, checked on this control
+                // thread BEFORE the attach worker spawns — hence before
+                // any durable ATTACH commit, ADDRESS pool dispatch or
+                // TUN/route install for this device. There is no
+                // wait-for-a-free-slot branch by design: capacity is a
+                // hard refusal, not queueing (queueing would let a full
+                // Core accumulate verified handshakes until
+                // `SUPERSEDE_BUDGET` and then refuse them anyway, and
+                // would starve the `waiting` head behind slow attaches).
+                // The peer sees a plain connection close and reconnects
+                // with backoff, exactly like other per-connection
+                // refusals; live sessions are never evicted to make room.
+                if !session_slots.try_reserve_attach(session_limit) {
+                    let _ = connections.remove(&handshake.connection);
+                    refusals.report("attach", &RunError::SessionLimit);
+                    continue;
+                }
                 let keepalive = match handshake.class {
                     V4Transport::Direct => plan.direct_ping_interval(),
                     V4Transport::Wss => plan.wss_ping_interval(),
@@ -1669,6 +1779,10 @@ where
                 if spawned.is_ok() {
                     attaching.insert(device);
                 } else {
+                    // No worker will ever report on the ready channel for
+                    // this reservation: release it here so the slot is not
+                    // leaked until process exit.
+                    session_slots.attach_failed();
                     connections.remove(&connection);
                 }
             }
@@ -1726,10 +1840,15 @@ where
                 let ReadyEdge { start, edge_ip, grant, admitted } = match result {
                     Ok(ready) => ready,
                     Err(error) => {
+                        session_slots.attach_failed();
                         refusals.report("attach", &error);
                         continue;
                     }
                 };
+                // The pre-spawn reservation becomes the live session's
+                // slot (`used` unchanged); released by `session_ended`
+                // when the data plane retires this session.
+                session_slots.attach_succeeded();
                 let utc = match observe_time(utc_floor) {
                     Ok(now) => now,
                     Err(error) => break 'run_core Err(error),
@@ -1794,6 +1913,7 @@ where
                         if let Some(record) = sessions.remove(&session_id) {
                             let thread = &mut data_plane[record.thread];
                             thread.sessions = thread.sessions.saturating_sub(1);
+                            session_slots.session_ended();
                         }
                     }
                     DataPlaneEvent::Fatal(reason) => break 'run_core Err(RunError::BusinessText(reason)),

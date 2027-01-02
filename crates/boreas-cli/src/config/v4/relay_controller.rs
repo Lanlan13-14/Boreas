@@ -139,6 +139,7 @@ impl RelayController {
         gate: RelayGate,
         wake: Arc<Wake>,
         grant: &boreas_pki::v4_core_relay::VerifiedCoreRelayGrant,
+        overlay: boreas_pki::OverlayPrefix,
         guard_valid_until_mono_ms: u64,
         epoch: Instant,
         initiator_open: Option<boreas_proto::v4::open::StreamOpen>,
@@ -172,6 +173,7 @@ impl RelayController {
             .spawn(move || {
                 RelayPump {
                     peer_core,
+                    overlay,
                     session,
                     crypto,
                     runtime,
@@ -241,6 +243,7 @@ impl Drop for RelayController {
 
 struct RelayPump {
     peer_core: u8,
+    overlay: boreas_pki::OverlayPrefix,
     session: BusinessSession,
     crypto: Arc<BusinessCrypto>,
     runtime: Arc<std::sync::Mutex<CoreRelayRuntime>>,
@@ -257,6 +260,7 @@ impl RelayPump {
     fn run(self) {
         let Self {
             peer_core,
+            overlay,
             session,
             crypto,
             runtime,
@@ -269,7 +273,7 @@ impl RelayPump {
             initiator_open,
         } = self;
         let leg = RelayLeg::new();
-        let destination = boreas_pki::expected_vip(peer_core, 1, boreas_pki::NodeRole::Core)
+        let destination = boreas_pki::expected_vip_in(overlay, peer_core, 1, boreas_pki::NodeRole::Core)
             .map(std::net::Ipv4Addr::from)
             .unwrap_or(std::net::Ipv4Addr::UNSPECIFIED);
         let authority = RelayPacketAuthority::new(runtime.clone(), peer_core, gate.clone());

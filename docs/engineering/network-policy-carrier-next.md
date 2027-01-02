@@ -1,3 +1,5 @@
+> **Update (P0-3):** `boreas pki verify-bundle` is retired (exit 2); the retained CLI surface is `boreas pki verify-policy`. Historical plan text below is kept for context.
+
 # Next slice: signed NetworkPolicy sidecar + CLI verifier
 
 **Scope:** implement an offline, opt-in verification slice only. It does not enable custom prefixes, change daemon behavior, revise the default material-file policy, or make policy presence the default. Keep existing `BRRB0001`/`RootsBundle` behavior unchanged. The existing `verify_network_policy(raw_tbs, ed_sig, mldsa_sig, pin, expected_net_id, now)` already verifies the exact candidate bytes and both signatures against a supplied `NetworkRootPin`; the next work should adapt bytes to that API, not add another trust model.
@@ -6,7 +8,7 @@
 
 - `RootsBundle` contains net ID, root public keys, and signed root-authorization records; `verify_material_dir_with_roots` decodes it and uses the bundled keys to construct the authorization trust chain. It currently does not verify a NetworkPolicy.
 - `NetworkRootPin::provisioned` accepts separately supplied DER, and `verify_network_policy` requires that pin and expected net ID explicitly. A bundle-sourced pin is not independent provenance.
-- The CLI currently exposes `boreas pki verify-bundle --material-dir ... [--roots ...] [--require-peer]`. Its default roots path is `<material-dir>/roots.cbor`; it does not expose policy verification. `pki_cmd.rs` is reached by `main.rs` dispatch under `pki`.
+- At the time of this historical design, the CLI exposed `boreas pki verify-bundle --material-dir ... [--roots ...] [--require-peer]` with `<material-dir>/roots.cbor` as its default. That CLI path is now retired. Use `boreas pki verify-policy --help` for the current offline policy verifier and its explicit independent pin inputs.
 - No behavior change should be made to whatever material-directory file allowlist is reviewed/used by callers. Do **not** add `network-policy.*` to the accepted material directory as part of this slice. Require an explicit `--policy-file` outside that directory (or a separately reviewed explicit path), so the new input cannot silently broaden a material bundle.
 
 ## Minimal API and carrier
