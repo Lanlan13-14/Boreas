@@ -590,7 +590,7 @@ fn core_handshake_worker(
             if admissions
                 .file_name()
                 .is_none_or(|name| name != super::super::edge_admission::DIRECTORY)
-                || super::super::static_reservation::check_admitted(&state_root, &material)
+                || super::super::static_reservation::check_admitted(state_root, &material)
                     .is_err()
             {
                 return None;
