@@ -1324,3 +1324,186 @@ fn core_peer_role_is_never_edge_attachable() {
     );
     assert_eq!(RunError::NamedCoreHop.code(), "E_RUNTIME_NAMED_CORE_HOP");
 }
+
+/// Multi-IP Direct domain dial: a resolver returning one dead and one live
+/// address must still connect (the same race `dial_wss` uses), a dead-only
+/// resolution must stay a retryable establishment error, and resolver
+/// failures map to the same retryable `V4TransportError::Resolve` kind WSS
+/// produces.
+#[test]
+fn dial_direct_resolved_races_candidates_and_resolve_is_retryable() {
+    use boreas_tunnel::v4_transport::{
+        SystemDialer, V4TransportError, dial_direct_resolved,
+    };
+    use boreas_tunnel::ws_endpoint::WsEndpointResolver;
+    use std::io;
+    use std::net::{SocketAddr, TcpListener};
+    use std::time::{Duration, Instant};
+
+    struct FixedResolver(Vec<SocketAddr>);
+    impl WsEndpointResolver for FixedResolver {
+        fn resolve(
+            &self,
+            _host: &str,
+            _port: u16,
+            _deadline: Instant,
+        ) -> io::Result<Vec<SocketAddr>> {
+            Ok(self.0.clone())
+        }
+    }
+    struct FailingResolver;
+    impl WsEndpointResolver for FailingResolver {
+        fn resolve(
+            &self,
+            _host: &str,
+            _port: u16,
+            _deadline: Instant,
+        ) -> io::Result<Vec<SocketAddr>> {
+            Err(io::Error::new(io::ErrorKind::NotFound, "no such host"))
+        }
+    }
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("listener");
+    let live: SocketAddr = listener.local_addr().unwrap();
+    // A port with nothing listening: binding then dropping yields a dead
+    // candidate that refuses fast instead of hanging the race.
+    let dead_port = TcpListener::bind(("127.0.0.1", 0))
+        .expect("probe listener")
+        .local_addr()
+        .unwrap()
+        .port();
+    let dead = SocketAddr::from(([127, 0, 0, 1], dead_port));
+    let deadline = Instant::now() + Duration::from_secs(5);
+
+    let resolver = FixedResolver(vec![dead, live]);
+    let session = dial_direct_resolved(
+        &SystemDialer,
+        &resolver,
+        "vpn.example.test",
+        live.port(),
+        deadline,
+    )
+    .expect("race must reach the live candidate");
+    assert_eq!(session.class(), V4Transport::Direct);
+
+    // Dead-only resolution fails as a dial error, not a panic.
+    let dead_only = FixedResolver(vec![dead]);
+    assert!(
+        dial_direct_resolved(
+            &SystemDialer,
+            &dead_only,
+            "vpn.example.test",
+            dead_port,
+            deadline,
+        )
+        .is_err()
+    );
+
+    // Resolver failure: exactly the WSS parity contract — a
+    // `V4TransportError::Resolve` that `retryable_establishment` treats as
+    // retryable, so a DNS outage at boot reconnects like any other
+    // establishment failure.
+    let failure = dial_direct_resolved(
+        &SystemDialer,
+        &FailingResolver,
+        "vpn.example.test",
+        7443,
+        deadline,
+    )
+    .expect_err("resolution failure");
+    assert!(
+        matches!(failure, V4TransportError::Resolve(_)),
+        "unexpected error: {failure:?}"
+    );
+    assert!(retryable_establishment(&RunError::Dial(failure)));
+
+    drop(session);
+}
+
+
+#[test]
+fn direct_domain_localhost_resolves_multiple_ips_and_completes_real_tls_handshake() {
+    use super::super::super::control_provision::{ProvisionOptions, provision_to_dir_opts, Entrance};
+    use super::super::super::material::{Material, ProvisionedMaterial};
+    use boreas_tunnel::v4_transport::{DirectIngress, SystemDialer, dial_direct_resolved};
+    use boreas_tunnel::v4_endpoint::V4Transport;
+    use std::time::Duration;
+    use boreas_tunnel::ws_endpoint::SystemWsEndpointResolver;
+
+    let localhost_ips: Vec<std::net::IpAddr> = std::net::ToSocketAddrs::to_socket_addrs(&("localhost", 0))
+        .map(|it| it.map(|sa| sa.ip()).collect())
+        .unwrap_or_default();
+    if !localhost_ips.contains(&std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)) {
+        // Environments without an /etc/hosts localhost mapping are outside scope.
+        return;
+    }
+
+    let root = std::env::temp_dir().join(format!("boreas-direct-domain-tls-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let free_port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+
+    // Provision a named Edge on the SAME root/system and rewrite its endpoint
+    // to the domain form `direct://localhost:<port>` (same canonical string as
+    // a domain `advertise`).
+    let state = root.join("state");
+    super::super::super::control_provision::ensure_0700_chain(&state).unwrap();
+    let opts = ProvisionOptions {
+        entrance: Entrance::public(
+            &format!("direct://127.0.0.1:{free_port}").parse().unwrap(),
+            None,
+            None,
+        ).unwrap(),
+        force: true,
+        ..Default::default()
+    };
+    let (core_path, edge_path) = provision_to_dir_opts(&root.join("cfg"), &state, &opts).expect("provision domain test pair");
+    let core_cfg = crate::config::v4::load::load(&core_path).unwrap().config;
+    let mut edge_raw = std::fs::read_to_string(&edge_path).unwrap();
+    edge_raw = edge_raw.replace(&format!("direct://127.0.0.1:{free_port}"), &format!("direct://localhost:{free_port}"));
+    let edge_path2 = root.join("edge-domain.toml");
+    std::fs::write(&edge_path2, edge_raw).unwrap();
+    std::fs::set_permissions(&edge_path2, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let edge_cfg = crate::config::v4::load::load(&edge_path2).unwrap().config;
+    match &edge_cfg.body { crate::config::v4::model::Body::Edge(b) => assert_eq!(b.endpoint.as_str(), format!("direct://localhost:{free_port}")), _ => unreachable!() }
+
+    let core_prov = match Material::from_config(&core_cfg).unwrap().provision(now_utc_us_for_test()).unwrap() {
+        ProvisionedMaterial::Core(c) => c,
+        _ => unreachable!(),
+    };
+    let edge_prov = match Material::from_config(&edge_cfg).unwrap().provision(now_utc_us_for_test()).unwrap() {
+        ProvisionedMaterial::Edge(e) => e,
+        _ => unreachable!(),
+    };
+
+    let listener = std::net::TcpListener::bind(("127.0.0.1", free_port)).unwrap();
+    let acceptor = core_prov.core_acceptor().unwrap();
+    let client = edge_prov.edge_client().unwrap();
+    let handshake_now = now_utc_us_for_test();
+
+    std::thread::scope(|s| {
+        let server = s.spawn(|| {
+            let (tcp, _) = listener.accept().unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let transport = DirectIngress::new().accept(tcp, deadline).unwrap();
+            acceptor.accept(transport, handshake_now).expect("Core accepts domain-dialed Edge")
+        });
+        // Bind only 127.0.0.1 (never ::1) -> domain resolves to both ::1 and 127.0.0.1;
+        // multi-address race must still land on the reachable 127.0.0.1.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let transport = dial_direct_resolved(&SystemDialer, &SystemWsEndpointResolver, "localhost", free_port, deadline)
+            .expect("direct://localhost multi-IP dial");
+        assert_eq!(transport.class(), V4Transport::Direct);
+        let inner = client.connect(transport, handshake_now).expect("Edge inner handshake over domain dial");
+        drop(inner);
+        server.join().unwrap();
+    });
+
+    let _ = std::fs::remove_dir_all(&root);
+
+}
+
+fn now_utc_us_for_test() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros() as u64
+}

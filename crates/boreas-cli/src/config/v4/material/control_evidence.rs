@@ -8,8 +8,6 @@
 //! malformed present set are different errors. Nothing here opens a socket,
 //! creates a ledger or treats a local file token as a distributed fence.
 
-use std::net::SocketAddr;
-
 use boreas_pki::v4_core_trust::{self as core_trust, CoreHopStatement};
 use boreas_pki::v4_current_authority::Manifest;
 use boreas_proto::node_directory::{self, Endpoints, Locator, Service};
@@ -429,16 +427,12 @@ fn parse_endpoints(value: &Value) -> Result<Vec<u8>, MaterialError> {
         if url.len() > MAX_URL {
             return Err(MaterialError::ControlEvidenceInvalid);
         }
+        // `validate_url` is the whole locator grammar here: it already
+        // refuses a zero port, an unspecified IP and bad syntax for
+        // `direct://`, and it accepts DNS hostname hosts. A second
+        // `SocketAddr` re-parse would reject valid domain locators, so
+        // there is deliberately no redundant block.
         node_directory::validate_url(url).map_err(|_| MaterialError::ControlEvidenceInvalid)?;
-        // Direct addresses must also satisfy the deployment locator grammar.
-        if let Some(address) = url.strip_prefix("direct://") {
-            let address: SocketAddr = address
-                .parse()
-                .map_err(|_| MaterialError::ControlEvidenceInvalid)?;
-            if address.port() == 0 {
-                return Err(MaterialError::ControlEvidenceInvalid);
-            }
-        }
         let region = required_str(locator, "region")?;
         if region.len() > MAX_REGION {
             return Err(MaterialError::ControlEvidenceInvalid);

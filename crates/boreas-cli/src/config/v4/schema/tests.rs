@@ -739,7 +739,19 @@ fn locator_rejections_are_classified_into_three_classes() {
             ErrorCode::EndpointUnsupportedScheme,
         ),
         (
-            "direct://core.example.com:7443",
+            "direct://core.example.com",
+            ErrorCode::EndpointInvalidDirect,
+        ),
+        (
+            "direct://core.example.com:7443/path",
+            ErrorCode::EndpointInvalidDirect,
+        ),
+        (
+            "direct://-bad.example.com:7443",
+            ErrorCode::EndpointInvalidDirect,
+        ),
+        (
+            "direct://bad..example.com:7443",
             ErrorCode::EndpointInvalidDirect,
         ),
         ("direct://0.0.0.0:7443", ErrorCode::EndpointInvalidDirect),
@@ -766,6 +778,34 @@ fn locator_rejections_are_classified_into_three_classes() {
 fn locator_canonical_forms_are_owned_by_v4_endpoint() {
     // These assertions describe V4Endpoint's canonicalization rules. A failure
     // here is a locator-module change, not a schema change.
+    // Direct domain locators: Edge endpoint AND Core advertise both accept
+    // them (the bind `address` stays an IP literal on the Core side).
+    let domain_edge = accepted(&EDGE.replace(
+        "direct://203.0.113.10:7443",
+        "direct://vpn.example.test:7443",
+    ));
+    assert_eq!(
+        edge(&domain_edge).endpoint.as_str(),
+        "direct://vpn.example.test:7443"
+    );
+    let domain_core = accepted(&CORE_DIRECT.replace(
+        "direct://203.0.113.10:7443",
+        "direct://vpn.example.test:7443",
+    ));
+    assert_eq!(
+        core(&domain_core).listeners[0].advertise.as_str(),
+        "direct://vpn.example.test:7443"
+    );
+    // A hostname listen.address is still refused: binds are local sockets.
+    let bad_bind = CORE_DIRECT.replace(
+        "address = \"0.0.0.0:7443\"",
+        "address = \"vpn.example.test:7443\"",
+    );
+    assert!(matches!(
+        rejected(&bad_bind).code,
+        ErrorCode::ListenerBindInvalid | ErrorCode::CanonicalForm | ErrorCode::TypeMismatch
+    ));
+
     let wss = accepted(&EDGE.replace("direct://203.0.113.10:7443", "wss://core.example.com"));
     assert_eq!(edge(&wss).endpoint.as_str(), "wss://core.example.com/");
 

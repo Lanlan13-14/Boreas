@@ -41,15 +41,20 @@ boreas /etc/boreas/node.toml
 | WSS 遇到 HTTP 重定向 | 支持 301/302/307/308，最多跟随 5 次；禁止 wss→ws 降级；循环拒绝；每次跟随重新拨号+TLS+升级 | 不用配，客户端自动跟随 |
 | 域名解析出多个 IP | 系统解析器结果去重，最多取 16 个；每批最多 4 个 TCP 握手竞速，首个成功后 25ms 内选最快 TCP 连接（非 ICMP RTT 或 TLS/HTTP 总延迟；单批 500ms）。TLS/upgrade 只在胜者上进行，后续失败不回退同批其他 IP | 自动，无须配置 |
 | 浏览器打开 WSS 地址看到内置页 | `fallback-page = true` 时，不带 Upgrade 头的 GET/HEAD（任意合法路径，常用 `/`）返回内置静态页；不发重定向 | Core WSS `[[listen]].fallback-page` |
-| Direct 用域名 | 不支持：`direct://` 只接受 IP 字面量 `direct://IP:port` | — |
+| Direct 用域名 | 支持：Edge `endpoint` 与 Core `[[listen]].advertise` 可写 `direct://域名:端口`，拨号时系统解析器解析（A/AAAA/CNAME），多 IP 与 WSS 完全同一逻辑（最多 16 个去重地址、每批最多 4 个竞速、非阻塞 TCP 竞速选最快，不做 HTTP/TLS 重定向）；`--advertise direct://域名:端口` 同样适用于 `provision-core`（绑定 `0.0.0.0:端口`） | Edge `endpoint`、Core `[[listen]].advertise`、`provision-core --advertise` |
 | Core 监听写域名 | 不支持：`listen.address` 只接受 IP:port 字面量 | — |
 | 隧道路径随机化/轮换 | 不支持：没有 `random-path` 路径控制；路径只由 `advertise`/`endpoint` 决定 | — |
 | 静态地址分配 | 支持静态指派；动态地址池支持经签名材料校验的租约分配 | Edge `address`、Core `[addressing]`、`[hop]` 动态材料 |
 | 动态地址生命周期 | 支持首次分配、签名确认、持久化客户端状态、续租与释放；Core 地址池 owner 按进程常驻 | Core/Edge `[hop]` 动态材料、`[business].renew-before-seconds` |
 | BUSINESS IPv4 转发 | 支持 Linux TUN 上经 E2E 加密、ACL 和有效期检查的 UDP/TCP 转发；默认启用，`[business].enabled = false` 可关闭 | `[business]`、`RouteGrant`、TUN |
 
-> 域名 / DNS / 重定向属于 **endpoint 连接层**（`advertise`/`endpoint` locator）；
-> Edge 的 `address = "10.20.1.20/32"` 始终是 overlay 地址。
+> 域名 / DNS / 重定向属于 **endpoint 连接层**（`advertise`/`endpoint` locator，
+> Direct 与 WSS 都可写域名）；Edge 的 `address = "10.20.1.20/32"` 始终是
+> overlay 地址，与 locator 域名无关。
+>
+> **安全边界**：域名只作为寻址入口。连接建立后仍通过根签名 `core-hop`
+> 公钥指纹严格认证目标 Core（ML-DSA 证书 SPKI 校验并与 `core-hop` 绑定），
+> 因此 DNS 劫持/污染只能导致连不上（可用性风险），不能让伪造 Core 通过认证。
 
 ## 完整示例
 
@@ -150,8 +155,12 @@ buffer-bytes = 33554432
 
 Edge 要拨的唯一 Core 地址，两种写法支持边界不同：
 
-- `direct://203.0.113.10:7443`：**只接受 IP 字面量**（IPv4 或带括号的 IPv6）
-  + 非零端口。域名直接拒绝（`direct://vpn.example.com:7443` 不行）。
+- `direct://203.0.113.10:7443`：接受 IP 字面量（IPv4 或带括号的 IPv6）或 DNS 域名
+  （`direct://vpn.example.com:7443`）+ 非零端口；禁止路径、query、fragment、
+  userinfo。拨号时域名经系统解析器解析（A/AAAA/CNAME），多 IP 竞速逻辑与 WSS
+  完全相同（上限 16 个去重地址、每批最多 4 个、非阻塞 TCP 竞速选最快；Direct
+  无 HTTP/TLS 层，不做重定向）。`provision-core --advertise direct://域名:端口`
+  同样可用（本机绑定为 `0.0.0.0:端口`，域名串绝不当本机绑定地址解析）。
 - `wss://vpn.example.com/tunnel`：**接受 DNS hostname 或 IP 字面量** + 可选端口
   （省略默认 443）+ 路径。拨号时用系统解析器解析 hostname（A/AAAA）；
   运营方在 DNS 管理端配 CNAME/A/AAAA 指向可达 Core（CNAME 在 DNS 层，不在 TOML）；解析结果须能连到 Core。TLS 证书按 hostname 校验
@@ -252,7 +261,8 @@ Core 本机绑定 socket，如 `0.0.0.0:7443`。**只接受 IP:port 字面量，
 ### `advertise` — 字符串 / 必填 / 无默认
 
 Edge 实际拨号的公开 locator，scheme 必须与 `transport` 一致：direct 用
-`direct://203.0.113.10:7443`（IP 字面量），wss 用
+`direct://203.0.113.10:7443`（IP 字面量）或 `direct://vpn.example.com:7443`
+（域名，拨号时系统解析，与 WSS 同一多 IP 竞速逻辑），wss 用
 `wss://vpn.example.com/tunnel`（可域名，拨号时系统解析）。与 `address` 的区别：
 “本机听” vs “别人怎么找到我”，NAT/域名场景最易弄反。
 两条 listener 同端口须能证明不重叠；常规做法是 direct 与 wss 用不同端口。

@@ -227,13 +227,20 @@ impl Entrance {
         port: Option<u16>,
         tls: Option<(String, String)>,
     ) -> Result<Self, String> {
+        // A Direct domain locator (`direct://vpn.example.com:7443`) is an
+        // addressing entry only: the local bind stays the IPv4 wildcard on
+        // the advertised port (or `--port`), exactly like a WSS locator
+        // behind a CDN. A domain string is never parsed as a local bind.
         let (any, advertised) = match (endpoint.direct_address(), endpoint.wss_url()) {
             (Some(address), _) if address.is_ipv6() => {
                 (IpAddr::from(Ipv6Addr::UNSPECIFIED), address.port())
             }
             (Some(address), _) => (Ipv4Addr::UNSPECIFIED.into(), address.port()),
             (None, Some(url)) => (Ipv4Addr::UNSPECIFIED.into(), url.port()),
-            (None, None) => return Err("unsupported endpoint".into()),
+            (None, None) => match endpoint.direct_host_port() {
+                Some((_, port)) => (Ipv4Addr::UNSPECIFIED.into(), port),
+                None => return Err("unsupported endpoint".into()),
+            },
         };
         match (endpoint.transport(), &tls) {
             (V4Transport::Direct, None) => {}

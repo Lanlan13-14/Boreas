@@ -172,6 +172,7 @@ fn core_direct_ingress_keeps_both_local_intervals_for_core_to_core_egress() {
         egress.direct_address(),
         Some("198.51.100.9:7443".parse().unwrap())
     );
+    assert_eq!(egress.direct_host_port(), Some(("198.51.100.9", 7443)));
     assert_eq!(egress.ping_interval().seconds(), 120);
     assert!(egress.wss().is_none());
 
@@ -284,8 +285,41 @@ fn edge_direct_uses_selected_direct_interval_only() {
         outgoing.direct_address(),
         Some("203.0.113.10:7443".parse().unwrap())
     );
+    assert_eq!(outgoing.direct_host_port(), Some(("203.0.113.10", 7443)));
     assert_eq!(outgoing.ping_interval().seconds(), 120);
     assert!(outgoing.wss().is_none());
+}
+
+#[test]
+fn edge_direct_domain_keeps_host_through_planning() {
+    // A Direct domain locator must survive planning as host+port (no
+    // SocketAddr is fabricated); resolution happens only at dial time.
+    let source = EDGE_DIRECT.replace(
+        "direct://203.0.113.10:7443",
+        "direct://vpn.example.test:7443",
+    );
+    let config = load(&source);
+    let plan = RuntimePlan::new(&config).expect("plan");
+    let outgoing = plan.as_edge().expect("Edge plan").outgoing();
+    assert_eq!(outgoing.transport(), Transport::Direct);
+    assert_eq!(outgoing.direct_address(), None);
+    assert_eq!(
+        outgoing.direct_host_port(),
+        Some(("vpn.example.test", 7443))
+    );
+    assert_eq!(outgoing.ping_interval().seconds(), 120);
+
+    // Core-to-Core egress from a domain locator keeps the same shape.
+    let core_config = load(CORE_DIRECT);
+    let core_plan = RuntimePlan::new(&core_config).expect("plan");
+    let core = core_plan.as_core().expect("Core plan");
+    let domain_peer: V4Endpoint = "direct://peer.example.test:7443".parse().unwrap();
+    let egress = core.egress(&domain_peer).expect("Direct domain egress");
+    assert_eq!(egress.direct_address(), None);
+    assert_eq!(
+        egress.direct_host_port(),
+        Some(("peer.example.test", 7443))
+    );
 }
 
 #[test]

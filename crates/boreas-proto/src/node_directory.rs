@@ -35,9 +35,42 @@ impl Membership{
  pub fn decode(raw:&[u8])->Result<Self,Error>{let mut r=Reader::new(raw)?;let(net,root,policy)=(r.array()?,r.array()?,r.array()?);let(seq,issued,expires)=(r.u64()?,r.u64()?,r.u64()?);let count=r.byte()?;if count>16{return Err(Error::Length);}let mut members=Vec::new();for _ in 0..count{members.push(Member{core:r.byte()?,identity_generation:r.u64()?,identity_hash:r.array()?});}r.done()?;let value=Self{net,root,policy,seq,issued,expires,members};if value.encode()?!=raw{return Err(Error::Canonical);}Ok(value)}
 }
 /// Strict transport-class syntax; DNS is never resolved by parsing or signing.
+fn is_usable_direct_ip(ip: std::net::IpAddr) -> bool {
+ let ip = ip.to_canonical();
+ if ip.is_unspecified() || ip.is_multicast() { return false; }
+ match ip {
+  std::net::IpAddr::V4(v4) => !v4.is_broadcast(),
+  std::net::IpAddr::V6(v6) => !v6.is_unicast_link_local(),
+ }
+}
 pub fn validate_url(value:&str)->Result<(),Error>{
  if value.len()>1024||!value.is_ascii()||value.bytes().any(|b|b<=32||b>=127)||value.contains(['@','#','\\']){return Err(Error::Invalid);}
- if let Some(address)=value.strip_prefix("direct://"){let address:SocketAddr=address.parse().map_err(|_|Error::Invalid)?;if address.port()==0||address.ip().is_unspecified()||address.ip().is_multicast(){return Err(Error::Invalid);}return Ok(());}
+ if let Some(authority) = value.strip_prefix("direct://") {
+  if authority.is_empty() || value.len() > 1024 || authority.contains('%') || authority.bytes().any(|b| matches!(b, b'?' | b'/' | b'\\' | b'[' | b']') && !authority.starts_with('[')) { return Err(Error::Invalid); }
+  if authority.starts_with('[') {
+   if !authority.contains(']') { return Err(Error::Invalid); }
+   let address: SocketAddr = authority.parse().map_err(|_| Error::Invalid)?;
+   if address.port() == 0 || !is_usable_direct_ip(address.ip()) { return Err(Error::Invalid); }
+   return Ok(());
+  }
+  let (host, port) = authority.rsplit_once(':').ok_or(Error::Invalid)?;
+  if host.is_empty() || host.contains(':') || host.contains('[') || host.contains(']') || port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) { return Err(Error::Invalid); }
+  let port: u16 = port.parse().map_err(|_| Error::Invalid)?;
+  if port == 0 { return Err(Error::Invalid); }
+  if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+   if !is_usable_direct_ip(ip) { return Err(Error::Invalid); }
+   return Ok(());
+  }
+  if host.len() > 253 || host.ends_with('.') { return Err(Error::Invalid); }
+  let labels: Vec<&str> = host.split('.').collect();
+  if labels.iter().all(|label| label.bytes().all(|b| b.is_ascii_digit())) { return Err(Error::Invalid); }
+  for label in labels {
+   if label.is_empty() || label.len() > 63 || label.starts_with('-') || label.ends_with('-') || !label.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+    return Err(Error::Invalid);
+   }
+  }
+  return Ok(());
+ }
  let rest=value.strip_prefix("wss://").ok_or(Error::Invalid)?;let authority=rest.split(['/', '?']).next().ok_or(Error::Invalid)?;
  if authority.is_empty(){return Err(Error::Invalid);}let(host,port)=if authority.starts_with('['){let end=authority.find(']').ok_or(Error::Invalid)?;let host=&authority[1..end];host.parse::<std::net::Ipv6Addr>().map_err(|_|Error::Invalid)?;let suffix=&authority[end+1..];(host,if suffix.is_empty(){None}else{Some(suffix.strip_prefix(':').ok_or(Error::Invalid)?)})}else{let mut parts=authority.split(':');let host=parts.next().ok_or(Error::Invalid)?;let port=parts.next();if parts.next().is_some(){return Err(Error::Invalid);}(host,port)};
  if host.is_empty()||(!host.contains(':')&&host.split('.').any(|s|s.is_empty()||s.len()>63||s.starts_with('-')||s.ends_with('-')||!s.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'))){return Err(Error::Invalid);}
@@ -81,5 +114,5 @@ use super::Service;
      assert_ne!(input, legacy);
  }
  #[test]fn rejects_order_duplicates_trailing_bytes_and_type_confusion(){let mut candidate=members();candidate.members.push(candidate.members[0].clone());assert!(candidate.encode().is_err());let mut raw=members().encode().unwrap();raw.push(0);assert!(Membership::decode(&raw).is_err());let mut candidate_endpoints=endpoints();candidate_endpoints.locators.push(candidate_endpoints.locators[0].clone());assert!(candidate_endpoints.encode().is_err());assert!(signature_input(MEMBERSHIP_TYPE,&endpoints().encode().unwrap()).is_err());assert!(signature_input(7,&members().encode().unwrap()).is_err());}
- #[test]fn locators_reject_non_cdn_tls_and_ambiguous_url(){for url in["direct://[::1]:8","wss://cdn.example.test/tunnel?x=1"]{validate_url(url).unwrap();}for url in["tls://host:443","ws://host/","https://host/","wss://user@host/","wss://host/#x","wss://host/%xx","wss://host:0/","direct://0.0.0.0:8","direct://host:7"]{assert!(validate_url(url).is_err(),"{url}");}}
+ #[test]fn locators_reject_non_cdn_tls_and_ambiguous_url(){for url in["direct://[::1]:8","direct://core1.example.test:7443","direct://127.0.0.1:7443","wss://cdn.example.test/tunnel?x=1"]{validate_url(url).unwrap();}for url in["tls://host:443","ws://host/","https://host/","wss://user@host/","wss://host/#x","wss://host/%xx","wss://host:0/","direct://0.0.0.0:8","direct://[::]:4","direct://host","direct://bad-host-:7","direct://:7","direct://host:0","direct://-bad:443","direct://a..b:443","direct://user@host:443","direct://host:443/path","direct://CORE1.example.test:7443","direct://core1.example.test.:7443"]{assert!(validate_url(url).is_err(),"{url}");}}
 }

@@ -43,7 +43,7 @@ accept = []
 advertise = []
 ```
 
-An Edge's `endpoint` uses `direct://IP:port` (IP literal only) or `wss://host[:port]/path` (hostname or IP). DNS/CNAME, multi-IP TCP racing, WSS HTTP redirects and listener options are documented in the [detailed v4 configuration reference](config/README.en.md). A static Edge uses a network-admin-issued IPv4 `/32` `address` plus matching `static-assignment` material. A dynamic Edge omits top-level `address` and `static-assignment*`, supplies the complete 21-key signed dynamic `[hop]` bundle (directory, fence, device identity, issuer authorization, epochs, lease durations and pinned anti-rollback heads), and provides matching `device-mldsa65-private` / `device-mldsa65-private` keys in `[credential]`.
+An Edge's `endpoint` uses `direct://host:port` (IPv4/IPv6 literal or DNS hostname) or `wss://host[:port]/path` (hostname or IP). DNS/CNAME, multi-IP TCP racing, WSS HTTP redirects and listener options are documented in the [detailed v4 configuration reference](config/README.en.md). A static Edge uses a network-admin-issued IPv4 `/32` `address` plus matching `static-assignment` material. A dynamic Edge omits top-level `address` and `static-assignment*`, supplies the complete 21-key signed dynamic `[hop]` bundle (directory, fence, device identity, issuer authorization, epochs, lease durations and pinned anti-rollback heads), and provides matching `device-mldsa65-private` / `device-mldsa65-private` keys in `[credential]`.
 
 ## Core
 
@@ -81,7 +81,7 @@ advertise = []
 enabled = false
 ```
 
-An Edge's `endpoint` uses `direct://IP:port` (IP literal only) or `wss://host[:port]/path` (hostname or IP). DNS/CNAME, multi-IP TCP racing, WSS HTTP redirects and listener options are documented in the [detailed v4 configuration reference](config/README.en.md). Edge uses a network-admin-issued static IPv4 `/32` and matching assignment material.
+An Edge's `endpoint` uses `direct://host:port` (IPv4/IPv6 literal or DNS hostname) or `wss://host[:port]/path` (hostname or IP). DNS/CNAME, multi-IP TCP racing, WSS HTTP redirects and listener options are documented in the [detailed v4 configuration reference](config/README.en.md). Edge uses a network-admin-issued static IPv4 `/32` and matching assignment material.
 
 ## Listeners and Core control
 

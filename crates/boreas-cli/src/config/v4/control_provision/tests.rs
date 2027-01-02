@@ -434,6 +434,20 @@ fn an_advertised_address_is_signed_and_handed_to_edges() {
         (&wss, Some(8443), tls, "0.0.0.0:8443"),
         (&direct, None, None, "0.0.0.0:7443"),
         (&"direct://[2001:db8::1]:7443".parse().unwrap(), None, None, "[::]:7443"),
+        // Domain Direct advertise: bind stays the IPv4 wildcard; the domain
+        // is addressing only and is never parsed as a local bind address.
+        (
+            &"direct://vpn.example.test:7443".parse().unwrap(),
+            None,
+            None,
+            "0.0.0.0:7443",
+        ),
+        (
+            &"direct://vpn.example.test:7443".parse().unwrap(),
+            Some(19443),
+            None,
+            "0.0.0.0:19443",
+        ),
     ];
     for (index, (endpoint, port, tls, bind)) in cases.into_iter().enumerate() {
         let (out, state) = (root.join(format!("out-{index}")), root.join(format!("state-{index}")));

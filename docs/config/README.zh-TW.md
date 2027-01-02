@@ -70,15 +70,20 @@ boreas /etc/boreas/node.toml
 | WSS 遇到 HTTP 重定向 | 支持 301/302/307/308，最多跟隨 5 次；禁止 wss→ws 降級；循環拒絕；每次跟隨重新撥號+TLS+升級 | 不用配，客戶端自動跟隨 |
 | 域名解析出多個 IP | 系統解析器結果去重，最多取 16 個；每批最多 4 個 TCP 握手競速，首個成功後 25ms 內選最快 TCP 連線（非 ICMP RTT 或 TLS/HTTP 總延遲；單批 500ms）。TLS/upgrade 只在勝者上進行，後續失敗不回退同批其他 IP | 自動，無須設定 |
 | 瀏覽器打開 WSS 地址看到內建頁 | `fallback-page = true` 時，不帶 Upgrade 頭的 GET/HEAD（任意合法路徑，常用 `/`）回傳內建靜態頁；不發重定向 | Core WSS `[[listen]].fallback-page` |
-| Direct 用域名 | 不支持：`direct://` 只接受 IP 字面量 `direct://IP:port` | — |
+| Direct 用域名 | 支持：Edge `endpoint` 與 Core `[[listen]].advertise` 可寫 `direct://域名:端口`，撥號時系統解析器解析（A/AAAA/CNAME），多 IP 與 WSS 完全同一邏輯（最多 16 個去重地址、每批最多 4 個競速、非阻塞 TCP 競速選最快，不做 HTTP/TLS 重定向）；`--advertise direct://域名:端口` 同樣適用於 `provision-core`（綁定 `0.0.0.0:端口`） | Edge `endpoint`、Core `[[listen]].advertise`、`provision-core --advertise` |
 | Core 監聽寫域名 | 不支持：`listen.address` 只接受 IP:port 字面量 | — |
 | 隧道路徑隨機化/輪換 | 不支持：沒有 `random-path` 路徑控制；路徑只由 `advertise`/`endpoint` 決定 | — |
 | 靜態位址分配 | 支援：Edge `address` 與 Core `[addressing].static` 預留及簽章指派一致 | Edge `address`、Core `[addressing]`、`[hop]` 靜態指派 |
 | 動態位址租約 | 支援：Core 進程級位址池 owner 負責分配、簽章 ACK、持久化、續租與釋放 | Core `[addressing].dynamic`/`pool`、雙端動態 `[hop]` 材料 |
 | BUSINESS IPv4 轉發 | 支援：明確啟用 `[business]` 後，經 E2E 加密、ACL 與簽章 `RouteGrant` 在 Linux TUN 轉發 UDP/TCP | `[business]`、`RouteGrant`、Linux TUN |
 
-> 域名 / DNS / 重定向屬於 **endpoint 連接層**（`advertise`/`endpoint` locator）；
-> Edge 的 `address = "10.20.1.20/32"` 始終是 overlay 地址。
+> 域名 / DNS / 重定向屬於 **endpoint 連接層**（`advertise`/`endpoint` locator，
+> Direct 與 WSS 都可寫域名）；Edge 的 `address = "10.20.1.20/32"` 始終是
+> overlay 地址，與 locator 域名無關。
+>
+> **安全邊界**：域名只作為尋址入口。連線建立後仍通過根簽名 `core-hop`
+> 公鑰指紋嚴格認證目標 Core（ML-DSA 證書 SPKI 校驗並與 `core-hop` 綁定），
+> 因此 DNS 劫持/污染只能導致連不上（可用性風險），不能讓偽造 Core 通過認證。
 
 ## Edge 最小結構樣例（schema fixture）
 
@@ -99,7 +104,7 @@ policy = "fixture-policy"
 
 欄位角色：
 
-- `endpoint` (Edge 必填、Core 禁止)：`direct://IP:port` 只接受 IP 字面值，`wss://host[:port][/path]` 接受 DNS hostname 或 IP；WSS 默认端口 443。DNS 由系统 resolver 解析 A/AAAA，CNAME 在 DNS 控制台配置，TOML 没有 CNAME 字段。TLS 以原 hostname 校验证书；IP 字面值按 IP SAN 校验。locator 最长 1024 ASCII 字节；禁止 query、fragment、userinfo。必须与 Core 的 `advertise` 完全相同。
+- `endpoint` (Edge 必填、Core 禁止)：`direct://IP或域名:port` 接受 IP 字面值或 DNS hostname（撥號時解析，多 IP 競速與 WSS 相同邏輯；不做 HTTP/TLS 重定向），`wss://host[:port][/path]` 接受 DNS hostname 或 IP；WSS 默认端口 443。DNS 由系统 resolver 解析 A/AAAA，CNAME 在 DNS 控制台配置，TOML 没有 CNAME 字段。TLS 以原 hostname 校验证书；IP 字面值按 IP SAN 校验。locator 最长 1024 ASCII 字节；禁止 query、fragment、userinfo。必须与 Core 的 `advertise` 完全相同。
 - `address`（可選）：靜態 overlay 地址，須為規範化 `/32` 主機地址
   （`E_ADDRESS_NOT_HOST32`）。填寫時必須與 Core `[addressing].static` 中同一簽章指派條目一致；
   省略時走動態租約路徑，Edge 攜帶完整簽章動態 `[hop]` 束與 `[credential]` 裝置私鑰，由 Core 進程級位址池 owner 發放租約。
