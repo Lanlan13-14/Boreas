@@ -589,7 +589,8 @@ mod tests {
             state_dir: dir.join("core-state"),
             now_us: now,
             validity_us: 86_400 * 1_000_000,
-        };
+            advertise_aliases: Vec::new(),
+    };
         let pc = super::super::control_provision::provision_single_member(
             &spec,
             root_pq.clone(),

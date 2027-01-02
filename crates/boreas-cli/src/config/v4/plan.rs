@@ -334,23 +334,35 @@ impl fmt::Debug for WssTls<'_> {
 #[derive(Debug)]
 pub struct EdgePlan {
     outgoing: Egress,
+    /// Preferred first (`endpoint`), then validated fallback domains in
+    /// configuration order. Always has at least one element.
+    candidates: Vec<Egress>,
 }
 
 impl EdgePlan {
     fn new(config: &Config, edge: &EdgeBody) -> Result<Self, PlanError> {
-        let locator = parse_locator(&edge.endpoint)?;
-        Ok(Self {
-            outgoing: egress_from(
+        let mut candidates = Vec::with_capacity(1 + edge.endpoints.len());
+        for endpoint in std::iter::once(&edge.endpoint).chain(edge.endpoints.iter()) {
+            let locator = parse_locator(endpoint)?;
+            candidates.push(egress_from(
                 &locator,
                 config.direct_ping_interval,
                 config.wss_ping_interval,
-            )?,
-        })
+            )?);
+        }
+        let outgoing = candidates.first().ok_or(PlanError::Locator)?.clone();
+        Ok(Self { outgoing, candidates })
     }
 
-    /// The one configured outgoing target.
+    /// The preferred outgoing target (`endpoint`).
     pub fn outgoing(&self) -> &Egress {
         &self.outgoing
+    }
+
+    /// All ordered outgoing candidates (preferred domain first, then
+    /// configured fallback domains).
+    pub fn outgoing_all(&self) -> &[Egress] {
+        &self.candidates
     }
 }
 

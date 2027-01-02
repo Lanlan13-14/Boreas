@@ -995,3 +995,37 @@ fn non_default_overlay_core_vip_and_route_grant_derive_from_signed_policy() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn issued_edge_inherits_core_advertise_aliases_as_endpoints() {
+    // Verify Core::public_locators_matching helper used by issuance produces
+    // primary + aliases in order and deduplicated, capped by MAX_ALTERNATE_LOCATORS.
+    let root: std::path::PathBuf = {
+        let h = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from("/root"));
+        let d = h.join(format!(".boreas-issue-alias-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        crate::config::v4::control_provision::ensure_0700_chain(&d).unwrap();
+        d
+    };
+    let state = root.join("state");
+    crate::config::v4::control_provision::ensure_0700_chain(&state).unwrap();
+    let opts = crate::config::v4::control_provision::ProvisionOptions {
+        advertise_aliases: vec![
+            "direct://alias-a.example.test:19443".to_owned(),
+            "direct://alias-b.example.test:19443".to_owned(),
+        ],
+        ..Default::default()
+    };
+    let (core_p, _edge_p) = crate::config::v4::control_provision::provision_to_dir_opts(
+        &root.join("out"), &state, &opts,
+    ).expect("provision direct with aliases");
+    let cfg = crate::config::v4::load::load(&core_p).unwrap().config;
+    let locs = match &cfg.body {
+        crate::config::v4::model::Body::Core(c) => c.public_locators_matching(false),
+        _ => unreachable!(),
+    };
+    assert_eq!(locs.len(), 3);
+    assert_eq!(locs[1], "direct://alias-a.example.test:19443");
+    assert_eq!(locs[2], "direct://alias-b.example.test:19443");
+    let _ = std::fs::remove_dir_all(&root);
+}

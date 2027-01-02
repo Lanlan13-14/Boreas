@@ -1275,8 +1275,15 @@ mod native {
                         }
                     }
                     let client = provisioned.edge_client().map_err(RunError::Material)?;
-                    let (inner, class) = dial_edge(plan.outgoing(), &client, utc_floor)?;
-                    let keepalive = plan.outgoing().ping_interval();
+                    // Try preferred endpoint first, then configured fallback domains
+                    // (e.g. multiple regional CDNs). Only retryable path/transport
+                    // failures rotate domains in the same round; identity/trust
+                    // failures and downstream HELLO/ATTACH errors never rotate.
+                    let (dial_result, chosen_index) = try_edge_candidates(plan.outgoing_all(), |candidate| {
+                        dial_edge(candidate, &client, utc_floor)
+                    })?;
+                    let keepalive = plan.outgoing_all()[chosen_index].ping_interval();
+                    let (inner, class) = dial_result;
                     let (exchange, core_hop) = edge_hello(inner, &config, provisioned)?;
                     observe_time(utc_floor)?;
                     attach_edge(
@@ -3221,6 +3228,36 @@ mod native {
 
     fn c_name(name: &str) -> Result<std::ffi::CString, RunError> {
         std::ffi::CString::new(name.as_bytes()).map_err(|_| RunError::DurableShape)
+    }
+
+    /// Dial candidate domains in priority order: the next domain is tried in
+    /// the same round only when the previous attempt failed with a retryable
+    /// path/transport error. Trust, identity, or admission refusals
+    /// (`retryable_establishment == false`) stop immediately. With a single
+    /// candidate the call sequence and error are unchanged.
+    fn try_edge_candidates<T>(
+        candidates: &[super::super::plan::Egress],
+        mut attempt: impl FnMut(&super::super::plan::Egress) -> Result<T, RunError>,
+    ) -> Result<(T, usize), RunError> {
+        if candidates.is_empty() {
+            return Err(RunError::Time);
+        }
+        let (first, rest) = candidates.split_first().unwrap();
+        match attempt(first) {
+            Ok(value) => Ok((value, 0)),
+            Err(err) if retryable_establishment(&err) => {
+                let mut last = err;
+                for (offset, candidate) in rest.iter().enumerate() {
+                    match attempt(candidate) {
+                        Ok(value) => return Ok((value, offset + 1)),
+                        Err(e) if retryable_establishment(&e) => last = e,
+                        Err(e) => return Err(e),
+                    }
+                }
+                Err(last)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// One Dial path. Direct and WSS share one deadline and never fall back to

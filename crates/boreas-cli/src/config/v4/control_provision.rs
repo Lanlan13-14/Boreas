@@ -207,16 +207,22 @@ pub fn sign_status_snapshot(
 #[derive(Clone)]
 pub struct Entrance {
     advertise: String,
+    /// Additional public domain aliases served by this listener socket.
+    pub(crate) advertise_aliases: Vec<String>,
     bind: SocketAddr,
     /// Certificate chain and private key (PEM) of a WSS listener.
     tls: Option<(String, String)>,
 }
 
 impl Entrance {
+    pub(crate) fn endpoint(&self) -> Result<V4Endpoint, String> {
+        self.advertise.parse::<V4Endpoint>().map_err(|_| "E_PROVISION_INVALID_ADVERTISE".to_owned())
+    }
+
     /// Reachable on this host only.
     pub fn loopback(port: u16) -> Self {
         let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-        Self { advertise: format!("direct://{bind}"), bind, tls: None }
+        Self { advertise: format!("direct://{bind}"), advertise_aliases: Vec::new(), bind, tls: None }
     }
 
     /// Listen on every address and advertise `endpoint`. `port` is the port
@@ -260,7 +266,7 @@ impl Entrance {
             }
         }
         let bind = SocketAddr::new(any, port.unwrap_or(advertised));
-        Ok(Self { advertise: endpoint.to_string(), bind, tls })
+        Ok(Self { advertise: endpoint.to_string(), advertise_aliases: Vec::new(), bind, tls })
     }
 
     fn listener_toml(&self) -> String {
@@ -275,8 +281,14 @@ impl Entrance {
                 ),
             ),
         };
+        let aliases = if self.advertise_aliases.is_empty() {
+            String::new()
+        } else {
+            let items: Vec<String> = self.advertise_aliases.iter().map(|a| toml_quote(a)).collect();
+            format!("advertise-aliases = [{}]\n", items.join(", "))
+        };
         format!(
-            "[[listen]]\ntransport = \"{transport}\"\naddress = \"{}\"\nadvertise = {}\n{tls}",
+            "[[listen]]\ntransport = \"{transport}\"\naddress = \"{}\"\nadvertise = {}\n{aliases}{tls}",
             self.bind,
             toml_quote(&self.advertise),
         )
@@ -296,6 +308,8 @@ pub struct SingleCoreSpec {
     /// Trusted UTC instant at provisioning.
     pub now_us: u64,
     pub validity_us: u64,
+    /// Extra public domain aliases included in signed Endpoints locators.
+    pub advertise_aliases: Vec<String>,
 }
 
 pub struct ProvisionedCoreControl {
@@ -832,13 +846,20 @@ fn provision_single_member_with_material_keys(
         seq: 1,
         issued: start,
         expires,
-        locators: vec![Locator {
-            service: Service::Directory,
-            url: spec.advertise.clone(),
-            region: "local".to_owned(),
-            weight: 100,
-            capacity: 1024,
-        }],
+        locators: {
+            let mut locs: Vec<Locator> = std::iter::once(&spec.advertise)
+                .chain(spec.advertise_aliases.iter())
+                .map(|url| Locator {
+                    service: Service::Directory,
+                    url: url.clone(),
+                    region: "local".to_owned(),
+                    weight: 100,
+                    capacity: 1024,
+                })
+                .collect();
+            locs.sort_by(|a, b| (a.service, &a.url).cmp(&(b.service, &b.url)));
+            locs
+        },
     };
     let endpoints_tbs = endpoints.encode().map_err(|e| format!("ep tbs: {e:?}"))?;
     let ep_msg = dir_sign_input(ENDPOINT_TYPE, &endpoints_tbs)?;
@@ -1454,7 +1475,8 @@ pub fn provision_multi_core(
             state_dir: spec.state_dirs[index].clone(),
             now_us: spec.now_us,
             validity_us: spec.validity_us,
-        };
+                advertise_aliases: Vec::new(),
+    };
         controls.push(provision_single_member_with_ia(
             &member_spec,
             root_pq.clone(),
@@ -2457,9 +2479,16 @@ pub fn render_edge_toml(
     }
 
     let endpoint = &entrance.advertise;
+    let extra_endpoints = if entrance.advertise_aliases.is_empty() {
+        String::new()
+    } else {
+        let items: Vec<String> = entrance.advertise_aliases.iter().map(|a| toml_quote(a)).collect();
+        format!("endpoints = [{}]\n", items.join(", "))
+    };
     format!(
         "version = 4\n\
          endpoint = \"{endpoint}\"\n\
+         {extra_endpoints}\
          {address_line}\
          {credential}\
          [trust]\n\
@@ -2579,7 +2608,8 @@ mod tests {
             state_dir: tmp.join("core-state"),
             now_us,
             validity_us: 3600 * 1_000_000,
-        };
+                advertise_aliases: Vec::new(),
+    };
         let pc = provision_single_member(&spec, root_pq.clone()).expect("offline provision");
         let ia_key = PKey::private_key_from_pem(pc.ia_pq_key_pem.as_bytes()).unwrap();
         let ia_x509 = X509::from_der(&pc.ia_cert_der).unwrap();
@@ -3172,6 +3202,8 @@ pub struct ProvisionOptions {
     pub reuse_core_toml: Option<PathBuf>,
     /// Replace existing files in the output directory.
     pub force: bool,
+    /// Additional public domain aliases for the Core listener.
+    pub advertise_aliases: Vec<String>,
 }
 
 /// Longest `validity_hours`, the same as for an online issuer.
@@ -3194,12 +3226,33 @@ impl Default for ProvisionOptions {
             reuse_dirs: None,
             reuse_core_toml: None,
             force: false,
+            advertise_aliases: Vec::new(),
         }
     }
 }
 
 /// Validate the address/network choices before anything is signed or
 /// written. Stable `E_PROVISION_*` codes, no operator input echoed.
+pub fn validate_advertise_aliases(primary: &V4Endpoint, aliases: &[String]) -> Result<Vec<String>, String> {
+    let mut out = Vec::with_capacity(aliases.len());
+    for raw in aliases {
+        let loc: V4Endpoint = raw.parse().map_err(|_| "E_PROVISION_INVALID_ADVERTISE_ALIAS: invalid endpoint")?;
+        if loc.transport() != primary.transport() || loc.to_string() == primary.to_string() || out.contains(&loc.to_string()) {
+            return Err("E_PROVISION_INVALID_ADVERTISE_ALIAS: aliases must share scheme with --advertise and not duplicate".into());
+        }
+        if let (Some(a), Some(b)) = (loc.wss_url(), primary.wss_url())
+            && (a.port() != b.port() || a.path() != b.path())
+        {
+            return Err("E_PROVISION_INVALID_ADVERTISE_ALIAS: WSS aliases must share path and port with --advertise".into());
+        }
+        out.push(loc.to_string());
+    }
+    if 1 + out.len() > super::model::MAX_ALTERNATE_LOCATORS {
+        return Err("E_PROVISION_INVALID_ADVERTISE_ALIAS: at most 8 public locators per listener".into());
+    }
+    Ok(out)
+}
+
 pub fn validate_provision_options(options: &ProvisionOptions) -> Result<(), String> {
     if options.validity_hours == 0 || options.validity_hours > MAX_VALIDITY_HOURS {
         return Err(format!("validity must be 1..={MAX_VALIDITY_HOURS} hours"));
@@ -3290,6 +3343,7 @@ pub fn provision_to_dir_opts(
 ) -> Result<(PathBuf, PathBuf), String> {
     let &ProvisionOptions { ref entrance, lease_ttl_seconds, dynamic, validity_hours, force, .. } =
         options;
+    let validated_aliases = validate_advertise_aliases(&entrance.endpoint()?, &options.advertise_aliases)?;
     validate_provision_options(options)?;
     let (net_id, core_id, core_gen, static_ip) =
         (options.net_id, options.core_id, 1u64, options.static_ip);
@@ -3463,6 +3517,7 @@ pub fn provision_to_dir_opts(
         core_id,
         core_generation: core_gen,
         advertise: entrance.advertise.clone(),
+        advertise_aliases: validated_aliases.clone(),
         state_dir: state_dir.to_path_buf(),
         now_us,
         validity_us,
@@ -3563,16 +3618,22 @@ pub fn provision_to_dir_opts(
         .as_ref()
         .map(|(bundle, _)| bundle.pool_cidr())
         .unwrap_or_default();
+    let render_entrance = Entrance {
+        advertise: entrance.advertise.clone(),
+        advertise_aliases: validated_aliases.clone(),
+        bind: entrance.bind,
+        tls: entrance.tls.clone(),
+    };
     let mut core_toml = match dynamic_material.as_ref() {
         Some((bundle, dev_keys)) => render_core_toml(
             &pc,
             &slot,
             Some((bundle, lease_policy, &dev_keys.0)),
             &static_entry,
-            entrance,
+            &render_entrance,
             &pool_cidr,
         ),
-        None => render_core_toml(&pc, &slot, None, &static_entry, entrance, ""),
+        None => render_core_toml(&pc, &slot, None, &static_entry, &render_entrance, ""),
     };
     if core_id != 1 {
         core_toml.insert_str("version = 4\n".len(), &format!("instance = \"core-{core_id}\"\n"));
@@ -3587,9 +3648,9 @@ pub fn provision_to_dir_opts(
             Some(dev_keys.clone()),
             Some(bundle),
             true,
-            entrance,
+            &render_entrance,
         ),
-        None => render_edge_toml(&pc, &slot, None, None, false, entrance),
+        None => render_edge_toml(&pc, &slot, None, None, false, &render_entrance),
     };
     edge_toml.push_str(&biz_block);
 

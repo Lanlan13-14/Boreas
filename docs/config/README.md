@@ -37,6 +37,7 @@ boreas /etc/boreas/node.toml
 | 你想做的事 | 支持情况 | 在哪配 |
 |---|---|---|
 | Edge 用域名连 Core（WSS） | 支持：`endpoint`/`advertise` 可写 DNS hostname，拨号时用系统解析器解析（A/AAAA） | Edge `endpoint`、Core `[[listen]].advertise` |
+| 一个 Core 套多个 CDN 域名 / Edge 多域名切换（WSS） | 支持：Core 同一 WSS 监听用 `advertise` + `advertise-aliases` 挂多个公开域名（如不同地域 CDN 回源到同一 socket）；Edge 用 `endpoint`（首选）+ `endpoints`（备选）配多个域名，首选失败同轮自动切下一个域名 | Edge `endpoint`/`endpoints`、Core `[[listen]].advertise`/`advertise-aliases`、`provision-core --advertise-alias` |
 | 用 CNAME 指向 Core | DNS 层支持：运营方在 DNS 管理端配 CNAME/A/AAAA，系统解析器跟随别名解析；程序没有单独的 CNAME 配置，解析结果必须指向可达 Core | DNS 管理端（不在 TOML 里） |
 | WSS 遇到 HTTP 重定向 | 支持 301/302/307/308，最多跟随 5 次；禁止 wss→ws 降级；循环拒绝；每次跟随重新拨号+TLS+升级 | 不用配，客户端自动跟随 |
 | 域名解析出多个 IP | 系统解析器结果去重，最多取 16 个；每批最多 4 个 TCP 握手竞速，首个成功后 25ms 内选最快 TCP 连接（非 ICMP RTT 或 TLS/HTTP 总延迟；单批 500ms）。TLS/upgrade 只在胜者上进行，后续失败不回退同批其他 IP | 自动，无须配置 |
@@ -172,8 +173,24 @@ Edge 要拨的唯一 Core 地址，两种写法支持边界不同：
 每批最多 4 个并发 TCP 建连，单批预算 500ms；首个建连成功后 25ms 内若有
 更快建连则选最快的，慢的直接关闭。按实测 TCP 建连耗时选胜者（非 DNS 顺序、非 ICMP RTT、非端到端 TLS/HTTP 延迟）；TLS/Host/路径仍按 `endpoint` 原值校验，TLS 只在胜者上做，其后续失败不回退同批其他 IP。系统 resolver 的阻塞时长不受 socket 拨号预算约束，如需上限请在系统 DNS 层配置超时。
 
-必须与 Core 某条 `[[listen]].advertise` 一字不差（含路径大小写）；改一端同步改
-另一端。误配：抄 Core 本机 `address`（如 `0.0.0.0:7443`）当拨号地址；
+**多 CDN 域名与故障切换（WSS 和 Direct 均可用）**：
+
+- 首选入口仍写 `endpoint = "wss://cn-cdn.example.com/tunnel"`；附加备选域名写
+  `endpoints = ["wss://global-cdn.example.com/tunnel", "wss://us-cdn.example.com/tunnel"]`。
+  规则：`endpoints` 中所有条目必须与 `endpoint` 同 scheme（不能 WSS 和 Direct 混写），
+  互不重复且不能与 `endpoint` 重复，含 `endpoint` 总数最多 8 个。
+- 切换行为：先试首选 `endpoint`；若遇到网络/路径类失败（DNS 解析失败、连不上、超时、
+  TLS 外层失败、WS 升级失败），同一轮内立即尝试下一个备选域名，不在候选之间退避等待；
+  所有候选本轮都失败后才进入指数退避 sleep，下一轮重新从首选 `endpoint` 开始（首选恢复后自动优先使用首选）。
+  身份/信任/准入拒绝类错误**绝不切换域名**，立即失败退出。每个候选都用它自己的域名做
+  TLS SNI 和 HTTP `Host` 头发给对应 CDN。连上后 Core 身份仍由根签名的 `core-hop`
+  ML-DSA 证书公钥指纹严格认证，域名或 DNS 被劫持不能伪造 Core。
+- 证书要求：Edge 对每个候选域名校验其对外 TLS 证书（对应 CDN 的边缘证书，或直连源站时
+  SAN 匹配该域名并受系统信任 / `SSL_CERT_FILE` 信任的证书）。
+- 不配置 `endpoints` 时，行为与单域名完全一致，配置哈希不变。
+
+必须与 Core 的公开域名匹配：`endpoint` 可以等于 Core 某条 `[[listen]].advertise`，
+也可以是 Core 同一 WSS 监听配置的 `advertise-aliases` 之一（不同地域套不同 CDN 时，两端 path 必须一致）。误配：抄 Core 本机 `address`（如 `0.0.0.0:7443`）当拨号地址；
 WSS 两端路径不一致（路径只由 `advertise`/`endpoint` 决定）。
 
 **WSS 重定向（客户端自动跟随，不用配）**：拨号升级若回 301/302/307/308，
@@ -271,6 +288,18 @@ Edge 实际拨号的公开 locator，scheme 必须与 `transport` 一致：direc
 
 PEM 内容（非文件路径），两者须成对出现：wss 缺一个拒绝，
 direct 出现任一个也拒绝。换证书后重启 Core；证书 SAN 须覆盖 `advertise` 域名。
+
+### `advertise-aliases` — 字符串数组 / 仅 listener / 默认 `[]`
+
+同一监听 socket 额外服务的公开域名列表（用于“一台 Core 套多个地域的不同 CDN”场景，
+例如国内 CDN 域名和海外 CDN 域名都回源到同一个 Core WSS 端口）。
+规则：每个别名必须与 `advertise` 同 scheme；WSS 别名还必须与 `advertise` 有相同的
+端口和路径（这样同一个 WSS 监听器能直接接收这些域名经各自 CDN 回源过来的连接）；
+不能与 `advertise` 或其他别名重复，含 `advertise` 总数最多 8 个。
+Core 只开一个本机 socket（`address`），不需要也不允许为同一 transport 写多条 `[[listen]]`。
+所有域名（主 `advertise` + 所有别名）都会写进根授权的签名 `Endpoints` locator 列表，
+并且由 `issue-dynamic-edge` / `issue-static-edge` 签发的 Edge 会自动带上 `endpoints` 备选列表。
+`provision-core` 可用重复 `--advertise-alias <wss-url>` 生成。
 
 ### `fallback-page` — 布尔 / 仅 WSS / 默认 `false`
 

@@ -1443,3 +1443,76 @@ fn top_level_control_and_edge_core_section_are_rejected() {
     assert_eq!(error.path.to_string(), "*");
     assert!(accepted(EDGE).control.is_none());
 }
+
+
+#[test]
+fn multi_domain_endpoints_and_listener_aliases_validate() {
+    let base_edge = r#"
+version = 4
+endpoint = "wss://cn-cdn.example.com/tunnel"
+endpoints = ["wss://global-cdn.example.com/tunnel", "wss://backup-cdn.example.com/tunnel"]
+
+[credential]
+private = "fixture-credential-not-a-real-key"
+
+[trust]
+network = "00112233445566778899aabbccddeeff"
+root-pin = "fixture-root-pin"
+policy = "fixture-policy"
+"#;
+    let cfg = accepted(base_edge);
+    assert_eq!(edge(&cfg).endpoints.len(), 2);
+    assert_eq!(edge(&cfg).ordered_endpoints().len(), 3);
+
+    let plan = super::super::plan::RuntimePlan::new(&cfg).unwrap();
+    let all = plan.as_edge().unwrap().outgoing_all();
+    let hosts: Vec<&str> = all
+        .iter()
+        .map(|e| match e {
+            super::super::plan::Egress::Wss { endpoint, .. } => endpoint.url().host(),
+            _ => unreachable!(),
+        })
+        .collect();
+    assert_eq!(hosts, vec!["cn-cdn.example.com", "global-cdn.example.com", "backup-cdn.example.com"]);
+
+    // Legacy single endpoint unchanged: endpoints empty, one candidate.
+    let legacy = accepted(&EDGE.replace("direct://203.0.113.10:7443", "wss://single.example.com/tunnel"));
+    assert!(edge(&legacy).endpoints.is_empty());
+
+    // Mixed scheme refused.
+    let mixed = base_edge.replace("wss://backup-cdn.example.com/tunnel", "direct://127.0.0.1:7443");
+    assert_eq!(rejected(&mixed).code, ErrorCode::EndpointAdvertiseMismatch);
+
+    // Duplicate refused.
+    let dup = base_edge.replace("wss://backup-cdn.example.com/tunnel", "wss://cn-cdn.example.com/tunnel");
+    assert_eq!(rejected(&dup).code, ErrorCode::EndpointAdvertiseMismatch);
+
+    // Non-array refused.
+    let scalar = base_edge.replace("[\"wss://global-cdn.example.com/tunnel\", \"wss://backup-cdn.example.com/tunnel\"]", "\"wss://x.example.com/tunnel\"");
+    assert_eq!(rejected(&scalar).code, ErrorCode::CanonicalForm);
+
+    // >8 total (1 primary + 8 extra = 9) refused.
+    let many = (2..=9).map(|i| format!("\"wss://cdn{i}.example.com/tunnel\"")).collect::<Vec<_>>().join(", ");
+    let over = base_edge.replace(
+        "[\"wss://global-cdn.example.com/tunnel\", \"wss://backup-cdn.example.com/tunnel\"]",
+        &format!("[{many}]"),
+    );
+    assert_eq!(rejected(&over).code, ErrorCode::Range);
+
+    // Core listener advertise-aliases: same path+port accepted; different path refused.
+    let good_core = CORE_WSS.replace(
+        "advertise = \"wss://core.example.com/\"",
+        "advertise = \"wss://cn-cdn.example.com/tunnel\"\nadvertise-aliases = [\"wss://global-cdn.example.com/tunnel\", \"wss://edge2.example.com/tunnel\"]",
+    );
+    let core_cfg = accepted(&good_core);
+    match &core_cfg.body {
+        Body::Core(c) => {
+            assert_eq!(c.listeners[0].advertise_aliases.len(), 2);
+            assert_eq!(c.listeners[0].ordered_advertises().len(), 3);
+            assert_eq!(c.public_locators_matching(true).len(), 3);
+        }
+        _ => unreachable!(),
+    }
+    let bad_path = good_core.replace("wss://edge2.example.com/tunnel", "wss://edge2.example.com/other-path");
+    assert_eq!(rejected(&bad_path).code, ErrorCode::EndpointAdvertiseMismatch);
+}

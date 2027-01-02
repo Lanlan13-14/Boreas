@@ -740,6 +740,19 @@ fn issue_edge_inner(
     let mut text = String::new();
     text.push_str("version = 4\n");
     text.push_str(&format!("endpoint = {}\n", toml_q(&endpoint)));
+    let is_wss = endpoint.starts_with("wss://");
+    let alternates: Vec<String> = match &config.body {
+        Body::Core(core_body) => core_body
+            .public_locators_matching(is_wss)
+            .into_iter()
+            .filter(|u| u != &endpoint)
+            .collect(),
+        _ => Vec::new(),
+    };
+    if !alternates.is_empty() {
+        let items: Vec<String> = alternates.iter().map(|a| toml_q(a)).collect();
+        text.push_str(&format!("endpoints = [{}]\n", items.join(", ")));
+    }
     if let Some(address) = args.static_address {
         text.push_str(&format!("address = \"{address}/32\"\n"));
     }

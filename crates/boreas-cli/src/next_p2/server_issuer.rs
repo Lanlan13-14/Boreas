@@ -109,7 +109,8 @@ pub struct OfflineAuthorityMaterial {
     /// Next device id the allocator would hand out (`next_device_id()`).
     /// Purely advisory: `issue_for_client_keys` takes the id explicitly so
     /// the caller's durable ledger stays the single source of truth.
-    next_device_id: std::sync::atomic::AtomicU16,
+    next_device_id: std::sync::atomic::AtomicU16,    extra_endpoints: Vec<String>,
+
 }
 
 #[derive(Clone)]
@@ -350,6 +351,13 @@ impl OfflineAuthorityMaterial {
                 .map_or_else(|| "127.0.0.1:7443".to_owned(), |l| l.advertise.to_string()),
             Body::Edge(_) => return Err("E_SERVER_ISSUER_CORE_REQUIRED".into()),
         };
+        let extra_endpoints: Vec<String> = match &config.body {
+            Body::Core(core_body) => {
+                let is_wss = endpoint.starts_with("wss://");
+                core_body.public_locators_matching(is_wss).into_iter().filter(|u| u != &endpoint).collect()
+            }
+            Body::Edge(_) => Vec::new(),
+        };
         let core_operational_b64 = match &config.body {
             Body::Core(core_body) => core_body.root_grant.expose().to_owned(),
             Body::Edge(_) => return Err("E_SERVER_ISSUER_CORE_REQUIRED".into()),
@@ -443,6 +451,7 @@ impl OfflineAuthorityMaterial {
             home_core_id: hop_u64(&hop, "core-id")? as u8,
             core_generation: hop_u64(&hop, "core-generation")?,
             core_hop: hop,
+            extra_endpoints,
             endpoint,
             core_operational_b64,
             dynamic,
@@ -924,6 +933,10 @@ impl OfflineAuthorityMaterial {
         let mut text = String::new();
         text.push_str("version = 4\n");
         text.push_str(&format!("endpoint = {}\n", toml_q(&self.endpoint)));
+        if !self.extra_endpoints.is_empty() {
+            let items: Vec<String> = self.extra_endpoints.iter().map(|u| toml_q(u)).collect();
+            text.push_str(&format!("endpoints = [{}]\n", items.join(", ")));
+        }
         if let Some(address) = static_address {
             text.push_str(&format!("address = \"{address}/32\"\n"));
         }
